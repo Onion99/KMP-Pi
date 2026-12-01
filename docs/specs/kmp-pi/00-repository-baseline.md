@@ -15,6 +15,8 @@
 
 KMP Pi Agent 的 Git 历史与变更记录从阶段 0 开始。原仓库的 Git 元数据保存在本机归档的 `previous-project.git`。 [CHANGELOG.md](../../../CHANGELOG.md)
 
+阶段 0 的本地基线提交 `bd2cb0e` 与 GitHub 的初始提交 `55c7ed4` 合并到 `main`。项目采用远端初始提交中的 MIT 许可证。 [LICENSE](../../../LICENSE)
+
 ## 当前构建
 
 根项目名为 `kmp-pi`。Gradle Wrapper、Kotlin Multiplatform、序列化插件及版本目录组成基线。根构建配置基础任务，业务模块随阶段引入。模型接入从阶段 2 的 HTTP provider 开始。
@@ -35,3 +37,4 @@ git -C pi checkout --detach cb4589849c018d39d096ebe8b1ccf61a90579f7c
 - Windows JDK 21 下，`gradlew.bat --offline clean build projects` 通过，项目清单只有 `kmp-pi` 根项目。
 - 使用相同的构建配置与版本目录在临时 KMP 工程编译 `commonMain` 和 `commonTest`。JVM 测试覆盖协程 Flow 与 JSON 序列化往返，测试通过。
 - 核对主仓库的阶段 0 根提交、子模块清单、`pi/` 的固定提交，以及工程文档中的本地链接。
+- 合并后运行 `git rev-parse HEAD:LICENSE 55c7ed4:LICENSE`，确认两份许可证的 Git 对象一致。

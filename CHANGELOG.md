@@ -1,5 +1,9 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-01] - 合并 GitHub 初始提交
+
+- [修复] 合并阶段 0 的本地基线与 GitHub 的初始提交，解决 `main` 首次推送被拒的问题。根目录 `LICENSE` 采用远端的 MIT 许可证。
+
 ## [2026-12-01] - 阶段 0 · 项目基线
 
 - [新增] 建立 `kmp-pi` Gradle 构建基线，统一 Kotlin Multiplatform、协程、序列化和测试依赖的版本。
