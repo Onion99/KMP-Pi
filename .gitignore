@@ -1,0 +1,9 @@
+/pi/
+.gradle/
+.kotlin/
+build/
+.idea/
+*.iml
+/local.properties
+/.vscode/settings.json
+.DS_Store

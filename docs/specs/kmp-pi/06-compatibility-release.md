@@ -1,0 +1,29 @@
+# 阶段 6 · 兼容性与发布验证
+
+以 [蓝图固定的 TypeScript 版本](../../designs/kmp-pi-architecture.md) 为兼容参考，验证阶段 1–5 已交付的行为。维护夹具来源、测试结果、平台能力和已知差异。
+
+## 兼容性矩阵
+
+| 契约 | 基线 | 对照用例 |
+| --- | --- | --- |
+| Agent | `packages/agent/test/agent-loop.test.ts` | 多轮工具、同名不同 ID、steering / follow-up、失败和取消。比较事件顺序和下轮请求。 |
+| 工具 | `packages/coding-agent/src/core/tools/` | 读写和编辑语义、冲突或截断结果、同一平台 shell 的退出与资源回收。 |
+| 会话 | `packages/coding-agent/docs/session-format.md` | 支持的 JSONL v3 导入、分支选择、工具关联、压缩与旧文件保护。 |
+| 协议 | `packages/coding-agent/docs/json.md`、`rpc-commands.md` | 合成输入验证字段、类型、应答关联、错误、终止、LF/CRLF 和 Unicode。 |
+| 资源 | `packages/coding-agent/docs/configuration.md`、`skills.md` | 指令发现、Skill 按需加载、模板展开和项目授权。 |
+
+夹具用合成消息、临时工作区与本地 mock 服务。比较时归一化运行 ID、时间戳、临时目录及 provider 可变字段。每次更新上游基线，同时记录发生变化的字段和迁移结果。Kotlin 专有的工具授权、平台能力和扩展接入单独以公开契约描述。
+
+## 发布验证
+
+1. 在 Windows、macOS、Linux 的 JDK 21 runner 上运行 JVM 测试、安装分发包并以子进程验证 print、JSON 和 RPC。记录每个系统的 shell 与文件语义。
+2. Android 构建和移动 smoke test 运行在配置 Android SDK 的 runner，iOS 使用 macOS 和 Xcode 构建。按已测试的设备、模拟器和 CPU 架构建立发布矩阵。
+3. 固定模型夹具测试首事件时延、取消到空闲的延迟、长会话恢复和大工具输出的内存上限。用第一轮测量数据确定后续回归阈值。
+4. 检查分发包命名、版本、手工安装和卸载、校验和、断网行为、许可证条目和 SDK API 文档。CLI 使用 `kmp-pi` 命令。Pi 应用使用自身的应用标识和数据目录，以工作区为默认入口。
+5. 在当前阶段文档记录测试和兼容范围，更新 README 命令、变更记录及迁移说明。按实际通过的矩阵发布构建产物。
+
+## 验收
+
+- 各已支持平台从干净环境安装，执行文本问答及一次工作区工具循环，并从已保存会话恢复。
+- 稳态测试使用可复现夹具，记录真实 HTTP provider 的 smoke test 结果，以及离线打开会话与模型不可用时的反馈。
+- RPC、会话 schema 和 SDK 的版本提升都有向前读取或导入用例。失败的导入保有可诊断的原始文件。
