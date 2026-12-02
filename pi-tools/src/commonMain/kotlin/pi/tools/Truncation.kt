@@ -125,6 +125,98 @@ fun truncateHead(
     )
 }
 
+/**
+ * Truncates [content] from the tail without splitting lines unless the final line alone exceeds [maxBytes].
+ */
+fun truncateTail(
+    content: String,
+    maxLines: Int = DEFAULT_MAX_LINES,
+    maxBytes: Int = DEFAULT_MAX_BYTES,
+): TruncationResult {
+    require(maxLines > 0) { "maxLines must be positive" }
+    require(maxBytes > 0) { "maxBytes must be positive" }
+
+    val totalBytes = content.utf8ByteLength()
+    val lines = splitLinesForCounting(content)
+    val totalLines = lines.size
+
+    if (totalLines <= maxLines && totalBytes <= maxBytes) {
+        return TruncationResult(
+            content = content,
+            truncated = false,
+            truncatedBy = null,
+            totalLines = totalLines,
+            totalBytes = totalBytes,
+            outputLines = totalLines,
+            outputBytes = totalBytes,
+            lastLinePartial = false,
+            maxLines = maxLines,
+            maxBytes = maxBytes,
+        )
+    }
+
+    val lastLine = lines.last()
+    if (lastLine.utf8ByteLength() > maxBytes) {
+        val partialTail = truncateTrailingUtf8Bytes(lastLine, maxBytes)
+        val partialBytes = partialTail.utf8ByteLength()
+        return TruncationResult(
+            content = partialTail,
+            truncated = true,
+            truncatedBy = TruncatedBy.BYTES,
+            totalLines = totalLines,
+            totalBytes = totalBytes,
+            outputLines = if (partialTail.isEmpty()) 0 else 1,
+            outputBytes = partialBytes,
+            lastLinePartial = true,
+            maxLines = maxLines,
+            maxBytes = maxBytes,
+        )
+    }
+
+    val reversed = ArrayList<String>(minOf(lines.size, maxLines))
+    var collectedBytes = 0
+    var truncatedBy = TruncatedBy.LINES
+
+    for (index in lines.indices.reversed()) {
+        if (reversed.size >= maxLines) break
+        val line = lines[index]
+        val addedBytes = line.utf8ByteLength() + if (reversed.isNotEmpty()) 1 else 0
+        if (collectedBytes + addedBytes > maxBytes) {
+            truncatedBy = TruncatedBy.BYTES
+            break
+        }
+        reversed.add(line)
+        collectedBytes += addedBytes
+    }
+
+    val outputContent = reversed.asReversed().joinToString("\n")
+    return TruncationResult(
+        content = outputContent,
+        truncated = true,
+        truncatedBy = if (reversed.size == totalLines) TruncatedBy.BYTES else truncatedBy,
+        totalLines = totalLines,
+        totalBytes = totalBytes,
+        outputLines = reversed.size,
+        outputBytes = collectedBytes,
+        lastLinePartial = false,
+        maxLines = maxLines,
+        maxBytes = maxBytes,
+    )
+}
+
+internal fun truncateTrailingUtf8Bytes(text: String, maxBytes: Int): String {
+    if (maxBytes <= 0 || text.isEmpty()) return ""
+    val bytes = text.encodeToByteArray()
+    if (bytes.size <= maxBytes) return text
+    var start = bytes.size - maxBytes
+    // Advance past UTF-8 continuation bytes (10xxxxxx) to land on a valid codepoint boundary.
+    while (start < bytes.size && (bytes[start].toInt() and 0xC0) == 0x80) {
+        start++
+    }
+    if (start >= bytes.size) return ""
+    return bytes.decodeToString(startIndex = start, endIndex = bytes.size)
+}
+
 private fun splitLinesForCounting(content: String): List<String> {
     if (content.isEmpty()) return emptyList()
     val lines = content.split("\n").toMutableList()

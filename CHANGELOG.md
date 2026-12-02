@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 阶段 2 · 平台进程工具（bash / powershell）
+
+- [新增] 在 `:pi-tools` `commonMain` 新增 `truncateTail` 与 `truncateTrailingUtf8Bytes`（[Truncation.kt](pi-tools/src/commonMain/kotlin/pi/tools/Truncation.kt)）、`RollingOutputBuffer`（[RollingOutputBuffer.kt](pi-tools/src/commonMain/kotlin/pi/tools/RollingOutputBuffer.kt)）、`ProcessExecutionResult` 与 `WorkspaceProcessOperations`（[WorkspaceProcessOperations.kt](pi-tools/src/commonMain/kotlin/pi/tools/WorkspaceProcessOperations.kt)）、`ShellKind` / `ShellToolDetails` / 命令与超时参数校验辅助（[ToolDiagnostics.kt](pi-tools/src/commonMain/kotlin/pi/tools/ToolDiagnostics.kt)）以及 `ShellTool` / `BashTool` / `PowerShellTool`（[ShellTool.kt](pi-tools/src/commonMain/kotlin/pi/tools/ShellTool.kt)），并提取共享 `Utf8ChunkDecoder`（[Utf8ChunkDecoder.kt](pi-tools/src/commonMain/kotlin/pi/tools/Utf8ChunkDecoder.kt)）供 `ReadTool` 与进程流解码复用；在 `WorkspaceTools` 增加 `shellTool` 与可选进程工具注册入口（[WorkspaceTools.kt](pi-tools/src/commonMain/kotlin/pi/tools/WorkspaceTools.kt)）。
+- [新增] 在 `:pi-tools` `jvmMain` 新增 `JvmShellPreference`、`JvmShellConfig` 与 `buildFilteredEnvironment`（[JvmShellConfig.kt](pi-tools/src/jvmMain/kotlin/pi/tools/JvmShellConfig.kt)）以及 `JvmShellRunner`（[JvmShellRunner.kt](pi-tools/src/jvmMain/kotlin/pi/tools/JvmShellRunner.kt)），并在 `JvmWorkspace` 增加 `allowShell = false` 默认门控、`defaultShellKind()` 与 `executeCommand` 授权转发（[JvmWorkspace.kt](pi-tools/src/jvmMain/kotlin/pi/tools/JvmWorkspace.kt)），支持工作区 `cwd`、筛选环境（剔除 `KMP_PI_*`、敏感凭据及注入环境变量）、UTF-8 有界流式输出与超时/协程取消时的 `ProcessHandle` 子进程树回收。
+- [新增] 新增 `ShellToolTest`（5 项 `commonTest`）与 `JvmShellRunnerTest`（7 项 `jvmTest`），验证尾截断、跨块 CRLF 归一化、流式进度、非零退出/超时局部输出、筛选环境、真实工作区 shell 执行、超长命令回退、子进程树超时与取消立即回收；四模块共 68 项 JVM 测试与离线干净构建在默认 JDK 与 JDK 21 下全部通过。
+- [文档] 同步更新 [AGENTS.MD](AGENTS.MD)、[README.md](README.md)、[架构蓝图](docs/designs/kmp-pi-architecture.md)、[阶段总览](docs/specs/kmp-pi/README.md) 与 [阶段 2 实施](docs/specs/kmp-pi/02-provider-tools-cli.md)。
+
 ## [2026-12-02] - 阶段 1–2 · 第二次双向审查与文档同步
 
 - [修复] 在 `:pi-tools` 的 `EditDiff`（`computeEditDiff`、`normalizeTrailingEofEqualOps`、`boundDiffBytes`）修复文件末尾无换行符行在追加/删减尾行时丢失 `\ No newline at end of file` 标记及极小 `maxDiffBytes`（`<= 21`）超预算问题；在 `JvmWorkspace` 的 `resolveWriteTarget` 拦截以 `.` / `..` 结尾的目标路径（避免 `missing/.` 创建同名文件）并在 `captureFileStamp` 中按实际读取字节数记录 `FileStamp.size`。

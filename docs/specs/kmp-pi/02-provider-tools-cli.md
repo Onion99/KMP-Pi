@@ -14,14 +14,14 @@
 
 ## 工具
 
-已注册 `:pi-tools`，公开依赖 `:pi-agent-core`。`commonMain` 定义 `ToolErrorCode`、`TruncationResult`、`truncateHead`、`WorkspaceReadOperations`、`ReadTool`、`WorkspaceWriteOperations`、`WriteTool`、`EditTool`、`EditDiff` 统一 diff 生成和 `WorkspaceTools` 注册入口。`jvmMain` 的 `JvmWorkspace` 以工作区真实根路径 `rootPath` 执行文件访问，默认保持只读（`allowWrite = false`）。只读辅助工具（`ls`、`find`、`grep`）与平台进程工具待后续切片补充。
+已注册 `:pi-tools`，公开依赖 `:pi-agent-core`。`commonMain` 定义 `ToolErrorCode`、`TruncationResult`、`truncateHead`、`truncateTail`、`RollingOutputBuffer`、`Utf8ChunkDecoder`、`WorkspaceReadOperations`、`ReadTool`、`WorkspaceWriteOperations`、`WriteTool`、`EditTool`、`EditDiff` 统一 diff 生成、`ShellKind`、`ShellToolDetails`、`WorkspaceProcessOperations`、`ShellTool`（`BashTool` / `PowerShellTool`）和 `WorkspaceTools` 注册入口。`jvmMain` 的 `JvmWorkspace` 与 `JvmShellRunner` 以工作区真实根路径 `rootPath` 执行文件与进程操作，默认保持只读且禁止进程执行（`allowWrite = false`、`allowShell = false`）。只读辅助工具（`ls`、`find`、`grep`）待后续切片补充。
 
 | 边界 | 实施 |
 | --- | --- |
-| 工作区 | `JvmWorkspace` 先做词法与盘符检查，再沿规范化路径逐段校验真实路径，核对符号链接、Windows NTFS junction、悬空链接和跨卷路径。解析到工作区内的常规文件后，打开时禁用跟随最终路径分量的链接。部署隔离负责约束可并发修改目录树的外部进程。`WorkspaceTools.readOnlyRegistry` 和 `JvmWorkspace.readOnlyRegistry()` 默认仅暴露只读 `read`；`JvmWorkspace.registry()` 在 `allowWrite = false` 时同样仅暴露 `read`，显式启用 `allowWrite = true` 后开放 `read`、`write` 与 `edit`。 |
+| 工作区 | `JvmWorkspace` 先做词法与盘符检查，再沿规范化路径逐段校验真实路径，核对符号链接、Windows NTFS junction、悬空链接和跨卷路径。解析到工作区内的常规文件后，打开时禁用跟随最终路径分量的链接。部署隔离负责约束可并发修改目录树的外部进程。`WorkspaceTools.readOnlyRegistry` 和 `JvmWorkspace.readOnlyRegistry()` 默认仅暴露只读 `read`；`JvmWorkspace.registry()` 在 `allowWrite = false` 且 `allowShell = false` 时同样仅暴露 `read`，分别按 `allowWrite = true` 开放 `write`/`edit`、按 `allowShell = true` 开放当前配置平台的 `bash` 或 `powershell`。 |
 | 修改 | 宿主通过 `JvmWorkspace(root, allowWrite = true)` 或 `WorkspaceWriteOperations` 显式授予 `write`、`edit`，未授权时返回 `policy_denied`。`write` 按 UTF-8 创建或原子覆盖常规文件，自动创建工作区内缺失父目录；拒绝以 `/` 或 `\` 结尾的路径（`invalid_arguments`）以及目录、`.`/`..` 末段路径和非常规文件（`execution_failed` / `policy_denied`）。`edit` 对正文归一化换行符后要求唯一的 `oldText` 匹配（含重叠检查），保留原有 UTF-8 BOM 与行尾风格（CRLF/LF），生成带上下文与 `firstChangedLine` 的统一 diff（保留文件末尾无换行符的增删过渡并严格受 `maxDiffBytes` 约束）。两种工具均在提交前验证目标与内容，在 `JvmWorkspace` 按规范目标路径（Windows 上大小写不敏感归一）持有协程 `Mutex` 串行化修改，写入同目录 `.kmp-pi-*.tmp` 临时文件并在原子移动前校验 `FileStamp`（存在性、大小、修改时间与 SHA-256）；外部并发改动返回 `file_conflict` 并清理临时文件，匹配失败或无变更返回 `execution_failed`。 |
-| 进程 | 后续切片由宿主授权。Unix 使用配置的 `bash`，Windows 使用独立的 `powershell` 工具或配置的 Git Bash。进程使用工作区 cwd、筛选后的环境和有限输出，超时或取消时回收子进程。OS 级隔离由部署环境提供。 |
-| 结果 | `ReadTool` 将内容限制在 `2000` 行与 `51200` 个 UTF-8 字节内。`ReadToolDetails`、`WriteToolDetails` 与 `EditToolDetails` 分别记录读取截断与范围、写入字节与新建标记、编辑 diff、首行变更位置与写入字节数。路径、范围、权限、冲突或 I/O 失败可通过 `not_found`、`invalid_arguments`、`policy_denied`、`file_conflict` 和 `execution_failed` 区分。内核在参数校验阶段拒绝请求时返回 `ToolFailure.Kind.INVALID_ARGUMENTS`。 |
+| 进程 | 宿主通过 `JvmWorkspace(root, allowShell = true, shellConfig = ...)` 或 `WorkspaceProcessOperations` 显式授予 `bash` 或 `powershell`，未授权时返回 `policy_denied`。`JvmShellConfig` 与 `JvmShellRunner` 按 `JvmShellPreference` 解析可执行文件：Unix 默认使用配置的或系统 `bash`（`-c`），Windows 默认使用独立的 `powershell` 工具（`powershell.exe -NoLogo -NoProfile -NonInteractive -Command` 并以 UTF-8 无 BOM 与脚本块退出码包装运行，超长命令经 `-Command -` 传递，避免 CLIXML 噪音与命令行引号截断）或配置的 Git Bash（探测时避开 `System32` WSL `bash.exe`）。子进程以工作区 `rootPath` 为 `cwd`，通过 `buildFilteredEnvironment` 清理父进程环境并仅保留平台基线允许变量、`allowedEnvVars` 与 `extraEnvironment`（屏蔽 `KMP_PI_*`、常见凭据及 `BASH_ENV`/`LD_*`/`DYLD_*`/`JAVA_TOOL_OPTIONS`/`NODE_OPTIONS`/`PWD` 等注入或泄漏变量）。合并 stdout/stderr 通过 `Utf8ChunkDecoder`、`RollingOutputBuffer`（默认 `1 MiB`）与 `truncateTail` 限制输出并经 `ToolContext.reportProgress` 流式更新；支持可选正数秒级 `timeout`（默认上限 `86400` 秒），超时或协程取消时通过 `suspendCancellableCoroutine` 的 `invokeOnCancellation` 与 `ProcessHandle.descendants()` 立即回收整棵子进程树并关闭句柄，异常向上传播 `CancellationException`。OS 级隔离由部署环境提供。 |
+| 结果 | `ReadTool` 将内容限制在 `2000` 行与 `51200` 个 UTF-8 字节内（`truncateHead`），`ShellTool`（`BashTool`/`PowerShellTool`）将输出限制在末尾 `2000` 行与 `51200` 字节内（`truncateTail`，末行单行超限时按 UTF-8 边界截尾并标记 `lastLinePartial`）。`ReadToolDetails`、`WriteToolDetails`、`EditToolDetails` 与 `ShellToolDetails` 分别记录读取截断与范围、写入字节与新建标记、编辑 diff/首行变更/写入字节数，以及 shell 类型、命令、退出码、`timedOut`、截断信息与总输出字节数。路径、范围、权限、冲突、超限或进程执行失败可通过 `not_found`、`invalid_arguments`、`policy_denied`、`file_conflict` 和 `execution_failed` 区分。内核在参数校验阶段拒绝请求时返回 `ToolFailure.Kind.INVALID_ARGUMENTS`。 |
 
 `offset` 和 `limit` 可省略或传 `null`，实际数值须为 1 至 `Int.MAX_VALUE` 的整数。流读取至 EOF，以便校验 UTF-8 并计算总行数。指定行范围时用 LF 连接所选行。完整范围将文件末尾的 LF 纳入字节预算。超出预算导致后续行未显示时，返回续读偏移。首行超过预算时返回单行超限提示。仅省略末尾 LF 时记录字节截断，所有行均已显示。`TruncationResult.totalBytes` 的序列化字段沿用 `Int`，流统计超过上限时记录 `Int.MAX_VALUE`。
 
@@ -73,6 +73,19 @@
 
 - `commonTest`（`WriteAndEditToolTest`）覆盖 `write`/`edit` 参数 schema 与校验、唯一匹配与重叠/多处匹配/无变更拒绝、UTF-8 BOM 与 CRLF 保留、统一 diff（含上下文裁剪、尾换行变化、`contextLines = 0` 边界与超大 diff 截断）、`FILE_CONFLICT` 与协程取消传播，以及 `AgentRunner` 多轮工具回灌。
 - `jvmTest`（`JvmWorkspaceWriteEditTest`）覆盖默认只读拒绝（`allowWrite = false`）、临时工作区 `read` -> `edit` -> `write` 多轮回灌与 BOM/CRLF 保留、越界/跨卷/只读/非目录父路径/悬空或越界符号链接与 Windows NTFS junction 拦截、同路径多别名（含大小写别名、相对跳转与内部链接/junction）并发编辑路径锁串行化、外部并发创建/改写触发 `file_conflict`，以及取消后临时文件与路径锁清理。
+
+### 平台进程工具切片
+
+2026-12-02 在 Windows（默认 JDK 与 JDK 21）运行以下命令。四个模块共 68 项 JVM 测试全部通过（其中 `:pi-ai` 2 项、`:pi-agent-core` 17 项、`:pi-provider-http` 17 项、`:pi-tools` 共 32 项：含新增 `ShellToolTest` 5 项、`JvmShellRunnerTest` 7 项），失败、错误和跳过均为 0；离线干净构建与项目清单通过。
+
+```powershell
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest
+.\gradlew.bat --offline clean build projects
+.\gradlew.bat --offline clean build projects --rerun-tasks "-Dorg.gradle.java.home=G:\App\JDK\21"
+```
+
+- `commonTest`（`ShellToolTest`）覆盖 `truncateTail` 行/字节预算与末行 UTF-8 边界截尾（`lastLinePartial`）、`RollingOutputBuffer` 跨块 CRLF 归一化与有界尾缓存、`BashTool` / `PowerShellTool` 参数 schema 与校验（`command` 非空无 NUL、`timeout` 有限正数/null）、空输出 `(no output)`、实时 `ToolUpdated` 进度上报、非零退出码与超时局部输出保留、捕获缓冲截断提示、`WorkspaceTools` 注册以及协程取消传播。
+- `jvmTest`（`JvmShellRunnerTest`）覆盖 `allowShell = false` 默认拦截、平台环境变量筛选（剥离 `KMP_PI_*`/凭据/注入变量及父 `PWD`、Windows 大小写不敏感与 Unix 大小写敏感匹配）、真实平台 shell 在临时工作区 `cwd` 下的 UTF-8/stderr/退出码/超长命令执行、超时与 `AgentRunner.abortAndJoin` 取消时的 `ProcessHandle` 父子进程树立即回收、小 `maxCaptureBytes` 内存界限，以及无效配置可执行文件与各平台 `JvmShellPreference` 诊断。
 
 ### 双向审查回归
 

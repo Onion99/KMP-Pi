@@ -49,12 +49,15 @@ sealed interface ResolvedWorkspacePath {
 class JvmWorkspace(
     root: Path,
     val allowWrite: Boolean = false,
-) : WorkspaceReadOperations, WorkspaceWriteOperations {
+    val allowShell: Boolean = false,
+    val shellConfig: JvmShellConfig = JvmShellConfig(),
+) : WorkspaceReadOperations, WorkspaceWriteOperations, WorkspaceProcessOperations {
     private val originalRoot: Path = root.toAbsolutePath().normalize()
     val rootPath: Path
 
     private val pathLocksGuard = Any()
     private val pathLocks = HashMap<String, PathMutex>()
+    private val shellRunner: JvmShellRunner
 
     internal var beforeCommitHook: suspend (Path) -> Unit = {}
 
@@ -62,7 +65,10 @@ class JvmWorkspace(
         require(Files.exists(originalRoot)) { "Workspace root does not exist: $originalRoot" }
         require(Files.isDirectory(originalRoot)) { "Workspace root is not a directory: $originalRoot" }
         rootPath = originalRoot.toRealPath()
+        shellRunner = JvmShellRunner(rootPath, shellConfig)
     }
+
+    fun defaultShellKind(): ShellKind = shellRunner.defaultShellKind()
 
     fun readOnlyTools(
         maxLines: Int = DEFAULT_MAX_LINES,
@@ -79,6 +85,7 @@ class JvmWorkspace(
         maxBytes: Int = DEFAULT_MAX_BYTES,
         diffContextLines: Int = DEFAULT_DIFF_CONTEXT_LINES,
         maxDiffBytes: Int = DEFAULT_MAX_BYTES,
+        defaultProcessTimeoutSeconds: Double? = shellConfig.defaultTimeoutSeconds,
     ): List<AgentTool> = WorkspaceTools.tools(
         readOperations = this,
         writeOperations = this.takeIf { allowWrite },
@@ -86,6 +93,9 @@ class JvmWorkspace(
         maxBytes = maxBytes,
         diffContextLines = diffContextLines,
         maxDiffBytes = maxDiffBytes,
+        processOperations = this.takeIf { allowShell },
+        shellKind = defaultShellKind(),
+        defaultProcessTimeoutSeconds = defaultProcessTimeoutSeconds,
     )
 
     fun registry(
@@ -93,6 +103,7 @@ class JvmWorkspace(
         maxBytes: Int = DEFAULT_MAX_BYTES,
         diffContextLines: Int = DEFAULT_DIFF_CONTEXT_LINES,
         maxDiffBytes: Int = DEFAULT_MAX_BYTES,
+        defaultProcessTimeoutSeconds: Double? = shellConfig.defaultTimeoutSeconds,
     ): ToolRegistry = WorkspaceTools.registry(
         readOperations = this,
         writeOperations = this.takeIf { allowWrite },
@@ -100,6 +111,9 @@ class JvmWorkspace(
         maxBytes = maxBytes,
         diffContextLines = diffContextLines,
         maxDiffBytes = maxDiffBytes,
+        processOperations = this.takeIf { allowShell },
+        shellKind = defaultShellKind(),
+        defaultProcessTimeoutSeconds = defaultProcessTimeoutSeconds,
     )
 
     fun resolveExistingFile(rawPath: String): ResolvedWorkspacePath {
@@ -186,6 +200,22 @@ class JvmWorkspace(
         ) { target ->
             performAtomicEdit(target, path, transform)
         }
+    }
+
+    override suspend fun executeCommand(
+        shell: ShellKind,
+        command: String,
+        timeoutSeconds: Double?,
+        onOutput: suspend (String) -> Unit,
+    ): ProcessExecutionResult {
+        currentCoroutineContext().ensureActive()
+        if (!allowShell) {
+            return ProcessExecutionResult.Rejected(
+                ToolErrorCode.POLICY_DENIED,
+                "Shell execution is disabled in this workspace",
+            )
+        }
+        return shellRunner.executeCommand(shell, command, timeoutSeconds, onOutput)
     }
 
     private suspend fun <R> executeLockedTarget(

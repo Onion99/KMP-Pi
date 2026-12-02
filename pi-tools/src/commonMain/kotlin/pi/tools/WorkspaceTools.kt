@@ -25,6 +25,27 @@ object WorkspaceTools {
         EditTool(writeOperations, contextLines = diffContextLines, maxDiffBytes = maxDiffBytes),
     )
 
+    fun shellTool(
+        kind: ShellKind,
+        processOperations: WorkspaceProcessOperations,
+        defaultTimeoutSeconds: Double? = null,
+        maxLines: Int = DEFAULT_MAX_LINES,
+        maxBytes: Int = DEFAULT_MAX_BYTES,
+    ): ShellTool = when (kind) {
+        ShellKind.BASH -> BashTool(
+            operations = processOperations,
+            defaultTimeoutSeconds = defaultTimeoutSeconds,
+            maxLines = maxLines,
+            maxBytes = maxBytes,
+        )
+        ShellKind.POWERSHELL -> PowerShellTool(
+            operations = processOperations,
+            defaultTimeoutSeconds = defaultTimeoutSeconds,
+            maxLines = maxLines,
+            maxBytes = maxBytes,
+        )
+    }
+
     fun tools(
         readOperations: WorkspaceReadOperations,
         writeOperations: WorkspaceWriteOperations? = null,
@@ -32,10 +53,24 @@ object WorkspaceTools {
         maxBytes: Int = DEFAULT_MAX_BYTES,
         diffContextLines: Int = DEFAULT_DIFF_CONTEXT_LINES,
         maxDiffBytes: Int = DEFAULT_MAX_BYTES,
+        processOperations: WorkspaceProcessOperations? = null,
+        shellKind: ShellKind = ShellKind.BASH,
+        defaultProcessTimeoutSeconds: Double? = null,
     ): List<AgentTool> = buildList {
         addAll(readOnlyTools(readOperations, maxLines = maxLines, maxBytes = maxBytes))
         if (writeOperations != null) {
             addAll(writeTools(writeOperations, diffContextLines = diffContextLines, maxDiffBytes = maxDiffBytes))
+        }
+        if (processOperations != null) {
+            add(
+                shellTool(
+                    kind = shellKind,
+                    processOperations = processOperations,
+                    defaultTimeoutSeconds = defaultProcessTimeoutSeconds,
+                    maxLines = maxLines,
+                    maxBytes = maxBytes,
+                ),
+            )
         }
     }
 
@@ -46,6 +81,9 @@ object WorkspaceTools {
         maxBytes: Int = DEFAULT_MAX_BYTES,
         diffContextLines: Int = DEFAULT_DIFF_CONTEXT_LINES,
         maxDiffBytes: Int = DEFAULT_MAX_BYTES,
+        processOperations: WorkspaceProcessOperations? = null,
+        shellKind: ShellKind = ShellKind.BASH,
+        defaultProcessTimeoutSeconds: Double? = null,
     ): ToolRegistry = ToolRegistry(
         tools(
             readOperations = readOperations,
@@ -54,6 +92,9 @@ object WorkspaceTools {
             maxBytes = maxBytes,
             diffContextLines = diffContextLines,
             maxDiffBytes = maxDiffBytes,
+            processOperations = processOperations,
+            shellKind = shellKind,
+            defaultProcessTimeoutSeconds = defaultProcessTimeoutSeconds,
         ),
     )
 }

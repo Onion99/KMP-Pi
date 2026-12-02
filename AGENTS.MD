@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.6
+> **版本**：1.2.7
 > **更新时间**：2026-12-02
 
 ## KMP Pi Agent 实施入口
@@ -10,7 +10,7 @@
 - `pi/` 是独立的上游参考检出。构建基线使用 Kotlin Multiplatform、Gradle、协程和序列化。
 - 阶段 1 的 `:pi-ai` 提供模型契约，`:pi-agent-core` 提供公共运行循环和工具契约。实现与测试分别位于 `commonMain` 和 `commonTest`。 [Agent 内核](docs/specs/kmp-pi/01-agent-core.md)
 - 阶段 2 的 `:pi-provider-http` 提供公共 OpenAI Chat Completions 适配器，宿主负责创建 Ktor 客户端并注入凭据。协议测试位于 `commonTest`，JVM 回环测试位于 `jvmTest`。 [Provider、工作区工具与 JVM CLI](docs/specs/kmp-pi/02-provider-tools-cli.md)
-- 阶段 2 的 `:pi-tools` 提供公共 `read`、`write`、`edit` 工作区工具与统一 diff 生成，由 `jvmMain` 中的 `JvmWorkspace` 实现默认只读隔离（`allowWrite = false`）、工作区真实路径检查、分块读取、路径锁串行化与同目录临时文件原子提交。阶段规格记录四个 JVM 模块的回归命令与实测结果。 [工作区工具与验收](docs/specs/kmp-pi/02-provider-tools-cli.md#写入与编辑工具切片)
+- 阶段 2 的 `:pi-tools` 提供公共 `read`、`write`、`edit`、`bash`、`powershell` 工作区工具、统一 diff 与头/尾截断生成，由 `jvmMain` 中的 `JvmWorkspace` 与 `JvmShellRunner` 实现默认只读与禁 shell 隔离（`allowWrite = false`、`allowShell = false`）、工作区真实路径检查、分块读取、路径锁串行化与原子提交，以及工作区 `cwd`、筛选环境、有界输出和超时/取消时的子进程树回收。阶段规格记录四个 JVM 模块的回归命令与实测结果。 [平台进程工具与验收](docs/specs/kmp-pi/02-provider-tools-cli.md#平台进程工具切片)
 - Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 - 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 
