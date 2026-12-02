@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-02。阶段 0–1 已完成。阶段 2–6 为后续设计。
+> 2026-12-02。阶段 0–1 已完成。阶段 2 已交付 HTTP provider，工作区工具与 JVM CLI 待实现。阶段 3–6 为后续设计。
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 
@@ -42,7 +42,7 @@ flowchart TD
 | `:pi-agent-core` | 串行协调一个会话的运行、消息队列和工具调用。公共代码使用 Kotlin、协程和序列化。 |
 | `:pi-session`、`:pi-runtime` | 前者记录会话树并构造模型上下文，后者编排会话、核心运行、模型切换、压缩和宿主事件。 |
 | `:pi-tools`、`:pi-resources` | 前者执行工具并检查宿主能力，后者解析资源、计算覆盖顺序并记录来源。 |
-| `:pi-provider-http` | 负责 Ktor、模型请求和流协议。选择 HTTP 引擎和凭据的工作由宿主装配层负责。 |
+| `:pi-provider-http` | 在 `commonMain` 用 Ktor 将 `:pi-ai` 的模型请求与 Chat Completions SSE 互相映射。宿主创建 HTTP 客户端并注入端点、模型配置和凭据。CIO 由 JVM 回环测试装配。 |
 | 宿主 | CLI 管理进程和标准流，Compose 管理界面和平台生命周期。在宿主进入点组装运行时。 |
 
 ## 从输入到结果
@@ -59,7 +59,7 @@ flowchart TD
 - 工具参数用 `JsonObject` 表示，工具结果包含有序内容和可选的结构化详情。工具规格、能力声明和执行器来自同一个注册表。
 - 界面消费只读状态和增量事件。JSONL 日志记录已提交的消息、分支和工具意图及结果，界面可从快照恢复。工具重放只读取既有结果。
 - KMP 会话文件使用单独版本序列。Pi JSONL v3 导入与 JSON/RPC 投影固定在协议适配层，兼容范围由上游夹具定义。
-- 阶段 2 以 OpenAI Chat Completions 兼容端点交付流式模型调用。阶段 5 在桌面及移动宿主中复用同一 HTTP 适配器。宿主按模型能力开放工具和图片等输入，凭据由宿主安全存储或环境提供。
+- 阶段 2 的 HTTP 切片支持文本和函数工具调用。`OpenAiChatCompletionsProvider` 收齐显式停止原因、工具参数和可用的用量后提交最终消息。可恢复错误的重试仅发生在可见输出、工具片段和停止原因出现前。阶段 5 在桌面及移动宿主中复用该适配器，宿主按模型能力开放输入与工具并提供凭据。 [阶段 2 HTTP provider](../specs/kmp-pi/02-provider-tools-cli.md#http-provider)
 - 项目信任、工作区路径和工具权限由宿主赋予。项目文档、模型输出和工具结果都作为普通输入处理。
 
 ## 平台路线

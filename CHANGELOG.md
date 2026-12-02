@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 阶段 2 · OpenAI Chat Completions HTTP provider
+
+- [新增] 注册 `:pi-provider-http`，实现 `OpenAiChatModel` 和 `OpenAiChatCompletionsProvider`，支持 SSE 文本与思考增量、函数调用、用量尾帧、脱敏错误和可配置重试。
+- [修复] 在 `ChatCompletionStream` 校验工具 ID 和参数 JSON，在 `SseEventReader` 检测 HTTP 正文截断，并验证超时与协程取消的不同收尾。
+- [修改] 在版本目录加入 Ktor 3.2.3 并将序列化统一至 1.8.1。协议测试与 JVM 回环测试验证工具 ID 回灌、传输失败和重试边界。
+- [文档] 同步架构、阶段状态和验证命令，记录已验证的 HTTP 切片、工作区工具与 CLI 的后续验收范围。 [阶段 2 实施](docs/specs/kmp-pi/02-provider-tools-cli.md)
+
 ## [2026-12-02] - 修复自循环脚本行尾、缓冲与进度心跳
 
 - [修复] 新增 `.gitattributes` 锁定 `*.sh` 与 `gradlew` 为 `LF` 行尾，转换 `scripts/auto-loop/{run-loop,continue-next,stop-loop}.sh` 为 `LF` 并消除对外部 `dirname` 的依赖，避免在 Windows `cmd` / Git `usr/bin/bash` / WSL `bash` 下报错或窗口闪退。
