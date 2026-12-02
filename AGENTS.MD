@@ -10,6 +10,7 @@
 - `pi/` 是独立的上游参考检出。构建基线使用 Kotlin Multiplatform、Gradle、协程和序列化，HTTP provider 随阶段 2 接入。
 - 阶段 1 的 `:pi-ai` 提供模型契约，`:pi-agent-core` 提供公共运行循环和工具契约。实现与测试分别位于 `commonMain` 和 `commonTest`。 [Agent 内核](docs/specs/kmp-pi/01-agent-core.md)
 - Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
+- 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 
 
 ## 🧭 核心规范落地指南

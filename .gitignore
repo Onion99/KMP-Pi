@@ -7,3 +7,5 @@ build/
 /local.properties
 /.vscode/settings.json
 .DS_Store
+.auto-loop/
+

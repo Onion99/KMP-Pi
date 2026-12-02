@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Unit tests for loop_engine.py (pure stdlib, no network/LLM calls)."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import loop_engine  # noqa: E402
+
+
+def make_config(repo_root: Path, **overrides: object) -> loop_engine.LoopConfig:
+    defaults: dict[str, object] = {
+        "repo_root": repo_root,
+        "cli": "alternate",
+        "alternate_start": "codex",
+        "max_iterations": 4,
+        "mode": "drive",
+        "review_every": 3,
+        "goal": loop_engine.DEFAULT_GOAL,
+        "codex_bin": "codex.exe",
+        "codex_sandbox": "bypass",
+        "codex_model": None,
+        "codex_effort": None,
+        "agy_bin": "agy.exe",
+        "agy_mode": "accept-edits",
+        "agy_skip_permissions": True,
+        "agy_model": None,
+        "agy_effort": None,
+        "commit_policy": "agent-or-script",
+        "verify_cmd": "auto",
+        "auto_push": False,
+        "cooldown_seconds": 0,
+        "timeout_seconds": 120,
+        "max_failures": 2,
+        "max_no_op": 2,
+        "dry_run": True,
+        "reset_state": False,
+        "stream_output": False,
+        "start_iteration": None,
+    }
+    defaults.update(overrides)
+    return loop_engine.LoopConfig(**defaults)  # type: ignore[arg-type]
+
+
+class LoopEngineTests(unittest.TestCase):
+    def test_choose_cli_alternating(self) -> None:
+        cfg = make_config(Path("."), cli="alternate", alternate_start="codex")
+        self.assertEqual(loop_engine.choose_cli_for_iteration(cfg, 1), "codex")
+        self.assertEqual(loop_engine.choose_cli_for_iteration(cfg, 2), "agy")
+        self.assertEqual(loop_engine.choose_cli_for_iteration(cfg, 3), "codex")
+
+        cfg_agy = make_config(Path("."), cli="alternate", alternate_start="agy")
+        self.assertEqual(loop_engine.choose_cli_for_iteration(cfg_agy, 1), "agy")
+        self.assertEqual(loop_engine.choose_cli_for_iteration(cfg_agy, 2), "codex")
+
+    def test_choose_template_mode_review_every(self) -> None:
+        cfg = make_config(Path("."), mode="drive", review_every=3)
+        self.assertEqual(loop_engine.choose_template_mode(cfg, 1), "drive")
+        self.assertEqual(loop_engine.choose_template_mode(cfg, 2), "drive")
+        self.assertEqual(loop_engine.choose_template_mode(cfg, 3), "review")
+
+    def test_build_codex_command_bypass_and_workspace_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            out_msg = repo / "last.md"
+            cfg_bypass = make_config(repo, codex_sandbox="bypass", codex_model="gpt-6.2-sol", codex_effort="high")
+            cmd = loop_engine.build_codex_command("C:/codex.exe", cfg_bypass, out_msg)
+            self.assertEqual(cmd[:3], ["C:/codex.exe", "exec", "--dangerously-bypass-approvals-and-sandbox"])
+            self.assertIn("-m", cmd)
+            self.assertIn("gpt-6.2-sol", cmd)
+            self.assertEqual(cmd[-1], "-")
+
+            cfg_ww = make_config(repo, codex_sandbox="workspace-write")
+            cmd_ww = loop_engine.build_codex_command("C:/codex.exe", cfg_ww, out_msg)
+            self.assertEqual(cmd_ww[:5], ["C:/codex.exe", "-a", "never", "exec", "-s"])
+            self.assertEqual(cmd_ww[5], "workspace-write")
+
+    def test_build_agy_command_keeps_prompt_last_and_bootstraps_long_prompts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            prompt_file = repo / "iter-001.prompt.md"
+            cfg = make_config(repo, agy_mode="accept-edits", agy_model="gemini-4-hydrogen-high", agy_effort="high")
+
+            short_cmd, mode_short = loop_engine.build_agy_command("agy.exe", cfg, "short prompt", prompt_file)
+            self.assertEqual(mode_short, "inline")
+            self.assertEqual(short_cmd[-1], "-p=short prompt")
+            self.assertIn("--output-format", short_cmd)
+            self.assertIn("--dangerously-skip-permissions", short_cmd)
+
+            long_prompt = "x" * (loop_engine.MAX_INLINE_AGY_PROMPT_CHARS + 50)
+            long_cmd, mode_long = loop_engine.build_agy_command("agy.exe", cfg, long_prompt, prompt_file)
+            self.assertEqual(mode_long, "file-bootstrap")
+            self.assertTrue(long_cmd[-1].startswith("-p="))
+            self.assertIn(str(prompt_file), long_cmd[-1])
+
+    def test_parse_codex_events_and_agy_json(self) -> None:
+        codex_jsonl = "\n".join(
+            [
+                '{"type":"thread.started","thread_id":"thr_123"}',
+                '{"type":"turn.started"}',
+                '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"done\\n```json auto-loop-result\\n{\\"status\\":\\"continue\\",\\"next_step\\":\\"phase 2\\"}\\n```"}}',
+                '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+            ]
+        )
+        tid, msg, usage = loop_engine.parse_codex_events(codex_jsonl)
+        self.assertEqual(tid, "thr_123")
+        self.assertEqual(usage["output_tokens"], 5)
+        parsed = loop_engine.extract_auto_loop_result(msg)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["status"], "continue")
+        self.assertEqual(parsed["next_step"], "phase 2")
+
+        agy_stdout = (
+            '{"conversation_id":"conv_456","status":"SUCCESS","response":"ok\\n```json auto-loop-result\\n{\\"status\\":\\"done\\",\\"next_step\\":\\"none\\"}\\n```",'
+            '"duration_seconds":2.5,"usage":{"total_tokens":42}}\n'
+        )
+        cid, resp, agy_usage, dur, err = loop_engine.parse_agy_json(agy_stdout)
+        self.assertEqual(cid, "conv_456")
+        self.assertEqual(dur, 2.5)
+        self.assertEqual(agy_usage["total_tokens"], 42)
+        self.assertIsNone(err)
+        parsed_agy = loop_engine.extract_auto_loop_result(resp)
+        assert parsed_agy is not None
+        self.assertEqual(parsed_agy["status"], "done")
+
+    def test_continue_next_skips_when_managed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("AUTO_LOOP_MANAGED")
+            os.environ["AUTO_LOOP_MANAGED"] = "1"
+            try:
+                parser = loop_engine.build_arg_parser()
+                args = parser.parse_args(["continue-next", "--repo-root", tmp, "--dry-run"])
+                code = loop_engine.continue_next_command(args)
+                self.assertEqual(code, 0)
+            finally:
+                if old is None:
+                    os.environ.pop("AUTO_LOOP_MANAGED", None)
+                else:
+                    os.environ["AUTO_LOOP_MANAGED"] = old
+
+
+if __name__ == "__main__":
+    unittest.main()
+

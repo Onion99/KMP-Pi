@@ -9,6 +9,7 @@ KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform
 - [架构蓝图](docs/designs/kmp-pi-architecture.md)记录 TypeScript 对照、模块依赖、会话和平台边界。
 - [分阶段实现](docs/specs/kmp-pi/README.md)列出阶段 0–6 的实现步骤、交付物和验收命令。
 - [仓库整备](docs/specs/kmp-pi/00-repository-baseline.md)记录清理范围及 `pi/` 的固定检出方式。
+- [自主迭代脚本](docs/agents/auto-loop.md)说明 Codex CLI 与 Antigravity CLI 的自循环及自驱动运行方式。
 - [工程规范](AGENTS.MD)和 [CHANGELOG](CHANGELOG.md)记录开发约定与版本历史。
 
 ## 构建与验证

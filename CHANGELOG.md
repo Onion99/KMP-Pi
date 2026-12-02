@@ -1,5 +1,10 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 自主迭代开发脚本（Codex CLI 与 Antigravity CLI）
+
+- [新增] 在 `scripts/auto-loop/` 建立共享调度引擎 `lib/loop_engine.py`（及单元测试 `lib/test_loop_engine.py`）、PowerShell 与 Bash 入口（`run-loop.{ps1,sh}`、`continue-next.{ps1,sh}`、`stop-loop.{ps1,sh}`）以及驱动/专项 Review 提示词模板（`prompts/*.md`），支持 Codex CLI 与 Antigravity CLI 独立或交替开启全新会话迭代、双向 Review 文档同步及验证后自动提交。
+- [修改] 更新 `.gitignore` 忽略 `.auto-loop/` 运行态目录，并在 [自主迭代脚本](docs/agents/auto-loop.md)、[AGENTS.MD](AGENTS.MD) 与 [README.md](README.md) 同步脚本设计与使用说明。
+
 ## [2026-12-02] - 阶段 1 · Agent 内核
 
 - [新增] 注册 `:pi-ai` 与 `:pi-agent-core`。`ModelProvider`、`Message` 和 `ModelEvent` 定义统一模型流及可序列化的消息契约。
