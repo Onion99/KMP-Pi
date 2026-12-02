@@ -36,6 +36,18 @@ class ChatCompletionStreamTest {
     }
 
     @Test
+    fun acceptsCrAndCrLfWithoutCountingLineEndingsAgainstTheLimit() = runTest {
+        val comment = ":" + "a".repeat(1024 * 1024 - 1)
+        val assistant = read(
+            "\uFEFF: ready\r\n$comment\r\n" +
+                "data: {\"choices\":\r" +
+                """data: [{"delta":{"content":"ok"},"finish_reason":"stop"}]}""" + "\r\r",
+        )
+        assertEquals(listOf(ContentBlock.Text("ok")), assistant.content)
+        assertEquals(StopReason.Stop, assistant.stopReason)
+    }
+
+    @Test
     fun reportsTruncatedEventsAndInvalidDeltaTypes() = runTest {
         val finish = """data: {"choices":[{"finish_reason":"stop"}]}""" + "\n\n"
         for (stream in listOf(

@@ -140,6 +140,43 @@ class OpenAiChatCompletionsProviderTest {
     }
 
     @Test
+    fun newPromptSkipsIncompleteAssistantHistory() = runBlocking {
+        val abortedCall = ContentBlock.ToolCall("aborted-call", "echo", buildJsonObject {})
+        val previousAbort = listOf(
+            Message.User("first"),
+            Message.Assistant(listOf(ContentBlock.Text("aborted"), abortedCall), StopReason.Aborted),
+            Message.ToolResult(abortedCall.id, abortedCall.name, listOf(ContentBlock.Text("cancelled"))),
+        )
+        ChatFixture { index, exchange ->
+            val response = if (index == 0) {
+                text("partial") + frame("""{"error":{"code":"server_error"}}""")
+            } else {
+                text("complete") + finish()
+            }
+            exchange.respondSse(response)
+        }.use { fixture ->
+            HttpClient(CIO).use { client ->
+                withTimeout(10_000) {
+                    val provider = fixture.provider(client)
+                    val runner = AgentRunner(this, provider, modelId, initialMessages = previousAbort)
+
+                    val failed = assertIs<PromptResult.Accepted>(runner.prompt("second")).run.awaitResult()
+                    assertIs<RunStopReason.ModelError>(failed.reason)
+                    val partial = assertIs<Message.Assistant>(failed.messages.last())
+                    assertEquals(listOf(ContentBlock.Text("partial")), partial.content)
+                    val next = assertIs<PromptResult.Accepted>(runner.prompt("third")).run.awaitResult()
+                    assertEquals(RunStopReason.Completed, next.reason)
+
+                    val history = fixture.requests.last().body.getValue("messages").jsonArray.map { it.jsonObject }
+                    assertEquals(listOf("user", "user", "user"), history.map { it.string("role") })
+                    assertEquals(listOf("first", "second", "third"), history.map { it.string("content") })
+                    assertTrue(partial in runner.snapshot().messages)
+                }
+            }
+        }
+    }
+
+    @Test
     fun retriesRecoverableResponsesBeforeProgress() = runBlocking {
         ChatFixture { index, exchange ->
             when (index) {

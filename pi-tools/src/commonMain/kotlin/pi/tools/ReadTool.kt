@@ -8,13 +8,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import kotlinx.serialization.json.add
 import pi.agent.core.AgentTool
 import pi.agent.core.ToolContext
 import pi.agent.core.ToolResult
@@ -39,6 +39,7 @@ sealed interface OpenReadResult {
 }
 
 fun interface WorkspaceReadOperations {
+    /** The caller closes the stream after receiving [OpenReadResult.Opened]. */
     suspend fun openRead(path: String): OpenReadResult
 }
 
@@ -65,13 +66,21 @@ class ReadTool(
                     put("description", "Path to the file to read (relative to workspace or inside workspace)")
                 }
                 putJsonObject("offset") {
-                    put("type", "integer")
+                    putJsonArray("type") {
+                        add("integer")
+                        add("null")
+                    }
                     put("minimum", 1)
+                    put("maximum", Int.MAX_VALUE)
                     put("description", "Line number to start reading from (1-indexed)")
                 }
                 putJsonObject("limit") {
-                    put("type", "integer")
+                    putJsonArray("type") {
+                        add("integer")
+                        add("null")
+                    }
                     put("minimum", 1)
+                    put("maximum", Int.MAX_VALUE)
                     put("description", "Maximum number of lines to read")
                 }
             }
@@ -119,7 +128,15 @@ class ReadTool(
         limit: Int?,
     ): ToolResult {
         val selected = try {
-            readSelectedLines(opened.stream, startLine, limit)
+            val lines = try {
+                readSelectedLines(opened.stream, startLine, limit)
+            } catch (failure: Throwable) {
+                opened.stream.closeAfterFailure(failure)
+                throw failure
+            }
+            withContext(NonCancellable) { opened.stream.close() }
+            currentCoroutineContext().ensureActive()
+            lines
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: CharacterCodingException) {
@@ -129,15 +146,12 @@ class ReadTool(
                 opened.displayPath,
             )
         } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
             return readFailure(
                 ToolErrorCode.EXECUTION_FAILED,
                 failure.message ?: "Failed to read '$rawPath'",
                 opened.displayPath,
             )
-        } finally {
-            withContext(NonCancellable) {
-                opened.stream.close()
-            }
         }
 
         if (selected.totalFileLines == 0) {
@@ -179,7 +193,7 @@ class ReadTool(
         val totalFileLines = selected.totalFileLines
 
         if (truncation.firstLineExceedsLimit) {
-            val message = "[Line $startLineDisplay is ${formatSize(selected.firstLineBytes.toLong())}, " +
+            val message = "[Line $startLineDisplay is ${formatSize(selected.firstLineBytes)}, " +
                 "exceeds ${formatSize(maxBytes.toLong())} limit.]"
             val details = ReadToolDetails(
                 path = displayPath,
@@ -193,8 +207,8 @@ class ReadTool(
             )
         }
 
-        if (truncation.truncated) {
-            val endLineDisplay = startLineDisplay + truncation.outputLines - 1
+        val endLineDisplay = startLine + truncation.outputLines
+        if (truncation.truncated && truncation.outputLines < truncation.totalLines) {
             val nextOffset = endLineDisplay + 1
             val notice = when (truncation.truncatedBy) {
                 TruncatedBy.LINES ->
@@ -216,7 +230,6 @@ class ReadTool(
             )
         }
 
-        val endLineDisplay = startLineDisplay + truncation.outputLines - 1
         val outputText = if (limit != null && endLineDisplay < totalFileLines) {
             val remaining = totalFileLines - endLineDisplay
             val nextOffset = endLineDisplay + 1
@@ -226,6 +239,7 @@ class ReadTool(
         }
         val details = ReadToolDetails(
             path = displayPath,
+            truncation = truncation.takeIf { it.truncated },
             totalLines = totalFileLines,
             startLine = startLineDisplay,
             endLine = endLineDisplay,
@@ -261,6 +275,14 @@ class ReadTool(
     }
 }
 
+internal suspend fun ByteReadStream.closeAfterFailure(failure: Throwable) = withContext(NonCancellable) {
+    try {
+        close()
+    } catch (closeFailure: Exception) {
+        if (failure !== closeFailure) failure.addSuppressed(closeFailure)
+    }
+}
+
 private class StreamingLineCollector(
     private val startLine: Int,
     private val endLine: Long,
@@ -269,18 +291,15 @@ private class StreamingLineCollector(
 ) {
     private val outputLines = mutableListOf<String>()
     private var outputBytes = 0
-    private var totalFileLines = 0
     private var selectedLines = 0
-    private var selectedBytes = 0
-    private var firstLineBytes = 0
+    private var selectedBytes = 0L
+    private var firstLineBytes = 0L
     private var truncated = false
     private var truncatedBy: TruncatedBy? = null
     private var firstLineExceedsLimit = false
-    private var hasTrailingNewline = false
-
-    private var currentLineIndex = 0L
+    private var currentLineIndex = 0
     private var currentLineText: StringBuilder? = StringBuilder()
-    private var currentLineBytes = 0
+    private var currentLineBytes = 0L
     private var sawAnyChar = false
     private var endedWithNewline = false
 
@@ -306,41 +325,35 @@ private class StreamingLineCollector(
         if (sawAnyChar && !endedWithNewline) {
             completeLine()
         }
-        hasTrailingNewline = sawAnyChar && endedWithNewline
-
-        // Keep exact trailing newline when reading the complete file within budget.
-        val includeTrailingNewline = hasTrailingNewline &&
-            !truncated &&
-            startLine == 0 &&
-            endLine == Long.MAX_VALUE &&
-            outputLines.isNotEmpty() &&
-            outputBytes + 1 <= maxBytes
-
-        val content = if (firstLineExceedsLimit || outputLines.isEmpty()) {
-            ""
-        } else if (includeTrailingNewline) {
-            outputLines.joinToString("\n", postfix = "\n")
-        } else {
-            outputLines.joinToString("\n")
+        val selectedTrailingNewline = endedWithNewline && startLine == 0 && endLine == Long.MAX_VALUE
+        val includeTrailingNewline = selectedTrailingNewline && !truncated && outputBytes < maxBytes
+        if (selectedTrailingNewline) {
+            selectedBytes++
+            if (!truncated && !includeTrailingNewline) {
+                truncated = true
+                truncatedBy = TruncatedBy.BYTES
+            }
         }
+
+        val content = outputLines.joinToString("\n", postfix = if (includeTrailingNewline) "\n" else "")
         val finalOutputBytes = if (includeTrailingNewline) outputBytes + 1 else outputBytes
         val truncation = TruncationResult(
             content = content,
             truncated = truncated,
             truncatedBy = truncatedBy,
             totalLines = selectedLines,
-            totalBytes = selectedBytes + if (includeTrailingNewline) 1 else 0,
+            totalBytes = selectedBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
             outputLines = outputLines.size,
             outputBytes = finalOutputBytes,
             firstLineExceedsLimit = firstLineExceedsLimit,
             maxLines = maxLines,
             maxBytes = maxBytes,
         )
-        return SelectedStreamLines(totalFileLines, truncation, firstLineBytes)
+        return SelectedStreamLines(currentLineIndex, truncation, firstLineBytes)
     }
 
     private fun appendSegment(source: String, start: Int, end: Int) {
-        val selected = currentLineIndex in startLine until endLine
+        val selected = currentLineIndex.toLong() in startLine until endLine
         if (!selected) return
 
         val segment = source.substring(start, end)
@@ -358,15 +371,15 @@ private class StreamingLineCollector(
     }
 
     private fun completeLine() {
-        val lineIndex = currentLineIndex
+        check(currentLineIndex < Int.MAX_VALUE) { "The file exceeds the supported line count" }
+        val lineIndex = currentLineIndex.toLong()
         currentLineIndex++
-        totalFileLines++
 
         if (lineIndex in startLine until endLine) {
             selectedLines++
             selectedBytes += currentLineBytes + if (selectedLines > 1) 1 else 0
 
-            if (!firstLineExceedsLimit && !truncated) {
+            if (!truncated) {
                 if (selectedLines == 1) {
                     firstLineBytes = currentLineBytes
                     if (currentLineBytes > maxBytes) {
@@ -375,26 +388,26 @@ private class StreamingLineCollector(
                         truncatedBy = TruncatedBy.BYTES
                     } else {
                         outputLines.add(currentLineText?.toString().orEmpty())
-                        outputBytes = currentLineBytes
+                        outputBytes = currentLineBytes.toInt()
                     }
                 } else if (outputLines.size >= maxLines) {
                     truncated = true
                     truncatedBy = TruncatedBy.LINES
                 } else {
                     val addedBytes = 1 + currentLineBytes
-                    if (outputBytes + addedBytes > maxBytes) {
+                    if (addedBytes > maxBytes - outputBytes) {
                         truncated = true
                         truncatedBy = TruncatedBy.BYTES
                     } else {
                         outputLines.add(currentLineText?.toString().orEmpty())
-                        outputBytes += addedBytes
+                        outputBytes += addedBytes.toInt()
                     }
                 }
             }
         }
 
-        currentLineBytes = 0
-        val nextSelected = currentLineIndex in startLine until endLine && !firstLineExceedsLimit && !truncated
+        currentLineBytes = 0L
+        val nextSelected = currentLineIndex.toLong() in startLine until endLine && !truncated
         currentLineText = if (nextSelected) StringBuilder() else null
     }
 }
@@ -402,7 +415,7 @@ private class StreamingLineCollector(
 private data class SelectedStreamLines(
     val totalFileLines: Int,
     val truncation: TruncationResult,
-    val firstLineBytes: Int,
+    val firstLineBytes: Long,
 )
 
 internal class Utf8ChunkDecoder {

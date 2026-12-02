@@ -62,12 +62,13 @@ class OpenAiChatCompletionsProvider(
     }
 
     override fun stream(request: ModelRequest): Flow<ModelEvent> = flow {
-        val requestError = validate(request)
+        val chatRequest = request.withReplayableHistory()
+        val requestError = validate(chatRequest)
         if (requestError != null) {
             emit(ModelEvent.Finished(Message.Assistant(emptyList(), StopReason.Error(requestError))))
             return@flow
         }
-        val body = request.chatRequestBody(model.maxOutputTokens)
+        val body = chatRequest.chatRequestBody(model.maxOutputTokens)
         var retries = 0
         while (true) {
             currentCoroutineContext().ensureActive()

@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
@@ -199,6 +200,9 @@ class AgentRunner(
                 ensureActive()
                 tool.execute(call.arguments, context)
             }
+        } catch (_: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            toolError(ToolFailure.Kind.EXECUTION, "Tool '${call.name}' timed out")
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: Exception) {
@@ -216,9 +220,15 @@ class AgentRunner(
     }
 
     private fun ActiveRun.endAssistant(message: Message.Assistant) {
+        val interrupted = message.stopReason == StopReason.Aborted || message.stopReason is StopReason.Error
+        val committed = if (interrupted && message.content.isEmpty()) {
+            message.copy(content = assistantDeltas.orEmpty().toPartialContent())
+        } else {
+            message
+        }
         assistantDeltas = null
-        transcript.add(message)
-        publish { AgentEvent.MessageEnded(it, message) }
+        transcript.add(committed)
+        publish { AgentEvent.MessageEnded(it, committed) }
     }
 
     private fun ActiveRun.startTool(call: ContentBlock.ToolCall): ToolExecution {
@@ -335,6 +345,15 @@ class AgentRunner(
         var progress: ToolResult? = null
     }
 }
+
+private fun List<ModelEvent.Delta>.toPartialContent(): List<ContentBlock> =
+    groupBy { it.contentIndex }.entries.sortedBy { it.key }.map { (_, block) ->
+        val text = block.joinToString(separator = "") { it.delta }
+        when (block.first()) {
+            is ModelEvent.TextDelta -> ContentBlock.Text(text)
+            is ModelEvent.ThinkingDelta -> ContentBlock.Thinking(text)
+        }
+    }
 
 private fun modelError(failure: ModelFailure): Message.Assistant =
     Message.Assistant(emptyList(), StopReason.Error(failure))

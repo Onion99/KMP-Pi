@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 阶段 1–2 · 双向审查与回归修复
+
+- [修复] `AgentRunner` 在取消和模型流失败时保留已收到的文本与思考增量，将工具自身的协程超时作为可回灌的工具错误。
+- [修复] `OpenAiChatCompletionsProvider` 的历史投影略过失败或取消的 assistant 回复及未匹配的工具结果。`SseEventReader` 支持 CR 行尾，并按正文计算单行字节上限。
+- [修复] `ReadTool` 同步参数 schema 与校验，统一尾换行截断统计，保留读取或取消的原始异常。`JvmWorkspace` 在流交接取消时释放句柄，打开文件时禁用跟随最终路径分量的链接。
+- [文档] 同步 `AGENTS.MD`、`README.md`、架构蓝图和阶段 0–2 的契约、依赖与验收结果。Windows 上四模块 45 项 JVM 测试及离线干净构建通过。 [双向审查回归](docs/specs/kmp-pi/02-provider-tools-cli.md#双向审查回归)
+
 ## [2026-12-02] - 阶段 2 · 只读 read 工作区工具
 
 - [新增] 注册 `:pi-tools`，在 `commonMain` 实现 `ToolErrorCode`、`ReadToolDetails`、`TruncationResult` / `truncateHead`、`WorkspaceReadOperations`、`ReadTool`（含流式 `Utf8ChunkDecoder` 与 `2000` 行 / `50.0KB` 预算控制）以及默认只读注册入口 `WorkspaceTools`。

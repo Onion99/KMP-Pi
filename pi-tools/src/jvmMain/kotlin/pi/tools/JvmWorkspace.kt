@@ -10,6 +10,7 @@ import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -90,11 +91,24 @@ class JvmWorkspace(root: Path) : WorkspaceReadOperations {
         }
     }
 
-    override suspend fun openRead(path: String): OpenReadResult = withContext(Dispatchers.IO) {
-        when (val resolved = resolveExistingFile(path)) {
-            is ResolvedWorkspacePath.Denied ->
-                OpenReadResult.Rejected(resolved.code, resolved.message, resolved.displayPath)
-            is ResolvedWorkspacePath.Allowed -> openChannel(resolved.path, resolved.displayPath, path)
+    override suspend fun openRead(path: String): OpenReadResult {
+        var openedStream: ByteReadStream? = null
+        try {
+            val result = withContext(Dispatchers.IO) {
+                when (val resolved = resolveExistingFile(path)) {
+                    is ResolvedWorkspacePath.Denied ->
+                        OpenReadResult.Rejected(resolved.code, resolved.message, resolved.displayPath)
+                    is ResolvedWorkspacePath.Allowed -> openChannel(resolved.path, resolved.displayPath, path).also {
+                        openedStream = (it as? OpenReadResult.Opened)?.stream
+                    }
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            return result
+        } catch (failure: CancellationException) {
+            // Cancellation can discard the result before the caller receives the open stream.
+            openedStream?.closeAfterFailure(failure)
+            throw failure
         }
     }
 
@@ -238,7 +252,7 @@ class JvmWorkspace(root: Path) : WorkspaceReadOperations {
         rawPath: String,
     ): OpenReadResult {
         val channel = try {
-            FileChannel.open(realTarget, StandardOpenOption.READ)
+            FileChannel.open(realTarget, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
         } catch (_: NoSuchFileException) {
             return OpenReadResult.Rejected(ToolErrorCode.NOT_FOUND, "File not found: $rawPath", displayPath)
         } catch (_: AccessDeniedException) {
@@ -254,7 +268,7 @@ class JvmWorkspace(root: Path) : WorkspaceReadOperations {
     }
 
     private fun toDisplayPath(path: Path): String {
-        val relative = rootPath.relativize(path).toString().replace('\\', '/')
+        val relative = rootPath.relativize(path).joinToString("/")
         return relative.ifEmpty { "." }
     }
 }

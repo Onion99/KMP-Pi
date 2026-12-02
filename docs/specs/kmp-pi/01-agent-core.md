@@ -20,7 +20,7 @@ interface AgentTool {
 }
 ```
 
-每次收集 provider 流对应一个模型请求。适配器提供带内容索引的文本和思考增量，并发送 `ModelEvent.Finished`。内核收集到第一个终止事件时，以其中的完整 assistant 消息和停止原因结束收集。`ModelFailure` 区分 provider 报告的错误、流异常、缺失终止及无效响应。
+每次收集 provider 流对应一次逻辑模型请求。适配器提供带索引的文本和思考增量，同一索引的内容类型固定。内核在第一个 `ModelEvent.Finished` 结束收集并采用其中的 assistant 消息和停止原因。`ModelFailure` 区分 provider 报告的错误、流异常、缺失终止及无效响应。失败或取消时，若终止消息没有内容，内核按内容索引合并已收到的文本和思考增量并提交到会话。
 
 工具调用包含稳定的 ID、名称与已解析的 `JsonObject`。同一回复中的调用 ID 必须唯一。适配器可通过 `argumentsError` 指示解析失败。工具注册表按注册顺序提供模型可见定义并拒绝重名。工具的 `validate` 按自身定义校验参数，返回 `null` 表示通过，返回诊断文本生成 `INVALID_ARGUMENTS` 结果。`ToolContext.reportProgress` 用于发布当前调用的进度。
 
@@ -28,11 +28,11 @@ interface AgentTool {
 
 1. `prompt` 接收输入并返回 `Accepted`，其 `AgentRun` 带有运行 ID、事件流和 `awaitResult()`。同一 runner 的并发普通 prompt 返回 `Busy`，宿主作用域关闭时返回 `ScopeClosed`。`steer` 和 `followUp` 按运行 ID 排队，返回输入是否受理。
 2. 内核构造包含已提交消息和工具定义的模型请求。每个 turn 发布 `MessageStarted`、`MessageUpdated`、`MessageEnded`，以最终 assistant 消息作为提交版本。
-3. 同轮工具按声明顺序执行，对照上游的 `sequential` 模式。工具执行始于完整终止消息，截断或无效参数、未知工具和执行异常生成带原调用 ID 的错误结果。每个 `ToolStarted` 对应一个 `ToolEnded`，期间可发布多次进度。
+3. `Stop` 或 `ToolUse` 的工具批次按声明顺序串行执行，对照上游的 `sequential` 模式。无效参数、未知工具、执行异常和工具自身的协程超时生成带原调用 ID 的错误结果。后续工具可继续执行。每个 `ToolStarted` 对应一个 `ToolEnded`，期间可发布多次进度。
 4. 工具结果进入下一轮上下文。当前 turn 完成后先取 steering。在无需继续处理工具结果、steering 已耗尽时取 follow-up。两队列分别支持 `ONE_AT_A_TIME` 和 `ALL` 模式，默认各取一条，均保持 FIFO。
-5. `RunResult.reason` 区分完成、取消、模型错误、长度停止和达到 turn 上限。默认上限为 32，在仍需发起下一次模型请求时生效。长度停止结束本次运行，并为本轮保留的工具调用生成截断错误。`RunResult.pendingInputs` 交还未消费的输入。
+5. `RunResult.reason` 区分完成、取消、模型错误、长度停止、达到 turn 上限和内核异常。默认上限为 32，在仍需发起下一次模型请求时生效。长度停止结束本次运行，并为本轮保留的工具调用生成 `TRUNCATED_ARGUMENTS` 结果。`RunResult.pendingInputs` 交还未消费的输入。
 
-取消传播到活动模型流和工具协程。`abortAndJoin(runId)` 等待目标运行的收尾，包括子协程退出。正在流式输出的 assistant 以 `Aborted` 收尾，已提交的工具调用逐一补齐结果。每次受理的运行恰好发布一次 `RunEnded`，结束后的 `awaitResult()` 可重复读取。
+取消传播到活动模型流和工具协程。`abortAndJoin(runId)` 等待匹配的活动运行收尾，包括子协程退出。针对已结束的运行，可返回匹配的最近一次结果。正在流式输出的 assistant 以 `Aborted` 收尾。批次中已完成的工具结果保留，剩余调用逐一补齐 `CANCELLED` 结果。每次受理的运行恰好发布一次 `RunEnded`，结束后的 `awaitResult()` 可重复读取。
 
 `snapshot()` 由同一协调器读取，返回已提交的会话消息、活动运行、队列、模型增量及当前工具进度。每个运行按递增序号回放最近事件，容量 `eventReplay` 默认为 128。缓冲满时淘汰旧事件，保留末尾的 `RunEnded`。消费者发现序号缺口时，可以当前快照为基准处理更大的序号。事件消费速度独立于运行取消。模型和工具进度只有在其运行与对应处理仍活动时才发布。
 
@@ -48,3 +48,5 @@ interface AgentTool {
 - 对照 `pi/packages/agent/test/agent-loop.test.ts` 提取对应行为夹具。公共模块的测试只使用合成模型输出。
 
 2026-12-02 在 Windows JDK 21 运行 `.\gradlew.bat --offline :pi-ai:jvmTest :pi-agent-core:jvmTest`，两个模块共 17 项测试通过。夹具覆盖消息序列化、工具 ID 回灌、截断停止、两种队列模式、工具协程收尾，以及事件缓冲溢出后的快照恢复。`.\gradlew.bat --offline clean build projects` 通过，项目清单包含两个新模块。
+
+2026-12-02 双向审查后，`:pi-ai` 的 2 项与 `:pi-agent-core` 的 16 项 JVM 测试全部通过。回归验证取消、流异常和缺失终止时保留已有增量，也验证工具自身超时后批次可继续。 [全量回归命令](02-provider-tools-cli.md#双向审查回归)

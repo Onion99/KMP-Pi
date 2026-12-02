@@ -7,10 +7,12 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import pi.ai.ContentBlock
@@ -168,11 +170,35 @@ class AgentRunnerTest {
             val result = run.awaitResult()
 
             assertEquals(RunStopReason.ModelError(expected), result.reason)
-            assertEquals(StopReason.Error(expected), assertIs<Message.Assistant>(result.messages.last()).stopReason)
+            val assistant = assertIs<Message.Assistant>(result.messages.last())
+            assertEquals(StopReason.Error(expected), assistant.stopReason)
+            if (expected == ModelFailure.Stream("during collection") || expected == ModelFailure.MissingTerminal) {
+                assertEquals(listOf(ContentBlock.Text("incomplete")), assistant.content)
+            }
             assertEquals(result, events.filterIsInstance<AgentEvent.RunEnded>().single().result)
             assertEquals(result, runner.snapshot().lastRun)
             assertNull(runner.snapshot().activeRun)
         }
+    }
+
+    @Test
+    fun reportsToolLocalTimeoutAndContinuesTheBatch() = runTest {
+        val tool = echoTool { value, _ ->
+            if (value == "slow") withTimeout(1) { awaitCancellation() }
+            textResult(value)
+        }
+        val provider = ScriptedProvider { index ->
+            if (index == 0) flowOf(toolAnswer(toolCall("slow"), toolCall("fast"))) else finalAnswer("done")
+        }
+        val runner = AgentRunner(this, provider, testModel, ToolRegistry(listOf(tool)))
+
+        val result = runner.prompt("Try both tools").accepted().awaitResult()
+
+        assertEquals(RunStopReason.Completed, result.reason)
+        val feedback = provider.requests[1].messages.filterIsInstance<Message.ToolResult>()
+        assertEquals(listOf("slow", "fast"), feedback.map { it.toolCallId })
+        assertEquals(ToolFailure.Kind.EXECUTION, feedback[0].failure?.kind)
+        assertNull(feedback[1].failure)
     }
 
     @Test

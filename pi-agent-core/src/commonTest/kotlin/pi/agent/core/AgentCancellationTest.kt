@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.ModelEvent
 import pi.ai.StopReason
@@ -36,7 +37,9 @@ class AgentCancellationTest {
         val provider = ScriptedProvider {
             flow {
                 try {
-                    emit(ModelEvent.TextDelta(0, "partial"))
+                    emit(ModelEvent.ThinkingDelta(0, "draft"))
+                    emit(ModelEvent.TextDelta(1, "partial"))
+                    emit(ModelEvent.TextDelta(1, " answer"))
                     streamStarted.complete(Unit)
                     awaitCancellation()
                 } finally {
@@ -64,7 +67,10 @@ class AgentCancellationTest {
         val result = assertNotNull(abort.await())
         assertEquals(RunStopReason.Cancelled, result.reason)
         assertEquals(PendingInputs(listOf(steer), listOf(followUp)), result.pendingInputs)
-        assertEquals(Message.Assistant(emptyList(), StopReason.Aborted), result.messages.last())
+        assertEquals(
+            Message.Assistant(listOf(ContentBlock.Thinking("draft"), ContentBlock.Text("partial answer")), StopReason.Aborted),
+            result.messages.last(),
+        )
         assertEquals(result, run.events.toList().filterIsInstance<AgentEvent.RunEnded>().single().result)
         assertEquals(AgentState(result.messages, null, result), runner.snapshot())
     }

@@ -17,9 +17,9 @@ KMP Pi Agent 的 Git 历史与变更记录从阶段 0 开始。原仓库的 Git 
 
 阶段 0 的本地基线提交 `bd2cb0e` 与 GitHub 的初始提交 `55c7ed4` 合并到 `main`。项目采用远端初始提交中的 MIT 许可证。 [LICENSE](../../../LICENSE)
 
-## 当前构建
+## 阶段 0 构建基线
 
-根项目名为 `kmp-pi`。Gradle Wrapper、Kotlin Multiplatform、序列化插件及版本目录组成基线。根构建配置基础任务，业务模块随阶段引入。模型接入从阶段 2 的 HTTP provider 开始。
+根项目名为 `kmp-pi`。Gradle Wrapper、Kotlin Multiplatform、序列化插件及版本目录组成基线。阶段 0 的根构建配置基础任务。当前模块与验收记录见 [阶段总览](README.md)。
 
 ## 上游复现
 

@@ -12,6 +12,7 @@ internal class SseEventReader(private val channel: ByteReadChannel, private val 
     private var limit = 0
     private var lineBuffer = ByteArray(256)
     private var firstLine = true
+    private var skipLineFeed = false
     private var bytesRead = 0L
 
     suspend fun nextData(): String? {
@@ -57,10 +58,14 @@ internal class SseEventReader(private val channel: ByteReadChannel, private val 
                 if (count == 0) continue
             }
             val byte = buffer[offset++]
-            if (byte == '\n'.code.toByte()) {
-                val end = if (size > 0 && lineBuffer[size - 1] == '\r'.code.toByte()) size - 1 else size
+            if (skipLineFeed) {
+                skipLineFeed = false
+                if (byte == '\n'.code.toByte()) continue
+            }
+            if (byte == '\n'.code.toByte() || byte == '\r'.code.toByte()) {
+                skipLineFeed = byte == '\r'.code.toByte()
                 return try {
-                    lineBuffer.decodeToString(endIndex = end, throwOnInvalidSequence = true)
+                    lineBuffer.decodeToString(endIndex = size, throwOnInvalidSequence = true)
                 } catch (_: CharacterCodingException) {
                     invalidResponse("The SSE stream contained invalid UTF-8")
                 }

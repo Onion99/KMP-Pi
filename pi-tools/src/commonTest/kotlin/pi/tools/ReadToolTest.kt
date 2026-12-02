@@ -17,6 +17,9 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import pi.agent.core.AgentRunner
 import pi.agent.core.PromptResult
@@ -64,6 +67,12 @@ class ReadToolTest {
     @Test
     fun validateRejectsInvalidArgumentsAndAcceptsNullOptionals() {
         val tool = ReadTool(WorkspaceReadOperations { error("unused") })
+        val properties = tool.definition.parameters.getValue("properties").jsonObject
+        for (parameter in listOf("offset", "limit")) {
+            val schema = properties.getValue(parameter).jsonObject
+            assertEquals(listOf("integer", "null"), schema.getValue("type").jsonArray.map { it.jsonPrimitive.content })
+            assertEquals(Int.MAX_VALUE.toString(), schema.getValue("maximum").jsonPrimitive.content)
+        }
 
         assertNotNull(tool.validate(buildJsonObject {}))
         assertNotNull(tool.validate(buildJsonObject { put("path", "") }))
@@ -150,6 +159,47 @@ class ReadToolTest {
     }
 
     @Test
+    fun reportsTrailingNewlineTruncationWithoutSuggestingAnOutOfRangeOffset() = runTest {
+        val text = "a\nb\n"
+        val expected = truncateHead(text, maxLines = 2, maxBytes = 3)
+        assertTrue(expected.truncated)
+        assertEquals(TruncatedBy.BYTES, expected.truncatedBy)
+        assertEquals(4, expected.totalBytes)
+        assertEquals(3, expected.outputBytes)
+
+        val tool = ReadTool(
+            operations = WorkspaceReadOperations {
+                OpenReadResult.Opened("lines.txt", ChunkedByteStream(text.encodeToByteArray(), chunkSize = 1))
+            },
+            maxLines = 2,
+            maxBytes = 3,
+        )
+        val result = runSingleRead(tool, buildJsonObject { put("path", "lines.txt") })
+
+        assertNull(result.failure)
+        assertEquals("a\nb", result.content.single().text)
+        assertEquals(expected, decodeDetails(result).truncation)
+    }
+
+    @Test
+    fun preservesReadErrorsAndClassifiesCloseFailures() = runTest {
+        for (invalidUtf8 in listOf(false, true)) {
+            val stream = object : ByteReadStream {
+                override suspend fun readChunk(): ByteArray? =
+                    if (invalidUtf8) byteArrayOf(0xFF.toByte()) else null
+
+                override suspend fun close() = error("Failed to close fixture")
+            }
+            val tool = ReadTool(WorkspaceReadOperations { OpenReadResult.Opened("test.txt", stream) })
+            val result = runSingleRead(tool, buildJsonObject { put("path", "test.txt") })
+
+            assertEquals(ToolErrorCode.EXECUTION_FAILED, decodeDetails(result).errorCode)
+            val message = if (invalidUtf8) "File 'test.txt' is not valid UTF-8 text" else "Failed to close fixture"
+            assertEquals(message, result.failure?.message)
+        }
+    }
+
+    @Test
     fun readToolHandlesEmptyFilesUserLimitAndInvalidUtf8AndClosesStreamOnCancel() = runTest {
         val emptyResult = runSingleRead(
             ReadTool(WorkspaceReadOperations { OpenReadResult.Opened("empty.txt", ChunkedByteStream(ByteArray(0), 4)) }),
@@ -210,6 +260,7 @@ class ReadToolTest {
 
             override suspend fun close() {
                 cancelledClosed = true
+                error("Failed to close cancelled fixture")
             }
         }
         val blockingTool = ReadTool(WorkspaceReadOperations { OpenReadResult.Opened("slow.txt", blockingStream) })
@@ -228,6 +279,7 @@ class ReadToolTest {
         started.await()
         val aborted = assertNotNull(runner.abortAndJoin(run.id))
         assertEquals(RunStopReason.Cancelled, aborted.reason)
+        assertEquals(ToolFailure.Kind.CANCELLED, aborted.messages.filterIsInstance<Message.ToolResult>().single().failure?.kind)
         assertTrue(cancelledClosed)
     }
 

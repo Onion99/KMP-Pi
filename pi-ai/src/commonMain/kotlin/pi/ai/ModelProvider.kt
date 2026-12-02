@@ -6,7 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
 fun interface ModelProvider {
-    /** Each collection performs one request and ends with one [ModelEvent.Finished]. */
+    /** Each collection handles one logical request and emits [ModelEvent.Finished] once on completion. */
     fun stream(request: ModelRequest): Flow<ModelEvent>
 }
 
@@ -31,7 +31,7 @@ data class ToolDefinition(
 sealed interface ModelEvent {
     @Serializable
     sealed interface Delta : ModelEvent {
-        /** The position of the content block in the assistant message. */
+        /** The position of a content block, whose kind stays the same across its deltas. */
         val contentIndex: Int
         val delta: String
     }

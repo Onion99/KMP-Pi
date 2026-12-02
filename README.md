@@ -2,7 +2,7 @@
 
 KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform 实现 Agent 循环、模型流、工作区工具和可恢复会话。先交付桌面 JVM CLI，再把同一运行时接入 Kotlin SDK、Compose Desktop、Android 和 iOS。
 
-阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 通过 Ktor 接入 HTTP 模型服务并交付 CLI。
+阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器和 `:pi-tools` 的只读 `read` 工具。写入工具、进程工具和 JVM CLI 待实现。
 
 ## 开发文档
 
@@ -14,13 +14,13 @@ KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform
 
 ## 构建与验证
 
-使用 JDK 21。在 Windows PowerShell 运行以下任务以构建项目、执行两个模块的 JVM 测试并列出项目清单。
+Windows 上已用 JDK 17 和 21 验证。在 PowerShell 运行以下任务，构建项目、执行四个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/02-provider-tools-cli.md#双向审查回归)
 
 ```powershell
 .\gradlew.bat clean build projects
 ```
 
-在 macOS 和 Linux 上使用 `./gradlew` 运行相同任务。
+依赖缓存就绪后可加 `--offline`。在 macOS 和 Linux 上使用 `./gradlew` 运行相同任务。
 
 ## 许可证
 

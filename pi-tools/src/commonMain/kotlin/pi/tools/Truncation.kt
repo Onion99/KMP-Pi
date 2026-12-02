@@ -78,21 +78,6 @@ fun truncateHead(
         )
     }
 
-    if (lines.isEmpty()) {
-        return TruncationResult(
-            content = "",
-            truncated = true,
-            truncatedBy = TruncatedBy.BYTES,
-            totalLines = 0,
-            totalBytes = totalBytes,
-            outputLines = 0,
-            outputBytes = 0,
-            firstLineExceedsLimit = false,
-            maxLines = maxLines,
-            maxBytes = maxBytes,
-        )
-    }
-
     val firstLineBytes = lines[0].utf8ByteLength()
     if (firstLineBytes > maxBytes) {
         return TruncationResult(
@@ -129,7 +114,7 @@ fun truncateHead(
     return TruncationResult(
         content = outputContent,
         truncated = true,
-        truncatedBy = truncatedBy,
+        truncatedBy = if (collected.size == totalLines) TruncatedBy.BYTES else truncatedBy,
         totalLines = totalLines,
         totalBytes = totalBytes,
         outputLines = collected.size,
@@ -140,7 +125,7 @@ fun truncateHead(
     )
 }
 
-internal fun splitLinesForCounting(content: String): List<String> {
+private fun splitLinesForCounting(content: String): List<String> {
     if (content.isEmpty()) return emptyList()
     val lines = content.split("\n").toMutableList()
     if (content.endsWith("\n")) {

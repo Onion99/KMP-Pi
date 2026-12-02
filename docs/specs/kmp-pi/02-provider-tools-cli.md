@@ -1,35 +1,39 @@
 # 阶段 2 · Provider、工作区工具与 JVM CLI
 
-将阶段 1 的循环接入一个配置明确的 OpenAI Chat Completions 兼容端点，交付可在临时仓库运行的 `kmp-pi` CLI。上游依据为 `pi/packages/ai/src/api/openai-completions.ts`、`packages/coding-agent/src/core/tools/` 和 `src/modes/print-mode.ts`。
+将阶段 1 的循环接入一个配置明确的 OpenAI Chat Completions 兼容端点，交付可在临时仓库运行的 `kmp-pi` CLI。上游依据为 `pi/packages/ai/src/api/openai-completions.ts`、`pi/packages/ai/src/api/transform-messages.ts`、`pi/packages/coding-agent/src/core/tools/` 和 `pi/packages/coding-agent/src/modes/print-mode.ts`。
 
 ## HTTP provider
 
 `:pi-provider-http` 已实现。生产代码位于 `commonMain`，编译依赖 `:pi-ai` 和 Ktor 客户端。版本目录使用 Ktor 3.2.3 与 `kotlinx-serialization` 1.8.1。JVM 回环测试装配 CIO 与 `AgentRunner`。
 
 1. 宿主创建 `HttpClient`，配置引擎和超时，然后构造 `OpenAiChatCompletionsProvider(client, endpoint, model, apiKey, maxRetries)`。`endpoint` 指向完整的 Chat Completions URL，`OpenAiChatModel` 声明 `ModelId`、上下文窗口、最大输出 token 和工具能力。输出上限写入 `max_completion_tokens`，输入超限由服务端判定。后续 CLI 可从 `KMP_PI_API_KEY` 读取密钥并注入 Bearer 凭据。
-2. 请求使用单 choice 的文本和 `tool_calls` 协议，并设置 `stream_options.include_usage`。系统、用户和 assistant 文本保留原角色，工具定义映射为函数 schema，工具结果通过原 `tool_call_id` 回灌文本。思考和结构化工具详情保留在内核消息中。 [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
-3. SSE 按 UTF-8、LF 或 CRLF 解帧，以空行分隔事件，合并同一事件的多行 `data`。单行最多 1 MiB，每个事件的 `data` 最多 1,048,576 个 UTF-16 代码单元。文本和思考先按各自出现顺序累积，工具调用随后按索引排序。完整调用须有非空名称，ID 须非空且唯一。参数无法解析为 JSON 对象时携带 `argumentsError`，由内核回灌 `INVALID_ARGUMENTS`。达到长度上限时保留已有 ID 和名称的调用，供内核回灌截断结果。 [SSE 帧格式](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
+2. 请求使用单 choice 的文本和 `tool_calls` 协议，并设置 `stream_options.include_usage`。系统、用户和可重放的 assistant 文本保留原角色。历史投影略过 `Aborted`、`Error` 的 assistant 回复，并按前一条有效 assistant 中的调用 ID 选取连续的工具结果。已完成的调用与结果以原 `tool_call_id` 回灌。失败回复、思考和结构化工具详情保留在会话中。 [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
+3. SSE 按 UTF-8 解码，以 LF、CRLF 或 CR 分行，以空行分隔事件并合并多行 `data`。单行正文最多 1 MiB，每个事件合并后的 `data` 最多 1,048,576 个 UTF-16 代码单元。文本和思考按各自首次出现的顺序排列，工具调用随后按索引排序。完整调用须有非空名称，ID 须非空且唯一。参数无法解析为 JSON 对象时携带 `argumentsError`，由内核回灌 `INVALID_ARGUMENTS`。达到长度上限时保留已有 ID 和名称的调用，供内核回灌截断结果。 [SSE 帧格式](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
 4. 收到 `finish_reason` 后继续读取用量尾帧，直到 `[DONE]` 或事件完整的 EOF。用量保留未知值与零的区别，`inputTokens` 为扣除已知缓存读写后的输入量。缺失停止原因返回 `MissingTerminal`，不完整帧和无效增量返回 `InvalidResponse`，传输断开返回 `Stream`。收到可读取的 `Content-Length` 时，EOF 会校验声明的字节数。调用方取消以协程取消向上传播。 [Ktor 响应流](https://ktor.io/docs/client-responses.html#streaming)
-5. `ModelFailure.Provider.code` 以 `authentication`、`rate_limit`、`insufficient_quota`、`timeout`、`context_length_exceeded` 和 `unavailable` 区分鉴权、限流、配额、超时、上下文长度和服务可用性。诊断来自固定消息与 HTTP 状态码。`maxRetries` 默认为 `0`。启用后，可恢复的超时、限流和服务端暂时错误仅在可见增量、工具片段或停止原因出现前重试。无 `Retry-After` 时等待 250 ms。`Retry-After` 接受 0–10 秒的整数，其他值直接返回错误。
+5. `ModelFailure.Provider.code` 以 `authentication`、`rate_limit`、`insufficient_quota`、`timeout`、`context_length_exceeded` 和 `unavailable` 区分鉴权、限流、配额、超时、上下文长度和服务可用性。本地模型配置不符使用 `invalid_request`，内容过滤使用 `content_filter`，SSE 错误和未分类的 HTTP 状态分别使用 `remote_error` 或 `http_<状态码>`。诊断来自固定消息与 HTTP 状态码。`maxRetries` 默认为 `0`。启用后，可恢复的超时、限流和服务端暂时错误仅在可见增量、工具片段或停止原因出现前重试。默认等待 250 ms。HTTP 错误响应的 `Retry-After` 可指定 0–10 秒的整数，其他值直接返回错误。
 
 ## 工具
 
-已注册 `:pi-tools`（编译依赖 `:pi-agent-core`）并交付只读 `read` 工具切片；`edit`、`write`、只读辅助工具（`ls`、`find`、`grep`）与平台进程工具待后续切片补充。`commonMain` 定义 `ToolErrorCode`、`TruncationResult` / `truncateHead`、`WorkspaceReadOperations`、`ReadTool` 与 `WorkspaceTools.readOnlyRegistry`；`jvmMain` 的 `JvmWorkspace` 操作规范化后的工作区真实根路径 `rootPath`，并通过 `ToolRegistry` 一次生成模型可见 schema 与执行映射。
+已注册 `:pi-tools`，公开依赖 `:pi-agent-core`。`commonMain` 定义 `ToolErrorCode`、`TruncationResult`、`truncateHead`、`WorkspaceReadOperations`、`ReadTool` 和只读注册入口。`jvmMain` 的 `JvmWorkspace` 以工作区真实根路径 `rootPath` 执行文件访问。`edit`、`write`、只读辅助工具（`ls`、`find`、`grep`）与平台进程工具待后续切片补充。
 
 | 边界 | 实施 |
 | --- | --- |
-| 工作区 | `JvmWorkspace` 读取时先做词法与盘符/根检查，再沿父路径逐段解析真实路径，核对符号链接、Windows NTFS junction（含悬空 link/junction）与跨卷/盘符相对路径。`WorkspaceTools.readOnlyTools` / `JvmWorkspace.readOnlyRegistry()` 默认仅暴露只读 `read` 工具。 |
-| 修改 | 待实现：`edit` 要求唯一且可验证的旧文本匹配。写入前验证目标及原内容，使用同目录临时文件提交，路径锁串行化同一文件的修改。写入权限由宿主显式授予。 |
-| 进程 | 待实现：启用后，Unix 使用配置的 `bash`，Windows 通过独立的 `powershell` 工具或配置的 Git Bash。进程使用工作区 cwd、筛选后的环境和有限输出，超时或取消时回收子进程。OS 级隔离由部署环境提供。 |
-| 结果 | `ReadTool` 按 `2000` 行与 `50.0KB`（`51200` 字节）双预算流式读取 UTF-8 文本，截断或 `limit` 未读完时附带 `offset=` 续读提示（首行超限返回单行超限提示），`ReadToolDetails` 携带截断信息或 `ToolErrorCode` 区分 `not_found`、`invalid_arguments`、`policy_denied`、`file_conflict` 与 `execution_failed`。 |
+| 工作区 | `JvmWorkspace` 先做词法与盘符检查，再沿规范化路径逐段校验真实路径，核对符号链接、Windows NTFS junction、悬空链接和跨卷路径。解析到工作区内的常规文件后，打开时禁用跟随最终路径分量的链接。部署隔离负责约束可并发修改目录树的外部进程。`WorkspaceTools.readOnlyRegistry` 和 `JvmWorkspace.readOnlyRegistry()` 默认仅暴露只读 `read`。 |
+| 修改 | 后续切片由宿主显式授予 `edit`、`write`。`edit` 要求唯一的旧文本匹配。两种工具均在提交前验证目标和对应内容，以同目录临时文件原子提交，并用路径锁串行化同一文件的修改。文件冲突返回 `file_conflict`。 |
+| 进程 | 后续切片由宿主授权。Unix 使用配置的 `bash`，Windows 使用独立的 `powershell` 工具或配置的 Git Bash。进程使用工作区 cwd、筛选后的环境和有限输出，超时或取消时回收子进程。OS 级隔离由部署环境提供。 |
+| 结果 | `ReadTool` 将内容限制在 `2000` 行与 `51200` 个 UTF-8 字节内。`ReadToolDetails` 记录实际行范围与截断细节。路径、范围或 I/O 失败可通过 `not_found`、`invalid_arguments`、`policy_denied` 和 `execution_failed` 区分。内核在参数校验阶段拒绝请求时返回 `ToolFailure.Kind.INVALID_ARGUMENTS`。 |
+
+`offset` 和 `limit` 可省略或传 `null`，实际数值须为 1 至 `Int.MAX_VALUE` 的整数。流读取至 EOF，以便校验 UTF-8 并计算总行数。指定行范围时用 LF 连接所选行。完整范围将文件末尾的 LF 纳入字节预算。超出预算导致后续行未显示时，返回续读偏移。首行超过预算时返回单行超限提示。仅省略末尾 LF 时记录字节截断，所有行均已显示。`TruncationResult.totalBytes` 的序列化字段沿用 `Int`，流统计超过上限时记录 `Int.MAX_VALUE`。
+
+`WorkspaceReadOperations.openRead` 成功时将流交给调用者关闭。若 JVM 协程在交接前取消，`JvmWorkspace` 关闭已打开的句柄。`ReadTool` 在读取结束或取消时关闭流，保留先发生的错误。独立的关闭失败使用 `execution_failed`。
 
 ## CLI
 
-新增 JVM 应用 `:pi-cli`，装配 provider、工具和单次内存运行。用 `--cwd`、`--provider`、`--model` 选择工作区和模型，用 `--tools` 选择已授予的工具子集。写工具和进程工具分别由 `--allow-write`、`--allow-shell` 授权，权限失败出现在工具结果和 CLI 诊断中。
+计划新增 JVM 应用 `:pi-cli`，装配 provider、工具和单次内存运行。用 `--cwd`、`--provider`、`--model` 选择工作区和模型，用 `--tools` 选择已授予的工具子集。写工具和进程工具分别由 `--allow-write`、`--allow-shell` 授权，权限失败出现在工具结果和 CLI 诊断中。
 
 - `-p` 输出最终回答，失败或取消返回非零退出码。
 - `--mode json` 输出上游形状的 UTF-8 JSONL 会话头及本阶段支持的 agent、turn、message 和 tool 事件，诊断写 stderr。事件投影随 [阶段 3](03-sessions-context-rpc.md) 复用于 RPC。
-- 使用单独的输出 writer 串行写完整记录，事件顺序受背压保护。Ctrl+C 调用取消入口并等待工作清理。
+- 使用单独的输出 writer 串行写完整记录。接入时保证 JSONL 生命周期事件完整有序，并验收慢 writer 场景。现有内核的有界回放流供实时订阅与快照恢复。Ctrl+C 调用取消入口并等待工作清理。
 
 ## 验收
 
@@ -57,6 +61,24 @@
 
 - `commonTest` 验证 `truncateHead` 行/字节预算、参数校验、`Utf8ChunkDecoder` 跨块多字节 UTF-8 与截断异常、空文件/单行超限/`offset`+`limit` 提示、协程取消时流关闭，以及 `AgentRunner` 工具结果与 `ReadToolDetails` 回灌。
 - `jvmTest` 在临时工作区验证多轮 `read` 工具回灌、`2100` 行与超 `50.0KB` 截断、相对/绝对越界、跨卷及盘符相对路径拦截、符号链接（含越界目录/悬空链接）与 Windows NTFS junction（含越界/内部/悬空 junction）的真实路径约束。
+
+### 双向审查回归
+
+2026-12-02 在 Windows JDK 17 运行以下命令。四模块 45 项 JVM 测试全部通过，测试报告中失败、错误和跳过均为 0。干净构建列出 `:pi-ai`、`:pi-agent-core`、`:pi-provider-http` 和 `:pi-tools`。
+
+```powershell
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest
+.\gradlew.bat --offline clean build projects
+```
+
+将 Gradle JVM 切换为 JDK 21 后，执行 `.\gradlew.bat --offline clean build projects --rerun-tasks "-Dorg.gradle.java.home=<JDK 21 安装目录>"`，同一组 45 项测试全部通过。构建使用 Gradle 8.11.1，Kotlin 2.4.0 的配置日志提示未来升级到 2.5.0 时需提高 Gradle 版本。
+
+| 模块 | JVM 测试数 | 本轮回归 |
+| --- | ---: | --- |
+| `:pi-ai` | 2 | 消息、事件和错误的序列化契约 |
+| `:pi-agent-core` | 16 | 保留取消或流错误前的增量，工具自身超时后继续处理批次 |
+| `:pi-provider-http` | 16 | CR、CRLF 与行长上限，失败或取消回复之后的请求历史 |
+| `:pi-tools` | 11 | 参数 schema、尾换行边界、UTF-8 与流关闭错误的分类 |
 
 ### 阶段整体验收
 
