@@ -1,13 +1,15 @@
 # 项目工程规范
 
-> **版本**：1.2.4
-> **更新时间**：2026-12-01
+> **版本**：1.2.5
+> **更新时间**：2026-12-02
 
 ## KMP Pi Agent 实施入口
 
 - [架构蓝图](docs/designs/kmp-pi-architecture.md)记录固定的 TypeScript 上游版本、模块边界和平台路线。
 - [分阶段实现](docs/specs/kmp-pi/README.md)记录每阶段的改动范围及验收命令。开始实施时加载对应阶段与相关设计。
 - `pi/` 是独立的上游参考检出。构建基线使用 Kotlin Multiplatform、Gradle、协程和序列化，HTTP provider 随阶段 2 接入。
+- 阶段 1 的 `:pi-ai` 提供模型契约，`:pi-agent-core` 提供公共运行循环和工具契约。实现与测试分别位于 `commonMain` 和 `commonTest`。 [Agent 内核](docs/specs/kmp-pi/01-agent-core.md)
+- Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 
 
 ## 🧭 核心规范落地指南

@@ -1,5 +1,11 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 阶段 1 · Agent 内核
+
+- [新增] 注册 `:pi-ai` 与 `:pi-agent-core`。`ModelProvider`、`Message` 和 `ModelEvent` 定义统一模型流及可序列化的消息契约。
+- [新增] `AgentRunner` 与 `ToolRegistry` 实现串行工具批次、按 ID 回灌结果、steering 和 follow-up 队列、状态快照及协程取消收尾。
+- [新增] 用脚本化 provider 和内存工具验证模型流、工具错误、队列顺序与背压下的取消，并通过 `.editorconfig` 记录 Kotlin 格式约定。 [阶段 1 验收](docs/specs/kmp-pi/01-agent-core.md)
+
 ## [2026-12-01] - 合并 GitHub 初始提交
 
 - [修复] 合并阶段 0 的本地基线与 GitHub 的初始提交，解决 `main` 首次推送被拒的问题。根目录 `LICENSE` 采用远端的 MIT 许可证。

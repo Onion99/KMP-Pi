@@ -1,0 +1,343 @@
+package pi.agent.core
+
+import kotlin.time.Clock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import pi.ai.ContentBlock
+import pi.ai.Message
+import pi.ai.ModelEvent
+import pi.ai.ModelFailure
+import pi.ai.ModelId
+import pi.ai.ModelProvider
+import pi.ai.ModelRequest
+import pi.ai.StopReason
+import pi.ai.ToolFailure
+
+class AgentRunner(
+    private val scope: CoroutineScope,
+    private val provider: ModelProvider,
+    private val model: ModelId,
+    private val tools: ToolRegistry = ToolRegistry(),
+    initialMessages: List<Message> = emptyList(),
+    private val maxTurns: Int = 32,
+    private val steeringMode: QueueMode = QueueMode.ONE_AT_A_TIME,
+    private val followUpMode: QueueMode = QueueMode.ONE_AT_A_TIME,
+    private val eventReplay: Int = 128,
+    private val clock: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+) {
+    init {
+        require(maxTurns > 0) { "maxTurns must be positive" }
+        require(eventReplay > 0) { "eventReplay must be positive" }
+    }
+
+    private val mutex = Mutex()
+    private val transcript = initialMessages.toMutableList()
+    private var nextRunId = 1L
+    private var activeRun: ActiveRun? = null
+    private var lastRun: RunResult? = null
+
+    suspend fun prompt(text: String): PromptResult = prompt(Message.User(text))
+
+    suspend fun prompt(message: Message.User): PromptResult = mutex.withLock {
+        activeRun?.let { return@withLock PromptResult.Busy(it.id) }
+        if (!scope.isActive) return@withLock PromptResult.ScopeClosed
+
+        val run = ActiveRun(nextRunId++, transcript.size, eventReplay)
+        activeRun = run
+        run.publish { AgentEvent.RunStarted(it) }
+        run.beginTurn(listOf(message))
+        // Enter runLoop even if the parent is cancelled before the first dispatch.
+        run.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run.runLoop() }
+        PromptResult.Accepted(run.handle)
+    }
+
+    suspend fun steer(runId: Long, message: Message.User): Boolean = mutex.withLock {
+        queueTarget(runId)?.steering?.add(message) ?: false
+    }
+
+    suspend fun followUp(runId: Long, message: Message.User): Boolean = mutex.withLock {
+        queueTarget(runId)?.followUp?.add(message) ?: false
+    }
+
+    /** Requests cancellation of this run and waits for its cleanup. */
+    suspend fun abortAndJoin(runId: Long): RunResult? {
+        val run = mutex.withLock {
+            activeRun?.takeIf { it.id == runId }
+                ?: return lastRun?.takeIf { it.runId == runId }
+        }
+        run.job.cancelAndJoin()
+        return run.handle.awaitResult()
+    }
+
+    suspend fun snapshot(): AgentState = mutex.withLock {
+        AgentState(transcript.toList(), activeRun?.snapshot(), lastRun)
+    }
+
+    private fun queueTarget(runId: Long): ActiveRun? = activeRun?.takeIf { it.id == runId && !it.job.isCancelled }
+
+    private suspend fun ActiveRun.runLoop() {
+        var interrupted: RunStopReason = RunStopReason.Cancelled
+        try {
+            while (true) {
+                val request = mutex.withLock {
+                    job.ensureActive()
+                    ModelRequest(model, transcript.toList(), tools.definitions)
+                }
+                val message = readAssistant(request)
+                val calls = message.content.filterIsInstance<ContentBlock.ToolCall>()
+                mutex.withLock {
+                    job.ensureActive()
+                    endAssistant(message)
+                    pendingCalls.addAll(calls)
+                }
+
+                if (message.stopReason == StopReason.ToolUse || message.stopReason == StopReason.Stop) {
+                    for (call in calls) executeTool(call)
+                }
+
+                val continued = mutex.withLock {
+                    job.ensureActive()
+                    advance(message.stopReason, calls.isNotEmpty())
+                }
+                if (!continued) return
+            }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            interrupted = RunStopReason.InternalError(failure.message ?: "The agent run failed")
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (activeRun === this@runLoop) finishRun(interrupted)
+                }
+            }
+        }
+    }
+
+    private suspend fun ActiveRun.readAssistant(request: ModelRequest): Message.Assistant {
+        val terminal = flow { coroutineScope { emitAll(provider.stream(request)) } }
+            .catch { failure ->
+                if (failure is CancellationException || failure !is Exception) throw failure
+                val error = ModelFailure.Stream(failure.message ?: "The model stream failed")
+                emit(ModelEvent.Finished(modelError(error)))
+            }
+            .onEach { event ->
+                if (event is ModelEvent.Delta) {
+                    mutex.withLock {
+                        val draft = assistantDeltas
+                        if (activeRun === this@readAssistant && !job.isCancelled && draft != null) {
+                            draft.add(event)
+                            publish { AgentEvent.MessageUpdated(it, event) }
+                        }
+                    }
+                }
+            }
+            .filterIsInstance<ModelEvent.Finished>()
+            .firstOrNull()
+            ?: return modelError(ModelFailure.MissingTerminal)
+
+        val calls = terminal.message.content.filterIsInstance<ContentBlock.ToolCall>()
+        val seenIds = mutableSetOf<String>()
+        if (calls.any { it.id.isBlank() || it.name.isBlank() || !seenIds.add(it.id) }) {
+            return modelError(ModelFailure.InvalidResponse("Tool calls require names and unique, non-blank IDs"))
+        }
+        if (terminal.message.stopReason == StopReason.ToolUse && calls.isEmpty()) {
+            return modelError(ModelFailure.InvalidResponse("Tool use stopped without any tool calls"))
+        }
+        return terminal.message
+    }
+
+    private suspend fun ActiveRun.executeTool(call: ContentBlock.ToolCall) {
+        val execution = mutex.withLock {
+            job.ensureActive()
+            startTool(call)
+        }
+        val context = ToolContext(id, call.id) { progress ->
+            mutex.withLock {
+                if (activeRun === this@executeTool && activeTool === execution && !job.isCancelled) {
+                    execution.progress = progress
+                    publish { AgentEvent.ToolUpdated(it, call.id, progress) }
+                }
+            }
+        }
+        val result = invokeTool(call, context)
+        // Keep a completed result even when cancellation arrives as the tool returns.
+        withContext(NonCancellable) { mutex.withLock { endTool(result) } }
+    }
+
+    private suspend fun invokeTool(call: ContentBlock.ToolCall, context: ToolContext): ToolResult {
+        currentCoroutineContext().ensureActive()
+        call.argumentsError?.let { return toolError(ToolFailure.Kind.INVALID_ARGUMENTS, it) }
+        val tool = tools[call.name]
+            ?: return toolError(ToolFailure.Kind.UNKNOWN_TOOL, "Unknown tool '${call.name}'")
+        return try {
+            val error = tool.validate(call.arguments)
+            if (error != null) return toolError(ToolFailure.Kind.INVALID_ARGUMENTS, error)
+            coroutineScope {
+                ensureActive()
+                tool.execute(call.arguments, context)
+            }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            toolError(ToolFailure.Kind.EXECUTION, failure.message ?: "Tool '${call.name}' failed")
+        }
+    }
+
+    // Conversation state, queue selection and event publication use the same mutex.
+    private fun ActiveRun.beginTurn(inputs: List<Message.User>) {
+        turn++
+        publish { AgentEvent.TurnStarted(it, turn) }
+        inputs.forEach { appendMessage(it) }
+        assistantDeltas = mutableListOf()
+        publish { AgentEvent.MessageStarted(it, Message.Role.ASSISTANT) }
+    }
+
+    private fun ActiveRun.endAssistant(message: Message.Assistant) {
+        assistantDeltas = null
+        transcript.add(message)
+        publish { AgentEvent.MessageEnded(it, message) }
+    }
+
+    private fun ActiveRun.startTool(call: ContentBlock.ToolCall): ToolExecution {
+        val execution = ToolExecution(call)
+        activeTool = execution
+        publish { AgentEvent.ToolStarted(it, call) }
+        return execution
+    }
+
+    private fun ActiveRun.endTool(result: ToolResult) {
+        val call = pendingCalls.removeFirst()
+        val message = Message.ToolResult(call.id, call.name, result.content, result.details, result.failure)
+        activeTool = null
+        publish { AgentEvent.ToolEnded(it, message) }
+        appendMessage(message)
+    }
+
+    private fun ActiveRun.appendMessage(message: Message) {
+        transcript.add(message)
+        publish { AgentEvent.MessageStarted(it, message.role, message) }
+        publish { AgentEvent.MessageEnded(it, message) }
+    }
+
+    private fun ActiveRun.advance(stop: StopReason, hadToolCalls: Boolean): Boolean {
+        val reason = when (stop) {
+            StopReason.Aborted -> RunStopReason.Cancelled
+            StopReason.Length -> RunStopReason.Length
+            is StopReason.Error -> RunStopReason.ModelError(stop.failure)
+            StopReason.Stop, StopReason.ToolUse -> when {
+                !hadToolCalls && steering.isEmpty() && followUp.isEmpty() -> RunStopReason.Completed
+                turn >= maxTurns -> RunStopReason.TurnLimit
+                else -> null
+            }
+        }
+        if (reason != null) {
+            finishRun(reason)
+            return false
+        }
+
+        val inputs = when {
+            steering.isNotEmpty() -> steering.takeBatch(steeringMode)
+            hadToolCalls -> emptyList()
+            else -> followUp.takeBatch(followUpMode)
+        }
+        publish { AgentEvent.TurnEnded(it, turn) }
+        beginTurn(inputs)
+        return true
+    }
+
+    private fun ActiveRun.finishRun(reason: RunStopReason) {
+        if (assistantDeltas != null) endAssistant(Message.Assistant(emptyList(), StopReason.Aborted))
+        if (pendingCalls.isNotEmpty()) {
+            val error = when (reason) {
+                RunStopReason.Length -> toolError(
+                    ToolFailure.Kind.TRUNCATED_ARGUMENTS,
+                    "The response reached the output limit and tool arguments may be incomplete",
+                )
+                RunStopReason.Cancelled -> toolError(ToolFailure.Kind.CANCELLED, "The run was cancelled")
+                else -> toolError(ToolFailure.Kind.SKIPPED, "The run stopped before the tool completed")
+            }
+            while (pendingCalls.isNotEmpty()) {
+                if (activeTool == null) startTool(pendingCalls.first())
+                endTool(error)
+            }
+        }
+        publish { AgentEvent.TurnEnded(it, turn) }
+
+        val result = RunResult(id, reason, turn, transcript.subList(startIndex, transcript.size).toList(), pendingInputs())
+        lastRun = result
+        activeRun = null
+        publish { AgentEvent.RunEnded(it, result) }
+        completion.complete(result)
+    }
+
+    private fun ArrayDeque<Message.User>.takeBatch(mode: QueueMode): List<Message.User> = when (mode) {
+        QueueMode.ONE_AT_A_TIME -> listOf(removeFirst())
+        QueueMode.ALL -> toList().also { clear() }
+    }
+
+    private fun ActiveRun.publish(event: (AgentEvent.Metadata) -> AgentEvent) {
+        events.tryEmit(event(AgentEvent.Metadata(id, ++eventSequence, clock())))
+    }
+
+    private class ActiveRun(val id: Long, val startIndex: Int, eventReplay: Int) {
+        val events = MutableSharedFlow<AgentEvent>(replay = eventReplay, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val completion = CompletableDeferred<RunResult>()
+        val handle = AgentRun(id, events.transformWhile { event ->
+            emit(event)
+            event !is AgentEvent.RunEnded
+        }, completion)
+
+        lateinit var job: Job
+        var turn = 0
+        var eventSequence = 0L
+        var assistantDeltas: MutableList<ModelEvent.Delta>? = null
+        var activeTool: ToolExecution? = null
+        val pendingCalls = ArrayDeque<ContentBlock.ToolCall>()
+        val steering = ArrayDeque<Message.User>()
+        val followUp = ArrayDeque<Message.User>()
+
+        fun pendingInputs(): PendingInputs = PendingInputs(steering.toList(), followUp.toList())
+
+        fun snapshot(): ActiveRunState = ActiveRunState(
+            id,
+            turn,
+            eventSequence,
+            pendingInputs(),
+            assistantDeltas?.toList(),
+            activeTool?.let { ActiveToolState(it.call, it.progress) },
+        )
+    }
+
+    private class ToolExecution(val call: ContentBlock.ToolCall) {
+        var progress: ToolResult? = null
+    }
+}
+
+private fun modelError(failure: ModelFailure): Message.Assistant =
+    Message.Assistant(emptyList(), StopReason.Error(failure))
+
+private fun toolError(kind: ToolFailure.Kind, message: String): ToolResult =
+    ToolResult(listOf(ContentBlock.Text(message)), failure = ToolFailure(kind, message))
