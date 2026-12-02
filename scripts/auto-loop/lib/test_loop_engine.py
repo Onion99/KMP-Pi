@@ -247,8 +247,22 @@ class LoopEngineTests(unittest.TestCase):
         parser = loop_engine.build_arg_parser()
         default_args = parser.parse_args(["run"])
         self.assertEqual(default_args.heartbeat_seconds, 30)
-        custom_args = parser.parse_args(["run", "--heartbeat-seconds", "0"])
+        self.assertEqual(default_args.agy_model, "gemini-4-hydrogen-xhigh")
+        custom_args = parser.parse_args(["run", "--heartbeat-seconds", "0", "--agy-model", ""])
         self.assertEqual(custom_args.heartbeat_seconds, 0)
+        self.assertEqual(custom_args.agy_model, "")
+
+        cont_args = parser.parse_args(["continue-next"])
+        self.assertEqual(cont_args.agy_model, "gemini-4-hydrogen-xhigh")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            cfg_empty_model = make_config(repo, agy_model="")
+            cmd, _ = loop_engine.build_agy_command("agy.exe", cfg_empty_model, "hi", repo / "p.md")
+            self.assertNotIn("--model", cmd)
+            cfg_default_model = make_config(repo, agy_model="default")
+            cmd_default, _ = loop_engine.build_agy_command("agy.exe", cfg_default_model, "hi", repo / "p.md")
+            self.assertNotIn("--model", cmd_default)
 
 
 if __name__ == "__main__":

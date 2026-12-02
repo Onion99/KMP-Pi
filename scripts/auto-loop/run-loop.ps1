@@ -25,7 +25,7 @@ param(
     [ValidateSet("accept-edits", "auto", "plan")]
     [string]$AgyMode = "accept-edits",
     [switch]$NoAgySkipPermissions,
-    [string]$AgyModel = "",
+    [string]$AgyModel = "gemini-4-hydrogen-xhigh",
     [string]$AgyEffort = "",
 
     [ValidateSet("agent-or-script", "agent-only", "script-only", "none")]
@@ -67,7 +67,7 @@ Options:
   -CodexEffort <effort>           Override Codex reasoning effort
   -AgyMode <mode>                 accept-edits|auto|plan (default: accept-edits)
   -NoAgySkipPermissions           Do not pass --dangerously-skip-permissions to agy
-  -AgyModel <model>               Override agy model
+  -AgyModel <model>               Override agy model (default: gemini-4-hydrogen-xhigh)
   -AgyEffort <effort>             Override agy effort (low|medium|high|xhigh|max)
   -CommitPolicy <policy>          agent-or-script|agent-only|script-only|none (default: agent-or-script)
   -VerifyCmd <cmd>                Verification command before fallback commit: auto|none|<cmd> (default: auto)
@@ -128,7 +128,11 @@ if (-not [string]::IsNullOrWhiteSpace($CodexBin)) { $ArgsList += @("--codex-bin"
 if (-not [string]::IsNullOrWhiteSpace($CodexModel)) { $ArgsList += @("--codex-model", $CodexModel) }
 if (-not [string]::IsNullOrWhiteSpace($CodexEffort)) { $ArgsList += @("--codex-effort", $CodexEffort) }
 if (-not [string]::IsNullOrWhiteSpace($AgyBin)) { $ArgsList += @("--agy-bin", $AgyBin) }
-if (-not [string]::IsNullOrWhiteSpace($AgyModel)) { $ArgsList += @("--agy-model", $AgyModel) }
+if (-not [string]::IsNullOrWhiteSpace($AgyModel)) {
+    $ArgsList += @("--agy-model", $AgyModel)
+} elseif ($PSBoundParameters.ContainsKey("AgyModel")) {
+    $ArgsList += @("--agy-model", "default")
+}
 if (-not [string]::IsNullOrWhiteSpace($AgyEffort)) { $ArgsList += @("--agy-effort", $AgyEffort) }
 if ($NoAgySkipPermissions) { $ArgsList += "--no-agy-skip-permissions" }
 if ($AutoPush) { $ArgsList += "--auto-push" }

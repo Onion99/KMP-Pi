@@ -34,6 +34,7 @@
 2. **Antigravity CLI (`agy 1.5.17`)**
    - `agy -p` / `--print` 参数必须绑定提示词（`-p=...`），且 `-p` 若置于其他标志之前会吞掉后续标志；`-p -` 不会读取 stdin。脚本将 `-p=<prompt>` 始终置于命令行末尾；超过 6000 字符时自动落盘并改传引导指令读取 `.auto-loop/runs/.../iter-XXX.prompt.md`。
    - Windows 主机不支持终端沙盒时 `--mode auto` 会退回默认模式并输出警告，因此自循环默认使用 `--agy-mode accept-edits` 并配合 `--dangerously-skip-permissions` 与 `--output-format json`。
+   - 自循环脚本默认传入 `--model gemini-4-hydrogen-xhigh`（对应 `Gemini 4 Hydrogen (XHigh)`）；如需切换其他档位或回退由 `agy` 自身配置决定，可传 `--agy-model <id>`（或 `--agy-model default`，PowerShell 下对应 `-AgyModel`）。
 
 ## 常用运行方式
 
@@ -55,8 +56,8 @@ bash scripts/auto-loop/run-loop.sh --cli agy --max-iterations 3 --dry-run
 # 使用 Codex CLI 连续迭代 5 轮
 powershell -ExecutionPolicy Bypass -File scripts/auto-loop/run-loop.ps1 -Cli codex -MaxIterations 5
 
-# 使用 Antigravity CLI 连续迭代 5 轮，并指定模型与推理强度
-powershell -ExecutionPolicy Bypass -File scripts/auto-loop/run-loop.ps1 -Cli agy -AgyModel gemini-4-hydrogen-xhigh -AgyEffort xhigh -MaxIterations 5
+# 使用 Antigravity CLI 连续迭代 5 轮（默认模型 gemini-4-hydrogen-xhigh），并指定推理强度
+powershell -ExecutionPolicy Bypass -File scripts/auto-loop/run-loop.ps1 -Cli agy -AgyEffort xhigh -MaxIterations 5
 
 # Codex 与 Antigravity 交替迭代（实现 + 跨模型双向 Review），每 3 轮专项 Review
 powershell -ExecutionPolicy Bypass -File scripts/auto-loop/run-loop.ps1 -Cli alternate -AlternateStart codex -ReviewEvery 3 -MaxIterations 6

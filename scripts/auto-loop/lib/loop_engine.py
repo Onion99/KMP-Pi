@@ -44,6 +44,7 @@ DEFAULT_GOAL = (
 )
 
 AUTO_LOOP_DIR_NAME = ".auto-loop"
+DEFAULT_AGY_MODEL = "gemini-4-hydrogen-xhigh"
 MAX_INLINE_AGY_PROMPT_CHARS = 6000
 RESULT_BLOCK_RE = re.compile(
     r"```json\s+auto-loop-result\s*\r?\n(.*?)\r?\n```",
@@ -393,7 +394,7 @@ def build_agy_command(
     ]
     if config.agy_skip_permissions:
         cmd.append("--dangerously-skip-permissions")
-    if config.agy_model:
+    if config.agy_model and config.agy_model not in ("default", "auto"):
         cmd.extend(["--model", config.agy_model])
     if config.agy_effort:
         cmd.extend(["--effort", config.agy_effort])
@@ -1246,7 +1247,7 @@ def continue_next_command(args: argparse.Namespace) -> int:
         cmd.extend(["--codex-model", args.codex_model])
     if args.codex_effort:
         cmd.extend(["--codex-effort", args.codex_effort])
-    if args.agy_model:
+    if args.agy_model is not None:
         cmd.extend(["--agy-model", args.agy_model])
     if args.agy_effort:
         cmd.extend(["--agy-effort", args.agy_effort])
@@ -1307,7 +1308,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--agy-bin", default=None)
     run_p.add_argument("--agy-mode", choices=["accept-edits", "auto", "plan"], default="accept-edits")
     run_p.add_argument("--agy-skip-permissions", action=argparse.BooleanOptionalAction, default=True)
-    run_p.add_argument("--agy-model", default=None)
+    run_p.add_argument("--agy-model", default=DEFAULT_AGY_MODEL)
     run_p.add_argument("--agy-effort", default=None)
     run_p.add_argument(
         "--commit-policy",
@@ -1347,7 +1348,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     cont_p.add_argument("--verify-cmd", default="auto")
     cont_p.add_argument("--codex-model", default=None)
     cont_p.add_argument("--codex-effort", default=None)
-    cont_p.add_argument("--agy-model", default=None)
+    cont_p.add_argument("--agy-model", default=DEFAULT_AGY_MODEL)
     cont_p.add_argument("--agy-effort", default=None)
     cont_p.add_argument("--auto-push", action="store_true", default=False)
     cont_p.add_argument("--timeout-seconds", type=int, default=1800)

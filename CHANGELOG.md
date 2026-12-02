@@ -1,5 +1,9 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 默认 Antigravity CLI 模型调整为 XHigh
+
+- [修改] 将 `scripts/auto-loop/lib/loop_engine.py`（`DEFAULT_AGY_MODEL`）、`scripts/auto-loop/run-loop.ps1` 与 `scripts/auto-loop/continue-next.ps1` 的默认 `--agy-model` / `-AgyModel` 设为 `gemini-4-hydrogen-xhigh`（`Gemini 4 Hydrogen (XHigh)`），并支持显式传 `default` 或空字符串回退到 `agy` 自身配置；补充 `scripts/auto-loop/lib/test_loop_engine.py` 单测并同步 [自主迭代脚本](docs/agents/auto-loop.md)。
+
 ## [2026-12-02] - 阶段 1–2 · 双向审查与回归修复
 
 - [修复] `AgentRunner` 在取消和模型流失败时保留已收到的文本与思考增量，将工具自身的协程超时作为可回灌的工具错误。

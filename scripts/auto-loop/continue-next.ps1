@@ -13,7 +13,7 @@ param(
     [string]$CodexEffort = "",
     [ValidateSet("accept-edits", "auto", "plan")]
     [string]$AgyMode = "accept-edits",
-    [string]$AgyModel = "",
+    [string]$AgyModel = "gemini-4-hydrogen-xhigh",
     [string]$AgyEffort = "",
     [ValidateSet("agent-or-script", "agent-only", "script-only", "none")]
     [string]$CommitPolicy = "agent-or-script",
@@ -65,7 +65,11 @@ if (-not [string]::IsNullOrWhiteSpace($Completed)) { $ArgsList += @("--completed
 if (-not [string]::IsNullOrWhiteSpace($CommitSha)) { $ArgsList += @("--commit-sha", $CommitSha) }
 if (-not [string]::IsNullOrWhiteSpace($CodexModel)) { $ArgsList += @("--codex-model", $CodexModel) }
 if (-not [string]::IsNullOrWhiteSpace($CodexEffort)) { $ArgsList += @("--codex-effort", $CodexEffort) }
-if (-not [string]::IsNullOrWhiteSpace($AgyModel)) { $ArgsList += @("--agy-model", $AgyModel) }
+if (-not [string]::IsNullOrWhiteSpace($AgyModel)) {
+    $ArgsList += @("--agy-model", $AgyModel)
+} elseif ($PSBoundParameters.ContainsKey("AgyModel")) {
+    $ArgsList += @("--agy-model", "default")
+}
 if (-not [string]::IsNullOrWhiteSpace($AgyEffort)) { $ArgsList += @("--agy-effort", $AgyEffort) }
 if ($AutoPush) { $ArgsList += "--auto-push" }
 if ($Wait) { $ArgsList += "--no-detach" }
