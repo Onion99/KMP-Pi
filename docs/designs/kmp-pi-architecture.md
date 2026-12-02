@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-02。阶段 0–1 已完成。阶段 2 已交付 HTTP provider 与工作区 `read`、`write`、`edit`、`bash`、`powershell` 工具，只读辅助工具（`ls`、`find`、`grep`）与 JVM CLI 待实现。阶段 3–6 为后续设计。
+> 2026-12-02。阶段 0–1 已完成。阶段 2 已交付 HTTP provider 与全部工作区工具（`read`、`ls`、`find`、`grep`、`write`、`edit`、`bash`、`powershell`），JVM CLI（`:pi-cli`）待实现。阶段 3–6 为后续设计。
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 
@@ -43,7 +43,7 @@ flowchart TD
 | `:pi-ai` | 协程 Core、序列化 JSON | 消息、事件序列化 |
 | `:pi-agent-core` | `:pi-ai` | 脚本化 provider、内存工具 |
 | `:pi-provider-http` | `:pi-ai`、Ktor Client Core | 协议夹具。`jvmTest` 引入 `:pi-agent-core` 和 CIO 进行回环集成 |
-| `:pi-tools` | `:pi-agent-core` | 公共读取、写入、编辑、diff 与进程工具夹具。`jvmTest` 使用临时工作区验证 `JvmWorkspace` 的只读与禁 shell 约束、路径锁、原子提交、冲突检测，以及 `JvmShellRunner` 的筛选环境、有界输出与进程树回收 |
+| `:pi-tools` | `:pi-agent-core` | 公共读取、列目录、glob 搜索、内容 grep、写入、编辑、diff 与进程工具夹具。`jvmTest` 使用临时工作区验证 `JvmWorkspace` 的只读与禁 shell 约束、`.gitignore` 过滤与真实路径防逃逸、路径锁、原子提交、冲突检测，以及 `JvmShellRunner` 的筛选环境、有界输出与进程树回收 |
 
 | 层 | 责任 |
 | --- | --- |
@@ -69,7 +69,7 @@ flowchart TD
 - 界面消费只读状态和增量事件。JSONL 日志记录已提交的消息、分支和工具意图及结果，界面可从快照恢复。工具重放只读取既有结果。
 - KMP 会话文件使用单独版本序列。Pi JSONL v3 导入与 JSON/RPC 投影固定在协议适配层，兼容范围由上游夹具定义。
 - 阶段 2 的 `OpenAiChatCompletionsProvider` 依据显式停止原因、工具参数和可用的用量构造最终消息；`apiKey` 为 `null` 或空白时不发送 Bearer 凭据。历史投影选取可重放的回复和对应的工具结果。可恢复错误仅在可见增量、工具片段和停止原因出现前重试。阶段 5 在桌面及移动宿主中复用该适配器，宿主按模型能力开放输入与工具并提供凭据。 [阶段 2 HTTP provider](../specs/kmp-pi/02-provider-tools-cli.md#http-provider)
-- 项目信任、工作区路径和工具权限由宿主赋予。`JvmWorkspace` 默认保持只读且禁止进程执行（`allowWrite = false`、`allowShell = false`），在访问文件前校验工作区真实路径；公共 `ReadTool` 执行 UTF-8 解码、范围选择和头部输出预算，公共 `WriteTool`、`EditTool` 与 `EditDiff` 在显式授权后执行唯一匹配校验、BOM/行尾保留、同目录临时文件原子提交、路径锁串行化及提交前 `FILE_CONFLICT` 校验；公共 `ShellTool`（`BashTool` / `PowerShellTool`）与 `JvmShellRunner` 在显式授权后以工作区 `rootPath` 为 `cwd` 运行平台 shell，经 `buildFilteredEnvironment` 剔除 `KMP_PI_*`、常见凭据及注入环境变量，以 `RollingOutputBuffer` 与 `truncateTail` 限制输出并流式上报 `ToolContext.reportProgress`，并在超时或协程取消时回收整棵 `ProcessHandle` 子进程树。项目文档、模型输出和工具结果都作为普通输入处理。 [阶段 2 工作区工具](../specs/kmp-pi/02-provider-tools-cli.md#工具)
+- 项目信任、工作区路径和工具权限由宿主赋予。`JvmWorkspace` 默认保持只读且禁止进程执行（`allowWrite = false`、`allowShell = false`），默认暴露 `read`、`ls`、`find`、`grep`，在访问文件与目录前校验工作区真实路径；公共 `ReadTool` 执行 UTF-8 解码、范围选择和头部输出预算，公共 `LsTool`、`FindTool`、`GrepTool` 与 `GlobMatcher`、`ScopedGitIgnore`、`scanGrepStream` 联合 `JvmWorkspaceSearch` 执行排序列目录、`.gitignore` 感知 glob 查找与流式 UTF-8 正则/字面量 grep（过滤 NUL/非法 UTF-8 二进制文件、支持上下文行与 500 字符行截断、跳过越界与循环链接/junction），公共 `WriteTool`、`EditTool` 与 `EditDiff` 在显式授权后执行唯一匹配校验、BOM/行尾保留、同目录临时文件原子提交、路径锁串行化及提交前 `FILE_CONFLICT` 校验；公共 `ShellTool`（`BashTool` / `PowerShellTool`）与 `JvmShellRunner` 在显式授权后以工作区 `rootPath` 为 `cwd` 运行平台 shell，经 `buildFilteredEnvironment` 剔除 `KMP_PI_*`、常见凭据及注入环境变量，以 `RollingOutputBuffer` 与 `truncateTail` 限制输出并流式上报 `ToolContext.reportProgress`，并在超时或协程取消时回收整棵 `ProcessHandle` 子进程树。项目文档、模型输出和工具结果都作为普通输入处理。 [阶段 2 工作区工具](../specs/kmp-pi/02-provider-tools-cli.md#工具)
 
 ## 平台路线
 

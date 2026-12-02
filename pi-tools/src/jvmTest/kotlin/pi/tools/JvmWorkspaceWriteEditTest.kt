@@ -50,8 +50,8 @@ class JvmWorkspaceWriteEditTest {
 
             val workspace = JvmWorkspace(workspaceDir)
             assertFalse(workspace.allowWrite)
-            assertEquals(listOf("read"), workspace.readOnlyRegistry().definitions.map { it.name })
-            assertEquals(listOf("read"), workspace.registry().definitions.map { it.name })
+            assertEquals(listOf("read", "ls", "find", "grep"), workspace.readOnlyRegistry().definitions.map { it.name })
+            assertEquals(listOf("read", "ls", "find", "grep"), workspace.registry().definitions.map { it.name })
 
             val writeDenied = executeSingleTool(
                 WriteTool(workspace),
@@ -141,7 +141,7 @@ class JvmWorkspaceWriteEditTest {
             val result = run.awaitResult()
 
             assertEquals(RunStopReason.Completed, result.reason)
-            assertEquals(listOf("read", "write", "edit"), requests.first().tools.map { it.name })
+            assertEquals(listOf("read", "ls", "find", "grep", "write", "edit"), requests.first().tools.map { it.name })
 
             val turn2Feedback = requests[2].messages.filterIsInstance<Message.ToolResult>().takeLast(2)
             val editFeedback = turn2Feedback[0]

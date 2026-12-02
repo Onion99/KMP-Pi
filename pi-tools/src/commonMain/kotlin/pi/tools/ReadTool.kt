@@ -5,13 +5,11 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
@@ -92,8 +90,8 @@ class ReadTool(
     override fun validate(arguments: JsonObject): String? {
         validateAllowedParameters(arguments, ALLOWED_PARAMETERS)?.let { return it }
         validatePathArgument(arguments)?.let { return it }
-        validatePositiveInt(arguments, "offset")?.let { return it }
-        validatePositiveInt(arguments, "limit")?.let { return it }
+        validateOptionalInt(arguments, "offset", minValue = 1)?.let { return it }
+        validateOptionalInt(arguments, "limit", minValue = 1)?.let { return it }
         return null
     }
 
@@ -102,8 +100,8 @@ class ReadTool(
         validate(arguments)?.let { return readFailure(ToolErrorCode.INVALID_ARGUMENTS, it) }
 
         val rawPath = (arguments.getValue("path") as JsonPrimitive).content
-        val offset = positiveIntOrNull(arguments, "offset")
-        val limit = positiveIntOrNull(arguments, "limit")
+        val offset = optionalIntOrNull(arguments, "offset")
+        val limit = optionalIntOrNull(arguments, "limit")
         val startLine = (offset ?: 1) - 1
 
         return when (val opened = operations.openRead(rawPath)) {
@@ -409,19 +407,3 @@ private data class SelectedStreamLines(
     val truncation: TruncationResult,
     val firstLineBytes: Long,
 )
-
-private fun validatePositiveInt(arguments: JsonObject, name: String): String? {
-    val element = arguments[name] ?: return null
-    if (element is JsonNull) return null
-    val primitive = element as? JsonPrimitive ?: return "Parameter '$name' must be a positive integer"
-    if (primitive.isString) return "Parameter '$name' must be a positive integer"
-    val value = primitive.intOrNull ?: return "Parameter '$name' must be a positive integer"
-    if (value < 1) return "Parameter '$name' must be >= 1"
-    return null
-}
-
-private fun positiveIntOrNull(arguments: JsonObject, name: String): Int? {
-    val element = arguments[name] ?: return null
-    if (element is JsonNull) return null
-    return (element as JsonPrimitive).intOrNull
-}

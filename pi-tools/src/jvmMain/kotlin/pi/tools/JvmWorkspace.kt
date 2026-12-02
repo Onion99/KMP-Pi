@@ -51,13 +51,14 @@ class JvmWorkspace(
     val allowWrite: Boolean = false,
     val allowShell: Boolean = false,
     val shellConfig: JvmShellConfig = JvmShellConfig(),
-) : WorkspaceReadOperations, WorkspaceWriteOperations, WorkspaceProcessOperations {
+) : WorkspaceReadOperations, WorkspaceSearchOperations, WorkspaceWriteOperations, WorkspaceProcessOperations {
     private val originalRoot: Path = root.toAbsolutePath().normalize()
     val rootPath: Path
 
     private val pathLocksGuard = Any()
     private val pathLocks = HashMap<String, PathMutex>()
     private val shellRunner: JvmShellRunner
+    private val searchRunner: JvmWorkspaceSearch
 
     internal var beforeCommitHook: suspend (Path) -> Unit = {}
 
@@ -66,6 +67,7 @@ class JvmWorkspace(
         require(Files.isDirectory(originalRoot)) { "Workspace root is not a directory: $originalRoot" }
         rootPath = originalRoot.toRealPath()
         shellRunner = JvmShellRunner(rootPath, shellConfig)
+        searchRunner = JvmWorkspaceSearch(this)
     }
 
     fun defaultShellKind(): ShellKind = shellRunner.defaultShellKind()
@@ -73,12 +75,22 @@ class JvmWorkspace(
     fun readOnlyTools(
         maxLines: Int = DEFAULT_MAX_LINES,
         maxBytes: Int = DEFAULT_MAX_BYTES,
-    ): List<AgentTool> = WorkspaceTools.readOnlyTools(this, maxLines = maxLines, maxBytes = maxBytes)
+    ): List<AgentTool> = WorkspaceTools.readOnlyTools(
+        readOperations = this,
+        maxLines = maxLines,
+        maxBytes = maxBytes,
+        searchOperations = this,
+    )
 
     fun readOnlyRegistry(
         maxLines: Int = DEFAULT_MAX_LINES,
         maxBytes: Int = DEFAULT_MAX_BYTES,
-    ): ToolRegistry = WorkspaceTools.readOnlyRegistry(this, maxLines = maxLines, maxBytes = maxBytes)
+    ): ToolRegistry = WorkspaceTools.readOnlyRegistry(
+        readOperations = this,
+        maxLines = maxLines,
+        maxBytes = maxBytes,
+        searchOperations = this,
+    )
 
     fun tools(
         maxLines: Int = DEFAULT_MAX_LINES,
@@ -96,6 +108,7 @@ class JvmWorkspace(
         processOperations = this.takeIf { allowShell },
         shellKind = defaultShellKind(),
         defaultProcessTimeoutSeconds = defaultProcessTimeoutSeconds,
+        searchOperations = this,
     )
 
     fun registry(
@@ -114,10 +127,11 @@ class JvmWorkspace(
         processOperations = this.takeIf { allowShell },
         shellKind = defaultShellKind(),
         defaultProcessTimeoutSeconds = defaultProcessTimeoutSeconds,
+        searchOperations = this,
     )
 
     fun resolveExistingFile(rawPath: String): ResolvedWorkspacePath {
-        val candidate = when (val checked = parseCandidate(rawPath)) {
+        val candidate = when (val checked = parseCandidate(rawPath, allowRoot = false)) {
             is CandidateResolution.Denied -> return checked.denied
             is CandidateResolution.Valid -> checked.candidate
         }
@@ -126,6 +140,71 @@ class JvmWorkspace(
             is ResolvedWorkspacePath.Allowed -> validateReadableRegularFile(walked.path, rawPath)
         }
     }
+
+    internal fun resolveExistingDirectory(rawPath: String): ResolvedWorkspacePath {
+        val candidate = when (val checked = parseCandidate(rawPath, allowRoot = true)) {
+            is CandidateResolution.Denied -> return checked.denied
+            is CandidateResolution.Valid -> checked.candidate
+        }
+        if (candidate == rootPath) {
+            return if (!Files.isReadable(rootPath)) {
+                ResolvedWorkspacePath.Denied(
+                    ToolErrorCode.POLICY_DENIED,
+                    "Permission denied accessing '$rawPath'",
+                    ".",
+                )
+            } else {
+                ResolvedWorkspacePath.Allowed(rootPath, ".")
+            }
+        }
+        return when (val walked = walkExistingSegments(candidate, rawPath, missingLabel = "Directory")) {
+            is ResolvedWorkspacePath.Denied -> walked
+            is ResolvedWorkspacePath.Allowed -> validateReadableDirectory(walked.path, rawPath)
+        }
+    }
+
+    internal fun resolveExistingTarget(rawPath: String): ResolvedWorkspacePath {
+        val candidate = when (val checked = parseCandidate(rawPath, allowRoot = true)) {
+            is CandidateResolution.Denied -> return checked.denied
+            is CandidateResolution.Valid -> checked.candidate
+        }
+        if (candidate == rootPath) {
+            return if (!Files.isReadable(rootPath)) {
+                ResolvedWorkspacePath.Denied(
+                    ToolErrorCode.POLICY_DENIED,
+                    "Permission denied accessing '$rawPath'",
+                    ".",
+                )
+            } else {
+                ResolvedWorkspacePath.Allowed(rootPath, ".")
+            }
+        }
+        return when (val walked = walkExistingSegments(candidate, rawPath, missingLabel = "Path")) {
+            is ResolvedWorkspacePath.Denied -> walked
+            is ResolvedWorkspacePath.Allowed -> {
+                val real = walked.path
+                val display = walked.displayPath
+                when {
+                    Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS) -> validateReadableDirectory(real, rawPath)
+                    Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS) -> validateReadableRegularFile(real, rawPath)
+                    else -> ResolvedWorkspacePath.Denied(
+                        ToolErrorCode.POLICY_DENIED,
+                        "Path '$rawPath' is not a regular file or directory",
+                        display,
+                    )
+                }
+            }
+        }
+    }
+
+    override suspend fun listDirectory(path: String, limit: Int): ListDirectoryResult =
+        searchRunner.listDirectory(path, limit)
+
+    override suspend fun findFiles(path: String, pattern: String, limit: Int): FindFilesResult =
+        searchRunner.findFiles(path, pattern, limit)
+
+    override suspend fun grepFiles(query: GrepQuery): GrepResult =
+        searchRunner.grepFiles(query)
 
     override suspend fun openRead(path: String): OpenReadResult {
         var openedStream: ByteReadStream? = null
@@ -500,7 +579,7 @@ class JvmWorkspace(
         )
     }
 
-    private fun parseCandidate(rawPath: String): CandidateResolution {
+    private fun parseCandidate(rawPath: String, allowRoot: Boolean = false): CandidateResolution {
         if (rawPath.isBlank() || rawPath.indexOf('\u0000') >= 0) {
             return CandidateResolution.Denied(
                 ResolvedWorkspacePath.Denied(
@@ -528,7 +607,7 @@ class JvmWorkspace(
                 ),
             )
 
-        if (candidate == rootPath) {
+        if (!allowRoot && candidate == rootPath) {
             return CandidateResolution.Denied(
                 ResolvedWorkspacePath.Denied(
                     ToolErrorCode.EXECUTION_FAILED,
@@ -557,7 +636,11 @@ class JvmWorkspace(
         return if (normalized.startsWith(rootPath)) normalized else null
     }
 
-    private fun walkExistingSegments(candidate: Path, rawPath: String): ResolvedWorkspacePath {
+    private fun walkExistingSegments(
+        candidate: Path,
+        rawPath: String,
+        missingLabel: String = "File",
+    ): ResolvedWorkspacePath {
         val relative = rootPath.relativize(candidate)
         val displayCandidate = toDisplayPath(candidate)
         var current = rootPath
@@ -567,7 +650,7 @@ class JvmWorkspace(
             if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
                 return ResolvedWorkspacePath.Denied(
                     ToolErrorCode.NOT_FOUND,
-                    "File not found: $rawPath",
+                    "$missingLabel not found: $rawPath",
                     displayCandidate,
                 )
             }
@@ -744,7 +827,7 @@ class JvmWorkspace(
         return SegmentResolution.Verified(real)
     }
 
-    private fun classifyBrokenSymlink(
+    internal fun classifyBrokenSymlink(
         link: Path,
         rawPath: String,
         displayCandidate: String,
@@ -779,6 +862,25 @@ class JvmWorkspace(
                 displayCandidate,
             )
         }
+    }
+
+    private fun validateReadableDirectory(realTarget: Path, rawPath: String): ResolvedWorkspacePath {
+        val display = toDisplayPath(realTarget)
+        if (!Files.isDirectory(realTarget, LinkOption.NOFOLLOW_LINKS)) {
+            return ResolvedWorkspacePath.Denied(
+                ToolErrorCode.EXECUTION_FAILED,
+                "Path '$rawPath' is not a directory",
+                display,
+            )
+        }
+        if (!Files.isReadable(realTarget)) {
+            return ResolvedWorkspacePath.Denied(
+                ToolErrorCode.POLICY_DENIED,
+                "Permission denied accessing '$rawPath'",
+                display,
+            )
+        }
+        return ResolvedWorkspacePath.Allowed(realTarget, display)
     }
 
     private fun validateReadableRegularFile(realTarget: Path, rawPath: String): ResolvedWorkspacePath {
@@ -1030,9 +1132,14 @@ class JvmWorkspace(
     private fun isWindowsHost(): Boolean =
         System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT).contains("win")
 
-    private fun toDisplayPath(path: Path): String {
+    internal fun toDisplayPath(path: Path): String {
         val relative = rootPath.relativize(path).joinToString("/")
         return relative.ifEmpty { "." }
+    }
+
+    internal fun openRawChannel(realTarget: Path): ByteReadStream {
+        val channel = FileChannel.open(realTarget, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+        return ChannelByteReadStream(channel)
     }
 
     private class PathMutex {

@@ -4,17 +4,51 @@ import pi.agent.core.AgentTool
 import pi.agent.core.ToolRegistry
 
 object WorkspaceTools {
+    fun searchTools(
+        searchOperations: WorkspaceSearchOperations,
+        maxLines: Int = DEFAULT_MAX_LINES,
+        maxBytes: Int = DEFAULT_MAX_BYTES,
+        defaultLsLimit: Int = DEFAULT_LS_LIMIT,
+        defaultFindLimit: Int = DEFAULT_FIND_LIMIT,
+        defaultGrepLimit: Int = DEFAULT_GREP_LIMIT,
+        maxGrepLineChars: Int = MAX_GREP_LINE_CHARS,
+    ): List<AgentTool> = listOf(
+        LsTool(searchOperations, defaultLimit = defaultLsLimit, maxLines = maxLines, maxBytes = maxBytes),
+        FindTool(searchOperations, defaultLimit = defaultFindLimit, maxLines = maxLines, maxBytes = maxBytes),
+        GrepTool(
+            operations = searchOperations,
+            defaultLimit = defaultGrepLimit,
+            maxLines = maxLines,
+            maxBytes = maxBytes,
+            maxLineChars = maxGrepLineChars,
+        ),
+    )
+
     fun readOnlyTools(
         readOperations: WorkspaceReadOperations,
         maxLines: Int = DEFAULT_MAX_LINES,
         maxBytes: Int = DEFAULT_MAX_BYTES,
-    ): List<AgentTool> = listOf(ReadTool(readOperations, maxLines = maxLines, maxBytes = maxBytes))
+        searchOperations: WorkspaceSearchOperations? = null,
+    ): List<AgentTool> = buildList {
+        add(ReadTool(readOperations, maxLines = maxLines, maxBytes = maxBytes))
+        if (searchOperations != null) {
+            addAll(searchTools(searchOperations, maxLines = maxLines, maxBytes = maxBytes))
+        }
+    }
 
     fun readOnlyRegistry(
         readOperations: WorkspaceReadOperations,
         maxLines: Int = DEFAULT_MAX_LINES,
         maxBytes: Int = DEFAULT_MAX_BYTES,
-    ): ToolRegistry = ToolRegistry(readOnlyTools(readOperations, maxLines = maxLines, maxBytes = maxBytes))
+        searchOperations: WorkspaceSearchOperations? = null,
+    ): ToolRegistry = ToolRegistry(
+        readOnlyTools(
+            readOperations = readOperations,
+            maxLines = maxLines,
+            maxBytes = maxBytes,
+            searchOperations = searchOperations,
+        ),
+    )
 
     fun writeTools(
         writeOperations: WorkspaceWriteOperations,
@@ -56,8 +90,16 @@ object WorkspaceTools {
         processOperations: WorkspaceProcessOperations? = null,
         shellKind: ShellKind = ShellKind.BASH,
         defaultProcessTimeoutSeconds: Double? = null,
+        searchOperations: WorkspaceSearchOperations? = null,
     ): List<AgentTool> = buildList {
-        addAll(readOnlyTools(readOperations, maxLines = maxLines, maxBytes = maxBytes))
+        addAll(
+            readOnlyTools(
+                readOperations = readOperations,
+                maxLines = maxLines,
+                maxBytes = maxBytes,
+                searchOperations = searchOperations,
+            ),
+        )
         if (writeOperations != null) {
             addAll(writeTools(writeOperations, diffContextLines = diffContextLines, maxDiffBytes = maxDiffBytes))
         }
@@ -84,6 +126,7 @@ object WorkspaceTools {
         processOperations: WorkspaceProcessOperations? = null,
         shellKind: ShellKind = ShellKind.BASH,
         defaultProcessTimeoutSeconds: Double? = null,
+        searchOperations: WorkspaceSearchOperations? = null,
     ): ToolRegistry = ToolRegistry(
         tools(
             readOperations = readOperations,
@@ -95,6 +138,7 @@ object WorkspaceTools {
             processOperations = processOperations,
             shellKind = shellKind,
             defaultProcessTimeoutSeconds = defaultProcessTimeoutSeconds,
+            searchOperations = searchOperations,
         ),
     )
 }

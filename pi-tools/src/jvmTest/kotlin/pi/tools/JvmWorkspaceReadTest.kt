@@ -92,7 +92,7 @@ class JvmWorkspaceReadTest {
 
             assertEquals(RunStopReason.Completed, result.reason)
             assertEquals(3, requests.size)
-            assertEquals(listOf("read"), requests.first().tools.map { it.name })
+            assertEquals(listOf("read", "ls", "find", "grep"), requests.first().tools.map { it.name })
 
             val firstFeedback = requests[1].messages.filterIsInstance<Message.ToolResult>().single()
             assertEquals("read-1", firstFeedback.toolCallId)

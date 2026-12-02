@@ -45,8 +45,8 @@ class JvmShellRunnerTest {
             val workspace = JvmWorkspace(workspaceDir)
 
             assertFalse(workspace.allowShell)
-            assertEquals(listOf("read"), workspace.tools().map { it.definition.name })
-            assertEquals(listOf("read"), workspace.registry().definitions.map { it.name })
+            assertEquals(listOf("read", "ls", "find", "grep"), workspace.tools().map { it.definition.name })
+            assertEquals(listOf("read", "ls", "find", "grep"), workspace.registry().definitions.map { it.name })
 
             val bashDenied = executeSingleTool(
                 BashTool(workspace),
@@ -152,7 +152,7 @@ class JvmShellRunnerTest {
             val workspace = JvmWorkspace(workspaceDir, allowWrite = true, allowShell = true, shellConfig = config)
             val defaultShell = workspace.defaultShellKind()
             assertEquals(
-                listOf("read", "write", "edit", defaultShell.toolName),
+                listOf("read", "ls", "find", "grep", "write", "edit", defaultShell.toolName),
                 workspace.tools().map { it.definition.name },
             )
 
