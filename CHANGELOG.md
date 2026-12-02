@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 阶段 2 · 只读 read 工作区工具
+
+- [新增] 注册 `:pi-tools`，在 `commonMain` 实现 `ToolErrorCode`、`ReadToolDetails`、`TruncationResult` / `truncateHead`、`WorkspaceReadOperations`、`ReadTool`（含流式 `Utf8ChunkDecoder` 与 `2000` 行 / `50.0KB` 预算控制）以及默认只读注册入口 `WorkspaceTools`。
+- [新增] 在 `:pi-tools` `jvmMain` 实现 `JvmWorkspace`，对工作区相对/绝对路径、父路径、符号链接、Windows NTFS junction 与跨卷/盘符相对路径进行规范真实路径校验并按块流式读取。
+- [新增] 补充 `ReadToolTest`（6 项）与 `JvmWorkspaceReadTest`（3 项），覆盖跨块 UTF-8、预算截断、取消收尾、临时工作区多轮 `AgentRunner` 回灌、越界/跨卷拦截、符号链接及 Windows junction。
+- [文档] 同步更新 [架构蓝图](docs/designs/kmp-pi-architecture.md)、[阶段总览](docs/specs/kmp-pi/README.md) 与 [阶段 2 实施](docs/specs/kmp-pi/02-provider-tools-cli.md)。
+
 ## [2026-12-02] - 阶段 2 · OpenAI Chat Completions HTTP provider
 
 - [新增] 注册 `:pi-provider-http`，实现 `OpenAiChatModel` 和 `OpenAiChatCompletionsProvider`，支持 SSE 文本与思考增量、函数调用、用量尾帧、脱敏错误和可配置重试。

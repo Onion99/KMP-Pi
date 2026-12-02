@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-02。阶段 0–1 已完成。阶段 2 已交付 HTTP provider，工作区工具与 JVM CLI 待实现。阶段 3–6 为后续设计。
+> 2026-12-02。阶段 0–1 已完成。阶段 2 已交付 HTTP provider 与只读 `read` 工作区工具，写入/进程工具与 JVM CLI 待实现。阶段 3–6 为后续设计。
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 

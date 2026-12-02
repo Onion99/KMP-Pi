@@ -14,14 +14,14 @@
 
 ## 工具
 
-新增 `:pi-tools`，以阶段 1 的 `AgentTool` 接口提供 `read`、`edit`、`write`。读能力可补充 `ls`、`find`、`grep`。JVM 适配器操作验证过的工作区根路径。工具注册表一次生成模型可见 schema 和执行映射。
+已注册 `:pi-tools`（编译依赖 `:pi-agent-core`）并交付只读 `read` 工具切片；`edit`、`write`、只读辅助工具（`ls`、`find`、`grep`）与平台进程工具待后续切片补充。`commonMain` 定义 `ToolErrorCode`、`TruncationResult` / `truncateHead`、`WorkspaceReadOperations`、`ReadTool` 与 `WorkspaceTools.readOnlyRegistry`；`jvmMain` 的 `JvmWorkspace` 操作规范化后的工作区真实根路径 `rootPath`，并通过 `ToolRegistry` 一次生成模型可见 schema 与执行映射。
 
 | 边界 | 实施 |
 | --- | --- |
-| 工作区 | 读取和写入统一解析实际路径，核对父路径、符号链接、Windows junction 和跨卷路径。默认暴露只读工具。 |
-| 修改 | `edit` 要求唯一且可验证的旧文本匹配。写入前验证目标及原内容，使用同目录临时文件提交，路径锁串行化同一文件的修改。写入权限由宿主显式授予。 |
-| 进程 | 启用后，Unix 使用配置的 `bash`，Windows 通过独立的 `powershell` 工具或配置的 Git Bash。进程使用工作区 cwd、筛选后的环境和有限输出，超时或取消时回收子进程。OS 级隔离由部署环境提供。 |
-| 结果 | 文本输出带行数和字节预算，截断时附带定位信息，结构化详情区分未找到、参数错误、策略拒绝、文件冲突和工具失败。 |
+| 工作区 | `JvmWorkspace` 读取时先做词法与盘符/根检查，再沿父路径逐段解析真实路径，核对符号链接、Windows NTFS junction（含悬空 link/junction）与跨卷/盘符相对路径。`WorkspaceTools.readOnlyTools` / `JvmWorkspace.readOnlyRegistry()` 默认仅暴露只读 `read` 工具。 |
+| 修改 | 待实现：`edit` 要求唯一且可验证的旧文本匹配。写入前验证目标及原内容，使用同目录临时文件提交，路径锁串行化同一文件的修改。写入权限由宿主显式授予。 |
+| 进程 | 待实现：启用后，Unix 使用配置的 `bash`，Windows 通过独立的 `powershell` 工具或配置的 Git Bash。进程使用工作区 cwd、筛选后的环境和有限输出，超时或取消时回收子进程。OS 级隔离由部署环境提供。 |
+| 结果 | `ReadTool` 按 `2000` 行与 `50.0KB`（`51200` 字节）双预算流式读取 UTF-8 文本，截断或 `limit` 未读完时附带 `offset=` 续读提示（首行超限返回单行超限提示），`ReadToolDetails` 携带截断信息或 `ToolErrorCode` 区分 `not_found`、`invalid_arguments`、`policy_denied`、`file_conflict` 与 `execution_failed`。 |
 
 ## CLI
 
@@ -45,6 +45,18 @@
 - 回环 SSE 覆盖跨 HTTP 块的 Unicode、多行数据、用量尾帧和可接受的 EOF。`AgentRunner` 按索引执行两个合成工具调用，在下一次请求验证原 ID、参数与结果。
 - 协议和传输测试覆盖缺失终止、残帧、无效 UTF-8、错误参数、长度停止、连接提前关闭及超时。取消和下游异常会结束当前收集。
 - 用合成凭据验证鉴权、上下文超限、配额与节流的脱敏错误。重试测试覆盖输出前恢复、输出后终止及 `Retry-After` 上限。
+
+### 只读 read 工具切片
+
+2026-12-02 在 Windows JDK 17 执行以下命令。四个模块共 40 项 JVM 测试通过（其中 `:pi-tools` 9 项，6 项 `commonTest`、3 项 `jvmTest`），干净构建通过，项目清单包含 `:pi-tools`。
+
+```powershell
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest
+.\gradlew.bat --offline clean build projects
+```
+
+- `commonTest` 验证 `truncateHead` 行/字节预算、参数校验、`Utf8ChunkDecoder` 跨块多字节 UTF-8 与截断异常、空文件/单行超限/`offset`+`limit` 提示、协程取消时流关闭，以及 `AgentRunner` 工具结果与 `ReadToolDetails` 回灌。
+- `jvmTest` 在临时工作区验证多轮 `read` 工具回灌、`2100` 行与超 `50.0KB` 截断、相对/绝对越界、跨卷及盘符相对路径拦截、符号链接（含越界目录/悬空链接）与 Windows NTFS junction（含越界/内部/悬空 junction）的真实路径约束。
 
 ### 阶段整体验收
 
