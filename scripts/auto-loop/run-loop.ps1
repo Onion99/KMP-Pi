@@ -35,6 +35,7 @@ param(
 
     [int]$CooldownSeconds = 3,
     [int]$TimeoutSeconds = 1800,
+    [int]$HeartbeatSeconds = 30,
     [int]$MaxFailures = 3,
     [int]$MaxNoOp = 2,
 
@@ -73,6 +74,7 @@ Options:
   -AutoPush                       Push commits after each successful iteration
   -CooldownSeconds <N>            Pause between iterations (default: 3)
   -TimeoutSeconds <N>             Per-iteration CLI timeout in seconds (default: 1800)
+  -HeartbeatSeconds <N>           Emit idle progress heartbeat every N seconds, 0 disables (default: 30)
   -StreamOutput                   Echo raw stdout/stderr lines live
   -DryRun                         Render prompt and preview exact CLI command without executing
   -ResetState                     Clear .auto-loop state, handoff, and STOP sentinel before starting
@@ -94,6 +96,7 @@ if (-not $PythonCmd) {
 
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
+$env:PYTHONUNBUFFERED = "1"
 try {
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 } catch {
@@ -114,6 +117,7 @@ $ArgsList = @(
     "--verify-cmd", $VerifyCmd,
     "--cooldown-seconds", "$CooldownSeconds",
     "--timeout-seconds", "$TimeoutSeconds",
+    "--heartbeat-seconds", "$HeartbeatSeconds",
     "--max-failures", "$MaxFailures",
     "--max-no-op", "$MaxNoOp"
 )

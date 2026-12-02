@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -136,13 +138,117 @@ class LoopEngineTests(unittest.TestCase):
             try:
                 parser = loop_engine.build_arg_parser()
                 args = parser.parse_args(["continue-next", "--repo-root", tmp, "--dry-run"])
-                code = loop_engine.continue_next_command(args)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = loop_engine.continue_next_command(args)
                 self.assertEqual(code, 0)
+                self.assertIn("outer loop will start", buf.getvalue())
             finally:
                 if old is None:
                     os.environ.pop("AUTO_LOOP_MANAGED", None)
                 else:
                     os.environ["AUTO_LOOP_MANAGED"] = old
+
+    def test_format_codex_progress_line(self) -> None:
+        self.assertEqual(
+            loop_engine.format_codex_progress_line('{"type":"thread.started","thread_id":"thr_1"}'),
+            "[codex] thread started (thr_1)",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line('{"type":"turn.started"}'),
+            "[codex] turn started",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line(
+                '{"type":"item.started","item":{"type":"command_execution","command":"echo hi"}}'
+            ),
+            "[codex] running: echo hi",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line(
+                '{"type":"item.completed","item":{"type":"command_execution","command":"echo hi","exit_code":0}}'
+            ),
+            "[codex] command finished (exit=0)",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line(
+                '{"type":"item.completed","item":{"type":"command_execution","command":"false","exit_code":1}}'
+            ),
+            "[codex] command failed (exit=1): false",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line(
+                '{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"a.kt"}]}}'
+            ),
+            "[codex] file changes applied (1)",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line(
+                '{"type":"item.completed","item":{"type":"agent_message","text":"line1\\nline2"}}'
+            ),
+            "[codex] message: line1 line2",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line(
+                '{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":3}}'
+            ),
+            "[codex] turn completed (input_tokens=12, output_tokens=3)",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line('{"type":"error","message":"boom"}'),
+            "[codex] error: boom",
+        )
+        self.assertEqual(
+            loop_engine.format_codex_progress_line("plain warning"),
+            "[codex] plain warning",
+        )
+
+    def test_run_subprocess_with_logs_emits_progress_and_heartbeat(self) -> None:
+        script = (
+            "import sys, time\n"
+            "prompt = sys.stdin.read()\n"
+            "print('{\"type\":\"thread.started\",\"thread_id\":\"thr_hb\"}', flush=True)\n"
+            "print('{\"type\":\"turn.started\"}', flush=True)\n"
+            "time.sleep(0.35)\n"
+            "print('{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok:' + prompt + '\"}}', flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stdout_log = root / "out.log"
+            stderr_log = root / "err.log"
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                code, out, err, timed_out = loop_engine.run_subprocess_with_logs(
+                    cmd=[sys.executable, "-c", script],
+                    cwd=root,
+                    env=os.environ.copy(),
+                    stdout_path=stdout_log,
+                    stderr_path=stderr_log,
+                    stdin_text="hi",
+                    timeout_seconds=10,
+                    echo_stdout=False,
+                    echo_stderr=False,
+                    stdout_formatter=loop_engine.format_codex_progress_line,
+                    heartbeat_seconds=0.1,
+                    heartbeat_label="codex",
+                )
+            self.assertEqual(code, 0)
+            self.assertFalse(timed_out)
+            self.assertEqual(err, "")
+            self.assertIn("thr_hb", out)
+            emitted = captured.getvalue()
+            self.assertIn("[codex] thread started (thr_hb)", emitted)
+            self.assertIn("[codex] turn started", emitted)
+            self.assertIn("[auto-loop] [codex] still running...", emitted)
+            self.assertIn("[codex] message: ok:hi", emitted)
+            self.assertTrue(stdout_log.exists())
+
+    def test_heartbeat_arg_default_and_override(self) -> None:
+        parser = loop_engine.build_arg_parser()
+        default_args = parser.parse_args(["run"])
+        self.assertEqual(default_args.heartbeat_seconds, 30)
+        custom_args = parser.parse_args(["run", "--heartbeat-seconds", "0"])
+        self.assertEqual(custom_args.heartbeat_seconds, 0)
 
 
 if __name__ == "__main__":

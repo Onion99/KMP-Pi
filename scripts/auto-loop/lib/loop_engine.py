@@ -16,7 +16,27 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+_OUTPUT_LOCK = threading.Lock()
+
+
+def _configure_stdio() -> None:
+    """Force UTF-8 line-buffered stdout/stderr even when attached to non-TTY pipes."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+            except (OSError, ValueError):
+                pass
+
+
+def _emit(message: str = "") -> None:
+    """Thread-safe, immediately flushed stdout print helper."""
+    with _OUTPUT_LOCK:
+        sys.stdout.write(f"{message}\n")
+        sys.stdout.flush()
 
 DEFAULT_GOAL = (
     "继续迭代和完善KMP Pi Agent实现,同时双向Review和同步修改 "
@@ -66,6 +86,7 @@ class LoopConfig:
     reset_state: bool
     stream_output: bool
     start_iteration: int | None
+    heartbeat_seconds: int = 30
 
 
 @dataclass
@@ -396,15 +417,91 @@ def build_agy_command(
     return cmd, mode_used
 
 
-def _stream_pipe(pipe: Any, sink_lines: list[str], log_file: Any, echo_prefix: str | None) -> None:
+def _truncate_inline(text: str, max_len: int = 120) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 3] + "..."
+
+
+def format_codex_progress_line(raw_line: str) -> str | None:
+    """Convert a codex --json JSONL line into a concise human-readable progress line."""
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    if not stripped.startswith("{"):
+        return f"[codex] {_truncate_inline(stripped, 200)}"
+    try:
+        event = json.loads(stripped)
+    except json.JSONDecodeError:
+        return f"[codex] {_truncate_inline(stripped, 200)}"
+    if not isinstance(event, dict):
+        return None
+
+    event_type = event.get("type")
+    if event_type == "thread.started":
+        tid = event.get("thread_id") or "unknown"
+        return f"[codex] thread started ({tid})"
+    if event_type == "turn.started":
+        return "[codex] turn started"
+    if event_type == "turn.completed":
+        usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+        in_tok = usage.get("input_tokens")
+        out_tok = usage.get("output_tokens")
+        if in_tok is not None or out_tok is not None:
+            return f"[codex] turn completed (input_tokens={in_tok}, output_tokens={out_tok})"
+        return "[codex] turn completed"
+    if event_type in ("error", "turn.failed"):
+        err_obj = event.get("error") if isinstance(event.get("error"), dict) else {}
+        msg = event.get("message") or err_obj.get("message") or stripped
+        return f"[codex] error: {_truncate_inline(str(msg), 200)}"
+    if event_type in ("item.started", "item.completed"):
+        item = event.get("item")
+        if not isinstance(item, dict):
+            return None
+        item_type = item.get("type")
+        if event_type == "item.started":
+            if item_type == "command_execution":
+                cmd = _truncate_inline(str(item.get("command") or ""), 120)
+                return f"[codex] running: {cmd}"
+            if item_type == "mcp_tool_call":
+                server = item.get("server") or "mcp"
+                tool = item.get("tool") or "call"
+                return f"[codex] mcp: {server}.{tool}"
+            return None
+        if item_type == "command_execution":
+            exit_code = item.get("exit_code")
+            if exit_code is not None and exit_code != 0:
+                cmd = _truncate_inline(str(item.get("command") or ""), 80)
+                return f"[codex] command failed (exit={exit_code}): {cmd}"
+            return f"[codex] command finished (exit={exit_code})"
+        if item_type == "file_change":
+            changes = item.get("changes")
+            count = len(changes) if isinstance(changes, list) else 0
+            return f"[codex] file changes applied ({count})"
+        if item_type == "agent_message":
+            text = str(item.get("text") or "")
+            if text.strip():
+                return f"[codex] message: {_truncate_inline(text, 140)}"
+            return None
+        if item_type == "reasoning":
+            return "[codex] reasoning step completed"
+    return None
+
+
+def _stream_pipe(
+    pipe: Any,
+    sink_lines: list[str],
+    log_file: Any,
+    on_line: Callable[[str], None] | None = None,
+) -> None:
     try:
         for line in iter(pipe.readline, ""):
             sink_lines.append(line)
             log_file.write(line)
             log_file.flush()
-            if echo_prefix is not None:
-                sys.stdout.write(f"{echo_prefix}{line}")
-                sys.stdout.flush()
+            if on_line is not None:
+                on_line(line)
     finally:
         pipe.close()
 
@@ -419,11 +516,63 @@ def run_subprocess_with_logs(
     timeout_seconds: int = 0,
     echo_stdout: bool = False,
     echo_stderr: bool = False,
+    stdout_formatter: Callable[[str], str | None] | None = None,
+    stderr_formatter: Callable[[str], str | None] | None = None,
+    heartbeat_seconds: float = 0.0,
+    heartbeat_label: str = "cli",
 ) -> tuple[int, str, str, bool]:
     """Run subprocess while capturing UTF-8 stdout/stderr logs and enforcing optional timeout."""
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
     timed_out = False
+    state_lock = threading.Lock()
+    start_ts = time.monotonic()
+    last_activity = [start_ts]
+    line_counts = [0, 0]
+    stop_heartbeat = threading.Event()
+
+    def _handle_stdout(line: str) -> None:
+        with state_lock:
+            line_counts[0] += 1
+        if echo_stdout:
+            with state_lock:
+                last_activity[0] = time.monotonic()
+            _emit(f"[stdout] {line.rstrip(chr(13) + chr(10))}")
+        elif stdout_formatter is not None:
+            formatted = stdout_formatter(line)
+            if formatted:
+                with state_lock:
+                    last_activity[0] = time.monotonic()
+                _emit(formatted)
+
+    def _handle_stderr(line: str) -> None:
+        with state_lock:
+            line_counts[1] += 1
+        if echo_stderr:
+            with state_lock:
+                last_activity[0] = time.monotonic()
+            _emit(f"[stderr] {line.rstrip(chr(13) + chr(10))}")
+        elif stderr_formatter is not None:
+            formatted = stderr_formatter(line)
+            if formatted:
+                with state_lock:
+                    last_activity[0] = time.monotonic()
+                _emit(formatted)
+
+    def _heartbeat_loop() -> None:
+        wait_step = min(1.0, heartbeat_seconds)
+        while not stop_heartbeat.wait(wait_step):
+            now = time.monotonic()
+            with state_lock:
+                if now - last_activity[0] < heartbeat_seconds:
+                    continue
+                last_activity[0] = now
+                out_cnt, err_cnt = line_counts[0], line_counts[1]
+            elapsed = int(now - start_ts)
+            _emit(
+                f"[auto-loop] [{heartbeat_label}] still running... "
+                f"elapsed={elapsed}s, stdout_lines={out_cnt}, stderr_lines={err_cnt}"
+            )
 
     with (
         stdout_path.open("w", encoding="utf-8") as out_f,
@@ -443,23 +592,33 @@ def run_subprocess_with_logs(
 
         out_thread = threading.Thread(
             target=_stream_pipe,
-            args=(proc.stdout, stdout_lines, out_f, "[stdout] " if echo_stdout else None),
+            args=(proc.stdout, stdout_lines, out_f, _handle_stdout),
             daemon=True,
         )
         err_thread = threading.Thread(
             target=_stream_pipe,
-            args=(proc.stderr, stderr_lines, err_f, "[stderr] " if echo_stderr else None),
+            args=(proc.stderr, stderr_lines, err_f, _handle_stderr),
             daemon=True,
         )
         out_thread.start()
         err_thread.start()
 
+        hb_thread: threading.Thread | None = None
+        if heartbeat_seconds > 0:
+            hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+            hb_thread.start()
+
         if stdin_text is not None and proc.stdin is not None:
             try:
                 proc.stdin.write(stdin_text)
                 proc.stdin.flush()
+            except BrokenPipeError:
+                pass
             finally:
-                proc.stdin.close()
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
 
         effective_timeout = timeout_seconds if timeout_seconds > 0 else None
         try:
@@ -472,7 +631,11 @@ def run_subprocess_with_logs(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+        finally:
+            stop_heartbeat.set()
 
+        if hb_thread is not None:
+            hb_thread.join(timeout=2)
         out_thread.join(timeout=5)
         err_thread.join(timeout=5)
 
@@ -568,6 +731,7 @@ def invoke_iteration_cli(
     env["AUTO_LOOP_ITERATION"] = str(iteration)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
 
     stdout_path = iter_dir / f"iter-{iteration:03d}.stdout.log"
     stderr_path = iter_dir / f"iter-{iteration:03d}.stderr.log"
@@ -577,6 +741,7 @@ def invoke_iteration_cli(
         codex_bin = resolve_cli_binary("codex", config.codex_bin)
         last_msg_path = iter_dir / f"iter-{iteration:03d}.last-message.md"
         cmd = build_codex_command(codex_bin, config, last_msg_path)
+        _emit(f"[auto-loop] Logs: stdout={stdout_path}, stderr={stderr_path}")
         code, stdout_text, stderr_text, timed_out = run_subprocess_with_logs(
             cmd=cmd,
             cwd=config.repo_root,
@@ -587,6 +752,14 @@ def invoke_iteration_cli(
             timeout_seconds=config.timeout_seconds,
             echo_stdout=config.stream_output,
             echo_stderr=config.stream_output,
+            stdout_formatter=None if config.stream_output else format_codex_progress_line,
+            stderr_formatter=(
+                None
+                if config.stream_output
+                else (lambda ln: f"[codex stderr] {_truncate_inline(ln, 200)}" if ln.strip() else None)
+            ),
+            heartbeat_seconds=float(max(0, config.heartbeat_seconds)),
+            heartbeat_label="codex",
         )
         duration = round(time.monotonic() - start, 2)
         thread_id, parsed_msg, usage = parse_codex_events(stdout_text)
@@ -610,6 +783,7 @@ def invoke_iteration_cli(
         agy_bin = resolve_cli_binary("agy", config.agy_bin)
         cmd, _ = build_agy_command(agy_bin, config, prompt_text, prompt_file)
         agy_timeout = config.timeout_seconds + 30 if config.timeout_seconds > 0 else 0
+        _emit(f"[auto-loop] Logs: stdout={stdout_path}, stderr={stderr_path}")
         code, stdout_text, stderr_text, timed_out = run_subprocess_with_logs(
             cmd=cmd,
             cwd=config.repo_root,
@@ -620,6 +794,13 @@ def invoke_iteration_cli(
             timeout_seconds=agy_timeout,
             echo_stdout=False,
             echo_stderr=config.stream_output,
+            stderr_formatter=(
+                None
+                if config.stream_output
+                else (lambda ln: f"[agy stderr] {_truncate_inline(ln, 200)}" if ln.strip() else None)
+            ),
+            heartbeat_seconds=float(max(0, config.heartbeat_seconds)),
+            heartbeat_label="agy",
         )
         elapsed = round(time.monotonic() - start, 2)
         conv_id, response_text, usage, agy_duration, parse_err = parse_agy_json(stdout_text)
@@ -783,15 +964,15 @@ def print_dry_run_preview(
     prompt_text: str,
     iter_dir: Path,
 ) -> None:
-    print(f"\n=== DRY RUN: Iteration {iteration:03d} (cli={cli_name}) ===")
+    _emit(f"\n=== DRY RUN: Iteration {iteration:03d} (cli={cli_name}) ===")
     if cli_name == "codex":
         try:
             codex_bin = resolve_cli_binary("codex", config.codex_bin)
         except FileNotFoundError as exc:
             codex_bin = f"<MISSING: {exc}>"
         cmd = build_codex_command(codex_bin, config, iter_dir / f"iter-{iteration:03d}.last-message.md")
-        print(f"Command : {' '.join(cmd)}")
-        print("Stdin   : <rendered prompt file>")
+        _emit(f"Command : {' '.join(cmd)}")
+        _emit("Stdin   : <rendered prompt file>")
     else:
         try:
             agy_bin = resolve_cli_binary("agy", config.agy_bin)
@@ -799,8 +980,8 @@ def print_dry_run_preview(
             agy_bin = f"<MISSING: {exc}>"
         cmd, mode_used = build_agy_command(agy_bin, config, prompt_text, prompt_file)
         preview_cmd = [*cmd[:-1], f"-p=<{mode_used}: {len(prompt_text)} chars>"]
-        print(f"Command : {' '.join(preview_cmd)}")
-    print(f"Prompt  : {prompt_file} ({len(prompt_text)} chars)")
+        _emit(f"Command : {' '.join(preview_cmd)}")
+    _emit(f"Prompt  : {prompt_file} ({len(prompt_text)} chars)")
 
 
 def run_loop(config: LoopConfig) -> int:
@@ -837,7 +1018,7 @@ def run_loop(config: LoopConfig) -> int:
 
         while config.max_iterations == 0 or executed < config.max_iterations:
             if stop_file.exists():
-                print(f"[auto-loop] Stop sentinel detected ({stop_file}); exiting cleanly.")
+                _emit(f"[auto-loop] Stop sentinel detected ({stop_file}); exiting cleanly.")
                 return 0
 
             iteration = start_iter + executed
@@ -864,7 +1045,7 @@ def run_loop(config: LoopConfig) -> int:
                 continue
 
             head_before = git_head_sha(config.repo_root)
-            print(
+            _emit(
                 f"\n[auto-loop] Starting iteration {iteration:03d} "
                 f"(cli={cli_name}, mode={choose_template_mode(config, iteration)}, head={head_before})"
             )
@@ -942,7 +1123,7 @@ def run_loop(config: LoopConfig) -> int:
             state["history"] = history[-30:]
             _write_json(state_file, state)
 
-            print(
+            _emit(
                 f"[auto-loop] Finished iteration {iteration:03d}: exit={invocation.exit_code}, "
                 f"status={(parsed_result or {}).get('status', 'unknown')}, "
                 f"commit={commit_info.get('commit_sha') or 'none'}"
@@ -953,26 +1134,26 @@ def run_loop(config: LoopConfig) -> int:
             no_op = not commit_info["agent_committed"] and not commit_info["script_committed"]
 
             if status == "done":
-                print("[auto-loop] Agent reported status=done; stopping loop cleanly.")
+                _emit("[auto-loop] Agent reported status=done; stopping loop cleanly.")
                 return 0
             if status == "blocked":
-                print("[auto-loop] Agent reported status=blocked; stopping loop for review.")
+                _emit("[auto-loop] Agent reported status=blocked; stopping loop for review.")
                 return 2
 
             consecutive_failures = consecutive_failures + 1 if failed else 0
             consecutive_no_op = consecutive_no_op + 1 if (no_op and not failed) else 0
 
             if config.max_failures > 0 and consecutive_failures >= config.max_failures:
-                print(f"[auto-loop] Reached max consecutive failures ({config.max_failures}); stopping.")
+                _emit(f"[auto-loop] Reached max consecutive failures ({config.max_failures}); stopping.")
                 return 1
             if config.max_no_op > 0 and consecutive_no_op >= config.max_no_op:
-                print(f"[auto-loop] Reached max consecutive no-op iterations ({config.max_no_op}); stopping.")
+                _emit(f"[auto-loop] Reached max consecutive no-op iterations ({config.max_no_op}); stopping.")
                 return 0
 
             executed += 1
             if (config.max_iterations == 0 or executed < config.max_iterations) and config.cooldown_seconds > 0:
                 if stop_file.exists():
-                    print(f"[auto-loop] Stop sentinel detected ({stop_file}); exiting cleanly.")
+                    _emit(f"[auto-loop] Stop sentinel detected ({stop_file}); exiting cleanly.")
                     return 0
                 time.sleep(config.cooldown_seconds)
 
@@ -998,22 +1179,22 @@ def continue_next_command(args: argparse.Namespace) -> int:
     state_file = auto_dir / "state.json"
 
     if os.environ.get("AUTO_LOOP_MANAGED") == "1":
-        print("[continue-next] Running inside managed run-loop; outer loop will start the next session.")
+        _emit("[continue-next] Running inside managed run-loop; outer loop will start the next session.")
         return 0
 
     if stop_file.exists():
-        print(f"[continue-next] Stop sentinel exists ({stop_file}); not launching next session.")
+        _emit(f"[continue-next] Stop sentinel exists ({stop_file}); not launching next session.")
         return 0
 
     if lock_file.exists():
         existing = _read_json_safe(lock_file)
         pid = existing.get("pid") if isinstance(existing, dict) else None
         if isinstance(pid, int) and is_pid_running(pid):
-            print(f"[continue-next] Active loop lock detected (pid={pid}); skipping duplicate launch.")
+            _emit(f"[continue-next] Active loop lock detected (pid={pid}); skipping duplicate launch.")
             return 0
 
     if args.remaining <= 0:
-        print("[continue-next] Remaining iteration budget is 0; chain complete.")
+        _emit("[continue-next] Remaining iteration budget is 0; chain complete.")
         return 0
 
     state = _read_json_safe(state_file)
@@ -1073,7 +1254,7 @@ def continue_next_command(args: argparse.Namespace) -> int:
         cmd.append("--auto-push")
     if args.dry_run:
         cmd.append("--dry-run")
-        print(f"[continue-next] Dry-run spawn command: {' '.join(cmd)}")
+        _emit(f"[continue-next] Dry-run spawn command: {' '.join(cmd)}")
         return 0
 
     if not args.detach:
@@ -1098,7 +1279,7 @@ def continue_next_command(args: argparse.Namespace) -> int:
             creationflags=creation_flags,
             close_fds=True,
         )
-    print(f"[continue-next] Spawned next session loop (pid={proc.pid}, cli={cli_choice}, remaining={args.remaining}, log={log_path}).")
+    _emit(f"[continue-next] Spawned next session loop (pid={proc.pid}, cli={cli_choice}, remaining={args.remaining}, log={log_path}).")
     return 0
 
 
@@ -1137,6 +1318,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--auto-push", action="store_true", default=False)
     run_p.add_argument("--cooldown-seconds", type=int, default=3)
     run_p.add_argument("--timeout-seconds", type=int, default=1800)
+    run_p.add_argument("--heartbeat-seconds", type=int, default=30)
     run_p.add_argument("--max-failures", type=int, default=3)
     run_p.add_argument("--max-no-op", type=int, default=2)
     run_p.add_argument("--stream-output", action="store_true", default=False)
@@ -1176,6 +1358,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.command == "run":
@@ -1207,6 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
             reset_state=args.reset_state,
             stream_output=args.stream_output,
             start_iteration=args.start_iteration,
+            heartbeat_seconds=max(0, args.heartbeat_seconds),
         )
         return run_loop(config)
     if args.command == "continue-next":

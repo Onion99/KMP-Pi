@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_src="${BASH_SOURCE[0]}"
+case "$_src" in
+    */*) _src_dir="${_src%/*}" ;;
+    *) _src_dir="." ;;
+esac
+SCRIPT_DIR="$(cd "$_src_dir" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 AUTO_DIR="${REPO_ROOT}/.auto-loop"
 STOP_FILE="${AUTO_DIR}/STOP"

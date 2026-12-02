@@ -1,5 +1,11 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 修复自循环脚本行尾、缓冲与进度心跳
+
+- [修复] 新增 `.gitattributes` 锁定 `*.sh` 与 `gradlew` 为 `LF` 行尾，转换 `scripts/auto-loop/{run-loop,continue-next,stop-loop}.sh` 为 `LF` 并消除对外部 `dirname` 的依赖，避免在 Windows `cmd` / Git `usr/bin/bash` / WSL `bash` 下报错或窗口闪退。
+- [新增] 在 `scripts/auto-loop/lib/loop_engine.py`（`format_codex_progress_line`、`run_subprocess_with_logs`、`_configure_stdio`、`_emit`）中强制实时行缓冲输出，为默认静默模式补充 Codex JSONL 实时进度摘要、stderr 转发与周期性空闲心跳（`--heartbeat-seconds` / `-HeartbeatSeconds`，默认 `30` 秒），并在入口脚本设置 `PYTHONUNBUFFERED=1`。
+- [修改] 在 `scripts/auto-loop/lib/test_loop_engine.py` 补充进度格式化、心跳线程与参数解析单测，并同步更新 [自主迭代脚本](docs/agents/auto-loop.md)。
+
 ## [2026-12-02] - 自主迭代开发脚本（Codex CLI 与 Antigravity CLI）
 
 - [新增] 在 `scripts/auto-loop/` 建立共享调度引擎 `lib/loop_engine.py`（及单元测试 `lib/test_loop_engine.py`）、PowerShell 与 Bash 入口（`run-loop.{ps1,sh}`、`continue-next.{ps1,sh}`、`stop-loop.{ps1,sh}`）以及驱动/专项 Review 提示词模板（`prompts/*.md`），支持 Codex CLI 与 Antigravity CLI 独立或交替开启全新会话迭代、双向 Review 文档同步及验证后自动提交。

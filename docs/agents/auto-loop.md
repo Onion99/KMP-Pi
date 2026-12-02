@@ -8,7 +8,8 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| `scripts/auto-loop/lib/loop_engine.py` | 仅依赖 Python 标准库的核心调度引擎：CLI 发现、提示词渲染、JSON/JSONL 解析、Gradle 校验、兜底自动提交、锁与交接状态持久化。 |
+| `.gitattributes` | 强制 `*.sh` 与 `gradlew` 保持 `LF` 行尾，防止 Windows `core.autocrlf=true` 导致 Bash/WSL 解析失败。 |
+| `scripts/auto-loop/lib/loop_engine.py` | 仅依赖 Python 标准库的核心调度引擎：CLI 发现、提示词渲染、JSON/JSONL 解析、实时进度摘要与空闲心跳、Gradle 校验、兜底自动提交、锁与交接状态持久化。 |
 | `scripts/auto-loop/lib/test_loop_engine.py` | 核心引擎单元测试，覆盖 CLI 轮换、命令行构造、输出解析与防重入逻辑。 |
 | `scripts/auto-loop/run-loop.ps1` / `run-loop.sh` | 自循环主入口（Windows PowerShell 与 Git Bash / Linux / macOS）。每轮启动全新会话，支持 `codex`、`agy` 与 `alternate` 双 CLI 交替。 |
 | `scripts/auto-loop/continue-next.ps1` / `continue-next.sh` | 独立会话自驱动续跑入口：在提交代码后启动下一轮新会话（当处于 `run-loop` 托管环境变量 `AUTO_LOOP_MANAGED=1` 下时自动跳过，避免嵌套启动）。 |
@@ -27,6 +28,8 @@
    - 若 `codex` 不在默认 `PATH`，脚本会自动检查 `CODEX_BIN` 与 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`。
    - Windows 上若使用 `-s workspace-write` 沙盒，受限 SID 访问仓库外 `GRADLE_USER_HOME`（如 `H:\Cache\.gradle`）及 `.git` 所有权校验会出现权限拒绝。因此自循环默认使用 `--codex-sandbox bypass`（对应 `exec --dangerously-bypass-approvals-and-sandbox --trust`），也可通过参数显式切换为 `approve-for-me`、`workspace-write`、`danger-full-access` 或 `read-only`。
    - 提示词通过 UTF-8 stdin（`-`）传入，避免 Windows 命令行长度和转义问题，事件通过 `--json` 与 `-o` 捕获。
+   - 若本机 `~/.codex/config.toml` 配置了较高推理强度（如 `model_reasoning_effort = "max"`），单次思考可能持续十余分钟。引擎默认开启 UTF-8 行缓冲输出、Codex JSONL 实时事件摘要与空闲心跳（`--heartbeat-seconds 30` / `-HeartbeatSeconds 30`，设为 `0` 可关闭），并可通过 `--codex-effort medium`（或 `-CodexEffort medium`）与 `--stream-output`（或 `-StreamOutput`）加快迭代和查看原始行输出。
+   - **Windows `cmd` 注意事项**：不要直接在 `cmd` 中敲 `.sh` 文件名（会触发 `.sh` 文件关联弹出新 `git-bash.exe` 窗口并在结束或报错后瞬间关闭），也不要直接敲 `bash`（默认 `PATH` 可能命中 WSL `bash.exe`）。在 `cmd` 内请直接运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\auto-loop\run-loop.ps1 ...` 或显式调用 `"C:\Program Files\Git\bin\bash.exe" scripts/auto-loop/run-loop.sh ...`。
 
 2. **Antigravity CLI (`agy 1.5.17`)**
    - `agy -p` / `--print` 参数必须绑定提示词（`-p=...`），且 `-p` 若置于其他标志之前会吞掉后续标志；`-p -` 不会读取 stdin。脚本将 `-p=<prompt>` 始终置于命令行末尾；超过 6000 字符时自动落盘并改传引导指令读取 `.auto-loop/runs/.../iter-XXX.prompt.md`。
