@@ -90,16 +90,8 @@ class ReadTool(
     )
 
     override fun validate(arguments: JsonObject): String? {
-        for (key in arguments.keys) {
-            if (key !in ALLOWED_PARAMETERS) return "Unknown parameter '$key'"
-        }
-        val pathElement = arguments["path"] ?: return "Missing required parameter 'path'"
-        val pathPrimitive = pathElement as? JsonPrimitive
-            ?: return "Parameter 'path' must be a string"
-        if (!pathPrimitive.isString) return "Parameter 'path' must be a string"
-        if (pathPrimitive.content.isBlank()) return "Parameter 'path' must not be blank"
-        if (pathPrimitive.content.indexOf('\u0000') >= 0) return "Parameter 'path' must not contain NUL bytes"
-
+        validateAllowedParameters(arguments, ALLOWED_PARAMETERS)?.let { return it }
+        validatePathArgument(arguments)?.let { return it }
         validatePositiveInt(arguments, "offset")?.let { return it }
         validatePositiveInt(arguments, "limit")?.let { return it }
         return null

@@ -14,14 +14,14 @@
 
 ## 工具
 
-已注册 `:pi-tools`，公开依赖 `:pi-agent-core`。`commonMain` 定义 `ToolErrorCode`、`TruncationResult`、`truncateHead`、`WorkspaceReadOperations`、`ReadTool` 和只读注册入口。`jvmMain` 的 `JvmWorkspace` 以工作区真实根路径 `rootPath` 执行文件访问。`edit`、`write`、只读辅助工具（`ls`、`find`、`grep`）与平台进程工具待后续切片补充。
+已注册 `:pi-tools`，公开依赖 `:pi-agent-core`。`commonMain` 定义 `ToolErrorCode`、`TruncationResult`、`truncateHead`、`WorkspaceReadOperations`、`ReadTool`、`WorkspaceWriteOperations`、`WriteTool`、`EditTool`、`EditDiff` 统一 diff 生成和 `WorkspaceTools` 注册入口。`jvmMain` 的 `JvmWorkspace` 以工作区真实根路径 `rootPath` 执行文件访问，默认保持只读（`allowWrite = false`）。只读辅助工具（`ls`、`find`、`grep`）与平台进程工具待后续切片补充。
 
 | 边界 | 实施 |
 | --- | --- |
-| 工作区 | `JvmWorkspace` 先做词法与盘符检查，再沿规范化路径逐段校验真实路径，核对符号链接、Windows NTFS junction、悬空链接和跨卷路径。解析到工作区内的常规文件后，打开时禁用跟随最终路径分量的链接。部署隔离负责约束可并发修改目录树的外部进程。`WorkspaceTools.readOnlyRegistry` 和 `JvmWorkspace.readOnlyRegistry()` 默认仅暴露只读 `read`。 |
-| 修改 | 后续切片由宿主显式授予 `edit`、`write`。`edit` 要求唯一的旧文本匹配。两种工具均在提交前验证目标和对应内容，以同目录临时文件原子提交，并用路径锁串行化同一文件的修改。文件冲突返回 `file_conflict`。 |
+| 工作区 | `JvmWorkspace` 先做词法与盘符检查，再沿规范化路径逐段校验真实路径，核对符号链接、Windows NTFS junction、悬空链接和跨卷路径。解析到工作区内的常规文件后，打开时禁用跟随最终路径分量的链接。部署隔离负责约束可并发修改目录树的外部进程。`WorkspaceTools.readOnlyRegistry` 和 `JvmWorkspace.readOnlyRegistry()` 默认仅暴露只读 `read`；`JvmWorkspace.registry()` 在 `allowWrite = false` 时同样仅暴露 `read`，显式启用 `allowWrite = true` 后开放 `read`、`write` 与 `edit`。 |
+| 修改 | 宿主通过 `JvmWorkspace(root, allowWrite = true)` 或 `WorkspaceWriteOperations` 显式授予 `write`、`edit`，未授权时返回 `policy_denied`。`write` 按 UTF-8 创建或原子覆盖常规文件，自动创建工作区内缺失父目录（拒绝以 `/` 或 `\` 结尾的路径、目录与非常规文件）。`edit` 对正文归一化换行符后要求唯一的 `oldText` 匹配（含重叠检查），保留原有 UTF-8 BOM 与行尾风格（CRLF/LF），生成带上下文与 `firstChangedLine` 的统一 diff。两种工具均在提交前验证目标与内容，在 `JvmWorkspace` 按规范目标路径（Windows 上大小写不敏感归一）持有协程 `Mutex` 串行化修改，写入同目录 `.kmp-pi-*.tmp` 临时文件并在原子移动前校验 `FileStamp`（存在性、大小、修改时间与 SHA-256）；外部并发改动返回 `file_conflict` 并清理临时文件，匹配失败或无变更返回 `execution_failed`。 |
 | 进程 | 后续切片由宿主授权。Unix 使用配置的 `bash`，Windows 使用独立的 `powershell` 工具或配置的 Git Bash。进程使用工作区 cwd、筛选后的环境和有限输出，超时或取消时回收子进程。OS 级隔离由部署环境提供。 |
-| 结果 | `ReadTool` 将内容限制在 `2000` 行与 `51200` 个 UTF-8 字节内。`ReadToolDetails` 记录实际行范围与截断细节。路径、范围或 I/O 失败可通过 `not_found`、`invalid_arguments`、`policy_denied` 和 `execution_failed` 区分。内核在参数校验阶段拒绝请求时返回 `ToolFailure.Kind.INVALID_ARGUMENTS`。 |
+| 结果 | `ReadTool` 将内容限制在 `2000` 行与 `51200` 个 UTF-8 字节内。`ReadToolDetails`、`WriteToolDetails` 与 `EditToolDetails` 分别记录读取截断与范围、写入字节与新建标记、编辑 diff 与首行变更位置。路径、范围、权限、冲突或 I/O 失败可通过 `not_found`、`invalid_arguments`、`policy_denied`、`file_conflict` 和 `execution_failed` 区分。内核在参数校验阶段拒绝请求时返回 `ToolFailure.Kind.INVALID_ARGUMENTS`。 |
 
 `offset` 和 `limit` 可省略或传 `null`，实际数值须为 1 至 `Int.MAX_VALUE` 的整数。流读取至 EOF，以便校验 UTF-8 并计算总行数。指定行范围时用 LF 连接所选行。完整范围将文件末尾的 LF 纳入字节预算。超出预算导致后续行未显示时，返回续读偏移。首行超过预算时返回单行超限提示。仅省略末尾 LF 时记录字节截断，所有行均已显示。`TruncationResult.totalBytes` 的序列化字段沿用 `Int`，流统计超过上限时记录 `Int.MAX_VALUE`。
 
@@ -79,6 +79,18 @@
 | `:pi-agent-core` | 16 | 保留取消或流错误前的增量，工具自身超时后继续处理批次 |
 | `:pi-provider-http` | 16 | CR、CRLF 与行长上限，失败或取消回复之后的请求历史 |
 | `:pi-tools` | 11 | 参数 schema、尾换行边界、UTF-8 与流关闭错误的分类 |
+
+### 写入与编辑工具切片
+
+2026-12-02 在 Windows（默认 JDK 11 与 JDK 21）运行以下命令。四个模块共 54 项 JVM 测试全部通过（其中 `:pi-tools` 共 20 项：新增 `WriteAndEditToolTest` 5 项、`JvmWorkspaceWriteEditTest` 4 项），失败、错误和跳过均为 0；离线干净构建与项目清单通过。
+
+```powershell
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline clean build projects
+```
+
+- `commonTest`（`WriteAndEditToolTest`）覆盖 `write`/`edit` 参数 schema 与校验、唯一匹配与重叠/多处匹配/无变更拒绝、UTF-8 BOM 与 CRLF 保留、统一 diff（含上下文裁剪、尾换行变化、`contextLines = 0` 边界与超大 diff 截断）、`FILE_CONFLICT` 与协程取消传播，以及 `AgentRunner` 多轮工具回灌。
+- `jvmTest`（`JvmWorkspaceWriteEditTest`）覆盖默认只读拒绝（`allowWrite = false`）、临时工作区 `read` -> `edit` -> `write` 多轮回灌与 BOM/CRLF 保留、越界/跨卷/只读/非目录父路径/悬空或越界符号链接与 Windows NTFS junction 拦截、同路径多别名（含大小写别名、相对跳转与内部链接/junction）并发编辑路径锁串行化、外部并发创建/改写触发 `file_conflict`，以及取消后临时文件与路径锁清理。
 
 ### 阶段整体验收
 

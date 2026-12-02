@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 阶段 2 · 工作区写入与编辑工具
+
+- [新增] 在 `:pi-tools` `commonMain` 新增 `WorkspaceWriteOperations`、`WriteTool`、`EditTool`、`EditDiff`（`computeEditDiff` 统一 diff 与 `firstChangedLine` 生成）、`WriteToolDetails` 与 `EditToolDetails`，并在 `ToolDiagnostics` 与 `WorkspaceTools` 抽离共享参数校验与 `writeTools` / `tools` / `registry` 注册入口。
+- [新增] 在 `:pi-tools` `jvmMain` 的 `JvmWorkspace` 增加显式写权限门控（`allowWrite = false` 默认只读）、按规范目标路径的协程 `Mutex` 路径锁、`FileStamp`（存在性、大小、mtime、SHA-256）提交前校验、同目录 `.kmp-pi-*.tmp` 临时文件写入与原子移动提交，并发冲突返回 `ToolErrorCode.FILE_CONFLICT`。
+- [新增] 补充 `WriteAndEditToolTest`（5 项 `commonTest`）与 `JvmWorkspaceWriteEditTest`（4 项 `jvmTest`），覆盖参数校验、唯一匹配、BOM/CRLF 保留、统一 diff、默认只读拦截、越界/链接/NTFS junction 防护、同文件多别名并发锁、外部修改冲突与取消临时文件清理；四模块 54 项 JVM 测试及离线干净构建通过。
+- [文档] 同步更新 [AGENTS.MD](AGENTS.MD)、[README.md](README.md)、[架构蓝图](docs/designs/kmp-pi-architecture.md)、[阶段总览](docs/specs/kmp-pi/README.md) 与 [阶段 2 实施](docs/specs/kmp-pi/02-provider-tools-cli.md)。
+
 ## [2026-12-02] - 默认 Antigravity CLI 模型调整为 XHigh
 
 - [修改] 将 `scripts/auto-loop/lib/loop_engine.py`（`DEFAULT_AGY_MODEL`）、`scripts/auto-loop/run-loop.ps1` 与 `scripts/auto-loop/continue-next.ps1` 的默认 `--agy-model` / `-AgyModel` 设为 `gemini-4-hydrogen-xhigh`（`Gemini 4 Hydrogen (XHigh)`），并支持显式传 `default` 或空字符串回退到 `agy` 自身配置；补充 `scripts/auto-loop/lib/test_loop_engine.py` 单测并同步 [自主迭代脚本](docs/agents/auto-loop.md)。
