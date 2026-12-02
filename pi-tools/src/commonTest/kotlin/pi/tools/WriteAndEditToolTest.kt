@@ -249,6 +249,38 @@ class WriteAndEditToolTest {
         val zeroContextDiff = decodeEditDetails(zeroContextResult).diff!!
         assertFalse(zeroContextDiff.contains("\\ No newline at end of file"))
         assertEquals("--- a/tail.txt\n+++ b/tail.txt\n@@ -1,1 +1,1 @@\n-alpha\n+ALPHA", zeroContextDiff)
+
+        val noTrailingToAppendedFiles = mutableMapOf("no-eof-append.txt" to "first\nsecond")
+        val noTrailingToAppended = runSingleTool(
+            EditTool(InMemoryWriteOperations(noTrailingToAppendedFiles)),
+            "edit",
+            buildJsonObject {
+                put("path", "no-eof-append.txt")
+                put("oldText", "second")
+                put("newText", "second\nthird\n")
+            },
+        )
+        assertNull(noTrailingToAppended.failure)
+        assertEquals(
+            "--- a/no-eof-append.txt\n+++ b/no-eof-append.txt\n@@ -1,2 +1,3 @@\n first\n-second\n\\ No newline at end of file\n+second\n+third",
+            decodeEditDetails(noTrailingToAppended).diff,
+        )
+
+        val removedTrailingNlFiles = mutableMapOf("drop-tail.txt" to "first\nsecond\nthird\n")
+        val removedTrailingNl = runSingleTool(
+            EditTool(InMemoryWriteOperations(removedTrailingNlFiles)),
+            "edit",
+            buildJsonObject {
+                put("path", "drop-tail.txt")
+                put("oldText", "second\nthird\n")
+                put("newText", "second")
+            },
+        )
+        assertNull(removedTrailingNl.failure)
+        assertEquals(
+            "--- a/drop-tail.txt\n+++ b/drop-tail.txt\n@@ -1,3 +1,2 @@\n first\n-second\n-third\n+second\n\\ No newline at end of file",
+            decodeEditDetails(removedTrailingNl).diff,
+        )
     }
 
     @Test
@@ -268,6 +300,27 @@ class WriteAndEditToolTest {
         val truncatedDiff = decodeEditDetails(bigEdit).diff!!
         assertTrue(truncatedDiff.utf8ByteLength() <= 48)
         assertTrue(truncatedDiff.endsWith("... [diff truncated]"))
+
+        val exactBoundaryDiff = computeEditDiff(
+            displayPath = "tiny.txt",
+            oldContent = "a\n",
+            newContent = "b\n",
+            matchStart = 0,
+            oldMatchLength = 2,
+            newMatchLength = 2,
+            maxDiffBytes = 21,
+        ).diff
+        assertTrue(exactBoundaryDiff.utf8ByteLength() <= 21)
+        val tinyBudgetDiff = computeEditDiff(
+            displayPath = "tiny.txt",
+            oldContent = "a\n",
+            newContent = "b\n",
+            matchStart = 0,
+            oldMatchLength = 2,
+            newMatchLength = 2,
+            maxDiffBytes = 10,
+        ).diff
+        assertTrue(tinyBudgetDiff.utf8ByteLength() <= 10)
 
         val conflictOps = object : WorkspaceWriteOperations {
             override suspend fun writeFile(path: String, content: String): WriteFileResult =

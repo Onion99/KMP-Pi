@@ -107,7 +107,7 @@ class OpenAiChatCompletionsProvider(
         expectSuccess = false
         contentType(ContentType.Application.Json)
         accept(ContentType.Text.EventStream)
-        apiKey?.let { bearerAuth(it) }
+        apiKey?.takeIf(String::isNotBlank)?.let { bearerAuth(it) }
         setBody(body)
     }.execute { response ->
         if (response.status.value !in 200..299) throw response.chatFailure()

@@ -68,7 +68,7 @@ flowchart TD
 - 工具参数用 `JsonObject` 表示，工具结果包含有序内容和可选的结构化详情。宿主选取授权工具后，注册表以同一组工具提供模型可见定义和执行映射。
 - 界面消费只读状态和增量事件。JSONL 日志记录已提交的消息、分支和工具意图及结果，界面可从快照恢复。工具重放只读取既有结果。
 - KMP 会话文件使用单独版本序列。Pi JSONL v3 导入与 JSON/RPC 投影固定在协议适配层，兼容范围由上游夹具定义。
-- 阶段 2 的 `OpenAiChatCompletionsProvider` 依据显式停止原因、工具参数和可用的用量构造最终消息。历史投影选取可重放的回复和对应的工具结果。可恢复错误仅在可见增量、工具片段和停止原因出现前重试。阶段 5 在桌面及移动宿主中复用该适配器，宿主按模型能力开放输入与工具并提供凭据。 [阶段 2 HTTP provider](../specs/kmp-pi/02-provider-tools-cli.md#http-provider)
+- 阶段 2 的 `OpenAiChatCompletionsProvider` 依据显式停止原因、工具参数和可用的用量构造最终消息；`apiKey` 为 `null` 或空白时不发送 Bearer 凭据。历史投影选取可重放的回复和对应的工具结果。可恢复错误仅在可见增量、工具片段和停止原因出现前重试。阶段 5 在桌面及移动宿主中复用该适配器，宿主按模型能力开放输入与工具并提供凭据。 [阶段 2 HTTP provider](../specs/kmp-pi/02-provider-tools-cli.md#http-provider)
 - 项目信任、工作区路径和工具权限由宿主赋予。`JvmWorkspace` 默认保持只读（`allowWrite = false`），在访问文件前校验工作区真实路径；公共 `ReadTool` 执行 UTF-8 解码、范围选择和输出预算，公共 `WriteTool`、`EditTool` 与 `EditDiff` 在显式授权后执行唯一匹配校验、BOM/行尾保留、同目录临时文件原子提交、路径锁串行化及提交前 `FILE_CONFLICT` 校验。项目文档、模型输出和工具结果都作为普通输入处理。 [阶段 2 工作区工具](../specs/kmp-pi/02-provider-tools-cli.md#工具)
 
 ## 平台路线

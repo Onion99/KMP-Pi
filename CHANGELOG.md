@@ -1,5 +1,13 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-02] - 阶段 1–2 · 第二次双向审查与文档同步
+
+- [修复] 在 `:pi-tools` 的 `EditDiff`（`computeEditDiff`、`normalizeTrailingEofEqualOps`、`boundDiffBytes`）修复文件末尾无换行符行在追加/删减尾行时丢失 `\ No newline at end of file` 标记及极小 `maxDiffBytes`（`<= 21`）超预算问题；在 `JvmWorkspace` 的 `resolveWriteTarget` 拦截以 `.` / `..` 结尾的目标路径（避免 `missing/.` 创建同名文件）并在 `captureFileStamp` 中按实际读取字节数记录 `FileStamp.size`。
+- [修复] 在 `:pi-provider-http` 的 `OpenAiChatCompletionsProvider` 忽略空白 `apiKey`，避免发送空的 `Authorization: Bearer ` 请求头。
+- [新增] 在 `AgentRunnerTest`、`OpenAiChatCompletionsProviderTest`、`WriteAndEditToolTest` 与 `JvmWorkspaceWriteEditTest` 补充 `StopReason.Stop` 携带工具调用、`StopReason.ToolUse` 缺失调用保留增量、空白 `apiKey` 与空增量重试、EOF 无换行符 diff 过渡、极小 `maxDiffBytes` 及 `.` / `..` 末段路径拒绝回归用例；四模块共 56 项 JVM 测试在 Windows 默认 JDK 11 与 JDK 21 下全部通过。
+- [工程] 在 `.gitignore` 忽略 `__pycache__/` 与 `*.py[cod]`，避免运行 `scripts/auto-loop` 单测产生未跟踪字节码缓存。
+- [文档] 同步更新 [README.md](README.md)、[架构蓝图](docs/designs/kmp-pi-architecture.md)、[阶段 1 实施](docs/specs/kmp-pi/01-agent-core.md) 与 [阶段 2 实施](docs/specs/kmp-pi/02-provider-tools-cli.md)。
+
 ## [2026-12-02] - 阶段 2 · 工作区写入与编辑工具
 
 - [新增] 在 `:pi-tools` `commonMain` 新增 `WorkspaceWriteOperations`、`WriteTool`、`EditTool`、`EditDiff`（`computeEditDiff` 统一 diff 与 `firstChangedLine` 生成）、`WriteToolDetails` 与 `EditToolDetails`，并在 `ToolDiagnostics` 与 `WorkspaceTools` 抽离共享参数校验与 `writeTools` / `tools` / `registry` 注册入口。

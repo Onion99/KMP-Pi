@@ -8,4 +8,6 @@ build/
 /.vscode/settings.json
 .DS_Store
 .auto-loop/
+__pycache__/
+*.py[cod]
 

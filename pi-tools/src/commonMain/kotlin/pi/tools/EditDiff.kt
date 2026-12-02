@@ -43,8 +43,12 @@ internal fun computeEditDiff(
     var commonPrefix = 0
     val minSize = minOf(oldSliceLines.size, newSliceLines.size)
     while (commonPrefix < minSize && oldSliceLines[commonPrefix] == newSliceLines[commonPrefix]) {
+        val atOldEofLine = sliceReachesEof && oldLacksEofNl &&
+            commonPrefix == oldSliceLines.lastIndex && newSliceLines.size > oldSliceLines.size
+        val atNewEofLine = sliceReachesEof && newLacksEofNl &&
+            commonPrefix == newSliceLines.lastIndex && oldSliceLines.size > newSliceLines.size
         val isLastBoth = commonPrefix == oldSliceLines.lastIndex && commonPrefix == newSliceLines.lastIndex
-        if (eofNewlineDiffers && isLastBoth) break
+        if ((eofNewlineDiffers && isLastBoth) || atOldEofLine || atNewEofLine) break
         commonPrefix++
     }
 
@@ -223,7 +227,7 @@ private fun buildCoreOps(
     } else {
         computeLcsOps(oldCore, newCore)
     }
-    return normalizeTrailingEofEqualOp(rawOps, coreAtEof, oldLacksEofNl)
+    return normalizeTrailingEofEqualOps(rawOps, coreAtEof, oldLacksEofNl, newLacksEofNl)
 }
 
 private fun computeLcsOps(oldCore: List<String>, newCore: List<String>): List<DiffOp> {
@@ -262,28 +266,47 @@ private fun computeLcsOps(oldCore: List<String>, newCore: List<String>): List<Di
     return ops
 }
 
-private fun normalizeTrailingEofEqualOp(
+private fun normalizeTrailingEofEqualOps(
     ops: List<DiffOp>,
     coreAtEof: Boolean,
     oldLacksEofNl: Boolean,
+    newLacksEofNl: Boolean,
 ): List<DiffOp> {
-    if (!coreAtEof || !oldLacksEofNl || ops.isEmpty()) return ops
+    if (!coreAtEof || (!oldLacksEofNl && !newLacksEofNl) || ops.isEmpty()) return ops
     val lastOldOpIndex = ops.indexOfLast { it.kind == DiffOpKind.DELETE || it.kind == DiffOpKind.EQUAL }
     val lastNewOpIndex = ops.indexOfLast { it.kind == DiffOpKind.INSERT || it.kind == DiffOpKind.EQUAL }
-    if (lastOldOpIndex < 0 || lastNewOpIndex <= lastOldOpIndex || ops[lastOldOpIndex].kind != DiffOpKind.EQUAL) {
-        return ops
-    }
-    // Old's final line lacked a trailing newline, whereas new appends more lines after it.
-    return buildList(ops.size + 1) {
-        for ((index, op) in ops.withIndex()) {
-            if (index == lastOldOpIndex) {
-                add(DiffOp(DiffOpKind.DELETE, op.line))
-                add(DiffOp(DiffOpKind.INSERT, op.line))
-            } else {
-                add(op)
+    if (oldLacksEofNl && lastOldOpIndex >= 0 && lastNewOpIndex > lastOldOpIndex &&
+        ops[lastOldOpIndex].kind == DiffOpKind.EQUAL
+    ) {
+        // Old's final line lacked a trailing newline, whereas new appends more lines after it.
+        return buildList(ops.size + 1) {
+            for ((index, op) in ops.withIndex()) {
+                if (index == lastOldOpIndex) {
+                    add(DiffOp(DiffOpKind.DELETE, op.line))
+                    add(DiffOp(DiffOpKind.INSERT, op.line))
+                } else {
+                    add(op)
+                }
             }
         }
     }
+    if (newLacksEofNl && lastNewOpIndex >= 0 && lastOldOpIndex > lastNewOpIndex &&
+        ops[lastNewOpIndex].kind == DiffOpKind.EQUAL
+    ) {
+        // Old had trailing lines after new's final line, which now lacks a trailing newline.
+        val finalLine = ops[lastNewOpIndex].line
+        return buildList(ops.size + 1) {
+            for ((index, op) in ops.withIndex()) {
+                if (index == lastNewOpIndex) {
+                    add(DiffOp(DiffOpKind.DELETE, op.line))
+                } else {
+                    add(op)
+                }
+            }
+            add(DiffOp(DiffOpKind.INSERT, finalLine))
+        }
+    }
+    return ops
 }
 
 private fun computeFirstChangedLine(
@@ -362,7 +385,11 @@ private fun formatUnifiedDiff(
 private fun boundDiffBytes(rawDiff: String, maxDiffBytes: Int): String {
     if (rawDiff.utf8ByteLength() <= maxDiffBytes) return rawDiff
     val suffix = "\n... [diff truncated]"
-    val budget = (maxDiffBytes - suffix.utf8ByteLength()).coerceAtLeast(1)
+    val budget = maxDiffBytes - suffix.utf8ByteLength()
+    if (budget <= 0) {
+        val marker = suffix.trimStart('\n')
+        return marker.substring(0, minOf(maxDiffBytes, marker.length))
+    }
     val truncated = truncateHead(rawDiff, maxLines = Int.MAX_VALUE, maxBytes = budget)
     return if (truncated.content.isEmpty()) {
         suffix.trimStart('\n')

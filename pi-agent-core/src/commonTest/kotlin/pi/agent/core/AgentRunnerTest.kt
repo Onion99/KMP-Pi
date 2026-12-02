@@ -216,6 +216,40 @@ class AgentRunnerTest {
     }
 
     @Test
+    fun executesToolCallsReturnedWithStopAndRejectsEmptyToolUseWithPartialContent() = runTest {
+        val executed = mutableListOf<String>()
+        val tool = echoTool { value, _ ->
+            executed.add(value)
+            textResult("ok:$value")
+        }
+        val stopWithTools = ScriptedProvider { index ->
+            if (index == 0) {
+                flowOf(ModelEvent.Finished(Message.Assistant(listOf(toolCall("stop-call", "done")), StopReason.Stop)))
+            } else {
+                finalAnswer("after tool")
+            }
+        }
+        val runner = AgentRunner(this, stopWithTools, testModel, ToolRegistry(listOf(tool)))
+        val completed = runner.prompt("run stop tool").accepted().awaitResult()
+        assertEquals(RunStopReason.Completed, completed.reason)
+        assertEquals(listOf("done"), executed)
+        assertEquals(2, stopWithTools.requests.size)
+
+        val emptyToolUse = ScriptedProvider {
+            flow {
+                emit(ModelEvent.TextDelta(0, "partial"))
+                emit(ModelEvent.Finished(Message.Assistant(emptyList(), StopReason.ToolUse)))
+            }
+        }
+        val failingRunner = AgentRunner(this, emptyToolUse, testModel)
+        val failed = failingRunner.prompt("empty tool use").accepted().awaitResult()
+        val reason = assertIs<RunStopReason.ModelError>(failed.reason)
+        assertIs<ModelFailure.InvalidResponse>(reason.failure)
+        val assistant = assertIs<Message.Assistant>(failed.messages.last())
+        assertEquals(listOf(ContentBlock.Text("partial")), assistant.content)
+    }
+
+    @Test
     fun rejectsDuplicateToolNamesWhenBuildingRegistry() {
         val tool = echoTool { value, _ -> textResult(value) }
         assertFailsWith<IllegalArgumentException> { ToolRegistry(listOf(tool, tool)) }

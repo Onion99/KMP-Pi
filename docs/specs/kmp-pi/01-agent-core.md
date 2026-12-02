@@ -49,4 +49,4 @@ interface AgentTool {
 
 2026-12-02 在 Windows JDK 21 运行 `.\gradlew.bat --offline :pi-ai:jvmTest :pi-agent-core:jvmTest`，两个模块共 17 项测试通过。夹具覆盖消息序列化、工具 ID 回灌、截断停止、两种队列模式、工具协程收尾，以及事件缓冲溢出后的快照恢复。`.\gradlew.bat --offline clean build projects` 通过，项目清单包含两个新模块。
 
-2026-12-02 双向审查后，`:pi-ai` 的 2 项与 `:pi-agent-core` 的 16 项 JVM 测试全部通过。回归验证取消、流异常和缺失终止时保留已有增量，也验证工具自身超时后批次可继续。 [全量回归命令](02-provider-tools-cli.md#双向审查回归)
+2026-12-02 双向审查后，`:pi-ai` 的 2 项与 `:pi-agent-core` 的 17 项 JVM 测试全部通过。回归验证取消、流异常和缺失终止时保留已有增量，验证 `Stop` 携带工具调用、`ToolUse` 缺失工具调用拒绝（同时保留已有增量）以及工具自身超时后批次可继续。 [全量回归命令](02-provider-tools-cli.md#双向审查回归)

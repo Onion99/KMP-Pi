@@ -323,6 +323,29 @@ class OpenAiChatCompletionsProviderTest {
         }
     }
 
+    @Test
+    fun omitsAuthorizationForBlankApiKeyAndRetriesAfterEmptyDeltaChunk() = runBlocking {
+        ChatFixture { index, exchange ->
+            if (index == 0) {
+                exchange.respondSse(
+                    frame("""{"choices":[{"delta":{"content":""}}]}""") +
+                        frame("""{"error":{"code":"server_error"}}"""),
+                )
+            } else {
+                exchange.respondSse(text("ok") + finish())
+            }
+        }.use { fixture ->
+            HttpClient(CIO).use { client ->
+                val events = withTimeout(10_000) {
+                    fixture.provider(client, maxRetries = 1, apiKey = "   ").stream(request).toList()
+                }
+                assertEquals(StopReason.Stop, events.terminal().stopReason)
+                assertEquals(2, fixture.requests.size)
+                assertTrue(fixture.requests.all { it.authorization == null })
+            }
+        }
+    }
+
     private class ChatFixture(respond: (Int, HttpExchange) -> Unit) : AutoCloseable {
         val requests = ConcurrentLinkedQueue<RecordedRequest>()
         private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -346,11 +369,11 @@ class OpenAiChatCompletionsProviderTest {
             server.start()
         }
 
-        fun provider(client: HttpClient, maxRetries: Int = 0) = OpenAiChatCompletionsProvider(
+        fun provider(client: HttpClient, maxRetries: Int = 0, apiKey: String? = "fixture-key") = OpenAiChatCompletionsProvider(
             client,
             Url("http://127.0.0.1:${server.address.port}/v1/chat/completions"),
             OpenAiChatModel(modelId, contextWindow = 4096, maxOutputTokens = 64),
-            apiKey = "fixture-key",
+            apiKey = apiKey,
             maxRetries = maxRetries,
         )
 

@@ -582,6 +582,16 @@ class JvmWorkspace(
                 ),
             )
         }
+        val rawFileName = Path.of(rawPath).fileName?.toString()
+        if (rawFileName == "." || rawFileName == "..") {
+            return WriteTargetResolution.Denied(
+                ResolvedWorkspacePath.Denied(
+                    ToolErrorCode.EXECUTION_FAILED,
+                    "Path '$rawPath' is a directory, not a regular file",
+                    toDisplayPath(candidate),
+                ),
+            )
+        }
 
         val relative = rootPath.relativize(candidate)
         val displayCandidate = toDisplayPath(candidate)
@@ -857,12 +867,14 @@ class JvmWorkspace(
 
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteBuffer.allocate(8192)
+        var hashedBytes = 0L
         try {
             FileChannel.open(target, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
                 while (true) {
                     buffer.clear()
                     val count = channel.read(buffer)
                     if (count <= 0) break
+                    hashedBytes += count
                     buffer.flip()
                     digest.update(buffer)
                 }
@@ -886,7 +898,7 @@ class JvmWorkspace(
         return StampOutcome.Captured(
             FileStamp(
                 exists = true,
-                size = attrs.size(),
+                size = hashedBytes,
                 lastModifiedMillis = attrs.lastModifiedTime().toMillis(),
                 sha256 = digest.digest().toHexString(),
             ),
