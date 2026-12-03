@@ -23,7 +23,7 @@
 1. 以活跃 leaf 回溯 parent 链并倒序投影，通过 `SessionProjector` 构建当前请求。切换、分支和重新生成按历史位置提交新分支。工具调用与完结结果作为同一个语义单元进入模型请求。
 2. 由 `ContextBudget` 根据模型窗口、输出预留和有效工具 schema 衡量上下文。优先使用 provider 计量，缺失时使用保守估计。临近上限时整理已闭合的旧消息。
 3. `ContextCompactor` 选取完整 turn 的切口，写入摘要、`firstKeptEntryId`、压缩前 token 计数和摘要模型来源。后续投影使用摘要与原路径上保留的尾部，审计历史可从完整树浏览。取消或压缩失败时沿用既有 leaf 并给出可恢复状态。
-4. 在 `:pi-runtime` 的 `AgentSession` 中编排恢复、CLI 提交、取消和有界的重试／压缩。核心 `RunEnded` 映射为 `agent_end`，会话完成收尾后发出一次 `agent_settled`。
+4. 在 `:pi-runtime` 的 `AgentSession` 中编排恢复、CLI 提交、取消和有界的重试／压缩。核心 `RunEnded` 映射为 `agent_end`，会话完成收尾后发出一次 `agent_settled`。沿用阶段 2 的 JSONL 字段，由会话运行时判断重试意图和稳定态。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 
 ## RPC 子集
 

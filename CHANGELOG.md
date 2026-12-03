@@ -1,5 +1,13 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 2 · JVM CLI JSONL 事件模式
+
+- [新增] `:pi-cli --mode json` 输出 Pi 形状的 UTF-8 JSONL 会话头、消息增量、工具生命周期和运行收尾。模型终态通过 `stopReason` 表达，宿主和输出故障由 stderr 与退出码报告。
+- [修复] `AgentRunner.promptWithOrderedEvents` 为完整流提供连续序号和锁外背压，取消时可提交尾部。JVM 关闭钩子在模型和工具清理后限时等待 JSONL 写线程，断管时取消活动响应。
+- [修改] print 和 JSON 模式共用工作区授权及 HTTP 客户端生命周期。CLI 生产代码复用版本目录中的 Kotlin JSON 序列化依赖。
+- [新增] 内核和 CLI 新增 9 项测试，覆盖慢消费者、SSE 回灌、JSONL 顺序、阻塞取消及断管。JDK 11 和 17 各通过 105 项 JVM 测试，离线干净构建通过。
+- [文档] 同步工程入口、编码规范、架构与阶段契约，记录本地 SSE、发行包及 Windows Ctrl+C 验收。真实端点 smoke test 待配置。 [JVM CLI JSONL 验收](docs/specs/kmp-pi/02-provider-tools-cli.md#jvm-cli-jsonl-切片)
+
 ## [2026-12-03] - 阶段 2 · JVM CLI 单次 print 模式
 
 - [新增] 注册 JVM 应用 `:pi-cli`。`CliOptions` 解析端点、模型与工具参数，`Main` 校验工作区并装配 CIO、`AgentRunner` 和 `JvmWorkspace`，凭据从 `KMP_PI_API_KEY` 读取。`installDist` 生成 `kmp-pi` 的 Windows 与 Unix 启动脚本。

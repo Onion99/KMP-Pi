@@ -1,6 +1,6 @@
 # 阶段 2 · Provider、工作区工具与 JVM CLI
 
-将阶段 1 的循环接入一个配置明确的 OpenAI Chat Completions 兼容端点，交付可在临时仓库运行的 `kmp-pi` CLI。上游依据为 `pi/packages/ai/src/api/openai-completions.ts`、`pi/packages/ai/src/api/transform-messages.ts`、`pi/packages/coding-agent/src/core/tools/` 和 `pi/packages/coding-agent/src/modes/print-mode.ts`。
+将阶段 1 的循环接入一个配置明确的 OpenAI Chat Completions 兼容端点，交付可在临时仓库运行的 `kmp-pi` CLI。上游依据为 `pi/packages/ai/src/api/openai-completions.ts`、`pi/packages/ai/src/api/transform-messages.ts`、`pi/packages/coding-agent/src/core/tools/` 和 `pi/packages/coding-agent/src/modes/` 的 `print-mode.ts` 与 `json-event.ts`。
 
 ## HTTP provider
 
@@ -36,14 +36,28 @@
 
 ## CLI
 
-已注册 JVM 应用 `:pi-cli`。CLI 和发行包内四个项目库从版本目录读取 Java 11 字节码目标。`installDist` 生成 `bin/kmp-pi` 和 `bin/kmp-pi.bat`。`-p` 或 `--print` 接收一个非空提示参数并启动一次内存运行。`--` 可传以 `-` 开头的提示。`--help` 显示参数说明。
+已注册 JVM 应用 `:pi-cli`。CLI 和发行包内四个项目库从版本目录读取 Java 11 字节码目标。`installDist` 生成 `bin/kmp-pi` 和 `bin/kmp-pi.bat`。`-p`、`--print` 或 `--mode json` 接收一个非空提示并启动一次内存运行，同时指定 `-p` 和 `--mode json` 时输出 JSONL。`--` 可传以 `-` 开头的提示。`--help` 显示参数说明。
 
 - `--endpoint` 指定完整 HTTP(S) Chat Completions URL，端点必须含主机，用户名、密码和片段会被拒绝。`--model` 指定该端点的模型 ID，`--provider` 默认且当前只接受 `openai`。`--max-output-tokens` 接受正整数，默认 `4096`。CLI 以该预算作为模型上下文的已知下限，输入长度由服务端核验。CIO 的连接超时为 10 秒、socket 空闲超时为 60 秒，HTTP 重定向返回诊断。环境变量 `KMP_PI_API_KEY` 为空白时无需鉴权头。
 - `--cwd` 默认为当前目录。默认模型可见且可执行的工具为 `read`、`ls`、`find`、`grep`。`--allow-write` 授权 `write` 与 `edit`，`--allow-shell` 授权当前平台工具。`--tools` 按逗号分隔的名称收窄已授权集合，`--no-tools` 选择空集合。显式选择未授权工具会在发送请求前报参数错误。模型请求注册表外工具时，内核按调用 ID 回灌 `UNKNOWN_TOOL`。
 - print 等待 `AgentRun.awaitResult()`，从最后一条助手消息提取文本块，逐块追加 LF 并以 UTF-8 写 stdout。成功退出为 `0`。达到输出上限时保留已收到的文本，诊断写 stderr 并返回 `1`。模型、运行故障或内核取消返回 `1`，参数和工作区配置错误返回 `2`。工具结果、中间轮次和思考块留在运行记录中。
-- Ctrl+C 触发 JVM 关闭时，钩子取消宿主协程并等待内核、工具和 CIO 客户端清理。标准流写入在运行作用域结束后进行，管道背压独立于关闭钩子。
+- Ctrl+C 触发 JVM 关闭时，钩子取消宿主协程并等待内核、工具和 CIO 客户端清理。print 在运行作用域结束后输出。JSONL 的写线程独立于运行作用域，关闭钩子在运行清理后最多等待 500 ms 排空。接收端持续读取时可收到取消的收尾事件。管道持续阻塞时，进程清理后退出，接收端可能只收到前缀或不完整的末行。
 
-下一切片的 `--mode json` 输出上游形状的 UTF-8 JSONL 会话头与 agent、turn、message 和 tool 事件，诊断写 stderr。独立 writer 串行输出完整记录，并验收慢 writer 下的生命周期顺序与完整性。内核现有的有界回放流用于实时订阅和快照恢复。事件投影随 [阶段 3](03-sessions-context-rpc.md) 复用于 RPC。
+### JSONL 事件契约
+
+`--mode json` 以 UTF-8 写 stdout，每条记录以 LF 结束。消费者按 LF 分帧，消息正文的 Unicode 行分隔符属于字符串。参数和工作区校验通过后，首条记录是 `type: "session"`、`version: 3`、UUID `id`、UTC ISO 8601 `timestamp` 和规范路径 `cwd`。事件字段对照固定上游的 `docs/json.md`、`json-event.ts` 和 `session-manager.ts`。
+
+| 事件 | 字段与顺序 |
+| --- | --- |
+| `agent_start`、`turn_start` | 仅含 `type`。每次模型调用占一个 turn。 |
+| `message_start`、`message_end` | `message` 携带毫秒时间戳和角色内容。同一消息的时间戳保持一致。assistant 以 `pending` 开始，结束记录包含权威内容、`model`、`provider`、`api`、`usage` 和 `stopReason`。模型故障附脱敏的 `errorMessage`。 |
+| `message_update` | 携带 `usage` 和 `assistantMessageEvent`。文本与思考各有带 `contentIndex` 的开始、增量和结束事件。解析后的工具块在消息提交时产生 `toolcall_start`（`id`、`toolName`）与 `toolcall_end`（`toolCall`）。计量字段采用 Pi 的 `input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens` 和 `cost`。未知计量及成本填 0，最终消息使用服务端已上报的 token 数。 |
+| `tool_execution_start`、`tool_execution_update`、`tool_execution_end` | 用相同的 `toolCallId` 与 `toolName` 关联。开始和进度携带原始 `args`，进度带 `partialResult`。结束事件携带含 `content` 与可选 `details` 的 `result`，以及 `isError`。工具结果随后作为 `toolResult` 消息发布。 |
+| `turn_end`、`agent_end`、`agent_settled` | 每轮结束携带最终 assistant `message` 和按执行顺序排列的 `toolResults`。单次运行的 `agent_end` 携带本次运行的 `messages` 与 `willRetry: false`。CIO 关闭后输出最终 `agent_settled`，其中 `aborted` 表示内核运行是否因取消结束。 |
+
+JSON 模式通过 `AgentRunner.promptWithOrderedEvents` 从第一条事件开始收集。单一写线程按顺序逐行刷新。消费落后时，普通状态转移在锁外等待容量，取消收尾仍可提交，包括已接纳批次的未完成工具结果。内核默认的 `prompt` 继续提供用于实时订阅和快照恢复的有界回放。 [内核契约](01-agent-core.md#运行顺序) · [RPC 计划](03-sessions-context-rpc.md#rpc-子集)
+
+JSON 协议写完后返回 `0`，模型错误、模型取消和长度停止由 `stopReason` 表示。参数或工作区配置错误返回 `2`。内核故障、达到 turn 上限或 stdout 写失败返回 `1`，诊断写 stderr。Windows Ctrl+C 的进程退出码为 `130`。
 
 ## 验收
 
@@ -161,9 +175,25 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 - Corretto 17 构建的同一份发行包中，五个项目 JAR 的字节码均为 Java 11。用 `kmp-pi.bat` 分别在 JBR 11.0.16 和 Corretto 17.0.11 启动本地 SSE `read` 回灌，均输出预期 UTF-8 文本并返回 `0`。Windows 启动脚本的帮助和参数错误分别返回 `0` 和 `2`。
 - 在独立 Windows 控制台发送 Ctrl+C，活动 SSE 连接关闭且进程返回 `130`。stdout 管道阻塞时同样返回 `130`。接收端关闭 stdout 时返回 `1`，诊断写 stderr。
 
+### JVM CLI JSONL 切片
+
+运行 `20261203-102438-codex` 第 `005` 轮对照固定上游的 `print-mode.ts`、`json-event.ts` 与 `docs/json.md`，核对会话头、增量字段、工具执行顺序和模型终态。原有回放流会淘汰慢消费者尚未读取的记录，JSONL 接入了按序背压的完整交付路径。Windows 11 / Gradle 8.11.1 下，Corretto 17.0.11 和 JBR 11.0.16 各通过五个模块的 105 项 JVM 测试，失败、错误和跳过均为 0。Corretto 17 的离线干净构建与项目清单通过。
+
+```powershell
+.\gradlew.bat --offline clean build projects
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-cli:test :pi-cli:installDist
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- 五个模块分别通过 2、21、18、47、17 项测试。新增的 6 项 CLI 用例验证 UTF-8 与 LF 分帧、首条会话头、两轮消息顺序、工具回灌及进度、用量、模型错误和截断、慢 stdout、阻塞时取消，以及 stdout 写失败时的连接清理。
+- 慢管道子进程在 SSE 回复完成前收到了首条文本增量。恢复读取后收到其余 320 条增量及完整的 `turn_end`、`agent_end`、`agent_settled`。内核夹具另验证事件队列满时可取消并保留尾部。
+- Corretto 17 构建的五个项目 JAR 均为 Java 11 字节码。同一 `kmp-pi.bat` 发行包分别在 JBR 11 和 Corretto 17 上完成本地 SSE `read` 回灌和 JSONL 输出。
+- 独立 Windows 控制台发送 Ctrl+C 后，可读和已阻塞的 stdout 均关闭活动 SSE 并返回 `130`。可读管道收到了带 `aborted: true` 的收尾。接收端关闭管道时，进程取消活动 SSE，返回 `1` 并在 stderr 报告写入失败。
+
 ### 阶段整体验收
 
-print 切片已验收本地工作区的读取和编辑回路。阶段完成前验证 JSONL 并用真实端点执行 smoke test。
+print 与 JSONL 已完成本地 SSE 验收。真实端点 smoke test 等待工作区外提供端点、模型和所需凭据。
 
 ```sh
 ./gradlew :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-cli:test :pi-cli:installDist
@@ -171,4 +201,4 @@ print 切片已验收本地工作区的读取和编辑回路。阶段完成前�
 
 - 用本地 SSE 夹具覆盖跨块 JSON、Unicode、用量、取消和 EOF。模型先请求读取工作区文本，再请求编辑并核对回灌，核对最终摘要与编辑后的文件。统一 diff 在工具结构化详情及其测试中验收。
 - 验证默认只读、修改冲突、越界路径、进程超时与输出截断。所有文件操作在临时工作区执行。
-- 以子进程验证 print stdout、JSONL 字节分帧、stderr 和退出码。真实端点 smoke test 使用工作区外提供的凭据。
+- 以子进程验证 print stdout、JSONL 字节分帧、stderr 和退出码。真实端点 smoke test 在临时工作区核对工具回灌、最终回复与 JSONL 终态。

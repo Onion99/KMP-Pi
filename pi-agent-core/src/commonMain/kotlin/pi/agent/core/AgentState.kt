@@ -43,7 +43,7 @@ sealed interface PromptResult {
 
 class AgentRun internal constructor(
     val id: Long,
-    /** Replays recent events and completes after [AgentEvent.RunEnded]. */
+    /** Replays recent events by default, or delivers the full sequence in ordered mode. */
     val events: Flow<AgentEvent>,
     private val completion: Deferred<RunResult>,
 ) {

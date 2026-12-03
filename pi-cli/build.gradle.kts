@@ -26,11 +26,11 @@ dependencies {
     implementation(projects.piProviderHttp)
     implementation(projects.piTools)
     implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.kotlinx.serialization.json)
     implementation(libs.ktor.client.cio)
     runtimeOnly(libs.slf4j.nop)
 
     testImplementation(libs.kotlin.test)
-    testImplementation(libs.kotlinx.serialization.json)
 }
 
 tasks.test {

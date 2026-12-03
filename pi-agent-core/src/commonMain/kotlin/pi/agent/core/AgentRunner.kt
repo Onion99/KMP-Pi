@@ -61,11 +61,20 @@ class AgentRunner(
 
     suspend fun prompt(text: String): PromptResult = prompt(Message.User(text))
 
-    suspend fun prompt(message: Message.User): PromptResult = mutex.withLock {
+    suspend fun prompt(message: Message.User): PromptResult = startPrompt(message, orderedEvents = null)
+
+    /**
+     * Starts a run whose event flow delivers every event in order to one collector.
+     * Start collecting promptly. Slow collection pauses production, and leaving the flow early cancels the run.
+     */
+    suspend fun promptWithOrderedEvents(message: Message.User, pendingEventLimit: Int = 64): PromptResult =
+        startPrompt(message, OrderedRunEvents(pendingEventLimit))
+
+    private suspend fun startPrompt(message: Message.User, orderedEvents: OrderedRunEvents?): PromptResult = mutex.withLock {
         activeRun?.let { return@withLock PromptResult.Busy(it.id) }
         if (!scope.isActive) return@withLock PromptResult.ScopeClosed
 
-        val run = ActiveRun(nextRunId++, transcript.size, eventReplay)
+        val run = ActiveRun(nextRunId++, transcript.size, eventReplay, orderedEvents)
         activeRun = run
         run.publish { AgentEvent.RunStarted(it) }
         run.beginTurn(listOf(message))
@@ -112,7 +121,7 @@ class AgentRunner(
                 } else {
                     message.content.filterIsInstance<ContentBlock.ToolCall>()
                 }
-                mutex.withLock {
+                withEventCapacity {
                     job.ensureActive()
                     endAssistant(message)
                     pendingCalls.addAll(calls)
@@ -122,7 +131,7 @@ class AgentRunner(
                     for (call in calls) executeTool(call)
                 }
 
-                val continued = mutex.withLock {
+                val continued = withEventCapacity {
                     job.ensureActive()
                     advance(message.stopReason, calls.isNotEmpty())
                 }
@@ -150,7 +159,7 @@ class AgentRunner(
             }
             .onEach { event ->
                 if (event is ModelEvent.Delta) {
-                    mutex.withLock {
+                    withEventCapacity {
                         val draft = assistantDeltas
                         if (activeRun === this@readAssistant && !job.isCancelled && draft != null) {
                             draft.add(event)
@@ -176,13 +185,14 @@ class AgentRunner(
     }
 
     private suspend fun ActiveRun.executeTool(call: ContentBlock.ToolCall) {
-        val execution = mutex.withLock {
+        val execution = withEventCapacity {
             job.ensureActive()
             startTool(call)
         }
         val context = ToolContext(id, call.id) { progress ->
-            mutex.withLock {
-                if (activeRun === this@executeTool && activeTool === execution && !job.isCancelled) {
+            val isCurrentTool = { activeTool === execution && !job.isCancelled }
+            withEventCapacity(skipWait = { !isCurrentTool() }) {
+                if (activeRun === this@executeTool && isCurrentTool()) {
                     execution.progress = progress
                     publish { AgentEvent.ToolUpdated(it, call.id, progress) }
                 }
@@ -313,16 +323,38 @@ class AgentRunner(
     }
 
     private fun ActiveRun.publish(event: (AgentEvent.Metadata) -> AgentEvent) {
-        events.tryEmit(event(AgentEvent.Metadata(id, ++eventSequence, clock())))
+        val value = event(AgentEvent.Metadata(id, ++eventSequence, clock()))
+        if (orderedEvents != null) orderedEvents.publish(value) else checkNotNull(replayEvents).tryEmit(value)
     }
 
-    private class ActiveRun(val id: Long, val startIndex: Int, eventReplay: Int) {
-        val events = MutableSharedFlow<AgentEvent>(replay = eventReplay, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private suspend fun <T> ActiveRun.withEventCapacity(skipWait: () -> Boolean = { false }, action: () -> T): T {
+        val ordered = orderedEvents ?: return mutex.withLock(action = action)
+        while (true) {
+            val sequence = mutex.withLock {
+                if (activeRun !== this || skipWait() || ordered.hasCapacity(eventSequence)) return action()
+                eventSequence
+            }
+            ordered.awaitCapacity(sequence)
+        }
+    }
+
+    private class ActiveRun(
+        val id: Long,
+        val startIndex: Int,
+        eventReplay: Int,
+        val orderedEvents: OrderedRunEvents?,
+    ) {
+        val replayEvents = if (orderedEvents == null) {
+            MutableSharedFlow<AgentEvent>(replay = eventReplay, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        } else {
+            null
+        }
         val completion = CompletableDeferred<RunResult>()
-        val handle = AgentRun(id, events.transformWhile { event ->
+        val eventFlow = orderedEvents?.asFlow { job.cancel() } ?: checkNotNull(replayEvents).transformWhile { event ->
             emit(event)
             event !is AgentEvent.RunEnded
-        }, completion)
+        }
+        val handle = AgentRun(id, eventFlow, completion)
 
         lateinit var job: Job
         var turn = 0

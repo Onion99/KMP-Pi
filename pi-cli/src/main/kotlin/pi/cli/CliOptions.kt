@@ -9,8 +9,9 @@ import pi.provider.http.OpenAiChatModel
 internal sealed interface CliCommand {
     data object Help : CliCommand
 
-    data class Print(
+    data class Prompt(
         val prompt: String,
+        val mode: OutputMode,
         val cwd: String,
         val endpoint: Url,
         val model: OpenAiChatModel,
@@ -20,19 +21,22 @@ internal sealed interface CliCommand {
     ) : CliCommand
 }
 
+internal enum class OutputMode { PRINT, JSON }
+
 internal class UsageError(message: String) : IllegalArgumentException(message)
 
 private const val DEFAULT_PROVIDER = "openai"
 private const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
-private val valueOptions = setOf("--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--tools")
+private val valueOptions = setOf("--mode", "--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--tools")
 private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools")
 
-internal const val CLI_USAGE = "Usage: kmp-pi -p --endpoint <url> --model <id> [options] <prompt>"
+internal const val CLI_USAGE = "Usage: kmp-pi (-p | --mode json) --endpoint <url> --model <id> [options] <prompt>"
 internal val CLI_HELP = """
     $CLI_USAGE
 
       -p, --print                  Send one prompt and print the final answer
+      --mode json                  Send one prompt and stream JSONL events
       -h, --help                   Show this help
       --endpoint <url>             Full HTTP(S) Chat Completions endpoint
       --provider <name>            Provider ($DEFAULT_PROVIDER)
@@ -73,14 +77,18 @@ internal fun parseCommand(args: Array<String>): CliCommand {
             !positionalOnly && argument.startsWith("-") ->
                 throw UsageError("Unknown option '${argument.substringBefore('=')}'.")
             else -> {
-                if (prompt != null) throw UsageError("Print mode accepts a single prompt argument.")
+                if (prompt != null) throw UsageError("Supply a single prompt argument.")
                 prompt = argument
             }
         }
     }
 
-    if ("-p" !in flags) throw UsageError("Use -p or --print to select print mode.")
-    if (prompt.isNullOrBlank()) throw UsageError("Print mode requires a non-blank prompt.")
+    val mode = when (values["--mode"]) {
+        "json" -> OutputMode.JSON
+        null -> if ("-p" in flags) OutputMode.PRINT else throw UsageError("Select -p or --mode json.")
+        else -> throw UsageError("--mode must be json.")
+    }
+    if (prompt.isNullOrBlank()) throw UsageError("Supply a non-blank prompt.")
     val provider = values["--provider"] ?: DEFAULT_PROVIDER
     if (provider != DEFAULT_PROVIDER) throw UsageError("--provider must be $DEFAULT_PROVIDER.")
     val modelId = values["--model"] ?: throw UsageError("--model is required.")
@@ -94,8 +102,9 @@ internal fun parseCommand(args: Array<String>): CliCommand {
     if (toolNames?.contains("") == true) throw UsageError("--tools requires a comma-separated list of tool names.")
     if ("--no-tools" in flags && toolNames != null) throw UsageError("Use either --tools or --no-tools.")
 
-    return CliCommand.Print(
+    return CliCommand.Prompt(
         prompt = prompt,
+        mode = mode,
         cwd = values["--cwd"] ?: ".",
         endpoint = parseEndpoint(endpoint),
         model = OpenAiChatModel(

@@ -271,19 +271,24 @@ class PrintModeTest {
     }
 }
 
-private data class ProcessResult(val code: Int, val stdout: String, val stderr: String)
+internal data class ProcessResult(val code: Int, val stdout: String, val stderr: String)
 
-private fun runCliProcess(vararg args: String, apiKey: String? = null): ProcessResult = withTempDirectory { directory ->
+internal fun cliProcessBuilder(vararg args: String, apiKey: String? = null): ProcessBuilder {
     val javaName = if (File.separatorChar == '\\') "java.exe" else "java"
     val java = Path.of(System.getProperty("java.home"), "bin", javaName).toString()
     val installedLibs = "${System.getProperty("pi.cli.installedLibs")}${File.separator}*"
+    return ProcessBuilder(listOf(java, "-Dfile.encoding=US-ASCII", "-cp", installedLibs, "pi.cli.MainKt") + args).apply {
+        if (apiKey == null) environment().remove("KMP_PI_API_KEY") else environment()["KMP_PI_API_KEY"] = apiKey
+    }
+}
+
+internal fun runCliProcess(vararg args: String, apiKey: String? = null): ProcessResult = withTempDirectory { directory ->
     val stdout = directory.resolve("stdout")
     val stderr = directory.resolve("stderr")
-    val builder = ProcessBuilder(listOf(java, "-Dfile.encoding=US-ASCII", "-cp", installedLibs, "pi.cli.MainKt") + args)
+    val process = cliProcessBuilder(*args, apiKey = apiKey)
         .redirectOutput(stdout.toFile())
         .redirectError(stderr.toFile())
-    if (apiKey == null) builder.environment().remove("KMP_PI_API_KEY") else builder.environment()["KMP_PI_API_KEY"] = apiKey
-    val process = builder.start()
+        .start()
     try {
         assertTrue(process.waitFor(20, TimeUnit.SECONDS), "Installed CLI did not exit")
         ProcessResult(process.exitValue(), Files.readString(stdout), Files.readString(stderr))
@@ -295,7 +300,7 @@ private fun runCliProcess(vararg args: String, apiKey: String? = null): ProcessR
     }
 }
 
-private fun <T> withTempDirectory(block: (Path) -> T): T {
+internal fun <T> withTempDirectory(block: (Path) -> T): T {
     val directory = createTempDirectory("kmp-pi-cli-")
     return try {
         block(directory)
@@ -304,9 +309,9 @@ private fun <T> withTempDirectory(block: (Path) -> T): T {
     }
 }
 
-private data class ChatRequest(val method: String, val authorization: String?, val body: JsonObject)
+internal data class ChatRequest(val method: String, val authorization: String?, val body: JsonObject)
 
-private class ChatFixture(respond: (Int, HttpExchange) -> Unit) : AutoCloseable {
+internal class ChatFixture(respond: (Int, HttpExchange) -> Unit) : AutoCloseable {
     val requests = ConcurrentLinkedQueue<ChatRequest>()
     private val nextRequest = AtomicInteger()
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -328,12 +333,12 @@ private class ChatFixture(respond: (Int, HttpExchange) -> Unit) : AutoCloseable 
     override fun close() = server.stop(0)
 }
 
-private fun HttpExchange.beginSse() {
+internal fun HttpExchange.beginSse() {
     responseHeaders.set("Content-Type", "text/event-stream")
     sendResponseHeaders(200, 0)
 }
 
-private fun HttpExchange.respondSse(vararg frames: String) {
+internal fun HttpExchange.respondSse(vararg frames: String) {
     beginSse()
     responseBody.use { output ->
         val stream = (frames.asList() + "[DONE]").joinToString("") { "data: $it\n\n" }.encodeToByteArray()
@@ -346,17 +351,17 @@ private fun HttpExchange.respondSse(vararg frames: String) {
     }
 }
 
-private fun toolCall(id: String, name: String, args: String): String =
+internal fun toolCall(id: String, name: String, args: String): String =
     """{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"$id","function":{"name":"$name","arguments":${JsonPrimitive(args)}}}]}}]}"""
 
-private fun delta(text: String): String = """{"choices":[{"delta":{"content":${JsonPrimitive(text)}}}]}"""
+internal fun delta(text: String): String = """{"choices":[{"delta":{"content":${JsonPrimitive(text)}}}]}"""
 
-private fun finish(reason: String = "stop"): String = """{"choices":[{"finish_reason":"$reason"}]}"""
+internal fun finish(reason: String = "stop"): String = """{"choices":[{"finish_reason":"$reason"}]}"""
 
-private fun JsonObject.string(field: String): String = getValue(field).jsonPrimitive.content
+internal fun JsonObject.string(field: String): String = getValue(field).jsonPrimitive.content
 
 private fun JsonObject.toolNames(): List<String> = getValue("tools").jsonArray.map {
     it.jsonObject.getValue("function").jsonObject.string("name")
 }
 
-private fun JsonObject.messages(): List<JsonObject> = getValue("messages").jsonArray.map { it.jsonObject }
+internal fun JsonObject.messages(): List<JsonObject> = getValue("messages").jsonArray.map { it.jsonObject }
