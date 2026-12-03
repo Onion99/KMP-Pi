@@ -2,7 +2,7 @@
 
 KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform 实现 Agent 循环、模型流、工作区工具和可恢复会话。先交付桌面 JVM CLI，再把同一运行时接入 Kotlin SDK、Compose Desktop、Android 和 iOS。
 
-阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器、`:pi-tools` 的工作区工具及 `:pi-cli` 的 JVM 单次 print 和 JSONL 模式。阶段 3 已交付 `:pi-session` 的 JSONL 会话日志，支持重启后恢复活跃分支。 [会话日志](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
+阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器、`:pi-tools` 的工作区工具及 `:pi-cli` 的 JVM 单次 print 和 JSONL 模式。阶段 3 已交付 `:pi-session` 的 JSONL 会话日志、工具意图和结果，支持重启后从活跃分支恢复上下文并报告结果未知的调用。 [会话日志](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
 
 ## 运行 CLI
 

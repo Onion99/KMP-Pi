@@ -20,7 +20,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.StopReason
+import pi.ai.Usage
 import pi.session.SessionLogException.Code
+import pi.session.SessionRecord.Kind
 
 class SessionLogTest {
     @Test
@@ -180,6 +182,130 @@ class SessionLogTest {
     }
 
     @Test
+    fun persistsTypedToolEntriesWithCompleteMessagesAndFrozenPayloads() = runTest {
+        val storage = MemorySessionStorage()
+        val log = newLog(storage)
+        val fileArgument = mutableMapOf<String, JsonElement>("path" to JsonPrimitive("原文.txt"))
+        val call = ContentBlock.ToolCall("call", "read", JsonObject(fileArgument))
+        val blocks = mutableListOf(ContentBlock.Text("Reading the file"), ContentBlock.Thinking("plan"), call)
+        val assistant = Message.Assistant(blocks, StopReason.Stop, Usage(outputTokens = 3))
+        val intent = log.appendToolIntent(log.snapshot().position, "intent", 10, assistant)
+        val stableCall = call.copy(arguments = JsonObject(fileArgument.toMap()))
+        val stableAssistant = assistant.copy(content = listOf(blocks[0], blocks[1], stableCall))
+        blocks.clear()
+        fileArgument["path"] = JsonPrimitive("changed.txt")
+
+        val fragments = mutableListOf(ContentBlock.Text("contents"))
+        val counts = mutableListOf<JsonElement>(JsonPrimitive(1))
+        val details = JsonObject(mapOf("counts" to JsonArray(counts)))
+        val result = Message.ToolResult(call.id, call.name, fragments, details, durationMs = 0)
+        val finished = log.appendToolResult(intent, "result", 11, "intent", result)
+        fragments.clear()
+        counts.clear()
+
+        val bytes = storage.bytes.decodeToString()
+        assertTrue("\"kind\":\"tool_intent\"" in bytes)
+        assertTrue("\"kind\":\"tool_result\"" in bytes)
+        assertTrue("\"intentId\":\"intent\"" in bytes)
+        val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log.snapshot()
+        assertEquals(finished, reopened.position)
+        assertEquals(log.snapshot(), reopened)
+        assertEquals(listOf(Kind.TOOL_INTENT, Kind.TOOL_RESULT), reopened.activeBranch.map { it.kind })
+        assertEquals(stableAssistant, reopened.activeBranch.first().payload)
+        assertEquals(
+            result.copy(
+                content = listOf(ContentBlock.Text("contents")),
+                details = JsonObject(mapOf("counts" to JsonArray(listOf(JsonPrimitive(1))))),
+            ),
+            reopened.activeBranch.last().payload,
+        )
+    }
+
+    @Test
+    fun rejectsInvalidIntentsAndUnmatchedResultsWithoutAdvancingTheLog() = runTest {
+        val storage = MemorySessionStorage()
+        val log = newLog(storage)
+        val empty = log.snapshot()
+        val call = ContentBlock.ToolCall("call", "read", JsonObject(emptyMap()))
+        val assistant = Message.Assistant(listOf(call), StopReason.ToolUse)
+        val header = storage.bytes
+        for (invalid in listOf(
+            assistant.copy(content = emptyList()),
+            assistant.copy(content = listOf(call, call)),
+            assistant.copy(content = listOf(call.copy(id = " "))),
+            assistant.copy(content = listOf(call.copy(name = " "))),
+            assistant.copy(stopReason = StopReason.Length),
+            assistant.copy(stopReason = StopReason.Aborted),
+        )) {
+            assertEquals(Code.INVALID_RECORD, assertFailsWith<SessionLogException> {
+                log.appendToolIntent(empty.position, "intent", 10, invalid)
+            }.code)
+        }
+        assertContentEquals(header, storage.bytes)
+        assertEquals(empty, log.snapshot())
+
+        val intent = log.appendToolIntent(empty.position, "intent", 10, assistant)
+        val result = Message.ToolResult(call.id, call.name, listOf(ContentBlock.Text("contents")))
+        val saved = storage.bytes
+        for ((intentId, invalid) in listOf(
+            "other" to result,
+            "intent" to result.copy(toolCallId = "other"),
+            "intent" to result.copy(toolName = "other"),
+        )) {
+            assertEquals(Code.INVALID_RECORD, assertFailsWith<SessionLogException> {
+                log.appendToolResult(intent, "result", 11, intentId, invalid)
+            }.code)
+        }
+        assertEquals(Code.INVALID_RECORD, assertFailsWith<SessionLogException> {
+            log.append(intent, "legacy-result", 11, result)
+        }.code)
+        assertContentEquals(saved, storage.bytes)
+        assertEquals(intent, log.snapshot().position)
+
+        val finished = log.appendToolResult(intent, "result", 11, "intent", result)
+        val confirmed = storage.bytes
+        assertEquals(Code.INVALID_RECORD, assertFailsWith<SessionLogException> {
+            log.appendToolResult(finished, "duplicate", 12, "intent", result)
+        }.code)
+        assertContentEquals(confirmed, storage.bytes)
+
+        val fork = log.setLeaf(finished, "intent")
+        val nextTurn = log.append(fork, "next-turn", 12, Message.User("continue"))
+        assertEquals(Code.INVALID_RECORD, assertFailsWith<SessionLogException> {
+            log.appendToolResult(nextTurn, "late-result", 13, "intent", result)
+        }.code)
+        assertEquals(nextTurn, log.snapshot().position)
+    }
+
+    @Test
+    fun completeRecordsWithInvalidToolMetadataKeepTheFileAndValidPrefix() = runTest {
+        val storage = MemorySessionStorage()
+        val log = newLog(storage)
+        val call = ContentBlock.ToolCall("call", "read", JsonObject(emptyMap()))
+        log.appendToolIntent(log.snapshot().position, "intent", 10, Message.Assistant(listOf(call), StopReason.ToolUse))
+        val prefix = log.snapshot()
+        val complete = storage.bytes
+        val result = Message.ToolResult(call.id, call.name, emptyList())
+        val valid = SessionRecord.Entry(2, "result", "intent", 11, Kind.TOOL_RESULT, result, "intent")
+
+        for (invalid in listOf(
+            valid.copy(intentId = null),
+            valid.copy(intentId = "unknown"),
+            valid.copy(payload = Message.User("wrong payload")),
+            valid.copy(kind = Kind.MESSAGE, intentId = null),
+            valid.copy(kind = Kind.MESSAGE, payload = Message.User("unexpected reference")),
+            valid.copy(kind = Kind.TOOL_INTENT, intentId = null),
+        )) {
+            val damaged = complete + (recordLine(invalid) + "partial").encodeToByteArray()
+            storage.bytes = damaged
+            val reopened = assertIs<SessionOpenResult.Corrupt>(SessionLog.open(storage))
+            assertEquals(3L, reopened.line)
+            assertEquals(prefix, reopened.validPrefix)
+            assertContentEquals(damaged, storage.bytes)
+        }
+    }
+
+    @Test
     fun leavesAnUncertainWriteUnpublishedUntilTheFileIsReopened() = runTest {
         val storage = MemorySessionStorage()
         val log = newLog(storage)
@@ -237,7 +363,7 @@ class SessionLogTest {
     private fun recordLine(record: SessionRecord): String = Json.encodeToString<SessionRecord>(record) + "\n"
 }
 
-private class MemorySessionStorage : SessionStorage {
+internal class MemorySessionStorage : SessionStorage {
     private val mutex = Mutex()
     private var content: ByteArray? = null
     var failAfterBytes: Int? = null

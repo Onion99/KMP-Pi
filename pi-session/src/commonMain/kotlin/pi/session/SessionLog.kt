@@ -14,6 +14,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import pi.ai.Message
 import pi.session.SessionLogException.Code
+import pi.session.SessionRecord.Kind
 
 sealed interface SessionOpenResult {
     data class Ready(val log: SessionLog, val discardedTailBytes: Long) : SessionOpenResult
@@ -33,15 +34,44 @@ class SessionLog private constructor(
 
     suspend fun snapshot(): SessionSnapshot = mutex.withLock { state.snapshot() }
 
+    /** Appends a transcript message. Use [appendToolIntent] and [appendToolResult] for new tool batches. */
     suspend fun append(expected: SessionPosition, id: String, timestampMs: Long, message: Message): SessionPosition =
+        appendEntry(expected, id, timestampMs, Kind.MESSAGE, message)
+
+    /** Commits the assistant reply and all its accepted calls before the host invokes any tools in the batch. */
+    suspend fun appendToolIntent(
+        expected: SessionPosition,
+        id: String,
+        timestampMs: Long,
+        assistant: Message.Assistant,
+    ): SessionPosition = appendEntry(expected, id, timestampMs, Kind.TOOL_INTENT, assistant)
+
+    /** Commits one result for a call from the identified intent on the active branch. */
+    suspend fun appendToolResult(
+        expected: SessionPosition,
+        id: String,
+        timestampMs: Long,
+        intentId: String,
+        result: Message.ToolResult,
+    ): SessionPosition = appendEntry(expected, id, timestampMs, Kind.TOOL_RESULT, result, intentId)
+
+    private suspend fun appendEntry(
+        expected: SessionPosition,
+        id: String,
+        timestampMs: Long,
+        kind: Kind,
+        payload: Message,
+        intentId: String? = null,
+    ): SessionPosition =
         write(expected) {
             SessionRecord.Entry(
                 seq = expected.seq + 1,
                 id = id,
                 parentId = expected.leafId,
                 timestampMs = timestampMs,
-                kind = SessionRecord.Kind.MESSAGE,
-                payload = message.immutableCopy(),
+                kind = kind,
+                payload = payload.immutableCopy(),
+                intentId = intentId,
             )
         }
 

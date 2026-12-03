@@ -24,6 +24,7 @@ sealed interface SessionRecord {
         val timestampMs: Long,
         val kind: Kind,
         val payload: Message,
+        val intentId: String? = null,
     ) : SessionRecord
 
     @Serializable
@@ -34,6 +35,12 @@ sealed interface SessionRecord {
     enum class Kind {
         @SerialName("message")
         MESSAGE,
+
+        @SerialName("tool_intent")
+        TOOL_INTENT,
+
+        @SerialName("tool_result")
+        TOOL_RESULT,
     }
 
     companion object {

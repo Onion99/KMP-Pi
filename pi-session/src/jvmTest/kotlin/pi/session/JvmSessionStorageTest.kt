@@ -16,9 +16,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import pi.ai.ContentBlock
 import pi.ai.Message
+import pi.ai.StopReason
+import pi.ai.ToolFailure
 import pi.session.SessionLogException.Code
 
 class JvmSessionStorageTest {
@@ -54,6 +59,41 @@ class JvmSessionStorageTest {
             assertEquals(0L, reopened.discardedTailBytes)
             assertEquals(next, reopened.log.snapshot().position)
             assertEquals(listOf("root", "branch"), reopened.log.snapshot().activeBranch.map { it.id })
+        }
+    }
+
+    @Test
+    fun recoversAnUnconfirmedToolWithAPartialResultAndLeavesTheToolTargetUntouched() = runBlocking {
+        withSessionPath { path ->
+            val log = SessionLog.create(JvmSessionStorage(path), "session", "workspace", 1)
+            val target = path.resolveSibling("target.txt")
+            Files.writeString(target, "original")
+            try {
+                val call = ContentBlock.ToolCall("write-call", "write", buildJsonObject {
+                    put("path", target.toString())
+                    put("content", "changed")
+                })
+                val assistant = Message.Assistant(listOf(call), StopReason.ToolUse)
+                val intent = log.appendToolIntent(log.snapshot().position, "intent", 2, assistant)
+                val committed = Files.readAllBytes(path)
+                val tail = """{"type":"entry","seq":2,"id":"result","kind":"tool_result""".encodeToByteArray()
+                Files.write(path, tail, APPEND)
+
+                val restored = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path)))
+                assertEquals(tail.size.toLong(), restored.discardedTailBytes)
+                val snapshot = restored.log.snapshot()
+                assertEquals(intent, snapshot.position)
+                val projected = SessionProjector.project(snapshot)
+                assertEquals(listOf(UnconfirmedToolCall("intent", call)), projected.unconfirmedToolCalls)
+                assertEquals(assistant, projected.messages.first())
+                val feedback = assertIs<Message.ToolResult>(projected.messages.last())
+                assertEquals(call.id, feedback.toolCallId)
+                assertEquals(ToolFailure.Kind.OUTCOME_UNKNOWN, feedback.failure?.kind)
+                assertContentEquals(committed, Files.readAllBytes(path))
+                assertEquals("original", Files.readString(target))
+            } finally {
+                Files.deleteIfExists(target)
+            }
         }
     }
 

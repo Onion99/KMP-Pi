@@ -88,5 +88,6 @@ data class ToolFailure(val kind: Kind, val message: String) {
         EXECUTION,
         CANCELLED,
         SKIPPED,
+        OUTCOME_UNKNOWN,
     }
 }
