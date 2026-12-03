@@ -23,6 +23,7 @@ internal class SessionState(val header: SessionRecord.Header) {
             record.id in entries -> "The entry ID already exists."
             record.parentId != position.leafId -> "The entry parent does not match the active leaf."
             record.intentId != null && record.kind != Kind.TOOL_RESULT -> "Only a tool result can reference an intent."
+            record.compaction != null && record.kind != Kind.COMPACTION -> "Only a compaction can describe a cut."
             else -> when (record.kind) {
                 Kind.MESSAGE -> if (activeIntent != null && record.payload is Message.ToolResult) {
                     "A result for the active intent must identify the intent."
@@ -31,6 +32,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                 }
                 Kind.TOOL_INTENT -> toolIntentProblem(record.payload)
                 Kind.TOOL_RESULT -> toolResultProblem(record)
+                Kind.COMPACTION -> compactionProblem(record)
             }
         }
         is SessionRecord.SetLeaf -> when {
@@ -54,6 +56,39 @@ internal class SessionState(val header: SessionRecord.Header) {
         }
     }
 
+    private fun compactionProblem(entry: SessionRecord.Entry): String? {
+        val summary = entry.payload as? Message.User
+        if (summary == null || summary.text.isBlank()) return "A compaction requires a non-blank summary."
+        val metadata = entry.compaction ?: return "A compaction requires cut metadata."
+        if (metadata.tokensBefore <= 0) return "The token count before compaction must be positive."
+        if (metadata.summaryModel.provider.isBlank() || metadata.summaryModel.id.isBlank()) {
+            return "A compaction requires a summary provider and model ID."
+        }
+
+        val invalidCut = "The compaction cut must keep a user turn on the active branch."
+        val kept = entries[metadata.firstKeptEntryId] ?: return invalidCut
+        if (kept.kind != Kind.MESSAGE || kept.payload !is Message.User) return invalidCut
+
+        var previousCut: CompactionMetadata? = null
+        var ancestor = position.leafId?.let(entries::get)
+        while (ancestor != null && ancestor.seq > kept.seq) {
+            if (previousCut == null) previousCut = ancestor.compaction
+            ancestor = ancestor.parentId?.let(entries::get)
+        }
+        if (ancestor?.id != kept.id) return invalidCut
+
+        val noEarlierTurn = "The compaction cut must omit an earlier visible user turn."
+        if (previousCut != null) {
+            return if (entries.getValue(previousCut.firstKeptEntryId).seq < kept.seq) null else noEarlierTurn
+        }
+        ancestor = kept.parentId?.let(entries::get)
+        while (ancestor != null) {
+            if (ancestor.kind == Kind.COMPACTION || ancestor.payload is Message.User) return null
+            ancestor = ancestor.parentId?.let(entries::get)
+        }
+        return noEarlierTurn
+    }
+
     fun apply(record: SessionRecord) {
         position = when (record) {
             is SessionRecord.Entry -> {
@@ -64,6 +99,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                     Kind.TOOL_RESULT -> checkNotNull(activeIntent).pendingNames.remove(
                         (record.payload as Message.ToolResult).toolCallId,
                     )
+                    Kind.COMPACTION -> Unit
                 }
                 SessionPosition(record.seq, record.id)
             }
@@ -84,6 +120,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.MESSAGE -> if (entry.payload !is Message.System) return null
                 Kind.TOOL_INTENT -> return ActiveToolIntent(entry).apply { pendingNames.keys.removeAll(completedCalls) }
                 Kind.TOOL_RESULT -> completedCalls += (entry.payload as Message.ToolResult).toolCallId
+                Kind.COMPACTION -> Unit
             }
             entry = entry.parentId?.let(entries::get)
         }

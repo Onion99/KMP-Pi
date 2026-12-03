@@ -27,11 +27,13 @@ internal object ContextCompactor {
     ): ContextPlan {
         val turnStarts = mutableListOf<TurnStart>()
         var firstEligibleUsageIndex: Int? = null
-        val messages = SessionProjector.project(activeBranch) { entry, index ->
+        val compaction = activeBranch.latestCompaction()
+        val usageAfterSeq = usageAfter?.let { maxOf(it.seq, compaction?.seq ?: 0L) }
+        val messages = SessionProjector.project(activeBranch, compaction) { entry, index ->
             if (entry.payload is Message.User) {
                 turnStarts.add(TurnStart(entry.id, index))
             } else if (entry.payload is Message.Assistant && firstEligibleUsageIndex == null &&
-                usageAfter != null && entry.seq > usageAfter.seq
+                usageAfterSeq != null && entry.seq > usageAfterSeq
             ) {
                 firstEligibleUsageIndex = index
             }

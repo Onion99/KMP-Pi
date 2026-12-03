@@ -119,6 +119,15 @@ class AgentRunner(
         AgentState(transcript.toList(), activeRun?.snapshot(), lastRun)
     }
 
+    /** Replaces the transcript between runs, preserving the last result and run ID sequence. */
+    suspend fun replaceIdleMessages(messages: List<Message>) {
+        mutex.withLock {
+            check(activeRun == null) { "The transcript can only be replaced between runs." }
+            transcript.clear()
+            transcript.addAll(messages)
+        }
+    }
+
     private fun queueTarget(runId: Long): ActiveRun? =
         activeRun?.takeIf { it.id == runId && !it.job.isCancelled && !it.finishing }
 

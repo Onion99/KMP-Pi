@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.15
+> **版本**：1.2.16
 > **更新时间**：2026-12-03
 
 ## KMP Pi Agent 实施入口
@@ -14,7 +14,7 @@
 - 阶段 2 的 `:pi-cli` 是 JVM 应用。`installDist` 生成 `kmp-pi`，用 `-p` 输出最终回答，或用 `--mode json` 流式输出一次运行的 JSONL 事件及实际调用的工具耗时。凭据从 `KMP_PI_API_KEY` 注入，工作区默认只读。`src/test` 用本地 SSE 与发行包子进程验证工具回灌、标准流、背压和退出码。 [CLI 契约与验收](docs/specs/kmp-pi/02-provider-tools-cli.md#cli)
 - 阶段 3 的 `:pi-session` 在 `commonMain` 定义会话日志、工具意图与结果。`SessionProjector` 从活跃分支生成模型历史和未确认调用清单。`JvmSessionStorage` 在宿主指定的路径加锁、同步追加和修复半写尾行。 [会话日志](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
 - 阶段 3 的 `:pi-runtime` 提供公共 `AgentSession`。宿主传入已打开的日志和工具注册表。运行时在工具执行前同步意图，在下一项工具或模型请求前同步结果。JVM CLI 可用 `--new-session` 创建日志，用 `--session` 在同一工作区恢复活跃分支。结果未知的调用以 `OUTCOME_UNKNOWN` 回灌，并在恢复时向用户报告。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
-- 阶段 3 的 `AgentSession.planContext` 在公共层按模型窗口、输出预留和当前登记的工具定义评估活跃分支。计划只读，切点位于完整用户 turn 之间，保留工具调用与结果的关联。 [上下文构建与压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
+- 阶段 3 的 `AgentSession.planContext` 按模型窗口、输出预留和工具定义规划完整用户 turn 切点。宿主可在空闲时调用 `AgentSession.compact`，摘要按计划位置同步写入。后续请求从最近摘要和保留的工具批次继续，恢复诊断覆盖完整活跃分支。 [上下文构建与压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - JVM 字节码目标由 `gradle/libs.versions.toml` 统一为 Java 11。Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 - 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 

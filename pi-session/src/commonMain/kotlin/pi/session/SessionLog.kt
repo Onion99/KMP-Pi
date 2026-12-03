@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import pi.ai.Message
+import pi.ai.ModelId
 import pi.ai.ToolDefinition
 import pi.session.SessionLogException.Code
 import pi.session.SessionRecord.Kind
@@ -43,7 +44,7 @@ class SessionLog private constructor(
     suspend fun project(): SessionProjection = SessionProjector.project(mutex.withLock { state.activeBranch() })
 
     /**
-     * Evaluates the active branch using the tools effective for the next request.
+     * Evaluates the model history using the tools effective for the next request.
      * Supply [usageAfter] when subsequent replies used the same model, tools, and projected prefix.
      */
     suspend fun planContext(
@@ -76,6 +77,25 @@ class SessionLog private constructor(
         result: Message.ToolResult,
     ): SessionPosition = appendEntry(expected, id, timestampMs, Kind.TOOL_RESULT, result, intentId)
 
+    /** Commits a summary if the plan still identifies the current log position. */
+    suspend fun appendCompaction(
+        plan: ContextPlan,
+        id: String,
+        timestampMs: Long,
+        summary: String,
+        summaryModel: ModelId,
+    ): SessionPosition {
+        val cut = plan.cut ?: throw SessionLogException(Code.INVALID_RECORD, "The context plan has no compaction cut.")
+        return appendEntry(
+            plan.position,
+            id,
+            timestampMs,
+            Kind.COMPACTION,
+            Message.User(summary),
+            compaction = CompactionMetadata(cut.firstKeptEntryId, plan.estimate.contextTokens, summaryModel),
+        )
+    }
+
     private suspend fun appendEntry(
         expected: SessionPosition,
         id: String,
@@ -83,6 +103,7 @@ class SessionLog private constructor(
         kind: Kind,
         payload: Message,
         intentId: String? = null,
+        compaction: CompactionMetadata? = null,
     ): SessionPosition =
         write(expected) {
             SessionRecord.Entry(
@@ -93,6 +114,7 @@ class SessionLog private constructor(
                 kind = kind,
                 payload = payload.immutableCopy(),
                 intentId = intentId,
+                compaction = compaction,
             )
         }
 

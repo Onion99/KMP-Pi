@@ -38,7 +38,7 @@
 
 已注册 JVM 应用 `:pi-cli`。CLI 和发行包内六个项目库从版本目录读取 Java 11 字节码目标。`installDist` 生成 `bin/kmp-pi` 和 `bin/kmp-pi.bat`。`-p`、`--print` 或 `--mode json` 接收一个非空提示并启动一次运行，同时指定 `-p` 和 `--mode json` 时输出 JSONL。`--` 可传以 `-` 开头的提示。`--help` 显示参数说明。
 
-默认使用内存会话。阶段 3 为两种输出模式提供 `--new-session <文件>` 和 `--session <文件>`，分别创建持久日志和继续同一工作区的会话。 [JVM CLI 持久会话](03-sessions-context-rpc.md#jvm-cli-持久会话)
+默认使用内存会话。阶段 3 为两种输出模式提供 `--new-session <文件>` 和 `--session <文件>`，分别创建持久日志和继续同一工作区的会话。恢复请求使用当前分支的摘要及保留消息，恢复诊断覆盖完整活跃分支。 [JVM CLI 持久会话](03-sessions-context-rpc.md#jvm-cli-持久会话)
 
 - `--endpoint` 指定完整 HTTP(S) Chat Completions URL，端点必须含主机，用户名、密码和片段会被拒绝。`--model` 指定该端点的模型 ID，`--provider` 默认且当前只接受 `openai`。`--max-output-tokens` 接受正整数，默认 `4096`。CLI 以该预算作为模型上下文的已知下限，输入长度由服务端核验。CIO 的连接超时为 10 秒、socket 空闲超时为 60 秒，HTTP 重定向返回诊断。环境变量 `KMP_PI_API_KEY` 为空白时无需鉴权头。
 - `--cwd` 默认为当前目录。默认模型可见且可执行的工具为 `read`、`ls`、`find`、`grep`。`--allow-write` 授权 `write` 与 `edit`，`--allow-shell` 授权当前平台工具。`--tools` 按逗号分隔的名称收窄已授权集合，`--no-tools` 选择空集合。显式选择未授权工具会在发送请求前报参数错误。模型请求注册表外工具时，内核按调用 ID 回灌 `UNKNOWN_TOOL`。

@@ -15,6 +15,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -26,7 +27,13 @@ import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import pi.ai.ContentBlock
 import pi.ai.Message
+import pi.ai.ModelEvent
+import pi.ai.ModelId
+import pi.ai.ModelProvider
 import pi.ai.StopReason
+import pi.runtime.AgentSession
+import pi.runtime.CompactionResult
+import pi.session.ContextBudget
 import pi.session.JvmSessionStorage
 import pi.session.SessionLog
 import pi.session.SessionOpenResult
@@ -199,6 +206,55 @@ class SessionModeTest {
                 it.jsonObject.getValue("function").jsonObject.string("name") == "write"
             })
             assertFalse(Files.exists(workspace.resolve("should-not-exist.txt")))
+        }
+    }
+
+    @Test
+    fun restoresCompactedHistoryAndReportsUnconfirmedCallsFromBeforeTheCut() = withTempDirectory { workspace ->
+        val file = workspace.resolve("compacted.jsonl")
+        val confirmed = ContentBlock.ToolCall("retained-result", "read", buildJsonObject { put("path", "retained.txt") })
+        val missing = ContentBlock.ToolCall("retained-missing", "read", buildJsonObject { put("path", "missing.txt") })
+        val before = runBlocking {
+            val log = SessionLog.create(JvmSessionStorage(file), "compacted", workspace.toRealPath().toString(), 123)
+            val system = log.append(log.snapshot().position, "system", 124, Message.System("Keep open questions visible"))
+            val old = log.append(system, "old", 125, Message.User("archived details ".repeat(100)))
+            val oldCall = ContentBlock.ToolCall("archived-missing", "read", buildJsonObject { put("path", "archived.txt") })
+            val oldIntent = log.appendToolIntent(old, "archived-intent", 126, Message.Assistant(listOf(oldCall), StopReason.ToolUse))
+            val retained = log.append(oldIntent, "retained", 127, Message.User("Recent task"))
+            val assistant = Message.Assistant(listOf(confirmed, missing), StopReason.ToolUse)
+            val intent = log.appendToolIntent(retained, "retained-intent", 128, assistant)
+            val result = Message.ToolResult(confirmed.id, confirmed.name, listOf(ContentBlock.Text("Recorded output")))
+            log.appendToolResult(intent, "confirmed", 129, "retained-intent", result)
+            val provider = ModelProvider { flowOf(ModelEvent.Finished(answer("Archived decisions summarized"))) }
+            val session = AgentSession.attach(this, log, provider, ModelId("fixture", "summary"))
+            assertIs<CompactionResult.Applied>(session.compact(ContextBudget(120, 20, 10)))
+            session.snapshot()
+        }
+
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Resumed"), finish()) }.use { fixture ->
+            val args = sessionArgs(workspace, fixture)
+            val output = runCliProcess("--mode", "json", *args, "--session", file.toString(), "Continue")
+            assertEquals(0, output.code, output.stderr)
+            assertEquals("", output.stderr)
+            val records = output.jsonRecords()
+            assertEquals(before.header.sessionId, records.first().string("id"))
+            assertEquals("session_recovery", records[1].string("type"))
+            val calls = records[1].getValue("unconfirmedToolCalls").jsonArray.map { it.jsonObject }
+            assertEquals(listOf("archived-intent", "retained-intent"), calls.map { it.string("assistantEntryId") })
+            assertEquals(listOf("archived-missing", missing.id), calls.map { it.string("toolCallId") })
+            assertTrue(calls.all { it.string("outcome") == "OUTCOME_UNKNOWN" })
+            assertFalse(records.any { it.string("type").startsWith("tool_execution_") })
+
+            val replay = fixture.requests.single().body.messages()
+            assertEquals(listOf("system", "user", "user", "assistant", "tool", "tool", "user"), replay.map { it.string("role") })
+            assertEquals("Keep open questions visible", replay[0].string("content"))
+            assertEquals("Summary of earlier conversation\n\nArchived decisions summarized", replay[1].string("content"))
+            assertEquals("Recent task", replay[2].string("content"))
+            assertEquals(listOf(confirmed.id, missing.id), replay.subList(4, 6).map { it.string("tool_call_id") })
+            assertEquals("Recorded output", replay[4].string("content"))
+            assertEquals("No tool result was recorded. The outcome is unknown.", replay[5].string("content"))
+            assertEquals("Continue", replay[6].string("content"))
+            assertEquals(before.entries, readSnapshot(file).entries.dropLast(2))
         }
     }
 

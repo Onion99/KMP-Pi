@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 3 · 压缩摘要提交与恢复投影
+
+- [新增] `AgentSession.compact` 在空闲时按完整用户 turn 生成摘要，`SessionLog.appendCompaction` 校验计划位置，在 schema 1 日志保存摘要、首个保留 turn、压缩前计数和摘要模型来源。
+- [修复] `SessionProjector` 根据最近摘要重建模型历史，同时从完整活跃分支报告未确认的工具调用。`ContextCompactor` 用摘要后的历史选择切点，并从新请求前缀重新计量。`AgentRunner.replaceIdleMessages` 同步内核消息及后续请求所用上下文。
+- [新增] 会话、运行时和 CLI 增加 11 项回归用例，覆盖重复压缩、过期计划、坏记录、生成失败、取消及跨进程恢复。Corretto 17 和 JBR 11 各通过 159 项 JVM 测试，离线干净构建通过。
+- [文档] 同步工程入口、README、编码规范、架构及受影响阶段的契约与实测结果。 [第 012 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-012-轮验收)
+
 ## [2026-12-03] - 阶段 3 · 上下文预算与完整 turn 切点
 
 - [新增] `:pi-session` 的 `ContextBudget` 根据模型窗口、输出预留及当前工具 schema 评估超限。匹配当前配置的 provider 用量优先，缺失时估算投影消息。分量计量涵盖输入、输出和缓存读写。

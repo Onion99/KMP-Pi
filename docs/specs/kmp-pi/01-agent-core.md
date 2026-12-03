@@ -40,6 +40,8 @@ interface AgentTool {
 
 两个提示入口均提供 `AgentRunJournal` 重载，用于按写入顺序保存已接纳的用户消息、assistant 回复、取消时的草稿和工具执行路径产生的结果。内核在状态锁外等待回调。输入保存后发起模型请求，意图保存后接纳工具批次，每个结果保存后推进运行。实时消息和工具事件可以先于对应写入，`RunEnded` 在写入完成或失败后发布。回调失败以 `InternalError` 结束运行。取消、截断或内核故障时合成的工具结果用于当前运行的事件和内存消息。 [会话运行时](03-sessions-context-rpc.md#会话运行时)
 
+`replaceIdleMessages(messages)` 允许会话宿主在两次运行之间同步已持久化的模型历史，沿用运行 ID 序列和最近的运行结果。内核在状态锁内替换消息，活动运行期间以 `IllegalStateException` 拒绝替换。 [摘要生成与提交](03-sessions-context-rpc.md#摘要生成与提交)
+
 ## 验收
 
 ```sh

@@ -14,6 +14,7 @@ import kotlinx.serialization.json.put
 import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.ModelFailure
+import pi.ai.ModelId
 import pi.ai.StopReason
 import pi.ai.ToolDefinition
 import pi.ai.ToolFailure
@@ -66,6 +67,25 @@ class ContextCompactorTest {
         )
         assertEquals(projection, log.project())
         assertContentEquals(original, storage.bytes)
+
+        val model = ModelId("fixture", "summarizer")
+        val compacted = log.appendCompaction(plan, "summary", 10, "Earlier batch noted.", model)
+        val summary = Message.User("Summary of earlier conversation\n\nEarlier batch noted.")
+        val visible = listOf(system, held, summary) + cut.retainedMessages.drop(2)
+        val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        assertEquals(SessionProjection(visible, projection.unconfirmedToolCalls), reopened.project())
+        val snapshot = reopened.snapshot()
+        assertEquals(compacted, snapshot.position)
+        assertEquals(CompactionMetadata("current-user", plan.estimate.contextTokens, model), snapshot.entries.last().compaction)
+        assertEquals(position.leafId, snapshot.entries.last().parentId)
+
+        val previousLeaf = reopened.setLeaf(compacted, position.leafId)
+        assertEquals(projection, reopened.project())
+        val selectedSummary = reopened.setLeaf(previousLeaf, compacted.leafId)
+        val recorded = result(pending, "Recorded after selecting this branch")
+        reopened.appendToolResult(selectedSummary, "late-result", 11, "latest-intent", recorded)
+        assertEquals(visible.dropLast(1) + recorded, reopened.project().messages)
+        assertEquals(listOf(UnconfirmedToolCall("early-intent", unresolved)), reopened.project().unconfirmedToolCalls)
     }
 
     @Test

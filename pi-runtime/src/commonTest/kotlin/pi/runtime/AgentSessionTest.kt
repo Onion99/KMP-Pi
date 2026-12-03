@@ -346,8 +346,9 @@ class AgentSessionTest {
     }
 }
 
-private class MemoryStorage : SessionStorage {
-    private var bytes = ByteArray(0)
+internal class MemoryStorage : SessionStorage {
+    var bytes = ByteArray(0)
+        private set
     var beforeAccess: suspend () -> Unit = {}
 
     override suspend fun <T> withExclusiveFile(create: Boolean, action: (SessionFile) -> T): T {

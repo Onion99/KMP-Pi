@@ -19,15 +19,24 @@ object SessionProjector {
 
     internal fun project(
         activeBranch: List<SessionRecord.Entry>,
+        compactionEntry: SessionRecord.Entry? = activeBranch.latestCompaction(),
         onProjectedEntry: ((SessionRecord.Entry, Int) -> Unit)? = null,
     ): SessionProjection {
+        val firstKeptEntryId = compactionEntry?.compaction?.firstKeptEntryId
         val unconfirmed = mutableListOf<UnconfirmedToolCall>()
         val messages = buildList {
+            var keepConversation = firstKeptEntryId == null
             var assistantEntry: SessionRecord.Entry? = null
             val pendingCalls = linkedMapOf<String, ContentBlock.ToolCall>()
             val heldSystemEntries = mutableListOf<SessionRecord.Entry>()
 
             fun addEntry(entry: SessionRecord.Entry, message: Message = entry.payload) {
+                if (entry.id == firstKeptEntryId) {
+                    val summary = checkNotNull(compactionEntry).payload as Message.User
+                    add(Message.User("Summary of earlier conversation\n\n${summary.text}"))
+                    keepConversation = true
+                }
+                if (!keepConversation && message !is Message.System) return
                 onProjectedEntry?.invoke(entry, size)
                 add(message)
             }
@@ -39,6 +48,7 @@ object SessionProjector {
                     val failure = if (truncated) truncatedArguments else unknownOutcome
                     for (call in pendingCalls.values) {
                         if (!truncated) unconfirmed.add(UnconfirmedToolCall(source.id, call))
+                        if (!keepConversation) continue
                         add(Message.ToolResult(
                             toolCallId = call.id,
                             toolName = call.name,
@@ -54,6 +64,7 @@ object SessionProjector {
             }
 
             for (entry in activeBranch) {
+                if (entry.kind == Kind.COMPACTION) continue
                 when (val message = entry.payload) {
                     is Message.Assistant -> {
                         closeToolBatch()

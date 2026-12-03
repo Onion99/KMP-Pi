@@ -3,6 +3,7 @@ package pi.session
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import pi.ai.Message
+import pi.ai.ModelId
 
 @Serializable
 sealed interface SessionRecord {
@@ -25,6 +26,7 @@ sealed interface SessionRecord {
         val kind: Kind,
         val payload: Message,
         val intentId: String? = null,
+        val compaction: CompactionMetadata? = null,
     ) : SessionRecord
 
     @Serializable
@@ -41,12 +43,21 @@ sealed interface SessionRecord {
 
         @SerialName("tool_result")
         TOOL_RESULT,
+
+        @SerialName("compaction")
+        COMPACTION,
     }
 
     companion object {
         const val SCHEMA_VERSION = 1
     }
 }
+
+@Serializable
+data class CompactionMetadata(val firstKeptEntryId: String, val tokensBefore: Long, val summaryModel: ModelId)
+
+internal fun List<SessionRecord.Entry>.latestCompaction(): SessionRecord.Entry? =
+    lastOrNull { it.kind == SessionRecord.Kind.COMPACTION }
 
 data class SessionPosition(val seq: Long, val leafId: String?)
 

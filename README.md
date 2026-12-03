@@ -2,7 +2,7 @@
 
 KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform 实现 Agent 循环、模型流、工作区工具和可恢复会话。先交付桌面 JVM CLI，再把同一运行时接入 Kotlin SDK、Compose Desktop、Android 和 iOS。
 
-阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器、`:pi-tools` 的工作区工具及 `:pi-cli` 的 JVM 单次 print 和 JSONL 模式。阶段 3 已交付 `:pi-session` 会话日志、`:pi-runtime` 的 `AgentSession` 和 JVM CLI 持久会话入口，可在重启后从活跃分支恢复上下文，并报告结果未知的工具调用。Kotlin 宿主可查询活跃分支的上下文预算和完整 turn 压缩切点。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话) · [上下文规划](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
+阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器、`:pi-tools` 的工作区工具及 `:pi-cli` 的 JVM 单次 print 和 JSONL 模式。阶段 3 已交付 `:pi-session` 会话日志、`:pi-runtime` 的 `AgentSession` 和 JVM CLI 持久会话入口。Kotlin 宿主可查询上下文预算并用 `AgentSession.compact` 压缩早期完整 turn。CLI 重启后按活跃分支的摘要和保留消息继续运行，并报告结果未知的工具调用。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话) · [摘要生成与提交](docs/specs/kmp-pi/03-sessions-context-rpc.md#摘要生成与提交)
 
 ## 运行 CLI
 
@@ -28,7 +28,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-011-轮验收)
+最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-012-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects
