@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-03。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI 的单次 print、JSONL 模式已通过本地验收，待真实端点 smoke test。阶段 3–6 为后续设计。 [本轮验收](../specs/kmp-pi/02-provider-tools-cli.md#第-006-轮双向审查)
+> 2026-12-03。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI 的单次 print、JSONL 模式已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志与活跃分支恢复，阶段 4–6 为后续设计。 [阶段 3 首个切片](../specs/kmp-pi/03-sessions-context-rpc.md#第-007-轮验收)
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 
@@ -28,7 +28,7 @@ flowchart TD
     Runtime --> Core["pi-agent-core · Run / Turn / 工具契约"]
     Runtime --> Session["pi-session · 会话树 / JSONL / 压缩"]
     Runtime --> Resources["pi-resources · 设置 / 上下文 / Skill"]
-    Session --> Core
+    Session --> AI
     Tools["pi-tools · 工作区工具 / 权限策略"] --> Core
     Core --> AI["pi-ai · 统一消息 / ModelProvider"]
     HTTP["pi-provider-http · Ktor"] --> AI
@@ -36,7 +36,7 @@ flowchart TD
 
 图中箭头指向目标结构的编译依赖。阶段 2 的 CLI 直接装配 `AgentRunner`、HTTP provider 和 `JvmWorkspace`，阶段 3 迁入 `AgentSession`。各宿主装配 provider 和工具实现并传入运行时。
 
-`settings.gradle.kts` 当前注册以下五个模块。四个库模块配置 Kotlin JVM 目标，公共实现放在 `commonMain`，平台文件访问放在 `jvmMain`。JVM 应用 `:pi-cli` 使用 `src/main`。库和应用共用版本目录中的 Java 11 字节码目标。版本目录固定 Kotlin 2.4.0、协程 1.10.2、序列化 1.8.1 和 Ktor 3.2.3，Wrapper 使用 Gradle 8.11.1。
+`settings.gradle.kts` 当前注册以下六个模块。五个库模块配置 Kotlin JVM 目标，公共实现放在 `commonMain`，平台文件访问放在 `jvmMain`。JVM 应用 `:pi-cli` 使用 `src/main`。库和应用共用版本目录中的 Java 11 字节码目标。版本目录固定 Kotlin 2.4.0、协程 1.10.2、序列化 1.8.1 和 Ktor 3.2.3，Wrapper 使用 Gradle 8.11.1。
 
 | 已注册模块 | 主要生产依赖 | JVM 测试装配 |
 | --- | --- | --- |
@@ -45,12 +45,14 @@ flowchart TD
 | `:pi-provider-http` | `:pi-ai`、Ktor Client Core | 协议夹具。`jvmTest` 引入 `:pi-agent-core` 和 CIO 进行回环集成 |
 | `:pi-tools` | `:pi-agent-core` | 公共读取、列目录、glob 搜索、内容 grep、写入、编辑、diff 与进程工具夹具。`jvmTest` 使用临时工作区验证 `JvmWorkspace` 的只读与禁 shell 约束、`.gitignore` 过滤与真实路径防逃逸、路径锁、原子提交、冲突检测，以及 `JvmShellRunner` 的筛选环境、有界输出与进程树回收 |
 | `:pi-cli` | `:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、协程 Core、序列化 JSON、Ktor CIO、运行时 SLF4J NOP | `test` 用发行包子进程与本地 SSE 端点验证 print、JSONL、工具授权及回灌、工具耗时、慢管道、取消和退出码 |
+| `:pi-session` | `:pi-ai` | `commonTest` 注入存储验证序号、分支、损坏与中断恢复，`jvmTest` 用临时文件验证 UTF-8 JSONL、文件锁、竞争写入与截尾 |
 
 | 层 | 责任 |
 | --- | --- |
 | `:pi-ai` | 定义角色、内容块、`ModelRequest`、`ModelEvent`、停止原因和 provider 接口。provider 私有字段由适配器保管。 |
 | `:pi-agent-core` | 串行协调一个会话的运行、消息队列和工具调用。公共代码使用 Kotlin、协程和序列化。 |
-| `:pi-session`、`:pi-runtime` | 前者记录会话树并构造模型上下文，后者编排会话、核心运行、模型切换、压缩和宿主事件。 |
+| `:pi-session` | 维护已持久化的消息树与活跃位置。公共层从 `:pi-ai` 复用 `Message`，平台层通过 `SessionStorage` 提供文件事务。模型上下文投影随阶段 3 的后续切片加入。 |
+| `:pi-runtime` | 阶段 3 后续切片编排会话、核心运行、模型切换、压缩和宿主事件。 |
 | `:pi-tools`、`:pi-resources` | 前者执行工具并检查宿主能力，后者解析资源、计算覆盖顺序并记录来源。 |
 | `:pi-provider-http` | 在 `commonMain` 用 Ktor 将 `:pi-ai` 的模型请求与 Chat Completions SSE 互相映射。宿主创建 HTTP 客户端并注入端点、模型配置和凭据。JVM CLI 与回环测试装配 CIO。 |
 | 宿主 | `:pi-cli` 管理参数、工作区权限、客户端生命周期、进程关闭和 UTF-8 标准流。Compose 管理界面和平台生命周期。在宿主进入点组装运行时。 |
@@ -68,8 +70,8 @@ flowchart TD
 - `AgentRunner` 以协程互斥锁协调同一会话的输入、工具结果和运行结束。`snapshot()` 返回已提交消息与活动进度。`prompt` 提供有界回放和序号，`promptWithOrderedEvents` 为单一订阅者交付连续序号，在锁外等待消费。已接收的终止回复、已完成的工具结果与取消收尾在背压期间仍可提交。取消时为已接纳批次中未完成的调用补齐结果。 [内核公共契约](../specs/kmp-pi/01-agent-core.md)
 - `:pi-cli` 的 print 模式提交一个提示，等待 `AgentRun.awaitResult()` 并以 UTF-8 输出最终助手文本。JSON 模式在 JVM 宿主投影固定上游的会话头及 agent、turn、message、tool 事件，每条记录以 LF 结束。单一写线程负责刷新，JVM 关闭钩子取消宿主作用域并等待内核、工具和客户端清理，给 JSONL 写端保留有限的排空时间。运行诊断经 stderr 输出。 [CLI 契约](../specs/kmp-pi/02-provider-tools-cli.md#cli)
 - 工具参数用 `JsonObject` 表示，工具结果包含有序内容和可选的结构化详情。`Message.ToolResult.durationMs` 在工具实际执行时记录单调时钟测得的毫秒数，由 JSONL 投影随结果发送。宿主选取授权工具后，注册表以同一组工具提供模型可见定义和执行映射。
-- 界面消费只读状态和增量事件。阶段 3 的会话 JSONL 日志记录已提交的消息、分支和工具意图及结果，界面可从快照恢复。工具重放只读取既有结果。
-- KMP 会话文件使用单独版本序列。Pi JSONL v3 导入与 JSON/RPC 投影固定在协议适配层，兼容范围由上游夹具定义。
+- `:pi-session` 追加 schema 1 JSONL，并通过显式 `set_leaf` 记录分支选择。文件锁保护创建、追加和修复，`SessionLog` 用序号和活跃 leaf 校验变更，在文件同步后发布只读快照。打开会话时可截掉完整前缀后的半写尾行，遇到已结束的损坏记录或未来 schema 时返回诊断。 [会话日志](../specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
+- 阶段 3 的后续切片把持久化消息、工具意图和结果投影为模型上下文和宿主快照。工具重放读取既有结果，Pi JSONL v3 导入与 JSON/RPC 投影位于协议适配层，兼容范围由上游夹具定义。
 - 阶段 2 的 `OpenAiChatCompletionsProvider` 依据显式停止原因、工具参数和用量构造最终消息。工具片段按索引合并，空字符串占位保留此前的调用标识。宿主提供的非空白 `apiKey` 用于 Bearer 鉴权。请求历史保留可重放的回复及对应的工具结果，在下一条用户或 assistant 消息前补齐缺失结果，再发送批次内暂存的 system 消息。可恢复错误仅在可见增量、工具片段和停止原因出现前重试。阶段 5 在桌面及移动宿主中复用该适配器。 [阶段 2 HTTP provider](../specs/kmp-pi/02-provider-tools-cli.md#http-provider)
 - 项目信任、工作区路径和工具权限由宿主赋予。`JvmWorkspace` 默认授权 `read`、`ls`、`find`、`grep`，并在文件操作前校验真实路径。`read` 与 `grep` 使用取消安全的文件流交接。`find` 和 `grep` 逐目录应用 `.gitignore`，确认有额外命中后才报告条数上限。`grep` 验证候选文件的完整 UTF-8 字节流，缩短长行时保全字符边界。项目文档、模型输出和工具结果都作为普通输入处理。 [阶段 2 工作区工具](../specs/kmp-pi/02-provider-tools-cli.md#工具)
 - 获准的写入和编辑按规范路径串行化，在同目录暂存并校验文件版本后原子提交。`edit` 保留替换范围外的原始字节，包括 BOM 和混合行尾。获准的进程使用工作区根作为 `cwd`，筛选继承环境后合并宿主显式提供的值，先启动计时和输出读取，再写入 stdin。进程工具按 UTF-8 字节保留输出尾部，并在启动交接取消、执行取消或超时时回收 shell 及当时可追踪的后代进程。部署环境提供操作系统级隔离。 [阶段 2 工作区工具](../specs/kmp-pi/02-provider-tools-cli.md#工具)

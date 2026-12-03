@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 rootProject.name = "kmp-pi"
 enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
 
-include(":pi-ai", ":pi-agent-core", ":pi-provider-http", ":pi-tools", ":pi-cli")
+include(":pi-ai", ":pi-agent-core", ":pi-provider-http", ":pi-tools", ":pi-cli", ":pi-session")

@@ -1,0 +1,168 @@
+package pi.session
+
+import kotlin.text.CharacterCodingException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.intOrNull
+import pi.ai.Message
+import pi.session.SessionLogException.Code
+
+sealed interface SessionOpenResult {
+    data class Ready(val log: SessionLog, val discardedTailBytes: Long) : SessionOpenResult
+
+    data class Corrupt(val line: Long, val reason: String, val validPrefix: SessionSnapshot?) : SessionOpenResult
+
+    data class UnsupportedVersion(val schemaVersion: Int) : SessionOpenResult
+}
+
+/** An open writer and its last known persisted state. Open again after a disk conflict or uncertain write. */
+class SessionLog private constructor(
+    private val storage: SessionStorage,
+    private val state: SessionState,
+    private var persistedBytes: Long,
+) {
+    private val mutex = Mutex()
+
+    suspend fun snapshot(): SessionSnapshot = mutex.withLock { state.snapshot() }
+
+    suspend fun append(expected: SessionPosition, id: String, timestampMs: Long, message: Message): SessionPosition =
+        write(expected) {
+            SessionRecord.Entry(
+                seq = expected.seq + 1,
+                id = id,
+                parentId = expected.leafId,
+                timestampMs = timestampMs,
+                kind = SessionRecord.Kind.MESSAGE,
+                payload = message.immutableCopy(),
+            )
+        }
+
+    /** Selects an existing entry, or resets the leaf to allow a new root. */
+    suspend fun setLeaf(expected: SessionPosition, leafId: String?): SessionPosition =
+        write(expected) { SessionRecord.SetLeaf(expected.seq + 1, leafId) }
+
+    private suspend fun write(expected: SessionPosition, recordFor: () -> SessionRecord): SessionPosition {
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        if (!mutex.tryLock()) throw SessionLogException(Code.CONFLICT, "The session log is busy.")
+        try {
+            if (expected != state.position) {
+                throw SessionLogException(Code.CONFLICT, "The expected sequence or active leaf has changed.")
+            }
+            val record = recordFor()
+            state.problemWith(record)?.let { throw SessionLogException(Code.INVALID_RECORD, it) }
+            val bytes = encodeLine(record)
+            caller.ensureActive()
+            return withContext(NonCancellable) {
+                storage.withExclusiveFile(create = false) { file ->
+                    // Under the storage lock, complete appends only increase the committed length.
+                    if (file.size != persistedBytes) {
+                        throw SessionLogException(Code.CONFLICT, "The session file has changed. Open it again.")
+                    }
+                    file.append(bytes)
+                    state.apply(record)
+                    persistedBytes += bytes.size
+                    state.position
+                }
+            }
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    companion object {
+        suspend fun create(
+            storage: SessionStorage,
+            sessionId: String,
+            workspaceId: String,
+            createdAtMs: Long,
+        ): SessionLog {
+            val header = SessionRecord.Header(SessionRecord.SCHEMA_VERSION, sessionId, workspaceId, createdAtMs)
+            headerProblem(header)?.let { throw SessionLogException(Code.INVALID_RECORD, it) }
+            val bytes = encodeLine(header)
+            currentCoroutineContext().ensureActive()
+            return withContext(NonCancellable) {
+                storage.withExclusiveFile(create = true) { file ->
+                    file.append(bytes)
+                    SessionLog(storage, SessionState(header), bytes.size.toLong())
+                }
+            }
+        }
+
+        suspend fun open(storage: SessionStorage): SessionOpenResult {
+            val caller = currentCoroutineContext()
+            return storage.withExclusiveFile(create = false) { file ->
+                recover(storage, file, SessionLineReader(file) { caller.ensureActive() })
+            }
+        }
+
+        private fun recover(storage: SessionStorage, file: SessionFile, lines: SessionLineReader): SessionOpenResult {
+            var recovered: SessionState? = null
+            try {
+                val first = lines.nextLine()
+                    ?: return SessionOpenResult.Corrupt(1, "The session header is incomplete or missing.", null)
+                val envelope = Json.parseToJsonElement(first) as? JsonObject
+                if (envelope == null || envelope["type"] != JsonPrimitive("header")) {
+                    return SessionOpenResult.Corrupt(1, "The first record must be a session header.", null)
+                }
+                val version = (envelope["schemaVersion"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+                if (version != null && version > SessionRecord.SCHEMA_VERSION) {
+                    return SessionOpenResult.UnsupportedVersion(version)
+                }
+                if (version != SessionRecord.SCHEMA_VERSION) {
+                    return SessionOpenResult.Corrupt(1, "Invalid session schema version.", null)
+                }
+                val header = Json.decodeFromJsonElement<SessionRecord>(envelope) as SessionRecord.Header
+                headerProblem(header)?.let { return SessionOpenResult.Corrupt(1, it, null) }
+                recovered = SessionState(header)
+                while (true) {
+                    val line = lines.nextLine() ?: break
+                    val record = Json.decodeFromString<SessionRecord>(line)
+                    recovered.problemWith(record)?.let {
+                        return SessionOpenResult.Corrupt(lines.lineNumber, it, recovered.snapshot())
+                    }
+                    val retained = if (record is SessionRecord.Entry) {
+                        record.copy(payload = record.payload.immutableCopy())
+                    } else {
+                        record
+                    }
+                    recovered.apply(retained)
+                }
+            } catch (_: CharacterCodingException) {
+                return SessionOpenResult.Corrupt(
+                    lines.lineNumber,
+                    "Invalid UTF-8 in a complete record.",
+                    recovered?.snapshot(),
+                )
+            } catch (_: IllegalArgumentException) {
+                return SessionOpenResult.Corrupt(lines.lineNumber, "Invalid JSON record or fields.", recovered?.snapshot())
+            }
+
+            val tailBytes = file.size - lines.completeBytes
+            if (tailBytes > 0) file.truncate(lines.completeBytes)
+            return SessionOpenResult.Ready(SessionLog(storage, recovered, lines.completeBytes), tailBytes)
+        }
+    }
+}
+
+private fun headerProblem(header: SessionRecord.Header): String? = when {
+    header.sessionId.isBlank() -> "The session ID is blank."
+    header.workspaceId.isBlank() -> "The workspace ID is blank."
+    else -> null
+}
+
+private fun encodeLine(record: SessionRecord): ByteArray = try {
+    (Json.encodeToString<SessionRecord>(record) + '\n').encodeToByteArray(throwOnInvalidSequence = true)
+} catch (invalid: CharacterCodingException) {
+    throw SessionLogException(Code.INVALID_RECORD, "The record contains invalid Unicode.", invalid)
+} catch (invalid: IllegalArgumentException) {
+    throw SessionLogException(Code.INVALID_RECORD, "The record cannot be encoded as JSON.", invalid)
+}
