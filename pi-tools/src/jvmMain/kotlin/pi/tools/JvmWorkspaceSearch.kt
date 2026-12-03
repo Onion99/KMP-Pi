@@ -24,6 +24,7 @@ internal class JvmWorkspaceSearch(
 
     override suspend fun listDirectory(path: String, limit: Int): ListDirectoryResult {
         currentCoroutineContext().ensureActive()
+        if (limit <= 0) return ListDirectoryResult.Rejected(ToolErrorCode.INVALID_ARGUMENTS, "Limit must be positive")
         val resolved = withContext(Dispatchers.IO) { workspace.resolveExistingDirectory(path) }
         val target = when (resolved) {
             is ResolvedWorkspacePath.Denied ->
@@ -71,6 +72,7 @@ internal class JvmWorkspaceSearch(
 
     override suspend fun findFiles(path: String, pattern: String, limit: Int): FindFilesResult {
         currentCoroutineContext().ensureActive()
+        if (limit <= 0) return FindFilesResult.Rejected(ToolErrorCode.INVALID_ARGUMENTS, "Limit must be positive")
         val resolved = withContext(Dispatchers.IO) { workspace.resolveExistingDirectory(path) }
         val target = when (resolved) {
             is ResolvedWorkspacePath.Denied ->
@@ -78,7 +80,11 @@ internal class JvmWorkspaceSearch(
             is ResolvedWorkspacePath.Allowed -> resolved
         }
 
-        val matcher = GlobMatcher.compile(pattern)
+        val matcher = try {
+            GlobMatcher.compile(pattern, ignoreCase = pattern == pattern.lowercase())
+        } catch (_: IllegalArgumentException) {
+            return FindFilesResult.Rejected(ToolErrorCode.INVALID_ARGUMENTS, "Invalid glob pattern '$pattern'", target.displayPath)
+        }
         val results = mutableListOf<String>()
         var limitReached = false
 
@@ -88,9 +94,10 @@ internal class JvmWorkspaceSearch(
         ) { entry ->
             val relFromSearch = relativeUnixPath(target.path, entry.logicalPath)
             if (matcher.matches(relFromSearch, isDirectory = entry.isDirectory)) {
-                results.add(if (entry.isDirectory) "$relFromSearch/" else relFromSearch)
-                if (results.size >= limit) {
+                if (results.size == limit) {
                     limitReached = true
+                } else {
+                    results.add(if (entry.isDirectory) "$relFromSearch/" else relFromSearch)
                 }
             }
         }
@@ -104,12 +111,19 @@ internal class JvmWorkspaceSearch(
 
     override suspend fun grepFiles(query: GrepQuery): GrepResult {
         currentCoroutineContext().ensureActive()
+        if (query.limit <= 0 || query.contextLines < 0 || query.maxLineChars <= 0) {
+            return GrepResult.Rejected(ToolErrorCode.INVALID_ARGUMENTS, "Limits must be positive and context must be non-negative")
+        }
         val regex = when (val compiled = compileGrepRegex(query.pattern, query.ignoreCase, query.literal)) {
             is GrepRegexResult.Invalid ->
                 return GrepResult.Rejected(ToolErrorCode.INVALID_ARGUMENTS, compiled.message)
             is GrepRegexResult.Valid -> compiled.regex
         }
-        val globMatcher = query.glob?.let { GlobMatcher.compile(it) }
+        val globMatcher = try {
+            query.glob?.let { GlobMatcher.compile(it) }
+        } catch (_: IllegalArgumentException) {
+            return GrepResult.Rejected(ToolErrorCode.INVALID_ARGUMENTS, "Invalid glob pattern '${query.glob}'")
+        }
 
         val resolved = withContext(Dispatchers.IO) { workspace.resolveExistingTarget(query.path) }
         val target = when (resolved) {
@@ -128,27 +142,16 @@ internal class JvmWorkspaceSearch(
                     linesTruncated = false,
                 )
             }
-            val outcome = scanVerifiedFile(
+            return scanVerifiedFile(
                 realFile = target.path,
                 label = target.displayPath,
                 regex = regex,
                 contextLines = query.contextLines,
                 remainingBudget = query.limit,
                 maxLineChars = query.maxLineChars,
-                ignoreFileAccessErrors = false,
                 rawPath = query.path,
                 displayPath = target.displayPath,
             )
-            return when (outcome) {
-                is SingleFileGrepOutcome.Rejected -> outcome.rejected
-                is SingleFileGrepOutcome.Scanned -> GrepResult.Matched(
-                    displayPath = target.displayPath,
-                    lines = outcome.lines,
-                    matchCount = outcome.matchCount,
-                    limitReached = outcome.matchCount >= query.limit,
-                    linesTruncated = outcome.linesTruncated,
-                )
-            }
         }
 
         val allLines = mutableListOf<GrepMatchLine>()
@@ -165,29 +168,21 @@ internal class JvmWorkspaceSearch(
             if (globMatcher != null && !globMatcher.matches(relFromSearch, isDirectory = false)) {
                 return@walkDirectoryTree
             }
-            val budget = query.limit - totalMatches
-            if (budget <= 0) {
-                limitReached = true
-                return@walkDirectoryTree
-            }
             val outcome = scanVerifiedFile(
                 realFile = entry.realPath,
                 label = relFromSearch,
                 regex = regex,
                 contextLines = query.contextLines,
-                remainingBudget = budget,
+                remainingBudget = query.limit - totalMatches,
                 maxLineChars = query.maxLineChars,
-                ignoreFileAccessErrors = true,
                 rawPath = relFromSearch,
                 displayPath = target.displayPath,
             )
-            if (outcome is SingleFileGrepOutcome.Scanned && outcome.matchCount > 0) {
+            if (outcome is GrepResult.Matched) {
                 allLines.addAll(outcome.lines)
                 totalMatches += outcome.matchCount
                 if (outcome.linesTruncated) anyLinesTruncated = true
-                if (totalMatches >= query.limit) {
-                    limitReached = true
-                }
+                limitReached = outcome.limitReached
             }
         }
 
@@ -207,38 +202,12 @@ internal class JvmWorkspaceSearch(
         contextLines: Int,
         remainingBudget: Int,
         maxLineChars: Int,
-        ignoreFileAccessErrors: Boolean,
         rawPath: String,
         displayPath: String,
-    ): SingleFileGrepOutcome {
-        val stream = try {
-            withContext(Dispatchers.IO) { workspace.openRawChannel(realFile) }
-        } catch (_: NoSuchFileException) {
-            return if (ignoreFileAccessErrors) {
-                SingleFileGrepOutcome.Scanned(emptyList(), 0, false)
-            } else {
-                SingleFileGrepOutcome.Rejected(GrepResult.Rejected(ToolErrorCode.NOT_FOUND, "File not found: $rawPath", displayPath))
-            }
-        } catch (_: AccessDeniedException) {
-            return if (ignoreFileAccessErrors) {
-                SingleFileGrepOutcome.Scanned(emptyList(), 0, false)
-            } else {
-                SingleFileGrepOutcome.Rejected(
-                    GrepResult.Rejected(ToolErrorCode.POLICY_DENIED, "Permission denied reading '$rawPath'", displayPath),
-                )
-            }
-        } catch (failure: IOException) {
-            return if (ignoreFileAccessErrors) {
-                SingleFileGrepOutcome.Scanned(emptyList(), 0, false)
-            } else {
-                SingleFileGrepOutcome.Rejected(
-                    GrepResult.Rejected(
-                        ToolErrorCode.EXECUTION_FAILED,
-                        "Failed to open '$rawPath': ${failure.message ?: "I/O error"}",
-                        displayPath,
-                    ),
-                )
-            }
+    ): GrepResult {
+        val stream = when (val opened = workspace.openVerifiedRead(realFile, displayPath, rawPath)) {
+            is OpenReadResult.Opened -> opened.stream
+            is OpenReadResult.Rejected -> return GrepResult.Rejected(opened.code, opened.message, opened.displayPath)
         }
 
         val outcome = try {
@@ -251,24 +220,20 @@ internal class JvmWorkspaceSearch(
                 maxLineChars = maxLineChars,
             )
         } catch (failure: IOException) {
-            return if (ignoreFileAccessErrors) {
-                SingleFileGrepOutcome.Scanned(emptyList(), 0, false)
-            } else {
-                SingleFileGrepOutcome.Rejected(
-                    GrepResult.Rejected(
-                        ToolErrorCode.EXECUTION_FAILED,
-                        "Failed to read '$rawPath': ${failure.message ?: "I/O error"}",
-                        displayPath,
-                    ),
-                )
-            }
+            return GrepResult.Rejected(
+                ToolErrorCode.EXECUTION_FAILED,
+                "Failed to read '$rawPath': ${failure.message ?: "I/O error"}",
+                displayPath,
+            )
         }
 
         return when (outcome) {
-            GrepStreamOutcome.SkippedBinary -> SingleFileGrepOutcome.Scanned(emptyList(), 0, false)
-            is GrepStreamOutcome.Scanned -> SingleFileGrepOutcome.Scanned(
+            GrepStreamOutcome.SkippedBinary -> GrepResult.Matched(displayPath, emptyList(), 0, false, false)
+            is GrepStreamOutcome.Scanned -> GrepResult.Matched(
+                displayPath = displayPath,
                 lines = outcome.lines,
                 matchCount = outcome.matchCount,
+                limitReached = outcome.limitReached,
                 linesTruncated = outcome.linesTruncated,
             )
         }
@@ -488,16 +453,6 @@ internal class JvmWorkspaceSearch(
         val isDirectory: Boolean,
         val isLinkOrReparse: Boolean,
     )
-
-    private sealed interface SingleFileGrepOutcome {
-        data class Scanned(
-            val lines: List<GrepMatchLine>,
-            val matchCount: Int,
-            val linesTruncated: Boolean,
-        ) : SingleFileGrepOutcome
-
-        data class Rejected(val rejected: GrepResult.Rejected) : SingleFileGrepOutcome
-    }
 
     private companion object {
         const val MAX_GITIGNORE_BYTES: Long = 1024L * 1024L

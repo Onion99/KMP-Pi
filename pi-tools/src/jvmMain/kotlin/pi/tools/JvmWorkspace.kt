@@ -206,17 +206,22 @@ class JvmWorkspace(
     override suspend fun grepFiles(query: GrepQuery): GrepResult =
         searchRunner.grepFiles(query)
 
-    override suspend fun openRead(path: String): OpenReadResult {
+    override suspend fun openRead(path: String): OpenReadResult = openReadWithCancellation {
+        when (val resolved = resolveExistingFile(path)) {
+            is ResolvedWorkspacePath.Denied ->
+                OpenReadResult.Rejected(resolved.code, resolved.message, resolved.displayPath)
+            is ResolvedWorkspacePath.Allowed -> openChannel(resolved.path, resolved.displayPath, path)
+        }
+    }
+
+    internal suspend fun openVerifiedRead(realPath: Path, displayPath: String, rawPath: String): OpenReadResult =
+        openReadWithCancellation { openChannel(realPath, displayPath, rawPath) }
+
+    private suspend fun openReadWithCancellation(open: () -> OpenReadResult): OpenReadResult {
         var openedStream: ByteReadStream? = null
         try {
             val result = withContext(Dispatchers.IO) {
-                when (val resolved = resolveExistingFile(path)) {
-                    is ResolvedWorkspacePath.Denied ->
-                        OpenReadResult.Rejected(resolved.code, resolved.message, resolved.displayPath)
-                    is ResolvedWorkspacePath.Allowed -> openChannel(resolved.path, resolved.displayPath, path).also {
-                        openedStream = (it as? OpenReadResult.Opened)?.stream
-                    }
-                }
+                open().also { openedStream = (it as? OpenReadResult.Opened)?.stream }
             }
             currentCoroutineContext().ensureActive()
             return result
@@ -446,14 +451,14 @@ class JvmWorkspace(
         var tempFile: Path? = null
         try {
             val prepared = withContext(Dispatchers.IO) {
-                prepareTempFile(parent, target, rawPath, displayPath, bytes)
+                prepareTempFile(parent, target, rawPath, displayPath, bytes).also {
+                    if (it is TempPrepOutcome.Ready) tempFile = it.tempFile
+                }
             }
             val stagedFile = when (prepared) {
                 is TempPrepOutcome.Failed -> return prepared.rejected
                 is TempPrepOutcome.Ready -> prepared.tempFile
             }
-            tempFile = stagedFile
-
             currentCoroutineContext().ensureActive()
             beforeCommitHook(target)
             currentCoroutineContext().ensureActive()
@@ -466,6 +471,7 @@ class JvmWorkspace(
                         currentStamp.denied.displayPath,
                     )
                     is StampOutcome.Captured -> {
+                        currentCoroutineContext().ensureActive()
                         if (currentStamp.stamp != expectedStamp) {
                             CommitOutcome.Rejected(ToolErrorCode.FILE_CONFLICT, conflictMessage, displayPath)
                         } else {
@@ -553,12 +559,14 @@ class JvmWorkspace(
         rawPath: String,
         displayPath: String,
     ): CommitOutcome = try {
-        try {
-            Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING)
-        }
+        Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         CommitOutcome.Committed
+    } catch (_: AtomicMoveNotSupportedException) {
+        CommitOutcome.Rejected(
+            ToolErrorCode.EXECUTION_FAILED,
+            "Atomic replacement is not supported for '$rawPath'",
+            displayPath,
+        )
     } catch (_: FileAlreadyExistsException) {
         CommitOutcome.Rejected(
             ToolErrorCode.FILE_CONFLICT,
@@ -1135,11 +1143,6 @@ class JvmWorkspace(
     internal fun toDisplayPath(path: Path): String {
         val relative = rootPath.relativize(path).joinToString("/")
         return relative.ifEmpty { "." }
-    }
-
-    internal fun openRawChannel(realTarget: Path): ByteReadStream {
-        val channel = FileChannel.open(realTarget, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
-        return ChannelByteReadStream(channel)
     }
 
     private class PathMutex {

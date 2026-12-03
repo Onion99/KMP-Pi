@@ -110,7 +110,10 @@ class ShellToolTest {
         val boundedSnapshot = bounded.finish()
         assertTrue(boundedSnapshot.captureTruncated)
         assertEquals(3, boundedSnapshot.totalLines)
-        assertEquals("你好xyz", boundedSnapshot.text)
+        assertEquals("\n你好xyz", boundedSnapshot.text)
+        val sameOutput = RollingOutputBuffer(maxBufferedBytes = 10)
+        sameOutput.append("123456\nabcdef\n你好xyz")
+        assertEquals(boundedSnapshot, sameOutput.finish())
 
         val singleOversizedChunk = RollingOutputBuffer(maxBufferedBytes = 10)
         singleOversizedChunk.append("你好abcdef")

@@ -28,6 +28,7 @@ internal class JvmShellRunner(
     private val config: JvmShellConfig = JvmShellConfig(),
     private val sourceEnvironmentProvider: () -> Map<String, String> = { System.getenv() },
     private val isWindows: Boolean = isWindowsOperatingSystem(),
+    private val startProcess: (ProcessBuilder) -> Process = ProcessBuilder::start,
 ) : WorkspaceProcessOperations {
     fun defaultShellKind(): ShellKind = when (config.preference) {
         JvmShellPreference.AUTO ->
@@ -75,10 +76,17 @@ internal class JvmShellRunner(
             (seconds * 1000.0).roundToLong().coerceAtLeast(1L)
         }
 
+        var startedProcess: Process? = null
         val process = try {
-            withContext(NonCancellable + Dispatchers.IO) {
-                processBuilder.start()
+            withContext(Dispatchers.IO) {
+                startProcess(processBuilder).also { startedProcess = it }
             }
+        } catch (failure: CancellationException) {
+            // Dispatcher handoff can discard the launch result after the process starts.
+            startedProcess?.let { started ->
+                withContext(NonCancellable + Dispatchers.IO) { cleanupProcessAndStreams(started) }
+            }
+            throw failure
         } catch (failure: IOException) {
             return ProcessExecutionResult.Rejected(
                 ToolErrorCode.EXECUTION_FAILED,
@@ -121,25 +129,8 @@ internal class JvmShellRunner(
                 try {
                     ensureActive()
 
-                    withContext(Dispatchers.IO) {
-                        if (stdinPayload != null) {
-                            try {
-                                process.outputStream.use { out ->
-                                    out.write(stdinPayload)
-                                    out.flush()
-                                }
-                            } catch (_: IOException) {
-                            }
-                        } else {
-                            try {
-                                process.outputStream.close()
-                            } catch (_: IOException) {
-                            }
-                        }
-                    }
-
                     val timeoutJob = timeoutMillis?.let { delayMs ->
-                        launch {
+                        launch(start = CoroutineStart.UNDISPATCHED) {
                             delay(delayMs)
                             if (stopCause.compareAndSet(StopCause.NONE, StopCause.TIMED_OUT)) {
                                 withContext(NonCancellable + Dispatchers.IO) {
@@ -169,6 +160,15 @@ internal class JvmShellRunner(
                             if (emitted.isNotEmpty()) {
                                 onOutput(emitted)
                             }
+                        }
+                    }
+
+                    withContext(Dispatchers.IO) {
+                        try {
+                            process.outputStream.use { out ->
+                                if (stdinPayload != null) out.write(stdinPayload)
+                            }
+                        } catch (_: IOException) {
                         }
                     }
 
@@ -475,7 +475,7 @@ internal class JvmShellRunner(
                 }
             }
             try {
-                process.destroy()
+                process.toHandle().destroy()
             } catch (_: Exception) {
             }
 
@@ -486,11 +486,14 @@ internal class JvmShellRunner(
                     Thread.currentThread().interrupt()
                 }
             }
-            destroyProcessTreeForcibly(process)
+            val remainingDescendants = (initialDescendants + collectDescendantsBottomUp(process)).distinct()
+            destroyProcessTreeForcibly(process, remainingDescendants)
         }
 
-        fun destroyProcessTreeForcibly(process: Process) {
-            val descendants = collectDescendantsBottomUp(process)
+        fun destroyProcessTreeForcibly(
+            process: Process,
+            descendants: List<ProcessHandle> = collectDescendantsBottomUp(process),
+        ) {
             for (descendant in descendants) {
                 try {
                     if (descendant.isAlive) {
@@ -501,7 +504,7 @@ internal class JvmShellRunner(
             }
             try {
                 if (process.isAlive) {
-                    process.destroyForcibly()
+                    process.toHandle().destroyForcibly()
                 }
             } catch (_: Exception) {
             }

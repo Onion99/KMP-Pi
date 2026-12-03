@@ -11,24 +11,56 @@ import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.ModelRequest
 import pi.ai.StopReason
+import pi.ai.ToolFailure
 
 internal fun ModelRequest.withReplayableHistory(): ModelRequest {
     val history = buildList {
-        val pendingCalls = mutableSetOf<String>()
-        for (message in messages) {
-            if (message is Message.ToolResult) {
-                if (pendingCalls.remove(message.toolCallId)) add(message)
-                continue
+        val pendingCalls = linkedMapOf<String, ContentBlock.ToolCall>()
+        val heldSystemMessages = mutableListOf<Message.System>()
+
+        fun closeToolBatch() {
+            for (call in pendingCalls.values) {
+                val diagnostic = "No result provided"
+                add(Message.ToolResult(
+                    toolCallId = call.id,
+                    toolName = call.name,
+                    content = listOf(ContentBlock.Text(diagnostic)),
+                    failure = ToolFailure(ToolFailure.Kind.SKIPPED, diagnostic),
+                ))
             }
             pendingCalls.clear()
-            if (message is Message.Assistant) {
-                if (message.stopReason == StopReason.Aborted || message.stopReason is StopReason.Error) continue
-                for (block in message.content) {
-                    if (block is ContentBlock.ToolCall) pendingCalls.add(block.id)
+            addAll(heldSystemMessages)
+            heldSystemMessages.clear()
+        }
+
+        for (message in messages) {
+            when (message) {
+                is Message.ToolResult -> {
+                    if (pendingCalls.remove(message.toolCallId) != null) {
+                        add(message)
+                        if (pendingCalls.isEmpty()) closeToolBatch()
+                    }
+                }
+                is Message.System -> {
+                    if (pendingCalls.isEmpty()) add(message) else heldSystemMessages.add(message)
+                }
+                is Message.Assistant -> {
+                    closeToolBatch()
+                    if (message.stopReason == StopReason.Aborted || message.stopReason is StopReason.Error) continue
+                    for (block in message.content) {
+                        if (block is ContentBlock.ToolCall) pendingCalls[block.id] = block
+                    }
+                    if (pendingCalls.isNotEmpty() || message.content.any { it is ContentBlock.Text && it.text.isNotBlank() }) {
+                        add(message)
+                    }
+                }
+                is Message.User -> {
+                    closeToolBatch()
+                    add(message)
                 }
             }
-            add(message)
         }
+        closeToolBatch()
     }
     return copy(messages = history)
 }
@@ -62,7 +94,7 @@ private fun Message.toChatMessage(): JsonObject = when (this) {
     is Message.ToolResult -> buildJsonObject {
         put("role", "tool")
         put("tool_call_id", toolCallId)
-        put("content", content.joinToString("\n", transform = ContentBlock.Text::text))
+        put("content", content.joinToString("\n", transform = ContentBlock.Text::text).ifBlank { "(no tool output)" })
     }
 }
 

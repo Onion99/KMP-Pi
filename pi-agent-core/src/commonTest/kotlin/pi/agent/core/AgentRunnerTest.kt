@@ -182,6 +182,26 @@ class AgentRunnerTest {
     }
 
     @Test
+    fun keepsInterruptedRepliesAndSkipsTheirPartialToolCalls() = runTest {
+        val failure = ModelFailure.Provider("unavailable", "overloaded")
+        val interruptedReplies = listOf(
+            Message.Assistant(listOf(toolCall("valid")), StopReason.Error(failure)) to RunStopReason.ModelError(failure),
+            Message.Assistant(listOf(toolCall("").copy(name = "")), StopReason.Aborted) to RunStopReason.Cancelled,
+        )
+        for ((message, reason) in interruptedReplies) {
+            val runner = AgentRunner(this, ScriptedProvider { flowOf(ModelEvent.Finished(message)) }, testModel)
+            val run = runner.prompt("Request a tool").accepted()
+            val events = run.events.toList()
+            val result = run.awaitResult()
+
+            assertEquals(reason, result.reason)
+            assertEquals(listOf(Message.User("Request a tool"), message), result.messages)
+            assertTrue(events.none { it is AgentEvent.ToolStarted || it is AgentEvent.ToolEnded })
+            assertEquals(result, events.filterIsInstance<AgentEvent.RunEnded>().single().result)
+        }
+    }
+
+    @Test
     fun reportsToolLocalTimeoutAndContinuesTheBatch() = runTest {
         val tool = echoTool { value, _ ->
             if (value == "slow") withTimeout(1) { awaitCancellation() }

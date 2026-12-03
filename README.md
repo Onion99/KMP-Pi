@@ -14,7 +14,7 @@ KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform
 
 ## 构建与验证
 
-Windows 上已用默认 JDK 与 JDK 21 验证。在 PowerShell 运行以下任务，构建项目、执行四个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/02-provider-tools-cli.md#只读辅助工具切片)
+最新全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行四个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/02-provider-tools-cli.md#2026-12-03-双向审查回归)
 
 ```powershell
 .\gradlew.bat clean build projects

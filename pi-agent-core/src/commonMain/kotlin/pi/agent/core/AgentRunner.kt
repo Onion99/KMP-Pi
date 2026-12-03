@@ -107,7 +107,11 @@ class AgentRunner(
                     ModelRequest(model, transcript.toList(), tools.definitions)
                 }
                 val message = readAssistant(request)
-                val calls = message.content.filterIsInstance<ContentBlock.ToolCall>()
+                val calls = if (message.stopReason.isInterrupted) {
+                    emptyList()
+                } else {
+                    message.content.filterIsInstance<ContentBlock.ToolCall>()
+                }
                 mutex.withLock {
                     job.ensureActive()
                     endAssistant(message)
@@ -159,6 +163,7 @@ class AgentRunner(
             .firstOrNull()
             ?: return modelError(ModelFailure.MissingTerminal)
 
+        if (terminal.message.stopReason.isInterrupted) return terminal.message
         val calls = terminal.message.content.filterIsInstance<ContentBlock.ToolCall>()
         val seenIds = mutableSetOf<String>()
         if (calls.any { it.id.isBlank() || it.name.isBlank() || !seenIds.add(it.id) }) {
@@ -220,8 +225,7 @@ class AgentRunner(
     }
 
     private fun ActiveRun.endAssistant(message: Message.Assistant) {
-        val interrupted = message.stopReason == StopReason.Aborted || message.stopReason is StopReason.Error
-        val committed = if (interrupted && message.content.isEmpty()) {
+        val committed = if (message.stopReason.isInterrupted && message.content.isEmpty()) {
             message.copy(content = assistantDeltas.orEmpty().toPartialContent())
         } else {
             message
@@ -345,6 +349,8 @@ class AgentRunner(
         var progress: ToolResult? = null
     }
 }
+
+private val StopReason.isInterrupted: Boolean get() = this == StopReason.Aborted || this is StopReason.Error
 
 private fun List<ModelEvent.Delta>.toPartialContent(): List<ContentBlock> =
     groupBy { it.contentIndex }.entries.sortedBy { it.key }.map { (_, block) ->

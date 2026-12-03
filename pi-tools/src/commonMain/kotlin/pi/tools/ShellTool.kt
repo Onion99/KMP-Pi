@@ -86,7 +86,7 @@ open class ShellTool(
 
         val command = (arguments.getValue("command") as JsonPrimitive).content
         val timeoutSeconds = positiveDoubleOrNull(arguments, "timeout") ?: defaultTimeoutSeconds
-        val progressBuffer = RollingOutputBuffer(maxOf(maxBytes * 2, MIN_PROGRESS_BUFFER_BYTES))
+        val progressBuffer = RollingOutputBuffer(maxOf(doubledLimit(maxBytes), MIN_PROGRESS_BUFFER_BYTES))
 
         val result = try {
             operations.executeCommand(shell, command, timeoutSeconds) { chunk ->

@@ -79,11 +79,13 @@ interface WorkspaceSearchOperations {
 
     /**
      * Finds workspace paths matching the glob [pattern] below directory [path], up to [limit] matches.
+     * Sets [FindFilesResult.Found.limitReached] when there is at least one more match.
      */
     suspend fun findFiles(path: String, pattern: String, limit: Int): FindFilesResult
 
     /**
      * Searches UTF-8 text files at or below [GrepQuery.path] for lines matching [GrepQuery].
+     * Sets [GrepResult.Matched.limitReached] when there is at least one more matching line.
      */
     suspend fun grepFiles(query: GrepQuery): GrepResult
 }

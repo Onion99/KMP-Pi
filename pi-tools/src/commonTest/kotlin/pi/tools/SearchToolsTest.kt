@@ -255,7 +255,8 @@ class SearchToolsTest {
 
     @Test
     fun grepScannerAndToolFormatMatchesContextLineTruncationAndSkipBinary() = runTest {
-        val text = "header\r\nmatch 你好 one\r\nmatch two\r\nmiddle\r\n" + "x".repeat(30) + " match long\r\ntail\r\n"
+        val text = "header\r\nmatch 你好 one\r\nmatch two\r\nmiddle\r\n" + "x".repeat(30) +
+            " match long\r\ntail\r\nmatch beyond limit\r\n"
         val stream = ChunkedByteStream(text.encodeToByteArray(), chunkSize = 3)
         val regex = assertIs<GrepRegexResult.Valid>(compileGrepRegex("match", ignoreCase = false, literal = false)).regex
         val scanned = assertIs<GrepStreamOutcome.Scanned>(
@@ -270,6 +271,7 @@ class SearchToolsTest {
         )
         assertTrue(stream.closed)
         assertEquals(3, scanned.matchCount)
+        assertTrue(scanned.limitReached)
         assertTrue(scanned.linesTruncated)
         assertEquals(
             listOf(
@@ -304,7 +306,7 @@ class SearchToolsTest {
                         displayPath = query.path,
                         lines = scanned.lines,
                         matchCount = scanned.matchCount,
-                        limitReached = true,
+                        limitReached = scanned.limitReached,
                         linesTruncated = scanned.linesTruncated,
                     )
                 }
@@ -334,6 +336,25 @@ class SearchToolsTest {
         assertEquals(3, details.matchCount)
         assertEquals(3, details.matchLimitReached)
         assertEquals(true, details.linesTruncated)
+    }
+
+    @Test
+    fun grepChecksTrailingBytesAndReportsOnlyEmittedContextTruncation() = runTest {
+        val regex = Regex("needle")
+        val prefix = ("x".repeat(60) + "\nnearby\nneedle\ncontext\n").encodeToByteArray()
+        for (suffix in listOf(byteArrayOf(0), byteArrayOf(0xFF.toByte()), byteArrayOf(0xC3.toByte()))) {
+            val binary = ChunkedByteStream(prefix + suffix, chunkSize = 1)
+            assertIs<GrepStreamOutcome.SkippedBinary>(scanGrepStream(binary, "file", regex, 1, 1))
+            assertTrue(binary.closed)
+        }
+
+        val exact = ChunkedByteStream(prefix, chunkSize = 2)
+        val scanned = assertIs<GrepStreamOutcome.Scanned>(scanGrepStream(exact, "file", regex, 1, 1, 20))
+        assertEquals(listOf(2, 3, 4), scanned.lines.map { it.lineNumber })
+        assertEquals(1, scanned.matchCount)
+        assertFalse(scanned.limitReached)
+        assertFalse(scanned.linesTruncated)
+        assertTrue(exact.closed)
     }
 
     @Test

@@ -13,4 +13,4 @@
 | [6 · 兼容性与发布验证](06-compatibility-release.md) | 5 | 以固定上游夹具验证已承诺的行为和平台能力 | 待实现 |
 
 当前构建注册 `:pi-ai`、`:pi-agent-core`、`:pi-provider-http` 和 `:pi-tools`，四个模块均配置 JVM 目标。
-阶段 2 交付首个可用于本地代码任务的 CLI，阶段 3 补齐可恢复会话。阶段文档中的待实现模块和命令对应后续验收。每次实施将实测命令与行为回填到所属阶段。 [最新切片回归](02-provider-tools-cli.md#只读辅助工具切片) · [工程规范](../../../AGENTS.MD) · [CHANGELOG](../../../CHANGELOG.md)
+阶段 2 下一切片装配 JVM CLI，阶段 3 补齐可恢复会话。阶段文档中的待实现模块和命令对应后续验收。每次实施将实测命令与行为回填到所属阶段。 [本轮回归](02-provider-tools-cli.md#2026-12-03-双向审查回归) · [工程规范](../../../AGENTS.MD) · [CHANGELOG](../../../CHANGELOG.md)

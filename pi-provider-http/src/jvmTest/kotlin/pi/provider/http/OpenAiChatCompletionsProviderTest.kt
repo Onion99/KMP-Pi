@@ -177,6 +177,43 @@ class OpenAiChatCompletionsProviderTest {
     }
 
     @Test
+    fun closesIncompleteToolHistoryBeforeReplayingTheNextMessage() = runBlocking {
+        val answered = ContentBlock.ToolCall("answered", "echo", buildJsonObject {})
+        val missing = answered.copy(id = "missing")
+        val dangling = answered.copy(id = "dangling")
+        val answer = Message.ToolResult(answered.id, answered.name, listOf(ContentBlock.Text("")))
+        val history = listOf(
+            Message.User("first"),
+            Message.Assistant(listOf(answered, missing), StopReason.ToolUse),
+            Message.System("remember this"),
+            answer,
+            answer.copy(content = listOf(ContentBlock.Text("duplicate"))),
+            Message.Assistant(listOf(ContentBlock.Thinking("private")), StopReason.Stop),
+            Message.User("second"),
+            Message.Assistant(listOf(dangling), StopReason.ToolUse),
+        )
+        ChatFixture { _, exchange -> exchange.respondSse(text("complete") + finish()) }.use { fixture ->
+            HttpClient(CIO).use { client ->
+                withTimeout(10_000) {
+                    fixture.provider(client).stream(ModelRequest(modelId, history)).toList()
+                    val replay = fixture.requests.single().body.getValue("messages").jsonArray.map { it.jsonObject }
+                    assertEquals(
+                        listOf("user", "assistant", "tool", "tool", "system", "user", "assistant", "tool"),
+                        replay.map { it.string("role") },
+                    )
+                    val results = replay.filter { it.string("role") == "tool" }
+                    assertEquals(listOf("answered", "missing", "dangling"), results.map { it.string("tool_call_id") })
+                    assertEquals(
+                        listOf("(no tool output)", "No result provided", "No result provided"),
+                        results.map { it.string("content") },
+                    )
+                    assertEquals("remember this", replay[4].string("content"))
+                }
+            }
+        }
+    }
+
+    @Test
     fun retriesRecoverableResponsesBeforeProgress() = runBlocking {
         ChatFixture { index, exchange ->
             when (index) {

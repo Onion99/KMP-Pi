@@ -7,26 +7,32 @@
 `:pi-provider-http` 已实现。生产代码位于 `commonMain`，编译依赖 `:pi-ai` 和 Ktor 客户端。版本目录使用 Ktor 3.2.3 与 `kotlinx-serialization` 1.8.1。JVM 回环测试装配 CIO 与 `AgentRunner`。
 
 1. 宿主创建 `HttpClient`，配置引擎和超时，然后构造 `OpenAiChatCompletionsProvider(client, endpoint, model, apiKey, maxRetries)`。`endpoint` 指向完整的 Chat Completions URL，`OpenAiChatModel` 声明 `ModelId`、上下文窗口、最大输出 token 和工具能力。输出上限写入 `max_completion_tokens`，输入超限由服务端判定。`apiKey` 为 `null` 或空白字符串时不发送 `Authorization` 头；后续 CLI 可从 `KMP_PI_API_KEY` 读取非空密钥并注入 Bearer 凭据。
-2. 请求使用单 choice 的文本和 `tool_calls` 协议，并设置 `stream_options.include_usage`。系统、用户和可重放的 assistant 文本保留原角色。历史投影略过 `Aborted`、`Error` 的 assistant 回复，并按前一条有效 assistant 中的调用 ID 选取连续的工具结果。已完成的调用与结果以原 `tool_call_id` 回灌。失败回复、思考和结构化工具详情保留在会话中。 [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
+2. 请求使用单 choice 的文本和 `tool_calls` 协议，并设置 `stream_options.include_usage`。历史投影略过 `Aborted`、`Error` 回复以及仅含思考或空白文本的回复。每个工具批次按调用 ID 回灌一次结果。未匹配的结果和重复结果略过，缺失结果在下一条用户或 assistant 消息或请求历史结束前补上 `No result provided`。批次中的 system 消息暂存到该批次闭合后发送。空白工具输出以 `(no tool output)` 发送。合成结果和消息排序只用于请求投影。会话保留原有回复、思考和结构化工具详情。 [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
 3. SSE 按 UTF-8 解码，以 LF、CRLF 或 CR 分行，以空行分隔事件并合并多行 `data`。单行正文最多 1 MiB，每个事件合并后的 `data` 最多 1,048,576 个 UTF-16 代码单元。文本和思考按各自首次出现的顺序排列，工具调用随后按索引排序。完整调用须有非空名称，ID 须非空且唯一。参数无法解析为 JSON 对象时携带 `argumentsError`，由内核回灌 `INVALID_ARGUMENTS`。达到长度上限时保留已有 ID 和名称的调用，供内核回灌截断结果。 [SSE 帧格式](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
 4. 收到 `finish_reason` 后继续读取用量尾帧，直到 `[DONE]` 或事件完整的 EOF。用量保留未知值与零的区别，`inputTokens` 为扣除已知缓存读写后的输入量。缺失停止原因返回 `MissingTerminal`，不完整帧和无效增量返回 `InvalidResponse`，传输断开返回 `Stream`。收到可读取的 `Content-Length` 时，EOF 会校验声明的字节数。调用方取消以协程取消向上传播。 [Ktor 响应流](https://ktor.io/docs/client-responses.html#streaming)
 5. `ModelFailure.Provider.code` 以 `authentication`、`rate_limit`、`insufficient_quota`、`timeout`、`context_length_exceeded` 和 `unavailable` 区分鉴权、限流、配额、超时、上下文长度和服务可用性。本地模型配置不符使用 `invalid_request`，内容过滤使用 `content_filter`，SSE 错误和未分类的 HTTP 状态分别使用 `remote_error` 或 `http_<状态码>`。诊断来自固定消息与 HTTP 状态码。`maxRetries` 默认为 `0`。启用后，可恢复的超时、限流和服务端暂时错误仅在可见增量、工具片段或停止原因出现前重试。默认等待 250 ms。HTTP 错误响应的 `Retry-After` 可指定 0–10 秒的整数，其他值直接返回错误。
 
 ## 工具
 
-已注册 `:pi-tools`，公开依赖 `:pi-agent-core`。`commonMain` 定义 `ToolErrorCode`、`TruncationResult`、`truncateHead`、`truncateTail`、`RollingOutputBuffer`、`Utf8ChunkDecoder`、`GlobMatcher`、`ScopedGitIgnore`、`scanGrepStream`、`WorkspaceReadOperations`、`ReadTool`、`WorkspaceSearchOperations`、`LsTool`、`FindTool`、`GrepTool`、`WorkspaceWriteOperations`、`WriteTool`、`EditTool`、`EditDiff` 统一 diff 生成、`ShellKind`、`ShellToolDetails`、`WorkspaceProcessOperations`、`ShellTool`（`BashTool` / `PowerShellTool`）和 `WorkspaceTools` 注册入口。`jvmMain` 的 `JvmWorkspace`、`JvmWorkspaceSearch` 与 `JvmShellRunner` 以工作区真实根路径 `rootPath` 执行文件、检索与进程操作，默认保持只读且禁止进程执行（`allowWrite = false`、`allowShell = false`），默认暴露 `read`、`ls`、`find`、`grep`。
+已注册 `:pi-tools`，公开依赖 `:pi-agent-core`。`commonMain` 提供 `WorkspaceReadOperations`、`WorkspaceSearchOperations`、`WorkspaceWriteOperations`、`WorkspaceProcessOperations` 宿主契约，以及 `WorkspaceTools` 装配入口、工具类、结构化结果与 `truncateHead` / `truncateTail`。统一 diff、glob、UTF-8 解码和有界进程捕获在模块内部实现。`jvmMain` 的公开入口 `JvmWorkspace` 使用内部的 `JvmWorkspaceSearch` 与 `JvmShellRunner`，以真实根路径 `rootPath` 执行文件、检索与进程操作。默认权限为 `allowWrite = false` 和 `allowShell = false`，暴露 `read`、`ls`、`find`、`grep`。
 
 | 边界 | 实施 |
 | --- | --- |
 | 工作区 | `JvmWorkspace` 先做词法与盘符检查，再沿规范化路径逐段校验真实路径，核对符号链接、Windows NTFS junction、悬空链接和跨卷路径。解析到工作区内的常规文件或目录后，打开常规文件时禁用跟随最终路径分量的链接。部署隔离负责约束可并发修改目录树的外部进程。`WorkspaceTools.readOnlyRegistry(readOps)` 仅传读操作时暴露 `read`，传入 `searchOperations` 时暴露 `read`、`ls`、`find`、`grep`；`JvmWorkspace.readOnlyRegistry()` 及 `JvmWorkspace.registry()`（在 `allowWrite = false` 且 `allowShell = false` 时）默认暴露 `read`、`ls`、`find`、`grep`，分别按 `allowWrite = true` 开放 `write`/`edit`、按 `allowShell = true` 开放当前配置平台的 `bash` 或 `powershell`。 |
-| 检索 | `ls` 接受可选目录 `path`（默认 `"."`）与正整数 `limit`（默认 `500`），在工作区内校验目录并返回按大小写不敏感字典序排列的条目（目录加 `/` 后缀，含点文件，剔除指向工作区外或不可验证的符号链接/NTFS junction），超出条数或 `50.0KB`/`2000` 行上限时附带续查提示。`find` 接受必选 glob `pattern`、可选目录 `path` 与 `limit`（默认 `1000`），通过 `GlobMatcher` 支持 `*`、`**`、`?`、`[...]` 与 `{a,b}` 展开（无 `/` 模式匹配文件名，含 `/` 模式匹配相对路径并兼容 `\` 分隔符），结合 `ScopedGitIgnore` 加载祖先与子目录 `.gitignore` 规则并始终跳过 `.git` 与 `.kmp-pi-*.tmp`，遍历时跳过越界链接且不递归进入符号链接或 NTFS junction 目录以避免重复与循环。`grep` 支持单文件或目录、正则或 `literal = true` 字面量、`ignoreCase`、`glob` 文件过滤、前后 `context` 行去重（匹配行用 `:`、上下文用 `-`）与 `limit`（默认 `100`），由 `scanGrepStream` 按块解码 UTF-8，跳过含 NUL 字节或非法 UTF-8 的二进制文件，对超过 `500` 字符的长行截断并提示使用 `read` 查看完整内容。 |
-| 修改 | 宿主通过 `JvmWorkspace(root, allowWrite = true)` 或 `WorkspaceWriteOperations` 显式授予 `write`、`edit`，未授权时返回 `policy_denied`。`write` 按 UTF-8 创建或原子覆盖常规文件，自动创建工作区内缺失父目录；拒绝以 `/` 或 `\` 结尾的路径（`invalid_arguments`）以及目录、`.`/`..` 末段路径和非常规文件（`execution_failed` / `policy_denied`）。`edit` 对正文归一化换行符后要求唯一的 `oldText` 匹配（含重叠检查），保留原有 UTF-8 BOM 与行尾风格（CRLF/LF），生成带上下文与 `firstChangedLine` 的统一 diff（保留文件末尾无换行符的增删过渡并严格受 `maxDiffBytes` 约束）。两种工具均在提交前验证目标与内容，在 `JvmWorkspace` 按规范目标路径（Windows 上大小写不敏感归一）持有协程 `Mutex` 串行化修改，写入同目录 `.kmp-pi-*.tmp` 临时文件并在原子移动前校验 `FileStamp`（存在性、大小、修改时间与 SHA-256）；外部并发改动返回 `file_conflict` 并清理临时文件，匹配失败或无变更返回 `execution_failed`。 |
-| 进程 | 宿主通过 `JvmWorkspace(root, allowShell = true, shellConfig = ...)` 或 `WorkspaceProcessOperations` 显式授予 `bash` 或 `powershell`，未授权时返回 `policy_denied`。`JvmShellConfig` 与 `JvmShellRunner` 按 `JvmShellPreference` 解析可执行文件：Unix 默认使用配置的或系统 `bash`（`-c`），Windows 默认使用独立的 `powershell` 工具（`powershell.exe -NoLogo -NoProfile -NonInteractive -Command` 并以 UTF-8 无 BOM 与脚本块退出码包装运行，超长命令经 `-Command -` 传递，避免 CLIXML 噪音与命令行引号截断）或配置的 Git Bash（探测时避开 `System32` WSL `bash.exe`）。子进程以工作区 `rootPath` 为 `cwd`，通过 `buildFilteredEnvironment` 清理父进程环境并仅保留平台基线允许变量、`allowedEnvVars` 与 `extraEnvironment`（屏蔽 `KMP_PI_*`、常见凭据及 `BASH_ENV`/`LD_*`/`DYLD_*`/`JAVA_TOOL_OPTIONS`/`NODE_OPTIONS`/`PWD` 等注入或泄漏变量）。合并 stdout/stderr 通过 `Utf8ChunkDecoder`、`RollingOutputBuffer`（默认 `1 MiB`）与 `truncateTail` 限制输出并经 `ToolContext.reportProgress` 流式更新；支持可选正数秒级 `timeout`（默认上限 `86400` 秒），超时或协程取消时通过 `suspendCancellableCoroutine` 的 `invokeOnCancellation` 与 `ProcessHandle.descendants()` 立即回收整棵子进程树并关闭句柄，异常向上传播 `CancellationException`。OS 级隔离由部署环境提供。 |
+| 检索 | `ls` 接受可选目录 `path`（默认 `"."`）与正整数 `limit`（默认 `500`）。结果包含点文件，目录加 `/` 后缀，按大小写不敏感的字典序排列。越界链接和不可验证的 junction 被跳过，词法目标位于工作区内的悬空符号链接按文件条目显示。`find` 接受 glob `pattern`、可选目录 `path` 与 `limit`（默认 `1000`）。全小写模式忽略大小写，含大写时按大小写匹配。无 `/` 的模式匹配文件名，含 `/` 的模式匹配相对路径并兼容 `\` 分隔符。`grep` 支持单文件或目录、正则或 `literal = true` 字面量、`ignoreCase`、`glob`、去重的 `context` 上下文与 `limit`（默认 `100`）。`find` 与 `grep` 在证实存在额外匹配时提示数量上限。 |
+| 修改 | 宿主通过 `JvmWorkspace(root, allowWrite = true)` 或 `WorkspaceWriteOperations` 授予 `write`、`edit`。拒绝授权时返回 `policy_denied`。`write` 按 UTF-8 创建或原子覆盖常规文件，并按需创建父目录。目录、`.`/`..` 末段、非常规文件与带 `/` 或 `\` 后缀的路径按原因拒绝。`edit` 在归一化 CRLF 后要求 `oldText` 唯一匹配，保留 BOM 和替换范围外的原始字节，新插入的换行符沿用匹配起始行的行尾。结果包含统一 diff 与 `firstChangedLine`，diff 遵守 `maxDiffBytes` 并标注文件末尾的无换行变化。`JvmWorkspace` 按规范目标路径持有 `Mutex`，在同目录写 `.kmp-pi-*.tmp`，原子移动前校验 `FileStamp`（存在性、大小、修改时间及 SHA-256）。发现外部改动时返回 `file_conflict`。I/O 交接处取消也会清理暂存文件。目标文件系统缺少原子移动能力时返回 `execution_failed`。 |
+| 进程 | 宿主通过 `JvmWorkspace(root, allowShell = true, shellConfig = ...)` 或 `WorkspaceProcessOperations` 授予 `bash` 或 `powershell`。拒绝授权时返回 `policy_denied`。`JvmShellPreference` 决定默认工具，Unix 默认 Bash，Windows 默认 PowerShell，可显式配置 Git Bash。Bash 通过 `-c` 执行。PowerShell 使用 `-NoLogo -NoProfile -NonInteractive -Command`，设置 UTF-8 并保留退出码，超长命令通过 `-Command -` 传入。子进程以 `rootPath` 为 `cwd`，环境保留平台基线、`allowedEnvVars` 与 `extraEnvironment` 中通过筛选的变量。计时和合并 stdout/stderr 的读取在写入 stdin 前启动。`RollingOutputBuffer`（默认 `1 MiB`）按 UTF-8 边界保留尾部并发布 `ToolContext.reportProgress`。支持可选正数秒级 `timeout`（最大 `86400` 秒），超时或取消时终止 shell 和可追踪的后代进程并关闭句柄。协程取消抛出 `CancellationException`。OS 级隔离由部署环境提供。 |
 | 结果 | `ReadTool` 将内容限制在 `2000` 行与 `51200` 个 UTF-8 字节内（`truncateHead`），`LsTool`/`FindTool`/`GrepTool` 均受条目/匹配上限、`2000` 行与 `51200` 字节限制（`truncateHead`），`ShellTool`（`BashTool`/`PowerShellTool`）将输出限制在末尾 `2000` 行与 `51200` 字节内（`truncateTail`，末行单行超限时按 UTF-8 边界截尾并标记 `lastLinePartial`）。`ReadToolDetails`、`LsToolDetails`、`FindToolDetails`、`GrepToolDetails`、`WriteToolDetails`、`EditToolDetails` 与 `ShellToolDetails` 分别记录读取截断与范围、目录条目与上限、匹配路径与上限、命中计数/长行截断与上限、写入字节与新建标记、编辑 diff/首行变更/写入字节数，以及 shell 类型、命令、退出码、`timedOut`、截断信息与总输出字节数。路径、范围、权限、冲突、超限或进程执行失败可通过 `not_found`、`invalid_arguments`、`policy_denied`、`file_conflict` 和 `execution_failed` 区分。内核在参数校验阶段拒绝请求时返回 `ToolFailure.Kind.INVALID_ARGUMENTS`。 |
 
 `offset` 和 `limit` 可省略或传 `null`，实际数值须为 1 至 `Int.MAX_VALUE` 的整数。流读取至 EOF，以便校验 UTF-8 并计算总行数。指定行范围时用 LF 连接所选行。完整范围将文件末尾的 LF 纳入字节预算。超出预算导致后续行未显示时，返回续读偏移。首行超过预算时返回单行超限提示。仅省略末尾 LF 时记录字节截断，所有行均已显示。`TruncationResult.totalBytes` 的序列化字段沿用 `Int`，流统计超过上限时记录 `Int.MAX_VALUE`。
 
-`WorkspaceReadOperations.openRead` 成功时将流交给调用者关闭。若 JVM 协程在交接前取消，`JvmWorkspace` 关闭已打开的句柄。`ReadTool` 在读取结束或取消时关闭流，保留先发生的错误。独立的关闭失败使用 `execution_failed`。
+`WorkspaceReadOperations.openRead` 成功时将流交给调用者关闭。`read` 与 `grep` 共用 JVM 文件流交接，交接前取消时关闭已打开的句柄。`ReadTool` 在读取结束或取消时关闭流，保留先发生的错误。独立的关闭失败使用 `execution_failed`。
+
+`find` 的 glob 支持 `*`、`**`、`?`、字符类及 `{a,b}` 展开。`find` 与目录 `grep` 加载祖先和子目录的 `.gitignore`，跳过无法编译的规则、`.git` 与 `.kmp-pi-*.tmp`，仅递归进入工作区内的常规目录。用户提供的 glob 无法编译时返回 `invalid_arguments`。`grep` 对候选文件逐块校验 UTF-8，识别匹配后仍扫描后续字节以排除含 NUL 或非法 UTF-8 的文件。匹配行用 `:` 分隔，上下文行用 `-` 分隔。默认超过 `500` 字符的输出行附截断提示。两种搜索保留 JVM 自带实现，上游 `find` / `grep` 的行为参照分别来自 `fd` 与 `ripgrep`。
+
+阶段 2 的 `edit` 契约按单个 `oldText` / `newText` 处理一次替换。固定上游使用 `edits[]`。阶段 6 的兼容性用例按承诺的工具参数和输出行为编写。 [兼容性验收](06-compatibility-release.md)
+
+进程环境筛选禁止转发 `KMP_PI_*`、常见凭据及 `BASH_ENV`、`LD_*`、`DYLD_*`、`JAVA_TOOL_OPTIONS`、`NODE_OPTIONS`、`PWD` 等变量。Windows 探测 Git Bash 时跳过 `System32` 与 `SysWOW64` 的 WSL 启动器。若取消发生在进程已启动而调用方尚未收到句柄时，`JvmShellRunner` 负责终止和清理该进程。
 
 ## CLI
 
@@ -119,6 +125,22 @@
 | `:pi-agent-core` | 17 | 保留取消或流错误前的增量，`Stop` 携带工具调用与 `ToolUse` 缺失调用拒绝，工具自身超时后继续处理批次 |
 | `:pi-provider-http` | 17 | CR、CRLF 与行长上限，失败或取消回复之后的请求历史，空白 `apiKey` 省略 Bearer 头与空增量后可重试边界 |
 | `:pi-tools` | 20 | 参数 schema、尾换行边界、UTF-8 与流关闭错误分类，`EditDiff` 文件末尾无换行符增删过渡与极小 `maxDiffBytes` 边界，`JvmWorkspace` `.`/`..` 末段目录拒绝与 `FileStamp` 哈希字节一致性 |
+
+### 2026-12-03 双向审查回归
+
+运行 `20261203-102438-codex` 第 `003` 轮读取 `pi/` 中固定的 `cb4589849c018d39d096ebe8b1ccf61a90579f7c`，复核了 Agent 工具生命周期、Chat Completions 请求投影和工作区工具。Windows 11 / Corretto 17.0.11 / Gradle 8.11.1 的四模块回归共 85 项 JVM 测试，失败、错误和跳过均为 0。离线干净构建成功，项目清单与 `settings.gradle.kts` 一致。Kotlin 插件提示 2.5.0 将要求 Gradle 8.14.4 或更新版本。
+
+```powershell
+.\gradlew.bat --offline clean build projects
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest
+```
+
+| 模块 | JVM 测试数 | 本轮覆盖 |
+| --- | ---: | --- |
+| `:pi-ai` | 2 | 消息、事件和错误的序列化契约 |
+| `:pi-agent-core` | 18 | 带工具块的 `Error` 和 `Aborted` 回复保留原终止原因，仅发布消息及收尾事件 |
+| `:pi-provider-http` | 18 | 回环请求验证缺失结果补齐、批次内 system 消息顺序、重复结果过滤和空白工具输出回放 |
+| `:pi-tools` | 47 | 搜索额外命中与非法 glob、达到预算后排除二进制、混合行尾编辑、调度器交接处取消后的暂存文件与进程清理、跨块 UTF-8 输出尾部、平台进程超时和取消 |
 
 ### 阶段整体验收
 

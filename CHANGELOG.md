@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 1–2 · 双向审查与契约同步
+
+- [修复] `AgentRunner` 保留 `Error` 和 `Aborted` 回复的终止原因及内容，将工具事件限于已接受的工具批次。`OpenAiChatCompletionsProvider` 在请求历史中补齐缺失工具结果，并在批次闭合后回放暂存的 system 消息。
+- [修复] `JvmWorkspaceSearch` 确认额外命中后报告 `find` 和 `grep` 上限，按上游规则处理 `find` 的大小写。`GrepScanner` 校验完整文件的 UTF-8 和 NUL 字节，仅为实际输出的长行设置截断标记。JVM 的 `read` 与 `grep` 共用取消安全的文件流交接。
+- [修复] `EditTool` 保留混合行尾文件中未编辑的内容。`JvmWorkspace` 在 I/O 交接处取消时清理暂存文件，文件系统缺少原子移动能力时返回执行错误。`JvmShellRunner` 回收启动交接处取消的进程，并在传入 stdin 前启动超时计时和输出读取。`RollingOutputBuffer` 按 UTF-8 字节预算保留输出尾部。
+- [文档] 同步工程入口、架构蓝图、阶段 0–2 规格与验收记录。Windows 11 Corretto 17 下四模块 85 项 JVM 测试与离线干净构建通过。 [架构蓝图](docs/designs/kmp-pi-architecture.md) · [本轮回归](docs/specs/kmp-pi/02-provider-tools-cli.md#2026-12-03-双向审查回归)
+
 ## [2026-12-02] - 阶段 2 · 只读辅助工具（ls / find / grep）
 
 - [新增] 在 `:pi-tools` `commonMain` 新增 `GlobMatcher` 与 `ScopedGitIgnore`（[GlobMatcher.kt](pi-tools/src/commonMain/kotlin/pi/tools/GlobMatcher.kt)）、`scanGrepStream` 与 `truncateGrepLine`（[GrepScanner.kt](pi-tools/src/commonMain/kotlin/pi/tools/GrepScanner.kt)）、`WorkspaceSearchOperations`（[WorkspaceSearchOperations.kt](pi-tools/src/commonMain/kotlin/pi/tools/WorkspaceSearchOperations.kt)）、`LsTool`（[LsTool.kt](pi-tools/src/commonMain/kotlin/pi/tools/LsTool.kt)）、`FindTool`（[FindTool.kt](pi-tools/src/commonMain/kotlin/pi/tools/FindTool.kt)）、`GrepTool`（[GrepTool.kt](pi-tools/src/commonMain/kotlin/pi/tools/GrepTool.kt)）与 `LsToolDetails` / `FindToolDetails` / `GrepToolDetails`（[ToolDiagnostics.kt](pi-tools/src/commonMain/kotlin/pi/tools/ToolDiagnostics.kt)）；重构共享可选整数/布尔/字符串参数校验与有界检索提示辅助，消除 `ReadTool` 与新增工具的校验重复，并在 `WorkspaceTools` 新增 `searchTools` 与可选 `searchOperations` 装配入口（[WorkspaceTools.kt](pi-tools/src/commonMain/kotlin/pi/tools/WorkspaceTools.kt)）。

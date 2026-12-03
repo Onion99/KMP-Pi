@@ -34,6 +34,7 @@ internal sealed interface GrepStreamOutcome {
     data class Scanned(
         val lines: List<GrepMatchLine>,
         val matchCount: Int,
+        val limitReached: Boolean,
         val linesTruncated: Boolean,
     ) : GrepStreamOutcome
 
@@ -53,14 +54,15 @@ internal suspend fun scanGrepStream(
     maxLineChars: Int = MAX_GREP_LINE_CHARS,
 ): GrepStreamOutcome {
     require(contextLines >= 0) { "contextLines must be non-negative" }
-    require(remainingMatchBudget > 0) { "remainingMatchBudget must be positive" }
+    require(remainingMatchBudget >= 0) { "remainingMatchBudget must be non-negative" }
 
     val state = GrepFileLineState(filePath, regex, contextLines, remainingMatchBudget, maxLineChars)
     val decoder = Utf8ChunkDecoder(throwOnInvalidSequence = true)
 
     var primaryFailure: Throwable? = null
     try {
-        while (!state.shouldStopReading()) {
+        // Validate the entire file as UTF-8 text, even after collecting the last result.
+        while (true) {
             currentCoroutineContext().ensureActive()
             val chunk = stream.readChunk() ?: break
             if (chunk.isEmpty()) continue
@@ -72,13 +74,9 @@ internal suspend fun scanGrepStream(
                 state.acceptText(text)
             }
         }
-        if (!state.shouldStopReading()) {
-            val tail = decoder.finish()
-            if (tail.isNotEmpty()) {
-                state.acceptText(tail)
-            }
-            state.finish()
-        }
+        val tail = decoder.finish()
+        if (tail.isNotEmpty()) state.acceptText(tail)
+        state.finish()
     } catch (_: CharacterCodingException) {
         return GrepStreamOutcome.SkippedBinary
     } catch (failure: Throwable) {
@@ -103,6 +101,7 @@ internal suspend fun scanGrepStream(
     return GrepStreamOutcome.Scanned(
         lines = state.emitted,
         matchCount = state.matchesFound,
+        limitReached = state.limitReached,
         linesTruncated = state.linesTruncated,
     )
 }
@@ -117,23 +116,24 @@ private class GrepFileLineState(
     val emitted = mutableListOf<GrepMatchLine>()
     var matchesFound = 0
         private set
+    var limitReached = false
+        private set
     var linesTruncated = false
         private set
 
-    private val beforeContext = ArrayDeque<GrepMatchLine>()
-    private var currentLine = StringBuilder()
+    private val beforeContext = ArrayDeque<ContextLine>()
+    private val currentLine = StringBuilder()
     private var lineNumber = 0
-    private var lastEmittedLineNumber = 0
     private var afterContextRemaining = 0
     private var sawAnyChar = false
     private var endedWithNewline = false
 
-    fun shouldStopReading(): Boolean = matchesFound >= remainingMatchBudget && afterContextRemaining == 0
+    private fun hasEnoughLines(): Boolean = limitReached && afterContextRemaining == 0
 
     fun acceptText(text: String) {
         sawAnyChar = true
         var cursor = 0
-        while (cursor < text.length && !shouldStopReading()) {
+        while (cursor < text.length && !hasEnoughLines()) {
             val newline = text.indexOf('\n', cursor)
             if (newline == -1) {
                 currentLine.append(text, cursor, text.length)
@@ -150,7 +150,7 @@ private class GrepFileLineState(
     }
 
     fun finish() {
-        if (sawAnyChar && !endedWithNewline && !shouldStopReading()) {
+        if (sawAnyChar && !endedWithNewline && !hasEnoughLines()) {
             completeLine()
         }
     }
@@ -164,42 +164,39 @@ private class GrepFileLineState(
         }
         currentLine.setLength(0)
 
-        val isMatch = matchesFound < remainingMatchBudget && regex.containsMatchIn(rawLine)
+        val isMatch = !limitReached && regex.containsMatchIn(rawLine)
         if (isMatch) {
-            val formatted = truncateGrepLine(rawLine, maxLineChars)
-            if (formatted.truncated) linesTruncated = true
-            while (beforeContext.isNotEmpty()) {
-                val ctx = beforeContext.removeFirst()
-                if (ctx.lineNumber > lastEmittedLineNumber) {
-                    emitted.add(ctx)
-                    lastEmittedLineNumber = ctx.lineNumber
+            if (matchesFound < remainingMatchBudget) {
+                while (beforeContext.isNotEmpty()) {
+                    val context = beforeContext.removeFirst()
+                    emitLine(context.number, context.formatted, isMatch = false)
                 }
+                emitLine(lineNumber, truncateGrepLine(rawLine, maxLineChars), isMatch = true)
+                matchesFound++
+                afterContextRemaining = contextLines
+                return
             }
-            emitted.add(GrepMatchLine(filePath, lineNumber, formatted.text, isMatch = true))
-            lastEmittedLineNumber = lineNumber
-            matchesFound++
-            afterContextRemaining = contextLines
-            return
+            limitReached = true
         }
 
         if (afterContextRemaining > 0) {
-            val formatted = truncateGrepLine(rawLine, maxLineChars)
-            if (formatted.truncated) linesTruncated = true
-            if (lineNumber > lastEmittedLineNumber) {
-                emitted.add(GrepMatchLine(filePath, lineNumber, formatted.text, isMatch = false))
-                lastEmittedLineNumber = lineNumber
-            }
+            emitLine(lineNumber, truncateGrepLine(rawLine, maxLineChars), isMatch = false)
             afterContextRemaining--
             return
         }
 
         if (contextLines > 0 && matchesFound < remainingMatchBudget) {
-            val formatted = truncateGrepLine(rawLine, maxLineChars)
-            if (formatted.truncated) linesTruncated = true
-            beforeContext.addLast(GrepMatchLine(filePath, lineNumber, formatted.text, isMatch = false))
+            beforeContext.addLast(ContextLine(lineNumber, truncateGrepLine(rawLine, maxLineChars)))
             while (beforeContext.size > contextLines) {
                 beforeContext.removeFirst()
             }
         }
     }
+
+    private fun emitLine(number: Int, formatted: TruncatedGrepLine, isMatch: Boolean) {
+        if (formatted.truncated) linesTruncated = true
+        emitted.add(GrepMatchLine(filePath, number, formatted.text, isMatch))
+    }
+
+    private data class ContextLine(val number: Int, val formatted: TruncatedGrepLine)
 }

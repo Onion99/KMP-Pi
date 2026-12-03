@@ -6,6 +6,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -14,8 +15,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
@@ -424,6 +427,26 @@ class JvmWorkspaceWriteEditTest {
             assertEquals("committed-after-cancel\n", Files.readString(workspaceDir.resolve("cancel.txt")))
             assertNoTempFiles(workspaceDir)
             assertTrue(subDir.toFile().isDirectory)
+        }
+    }
+
+    @Test
+    fun removesStagedFileWhenCancellationDiscardsTheIoResult() = runBlocking {
+        withTempDir("pi-tools-write-handoff") { root ->
+            val workspace = JvmWorkspace(root, allowWrite = true)
+            val dispatcher = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    val staged = Files.newDirectoryStream(root, ".kmp-pi-*.tmp").use { it.iterator().hasNext() }
+                    if (staged) context[Job]?.cancel()
+                    Dispatchers.Default.dispatch(context, block)
+                }
+            }
+
+            val write = async(dispatcher) { workspace.writeFile("cancel.txt", "uncommitted") }
+            write.join()
+            assertTrue(write.isCancelled)
+            assertFalse(Files.exists(root.resolve("cancel.txt")))
+            assertNoTempFiles(root)
         }
     }
 

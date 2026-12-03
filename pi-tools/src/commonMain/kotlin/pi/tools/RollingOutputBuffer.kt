@@ -14,7 +14,7 @@ internal class RollingOutputBuffer(
     private data class Chunk(val text: String, val byteCount: Int)
 
     private val chunks = ArrayDeque<Chunk>()
-    private var bufferedBytes = 0
+    private var bufferedBytes = 0L
     private var totalBytesLong = 0L
     private var newlineCount = 0
     private var sawAnyChar = false
@@ -95,25 +95,20 @@ internal class RollingOutputBuffer(
         val chunkBytes = text.utf8ByteLength()
         totalBytesLong += chunkBytes.toLong()
 
-        if (chunkBytes > maxBufferedBytes) {
-            chunks.clear()
-            bufferedBytes = 0
-            droppedPrefix = true
-            val tail = truncateTrailingUtf8Bytes(text, maxBufferedBytes)
-            if (tail.isNotEmpty()) {
-                val tailBytes = tail.utf8ByteLength()
-                chunks.addLast(Chunk(tail, tailBytes))
-                bufferedBytes = tailBytes
-            }
-            return
-        }
-
         chunks.addLast(Chunk(text, chunkBytes))
         bufferedBytes += chunkBytes
-        while (bufferedBytes > maxBufferedBytes && chunks.isNotEmpty()) {
+        while (bufferedBytes > maxBufferedBytes) {
             val removed = chunks.removeFirst()
             bufferedBytes -= removed.byteCount
             droppedPrefix = true
+            if (bufferedBytes < maxBufferedBytes) {
+                val tail = truncateTrailingUtf8Bytes(removed.text, (maxBufferedBytes - bufferedBytes).toInt())
+                if (tail.isNotEmpty()) {
+                    val tailBytes = tail.utf8ByteLength()
+                    chunks.addFirst(Chunk(tail, tailBytes))
+                    bufferedBytes += tailBytes
+                }
+            }
         }
     }
 

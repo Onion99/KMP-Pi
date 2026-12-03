@@ -22,7 +22,7 @@ interface AgentTool {
 
 每次收集 provider 流对应一次逻辑模型请求。适配器提供带索引的文本和思考增量，同一索引的内容类型固定。内核在第一个 `ModelEvent.Finished` 结束收集并采用其中的 assistant 消息和停止原因。`ModelFailure` 区分 provider 报告的错误、流异常、缺失终止及无效响应。失败或取消时，若终止消息没有内容，内核按内容索引合并已收到的文本和思考增量并提交到会话。
 
-工具调用包含稳定的 ID、名称与已解析的 `JsonObject`。同一回复中的调用 ID 必须唯一。适配器可通过 `argumentsError` 指示解析失败。工具注册表按注册顺序提供模型可见定义并拒绝重名。工具的 `validate` 按自身定义校验参数，返回 `null` 表示通过，返回诊断文本生成 `INVALID_ARGUMENTS` 结果。`ToolContext.reportProgress` 用于发布当前调用的进度。
+工具调用包含稳定的 ID、名称与已解析的 `JsonObject`。`Stop`、`ToolUse` 和 `Length` 回复中的调用 ID 必须非空且唯一，名称必须非空。`Error` 和 `Aborted` 回复保留原终止原因与已有内容，仅生成消息和运行收尾事件。适配器可通过 `argumentsError` 指示解析失败。工具注册表按注册顺序提供模型可见定义并拒绝重名。工具的 `validate` 按自身定义校验参数，返回 `null` 表示通过，返回诊断文本生成 `INVALID_ARGUMENTS` 结果。`ToolContext.reportProgress` 用于发布当前调用的进度。
 
 ## 运行顺序
 
@@ -32,7 +32,7 @@ interface AgentTool {
 4. 工具结果进入下一轮上下文。当前 turn 完成后先取 steering。在无需继续处理工具结果、steering 已耗尽时取 follow-up。两队列分别支持 `ONE_AT_A_TIME` 和 `ALL` 模式，默认各取一条，均保持 FIFO。
 5. `RunResult.reason` 区分完成、取消、模型错误、长度停止、达到 turn 上限和内核异常。默认上限为 32，在仍需发起下一次模型请求时生效。长度停止结束本次运行，并为本轮保留的工具调用生成 `TRUNCATED_ARGUMENTS` 结果。`RunResult.pendingInputs` 交还未消费的输入。
 
-取消传播到活动模型流和工具协程。`abortAndJoin(runId)` 等待匹配的活动运行收尾，包括子协程退出。针对已结束的运行，可返回匹配的最近一次结果。正在流式输出的 assistant 以 `Aborted` 收尾。批次中已完成的工具结果保留，剩余调用逐一补齐 `CANCELLED` 结果。每次受理的运行恰好发布一次 `RunEnded`，结束后的 `awaitResult()` 可重复读取。
+取消传播到活动模型流和工具协程。`abortAndJoin(runId)` 等待匹配的活动运行收尾，包括子协程退出。针对已结束的运行，可返回匹配的最近一次结果。正在流式输出的 assistant 以 `Aborted` 收尾。已接受的执行批次保留完成的工具结果，剩余调用逐一补齐 `CANCELLED` 结果。每次受理的运行恰好发布一次 `RunEnded`，结束后的 `awaitResult()` 可重复读取。
 
 `snapshot()` 由同一协调器读取，返回已提交的会话消息、活动运行、队列、模型增量及当前工具进度。每个运行按递增序号回放最近事件，容量 `eventReplay` 默认为 128。缓冲满时淘汰旧事件，保留末尾的 `RunEnded`。消费者发现序号缺口时，可以当前快照为基准处理更大的序号。事件消费速度独立于运行取消。模型和工具进度只有在其运行与对应处理仍活动时才发布。
 
@@ -50,3 +50,5 @@ interface AgentTool {
 2026-12-02 在 Windows JDK 21 运行 `.\gradlew.bat --offline :pi-ai:jvmTest :pi-agent-core:jvmTest`，两个模块共 17 项测试通过。夹具覆盖消息序列化、工具 ID 回灌、截断停止、两种队列模式、工具协程收尾，以及事件缓冲溢出后的快照恢复。`.\gradlew.bat --offline clean build projects` 通过，项目清单包含两个新模块。
 
 2026-12-02 双向审查后，`:pi-ai` 的 2 项与 `:pi-agent-core` 的 17 项 JVM 测试全部通过。回归验证取消、流异常和缺失终止时保留已有增量，验证 `Stop` 携带工具调用、`ToolUse` 缺失工具调用拒绝（同时保留已有增量）以及工具自身超时后批次可继续。 [全量回归命令](02-provider-tools-cli.md#双向审查回归)
+
+2026-12-03 在 Windows 11 Corretto 17 的全量回归中，`:pi-ai` 的 2 项与 `:pi-agent-core` 的 18 项 JVM 测试通过。新增用例验证 provider 报告 `Error` 或 `Aborted` 时，即使回复带有不完整的调用块，也保留原终止原因与消息，工具执行事件仅对应已接受的批次。 [本轮回归](02-provider-tools-cli.md#2026-12-03-双向审查回归)

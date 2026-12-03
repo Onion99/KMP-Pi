@@ -32,6 +32,8 @@ git -C pi checkout --detach cb4589849c018d39d096ebe8b1ccf61a90579f7c
 
 阶段 1 起从这份基线提取最小的合成兼容性夹具。Kotlin 常规测试通过固定输入与预期输出自包含运行。
 
+对照审查使用固定提交中的文件。已有检出位于其他版本时，可以用 `git -C pi show <固定提交>:<文件路径>` 读取对应实现。 [固定上游版本](../../designs/kmp-pi-architecture.md#上游基线)
+
 ## 验证
 
 - Windows JDK 21 下，`gradlew.bat --offline clean build projects` 通过，项目清单只有 `kmp-pi` 根项目。

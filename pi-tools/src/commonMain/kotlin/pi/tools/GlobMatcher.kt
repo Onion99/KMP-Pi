@@ -132,12 +132,11 @@ private fun parseGitIgnoreLine(line: String, ignoreCase: Boolean): GitIgnoreRule
     if (pattern.isEmpty()) return null
 
     val anchored = hasLeadingSlash || pattern.contains('/')
-    val matcher = GlobMatcher.compileGitIgnorePattern(
-        rawPattern = pattern,
-        anchored = anchored,
-        directoryOnly = directoryOnly,
-        ignoreCase = ignoreCase,
-    )
+    val matcher = try {
+        GlobMatcher.compileGitIgnorePattern(pattern, anchored, directoryOnly, ignoreCase)
+    } catch (_: IllegalArgumentException) {
+        return null
+    }
     return GitIgnoreRule(negated = negated, directoryOnly = directoryOnly, matcher = matcher)
 }
 

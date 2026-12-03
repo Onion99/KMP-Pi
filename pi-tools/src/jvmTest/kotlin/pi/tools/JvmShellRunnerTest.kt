@@ -5,6 +5,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -14,7 +15,10 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -319,6 +323,32 @@ class JvmShellRunnerTest {
             assertEquals(ToolFailure.Kind.CANCELLED, toolResult.failure?.kind)
             for (pid in pids) {
                 assertProcessDead(pid)
+            }
+        }
+    }
+
+    @Test
+    fun reclaimsProcessWhenCancellationDiscardsTheLaunchResult() = runBlocking {
+        withTempDir("pi-tools-shell-handoff") { root ->
+            val started = AtomicReference<Process?>()
+            try {
+                val execution = async {
+                    val owner = currentCoroutineContext().job
+                    val runner = JvmShellRunner(root, startProcess = { builder ->
+                        builder.start().also {
+                            started.set(it)
+                            owner.cancel()
+                        }
+                    })
+                    val shell = runner.defaultShellKind()
+                    val command = if (shell == ShellKind.POWERSHELL) "Start-Sleep -Seconds 30" else "read -r -t 30"
+                    runner.executeCommand(shell, command, 5.0) {}
+                }
+                withTimeout(10_000L) { execution.join() }
+                assertTrue(execution.isCancelled)
+                assertProcessDead(assertNotNull(started.get()).pid())
+            } finally {
+                started.get()?.takeIf { it.isAlive }?.destroyForcibly()
             }
         }
     }

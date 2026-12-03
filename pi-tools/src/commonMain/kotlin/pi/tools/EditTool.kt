@@ -114,7 +114,6 @@ class EditTool(
     ): EditTransformResult {
         val stripBom = currentContent.startsWith('\uFEFF') && !oldText.startsWith('\uFEFF')
         val body = if (stripBom) currentContent.substring(1) else currentContent
-        val lineEnding = detectLineEnding(body)
 
         val normalizedBody = body.replace("\r\n", "\n")
         val normalizedOld = oldText.replace("\r\n", "\n")
@@ -160,8 +159,11 @@ class EditTool(
             maxDiffBytes = maxDiffBytes,
         )
 
-        val restoredBody = if (lineEnding == "\r\n") {
-            updatedNormalized.replace("\n", "\r\n")
+        val restoredBody = if (body != normalizedBody) {
+            val start = originalOffset(body, firstMatch)
+            val end = originalOffset(body, normalizedOld.length, from = start)
+            val lineEnding = lineEndingAt(body, start)
+            body.replaceRange(start, end, normalizedNew.replace("\n", lineEnding))
         } else {
             updatedNormalized
         }
@@ -185,10 +187,21 @@ class EditTool(
         }
     }
 
-    private fun detectLineEnding(text: String): String {
-        val crlfIndex = text.indexOf("\r\n")
-        val lfIndex = text.indexOf('\n')
-        return if (crlfIndex >= 0 && (lfIndex < 0 || crlfIndex < lfIndex)) "\r\n" else "\n"
+    private fun originalOffset(text: String, normalizedLength: Int, from: Int = 0): Int {
+        var offset = from + normalizedLength
+        var crlf = text.indexOf("\r\n", from)
+        // Each CRLF before the boundary adds one character to the original offset.
+        while (crlf >= 0 && crlf < offset) {
+            offset++
+            crlf = text.indexOf("\r\n", crlf + 2)
+        }
+        return offset
+    }
+
+    private fun lineEndingAt(text: String, offset: Int): String {
+        val next = text.indexOf('\n', offset)
+        val newline = if (next >= 0) next else text.lastIndexOf('\n', offset)
+        return if (newline > 0 && text[newline - 1] == '\r') "\r\n" else "\n"
     }
 
     private companion object {

@@ -286,6 +286,46 @@ class JvmWorkspaceSearchTest {
     }
 
     @Test
+    fun findAndGrepReportLimitsOnlyAfterAnAdditionalMatch() = runBlocking {
+        withTempDir("pi-tools-search-limits") { root ->
+            Files.writeString(root.resolve(".gitignore"), "[z-a]\nignored.txt\n")
+            Files.writeString(root.resolve("a.txt"), "needle\n")
+            Files.writeString(root.resolve("ignored.txt"), "needle\n")
+            val workspace = JvmWorkspace(root)
+            val query = GrepQuery(pattern = "needle", glob = "*.txt", limit = 1)
+
+            val exact = assertIs<FindFilesResult.Found>(workspace.findFiles(".", "*.txt", 1))
+            assertEquals(listOf("a.txt"), exact.paths)
+            assertFalse(exact.limitReached)
+            assertFalse(assertIs<GrepResult.Matched>(workspace.grepFiles(query)).limitReached)
+            assertEquals(
+                ToolErrorCode.INVALID_ARGUMENTS,
+                assertIs<FindFilesResult.Rejected>(workspace.findFiles(".", "[z-a]", 1)).code,
+            )
+            assertEquals(
+                ToolErrorCode.INVALID_ARGUMENTS,
+                assertIs<GrepResult.Rejected>(workspace.grepFiles(query.copy(glob = "[z-a]"))).code,
+            )
+
+            Files.writeString(root.resolve("UPPER.TXT"), "no match\n")
+            assertEquals(
+                listOf("UPPER.TXT"),
+                assertIs<FindFilesResult.Found>(workspace.findFiles(".", "upper.txt", 1)).paths,
+            )
+            assertTrue(assertIs<FindFilesResult.Found>(workspace.findFiles(".", "Upper.txt", 1)).paths.isEmpty())
+
+            Files.writeString(root.resolve("b.txt"), "needle\n")
+            val limited = assertIs<FindFilesResult.Found>(workspace.findFiles(".", "*.txt", 1))
+            assertEquals(exact.paths, limited.paths)
+            assertTrue(limited.limitReached)
+            val grep = assertIs<GrepResult.Matched>(workspace.grepFiles(query))
+            assertEquals(listOf(GrepMatchLine("a.txt", 1, "needle", isMatch = true)), grep.lines)
+            assertEquals(1, grep.matchCount)
+            assertTrue(grep.limitReached)
+        }
+    }
+
+    @Test
     fun cancellationStopsSearchPromptly() = runBlocking {
         withTempDir("pi-tools-search-cancel") { root ->
             val workspaceDir = Files.createDirectories(root.resolve("ws"))

@@ -165,6 +165,23 @@ class WriteAndEditToolTest {
     }
 
     @Test
+    fun editPreservesUntouchedMixedLineEndingsAndUsesTheMatchedLinesEnding() = runTest {
+        val files = mutableMapOf("mixed.txt" to "\uFEFFfirst\r\nsecond\nold\r\nvalue\nlast")
+        val result = runSingleTool(
+            EditTool(InMemoryWriteOperations(files)),
+            "edit",
+            buildJsonObject {
+                put("path", "mixed.txt")
+                put("oldText", "old\nvalue")
+                put("newText", "NEW\nVALUE")
+            },
+        )
+        assertNull(result.failure)
+        assertEquals("\uFEFFfirst\r\nsecond\nNEW\r\nVALUE\nlast", files["mixed.txt"])
+        assertEquals(3, decodeEditDetails(result).firstChangedLine)
+    }
+
+    @Test
     fun editToolComputesUnifiedDiffContextAndTrailingNewlineChanges() = runTest {
         val longLines = (1..12).joinToString("\n", postfix = "\n") { "item-$it" }
         val files = mutableMapOf(
