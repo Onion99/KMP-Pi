@@ -286,6 +286,21 @@ class JvmWorkspaceSearchTest {
     }
 
     @Test
+    fun grepDoesNotSplitASupplementaryCharacterAtTheLineLimit() = runBlocking {
+        withTempDir("pi-tools-grep-unicode") { root ->
+            val prefix = "a".repeat(MAX_GREP_LINE_CHARS - 1)
+            val emoji = "\uD83D\uDE42"
+            Files.writeString(root.resolve("sample.txt"), "$prefix${emoji}needle\n")
+
+            val result = assertIs<GrepResult.Matched>(JvmWorkspace(root).grepFiles(GrepQuery("needle")))
+
+            assertEquals("$prefix ... [truncated]", result.lines.single().text)
+            assertEquals(1, result.matchCount)
+            assertTrue(result.linesTruncated)
+        }
+    }
+
+    @Test
     fun findAndGrepReportLimitsOnlyAfterAnAdditionalMatch() = runBlocking {
         withTempDir("pi-tools-search-limits") { root ->
             Files.writeString(root.resolve(".gitignore"), "[z-a]\nignored.txt\n")

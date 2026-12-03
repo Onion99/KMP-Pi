@@ -106,6 +106,7 @@ class AgentRunnerTest {
         val feedback = provider.requests[1].messages.filterIsInstance<Message.ToolResult>()
         assertEquals(listOf(first.id, second.id), feedback.map { it.toolCallId })
         assertEquals(listOf("first", "second"), feedback.map { it.content.single().text })
+        assertTrue(feedback.all { (it.durationMs ?: -1L) >= 0 })
         assertEquals(feedback, events.filterIsInstance<AgentEvent.ToolEnded>().map { it.result })
         assertEquals(RunStopReason.Completed, run.awaitResult().reason)
     }
@@ -144,6 +145,8 @@ class AgentRunnerTest {
             feedback.map { it.failure?.kind },
         )
         assertTrue(feedback.all { it.isError && it.content.single().text == it.failure?.message })
+        assertTrue(feedback.dropLast(1).all { it.durationMs == null })
+        assertTrue((feedback.last().durationMs ?: -1L) >= 0)
         assertEquals(feedback, events.filterIsInstance<AgentEvent.ToolEnded>().map { it.result })
         assertEquals(RunStopReason.Completed, run.awaitResult().reason)
     }

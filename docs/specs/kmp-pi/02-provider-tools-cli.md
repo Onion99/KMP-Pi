@@ -8,7 +8,7 @@
 
 1. 宿主创建 `HttpClient`，配置引擎和超时，然后构造 `OpenAiChatCompletionsProvider(client, endpoint, model, apiKey, maxRetries)`。`endpoint` 指向完整的 Chat Completions URL，`OpenAiChatModel` 声明 `ModelId`、上下文窗口、最大输出 token 和工具能力。输出上限写入 `max_completion_tokens`，输入超限由服务端判定。`apiKey` 为 `null` 或空白字符串时省略 `Authorization` 头。CLI 从 `KMP_PI_API_KEY` 读取 Bearer 凭据。
 2. 请求使用单 choice 的文本和 `tool_calls` 协议，并设置 `stream_options.include_usage`。历史投影略过 `Aborted`、`Error` 回复以及仅含思考或空白文本的回复。每个工具批次按调用 ID 回灌一次结果。未匹配的结果和重复结果略过，缺失结果在下一条用户或 assistant 消息或请求历史结束前补上 `No result provided`。批次中的 system 消息暂存到该批次闭合后发送。空白工具输出以 `(no tool output)` 发送。合成结果和消息排序只用于请求投影。会话保留原有回复、思考和结构化工具详情。 [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
-3. SSE 按 UTF-8 解码，以 LF、CRLF 或 CR 分行，以空行分隔事件并合并多行 `data`。单行正文最多 1 MiB，每个事件合并后的 `data` 最多 1,048,576 个 UTF-16 代码单元。文本和思考按各自首次出现的顺序排列，工具调用随后按索引排序。完整调用须有非空名称，ID 须非空且唯一。参数无法解析为 JSON 对象时携带 `argumentsError`，由内核回灌 `INVALID_ARGUMENTS`。达到长度上限时保留已有 ID 和名称的调用，供内核回灌截断结果。 [SSE 帧格式](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
+3. SSE 按 UTF-8 解码，以 LF、CRLF 或 CR 分行，以空行分隔事件并合并多行 `data`。单行正文最多 1 MiB，每个事件合并后的 `data` 最多 1,048,576 个 UTF-16 代码单元。文本和思考按各自首次出现的顺序排列，工具调用随后按索引排序。按索引拼接工具参数时，`id` 与 `function.name` 可缺失或为空字符串，已有值继续有效。同一索引的非空标识冲突返回 `InvalidResponse`。完整调用须有非空白名称，ID 须非空白且唯一。参数无法解析为 JSON 对象时携带 `argumentsError`，由内核回灌 `INVALID_ARGUMENTS`。达到长度上限时保留已有 ID 和名称的调用，供内核回灌截断结果。 [SSE 帧格式](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
 4. 收到 `finish_reason` 后继续读取用量尾帧，直到 `[DONE]` 或事件完整的 EOF。用量保留未知值与零的区别，`inputTokens` 为扣除已知缓存读写后的输入量。缺失停止原因返回 `MissingTerminal`，不完整帧和无效增量返回 `InvalidResponse`，传输断开返回 `Stream`。收到可读取的 `Content-Length` 时，EOF 会校验声明的字节数。调用方取消以协程取消向上传播。 [Ktor 响应流](https://ktor.io/docs/client-responses.html#streaming)
 5. `ModelFailure.Provider.code` 以 `authentication`、`rate_limit`、`insufficient_quota`、`timeout`、`context_length_exceeded` 和 `unavailable` 区分鉴权、限流、配额、超时、上下文长度和服务可用性。本地模型配置不符使用 `invalid_request`，内容过滤使用 `content_filter`，SSE 错误和未分类的 HTTP 状态分别使用 `remote_error` 或 `http_<状态码>`。诊断来自固定消息与 HTTP 状态码。`maxRetries` 默认为 `0`。启用后，可恢复的超时、限流和服务端暂时错误仅在可见增量、工具片段或停止原因出现前重试。默认等待 250 ms。HTTP 错误响应的 `Retry-After` 可指定 0–10 秒的整数，其他值直接返回错误。
 
@@ -21,18 +21,18 @@
 | 工作区 | `JvmWorkspace` 先做词法与盘符检查，再沿规范化路径逐段校验真实路径，核对符号链接、Windows NTFS junction、悬空链接和跨卷路径。解析到工作区内的常规文件或目录后，打开常规文件时禁用跟随最终路径分量的链接。部署隔离负责约束可并发修改目录树的外部进程。`WorkspaceTools.readOnlyRegistry(readOps)` 仅传读操作时暴露 `read`，传入 `searchOperations` 时暴露 `read`、`ls`、`find`、`grep`；`JvmWorkspace.readOnlyRegistry()` 及 `JvmWorkspace.registry()`（在 `allowWrite = false` 且 `allowShell = false` 时）默认暴露 `read`、`ls`、`find`、`grep`，分别按 `allowWrite = true` 开放 `write`/`edit`、按 `allowShell = true` 开放当前配置平台的 `bash` 或 `powershell`。 |
 | 检索 | `ls` 接受可选目录 `path`（默认 `"."`）与正整数 `limit`（默认 `500`）。结果包含点文件，目录加 `/` 后缀，按大小写不敏感的字典序排列。越界链接和不可验证的 junction 被跳过，词法目标位于工作区内的悬空符号链接按文件条目显示。`find` 接受 glob `pattern`、可选目录 `path` 与 `limit`（默认 `1000`）。全小写模式忽略大小写，含大写时按大小写匹配。无 `/` 的模式匹配文件名，含 `/` 的模式匹配相对路径并兼容 `\` 分隔符。`grep` 支持单文件或目录、正则或 `literal = true` 字面量、`ignoreCase`、`glob`、去重的 `context` 上下文与 `limit`（默认 `100`）。`find` 与 `grep` 在证实存在额外匹配时提示数量上限。 |
 | 修改 | 宿主通过 `JvmWorkspace(root, allowWrite = true)` 或 `WorkspaceWriteOperations` 授予 `write`、`edit`。拒绝授权时返回 `policy_denied`。`write` 按 UTF-8 创建或原子覆盖常规文件，并按需创建父目录。目录、`.`/`..` 末段、非常规文件与带 `/` 或 `\` 后缀的路径按原因拒绝。`edit` 在归一化 CRLF 后要求 `oldText` 唯一匹配，保留 BOM 和替换范围外的原始字节，新插入的换行符沿用匹配起始行的行尾。结果包含统一 diff 与 `firstChangedLine`，diff 遵守 `maxDiffBytes` 并标注文件末尾的无换行变化。`JvmWorkspace` 按规范目标路径持有 `Mutex`，在同目录写 `.kmp-pi-*.tmp`，原子移动前校验 `FileStamp`（存在性、大小、修改时间及 SHA-256）。发现外部改动时返回 `file_conflict`。I/O 交接处取消也会清理暂存文件。目标文件系统缺少原子移动能力时返回 `execution_failed`。 |
-| 进程 | 宿主通过 `JvmWorkspace(root, allowShell = true, shellConfig = ...)` 或 `WorkspaceProcessOperations` 授予 `bash` 或 `powershell`。拒绝授权时返回 `policy_denied`。`JvmShellPreference` 决定默认工具，Unix 默认 Bash，Windows 默认 PowerShell，可显式配置 Git Bash。Bash 通过 `-c` 执行。PowerShell 使用 `-NoLogo -NoProfile -NonInteractive -Command`，设置 UTF-8 并保留退出码，超长命令通过 `-Command -` 传入。子进程以 `rootPath` 为 `cwd`，环境保留平台基线、`allowedEnvVars` 与 `extraEnvironment` 中通过筛选的变量。计时和合并 stdout/stderr 的读取在写入 stdin 前启动。`RollingOutputBuffer`（默认 `1 MiB`）按 UTF-8 边界保留尾部并发布 `ToolContext.reportProgress`。支持可选正数秒级 `timeout`（最大 `86400` 秒），超时或取消时终止 shell 和可追踪的后代进程并关闭句柄。协程取消抛出 `CancellationException`。OS 级隔离由部署环境提供。 |
+| 进程 | 宿主通过 `JvmWorkspace(root, allowShell = true, shellConfig = ...)` 或 `WorkspaceProcessOperations` 授予 `bash` 或 `powershell`。拒绝授权时返回 `policy_denied`。`JvmShellPreference` 决定默认工具，Unix 默认 Bash，Windows 默认 PowerShell，可显式配置 Git Bash。Bash 通过 `-c` 执行。PowerShell 使用 `-NoLogo -NoProfile -NonInteractive -Command`，设置 UTF-8 并保留退出码，超长命令通过 `-Command -` 传入。子进程以 `rootPath` 为 `cwd`，从平台基线和 `allowedEnvVars` 选择继承变量并执行筛选，随后合并宿主显式提供的 `extraEnvironment`。计时和合并 stdout/stderr 的读取在写入 stdin 前启动。`RollingOutputBuffer`（默认 `1 MiB`）按 UTF-8 边界保留尾部并发布 `ToolContext.reportProgress`。支持可选正数秒级 `timeout`（最大 `86400` 秒），超时或取消时终止 shell 和可追踪的后代进程并关闭句柄。协程取消抛出 `CancellationException`。OS 级隔离由部署环境提供。 |
 | 结果 | `ReadTool` 将内容限制在 `2000` 行与 `51200` 个 UTF-8 字节内（`truncateHead`），`LsTool`/`FindTool`/`GrepTool` 均受条目/匹配上限、`2000` 行与 `51200` 字节限制（`truncateHead`），`ShellTool`（`BashTool`/`PowerShellTool`）将输出限制在末尾 `2000` 行与 `51200` 字节内（`truncateTail`，末行单行超限时按 UTF-8 边界截尾并标记 `lastLinePartial`）。`ReadToolDetails`、`LsToolDetails`、`FindToolDetails`、`GrepToolDetails`、`WriteToolDetails`、`EditToolDetails` 与 `ShellToolDetails` 分别记录读取截断与范围、目录条目与上限、匹配路径与上限、命中计数/长行截断与上限、写入字节与新建标记、编辑 diff/首行变更/写入字节数，以及 shell 类型、命令、退出码、`timedOut`、截断信息与总输出字节数。路径、范围、权限、冲突、超限或进程执行失败可通过 `not_found`、`invalid_arguments`、`policy_denied`、`file_conflict` 和 `execution_failed` 区分。内核在参数校验阶段拒绝请求时返回 `ToolFailure.Kind.INVALID_ARGUMENTS`。 |
 
 `offset` 和 `limit` 可省略或传 `null`，实际数值须为 1 至 `Int.MAX_VALUE` 的整数。流读取至 EOF，以便校验 UTF-8 并计算总行数。指定行范围时用 LF 连接所选行。完整范围将文件末尾的 LF 纳入字节预算。超出预算导致后续行未显示时，返回续读偏移。首行超过预算时返回单行超限提示。仅省略末尾 LF 时记录字节截断，所有行均已显示。`TruncationResult.totalBytes` 的序列化字段沿用 `Int`，流统计超过上限时记录 `Int.MAX_VALUE`。
 
 `WorkspaceReadOperations.openRead` 成功时将流交给调用者关闭。`read` 与 `grep` 共用 JVM 文件流交接，交接前取消时关闭已打开的句柄。`ReadTool` 在读取结束或取消时关闭流，保留先发生的错误。独立的关闭失败使用 `execution_failed`。
 
-`find` 的 glob 支持 `*`、`**`、`?`、字符类及 `{a,b}` 展开。`find` 与目录 `grep` 加载祖先和子目录的 `.gitignore`，跳过无法编译的规则、`.git` 与 `.kmp-pi-*.tmp`，仅递归进入工作区内的常规目录。用户提供的 glob 无法编译时返回 `invalid_arguments`。`grep` 对候选文件逐块校验 UTF-8，识别匹配后仍扫描后续字节以排除含 NUL 或非法 UTF-8 的文件。匹配行用 `:` 分隔，上下文行用 `-` 分隔。默认超过 `500` 字符的输出行附截断提示。两种搜索保留 JVM 自带实现，上游 `find` / `grep` 的行为参照分别来自 `fd` 与 `ripgrep`。
+`find` 的 glob 支持 `*`、`**`、`?`、字符类及 `{a,b}` 展开。`find` 与目录 `grep` 加载祖先和子目录的 `.gitignore`，跳过无法编译的规则、`.git` 与 `.kmp-pi-*.tmp`，仅递归进入工作区内的常规目录。用户提供的 glob 无法编译时返回 `invalid_arguments`。`grep` 对候选文件逐块校验 UTF-8，识别匹配后仍扫描后续字节以排除含 NUL 或非法 UTF-8 的文件。匹配行用 `:` 分隔，上下文行用 `-` 分隔。行内容默认截到前 `500` 个 UTF-16 代码单元，截断位置落在代理对中间时退到字符边界，再附截断提示。两种搜索保留 JVM 自带实现，上游 `find` / `grep` 的行为参照分别来自 `fd` 与 `ripgrep`。
 
 阶段 2 的 `edit` 契约按单个 `oldText` / `newText` 处理一次替换。固定上游使用 `edits[]`。阶段 6 的兼容性用例按承诺的工具参数和输出行为编写。 [兼容性验收](06-compatibility-release.md)
 
-进程环境筛选禁止转发 `KMP_PI_*`、常见凭据及 `BASH_ENV`、`LD_*`、`DYLD_*`、`JAVA_TOOL_OPTIONS`、`NODE_OPTIONS`、`PWD` 等变量。Windows 探测 Git Bash 时跳过 `System32` 与 `SysWOW64` 的 WSL 启动器。若取消发生在进程已启动而调用方尚未收到句柄时，`JvmShellRunner` 负责终止和清理该进程。
+从父进程继承的环境变量会滤掉 `KMP_PI_*`、常见凭据及 `BASH_ENV`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`LD_AUDIT`、`DYLD_*`、`JAVA_TOOL_OPTIONS`、`NODE_OPTIONS`、`PWD` 等变量。`extraEnvironment` 是由宿主构造的显式覆盖值，Windows 按不区分大小写的键合并。Windows 探测 Git Bash 时跳过 `System32` 与 `SysWOW64` 的 WSL 启动器。若取消发生在进程已启动而调用方尚未收到句柄时，`JvmShellRunner` 负责终止和清理该进程。
 
 ## CLI
 
@@ -51,11 +51,11 @@
 | --- | --- |
 | `agent_start`、`turn_start` | 仅含 `type`。每次模型调用占一个 turn。 |
 | `message_start`、`message_end` | `message` 携带毫秒时间戳和角色内容。同一消息的时间戳保持一致。assistant 以 `pending` 开始，结束记录包含权威内容、`model`、`provider`、`api`、`usage` 和 `stopReason`。模型故障附脱敏的 `errorMessage`。 |
-| `message_update` | 携带 `usage` 和 `assistantMessageEvent`。文本与思考各有带 `contentIndex` 的开始、增量和结束事件。解析后的工具块在消息提交时产生 `toolcall_start`（`id`、`toolName`）与 `toolcall_end`（`toolCall`）。计量字段采用 Pi 的 `input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens` 和 `cost`。未知计量及成本填 0，最终消息使用服务端已上报的 token 数。 |
-| `tool_execution_start`、`tool_execution_update`、`tool_execution_end` | 用相同的 `toolCallId` 与 `toolName` 关联。开始和进度携带原始 `args`，进度带 `partialResult`。结束事件携带含 `content` 与可选 `details` 的 `result`，以及 `isError`。工具结果随后作为 `toolResult` 消息发布。 |
+| `message_update` | 携带 `usage` 和 `assistantMessageEvent`。文本与思考各有带 `contentIndex` 的开始、增量和结束事件。参数片段由 HTTP provider 汇总，解析后的工具块在消息提交时产生 `toolcall_start`（`id`、`toolName`）与 `toolcall_end`（`toolCall`）。计量字段采用 Pi 的 `input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens` 和 `cost`。未知计量及成本填 0，最终消息使用服务端已上报的 token 数。 |
+| `tool_execution_start`、`tool_execution_update`、`tool_execution_end` | 用相同的 `toolCallId` 与 `toolName` 关联。开始和进度携带原始 `args`，进度带 `partialResult`。结束事件携带含 `content` 与可选 `details` 的 `result`，以及 `isError`。当实际进入 `AgentTool.execute` 时，结束事件和随后的 `toolResult` 消息均携带单调时钟测得的 `durationMs`。未知工具、参数校验拒绝、截断和执行前取消均省略该字段。Chat Completions 请求的工具结果仍按调用 ID 发送文本。 |
 | `turn_end`、`agent_end`、`agent_settled` | 每轮结束携带最终 assistant `message` 和按执行顺序排列的 `toolResults`。单次运行的 `agent_end` 携带本次运行的 `messages` 与 `willRetry: false`。CIO 关闭后输出最终 `agent_settled`，其中 `aborted` 表示内核运行是否因取消结束。 |
 
-JSON 模式通过 `AgentRunner.promptWithOrderedEvents` 从第一条事件开始收集。单一写线程按顺序逐行刷新。消费落后时，普通状态转移在锁外等待容量，取消收尾仍可提交，包括已接纳批次的未完成工具结果。内核默认的 `prompt` 继续提供用于实时订阅和快照恢复的有界回放。 [内核契约](01-agent-core.md#运行顺序) · [RPC 计划](03-sessions-context-rpc.md#rpc-子集)
+JSON 模式通过 `AgentRunner.promptWithOrderedEvents` 从第一条事件开始收集。单一写线程按顺序逐行刷新。消费落后时，进度、工具启动和轮次推进在锁外等待容量。已接收的终止回复、已完成的工具结果和取消收尾仍可提交。取消时为已接纳批次中尚未完成的调用补齐结果。内核默认的 `prompt` 继续提供用于实时订阅和快照恢复的有界回放。 [内核契约](01-agent-core.md#运行顺序) · [RPC 计划](03-sessions-context-rpc.md#rpc-子集)
 
 JSON 协议写完后返回 `0`，模型错误、模型取消和长度停止由 `stopReason` 表示。参数或工作区配置错误返回 `2`。内核故障、达到 turn 上限或 stdout 写失败返回 `1`，诊断写 stderr。Windows Ctrl+C 的进程退出码为 `130`。
 
@@ -190,6 +190,26 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 - 慢管道子进程在 SSE 回复完成前收到了首条文本增量。恢复读取后收到其余 320 条增量及完整的 `turn_end`、`agent_end`、`agent_settled`。内核夹具另验证事件队列满时可取消并保留尾部。
 - Corretto 17 构建的五个项目 JAR 均为 Java 11 字节码。同一 `kmp-pi.bat` 发行包分别在 JBR 11 和 Corretto 17 上完成本地 SSE `read` 回灌和 JSONL 输出。
 - 独立 Windows 控制台发送 Ctrl+C 后，可读和已阻塞的 stdout 均关闭活动 SSE 并返回 `130`。可读管道收到了带 `aborted: true` 的收尾。接收端关闭管道时，进程取消活动 SSE，返回 `1` 并在 stderr 报告写入失败。
+
+### 第 006 轮双向审查
+
+运行 `20261203-145922-codex` 第 `006` 轮对照固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `agent-loop.ts`、`openai-completions.ts`、`truncate.ts`、`json-event.ts` 和 `docs/json.md`。Windows 11 / Gradle 8.11.1 下，Corretto 17.0.11 的离线干净构建通过，项目清单与 `settings.gradle.kts` 一致。Corretto 17.0.11 和 JBR 11.0.16 各通过 109 项 JVM 测试，失败、错误和跳过均为 0。
+
+```powershell
+.\gradlew.bat --offline clean build projects
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+| 模块 | JVM 测试数 | 本轮覆盖 |
+| --- | ---: | --- |
+| `:pi-ai` | 3 | 无耗时的旧工具结果可解码，零毫秒耗时可往返 |
+| `:pi-agent-core` | 22 | 有序队列背压期间取消，保留模型终止回复与用量，为未执行的调用补齐结果并保留连续事件序号。验证成功、抛错和执行中取消的工具耗时 |
+| `:pi-provider-http` | 19 | 工具参数续帧中的空标识占位、非空标识冲突和缺失身份校验 |
+| `:pi-tools` | 48 | `grep` 的截断位置落在代理对中间时保全字符边界 |
+| `:pi-cli` | 17 | 发行包经本地 SSE 接收空标识续帧并完成 `read` 回灌。工具结束事件与工具消息共用耗时字段，截断调用省略该字段 |
+
+同一 `kmp-pi.bat --help` 在两个 JDK 上均返回 `0`，发行包中五个项目 JAR 的字节码目标均为 Java 11。核对 110 条本地 Markdown 链接及锚点，并验证托管模式渲染的驱动模板路径。
 
 ### 阶段整体验收
 

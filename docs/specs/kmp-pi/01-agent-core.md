@@ -22,7 +22,7 @@ interface AgentTool {
 
 每次收集 provider 流对应一次逻辑模型请求。适配器提供带索引的文本和思考增量，同一索引的内容类型固定。内核在第一个 `ModelEvent.Finished` 结束收集并采用其中的 assistant 消息和停止原因。`ModelFailure` 区分 provider 报告的错误、流异常、缺失终止及无效响应。失败或取消时，若终止消息没有内容，内核按内容索引合并已收到的文本和思考增量并提交到会话。
 
-工具调用包含稳定的 ID、名称与已解析的 `JsonObject`。`Stop`、`ToolUse` 和 `Length` 回复中的调用 ID 必须非空且唯一，名称必须非空。`Error` 和 `Aborted` 回复保留原终止原因与已有内容，仅生成消息和运行收尾事件。适配器可通过 `argumentsError` 指示解析失败。工具注册表按注册顺序提供模型可见定义并拒绝重名。工具的 `validate` 按自身定义校验参数，返回 `null` 表示通过，返回诊断文本生成 `INVALID_ARGUMENTS` 结果。`ToolContext.reportProgress` 用于发布当前调用的进度。
+工具调用包含稳定的 ID、名称与已解析的 `JsonObject`。`Stop`、`ToolUse` 和 `Length` 回复中的调用 ID 必须非空且唯一，名称必须非空。`Error` 和 `Aborted` 回复保留原终止原因与已有内容，仅生成消息和运行收尾事件。适配器可通过 `argumentsError` 指示解析失败。工具注册表按注册顺序提供模型可见定义并拒绝重名。工具的 `validate` 按自身定义校验参数，返回 `null` 表示通过，返回诊断文本生成 `INVALID_ARGUMENTS` 结果。`ToolContext.reportProgress` 用于发布当前调用的进度。`Message.ToolResult.durationMs` 记录 `AgentTool.execute` 从进入到返回或抛出时由单调时钟测得的整毫秒数。未执行的调用和旧序列化记录允许该字段缺省。
 
 ## 运行顺序
 
@@ -32,11 +32,11 @@ interface AgentTool {
 4. 工具结果进入下一轮上下文。当前 turn 完成后先取 steering。在无需继续处理工具结果、steering 已耗尽时取 follow-up。两队列分别支持 `ONE_AT_A_TIME` 和 `ALL` 模式，默认各取一条，均保持 FIFO。
 5. `RunResult.reason` 区分完成、取消、模型错误、长度停止、达到 turn 上限和内核异常。默认上限为 32，在仍需发起下一次模型请求时生效。长度停止结束本次运行，并为本轮保留的工具调用生成 `TRUNCATED_ARGUMENTS` 结果。`RunResult.pendingInputs` 交还未消费的输入。
 
-取消传播到活动模型流和工具协程。`abortAndJoin(runId)` 等待匹配的活动运行收尾，包括子协程退出。针对已结束的运行，可返回匹配的最近一次结果。正在流式输出的 assistant 以 `Aborted` 收尾。已接受的执行批次保留完成的工具结果，剩余调用逐一补齐 `CANCELLED` 结果。每次受理的运行恰好发布一次 `RunEnded`，结束后的 `awaitResult()` 可重复读取。
+取消传播到活动模型流和工具协程。`abortAndJoin(runId)` 等待匹配的活动运行收尾，包括子协程退出。针对已结束的运行，可返回匹配的最近一次结果。模型仍在流式输出时，assistant 以 `Aborted` 收尾。已接收并结束收集的终止回复保留其停止原因、内容和用量。已接纳的执行批次保留完成的工具结果，剩余调用逐一补齐 `CANCELLED` 结果。每次受理的运行恰好发布一次 `RunEnded`，结束后的 `awaitResult()` 可重复读取。
 
 `snapshot()` 由同一协调器读取，返回已提交的会话消息、活动运行、队列、模型增量及当前工具进度。`prompt` 按递增序号回放最近事件，容量 `eventReplay` 默认为 128。缓冲满时淘汰旧事件，保留末尾的 `RunEnded`。消费者发现序号缺口时，可以当前快照为基准处理更大的序号。模型和工具进度只有在其运行与对应处理仍活动时才发布。
 
-`promptWithOrderedEvents(message, pendingEventLimit = 64)` 供需要完整顺序的宿主使用。受理后应立即启动单一收集者，按连续序号收到从 `RunStarted` 到 `RunEnded` 的全部事件。未交付事件达到上限时，生产者在锁外等待。每次原子状态转移可提交一批事件，取消收尾可直接追加到队尾并关闭流，使状态快照与取消独立于消费速度。收集者提前退出会取消尚未结束的运行。
+`promptWithOrderedEvents(message, pendingEventLimit = 64)` 供需要完整顺序的宿主使用。受理后应立即启动单一收集者，按连续序号收到从 `RunStarted` 到 `RunEnded` 的全部事件。未交付事件达到阈值时，进度更新、工具启动和轮次推进在锁外等待。初始输入、已接收的终止回复、已完成的工具结果和取消收尾可原子提交到队尾。取消收尾关闭流，状态快照和取消独立于消费速度。收集者提前退出会取消尚未结束的运行。
 
 ## 验收
 
@@ -56,3 +56,5 @@ interface AgentTool {
 2026-12-03 在 Windows 11 Corretto 17 的全量回归中，`:pi-ai` 的 2 项与 `:pi-agent-core` 的 18 项 JVM 测试通过。新增用例验证 provider 报告 `Error` 或 `Aborted` 时，即使回复带有不完整的调用块，也保留原终止原因与消息，工具执行事件仅对应已接受的批次。 [本轮回归](02-provider-tools-cli.md#2026-12-03-双向审查回归)
 
 2026-12-03 的 JSONL 切片在 Corretto 17 和 JBR 11 上各通过 `:pi-agent-core` 的 21 项 JVM 测试。新增用例覆盖慢收集者的连续序号、队列达到阈值时的取消收尾与唯一收集者提前退出。 [全量回归命令](02-provider-tools-cli.md#jvm-cli-jsonl-切片)
+
+2026-12-03 第 `006` 轮回归覆盖终止回复已到达而事件队列仍满时的取消、已接纳调用的结果配对、实际执行与跳过的耗时字段，以及旧工具结果的序列化兼容性。 [全量回归命令](02-provider-tools-cli.md#第-006-轮双向审查)

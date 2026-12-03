@@ -6,12 +6,13 @@
 
 ## 第一步：按渐进式披露加载项目上下文
 
-开始修改代码前，必须按顺序阅读以下文件（不要盲目全量扫描无关目录）：
-1. [AGENTS.MD](AGENTS.MD)（强制工程规范与 DoD 三步走协议）
-2. [docs/code-style-guide.md](docs/code-style-guide.md)（始终加载的编码规范）
-3. [docs/designs/kmp-pi-architecture.md](docs/designs/kmp-pi-architecture.md)（架构蓝图、模块边界、平台路线）
-4. [docs/specs/kmp-pi/README.md](docs/specs/kmp-pi/README.md)（阶段总览与当前状态）
-5. [CHANGELOG.md](CHANGELOG.md) 最近条目以及当前活跃阶段的 spec 文档（如 `docs/specs/kmp-pi/02-provider-tools-cli.md` 等）
+开始修改代码前，必须按顺序阅读以下文件。各路径以仓库根目录为基准。
+
+1. `AGENTS.MD`（强制工程规范与 DoD 三步走协议）
+2. `docs/code-style-guide.md`（始终加载的编码规范）
+3. `docs/designs/kmp-pi-architecture.md`（架构蓝图、模块边界、平台路线）
+4. `docs/specs/kmp-pi/README.md`（阶段总览与当前状态）
+5. `CHANGELOG.md` 最近条目以及当前活跃阶段的 spec 文档（如 `docs/specs/kmp-pi/02-provider-tools-cli.md` 等）
 6. 若存在上游行为参照需要，仅按当前任务精准查阅 `pi/` 中对应的参考实现与测试文件（固定基线提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c`）。
 
 ### 当前仓库与交接状态

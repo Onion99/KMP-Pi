@@ -121,11 +121,11 @@ internal class ChatCompletionStream(private val supportsTools: Boolean) {
         private val arguments = StringBuilder()
 
         fun append(delta: ToolDelta) {
-            delta.id?.let {
+            delta.id?.takeIf(String::isNotEmpty)?.let {
                 if (id != null && id != it) invalidResponse("Chat Completions changed a tool call ID")
                 id = it
             }
-            delta.function?.name?.let {
+            delta.function?.name?.takeIf(String::isNotEmpty)?.let {
                 if (name != null && name != it) invalidResponse("Chat Completions changed a tool call name")
                 name = it
             }

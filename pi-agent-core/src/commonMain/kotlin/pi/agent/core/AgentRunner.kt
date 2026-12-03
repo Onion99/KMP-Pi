@@ -1,6 +1,7 @@
 package pi.agent.core
 
 import kotlin.time.Clock
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -121,10 +122,12 @@ class AgentRunner(
                 } else {
                     message.content.filterIsInstance<ContentBlock.ToolCall>()
                 }
-                withEventCapacity {
-                    job.ensureActive()
-                    endAssistant(message)
-                    pendingCalls.addAll(calls)
+                // Commit an already received reply even when events are backed up or cancellation has arrived.
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        endAssistant(message)
+                        pendingCalls.addAll(calls)
+                    }
                 }
 
                 if (message.stopReason == StopReason.ToolUse || message.stopReason == StopReason.Stop) {
@@ -198,13 +201,14 @@ class AgentRunner(
                 }
             }
         }
-        val result = invokeTool(call, context)
+        val result = invokeTool(execution, context)
         // Keep a completed result even when cancellation arrives as the tool returns.
         withContext(NonCancellable) { mutex.withLock { endTool(result) } }
     }
 
-    private suspend fun invokeTool(call: ContentBlock.ToolCall, context: ToolContext): ToolResult {
+    private suspend fun invokeTool(execution: ToolExecution, context: ToolContext): ToolResult {
         currentCoroutineContext().ensureActive()
+        val call = execution.call
         call.argumentsError?.let { return toolError(ToolFailure.Kind.INVALID_ARGUMENTS, it) }
         val tool = tools[call.name]
             ?: return toolError(ToolFailure.Kind.UNKNOWN_TOOL, "Unknown tool '${call.name}'")
@@ -213,7 +217,12 @@ class AgentRunner(
             if (error != null) return toolError(ToolFailure.Kind.INVALID_ARGUMENTS, error)
             coroutineScope {
                 ensureActive()
-                tool.execute(call.arguments, context)
+                val started = TimeSource.Monotonic.markNow()
+                try {
+                    tool.execute(call.arguments, context)
+                } finally {
+                    execution.durationMs = started.elapsedNow().inWholeMilliseconds
+                }
             }
         } catch (_: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
@@ -254,7 +263,14 @@ class AgentRunner(
 
     private fun ActiveRun.endTool(result: ToolResult) {
         val call = pendingCalls.removeFirst()
-        val message = Message.ToolResult(call.id, call.name, result.content, result.details, result.failure)
+        val message = Message.ToolResult(
+            toolCallId = call.id,
+            toolName = call.name,
+            content = result.content,
+            details = result.details,
+            failure = result.failure,
+            durationMs = activeTool?.durationMs,
+        )
         activeTool = null
         publish { AgentEvent.ToolEnded(it, message) }
         appendMessage(message)
@@ -379,6 +395,7 @@ class AgentRunner(
 
     private class ToolExecution(val call: ContentBlock.ToolCall) {
         var progress: ToolResult? = null
+        var durationMs: Long? = null
     }
 }
 

@@ -9,6 +9,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import pi.ai.ContentBlock
 import pi.ai.ModelFailure
 import pi.ai.StopReason
@@ -101,6 +102,26 @@ class ChatCompletionStreamTest {
         assertEquals("call", call.id)
         assertNotNull(call.argumentsError)
         assertEquals(StopReason.Length, assistant.stopReason)
+    }
+
+    @Test
+    fun emptyToolMetadataDoesNotReplaceAnEstablishedIdentity() = runTest {
+        val start = """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"echo","arguments":"{"}}]}}]}""" + "\n\n"
+        val continuation = """{"index":0,"id":"","function":{"name":"","arguments":"\"message\":\"ok\"}"}}"""
+
+        val call = assertIs<ContentBlock.ToolCall>(read(start + toolFrame(continuation)).content.single())
+        assertEquals("call", call.id)
+        assertEquals("echo", call.name)
+        assertEquals(JsonObject(mapOf("message" to JsonPrimitive("ok"))), call.arguments)
+        assertNull(call.argumentsError)
+
+        val changedId = continuation.replace("\"id\":\"\"", "\"id\":\"other\"")
+        val changedName = continuation.replace("\"name\":\"\"", "\"name\":\"other\"")
+        for (invalid in listOf(changedId, changedName, continuation)) {
+            val prefix = if (invalid == continuation) "" else start
+            val failure = assertFailsWith<ChatCompletionFailure> { read(prefix + toolFrame(invalid)) }
+            assertIs<ModelFailure.InvalidResponse>(failure.failure)
+        }
     }
 
     private suspend fun read(stream: String) = ChatCompletionStream(supportsTools = true).read(ByteReadChannel(stream)) {}

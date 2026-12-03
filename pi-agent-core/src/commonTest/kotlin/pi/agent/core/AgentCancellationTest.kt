@@ -119,6 +119,8 @@ class AgentCancellationTest {
         val feedback = result.messages.filterIsInstance<Message.ToolResult>()
         assertEquals(listOf("first", "slow", "third"), feedback.map { it.toolCallId })
         assertEquals(listOf(null, ToolFailure.Kind.CANCELLED, ToolFailure.Kind.CANCELLED), feedback.map { it.failure?.kind })
+        assertTrue(feedback.take(2).all { (it.durationMs ?: -1L) >= 0 })
+        assertNull(feedback.last().durationMs)
         assertEquals(feedback.map { it.toolCallId }, events.filterIsInstance<AgentEvent.ToolStarted>().map { it.call.id })
         assertEquals(feedback, events.filterIsInstance<AgentEvent.ToolEnded>().map { it.result })
         assertEquals(textResult("working"), events.filterIsInstance<AgentEvent.ToolUpdated>().single().progress)

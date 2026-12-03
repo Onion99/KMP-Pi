@@ -66,6 +66,7 @@ internal class JsonEventProjection(private val model: ModelId, private val write
                     put("toolName", result.toolName)
                     put("result", buildJsonObject { putToolResult(result.content, result.details) })
                     put("isError", result.isError)
+                    result.durationMs?.let { put("durationMs", it) }
                 })
             }
             is AgentEvent.TurnEnded -> {
@@ -187,6 +188,7 @@ private fun Message.toJson(timestamp: Long): JsonObject = buildJsonObject {
             put("toolCallId", message.toolCallId)
             put("toolName", message.toolName)
             put("isError", message.isError)
+            message.durationMs?.let { put("durationMs", it) }
             putToolResult(message.content, message.details)
         }
         is Message.Assistant -> error("Streaming assistant messages are projected from their lifecycle")

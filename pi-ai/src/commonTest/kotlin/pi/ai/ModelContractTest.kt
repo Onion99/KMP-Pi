@@ -55,4 +55,15 @@ class ModelContractTest {
         assertNull(usage.inputTokens)
         assertNull((decoded[3] as ModelEvent.Finished).message.usage)
     }
+
+    @Test
+    fun toolResultRoundTripsDurationAndAcceptsHistoryWithoutIt() {
+        val legacy = """{"type":"toolResult","toolCallId":"call-a","toolName":"echo","content":[{"text":"ok"}]}"""
+        val decoded = Json.decodeFromString<Message>(legacy)
+        val expected = Message.ToolResult("call-a", "echo", listOf(ContentBlock.Text("ok")))
+        assertEquals(expected, decoded)
+
+        val measured: Message = expected.copy(durationMs = 0)
+        assertEquals(measured, Json.decodeFromString<Message>(Json.encodeToString(measured)))
+    }
 }

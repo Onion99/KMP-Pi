@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.9
+> **版本**：1.2.10
 > **更新时间**：2026-12-03
 
 ## KMP Pi Agent 实施入口
@@ -8,10 +8,10 @@
 - [架构蓝图](docs/designs/kmp-pi-architecture.md)记录固定的 TypeScript 上游版本、模块边界和平台路线。
 - [分阶段实现](docs/specs/kmp-pi/README.md)记录每阶段的改动范围及验收命令。开始实施时加载对应阶段与相关设计。
 - `pi/` 是独立的上游参考检出。兼容性审查读取架构蓝图固定的提交。构建基线使用 Kotlin Multiplatform、Gradle、协程和序列化。
-- 阶段 1 的 `:pi-ai` 提供模型契约，`:pi-agent-core` 提供公共运行循环和工具契约。实现与测试分别位于 `commonMain` 和 `commonTest`。 [Agent 内核](docs/specs/kmp-pi/01-agent-core.md)
-- 阶段 2 的 `:pi-provider-http` 提供公共 OpenAI Chat Completions 适配器。宿主负责创建 Ktor 客户端并注入凭据，适配器为请求历史中的未闭合工具调用补齐结果。协议测试位于 `commonTest`，JVM 回环测试位于 `jvmTest`。 [Provider、工作区工具与 JVM CLI](docs/specs/kmp-pi/02-provider-tools-cli.md)
+- 阶段 1 的 `:pi-ai` 提供模型契约，`:pi-agent-core` 提供公共运行循环和工具契约。内核在取消时保全已接收的终止回复，并补齐已接纳调用的结果。实现与测试分别位于 `commonMain` 和 `commonTest`。 [Agent 内核](docs/specs/kmp-pi/01-agent-core.md)
+- 阶段 2 的 `:pi-provider-http` 提供公共 OpenAI Chat Completions 适配器。宿主负责创建 Ktor 客户端并注入凭据，适配器为请求历史中的未闭合工具调用补齐结果，并按索引拼接 SSE 工具参数。协议测试位于 `commonTest`，JVM 回环测试位于 `jvmTest`。 [Provider、工作区工具与 JVM CLI](docs/specs/kmp-pi/02-provider-tools-cli.md)
 - 阶段 2 的 `:pi-tools` 定义 `read`、`ls`、`find`、`grep`、`write`、`edit`、`bash`、`powershell` 契约。`JvmWorkspace` 默认开放只读注册表（`allowWrite = false`、`allowShell = false`），平台实现负责真实路径校验、`.gitignore` 遍历、分块读取、路径锁与原子提交，以及筛选进程环境、保留有界输出和回收子进程。 [工具回归](docs/specs/kmp-pi/02-provider-tools-cli.md#2026-12-03-双向审查回归)
-- 阶段 2 的 `:pi-cli` 是 JVM 应用。`installDist` 生成 `kmp-pi`，用 `-p` 输出最终回答，或用 `--mode json` 流式输出一次运行的 JSONL 事件。凭据从 `KMP_PI_API_KEY` 注入，工作区默认只读。`src/test` 用本地 SSE 与发行包子进程验证工具回灌、标准流、背压和退出码。 [CLI 契约与验收](docs/specs/kmp-pi/02-provider-tools-cli.md#cli)
+- 阶段 2 的 `:pi-cli` 是 JVM 应用。`installDist` 生成 `kmp-pi`，用 `-p` 输出最终回答，或用 `--mode json` 流式输出一次运行的 JSONL 事件及实际调用的工具耗时。凭据从 `KMP_PI_API_KEY` 注入，工作区默认只读。`src/test` 用本地 SSE 与发行包子进程验证工具回灌、标准流、背压和退出码。 [CLI 契约与验收](docs/specs/kmp-pi/02-provider-tools-cli.md#cli)
 - JVM 字节码目标由 `gradle/libs.versions.toml` 统一为 Java 11。Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 - 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 

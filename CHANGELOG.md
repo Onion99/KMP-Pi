@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 1–2 · 第 006 轮双向审查
+
+- [修复] `AgentRunner` 在背压和取消期间提交已接收的终止回复，保留停止原因、内容和用量，并为已接纳批次中未完成的调用补齐结果。
+- [修复] `ChatCompletionStream` 拼接同索引工具参数时保留空标识占位前的 ID 和名称。`GrepScanner` 缩短长行时保全 UTF-16 代理对。
+- [新增] `Message.ToolResult.durationMs` 记录实际执行的工具耗时。`JsonEventProjection` 将该可选字段输出到工具结束事件和工具结果消息，旧记录可按原格式读取。
+- [文档] 同步工程入口、架构依赖、阶段 1–3 契约和 Shell 继承环境约定，校正自循环驱动模板中的仓库根目录路径。Corretto 17 和 JBR 11 各通过 109 项 JVM 测试，离线干净构建通过。真实端点 smoke test 待配置。 [本轮回归](docs/specs/kmp-pi/02-provider-tools-cli.md#第-006-轮双向审查)
+
 ## [2026-12-03] - 阶段 2 · JVM CLI JSONL 事件模式
 
 - [新增] `:pi-cli --mode json` 输出 Pi 形状的 UTF-8 JSONL 会话头、消息增量、工具生命周期和运行收尾。模型终态通过 `stopReason` 表达，宿主和输出故障由 stderr 与退出码报告。

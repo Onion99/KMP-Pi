@@ -41,7 +41,7 @@ class JsonModeTest {
                 0 -> exchange.respondSse(
                     """{"choices":[{"delta":{"reasoning_content":"draft"}}]}""",
                     toolCall("read-1", "read", """{"path":"""),
-                    """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"note.txt\"}"}}]}}]}""",
+                    """{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"\"note.txt\"}"}}]}}]}""",
                     finish("tool_calls"),
                 )
                 1 -> exchange.respondSse(
@@ -106,9 +106,12 @@ class JsonModeTest {
             assertEquals("read-1", end.string("toolCallId"))
             assertFalse(end.getValue("isError").jsonPrimitive.boolean)
             val toolMessage = records.first { it.eventName() == "message_end:toolResult" }.obj("message")
+            assertTrue(end.getValue("durationMs").jsonPrimitive.long >= 0)
+            assertEquals(end["durationMs"], toolMessage["durationMs"])
             assertEquals(end.obj("result")["details"], toolMessage["details"])
             assertEquals(listOf(toolMessage), records.first { it.eventName() == "turn_end" }.objects("toolResults"))
             assertEquals("read-1", fixture.requests.last().body.messages().last().string("tool_call_id"))
+            assertFalse("durationMs" in fixture.requests.last().body.messages().last())
             assertEquals(toolMessage.objects("content").single().string("text"), fixture.requests.last().body.messages().last().string("content"))
 
             val endedMessages = records.filter { it.string("type") == "message_end" }.map { it.obj("message") }
@@ -201,6 +204,8 @@ class JsonModeTest {
             val toolEnd = lengthEvents.first { it.eventName() == "tool_execution_end" }
             assertTrue(toolEnd.getValue("isError").jsonPrimitive.boolean)
             assertEquals("incomplete", toolEnd.string("toolCallId"))
+            assertFalse("durationMs" in toolEnd)
+            assertFalse("durationMs" in lengthEvents.first { it.eventName() == "message_end:toolResult" }.obj("message"))
             assertFalse(Files.exists(workspace.resolve("created.txt")))
             assertEquals(2, fixture.requests.size)
         }

@@ -27,7 +27,8 @@ internal data class TruncatedGrepLine(val text: String, val truncated: Boolean)
 internal fun truncateGrepLine(line: String, maxChars: Int = MAX_GREP_LINE_CHARS): TruncatedGrepLine {
     require(maxChars > 0) { "maxChars must be positive" }
     if (line.length <= maxChars) return TruncatedGrepLine(line, truncated = false)
-    return TruncatedGrepLine("${line.take(maxChars)} ... [truncated]", truncated = true)
+    val end = if (line[maxChars - 1].isHighSurrogate() && line[maxChars].isLowSurrogate()) maxChars - 1 else maxChars
+    return TruncatedGrepLine("${line.take(end)} ... [truncated]", truncated = true)
 }
 
 internal sealed interface GrepStreamOutcome {

@@ -18,6 +18,8 @@ import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.ModelEvent
 import pi.ai.StopReason
+import pi.ai.ToolFailure
+import pi.ai.Usage
 
 class OrderedRunEventsTest {
     @Test
@@ -84,6 +86,43 @@ class OrderedRunEventsTest {
         val events = run.events.toList()
         assertEquals((1L..events.size.toLong()).toList(), events.map { it.metadata.sequence })
         assertEquals(1, events.filterIsInstance<AgentEvent.MessageUpdated>().size)
+        assertEquals(result, assertIs<AgentEvent.RunEnded>(events.last()).result)
+    }
+
+    @Test
+    fun cancellationKeepsTheFinalReplyReceivedWhileEventsAreBackedUp() = runTest {
+        val responseClosed = CompletableDeferred<Unit>()
+        val call = toolCall("queued")
+        val reply = Message.Assistant(listOf(ContentBlock.Text("complete"), call), StopReason.ToolUse, Usage(outputTokens = 7))
+        val provider = ScriptedProvider {
+            flow {
+                try {
+                    emit(ModelEvent.Finished(reply))
+                } finally {
+                    responseClosed.complete(Unit)
+                }
+            }
+        }
+        var executions = 0
+        val tool = echoTool { _, _ ->
+            executions++
+            textResult("executed")
+        }
+        val runner = AgentRunner(this, provider, testModel, ToolRegistry(listOf(tool)))
+        val run = runner.promptWithOrderedEvents(Message.User("start"), pendingEventLimit = 1).accepted()
+
+        responseClosed.await()
+        val result = assertNotNull(runner.abortAndJoin(run.id))
+        val events = run.events.toList()
+
+        assertEquals(RunStopReason.Cancelled, result.reason)
+        assertEquals(0, executions)
+        assertEquals(reply, result.messages.filterIsInstance<Message.Assistant>().single())
+        val feedback = assertIs<Message.ToolResult>(result.messages.last())
+        assertEquals(call.id, feedback.toolCallId)
+        assertEquals(ToolFailure.Kind.CANCELLED, feedback.failure?.kind)
+        assertEquals((1L..events.size.toLong()).toList(), events.map { it.metadata.sequence })
+        assertEquals(feedback, events.filterIsInstance<AgentEvent.ToolEnded>().single().result)
         assertEquals(result, assertIs<AgentEvent.RunEnded>(events.last()).result)
     }
 

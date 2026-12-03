@@ -41,6 +41,8 @@ sealed interface Message {
         val content: List<ContentBlock.Text>,
         val details: JsonElement? = null,
         val failure: ToolFailure? = null,
+        /** Monotonic execution time in whole milliseconds, when the tool was invoked. */
+        val durationMs: Long? = null,
     ) : Message {
         override val role: Role get() = Role.TOOL_RESULT
         val isError: Boolean get() = failure != null

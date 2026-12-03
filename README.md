@@ -13,7 +13,7 @@ CLI 需要 Java 11 或更新版本。安装发行包后，将示例端点和模�
 .\pi-cli\build\install\kmp-pi\bin\kmp-pi.bat -p --endpoint 'http://127.0.0.1:8080/v1/chat/completions' --model 'your-model' --cwd '.' '概括工作区 README'
 ```
 
-将 `-p` 换成 `--mode json` 可在 stdout 逐行读取会话头、消息、工具与收尾事件。默认开放 `read`、`ls`、`find`、`grep`，`--tools` 可以收窄工具集合。macOS 和 Linux 使用 `./gradlew` 及 `./pi-cli/build/install/kmp-pi/bin/kmp-pi`。用 `--help` 查看全部选项。 [CLI 契约与退出码](docs/specs/kmp-pi/02-provider-tools-cli.md#cli)
+将 `-p` 换成 `--mode json` 可在 stdout 逐行读取会话头、消息、工具执行与收尾事件。实际调用的工具在结束记录中带有 `durationMs`。默认开放 `read`、`ls`、`find`、`grep`，`--tools` 可以收窄工具集合。macOS 和 Linux 使用 `./gradlew` 及 `./pi-cli/build/install/kmp-pi/bin/kmp-pi`。用 `--help` 查看全部选项。 [CLI 契约与退出码](docs/specs/kmp-pi/02-provider-tools-cli.md#cli)
 
 ## 开发文档
 
@@ -25,7 +25,7 @@ CLI 需要 Java 11 或更新版本。安装发行包后，将示例端点和模�
 
 ## 构建与验证
 
-最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行五个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/02-provider-tools-cli.md#jvm-cli-jsonl-切片)
+最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行五个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/02-provider-tools-cli.md#第-006-轮双向审查)
 
 ```powershell
 .\gradlew.bat --offline clean build projects
