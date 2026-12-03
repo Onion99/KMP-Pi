@@ -6,7 +6,7 @@
 
 `:pi-provider-http` 已实现。生产代码位于 `commonMain`，编译依赖 `:pi-ai` 和 Ktor 客户端。版本目录使用 Ktor 3.2.3 与 `kotlinx-serialization` 1.8.1。JVM 回环测试装配 CIO 与 `AgentRunner`。
 
-1. 宿主创建 `HttpClient`，配置引擎和超时，然后构造 `OpenAiChatCompletionsProvider(client, endpoint, model, apiKey, maxRetries)`。`endpoint` 指向完整的 Chat Completions URL，`OpenAiChatModel` 声明 `ModelId`、上下文窗口、最大输出 token 和工具能力。输出上限写入 `max_completion_tokens`，输入超限由服务端判定。`apiKey` 为 `null` 或空白字符串时不发送 `Authorization` 头；后续 CLI 可从 `KMP_PI_API_KEY` 读取非空密钥并注入 Bearer 凭据。
+1. 宿主创建 `HttpClient`，配置引擎和超时，然后构造 `OpenAiChatCompletionsProvider(client, endpoint, model, apiKey, maxRetries)`。`endpoint` 指向完整的 Chat Completions URL，`OpenAiChatModel` 声明 `ModelId`、上下文窗口、最大输出 token 和工具能力。输出上限写入 `max_completion_tokens`，输入超限由服务端判定。`apiKey` 为 `null` 或空白字符串时省略 `Authorization` 头。CLI 从 `KMP_PI_API_KEY` 读取 Bearer 凭据。
 2. 请求使用单 choice 的文本和 `tool_calls` 协议，并设置 `stream_options.include_usage`。历史投影略过 `Aborted`、`Error` 回复以及仅含思考或空白文本的回复。每个工具批次按调用 ID 回灌一次结果。未匹配的结果和重复结果略过，缺失结果在下一条用户或 assistant 消息或请求历史结束前补上 `No result provided`。批次中的 system 消息暂存到该批次闭合后发送。空白工具输出以 `(no tool output)` 发送。合成结果和消息排序只用于请求投影。会话保留原有回复、思考和结构化工具详情。 [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
 3. SSE 按 UTF-8 解码，以 LF、CRLF 或 CR 分行，以空行分隔事件并合并多行 `data`。单行正文最多 1 MiB，每个事件合并后的 `data` 最多 1,048,576 个 UTF-16 代码单元。文本和思考按各自首次出现的顺序排列，工具调用随后按索引排序。完整调用须有非空名称，ID 须非空且唯一。参数无法解析为 JSON 对象时携带 `argumentsError`，由内核回灌 `INVALID_ARGUMENTS`。达到长度上限时保留已有 ID 和名称的调用，供内核回灌截断结果。 [SSE 帧格式](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
 4. 收到 `finish_reason` 后继续读取用量尾帧，直到 `[DONE]` 或事件完整的 EOF。用量保留未知值与零的区别，`inputTokens` 为扣除已知缓存读写后的输入量。缺失停止原因返回 `MissingTerminal`，不完整帧和无效增量返回 `InvalidResponse`，传输断开返回 `Stream`。收到可读取的 `Content-Length` 时，EOF 会校验声明的字节数。调用方取消以协程取消向上传播。 [Ktor 响应流](https://ktor.io/docs/client-responses.html#streaming)
@@ -36,11 +36,14 @@
 
 ## CLI
 
-计划新增 JVM 应用 `:pi-cli`，装配 provider、工具和单次内存运行。用 `--cwd`、`--provider`、`--model` 选择工作区和模型，用 `--tools` 选择已授予的工具子集。写工具和进程工具分别由 `--allow-write`、`--allow-shell` 授权，权限失败出现在工具结果和 CLI 诊断中。
+已注册 JVM 应用 `:pi-cli`。CLI 和发行包内四个项目库从版本目录读取 Java 11 字节码目标。`installDist` 生成 `bin/kmp-pi` 和 `bin/kmp-pi.bat`。`-p` 或 `--print` 接收一个非空提示参数并启动一次内存运行。`--` 可传以 `-` 开头的提示。`--help` 显示参数说明。
 
-- `-p` 输出最终回答，失败或取消返回非零退出码。
-- `--mode json` 输出上游形状的 UTF-8 JSONL 会话头及本阶段支持的 agent、turn、message 和 tool 事件，诊断写 stderr。事件投影随 [阶段 3](03-sessions-context-rpc.md) 复用于 RPC。
-- 使用单独的输出 writer 串行写完整记录。接入时保证 JSONL 生命周期事件完整有序，并验收慢 writer 场景。现有内核的有界回放流供实时订阅与快照恢复。Ctrl+C 调用取消入口并等待工作清理。
+- `--endpoint` 指定完整 HTTP(S) Chat Completions URL，端点必须含主机，用户名、密码和片段会被拒绝。`--model` 指定该端点的模型 ID，`--provider` 默认且当前只接受 `openai`。`--max-output-tokens` 接受正整数，默认 `4096`。CLI 以该预算作为模型上下文的已知下限，输入长度由服务端核验。CIO 的连接超时为 10 秒、socket 空闲超时为 60 秒，HTTP 重定向返回诊断。环境变量 `KMP_PI_API_KEY` 为空白时无需鉴权头。
+- `--cwd` 默认为当前目录。默认模型可见且可执行的工具为 `read`、`ls`、`find`、`grep`。`--allow-write` 授权 `write` 与 `edit`，`--allow-shell` 授权当前平台工具。`--tools` 按逗号分隔的名称收窄已授权集合，`--no-tools` 选择空集合。显式选择未授权工具会在发送请求前报参数错误。模型请求注册表外工具时，内核按调用 ID 回灌 `UNKNOWN_TOOL`。
+- print 等待 `AgentRun.awaitResult()`，从最后一条助手消息提取文本块，逐块追加 LF 并以 UTF-8 写 stdout。成功退出为 `0`。达到输出上限时保留已收到的文本，诊断写 stderr 并返回 `1`。模型、运行故障或内核取消返回 `1`，参数和工作区配置错误返回 `2`。工具结果、中间轮次和思考块留在运行记录中。
+- Ctrl+C 触发 JVM 关闭时，钩子取消宿主协程并等待内核、工具和 CIO 客户端清理。标准流写入在运行作用域结束后进行，管道背压独立于关闭钩子。
+
+下一切片的 `--mode json` 输出上游形状的 UTF-8 JSONL 会话头与 agent、turn、message 和 tool 事件，诊断写 stderr。独立 writer 串行输出完整记录，并验收慢 writer 下的生命周期顺序与完整性。内核现有的有界回放流用于实时订阅和快照恢复。事件投影随 [阶段 3](03-sessions-context-rpc.md) 复用于 RPC。
 
 ## 验收
 
@@ -142,14 +145,30 @@
 | `:pi-provider-http` | 18 | 回环请求验证缺失结果补齐、批次内 system 消息顺序、重复结果过滤和空白工具输出回放 |
 | `:pi-tools` | 47 | 搜索额外命中与非法 glob、达到预算后排除二进制、混合行尾编辑、调度器交接处取消后的暂存文件与进程清理、跨块 UTF-8 输出尾部、平台进程超时和取消 |
 
+### JVM CLI print 切片
+
+运行 `20261203-102438-codex` 第 `004` 轮对照固定上游的 `print-mode.ts` 与测试，核对最终文本、模型错误和长度停止。Windows 11 / Corretto 17.0.11 / Gradle 8.11.1 下离线干净构建通过。Corretto 17.0.11 和 JBR 11.0.16 各通过五个模块的 96 项 JVM 测试，失败、错误和跳过均为 0。
+
+```powershell
+.\gradlew.bat --offline clean build projects
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-cli:test :pi-cli:installDist
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- `:pi-cli:test` 的 11 项用例使用发行包、本地 SSE 和临时工作区。覆盖默认只读 `read` 回灌、显式授权后的 `read` → `edit` 回灌及文件内容、平台 shell 选择、未授权写入反馈、空凭据、UTF-8 标准流、错误与截断退出码、端点及参数校验、重定向诊断和协程取消后的 HTTP 连接收尾。
+- `:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools` 的 JVM 回归分别通过 2、18、18、47 项测试。
+- Corretto 17 构建的同一份发行包中，五个项目 JAR 的字节码均为 Java 11。用 `kmp-pi.bat` 分别在 JBR 11.0.16 和 Corretto 17.0.11 启动本地 SSE `read` 回灌，均输出预期 UTF-8 文本并返回 `0`。Windows 启动脚本的帮助和参数错误分别返回 `0` 和 `2`。
+- 在独立 Windows 控制台发送 Ctrl+C，活动 SSE 连接关闭且进程返回 `130`。stdout 管道阻塞时同样返回 `130`。接收端关闭 stdout 时返回 `1`，诊断写 stderr。
+
 ### 阶段整体验收
 
-工作区工具与 JVM CLI 接入后，执行临时工作区与真实端点的整体验收。
+print 切片已验收本地工作区的读取和编辑回路。阶段完成前验证 JSONL 并用真实端点执行 smoke test。
 
 ```sh
 ./gradlew :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-cli:test :pi-cli:installDist
 ```
 
-- 用本地 SSE 夹具覆盖跨块 JSON、Unicode、用量、取消和 EOF。模型先请求读取工作区文本，再请求编辑并核对回灌，最终 CLI 输出预期摘要和文件 diff。
+- 用本地 SSE 夹具覆盖跨块 JSON、Unicode、用量、取消和 EOF。模型先请求读取工作区文本，再请求编辑并核对回灌，核对最终摘要与编辑后的文件。统一 diff 在工具结构化详情及其测试中验收。
 - 验证默认只读、修改冲突、越界路径、进程超时与输出截断。所有文件操作在临时工作区执行。
 - 以子进程验证 print stdout、JSONL 字节分帧、stderr 和退出码。真实端点 smoke test 使用工作区外提供的凭据。

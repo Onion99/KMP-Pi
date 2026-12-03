@@ -4,13 +4,14 @@ trigger: always_on
 
 # Kotlin Multiplatform 项目编码规范
 
-当前状态：2026-12-02
+当前状态：2026-12-03
 
 ## 模块与依赖
 
 - 在 `commonMain` 定义模型契约、Agent 循环、会话投影和公共生命周期接口。JVM 进程、平台文件与 HTTP 引擎由宿主或平台 source set 提供。
 - 通过构造参数提供 provider、存储、工具及宿主策略。CLI 和后续界面从同一运行时读取状态，界面 ViewModel 负责映射显示状态。
-- 复用 Gradle 版本目录中的 Kotlin、协程、序列化和测试依赖。新增模块、依赖和入口随对应阶段引入。 [架构蓝图](designs/kmp-pi-architecture.md)
+- JVM CLI 使用 Gradle Application 插件。参数、环境变量、进程关闭和 UTF-8 标准流处理位于 `pi-cli/src/main`，核心运行和端点协议分别复用 `:pi-agent-core` 与 `:pi-provider-http`。
+- 复用 Gradle 版本目录中的 Kotlin、协程、序列化和测试依赖。JVM 库和 CLI 从同一版本目录读取字节码目标，目前为 Java 11。新增模块、依赖和入口随对应阶段引入。 [架构蓝图](designs/kmp-pi-architecture.md)
 
 ## 状态与数据
 
@@ -23,4 +24,5 @@ trigger: always_on
 ## 验证与记录
 
 - 公共逻辑以 `commonTest` 的脚本化 provider 和合成数据验证。平台能力用临时工作区或本地测试服务覆盖。
+- CLI 的标准流和退出码用发行包子进程验收，协程取消用本地流服务验证资源收尾。
 - 交付时更新受影响的设计和阶段文档，记录实际运行的命令和结果，并更新 CHANGELOG。 [工程规范](../AGENTS.MD)

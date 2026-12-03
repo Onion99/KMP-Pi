@@ -1,0 +1,126 @@
+package pi.cli
+
+import io.ktor.http.Url
+import java.net.URI
+import java.net.URISyntaxException
+import pi.ai.ModelId
+import pi.provider.http.OpenAiChatModel
+
+internal sealed interface CliCommand {
+    data object Help : CliCommand
+
+    data class Print(
+        val prompt: String,
+        val cwd: String,
+        val endpoint: Url,
+        val model: OpenAiChatModel,
+        val toolNames: Set<String>?,
+        val allowWrite: Boolean,
+        val allowShell: Boolean,
+    ) : CliCommand
+}
+
+internal class UsageError(message: String) : IllegalArgumentException(message)
+
+private const val DEFAULT_PROVIDER = "openai"
+private const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
+
+private val valueOptions = setOf("--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--tools")
+private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools")
+
+internal const val CLI_USAGE = "Usage: kmp-pi -p --endpoint <url> --model <id> [options] <prompt>"
+internal val CLI_HELP = """
+    $CLI_USAGE
+
+      -p, --print                  Send one prompt and print the final answer
+      -h, --help                   Show this help
+      --endpoint <url>             Full HTTP(S) Chat Completions endpoint
+      --provider <name>            Provider ($DEFAULT_PROVIDER)
+      --model <id>                 Model ID at the endpoint
+      --max-output-tokens <count>  Output token limit (default $DEFAULT_MAX_OUTPUT_TOKENS)
+      --cwd <directory>            Workspace root (default current directory)
+      --tools <name,...>           Restrict the registry to these tool names
+      --no-tools                   Disable workspace tools
+      --allow-write                Enable write and edit
+      --allow-shell                Enable the platform shell tool
+      --                           Treat the following argument as the prompt
+
+    Set KMP_PI_API_KEY in the environment if the endpoint requires a Bearer token.
+    The default tool registry contains read, ls, find, and grep.
+""".trimIndent()
+
+internal fun parseCommand(args: Array<String>): CliCommand {
+    if (args.singleOrNull() in setOf("-h", "--help")) return CliCommand.Help
+
+    val values = mutableMapOf<String, String>()
+    val flags = mutableSetOf<String>()
+    var prompt: String? = null
+    var positionalOnly = false
+    val arguments = args.iterator()
+    while (arguments.hasNext()) {
+        val argument = arguments.next()
+        when {
+            !positionalOnly && argument == "--" -> positionalOnly = true
+            !positionalOnly && argument in valueOptions -> {
+                val value = if (arguments.hasNext()) arguments.next() else ""
+                if (value.isBlank() || value.startsWith("-")) throw UsageError("$argument requires a value.")
+                if (values.put(argument, value) != null) throw UsageError("$argument was given more than once.")
+            }
+            !positionalOnly && argument in flagOptions -> {
+                val flag = if (argument == "--print") "-p" else argument
+                if (!flags.add(flag)) throw UsageError("$flag was given more than once.")
+            }
+            !positionalOnly && argument.startsWith("-") ->
+                throw UsageError("Unknown option '${argument.substringBefore('=')}'.")
+            else -> {
+                if (prompt != null) throw UsageError("Print mode accepts a single prompt argument.")
+                prompt = argument
+            }
+        }
+    }
+
+    if ("-p" !in flags) throw UsageError("Use -p or --print to select print mode.")
+    if (prompt.isNullOrBlank()) throw UsageError("Print mode requires a non-blank prompt.")
+    val provider = values["--provider"] ?: DEFAULT_PROVIDER
+    if (provider != DEFAULT_PROVIDER) throw UsageError("--provider must be $DEFAULT_PROVIDER.")
+    val modelId = values["--model"] ?: throw UsageError("--model is required.")
+    val endpoint = values["--endpoint"] ?: throw UsageError("--endpoint is required.")
+    val maxOutputTokens = values["--max-output-tokens"]?.let { value ->
+        value.toIntOrNull()?.takeIf { it > 0 }
+            ?: throw UsageError("--max-output-tokens must be a positive integer.")
+    } ?: DEFAULT_MAX_OUTPUT_TOKENS
+
+    val toolNames = values["--tools"]?.split(',')?.map(String::trim)?.toSet()
+    if (toolNames?.contains("") == true) throw UsageError("--tools requires a comma-separated list of tool names.")
+    if ("--no-tools" in flags && toolNames != null) throw UsageError("Use either --tools or --no-tools.")
+
+    return CliCommand.Print(
+        prompt = prompt,
+        cwd = values["--cwd"] ?: ".",
+        endpoint = parseEndpoint(endpoint),
+        model = OpenAiChatModel(
+            id = ModelId(provider, modelId),
+            // For a user-configured endpoint only the requested output budget is known locally.
+            contextWindow = maxOutputTokens,
+            maxOutputTokens = maxOutputTokens,
+        ),
+        toolNames = if ("--no-tools" in flags) emptySet() else toolNames,
+        allowWrite = "--allow-write" in flags,
+        allowShell = "--allow-shell" in flags,
+    )
+}
+
+private fun parseEndpoint(value: String): Url {
+    val error = "--endpoint must be an absolute HTTP(S) URL without a fragment or embedded credentials."
+    val uri = try {
+        URI(value)
+    } catch (_: URISyntaxException) {
+        throw UsageError(error)
+    }
+    if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.host == null ||
+        uri.rawUserInfo != null || uri.rawFragment != null || (uri.port != -1 && uri.port !in 1..65535)
+    ) {
+        throw UsageError(error)
+    }
+    return Url(uri.toASCIIString())
+}

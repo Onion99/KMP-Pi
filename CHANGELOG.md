@@ -1,5 +1,13 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 2 · JVM CLI 单次 print 模式
+
+- [新增] 注册 JVM 应用 `:pi-cli`。`CliOptions` 解析端点、模型与工具参数，`Main` 校验工作区并装配 CIO、`AgentRunner` 和 `JvmWorkspace`，凭据从 `KMP_PI_API_KEY` 读取。`installDist` 生成 `kmp-pi` 的 Windows 与 Unix 启动脚本。
+- [新增] CLI 默认授权 `read`、`ls`、`find`、`grep`，支持显式授权写入和平台 shell。print 等待运行结果，以 UTF-8 输出最终回复，使用 stderr 和退出码报告失败与截断。关闭钩子等待运行与客户端清理，标准流写入在运行作用域结束后进行。
+- [修复] 通过版本目录将四个 KMP 库与 `:pi-cli` 的 JVM 字节码目标统一为 Java 11，避免发行包的运行要求随构建 JDK 变化。
+- [新增] `PrintModeTest` 通过发行包子进程和本地 SSE 验证工具回灌、文件修改、权限门控、标准流和退出码，并覆盖协程取消时的连接收尾。JDK 11 和 17 各通过 96 项 JVM 测试，JDK 17 下离线干净构建通过。
+- [文档] 同步工程入口、编码规范、架构蓝图、阶段总览与阶段 2 的 CLI 契约及实测记录。 [JVM CLI 验收](docs/specs/kmp-pi/02-provider-tools-cli.md#jvm-cli-print-切片)
+
 ## [2026-12-03] - 阶段 1–2 · 双向审查与契约同步
 
 - [修复] `AgentRunner` 保留 `Error` 和 `Aborted` 回复的终止原因及内容，将工具事件限于已接受的工具批次。`OpenAiChatCompletionsProvider` 在请求历史中补齐缺失工具结果，并在批次闭合后回放暂存的 system 消息。

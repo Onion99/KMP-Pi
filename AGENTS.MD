@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.8
+> **版本**：1.2.9
 > **更新时间**：2026-12-03
 
 ## KMP Pi Agent 实施入口
@@ -10,8 +10,9 @@
 - `pi/` 是独立的上游参考检出。兼容性审查读取架构蓝图固定的提交。构建基线使用 Kotlin Multiplatform、Gradle、协程和序列化。
 - 阶段 1 的 `:pi-ai` 提供模型契约，`:pi-agent-core` 提供公共运行循环和工具契约。实现与测试分别位于 `commonMain` 和 `commonTest`。 [Agent 内核](docs/specs/kmp-pi/01-agent-core.md)
 - 阶段 2 的 `:pi-provider-http` 提供公共 OpenAI Chat Completions 适配器。宿主负责创建 Ktor 客户端并注入凭据，适配器为请求历史中的未闭合工具调用补齐结果。协议测试位于 `commonTest`，JVM 回环测试位于 `jvmTest`。 [Provider、工作区工具与 JVM CLI](docs/specs/kmp-pi/02-provider-tools-cli.md)
-- 阶段 2 的 `:pi-tools` 定义 `read`、`ls`、`find`、`grep`、`write`、`edit`、`bash`、`powershell` 契约。`JvmWorkspace` 默认开放只读注册表（`allowWrite = false`、`allowShell = false`），平台实现负责真实路径校验、`.gitignore` 遍历、分块读取、路径锁与原子提交，以及筛选进程环境、保留有界输出和回收子进程。阶段规格记录四个 JVM 模块的验收命令和测试结果。 [本轮回归](docs/specs/kmp-pi/02-provider-tools-cli.md#2026-12-03-双向审查回归)
-- Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
+- 阶段 2 的 `:pi-tools` 定义 `read`、`ls`、`find`、`grep`、`write`、`edit`、`bash`、`powershell` 契约。`JvmWorkspace` 默认开放只读注册表（`allowWrite = false`、`allowShell = false`），平台实现负责真实路径校验、`.gitignore` 遍历、分块读取、路径锁与原子提交，以及筛选进程环境、保留有界输出和回收子进程。 [工具回归](docs/specs/kmp-pi/02-provider-tools-cli.md#2026-12-03-双向审查回归)
+- 阶段 2 的 `:pi-cli` 是 JVM 应用。`installDist` 生成 `kmp-pi`，用 `-p` 运行单次提示，凭据从 `KMP_PI_API_KEY` 注入，工作区默认只读。`src/test` 用本地 SSE 与发行包子进程验证工具回灌、标准流和退出码。 [CLI 契约与验收](docs/specs/kmp-pi/02-provider-tools-cli.md#cli)
+- JVM 字节码目标由 `gradle/libs.versions.toml` 统一为 Java 11。Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 - 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 
 
