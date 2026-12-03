@@ -28,6 +28,8 @@ import pi.ai.ModelProvider
 import pi.ai.ModelRequest
 import pi.ai.StopReason
 import pi.ai.ToolFailure
+import pi.ai.Usage
+import pi.session.ContextBudget
 import pi.session.SessionFile
 import pi.session.SessionLog
 import pi.session.SessionLogException
@@ -37,6 +39,50 @@ import pi.session.SessionStorage
 import pi.session.UnconfirmedToolCall
 
 class AgentSessionTest {
+    @Test
+    fun plansWithTheCurrentRegistryAndOnlyUsageFromTheCurrentAttachment() = runTest {
+        val log = SessionLog.create(MemoryStorage(), "session", "workspace", 1)
+        val oldPrompt = log.append(log.snapshot().position, "old-user", 2, Message.User("Old prompt"))
+        log.append(
+            oldPrompt,
+            "old-reply",
+            3,
+            answer("Old reply").message.copy(usage = Usage(totalTokens = 1000)),
+        )
+        val requests = mutableListOf<ModelRequest>()
+        val provider = ModelProvider { request ->
+            requests.add(request)
+            flowOf(ModelEvent.Finished(answer("New reply").message.copy(usage = Usage(totalTokens = 100))))
+        }
+        val tool = recordTool { error("Planning should not invoke tools") }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        val budget = ContextBudget(100, 10, 10)
+
+        val before = session.planContext(budget)
+        assertTrue(requests.isEmpty())
+        assertTrue(before.estimate.toolSchemaTokens > 0)
+        assertNull(before.estimate.providerTokens)
+        assertNull(before.cut)
+
+        assertEquals(RunStopReason.Completed, session.prompt("New prompt").accepted().awaitResult().reason)
+        assertEquals(listOf(tool.definition), requests.single().tools)
+        val plan = session.planContext(budget)
+        val snapshot = session.snapshot()
+        assertEquals(snapshot.position, plan.position)
+        assertEquals(100L, plan.estimate.contextTokens)
+        assertEquals(100L, plan.estimate.providerTokens)
+        assertEquals(before.estimate.toolSchemaTokens, plan.estimate.toolSchemaTokens)
+        assertEquals(snapshot.activeBranch[2].id, assertNotNull(plan.cut).firstKeptEntryId)
+        assertEquals(1, requests.size)
+
+        val switched = AgentSession.attach(this, log, provider, fixtureModel.copy(id = "other"))
+        val newModel = switched.planContext(budget)
+        assertEquals(0L, newModel.estimate.toolSchemaTokens)
+        assertNull(newModel.estimate.providerTokens)
+        assertNull(newModel.cut)
+        assertEquals(snapshot, switched.snapshot())
+    }
+
     @Test
     fun waitsForIntentAndResultCommitsBeforeStartingMoreWork() = runTest {
         val storage = MemoryStorage()

@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志和活跃分支投影、`:pi-runtime` 的可恢复 `AgentSession`，以及 JVM CLI 的会话创建与恢复。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影及上下文规划，`:pi-runtime` 的可恢复 `AgentSession`，以及 JVM CLI 的会话创建与恢复。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -63,11 +63,21 @@ Schema 1 增加两种 entry kind。已有 schema 1 的日志可直接打开并�
 - 遇到下一个用户消息、assistant 消息或分支末尾时，按调用的声明顺序为缺失结果生成 `OUTCOME_UNKNOWN` 工具错误，并以 `UnconfirmedToolCall(assistantEntryId, call)` 标识对应调用。合成结果只存在于投影中。
 - 早期 `message` 记录按批次匹配调用 ID 与工具名。模型历史取同一 ID 的首个有效调用及首个匹配结果。孤立、重复结果和 `Aborted`、`Error` 回复仍可从原始快照查看。`Length` 回复缺失的结果投影为 `TRUNCATED_ARGUMENTS`。
 
-后续切片将先交付上下文预算和压缩切点，再接入摘要写入与会话级编排。
+### 上下文预算与完整 turn 切点
 
-1. 由 `ContextBudget` 根据模型窗口、输出预留和有效工具 schema 衡量上下文。优先使用 provider 计量，缺失时使用保守估计。临近上限时整理已闭合的旧消息。
-2. `ContextCompactor` 选取完整 turn 的切口，写入摘要、`firstKeptEntryId`、压缩前 token 计数和摘要模型来源。后续投影使用摘要与原路径上保留的尾部，审计历史可从完整树浏览。取消或压缩失败时沿用既有 leaf 并给出可恢复状态。
-3. 加入会话级重试与压缩编排。切换、分支和重新生成按历史位置提交新分支。核心 `RunEnded` 映射为 `agent_end`，会话完成收尾后发出一次 `agent_settled`。沿用阶段 2 的 JSONL 字段，由会话运行时判断重试意图和稳定态。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
+`:pi-session` 在 `commonMain` 提供 `ContextBudget(contextWindow, reservedOutputTokens, keepRecentTokens)` 和 `SessionLog.planContext(budget, tools, usageAfter)`。`:pi-runtime` 的 `AgentSession.planContext(budget)` 使用当前注册表中发给模型的工具定义。宿主提供实际模型窗口、输出预留及希望保留的近期对话预算。计划包含同一次捕获的 `SessionPosition`、`ContextEstimate` 和可选的 `CompactionCut`，供后续提交核验活跃位置。
+
+- `inputLimit` 为模型窗口减去输出预留，`contextTokens` 严格大于该值时报告超限。模型窗口为正，输出预留可在 0 至模型窗口之间，`keepRecentTokens` 为非负值。
+- 优先采用同一模型、工具及稳定投影前缀下最近一条有效 assistant 回复的用量，包括工具意图中的回复。正数 `totalTokens` 优先，缺省或非正时采用输入、输出及独立记录的缓存读写分量之和。输入和输出均已计量且各分量非负、总和为正时，该分量计数可用。计数不可用时继续向前查找。`providerTokens` 报告涵盖该前缀、工具定义和回复的计数，`contextTokens` 还包括投影尾部的估算。
+- Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接时的日志位置为界采用本次挂接产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。缺省时按当前配置估算整个分支。
+- 保守估算按 ASCII 每三字符向上取整，非 ASCII 按 UTF-8 字节宽度留量，UTF-16 代理对的两个代码单元各自留量。计算消息和工具封装、文本与思考、工具调用 ID、名称、参数和结果正文，以及工具定义的名称、描述和紧凑参数 schema。`toolSchemaTokens` 单独报告当前 schema 的估算，provider 用量已覆盖同一套 schema 时计入一次。工具结果的详情和执行耗时留在日志和事件中。
+- `ContextCompactor` 复用活跃分支投影，超限且至少有两个用户 turn 时提供切点。一个 turn 从用户消息开始，覆盖下一条用户消息前的助手回复和工具批次。始终保留最新 turn，并在扣除 system 消息及工具定义后的输入额度内，按 `keepRecentTokens` 向前保留其他完整 turn，至少留一个旧 turn 可供摘要。最新 turn 自身超限时仍完整保留。
+- `firstKeptEntryId` 指向活跃分支上首条保留的用户消息。`messagesToSummarize` 包含切点前的用户、助手和工具消息，切点前的 system 消息按投影顺序移入 `retainedMessages` 的开头。先前与最新批次的 `OUTCOME_UNKNOWN` 等合成反馈各自随对应调用，完整投影继续向宿主提供恢复诊断。计划可直接读取现有 schema 1 日志，选取过程只读。
+
+### 后续上下文切片
+
+1. 接入摘要生成与持久化。在日志内记录摘要、`firstKeptEntryId`、压缩前 token 计数和摘要模型来源。后续请求投影使用摘要与保留的消息，审计与工具恢复诊断从完整分支取值。提交时核验计划的日志位置，取消或压缩失败时沿用既有 leaf 并给出可恢复状态。
+2. 加入会话级重试与压缩编排。切换、分支和重新生成按历史位置提交新分支。核心 `RunEnded` 映射为 `agent_end`，会话完成收尾后发出一次 `agent_settled`。沿用阶段 2 的 JSONL 字段，由会话运行时判断重试意图和稳定态。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 
 ## RPC 子集
 
@@ -82,6 +92,25 @@ Schema 1 增加两种 entry kind。已有 schema 1 的日志可直接打开并�
 stdin 关闭触发关闭流程。接收端用完整 LF 记录分帧并支持 CRLF，输出端保留反压。客户端以请求 ID 关联响应，以 `agent_settled` 判断模型、队列和压缩工作均已收尾。
 
 ## 验收
+
+### 第 011 轮验收
+
+运行 `20261203-165451-codex` 第 `011` 轮读取固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `compaction.md`、`compaction.ts`、`compaction.test.ts` 和 `8328-zero-usage-auto-compaction.test.ts`。对照最近有效用量、估算回退与工具批次关联。KMP 以完整用户 turn 为界，并用挂接范围约束可采用的 provider 用量。
+
+Windows 11 与 Gradle 8.11.1 上，Corretto 17.0.11 的离线干净构建列出七个模块。Corretto 17.0.11 和 JBR 11.0.16 各通过 148 项 JVM 测试，失败、错误及跳过均为 0。七个 JVM JAR 的 538 个类均以 Java 11 为目标。
+
+```powershell
+$piBuildJdk = Join-Path $env:USERPROFILE '.jdks\corretto-17.0.11'
+.\gradlew.bat --offline :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=$piBuildJdk"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=$piBuildJdk"
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- `:pi-session` 的 26 项测试覆盖用量优先级、缺失或部分分量回退、缓存计量、输出预留和 schema 压力，以及活跃分支、完整 turn、处于批次内的 system 消息和重复工具 ID 的切点。其中上下文预算与切点为新增的 8 项公共测试。
+- `:pi-runtime` 的 8 项测试验证当前注册表与挂接用量、配置切换后的回退，以及强制终止 JVM 子进程后对已确认和未确认工具结果的恢复规划。计划前后日志字节一致，跨进程恢复可继续提交。
+- `:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools` 和 `:pi-cli` 分别通过 3、22、19、48、22 项 JVM 测试。阶段 2 真实端点 smoke test 等待可用 URL、模型和所需凭据。
+- 核验 144 条本地 Markdown 链接，其中 58 条带标题锚点，并检查 9 个 Kotlin 文件的 UTF-8、缩进及结尾换行。
 
 ### 第 010 轮验收
 
@@ -167,5 +196,6 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 
 - 重启后恢复相同活跃分支和上下文。验证分支切换、半写尾行、重复 ID、竞争写入及中段损坏。
 - 从含执行意图的中断日志恢复，核对工具不会在打开时执行，用户能看到未确认结果。
+- 按模型窗口、输出预留和有效工具定义计量上下文，验证无用量、分支回退及超限时完整用户 turn 的切点。
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。
 - 启动 CLI 子进程，交错发出带 ID 的命令，验证响应关联、事件顺序、错误、取消与退出。

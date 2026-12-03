@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import pi.ai.Message
+import pi.ai.ToolDefinition
 import pi.session.SessionLogException.Code
 import pi.session.SessionRecord.Kind
 
@@ -40,6 +41,19 @@ class SessionLog private constructor(
 
     /** Projects the current branch without copying entries from other branches. */
     suspend fun project(): SessionProjection = SessionProjector.project(mutex.withLock { state.activeBranch() })
+
+    /**
+     * Evaluates the active branch using the tools effective for the next request.
+     * Supply [usageAfter] when subsequent replies used the same model, tools, and projected prefix.
+     */
+    suspend fun planContext(
+        budget: ContextBudget,
+        tools: List<ToolDefinition> = emptyList(),
+        usageAfter: SessionPosition? = null,
+    ): ContextPlan {
+        val (position, branch) = mutex.withLock { state.position to state.activeBranch() }
+        return ContextCompactor.plan(position, branch, budget, tools, usageAfter)
+    }
 
     /** Appends a transcript message. Use [appendToolIntent] and [appendToolResult] for new tool batches. */
     suspend fun append(expected: SessionPosition, id: String, timestampMs: Long, message: Message): SessionPosition =

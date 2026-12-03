@@ -9,6 +9,8 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -25,6 +27,7 @@ import pi.ai.ModelProvider
 import pi.ai.ModelRequest
 import pi.ai.StopReason
 import pi.ai.ToolFailure
+import pi.session.ContextBudget
 import pi.session.JvmSessionStorage
 import pi.session.SessionLog
 import pi.session.SessionOpenResult
@@ -83,6 +86,10 @@ class JvmAgentSessionRecoveryTest {
             assertEquals(entries[1].id, entries[2].intentId)
             val recovered = session.project()
             assertEquals(listOf("interrupted", "unstarted"), recovered.unconfirmedToolCalls.map { it.call.id })
+            val budget = ContextBudget(40, 8, 20)
+            val interruptedPlan = session.planContext(budget)
+            assertTrue(interruptedPlan.estimate.exceedsInputLimit)
+            assertNull(interruptedPlan.cut)
             assertContentEquals(originalBytes, Files.readAllBytes(path))
             assertTrue(requests.isEmpty())
             assertEquals(0, executions)
@@ -101,9 +108,16 @@ class JvmAgentSessionRecoveryTest {
             assertEquals(0, executions)
             assertEquals(listOf("confirmed", "interrupted"), Files.readAllLines(effects))
             val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path)))
-            val finalEntries = reopened.log.snapshot().entries
+            val finalSnapshot = reopened.log.snapshot()
+            val finalEntries = finalSnapshot.entries
             assertEquals(entries, finalEntries.dropLast(2))
             assertEquals(listOf(nextPrompt, answer("Recovered").message), finalEntries.takeLast(2).map { it.payload })
+            val finalBytes = Files.readAllBytes(path)
+            val cut = assertNotNull(reopened.log.planContext(budget, listOf(tool.definition)).cut)
+            assertEquals(finalEntries[3].id, cut.firstKeptEntryId)
+            assertEquals(recovered.messages, cut.messagesToSummarize)
+            assertEquals(listOf(nextPrompt, answer("Recovered").message), cut.retainedMessages)
+            assertContentEquals(finalBytes, Files.readAllBytes(path))
         } finally {
             for (file in listOf(entered, effects, output, path, directory.resolve("session.jsonl.lock"))) {
                 Files.deleteIfExists(file)

@@ -17,6 +17,8 @@ import pi.ai.Message
 import pi.ai.ModelId
 import pi.ai.ModelProvider
 import pi.ai.StopReason
+import pi.session.ContextBudget
+import pi.session.ContextPlan
 import pi.session.SessionLog
 import pi.session.SessionLogException
 import pi.session.SessionPosition
@@ -31,10 +33,11 @@ class AgentSession private constructor(
     initial: SessionSnapshot,
     provider: ModelProvider,
     model: ModelId,
-    tools: ToolRegistry,
+    private val tools: ToolRegistry,
     private val clock: () -> Long,
 ) {
-    private var position: SessionPosition = initial.position
+    private val attachedAt = initial.position
+    private var position: SessionPosition = attachedAt
     private var intentId: String? = null
     private val writeFailure = MutableStateFlow<SessionLogException?>(null)
     private val journal = AgentRunJournal { message -> append(message) }
@@ -76,6 +79,10 @@ class AgentSession private constructor(
     suspend fun snapshot(): SessionSnapshot = log.snapshot()
 
     suspend fun project(): SessionProjection = log.project()
+
+    /** Estimates the next request from the latest committed branch and the attached tool definitions. */
+    suspend fun planContext(budget: ContextBudget): ContextPlan =
+        log.planContext(budget, tools.definitions, usageAfter = attachedAt)
 
     private fun checkWritable() {
         persistenceFailure?.let { throw it }

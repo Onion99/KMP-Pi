@@ -17,12 +17,20 @@ data class UnconfirmedToolCall(val assistantEntryId: String, val call: ContentBl
 object SessionProjector {
     fun project(snapshot: SessionSnapshot): SessionProjection = project(snapshot.activeBranch)
 
-    internal fun project(activeBranch: List<SessionRecord.Entry>): SessionProjection {
+    internal fun project(
+        activeBranch: List<SessionRecord.Entry>,
+        onProjectedEntry: ((SessionRecord.Entry, Int) -> Unit)? = null,
+    ): SessionProjection {
         val unconfirmed = mutableListOf<UnconfirmedToolCall>()
         val messages = buildList {
             var assistantEntry: SessionRecord.Entry? = null
             val pendingCalls = linkedMapOf<String, ContentBlock.ToolCall>()
-            val heldSystemMessages = mutableListOf<Message.System>()
+            val heldSystemEntries = mutableListOf<SessionRecord.Entry>()
+
+            fun addEntry(entry: SessionRecord.Entry, message: Message = entry.payload) {
+                onProjectedEntry?.invoke(entry, size)
+                add(message)
+            }
 
             fun closeToolBatch() {
                 if (pendingCalls.isNotEmpty()) {
@@ -41,8 +49,8 @@ object SessionProjector {
                     pendingCalls.clear()
                 }
                 assistantEntry = null
-                addAll(heldSystemMessages)
-                heldSystemMessages.clear()
+                for (entry in heldSystemEntries) addEntry(entry)
+                heldSystemEntries.clear()
             }
 
             for (entry in activeBranch) {
@@ -61,22 +69,22 @@ object SessionProjector {
                             }
                         }
                         assistantEntry = entry
-                        add(if (content.size == message.content.size) message else message.copy(content = content))
+                        addEntry(entry, if (content.size == message.content.size) message else message.copy(content = content))
                     }
                     is Message.ToolResult -> {
                         val intentId = assistantEntry?.takeIf { it.kind == Kind.TOOL_INTENT }?.id
                         if (entry.intentId == intentId && pendingCalls[message.toolCallId]?.name == message.toolName) {
                             pendingCalls.remove(message.toolCallId)
-                            add(message)
+                            addEntry(entry)
                             if (pendingCalls.isEmpty()) closeToolBatch()
                         }
                     }
                     is Message.System -> {
-                        if (pendingCalls.isEmpty()) add(message) else heldSystemMessages.add(message)
+                        if (pendingCalls.isEmpty()) addEntry(entry) else heldSystemEntries.add(entry)
                     }
                     is Message.User -> {
                         closeToolBatch()
-                        add(message)
+                        addEntry(entry)
                     }
                 }
             }

@@ -1,5 +1,13 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 3 · 上下文预算与完整 turn 切点
+
+- [新增] `:pi-session` 的 `ContextBudget` 根据模型窗口、输出预留及当前工具 schema 评估超限。匹配当前配置的 provider 用量优先，缺失时估算投影消息。分量计量涵盖输入、输出和缓存读写。
+- [新增] `SessionLog.planContext` 与 `AgentSession.planContext` 提供只读规划。`ContextCompactor` 在活跃分支上按完整用户 turn 选择切点，保留最近的工具批次及 system 消息，并返回计划对应的日志位置。
+- [修改] `SessionProjector` 为规划传递实际投影消息的落盘位置，切点复用原有的工具关联和 `OUTCOME_UNKNOWN` 反馈。运行时按当前挂接范围采用可比用量，历史回复按当前配置估算。
+- [新增] 9 项公共测试覆盖计量和规划，JVM 进程中断夹具增验恢复规划。Corretto 17 与 JBR 11 各通过 148 项 JVM 测试，离线干净构建通过。
+- [文档] 同步工程入口、README、编码规范、架构及阶段 3 和阶段 6 的契约与验收。 [第 011 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-011-轮验收)
+
 ## [2026-12-03] - 阶段 3 · JVM CLI 持久会话
 
 - [新增] `:pi-cli` 在 print 和 JSONL 模式支持 `--new-session` 创建会话及 `--session` 恢复活跃分支。`AgentSession` 回灌已确认结果和结果未知的历史调用，JSONL 沿用会话 ID 与创建时间，并用 `session_recovery` 报告恢复结果。
