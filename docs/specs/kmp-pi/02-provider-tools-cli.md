@@ -38,6 +38,8 @@
 
 已注册 JVM 应用 `:pi-cli`。CLI 和发行包内四个项目库从版本目录读取 Java 11 字节码目标。`installDist` 生成 `bin/kmp-pi` 和 `bin/kmp-pi.bat`。`-p`、`--print` 或 `--mode json` 接收一个非空提示并启动一次内存运行，同时指定 `-p` 和 `--mode json` 时输出 JSONL。`--` 可传以 `-` 开头的提示。`--help` 显示参数说明。
 
+阶段 3 的嵌入式宿主可用 `AgentSession` 从持久日志投影消息，并将 `OUTCOME_UNKNOWN` 结果交给当前 provider。CLI 的持久会话入口随阶段 3 后续切片交付。 [会话运行时](03-sessions-context-rpc.md#会话运行时)
+
 - `--endpoint` 指定完整 HTTP(S) Chat Completions URL，端点必须含主机，用户名、密码和片段会被拒绝。`--model` 指定该端点的模型 ID，`--provider` 默认且当前只接受 `openai`。`--max-output-tokens` 接受正整数，默认 `4096`。CLI 以该预算作为模型上下文的已知下限，输入长度由服务端核验。CIO 的连接超时为 10 秒、socket 空闲超时为 60 秒，HTTP 重定向返回诊断。环境变量 `KMP_PI_API_KEY` 为空白时无需鉴权头。
 - `--cwd` 默认为当前目录。默认模型可见且可执行的工具为 `read`、`ls`、`find`、`grep`。`--allow-write` 授权 `write` 与 `edit`，`--allow-shell` 授权当前平台工具。`--tools` 按逗号分隔的名称收窄已授权集合，`--no-tools` 选择空集合。显式选择未授权工具会在发送请求前报参数错误。模型请求注册表外工具时，内核按调用 ID 回灌 `UNKNOWN_TOOL`。
 - print 等待 `AgentRun.awaitResult()`，从最后一条助手消息提取文本块，逐块追加 LF 并以 UTF-8 写 stdout。成功退出为 `0`。达到输出上限时保留已收到的文本，诊断写 stderr 并返回 `1`。模型、运行故障或内核取消返回 `1`，参数和工作区配置错误返回 `2`。工具结果、中间轮次和思考块留在运行记录中。

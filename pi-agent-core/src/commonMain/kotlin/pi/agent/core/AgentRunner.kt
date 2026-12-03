@@ -62,20 +62,33 @@ class AgentRunner(
 
     suspend fun prompt(text: String): PromptResult = prompt(Message.User(text))
 
-    suspend fun prompt(message: Message.User): PromptResult = startPrompt(message, orderedEvents = null)
+    suspend fun prompt(message: Message.User): PromptResult = startPrompt(message, orderedEvents = null, journal = null)
+
+    suspend fun prompt(message: Message.User, journal: AgentRunJournal): PromptResult =
+        startPrompt(message, orderedEvents = null, journal = journal)
 
     /**
      * Starts a run whose event flow delivers every event in order to one collector.
      * Start collecting promptly. Slow collection pauses production, and leaving the flow early cancels the run.
      */
     suspend fun promptWithOrderedEvents(message: Message.User, pendingEventLimit: Int = 64): PromptResult =
-        startPrompt(message, OrderedRunEvents(pendingEventLimit))
+        startPrompt(message, OrderedRunEvents(pendingEventLimit), journal = null)
 
-    private suspend fun startPrompt(message: Message.User, orderedEvents: OrderedRunEvents?): PromptResult = mutex.withLock {
+    suspend fun promptWithOrderedEvents(
+        message: Message.User,
+        journal: AgentRunJournal,
+        pendingEventLimit: Int = 64,
+    ): PromptResult = startPrompt(message, OrderedRunEvents(pendingEventLimit), journal)
+
+    private suspend fun startPrompt(
+        message: Message.User,
+        orderedEvents: OrderedRunEvents?,
+        journal: AgentRunJournal?,
+    ): PromptResult = mutex.withLock {
         activeRun?.let { return@withLock PromptResult.Busy(it.id) }
         if (!scope.isActive) return@withLock PromptResult.ScopeClosed
 
-        val run = ActiveRun(nextRunId++, transcript.size, eventReplay, orderedEvents)
+        val run = ActiveRun(nextRunId++, transcript.size, eventReplay, orderedEvents, journal)
         activeRun = run
         run.publish { AgentEvent.RunStarted(it) }
         run.beginTurn(listOf(message))
@@ -106,12 +119,14 @@ class AgentRunner(
         AgentState(transcript.toList(), activeRun?.snapshot(), lastRun)
     }
 
-    private fun queueTarget(runId: Long): ActiveRun? = activeRun?.takeIf { it.id == runId && !it.job.isCancelled }
+    private fun queueTarget(runId: Long): ActiveRun? =
+        activeRun?.takeIf { it.id == runId && !it.job.isCancelled && !it.finishing }
 
     private suspend fun ActiveRun.runLoop() {
         var interrupted: RunStopReason = RunStopReason.Cancelled
         try {
             while (true) {
+                journalNewMessages()
                 val request = mutex.withLock {
                     job.ensureActive()
                     ModelRequest(model, transcript.toList(), tools.definitions)
@@ -124,10 +139,9 @@ class AgentRunner(
                 }
                 // Commit an already received reply even when events are backed up or cancellation has arrived.
                 withContext(NonCancellable) {
-                    mutex.withLock {
-                        endAssistant(message)
-                        pendingCalls.addAll(calls)
-                    }
+                    mutex.withLock { endAssistant(message) }
+                    journalNewMessages()
+                    if (calls.isNotEmpty()) mutex.withLock { pendingCalls.addAll(calls) }
                 }
 
                 if (message.stopReason == StopReason.ToolUse || message.stopReason == StopReason.Stop) {
@@ -143,14 +157,44 @@ class AgentRunner(
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: Exception) {
-            interrupted = RunStopReason.InternalError(failure.message ?: "The agent run failed")
+            interrupted = failure.runError()
         } finally {
-            withContext(NonCancellable) {
-                mutex.withLock {
-                    if (activeRun === this@runLoop) finishRun(interrupted)
-                }
-            }
+            finishInterrupted(interrupted)
         }
+    }
+
+    private suspend fun ActiveRun.journalNewMessages() {
+        val writer = journal ?: return
+        try {
+            withContext(NonCancellable) {
+                val messages = mutex.withLock { transcript.subList(nextJournalIndex, transcript.size).toList() }
+                for (message in messages) writer.append(message)
+                nextJournalIndex += messages.size
+            }
+        } catch (failure: Exception) {
+            journalFailed = true
+            throw IllegalStateException("The agent transcript could not be persisted.", failure)
+        }
+    }
+
+    private suspend fun ActiveRun.finishInterrupted(reason: RunStopReason) = withContext(NonCancellable) {
+        mutex.withLock {
+            if (activeRun !== this@finishInterrupted) return@withContext
+            if (journal == null || journalFailed) {
+                finishRun(reason)
+                return@withContext
+            }
+            finishing = true
+            closeAssistantDraft()
+        }
+
+        val finalReason = try {
+            journalNewMessages()
+            reason
+        } catch (failure: Exception) {
+            failure.runError()
+        }
+        mutex.withLock { finishRun(finalReason) }
     }
 
     private suspend fun ActiveRun.readAssistant(request: ModelRequest): Message.Assistant {
@@ -203,7 +247,10 @@ class AgentRunner(
         }
         val result = invokeTool(execution, context)
         // Keep a completed result even when cancellation arrives as the tool returns.
-        withContext(NonCancellable) { mutex.withLock { endTool(result) } }
+        withContext(NonCancellable) {
+            mutex.withLock { endTool(result) }
+            journalNewMessages()
+        }
     }
 
     private suspend fun invokeTool(execution: ToolExecution, context: ToolContext): ToolResult {
@@ -308,8 +355,12 @@ class AgentRunner(
         return true
     }
 
-    private fun ActiveRun.finishRun(reason: RunStopReason) {
+    private fun ActiveRun.closeAssistantDraft() {
         if (assistantDeltas != null) endAssistant(Message.Assistant(emptyList(), StopReason.Aborted))
+    }
+
+    private fun ActiveRun.finishRun(reason: RunStopReason) {
+        closeAssistantDraft()
         if (pendingCalls.isNotEmpty()) {
             val error = when (reason) {
                 RunStopReason.Length -> toolError(
@@ -359,6 +410,7 @@ class AgentRunner(
         val startIndex: Int,
         eventReplay: Int,
         val orderedEvents: OrderedRunEvents?,
+        val journal: AgentRunJournal?,
     ) {
         val replayEvents = if (orderedEvents == null) {
             MutableSharedFlow<AgentEvent>(replay = eventReplay, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -373,6 +425,9 @@ class AgentRunner(
         val handle = AgentRun(id, eventFlow, completion)
 
         lateinit var job: Job
+        var nextJournalIndex = startIndex
+        var journalFailed = false
+        var finishing = false
         var turn = 0
         var eventSequence = 0L
         var assistantDeltas: MutableList<ModelEvent.Delta>? = null
@@ -400,6 +455,8 @@ class AgentRunner(
 }
 
 private val StopReason.isInterrupted: Boolean get() = this == StopReason.Aborted || this is StopReason.Error
+
+private fun Exception.runError() = RunStopReason.InternalError(message ?: "The agent run failed")
 
 private fun List<ModelEvent.Delta>.toPartialContent(): List<ContentBlock> =
     groupBy { it.contentIndex }.entries.sortedBy { it.key }.map { (_, block) ->

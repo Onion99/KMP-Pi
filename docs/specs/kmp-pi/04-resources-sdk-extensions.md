@@ -13,7 +13,7 @@
 
 ## SDK 和生命周期
 
-`:pi-runtime` 导出 Kotlin `AgentSession` 工厂。配置包含 provider、会话存储、工作区、注册工具、资源解析和权限委托。运行接口提供 `prompt`、`steer`、`followUp`、`abortAndJoin`、`selectBranch`、事件订阅和关闭。关闭释放运行作用域、provider 会话、订阅和扩展资源。
+在阶段 3 的 `AgentSession.attach` 基础上扩展 Kotlin SDK 工厂。SDK 配置包含 provider、会话存储、工作区、注册工具、资源解析和权限委托。现有 `prompt`、`steer`、`followUp`、`abortAndJoin` 和运行事件继续复用，SDK 提供分支选择和关闭入口。关闭释放运行作用域、provider 会话、订阅和扩展资源。 [会话运行时](03-sessions-context-rpc.md#会话运行时)
 
 首批扩展使用 Kotlin 注册接口，支持提供工具、命令，以及会话开始、输入转换、工具调用和工具结果钩子。按明确顺序执行钩子，拒绝和超时走类型化结果。执行前的宿主授权总是生效。扩展版本与 SDK 版本一起记录，宿主显式装配扩展。
 

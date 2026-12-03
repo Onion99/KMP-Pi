@@ -15,7 +15,9 @@ data class UnconfirmedToolCall(val assistantEntryId: String, val call: ContentBl
 
 /** Projects request history and recovery diagnostics from a [SessionLog] snapshot. */
 object SessionProjector {
-    fun project(snapshot: SessionSnapshot): SessionProjection {
+    fun project(snapshot: SessionSnapshot): SessionProjection = project(snapshot.activeBranch)
+
+    internal fun project(activeBranch: List<SessionRecord.Entry>): SessionProjection {
         val unconfirmed = mutableListOf<UnconfirmedToolCall>()
         val messages = buildList {
             var assistantEntry: SessionRecord.Entry? = null
@@ -43,7 +45,7 @@ object SessionProjector {
                 heldSystemMessages.clear()
             }
 
-            for (entry in snapshot.activeBranch) {
+            for (entry in activeBranch) {
                 when (val message = entry.payload) {
                     is Message.Assistant -> {
                         closeToolBatch()

@@ -90,18 +90,18 @@ internal class SessionState(val header: SessionRecord.Header) {
         return null
     }
 
-    fun snapshot(): SessionSnapshot {
-        val branch = buildList {
-            var id = position.leafId
-            while (id != null) {
-                val entry = entries.getValue(id)
-                add(entry)
-                id = entry.parentId
-            }
-            reverse()
+    fun activeBranch(): List<SessionRecord.Entry> = buildList {
+        var id = position.leafId
+        while (id != null) {
+            val entry = entries.getValue(id)
+            add(entry)
+            id = entry.parentId
         }
-        return SessionSnapshot(header, position, buildList(entries.size) { addAll(entries.values) }, branch)
+        reverse()
     }
+
+    fun snapshot(): SessionSnapshot =
+        SessionSnapshot(header, position, buildList(entries.size) { addAll(entries.values) }, activeBranch())
 
     private class ActiveToolIntent(entry: SessionRecord.Entry) {
         val id = entry.id

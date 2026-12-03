@@ -1,0 +1,330 @@
+package pi.runtime
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.runTest
+import pi.agent.core.AgentEvent
+import pi.agent.core.PromptResult
+import pi.agent.core.RunStopReason
+import pi.agent.core.ToolRegistry
+import pi.agent.core.ToolResult
+import pi.ai.ContentBlock
+import pi.ai.Message
+import pi.ai.ModelEvent
+import pi.ai.ModelProvider
+import pi.ai.ModelRequest
+import pi.ai.StopReason
+import pi.ai.ToolFailure
+import pi.session.SessionFile
+import pi.session.SessionLog
+import pi.session.SessionLogException
+import pi.session.SessionOpenResult
+import pi.session.SessionRecord.Kind
+import pi.session.SessionStorage
+import pi.session.UnconfirmedToolCall
+
+class AgentSessionTest {
+    @Test
+    fun waitsForIntentAndResultCommitsBeforeStartingMoreWork() = runTest {
+        val storage = MemoryStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        val intentWriting = CompletableDeferred<Unit>()
+        val resultWriting = CompletableDeferred<Unit>()
+        val saveIntent = CompletableDeferred<Unit>()
+        val saveResult = CompletableDeferred<Unit>()
+        var writes = 0
+        storage.beforeAccess = {
+            when (++writes) {
+                2 -> {
+                    intentWriting.complete(Unit)
+                    saveIntent.await()
+                }
+                3 -> {
+                    resultWriting.complete(Unit)
+                    saveResult.await()
+                }
+            }
+        }
+
+        val user = Message.User("Start")
+        val queued = Message.User("Steering")
+        val assistant = Message.Assistant(listOf(call("first")), StopReason.Stop)
+        val requests = mutableListOf<ModelRequest>()
+        val provider = ModelProvider { request ->
+            requests.add(request)
+            flowOf(if (requests.size == 1) ModelEvent.Finished(assistant) else answer("Done"))
+        }
+        var executions = 0
+        val tool = recordTool { context ->
+            assertEquals("first", context.toolCallId)
+            executions++
+            ToolResult(listOf(ContentBlock.Text("Saved")))
+        }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        val run = session.promptWithOrderedEvents(user).accepted()
+        val events = async { run.events.toList() }
+        try {
+            intentWriting.await()
+            assertEquals(0, executions)
+            assertEquals(listOf(user), requests.single().messages)
+            assertEquals(PromptResult.Busy(run.id), session.prompt("Try another run"))
+            assertNull(session.agentState().activeRun?.activeTool)
+            assertTrue(session.steer(run.id, queued))
+            saveIntent.complete(Unit)
+
+            resultWriting.await()
+            assertEquals(1, executions)
+            assertEquals(1, requests.size)
+            assertFalse(events.isCompleted)
+            saveResult.complete(Unit)
+
+            val result = run.awaitResult()
+            val snapshot = session.snapshot()
+            val savedResult = assertIs<Message.ToolResult>(snapshot.entries[2].payload)
+            assertEquals(RunStopReason.Completed, result.reason)
+            assertEquals(
+                listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE, Kind.MESSAGE),
+                snapshot.entries.map { it.kind },
+            )
+            assertEquals(snapshot.entries[1].id, snapshot.entries[2].intentId)
+            assertEquals(listOf(user, assistant, savedResult, queued), requests[1].messages)
+            assertEquals(result.messages, snapshot.entries.map { it.payload })
+            assertEquals(result, assertIs<AgentEvent.RunEnded>(events.await().last()).result)
+            assertEquals(snapshot, assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log.snapshot())
+        } finally {
+            saveIntent.complete(Unit)
+            saveResult.complete(Unit)
+        }
+    }
+
+    @Test
+    fun intentWriteFailureBlocksToolExecutionAndRequiresReopen() = runTest {
+        val storage = MemoryStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        var writes = 0
+        storage.beforeAccess = {
+            if (++writes == 2) throw SessionLogException(SessionLogException.Code.CONFLICT, "Fixture conflict")
+        }
+        var executions = 0
+        val tool = recordTool {
+            executions++
+            ToolResult(emptyList())
+        }
+        val provider = ModelProvider {
+            flowOf(ModelEvent.Finished(Message.Assistant(listOf(call("pending")), StopReason.ToolUse)))
+        }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        val run = session.prompt("Start").accepted()
+
+        assertIs<RunStopReason.InternalError>(run.awaitResult().reason)
+        assertEquals(0, executions)
+        assertTrue(run.events.toList().none { it is AgentEvent.ToolStarted })
+        assertEquals(Message.User("Start"), session.snapshot().entries.single().payload)
+        assertEquals(SessionLogException.Code.CONFLICT, session.persistenceFailure?.code)
+        assertEquals(session.persistenceFailure, assertFailsWith<SessionLogException> { session.prompt("Retry") })
+        assertEquals(2, writes)
+    }
+
+    @Test
+    fun resultWriteFailureStopsBeforeTheNextToolOrModelRequest() = runTest {
+        val storage = MemoryStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        var writes = 0
+        storage.beforeAccess = {
+            if (++writes == 3) throw SessionLogException(SessionLogException.Code.IO, "Fixture write failure")
+        }
+        val calls = listOf(call("first"), call("second"))
+        val executed = mutableListOf<String>()
+        val tool = recordTool { context ->
+            executed.add(context.toolCallId)
+            ToolResult(listOf(ContentBlock.Text("Performed")))
+        }
+        var requests = 0
+        val provider = ModelProvider {
+            requests++
+            flowOf(ModelEvent.Finished(Message.Assistant(calls, StopReason.ToolUse)))
+        }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        val run = session.prompt("Start").accepted()
+
+        assertIs<RunStopReason.InternalError>(run.awaitResult().reason)
+        assertEquals(listOf("first"), executed)
+        assertEquals(1, requests)
+        assertEquals(SessionLogException.Code.IO, session.persistenceFailure?.code)
+        assertEquals(3, writes)
+        val restored = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        val intent = restored.snapshot().entries.last()
+        assertEquals(Kind.TOOL_INTENT, intent.kind)
+        assertEquals(calls.map { UnconfirmedToolCall(intent.id, it) }, restored.project().unconfirmedToolCalls)
+    }
+
+    @Test
+    fun cancellationWaitsForAnAlreadyCompletedToolResultToCommit() = runTest {
+        val storage = MemoryStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        val resultWriting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var writes = 0
+        storage.beforeAccess = {
+            if (++writes == 3) {
+                resultWriting.complete(Unit)
+                release.await()
+            }
+        }
+        val tool = recordTool { ToolResult(listOf(ContentBlock.Text("Known outcome"))) }
+        var requests = 0
+        val provider = ModelProvider {
+            requests++
+            flowOf(ModelEvent.Finished(Message.Assistant(listOf(call("finished")), StopReason.ToolUse)))
+        }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        val run = session.prompt("Start").accepted()
+
+        try {
+            resultWriting.await()
+            val abort = async(start = CoroutineStart.UNDISPATCHED) { session.abortAndJoin(run.id) }
+            assertFalse(abort.isCompleted)
+            assertEquals(1, requests)
+            release.complete(Unit)
+            val result = assertNotNull(abort.await())
+            assertEquals(RunStopReason.Cancelled, result.reason)
+            assertEquals(result.messages.last(), session.snapshot().entries.last().payload)
+            assertTrue(session.project().unconfirmedToolCalls.isEmpty())
+            assertEquals(1, requests)
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
+    fun persistsAnInterruptedAssistantDraftBeforeSettling() = runTest {
+        val storage = MemoryStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        val started = CompletableDeferred<Unit>()
+        val draftWriting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var writes = 0
+        storage.beforeAccess = {
+            if (++writes == 2) {
+                draftWriting.complete(Unit)
+                release.await()
+            }
+        }
+        val provider = ModelProvider {
+            flow {
+                emit(ModelEvent.TextDelta(0, "Partial reply"))
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        val session = AgentSession.attach(this, log, provider, fixtureModel)
+        val prompt = Message.User("Start")
+        val run = session.prompt(prompt).accepted()
+
+        try {
+            started.await()
+            val abort = async(start = CoroutineStart.UNDISPATCHED) { session.abortAndJoin(run.id) }
+            draftWriting.await()
+            assertFalse(abort.isCompleted)
+            assertEquals(PromptResult.Busy(run.id), session.prompt("Wait for the draft"))
+            assertFalse(session.followUp(run.id, Message.User("Too late")))
+            release.complete(Unit)
+
+            val result = assertNotNull(abort.await())
+            assertEquals(RunStopReason.Cancelled, result.reason)
+            val draft = Message.Assistant(listOf(ContentBlock.Text("Partial reply")), StopReason.Aborted)
+            assertEquals(listOf(prompt, draft), session.snapshot().entries.map { it.payload })
+            assertEquals(listOf(prompt), session.project().messages)
+            assertEquals(result, assertIs<AgentEvent.RunEnded>(run.events.toList().last()).result)
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
+    fun resumesTheSelectedBranchAndProjectsInterruptedToolOutcomesOnLaterRequests() = runTest {
+        val log = SessionLog.create(MemoryStorage(), "session", "workspace", 1)
+        val stable = Message.User("Selected branch")
+        val root = log.append(log.snapshot().position, "selected", 2, stable)
+        val other = log.append(root, "other", 3, Message.User("Discarded branch"))
+        log.setLeaf(other, "selected")
+
+        val call = call("interrupted")
+        val assistant = Message.Assistant(listOf(call), StopReason.ToolUse)
+        val requests = mutableListOf<ModelRequest>()
+        val provider = ModelProvider { request ->
+            requests.add(request)
+            flowOf(if (requests.size == 1) ModelEvent.Finished(assistant) else answer("Resumed"))
+        }
+        val started = CompletableDeferred<Unit>()
+        var executions = 0
+        val tool = recordTool {
+            executions++
+            started.complete(Unit)
+            awaitCancellation()
+        }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        assertEquals(listOf(stable), session.agentState().messages)
+        val prompt = Message.User("Start")
+        val run = session.prompt(prompt).accepted()
+
+        started.await()
+        val cancelled = assertNotNull(session.abortAndJoin(run.id))
+        assertEquals(RunStopReason.Cancelled, cancelled.reason)
+        assertEquals(ToolFailure.Kind.CANCELLED, assertIs<Message.ToolResult>(cancelled.messages.last()).failure?.kind)
+        assertEquals(listOf(stable, prompt), requests.single().messages)
+        val intent = session.snapshot().activeBranch.last()
+        assertEquals(Kind.TOOL_INTENT, intent.kind)
+        val projection = session.project()
+        assertEquals(listOf(UnconfirmedToolCall(intent.id, call)), projection.unconfirmedToolCalls)
+        assertEquals(ToolFailure.Kind.OUTCOME_UNKNOWN, assertIs<Message.ToolResult>(projection.messages.last()).failure?.kind)
+
+        val resume = Message.User("Resume")
+        val next = session.prompt(resume).accepted()
+        assertEquals(RunStopReason.Completed, next.awaitResult().reason)
+        assertEquals(projection.messages + resume, requests[1].messages)
+        assertEquals(1, executions)
+    }
+}
+
+private class MemoryStorage : SessionStorage {
+    private var bytes = ByteArray(0)
+    var beforeAccess: suspend () -> Unit = {}
+
+    override suspend fun <T> withExclusiveFile(create: Boolean, action: (SessionFile) -> T): T {
+        beforeAccess()
+        return action(object : SessionFile {
+            private var offset = 0
+            override val size: Long get() = bytes.size.toLong()
+
+            override fun read(buffer: ByteArray): Int {
+                val count = minOf(buffer.size, bytes.size - offset)
+                if (count == 0) return -1
+                bytes.copyInto(buffer, startIndex = offset, endIndex = offset + count)
+                offset += count
+                return count
+            }
+
+            override fun append(bytes: ByteArray) {
+                this@MemoryStorage.bytes += bytes
+            }
+
+            override fun truncate(size: Long) {
+                bytes = bytes.copyOf(size.toInt())
+            }
+        })
+    }
+}

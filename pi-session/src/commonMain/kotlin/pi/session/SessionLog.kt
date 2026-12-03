@@ -34,6 +34,9 @@ class SessionLog private constructor(
 
     suspend fun snapshot(): SessionSnapshot = mutex.withLock { state.snapshot() }
 
+    /** Projects the current branch without copying entries from other branches. */
+    suspend fun project(): SessionProjection = SessionProjector.project(mutex.withLock { state.activeBranch() })
+
     /** Appends a transcript message. Use [appendToolIntent] and [appendToolResult] for new tool batches. */
     suspend fun append(expected: SessionPosition, id: String, timestampMs: Long, message: Message): SessionPosition =
         appendEntry(expected, id, timestampMs, Kind.MESSAGE, message)

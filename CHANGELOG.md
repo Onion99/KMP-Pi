@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 3 · AgentSession 持久运行与恢复审查
+
+- [新增] 注册 `:pi-runtime` 的公共 `AgentSession`，从已打开的 `SessionLog` 挂接会话。每次模型请求投影活跃分支，保留已知结果并报告未确认调用。
+- [修复] `AgentRunner` 通过 `AgentRunJournal` 等待工具意图和结果提交，写入失败时停止推进。取消期间同步已取得的结果和助手草稿，恢复时根据落盘记录补齐工具响应。
+- [新增] 7 项运行时测试覆盖写入顺序、故障、取消和强制终止 JVM 子进程后的恢复。Corretto 17 和 JBR 11 各通过 134 项 JVM 测试，离线干净构建通过。
+- [文档] 同步工程入口、架构依赖、阶段 1–4 与阶段 6 的相关契约及验收记录。 [第 009 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-009-轮验收)
+
 ## [2026-12-03] - 阶段 3 · 工具意图、结果与恢复投影
 
 - [新增] `SessionLog` 按意图提交完整的 assistant 工具批次，按意图条目 ID 和 `toolCallId` 提交单个结果。`SessionState` 校验活跃分支上的关联和重复结果。

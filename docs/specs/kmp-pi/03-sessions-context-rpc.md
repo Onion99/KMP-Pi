@@ -1,10 +1,10 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、工具意图与结果，以及活跃分支的上下文投影。后续切片将引入 `:pi-runtime`，让 CLI 使用可恢复会话。会话树语义参考固定上游的 `session-format.md` 和 `session-manager.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志和活跃分支投影，以及 `:pi-runtime` 的可恢复 `AgentSession`。CLI 持久会话入口属于下一切片。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
-宿主通过 `JvmSessionStorage(path)` 指定已存在的应用数据目录中的会话文件。`SessionLog.create` 写入 header。会话目录按工作区与 session ID 的分配策略随运行时接入。公共层定义 JSONL 记录和恢复逻辑，使用 UTF-8 和 LF 提交记录，读取时兼容 CRLF。每行的 `type` 指定记录类型。
+宿主通过 `JvmSessionStorage(path)` 指定已存在的应用数据目录中的会话文件。`SessionLog.create` 写入 header。CLI 的会话文件选取策略随宿主接入交付。公共层定义 JSONL 记录和恢复逻辑，使用 UTF-8 和 LF 提交记录，读取时兼容 CRLF。每行的 `type` 指定记录类型。
 
 | 记录 | 最小字段与语义 |
 | --- | --- |
@@ -29,13 +29,23 @@ Schema 1 增加两种 entry kind。已有 schema 1 的日志可直接打开并�
 
 系统消息可穿插在工具批次中。下一个用户或 assistant 消息结束当前批次。每个调用在同一分支的批次内接纳一个结果，`setLeaf` 从所选路径恢复待确认调用。同一调用 ID 可在不同意图中复用。写入或恢复会校验这些关联，普通 `message` 的工具结果用于早期消息批次。
 
-接入 `AgentSession` 时，宿主须等待意图同步后才调用批次内的工具，并在发起下一次模型请求前同步所得结果。恢复投影是纯读取操作。需要再次执行时，由宿主发起新的调用。
+`AgentSession` 在工具批次开始前同步意图，在后续工具或模型请求开始前同步已产生的结果。恢复投影读取已提交的结果和未确认调用，后续工具执行由新模型回复中的调用触发。 [会话运行时](#会话运行时)
 
 ### 后续日志切片
 
 后续 entry kind 包括模型切换、压缩摘要和运行终止。
 
 导入 Pi JSONL v3 时以外部文件只读解析，把支持的消息、工具 ID、模型切换和摘要映射为 KMP 记录。支持范围由最小 v3 夹具固定。遇到影响上下文的未知记录时报告源文件与行号，整次导入得到明确失败。
+
+## 会话运行时
+
+`:pi-runtime` 在 `commonMain` 提供 `AgentSession.attach(scope, log, provider, model, tools)`，公开依赖 `:pi-agent-core` 和 `:pi-session`。宿主从创建或成功打开的 `SessionLog` 装配会话，保留对协程作用域、provider 和工具授权的所有权，委托 `AgentSession` 写入该日志句柄。挂接读取活跃分支并建立初始消息。宿主可继续提交新提示，历史调用的结果来自恢复投影。
+
+- `prompt` 提供有界回放，`promptWithOrderedEvents` 供单一订阅者连续收集。`steer`、`followUp` 与 `abortAndJoin` 沿用内核的运行 ID 和队列语义。队列消息在进入模型 turn 时提交。`agentState()` 提供实时内核状态，`snapshot()` 提供已持久化的原始日志，`project()` 提供模型历史和未确认调用清单。 [内核契约](01-agent-core.md#运行顺序)
+- `AgentRunJournal` 在内核状态锁外同步写入。首次请求前保存用户消息，工具执行前提交工具意图，每次工具执行路径产生的结果在下一项工具或模型请求前提交。普通消息沿用 `message`，工具批次沿用 schema 1 的 `tool_intent` 和 `tool_result`。运行时生成条目 UUID，与日志的预期序号及活跃 leaf 一起提交。
+- 每次模型请求使用已提交活跃分支的投影。`SessionLog.project()` 取该分支的只读条目，避免复制其他分支的记录。进程中断后，已提交结果保留。缺失的结果以 `OUTCOME_UNKNOWN` 回灌，并通过 `project()` 报告。恢复阶段只读日志，后续调用由模型的新回复触发。
+- 内核关闭已收到的助手回复、取消前的助手草稿和已取得的工具结果后结束运行。取消、截断或故障时合成的工具收尾消息保留在实时状态和事件中，运行时的请求历史使用日志投影补齐缺失记录。观察事件可先于写入。`RunEnded` 和 `awaitResult()` 在日志提交完成或写入失败后结束。`abortAndJoin` 同样等待写入收尾。
+- 写入失败时，内核以 `InternalError` 收尾，`persistenceFailure` 保留相应的 `SessionLogException`。后续提示通过同一异常拒绝，宿主需重新打开日志并挂接新会话，以完整记录恢复。
 
 ## 上下文构建与压缩
 
@@ -46,7 +56,7 @@ Schema 1 增加两种 entry kind。已有 schema 1 的日志可直接打开并�
 
 后续切片将扩展运行时和压缩能力。
 
-1. 在 `:pi-runtime` 的 `AgentSession` 中编排恢复、CLI 提交、取消和有界的重试／压缩。切换、分支和重新生成按历史位置提交新分支。核心 `RunEnded` 映射为 `agent_end`，会话完成收尾后发出一次 `agent_settled`。沿用阶段 2 的 JSONL 字段，由会话运行时判断重试意图和稳定态。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
+1. 将 `AgentSession` 接入 CLI 的创建、恢复和取消入口，再加入会话级重试与压缩编排。切换、分支和重新生成按历史位置提交新分支。核心 `RunEnded` 映射为 `agent_end`，会话完成收尾后发出一次 `agent_settled`。沿用阶段 2 的 JSONL 字段，由会话运行时判断重试意图和稳定态。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 2. 由 `ContextBudget` 根据模型窗口、输出预留和有效工具 schema 衡量上下文。优先使用 provider 计量，缺失时使用保守估计。临近上限时整理已闭合的旧消息。
 3. `ContextCompactor` 选取完整 turn 的切口，写入摘要、`firstKeptEntryId`、压缩前 token 计数和摘要模型来源。后续投影使用摘要与原路径上保留的尾部，审计历史可从完整树浏览。取消或压缩失败时沿用既有 leaf 并给出可恢复状态。
 
@@ -63,6 +73,25 @@ Schema 1 增加两种 entry kind。已有 schema 1 的日志可直接打开并�
 stdin 关闭触发关闭流程。接收端用完整 LF 记录分帧并支持 CRLF，输出端保留反压。客户端以请求 ID 关联响应，以 `agent_settled` 判断模型、队列和压缩工作均已收尾。
 
 ## 验收
+
+### 第 009 轮验收
+
+运行 `20261203-145922-codex` 第 `009` 轮读取固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `agent-loop.ts`、`agent-session.ts`、`session-manager.ts`、`transform-messages.ts` 与会话事件收尾回归 `1717-2113-agent-session-event-settlement.test.ts`。核对工具执行前的助手提交、工具结果的消息顺序、活跃分支投影及运行结束后的稳定态。Kotlin 通过内核等待日志写入保持顺序，保留供宿主独立订阅的事件流。
+
+在 Windows 11 和 Gradle 8.11.1 上，Corretto 17.0.11 完成离线干净构建并列出七个模块。Corretto 17.0.11 与 JBR 11.0.16 各通过 134 项 JVM 测试，失败、错误和跳过均为 0。七个项目 JAR 的字节码均为 Java 11。
+
+```powershell
+$piBuildJdk = Join-Path $env:USERPROFILE '.jdks\corretto-17.0.11'
+.\gradlew.bat --offline :pi-agent-core:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=$piBuildJdk"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=$piBuildJdk"
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- `:pi-runtime` 的 6 项公共测试覆盖意图和结果的写入等待、日志冲突和写入失败、取消期间已完成结果与助手草稿的提交、队列与活跃分支选择，以及同一运行时后续提示的恢复投影。
+- JVM 子进程在第二个工具产生副作用后被强制终止。重新打开日志后，第一个工具的结果仍可读取，第二个及尚未开始的第三个调用投影为 `OUTCOME_UNKNOWN`。新提示成功生成答复，工具副作用记录保持原顺序和数量。
+- `:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session` 和 `:pi-cli` 分别通过 3、22、19、48、18、17 项 JVM 测试。阶段 2 真实端点 smoke test 等待可用 URL、模型及所需凭据。
+- 核验 129 条本地 Markdown 链接、其中 43 个锚点，以及 11 个改动的 Kotlin 与 Gradle Kotlin DSL 文件的空白格式。
 
 ### 第 008 轮验收
 
