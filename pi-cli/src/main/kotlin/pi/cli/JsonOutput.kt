@@ -4,6 +4,9 @@ import java.io.IOException
 import java.io.PrintStream
 import java.time.format.DateTimeFormatterBuilder
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
@@ -14,6 +17,10 @@ import pi.agent.core.AgentRun
 import pi.agent.core.RunStopReason
 import pi.ai.ModelId
 import pi.ai.ToolFailure
+import pi.runtime.CompactionResult
+import pi.runtime.SessionEvent
+import pi.runtime.SessionRun
+import pi.runtime.SessionSettled
 
 internal class StdoutFailure : IOException("Could not write to stdout.")
 
@@ -22,7 +29,18 @@ internal class JsonOutput(private val stdout: PrintStream) {
     private val writerFinished = CompletableDeferred<Unit>()
     private var started = false
 
-    fun start(session: CliSession, model: ModelId, run: AgentRun) {
+    fun start(session: CliSession, model: ModelId, run: AgentRun) = start(session, model) {
+        run.events.collect(::emit)
+        run.awaitResult().reason == RunStopReason.Cancelled
+    }
+
+    fun start(session: CliSession, model: ModelId, run: SessionRun) = start(session, model) {
+        run.compaction?.toJson()?.let(::write)
+        run.events.onEach { if (it is SessionEvent.Agent) emit(it.event) }
+            .filterIsInstance<SessionSettled>().first().aborted
+    }
+
+    private fun start(session: CliSession, model: ModelId, collectRun: suspend JsonEventProjection.() -> Boolean) {
         val header = jsonRecord("session") {
             put("version", 3)
             put("id", session.id)
@@ -36,10 +54,8 @@ internal class JsonOutput(private val stdout: PrintStream) {
                 runBlocking {
                     write(header)
                     session.recovery?.let { write(it.toJson()) }
-                    val projection = JsonEventProjection(model, ::write)
-                    run.events.collect(projection::emit)
+                    val aborted = JsonEventProjection(model, ::write).collectRun()
                     runtimeClosed.await()
-                    val aborted = run.awaitResult().reason == RunStopReason.Cancelled
                     write(jsonRecord("agent_settled") {
                         put("aborted", aborted)
                     })
@@ -58,7 +74,9 @@ internal class JsonOutput(private val stdout: PrintStream) {
         runtimeClosed.complete(Unit)
     }
 
-    suspend fun await() = writerFinished.await()
+    suspend fun await() {
+        if (started) writerFinished.await()
+    }
 
     /** Called after runtime shutdown has joined, once [started] is stable. */
     suspend fun drainOnShutdown() {
@@ -70,6 +88,16 @@ internal class JsonOutput(private val stdout: PrintStream) {
         stdout.write(bytes, 0, bytes.size)
         if (stdout.checkError()) throw StdoutFailure()
     }
+}
+
+private fun CompactionResult.toJson(): JsonObject? = when (this) {
+    is CompactionResult.Applied -> jsonRecord("session_compaction") { put("status", "applied") }
+    is CompactionResult.Failed -> jsonRecord("session_compaction") {
+        put("status", "failed")
+        put("errorMessage", failure.diagnostic())
+    }
+    CompactionResult.Aborted -> jsonRecord("session_compaction") { put("status", "aborted") }
+    is CompactionResult.Skipped, CompactionResult.Busy -> null
 }
 
 private fun SessionRecovery.toJson(): JsonObject = jsonRecord("session_recovery") {

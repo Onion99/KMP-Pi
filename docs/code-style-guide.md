@@ -22,6 +22,7 @@ trigger: always_on
 - CLI 使用规范工作区路径作为会话的 `workspaceId`。恢复时在日志锁内校验工作区，再处理半写尾行。JSONL 会话头使用日志的 ID 与创建时间，恢复诊断与新运行的工具事件分别由宿主和内核生成。 [JVM CLI 持久会话](specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - 已接纳的工具批次在执行前持久化意图，结果通过意图条目 ID 和 `toolCallId` 关联。运行内核在状态锁外等待日志提交，提交失败时终止运行。恢复投影读取活跃分支，生成模型消息及未确认调用清单。 [会话运行时](specs/kmp-pi/03-sessions-context-rpc.md#会话运行时)
 - 上下文规划在同一日志位置捕获活跃分支，复用模型历史投影识别用户 turn 边界。provider 用量须与当前模型、工具及已计量的投影前缀匹配，压缩后的用量从新前缀重新计量。生成摘要后用计划位置校验提交，文件同步后更新内核消息，恢复诊断沿完整活跃分支推导。 [上下文构建与压缩](specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
+- 自动压缩占用会话直到提交中的提示完成接纳。等待摘要时在接纳锁外传播提交协程和宿主取消。`SessionRun` 沿用同一个内核事件流的背压，在 `RunEnded` 和日志收尾后交付 `SessionSettled`。 [提示前自动压缩](specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩) · [会话收尾事件](specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件)
 - HTTP provider 将响应和传输异常映射为脱敏的 `ModelFailure`。凭据与超时由宿主配置，取消沿收集协程传播。
 - 大集合处理保持线性，避免循环内重复解析或格式化。
 

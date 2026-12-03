@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 3 · 提示前自动压缩与会话收尾
+
+- [新增] `AgentSession` 可按宿主预算在接纳新提示前压缩完整用户 turn。`SessionRun` 提供摘要结果和 `SessionSettled`，持久 CLI 用 `--context-window` 启用自动压缩并输出 `session_compaction`。
+- [修复] 保全取消期间已进入写入区的摘要并丢弃待接纳提示。摘要模型失败时沿原分支继续。接纳前在读取内核状态后检查日志写入结果，写入失败时要求重新打开日志。
+- [修改] JSONL 持久运行从 `SessionSettled` 生成 `agent_settled`。新增 11 项回归，Corretto 17 与 JBR 11 各通过 170 项 JVM 测试，离线干净构建通过。
+- [文档] 同步工程入口、架构、CLI 和运行时契约、SDK 接线与兼容矩阵，并记录双向审查及实测结果。 [第 013 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-013-轮验收)
+
 ## [2026-12-03] - 阶段 3 · 压缩摘要提交与恢复投影
 
 - [新增] `AgentSession.compact` 在空闲时按完整用户 turn 生成摘要，`SessionLog.appendCompaction` 校验计划位置，在 schema 1 日志保存摘要、首个保留 turn、压缩前计数和摘要模型来源。

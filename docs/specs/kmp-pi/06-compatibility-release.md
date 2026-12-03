@@ -13,6 +13,7 @@
 | JVM CLI 恢复 | `packages/coding-agent/src/modes/print-mode.ts`、`packages/coding-agent/docs/json.md` | 续跑沿用会话头，当前事件对应新提示。KMP 的 `session_recovery` 扩展报告半写尾行和结果未知的调用。 [CLI 恢复验收](03-sessions-context-rpc.md#第-010-轮验收) |
 | 上下文规划 | `packages/coding-agent/test/compaction.test.ts`、`test/suite/regressions/8328-zero-usage-auto-compaction.test.ts` | 验证用量回退与工具批次的保留。KMP 以完整用户 turn 为切点，使用当前工具 schema 和投影位置规划。 [上下文规划验收](03-sessions-context-rpc.md#第-011-轮验收) |
 | 压缩与重启 | `packages/coding-agent/test/session-manager/build-context.test.ts`、`test/suite/regressions/7048-compaction-truncated-summary.test.ts`、`7150-rpc-prompt-during-compaction.test.ts` | 验证最近摘要、迭代压缩、截断保护和压缩期间的输入互斥。KMP 还核对切点前的未确认调用和恢复请求中的保留工具批次。 [压缩验收](03-sessions-context-rpc.md#第-012-轮验收) |
+| 提示前自动压缩与收尾 | `packages/coding-agent/src/core/agent-session.ts`、`test/agent-session-auto-compaction-queue.test.ts`、`test/suite/regressions/9340-9777-auto-compaction-cancellation.test.ts` | 验证提示前的阈值检查、摘要取消与内核结束后的稳定事件。KMP 通过可选预算启用阈值检查，在接纳后用 `session_compaction` 报告结果，并在 `agent_end` 后输出 `agent_settled`。 [本轮验收](03-sessions-context-rpc.md#第-013-轮验收) |
 | 协议 | `packages/coding-agent/docs/json.md`、`rpc-commands.md` | 合成输入验证字段、类型、应答关联、错误、终止、LF/CRLF 和 Unicode。 |
 | 资源 | `packages/coding-agent/docs/configuration.md`、`skills.md` | 指令发现、Skill 按需加载、模板展开和项目授权。 |
 

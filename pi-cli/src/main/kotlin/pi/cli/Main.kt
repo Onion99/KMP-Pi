@@ -24,6 +24,8 @@ import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.provider.http.OpenAiChatCompletionsProvider
 import pi.runtime.AgentSession
+import pi.runtime.CompactionResult
+import pi.runtime.SessionPromptResult
 import pi.session.SessionLogException
 import pi.session.SessionLogException.Code
 import pi.tools.JvmWorkspace
@@ -137,6 +139,8 @@ private fun CliCommand.Prompt.toolRegistry(workspace: JvmWorkspace): ToolRegistr
     return ToolRegistry(tools.filter { it.definition.name in selection })
 }
 
+private const val REOPEN_SESSION = "Could not persist the session. Reopen it with --session."
+
 private suspend fun runPrompt(
     command: CliCommand.Prompt,
     session: CliSession,
@@ -154,31 +158,41 @@ private suspend fun runPrompt(
     return try {
         coroutineScope {
             val provider = OpenAiChatCompletionsProvider(client, command.endpoint, command.model, apiKey)
-            val persistent = session.log?.let { AgentSession.attach(this, it, provider, command.model.id, tools) }
+            val persistent = session.log?.let {
+                AgentSession.attach(this, it, provider, command.model.id, tools, command.automaticCompactionBudget)
+            }
             val message = Message.User(command.prompt)
-            val prompt = if (persistent == null) {
+            val notices = if (output == null) session.recovery?.notices().orEmpty().toMutableList() else mutableListOf()
+            val awaitResult: suspend () -> RunResult = if (persistent == null) {
                 val runner = AgentRunner(this, provider, command.model.id, tools)
-                if (output == null) runner.prompt(message) else runner.promptWithOrderedEvents(message)
+                val prompt = if (output == null) runner.prompt(message) else runner.promptWithOrderedEvents(message)
+                check(prompt is PromptResult.Accepted) { "The CLI run could not start" }
+                output?.start(session, command.model.id, prompt.run)
+                prompt.run::awaitResult
             } else {
-                if (output == null) persistent.prompt(message) else persistent.promptWithOrderedEvents(message)
+                val prompt = try {
+                    persistent.promptWithSessionEvents(message, pendingEventLimit = if (output == null) null else 64)
+                } catch (failure: SessionLogException) {
+                    if (persistent.persistenceFailure == null) throw failure
+                    return@coroutineScope CliResult(1, diagnostic = REOPEN_SESSION, notices = notices)
+                }
+                check(prompt is SessionPromptResult.Accepted) { "The CLI session run could not start" }
+                if (output == null) prompt.run.compaction.notice()?.let(notices::add)
+                output?.start(session, command.model.id, prompt.run)
+                suspend { prompt.run.awaitSettled().result }
             }
-            check(prompt is PromptResult.Accepted) { "The CLI run could not start" }
-            val outputMonitor = output?.let {
-                it.start(session, command.model.id, prompt.run)
-                launch { it.await() }
-            }
+            val outputMonitor = output?.let { launch { it.await() } }
             val result = try {
-                prompt.run.awaitResult()
+                awaitResult()
             } finally {
                 outputMonitor?.cancel()
             }
             val cliResult = when {
-                persistent?.persistenceFailure != null ->
-                    CliResult(1, diagnostic = "Could not persist the session. Reopen it with --session.")
+                persistent?.persistenceFailure != null -> CliResult(1, diagnostic = REOPEN_SESSION)
                 output == null -> printResult(result)
                 else -> jsonResult(result)
             }
-            if (output == null) cliResult.copy(notices = session.recovery?.notices().orEmpty()) else cliResult
+            cliResult.copy(notices = notices)
         }
     } finally {
         try {
@@ -188,6 +202,12 @@ private suspend fun runPrompt(
             output?.markRuntimeClosed()
         }
     }
+}
+
+private fun CompactionResult?.notice(): String? = when (this) {
+    is CompactionResult.Failed -> "Automatic compaction failed. ${failure.diagnostic()}"
+    CompactionResult.Aborted -> "The summary model aborted automatic compaction."
+    else -> null
 }
 
 private fun printResult(result: RunResult): CliResult {

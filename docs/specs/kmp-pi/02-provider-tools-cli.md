@@ -40,9 +40,9 @@
 
 默认使用内存会话。阶段 3 为两种输出模式提供 `--new-session <文件>` 和 `--session <文件>`，分别创建持久日志和继续同一工作区的会话。恢复请求使用当前分支的摘要及保留消息，恢复诊断覆盖完整活跃分支。 [JVM CLI 持久会话](03-sessions-context-rpc.md#jvm-cli-持久会话)
 
-- `--endpoint` 指定完整 HTTP(S) Chat Completions URL，端点必须含主机，用户名、密码和片段会被拒绝。`--model` 指定该端点的模型 ID，`--provider` 默认且当前只接受 `openai`。`--max-output-tokens` 接受正整数，默认 `4096`。CLI 以该预算作为模型上下文的已知下限，输入长度由服务端核验。CIO 的连接超时为 10 秒、socket 空闲超时为 60 秒，HTTP 重定向返回诊断。环境变量 `KMP_PI_API_KEY` 为空白时无需鉴权头。
+- `--endpoint` 指定完整 HTTP(S) Chat Completions URL，端点必须含主机，用户名、密码和片段会被拒绝。`--model` 指定该端点的模型 ID，`--provider` 默认且当前只接受 `openai`。`--max-output-tokens` 接受正整数，默认 `4096`。持久会话可用大于输出预算的 `--context-window <数量>` 启用提示前自动压缩，输入长度仍由服务端核验。CIO 的连接超时为 10 秒、socket 空闲超时为 60 秒，HTTP 重定向返回诊断。环境变量 `KMP_PI_API_KEY` 为空白时无需鉴权头。 [自动压缩契约](03-sessions-context-rpc.md#提示前自动压缩)
 - `--cwd` 默认为当前目录。默认模型可见且可执行的工具为 `read`、`ls`、`find`、`grep`。`--allow-write` 授权 `write` 与 `edit`，`--allow-shell` 授权当前平台工具。`--tools` 按逗号分隔的名称收窄已授权集合，`--no-tools` 选择空集合。显式选择未授权工具会在发送请求前报参数错误。模型请求注册表外工具时，内核按调用 ID 回灌 `UNKNOWN_TOOL`。
-- print 等待 `AgentRun.awaitResult()`，从最后一条助手消息提取文本块，逐块追加 LF 并以 UTF-8 写 stdout。成功退出为 `0`。达到输出上限时保留已收到的文本，诊断写 stderr 并返回 `1`。模型、运行故障或内核取消返回 `1`，参数和工作区配置错误返回 `2`。工具结果、中间轮次和思考块留在运行记录中。
+- print 等待内存运行的 `AgentRun.awaitResult()` 或持久运行的 `SessionRun.awaitSettled()`，从最后一条助手消息提取文本块，逐块追加 LF 并以 UTF-8 写 stdout。成功退出为 `0`。达到输出上限时保留已收到的文本，诊断写 stderr 并返回 `1`。模型、运行故障或内核取消返回 `1`，参数和工作区配置错误返回 `2`。工具结果、中间轮次和思考块留在运行记录中。
 - Ctrl+C 触发 JVM 关闭时，钩子取消宿主协程并等待内核、工具和 CIO 客户端清理。print 在运行作用域结束后输出。JSONL 的写线程独立于运行作用域，关闭钩子在运行清理后最多等待 500 ms 排空。接收端持续读取时可收到取消的收尾事件。管道持续阻塞时，进程清理后退出，接收端可能只收到前缀或不完整的末行。
 
 ### JSONL 事件契约
@@ -52,13 +52,14 @@
 | 事件 | 字段与顺序 |
 | --- | --- |
 | `session_recovery` | 恢复时如修复半写尾行或发现未确认工具调用，在会话头之后和 `agent_start` 之前输出 KMP 恢复记录。 [恢复字段](03-sessions-context-rpc.md#jvm-cli-持久会话) |
+| `session_compaction` | KMP 扩展。在会话头和可选恢复记录之后、`agent_start` 之前报告已尝试的自动摘要。`status` 为 `applied`、`failed` 或 `aborted`，`failed` 携带脱敏 `errorMessage`。 |
 | `agent_start`、`turn_start` | 仅含 `type`。每次模型调用占一个 turn。 |
 | `message_start`、`message_end` | `message` 携带毫秒时间戳和角色内容。同一消息的时间戳保持一致。assistant 以 `pending` 开始，结束记录包含权威内容、`model`、`provider`、`api`、`usage` 和 `stopReason`。模型故障附脱敏的 `errorMessage`。 |
 | `message_update` | 携带 `usage` 和 `assistantMessageEvent`。文本与思考各有带 `contentIndex` 的开始、增量和结束事件。参数片段由 HTTP provider 汇总，解析后的工具块在消息提交时产生 `toolcall_start`（`id`、`toolName`）与 `toolcall_end`（`toolCall`）。计量字段采用 Pi 的 `input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens` 和 `cost`。未知计量及成本填 0，最终消息使用服务端已上报的 token 数。 |
 | `tool_execution_start`、`tool_execution_update`、`tool_execution_end` | 用相同的 `toolCallId` 与 `toolName` 关联。开始和进度携带原始 `args`，进度带 `partialResult`。结束事件携带含 `content` 与可选 `details` 的 `result`，以及 `isError`。当实际进入 `AgentTool.execute` 时，结束事件和随后的 `toolResult` 消息均携带单调时钟测得的 `durationMs`。未知工具、参数校验拒绝、截断和执行前取消均省略该字段。Chat Completions 请求的工具结果仍按调用 ID 发送文本。 |
-| `turn_end`、`agent_end`、`agent_settled` | 每轮结束携带最终 assistant `message` 和按执行顺序排列的 `toolResults`。单次运行的 `agent_end` 携带本次运行的 `messages` 与 `willRetry: false`。CIO 关闭后输出最终 `agent_settled`，其中 `aborted` 表示内核运行是否因取消结束。 |
+| `turn_end`、`agent_end`、`agent_settled` | 每轮结束携带最终 assistant `message` 和按执行顺序排列的 `toolResults`。单次运行的 `agent_end` 携带本次运行的 `messages` 与 `willRetry: false`。CIO 关闭后输出一次 `agent_settled`。持久运行取会话的 `SessionSettled`，内存运行取内核终态。`aborted` 表示内核运行因取消收尾。 |
 
-JSON 模式通过 `promptWithOrderedEvents` 从第一条运行事件开始收集。单一写线程按顺序逐行刷新。消费落后时，进度、工具启动和轮次推进在锁外等待容量。已接收的终止回复、已完成的工具结果和取消收尾仍可提交。取消时为已接纳批次中尚未完成的调用补齐结果。内核默认的 `prompt` 继续提供用于实时订阅和快照恢复的有界回放。 [内核契约](01-agent-core.md#运行顺序) · [RPC 计划](03-sessions-context-rpc.md#rpc-子集)
+JSON 模式通过 `promptWithOrderedEvents` 或有序的 `promptWithSessionEvents` 从第一条运行事件开始收集。单一写线程按顺序逐行刷新。消费落后时，进度、工具启动和轮次推进在锁外等待容量。已接收的终止回复、已完成的工具结果和取消收尾仍可提交。取消时为已接纳批次中尚未完成的调用补齐结果。内核默认的 `prompt` 继续提供用于实时订阅和快照恢复的有界回放。 [内核契约](01-agent-core.md#运行顺序) · [会话收尾事件](03-sessions-context-rpc.md#会话收尾事件)
 
 JSON 协议写完后返回 `0`，模型错误、模型取消和长度停止由 `stopReason` 表示。参数或工作区配置错误返回 `2`。内核故障、达到 turn 上限或 stdout 写失败返回 `1`，诊断写 stderr。Windows Ctrl+C 的进程退出码为 `130`。
 

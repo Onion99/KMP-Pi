@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -259,6 +260,120 @@ class SessionModeTest {
     }
 
     @Test
+    fun compactsBeforeAResumedPromptAndWritesOneSettlementAfterAgentEnd() = withTempDirectory { workspace ->
+        val file = workspace.resolve("auto-compact.jsonl")
+        val before = seedLongSession(file, workspace)
+        ChatFixture { index, exchange ->
+            when (index) {
+                0 -> exchange.respondSse(delta("Earlier decisions"), finish())
+                1 -> exchange.respondSse(delta("Continuing"), finish())
+                else -> exchange.sendResponseHeaders(500, -1)
+            }
+        }.use { fixture ->
+            val output = runCliProcess(
+                "--mode", "json", *sessionArgs(workspace, fixture), "--session", file.toString(),
+                "--context-window", "480", "--max-output-tokens", "64", "--tools", "read", "Continue",
+            )
+            assertEquals(0, output.code, output.stderr)
+            assertEquals("", output.stderr)
+            val records = output.jsonRecords()
+            assertEquals(listOf("session", "session_compaction", "agent_start"), records.take(3).map { it.string("type") })
+            assertEquals("applied", records[1].string("status"))
+            assertEquals(listOf("agent_end", "agent_settled"), records.takeLast(2).map { it.string("type") })
+            assertEquals(1, records.count { it.string("type") == "agent_settled" })
+            assertFalse(records.last().getValue("aborted").jsonPrimitive.boolean)
+
+            assertEquals(2, fixture.requests.size)
+            val (summary, resumed) = fixture.requests.map { it.body }
+            assertFalse("tools" in summary)
+            assertEquals(listOf("system", "user"), summary.messages().map { it.string("role") })
+            val transcript = summary.messages().last().string("content")
+            assertTrue("Earlier task" in transcript)
+            assertFalse("Recent task" in transcript)
+            assertFalse("Continue" in transcript)
+            val tool = resumed.getValue("tools").jsonArray.single().jsonObject
+            assertEquals("read", tool.getValue("function").jsonObject.string("name"))
+            assertEquals(
+                listOf("Summary of earlier conversation\n\nEarlier decisions", "Recent task", "Continue"),
+                resumed.messages().map { it.string("content") },
+            )
+            val saved = readSnapshot(file).entries
+            assertEquals(before.entries, saved.dropLast(3))
+            assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE), saved.takeLast(3).map { it.kind })
+            assertEquals(before.entries.last().id, saved[saved.size - 3].compaction?.firstKeptEntryId)
+        }
+    }
+
+    @Test
+    fun continuesAfterATruncatedSummaryAndReportsTheOutcomeInBothModes() = withTempDirectory { workspace ->
+        val file = workspace.resolve("summary-failure.jsonl")
+        val before = seedLongSession(file, workspace)
+        ChatFixture { index, exchange ->
+            when (index) {
+                0, 2 -> exchange.respondSse(delta("Partial summary"), finish("length"))
+                1, 3 -> exchange.respondSse(delta("Continuing"), finish())
+                else -> exchange.sendResponseHeaders(500, -1)
+            }
+        }.use { fixture ->
+            val args = arrayOf(
+                *sessionArgs(workspace, fixture), "--session", file.toString(), "--context-window", "480",
+                "--max-output-tokens", "64", "--no-tools",
+            )
+            val json = runCliProcess("--mode", "json", *args, "First prompt")
+            assertEquals(0, json.code, json.stderr)
+            assertEquals("", json.stderr)
+            val records = json.jsonRecords()
+            assertEquals(listOf("session", "session_compaction", "agent_start"), records.take(3).map { it.string("type") })
+            assertEquals("failed", records[1].string("status"))
+            val error = "The summary reached the model's output limit."
+            assertEquals(error, records[1].string("errorMessage"))
+            assertEquals(listOf("agent_end", "agent_settled"), records.takeLast(2).map { it.string("type") })
+
+            val print = runCliProcess("-p", *args, "Second prompt")
+            assertEquals(ProcessResult(0, "Continuing\n", "kmp-pi: Automatic compaction failed. $error\n"), print)
+            val requests = fixture.requests.toList()
+            assertEquals(4, requests.size)
+            for (index in listOf(1, 3)) {
+                val ordinaryHistory = requests[index].body.messages()
+                assertTrue(ordinaryHistory.first().string("content").startsWith("Earlier task"))
+                assertFalse(ordinaryHistory.any { "Partial summary" in it.string("content") })
+            }
+            val saved = readSnapshot(file).entries
+            assertEquals(before.entries, saved.dropLast(4))
+            assertEquals(
+                listOf(Message.User("First prompt"), answer("Continuing"), Message.User("Second prompt"), answer("Continuing")),
+                saved.takeLast(4).map { it.payload },
+            )
+        }
+    }
+
+    @Test
+    fun exitsWhenTheAutomaticSummaryCannotBeSavedBeforePromptAdmission() = withTempDirectory { workspace ->
+        val file = workspace.resolve("locked-summary.jsonl")
+        val before = seedLongSession(file, workspace)
+        FileChannel.open(workspace.resolve("locked-summary.jsonl.lock"), WRITE).use { channel ->
+            ChatFixture { index, exchange ->
+                if (index == 0) {
+                    channel.lock()
+                    exchange.respondSse(delta("Uncommitted summary"), finish())
+                } else {
+                    exchange.sendResponseHeaders(500, -1)
+                }
+            }.use { fixture ->
+                val outcome = runCliProcess(
+                    "--mode", "json", *sessionArgs(workspace, fixture), "--session", file.toString(),
+                    "--context-window", "480", "--max-output-tokens", "64", "--no-tools", "Send",
+                )
+                assertEquals(1, outcome.code, outcome.stderr)
+                assertEquals("", outcome.stdout)
+                assertEquals("kmp-pi: Could not persist the session. Reopen it with --session.\n", outcome.stderr)
+                assertEquals(1, fixture.requests.size)
+            }
+        }
+        assertEquals(before, readSnapshot(file))
+    }
+
+    @Test
     fun rejectsInvalidSessionSelectionBeforeSendingAnyRequestOrModifyingTheLog() = withTempDirectory { workspace ->
         val file = workspace.resolve("session.jsonl")
         runBlocking {
@@ -277,6 +392,9 @@ class SessionModeTest {
                 listOf("--session", "missing.jsonl") to "--session requires an existing regular file.",
                 listOf("--session", corrupt.toString()) to "The session file is corrupt at line 1. The first record must be a session header.",
                 listOf("--session", future.toString()) to "Unsupported session schema 2.",
+                listOf("--context-window", "8192") to "--context-window requires --new-session or --session.",
+                listOf("--session", file.toString(), "--context-window", "4096") to
+                    "--context-window must be an integer greater than --max-output-tokens.",
             )
             for ((options, diagnostic) in invalid) {
                 val result = runCliProcess("--mode", "json", *base, *options.toTypedArray(), "Send")
@@ -328,6 +446,13 @@ private fun readSnapshot(path: Path): SessionSnapshot = runBlocking {
     val opened = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path)))
     assertEquals(0L, opened.discardedTailBytes)
     opened.log.snapshot()
+}
+
+private fun seedLongSession(path: Path, workspace: Path): SessionSnapshot = runBlocking {
+    val log = SessionLog.create(JvmSessionStorage(path), "long-session", workspace.toRealPath().toString(), 123)
+    val old = log.append(log.snapshot().position, "old", 124, Message.User("Earlier task ".repeat(250)))
+    log.append(old, "recent", 125, Message.User("Recent task"))
+    log.snapshot()
 }
 
 private fun answer(text: String): Message.Assistant = Message.Assistant(listOf(ContentBlock.Text(text)), StopReason.Stop)

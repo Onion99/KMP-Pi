@@ -5,6 +5,7 @@ import java.net.URI
 import java.net.URISyntaxException
 import pi.ai.ModelId
 import pi.provider.http.OpenAiChatModel
+import pi.session.ContextBudget
 
 internal sealed interface CliCommand {
     data object Help : CliCommand
@@ -17,6 +18,7 @@ internal sealed interface CliCommand {
         val model: OpenAiChatModel,
         val toolNames: Set<String>?,
         val session: SessionOption?,
+        val automaticCompactionBudget: ContextBudget?,
         val allowWrite: Boolean,
         val allowShell: Boolean,
     ) : CliCommand
@@ -30,9 +32,11 @@ internal class UsageError(override val message: String) : IllegalArgumentExcepti
 
 private const val DEFAULT_PROVIDER = "openai"
 private const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
+private const val DEFAULT_KEEP_RECENT_TOKENS = 20_000
 
 private val valueOptions = setOf(
-    "--mode", "--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--tools", "--new-session", "--session",
+    "--mode", "--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--context-window",
+    "--tools", "--new-session", "--session",
 )
 private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools")
 
@@ -47,6 +51,7 @@ internal val CLI_HELP = """
       --provider <name>            Provider ($DEFAULT_PROVIDER)
       --model <id>                 Model ID at the endpoint
       --max-output-tokens <count>  Output token limit (default $DEFAULT_MAX_OUTPUT_TOKENS)
+      --context-window <count>     Enable pre-prompt compaction with this persistent session's model window
       --cwd <directory>            Workspace root (default current directory)
       --new-session <file>         Create a session file (relative to --cwd or absolute)
       --session <file>             Resume an existing session file for the same workspace
@@ -113,6 +118,11 @@ internal fun parseCommand(args: Array<String>): CliCommand {
     if (newSession != null && savedSession != null) throw UsageError("Use either --new-session or --session.")
     val session = newSession?.let { SessionOption(it, create = true) }
         ?: savedSession?.let { SessionOption(it, create = false) }
+    val contextWindow = values["--context-window"]?.let { value ->
+        if (session == null) throw UsageError("--context-window requires --new-session or --session.")
+        value.toIntOrNull()?.takeIf { it > maxOutputTokens }
+            ?: throw UsageError("--context-window must be an integer greater than --max-output-tokens.")
+    }
 
     return CliCommand.Prompt(
         prompt = prompt,
@@ -121,12 +131,12 @@ internal fun parseCommand(args: Array<String>): CliCommand {
         endpoint = parseEndpoint(endpoint),
         model = OpenAiChatModel(
             id = ModelId(provider, modelId),
-            // For a user-configured endpoint only the requested output budget is known locally.
-            contextWindow = maxOutputTokens,
+            contextWindow = contextWindow ?: maxOutputTokens,
             maxOutputTokens = maxOutputTokens,
         ),
         toolNames = if ("--no-tools" in flags) emptySet() else toolNames,
         session = session,
+        automaticCompactionBudget = contextWindow?.let { ContextBudget(it, maxOutputTokens, DEFAULT_KEEP_RECENT_TOKENS) },
         allowWrite = "--allow-write" in flags,
         allowShell = "--allow-shell" in flags,
     )

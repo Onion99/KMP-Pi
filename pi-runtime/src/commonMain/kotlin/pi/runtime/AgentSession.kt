@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -52,6 +53,7 @@ class AgentSession private constructor(
     private val provider: ModelProvider,
     private val model: ModelId,
     private val tools: ToolRegistry,
+    private val automaticCompactionBudget: ContextBudget?,
     private val clock: () -> Long,
 ) {
     private val attachedAt = initial.position
@@ -78,10 +80,23 @@ class AgentSession private constructor(
 
     suspend fun prompt(text: String): PromptResult = prompt(Message.User(text))
 
-    suspend fun prompt(message: Message.User): PromptResult = startPrompt { runner.prompt(message, journal) }
+    suspend fun prompt(message: Message.User): PromptResult = startPrompt(message, pendingEventLimit = null).result
 
     suspend fun promptWithOrderedEvents(message: Message.User, pendingEventLimit: Int = 64): PromptResult =
-        startPrompt { runner.promptWithOrderedEvents(message, journal, pendingEventLimit) }
+        startPrompt(message, pendingEventLimit).result
+
+    /** Starts the same prompt with a stream that ends at the session's settlement boundary. */
+    suspend fun promptWithSessionEvents(
+        message: Message.User,
+        pendingEventLimit: Int? = null,
+    ): SessionPromptResult {
+        val (prompt, compaction) = startPrompt(message, pendingEventLimit)
+        return when (prompt) {
+            is PromptResult.Accepted -> SessionPromptResult.Accepted(SessionRun(prompt.run, compaction))
+            is PromptResult.Busy -> SessionPromptResult.Busy(prompt.runId)
+            PromptResult.ScopeClosed -> SessionPromptResult.ScopeClosed
+        }
+    }
 
     suspend fun steer(runId: Long, message: Message.User): Boolean = runner.steer(runId, message)
 
@@ -105,41 +120,71 @@ class AgentSession private constructor(
         summaryProvider: ModelProvider = provider,
         summaryModel: ModelId = model,
     ): CompactionResult {
-        require(summaryModel.provider.isNotBlank() && summaryModel.id.isNotBlank()) {
-            "The summary provider and model ID must be non-blank."
-        }
+        validateSummaryModel(summaryModel)
         admission.withLock {
+            val activeRunId = runner.activeRunId()
             checkWritable()
             scope.coroutineContext.ensureActive()
-            if (compacting.value || runner.snapshot().activeRun != null) return CompactionResult.Busy
+            if (compacting.value || activeRunId != null) return CompactionResult.Busy
             compacting.value = true
         }
         try {
-            return coroutineScope {
-                val operation = coroutineContext.job
-                val owner = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        if (!scope.isActive) operation.cancel()
-                    }
-                }
-                try {
-                    compactBranch(budget, summaryProvider, summaryModel)
-                } finally {
-                    owner.cancel()
-                }
+            return compactInSessionScope(budget, summaryProvider, summaryModel)
+        } finally {
+            compacting.value = false
+        }
+    }
+
+    private suspend fun startPrompt(message: Message.User, pendingEventLimit: Int?): PromptAdmission {
+        require(pendingEventLimit == null || pendingEventLimit > 0) { "pendingEventLimit must be positive" }
+        val budget = admission.withLock {
+            check(!compacting.value) { "Session compaction is in progress." }
+            // An idle runner has finished publishing any journal failure for its last run.
+            val activeRunId = runner.activeRunId()
+            checkWritable()
+            currentCoroutineContext().ensureActive()
+            if (activeRunId != null) return PromptAdmission(PromptResult.Busy(activeRunId))
+            val budget = automaticCompactionBudget ?: return PromptAdmission(startRun(message, pendingEventLimit))
+            if (!scope.isActive) return PromptAdmission(PromptResult.ScopeClosed)
+            compacting.value = true
+            budget
+        }
+        try {
+            val compaction = compactInSessionScope(budget, provider, model)
+            return admission.withLock {
+                currentCoroutineContext().ensureActive()
+                PromptAdmission(startRun(message, pendingEventLimit), compaction)
             }
         } finally {
             compacting.value = false
         }
     }
 
-    private suspend fun startPrompt(start: suspend () -> PromptResult): PromptResult = admission.withLock {
-        check(!compacting.value) { "Session compaction is in progress." }
-        checkWritable()
-        start()
+    private suspend fun startRun(message: Message.User, pendingEventLimit: Int?): PromptResult =
+        if (pendingEventLimit == null) runner.prompt(message, journal)
+        else runner.promptWithOrderedEvents(message, journal, pendingEventLimit)
+
+    private suspend fun compactInSessionScope(
+        budget: ContextBudget,
+        summaryProvider: ModelProvider,
+        summaryModel: ModelId,
+    ): CompactionResult = coroutineScope {
+        val operation = coroutineContext.job
+        val owner = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!scope.isActive) operation.cancel()
+            }
+        }
+        try {
+            compactBranch(budget, summaryProvider, summaryModel)
+        } finally {
+            withContext(NonCancellable) { owner.cancelAndJoin() }
+        }
     }
+
+    private data class PromptAdmission(val result: PromptResult, val compaction: CompactionResult? = null)
 
     private suspend fun compactBranch(
         budget: ContextBudget,
@@ -152,6 +197,8 @@ class AgentSession private constructor(
         }
         val cut = plan.cut ?: return CompactionResult.Skipped(plan)
         val request = summaryRequest(summaryModel, cut.messagesToSummarize)
+        currentCoroutineContext().ensureActive()
+        scope.coroutineContext.ensureActive()
         val reply = try {
             summaryProvider.stream(request).filterIsInstance<ModelEvent.Finished>().firstOrNull()?.message
                 ?: return CompactionResult.Failed(ModelFailure.MissingTerminal)
@@ -238,6 +285,26 @@ class AgentSession private constructor(
             model: ModelId,
             tools: ToolRegistry = ToolRegistry(),
             clock: () -> Long = { Clock.System.now().toEpochMilliseconds() },
-        ): AgentSession = AgentSession(scope, log, log.snapshot(), provider, model, tools, clock)
+        ): AgentSession = attach(scope, log, provider, model, tools, automaticCompactionBudget = null, clock = clock)
+
+        /** Enables one automatic compaction check per new prompt when a budget is supplied. */
+        suspend fun attach(
+            scope: CoroutineScope,
+            log: SessionLog,
+            provider: ModelProvider,
+            model: ModelId,
+            tools: ToolRegistry = ToolRegistry(),
+            automaticCompactionBudget: ContextBudget?,
+            clock: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+        ): AgentSession {
+            if (automaticCompactionBudget != null) validateSummaryModel(model)
+            return AgentSession(scope, log, log.snapshot(), provider, model, tools, automaticCompactionBudget, clock)
+        }
+
+        private fun validateSummaryModel(model: ModelId) {
+            require(model.provider.isNotBlank() && model.id.isNotBlank()) {
+                "The summary provider and model ID must be non-blank."
+            }
+        }
     }
 }

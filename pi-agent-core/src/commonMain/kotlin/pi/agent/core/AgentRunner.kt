@@ -115,6 +115,9 @@ class AgentRunner(
         return run.handle.awaitResult()
     }
 
+    /** Reads the current run ID without copying the transcript or active progress. */
+    suspend fun activeRunId(): Long? = mutex.withLock { activeRun?.id }
+
     suspend fun snapshot(): AgentState = mutex.withLock {
         AgentState(transcript.toList(), activeRun?.snapshot(), lastRun)
     }
