@@ -24,6 +24,8 @@ application {
 dependencies {
     implementation(projects.piAgentCore)
     implementation(projects.piProviderHttp)
+    implementation(projects.piRuntime)
+    implementation(projects.piSession)
     implementation(projects.piTools)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)

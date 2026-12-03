@@ -22,6 +22,8 @@ sealed interface SessionOpenResult {
     data class Corrupt(val line: Long, val reason: String, val validPrefix: SessionSnapshot?) : SessionOpenResult
 
     data class UnsupportedVersion(val schemaVersion: Int) : SessionOpenResult
+
+    data object WorkspaceMismatch : SessionOpenResult
 }
 
 /** An open writer and its last known persisted state. Open again after a disk conflict or uncertain write. */
@@ -31,6 +33,8 @@ class SessionLog private constructor(
     private var persistedBytes: Long,
 ) {
     private val mutex = Mutex()
+
+    val header: SessionRecord.Header get() = state.header
 
     suspend fun snapshot(): SessionSnapshot = mutex.withLock { state.snapshot() }
 
@@ -130,14 +134,22 @@ class SessionLog private constructor(
             }
         }
 
-        suspend fun open(storage: SessionStorage): SessionOpenResult {
+        suspend fun open(storage: SessionStorage): SessionOpenResult = open(storage, expectedWorkspaceId = null)
+
+        /** Checks the workspace identity under the file lock, before repairing an incomplete tail. */
+        suspend fun open(storage: SessionStorage, expectedWorkspaceId: String?): SessionOpenResult {
             val caller = currentCoroutineContext()
             return storage.withExclusiveFile(create = false) { file ->
-                recover(storage, file, SessionLineReader(file) { caller.ensureActive() })
+                recover(storage, file, SessionLineReader(file) { caller.ensureActive() }, expectedWorkspaceId)
             }
         }
 
-        private fun recover(storage: SessionStorage, file: SessionFile, lines: SessionLineReader): SessionOpenResult {
+        private fun recover(
+            storage: SessionStorage,
+            file: SessionFile,
+            lines: SessionLineReader,
+            expectedWorkspaceId: String?,
+        ): SessionOpenResult {
             var recovered: SessionState? = null
             try {
                 val first = lines.nextLine()
@@ -155,6 +167,9 @@ class SessionLog private constructor(
                 }
                 val header = Json.decodeFromJsonElement<SessionRecord>(envelope) as SessionRecord.Header
                 headerProblem(header)?.let { return SessionOpenResult.Corrupt(1, it, null) }
+                if (expectedWorkspaceId != null && header.workspaceId != expectedWorkspaceId) {
+                    return SessionOpenResult.WorkspaceMismatch
+                }
                 recovered = SessionState(header)
                 while (true) {
                     val line = lines.nextLine() ?: break

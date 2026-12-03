@@ -10,7 +10,7 @@ trigger: always_on
 
 - 在 `commonMain` 定义模型契约、Agent 循环、会话投影和公共生命周期接口。JVM 进程、平台文件与 HTTP 引擎由宿主或平台 source set 提供。
 - 通过构造参数提供 provider、存储、工具及宿主策略。CLI 和后续界面从同一运行时读取状态，界面 ViewModel 负责映射显示状态。
-- JVM CLI 使用 Gradle Application 插件。参数、环境变量、进程关闭、JSONL 投影和 UTF-8 标准流处理位于 `pi-cli/src/main`，核心运行和端点协议分别复用 `:pi-agent-core` 与 `:pi-provider-http`。
+- JVM CLI 使用 Gradle Application 插件。参数、环境变量、会话路径、进程关闭、JSONL 投影和 UTF-8 标准流处理位于 `pi-cli/src/main`。内存运行使用 `:pi-agent-core`，持久会话使用 `:pi-runtime` 与 `:pi-session`，端点协议共用 `:pi-provider-http`。
 - 复用 Gradle 版本目录中的 Kotlin、协程、序列化和测试依赖。JVM 库和 CLI 从同一版本目录读取字节码目标，目前为 Java 11。新增模块、依赖和入口随对应阶段引入。 [架构蓝图](designs/kmp-pi-architecture.md)
 
 ## 状态与数据
@@ -19,6 +19,7 @@ trigger: always_on
 - 结构化协程管理运行、工具和取消。单一协调器更新同一会话状态，宿主读取只读快照和事件。
 - 将序列化和协议映射放在接口边界，保持消息、会话存储和 provider 请求的职责清晰。版本化会话结构沿用对应阶段约定。
 - 会话日志以预期序号和活跃 leaf 校验变更，文件同步成功后发布状态。公共层负责解析与分支投影，平台存储在同一文件锁内执行追加和截尾。 [阶段 3 会话日志](specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
+- CLI 使用规范工作区路径作为会话的 `workspaceId`。恢复时在日志锁内校验工作区，再处理半写尾行。JSONL 会话头使用日志的 ID 与创建时间，恢复诊断与新运行的工具事件分别由宿主和内核生成。 [JVM CLI 持久会话](specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - 已接纳的工具批次在执行前持久化意图，结果通过意图条目 ID 和 `toolCallId` 关联。运行内核在状态锁外等待日志提交，提交失败时终止运行。恢复投影读取活跃分支，生成模型消息及未确认调用清单。 [会话运行时](specs/kmp-pi/03-sessions-context-rpc.md#会话运行时)
 - HTTP provider 将响应和传输异常映射为脱敏的 `ModelFailure`。凭据与超时由宿主配置，取消沿收集协程传播。
 - 大集合处理保持线性，避免循环内重复解析或格式化。
@@ -26,5 +27,5 @@ trigger: always_on
 ## 验证与记录
 
 - 公共逻辑以 `commonTest` 的脚本化 provider 和合成数据验证。平台能力用临时工作区或本地测试服务覆盖。会话恢复用临时日志与强制终止的 JVM 子进程验证。
-- CLI 的标准流、JSONL 分帧、慢管道和退出码用发行包子进程验收，协程取消用本地流服务验证资源收尾。
+- CLI 的标准流、JSONL 分帧、慢管道、退出码和跨进程恢复用发行包子进程验收，协程取消用本地流服务验证资源收尾。
 - 交付时更新受影响的设计和阶段文档，记录实际运行的命令和结果，并更新 CHANGELOG。 [工程规范](../AGENTS.MD)

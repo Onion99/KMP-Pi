@@ -16,6 +16,7 @@ internal sealed interface CliCommand {
         val endpoint: Url,
         val model: OpenAiChatModel,
         val toolNames: Set<String>?,
+        val session: SessionOption?,
         val allowWrite: Boolean,
         val allowShell: Boolean,
     ) : CliCommand
@@ -23,12 +24,16 @@ internal sealed interface CliCommand {
 
 internal enum class OutputMode { PRINT, JSON }
 
-internal class UsageError(message: String) : IllegalArgumentException(message)
+internal data class SessionOption(val path: String, val create: Boolean)
+
+internal class UsageError(override val message: String) : IllegalArgumentException(message)
 
 private const val DEFAULT_PROVIDER = "openai"
 private const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
-private val valueOptions = setOf("--mode", "--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--tools")
+private val valueOptions = setOf(
+    "--mode", "--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--tools", "--new-session", "--session",
+)
 private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools")
 
 internal const val CLI_USAGE = "Usage: kmp-pi (-p | --mode json) --endpoint <url> --model <id> [options] <prompt>"
@@ -43,6 +48,8 @@ internal val CLI_HELP = """
       --model <id>                 Model ID at the endpoint
       --max-output-tokens <count>  Output token limit (default $DEFAULT_MAX_OUTPUT_TOKENS)
       --cwd <directory>            Workspace root (default current directory)
+      --new-session <file>         Create a session file (relative to --cwd or absolute)
+      --session <file>             Resume an existing session file for the same workspace
       --tools <name,...>           Restrict the registry to these tool names
       --no-tools                   Disable workspace tools
       --allow-write                Enable write and edit
@@ -101,6 +108,11 @@ internal fun parseCommand(args: Array<String>): CliCommand {
     val toolNames = values["--tools"]?.split(',')?.map(String::trim)?.toSet()
     if (toolNames?.contains("") == true) throw UsageError("--tools requires a comma-separated list of tool names.")
     if ("--no-tools" in flags && toolNames != null) throw UsageError("Use either --tools or --no-tools.")
+    val newSession = values["--new-session"]
+    val savedSession = values["--session"]
+    if (newSession != null && savedSession != null) throw UsageError("Use either --new-session or --session.")
+    val session = newSession?.let { SessionOption(it, create = true) }
+        ?: savedSession?.let { SessionOption(it, create = false) }
 
     return CliCommand.Prompt(
         prompt = prompt,
@@ -114,6 +126,7 @@ internal fun parseCommand(args: Array<String>): CliCommand {
             maxOutputTokens = maxOutputTokens,
         ),
         toolNames = if ("--no-tools" in flags) emptySet() else toolNames,
+        session = session,
         allowWrite = "--allow-write" in flags,
         allowShell = "--allow-shell" in flags,
     )

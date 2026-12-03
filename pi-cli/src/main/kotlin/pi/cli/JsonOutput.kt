@@ -2,18 +2,18 @@ package pi.cli
 
 import java.io.IOException
 import java.io.PrintStream
-import java.nio.file.Path
-import java.time.Instant
 import java.time.format.DateTimeFormatterBuilder
-import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import pi.agent.core.AgentRun
 import pi.agent.core.RunStopReason
 import pi.ai.ModelId
+import pi.ai.ToolFailure
 
 internal class StdoutFailure : IOException("Could not write to stdout.")
 
@@ -22,12 +22,12 @@ internal class JsonOutput(private val stdout: PrintStream) {
     private val writerFinished = CompletableDeferred<Unit>()
     private var started = false
 
-    fun start(cwd: Path, model: ModelId, run: AgentRun) {
+    fun start(session: CliSession, model: ModelId, run: AgentRun) {
         val header = jsonRecord("session") {
             put("version", 3)
-            put("id", UUID.randomUUID().toString())
-            put("timestamp", sessionTimestamp.format(Instant.now()))
-            put("cwd", cwd.toString())
+            put("id", session.id)
+            put("timestamp", sessionTimestamp.format(session.createdAt))
+            put("cwd", session.cwd.toString())
         }
         // A native pipe write can stay blocked after coroutine cancellation. Keep the
         // writer out of the runtime scope so shutdown can still close the model and tools.
@@ -35,6 +35,7 @@ internal class JsonOutput(private val stdout: PrintStream) {
             try {
                 runBlocking {
                     write(header)
+                    session.recovery?.let { write(it.toJson()) }
                     val projection = JsonEventProjection(model, ::write)
                     run.events.collect(projection::emit)
                     runtimeClosed.await()
@@ -68,6 +69,20 @@ internal class JsonOutput(private val stdout: PrintStream) {
         val bytes = "$record\n".encodeToByteArray()
         stdout.write(bytes, 0, bytes.size)
         if (stdout.checkError()) throw StdoutFailure()
+    }
+}
+
+private fun SessionRecovery.toJson(): JsonObject = jsonRecord("session_recovery") {
+    put("discardedTailBytes", discardedTailBytes)
+    putJsonArray("unconfirmedToolCalls") {
+        for (call in unconfirmedCalls) {
+            addJsonObject {
+                put("assistantEntryId", call.assistantEntryId)
+                put("toolCallId", call.call.id)
+                put("toolName", call.call.name)
+                put("outcome", ToolFailure.Kind.OUTCOME_UNKNOWN.name)
+            }
+        }
     }
 }
 

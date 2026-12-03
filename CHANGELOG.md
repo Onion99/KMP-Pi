@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-03] - 阶段 3 · JVM CLI 持久会话
+
+- [新增] `:pi-cli` 在 print 和 JSONL 模式支持 `--new-session` 创建会话及 `--session` 恢复活跃分支。`AgentSession` 回灌已确认结果和结果未知的历史调用，JSONL 沿用会话 ID 与创建时间，并用 `session_recovery` 报告恢复结果。
+- [修复] `SessionLog.open` 支持在文件锁内校验工作区标识，在处理半写尾行前拒绝工作区不符的日志。CLI 在运行中写入失败时完成流式收尾，并以退出码 `1` 报告故障。
+- [新增] `SessionModeTest` 的 5 项发行包测试覆盖跨进程续跑、强制终止、工具结果恢复、工作区绑定和写入失败。Corretto 17 与 JBR 11 各通过 139 项 JVM 测试，离线干净构建和两套 JDK 的 `kmp-pi.bat` 创建与续跑均通过。
+- [文档] 同步工程入口、README、架构、编码规范、阶段 2–3 契约与阶段 6 兼容矩阵。 [第 010 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-010-轮验收)
+
 ## [2026-12-03] - 阶段 3 · AgentSession 持久运行与恢复审查
 
 - [新增] 注册 `:pi-runtime` 的公共 `AgentSession`，从已打开的 `SessionLog` 挂接会话。每次模型请求投影活跃分支，保留已知结果并报告未确认调用。

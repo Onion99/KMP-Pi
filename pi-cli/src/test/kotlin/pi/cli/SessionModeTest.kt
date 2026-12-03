@@ -1,0 +1,282 @@
+package pi.cli
+
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption.APPEND
+import java.nio.file.StandardOpenOption.WRITE
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
+import pi.ai.ContentBlock
+import pi.ai.Message
+import pi.ai.StopReason
+import pi.session.JvmSessionStorage
+import pi.session.SessionLog
+import pi.session.SessionOpenResult
+import pi.session.SessionRecord.Kind
+import pi.session.SessionSnapshot
+
+class SessionModeTest {
+    @Test
+    fun continuesAPrintSessionInANewJsonProcessWithTheSameHeaderAndToolHistory() = withTempDirectory { workspace ->
+        val file = workspace.resolve("session 笔记.jsonl")
+        Files.writeString(workspace.resolve("note.txt"), "持久结果🙂")
+        ChatFixture { index, exchange ->
+            when (index) {
+                0 -> exchange.respondSse(toolCall("read-1", "read", """{"path":"note.txt"}"""), finish("tool_calls"))
+                1 -> exchange.respondSse(delta("第一轮"), finish())
+                2 -> exchange.respondSse(delta("继续"), finish())
+                else -> exchange.sendResponseHeaders(500, -1)
+            }
+        }.use { fixture ->
+            val base = sessionArgs(workspace, fixture)
+            val first = runCliProcess("-p", *base, "--new-session", file.fileName.toString(), "读取项目文件")
+            assertEquals(ProcessResult(0, "第一轮\n", ""), first)
+            val before = readSnapshot(file)
+            UUID.fromString(before.header.sessionId)
+            assertEquals(listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE), before.entries.map { it.kind })
+            assertEquals(before.entries[1].id, before.entries[2].intentId)
+            Files.delete(workspace.resolve("note.txt"))
+
+            val next = runCliProcess("--mode", "json", *base, "--session", file.toString(), "接着回答")
+            assertEquals(0, next.code, next.stderr)
+            assertEquals("", next.stderr)
+            val records = next.jsonRecords()
+            val header = records.first()
+            assertEquals("session", header.string("type"))
+            assertEquals(3L, header.getValue("version").jsonPrimitive.long)
+            assertEquals(before.header.sessionId, header.string("id"))
+            assertEquals(Instant.ofEpochMilli(before.header.createdAtMs), Instant.parse(header.string("timestamp")))
+            assertEquals(workspace.toRealPath().toString(), header.string("cwd"))
+            assertEquals("agent_start", records[1].string("type"))
+            assertEquals(listOf("user", "assistant"), records.first { it.string("type") == "agent_end" }
+                .getValue("messages").jsonArray.map { it.jsonObject.string("role") })
+            assertEquals("agent_settled", records.last().string("type"))
+
+            assertEquals(3, fixture.requests.size)
+            val replay = fixture.requests.last().body.messages()
+            assertEquals(listOf("user", "assistant", "tool", "assistant", "user"), replay.map { it.string("role") })
+            assertEquals("读取项目文件", replay[0].string("content"))
+            assertEquals("read-1", replay[2].string("tool_call_id"))
+            assertEquals("持久结果🙂", replay[2].string("content"))
+            assertEquals("第一轮", replay[3].string("content"))
+            assertEquals("接着回答", replay[4].string("content"))
+            val after = readSnapshot(file)
+            assertEquals(before.header, after.header)
+            assertEquals(before.entries, after.entries.dropLast(2))
+            assertEquals(listOf(Message.User("接着回答"), answer("继续")), after.entries.takeLast(2).map { it.payload })
+        }
+    }
+
+    @Test
+    fun resumesTheSyncedPromptAfterTheCliProcessIsForciblyTerminated() = withTempDirectory { workspace ->
+        val file = workspace.resolve("session.jsonl")
+        val streaming = CountDownLatch(1)
+        val stopFixture = CountDownLatch(1)
+        ChatFixture { index, exchange ->
+            if (index == 0) {
+                exchange.beginSse()
+                exchange.responseBody.use { output ->
+                    output.write("data: ${delta("partial draft")}\n\n".encodeToByteArray())
+                    output.flush()
+                    streaming.countDown()
+                    stopFixture.await(20, SECONDS)
+                }
+            } else {
+                exchange.respondSse(delta("continued"), finish())
+            }
+        }.use { fixture ->
+            val base = sessionArgs(workspace, fixture)
+            val process = cliProcessBuilder("-p", *base, "--new-session", file.toString(), "Commit this prompt")
+                .redirectOutput(workspace.resolve("first.stdout").toFile())
+                .redirectError(workspace.resolve("first.stderr").toFile())
+                .start()
+            try {
+                assertTrue(streaming.await(15, SECONDS), "The CLI did not start the SSE request")
+                assertTrue(process.isAlive)
+                process.destroyForcibly()
+                assertTrue(process.waitFor(5, SECONDS))
+            } finally {
+                if (process.isAlive) {
+                    process.destroyForcibly()
+                    check(process.waitFor(5, SECONDS)) { "The interrupted CLI did not exit" }
+                }
+                stopFixture.countDown()
+            }
+            val retained = readSnapshot(file)
+            assertEquals(Message.User("Commit this prompt"), retained.entries.single().payload)
+            val resumed = runCliProcess("-p", *base, "--session", file.toString(), "Continue after interruption")
+            assertEquals(ProcessResult(0, "continued\n", ""), resumed)
+            val recoveredRequest = fixture.requests.last().body.messages()
+            assertEquals(listOf("user", "user"), recoveredRequest.map { it.string("role") })
+            assertEquals(listOf("Commit this prompt", "Continue after interruption"), recoveredRequest.map { it.string("content") })
+            val after = readSnapshot(file)
+            assertEquals(retained.header, after.header)
+            assertEquals(retained.entries, after.entries.dropLast(2))
+            assertEquals(answer("continued"), after.entries.last().payload)
+        }
+    }
+
+    @Test
+    fun reportsAnUnconfirmedCallAndRepairsTheTailWithoutRepeatingTheTool() = withTempDirectory { workspace ->
+        val file = workspace.resolve("session.jsonl")
+        val tail = """{"type":"entry","payload":"半""".encodeToByteArray()
+        val previousEntries = runBlocking {
+            val log = SessionLog.create(JvmSessionStorage(file), UUID.randomUUID().toString(), workspace.toRealPath().toString(), 123)
+            val oldRoot = log.append(log.snapshot().position, "inactive-user", 124, Message.User("inactive branch"))
+            val empty = log.setLeaf(oldRoot, null)
+            val user = log.append(empty, "active-user", 125, Message.User("active branch"))
+            val calls = listOf(
+                ContentBlock.ToolCall("confirmed", "read", buildJsonObject { put("path", "read.txt") }),
+                ContentBlock.ToolCall("interrupted", "write", buildJsonObject {
+                    put("path", "should-not-exist.txt")
+                    put("content", "fixture side effect")
+                }),
+            )
+            val intent = log.appendToolIntent(user, "intent", 126, Message.Assistant(calls, StopReason.ToolUse))
+            val confirmed = Message.ToolResult("confirmed", "read", listOf(ContentBlock.Text("recorded result")))
+            log.appendToolResult(intent, "result", 127, "intent", confirmed)
+            log.snapshot().entries
+        }
+        Files.write(file, tail, APPEND)
+
+        ChatFixture { _, exchange -> exchange.respondSse(delta("已恢复"), finish()) }.use { fixture ->
+            val base = sessionArgs(workspace, fixture)
+            val result = runCliProcess("--mode", "json", *base, "--session", file.fileName.toString(), "恢复")
+            assertEquals(0, result.code, result.stderr)
+            assertEquals("", result.stderr)
+            val records = result.jsonRecords()
+            assertEquals(listOf("session", "session_recovery", "agent_start"), records.take(3).map { it.string("type") })
+            val recovery = records[1]
+            assertEquals(tail.size.toLong(), recovery.getValue("discardedTailBytes").jsonPrimitive.long)
+            val unknown = recovery.getValue("unconfirmedToolCalls").jsonArray.single().jsonObject
+            assertEquals(setOf("assistantEntryId", "toolCallId", "toolName", "outcome"), unknown.keys)
+            assertEquals("intent", unknown.string("assistantEntryId"))
+            assertEquals("interrupted", unknown.string("toolCallId"))
+            assertEquals("write", unknown.string("toolName"))
+            assertEquals("OUTCOME_UNKNOWN", unknown.string("outcome"))
+            assertFalse(records.any { it.string("type").startsWith("tool_execution_") })
+            val request = fixture.requests.single().body
+            assertEquals(listOf("read", "ls", "find", "grep"), request.getValue("tools").jsonArray.map {
+                it.jsonObject.getValue("function").jsonObject.string("name")
+            })
+            val messages = request.messages()
+            assertEquals(listOf("user", "assistant", "tool", "tool", "user"), messages.map { it.string("role") })
+            assertEquals("active branch", messages.first().string("content"))
+            assertEquals(listOf("confirmed", "interrupted"), messages.subList(2, 4).map { it.string("tool_call_id") })
+            assertEquals("recorded result", messages[2].string("content"))
+            assertEquals("No tool result was recorded. The outcome is unknown.", messages[3].string("content"))
+            assertEquals("恢复", messages.last().string("content"))
+            assertEquals("agent_settled", records.last().string("type"))
+
+            val saved = readSnapshot(file)
+            assertEquals(previousEntries, saved.entries.dropLast(2))
+            assertEquals(listOf(Message.User("恢复"), answer("已恢复")), saved.entries.takeLast(2).map { it.payload })
+            val print = runCliProcess("-p", *base, "--session", file.fileName.toString(), "--allow-write", "再继续")
+            assertEquals(ProcessResult(
+                0,
+                "已恢复\n",
+                "kmp-pi: The resumed session has 1 unconfirmed tool call(s) (OUTCOME_UNKNOWN).\n",
+            ), print)
+            assertTrue(fixture.requests.last().body.getValue("tools").jsonArray.any {
+                it.jsonObject.getValue("function").jsonObject.string("name") == "write"
+            })
+            assertFalse(Files.exists(workspace.resolve("should-not-exist.txt")))
+        }
+    }
+
+    @Test
+    fun rejectsInvalidSessionSelectionBeforeSendingAnyRequestOrModifyingTheLog() = withTempDirectory { workspace ->
+        val file = workspace.resolve("session.jsonl")
+        runBlocking {
+            SessionLog.create(JvmSessionStorage(file), "foreign-session", workspace.toRealPath().toString(), 1)
+        }
+        Files.writeString(file, """{"partial":""", APPEND)
+        val original = Files.readAllBytes(file)
+        val corrupt = Files.writeString(workspace.resolve("corrupt.jsonl"), "null\n")
+        val future = Files.writeString(workspace.resolve("future.jsonl"), """{"type":"header","schemaVersion":2}""" + '\n')
+        val otherWorkspace = Files.createDirectory(workspace.resolve("other"))
+        ChatFixture { _, exchange -> exchange.sendResponseHeaders(500, -1) }.use { fixture ->
+            val base = sessionArgs(workspace, fixture)
+            val invalid = listOf(
+                listOf("--new-session", file.toString(), "--session", file.toString()) to "Use either --new-session or --session.",
+                listOf("--new-session", file.toString()) to "The --new-session file already exists.",
+                listOf("--session", "missing.jsonl") to "--session requires an existing regular file.",
+                listOf("--session", corrupt.toString()) to "The session file is corrupt at line 1. The first record must be a session header.",
+                listOf("--session", future.toString()) to "Unsupported session schema 2.",
+            )
+            for ((options, diagnostic) in invalid) {
+                val result = runCliProcess("--mode", "json", *base, *options.toTypedArray(), "Send")
+                assertEquals(2, result.code, result.stderr)
+                assertEquals("", result.stdout)
+                assertTrue(result.stderr.startsWith("kmp-pi: $diagnostic\n"), result.stderr)
+            }
+            val mismatch = runCliProcess("--mode", "json", *sessionArgs(otherWorkspace, fixture), "--session", file.toString(), "Send")
+            assertEquals(2, mismatch.code, mismatch.stderr)
+            assertEquals("", mismatch.stdout)
+            assertTrue(mismatch.stderr.startsWith("kmp-pi: The session file belongs to a different workspace.\n"))
+            assertTrue(fixture.requests.isEmpty())
+            assertContentEquals(original, Files.readAllBytes(file))
+            assertFalse(Files.exists(workspace.resolve("missing.jsonl")))
+            assertFalse(Files.exists(workspace.resolve("missing.jsonl.lock")))
+            assertEquals("null\n", Files.readString(corrupt))
+        }
+    }
+
+    @Test
+    fun reportsAPersistenceFailureAfterDrainingTheJsonStream() = withTempDirectory { workspace ->
+        val file = workspace.resolve("session.jsonl")
+        runBlocking {
+            SessionLog.create(JvmSessionStorage(file), "locked-session", workspace.toRealPath().toString(), 1)
+        }
+        FileChannel.open(workspace.resolve("session.jsonl.lock"), WRITE).use { channel ->
+            // The request follows the user commit. Hold the lock across the ensuing assistant commit.
+            ChatFixture { _, exchange ->
+                channel.lock()
+                exchange.respondSse(delta("uncommitted"), finish())
+            }.use { fixture ->
+                val outcome = runCliProcess("--mode", "json", *sessionArgs(workspace, fixture), "--session", file.toString(), "Send")
+                assertEquals(1, outcome.code, outcome.stderr)
+                assertEquals("kmp-pi: Could not persist the session. Reopen it with --session.\n", outcome.stderr)
+                assertEquals(listOf("agent_end", "agent_settled"), outcome.jsonRecords().takeLast(2).map { it.string("type") })
+                assertEquals(1, fixture.requests.size)
+            }
+        }
+        val retained = readSnapshot(file)
+        assertEquals(Message.User("Send"), retained.entries.single().payload)
+    }
+}
+
+private fun sessionArgs(workspace: Path, fixture: ChatFixture): Array<String> = arrayOf(
+    "--cwd", workspace.toString(), "--endpoint", fixture.endpoint, "--model", "fixture-model",
+)
+
+private fun readSnapshot(path: Path): SessionSnapshot = runBlocking {
+    val opened = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path)))
+    assertEquals(0L, opened.discardedTailBytes)
+    opened.log.snapshot()
+}
+
+private fun answer(text: String): Message.Assistant = Message.Assistant(listOf(ContentBlock.Text(text)), StopReason.Stop)
+
+private fun ProcessResult.jsonRecords(): List<JsonObject> {
+    assertTrue(stdout.endsWith('\n'))
+    return stdout.dropLast(1).split('\n').map { Json.parseToJsonElement(it).jsonObject }
+}

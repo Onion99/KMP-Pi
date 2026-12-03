@@ -23,6 +23,9 @@ import pi.agent.core.ToolRegistry
 import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.provider.http.OpenAiChatCompletionsProvider
+import pi.runtime.AgentSession
+import pi.session.SessionLogException
+import pi.session.SessionLogException.Code
 import pi.tools.JvmWorkspace
 
 fun main(args: Array<String>) {
@@ -49,6 +52,7 @@ fun main(args: Array<String>) {
 
     // A blocked pipe must not hold up the shutdown hook after the run has settled.
     val stderr = System.err.writer(Charsets.UTF_8).buffered()
+    result.notices.forEach { stderr.appendLine("kmp-pi: $it") }
     result.diagnostic?.let { stderr.appendLine("kmp-pi: $it") }
     val exitCode = if (result.text.isNotEmpty() && !writeText(result.text)) {
         stderr.appendLine("kmp-pi: Could not write to stdout.")
@@ -74,7 +78,12 @@ private fun writeText(text: List<String>): Boolean {
     return !System.out.checkError()
 }
 
-internal data class CliResult(val exitCode: Int, val text: List<String> = emptyList(), val diagnostic: String? = null)
+internal data class CliResult(
+    val exitCode: Int,
+    val text: List<String> = emptyList(),
+    val diagnostic: String? = null,
+    val notices: List<String> = emptyList(),
+)
 
 internal suspend fun runCli(
     args: Array<String>,
@@ -85,20 +94,28 @@ internal suspend fun runCli(
         CliCommand.Help -> CliResult(0, listOf(CLI_HELP))
         is CliCommand.Prompt -> {
             val output = jsonOutput.takeIf { command.mode == OutputMode.JSON }
-            val result = runPrompt(command, command.workspace(), apiKey, output)
-            if (output == null) {
-                printResult(result)
-            } else {
-                output.await()
-                jsonResult(result)
-            }
+            val workspace = command.workspace()
+            val tools = command.toolRegistry(workspace)
+            val session = openCliSession(command.session, workspace.rootPath)
+            val result = runPrompt(command, session, tools, apiKey, output)
+            output?.await()
+            result
         }
     }
 } catch (failure: UsageError) {
-    CliResult(2, diagnostic = "${failure.message}\n$CLI_USAGE")
+    usageResult(failure.message)
+} catch (failure: SessionLogException) {
+    when (failure.code) {
+        Code.ALREADY_EXISTS -> usageResult("The --new-session file already exists.")
+        Code.NOT_FOUND -> usageResult("The session file or its parent directory does not exist.")
+        Code.CONFLICT -> CliResult(1, diagnostic = "The session file is in use. Try opening it again.")
+        Code.INVALID_RECORD, Code.IO -> CliResult(1, diagnostic = "Could not open or create the session file.")
+    }
 } catch (failure: StdoutFailure) {
     CliResult(1, diagnostic = failure.message)
 }
+
+private fun usageResult(message: String): CliResult = CliResult(2, diagnostic = "$message\n$CLI_USAGE")
 
 private fun CliCommand.Prompt.workspace(): JvmWorkspace = try {
     JvmWorkspace(Path.of(cwd), allowWrite = allowWrite, allowShell = allowShell)
@@ -122,11 +139,11 @@ private fun CliCommand.Prompt.toolRegistry(workspace: JvmWorkspace): ToolRegistr
 
 private suspend fun runPrompt(
     command: CliCommand.Prompt,
-    workspace: JvmWorkspace,
+    session: CliSession,
+    tools: ToolRegistry,
     apiKey: String?,
     output: JsonOutput?,
-): RunResult {
-    val tools = command.toolRegistry(workspace)
+): CliResult {
     val client = HttpClient(CIO) {
         followRedirects = false
         install(HttpTimeout) {
@@ -137,22 +154,31 @@ private suspend fun runPrompt(
     return try {
         coroutineScope {
             val provider = OpenAiChatCompletionsProvider(client, command.endpoint, command.model, apiKey)
-            val runner = AgentRunner(this, provider, command.model.id, tools)
-            val prompt = if (output == null) {
-                runner.prompt(command.prompt)
+            val persistent = session.log?.let { AgentSession.attach(this, it, provider, command.model.id, tools) }
+            val message = Message.User(command.prompt)
+            val prompt = if (persistent == null) {
+                val runner = AgentRunner(this, provider, command.model.id, tools)
+                if (output == null) runner.prompt(message) else runner.promptWithOrderedEvents(message)
             } else {
-                runner.promptWithOrderedEvents(Message.User(command.prompt))
+                if (output == null) persistent.prompt(message) else persistent.promptWithOrderedEvents(message)
             }
             check(prompt is PromptResult.Accepted) { "The CLI run could not start" }
             val outputMonitor = output?.let {
-                it.start(workspace.rootPath, command.model.id, prompt.run)
+                it.start(session, command.model.id, prompt.run)
                 launch { it.await() }
             }
-            try {
+            val result = try {
                 prompt.run.awaitResult()
             } finally {
                 outputMonitor?.cancel()
             }
+            val cliResult = when {
+                persistent?.persistenceFailure != null ->
+                    CliResult(1, diagnostic = "Could not persist the session. Reopen it with --session.")
+                output == null -> printResult(result)
+                else -> jsonResult(result)
+            }
+            if (output == null) cliResult.copy(notices = session.recovery?.notices().orEmpty()) else cliResult
         }
     } finally {
         try {

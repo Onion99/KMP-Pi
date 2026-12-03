@@ -1,10 +1,10 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志和活跃分支投影，以及 `:pi-runtime` 的可恢复 `AgentSession`。CLI 持久会话入口属于下一切片。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志和活跃分支投影、`:pi-runtime` 的可恢复 `AgentSession`，以及 JVM CLI 的会话创建与恢复。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
-宿主通过 `JvmSessionStorage(path)` 指定已存在的应用数据目录中的会话文件。`SessionLog.create` 写入 header。CLI 的会话文件选取策略随宿主接入交付。公共层定义 JSONL 记录和恢复逻辑，使用 UTF-8 和 LF 提交记录，读取时兼容 CRLF。每行的 `type` 指定记录类型。
+宿主通过 `JvmSessionStorage(path)` 指定已存在目录中的会话文件。`SessionLog.create` 写入 header，`SessionLog.header` 提供不可变的会话元数据。公共层定义 JSONL 记录和恢复逻辑，使用 UTF-8 和 LF 提交记录，读取时兼容 CRLF。每行的 `type` 指定记录类型。 [JVM CLI 会话路径](#jvm-cli-持久会话)
 
 | 记录 | 最小字段与语义 |
 | --- | --- |
@@ -17,6 +17,8 @@
 `append` 和 `setLeaf` 校验调用方传入的序号与活跃 leaf，提交后返回新的 `SessionPosition`。JVM 存储在同目录保留 `<文件名>.lock`，创建、打开、修复和追加均在该文件的独占锁下进行。宿主通过该存储维护追加式日志，写端在锁内校验文件长度，识别其他句柄的追加和半写记录。竞争或过期位置返回 `SessionLogException.Code.CONFLICT`，文件发生变化后通过 `open` 获取当前位置。文件同步成功后才发布状态。写入进入提交区后完成同步与状态发布，取消仍沿调用协程传播。若 I/O 故障使提交结果未知，重新打开文件以完整记录为准。
 
 `SessionLog.open` 按完整 LF 记录恢复。header 和完整记录均有效时，在同一锁内删除未以 LF 结束的尾行，并以 `Ready.discardedTailBytes` 报告字节数。完整行的 UTF-8、JSON 或树约束失效，或 header 缺失、半写时，返回 `Corrupt`，带行号、原因和可读取的有效前缀。未知较高 schema 返回 `UnsupportedVersion`。这两种诊断均保留原数据文件。`SessionStorage` 可注入测试或平台实现。
+
+宿主可向 `SessionLog.open(storage, expectedWorkspaceId)` 传入预期的工作区标识。恢复在文件锁内读取有效 header 后比较标识，发现不一致时返回 `WorkspaceMismatch`，并保留原始日志字节。
 
 ### 工具意图与结果
 
@@ -47,6 +49,13 @@ Schema 1 增加两种 entry kind。已有 schema 1 的日志可直接打开并�
 - 内核关闭已收到的助手回复、取消前的助手草稿和已取得的工具结果后结束运行。取消、截断或故障时合成的工具收尾消息保留在实时状态和事件中，运行时的请求历史使用日志投影补齐缺失记录。观察事件可先于写入。`RunEnded` 和 `awaitResult()` 在日志提交完成或写入失败后结束。`abortAndJoin` 同样等待写入收尾。
 - 写入失败时，内核以 `InternalError` 收尾，`persistenceFailure` 保留相应的 `SessionLogException`。后续提示通过同一异常拒绝，宿主需重新打开日志并挂接新会话，以完整记录恢复。
 
+## JVM CLI 持久会话
+
+- `--new-session <文件>` 在现有目录创建新日志，文件已存在时拒绝覆盖。`--session <文件>` 恢复同一工作区的现有常规文件。路径为绝对路径或相对于规范的 `--cwd`，恢复时校验最终路径分量。两个参数互斥，均省略时在内存中运行。持久文件使用 KMP schema 1，Pi v3 导入属于后续切片。
+- CLI 以规范的工作区路径字符串作为 `workspaceId`。每次调用显式提供 endpoint、model 和工具授权，复用已记录的消息与工具结果。恢复阶段通过 `AgentSession` 和 `SessionProjector` 读取活跃分支。只有模型在本次运行请求的新调用会进入工具执行。历史未确认调用以 `OUTCOME_UNKNOWN` 加入模型请求。 [工作区授权](02-provider-tools-cli.md#cli)
+- print 在 stderr 报告截尾字节数和结果未知的调用数量。JSONL 的首条 `session` 记录使用日志的 ID、创建时间与规范工作区路径。若有半写尾行或未确认调用，紧随其后的 `session_recovery` 携带 `discardedTailBytes` 和 `unconfirmedToolCalls`。每个调用包含 `assistantEntryId`、`toolCallId`、`toolName` 与 `outcome`，其中 `outcome` 为 `OUTCOME_UNKNOWN`。当只有截尾时，调用数组为空。恢复记录属于 KMP 扩展。实时工具事件与 `agent_end.messages` 对应本次运行。 [JSONL 事件契约](02-provider-tools-cli.md#jsonl-事件契约)
+- 参数冲突、指定的文件缺失、目标已存在、工作区不符、已结束的坏记录或未来 schema 返回 `2`，诊断写 stderr。文件锁冲突和存储 I/O 错误返回 `1`。运行中写入失败时，JSONL 完成本次收尾，随后进程以 `1` 退出并提示重新打开日志。Ctrl+C 沿用 CLI 的协程取消和标准流清理，持久运行同时等待内核的日志提交收尾。 [CLI 退出码](02-provider-tools-cli.md#cli)
+
 ## 上下文构建与压缩
 
 `SessionLog.snapshot` 沿活跃 leaf 的父链提供从根到叶的 `activeBranch`。`SessionProjector.project(snapshot)` 从该路径返回只读 `SessionProjection.messages` 供模型请求使用，以及 `unconfirmedToolCalls` 供宿主定位。投影保留匹配的落盘结果及其顺序，延后批次中的 system 消息，直到工具结果全部齐备。
@@ -54,11 +63,11 @@ Schema 1 增加两种 entry kind。已有 schema 1 的日志可直接打开并�
 - 遇到下一个用户消息、assistant 消息或分支末尾时，按调用的声明顺序为缺失结果生成 `OUTCOME_UNKNOWN` 工具错误，并以 `UnconfirmedToolCall(assistantEntryId, call)` 标识对应调用。合成结果只存在于投影中。
 - 早期 `message` 记录按批次匹配调用 ID 与工具名。模型历史取同一 ID 的首个有效调用及首个匹配结果。孤立、重复结果和 `Aborted`、`Error` 回复仍可从原始快照查看。`Length` 回复缺失的结果投影为 `TRUNCATED_ARGUMENTS`。
 
-后续切片将扩展运行时和压缩能力。
+后续切片将先交付上下文预算和压缩切点，再接入摘要写入与会话级编排。
 
-1. 将 `AgentSession` 接入 CLI 的创建、恢复和取消入口，再加入会话级重试与压缩编排。切换、分支和重新生成按历史位置提交新分支。核心 `RunEnded` 映射为 `agent_end`，会话完成收尾后发出一次 `agent_settled`。沿用阶段 2 的 JSONL 字段，由会话运行时判断重试意图和稳定态。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
-2. 由 `ContextBudget` 根据模型窗口、输出预留和有效工具 schema 衡量上下文。优先使用 provider 计量，缺失时使用保守估计。临近上限时整理已闭合的旧消息。
-3. `ContextCompactor` 选取完整 turn 的切口，写入摘要、`firstKeptEntryId`、压缩前 token 计数和摘要模型来源。后续投影使用摘要与原路径上保留的尾部，审计历史可从完整树浏览。取消或压缩失败时沿用既有 leaf 并给出可恢复状态。
+1. 由 `ContextBudget` 根据模型窗口、输出预留和有效工具 schema 衡量上下文。优先使用 provider 计量，缺失时使用保守估计。临近上限时整理已闭合的旧消息。
+2. `ContextCompactor` 选取完整 turn 的切口，写入摘要、`firstKeptEntryId`、压缩前 token 计数和摘要模型来源。后续投影使用摘要与原路径上保留的尾部，审计历史可从完整树浏览。取消或压缩失败时沿用既有 leaf 并给出可恢复状态。
+3. 加入会话级重试与压缩编排。切换、分支和重新生成按历史位置提交新分支。核心 `RunEnded` 映射为 `agent_end`，会话完成收尾后发出一次 `agent_settled`。沿用阶段 2 的 JSONL 字段，由会话运行时判断重试意图和稳定态。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 
 ## RPC 子集
 
@@ -73,6 +82,26 @@ Schema 1 增加两种 entry kind。已有 schema 1 的日志可直接打开并�
 stdin 关闭触发关闭流程。接收端用完整 LF 记录分帧并支持 CRLF，输出端保留反压。客户端以请求 ID 关联响应，以 `agent_settled` 判断模型、队列和压缩工作均已收尾。
 
 ## 验收
+
+### 第 010 轮验收
+
+运行 `20261203-145922-codex` 第 `010` 轮读取固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `cli/args.ts`、`main.ts`、`session-manager.ts`、`print-mode.ts`、`session-format.md`、`json.md` 和 `print-mode-session-start-events.test.ts`。核对按路径选择既有会话、首条 JSONL 会话头及后续事件顺序。KMP 使用显式路径创建或续跑，并在恢复前校验工作区。
+
+Windows 11 与 Gradle 8.11.1 上，Corretto 17.0.11 完成离线干净构建并列出七个模块。Corretto 17.0.11 和 JBR 11.0.16 各通过 139 项 JVM 测试，失败、错误和跳过均为 0。七个项目 JAR 的字节码均为 Java 11。
+
+```powershell
+$piBuildJdk = Join-Path $env:USERPROFILE '.jdks\corretto-17.0.11'
+.\gradlew.bat --offline :pi-cli:compileKotlin "-Dorg.gradle.java.home=$piBuildJdk"
+.\gradlew.bat --offline :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test --tests 'pi.cli.SessionModeTest' "-Dorg.gradle.java.home=$piBuildJdk"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=$piBuildJdk"
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- `:pi-cli` 通过 22 项测试，其中 5 项持久会话用例使用发行包子进程与本地 SSE。覆盖 print 创建并由 JSONL 进程续跑、跨进程复用会话头和已确认工具结果、强制终止后的提示恢复、半写尾行修复和活跃分支的 `OUTCOME_UNKNOWN` 反馈、工作区绑定、无效日志，以及写入故障后的 JSONL 收尾和退出码。
+- 同一 `kmp-pi.bat` 发行包分别用 Corretto 17 和 JBR 11 新建并恢复会话。两次运行的 JSONL 会话头一致，UTF-8 回答、历史内容及收尾事件符合预期。
+- `:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session` 和 `:pi-runtime` 分别通过 3、22、19、48、18、7 项 JVM 测试。阶段 2 真实端点 smoke test 等待可用 URL、模型和所需凭据。
+- 核验 138 条本地 Markdown 链接，其中 52 条带锚点，并检查 7 个改动的 Kotlin 与 Gradle Kotlin DSL 文件的格式。
 
 ### 第 009 轮验收
 

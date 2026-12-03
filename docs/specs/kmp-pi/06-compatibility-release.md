@@ -10,6 +10,7 @@
 | 工具 | `packages/coding-agent/src/core/tools/` | 读写和编辑语义、冲突或截断结果、同一平台 shell 的退出与资源回收。 |
 | 会话 | `packages/coding-agent/docs/session-format.md` | 支持的 JSONL v3 导入、分支选择、工具关联、压缩与旧文件保护。 |
 | 会话运行时 | `packages/coding-agent/test/suite/regressions/1717-2113-agent-session-event-settlement.test.ts` | 验证工具调用前的意图提交、下一轮请求前的结果提交，以及强制终止后从日志继续提交。 [本地运行时验收](03-sessions-context-rpc.md#第-009-轮验收) |
+| JVM CLI 恢复 | `packages/coding-agent/src/modes/print-mode.ts`、`packages/coding-agent/docs/json.md` | 续跑沿用会话头，当前事件对应新提示。KMP 的 `session_recovery` 扩展报告半写尾行和结果未知的调用。 [CLI 恢复验收](03-sessions-context-rpc.md#第-010-轮验收) |
 | 协议 | `packages/coding-agent/docs/json.md`、`rpc-commands.md` | 合成输入验证字段、类型、应答关联、错误、终止、LF/CRLF 和 Unicode。 |
 | 资源 | `packages/coding-agent/docs/configuration.md`、`skills.md` | 指令发现、Skill 按需加载、模板展开和项目授权。 |
 
