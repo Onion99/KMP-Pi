@@ -110,6 +110,137 @@ class RpcModeTest {
     }
 
     @Test
+    fun deliversSteeringAndFollowUpsInOrderWithinOnePersistentRun() = withTempDirectory { workspace ->
+        val file = workspace.resolve("queued.jsonl")
+        val initial = "Review the file"
+        val steering = listOf("先核对内容", "Also check the tool result")
+        val followUps = listOf("Summarize findings", "List the next steps")
+        val inputs = listOf(initial) + steering + followUps
+        val firstRequest = CountDownLatch(1)
+        val firstReply = CountDownLatch(1)
+        val continuedAfterTool = CountDownLatch(1)
+        val continuedReply = CountDownLatch(1)
+        Files.writeString(workspace.resolve("note.txt"), "fixture note")
+        ChatFixture { index, exchange ->
+            when (index) {
+                0 -> {
+                    firstRequest.countDown()
+                    check(firstReply.await(20, SECONDS))
+                    exchange.respondSse(toolCall("first-read", "read", """{"path":"note.txt"}"""), finish("tool_calls"))
+                }
+                2 -> exchange.respondSse(toolCall("second-read", "read", """{"path":"note.txt"}"""), finish("tool_calls"))
+                3 -> {
+                    continuedAfterTool.countDown()
+                    check(continuedReply.await(20, SECONDS))
+                    exchange.respondSse(delta("Reviewed"), finish())
+                }
+                else -> exchange.respondSse(delta("Turn $index"), finish())
+            }
+        }.use { fixture ->
+            try {
+                fixture.rpcProcess(workspace, "--new-session", file.toString(), "--tools", "read").use { rpc ->
+                    rpc.send("prompt", "start", initial, streamingBehavior = "followUp")
+                    rpc.expectDisposition("start", "prompt", "started")
+                    assertTrue(firstRequest.await(15, SECONDS))
+                    rpc.send("follow_up", "follow-1", followUps[0])
+                    rpc.expectDisposition("follow-1", "follow_up", "queued")
+                    rpc.send("prompt", "follow-2", followUps[1], streamingBehavior = "followUp")
+                    rpc.expectDisposition("follow-2", "prompt", "queued")
+                    rpc.send("steer", "steer-1", steering[0])
+                    rpc.expectDisposition("steer-1", "steer", "queued")
+                    rpc.send("prompt", "steer-2", steering[1], streamingBehavior = "steer")
+                    rpc.expectDisposition("steer-2", "prompt", "queued")
+                    rpc.send("get_state", "queued")
+                    val queued = rpc.response("queued", "get_state").getValue("data").jsonObject
+                    assertTrue(queued.flag("isStreaming"))
+                    assertEquals(4, queued.getValue("pendingMessageCount").jsonPrimitive.int)
+                    assertEquals(listOf(Message.User(initial)), readSnapshot(file).entries.map { it.payload })
+
+                    firstReply.countDown()
+                    assertTrue(continuedAfterTool.await(15, SECONDS))
+                    rpc.send("get_state", "continued")
+                    val continued = rpc.response("continued", "get_state").getValue("data").jsonObject
+                    assertEquals(queued.getValue("runId"), continued.getValue("runId"))
+                    assertEquals(4, continued.getValue("turn").jsonPrimitive.int)
+                    assertEquals(2, continued.getValue("pendingMessageCount").jsonPrimitive.int)
+                    continuedReply.countDown()
+
+                    val settled = rpc.until("agent_settled")
+                    assertFalse(settled.flag("aborted"))
+                    assertFalse("pendingInputs" in settled)
+                    assertEquals("agent_end", rpc.records[rpc.records.lastIndex - 1].string("type"))
+                    rpc.send("get_state", "idle")
+                    val idle = rpc.response("idle", "get_state").getValue("data").jsonObject
+                    assertFalse(idle.flag("isStreaming"))
+                    assertEquals(0, idle.getValue("pendingMessageCount").jsonPrimitive.int)
+                    rpc.send("steer", "settled", "Already finished")
+                    rpc.response("settled", "steer", success = false)
+                    rpc.finish()
+                    assertEquals(1, rpc.records.count { it.string("type") == "agent_start" })
+                    assertEquals(1, rpc.records.count { it.string("type") == "agent_settled" })
+                    assertEquals(
+                        listOf("start", "follow-1", "follow-2", "steer-1", "steer-2", "queued", "continued", "idle", "settled"),
+                        rpc.responseIds(),
+                    )
+                }
+                val requests = fixture.requests.map { it.body.messages() }
+                assertEquals(
+                    listOf(1, 2, 3, 3, 4, 5).map { inputs.take(it) },
+                    requests.map { messages -> messages.filter { it.string("role") == "user" }.map { it.string("content") } },
+                )
+                assertEquals(listOf("tool", "user"), requests[1].takeLast(2).map { it.string("role") })
+                assertEquals("first-read", requests[1][requests[1].lastIndex - 1].string("tool_call_id"))
+                assertEquals("second-read", requests[3].last().string("tool_call_id"))
+                assertEquals(inputs, readSnapshot(file).entries.mapNotNull { (it.payload as? Message.User)?.text })
+            } finally {
+                firstReply.countDown()
+                continuedReply.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun returnsUnconsumedMemoryInputsWhenTheModelFails() = withTempDirectory { workspace ->
+        val fail = CountDownLatch(1)
+        ChatFixture { index, exchange ->
+            if (index == 0) {
+                check(fail.await(20, SECONDS))
+                exchange.respondSse(delta("partial"), """{"error":{"message":"model failure"}}""")
+            } else {
+                exchange.respondSse(delta("Recovered"), finish())
+            }
+        }.use { fixture ->
+            try {
+                fixture.rpcProcess(workspace).use { rpc ->
+                    rpc.send("prompt", "start", "Start")
+                    rpc.expectDisposition("start", "prompt", "started")
+                    rpc.send("steer", "steer", "Change direction")
+                    rpc.expectDisposition("steer", "steer", "queued")
+                    rpc.send("follow_up", "follow", "Afterwards")
+                    rpc.expectDisposition("follow", "follow_up", "queued")
+                    fail.countDown()
+
+                    val settled = rpc.until("agent_settled")
+                    assertFalse(settled.flag("aborted"))
+                    assertEquals("error", rpc.lastAssistant().string("stopReason"))
+                    val pending = settled.getValue("pendingInputs").jsonObject
+                    assertEquals(listOf("Change direction"), pending.getValue("steering").jsonArray.map { it.jsonPrimitive.content })
+                    assertEquals(listOf("Afterwards"), pending.getValue("followUp").jsonArray.map { it.jsonPrimitive.content })
+                    rpc.send("prompt", "next", "Try again")
+                    rpc.expectDisposition("next", "prompt", "started")
+                    assertFalse("pendingInputs" in rpc.until("agent_settled"))
+                    rpc.finish()
+                    assertEquals(listOf("start", "steer", "follow", "next"), rpc.responseIds())
+                }
+                assertEquals(2, fixture.requests.size)
+                assertEquals(listOf("Start", "Try again"), fixture.requests.last().body.messages().map { it.string("content") })
+            } finally {
+                fail.countDown()
+            }
+        }
+    }
+
+    @Test
     fun rejectsInvalidFramesAndCommandsWhileKeepingTheClientConnected() = withTempDirectory { workspace ->
         ChatFixture { _, exchange -> exchange.sendResponseHeaders(500, -1) }.use { fixture ->
             val args = rpcArgs(workspace, fixture)
@@ -136,12 +267,26 @@ class RpcModeTest {
                 rpc.response("surrogate", "prompt", success = false)
                 rpc.writeLine("""{"id":"images","type":"prompt","message":"Test","images":[]}""")
                 rpc.response("images", "prompt", success = false)
+                for ((index, value) in listOf("\"follow_up\"", "true", "null").withIndex()) {
+                    rpc.writeLine("""{"id":"behavior-$index","type":"prompt","message":"Test","streamingBehavior":$value}""")
+                    rpc.response("behavior-$index", "prompt", success = false)
+                }
+                for (type in listOf("steer", "follow_up")) {
+                    rpc.send(type, "$type-idle", "Queue while idle")
+                    rpc.response("$type-idle", type, success = false)
+                }
+                rpc.send("steer", "blank-steer", "  ")
+                rpc.response("blank-steer", "steer", success = false)
+                rpc.writeLine("""{"id":"follow-images","type":"follow_up","message":"Test","images":[]}""")
+                rpc.response("follow-images", "follow_up", success = false)
+                rpc.send("follow_up", "direct-behavior", "Test", streamingBehavior = "steer")
+                rpc.response("direct-behavior", "follow_up", success = false)
                 rpc.send("abort")
                 rpc.response(null, "abort")
                 rpc.send("get_state", "valid")
                 rpc.response("valid", "get_state")
                 rpc.finish()
-                assertEquals(11, rpc.records.size)
+                assertEquals(19, rpc.records.size)
             }
             assertTrue(fixture.requests.isEmpty())
         }
@@ -161,6 +306,8 @@ class RpcModeTest {
                     rpc.send("prompt", "active", "Save the draft")
                     rpc.response("active", "prompt")
                     rpc.untilDelta()
+                    rpc.send("steer", "queued", "Return this on cancel")
+                    rpc.expectDisposition("queued", "steer", "queued")
                     rpc.send("get_state", "during")
                     rpc.send("prompt", "busy", "Concurrent")
                     rpc.send("abort", "cancel")
@@ -168,10 +315,14 @@ class RpcModeTest {
                     val during = rpc.response("during", "get_state").getValue("data").jsonObject
                     assertTrue(during.flag("isStreaming"))
                     assertEquals(1L, during.getValue("runId").jsonPrimitive.long)
+                    assertEquals(1, during.getValue("pendingMessageCount").jsonPrimitive.int)
                     assertEquals(file.toRealPath().toString(), during.string("sessionFile"))
                     assertEquals("The session is busy.", rpc.response("busy", "prompt", success = false).string("error"))
                     val settled = rpc.until("agent_settled")
                     assertTrue(settled.flag("aborted"))
+                    val pending = settled.getValue("pendingInputs").jsonObject
+                    assertEquals("Return this on cancel", pending.getValue("steering").jsonArray.single().jsonPrimitive.content)
+                    assertTrue(pending.getValue("followUp").jsonArray.isEmpty())
                     assertEquals("agent_end", rpc.records[rpc.records.lastIndex - 1].string("type"))
                     val abort = rpc.response("cancel", "abort")
                     assertEquals(abort, rpc.records[rpc.records.indexOf(settled) + 1])
@@ -179,7 +330,7 @@ class RpcModeTest {
                     assertFalse(after.flag("isStreaming"))
                     assertFalse("runId" in after)
                     rpc.finish()
-                    assertEquals(listOf("active", "during", "busy", "cancel", "after"), rpc.responseIds())
+                    assertEquals(listOf("active", "queued", "during", "busy", "cancel", "after"), rpc.responseIds())
                     runBlocking { withTimeout(10_000) { disconnected.await() } }
 
                     val saved = readSnapshot(file)
@@ -262,8 +413,15 @@ class RpcModeTest {
                         assertTrue(state.flag("isCompacting"))
                         assertTrue(state.flag("autoCompactionEnabled"))
                         assertFalse(state.flag("isStreaming"))
+                        assertEquals(0, state.getValue("pendingMessageCount").jsonPrimitive.int)
                         rpc.send("prompt", "busy", "Another prompt")
                         rpc.response("busy", "prompt", success = false)
+                        rpc.send("prompt", "queue-before-run", "Too soon", streamingBehavior = "followUp")
+                        rpc.response("queue-before-run", "prompt", success = false)
+                        rpc.send("steer", "steer-before-run", "Still too soon")
+                        rpc.response("steer-before-run", "steer", success = false)
+                        rpc.send("follow_up", "follow-before-run", "Wait")
+                        rpc.response("follow-before-run", "follow_up", success = false)
                         rpc.send("abort", "cancel")
                         val rejected = rpc.response("preflight", "prompt", success = false)
                         assertEquals("The prompt was cancelled before acceptance.", rejected.string("error"))
@@ -277,7 +435,10 @@ class RpcModeTest {
                         assertEquals("applied", rpc.until("session_compaction").string("status"))
                         assertFalse(rpc.until("agent_settled").flag("aborted"))
                         rpc.finish()
-                        assertEquals(listOf("during", "busy", "preflight", "cancel", "next"), rpc.responseIds())
+                        assertEquals(
+                            listOf("during", "busy", "queue-before-run", "steer-before-run", "follow-before-run", "preflight", "cancel", "next"),
+                            rpc.responseIds(),
+                        )
                     }
                 assertEquals(3, fixture.requests.size)
                 val resumed = fixture.requests.last().body.messages()
@@ -392,10 +553,11 @@ private class RpcProcess(private val process: Process, private val stderr: Path)
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "rpc-test-reader").apply { isDaemon = true } }
     val records = mutableListOf<JsonObject>()
 
-    fun send(type: String, id: String? = null, message: String? = null) {
+    fun send(type: String, id: String? = null, message: String? = null, streamingBehavior: String? = null) {
         val record = jsonRecord(type) {
             id?.let { put("id", it) }
             message?.let { put("message", it) }
+            streamingBehavior?.let { put("streamingBehavior", it) }
         }
         writeLine(record.toString())
     }
@@ -421,6 +583,10 @@ private class RpcProcess(private val process: Process, private val stderr: Path)
     }
 
     fun responseIds(): List<String> = records.filter { it.string("type") == "response" }.map { it.string("id") }
+
+    fun expectDisposition(id: String, command: String, disposition: String) {
+        assertEquals(disposition, response(id, command).getValue("data").jsonObject.string("disposition"))
+    }
 
     fun lastAssistant(): JsonObject = records.asReversed().filter { it.string("type") == "message_end" }
         .map { it.getValue("message").jsonObject }.first { it.string("role") == "assistant" }

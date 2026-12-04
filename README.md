@@ -18,7 +18,7 @@ $piModel = 'your-model'
 
 `--new-session` 在现有目录创建日志。`--session` 在同一规范工作区打开日志并继续对话。print、JSON 和 RPC 均支持这些参数，省略时在内存中运行。`--mode json` 在 stdout 逐行写出会话头、消息、工具执行和收尾事件，实际调用的工具在结束记录中带有 `durationMs`。默认开放 `read`、`ls`、`find`、`grep`，`--tools` 可以收窄工具集合。macOS 和 Linux 使用 `./gradlew` 及 `./pi-cli/build/install/kmp-pi/bin/kmp-pi`。用 `--help` 查看全部选项。 [CLI 契约与退出码](docs/specs/kmp-pi/02-provider-tools-cli.md#cli)
 
-`--mode rpc` 从 stdin 读取 UTF-8 JSONL 命令。客户端发出带 `id` 的 `prompt`、`get_state` 或 `abort` 后持续读取 stdout，以 `id` 关联响应，并在 `agent_settled` 后提交下一条提示。下面的命令查询状态，随后管道关闭 stdin。 [RPC 命令与收尾](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集)
+`--mode rpc` 从 stdin 读取 UTF-8 JSONL 命令。客户端用 `id` 关联 stdout 响应，运行中可用 `steer`、`follow_up` 或带 `streamingBehavior` 的 `prompt` 排入新输入，也可发出 `get_state` 或 `abort`。收到 `agent_settled` 后可开启下一次运行。下面的命令查询状态，随后管道关闭 stdin。 [RPC 命令与收尾](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集)
 
 ```powershell
 '{"id":"state-1","type":"get_state"}' |
@@ -37,7 +37,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-016-轮验收)
+最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-017-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

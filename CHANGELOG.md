@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 阶段 3 · JVM RPC 输入队列
+
+- [新增] `RpcConnection` 接纳 `steer`、`follow_up` 和 `prompt.streamingBehavior`。内存与持久会话沿用运行 ID 入队及 `get_state` 的待处理计数，RPC 通过 `agent_settled.pendingInputs` 交还未消费文本。
+- [修复] 将工程入口、架构和兼容矩阵中的失效 RPC 验收链接更新到已验证的轮次。 [本轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-017-轮验收)
+- [修改] `RpcModeTest` 新增队列顺序、写入时机及模型失败回归，扩充取消、恢复和参数校验。Corretto 17 与 JBR 11 各通过 179 项 JVM 测试，离线干净构建通过。
+- [文档] 同步工程规范、架构蓝图、阶段总览、CLI 契约和兼容矩阵，记录固定上游对照与实测命令。
+
 ## [2026-12-03] - 阶段 3 · 提示前自动压缩与会话收尾
 
 - [新增] `AgentSession` 可按宿主预算在接纳新提示前压缩完整用户 turn。`SessionRun` 提供摘要结果和 `SessionSettled`，持久 CLI 用 `--context-window` 启用自动压缩并输出 `session_compaction`。

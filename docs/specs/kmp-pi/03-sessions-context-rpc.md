@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划和摘要恢复，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划和摘要恢复，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -118,19 +118,51 @@ stdin 每个 UTF-8 LF 记录是一个带 `type` 的命令对象，接受 CRLF。
 
 | 命令 | 当前行为 |
 | --- | --- |
-| `prompt` | `message` 为非空白文本，只接纳空闲会话的提示。接受后先返回 `data.disposition` 为 `started`，再发出本次可选的 `session_compaction` 和运行事件。其他提示在接纳和运行期间收到忙碌错误。图片和 `streamingBehavior` 请求返回失败。 |
+| `prompt` | 空闲时开启新运行，先回执 `data.disposition: "started"`，再发出可选的 `session_compaction` 和运行事件。运行中可用 `streamingBehavior: "steer"` 或 `"followUp"` 入队，省略时返回忙碌错误。 |
+| `steer` | 在已接纳的活动运行中排入 steering，成功回执 `data.disposition: "queued"`。 |
+| `follow_up` | 在已接纳的活动运行中排入 follow-up，成功回执 `data.disposition: "queued"`。 |
 | `abort` | 取消待接纳的提示或活动运行，等待清理。前者先给原 `prompt` 返回取消错误，后者先交付对应的 `agent_settled`，随后返回 `abort` 成功响应。会话空闲时直接成功。 |
-| `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示正在等待启用的提示前检查或摘要，`autoCompactionEnabled` 表示已设置压缩预算。`messageCount` 和 `pendingMessageCount` 来自内核快照，活动运行还包含 `runId` 与 `turn`。 |
+| `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示正在等待启用的提示前检查或摘要，`autoCompactionEnabled` 表示已设置压缩预算。`messageCount` 和 `pendingMessageCount` 来自内核快照，后者统计当前运行两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
 
 stdout 以 UTF-8 LF 写出全部协议记录，stderr 写诊断。响应可与运行事件交错，客户端以请求 ID 关联响应。内存运行用内核终态，持久运行用 `SessionSettled` 在 `agent_end` 后发送一次 `agent_settled`。接纳后的模型故障由 assistant 消息报告。内核故障或写入失败在收尾记录中携带 `error`。写入失败后新的提示要求以 `--session` 重新打开日志，状态查询仍可使用。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 
 stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，再排空已完成命令的响应和已接纳运行的事件，最后关闭 CIO。独立的 stdout 写线程逐条递交记录。客户端持续读取 stdout 时可获得完整事件，较慢的消费会给命令和事件生产端施加背压。正常关闭返回 `0`，标准流或会话写入故障返回 `1`，启动参数错误返回 `2`。
 
+### RPC 输入队列
+
+`prompt`、`steer` 和 `follow_up` 接受非空白 UTF-8 文本 `message`。携带 `images`、无效的 `streamingBehavior`，或在 `steer` 和 `follow_up` 中使用 `streamingBehavior` 时返回错误。空闲会话中的 `prompt` 可携带任一受支持的 `streamingBehavior`，仍按普通提示启动。直接入队命令在空闲时返回错误。提示接纳前的上下文检查或摘要期间，以及目标运行已经开始收尾时，入队请求返回错误。
+
+- `steer` 与带 `streamingBehavior: "steer"` 的 `prompt` 使用同一条队列，在当前 turn 的工具批次完成后进入下一次模型请求。`follow_up` 与带 `streamingBehavior: "followUp"` 的 `prompt` 在工具与 steering 均处理完后进入模型请求。两条队列分别按提交顺序每次取一条，均归属同一运行 ID。
+- `queued` 回执确认内核接纳，消息可在回执被客户端读取前进入 turn。取出的输入通过该运行的用户消息事件交付，并在下一次模型请求前随普通用户消息同步写入持久日志。
+- 运行终止时如仍有待处理输入，`agent_settled.pendingInputs` 以 `steering` 和 `followUp` 两个文本数组按各自队列顺序交还给客户端。该字段是 KMP 的 RPC 扩展，仅在至少一个数组含有消息时出现。已进入 turn 的输入由消息事件及持久日志记录。后续运行由新 `prompt` 接纳的输入和已提交的历史构造。
+
 ### 后续 RPC 切片
 
-下一切片将 `steer`、`follow_up` 和提示的 `streamingBehavior` 接到同一运行 ID 的内核队列。后续继续交付 `new_session`、`switch_session` 与 `compact`。
+下一切片将显式 `compact` 接到持久会话的上下文预算和摘要提交路径，验证忙碌、取消和写入收尾。会话创建及切换命令 `new_session`、`switch_session` 随后接入。
 
 ## 验收
+
+### 第 017 轮验收
+
+运行 `20261204-105029-codex` 第 `017` 轮对照固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `rpc-commands.md`、`rpc-mode.ts`、`agent-session.ts`、`rpc-prompt-response-semantics.test.ts` 和 `agent-session-queue.test.ts`，核对 `started`、`queued` 的回执语义、队列消费顺序和待处理计数。KMP 使用已接纳的运行 ID，按内核已有的单条 FIFO 消费语义交付输入，并通过 `agent_settled.pendingInputs` 返回取消或故障时仍在队列中的文本。阶段 3 的入口链接指向本轮验收记录。
+
+Windows 11 与 Gradle 8.11.1 上，Corretto 17.0.11 完成离线干净构建并列出七个模块。Corretto 17.0.11 与 JBR 11.0.16 各通过 179 项 JVM 测试，失败、错误和跳过均为 0。发行包中七个项目 JAR 的 627 个类均为 Java 11 字节码。
+
+```powershell
+$piVerificationJdk = Join-Path $env:USERPROFILE '.jdks\corretto-17.0.11'
+.\gradlew.bat --offline :pi-cli:test --tests 'pi.cli.RpcModeTest' "-Dorg.gradle.java.home=$piVerificationJdk"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=$piVerificationJdk"
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+$piJava11 = Join-Path $piRegressionJdk 'bin\java.exe'
+'{"id":"state-java11","type":"get_state"}' |
+    & $piJava11 -cp '.\pi-cli\build\install\kmp-pi\lib\*' pi.cli.MainKt --mode rpc --endpoint 'http://127.0.0.1:1/v1/chat/completions' --model 'fixture-model' --cwd '.'
+```
+
+- `RpcModeTest` 的 9 项回归包含 2 项新增发行包用例。持久会话验证两条队列的 FIFO、工具反馈先于下一条 steering、follow-up 等待工具收尾，以及消息进入 turn 时才持久化。内存会话验证模型失败后的未消费输入交还及下一运行的历史。
+- 扩充已有用例，覆盖无效命令参数、空闲与提示接纳期间的入队拒绝、活动运行取消时的队列交还，以及跨进程恢复保留已提交消息。JBR 11 启动发行包后，`get_state` 回显请求 ID、报告空队列，并在 stdin EOF 时正常退出。
+- `:pi-cli` 共通过 35 项测试。`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session` 和 `:pi-runtime` 分别通过 3、22、19、48、29、23 项。阶段 2 真实端点 smoke test 等待可用 URL、模型和所需凭据。
+- 核验 164 条本地 Markdown 链接，其中 81 条带标题锚点。3 个改动的 Kotlin 文件通过 UTF-8、缩进和结尾换行检查。
 
 ### 第 013 轮验收
 
@@ -276,4 +308,4 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 - 按模型窗口、输出预留和有效工具定义计量上下文，验证无用量、分支回退及超限时完整用户 turn 的切点。
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。
 - 在提示接纳前验证自动压缩的摘要提交、失败回退与取消，观察 `RunEnded` 后的唯一 `SessionSettled` 以及该事件对应的队列和持久状态。
-- 启动 CLI 子进程，交错发出带 ID 的提示、取消与状态查询命令，验证响应关联、事件顺序、错误、取消与退出。后续验收加入输入队列和会话变更命令。
+- 启动 CLI 子进程，交错发出带 ID 的提示、入队、取消与状态查询命令，验证响应关联、事件顺序、队列交付与恢复、错误、取消和退出。后续验收加入显式压缩与会话变更命令。

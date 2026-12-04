@@ -74,7 +74,9 @@ private class RpcConnection(
             "id" in fields && request.id == null -> request.failure("The command id must be a string.")
             name == null -> request.failure("The command type must be a non-blank string.")
             else -> when (name) {
-                "prompt" -> startPrompt(request, fields)
+                "prompt" -> handleInput(request, fields)
+                "steer" -> handleInput(request, fields, RpcInputQueue.STEERING)
+                "follow_up" -> handleInput(request, fields, RpcInputQueue.FOLLOW_UP)
                 "abort" -> {
                     abort()
                     request.success()
@@ -91,18 +93,42 @@ private class RpcConnection(
         prompt = null
     }
 
-    private suspend fun startPrompt(request: RpcRequest, fields: JsonObject): JsonObject? {
-        val message = fields.string("message")
-        if (message.isNullOrBlank()) return request.failure("The prompt message must be a non-blank string.")
-        if ("images" in fields || "streamingBehavior" in fields) {
-            return request.failure("RPC prompts accept only a text message.")
+    private suspend fun handleInput(
+        request: RpcRequest,
+        fields: JsonObject,
+        queue: RpcInputQueue? = null,
+    ): JsonObject? {
+        val text = fields.string("message")
+        if (text.isNullOrBlank()) return request.failure("The ${request.name} message must be a non-blank string.")
+        if ("images" in fields) return request.failure("RPC input commands accept only a text message.")
+        val message = Message.User(text)
+        if (queue != null) {
+            if ("streamingBehavior" in fields) return request.failure("Only prompt accepts streamingBehavior.")
+            return enqueueInput(request, queue, message)
         }
+        val behavior = if ("streamingBehavior" in fields) {
+            when (fields.string("streamingBehavior")) {
+                "steer" -> RpcInputQueue.STEERING
+                "followUp" -> RpcInputQueue.FOLLOW_UP
+                else -> return request.failure("The streamingBehavior must be 'steer' or 'followUp'.")
+            }
+        } else null
         val previous = prompt
-        if (previous?.isBusy == true) return request.failure("The session is busy.")
+        if (previous?.isBusy == true) {
+            if (behavior == null) return request.failure("The session is busy.")
+            return enqueueInput(request, behavior, message)
+        }
         previous?.awaitOutput()
-        prompt = RpcPrompt(scope, agent, request, Message.User(message), send)
+        prompt = RpcPrompt(scope, agent, request, message, send)
         return null
     }
+
+    private suspend fun enqueueInput(request: RpcRequest, queue: RpcInputQueue, message: Message.User): JsonObject =
+        if (prompt?.enqueue(queue, message) == true) {
+            request.accepted("queued")
+        } else {
+            request.failure("There is no active run accepting queued input.")
+        }
 }
 
 private class RpcPrompt(
@@ -139,7 +165,7 @@ private class RpcPrompt(
                 send(request.failure(outcome.error))
             }
             is RpcAdmission.Accepted -> {
-                send(request.success(buildJsonObject { put("disposition", "started") }))
+                send(request.accepted("started"))
                 val projection = JsonEventProjection(agent.model.id, send)
                 outcome.run.compaction?.toJson()?.let { send(it) }
                 outcome.run.events.collect { event ->
@@ -148,7 +174,7 @@ private class RpcPrompt(
                         is SessionSettled -> {
                             val error = if (agent.persistenceFailed) REOPEN_SESSION else event.result.jsonDiagnostic()
                             terminal = true
-                            send(agentSettledRecord(event.aborted, error))
+                            send(agentSettledRecord(event.aborted, error, event.result.pendingInputs))
                         }
                     }
                 }
@@ -158,6 +184,12 @@ private class RpcPrompt(
 
     val isAdmitting: Boolean get() = !admission.isCompleted
     val isBusy: Boolean get() = !terminal
+
+    suspend fun enqueue(queue: RpcInputQueue, message: Message.User): Boolean {
+        if (isAdmitting) return false
+        val accepted = admission.await() as? RpcAdmission.Accepted ?: return false
+        return agent.enqueue(accepted.run.id, queue, message)
+    }
 
     suspend fun awaitOutput() = output.join()
 
@@ -202,6 +234,11 @@ private class RpcAgent(
         if (persistent != null) persistent.abortAndJoin(runId) else checkNotNull(memory).abortAndJoin(runId)
     }
 
+    suspend fun enqueue(runId: Long, queue: RpcInputQueue, message: Message.User): Boolean = when (queue) {
+        RpcInputQueue.STEERING -> persistent?.steer(runId, message) ?: checkNotNull(memory).steer(runId, message)
+        RpcInputQueue.FOLLOW_UP -> persistent?.followUp(runId, message) ?: checkNotNull(memory).followUp(runId, message)
+    }
+
     suspend fun state(admitting: Boolean): JsonObject {
         val state = persistent?.agentState() ?: checkNotNull(memory).snapshot()
         val run = state.activeRun
@@ -235,8 +272,12 @@ private sealed interface RpcAdmission {
 
 private data class RpcRun(val id: Long, val events: Flow<SessionEvent>, val compaction: CompactionResult? = null)
 
+private enum class RpcInputQueue { STEERING, FOLLOW_UP }
+
 private data class RpcRequest(val name: String, val id: String?) {
     fun success(data: JsonObject? = null): JsonObject = response(success = true, data = data)
+
+    fun accepted(disposition: String): JsonObject = success(buildJsonObject { put("disposition", disposition) })
 
     fun failure(error: String): JsonObject = response(success = false, error = error)
 

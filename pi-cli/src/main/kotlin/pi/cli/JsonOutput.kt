@@ -12,10 +12,13 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import pi.agent.core.AgentRun
+import pi.agent.core.PendingInputs
 import pi.agent.core.RunStopReason
 import pi.ai.ModelId
 import pi.ai.ToolFailure
@@ -99,9 +102,19 @@ internal class JsonOutput(private val stdout: PrintStream) {
     }
 }
 
-internal fun agentSettledRecord(aborted: Boolean, error: String? = null): JsonObject = jsonRecord("agent_settled") {
+internal fun agentSettledRecord(
+    aborted: Boolean,
+    error: String? = null,
+    pendingInputs: PendingInputs? = null,
+): JsonObject = jsonRecord("agent_settled") {
     put("aborted", aborted)
     error?.let { put("error", it) }
+    if (pendingInputs != null && (pendingInputs.steering.isNotEmpty() || pendingInputs.followUp.isNotEmpty())) {
+        putJsonObject("pendingInputs") {
+            putJsonArray("steering") { pendingInputs.steering.forEach { add(it.text) } }
+            putJsonArray("followUp") { pendingInputs.followUp.forEach { add(it.text) } }
+        }
+    }
 }
 
 internal fun CompactionResult.toJson(): JsonObject? = when (this) {

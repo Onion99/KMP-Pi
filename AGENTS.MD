@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.18
+> **版本**：1.2.19
 > **更新时间**：2026-12-04
 
 ## KMP Pi Agent 实施入口
@@ -16,7 +16,7 @@
 - 阶段 3 的 `:pi-runtime` 提供公共 `AgentSession`。宿主传入已打开的日志和工具注册表。运行时在工具执行前同步意图，在下一项工具或模型请求前同步结果。JVM CLI 可用 `--new-session` 创建日志，用 `--session` 在同一工作区恢复活跃分支。结果未知的调用以 `OUTCOME_UNKNOWN` 回灌，并在恢复时向用户报告。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - 阶段 3 的 `AgentSession.planContext` 按模型窗口、输出预留和工具定义规划完整用户 turn 切点。宿主可在空闲时调用 `AgentSession.compact`，摘要按计划位置同步写入。后续请求从最近摘要和保留的工具批次继续，恢复诊断覆盖完整活跃分支。 [上下文构建与压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - 阶段 3 的 `AgentSession` 接受宿主提供的提示前自动压缩预算。持久 CLI 用 `--context-window` 启用。`promptWithSessionEvents` 在日志和内核运行收尾后交付 `SessionSettled`，CLI 将其投影为 `agent_settled`。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
-- 阶段 3 的 JVM CLI 用 `--mode rpc` 从 stdin 接收 `prompt`、`abort` 和 `get_state`。响应回显命令 ID，运行事件共用 JSONL 投影。同一进程可持续提交提示，取消等待提示接纳或内核运行收尾，stdin EOF 完成清理后退出。 [RPC 子集](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集)
+- 阶段 3 的 JVM CLI 用 `--mode rpc` 从 stdin 接收 `prompt`、`steer`、`follow_up`、`abort` 和 `get_state`。响应回显命令 ID，队列归属已接纳的运行，`agent_settled` 交还仍在队列中的输入。取消等待提示接纳或内核运行收尾，stdin EOF 完成清理后退出。 [RPC 子集](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集)
 - JVM 字节码目标由 `gradle/libs.versions.toml` 统一为 Java 11。Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 - 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 

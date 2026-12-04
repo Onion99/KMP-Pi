@@ -38,7 +38,7 @@
 
 已注册 JVM 应用 `:pi-cli`。CLI 和发行包内六个项目库从版本目录读取 Java 11 字节码目标。`installDist` 生成 `bin/kmp-pi` 和 `bin/kmp-pi.bat`。`-p`、`--print` 或 `--mode json` 接收一个非空提示并启动一次运行，同时指定 `-p` 和 `--mode json` 时输出 JSONL。`--` 可传以 `-` 开头的提示。`--help` 显示参数说明。
 
-默认使用内存会话。阶段 3 为 print、JSON 和 RPC 提供 `--new-session <文件>` 和 `--session <文件>`，分别创建持久日志和继续同一工作区的会话。恢复请求使用当前分支的摘要及保留消息，恢复诊断覆盖完整活跃分支。RPC 用 stdin JSONL 接收提示、取消和状态查询。 [JVM CLI 持久会话](03-sessions-context-rpc.md#jvm-cli-持久会话) · [RPC 子集](03-sessions-context-rpc.md#rpc-子集)
+默认使用内存会话。阶段 3 为 print、JSON 和 RPC 提供 `--new-session <文件>` 和 `--session <文件>`，分别创建持久日志和继续同一工作区的会话。恢复请求使用当前分支的摘要及保留消息，恢复诊断覆盖完整活跃分支。RPC 用 stdin JSONL 接收提示、运行中入队、取消和状态查询。 [JVM CLI 持久会话](03-sessions-context-rpc.md#jvm-cli-持久会话) · [RPC 子集](03-sessions-context-rpc.md#rpc-子集)
 
 - `--endpoint` 指定完整 HTTP(S) Chat Completions URL，端点必须含主机，用户名、密码和片段会被拒绝。`--model` 指定该端点的模型 ID，`--provider` 默认且当前只接受 `openai`。`--max-output-tokens` 接受正整数，默认 `4096`。持久会话可用大于输出预算的 `--context-window <数量>` 启用提示前自动压缩，输入长度仍由服务端核验。CIO 的连接超时为 10 秒、socket 空闲超时为 60 秒，HTTP 重定向返回诊断。环境变量 `KMP_PI_API_KEY` 为空白时无需鉴权头。 [自动压缩契约](03-sessions-context-rpc.md#提示前自动压缩)
 - `--cwd` 默认为当前目录。默认模型可见且可执行的工具为 `read`、`ls`、`find`、`grep`。`--allow-write` 授权 `write` 与 `edit`，`--allow-shell` 授权当前平台工具。`--tools` 按逗号分隔的名称收窄已授权集合，`--no-tools` 选择空集合。显式选择未授权工具会在发送请求前报参数错误。模型请求注册表外工具时，内核按调用 ID 回灌 `UNKNOWN_TOOL`。
@@ -63,7 +63,7 @@ JSON 模式通过 `promptWithOrderedEvents` 或有序的 `promptWithSessionEvent
 
 JSON 协议写完后返回 `0`，模型错误、模型取消和长度停止由 `stopReason` 表示。参数或工作区配置错误返回 `2`。内核故障、达到 turn 上限或 stdout 写失败返回 `1`，诊断写 stderr。Windows Ctrl+C 的进程退出码为 `130`。
 
-RPC 复用运行、消息、工具和收尾事件。每次提示的接纳回执出现在该运行事件之前，会话收尾后可在同一进程继续提交提示。RPC 的退出码按该进程的关闭结果计算。 [RPC 子集](03-sessions-context-rpc.md#rpc-子集)
+RPC 复用运行、消息、工具和收尾事件。开启新运行的 `started` 回执出现在该运行事件之前，入队的 `queued` 回执可与当前运行事件交错。会话收尾后可在同一进程继续提交提示。RPC 的退出码按该进程的关闭结果计算。 [RPC 子集](03-sessions-context-rpc.md#rpc-子集)
 
 ## 验收
 
