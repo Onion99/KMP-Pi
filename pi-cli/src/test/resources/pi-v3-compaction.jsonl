@@ -1,0 +1,12 @@
+{"type":"session","version":3,"id":"compaction-fixture","timestamp":"2026-01-02T03:04:05Z","cwd":"/original"}
+{"type":"message","id":"base","parentId":null,"timestamp":"2026-01-02T03:04:06Z","message":{"role":"system","content":"Old instructions","sections":{"policy":"Old policy"},"toolsAdded":[{"name":"write"}]}}
+{"type":"message","id":"old","parentId":"base","timestamp":"2026-01-02T03:04:07Z","message":{"role":"user","content":"Old question"}}
+{"type":"message","id":"unknown","parentId":"old","timestamp":"2026-01-02T03:04:08Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"unknown-call","name":"write","arguments":{"path":"should-not-write.txt","content":"history"}}],"stopReason":"toolUse"}}
+{"type":"message","id":"current","parentId":"unknown","timestamp":"2026-01-02T03:04:09Z","message":{"role":"user","content":"Recent question"}}
+{"type":"message","id":"intent","parentId":"current","timestamp":"2026-01-02T03:04:10Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"known-call","name":"read","arguments":{"path":"notes.txt"}}],"stopReason":"toolUse","usage":{"totalTokens":90000}}}
+{"type":"message","id":"stale","parentId":"intent","timestamp":"2026-01-02T03:04:11Z","message":{"role":"system","content":"Stale retained instructions"}}
+{"type":"message","id":"result","parentId":"stale","timestamp":"2026-01-02T03:04:12Z","message":{"role":"toolResult","toolCallId":"known-call","toolName":"read","content":[{"type":"text","text":"Recorded notes. 字🙂"}],"isError":false,"durationMs":17}}
+{"type":"compaction","id":"summary","parentId":"result","timestamp":"2026-01-02T03:04:13Z","summary":"Earlier work. 字🙂","firstKeptEntryId":"intent","tokensBefore":90000,"systemMessage":{"role":"system","content":"Snapshot instructions","sections":{"policy":"Current policy","extra":"Remove me"},"toolsAdded":[{"name":"write"}]}}
+{"type":"message","id":"patch","parentId":"summary","timestamp":"2026-01-02T03:04:14Z","message":{"role":"system","content":"","sections":{"policy":"Updated policy","extra":null}}}
+{"type":"compaction","id":"sibling","parentId":"result","timestamp":"2026-01-02T03:04:15Z","summary":"Other branch","firstKeptEntryId":"sibling","tokensBefore":0}
+{"type":"label","id":"selection","parentId":"patch","timestamp":"2026-01-02T03:04:16Z","targetId":"patch","label":"selected"}

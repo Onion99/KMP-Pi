@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 阶段 3 · Pi v3 压缩摘要导入
+
+- [新增] `CompactionMetadata` 按 `CompactionSource` 区分原生与 Pi v3 摘要，导入保留未知摘要模型、非负 token 计数及完整 system 快照。`PiSessionImporter` 验证源父链切点，支持自引用省略旧对话，并将元数据切点映射到保留范围内的首个已导入条目。
+- [修复] `SessionProjector` 按压缩快照重建 system 首部，支持快照后的段落补丁；模型历史只回放可见调用对应的结果，未确认调用诊断仍覆盖完整分支。`ContextCompactor` 不将摘要视为新用户 turn，导入后可继续按完整 turn 原生压缩，旧请求用量回退估算。
+- [新增] 2 项公共恢复回归、4 项 JVM 导入回归及 1 项 CLI 发行包回归，覆盖分支、工具批次内切点、零计数、未知来源、坏记录、源文件保护和两次跨进程恢复，历史工具不会执行。
+- [文档] 同步工程入口、编码规范、README、架构蓝图、阶段索引及阶段 3、6 契约。Corretto 17 离线干净构建通过 215 项测试，受影响的三个模块在 JBR 11 下通过 123 项测试。 [第 026 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-026-轮验收)
+
 ## [2026-12-04] - 阶段 3 · System checkpoint 与 Pi 段落补丁导入
 
 - [新增] `SessionRecord.Kind.SYSTEM_CHECKPOINT` 与 `SessionLog.appendSystemCheckpoint` 保存完整 system 提示，公共投影从活跃分支选取最近快照，支持清空和后续普通 system 追加。checkpoint 穿插工具批次时保留意图与结果关联，沿用日志的同步、取消和坏记录恢复边界。

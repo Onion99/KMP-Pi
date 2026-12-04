@@ -22,26 +22,47 @@ object SessionProjector {
         compactionEntry: SessionRecord.Entry? = activeBranch.latestCompaction(),
         onProjectedEntry: ((SessionRecord.Entry, Int) -> Unit)? = null,
     ): SessionProjection {
-        val firstKeptEntryId = compactionEntry?.compaction?.firstKeptEntryId
-        val checkpoint = activeBranch.lastOrNull { it.kind == Kind.SYSTEM_CHECKPOINT }
+        val checkpoint = activeBranch.lastOrNull { it.isSystemBoundary() }
+        val firstKeptIndex = compactionEntry?.compaction?.firstKeptEntryId?.let { id ->
+            activeBranch.indexOfFirst { it.id == id }.also { check(it >= 0) }
+        } ?: 0
+        val history = buildList {
+            for ((index, entry) in activeBranch.withIndex()) {
+                if (index == firstKeptIndex && compactionEntry != null) add(compactionEntry)
+                if (entry == compactionEntry || entry.kind == Kind.SYSTEM_CHECKPOINT) continue
+                if (entry.payload is Message.System) {
+                    if (checkpoint == null || entry.seq > checkpoint.seq) add(entry)
+                } else if (index >= firstKeptIndex) {
+                    add(entry)
+                }
+            }
+        }
+        val projected = projectTranscript(history, checkpoint, onProjectedEntry)
+        // A cut can start within a tool batch. Match visible results only to visible calls,
+        // while recovery diagnostics still inspect every accepted call on the full branch.
+        return if (compactionEntry == null) projected else projected.copy(
+            unconfirmedToolCalls = projectTranscript(activeBranch, includeSummaries = false).unconfirmedToolCalls,
+        )
+    }
+
+    private fun projectTranscript(
+        entries: List<SessionRecord.Entry>,
+        checkpoint: SessionRecord.Entry? = null,
+        onProjectedEntry: ((SessionRecord.Entry, Int) -> Unit)? = null,
+        includeSummaries: Boolean = true,
+    ): SessionProjection {
         val unconfirmed = mutableListOf<UnconfirmedToolCall>()
         val messages = buildList {
-            if (checkpoint != null && (checkpoint.payload as Message.System).text.isNotEmpty()) {
-                onProjectedEntry?.invoke(checkpoint, size)
-                add(checkpoint.payload)
+            val system = checkpoint?.systemPrompt()
+            if (system != null && system.text.isNotEmpty()) {
+                onProjectedEntry?.invoke(checkNotNull(checkpoint), size)
+                add(system)
             }
-            var keepConversation = firstKeptEntryId == null
             var assistantEntry: SessionRecord.Entry? = null
             val pendingCalls = linkedMapOf<String, ContentBlock.ToolCall>()
             val heldSystemEntries = mutableListOf<SessionRecord.Entry>()
 
             fun addEntry(entry: SessionRecord.Entry, message: Message = entry.payload) {
-                if (entry.id == firstKeptEntryId) {
-                    val summary = checkNotNull(compactionEntry).payload as Message.User
-                    add(Message.User("Summary of earlier conversation\n\n${summary.text}"))
-                    keepConversation = true
-                }
-                if (!keepConversation && message !is Message.System) return
                 onProjectedEntry?.invoke(entry, size)
                 add(message)
             }
@@ -53,7 +74,6 @@ object SessionProjector {
                     val failure = if (truncated) truncatedArguments else unknownOutcome
                     for (call in pendingCalls.values) {
                         if (!truncated) unconfirmed.add(UnconfirmedToolCall(source.id, call))
-                        if (!keepConversation) continue
                         add(Message.ToolResult(
                             toolCallId = call.id,
                             toolName = call.name,
@@ -68,9 +88,17 @@ object SessionProjector {
                 heldSystemEntries.clear()
             }
 
-            for (entry in activeBranch) {
-                if (entry.kind == Kind.COMPACTION || entry.kind == Kind.SYSTEM_CHECKPOINT) continue
-                if (entry.payload is Message.System && checkpoint != null && entry.seq < checkpoint.seq) continue
+            for (entry in entries) {
+                if (entry.kind == Kind.SYSTEM_CHECKPOINT) continue
+                if (entry.kind == Kind.COMPACTION) {
+                    if (includeSummaries) {
+                        closeToolBatch()
+                        val summary = entry.payload as Message.User
+                        // A summary is context, not the start of a user turn for future cuts.
+                        add(Message.User("Summary of earlier conversation\n\n${summary.text}"))
+                    }
+                    continue
+                }
                 when (val message = entry.payload) {
                     is Message.Assistant -> {
                         closeToolBatch()

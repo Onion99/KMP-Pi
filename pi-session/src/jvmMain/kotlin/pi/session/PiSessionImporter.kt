@@ -113,7 +113,8 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                 val record = line.piObject()
                 val id = record.nonBlankPiString("id")
                 if (id in mappedIds) invalidPiRecord("The entry ID already exists.")
-                val parent = record.piParentId()?.let { parent ->
+                val sourceParentId = record.piParentId()
+                val parent = sourceParentId?.let { parent ->
                     if (parent !in mappedIds) invalidPiRecord("The parent ID does not identify an earlier entry.")
                     mappedIds.getValue(parent)
                 }
@@ -121,6 +122,34 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                 var systemPrompt = parent?.systemPrompt
                 val timestamp = record.timestampMs()
                 val type = record.piString("type")
+                if (type == "compaction") {
+                    // Pi stores a complete checkpoint here, rather than a patch on the preceding prompt.
+                    systemPrompt = record["systemMessage"]?.let { value ->
+                        val body = value as? JsonObject ?: invalidPiRecord("Expected a systemMessage object.")
+                        if (body.piString("role") != "system") invalidPiRecord("Expected a systemMessage with the system role.")
+                        body.toPiSystemPrompt(null) ?: PiSystemPrompt(emptyList(), emptyMap())
+                    }
+                    val cut = importedCut(record.nonBlankPiString("firstKeptEntryId"), id, sourceParentId, mappedIds)
+                    val tokens = record.nonNegativePiLong("tokensBefore") ?: invalidPiRecord("Expected 'tokensBefore'.")
+                    select(parentId)
+                    commit(SessionRecord.Entry(
+                        seq = state.position.seq + 1,
+                        id = id,
+                        parentId = state.position.leafId,
+                        timestampMs = timestamp,
+                        kind = Kind.COMPACTION,
+                        payload = Message.User(record.nonBlankPiString("summary")),
+                        compaction = CompactionMetadata(
+                            firstKeptEntryId = cut,
+                            tokensBefore = tokens,
+                            source = CompactionSource.PI_V3,
+                            systemPrompt = systemPrompt?.render(),
+                        ),
+                    ))
+                    lastLeaf = id
+                    mappedIds[id] = ImportedEntry(id, systemPrompt, sourceParentId)
+                    return@checked
+                }
                 val message = when (type) {
                     "message" -> {
                         val body = record["message"] as? JsonObject ?: invalidPiRecord("Expected a message object.")
@@ -140,7 +169,7 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                     commit(state.entryFor(id, timestamp, message))
                     id
                 }
-                mappedIds[id] = ImportedEntry(lastLeaf, systemPrompt)
+                mappedIds[id] = ImportedEntry(lastLeaf, systemPrompt, sourceParentId)
             }
         }
         select(lastLeaf)
@@ -166,7 +195,25 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
 
     private fun fail(reason: String): Nothing = throw PiSessionImportException(source, lines.lineNumber, reason)
 
-    private data class ImportedEntry(val leafId: String?, val systemPrompt: PiSystemPrompt?)
+    private fun importedCut(
+        sourceCut: String,
+        id: String,
+        parentId: String?,
+        mappedIds: Map<String, ImportedEntry>,
+    ): String {
+        if (sourceCut == id) return id
+        var ancestorId = parentId
+        var firstMaterialized = id
+        while (ancestorId != null) {
+            val ancestor = mappedIds.getValue(ancestorId)
+            if (ancestor.leafId == ancestorId) firstMaterialized = ancestorId
+            if (ancestorId == sourceCut) return firstMaterialized
+            ancestorId = ancestor.parentId
+        }
+        invalidPiRecord("The firstKeptEntryId must identify an ancestor or the compaction itself.")
+    }
+
+    private data class ImportedEntry(val leafId: String?, val systemPrompt: PiSystemPrompt?, val parentId: String?)
 
     private companion object {
         // Model, thinking level, and tools for the next request are chosen by the host.

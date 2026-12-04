@@ -57,7 +57,28 @@ sealed interface SessionRecord {
 }
 
 @Serializable
-data class CompactionMetadata(val firstKeptEntryId: String, val tokensBefore: Long, val summaryModel: ModelId)
+data class CompactionMetadata(
+    val firstKeptEntryId: String,
+    val tokensBefore: Long,
+    val summaryModel: ModelId? = null,
+    val source: CompactionSource = CompactionSource.NATIVE,
+    val systemPrompt: Message.System? = null,
+)
+
+@Serializable
+enum class CompactionSource {
+    @SerialName("native")
+    NATIVE,
+
+    @SerialName("pi_v3")
+    PI_V3,
+}
+
+internal fun SessionRecord.Entry.isSystemBoundary(): Boolean =
+    kind == SessionRecord.Kind.SYSTEM_CHECKPOINT || compaction?.source == CompactionSource.PI_V3
+
+internal fun SessionRecord.Entry.systemPrompt(): Message.System? =
+    if (kind == SessionRecord.Kind.SYSTEM_CHECKPOINT) payload as Message.System else compaction?.systemPrompt
 
 internal fun List<SessionRecord.Entry>.latestCompaction(): SessionRecord.Entry? =
     lastOrNull { it.kind == SessionRecord.Kind.COMPACTION }

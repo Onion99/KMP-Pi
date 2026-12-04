@@ -105,7 +105,7 @@ private fun JsonObject.textBlock(): ContentBlock.Text {
     return ContentBlock.Text(piString("text"))
 }
 
-private fun JsonObject.nonNegativePiLong(name: String): Long? = get(name)?.let { value ->
+internal fun JsonObject.nonNegativePiLong(name: String): Long? = get(name)?.let { value ->
     (value as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.longOrNull?.takeIf { it >= 0 }
         ?: invalidPiRecord("Expected a non-negative integer for '$name'.")
 }

@@ -14,9 +14,61 @@ import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.ToolFailure
 import pi.ai.Usage
+import pi.session.CompactionSource
 import pi.session.SessionRecord.Kind
 
 class SessionImportTest {
+    @Test
+    fun resumesImportedCompactionWithItsSnapshotAndFullBranchRecoveryDiagnostics() = withTempDirectory { workspace ->
+        val source = workspace.resolve("compacted.jsonl")
+        val target = workspace.resolve("imported.jsonl")
+        val original = checkNotNull(javaClass.getResourceAsStream("/pi-v3-compaction.jsonl")).use { it.readAllBytes() }
+        Files.write(source, original)
+        val modified = Files.getLastModifiedTime(source)
+        val converted = runCliProcess(
+            "--cwd", workspace.toString(), "--import-session", source.toString(), "--new-session", target.toString(),
+        )
+        assertEquals(0, converted.code, converted.stderr)
+        val snapshot = readSnapshot(target)
+        assertEquals("patch", snapshot.position.leafId)
+        val compaction = snapshot.activeBranch.single { it.kind == Kind.COMPACTION }.compaction
+        assertEquals(CompactionSource.PI_V3, compaction?.source)
+        assertEquals(null, compaction?.summaryModel)
+        assertEquals("intent", compaction?.firstKeptEntryId)
+
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Continued"), finish()) }.use { fixture ->
+            repeat(2) {
+                val resumed = runCliProcess(
+                    "--mode", "json", "--cwd", workspace.toString(), "--session", target.toString(),
+                    "--endpoint", fixture.endpoint, "--model", "fixture-model", "--tools", "read", "Continue",
+                )
+                assertEquals(0, resumed.code, resumed.stderr)
+                val records = resumed.jsonRecords()
+                val recovery = records.single { it.string("type") == "session_recovery" }
+                val unknown = recovery.getValue("unconfirmedToolCalls").jsonArray.single().jsonObject
+                assertEquals("unknown-call", unknown.string("toolCallId"))
+                assertEquals("unknown", unknown.string("assistantEntryId"))
+                assertEquals("agent_settled", records.last().string("type"))
+                assertFalse(records.any { it.string("type") == "tool_execution_start" })
+            }
+            for (request in fixture.requests) {
+                val messages = request.body.messages()
+                assertEquals(listOf("system", "user", "assistant", "tool", "user"), messages.take(5).map { it.string("role") })
+                assertEquals("Snapshot instructions\n\nUpdated policy", messages[0].string("content"))
+                assertEquals("Summary of earlier conversation\n\nEarlier work. 字🙂", messages[1].string("content"))
+                assertEquals("known-call", messages[3].string("tool_call_id"))
+                assertEquals("Recorded notes. 字🙂", messages[3].string("content"))
+                assertEquals(1, messages.count { it.string("role") == "system" })
+                assertEquals(listOf("read"), request.body.getValue("tools").jsonArray.map {
+                    it.jsonObject.getValue("function").jsonObject.string("name")
+                })
+            }
+        }
+        assertContentEquals(original, Files.readAllBytes(source))
+        assertEquals(modified, Files.getLastModifiedTime(source))
+        assertFalse(Files.exists(workspace.resolve("should-not-write.txt")))
+    }
+
     @Test
     fun resumesSystemSectionPatchesAsOneCheckpointWithoutGrantingHistoricalTools() = withTempDirectory { workspace ->
         val source = workspace.resolve("system-patches.jsonl")

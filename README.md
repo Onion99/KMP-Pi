@@ -33,7 +33,7 @@ $piModel = 'your-model'
 
 ### 导入 Pi 会话
 
-用已安装的 `kmp-pi` 将 Pi JSONL v3 会话写成新的 KMP 日志。支持文本、工具批次和按分支合并的 system 段落补丁；导入仅需本地文件，并在成功后输出目标路径。随后在同一 `--cwd` 下用 `--session 'imported-session.jsonl'` 继续对话，或在空闲的 RPC 连接中切换到该文件。含 Pi 压缩或上下文编辑的日志会收到源路径和行号诊断。 [支持范围](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
+用已安装的 `kmp-pi` 将 Pi JSONL v3 会话写成新的 KMP 日志。支持文本、工具批次、按分支合并的 system 段落补丁，以及带完整 system 快照的压缩摘要。压缩可保留部分旧消息或省略全部旧消息；缺少快照的旧压缩记录不回放此前的 system 指令。导入仅需本地文件，并在成功后输出目标路径。随后在同一 `--cwd` 下用 `--session 'imported-session.jsonl'` 继续对话，或在空闲的 RPC 连接中切换到该文件。上下文编辑等暂不支持的记录会收到源路径和行号诊断。 [支持范围](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 
 ```powershell
 .\pi-cli\build\install\kmp-pi\bin\kmp-pi.bat --import-session 'pi-session.jsonl' --new-session 'imported-session.jsonl' --cwd '.'
@@ -49,7 +49,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最新全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-025-轮验收)
+最新全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-026-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

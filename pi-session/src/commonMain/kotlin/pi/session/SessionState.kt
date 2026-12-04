@@ -67,8 +67,20 @@ internal class SessionState(val header: SessionRecord.Header) {
         val summary = entry.payload as? Message.User
         if (summary == null || summary.text.isBlank()) return "A compaction requires a non-blank summary."
         val metadata = entry.compaction ?: return "A compaction requires cut metadata."
+        if (metadata.source == CompactionSource.PI_V3) {
+            if (metadata.tokensBefore < 0) return "The imported token count must be non-negative."
+            if (metadata.summaryModel != null) return "A Pi compaction has no recorded summary model."
+            if (metadata.firstKeptEntryId == entry.id) return null
+            var ancestor = activeLeaf()
+            while (ancestor != null) {
+                if (ancestor.id == metadata.firstKeptEntryId) return null
+                ancestor = ancestor.parentId?.let(entries::get)
+            }
+            return "The imported compaction cut must identify an ancestor or itself."
+        }
+        if (metadata.systemPrompt != null) return "Only an imported compaction can carry a system snapshot."
         if (metadata.tokensBefore <= 0) return "The token count before compaction must be positive."
-        if (metadata.summaryModel.provider.isBlank() || metadata.summaryModel.id.isBlank()) {
+        if (metadata.summaryModel == null || metadata.summaryModel.provider.isBlank() || metadata.summaryModel.id.isBlank()) {
             return "A compaction requires a summary provider and model ID."
         }
 

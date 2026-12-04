@@ -8,16 +8,147 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import pi.ai.Message
+import pi.ai.ModelId
 import pi.session.SessionLogException.Code
 import pi.session.SessionRecord.Kind
 
 class PiSessionImporterTest {
+    @Test
+    fun importsCompactionSnapshotsAndContinuesSectionPatchesOnTheirBranch() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header,
+                message("base", null, """{"role":"system","content":"Old base","sections":{"old":"Old policy"}}"""),
+                message("old", "base", """{"role":"user","content":"Old question"}"""),
+                message("kept", "old", """{"role":"user","content":"Kept question"}"""),
+                message("instructions", "kept", """{"role":"system","content":"Do not replay"}"""),
+                compaction("summary", "instructions", "kept", system = """{"role":"system","content":"Snapshot","sections":{"policy":"A","extra":"B"},"toolsAdded":[{"name":"write"}]}"""),
+                message("patch", "summary", """{"role":"system","content":"","sections":{"policy":"Updated","extra":null}}"""),
+                compaction("sibling", "instructions", "sibling"),
+                record("label", "selection", "patch"),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            assertEquals(
+                listOf(Message.System("Snapshot\n\nUpdated"), summary(), Message.User("Kept question")),
+                log.project().messages,
+            )
+            val saved = log.snapshot()
+            val metadata = assertNotNull(saved.entries.single { it.id == "summary" }.compaction)
+            assertEquals(CompactionSource.PI_V3, metadata.source)
+            assertNull(metadata.summaryModel)
+            assertEquals(Message.System("Snapshot\n\nA\n\nB"), metadata.systemPrompt)
+            assertEquals(0L, metadata.tokensBefore)
+            val sibling = log.setLeaf(saved.position, "sibling")
+            assertEquals(listOf(summary()), log.project().messages)
+            log.setLeaf(sibling, "instructions")
+            assertEquals(Message.System("Old base\n\nDo not replay\n\nOld policy"), log.project().messages.first())
+            assertEquals(original, Files.readString(source))
+        }
+    }
+
+    @Test
+    fun mapsMetadataCutsForwardAndRetainsToolCallsAtNonUserBoundaries() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header,
+                user(),
+                record("custom", "metadata", "question"),
+                message("intent", "metadata", toolCall),
+                compaction("summary", "intent", "metadata"),
+                message("result", "summary", toolResult),
+                compaction("result-cut", "result", "result"),
+                record("custom", "empty-metadata", "result"),
+                compaction("empty-range", "empty-metadata", "empty-metadata"),
+            )
+            Files.writeString(source, original.joinToString("\n"))
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            var snapshot = log.snapshot()
+            assertEquals("empty-range", snapshot.entries.last().compaction?.firstKeptEntryId)
+            assertEquals(listOf(summary()), log.project().messages)
+            val resultCut = log.setLeaf(snapshot.position, "result-cut")
+            assertEquals(listOf(summary()), log.project().messages) // No orphan result is sent to a model.
+            val result = log.setLeaf(resultCut, "result")
+            val projected = log.project()
+            val entries = log.snapshot().entries.associateBy { it.id }
+            assertEquals("intent", entries.getValue("summary").compaction?.firstKeptEntryId)
+            assertEquals(listOf(summary(), entries.getValue("intent").payload, entries.getValue("result").payload), projected.messages)
+            assertTrue(projected.unconfirmedToolCalls.isEmpty())
+            log.setLeaf(result, "summary")
+            assertEquals(listOf("call"), log.project().unconfirmedToolCalls.map { it.call.id })
+            snapshot = log.snapshot()
+            assertEquals("intent", snapshot.activeBranch.last().parentId)
+        }
+    }
+
+    @Test
+    fun replansAndNativelyCompactsImportedSummariesWithoutInventingUserTurnsOrUsage() = runBlocking {
+        withImportPaths { source, target ->
+            Files.writeString(source, listOf(
+                header,
+                user(),
+                message("answer", "question", """{"role":"assistant","content":[{"type":"text","text":"Answer"}],"stopReason":"stop","usage":{"totalTokens":9999}}"""),
+                compaction("summary", "answer", "summary", summary = "Large summary ".repeat(80)),
+            ).joinToString("\n"))
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val start = log.snapshot().position
+            val first = log.append(start, "first", 7, Message.User("First turn".repeat(60)))
+            val budget = ContextBudget(70, 10, 0)
+            val oneTurn = log.planContext(budget, usageAfter = SessionPosition(0, null))
+            assertTrue(oneTurn.estimate.exceedsInputLimit)
+            assertNull(oneTurn.cut)
+            assertNull(oneTurn.estimate.providerTokens)
+            log.append(first, "second", 8, Message.User("Second turn"))
+            val plan = log.planContext(budget)
+            assertEquals("second", assertNotNull(plan.cut).firstKeptEntryId)
+            val committed = log.appendCompaction(plan, "native", 9, "Updated summary", ModelId("fixture", "summarizer"))
+            assertEquals(CompactionSource.NATIVE, log.snapshot().entries.last().compaction?.source)
+            val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            assertEquals(committed, reopened.snapshot().position)
+            assertEquals(listOf(summary("Updated summary"), Message.User("Second turn")), reopened.project().messages)
+        }
+    }
+
+    @Test
+    fun rejectsInvalidCompactionFieldsAndCrossBranchCutsAtTheOriginalLine() = runBlocking {
+        withImportPaths { source, target ->
+            val valid = compaction("summary", "question", "question")
+            val cases = listOf(
+                "firstKeptEntryId" to valid.replace("\"firstKeptEntryId\":\"question\"", "\"firstKeptEntryId\":\"sibling\""),
+                "firstKeptEntryId" to valid.replace("\"firstKeptEntryId\":\"question\"", "\"firstKeptEntryId\":\"future\""),
+                "tokensBefore" to valid.replace("\"tokensBefore\":0", "\"tokensBefore\":-1"),
+                "tokensBefore" to valid.replace("\"tokensBefore\":0", "\"tokensBefore\":1.5"),
+                "tokensBefore" to valid.replace("\"tokensBefore\":0", "\"tokensBefore\":null"),
+                "tokensBefore" to valid.replace("\"tokensBefore\":0", "\"tokensBefore\":\"0\""),
+                "tokensBefore" to valid.replace("\"tokensBefore\":0", "\"tokensBefore\":9223372036854775808"),
+                "summary" to valid.replace("Earlier work", " "),
+                "systemMessage" to compaction("summary", "question", "question", system = "null"),
+                "systemMessage" to compaction("summary", "question", "question", system = """{"role":"user","content":"Wrong"}"""),
+                "system section" to compaction("summary", "question", "question", system = """{"role":"system","content":"","sections":{"policy":17}}"""),
+            )
+            for ((diagnostic, invalid) in cases) {
+                val original = listOf(header, user(), user("sibling"), "", invalid).joinToString("\n")
+                Files.writeString(source, original)
+                val failure = assertFailsWith<PiSessionImportException> { importPiSessionV3(source, target, "workspace") }
+                assertEquals(5L, failure.line)
+                assertTrue(failure.reason.contains(diagnostic), failure.reason)
+                assertEquals(original, Files.readString(source))
+                assertFalse(Files.exists(target))
+            }
+            assertOnlySourceExists(source)
+        }
+    }
+
     @Test
     fun replaysNamedSectionsOnTheirOwnBranchAndKeepsMetadataParents() = runBlocking {
         withImportPaths { source, target ->
@@ -126,7 +257,7 @@ class PiSessionImporterTest {
                 "valid JSON object" to message(
                     "invalid-arguments", "question", toolCall.replace("{}", """{"key":unquoted}"""),
                 ),
-                "compaction" to record("compaction", "summary", "question"),
+                "firstKeptEntryId" to record("compaction", "summary", "question"),
                 "custom_message" to record("custom_message", "extension", "question"),
                 "sections object" to message("patch", "question", """{"role":"system","content":"","sections":[]}"""),
                 "system section" to message("patch", "question", """{"role":"system","content":"","sections":{"policy":17}}"""),
@@ -219,6 +350,20 @@ class PiSessionImporterTest {
 
     private fun message(id: String, parent: String?, body: String): String =
         record("message", id, parent).dropLast(1) + ",\"message\":$body}"
+
+    private fun compaction(
+        id: String,
+        parent: String,
+        cut: String,
+        system: String? = null,
+        summary: String = "Earlier work",
+    ): String {
+        val snapshot = system?.let { ",\"systemMessage\":$it" }.orEmpty()
+        return record("compaction", id, parent).dropLast(1) +
+            ",\"summary\":\"$summary\",\"firstKeptEntryId\":\"$cut\",\"tokensBefore\":0$snapshot}"
+    }
+
+    private fun summary(text: String = "Earlier work") = Message.User("Summary of earlier conversation\n\n$text")
 
     private fun record(type: String, id: String, parent: String?): String {
         val parentId = parent?.let { "\"$it\"" } ?: "null"
