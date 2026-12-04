@@ -28,6 +28,7 @@ internal class SessionState(val header: SessionRecord.Header) {
             record.parentId != position.leafId -> "The entry parent does not match the active leaf."
             record.intentId != null && record.kind != Kind.TOOL_RESULT -> "Only a tool result can reference an intent."
             record.compaction != null && record.kind != Kind.COMPACTION -> "Only a compaction can describe a cut."
+            record.branchSummary != null && record.kind != Kind.BRANCH_SUMMARY -> "Only a branch summary can describe its origin."
             else -> when (record.kind) {
                 Kind.MESSAGE -> if (activeIntent != null && record.payload is Message.ToolResult) {
                     "A result for the active intent must identify the intent."
@@ -37,6 +38,11 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.TOOL_INTENT -> toolIntentProblem(record.payload)
                 Kind.TOOL_RESULT -> toolResultProblem(record)
                 Kind.COMPACTION -> compactionProblem(record)
+                Kind.BRANCH_SUMMARY -> when {
+                    record.payload !is Message.User || record.payload.text.isBlank() -> "A branch summary requires a non-blank summary."
+                    record.branchSummary?.fromId.isNullOrBlank() -> "A branch summary requires a non-blank fromId."
+                    else -> null
+                }
                 Kind.SYSTEM_CHECKPOINT -> if (record.payload is Message.System) null else {
                     "A system checkpoint requires a system message."
                 }
@@ -102,7 +108,7 @@ internal class SessionState(val header: SessionRecord.Header) {
         }
         ancestor = kept.parentId?.let(entries::get)
         while (ancestor != null) {
-            if (ancestor.kind == Kind.COMPACTION || ancestor.payload is Message.User) return null
+            if (ancestor.kind == Kind.COMPACTION || ancestor.kind == Kind.MESSAGE && ancestor.payload is Message.User) return null
             ancestor = ancestor.parentId?.let(entries::get)
         }
         return noEarlierTurn
@@ -119,6 +125,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                         (record.payload as Message.ToolResult).toolCallId,
                     )
                     Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT -> Unit
+                    Kind.BRANCH_SUMMARY -> activeIntent = null
                 }
                 SessionPosition(record.seq, record.id)
             }
@@ -140,6 +147,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.TOOL_INTENT -> return ActiveToolIntent(entry).apply { pendingNames.keys.removeAll(completedCalls) }
                 Kind.TOOL_RESULT -> completedCalls += (entry.payload as Message.ToolResult).toolCallId
                 Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT -> Unit
+                Kind.BRANCH_SUMMARY -> return null
             }
             entry = entry.parentId?.let(entries::get)
         }

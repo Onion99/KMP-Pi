@@ -27,6 +27,7 @@ sealed interface SessionRecord {
         val payload: Message,
         val intentId: String? = null,
         val compaction: CompactionMetadata? = null,
+        val branchSummary: BranchSummaryMetadata? = null,
     ) : SessionRecord
 
     @Serializable
@@ -49,12 +50,18 @@ sealed interface SessionRecord {
 
         @SerialName("system_checkpoint")
         SYSTEM_CHECKPOINT,
+
+        @SerialName("branch_summary")
+        BRANCH_SUMMARY,
     }
 
     companion object {
         const val SCHEMA_VERSION = 1
     }
 }
+
+@Serializable
+data class BranchSummaryMetadata(val fromId: String)
 
 @Serializable
 data class CompactionMetadata(

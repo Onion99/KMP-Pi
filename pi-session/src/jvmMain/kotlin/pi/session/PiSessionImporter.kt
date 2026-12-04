@@ -122,6 +122,22 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                 var systemPrompt = parent?.systemPrompt
                 val timestamp = record.timestampMs()
                 val type = record.piString("type")
+                if (type == "branch_summary") {
+                    select(parentId)
+                    commit(SessionRecord.Entry(
+                        seq = state.position.seq + 1,
+                        id = id,
+                        parentId = state.position.leafId,
+                        timestampMs = timestamp,
+                        kind = Kind.BRANCH_SUMMARY,
+                        payload = Message.User(record.nonBlankPiString("summary")),
+                        // Origin is attribution, not a parent or a requirement to include the abandoned path.
+                        branchSummary = BranchSummaryMetadata(record.nonBlankPiString("fromId")),
+                    ))
+                    lastLeaf = id
+                    mappedIds[id] = ImportedEntry(id, systemPrompt, sourceParentId)
+                    return@checked
+                }
                 if (type == "compaction") {
                     // Pi stores a complete checkpoint here, rather than a patch on the preceding prompt.
                     systemPrompt = record["systemMessage"]?.let { value ->

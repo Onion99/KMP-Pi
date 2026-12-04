@@ -19,6 +19,55 @@ import pi.session.SessionRecord.Kind
 
 class SessionImportTest {
     @Test
+    fun resumesBranchSummaryOnItsParentWithToolRecoveryAcrossTwoProcesses() = withTempDirectory { workspace ->
+        val source = workspace.resolve("branch-summary.jsonl")
+        val target = workspace.resolve("imported.jsonl")
+        val original = checkNotNull(javaClass.getResourceAsStream("/pi-v3-branch-summary.jsonl")).use { it.readAllBytes() }
+        Files.write(source, original)
+        val converted = runCliProcess(
+            "--cwd", workspace.toString(), "--import-session", source.toString(), "--new-session", target.toString(),
+        )
+        assertEquals(0, converted.code, converted.stderr)
+        val snapshot = readSnapshot(target)
+        assertEquals(listOf("base", "question", "parent-intent", "summary", "patch"), snapshot.activeBranch.map { it.id })
+        assertEquals("abandoned-intent", snapshot.activeBranch.single { it.kind == Kind.BRANCH_SUMMARY }.branchSummary?.fromId)
+
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Continued"), finish()) }.use { fixture ->
+            repeat(2) {
+                val resumed = runCliProcess(
+                    "--mode", "json", "--cwd", workspace.toString(), "--session", target.toString(),
+                    "--endpoint", fixture.endpoint, "--model", "fixture-model", "--tools", "read", "Continue",
+                )
+                assertEquals(0, resumed.code, resumed.stderr)
+                val records = resumed.jsonRecords()
+                val unknown = records.single { it.string("type") == "session_recovery" }
+                    .getValue("unconfirmedToolCalls").jsonArray.single().jsonObject
+                assertEquals("pending-call", unknown.string("toolCallId"))
+                assertEquals("parent-intent", unknown.string("assistantEntryId"))
+                assertEquals("agent_settled", records.last().string("type"))
+                assertFalse(records.any { it.string("type") == "tool_execution_start" })
+            }
+            for (request in fixture.requests) {
+                val messages = request.body.messages()
+                assertEquals(listOf("system", "user", "assistant", "tool", "user", "user"), messages.take(6).map { it.string("role") })
+                assertEquals("Parent instructions.\n\nUpdated policy.", messages[0].string("content"))
+                assertEquals("pending-call", messages[3].string("tool_call_id"))
+                assertEquals(
+                    "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nAbandoned branch findings. 字🙂</summary>",
+                    messages[4].string("content"),
+                )
+                assertFalse(request.body.toString().contains("Do not send"))
+                assertFalse(request.body.toString().contains("Wrong policy"))
+                assertEquals(listOf("read"), request.body.getValue("tools").jsonArray.map {
+                    it.jsonObject.getValue("function").jsonObject.string("name")
+                })
+            }
+        }
+        assertContentEquals(original, Files.readAllBytes(source))
+        assertFalse(Files.exists(workspace.resolve("should-not-write.txt")))
+    }
+
+    @Test
     fun resumesImportedCompactionWithItsSnapshotAndFullBranchRecoveryDiagnostics() = withTempDirectory { workspace ->
         val source = workspace.resolve("compacted.jsonl")
         val target = workspace.resolve("imported.jsonl")

@@ -21,6 +21,82 @@ import pi.session.SessionRecord.Kind
 
 class PiSessionImporterTest {
     @Test
+    fun importsBranchSummariesOnTheirParentChainWithoutInheritingTheAbandonedSystem() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header,
+                message("base", null, """{"role":"system","content":"Base","sections":{"policy":"Parent policy"}}"""),
+                message("question", "base", """{"role":"user","content":"Question"}"""),
+                message("abandoned", "question", """{"role":"system","content":"Abandoned","sections":{"policy":"Wrong policy"}}"""),
+                branchSummary("summary", "question", "abandoned"),
+                message("patch", "summary", """{"role":"system","content":"","sections":{"policy":"Updated"}}"""),
+                branchSummary("root", null, "root"),
+                record("label", "selection", "patch"),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val snapshot = log.snapshot()
+            assertEquals(listOf("base", "question", "summary", "patch"), snapshot.activeBranch.map { it.id })
+            assertEquals("abandoned", snapshot.entries.single { it.id == "summary" }.branchSummary?.fromId)
+            assertEquals(listOf(Message.System("Base\n\nUpdated"), Message.User("Question"), branchMessage()), log.project().messages)
+            val root = log.setLeaf(snapshot.position, "root")
+            assertEquals(listOf(branchMessage()), log.project().messages)
+            log.setLeaf(root, "abandoned")
+            assertEquals(Message.System("Base\n\nAbandoned\n\nWrong policy"), log.project().messages.first())
+            assertEquals(original, Files.readString(source))
+        }
+    }
+
+    @Test
+    fun acceptsExtractedBranchOriginsAndUsesSummariesAsCompactionCuts() = runBlocking {
+        withImportPaths { source, target ->
+            Files.writeString(source, listOf(
+                header,
+                user(),
+                branchSummary("summary", "question", "origin-not-in-export"),
+                record("custom", "metadata", "summary"),
+                message("kept", "metadata", """{"role":"user","content":"Kept"}"""),
+                compaction("compacted", "kept", "summary"),
+                compaction("metadata-cut", "kept", "metadata"),
+            ).joinToString("\n"))
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val snapshot = log.snapshot()
+            assertEquals(listOf(summary(), Message.User("Kept")), log.project().messages)
+            log.setLeaf(snapshot.position, "compacted")
+            assertEquals(listOf(summary(), branchMessage(), Message.User("Kept")), log.project().messages)
+            assertEquals("origin-not-in-export", snapshot.entries.single { it.id == "summary" }.branchSummary?.fromId)
+        }
+    }
+
+    @Test
+    fun rejectsMalformedBranchSummariesAndResultsCrossingTheirBoundaryWithoutPublishing() = runBlocking {
+        withImportPaths { source, target ->
+            val valid = branchSummary("summary", "intent", "root")
+            val cases = listOf(
+                "fromId" to valid.replace(",\"fromId\":\"root\"", ""),
+                "fromId" to valid.replace("\"fromId\":\"root\"", "\"fromId\":null"),
+                "fromId" to valid.replace("\"fromId\":\"root\"", "\"fromId\":17"),
+                "fromId" to valid.replace("\"fromId\":\"root\"", "\"fromId\":\" \""),
+                "summary" to valid.replace("Earlier branch", " "),
+                "summary" to valid.replace("\"summary\":\"Earlier branch\"", "\"summary\":{}"),
+                "active intent" to (valid + "\n" + message("late-result", "summary", toolResult)),
+            )
+            for ((diagnostic, invalid) in cases) {
+                val original = listOf(header, user(), message("intent", "question", toolCall), "", invalid).joinToString("\n")
+                Files.writeString(source, original)
+                val failure = assertFailsWith<PiSessionImportException> { importPiSessionV3(source, target, "workspace") }
+                assertEquals(if (diagnostic == "active intent") 6L else 5L, failure.line)
+                assertTrue(failure.reason.contains(diagnostic), failure.reason)
+                assertEquals(original, Files.readString(source))
+                assertFalse(Files.exists(target))
+            }
+            assertOnlySourceExists(source)
+        }
+    }
+
+    @Test
     fun importsCompactionSnapshotsAndContinuesSectionPatchesOnTheirBranch() = runBlocking {
         withImportPaths { source, target ->
             val original = listOf(
@@ -364,6 +440,13 @@ class PiSessionImporterTest {
     }
 
     private fun summary(text: String = "Earlier work") = Message.User("Summary of earlier conversation\n\n$text")
+
+    private fun branchSummary(id: String, parent: String?, fromId: String): String =
+        record("branch_summary", id, parent).dropLast(1) + ",\"summary\":\"Earlier branch\",\"fromId\":\"$fromId\"}"
+
+    private fun branchMessage() = Message.User(
+        "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nEarlier branch</summary>",
+    )
 
     private fun record(type: String, id: String, parent: String?): String {
         val parentId = parent?.let { "\"$it\"" } ?: "null"

@@ -1,0 +1,8 @@
+{"type":"session","version":3,"id":"branch-fixture","timestamp":"2026-01-02T03:04:05Z","cwd":"/original"}
+{"type":"message","id":"base","parentId":null,"timestamp":"2026-01-02T03:04:06Z","message":{"role":"system","content":"Parent instructions.","sections":{"policy":"Parent policy."},"toolsAdded":[{"name":"write"}]}}
+{"type":"message","id":"question","parentId":"base","timestamp":"2026-01-02T03:04:07Z","message":{"role":"user","content":"Original question."}}
+{"type":"message","id":"abandoned-system","parentId":"question","timestamp":"2026-01-02T03:04:08Z","message":{"role":"system","content":"Abandoned instructions.","sections":{"policy":"Wrong policy."}}}
+{"type":"message","id":"abandoned-intent","parentId":"abandoned-system","timestamp":"2026-01-02T03:04:09Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"abandoned-call","name":"write","arguments":{"path":"should-not-write.txt","content":"Historical call."}}],"stopReason":"toolUse"}}
+{"type":"message","id":"parent-intent","parentId":"question","timestamp":"2026-01-02T03:04:10Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"pending-call","name":"read","arguments":{"path":"notes.txt"}}],"stopReason":"toolUse"}}
+{"type":"branch_summary","id":"summary","parentId":"parent-intent","timestamp":"2026-01-02T03:04:11Z","fromId":"abandoned-intent","summary":"Abandoned branch findings. 字🙂","fromHook":true,"details":{"private":"Do not send"},"usage":{"totalTokens":99999}}
+{"type":"message","id":"patch","parentId":"summary","timestamp":"2026-01-02T03:04:12Z","message":{"role":"system","content":"","sections":{"policy":"Updated policy."}}}

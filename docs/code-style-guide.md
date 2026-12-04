@@ -23,6 +23,7 @@ trigger: always_on
 - CLI 使用规范工作区路径作为会话的 `workspaceId`。恢复时在日志锁内校验工作区，再处理半写尾行。JSONL 会话头使用日志的 ID 与创建时间，恢复诊断与新运行的工具事件分别由宿主和内核生成。 [JVM CLI 持久会话](specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - Pi JSONL 导入在 `:pi-session` 的 JVM 边界处理路径与源记录，复用公共行解码、记录编码和状态校验。原生日志写入与恢复、导入和 HTTP 工具参数共用 `:pi-ai` 的 JSON 字面量校验，覆盖对象、数组和标量详情。拒绝非法裸值后保留原位置和文件字节。导入保留可选的非负整数工具耗时，将源行号保留到错误诊断，通过目标目录内已同步的暂存文件发布新日志。 [Pi JSONL v3 导入](specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 - 压缩元数据按 `CompactionSource` 校验：原生摘要记录实际模型并保留完整用户 turn；Pi v3 摘要保留来源未知、祖先或自引用切点与完整 system 快照。导入的快照在 JVM 边界重置段落状态，公共层按最近边界投影。摘要不计作新的用户 turn，工具结果只随可见调用进入模型历史，未确认调用诊断读取完整分支。 [压缩记录](specs/kmp-pi/03-sessions-context-rpc.md#压缩记录)
+- 分支摘要以独立的 `branch_summary` kind 保存正文与来源，`fromId` 仅作来源标记，父链由 `parentId` 决定。模型投影包裹正文并闭合工具批次；上下文规划和原生压缩校验仅把 `kind=message` 的用户消息作为真实 turn。system 状态继承父链，来源分支与摘要生成用量不进入当前请求。 [分支摘要](specs/kmp-pi/03-sessions-context-rpc.md#分支摘要)
 - 已接纳的工具批次在执行前持久化意图，结果通过意图条目 ID 和 `toolCallId` 关联。运行内核在状态锁外等待日志提交，提交失败时终止运行。恢复投影读取活跃分支，生成模型消息及未确认调用清单。 [会话运行时](specs/kmp-pi/03-sessions-context-rpc.md#会话运行时)
 - 上下文规划在同一日志位置捕获活跃分支，复用模型历史投影识别用户 turn 边界。provider 用量须与当前模型、工具及已计量的投影前缀匹配，压缩后的用量从新前缀重新计量。生成摘要后用计划位置校验提交，文件同步后更新内核消息，恢复诊断沿完整活跃分支推导。 [上下文构建与压缩](specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - 自动压缩占用会话直到提交中的提示完成接纳。等待摘要时在接纳锁外传播提交协程和宿主取消。`SessionRun` 沿用同一个内核事件流的背压，在 `RunEnded` 和日志收尾后交付 `SessionSettled`。 [提示前自动压缩](specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩) · [会话收尾事件](specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件)

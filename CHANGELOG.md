@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 阶段 3 · Pi v3 分支摘要导入与双向审查
+
+- [新增] `SessionRecord.Kind.BRANCH_SUMMARY` 与 `BranchSummaryMetadata` 保存摘要原文及 `fromId` 来源。`PiSessionImporter` 按 `parentId` 保留分支与 system 状态，支持 `root` 或导出文件未包含的来源，继续应用后续段落补丁。
+- [修复] `SessionProjector` 按上游格式投影分支摘要并闭合此前工具批次，保留缺失结果诊断。上下文规划不将摘要计作用户 turn；`SessionState` 收紧原生切点校验，拒绝只省略分支摘要的计划。
+- [新增] 3 项公共恢复回归、3 项 JVM 导入回归、1 项 CLI 发行包回归及合成夹具，覆盖父链指令隔离、工具关联、后续压缩、坏记录与源文件保护，以及两次独立进程恢复。恢复不执行历史工具，来源分支指令不进入模型请求。
+- [文档] 同步工程入口、编码规范、README、架构蓝图、阶段索引及阶段 3、6 契约。Corretto 17 离线干净构建通过 222 项测试，受影响三个模块在 JBR 11 下通过 130 项测试。 [第 027 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-027-轮验收)
+
 ## [2026-12-04] - 阶段 3 · Pi v3 压缩摘要导入
 
 - [新增] `CompactionMetadata` 按 `CompactionSource` 区分原生与 Pi v3 摘要，导入保留未知摘要模型、非负 token 计数及完整 system 快照。`PiSessionImporter` 验证源父链切点，支持自引用省略旧对话，并将元数据切点映射到保留范围内的首个已导入条目。

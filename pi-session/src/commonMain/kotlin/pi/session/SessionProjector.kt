@@ -90,6 +90,17 @@ object SessionProjector {
 
             for (entry in entries) {
                 if (entry.kind == Kind.SYSTEM_CHECKPOINT) continue
+                if (entry.kind == Kind.BRANCH_SUMMARY) {
+                    closeToolBatch()
+                    if (includeSummaries) {
+                        val summary = entry.payload as Message.User
+                        addEntry(entry, Message.User(
+                            "The following is a summary of a branch that this conversation came back from:\n\n" +
+                                "<summary>\n${summary.text}</summary>",
+                        ))
+                    }
+                    continue
+                }
                 if (entry.kind == Kind.COMPACTION) {
                     if (includeSummaries) {
                         closeToolBatch()
