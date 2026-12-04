@@ -23,8 +23,13 @@ object SessionProjector {
         onProjectedEntry: ((SessionRecord.Entry, Int) -> Unit)? = null,
     ): SessionProjection {
         val firstKeptEntryId = compactionEntry?.compaction?.firstKeptEntryId
+        val checkpoint = activeBranch.lastOrNull { it.kind == Kind.SYSTEM_CHECKPOINT }
         val unconfirmed = mutableListOf<UnconfirmedToolCall>()
         val messages = buildList {
+            if (checkpoint != null && (checkpoint.payload as Message.System).text.isNotEmpty()) {
+                onProjectedEntry?.invoke(checkpoint, size)
+                add(checkpoint.payload)
+            }
             var keepConversation = firstKeptEntryId == null
             var assistantEntry: SessionRecord.Entry? = null
             val pendingCalls = linkedMapOf<String, ContentBlock.ToolCall>()
@@ -64,7 +69,8 @@ object SessionProjector {
             }
 
             for (entry in activeBranch) {
-                if (entry.kind == Kind.COMPACTION) continue
+                if (entry.kind == Kind.COMPACTION || entry.kind == Kind.SYSTEM_CHECKPOINT) continue
+                if (entry.payload is Message.System && checkpoint != null && entry.seq < checkpoint.seq) continue
                 when (val message = entry.payload) {
                     is Message.Assistant -> {
                         closeToolBatch()

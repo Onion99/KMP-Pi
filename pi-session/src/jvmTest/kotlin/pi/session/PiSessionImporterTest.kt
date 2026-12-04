@@ -15,8 +15,67 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import pi.ai.Message
 import pi.session.SessionLogException.Code
+import pi.session.SessionRecord.Kind
 
 class PiSessionImporterTest {
+    @Test
+    fun replaysNamedSectionsOnTheirOwnBranchAndKeepsMetadataParents() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header,
+                message("base", null, """{"role":"system","content":"Base","sections":{"a":"A1","b":"B1","c":"C1"}}"""),
+                message("question", "base", """{"role":"user","content":"Question"}"""),
+                message("patch", "question", """{"role":"system","content":[{"type":"text","text":"Extra"},{"type":"text","text":"instructions"}],"sections":{"a":"A2","b":null,"d":"D1"}}"""),
+                record("custom", "metadata", "patch"),
+                message("readded", "metadata", """{"role":"system","content":"","sections":{"b":"B2","c":""}}"""),
+                message("sibling", "question", """{"role":"system","content":"Sibling","sections":{"a":"AX"}}"""),
+                record("label", "selection", "readded"),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val snapshot = log.snapshot()
+            assertEquals(listOf("base", "question", "patch", "readded"), snapshot.activeBranch.map { it.id })
+            assertEquals(listOf(Kind.SYSTEM_CHECKPOINT, Kind.MESSAGE, Kind.SYSTEM_CHECKPOINT, Kind.SYSTEM_CHECKPOINT), snapshot.activeBranch.map { it.kind })
+            assertEquals(
+                listOf(Message.System("Base\n\nExtra\ninstructions\n\nA2\n\nD1\n\nB2"), Message.User("Question")),
+                log.project().messages,
+            )
+            val sibling = log.setLeaf(snapshot.position, "sibling")
+            assertEquals(listOf(Message.System("Base\n\nSibling\n\nAX\n\nB1\n\nC1"), Message.User("Question")), log.project().messages)
+            log.setLeaf(sibling, "question")
+            assertEquals(listOf(Message.System("Base\n\nA1\n\nB1\n\nC1"), Message.User("Question")), log.project().messages)
+            assertEquals(original, Files.readString(source))
+        }
+    }
+
+    @Test
+    fun importsLatePatchesAndEmptyCheckpointsInsideAToolBatch() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header,
+                user(),
+                message("late", "question", """{"role":"system","content":"","sections":{"policy":"Only policy"}}"""),
+                message("intent", "late", toolCall),
+                message("cleared", "intent", """{"role":"system","content":"","sections":{"policy":null}}"""),
+                message("tools-only", "cleared", """{"role":"system","content":"","toolsAdded":[{"name":"write"}]}"""),
+                message("result", "tools-only", toolResult),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val snapshot = log.snapshot()
+            assertEquals("cleared", snapshot.activeBranch.last().parentId)
+            assertEquals("intent", snapshot.activeBranch.last().intentId)
+            val projected = log.project()
+            assertEquals(3, projected.messages.size)
+            assertTrue(projected.messages.none { it is Message.System })
+            assertTrue(projected.unconfirmedToolCalls.isEmpty())
+            log.setLeaf(snapshot.position, "late")
+            assertEquals(listOf(Message.System("Only policy"), Message.User("A question")), log.project().messages)
+        }
+    }
+
     @Test
     fun preservesOptionalToolDurationsIncludingZero() = runBlocking {
         withImportPaths { source, target ->
@@ -69,7 +128,9 @@ class PiSessionImporterTest {
                 ),
                 "compaction" to record("compaction", "summary", "question"),
                 "custom_message" to record("custom_message", "extension", "question"),
-                "section update" to message("patch", "question", """{"role":"system","content":"","sections":{"policy":null}}"""),
+                "sections object" to message("patch", "question", """{"role":"system","content":"","sections":[]}"""),
+                "system section" to message("patch", "question", """{"role":"system","content":"","sections":{"policy":17}}"""),
+                "system section" to message("patch", "question", """{"role":"system","content":"","sections":{"policy":{}}}"""),
                 "image" to message("image", "question", """{"role":"user","content":[{"type":"image","data":"AAAA"}]}"""),
                 "active intent" to message("orphan", "question", toolResult),
                 "tool name" to message("wrong-name", "intent", toolResult.replace("read", "write")),

@@ -46,6 +46,9 @@ sealed interface SessionRecord {
 
         @SerialName("compaction")
         COMPACTION,
+
+        @SerialName("system_checkpoint")
+        SYSTEM_CHECKPOINT,
     }
 
     companion object {

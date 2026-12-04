@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 阶段 3 · System checkpoint 与 Pi 段落补丁导入
+
+- [新增] `SessionRecord.Kind.SYSTEM_CHECKPOINT` 与 `SessionLog.appendSystemCheckpoint` 保存完整 system 提示，公共投影从活跃分支选取最近快照，支持清空和后续普通 system 追加。checkpoint 穿插工具批次时保留意图与结果关联，沿用日志的同步、取消和坏记录恢复边界。
+- [新增] JVM Pi v3 导入沿源父链累积 system 正文，按名称替换、删除或重新加入段落，并写为完整 checkpoint。元数据继承对应父节点状态，兄弟分支互不影响。新增 7 项会话测试、1 项 CLI 发行包测试与合成夹具，验证两次跨进程恢复和宿主工具授权。
+- [修复] `ContextCompactor` 在 system checkpoint 改变请求前缀后回退估算，只采用晚于最近摘要及 checkpoint 的 provider 用量。覆盖 checkpoint 在原生压缩前后的恢复行为。
+- [文档] 同步工程入口、编码规范、README、架构、阶段索引与阶段 3、6 契约。Corretto 17 离线干净构建通过 208 项测试，受影响三个模块在 JBR 11 下通过 116 项测试。Pi 压缩记录导入仍待后续切片。 [第 025 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-025-轮验收)
+
 ## [2026-12-04] - 第 024 轮双向审查 · 会话 JSON 校验与导入耗时
 
 - [修复] `SessionLog` 在写入前校验工具参数与结构化详情中的 JSON 字面量，恢复时先校验原始 JSON 树。非法裸值返回 `INVALID_RECORD` 或带有效前缀的 `Corrupt`，保留原位置及文件字节。`:pi-ai` 为数组和标量详情增加校验入口，并保留已有对象入口。

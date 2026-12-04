@@ -19,6 +19,7 @@ trigger: always_on
 - 结构化协程管理运行、工具和取消。单一协调器更新同一会话状态，宿主读取只读快照和事件。
 - 将序列化和协议映射放在接口边界，保持消息、会话存储和 provider 请求的职责清晰。版本化会话结构沿用对应阶段约定。
 - 会话日志以预期序号和活跃 leaf 校验变更，文件同步成功后发布状态。公共层负责解析与分支投影，平台存储在同一文件锁内执行追加和截尾。 [阶段 3 会话日志](specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
+- 完整 system 提示用 `system_checkpoint` 保存，公共投影按活跃父链选取最近快照，保留后续普通 system 追加。checkpoint 不结束工具批次，规划时使此前的用量失效。Pi 具名段落补丁在 JVM 导入边界合并，导入不会授予源记录声明的工具权限。 [System checkpoint](specs/kmp-pi/03-sessions-context-rpc.md#system-checkpoint)
 - CLI 使用规范工作区路径作为会话的 `workspaceId`。恢复时在日志锁内校验工作区，再处理半写尾行。JSONL 会话头使用日志的 ID 与创建时间，恢复诊断与新运行的工具事件分别由宿主和内核生成。 [JVM CLI 持久会话](specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - Pi JSONL 导入在 `:pi-session` 的 JVM 边界处理路径与源记录，复用公共行解码、记录编码和状态校验。原生日志写入与恢复、导入和 HTTP 工具参数共用 `:pi-ai` 的 JSON 字面量校验，覆盖对象、数组和标量详情。拒绝非法裸值后保留原位置和文件字节。导入保留可选的非负整数工具耗时，将源行号保留到错误诊断，通过目标目录内已同步的暂存文件发布新日志。 [Pi JSONL v3 导入](specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 - 已接纳的工具批次在执行前持久化意图，结果通过意图条目 ID 和 `toolCallId` 关联。运行内核在状态锁外等待日志提交，提交失败时终止运行。恢复投影读取活跃分支，生成模型消息及未确认调用清单。 [会话运行时](specs/kmp-pi/03-sessions-context-rpc.md#会话运行时)

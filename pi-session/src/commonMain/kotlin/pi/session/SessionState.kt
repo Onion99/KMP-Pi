@@ -37,6 +37,9 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.TOOL_INTENT -> toolIntentProblem(record.payload)
                 Kind.TOOL_RESULT -> toolResultProblem(record)
                 Kind.COMPACTION -> compactionProblem(record)
+                Kind.SYSTEM_CHECKPOINT -> if (record.payload is Message.System) null else {
+                    "A system checkpoint requires a system message."
+                }
             }
         }
         is SessionRecord.SetLeaf -> when {
@@ -103,7 +106,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                     Kind.TOOL_RESULT -> checkNotNull(activeIntent).pendingNames.remove(
                         (record.payload as Message.ToolResult).toolCallId,
                     )
-                    Kind.COMPACTION -> Unit
+                    Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT -> Unit
                 }
                 SessionPosition(record.seq, record.id)
             }
@@ -124,7 +127,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.MESSAGE -> if (entry.payload !is Message.System) return null
                 Kind.TOOL_INTENT -> return ActiveToolIntent(entry).apply { pendingNames.keys.removeAll(completedCalls) }
                 Kind.TOOL_RESULT -> completedCalls += (entry.payload as Message.ToolResult).toolCallId
-                Kind.COMPACTION -> Unit
+                Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT -> Unit
             }
             entry = entry.parentId?.let(entries::get)
         }

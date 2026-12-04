@@ -18,6 +18,47 @@ import pi.session.SessionRecord.Kind
 
 class SessionImportTest {
     @Test
+    fun resumesSystemSectionPatchesAsOneCheckpointWithoutGrantingHistoricalTools() = withTempDirectory { workspace ->
+        val source = workspace.resolve("system-patches.jsonl")
+        val target = workspace.resolve("imported.jsonl")
+        val original = checkNotNull(javaClass.getResourceAsStream("/pi-v3-system-patches.jsonl")).use { it.readAllBytes() }
+        Files.write(source, original)
+        val converted = runCliProcess(
+            "--cwd", workspace.toString(), "--import-session", source.toString(), "--new-session", target.toString(),
+        )
+        assertEquals(0, converted.code, converted.stderr)
+        val snapshot = readSnapshot(target)
+        assertEquals(listOf("base", "user", "intent", "patch", "result", "answer"), snapshot.activeBranch.map { it.id })
+        assertEquals(Kind.SYSTEM_CHECKPOINT, snapshot.activeBranch[3].kind)
+        assertEquals("intent", snapshot.activeBranch[4].intentId)
+        val system = "Base instructions.\n\nExtra instructions.\n\nCurrent policy.\n\nKeep the evidence. 字🙂"
+
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Continued"), finish()) }.use { fixture ->
+            repeat(2) {
+                val resumed = runCliProcess(
+                    "--mode", "json", "--cwd", workspace.toString(), "--session", target.toString(),
+                    "--endpoint", fixture.endpoint, "--model", "fixture-model", "--tools", "read", "Continue",
+                )
+                assertEquals(0, resumed.code, resumed.stderr)
+                val records = resumed.jsonRecords()
+                assertEquals("agent_settled", records.last().string("type"))
+                assertFalse(records.any { it.string("type") in setOf("session_recovery", "tool_execution_start") })
+            }
+            for (request in fixture.requests) {
+                val messages = request.body.messages()
+                assertEquals(system, messages.first().string("content"))
+                assertEquals(1, messages.count { it.string("role") == "system" })
+                assertEquals(listOf("system", "user", "assistant", "tool", "assistant", "user"), messages.take(6).map { it.string("role") })
+                assertEquals("Recorded notes.", messages[3].string("content"))
+                val tools = request.body.getValue("tools").jsonArray
+                assertEquals(listOf("read"), tools.map { it.jsonObject.getValue("function").jsonObject.string("name") })
+            }
+        }
+        assertContentEquals(original, Files.readAllBytes(source))
+        assertFalse(Files.exists(workspace.resolve("notes.txt")))
+    }
+
+    @Test
     fun importsPiV3AndResumesTheSelectedBranchInAnotherProcess() = withTempDirectory { workspace ->
         val source = workspace.resolve("pi 记录.jsonl")
         val target = workspace.resolve("imported.jsonl")

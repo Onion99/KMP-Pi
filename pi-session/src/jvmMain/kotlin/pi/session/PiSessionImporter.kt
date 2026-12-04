@@ -93,7 +93,7 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
 
         val state = SessionState(header)
         // For an omitted Pi entry, retain the closest materialized ancestor, including a possible null root.
-        val mappedIds = mutableMapOf<String, String?>()
+        val mappedIds = mutableMapOf<String, ImportedEntry>()
         var lastLeaf: String? = null
 
         fun commit(record: SessionRecord) {
@@ -113,15 +113,25 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                 val record = line.piObject()
                 val id = record.nonBlankPiString("id")
                 if (id in mappedIds) invalidPiRecord("The entry ID already exists.")
-                val parentId = record.piParentId()?.let { parent ->
+                val parent = record.piParentId()?.let { parent ->
                     if (parent !in mappedIds) invalidPiRecord("The parent ID does not identify an earlier entry.")
                     mappedIds.getValue(parent)
                 }
+                val parentId = parent?.leafId
+                var systemPrompt = parent?.systemPrompt
                 val timestamp = record.timestampMs()
                 val type = record.piString("type")
                 val message = when (type) {
-                    "message" -> (record["message"] as? JsonObject ?: invalidPiRecord("Expected a message object."))
-                        .toPiMessage(leading = parentId == null)
+                    "message" -> {
+                        val body = record["message"] as? JsonObject ?: invalidPiRecord("Expected a message object.")
+                        if (body.piString("role") == "system") {
+                            val previous = systemPrompt
+                            systemPrompt = body.toPiSystemPrompt(systemPrompt)
+                            if (systemPrompt === previous) null else checkNotNull(systemPrompt).render()
+                        } else {
+                            body.toPiMessage()
+                        }
+                    }
                     in metadataTypes -> null
                     else -> invalidPiRecord("Unsupported Pi entry type ${JsonPrimitive(type)}.")
                 }
@@ -130,7 +140,7 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                     commit(state.entryFor(id, timestamp, message))
                     id
                 }
-                mappedIds[id] = lastLeaf
+                mappedIds[id] = ImportedEntry(lastLeaf, systemPrompt)
             }
         }
         select(lastLeaf)
@@ -156,6 +166,8 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
 
     private fun fail(reason: String): Nothing = throw PiSessionImportException(source, lines.lineNumber, reason)
 
+    private data class ImportedEntry(val leafId: String?, val systemPrompt: PiSystemPrompt?)
+
     private companion object {
         // Model, thinking level, and tools for the next request are chosen by the host.
         val metadataTypes = setOf("label", "session_info", "custom", "usage", "model_change", "thinking_level_change")
@@ -164,6 +176,7 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
 
 private fun SessionState.entryFor(id: String, timestampMs: Long, message: Message): SessionRecord.Entry {
     val kind = when {
+        message is Message.System -> Kind.SYSTEM_CHECKPOINT
         message is Message.ToolResult -> Kind.TOOL_RESULT
         message is Message.Assistant && (message.stopReason == StopReason.Stop || message.stopReason == StopReason.ToolUse) &&
             message.content.any { it is ContentBlock.ToolCall } -> Kind.TOOL_INTENT

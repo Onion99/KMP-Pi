@@ -28,7 +28,8 @@ internal object ContextCompactor {
         val turnStarts = mutableListOf<TurnStart>()
         var firstEligibleUsageIndex: Int? = null
         val compaction = activeBranch.latestCompaction()
-        val usageAfterSeq = usageAfter?.let { maxOf(it.seq, compaction?.seq ?: 0L) }
+        val checkpoint = activeBranch.lastOrNull { it.kind == SessionRecord.Kind.SYSTEM_CHECKPOINT }
+        val usageAfterSeq = usageAfter?.let { maxOf(it.seq, compaction?.seq ?: 0L, checkpoint?.seq ?: 0L) }
         val messages = SessionProjector.project(activeBranch, compaction) { entry, index ->
             if (entry.payload is Message.User) {
                 turnStarts.add(TurnStart(entry.id, index))

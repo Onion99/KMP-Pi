@@ -14,8 +14,7 @@ import pi.ai.StopReason
 import pi.ai.ToolFailure
 import pi.ai.Usage
 
-internal fun JsonObject.toPiMessage(leading: Boolean): Message? = when (val role = piString("role")) {
-    "system" -> systemMessage(leading)
+internal fun JsonObject.toPiMessage(): Message = when (val role = piString("role")) {
     "user" -> Message.User(textContent())
     "assistant" -> assistantMessage()
     "toolResult" -> Message.ToolResult(
@@ -29,16 +28,24 @@ internal fun JsonObject.toPiMessage(leading: Boolean): Message? = when (val role
     else -> invalidPiRecord("Unsupported Pi message role ${JsonPrimitive(role)}.")
 }
 
-private fun JsonObject.systemMessage(leading: Boolean): Message.System? {
+internal class PiSystemPrompt(private val content: List<String>, private val sections: Map<String, String>) {
+    fun render(): Message.System = Message.System((content + sections.values).filter(String::isNotEmpty).joinToString("\n\n"))
+
+    fun update(text: String, patch: JsonObject): PiSystemPrompt = PiSystemPrompt(
+        if (text.isEmpty()) content else content + text,
+        LinkedHashMap(sections).apply {
+            for ((name, value) in patch) {
+                if (value == JsonNull) remove(name) else put(name, value.piText("system section"))
+            }
+        },
+    )
+}
+
+internal fun JsonObject.toPiSystemPrompt(previous: PiSystemPrompt?): PiSystemPrompt? {
     val sections = this["sections"]?.let { it as? JsonObject ?: invalidPiRecord("Expected a system sections object.") }
-    if (!leading && !sections.isNullOrEmpty()) invalidPiRecord("Unsupported Pi system prompt section update.")
-    val content = buildList {
-        add(textContent())
-        for (value in sections.orEmpty().values) {
-            if (value != JsonNull) add(value.piText("system section"))
-        }
-    }.filter(String::isNotEmpty).joinToString("\n\n")
-    return content.takeIf(String::isNotEmpty)?.let { Message.System(it) }
+    val text = textContent()
+    if (text.isEmpty() && sections.isNullOrEmpty()) return previous
+    return (previous ?: PiSystemPrompt(emptyList(), emptyMap())).update(text, sections ?: JsonObject(emptyMap()))
 }
 
 private fun JsonObject.assistantMessage(): Message.Assistant {

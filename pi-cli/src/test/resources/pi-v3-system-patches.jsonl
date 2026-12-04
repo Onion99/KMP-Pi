@@ -1,0 +1,10 @@
+{"type":"session","version":3,"id":"system-patch-fixture","timestamp":"2026-01-02T03:04:05Z","cwd":"/original"}
+{"type":"message","id":"base","parentId":null,"timestamp":"2026-01-02T03:04:06Z","message":{"role":"system","content":"Base instructions.","sections":{"policy":"Old policy.","project":"Old project."}}}
+{"type":"message","id":"user","parentId":"base","timestamp":"2026-01-02T03:04:07Z","message":{"role":"user","content":"Review the notes."}}
+{"type":"message","id":"intent","parentId":"user","timestamp":"2026-01-02T03:04:08Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"read-call","name":"read","arguments":{"path":"notes.txt"}}],"stopReason":"toolUse","usage":{"input":1000,"output":20,"totalTokens":1020}}}
+{"type":"message","id":"patch","parentId":"intent","timestamp":"2026-01-02T03:04:09Z","message":{"role":"system","content":"Extra instructions.","sections":{"policy":"Current policy.","project":null,"notes":"Keep the evidence. 字🙂"}}}
+{"type":"message","id":"result","parentId":"patch","timestamp":"2026-01-02T03:04:10Z","message":{"role":"toolResult","toolCallId":"read-call","toolName":"read","content":[{"type":"text","text":"Recorded notes."}],"isError":false}}
+{"type":"message","id":"tools-only","parentId":"result","timestamp":"2026-01-02T03:04:11Z","message":{"role":"system","content":"","toolsAdded":[{"name":"write","description":"Historical tool declaration.","parameters":{"type":"object"}}]}}
+{"type":"message","id":"answer","parentId":"tools-only","timestamp":"2026-01-02T03:04:12Z","message":{"role":"assistant","content":[{"type":"text","text":"Selected answer."}],"stopReason":"stop"}}
+{"type":"message","id":"sibling","parentId":"user","timestamp":"2026-01-02T03:04:13Z","message":{"role":"system","content":"Sibling instructions.","sections":{"policy":"Sibling policy."}}}
+{"type":"session_info","id":"selected","parentId":"answer","timestamp":"2026-01-02T03:04:14Z","name":"Select the patched branch"}

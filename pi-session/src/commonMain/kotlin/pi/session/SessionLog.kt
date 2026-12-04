@@ -65,6 +65,14 @@ class SessionLog private constructor(
     suspend fun append(expected: SessionPosition, id: String, timestampMs: Long, message: Message): SessionPosition =
         appendEntry(expected, id, timestampMs, Kind.MESSAGE, message)
 
+    /** Replaces earlier system instructions with a complete prompt, including an empty prompt to clear them. */
+    suspend fun appendSystemCheckpoint(
+        expected: SessionPosition,
+        id: String,
+        timestampMs: Long,
+        message: Message.System,
+    ): SessionPosition = appendEntry(expected, id, timestampMs, Kind.SYSTEM_CHECKPOINT, message)
+
     /** Commits the assistant reply and all its accepted calls before the host invokes any tools in the batch. */
     suspend fun appendToolIntent(
         expected: SessionPosition,
