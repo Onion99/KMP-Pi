@@ -1,0 +1,119 @@
+package pi.cli
+
+import java.nio.file.Files
+import java.time.Instant
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import pi.ai.ContentBlock
+import pi.ai.Message
+import pi.ai.ToolFailure
+import pi.ai.Usage
+import pi.session.SessionRecord.Kind
+
+class SessionImportTest {
+    @Test
+    fun importsPiV3AndResumesTheSelectedBranchInAnotherProcess() = withTempDirectory { workspace ->
+        val source = workspace.resolve("pi 记录.jsonl")
+        val target = workspace.resolve("imported.jsonl")
+        val original = checkNotNull(javaClass.getResourceAsStream("/pi-v3-branched.jsonl")).use { it.readAllBytes() }
+        Files.write(source, original)
+        val modified = Files.getLastModifiedTime(source)
+
+        val converted = runCliProcess(
+            "--cwd", workspace.toString(), "--import-session", source.fileName.toString(), "--new-session", target.toString(),
+        )
+        val realWorkspace = workspace.toRealPath()
+        assertEquals(ProcessResult(0, "${realWorkspace.resolve(target.fileName)}\n", ""), converted)
+        assertContentEquals(original, Files.readAllBytes(source))
+        assertEquals(modified, Files.getLastModifiedTime(source))
+        assertFalse(Files.exists(source.resolveSibling("${source.fileName}.lock")))
+
+        val snapshot = readSnapshot(target)
+        assertEquals("kb-fixture-session", snapshot.header.sessionId)
+        assertEquals(realWorkspace.toString(), snapshot.header.workspaceId)
+        assertEquals(Instant.parse("2026-01-02T03:04:05.123Z").toEpochMilli(), snapshot.header.createdAtMs)
+        assertEquals(
+            listOf("abc00002", "abc00003", "abc00004", "abc00005", "abc00006", "abc00008", "abc00009", "abc0000a"),
+            snapshot.entries.map { it.id },
+        )
+        assertEquals(listOf("abc00002", "abc00003", "abc00004", "abc00008", "abc00009"), snapshot.activeBranch.map { it.id })
+        val intent = snapshot.activeBranch[2]
+        val result = snapshot.activeBranch[3]
+        assertEquals(Kind.TOOL_INTENT, intent.kind)
+        assertEquals(Kind.TOOL_RESULT, result.kind)
+        assertEquals(intent.id, result.intentId)
+        assertEquals(Instant.parse("2026-01-02T03:04:05.500Z").toEpochMilli(), intent.timestampMs)
+        val reply = assertIs<Message.Assistant>(intent.payload)
+        assertEquals(Usage(31, 9, 6, 0, 46), reply.usage)
+        assertEquals(ContentBlock.Thinking("Check both sources."), reply.content.first())
+        val feedback = assertIs<Message.ToolResult>(result.payload)
+        assertEquals(ToolFailure.Kind.EXECUTION, feedback.failure?.kind)
+        assertEquals("fixture", feedback.details?.jsonObject?.string("reason"))
+
+        ChatFixture { _, exchange -> exchange.respondSse(delta("续跑成功"), finish()) }.use { fixture ->
+            val resumed = runCliProcess(
+                "--mode", "json", "--cwd", workspace.toString(), "--session", target.fileName.toString(),
+                "--endpoint", fixture.endpoint, "--model", "fixture-model", "--allow-write", "--tools", "write", "Continue",
+            )
+            assertEquals(0, resumed.code, resumed.stderr)
+            val records = resumed.jsonRecords()
+            assertEquals("kb-fixture-session", records.first().string("id"))
+            val recovery = records[1]
+            assertEquals("session_recovery", recovery.string("type"))
+            val unconfirmed = recovery.getValue("unconfirmedToolCalls").jsonArray.single().jsonObject
+            assertEquals("call-review", unconfirmed.string("toolCallId"))
+            assertEquals(intent.id, unconfirmed.string("assistantEntryId"))
+            assertEquals("OUTCOME_UNKNOWN", unconfirmed.string("outcome"))
+            assertEquals("agent_settled", records.last().string("type"))
+            assertFalse(records.any { it.string("type") == "tool_execution_start" })
+            assertFalse(Files.exists(workspace.resolve("should-not-write.txt")))
+
+            val request = fixture.requests.single().body
+            assertEquals("fixture-model", request.string("model"))
+            val messages = request.messages()
+            assertEquals(listOf("system", "user", "assistant", "tool", "tool", "assistant", "user"), messages.map { it.string("role") })
+            assertEquals("Help with the fixture.\n\nKeep the original notes.\n\nUse UTF-8.", messages[0].string("content"))
+            assertEquals("复核记录🙂\nKeep the evidence.", messages[1].string("content"))
+            assertEquals("call-save", messages[3].string("tool_call_id"))
+            assertEquals("Recorded write failure.", messages[3].string("content"))
+            assertEquals("call-review", messages[4].string("tool_call_id"))
+            assertEquals("No tool result was recorded. The outcome is unknown.", messages[4].string("content"))
+            assertEquals("Selected answer.", messages[5].string("content"))
+        }
+    }
+
+    @Test
+    fun reportsTheOriginalFileAndLineForAnUnsupportedContextEntry() = withTempDirectory { workspace ->
+        val source = workspace.resolve("unsupported.jsonl")
+        val target = workspace.resolve("unpublished.jsonl")
+        val original = """
+            {"type":"session","version":3,"id":"pi-fixture","timestamp":"2026-01-02T03:04:05Z","cwd":"/original"}
+            {"type":"message","id":"user","parentId":null,"timestamp":"2026-01-02T03:04:06Z","message":{"role":"user","content":"Original question","timestamp":1767323046000}}
+            {"type":"context_edit","id":"edited","parentId":"user","timestamp":"2026-01-02T03:04:07Z","targetId":"user","replacement":null}
+        """.trimIndent()
+        Files.writeString(source, original)
+        val failed = runCliProcess(
+            "--import-session", source.toString(), "--new-session", target.fileName.toString(), "--cwd", workspace.toString(),
+        )
+        assertEquals(2, failed.code)
+        assertEquals("", failed.stdout)
+        assertTrue(failed.stderr.contains("unsupported.jsonl' at line 3."), failed.stderr)
+        assertTrue(failed.stderr.contains("context_edit"), failed.stderr)
+        assertEquals(original, Files.readString(source))
+        assertFalse(Files.exists(target))
+
+        val missingTarget = runCliProcess("--import-session", source.toString())
+        assertEquals(2, missingTarget.code)
+        assertTrue(missingTarget.stderr.contains("requires --new-session"), missingTarget.stderr)
+        val mixedMode = runCliProcess("--import-session", source.toString(), "--new-session", target.toString(), "--mode", "rpc")
+        assertEquals(2, mixedMode.code)
+        assertTrue(mixedMode.stderr.contains("accepts only"), mixedMode.stderr)
+        assertFalse(Files.exists(target))
+    }
+}

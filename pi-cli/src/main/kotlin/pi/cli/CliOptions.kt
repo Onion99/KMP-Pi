@@ -10,6 +10,8 @@ import pi.session.ContextBudget
 internal sealed interface CliCommand {
     data object Help : CliCommand
 
+    data class ImportSession(val cwd: String, val source: String, val target: String) : CliCommand
+
     data class Run(
         val mode: CliMode,
         val cwd: String,
@@ -38,15 +40,15 @@ private const val DEFAULT_KEEP_RECENT_TOKENS = 20_000
 
 private val valueOptions = setOf(
     "--mode", "--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--context-window",
-    "--tools", "--new-session", "--session",
+    "--tools", "--new-session", "--session", "--import-session",
 )
 private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools")
+private val importOptions = setOf("--import-session", "--new-session", "--cwd")
 
 internal const val CLI_USAGE =
-    "Usage: kmp-pi (-p | --mode json | --mode rpc) --endpoint <url> --model <id> [options] [<prompt>]"
+    "Usage: kmp-pi (-p | --mode json | --mode rpc) --endpoint <url> --model <id> [options] [<prompt>]\n" +
+        "       kmp-pi --import-session <pi-v3-file> --new-session <file> [--cwd <directory>]"
 internal val CLI_HELP = """
-    $CLI_USAGE
-
       -p, --print                  Send one prompt and print the final answer
       --mode json                  Send one prompt and stream JSONL events
       --mode rpc                   Read JSONL commands from stdin and stream responses and events
@@ -59,6 +61,7 @@ internal val CLI_HELP = """
       --cwd <directory>            Workspace root (default current directory)
       --new-session <file>         Create a session file (relative to --cwd or absolute)
       --session <file>             Resume an existing session file for the same workspace
+      --import-session <file>      Convert a Pi JSONL v3 file into --new-session without contacting a model
       --tools <name,...>           Restrict the registry to these tool names
       --no-tools                   Disable workspace tools
       --allow-write                Enable write and edit
@@ -67,7 +70,7 @@ internal val CLI_HELP = """
 
     Set KMP_PI_API_KEY in the environment if the endpoint requires a Bearer token.
     The default tool registry contains read, ls, find, and grep.
-""".trimIndent()
+""".trimIndent().let { "$CLI_USAGE\n\n$it" }
 
 internal fun parseCommand(args: Array<String>): CliCommand {
     if (args.singleOrNull() in setOf("-h", "--help")) return CliCommand.Help
@@ -97,6 +100,15 @@ internal fun parseCommand(args: Array<String>): CliCommand {
                 prompt = argument
             }
         }
+    }
+
+    val cwd = values["--cwd"] ?: "."
+    values["--import-session"]?.let { source ->
+        if (flags.isNotEmpty() || prompt != null || values.keys.any { it !in importOptions }) {
+            throw UsageError("--import-session accepts only --cwd and --new-session.")
+        }
+        val target = values["--new-session"] ?: throw UsageError("--import-session requires --new-session.")
+        return CliCommand.ImportSession(cwd, source, target)
     }
 
     val modeValue = values["--mode"]
@@ -139,7 +151,7 @@ internal fun parseCommand(args: Array<String>): CliCommand {
 
     return CliCommand.Run(
         mode = mode,
-        cwd = values["--cwd"] ?: ".",
+        cwd = cwd,
         endpoint = parseEndpoint(endpoint),
         model = OpenAiChatModel(
             id = ModelId(provider, modelId),

@@ -1,0 +1,147 @@
+package pi.session
+
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import pi.ai.Message
+import pi.session.SessionLogException.Code
+
+class PiSessionImporterTest {
+    @Test
+    fun decodesCrLfAndAnUnterminatedRecordAndCanSelectAPreviousRoot() = runBlocking {
+        withImportPaths { source, target ->
+            val text = "字🙂".repeat(4300)
+            val original = listOf(header, user(text = text), record("label", "selection", null)).joinToString("\r\n")
+            Files.writeString(source, original)
+
+            importPiSessionV3(source, target, "workspace")
+            assertEquals(original, Files.readString(source))
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target), "workspace")).log
+            val snapshot = log.snapshot()
+            assertNull(snapshot.position.leafId)
+            assertEquals(emptyList(), snapshot.activeBranch)
+            assertEquals(Message.User(text), snapshot.entries.single().payload)
+            log.setLeaf(snapshot.position, "question")
+            val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            assertEquals(listOf(Message.User(text)), reopened.project().messages)
+        }
+    }
+
+    @Test
+    fun rejectsAnInvalidOrUnsupportedRecordWithoutPublishingThePrefix() = runBlocking {
+        withImportPaths { source, target ->
+            val cases = listOf(
+                "parent" to record("label", "forward", "later"),
+                "already exists" to user("question"),
+                "valid JSON object" to "{\"type\":",
+                "valid JSON object" to message(
+                    "invalid-arguments", "question", toolCall.replace("{}", """{"key":unquoted}"""),
+                ),
+                "compaction" to record("compaction", "summary", "question"),
+                "custom_message" to record("custom_message", "extension", "question"),
+                "section update" to message("patch", "question", """{"role":"system","content":"","sections":{"policy":null}}"""),
+                "image" to message("image", "question", """{"role":"user","content":[{"type":"image","data":"AAAA"}]}"""),
+                "active intent" to message("orphan", "question", toolResult),
+                "tool name" to message("wrong-name", "intent", toolResult.replace("read", "write")),
+                "deferred" to message("deferred", "question", """{"role":"assistant","stopReason":"deferred","content":[]}"""),
+            )
+            for ((diagnostic, invalidRecord) in cases) {
+                val original = listOf(header, user(), message("intent", "question", toolCall), "", invalidRecord).joinToString("\n")
+                Files.writeString(source, original)
+                val failure = assertFailsWith<PiSessionImportException> { importPiSessionV3(source, target, "workspace") }
+                assertEquals(source, failure.source)
+                assertEquals(5, failure.line)
+                assertTrue(failure.reason.contains(diagnostic), failure.reason)
+                assertEquals(original, Files.readString(source))
+                assertFalse(Files.exists(target))
+            }
+            assertOnlySourceExists(source)
+        }
+    }
+
+    @Test
+    fun reportsPhysicalLinesForInvalidUtf8AndUnsupportedVersions() = runBlocking {
+        withImportPaths { source, target ->
+            val future = header.replace("\"version\":3", "\"version\":4")
+            Files.writeString(source, future)
+            val unsupported = assertFailsWith<PiSessionImportException> { importPiSessionV3(source, target, "workspace") }
+            assertEquals(1, unsupported.line)
+            assertTrue(unsupported.reason.contains("JSONL v3"))
+
+            val malformed = "$header\n${user()}\n\n".encodeToByteArray() + 0xc3.toByte()
+            Files.write(source, malformed)
+            val invalid = assertFailsWith<PiSessionImportException> { importPiSessionV3(source, target, "workspace") }
+            assertEquals(4, invalid.line)
+            assertTrue(invalid.reason.contains("UTF-8"))
+            assertContentEquals(malformed, Files.readAllBytes(source))
+            assertOnlySourceExists(source)
+        }
+    }
+
+    @Test
+    fun concurrentImportsAndAnExistingSourcePathNeverReplaceAFile() = runBlocking {
+        withImportPaths { source, target ->
+            val original = "$header\n${user()}\n"
+            Files.writeString(source, original)
+
+            val results = List(2) {
+                async { runCatching { importPiSessionV3(source, target, "workspace") } }
+            }.awaitAll()
+            assertEquals(1, results.count { it.isSuccess })
+            val conflict = results.single { it.isFailure }.exceptionOrNull()
+            assertEquals(Code.ALREADY_EXISTS, assertIs<SessionLogException>(conflict).code)
+
+            val bytes = Files.readAllBytes(target)
+            assertEquals(Code.ALREADY_EXISTS, assertFailsWith<SessionLogException> {
+                importPiSessionV3(source, target, "other workspace")
+            }.code)
+            assertEquals(Code.ALREADY_EXISTS, assertFailsWith<SessionLogException> {
+                importPiSessionV3(source, source, "workspace")
+            }.code)
+            assertContentEquals(bytes, Files.readAllBytes(target))
+            assertEquals(original, Files.readString(source))
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target), "workspace")).log
+            assertEquals(listOf(Message.User("A question")), log.project().messages)
+        }
+    }
+
+    private fun assertOnlySourceExists(source: Path) {
+        Files.list(source.parent).use { files -> assertEquals(listOf(source), files.iterator().asSequence().toList()) }
+    }
+
+    private suspend fun withImportPaths(action: suspend (source: Path, target: Path) -> Unit) {
+        val directory = Files.createTempDirectory("pi-session-import-")
+        try {
+            action(directory.resolve("source.jsonl"), directory.resolve("target.jsonl"))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    private fun user(id: String = "question", text: String = "A question") =
+        message(id, null, """{"role":"user","content":"$text"}""")
+
+    private fun message(id: String, parent: String?, body: String): String =
+        record("message", id, parent).dropLast(1) + ",\"message\":$body}"
+
+    private fun record(type: String, id: String, parent: String?): String {
+        val parentId = parent?.let { "\"$it\"" } ?: "null"
+        return """{"type":"$type","id":"$id","parentId":$parentId,"timestamp":"2026-01-02T03:04:06Z"}"""
+    }
+
+    private companion object {
+        const val header = """{"type":"session","version":3,"id":"fixture","timestamp":"2026-01-02T03:04:05Z","cwd":"/project"}"""
+        const val toolCall = """{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"read","arguments":{}}],"stopReason":"toolUse"}"""
+        const val toolResult = """{"role":"toolResult","toolCallId":"call","toolName":"read","content":[],"isError":false}"""
+    }
+}

@@ -4,17 +4,14 @@ import io.ktor.utils.io.ByteReadChannel
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.ModelEvent
 import pi.ai.ModelFailure
 import pi.ai.StopReason
 import pi.ai.Usage
+import pi.ai.hasValidJsonLiterals
 
 internal class ChatCompletionStream(private val supportsTools: Boolean) {
     private val visible = mutableMapOf<VisibleBlock, StringBuilder>()
@@ -140,7 +137,7 @@ internal class ChatCompletionStream(private val supportsTools: Boolean) {
                 invalidResponse("Chat Completions tool calls require an ID and function name")
             }
             val parsed = try {
-                (chatJson.parseToJsonElement(arguments.toString()) as? JsonObject)?.takeIf { it.hasValidLiterals() }
+                (chatJson.parseToJsonElement(arguments.toString()) as? JsonObject)?.takeIf { it.hasValidJsonLiterals() }
             } catch (_: SerializationException) {
                 null
             }
@@ -153,28 +150,6 @@ internal class ChatCompletionStream(private val supportsTools: Boolean) {
     }
 
     private enum class VisibleBlock { THINKING, TEXT }
-}
-
-private val jsonNumber = Regex("""-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?""")
-
-// JsonElement can represent unquoted literals that are invalid as tool argument JSON.
-private fun JsonObject.hasValidLiterals(): Boolean {
-    val pending = ArrayDeque<JsonElement>()
-    pending.add(this)
-    while (pending.isNotEmpty()) {
-        when (val element = pending.removeLast()) {
-            is JsonObject -> pending.addAll(element.values)
-            is JsonArray -> pending.addAll(element)
-            JsonNull -> Unit
-            is JsonPrimitive -> {
-                val literal = element.content
-                if (!element.isString && literal != "true" && literal != "false" && !jsonNumber.matches(literal)) {
-                    return false
-                }
-            }
-        }
-    }
-    return true
 }
 
 @Serializable

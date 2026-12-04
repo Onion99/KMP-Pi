@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划和摘要恢复，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -39,11 +39,20 @@ Schema 1 的 `kind=compaction` 沿用 `entry` 的序号、条目 ID、父节点�
 
 `SessionLog.appendCompaction(plan, id, timestampMs, summary, summaryModel)` 以 `ContextPlan.position` 核验序号及 leaf，在文件同步后将摘要条目设为新 leaf。写入和重放都要求切点保留当前活跃分支的用户 turn，并至少省略一个之前可见的完整 turn。多次压缩沿分支向前推进切点。摘要条目可穿插在工具意图和结果之间，关联仍使用原意图 ID。完整坏记录返回 `Corrupt` 与有效前缀，半写摘要沿用日志截尾恢复。
 
+### Pi JSONL v3 导入
+
+`pi.session.importPiSessionV3(source: Path, target: Path, workspaceId: String)` 位于 `:pi-session` 的 `jvmMain`。CLI 通过独立的 `--import-session <源文件> --new-session <目标文件> [--cwd <目录>]` 调用。两个路径均接受绝对路径或相对于规范 `--cwd` 的路径。源路径的末段必须是常规文件。目标目录须已存在并支持硬链接。CLI 使用 `--cwd` 的真实路径绑定新日志，并在成功时将目标路径写入 stdout。导入在本地完成。之后可用 `--session` 或 RPC `switch_session` 继续。 [JVM CLI 持久会话](#jvm-cli-持久会话) · [RPC 切换会话](#rpc-切换会话)
+
+- 首行须为 `type=session`、`version=3` 的 Pi 会话头。新日志保留会话 ID 和创建时间，以宿主提供的 `workspaceId` 绑定迁移后的工作区。正文以 UTF-8 读取，接受 LF、CRLF、空白行及缺少结尾 LF 的完整末行。会话头与条目的 ISO 8601 时间转换为 Unix 毫秒。源 `cwd` 和分叉来源保存在原文件中。
+- 支持 system、user、assistant 和 toolResult 的文本记录。用户和 system 的文本块按 LF 连接。分支首条可见 system 消息可将完整 `sections` 按记录顺序接在正文后，段间用空行。后续 system 可追加纯文本。保留 assistant 文本、可读思考、工具参数与 token 用量，以及工具结果的文本、详情和错误标记。宿主选择下一次请求的模型、推理配置和工具。
+- 条目 ID 必须唯一，父节点须在文件中先出现。消息沿原父链写入，`set_leaf` 恢复分支和多个根。`label`、`session_info`、`custom`、`usage`、`model_change`、`thinking_level_change` 及空的工具声明 system 消息映射到最近的已导入祖先。按上游重开规则，以源文件最后一条树记录对应的路径确定目标活跃分支。源文件中的工具声明只用于原记录，导入时不会授予工作区工具权限。
+- 含调用的 `stop` 和 `toolUse` 回复写为 `tool_intent`，对应 `tool_result` 以活跃分支的意图 ID、调用 ID 和名称关联。每个调用在该分支接纳一个结果。缺少结果时由标准恢复投影报告 `OUTCOME_UNKNOWN`。导入和挂接只读取历史，工具调用随新模型回复产生。
+- `compaction`、`branch_summary`、`context_edit`、`custom_message`、后续 system 段落补丁、图像、命名空间工具调用、含工具调用的 `length` 回复，以及未知记录、角色和停止原因暂不支持。仅保留文本适配层可用的内容，provider 签名、成本和嵌套模型工作统计保留在原日志中。
+- 格式、树或工具关联错误通过 `PiSessionImportException` 报告源路径、从 1 开始的物理行号和原因。完成解析和校验后，同步目标目录内的暂存文件，再以新文件名一次发布。竞争创建时只允许一个导入发布，已有文件和源文件字节均保留。CLI 对格式或路径错误返回 `2`，对文件访问或发布 I/O 错误返回 `1`。
+
 ### 后续日志切片
 
-后续 entry kind 包括模型切换和运行终止。
-
-导入 Pi JSONL v3 时以外部文件只读解析，把支持的消息、工具 ID、模型切换和摘要映射为 KMP 记录。支持范围由最小 v3 夹具固定。遇到影响上下文的未知记录时报告源文件与行号，整次导入得到明确失败。
+后续 entry kind 包括模型切换和运行终止。Pi 压缩导入需将 `firstKeptEntryId`、摘要及上游的 system checkpoint 映射到 KMP 的活跃分支和上下文边界。 [压缩记录](#压缩记录)
 
 ## 会话运行时
 
@@ -64,7 +73,7 @@ Schema 1 的 `kind=compaction` 沿用 `entry` 的序号、条目 ID、父节点�
 
 ## JVM CLI 持久会话
 
-- `--new-session <文件>` 在现有目录创建新日志，文件已存在时拒绝覆盖。`--session <文件>` 恢复同一工作区的现有常规文件。路径为绝对路径或相对于规范的 `--cwd`，恢复时校验最终路径分量。两个参数互斥，均省略时在内存中运行。持久文件使用 KMP schema 1，Pi v3 导入属于后续切片。
+- `--new-session <文件>` 在现有目录创建新日志，文件已存在时拒绝覆盖。`--session <文件>` 恢复同一工作区的现有常规文件。路径为绝对路径或相对于规范的 `--cwd`，恢复时校验最终路径分量。两个参数互斥，均省略时在内存中运行。持久文件使用 KMP schema 1。Pi v3 文件可先转换为同一格式。 [Pi JSONL v3 导入](#pi-jsonl-v3-导入)
 - CLI 以规范的工作区路径字符串作为 `workspaceId`。每次调用显式提供 endpoint、model 和工具授权，恢复活跃分支上最近一次压缩的摘要及保留的消息与工具结果。模型历史中的未确认调用以 `OUTCOME_UNKNOWN` 闭合，诊断覆盖完整活跃分支。只有模型在本次运行请求的新调用会进入工具执行。 [工作区授权](02-provider-tools-cli.md#cli)
 - `--context-window <数量>` 搭配 `--new-session` 或 `--session` 启用提示前自动压缩和 RPC 显式压缩。窗口必须大于 `--max-output-tokens`，后者用于输出预留，近期对话预算为 20,000 tokens，受实际输入额度和完整 turn 边界约束。省略窗口时可继续使用保存的摘要。 [提示前自动压缩](#提示前自动压缩) · [RPC 显式压缩](#rpc-显式压缩)
 - print 在 stderr 报告截尾字节数和结果未知的调用数量。JSONL 的首条 `session` 记录使用日志的 ID、创建时间与规范工作区路径。若有半写尾行或未确认调用，紧随其后的 `session_recovery` 携带 `discardedTailBytes` 和 `unconfirmedToolCalls`。每个调用包含 `assistantEntryId`、`toolCallId`、`toolName` 与 `outcome`，其中 `outcome` 为 `OUTCOME_UNKNOWN`。当只有截尾时，调用数组为空。恢复记录属于 KMP 扩展。实时工具事件与 `agent_end.messages` 对应本次运行。 [JSONL 事件契约](02-provider-tools-cli.md#jsonl-事件契约)
@@ -387,6 +396,7 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 ```
 
 - 重启后恢复相同活跃分支和上下文。验证分支切换、半写尾行、重复 ID、竞争写入及中段损坏。
+- 导入固定上游格式的 Pi v3 树，核对源文件保护、活跃分支、工具结果配对和跨进程回灌。无效或暂不支持的记录须报告源路径与行号。
 - 从含执行意图的中断日志恢复，核对工具不会在打开时执行，用户能看到未确认结果。
 - 按模型窗口、输出预留和有效工具定义计量上下文，验证无用量、分支回退及超限时完整用户 turn 的切点。
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。

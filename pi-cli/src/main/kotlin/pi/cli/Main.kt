@@ -97,8 +97,9 @@ internal suspend fun runCli(
 ): CliResult = try {
     when (val command = parseCommand(args)) {
         CliCommand.Help -> CliResult(0, listOf(CLI_HELP))
+        is CliCommand.ImportSession -> importCliSession(command, workspace(command.cwd).rootPath)
         is CliCommand.Run -> {
-            val workspace = command.workspace()
+            val workspace = workspace(command.cwd, command.allowWrite, command.allowShell)
             val tools = command.toolRegistry(workspace)
             val session = openCliSession(command.session, workspace.rootPath)
             val result = runAgent(command, session, tools, apiKey, jsonOutput, stdin)
@@ -123,7 +124,7 @@ internal suspend fun runCli(
 
 private fun usageResult(message: String): CliResult = CliResult(2, diagnostic = "$message\n$CLI_USAGE")
 
-private fun CliCommand.Run.workspace(): JvmWorkspace = try {
+private fun workspace(cwd: String, allowWrite: Boolean = false, allowShell: Boolean = false): JvmWorkspace = try {
     JvmWorkspace(Path.of(cwd), allowWrite = allowWrite, allowShell = allowShell)
 } catch (failure: Exception) {
     when (failure) {

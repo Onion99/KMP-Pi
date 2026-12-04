@@ -17,6 +17,8 @@ internal class SessionState(val header: SessionRecord.Header) {
 
     fun activeLeaf(): SessionRecord.Entry? = position.leafId?.let(entries::get)
 
+    val activeToolIntentId: String? get() = activeIntent?.id
+
     fun problemWith(record: SessionRecord): String? = when (record) {
         is SessionRecord.Header -> "A session header is only valid on line 1."
         is SessionRecord.Entry -> when {

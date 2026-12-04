@@ -457,7 +457,7 @@ internal fun seedLongSession(path: Path, workspace: Path): SessionSnapshot = run
 
 private fun answer(text: String): Message.Assistant = Message.Assistant(listOf(ContentBlock.Text(text)), StopReason.Stop)
 
-private fun ProcessResult.jsonRecords(): List<JsonObject> {
+internal fun ProcessResult.jsonRecords(): List<JsonObject> {
     assertTrue(stdout.endsWith('\n'))
     return stdout.dropLast(1).split('\n').map { Json.parseToJsonElement(it).jsonObject }
 }

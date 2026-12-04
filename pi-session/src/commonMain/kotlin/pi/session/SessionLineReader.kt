@@ -1,6 +1,6 @@
 package pi.session
 
-internal class SessionLineReader(private val file: SessionFile, private val checkActive: () -> Unit) {
+internal class SessionLineReader(private val readChunk: (ByteArray) -> Int, private val checkActive: () -> Unit) {
     private val chunk = ByteArray(8192)
     private var available = 0
     private var offset = 0
@@ -11,14 +11,18 @@ internal class SessionLineReader(private val file: SessionFile, private val chec
     var lineNumber = 0L
         private set
 
-    fun nextLine(): String? {
+    fun nextLine(acceptUnterminatedLine: Boolean = false): String? {
         checkActive()
         var length = 0
         while (true) {
             if (offset == available) {
                 checkActive()
-                val read = file.read(chunk)
-                if (read == -1) return null
+                val read = readChunk(chunk)
+                if (read == -1) {
+                    if (!acceptUnterminatedLine || length == 0) return null
+                    lineNumber++
+                    return line.decodeToString(endIndex = length, throwOnInvalidSequence = true)
+                }
                 available = read
                 offset = 0
             }

@@ -31,6 +31,14 @@ $piModel = 'your-model'
 
 用 `--context-window <数量>` 为持久会话提供模型的实际上下文窗口并启用自动压缩。窗口必须大于 `--max-output-tokens`。提示前尝试生成摘要时，JSONL 在运行开始前报告摘要结果。每次已接纳的运行在 `agent_end` 后发出 `agent_settled`。配置窗口后，空闲的持久 RPC 连接也可发送 `{"id":"compact-1","type":"compact"}`，等待摘要提交或预算内跳过的响应后再关闭 stdin。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话) · [RPC 显式压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
 
+### 导入 Pi 会话
+
+用已安装的 `kmp-pi` 将 Pi JSONL v3 会话写成新的 KMP 日志。导入仅需本地文件，并在成功后输出目标路径。随后在同一 `--cwd` 下用 `--session 'imported-session.jsonl'` 继续对话，或在空闲的 RPC 连接中切换到该文件。含 Pi 压缩或上下文编辑的日志会收到源路径和行号诊断。 [支持范围](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
+
+```powershell
+.\pi-cli\build\install\kmp-pi\bin\kmp-pi.bat --import-session 'pi-session.jsonl' --new-session 'imported-session.jsonl' --cwd '.'
+```
+
 ## 开发文档
 
 - [架构蓝图](docs/designs/kmp-pi-architecture.md)记录 TypeScript 对照、模块依赖、会话和平台边界。
@@ -41,7 +49,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-020-轮验收)
+最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-021-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

@@ -15,9 +15,13 @@ import pi.provider.http.OpenAiChatCompletionsProvider
 import pi.runtime.AgentSession
 import pi.session.ContextBudget
 import pi.session.JvmSessionStorage
+import pi.session.PiSessionImportException
 import pi.session.SessionLog
+import pi.session.SessionLogException
+import pi.session.SessionLogException.Code
 import pi.session.SessionOpenResult
 import pi.session.UnconfirmedToolCall
+import pi.session.importPiSessionV3
 
 internal data class CliSession(
     val id: String,
@@ -53,6 +57,23 @@ internal suspend fun openCliSession(option: SessionOption?, cwd: Path): CliSessi
     if (option == null) return createCliSession(cwd, path = null)
     if (option.create) return createCliSession(cwd, resolveSessionPath(cwd, option.path, "--new-session"))
     return resumeCliSession(cwd, option.path, "--session")
+}
+
+internal suspend fun importCliSession(command: CliCommand.ImportSession, cwd: Path): CliResult {
+    val source = resolveSessionPath(cwd, command.source, "--import-session")
+    val target = resolveSessionPath(cwd, command.target, "--new-session")
+    val published = try {
+        importPiSessionV3(source, target, cwd.toString())
+    } catch (failure: PiSessionImportException) {
+        throw UsageError(failure.message.orEmpty())
+    } catch (failure: SessionLogException) {
+        val diagnostic = failure.message.orEmpty()
+        return when (failure.code) {
+            Code.ALREADY_EXISTS, Code.NOT_FOUND, Code.INVALID_RECORD -> throw UsageError(diagnostic)
+            Code.IO, Code.CONFLICT -> CliResult(1, diagnostic = diagnostic)
+        }
+    }
+    return CliResult(0, listOf(published.toString()))
 }
 
 internal suspend fun resumeCliSession(cwd: Path, sessionPath: String, argument: String): CliSession {

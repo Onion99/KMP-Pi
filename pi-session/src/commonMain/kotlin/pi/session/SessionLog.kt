@@ -179,7 +179,7 @@ class SessionLog private constructor(
         suspend fun open(storage: SessionStorage, expectedWorkspaceId: String?): SessionOpenResult {
             val caller = currentCoroutineContext()
             return storage.withExclusiveFile(create = false) { file ->
-                recover(storage, file, SessionLineReader(file) { caller.ensureActive() }, expectedWorkspaceId)
+                recover(storage, file, SessionLineReader(file::read) { caller.ensureActive() }, expectedWorkspaceId)
             }
         }
 
@@ -240,13 +240,13 @@ class SessionLog private constructor(
     }
 }
 
-private fun headerProblem(header: SessionRecord.Header): String? = when {
+internal fun headerProblem(header: SessionRecord.Header): String? = when {
     header.sessionId.isBlank() -> "The session ID is blank."
     header.workspaceId.isBlank() -> "The workspace ID is blank."
     else -> null
 }
 
-private fun encodeLine(record: SessionRecord): ByteArray = try {
+internal fun encodeLine(record: SessionRecord): ByteArray = try {
     (Json.encodeToString<SessionRecord>(record) + '\n').encodeToByteArray(throwOnInvalidSequence = true)
 } catch (invalid: CharacterCodingException) {
     throw SessionLogException(Code.INVALID_RECORD, "The record contains invalid Unicode.", invalid)
