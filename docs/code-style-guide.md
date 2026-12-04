@@ -26,6 +26,7 @@ trigger: always_on
 - RPC 在 JVM 宿主按 LF 读取 UTF-8 命令并用单一 stdout 写线程交付响应和事件。提交任务和有序事件收集分别受宿主作用域管理，使提示前取消能撤回待接纳的提示，使运行取消能保留内核与会话收尾。读取端和写入端使用有背压的协程通道交接，以便阻塞的标准流与运行资源独立收尾。 [RPC 子集](specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集)
 - RPC 队列命令使用已接纳的运行 ID 调用内核或 `AgentSession`，从内核快照统计待处理条数，从最终运行结果交还未消费文本。持久日志在输入成为 turn 的用户消息时写入。 [RPC 输入队列](specs/kmp-pi/03-sessions-context-rpc.md#rpc-输入队列)
 - RPC 显式压缩复用 `AgentSession.compact` 和启动时的压缩预算。摘要协程可取消，响应协程在摘要收尾后以已提交的活跃条目确认结果。 [RPC 显式压缩](specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
+- RPC 命令循环独占活跃会话的替换。新建命令等上一项操作交付收尾，再创建并挂接新会话。持久模式同步提交新日志的 header 后发布新会话，已发生的日志写入故障仍计入连接退出状态。 [RPC 新建会话](specs/kmp-pi/03-sessions-context-rpc.md#rpc-新建会话)
 - HTTP provider 将响应和传输异常映射为脱敏的 `ModelFailure`。凭据与超时由宿主配置，取消沿收集协程传播。
 - 大集合处理保持线性，避免循环内重复解析或格式化。
 

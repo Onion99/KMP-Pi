@@ -163,9 +163,7 @@ private suspend fun runAgent(
     return try {
         coroutineScope {
             val provider = OpenAiChatCompletionsProvider(client, command.endpoint, command.model, apiKey)
-            val persistent = session.log?.let {
-                AgentSession.attach(this, it, provider, command.model.id, tools, command.compactionBudget)
-            }
+            val persistent = session.attach(this, provider, tools, command.compactionBudget)
             when (val mode = command.mode) {
                 is CliMode.OneShot -> runPrompt(
                     Message.User(mode.prompt), session, persistent, provider, tools, jsonOutput.takeIf { mode.json },

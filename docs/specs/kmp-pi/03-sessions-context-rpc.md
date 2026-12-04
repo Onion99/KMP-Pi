@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划和摘要恢复，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划和摘要恢复，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建会话、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -112,7 +112,7 @@ Kotlin 宿主调用 `AgentSession.compact(budget, summaryProvider, summaryModel)
 
 ## RPC 子集
 
-用 `--mode rpc --endpoint <URL> --model <ID>` 启动长驻 JVM 进程，通过 stdin 提交提示。模型、凭据、工作区、工具授权和持久会话参数沿用 CLI 约定。同一进程在多次提示间保留对话历史，可用 `--new-session` 或 `--session` 将会话延续到下次启动。会话身份通过 `get_state` 获取。恢复时如有诊断，stdout 首条记录为 `session_recovery`，随后交付命令响应和运行事件。 [CLI 参数](02-provider-tools-cli.md#cli) · [恢复字段](#jvm-cli-持久会话)
+用 `--mode rpc --endpoint <URL> --model <ID>` 启动长驻 JVM 进程，通过 stdin 提交提示。模型、凭据、工作区、工具授权和持久会话参数沿用 CLI 约定。同一进程在多次提示间保留对话历史，可用 `--new-session` 或 `--session` 选择持久模式，并在连接空闲时用 `new_session` 开启新对话。会话身份通过 `get_state` 获取。启动恢复时如有诊断，stdout 首条记录为 `session_recovery`，随后交付命令响应和运行事件。 [CLI 参数](02-provider-tools-cli.md#cli) · [恢复字段](#jvm-cli-持久会话)
 
 stdin 每个 UTF-8 LF 记录是一个带 `type` 的命令对象，接受 CRLF。字符串中的 U+2028 和 U+2029 属于正文。响应以 `type` 为 `response`，携带 `command`、`success`，并回显可选的字符串 `id`。成功时按命令提供 `data`，失败时提供 `error`。无有效命令类型时以 `parse` 标识失败，未知命令保留其类型及有效的请求 ID。错误请求得到一次响应，连接可继续接收命令。
 
@@ -122,6 +122,7 @@ stdin 每个 UTF-8 LF 记录是一个带 `type` 的命令对象，接受 CRLF。
 | `steer` | 在已接纳的活动运行中排入 steering，成功回执 `data.disposition: "queued"`。 |
 | `follow_up` | 在已接纳的活动运行中排入 follow-up，成功回执 `data.disposition: "queued"`。 |
 | `compact` | 空闲且配置上下文窗口的持久会话可显式压缩。命令完成时通过 `data.status` 报告 `applied` 或 `skipped`，失败时返回 `error`。 [RPC 显式压缩](#rpc-显式压缩) |
+| `new_session` | 在空闲连接上创建并启用空会话，成功回执携带 `data.cancelled: false`。持久模式同步创建新日志。 [RPC 新建会话](#rpc-新建会话) |
 | `abort` | 取消待接纳的提示、活动运行或显式压缩，并等待清理。待接纳的 `prompt` 先收到取消错误，活动运行先交付 `agent_settled`，显式压缩先收到其命令响应。随后返回 `abort` 成功响应。会话空闲时直接成功。 |
 | `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示提示前检查或显式压缩尚未完成，`autoCompactionEnabled` 表示已设置压缩预算。`messageCount` 和 `pendingMessageCount` 来自内核快照，后者统计当前运行两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
 
@@ -146,11 +147,39 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - 摘要模型失败或中止时，通过原命令 ID 返回错误，会话仍可接纳新命令。写入冲突或 I/O 失败时，压缩回执要求重新打开日志，进程在 EOF 后以 `1` 退出。
 - `abort` 或 stdin EOF 会取消摘要请求并等待收尾。进入写入区前取消时，压缩回执报告取消并保留原 leaf。进入写入区后的取消仍等待同步和投影更新，以实际提交结果返回 `applied` 或写入错误。显式压缩的终态通过命令响应交付。客户端应保持 stdin 开放至收到响应。 [摘要提交边界](#摘要生成与提交)
 
+### RPC 新建会话
+
+空闲时发送 `{"id":"new-1","type":"new_session"}`。成功响应回显请求 ID，`data.cancelled` 为 `false`。携带上游的 `parentSession` 字段时返回参数错误。新建后的 `get_state` 返回新的 `sessionId`，消息数和待处理输入数均为零。CLI 复用本连接的工作区、模型、授权工具和压缩预算。
+
+- 持久连接在当前日志的目录里排他创建 `<sessionId>.jsonl`，其中 `sessionId` 是新生成的 UUID。CLI 同步写入 schema 1 header 并挂接空日志后才发布新会话。`get_state.sessionFile` 提供该文件的绝对路径，新旧日志均可通过 `--session` 在同一工作区恢复。内存连接创建空的 `AgentRunner`，会话身份通过新 ID 表示。
+- 运行、提示接纳或显式压缩仍在进行时返回忙碌错误。空闲时，命令循环等待上一项操作的终态输出，再以输入顺序处理创建和后续命令。收到 stdin EOF 时，已完整分帧的新建命令随其他已读取命令一起完成，响应进入正常排空流程。
+- 新日志创建失败时返回 `error`，连接继续使用当前会话。若当前日志已有写入故障，空闲后仍可新建会话并继续对话，该故障仍计入进程退出状态，关闭时返回 `1`。 [会话日志](#会话日志) · [RPC 子集](#rpc-子集)
+
 ### 后续 RPC 切片
 
-下一切片接入 `new_session`，验证空闲时创建新日志、会话标识更新和活动运行拒绝。会话切换命令 `switch_session` 随后接入。
+下一切片接入 `switch_session`，在空闲连接中打开同一工作区的现有日志，验证活跃分支、恢复诊断、错误时继续使用当前会话，以及切换后的跨进程恢复。
 
 ## 验收
+
+### 第 019 轮验收
+
+运行 `20261204-105029-codex` 第 `019` 轮对照固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `rpc-commands.md`、`rpc-mode.ts`、`agent-session-runtime.ts`、`session-manager.ts`、`agent-session-runtime.test.ts` 和 `rpc-replacement-diagnostics.test.ts`。核对空历史、持久策略、请求 ID、`get_state` 和 `data.cancelled`。KMP 在连接空闲后接纳命令，并在发布新会话前同步写入新日志。上游 `parentSession` 与生命周期钩子属于后续兼容范围。
+
+Windows 11 和 Gradle 8.11.1 上，Corretto 17.0.11 离线干净构建列出七个模块。Corretto 17.0.11 与 JBR 11.0.16 各通过 187 项 JVM 测试，失败、错误和跳过均为 0。发行包七个项目 JAR 的 640 个类均为 Java 11 字节码。
+
+```powershell
+$piVerificationJdk = Join-Path $env:USERPROFILE '.jdks\corretto-17.0.11'
+.\gradlew.bat --offline :pi-cli:test --tests 'pi.cli.RpcModeTest' :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=$piVerificationJdk"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=$piVerificationJdk"
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- `RpcModeTest` 通过 17 项用例。新增发行包回归覆盖同目录首条日志记录、历史隔离、模型与工具配置复用、跨进程恢复、内存会话重置、`parentSession` 参数错误、EOF 排空，以及文件目录暂不可用时沿原会话继续并重试。
+- 扩充活动运行、提示前摘要和显式摘要的忙碌回归。日志写入失败后可开始新对话，进程仍以 `1` 报告故障。Windows 目录归属断言比较实际文件位置，覆盖长路径与 8.3 路径指向同一目录的情形。
+- 用 JBR 11 的 `java.exe -cp '.\pi-cli\build\install\kmp-pi\lib\*' pi.cli.MainKt --mode rpc` 直接启动发行包，在一次 stdin 管道提交 `get_state`、`new_session` 和 `get_state`，验证新 ID、已同步的 header 与 EOF 退出。另起进程用 `--session` 打开新路径并核对状态。
+- `:pi-cli` 通过 43 项测试。`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session` 和 `:pi-runtime` 分别通过 3、22、19、48、29、23 项。阶段 2 真实端点 smoke test 等待可用 URL、模型和所需凭据。
+- 核验 185 条本地 Markdown 链接，其中 102 条带标题锚点。核对固定上游的 6 个引用路径及 4 个改动的 Kotlin 文件的 UTF-8、缩进和结尾换行。
 
 ### 第 018 轮验收
 
@@ -337,4 +366,4 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 - 按模型窗口、输出预留和有效工具定义计量上下文，验证无用量、分支回退及超限时完整用户 turn 的切点。
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。
 - 在提示接纳前验证自动压缩的摘要提交、失败回退与取消，观察 `RunEnded` 后的唯一 `SessionSettled` 以及该事件对应的队列和持久状态。
-- 启动 CLI 子进程，交错发出带 ID 的提示、入队、显式压缩、取消与状态查询命令，验证响应关联、事件顺序、队列交付与恢复、摘要提交与跳过、错误、取消和退出。后续验收加入会话变更命令。
+- 启动 CLI 子进程，交错发出带 ID 的提示、入队、显式压缩、新建会话、取消与状态查询命令，验证响应关联、事件顺序、队列交付与恢复、摘要提交与跳过、会话身份与历史隔离、错误、取消和退出。后续验收加入切换命令。

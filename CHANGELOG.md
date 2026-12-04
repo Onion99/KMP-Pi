@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 阶段 3 · JVM RPC 新建会话
+
+- [新增] `RpcConnection` 接纳空闲时的 `new_session`。`CliSession` 复用启动时的创建和挂接路径，持久模式同步提交同目录的 `<sessionId>.jsonl`，内存模式创建空会话。`get_state` 报告新标识。
+- [修复] 创建前等待上一项操作的终态输出，活动运行、提示接纳或压缩期间返回忙碌。创建失败后连接仍可使用当前会话，替换前的日志写入故障继续计入进程退出状态。
+- [修改] `RpcModeTest` 新增 3 项发行包用例并扩充忙碌与写入故障的回归。Corretto 17 和 JBR 11 各通过 187 项 JVM 测试，离线干净构建及 JBR 11 跨进程恢复验证通过。
+- [文档] 同步工程入口、架构、阶段索引、CLI 与会话契约和兼容矩阵，记录固定上游对照和实测结果。 [第 019 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-019-轮验收)
+
 ## [2026-12-04] - 阶段 3 · JVM RPC 显式压缩
 
 - [新增] `RpcConnection` 接纳持久会话的 `compact`，通过 `RpcCompaction` 复用启动时的上下文预算与 `AgentSession.compact`，回执报告已提交摘要、切点和计量，或预算内跳过。

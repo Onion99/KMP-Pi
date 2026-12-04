@@ -7,8 +7,13 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import pi.agent.core.ToolRegistry
+import pi.provider.http.OpenAiChatCompletionsProvider
+import pi.runtime.AgentSession
+import pi.session.ContextBudget
 import pi.session.JvmSessionStorage
 import pi.session.SessionLog
 import pi.session.SessionOpenResult
@@ -21,7 +26,19 @@ internal data class CliSession(
     val file: Path? = null,
     val log: SessionLog? = null,
     val recovery: SessionRecovery? = null,
-)
+) {
+    suspend fun createNext(): CliSession {
+        val id = UUID.randomUUID().toString()
+        return createCliSession(cwd, file?.resolveSibling("$id.jsonl"), id)
+    }
+
+    suspend fun attach(
+        scope: CoroutineScope,
+        provider: OpenAiChatCompletionsProvider,
+        tools: ToolRegistry,
+        compactionBudget: ContextBudget?,
+    ): AgentSession? = log?.let { AgentSession.attach(scope, it, provider, provider.model.id, tools, compactionBudget) }
+}
 
 internal data class SessionRecovery(val discardedTailBytes: Long, val unconfirmedCalls: List<UnconfirmedToolCall>) {
     fun notices(): List<String> = buildList {
@@ -33,19 +50,15 @@ internal data class SessionRecovery(val discardedTailBytes: Long, val unconfirme
 }
 
 internal suspend fun openCliSession(option: SessionOption?, cwd: Path): CliSession {
-    if (option == null) return CliSession(UUID.randomUUID().toString(), Instant.now(), cwd)
+    if (option == null) return createCliSession(cwd, path = null)
 
     val path = option.resolve(cwd)
-    val storage = JvmSessionStorage(path)
-    if (option.create) {
-        val log = SessionLog.create(storage, UUID.randomUUID().toString(), cwd.toString(), System.currentTimeMillis())
-        return log.forCli(cwd, path)
-    }
+    if (option.create) return createCliSession(cwd, path)
 
     withContext(Dispatchers.IO) {
         if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) throw UsageError("--session requires an existing regular file.")
     }
-    return when (val opened = SessionLog.open(storage, expectedWorkspaceId = cwd.toString())) {
+    return when (val opened = SessionLog.open(JvmSessionStorage(path), expectedWorkspaceId = cwd.toString())) {
         is SessionOpenResult.Ready -> {
             val unconfirmed = opened.log.project().unconfirmedToolCalls
             val recovery = if (opened.discardedTailBytes > 0 || unconfirmed.isNotEmpty()) {
@@ -57,6 +70,13 @@ internal suspend fun openCliSession(option: SessionOption?, cwd: Path): CliSessi
         is SessionOpenResult.UnsupportedVersion -> throw UsageError("Unsupported session schema ${opened.schemaVersion}.")
         SessionOpenResult.WorkspaceMismatch -> throw UsageError("The session file belongs to a different workspace.")
     }
+}
+
+private suspend fun createCliSession(cwd: Path, path: Path?, id: String = UUID.randomUUID().toString()): CliSession {
+    val createdAt = Instant.now()
+    if (path == null) return CliSession(id, createdAt, cwd)
+    val log = SessionLog.create(JvmSessionStorage(path), id, cwd.toString(), createdAt.toEpochMilli())
+    return log.forCli(cwd, path)
 }
 
 private fun SessionOption.resolve(cwd: Path): Path {

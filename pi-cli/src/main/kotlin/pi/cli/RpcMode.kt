@@ -55,7 +55,7 @@ internal suspend fun runRpc(
             session.recovery?.let { records.send(it.toJson()) }
             for (frame in frames) connection.handle(frame)
             connection.abort()
-            if (agent.persistenceFailed) CliResult(1, diagnostic = REOPEN_SESSION) else CliResult(0)
+            if (connection.persistenceFailed) CliResult(1, diagnostic = REOPEN_SESSION) else CliResult(0)
         } finally {
             frames.cancel()
         }
@@ -66,11 +66,15 @@ internal suspend fun runRpc(
 
 private class RpcConnection(
     private val scope: CoroutineScope,
-    private val agent: RpcAgent,
+    private var agent: RpcAgent,
     private val send: suspend (JsonObject) -> Unit,
 ) {
     private var prompt: RpcPrompt? = null
     private var compaction: RpcCompaction? = null
+    private var previousPersistenceFailed = false
+
+    private val isBusy: Boolean get() = prompt?.isBusy == true || compaction?.isBusy == true
+    val persistenceFailed: Boolean get() = previousPersistenceFailed || agent.persistenceFailed
 
     suspend fun handle(frame: ByteArray) {
         val fields = frame.rpcObject()
@@ -85,6 +89,7 @@ private class RpcConnection(
                 "steer" -> handleInput(request, fields, RpcInputQueue.STEERING)
                 "follow_up" -> handleInput(request, fields, RpcInputQueue.FOLLOW_UP)
                 "compact" -> handleCompaction(request, fields)
+                "new_session" -> handleNewSession(request, fields)
                 "abort" -> {
                     abort()
                     request.success()
@@ -102,6 +107,13 @@ private class RpcConnection(
     suspend fun abort() {
         prompt?.abort()
         compaction?.abort()
+        prompt = null
+        compaction = null
+    }
+
+    private suspend fun awaitSettledOutput() {
+        prompt?.awaitOutput()
+        compaction?.awaitOutput()
         prompt = null
         compaction = null
     }
@@ -127,14 +139,11 @@ private class RpcConnection(
             }
         } else null
         if (compaction?.isBusy == true) return request.failure("Session compaction is in progress.")
-        val previous = prompt
-        if (previous?.isBusy == true) {
+        if (prompt?.isBusy == true) {
             if (behavior == null) return request.failure("The session is busy.")
             return enqueueInput(request, behavior, message)
         }
-        previous?.awaitOutput()
-        compaction?.awaitOutput()
-        compaction = null
+        awaitSettledOutput()
         prompt = RpcPrompt(scope, agent, request, message, send)
         return null
     }
@@ -142,13 +151,25 @@ private class RpcConnection(
     private suspend fun handleCompaction(request: RpcRequest, fields: JsonObject): JsonObject? {
         if ("customInstructions" in fields) return request.failure("Compact uses the session's fixed summary instructions.")
         if (!agent.hasCompactionBudget) return request.failure("Compact requires a persistent session and --context-window.")
-        if (compaction?.isBusy == true || prompt?.isBusy == true) return request.failure("The session is busy.")
+        if (isBusy) return request.failure("The session is busy.")
         if (agent.persistenceFailed) return request.failure(REOPEN_SESSION)
-        prompt?.awaitOutput()
-        compaction?.awaitOutput()
-        prompt = null
+        awaitSettledOutput()
         compaction = agent.startCompaction(request, send)
         return null
+    }
+
+    private suspend fun handleNewSession(request: RpcRequest, fields: JsonObject): JsonObject {
+        if ("parentSession" in fields) return request.failure("Omit parentSession when starting a KMP session.")
+        if (isBusy) return request.failure("The session is busy.")
+        awaitSettledOutput()
+        val next = try {
+            agent.createNextSession()
+        } catch (_: SessionLogException) {
+            return request.failure("Could not create the new session file.")
+        }
+        previousPersistenceFailed = persistenceFailed
+        agent = next
+        return request.success(buildJsonObject { put("cancelled", false) })
     }
 
     private suspend fun enqueueInput(request: RpcRequest, queue: RpcInputQueue, message: Message.User): JsonObject =
@@ -308,14 +329,20 @@ private class RpcAgent(
     private val scope: CoroutineScope,
     private val session: CliSession,
     private val persistent: AgentSession?,
-    provider: OpenAiChatCompletionsProvider,
-    tools: ToolRegistry,
+    private val provider: OpenAiChatCompletionsProvider,
+    private val tools: ToolRegistry,
     private val compactionBudget: ContextBudget?,
 ) {
     val model = provider.model
     private val memory = if (persistent == null) AgentRunner(scope, provider, model.id, tools) else null
     val hasCompactionBudget: Boolean get() = compactionBudget != null
     val persistenceFailed: Boolean get() = persistent?.persistenceFailure != null
+
+    suspend fun createNextSession(): RpcAgent {
+        val next = session.createNext()
+        val runtime = next.attach(scope, provider, tools, compactionBudget)
+        return RpcAgent(scope, next, runtime, provider, tools, compactionBudget)
+    }
 
     suspend fun startCompaction(request: RpcRequest, send: suspend (JsonObject) -> Unit): RpcCompaction {
         val log = checkNotNull(session.log)

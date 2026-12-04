@@ -24,6 +24,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -130,6 +131,169 @@ class RpcModeTest {
             val lastRequest = fixture.requests.last().body.messages()
             assertEquals(listOf("user", "assistant", "tool", "assistant", "user", "user"), lastRequest.map { it.string("role") })
             assertTrue(lastRequest[2].string("content").contains("工作区内容"))
+        }
+    }
+
+    @Test
+    fun createsAPersistentSessionWithFreshHistoryAndResumesItAfterRestart() = withTempDirectory { workspace ->
+        val folder = Files.createDirectory(workspace.resolve("会话"))
+        val original = folder.resolve("original.jsonl")
+        val old = seedLongSession(original, workspace)
+        val oldBytes = Files.readAllBytes(original)
+        Files.writeString(workspace.resolve("note.txt"), "保留工作区工具")
+        ChatFixture { index, exchange ->
+            when (index) {
+                0 -> exchange.respondSse(toolCall("read-1", "read", """{"path":"note.txt"}"""), finish("tool_calls"))
+                1 -> exchange.respondSse(delta("New session answer"), finish())
+                else -> exchange.respondSse(delta("Resumed new session"), finish())
+            }
+        }.use { fixture ->
+            val created = fixture.rpcProcess(
+                workspace, "--session", original.toString(), "--context-window", "480", "--max-output-tokens", "64",
+                "--tools", "read",
+            ).use { rpc ->
+                rpc.send("get_state", "old")
+                val initial = rpc.response("old", "get_state").getValue("data").jsonObject
+                assertEquals(old.header.sessionId, initial.string("sessionId"))
+                assertTrue(initial.getValue("messageCount").jsonPrimitive.int > 0)
+
+                rpc.send("new_session", "create")
+                rpc.send("get_state", "fresh")
+                assertFalse(rpc.response("create", "new_session").getValue("data").jsonObject.flag("cancelled"))
+                val fresh = rpc.response("fresh", "get_state").getValue("data").jsonObject
+                val id = fresh.string("sessionId")
+                assertNotEquals(old.header.sessionId, id)
+                assertEquals(UUID.fromString(id).toString(), id)
+                val freshFile = Path.of(fresh.string("sessionFile"))
+                assertTrue(Files.isSameFile(folder, freshFile.parent))
+                assertEquals("$id.jsonl", freshFile.fileName.toString())
+                val empty = readSnapshot(freshFile)
+                assertEquals(id, empty.header.sessionId)
+                assertEquals(old.header.workspaceId, empty.header.workspaceId)
+                assertEquals(0L, empty.position.seq)
+                assertTrue(empty.entries.isEmpty())
+                assertEquals(initial.getValue("model"), fresh.getValue("model"))
+                assertTrue(fresh.flag("autoCompactionEnabled"))
+                assertFalse(fresh.flag("isStreaming"))
+                assertFalse(fresh.flag("isCompacting"))
+                assertEquals(0, fresh.getValue("pendingMessageCount").jsonPrimitive.int)
+                assertEquals(0, fresh.getValue("messageCount").jsonPrimitive.int)
+
+                rpc.send("compact", "fresh-compact")
+                val compact = rpc.response("fresh-compact", "compact").getValue("data").jsonObject
+                assertEquals("skipped", compact.string("status"))
+                assertTrue(fixture.requests.isEmpty())
+                rpc.send("prompt", "fresh-prompt", "New conversation")
+                rpc.expectDisposition("fresh-prompt", "prompt", "started")
+                assertFalse(rpc.until("agent_settled").flag("aborted"))
+                assertEquals("read-1", rpc.records.single { it.string("type") == "tool_execution_end" }.string("toolCallId"))
+                rpc.finish()
+                assertEquals(listOf("old", "create", "fresh", "fresh-compact", "fresh-prompt"), rpc.responseIds())
+                freshFile
+            }
+
+            val saved = readSnapshot(created)
+            assertEquals(listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE), saved.entries.map { it.kind })
+            fixture.rpcProcess(workspace, "--session", created.toString(), "--tools", "read").use { rpc ->
+                rpc.send("get_state", "reopened")
+                val state = rpc.response("reopened", "get_state").getValue("data").jsonObject
+                assertEquals(saved.header.sessionId, state.string("sessionId"))
+                assertEquals(created.toString(), state.string("sessionFile"))
+                rpc.send("prompt", "resumed-prompt", "Resume new conversation")
+                rpc.expectDisposition("resumed-prompt", "prompt", "started")
+                assertFalse(rpc.until("agent_settled").flag("aborted"))
+                rpc.finish()
+            }
+            assertContentEquals(oldBytes, Files.readAllBytes(original))
+            assertEquals(3, fixture.requests.size)
+            assertEquals("New conversation", fixture.requests.first().body.messages().single().string("content"))
+            val resumed = fixture.requests.last().body.messages()
+            assertEquals(listOf("user", "assistant", "tool", "assistant", "user"), resumed.map { it.string("role") })
+            assertEquals("New conversation", resumed.first().string("content"))
+            assertTrue(resumed[2].string("content").contains("保留工作区工具"))
+            assertEquals("Resume new conversation", resumed.last().string("content"))
+        }
+    }
+
+    @Test
+    fun replacesMemoryHistoryAndDrainsNewSessionResponsesOnEof() = withTempDirectory { workspace ->
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Reply"), finish()) }.use { fixture ->
+            fixture.rpcProcess(workspace, "--no-tools").use { rpc ->
+                rpc.send("prompt", "old-prompt", "Old memory")
+                rpc.expectDisposition("old-prompt", "prompt", "started")
+                rpc.until("agent_settled")
+                rpc.send("get_state", "old")
+                val initial = rpc.response("old", "get_state").getValue("data").jsonObject
+                assertEquals(2, initial.getValue("messageCount").jsonPrimitive.int)
+
+                rpc.writeLine("""{"id":"parent","type":"new_session","parentSession":"original.jsonl"}""")
+                rpc.response("parent", "new_session", success = false)
+                rpc.send("get_state", "after-error")
+                assertEquals(initial, rpc.response("after-error", "get_state").getValue("data").jsonObject)
+
+                rpc.send("new_session", "create")
+                assertFalse(rpc.response("create", "new_session").getValue("data").jsonObject.flag("cancelled"))
+                rpc.send("get_state", "fresh")
+                val fresh = rpc.response("fresh", "get_state").getValue("data").jsonObject
+                assertNotEquals(initial.string("sessionId"), fresh.string("sessionId"))
+                assertFalse("sessionFile" in fresh)
+                assertEquals(0, fresh.getValue("messageCount").jsonPrimitive.int)
+                rpc.send("prompt", "fresh-prompt", "Fresh memory")
+                rpc.expectDisposition("fresh-prompt", "prompt", "started")
+                rpc.until("agent_settled")
+
+                rpc.send("new_session", "at-eof")
+                rpc.send("get_state", "state-at-eof")
+                rpc.finish()
+                val (created, checked) = rpc.records.takeLast(2)
+                assertEquals(listOf("at-eof", "state-at-eof"), listOf(created.string("id"), checked.string("id")))
+                assertTrue(created.flag("success"))
+                assertTrue(checked.flag("success"))
+                val finalState = checked.getValue("data").jsonObject
+                assertNotEquals(fresh.string("sessionId"), finalState.string("sessionId"))
+                assertFalse("sessionFile" in finalState)
+            }
+            assertEquals(
+                listOf("Old memory", "Fresh memory"),
+                fixture.requests.map { it.body.messages().single().string("content") },
+            )
+            Files.list(workspace).use { files -> assertFalse(files.anyMatch { it.fileName.toString().endsWith(".jsonl") }) }
+        }
+    }
+
+    @Test
+    fun keepsTheCurrentSessionWhenTheNewLogCannotBeCreated() = withTempDirectory { workspace ->
+        val folder = Files.createDirectory(workspace.resolve("sessions"))
+        val moved = workspace.resolve("missing-sessions")
+        val old = folder.resolve("current.jsonl")
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Still current"), finish()) }.use { fixture ->
+            fixture.rpcProcess(workspace, "--new-session", old.toString()).use { rpc ->
+                rpc.send("get_state", "original")
+                val initial = rpc.response("original", "get_state").getValue("data").jsonObject
+                Files.move(folder, moved)
+                try {
+                    rpc.send("new_session", "missing-parent")
+                    val failed = rpc.response("missing-parent", "new_session", success = false)
+                    assertEquals("Could not create the new session file.", failed.string("error"))
+                    rpc.send("get_state", "after-error")
+                    assertEquals(initial, rpc.response("after-error", "get_state").getValue("data").jsonObject)
+                    assertTrue(fixture.requests.isEmpty())
+                } finally {
+                    Files.move(moved, folder)
+                }
+
+                rpc.send("prompt", "original-prompt", "Continue original session")
+                rpc.expectDisposition("original-prompt", "prompt", "started")
+                val settled = rpc.until("agent_settled")
+                assertFalse("error" in settled)
+                val saved = readSnapshot(old)
+                assertEquals(initial.string("sessionId"), saved.header.sessionId)
+                assertEquals(Message.User("Continue original session"), saved.entries.first().payload)
+                rpc.send("new_session", "retry")
+                assertTrue(rpc.response("retry", "new_session").flag("success"))
+                rpc.finish()
+                assertEquals(saved, readSnapshot(old))
+            }
         }
     }
 
@@ -336,6 +500,8 @@ class RpcModeTest {
                     rpc.expectDisposition("queued", "steer", "queued")
                     rpc.send("compact", "compact-busy")
                     assertEquals("The session is busy.", rpc.response("compact-busy", "compact", success = false).string("error"))
+                    rpc.send("new_session", "new-busy")
+                    assertEquals("The session is busy.", rpc.response("new-busy", "new_session", success = false).string("error"))
                     rpc.send("get_state", "during")
                     rpc.send("prompt", "busy", "Concurrent")
                     rpc.send("abort", "cancel")
@@ -358,7 +524,10 @@ class RpcModeTest {
                     assertFalse(after.flag("isStreaming"))
                     assertFalse("runId" in after)
                     rpc.finish()
-                    assertEquals(listOf("active", "queued", "compact-busy", "during", "busy", "cancel", "after"), rpc.responseIds())
+                    assertEquals(
+                        listOf("active", "queued", "compact-busy", "new-busy", "during", "busy", "cancel", "after"),
+                        rpc.responseIds(),
+                    )
                     runBlocking { withTimeout(10_000) { disconnected.await() } }
 
                     val saved = readSnapshot(file)
@@ -381,10 +550,10 @@ class RpcModeTest {
     }
 
     @Test
-    fun reportsAPersistenceFailureInSettlementAndRejectsFurtherPrompts() = withTempDirectory { workspace ->
+    fun reportsAPersistenceFailureAndRetainsTheExitStatusAfterStartingFresh() = withTempDirectory { workspace ->
         val file = workspace.resolve("failure.jsonl")
         val lock = workspace.resolve("failure.jsonl.lock")
-        ChatFixture { _, exchange -> exchange.sendResponseHeaders(500, -1) }.use { fixture ->
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Fresh session after the write failure"), finish()) }.use { fixture ->
             fixture.rpcProcess(workspace, "--new-session", file.toString()).use { rpc ->
                 rpc.send("get_state", "ready")
                 rpc.response("ready", "get_state")
@@ -400,11 +569,17 @@ class RpcModeTest {
                 }
                 rpc.send("prompt", "second", "Try again")
                 assertEquals(REOPEN_SESSION, rpc.response("second", "prompt", success = false).string("error"))
+                assertTrue(fixture.requests.isEmpty())
+                rpc.send("new_session", "replace")
+                assertFalse(rpc.response("replace", "new_session").getValue("data").jsonObject.flag("cancelled"))
+                rpc.send("prompt", "fresh", "Start over")
+                rpc.expectDisposition("fresh", "prompt", "started")
+                assertFalse("error" in rpc.until("agent_settled"))
                 rpc.finish(exitCode = 1, diagnostic = "kmp-pi: $REOPEN_SESSION\n")
                 assertContentEquals(header, Files.readAllBytes(file))
-                assertEquals(listOf("ready", "first", "second"), rpc.responseIds())
+                assertEquals(listOf("ready", "first", "second", "replace", "fresh"), rpc.responseIds())
             }
-            assertTrue(fixture.requests.isEmpty())
+            assertEquals("Start over", fixture.requests.single().body.messages().single().string("content"))
         }
     }
 
@@ -446,6 +621,8 @@ class RpcModeTest {
                         rpc.response("busy", "prompt", success = false)
                         rpc.send("compact", "compact-busy")
                         assertEquals("The session is busy.", rpc.response("compact-busy", "compact", success = false).string("error"))
+                        rpc.send("new_session", "new-busy")
+                        assertEquals("The session is busy.", rpc.response("new-busy", "new_session", success = false).string("error"))
                         rpc.send("prompt", "queue-before-run", "Too soon", streamingBehavior = "followUp")
                         rpc.response("queue-before-run", "prompt", success = false)
                         rpc.send("steer", "steer-before-run", "Still too soon")
@@ -466,7 +643,10 @@ class RpcModeTest {
                         assertFalse(rpc.until("agent_settled").flag("aborted"))
                         rpc.finish()
                         assertEquals(
-                            listOf("during", "busy", "compact-busy", "queue-before-run", "steer-before-run", "follow-before-run", "preflight", "cancel", "next"),
+                            listOf(
+                                "during", "busy", "compact-busy", "new-busy", "queue-before-run", "steer-before-run",
+                                "follow-before-run", "preflight", "cancel", "next",
+                            ),
                             rpc.responseIds(),
                         )
                     }
@@ -593,6 +773,8 @@ class RpcModeTest {
                         if (abort) {
                             rpc.send("compact", "duplicate")
                             assertEquals("The session is busy.", rpc.response("duplicate", "compact", success = false).string("error"))
+                            rpc.send("new_session", "new-busy")
+                            assertEquals("The session is busy.", rpc.response("new-busy", "new_session", success = false).string("error"))
                             rpc.send("prompt", "blocked", "Do not admit", streamingBehavior = "steer")
                             val blocked = rpc.response("blocked", "prompt", success = false)
                             assertEquals("Session compaction is in progress.", blocked.string("error"))
@@ -610,7 +792,8 @@ class RpcModeTest {
                         assertEquals("Compaction was cancelled.", cancelled.string("error"))
                         assertTrue(rpc.records.all { it.string("type") == "response" })
                         assertEquals(
-                            if (abort) listOf("during", "duplicate", "blocked", "summary", "abort", "after") else listOf("during", "summary"),
+                            if (abort) listOf("during", "duplicate", "new-busy", "blocked", "summary", "abort", "after")
+                            else listOf("during", "summary"),
                             rpc.responseIds(),
                         )
                     }
