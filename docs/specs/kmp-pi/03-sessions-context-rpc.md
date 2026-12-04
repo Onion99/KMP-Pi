@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -31,7 +31,7 @@
 | `tool_intent` | `SessionLog.appendToolIntent(expected, id, timestampMs, assistant)` 以 `Message.Assistant` 为 `payload`，一次写入完整回复和调用批次。支持 `Stop` 和 `ToolUse`，要求至少一个调用，每个调用有非空白名称及批次内唯一的非空白 ID。 |
 | `tool_result` | `SessionLog.appendToolResult(expected, id, timestampMs, intentId, result)` 以 `Message.ToolResult` 为 `payload`，`intentId` 指向当前分支上的意图条目。用 `toolCallId` 与工具名称匹配尚未提交结果的调用，保存原始内容、错误、详情和可选耗时。 |
 
-系统消息与 system checkpoint 可穿插在工具批次中。下一个用户、assistant 消息或分支摘要结束当前批次。每个调用在同一分支的批次内接纳一个结果，`setLeaf` 从所选路径恢复待确认调用。同一调用 ID 可在不同意图中复用。写入或恢复会校验这些关联，普通 `message` 的工具结果用于早期消息批次。
+系统消息与 system checkpoint 可穿插在工具批次中。下一个用户、assistant 消息、分支摘要或自定义消息结束当前批次。每个调用在同一分支的批次内接纳一个结果，`setLeaf` 从所选路径恢复待确认调用。同一调用 ID 可在不同意图中复用。写入或恢复会校验这些关联，普通 `message` 的工具结果用于早期消息批次。
 
 `AgentSession` 在工具批次开始前同步意图，在后续工具或模型请求开始前同步已产生的结果。恢复投影读取已提交的结果和未确认调用，后续工具执行由新模型回复中的调用触发。 [会话运行时](#会话运行时)
 
@@ -55,6 +55,15 @@ Schema 1 的 `kind=branch_summary` 以 `Message.User` 保存非空白摘要原�
 - 分支摘要关闭此前工具批次，缺失结果以 `OUTCOME_UNKNOWN` 回灌并报告。摘要之后不能为此前意图提交结果，切换回摘要之前的意图分支仍可接纳其结果。与 `compaction` 和 `system_checkpoint` 穿插工具批次的语义不同。
 - 规划计量包裹后的消息，但不将摘要认作用户 turn。后续原生压缩可以总结分支摘要，切点仍须保留真实用户 turn 并省略此前的完整 turn。Pi 压缩切点可直接指向分支摘要；元数据切点也可向其映射。
 
+### 自定义消息
+
+Schema 1 的 `kind=custom_message` 以 `Message.User` 保存文本，`customMessage: CustomMessageMetadata` 保存非空白 `customType`、必填布尔 `display` 和可选 JSON `details`。元数据只能出现在该 kind，不能同时携带意图、压缩或分支摘要元数据。较早读端遇到新增 kind 或字段时返回 `Corrupt` 与有效前缀，并保留原文件。
+
+- `display` 只控制上游界面展示，`true` 与 `false` 的正文均按 user 角色进入模型历史，没有额外包裹文本。类型、展示标记及详情保存在日志中，不发给模型；详情复用标准 JSON 字面量校验，支持对象、数组、标量和显式 null。
+- JVM 导入支持字符串或纯文本块数组，块间以 LF 连接，沿用当前文本适配层的映射。空字符串、空数组、缺省或 null 正文均保留为空 user 消息，与上游 `sessionEntryToContextMessages` 的空数组回退一致。非法标量、对象、非文本块或混合图像数组拒绝整个导入，不静默丢弃内容。
+- 自定义消息继承父链 system 状态，之后的段落补丁继续应用，兄弟分支相互隔离。无论正文和展示标记为何，均结束此前工具批次；未落盘结果以 `OUTCOME_UNKNOWN` 回灌并报告。该边界之后的结果不能关联旧意图，选择原意图分支后可继续提交结果。
+- 正文参与 token 计量和后续摘要输入，但不构成真实用户 turn。原生切点必须保留普通用户消息，且至少省略一个当前投影中可见的真实 turn；规划、写入和重放复用同一投影。Pi 压缩可以直接保留自定义消息，元数据切点可向其映射，已被 Pi 摘要省略的旧 turn 不能用于放宽下一次原生压缩校验。
+
 ### System checkpoint
 
 Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`。`SessionLog.appendSystemCheckpoint(expected, id, timestampMs, message)` 保存完整 system 提示，替换当前分支上此前的全部 system 消息和 checkpoint。空文本表示清空此前的 system 指令。较早读端遇到该 kind 会返回 `Corrupt` 与有效前缀，并保留原文件。
@@ -76,12 +85,13 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 - 必填的 `firstKeptEntryId` 须为源父链上的条目或压缩自身。源祖先可为 user、assistant、toolResult、system 或元数据，且允许保留第一条消息。元数据切点映射到该保留范围内的首个已导入条目；若范围没有可导入条目，映射为压缩自身，避免错误保留其前驱。自引用省略全部旧对话。工具结果仅与可见调用配对，切点前的孤立结果不进入模型历史；恢复诊断仍从完整活跃分支读取未确认调用。
 - 可选的 `systemMessage` 须为 system 角色的文本消息，正文与 `sections` 以全新状态解析，保存合并后的 `systemPrompt`；快照中没有的旧段落不会继承。缺省或显式空快照清除此前的 system，保留区内压缩前的 system 消息也不回放。后续段落补丁从该快照继续，兄弟分支保留自己的状态。快照内的工具声明不改变宿主授权。
 - `branch_summary` 的非空白 `summary` 与必填非空白字符串 `fromId` 写入独立摘要条目，按父链保留分支与 system 状态。源摘要生成用量、扩展详情和 `fromHook` 保留在原文件。 [分支摘要](#分支摘要)
-- `context_edit`、`custom_message`、图像、命名空间工具调用、含工具调用的 `length` 回复，以及未知记录、角色和停止原因暂不支持。仅保留文本适配层可用的内容，provider 签名、成本和嵌套模型工作统计保留在原日志中。段落名称与补丁保留在原文件，KMP 日志保存合并后的完整提示。
+- `custom_message` 保存文本、非空白 `customType`、布尔 `display` 和可选 JSON 详情。隐藏的正文仍进入模型历史，空正文保留边界；自定义消息不计作真实用户 turn。 [自定义消息](#自定义消息)
+- `context_edit`、图像、命名空间工具调用、含工具调用的 `length` 回复，以及未知记录、角色和停止原因暂不支持。仅保留文本适配层可用的内容，provider 签名、成本和嵌套模型工作统计保留在原日志中。段落名称与补丁保留在原文件，KMP 日志保存合并后的完整提示。
 - 格式、树或工具关联错误通过 `PiSessionImportException` 报告源路径、从 1 开始的物理行号和原因。完成解析和校验后，同步目标目录内的暂存文件，再以新文件名一次发布。竞争创建时只允许一个导入发布，已有文件和源文件字节均保留。CLI 对格式或路径错误返回 `2`，对文件访问或发布 I/O 错误返回 `1`。
 
 ### 后续日志切片
 
-后续 entry kind 包括模型切换和运行终止。Pi 的上下文编辑与自定义消息将分别确认模型可见内容、目标关联和失败保护，再扩展导入范围。 [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要)
+后续 entry kind 包括模型切换和运行终止。Pi 的上下文编辑将确认模型可见替换、目标关联、工具批次和压缩范围，再扩展导入范围。 [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
 
 ## 会话运行时
 
@@ -113,7 +123,7 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 
 `SessionLog.snapshot` 沿活跃 leaf 的父链提供从根到叶的 `activeBranch`。`SessionProjector.project(snapshot)` 从该路径返回只读 `SessionProjection.messages` 供模型请求使用，以及 `unconfirmedToolCalls` 供宿主定位。投影保留匹配的落盘结果及其顺序，延后批次中的普通 system 消息，直到工具结果全部齐备。最近的完整 system checkpoint 按前述规则放在模型历史首部。
 
-- 遇到下一个用户消息、assistant 消息或分支末尾时，按调用的声明顺序为缺失结果生成 `OUTCOME_UNKNOWN` 工具错误，并以 `UnconfirmedToolCall(assistantEntryId, call)` 标识对应调用。合成结果只存在于投影中。
+- 遇到下一个用户消息、assistant 消息、分支摘要、自定义消息或分支末尾时，按调用的声明顺序为缺失结果生成 `OUTCOME_UNKNOWN` 工具错误，并以 `UnconfirmedToolCall(assistantEntryId, call)` 标识对应调用。合成结果只存在于投影中。
 - 早期 `message` 记录按批次匹配调用 ID 与工具名。模型历史取同一 ID 的首个有效调用及首个匹配结果。孤立、重复结果和 `Aborted`、`Error` 回复仍可从原始快照查看。`Length` 回复缺失的结果投影为 `TRUNCATED_ARGUMENTS`。
 - 活跃分支包含摘要时，模型历史按最近 system checkpoint 或 Pi 压缩快照选取首部，在切点处插入标记为 `Summary of earlier conversation` 的用户消息，并从最近一次压缩的 `firstKeptEntryId` 起保留后续消息及工具关联。原生压缩继续保留有效的普通 system 消息，Pi 压缩丢弃其边界前的 system。自引用切点仅保留摘要与压缩之后的消息。切换 leaf 重新按其父链选取摘要。原始快照保留全部条目，未确认调用清单沿完整活跃分支推导。
 
@@ -125,7 +135,7 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 - 优先采用同一模型、工具及稳定投影前缀下最近一条有效 assistant 回复的用量，包括工具意图中的回复。正数 `totalTokens` 优先，缺省或非正时采用输入、输出及独立记录的缓存读写分量之和。输入和输出均已计量且各分量非负、总和为正时，该分量计数可用。计数不可用时继续向前查找。`providerTokens` 报告涵盖该前缀、工具定义和回复的计数，`contextTokens` 还包括投影尾部的估算。
 - Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接时的日志位置为界采用本次挂接产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。压缩与 system checkpoint 改变请求前缀，只有同时晚于最近摘要和 checkpoint 条目的回复用量可用于新前缀的估算。缺省时按当前配置估算整个模型历史。
 - 保守估算按 ASCII 每三字符向上取整，非 ASCII 按 UTF-8 字节宽度留量，UTF-16 代理对的两个代码单元各自留量。计算消息和工具封装、文本与思考、工具调用 ID、名称、参数和结果正文，以及工具定义的名称、描述和紧凑参数 schema。`toolSchemaTokens` 单独报告当前 schema 的估算，provider 用量已覆盖同一套 schema 时计入一次。工具结果的详情和执行耗时留在日志和事件中。
-- `ContextCompactor` 复用活跃分支投影，超限且至少有两个用户 turn 时提供切点。一个 turn 从普通用户消息开始，覆盖下一条用户消息前的助手回复和工具批次；两种来源的摘要都不计作新的用户 turn。始终保留最新 turn，并在扣除 system 消息及工具定义后的输入额度内，按 `keepRecentTokens` 向前保留其他完整 turn，至少留一个旧 turn 可供摘要。最新 turn 自身超限时仍完整保留。
+- `ContextCompactor` 复用活跃分支投影，超限且至少有两个用户 turn 时提供切点。一个 turn 从普通用户消息开始，覆盖下一条普通用户消息前的助手回复、工具批次和注入上下文；各类摘要与自定义消息都不计作新的用户 turn。原生写入与重放按同一可见投影校验 turn。始终保留最新 turn，并在扣除 system 消息及工具定义后的输入额度内，按 `keepRecentTokens` 向前保留其他完整 turn，至少留一个旧 turn 可供摘要。最新 turn 自身超限时仍完整保留。
 - 原生规划的 `firstKeptEntryId` 指向活跃分支上首条保留的用户消息。`messagesToSummarize` 包含当前模型历史在切点前的用户、助手和工具消息，已有摘要随早期内容进入下次摘要请求。切点前的 system 消息按投影顺序移入 `retainedMessages` 的开头。`OUTCOME_UNKNOWN` 等合成反馈随对应调用。计划可直接读取现有 schema 1 日志，选取过程只读。
 
 ### 摘要生成与提交
@@ -204,6 +214,27 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
 ## 验收
+
+### 第 028 轮验收
+
+运行 `20261204-170038-codex` 第 `028` 轮读取固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/coding-agent/docs/session-format.md`、`src/core/session-manager.ts` 的 `CustomMessageEntry`、`sessionEntryToContextMessages`、`buildContextEntries`，以及 `src/core/messages.ts` 的 `CustomMessage` 与 `convertToLlm`。确认 `display` 只影响界面，正文始终以 user 角色供模型读取，缺省或 null 正文回退为空数组。KMP 文本适配层将纯文本块用 LF 连接，拒绝包含图像或未知块的记录；不引入扩展执行能力。
+
+文档到代码审查发现，原生压缩曾用旧切点的序号推进判断是否省略真实 turn。Pi 切点落在自定义消息等注入上下文时，这会把已经省略的旧 turn 计入下一次原生压缩。修复后规划、提交和重放共同使用当前模型投影中的普通用户消息，拒绝只省略注入上下文的伪造计划。代码到文档审查补齐独立 kind、展示与详情元数据、空正文边界及块映射差异，并同步支持范围和兼容矩阵。
+
+Windows 11、Gradle 8.11.1 与 Corretto 17.0.11 上，关闭构建缓存的离线干净构建执行全部 72 项任务，列出七个模块，通过 229 项 JVM 测试。`:pi-session`、`:pi-runtime` 和 `:pi-cli` 在 JBR 11.0.16 下重新通过 137 项测试。两次运行失败、错误及跳过均为 0。
+
+```powershell
+.\gradlew.bat --offline :pi-session:jvmTest :pi-cli:test --tests pi.cli.SessionImportTest
+.\gradlew.bat --offline clean build projects --no-build-cache
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- 新增 3 项公共回归，验证隐藏空正文仍可见并关闭工具批次、切回原分支后继续提交结果、重开恢复、Pi 切点后的真实 turn 规划与校验、后续原生压缩、非法元数据和详情的有效前缀与坏记录字节保护。
+- 新增 3 项 JVM 导入回归，覆盖隐藏和显示正文、纯文本块、缺省/null/空数组正文、JSON 详情、父链 system 与后续补丁、兄弟分支隔离、自定义消息及元数据压缩切点。非法类型、展示字段、混合图像块、详情裸值和跨边界工具结果在原物理行号失败，不发布目标或遗留暂存文件。旧回归将缺字段的自定义消息诊断更新为 `customType`。
+- 新增 `pi-v3-custom-message.jsonl` 和 1 项 CLI 发行包回归，经两次独立进程恢复，验证正文、唯一 system 首部、元数据与兄弟分支隔离、`session_recovery`、宿主工具授权，以及源文件字节和修改时间。历史工具不执行。
+- 全量测试按模块为 `:pi-ai` 3、`:pi-agent-core` 22、`:pi-provider-http` 19、`:pi-tools` 48、`:pi-session` 61、`:pi-runtime` 23、`:pi-cli` 53 项。阶段 2 真实端点 smoke test 仍等待可用 URL、模型及所需凭据。
+- 发行包七个项目 JAR 的 668 个类均为 Java 11 字节码。核验 224 条本地 Markdown 链接（其中 142 条带标题锚点），8 个改动 Kotlin 文件通过 UTF-8、缩进、尾空白和结尾换行检查。`pi/` 参考检出保持干净，变更范围不含 `.auto-loop/` 或导入暂存文件。
 
 ### 第 027 轮验收
 
@@ -505,7 +536,7 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 ```
 
 - 重启后恢复相同活跃分支和上下文。验证分支切换、半写尾行、重复 ID、竞争写入及中段损坏。
-- 导入固定上游格式的 Pi v3 树，核对源文件保护、活跃分支、system 段落补丁及 checkpoint 清空、工具结果配对和跨进程回灌。验证分支摘要的来源标记、父链提示、包裹文本、工具批次闭合和真实用户 turn 切点。验证压缩的完整快照与后续段落补丁、元数据及工具批次内切点、自引用、来源未知、再次原生压缩和切点前的恢复诊断。验证 checkpoint 的分支、压缩及取消边界，变更前的用量须回退估算。无效或暂不支持的记录须报告源路径与行号。
+- 导入固定上游格式的 Pi v3 树，核对源文件保护、活跃分支、system 段落补丁及 checkpoint 清空、工具结果配对和跨进程回灌。验证自定义消息的展示与模型可见性、JSON 详情、空正文、父链提示和工具批次，不将其计作真实用户 turn。验证分支摘要的来源标记、父链提示、包裹文本、工具批次闭合和真实用户 turn 切点。验证压缩的完整快照与后续段落补丁、元数据及工具批次内切点、自引用、来源未知、再次原生压缩和切点前的恢复诊断。原生切点仅计入当前投影的真实 turn。验证 checkpoint 的分支、压缩及取消边界，变更前的用量须回退估算。无效或暂不支持的记录须报告源路径与行号。
 - 从含执行意图的中断日志恢复，核对工具不会在打开时执行，用户能看到未确认结果。
 - 按模型窗口、输出预留和有效工具定义计量上下文，验证无用量、分支回退及超限时完整用户 turn 的切点。
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。

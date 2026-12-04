@@ -89,7 +89,7 @@ private fun JsonObject.toolCall(): ContentBlock.ToolCall {
     return ContentBlock.ToolCall(nonBlankPiString("id"), nonBlankPiString("name"), arguments)
 }
 
-private fun JsonObject.textContent(): String = when (val value = this["content"]) {
+internal fun JsonObject.textContent(): String = when (val value = this["content"]) {
     is JsonPrimitive -> value.piText("content")
     else -> contentBlocks().joinToString("\n") { it.textBlock().text }
 }
@@ -110,7 +110,7 @@ internal fun JsonObject.nonNegativePiLong(name: String): Long? = get(name)?.let 
         ?: invalidPiRecord("Expected a non-negative integer for '$name'.")
 }
 
-private fun JsonObject.piBoolean(name: String): Boolean =
+internal fun JsonObject.piBoolean(name: String): Boolean =
     (this[name] as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.booleanOrNull
         ?: invalidPiRecord("Expected a boolean for '$name'.")
 

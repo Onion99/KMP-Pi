@@ -14,12 +14,112 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import pi.ai.Message
 import pi.ai.ModelId
 import pi.session.SessionLogException.Code
 import pi.session.SessionRecord.Kind
 
 class PiSessionImporterTest {
+    @Test
+    fun importsCustomContextRegardlessOfDisplayAndKeepsItsParentSystemAndEmptyContent() = runBlocking {
+        withImportPaths { source, target ->
+            val details = """[{"source":"extension","nested":[true,null,17]}]"""
+            val original = listOf(
+                header,
+                message("base", null, """{"role":"system","content":"Base","sections":{"policy":"Parent"}}"""),
+                message("question", "base", """{"role":"user","content":"Question"}"""),
+                message("intent", "question", toolCall),
+                customMessage("hidden", "intent", """"Hidden context 字🙂"""", details = details),
+                customMessage("shown", "hidden", """[{"type":"text","text":"A"},{"type":"text","text":"B"}]""", display = true),
+                customMessage("empty", "shown", "[]"),
+                customMessage("missing", "empty", null),
+                customMessage("null", "missing", "null", details = "null"),
+                message("patch", "null", """{"role":"system","content":"","sections":{"policy":"Updated"}}"""),
+                customMessage("sibling", "question", """"Other branch"""", display = true),
+                record("label", "selection", "patch"),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val projection = log.project()
+            assertEquals(Message.System("Base\n\nUpdated"), projection.messages.first())
+            assertEquals(listOf("call"), projection.unconfirmedToolCalls.map { it.call.id })
+            assertEquals(
+                listOf(Message.User("Hidden context 字🙂"), Message.User("A\nB"), Message.User(""), Message.User(""), Message.User("")),
+                projection.messages.takeLast(5),
+            )
+            val snapshot = log.snapshot()
+            val hidden = snapshot.entries.single { it.id == "hidden" }
+            assertEquals(CustomMessageMetadata("fixture", false, Json.parseToJsonElement(details)), hidden.customMessage)
+            assertEquals(Kind.CUSTOM_MESSAGE, hidden.kind)
+            assertEquals(true, snapshot.entries.single { it.id == "shown" }.customMessage?.display)
+            val sibling = log.setLeaf(snapshot.position, "sibling")
+            assertEquals(listOf(Message.System("Base\n\nParent"), Message.User("Question"), Message.User("Other branch")), log.project().messages)
+            log.setLeaf(sibling, "patch")
+            assertEquals(projection, log.project())
+            assertEquals(original, Files.readString(source))
+        }
+    }
+
+    @Test
+    fun retainsCustomContextAtDirectAndMetadataCompactionCuts() = runBlocking {
+        withImportPaths { source, target ->
+            Files.writeString(source, listOf(
+                header,
+                user(),
+                record("custom", "metadata", "question"),
+                customMessage("injected", "metadata", """"Context""""),
+                message("kept", "injected", """{"role":"user","content":"Kept"}"""),
+                compaction("direct", "kept", "injected"),
+                compaction("mapped", "kept", "metadata"),
+            ).joinToString("\n"))
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val snapshot = log.snapshot()
+            assertEquals("injected", snapshot.entries.last().compaction?.firstKeptEntryId)
+            val expected = listOf(summary(), Message.User("Context"), Message.User("Kept"))
+            assertEquals(expected, log.project().messages)
+            log.setLeaf(snapshot.position, "direct")
+            assertEquals(expected, log.project().messages)
+        }
+    }
+
+    @Test
+    fun rejectsMalformedCustomContextAndLateResultsWithoutPublishingOrChangingTheSource() = runBlocking {
+        withImportPaths { source, target ->
+            val valid = customMessage("injected", "intent", """"Context"""")
+            val cases = listOf(
+                "customType" to valid.replace(",\"customType\":\"fixture\"", ""),
+                "customType" to valid.replace("\"customType\":\"fixture\"", "\"customType\":null"),
+                "customType" to valid.replace("\"customType\":\"fixture\"", "\"customType\":17"),
+                "customType" to valid.replace("\"customType\":\"fixture\"", "\"customType\":\" \""),
+                "display" to valid.replace(",\"display\":false", ""),
+                "display" to valid.replace("\"display\":false", "\"display\":null"),
+                "display" to valid.replace("\"display\":false", "\"display\":\"false\""),
+                "display" to valid.replace("\"display\":false", "\"display\":0"),
+                "content" to customMessage("injected", "intent", "17"),
+                "content" to customMessage("injected", "intent", "{}"),
+                "content" to customMessage("injected", "intent", "[null]"),
+                "image" to customMessage("injected", "intent", """[{"type":"text","text":"Keep"},{"type":"image","data":"AA==","mimeType":"image/png"}]"""),
+                "thinking" to customMessage("injected", "intent", """[{"type":"thinking","thinking":"Hidden"}]"""),
+                "JSON" to customMessage("injected", "intent", "\"Context\"", details = "{\"value\":invalid}"),
+                "active intent" to (valid + "\n" + message("late", "injected", toolResult)),
+            )
+            for ((diagnostic, invalid) in cases) {
+                val original = listOf(header, user(), message("intent", "question", toolCall), "", invalid).joinToString("\n")
+                Files.writeString(source, original)
+                val failure = assertFailsWith<PiSessionImportException> { importPiSessionV3(source, target, "workspace") }
+                assertEquals(source.toAbsolutePath(), failure.source)
+                assertEquals(if (diagnostic == "active intent") 6L else 5L, failure.line)
+                assertTrue(failure.reason.contains(diagnostic), failure.reason)
+                assertEquals(original, Files.readString(source))
+                assertFalse(Files.exists(target))
+            }
+            assertOnlySourceExists(source)
+        }
+    }
+
     @Test
     fun importsBranchSummariesOnTheirParentChainWithoutInheritingTheAbandonedSystem() = runBlocking {
         withImportPaths { source, target ->
@@ -334,7 +434,7 @@ class PiSessionImporterTest {
                     "invalid-arguments", "question", toolCall.replace("{}", """{"key":unquoted}"""),
                 ),
                 "firstKeptEntryId" to record("compaction", "summary", "question"),
-                "custom_message" to record("custom_message", "extension", "question"),
+                "customType" to record("custom_message", "extension", "question"),
                 "sections object" to message("patch", "question", """{"role":"system","content":"","sections":[]}"""),
                 "system section" to message("patch", "question", """{"role":"system","content":"","sections":{"policy":17}}"""),
                 "system section" to message("patch", "question", """{"role":"system","content":"","sections":{"policy":{}}}"""),
@@ -443,6 +543,12 @@ class PiSessionImporterTest {
 
     private fun branchSummary(id: String, parent: String?, fromId: String): String =
         record("branch_summary", id, parent).dropLast(1) + ",\"summary\":\"Earlier branch\",\"fromId\":\"$fromId\"}"
+
+    private fun customMessage(id: String, parent: String?, content: String?, display: Boolean = false, details: String? = null): String {
+        val body = content?.let { ",\"content\":$it" }.orEmpty()
+        val metadata = details?.let { ",\"details\":$it" }.orEmpty()
+        return record("custom_message", id, parent).dropLast(1) + ",\"customType\":\"fixture\",\"display\":$display$body$metadata}"
+    }
 
     private fun branchMessage() = Message.User(
         "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nEarlier branch</summary>",

@@ -2,6 +2,7 @@ package pi.session
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import pi.ai.Message
 import pi.ai.ModelId
 
@@ -28,6 +29,7 @@ sealed interface SessionRecord {
         val intentId: String? = null,
         val compaction: CompactionMetadata? = null,
         val branchSummary: BranchSummaryMetadata? = null,
+        val customMessage: CustomMessageMetadata? = null,
     ) : SessionRecord
 
     @Serializable
@@ -53,6 +55,9 @@ sealed interface SessionRecord {
 
         @SerialName("branch_summary")
         BRANCH_SUMMARY,
+
+        @SerialName("custom_message")
+        CUSTOM_MESSAGE,
     }
 
     companion object {
@@ -62,6 +67,9 @@ sealed interface SessionRecord {
 
 @Serializable
 data class BranchSummaryMetadata(val fromId: String)
+
+@Serializable
+data class CustomMessageMetadata(val customType: String, val display: Boolean, val details: JsonElement? = null)
 
 @Serializable
 data class CompactionMetadata(

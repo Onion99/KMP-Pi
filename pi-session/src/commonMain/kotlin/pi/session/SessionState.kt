@@ -29,6 +29,7 @@ internal class SessionState(val header: SessionRecord.Header) {
             record.intentId != null && record.kind != Kind.TOOL_RESULT -> "Only a tool result can reference an intent."
             record.compaction != null && record.kind != Kind.COMPACTION -> "Only a compaction can describe a cut."
             record.branchSummary != null && record.kind != Kind.BRANCH_SUMMARY -> "Only a branch summary can describe its origin."
+            record.customMessage != null && record.kind != Kind.CUSTOM_MESSAGE -> "Only a custom message can carry custom metadata."
             else -> when (record.kind) {
                 Kind.MESSAGE -> if (activeIntent != null && record.payload is Message.ToolResult) {
                     "A result for the active intent must identify the intent."
@@ -41,6 +42,11 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.BRANCH_SUMMARY -> when {
                     record.payload !is Message.User || record.payload.text.isBlank() -> "A branch summary requires a non-blank summary."
                     record.branchSummary?.fromId.isNullOrBlank() -> "A branch summary requires a non-blank fromId."
+                    else -> null
+                }
+                Kind.CUSTOM_MESSAGE -> when {
+                    record.payload !is Message.User -> "A custom message requires a user payload."
+                    record.customMessage?.customType.isNullOrBlank() -> "A custom message requires a non-blank customType."
                     else -> null
                 }
                 Kind.SYSTEM_CHECKPOINT -> if (record.payload is Message.System) null else {
@@ -94,24 +100,17 @@ internal class SessionState(val header: SessionRecord.Header) {
         val kept = entries[metadata.firstKeptEntryId] ?: return invalidCut
         if (kept.kind != Kind.MESSAGE || kept.payload !is Message.User) return invalidCut
 
-        var previousCut: CompactionMetadata? = null
-        var ancestor = activeLeaf()
-        while (ancestor != null && ancestor.seq > kept.seq) {
-            if (previousCut == null) previousCut = ancestor.compaction
-            ancestor = ancestor.parentId?.let(entries::get)
+        // Use the same visible turns as planning, including after a Pi cut at injected context.
+        val visibleTurns = mutableListOf<String>()
+        SessionProjector.project(activeBranch(), onProjectedEntry = { projected, _ ->
+            if (projected.kind == Kind.MESSAGE && projected.payload is Message.User) visibleTurns.add(projected.id)
+        })
+        val keptIndex = visibleTurns.indexOf(kept.id)
+        return when {
+            keptIndex < 0 -> invalidCut
+            keptIndex == 0 -> "The compaction cut must omit an earlier visible user turn."
+            else -> null
         }
-        if (ancestor?.id != kept.id) return invalidCut
-
-        val noEarlierTurn = "The compaction cut must omit an earlier visible user turn."
-        if (previousCut != null) {
-            return if (entries.getValue(previousCut.firstKeptEntryId).seq < kept.seq) null else noEarlierTurn
-        }
-        ancestor = kept.parentId?.let(entries::get)
-        while (ancestor != null) {
-            if (ancestor.kind == Kind.COMPACTION || ancestor.kind == Kind.MESSAGE && ancestor.payload is Message.User) return null
-            ancestor = ancestor.parentId?.let(entries::get)
-        }
-        return noEarlierTurn
     }
 
     fun apply(record: SessionRecord) {
@@ -125,7 +124,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                         (record.payload as Message.ToolResult).toolCallId,
                     )
                     Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT -> Unit
-                    Kind.BRANCH_SUMMARY -> activeIntent = null
+                    Kind.BRANCH_SUMMARY, Kind.CUSTOM_MESSAGE -> activeIntent = null
                 }
                 SessionPosition(record.seq, record.id)
             }
@@ -147,7 +146,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.TOOL_INTENT -> return ActiveToolIntent(entry).apply { pendingNames.keys.removeAll(completedCalls) }
                 Kind.TOOL_RESULT -> completedCalls += (entry.payload as Message.ToolResult).toolCallId
                 Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT -> Unit
-                Kind.BRANCH_SUMMARY -> return null
+                Kind.BRANCH_SUMMARY, Kind.CUSTOM_MESSAGE -> return null
             }
             entry = entry.parentId?.let(entries::get)
         }

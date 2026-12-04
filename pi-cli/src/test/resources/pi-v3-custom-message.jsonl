@@ -1,0 +1,9 @@
+{"type":"session","version":3,"id":"custom-fixture","timestamp":"2026-01-02T03:04:05Z","cwd":"/original"}
+{"type":"message","id":"base","parentId":null,"timestamp":"2026-01-02T03:04:06Z","message":{"role":"system","content":"Parent instructions.","sections":{"policy":"Parent policy."},"toolsAdded":[{"name":"write"}]}}
+{"type":"message","id":"question","parentId":"base","timestamp":"2026-01-02T03:04:07Z","message":{"role":"user","content":"Original question."}}
+{"type":"message","id":"intent","parentId":"question","timestamp":"2026-01-02T03:04:08Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"pending-call","name":"write","arguments":{"path":"should-not-write.txt","content":"Historical call."}}],"stopReason":"toolUse"}}
+{"type":"custom_message","id":"hidden","parentId":"intent","timestamp":"2026-01-02T03:04:09Z","customType":"hidden-extension","content":"Hidden context. 字🙂","display":false,"details":{"private":"Do not send","values":[true,null,17]}}
+{"type":"custom_message","id":"shown","parentId":"hidden","timestamp":"2026-01-02T03:04:10Z","customType":"shown-extension","content":[{"type":"text","text":"Shown context."},{"type":"text","text":"Second block."}],"display":true}
+{"type":"message","id":"patch","parentId":"shown","timestamp":"2026-01-02T03:04:11Z","message":{"role":"system","content":"","sections":{"policy":"Updated policy."}}}
+{"type":"custom_message","id":"sibling","parentId":"question","timestamp":"2026-01-02T03:04:12Z","customType":"other-extension","content":"Other branch context.","display":true}
+{"type":"label","id":"selection","parentId":"patch","timestamp":"2026-01-02T03:04:13Z","targetId":"patch","label":"selected"}

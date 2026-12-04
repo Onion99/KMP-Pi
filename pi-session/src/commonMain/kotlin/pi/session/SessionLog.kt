@@ -261,6 +261,7 @@ internal fun headerProblem(header: SessionRecord.Header): String? = when {
 internal fun encodeLine(record: SessionRecord): ByteArray = try {
     if (record is SessionRecord.Entry) {
         require(record.payload.hasValidStructuredJson()) { "The record contains invalid JSON literals." }
+        require(record.customMessage?.details?.hasValidJsonLiterals() != false) { "The custom details contain invalid JSON literals." }
     }
     (Json.encodeToString<SessionRecord>(record) + '\n').encodeToByteArray(throwOnInvalidSequence = true)
 } catch (invalid: CharacterCodingException) {

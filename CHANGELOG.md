@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 阶段 3 · Pi v3 自定义文本消息导入与可见 turn 校验
+
+- [新增] `SessionRecord.Kind.CUSTOM_MESSAGE` 与 `CustomMessageMetadata` 保存文本、`customType`、`display` 和可选 JSON 详情。`PiSessionImporter` 支持字符串、纯文本块及空正文回退，沿父链继承 system 状态；隐藏与显示正文均进入模型，展示元数据及详情保留在日志中。
+- [修复] 自定义消息闭合此前工具批次且不产生真实用户 turn。`SessionState` 原生压缩校验复用规划器的可见投影，拒绝只省略注入上下文或使用已被 Pi 摘要省略的旧 turn 的计划。
+- [新增] 3 项公共恢复回归、3 项 JVM 导入回归、1 项 CLI 发行包回归及合成夹具，覆盖空正文、详情校验、父链与分支隔离、工具批次、直接及元数据压缩切点、坏记录保护和两次独立进程恢复。历史工具不会执行，非法导入保留原文件且不发布目标。
+- [文档] 同步工程入口、编码规范、README、架构蓝图、阶段索引及阶段 3、6 契约。Corretto 17 离线干净构建通过 229 项测试，受影响三个模块在 JBR 11 下通过 137 项测试。 [第 028 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-028-轮验收)
+
 ## [2026-12-04] - 阶段 3 · Pi v3 分支摘要导入与双向审查
 
 - [新增] `SessionRecord.Kind.BRANCH_SUMMARY` 与 `BranchSummaryMetadata` 保存摘要原文及 `fromId` 来源。`PiSessionImporter` 按 `parentId` 保留分支与 system 状态，支持 `root` 或导出文件未包含的来源，继续应用后续段落补丁。

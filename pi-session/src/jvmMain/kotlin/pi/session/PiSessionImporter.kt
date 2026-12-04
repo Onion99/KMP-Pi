@@ -122,6 +122,24 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                 var systemPrompt = parent?.systemPrompt
                 val timestamp = record.timestampMs()
                 val type = record.piString("type")
+                if (type == "custom_message") {
+                    select(parentId)
+                    commit(SessionRecord.Entry(
+                        seq = state.position.seq + 1,
+                        id = id,
+                        parentId = state.position.leafId,
+                        timestampMs = timestamp,
+                        kind = Kind.CUSTOM_MESSAGE,
+                        // Upstream treats missing/null content as an empty array, still visible to the model.
+                        payload = Message.User(if (record["content"] == null || record["content"] == JsonNull) "" else record.textContent()),
+                        customMessage = CustomMessageMetadata(
+                            record.nonBlankPiString("customType"), record.piBoolean("display"), record["details"],
+                        ),
+                    ))
+                    lastLeaf = id
+                    mappedIds[id] = ImportedEntry(id, systemPrompt, sourceParentId)
+                    return@checked
+                }
                 if (type == "branch_summary") {
                     select(parentId)
                     commit(SessionRecord.Entry(
