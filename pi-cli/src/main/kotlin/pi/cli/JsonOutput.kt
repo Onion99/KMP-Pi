@@ -4,6 +4,8 @@ import java.io.IOException
 import java.io.PrintStream
 import java.time.format.DateTimeFormatterBuilder
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
@@ -40,6 +42,12 @@ internal class JsonOutput(private val stdout: PrintStream) {
             .filterIsInstance<SessionSettled>().first().aborted
     }
 
+    fun startRpc(): SendChannel<JsonObject> {
+        val records = Channel<JsonObject>()
+        startWriter { for (record in records) write(record) }
+        return records
+    }
+
     private fun start(session: CliSession, model: ModelId, collectRun: suspend JsonEventProjection.() -> Boolean) {
         val header = jsonRecord("session") {
             put("version", 3)
@@ -47,19 +55,20 @@ internal class JsonOutput(private val stdout: PrintStream) {
             put("timestamp", sessionTimestamp.format(session.createdAt))
             put("cwd", session.cwd.toString())
         }
-        // A native pipe write can stay blocked after coroutine cancellation. Keep the
-        // writer out of the runtime scope so shutdown can still close the model and tools.
+        startWriter {
+            write(header)
+            session.recovery?.let { write(it.toJson()) }
+            val aborted = JsonEventProjection(model, ::write).collectRun()
+            runtimeClosed.await()
+            write(agentSettledRecord(aborted))
+        }
+    }
+
+    private fun startWriter(collectRecords: suspend () -> Unit) {
+        // Native pipe writes can block after cancellation. Keep the writer out of the runtime scope.
         val writer = Thread({
             try {
-                runBlocking {
-                    write(header)
-                    session.recovery?.let { write(it.toJson()) }
-                    val aborted = JsonEventProjection(model, ::write).collectRun()
-                    runtimeClosed.await()
-                    write(jsonRecord("agent_settled") {
-                        put("aborted", aborted)
-                    })
-                }
+                runBlocking { collectRecords() }
                 writerFinished.complete(Unit)
             } catch (failure: Throwable) {
                 writerFinished.completeExceptionally(failure)
@@ -90,7 +99,12 @@ internal class JsonOutput(private val stdout: PrintStream) {
     }
 }
 
-private fun CompactionResult.toJson(): JsonObject? = when (this) {
+internal fun agentSettledRecord(aborted: Boolean, error: String? = null): JsonObject = jsonRecord("agent_settled") {
+    put("aborted", aborted)
+    error?.let { put("error", it) }
+}
+
+internal fun CompactionResult.toJson(): JsonObject? = when (this) {
     is CompactionResult.Applied -> jsonRecord("session_compaction") { put("status", "applied") }
     is CompactionResult.Failed -> jsonRecord("session_compaction") {
         put("status", "failed")
@@ -100,7 +114,7 @@ private fun CompactionResult.toJson(): JsonObject? = when (this) {
     is CompactionResult.Skipped, CompactionResult.Busy -> null
 }
 
-private fun SessionRecovery.toJson(): JsonObject = jsonRecord("session_recovery") {
+internal fun SessionRecovery.toJson(): JsonObject = jsonRecord("session_recovery") {
     put("discardedTailBytes", discardedTailBytes)
     putJsonArray("unconfirmedToolCalls") {
         for (call in unconfirmedCalls) {

@@ -14,7 +14,7 @@
 | 上下文规划 | `packages/coding-agent/test/compaction.test.ts`、`test/suite/regressions/8328-zero-usage-auto-compaction.test.ts` | 验证用量回退与工具批次的保留。KMP 以完整用户 turn 为切点，使用当前工具 schema 和投影位置规划。 [上下文规划验收](03-sessions-context-rpc.md#第-011-轮验收) |
 | 压缩与重启 | `packages/coding-agent/test/session-manager/build-context.test.ts`、`test/suite/regressions/7048-compaction-truncated-summary.test.ts`、`7150-rpc-prompt-during-compaction.test.ts` | 验证最近摘要、迭代压缩、截断保护和压缩期间的输入互斥。KMP 还核对切点前的未确认调用和恢复请求中的保留工具批次。 [压缩验收](03-sessions-context-rpc.md#第-012-轮验收) |
 | 提示前自动压缩与收尾 | `packages/coding-agent/src/core/agent-session.ts`、`test/agent-session-auto-compaction-queue.test.ts`、`test/suite/regressions/9340-9777-auto-compaction-cancellation.test.ts` | 验证提示前的阈值检查、摘要取消与内核结束后的稳定事件。KMP 通过可选预算启用阈值检查，在接纳后用 `session_compaction` 报告结果，并在 `agent_end` 后输出 `agent_settled`。 [本轮验收](03-sessions-context-rpc.md#第-013-轮验收) |
-| 协议 | `packages/coding-agent/docs/json.md`、`rpc-commands.md` | 合成输入验证字段、类型、应答关联、错误、终止、LF/CRLF 和 Unicode。 |
+| RPC 协议子集 | `packages/coding-agent/docs/rpc-commands.md`、`src/modes/rpc/jsonl.ts`、`test/rpc-prompt-response-semantics.test.ts`、`5868-rpc-unknown-command-id.test.ts` | JVM 发行包验证 `prompt`、`get_state`、`abort`、请求 ID、接纳回执、收尾事件和 LF/CRLF 及 Unicode 边界。KMP 在 EOF 丢弃未以 LF 结束的尾行。 [本地 RPC 验收](03-sessions-context-rpc.md#第-016-轮验收) |
 | 资源 | `packages/coding-agent/docs/configuration.md`、`skills.md` | 指令发现、Skill 按需加载、模板展开和项目授权。 |
 
 夹具用合成消息、临时工作区与本地 mock 服务。比较时归一化运行 ID、时间戳、临时目录及 provider 可变字段。每次更新上游基线，同时记录发生变化的字段和迁移结果。Kotlin 专有的工具授权、平台能力和扩展接入单独以公开契约描述。

@@ -10,9 +10,8 @@ import pi.session.ContextBudget
 internal sealed interface CliCommand {
     data object Help : CliCommand
 
-    data class Prompt(
-        val prompt: String,
-        val mode: OutputMode,
+    data class Run(
+        val mode: CliMode,
         val cwd: String,
         val endpoint: Url,
         val model: OpenAiChatModel,
@@ -24,7 +23,10 @@ internal sealed interface CliCommand {
     ) : CliCommand
 }
 
-internal enum class OutputMode { PRINT, JSON }
+internal sealed interface CliMode {
+    data class OneShot(val prompt: String, val json: Boolean) : CliMode
+    data object Rpc : CliMode
+}
 
 internal data class SessionOption(val path: String, val create: Boolean)
 
@@ -40,12 +42,14 @@ private val valueOptions = setOf(
 )
 private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools")
 
-internal const val CLI_USAGE = "Usage: kmp-pi (-p | --mode json) --endpoint <url> --model <id> [options] <prompt>"
+internal const val CLI_USAGE =
+    "Usage: kmp-pi (-p | --mode json | --mode rpc) --endpoint <url> --model <id> [options] [<prompt>]"
 internal val CLI_HELP = """
     $CLI_USAGE
 
       -p, --print                  Send one prompt and print the final answer
       --mode json                  Send one prompt and stream JSONL events
+      --mode rpc                   Read JSONL commands from stdin and stream responses and events
       -h, --help                   Show this help
       --endpoint <url>             Full HTTP(S) Chat Completions endpoint
       --provider <name>            Provider ($DEFAULT_PROVIDER)
@@ -95,12 +99,21 @@ internal fun parseCommand(args: Array<String>): CliCommand {
         }
     }
 
-    val mode = when (values["--mode"]) {
-        "json" -> OutputMode.JSON
-        null -> if ("-p" in flags) OutputMode.PRINT else throw UsageError("Select -p or --mode json.")
-        else -> throw UsageError("--mode must be json.")
+    val modeValue = values["--mode"]
+    val mode = when (modeValue) {
+        "rpc" -> {
+            if ("-p" in flags || prompt != null) {
+                throw UsageError("--mode rpc reads prompts from stdin. Omit -p and the prompt argument.")
+            }
+            CliMode.Rpc
+        }
+        "json", null -> {
+            if (modeValue == null && "-p" !in flags) throw UsageError("Select -p, --mode json, or --mode rpc.")
+            if (prompt.isNullOrBlank()) throw UsageError("Supply a non-blank prompt.")
+            CliMode.OneShot(prompt, json = modeValue == "json")
+        }
+        else -> throw UsageError("--mode must be json or rpc.")
     }
-    if (prompt.isNullOrBlank()) throw UsageError("Supply a non-blank prompt.")
     val provider = values["--provider"] ?: DEFAULT_PROVIDER
     if (provider != DEFAULT_PROVIDER) throw UsageError("--provider must be $DEFAULT_PROVIDER.")
     val modelId = values["--model"] ?: throw UsageError("--model is required.")
@@ -124,8 +137,7 @@ internal fun parseCommand(args: Array<String>): CliCommand {
             ?: throw UsageError("--context-window must be an integer greater than --max-output-tokens.")
     }
 
-    return CliCommand.Prompt(
-        prompt = prompt,
+    return CliCommand.Run(
         mode = mode,
         cwd = values["--cwd"] ?: ".",
         endpoint = parseEndpoint(endpoint),

@@ -18,6 +18,7 @@ internal data class CliSession(
     val id: String,
     val createdAt: Instant,
     val cwd: Path,
+    val file: Path? = null,
     val log: SessionLog? = null,
     val recovery: SessionRecovery? = null,
 )
@@ -38,7 +39,7 @@ internal suspend fun openCliSession(option: SessionOption?, cwd: Path): CliSessi
     val storage = JvmSessionStorage(path)
     if (option.create) {
         val log = SessionLog.create(storage, UUID.randomUUID().toString(), cwd.toString(), System.currentTimeMillis())
-        return log.forCli(cwd)
+        return log.forCli(cwd, path)
     }
 
     withContext(Dispatchers.IO) {
@@ -50,7 +51,7 @@ internal suspend fun openCliSession(option: SessionOption?, cwd: Path): CliSessi
             val recovery = if (opened.discardedTailBytes > 0 || unconfirmed.isNotEmpty()) {
                 SessionRecovery(opened.discardedTailBytes, unconfirmed)
             } else null
-            opened.log.forCli(cwd, recovery)
+            opened.log.forCli(cwd, path, recovery)
         }
         is SessionOpenResult.Corrupt -> throw UsageError("The session file is corrupt at line ${opened.line}. ${opened.reason}")
         is SessionOpenResult.UnsupportedVersion -> throw UsageError("Unsupported session schema ${opened.schemaVersion}.")
@@ -74,5 +75,5 @@ private fun SessionOption.resolve(cwd: Path): Path {
     return cwd.resolve(file)
 }
 
-private fun SessionLog.forCli(cwd: Path, recovery: SessionRecovery? = null): CliSession =
-    CliSession(header.sessionId, Instant.ofEpochMilli(header.createdAtMs), cwd, this, recovery)
+private fun SessionLog.forCli(cwd: Path, path: Path, recovery: SessionRecovery? = null): CliSession =
+    CliSession(header.sessionId, Instant.ofEpochMilli(header.createdAtMs), cwd, path, this, recovery)

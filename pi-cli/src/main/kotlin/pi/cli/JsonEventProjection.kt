@@ -15,7 +15,7 @@ import pi.ai.ModelId
 import pi.ai.StopReason
 import pi.ai.Usage
 
-internal class JsonEventProjection(private val model: ModelId, private val write: (JsonObject) -> Unit) {
+internal class JsonEventProjection(private val model: ModelId, private val write: suspend (JsonObject) -> Unit) {
     private val messages = mutableListOf<JsonObject>()
     private val toolResults = mutableListOf<JsonObject>()
     private val openBlocks = mutableSetOf<Int>()
@@ -24,7 +24,7 @@ internal class JsonEventProjection(private val model: ModelId, private val write
     private var messageTimestamp = 0L
     private var lastAssistant: JsonObject? = null
 
-    fun emit(event: AgentEvent) {
+    suspend fun emit(event: AgentEvent) {
         when (event) {
             is AgentEvent.RunStarted -> write(jsonRecord("agent_start"))
             is AgentEvent.TurnStarted -> write(jsonRecord("turn_start"))
@@ -83,7 +83,7 @@ internal class JsonEventProjection(private val model: ModelId, private val write
         }
     }
 
-    private fun endMessage(message: Message) {
+    private suspend fun endMessage(message: Message) {
         val json = if (message is Message.Assistant) {
             val usage = message.usage?.toJson() ?: emptyUsage
             message.content.forEachIndexed { index, block ->
@@ -112,11 +112,11 @@ internal class JsonEventProjection(private val model: ModelId, private val write
         write(jsonRecord("message_end") { put("message", json) })
     }
 
-    private fun openBlock(kind: String, index: Int, usage: JsonObject) {
+    private suspend fun openBlock(kind: String, index: Int, usage: JsonObject) {
         if (openBlocks.add(index)) write(update("${kind}_start", index, usage))
     }
 
-    private fun endBlock(kind: String, index: Int, content: String, usage: JsonObject) {
+    private suspend fun endBlock(kind: String, index: Int, content: String, usage: JsonObject) {
         openBlock(kind, index, usage)
         write(update("${kind}_end", index, usage) { put("content", content) })
     }

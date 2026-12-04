@@ -442,13 +442,13 @@ private fun sessionArgs(workspace: Path, fixture: ChatFixture): Array<String> = 
     "--cwd", workspace.toString(), "--endpoint", fixture.endpoint, "--model", "fixture-model",
 )
 
-private fun readSnapshot(path: Path): SessionSnapshot = runBlocking {
+internal fun readSnapshot(path: Path): SessionSnapshot = runBlocking {
     val opened = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path)))
     assertEquals(0L, opened.discardedTailBytes)
     opened.log.snapshot()
 }
 
-private fun seedLongSession(path: Path, workspace: Path): SessionSnapshot = runBlocking {
+internal fun seedLongSession(path: Path, workspace: Path): SessionSnapshot = runBlocking {
     val log = SessionLog.create(JvmSessionStorage(path), "long-session", workspace.toRealPath().toString(), 123)
     val old = log.append(log.snapshot().position, "old", 124, Message.User("Earlier task ".repeat(250)))
     log.append(old, "recent", 125, Message.User("Recent task"))

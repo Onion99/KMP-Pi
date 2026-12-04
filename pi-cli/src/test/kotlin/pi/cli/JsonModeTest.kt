@@ -179,10 +179,10 @@ class JsonModeTest {
                 "-p", "--mode", "json", "--endpoint", fixture.endpoint, "--model", "fixture-model",
                 "--cwd", workspace.toString(), "--allow-write", "Send",
             )
-            val invalid = runCliProcess("--mode", "rpc", "--endpoint", fixture.endpoint, "--model", "fixture-model", "Send")
+            val invalid = runCliProcess("--mode", "invalid", "--endpoint", fixture.endpoint, "--model", "fixture-model", "Send")
             assertEquals(2, invalid.code)
             assertEquals("", invalid.stdout)
-            assertTrue(invalid.stderr.contains("--mode must be json."))
+            assertTrue(invalid.stderr.contains("--mode must be json or rpc."))
             assertTrue(fixture.requests.isEmpty())
 
             val failure = runCliProcess(*args)
@@ -347,7 +347,7 @@ private fun OutputStream.sendData(frame: String) {
     flush()
 }
 
-private fun HttpExchange.streamPartialUntilStopped(stop: CountDownLatch, disconnected: CompletableDeferred<Unit>) {
+internal fun HttpExchange.streamPartialUntilStopped(stop: CountDownLatch, disconnected: CompletableDeferred<Unit>) {
     beginSse()
     responseBody.use { output ->
         try {

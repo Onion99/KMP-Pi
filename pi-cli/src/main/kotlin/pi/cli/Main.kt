@@ -4,9 +4,11 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Path
 import kotlin.system.exitProcess
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
@@ -91,16 +93,16 @@ internal suspend fun runCli(
     args: Array<String>,
     apiKey: String?,
     jsonOutput: JsonOutput = JsonOutput(System.out),
+    stdin: InputStream = System.`in`,
 ): CliResult = try {
     when (val command = parseCommand(args)) {
         CliCommand.Help -> CliResult(0, listOf(CLI_HELP))
-        is CliCommand.Prompt -> {
-            val output = jsonOutput.takeIf { command.mode == OutputMode.JSON }
+        is CliCommand.Run -> {
             val workspace = command.workspace()
             val tools = command.toolRegistry(workspace)
             val session = openCliSession(command.session, workspace.rootPath)
-            val result = runPrompt(command, session, tools, apiKey, output)
-            output?.await()
+            val result = runAgent(command, session, tools, apiKey, jsonOutput, stdin)
+            jsonOutput.await()
             result
         }
     }
@@ -115,11 +117,13 @@ internal suspend fun runCli(
     }
 } catch (failure: StdoutFailure) {
     CliResult(1, diagnostic = failure.message)
+} catch (failure: StdinFailure) {
+    CliResult(1, diagnostic = failure.message)
 }
 
 private fun usageResult(message: String): CliResult = CliResult(2, diagnostic = "$message\n$CLI_USAGE")
 
-private fun CliCommand.Prompt.workspace(): JvmWorkspace = try {
+private fun CliCommand.Run.workspace(): JvmWorkspace = try {
     JvmWorkspace(Path.of(cwd), allowWrite = allowWrite, allowShell = allowShell)
 } catch (failure: Exception) {
     when (failure) {
@@ -129,7 +133,7 @@ private fun CliCommand.Prompt.workspace(): JvmWorkspace = try {
     }
 }
 
-private fun CliCommand.Prompt.toolRegistry(workspace: JvmWorkspace): ToolRegistry {
+private fun CliCommand.Run.toolRegistry(workspace: JvmWorkspace): ToolRegistry {
     val tools = workspace.tools()
     val selection = toolNames ?: return ToolRegistry(tools)
     val unavailable = selection - tools.map { it.definition.name }.toSet()
@@ -139,14 +143,15 @@ private fun CliCommand.Prompt.toolRegistry(workspace: JvmWorkspace): ToolRegistr
     return ToolRegistry(tools.filter { it.definition.name in selection })
 }
 
-private const val REOPEN_SESSION = "Could not persist the session. Reopen it with --session."
+internal const val REOPEN_SESSION = "Could not persist the session. Reopen it with --session."
 
-private suspend fun runPrompt(
-    command: CliCommand.Prompt,
+private suspend fun runAgent(
+    command: CliCommand.Run,
     session: CliSession,
     tools: ToolRegistry,
     apiKey: String?,
-    output: JsonOutput?,
+    jsonOutput: JsonOutput,
+    stdin: InputStream,
 ): CliResult {
     val client = HttpClient(CIO) {
         followRedirects = false
@@ -161,47 +166,68 @@ private suspend fun runPrompt(
             val persistent = session.log?.let {
                 AgentSession.attach(this, it, provider, command.model.id, tools, command.automaticCompactionBudget)
             }
-            val message = Message.User(command.prompt)
-            val notices = if (output == null) session.recovery?.notices().orEmpty().toMutableList() else mutableListOf()
-            val awaitResult: suspend () -> RunResult = if (persistent == null) {
-                val runner = AgentRunner(this, provider, command.model.id, tools)
-                val prompt = if (output == null) runner.prompt(message) else runner.promptWithOrderedEvents(message)
-                check(prompt is PromptResult.Accepted) { "The CLI run could not start" }
-                output?.start(session, command.model.id, prompt.run)
-                prompt.run::awaitResult
-            } else {
-                val prompt = try {
-                    persistent.promptWithSessionEvents(message, pendingEventLimit = if (output == null) null else 64)
-                } catch (failure: SessionLogException) {
-                    if (persistent.persistenceFailure == null) throw failure
-                    return@coroutineScope CliResult(1, diagnostic = REOPEN_SESSION, notices = notices)
-                }
-                check(prompt is SessionPromptResult.Accepted) { "The CLI session run could not start" }
-                if (output == null) prompt.run.compaction.notice()?.let(notices::add)
-                output?.start(session, command.model.id, prompt.run)
-                suspend { prompt.run.awaitSettled().result }
+            when (val mode = command.mode) {
+                is CliMode.OneShot -> runPrompt(
+                    Message.User(mode.prompt), session, persistent, provider, tools, jsonOutput.takeIf { mode.json },
+                )
+                CliMode.Rpc -> runRpc(
+                    session, persistent, provider, tools, command.automaticCompactionBudget != null, jsonOutput, stdin,
+                )
             }
-            val outputMonitor = output?.let { launch { it.await() } }
-            val result = try {
-                awaitResult()
-            } finally {
-                outputMonitor?.cancel()
-            }
-            val cliResult = when {
-                persistent?.persistenceFailure != null -> CliResult(1, diagnostic = REOPEN_SESSION)
-                output == null -> printResult(result)
-                else -> jsonResult(result)
-            }
-            cliResult.copy(notices = notices)
         }
     } finally {
         try {
             client.close()
             withContext(NonCancellable) { client.coroutineContext.job.join() }
         } finally {
-            output?.markRuntimeClosed()
+            jsonOutput.markRuntimeClosed()
         }
     }
+}
+
+private suspend fun CoroutineScope.runPrompt(
+    message: Message.User,
+    session: CliSession,
+    persistent: AgentSession?,
+    provider: OpenAiChatCompletionsProvider,
+    tools: ToolRegistry,
+    output: JsonOutput?,
+): CliResult {
+    val model = provider.model.id
+    val notices = if (output == null) session.recovery?.notices().orEmpty().toMutableList() else mutableListOf()
+    val awaitResult: suspend () -> RunResult = if (persistent == null) {
+        val runner = AgentRunner(this, provider, model, tools)
+        val prompt = if (output == null) runner.prompt(message) else runner.promptWithOrderedEvents(message)
+        check(prompt is PromptResult.Accepted) { "The CLI run could not start" }
+        output?.start(session, model, prompt.run)
+        prompt.run::awaitResult
+    } else {
+        val prompt = try {
+            persistent.promptWithSessionEvents(message, pendingEventLimit = if (output == null) null else 64)
+        } catch (failure: SessionLogException) {
+            if (persistent.persistenceFailure == null) throw failure
+            return CliResult(1, diagnostic = REOPEN_SESSION, notices = notices)
+        }
+        check(prompt is SessionPromptResult.Accepted) { "The CLI session run could not start" }
+        if (output == null) prompt.run.compaction.notice()?.let(notices::add)
+        output?.start(session, model, prompt.run)
+        suspend { prompt.run.awaitSettled().result }
+    }
+    val outputMonitor = output?.let { launch { it.await() } }
+    val result = try {
+        awaitResult()
+    } finally {
+        outputMonitor?.cancel()
+    }
+    val cliResult = when {
+        persistent?.persistenceFailure != null -> CliResult(1, diagnostic = REOPEN_SESSION)
+        output == null -> printResult(result)
+        else -> {
+            val diagnostic = result.jsonDiagnostic()
+            CliResult(if (diagnostic == null) 0 else 1, diagnostic = diagnostic)
+        }
+    }
+    return cliResult.copy(notices = notices)
 }
 
 private fun CompactionResult?.notice(): String? = when (this) {
@@ -223,10 +249,10 @@ private fun printResult(result: RunResult): CliResult {
     return CliResult(if (diagnostic == null) 0 else 1, text, diagnostic)
 }
 
-private fun jsonResult(result: RunResult): CliResult = when (result.reason) {
-    RunStopReason.TurnLimit, is RunStopReason.InternalError -> CliResult(1, diagnostic = result.reason.diagnostic())
+internal fun RunResult.jsonDiagnostic(): String? = when (reason) {
+    RunStopReason.TurnLimit, is RunStopReason.InternalError -> reason.diagnostic()
     // Model termination is carried by the JSON protocol's final message.
-    else -> CliResult(0)
+    else -> null
 }
 
 private fun RunStopReason.diagnostic(): String? = when (this) {
