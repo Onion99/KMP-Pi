@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 第 024 轮双向审查 · 会话 JSON 校验与导入耗时
+
+- [修复] `SessionLog` 在写入前校验工具参数与结构化详情中的 JSON 字面量，恢复时先校验原始 JSON 树。非法裸值返回 `INVALID_RECORD` 或带有效前缀的 `Corrupt`，保留原位置及文件字节。`:pi-ai` 为数组和标量详情增加校验入口，并保留已有对象入口。
+- [修复] `PiSessionMessage` 保留工具结果的可选 `durationMs`，区分零与缺省，拒绝负数、小数、字符串、null 及越界数值。新增 3 项会话回归并扩充导入与 CLI 发行包夹具，核对错误行号、源文件保护和恢复后的工具元数据。
+- [修改] 补记提交 `a2ce80c` 已交付的 JVM Pi JSONL v3 文本导入、CLI `--import-session`、分支及工具结果映射与原文件保护。以本轮重新验证的结果补齐验收记录，修复指向不存在的第 021 轮记录的链接。
+- [文档] 同步 `AGENTS.MD`、README、编码规范、架构蓝图、阶段 1、3、6 与阶段索引。Corretto 17 离线干净构建通过 200 项测试；受影响的五个模块在 JBR 11 重新通过 130 项测试。 [第 024 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-024-轮验收)
+
 ## [2026-12-04] - 阶段 3 · JVM RPC 切换会话
 
 - [新增] `RpcConnection` 接纳空闲时的 `switch_session`，复用 `CliSession` 的路径校验和恢复流程。成功后 `get_state` 显示目标会话及活跃分支状态，半写尾行和未确认调用在回执后的 `session_recovery` 中报告。

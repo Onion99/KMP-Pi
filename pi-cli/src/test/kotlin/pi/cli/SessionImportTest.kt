@@ -54,6 +54,7 @@ class SessionImportTest {
         assertEquals(ContentBlock.Thinking("Check both sources."), reply.content.first())
         val feedback = assertIs<Message.ToolResult>(result.payload)
         assertEquals(ToolFailure.Kind.EXECUTION, feedback.failure?.kind)
+        assertEquals(17L, feedback.durationMs)
         assertEquals("fixture", feedback.details?.jsonObject?.string("reason"))
 
         ChatFixture { _, exchange -> exchange.respondSse(delta("续跑成功"), finish()) }.use { fixture ->

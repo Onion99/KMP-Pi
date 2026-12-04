@@ -49,7 +49,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-021-轮验收)
+最新全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-024-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

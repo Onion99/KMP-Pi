@@ -18,6 +18,8 @@
 
 `SessionLog.open` 按完整 LF 记录恢复。header 和完整记录均有效时，在同一锁内删除未以 LF 结束的尾行，并以 `Ready.discardedTailBytes` 报告字节数。完整行的 UTF-8、JSON 或树约束失效，或 header 缺失、半写时，返回 `Corrupt`，带行号、原因和可读取的有效前缀。未知较高 schema 返回 `UnsupportedVersion`。这两种诊断均保留原数据文件。`SessionStorage` 可注入测试或平台实现。
 
+原生日志和 Pi 导入、HTTP 工具参数共用 `:pi-ai` 的标准 JSON 字面量校验。工具参数和结构化详情中的非法裸值在序列化之前以 `INVALID_RECORD` 拒绝，日志位置和文件字节保持不变。恢复完整行时先校验原始 JSON 树，再解码记录，避免把非法裸值转成字符串；发现坏记录后保留有效前缀及全部原文件字节，包括后续半写尾行。合法的布尔、null、数字和带引号文本均可用于任意深度的对象、数组或标量详情。
+
 宿主可向 `SessionLog.open(storage, expectedWorkspaceId)` 传入预期的工作区标识。恢复在文件锁内读取有效 header 后比较标识，发现不一致时返回 `WorkspaceMismatch`，并保留原始日志字节。
 
 ### 工具意图与结果
@@ -47,6 +49,7 @@ Schema 1 的 `kind=compaction` 沿用 `entry` 的序号、条目 ID、父节点�
 - 支持 system、user、assistant 和 toolResult 的文本记录。用户和 system 的文本块按 LF 连接。分支首条可见 system 消息可将完整 `sections` 按记录顺序接在正文后，段间用空行。后续 system 可追加纯文本。保留 assistant 文本、可读思考、工具参数与 token 用量，以及工具结果的文本、详情和错误标记。宿主选择下一次请求的模型、推理配置和工具。
 - 条目 ID 必须唯一，父节点须在文件中先出现。消息沿原父链写入，`set_leaf` 恢复分支和多个根。`label`、`session_info`、`custom`、`usage`、`model_change`、`thinking_level_change` 及空的工具声明 system 消息映射到最近的已导入祖先。按上游重开规则，以源文件最后一条树记录对应的路径确定目标活跃分支。源文件中的工具声明只用于原记录，导入时不会授予工作区工具权限。
 - 含调用的 `stop` 和 `toolUse` 回复写为 `tool_intent`，对应 `tool_result` 以活跃分支的意图 ID、调用 ID 和名称关联。每个调用在该分支接纳一个结果。缺少结果时由标准恢复投影报告 `OUTCOME_UNKNOWN`。导入和挂接只读取历史，工具调用随新模型回复产生。
+- 工具结果的可选 `durationMs` 保留为非负 64 位整毫秒数，保留 `0` 与缺省的区别。负数、小数、字符串、null 或超出范围的值报告源文件与行号，目标文件不发布。该元数据保存在日志中，模型请求仍只发送调用 ID 与结果正文。
 - `compaction`、`branch_summary`、`context_edit`、`custom_message`、后续 system 段落补丁、图像、命名空间工具调用、含工具调用的 `length` 回复，以及未知记录、角色和停止原因暂不支持。仅保留文本适配层可用的内容，provider 签名、成本和嵌套模型工作统计保留在原日志中。
 - 格式、树或工具关联错误通过 `PiSessionImportException` 报告源路径、从 1 开始的物理行号和原因。完成解析和校验后，同步目标目录内的暂存文件，再以新文件名一次发布。竞争创建时只允许一个导入发布，已有文件和源文件字节均保留。CLI 对格式或路径错误返回 `2`，对文件访问或发布 I/O 错误返回 `1`。
 
@@ -175,6 +178,25 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
 ## 验收
+
+### 第 024 轮验收
+
+运行 `20261204-170038-codex` 第 `024` 轮对照固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/ai/src/types.ts`、`packages/agent/src/agent-loop.ts`、`packages/coding-agent/docs/session-format.md`、`src/core/session-manager.ts` 和 `test/session-manager/load-entries.test.ts`。核对工具耗时、消息父链、最后一条树记录选取的分支、元数据映射及导入后的恢复行为，并审查原生日志的格式边界。重新验收提交 `a2ce80c` 中的 Pi v3 导入，用本轮实测记录修复不存在的第 021 轮验收链接，并补齐 CHANGELOG。
+
+Windows 11、Gradle 8.11.1 与 Corretto 17.0.11 上，离线干净构建列出七个模块并通过 200 项 JVM 测试。受影响的 `:pi-ai`、`:pi-provider-http`、`:pi-session`、`:pi-runtime` 和 `:pi-cli` 在 JBR 11.0.16 上重新通过 130 项测试。两次运行失败、错误和跳过均为 0。
+
+```powershell
+.\gradlew.bat --offline :pi-session:jvmTest --tests 'pi.session.SessionLogTest' --tests 'pi.session.PiSessionImporterTest' :pi-cli:test --tests 'pi.cli.SessionImportTest'
+.\gradlew.bat --offline clean build projects
+.\gradlew.bat --offline clean build projects --no-build-cache
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-provider-http:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- 新增 2 项公共日志回归，验证非法工具参数、对象/数组/标量详情在写入前被拒绝，位置与文件字节保持不变；完整坏记录返回行号和有效前缀，后续半写尾行也保留。合法布尔、null、数字和带引号文本正常往返。
+- 新增 1 项 JVM 导入回归，验证工具耗时的正数、零与缺省，扩充非法耗时的源行号及未发布目标检查。发行包导入夹具保留 `durationMs`，通过另一进程恢复所选分支，核对已确认结果、`OUTCOME_UNKNOWN` 反馈及历史工具不执行。
+- 全量测试按模块为 `:pi-ai` 3、`:pi-agent-core` 22、`:pi-provider-http` 19、`:pi-tools` 48、`:pi-session` 36、`:pi-runtime` 23、`:pi-cli` 49 项。模块依赖、JVM 11 目标、格式配置与工程入口保持一致。阶段 2 的真实端点 smoke test 仍等待可用 URL、模型及所需凭据。
+- 最终关闭构建缓存的干净构建执行全部 72 项任务并通过。发行包七个项目 JAR 的 658 个类均为 Java 11 字节码。核验 219 条本地 Markdown 链接（其中 133 条带标题锚点），以及 6 个改动 Kotlin 文件的 UTF-8、缩进、尾空白和结尾换行。
 
 ### 第 020 轮验收
 

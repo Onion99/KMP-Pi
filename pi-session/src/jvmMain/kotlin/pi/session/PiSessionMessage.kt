@@ -24,6 +24,7 @@ internal fun JsonObject.toPiMessage(leading: Boolean): Message? = when (val role
         content = contentBlocks().map { it.textBlock() },
         details = this["details"],
         failure = if (piBoolean("isError")) ToolFailure(ToolFailure.Kind.EXECUTION, "Pi recorded a tool error.") else null,
+        durationMs = nonNegativePiLong("durationMs"),
     )
     else -> invalidPiRecord("Unsupported Pi message role ${JsonPrimitive(role)}.")
 }
@@ -65,11 +66,11 @@ private fun JsonObject.assistantMessage(): Message.Assistant {
     val usage = this["usage"]?.let { value ->
         val tokens = value as? JsonObject ?: invalidPiRecord("Expected a usage object.")
         Usage(
-            inputTokens = tokens.tokenCount("input"),
-            outputTokens = tokens.tokenCount("output"),
-            cacheReadTokens = tokens.tokenCount("cacheRead"),
-            cacheWriteTokens = tokens.tokenCount("cacheWrite"),
-            totalTokens = tokens.tokenCount("totalTokens"),
+            inputTokens = tokens.nonNegativePiLong("input"),
+            outputTokens = tokens.nonNegativePiLong("output"),
+            cacheReadTokens = tokens.nonNegativePiLong("cacheRead"),
+            cacheWriteTokens = tokens.nonNegativePiLong("cacheWrite"),
+            totalTokens = tokens.nonNegativePiLong("totalTokens"),
         )
     }
     return Message.Assistant(content, stop, usage)
@@ -97,9 +98,9 @@ private fun JsonObject.textBlock(): ContentBlock.Text {
     return ContentBlock.Text(piString("text"))
 }
 
-private fun JsonObject.tokenCount(name: String): Long? = get(name)?.let { value ->
+private fun JsonObject.nonNegativePiLong(name: String): Long? = get(name)?.let { value ->
     (value as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.longOrNull?.takeIf { it >= 0 }
-        ?: invalidPiRecord("Expected a non-negative integer for '$name' in usage.")
+        ?: invalidPiRecord("Expected a non-negative integer for '$name'.")
 }
 
 private fun JsonObject.piBoolean(name: String): Boolean =

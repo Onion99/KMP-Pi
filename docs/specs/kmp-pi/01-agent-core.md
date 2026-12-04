@@ -22,6 +22,8 @@ interface AgentTool {
 
 每次收集 provider 流对应一次逻辑模型请求。适配器提供带索引的文本和思考增量，同一索引的内容类型固定。内核在第一个 `ModelEvent.Finished` 结束收集并采用其中的 assistant 消息和停止原因。`ModelFailure` 区分 provider 报告的错误、流异常、缺失终止及无效响应。失败或取消时，若终止消息没有内容，内核按内容索引合并已收到的文本和思考增量并提交到会话。
 
+`:pi-ai` 的 `JsonObject.hasValidJsonLiterals()` 和 `JsonElement.hasValidJsonLiterals()` 校验标准 JSON 标量字面量，供 HTTP 参数、会话日志与导入边界复用。后者也接受数组和原始标量，工具结果的 `details` 可采用这些合法 JSON 形态。带引号的文本与非法裸值严格区分。
+
 工具调用包含稳定的 ID、名称与已解析的 `JsonObject`。`Stop`、`ToolUse` 和 `Length` 回复中的调用 ID 必须非空且唯一，名称必须非空。`Error` 和 `Aborted` 回复保留原终止原因与已有内容，仅生成消息和运行收尾事件。适配器可通过 `argumentsError` 指示解析失败。工具注册表按注册顺序提供模型可见定义并拒绝重名。工具的 `validate` 按自身定义校验参数，返回 `null` 表示通过，返回诊断文本生成 `INVALID_ARGUMENTS` 结果。`ToolContext.reportProgress` 用于发布当前调用的进度。`Message.ToolResult.durationMs` 记录 `AgentTool.execute` 从进入到返回或抛出时由单调时钟测得的整毫秒数。未执行的调用和旧序列化记录允许该字段缺省。
 
 ## 运行顺序

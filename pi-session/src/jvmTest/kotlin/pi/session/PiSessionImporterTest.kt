@@ -18,6 +18,26 @@ import pi.session.SessionLogException.Code
 
 class PiSessionImporterTest {
     @Test
+    fun preservesOptionalToolDurationsIncludingZero() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header,
+                user(),
+                message("intent", "question", toolCall),
+                message("result", "intent", toolResult.dropLast(1) + ",\"durationMs\":17}"),
+                message("zero", "intent", toolResult.dropLast(1) + ",\"durationMs\":0}"),
+                message("legacy", "intent", toolResult),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val results = log.snapshot().entries.mapNotNull { it.payload as? Message.ToolResult }
+            assertEquals(listOf(17L, 0L, null), results.map { it.durationMs })
+            assertEquals(original, Files.readString(source))
+        }
+    }
+
+    @Test
     fun decodesCrLfAndAnUnterminatedRecordAndCanSelectAPreviousRoot() = runBlocking {
         withImportPaths { source, target ->
             val text = "字🙂".repeat(4300)
@@ -53,6 +73,11 @@ class PiSessionImporterTest {
                 "image" to message("image", "question", """{"role":"user","content":[{"type":"image","data":"AAAA"}]}"""),
                 "active intent" to message("orphan", "question", toolResult),
                 "tool name" to message("wrong-name", "intent", toolResult.replace("read", "write")),
+                "durationMs" to message("negative-duration", "intent", toolResult.dropLast(1) + ",\"durationMs\":-1}"),
+                "durationMs" to message("fractional-duration", "intent", toolResult.dropLast(1) + ",\"durationMs\":1.5}"),
+                "durationMs" to message("string-duration", "intent", toolResult.dropLast(1) + ",\"durationMs\":\"17\"}"),
+                "durationMs" to message("null-duration", "intent", toolResult.dropLast(1) + ",\"durationMs\":null}"),
+                "durationMs" to message("overflow-duration", "intent", toolResult.dropLast(1) + ",\"durationMs\":9223372036854775808}"),
                 "deferred" to message("deferred", "question", """{"role":"assistant","stopReason":"deferred","content":[]}"""),
             )
             for ((diagnostic, invalidRecord) in cases) {

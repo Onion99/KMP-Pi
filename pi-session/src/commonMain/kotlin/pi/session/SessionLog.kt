@@ -12,9 +12,11 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
+import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.ModelId
 import pi.ai.ToolDefinition
+import pi.ai.hasValidJsonLiterals
 import pi.session.SessionLogException.Code
 import pi.session.SessionRecord.Kind
 
@@ -194,7 +196,7 @@ class SessionLog private constructor(
                 val first = lines.nextLine()
                     ?: return SessionOpenResult.Corrupt(1, "The session header is incomplete or missing.", null)
                 val envelope = Json.parseToJsonElement(first) as? JsonObject
-                if (envelope == null || envelope["type"] != JsonPrimitive("header")) {
+                if (envelope == null || !envelope.hasValidJsonLiterals() || envelope["type"] != JsonPrimitive("header")) {
                     return SessionOpenResult.Corrupt(1, "The first record must be a session header.", null)
                 }
                 val version = (envelope["schemaVersion"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
@@ -212,7 +214,9 @@ class SessionLog private constructor(
                 recovered = SessionState(header)
                 while (true) {
                     val line = lines.nextLine() ?: break
-                    val record = Json.decodeFromString<SessionRecord>(line)
+                    val body = Json.parseToJsonElement(line) as? JsonObject
+                    require(body != null && body.hasValidJsonLiterals()) { "Invalid JSON record." }
+                    val record = Json.decodeFromJsonElement<SessionRecord>(body)
                     recovered.problemWith(record)?.let {
                         return SessionOpenResult.Corrupt(lines.lineNumber, it, recovered.snapshot())
                     }
@@ -247,9 +251,18 @@ internal fun headerProblem(header: SessionRecord.Header): String? = when {
 }
 
 internal fun encodeLine(record: SessionRecord): ByteArray = try {
+    if (record is SessionRecord.Entry) {
+        require(record.payload.hasValidStructuredJson()) { "The record contains invalid JSON literals." }
+    }
     (Json.encodeToString<SessionRecord>(record) + '\n').encodeToByteArray(throwOnInvalidSequence = true)
 } catch (invalid: CharacterCodingException) {
     throw SessionLogException(Code.INVALID_RECORD, "The record contains invalid Unicode.", invalid)
 } catch (invalid: IllegalArgumentException) {
     throw SessionLogException(Code.INVALID_RECORD, "The record cannot be encoded as JSON.", invalid)
+}
+
+private fun Message.hasValidStructuredJson(): Boolean = when (this) {
+    is Message.Assistant -> content.all { it !is ContentBlock.ToolCall || it.arguments.hasValidJsonLiterals() }
+    is Message.ToolResult -> details?.hasValidJsonLiterals() != false
+    is Message.System, is Message.User -> true
 }

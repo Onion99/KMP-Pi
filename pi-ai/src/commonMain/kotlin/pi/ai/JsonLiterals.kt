@@ -9,7 +9,10 @@ import kotlinx.serialization.json.JsonPrimitive
 private val jsonNumber = Regex("""-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?""")
 
 /** Checks scalar literals in a parsed object, including values the JSON tree can store without quotes. */
-fun JsonObject.hasValidJsonLiterals(): Boolean {
+fun JsonObject.hasValidJsonLiterals(): Boolean = (this as JsonElement).hasValidJsonLiterals()
+
+/** Checks a structured value, including primitive and array tool-result details. */
+fun JsonElement.hasValidJsonLiterals(): Boolean {
     val pending = ArrayDeque<JsonElement>()
     pending.add(this)
     while (pending.isNotEmpty()) {

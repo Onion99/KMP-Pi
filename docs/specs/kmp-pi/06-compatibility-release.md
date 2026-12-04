@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Agent | `packages/agent/test/agent-loop.test.ts` | 多轮工具、同名不同 ID、steering / follow-up、失败和取消。比较事件顺序和下轮请求。 |
 | 工具 | `packages/coding-agent/src/core/tools/` | 读写和编辑语义、冲突或截断结果、同一平台 shell 的退出与资源回收。 |
-| Pi JSONL v3 导入 | `packages/coding-agent/docs/session-format.md`、`packages/coding-agent/docs/message-types.md`、`packages/coding-agent/src/core/session-manager.ts`、`packages/coding-agent/test/session-manager/load-entries.test.ts` | 合成 v3 夹具核对最后一条树记录选择的分支、已确认工具结果及缺失结果诊断，验证新日志可跨进程恢复。压缩、上下文编辑等暂不兼容的记录报告源路径和行号，并保留原文件。 [导入契约](03-sessions-context-rpc.md#pi-jsonl-v3-导入) · [本轮验收](03-sessions-context-rpc.md#第-021-轮验收) |
+| Pi JSONL v3 导入 | `packages/coding-agent/docs/session-format.md`、`packages/coding-agent/docs/message-types.md`、`packages/coding-agent/src/core/session-manager.ts`、`packages/coding-agent/test/session-manager/load-entries.test.ts` | 合成 v3 夹具核对最后一条树记录选择的分支、已确认工具结果及缺失结果诊断，保留可选的非负整数工具耗时，验证新日志可跨进程恢复。压缩、上下文编辑等暂不兼容的记录及非法耗时报告源路径和行号，并保留原文件。 [导入契约](03-sessions-context-rpc.md#pi-jsonl-v3-导入) · [本轮验收](03-sessions-context-rpc.md#第-024-轮验收) |
 | 会话运行时 | `packages/coding-agent/test/suite/regressions/1717-2113-agent-session-event-settlement.test.ts` | 验证工具调用前的意图提交、下一轮请求前的结果提交，以及强制终止后从日志继续提交。 [本地运行时验收](03-sessions-context-rpc.md#第-009-轮验收) |
 | JVM CLI 恢复 | `packages/coding-agent/src/modes/print-mode.ts`、`packages/coding-agent/docs/json.md` | 续跑沿用会话头，当前事件对应新提示。KMP 的 `session_recovery` 扩展报告半写尾行和结果未知的调用。 [CLI 恢复验收](03-sessions-context-rpc.md#第-010-轮验收) |
 | 上下文规划 | `packages/coding-agent/test/compaction.test.ts`、`test/suite/regressions/8328-zero-usage-auto-compaction.test.ts` | 验证用量回退与工具批次的保留。KMP 以完整用户 turn 为切点，使用当前工具 schema 和投影位置规划。 [上下文规划验收](03-sessions-context-rpc.md#第-011-轮验收) |

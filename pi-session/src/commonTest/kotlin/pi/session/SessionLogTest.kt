@@ -141,6 +141,72 @@ class SessionLogTest {
     }
 
     @Test
+    fun rejectsInvalidJsonLiteralsBeforeAppendingStructuredMessages() = runTest {
+        val storage = MemorySessionStorage()
+        val log = newLog(storage)
+        val call = ContentBlock.ToolCall("call", "read", JsonObject(emptyMap()))
+        val assistant = Message.Assistant(listOf(call), StopReason.ToolUse)
+        val position = log.appendToolIntent(log.snapshot().position, "intent", 10, assistant)
+        val original = log.snapshot()
+        val bytes = storage.bytes
+        val invalid = Json.parseToJsonElement("""{"nested":[bare]}""") as JsonObject
+        val invalidArray = invalid.getValue("nested") as JsonArray
+        val invalidAssistant = assistant.copy(content = listOf(call.copy(arguments = invalid)))
+        val invalidResult = Message.ToolResult("call", "read", emptyList(), details = invalid)
+
+        for (message in listOf(
+            invalidAssistant,
+            invalidResult,
+            invalidResult.copy(details = invalidArray),
+            invalidResult.copy(details = invalidArray.single()),
+        )) {
+            assertEquals(Code.INVALID_RECORD, assertFailsWith<SessionLogException> {
+                log.append(position, "invalid", 11, message)
+            }.code)
+        }
+        assertEquals(Code.INVALID_RECORD, assertFailsWith<SessionLogException> {
+            log.appendToolIntent(position, "invalid-intent", 11, invalidAssistant)
+        }.code)
+        assertEquals(Code.INVALID_RECORD, assertFailsWith<SessionLogException> {
+            log.appendToolResult(position, "invalid-result", 11, "intent", invalidResult)
+        }.code)
+        assertEquals(original, log.snapshot())
+        assertContentEquals(bytes, storage.bytes)
+
+        val validDetails = Json.parseToJsonElement("""[null,true,false,-1.25,"bare"]""")
+        val validResult = invalidResult.copy(details = validDetails)
+        log.appendToolResult(position, "valid-result", 12, "intent", validResult)
+        val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        assertEquals(listOf(assistant, validResult), reopened.project().messages)
+    }
+
+    @Test
+    fun preservesCorruptRecordsAndTailsWhenStructuredJsonContainsInvalidLiterals() = runTest {
+        val storage = MemorySessionStorage()
+        val log = newLog(storage)
+        log.append(log.snapshot().position, "kept", 10, Message.User("kept"))
+        val original = log.snapshot()
+        val complete = storage.bytes
+        val arguments = Json.parseToJsonElement("""{"nested":["bare"]}""") as JsonObject
+        val details = arguments.getValue("nested") as JsonArray
+        val messages = listOf(
+            Message.Assistant(listOf(ContentBlock.ToolCall("call", "read", arguments)), StopReason.ToolUse),
+            Message.ToolResult("call", "read", emptyList(), details = details),
+            Message.ToolResult("call", "read", emptyList(), details = details.single()),
+        )
+        for (message in messages) {
+            val record = entry(2, "invalid", "kept").copy(payload = message)
+            val malformed = recordLine(record).replace("\"bare\"", "bare")
+            val damaged = complete + malformed.encodeToByteArray() + "partial".encodeToByteArray()
+            storage.bytes = damaged
+            val opened = assertIs<SessionOpenResult.Corrupt>(SessionLog.open(storage))
+            assertEquals(3L, opened.line)
+            assertEquals(original, opened.validPrefix)
+            assertContentEquals(damaged, storage.bytes)
+        }
+    }
+
+    @Test
     fun reportsFutureVersionAndIncompleteHeaderWithoutChangingEitherFile() = runTest {
         val storage = MemorySessionStorage()
         val future = """{"type":"header","schemaVersion":2,"futureMetadata":true}""" + "\npartial"
