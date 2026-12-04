@@ -15,6 +15,8 @@ internal class SessionState(val header: SessionRecord.Header) {
     var position = SessionPosition(seq = 0, leafId = null)
         private set
 
+    fun activeLeaf(): SessionRecord.Entry? = position.leafId?.let(entries::get)
+
     fun problemWith(record: SessionRecord): String? = when (record) {
         is SessionRecord.Header -> "A session header is only valid on line 1."
         is SessionRecord.Entry -> when {
@@ -70,7 +72,7 @@ internal class SessionState(val header: SessionRecord.Header) {
         if (kept.kind != Kind.MESSAGE || kept.payload !is Message.User) return invalidCut
 
         var previousCut: CompactionMetadata? = null
-        var ancestor = position.leafId?.let(entries::get)
+        var ancestor = activeLeaf()
         while (ancestor != null && ancestor.seq > kept.seq) {
             if (previousCut == null) previousCut = ancestor.compaction
             ancestor = ancestor.parentId?.let(entries::get)

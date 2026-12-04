@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划和摘要恢复，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划和摘要恢复，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -12,7 +12,7 @@
 | `entry` | `seq`、唯一且非空白的 `id`、`parentId`、`timestampMs`、`kind`、`payload`。`parentId` 必须等于写入前的活跃 leaf。追加成功后将新条目设为活跃 leaf。 |
 | `set_leaf` | `seq`、`leafId`。选择已有条目或用 `null` 清空活跃 leaf。清空后下一条 entry 以 `null` 为 parent，形成新根。 |
 
-新会话的 `SessionPosition` 为 `seq=0`、`leafId=null`。每次追加 entry 或 `set_leaf` 共用一个连续递增的 64 位序号，时间字段为 Unix 毫秒。`kind=message` 的 `payload` 复用 `:pi-ai` 的 `Message`，包括早期日志中的 `Message.ToolResult` 及其可选 `durationMs`。`SessionLog.snapshot` 返回 header、位置、追加顺序的全部条目，以及从根到活跃节点的只读分支。消息中的列表和结构化 JSON 与调用方集合隔离。
+新会话的 `SessionPosition` 为 `seq=0`、`leafId=null`。每次追加 entry 或 `set_leaf` 共用一个连续递增的 64 位序号，时间字段为 Unix 毫秒。`kind=message` 的 `payload` 复用 `:pi-ai` 的 `Message`，包括早期日志中的 `Message.ToolResult` 及其可选 `durationMs`。`SessionLog.snapshot` 返回 header、位置、追加顺序的全部条目，以及从根到活跃节点的只读分支。`SessionLog.activeLeaf()` 在同一状态锁内读取已提交的活跃条目，空分支返回 `null`。消息中的列表和结构化 JSON 与调用方集合隔离。
 
 `append` 和 `setLeaf` 校验调用方传入的序号与活跃 leaf，提交后返回新的 `SessionPosition`。JVM 存储在同目录保留 `<文件名>.lock`，创建、打开、修复和追加均在该文件的独占锁下进行。宿主通过该存储维护追加式日志，写端在锁内校验文件长度，识别其他句柄的追加和半写记录。竞争或过期位置返回 `SessionLogException.Code.CONFLICT`，文件发生变化后通过 `open` 获取当前位置。文件同步成功后才发布状态。写入进入提交区后完成同步与状态发布，取消仍沿调用协程传播。若 I/O 故障使提交结果未知，重新打开文件以完整记录为准。
 
@@ -66,7 +66,7 @@ Schema 1 的 `kind=compaction` 沿用 `entry` 的序号、条目 ID、父节点�
 
 - `--new-session <文件>` 在现有目录创建新日志，文件已存在时拒绝覆盖。`--session <文件>` 恢复同一工作区的现有常规文件。路径为绝对路径或相对于规范的 `--cwd`，恢复时校验最终路径分量。两个参数互斥，均省略时在内存中运行。持久文件使用 KMP schema 1，Pi v3 导入属于后续切片。
 - CLI 以规范的工作区路径字符串作为 `workspaceId`。每次调用显式提供 endpoint、model 和工具授权，恢复活跃分支上最近一次压缩的摘要及保留的消息与工具结果。模型历史中的未确认调用以 `OUTCOME_UNKNOWN` 闭合，诊断覆盖完整活跃分支。只有模型在本次运行请求的新调用会进入工具执行。 [工作区授权](02-provider-tools-cli.md#cli)
-- `--context-window <数量>` 搭配 `--new-session` 或 `--session` 启用提示前自动压缩。窗口必须大于 `--max-output-tokens`，后者用于输出预留，近期对话预算为 20,000 tokens，受实际输入额度和完整 turn 边界约束。省略窗口时可继续使用保存的摘要。 [提示前自动压缩](#提示前自动压缩)
+- `--context-window <数量>` 搭配 `--new-session` 或 `--session` 启用提示前自动压缩和 RPC 显式压缩。窗口必须大于 `--max-output-tokens`，后者用于输出预留，近期对话预算为 20,000 tokens，受实际输入额度和完整 turn 边界约束。省略窗口时可继续使用保存的摘要。 [提示前自动压缩](#提示前自动压缩) · [RPC 显式压缩](#rpc-显式压缩)
 - print 在 stderr 报告截尾字节数和结果未知的调用数量。JSONL 的首条 `session` 记录使用日志的 ID、创建时间与规范工作区路径。若有半写尾行或未确认调用，紧随其后的 `session_recovery` 携带 `discardedTailBytes` 和 `unconfirmedToolCalls`。每个调用包含 `assistantEntryId`、`toolCallId`、`toolName` 与 `outcome`，其中 `outcome` 为 `OUTCOME_UNKNOWN`。当只有截尾时，调用数组为空。恢复记录属于 KMP 扩展。实时工具事件与 `agent_end.messages` 对应本次运行。 [JSONL 事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 - 单次 JSON 模式在提示获接纳后开始写出，按会话头、可选恢复记录、可选 `session_compaction`、本次内核事件的顺序输出。`SessionSettled` 在 CIO 清理后投影为 `agent_settled`。print 通过 stderr 报告摘要失败或摘要模型中止。RPC 在启动后输出可选恢复记录，每个已接纳的提示独立交付收尾。 [RPC 子集](#rpc-子集)
 - 参数冲突、指定的文件缺失、目标已存在、工作区不符、已结束的坏记录或未来 schema 返回 `2`，诊断写 stderr。文件锁冲突和存储 I/O 错误返回 `1`。运行中写入失败时，JSONL 完成本次收尾，随后进程以 `1` 退出并提示重新打开日志。自动摘要提交失败时，CLI 在提示接纳前以 `1` 退出，诊断写 stderr。Ctrl+C 沿用 CLI 的协程取消和标准流清理，持久运行同时等待内核的日志提交收尾。 [CLI 退出码](02-provider-tools-cli.md#cli)
@@ -121,10 +121,11 @@ stdin 每个 UTF-8 LF 记录是一个带 `type` 的命令对象，接受 CRLF。
 | `prompt` | 空闲时开启新运行，先回执 `data.disposition: "started"`，再发出可选的 `session_compaction` 和运行事件。运行中可用 `streamingBehavior: "steer"` 或 `"followUp"` 入队，省略时返回忙碌错误。 |
 | `steer` | 在已接纳的活动运行中排入 steering，成功回执 `data.disposition: "queued"`。 |
 | `follow_up` | 在已接纳的活动运行中排入 follow-up，成功回执 `data.disposition: "queued"`。 |
-| `abort` | 取消待接纳的提示或活动运行，等待清理。前者先给原 `prompt` 返回取消错误，后者先交付对应的 `agent_settled`，随后返回 `abort` 成功响应。会话空闲时直接成功。 |
-| `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示正在等待启用的提示前检查或摘要，`autoCompactionEnabled` 表示已设置压缩预算。`messageCount` 和 `pendingMessageCount` 来自内核快照，后者统计当前运行两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
+| `compact` | 空闲且配置上下文窗口的持久会话可显式压缩。命令完成时通过 `data.status` 报告 `applied` 或 `skipped`，失败时返回 `error`。 [RPC 显式压缩](#rpc-显式压缩) |
+| `abort` | 取消待接纳的提示、活动运行或显式压缩，并等待清理。待接纳的 `prompt` 先收到取消错误，活动运行先交付 `agent_settled`，显式压缩先收到其命令响应。随后返回 `abort` 成功响应。会话空闲时直接成功。 |
+| `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示提示前检查或显式压缩尚未完成，`autoCompactionEnabled` 表示已设置压缩预算。`messageCount` 和 `pendingMessageCount` 来自内核快照，后者统计当前运行两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
 
-stdout 以 UTF-8 LF 写出全部协议记录，stderr 写诊断。响应可与运行事件交错，客户端以请求 ID 关联响应。内存运行用内核终态，持久运行用 `SessionSettled` 在 `agent_end` 后发送一次 `agent_settled`。接纳后的模型故障由 assistant 消息报告。内核故障或写入失败在收尾记录中携带 `error`。写入失败后新的提示要求以 `--session` 重新打开日志，状态查询仍可使用。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
+stdout 以 UTF-8 LF 写出全部协议记录，stderr 写诊断。响应可与运行事件交错，客户端以请求 ID 关联响应。内存运行用内核终态，持久运行用 `SessionSettled` 在 `agent_end` 后发送一次 `agent_settled`。接纳后的模型故障由 assistant 消息报告。内核故障或写入失败在收尾记录中携带 `error`。写入失败后新的提示和压缩命令要求以 `--session` 重新打开日志，状态查询仍可使用。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 
 stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，再排空已完成命令的响应和已接纳运行的事件，最后关闭 CIO。独立的 stdout 写线程逐条递交记录。客户端持续读取 stdout 时可获得完整事件，较慢的消费会给命令和事件生产端施加背压。正常关闭返回 `0`，标准流或会话写入故障返回 `1`，启动参数错误返回 `2`。
 
@@ -136,11 +137,39 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - `queued` 回执确认内核接纳，消息可在回执被客户端读取前进入 turn。取出的输入通过该运行的用户消息事件交付，并在下一次模型请求前随普通用户消息同步写入持久日志。
 - 运行终止时如仍有待处理输入，`agent_settled.pendingInputs` 以 `steering` 和 `followUp` 两个文本数组按各自队列顺序交还给客户端。该字段是 KMP 的 RPC 扩展，仅在至少一个数组含有消息时出现。已进入 turn 的输入由消息事件及持久日志记录。后续运行由新 `prompt` 接纳的输入和已提交的历史构造。
 
+### RPC 显式压缩
+
+在配置 `--context-window` 的持久连接中发送 `{"id":"compact-1","type":"compact"}`。CLI 以当前模型、工具定义和启动时的自动压缩预算调用 `AgentSession.compact`，由运行时生成无工具摘要请求并提交完整用户 turn 的切点。命令使用固定摘要指令，提供 `customInstructions` 字段会得到参数错误。
+
+- 活动运行、提示接纳或另一次显式压缩占用会话时，`compact` 返回忙碌错误。显式压缩期间可查询状态，`isCompacting` 为 `true`。新提示及入队请求在压缩期间返回错误。
+- 摘要同步落盘并刷新内核投影后，回执带 `data.status` 为 `applied`，包含 `summary`、`firstKeptEntryId`、`tokensBefore` 和 `estimatedTokensAfter`。前三项读取已提交条目，压缩后的计数由同一预算估算新投影及当前工具定义。预算内或缺少可用切点时，回执带 `data.status` 为 `skipped`，保留原日志且无需请求模型。
+- 摘要模型失败或中止时，通过原命令 ID 返回错误，会话仍可接纳新命令。写入冲突或 I/O 失败时，压缩回执要求重新打开日志，进程在 EOF 后以 `1` 退出。
+- `abort` 或 stdin EOF 会取消摘要请求并等待收尾。进入写入区前取消时，压缩回执报告取消并保留原 leaf。进入写入区后的取消仍等待同步和投影更新，以实际提交结果返回 `applied` 或写入错误。显式压缩的终态通过命令响应交付。客户端应保持 stdin 开放至收到响应。 [摘要提交边界](#摘要生成与提交)
+
 ### 后续 RPC 切片
 
-下一切片将显式 `compact` 接到持久会话的上下文预算和摘要提交路径，验证忙碌、取消和写入收尾。会话创建及切换命令 `new_session`、`switch_session` 随后接入。
+下一切片接入 `new_session`，验证空闲时创建新日志、会话标识更新和活动运行拒绝。会话切换命令 `switch_session` 随后接入。
 
 ## 验收
+
+### 第 018 轮验收
+
+运行 `20261204-105029-codex` 第 `018` 轮对照固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `rpc-commands.md`、`rpc-mode.ts`、`agent-session.ts`，以及 `7150-rpc-prompt-during-compaction.test.ts`、`7253-manual-compact-during-response.test.ts` 和 `7048-compaction-truncated-summary.test.ts`。核对命令 ID、摘要回执字段、压缩期间的提示互斥、取消和截断保护。上游手动压缩会先取消活动回复。KMP 保留 `AgentSession.compact` 的空闲前提，使用配置窗口和完整用户 turn 切点，回执明确区分 `applied` 与 `skipped`。同时核对已实现模块的直接依赖、JVM 目标、工具结果与取消路径及对应规格。
+
+Windows 11 和 Gradle 8.11.1 上，Corretto 17.0.11 的离线干净构建列出七个模块。Corretto 17.0.11 与 JBR 11.0.16 各通过 184 项 JVM 测试，失败、错误和跳过均为 0。发行包中七个项目 JAR 的 636 个类均为 Java 11 字节码。
+
+```powershell
+$piVerificationJdk = Join-Path $env:USERPROFILE '.jdks\corretto-17.0.11'
+.\gradlew.bat --offline :pi-cli:test --tests 'pi.cli.RpcModeTest' :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=$piVerificationJdk"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=$piVerificationJdk"
+$piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test :pi-cli:installDist "-Dorg.gradle.java.home=$piRegressionJdk"
+```
+
+- `RpcModeTest` 通过 14 项用例。新增发行包用例覆盖摘要落盘、预算内跳过、从摘要重启、窗口前提、`abort` 与 EOF 取消、截断摘要和写入锁冲突。扩充活动运行与提示前摘要用例，确认忙碌时原运行或待接纳提示继续由其宿主控制。
+- 可暂停的存储夹具验证写入开始后的取消。原 `compact` 回执先交付已提交摘要，`abort` 随后确认。`:pi-session` 的分支回归核对所选 leaf 与空分支。JBR 11 直接启动发行包，空日志返回 `skipped`，状态查询正常，stdin EOF 后返回 `0`。
+- `:pi-cli` 通过 40 项测试。`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session` 和 `:pi-runtime` 分别通过 3、22、19、48、29、23 项。阶段 2 真实端点 smoke test 等待可用 URL、模型和所需凭据。
+- 核验 188 条本地 Markdown 链接，其中 102 条带标题锚点。核对固定上游的 24 个引用路径及七个改动的 Kotlin 文件的 UTF-8、缩进和结尾换行。
 
 ### 第 017 轮验收
 
@@ -308,4 +337,4 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 - 按模型窗口、输出预留和有效工具定义计量上下文，验证无用量、分支回退及超限时完整用户 turn 的切点。
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。
 - 在提示接纳前验证自动压缩的摘要提交、失败回退与取消，观察 `RunEnded` 后的唯一 `SessionSettled` 以及该事件对应的队列和持久状态。
-- 启动 CLI 子进程，交错发出带 ID 的提示、入队、取消与状态查询命令，验证响应关联、事件顺序、队列交付与恢复、错误、取消和退出。后续验收加入显式压缩与会话变更命令。
+- 启动 CLI 子进程，交错发出带 ID 的提示、入队、显式压缩、取消与状态查询命令，验证响应关联、事件顺序、队列交付与恢复、摘要提交与跳过、错误、取消和退出。后续验收加入会话变更命令。

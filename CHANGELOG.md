@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 阶段 3 · JVM RPC 显式压缩
+
+- [新增] `RpcConnection` 接纳持久会话的 `compact`，通过 `RpcCompaction` 复用启动时的上下文预算与 `AgentSession.compact`，回执报告已提交摘要、切点和计量，或预算内跳过。
+- [修复] 显式压缩期间拒绝并发提示和压缩，状态查询仍可使用。`abort` 和 EOF 等待摘要收尾。`SessionLog.activeLeaf()` 让 RPC 在写入区取消时依据实际提交的摘要回执。
+- [新增] `RpcModeTest` 新增 5 项回归并扩充忙碌检查。Corretto 17 与 JBR 11 各通过 184 项 JVM 测试，离线干净构建及 Java 11 发行包验证通过。
+- [文档] 同步工程入口、架构蓝图、阶段索引、CLI 与会话契约及兼容矩阵，记录固定上游的手动压缩行为与本地验收。 [第 018 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-018-轮验收)
+
 ## [2026-12-04] - 阶段 3 · JVM RPC 输入队列
 
 - [新增] `RpcConnection` 接纳 `steer`、`follow_up` 和 `prompt.streamingBehavior`。内存与持久会话沿用运行 ID 入队及 `get_state` 的待处理计数，RPC 通过 `agent_settled.pendingInputs` 交还未消费文本。

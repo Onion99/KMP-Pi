@@ -30,6 +30,7 @@ class SessionLogTest {
         val storage = MemorySessionStorage()
         val log = newLog(storage)
         val empty = log.snapshot()
+        assertNull(log.activeLeaf())
         val question = log.append(empty.position, "question", 10, Message.User("你好 😀"))
         val answer = log.append(question, "answer", 11, Message.User("first branch"))
         val fork = log.setLeaf(answer, "question")
@@ -43,6 +44,7 @@ class SessionLogTest {
         assertEquals(selected, snapshot.position)
         assertEquals(listOf(1L, 2L, 4L), snapshot.entries.map { it.seq })
         assertEquals(listOf("question", "answer"), snapshot.activeBranch.map { it.id })
+        assertEquals(snapshot.activeBranch.last(), reopened.activeLeaf())
         assertEquals(Message.User("你好 😀"), snapshot.activeBranch.first().payload)
         assertTrue(empty.entries.isEmpty())
 
@@ -50,6 +52,7 @@ class SessionLogTest {
         val continuation = reopened.append(branch, "follow-up", 13, Message.User("next"))
         assertEquals(listOf("question", "other", "follow-up"), reopened.snapshot().activeBranch.map { it.id })
         val reset = reopened.setLeaf(continuation, null)
+        assertNull(reopened.activeLeaf())
         val emptyBranch = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log.snapshot()
         assertEquals(reset, emptyBranch.position)
         assertTrue(emptyBranch.activeBranch.isEmpty())

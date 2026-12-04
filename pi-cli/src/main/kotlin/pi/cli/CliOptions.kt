@@ -17,7 +17,7 @@ internal sealed interface CliCommand {
         val model: OpenAiChatModel,
         val toolNames: Set<String>?,
         val session: SessionOption?,
-        val automaticCompactionBudget: ContextBudget?,
+        val compactionBudget: ContextBudget?,
         val allowWrite: Boolean,
         val allowShell: Boolean,
     ) : CliCommand
@@ -55,7 +55,7 @@ internal val CLI_HELP = """
       --provider <name>            Provider ($DEFAULT_PROVIDER)
       --model <id>                 Model ID at the endpoint
       --max-output-tokens <count>  Output token limit (default $DEFAULT_MAX_OUTPUT_TOKENS)
-      --context-window <count>     Enable pre-prompt compaction with this persistent session's model window
+      --context-window <count>     Set the persistent session's model window for pre-prompt and RPC compaction
       --cwd <directory>            Workspace root (default current directory)
       --new-session <file>         Create a session file (relative to --cwd or absolute)
       --session <file>             Resume an existing session file for the same workspace
@@ -148,7 +148,7 @@ internal fun parseCommand(args: Array<String>): CliCommand {
         ),
         toolNames = if ("--no-tools" in flags) emptySet() else toolNames,
         session = session,
-        automaticCompactionBudget = contextWindow?.let { ContextBudget(it, maxOutputTokens, DEFAULT_KEEP_RECENT_TOKENS) },
+        compactionBudget = contextWindow?.let { ContextBudget(it, maxOutputTokens, DEFAULT_KEEP_RECENT_TOKENS) },
         allowWrite = "--allow-write" in flags,
         allowShell = "--allow-shell" in flags,
     )

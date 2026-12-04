@@ -1,5 +1,8 @@
 package pi.cli
 
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.http.Url
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -11,6 +14,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.APPEND
 import java.nio.file.StandardOpenOption.WRITE
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -22,7 +26,13 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -35,9 +45,23 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import pi.agent.core.ToolRegistry
+import pi.ai.ContentBlock
 import pi.ai.Message
+import pi.ai.ModelEvent
+import pi.ai.ModelId
+import pi.ai.ModelProvider
 import pi.ai.StopReason
+import pi.provider.http.OpenAiChatCompletionsProvider
+import pi.provider.http.OpenAiChatModel
+import pi.runtime.AgentSession
+import pi.session.ContextBudget
+import pi.session.JvmSessionStorage
+import pi.session.SessionFile
+import pi.session.SessionLog
+import pi.session.SessionOpenResult
 import pi.session.SessionRecord.Kind
+import pi.session.SessionStorage
 
 class RpcModeTest {
     @Test
@@ -302,12 +326,16 @@ class RpcModeTest {
             else exchange.respondSse(delta("resumed"), finish())
         }.use { fixture ->
             try {
-                fixture.rpcProcess(workspace, "--new-session", file.fileName.toString()).use { rpc ->
+                fixture.rpcProcess(
+                    workspace, "--new-session", file.fileName.toString(), "--context-window", "480", "--max-output-tokens", "64",
+                ).use { rpc ->
                     rpc.send("prompt", "active", "Save the draft")
                     rpc.response("active", "prompt")
                     rpc.untilDelta()
                     rpc.send("steer", "queued", "Return this on cancel")
                     rpc.expectDisposition("queued", "steer", "queued")
+                    rpc.send("compact", "compact-busy")
+                    assertEquals("The session is busy.", rpc.response("compact-busy", "compact", success = false).string("error"))
                     rpc.send("get_state", "during")
                     rpc.send("prompt", "busy", "Concurrent")
                     rpc.send("abort", "cancel")
@@ -330,7 +358,7 @@ class RpcModeTest {
                     assertFalse(after.flag("isStreaming"))
                     assertFalse("runId" in after)
                     rpc.finish()
-                    assertEquals(listOf("active", "queued", "during", "busy", "cancel", "after"), rpc.responseIds())
+                    assertEquals(listOf("active", "queued", "compact-busy", "during", "busy", "cancel", "after"), rpc.responseIds())
                     runBlocking { withTimeout(10_000) { disconnected.await() } }
 
                     val saved = readSnapshot(file)
@@ -416,6 +444,8 @@ class RpcModeTest {
                         assertEquals(0, state.getValue("pendingMessageCount").jsonPrimitive.int)
                         rpc.send("prompt", "busy", "Another prompt")
                         rpc.response("busy", "prompt", success = false)
+                        rpc.send("compact", "compact-busy")
+                        assertEquals("The session is busy.", rpc.response("compact-busy", "compact", success = false).string("error"))
                         rpc.send("prompt", "queue-before-run", "Too soon", streamingBehavior = "followUp")
                         rpc.response("queue-before-run", "prompt", success = false)
                         rpc.send("steer", "steer-before-run", "Still too soon")
@@ -436,7 +466,7 @@ class RpcModeTest {
                         assertFalse(rpc.until("agent_settled").flag("aborted"))
                         rpc.finish()
                         assertEquals(
-                            listOf("during", "busy", "queue-before-run", "steer-before-run", "follow-before-run", "preflight", "cancel", "next"),
+                            listOf("during", "busy", "compact-busy", "queue-before-run", "steer-before-run", "follow-before-run", "preflight", "cancel", "next"),
                             rpc.responseIds(),
                         )
                     }
@@ -452,6 +482,262 @@ class RpcModeTest {
             } finally {
                 stop.countDown()
             }
+        }
+    }
+
+    @Test
+    fun reportsTheCommittedManualSummaryAndSkipsCompactionWithinBudget() = withTempDirectory { workspace ->
+        val file = workspace.resolve("manual-compact.jsonl")
+        val before = seedLongSession(file, workspace)
+        val summary = "先前决策 🙂"
+        ChatFixture { index, exchange ->
+            exchange.respondSse(delta(if (index == 0) summary else "Continued"), finish())
+        }.use { fixture ->
+            fixture.rpcProcess(
+                workspace, "--session", file.toString(), "--context-window", "480", "--max-output-tokens", "64", "--tools", "read",
+            ).use { rpc ->
+                rpc.writeLine("""{"id":"custom","type":"compact","customInstructions":"Change the summary"}""")
+                rpc.response("custom", "compact", success = false)
+                assertTrue(fixture.requests.isEmpty())
+
+                rpc.send("compact", "apply")
+                val applied = rpc.response("apply", "compact").getValue("data").jsonObject
+                assertEquals("applied", applied.string("status"))
+                assertEquals(summary, applied.string("summary"))
+                val saved = readSnapshot(file)
+                val entry = saved.activeBranch.last()
+                assertEquals(before.entries, saved.entries.dropLast(1))
+                assertEquals(Kind.COMPACTION, entry.kind)
+                assertEquals(Message.User(summary), entry.payload)
+                val metadata = checkNotNull(entry.compaction)
+                assertEquals(before.activeBranch.last().id, metadata.firstKeptEntryId)
+                assertEquals(metadata.firstKeptEntryId, applied.string("firstKeptEntryId"))
+                assertEquals(metadata.tokensBefore, applied.getValue("tokensBefore").jsonPrimitive.long)
+                assertTrue(applied.getValue("estimatedTokensAfter").jsonPrimitive.long in 1L until metadata.tokensBefore)
+
+                rpc.send("get_state", "idle")
+                val idle = rpc.response("idle", "get_state").getValue("data").jsonObject
+                assertFalse(idle.flag("isCompacting"))
+                assertFalse(idle.flag("isStreaming"))
+                rpc.send("compact", "skip")
+                assertEquals("skipped", rpc.response("skip", "compact").getValue("data").jsonObject.string("status"))
+                rpc.finish()
+                assertTrue(rpc.records.all { it.string("type") == "response" })
+                assertEquals(listOf("custom", "apply", "idle", "skip"), rpc.responseIds())
+                assertEquals(saved, readSnapshot(file))
+            }
+            val request = fixture.requests.single().body
+            assertFalse("tools" in request)
+            val transcript = request.messages().last().string("content")
+            assertTrue("Earlier task" in transcript)
+            assertFalse("Recent task" in transcript)
+
+            fixture.rpcProcess(workspace, "--session", file.toString(), "--tools", "read").use { rpc ->
+                rpc.send("prompt", "next", "Next task")
+                rpc.response("next", "prompt")
+                assertFalse(rpc.until("agent_settled").flag("aborted"))
+                rpc.finish()
+            }
+            val next = fixture.requests.last().body
+            assertEquals(
+                listOf("Summary of earlier conversation\n\n$summary", "Recent task", "Next task"),
+                next.messages().map { it.string("content") },
+            )
+            assertEquals("read", next.getValue("tools").jsonArray.single().jsonObject.getValue("function").jsonObject.string("name"))
+            assertEquals(2, fixture.requests.size)
+        }
+    }
+
+    @Test
+    fun requiresAPersistentSessionAndAnExplicitWindowForManualCompaction() = withTempDirectory { workspace ->
+        ChatFixture { _, exchange -> exchange.sendResponseHeaders(500, -1) }.use { fixture ->
+            val file = workspace.resolve("no-window.jsonl")
+            val before = seedLongSession(file, workspace)
+            for (options in listOf(emptyArray(), arrayOf("--session", file.toString()))) {
+                fixture.rpcProcess(workspace, *options).use { rpc ->
+                    rpc.send("compact", "missing-window")
+                    val response = rpc.response("missing-window", "compact", success = false)
+                    assertEquals("Compact requires a persistent session and --context-window.", response.string("error"))
+                    rpc.finish()
+                    assertEquals(listOf("missing-window"), rpc.responseIds())
+                }
+            }
+            assertEquals(before, readSnapshot(file))
+            assertTrue(fixture.requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun cancelsAnExplicitSummaryOnAbortAndEofWhileAllowingStateQueries() = withTempDirectory { workspace ->
+        val file = workspace.resolve("cancel-manual.jsonl")
+        val before = seedLongSession(file, workspace)
+        val bytes = Files.readAllBytes(file)
+        for (abort in listOf(true, false)) {
+            val summarizing = CountDownLatch(1)
+            val stop = CountDownLatch(1)
+            val disconnected = CompletableDeferred<Unit>()
+            ChatFixture { _, exchange ->
+                summarizing.countDown()
+                exchange.streamPartialUntilStopped(stop, disconnected)
+            }.use { fixture ->
+                try {
+                    fixture.rpcProcess(
+                        workspace, "--session", file.toString(), "--context-window", "480", "--max-output-tokens", "64",
+                    ).use { rpc ->
+                        rpc.send("compact", "summary")
+                        assertTrue(summarizing.await(15, SECONDS))
+                        rpc.send("get_state", "during")
+                        val during = rpc.response("during", "get_state").getValue("data").jsonObject
+                        assertTrue(during.flag("isCompacting"))
+                        assertFalse(during.flag("isStreaming"))
+                        if (abort) {
+                            rpc.send("compact", "duplicate")
+                            assertEquals("The session is busy.", rpc.response("duplicate", "compact", success = false).string("error"))
+                            rpc.send("prompt", "blocked", "Do not admit", streamingBehavior = "steer")
+                            val blocked = rpc.response("blocked", "prompt", success = false)
+                            assertEquals("Session compaction is in progress.", blocked.string("error"))
+                            rpc.send("abort", "abort")
+                            assertEquals("Compaction was cancelled.", rpc.response("summary", "compact", success = false).string("error"))
+                            rpc.response("abort", "abort")
+                            rpc.send("get_state", "after")
+                            val after = rpc.response("after", "get_state").getValue("data").jsonObject
+                            assertFalse(after.flag("isCompacting"))
+                            assertEquals(during.getValue("messageCount"), after.getValue("messageCount"))
+                        }
+                        rpc.finish()
+                        val cancelled = rpc.records.single { it.string("id") == "summary" }
+                        assertFalse(cancelled.flag("success"))
+                        assertEquals("Compaction was cancelled.", cancelled.string("error"))
+                        assertTrue(rpc.records.all { it.string("type") == "response" })
+                        assertEquals(
+                            if (abort) listOf("during", "duplicate", "blocked", "summary", "abort", "after") else listOf("during", "summary"),
+                            rpc.responseIds(),
+                        )
+                    }
+                    runBlocking { withTimeout(10_000) { disconnected.await() } }
+                    assertEquals(1, fixture.requests.size)
+                } finally {
+                    stop.countDown()
+                }
+            }
+            assertContentEquals(bytes, Files.readAllBytes(file))
+            assertEquals(before, readSnapshot(file))
+        }
+    }
+
+    @Test
+    fun reportsAnAppliedSummaryWhenAbortArrivesDuringTheCommit() = withTempDirectory { workspace ->
+        val file = workspace.resolve("commit-manual.jsonl")
+        val before = seedLongSession(file, workspace)
+        val writing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val cancelling = CompletableDeferred<Unit>()
+        val delegate = JvmSessionStorage(file)
+        var pauseCommit = false
+        val storage = object : SessionStorage {
+            override suspend fun <T> withExclusiveFile(create: Boolean, action: (SessionFile) -> T): T {
+                if (pauseCommit) {
+                    writing.complete(Unit)
+                    release.await()
+                }
+                return delegate.withExclusiveFile(create, action)
+            }
+        }
+        val summary = "Committed summary"
+        val model = OpenAiChatModel(ModelId("openai", "fixture-model"), 480, 64)
+        val summarizer = ModelProvider {
+            flow {
+                // Observe cancellation while the log write is still inside its non-cancellable section.
+                CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        cancelling.complete(Unit)
+                    }
+                }
+                emit(ModelEvent.Finished(Message.Assistant(listOf(ContentBlock.Text(summary)), StopReason.Stop)))
+            }
+        }
+        val bytes = ByteArrayOutputStream()
+        PipedInputStream().use { stdin ->
+            PipedOutputStream(stdin).bufferedWriter(Charsets.UTF_8).use { commands ->
+                HttpClient(CIO).use { client ->
+                    runBlocking {
+                        withTimeout(15_000) {
+                            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+                            pauseCommit = true
+                            val session = CliSession(log.header.sessionId, Instant.EPOCH, workspace, file, log)
+                            val provider = OpenAiChatCompletionsProvider(client, Url("http://127.0.0.1:1/v1/chat/completions"), model)
+                            val tools = ToolRegistry()
+                            val budget = ContextBudget(480, 64, 0)
+                            val persistent = AgentSession.attach(this, log, summarizer, model.id, tools, budget)
+                            val run = async { runRpc(session, persistent, provider, tools, budget, JsonOutput(PrintStream(bytes)), stdin) }
+                            try {
+                                commands.appendLine("""{"id":"summary","type":"compact"}""")
+                                commands.flush()
+                                writing.await()
+                                commands.appendLine("""{"id":"cancel","type":"abort"}""")
+                                commands.flush()
+                                cancelling.await()
+                            } finally {
+                                release.complete(Unit)
+                                commands.close()
+                            }
+                            assertEquals(CliResult(0), run.await())
+                        }
+                    }
+                }
+            }
+        }
+        val records = bytes.toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty)
+            .map { Json.parseToJsonElement(it).jsonObject }.toList()
+        val (applied, abort) = records
+        assertEquals(listOf("summary", "cancel"), records.map { it.string("id") })
+        assertEquals("compact", applied.string("command"))
+        assertTrue(applied.flag("success"))
+        val data = applied.getValue("data").jsonObject
+        assertEquals("applied", data.string("status"))
+        assertEquals(summary, data.string("summary"))
+        assertEquals("abort", abort.string("command"))
+        assertTrue(abort.flag("success"))
+        val saved = readSnapshot(file)
+        assertEquals(before.entries, saved.entries.dropLast(1))
+        assertEquals(Kind.COMPACTION, saved.entries.last().kind)
+        assertEquals(Message.User(summary), saved.entries.last().payload)
+    }
+
+    @Test
+    fun distinguishesAnInvalidManualSummaryFromACommitConflict() = withTempDirectory { workspace ->
+        val file = workspace.resolve("manual-failure.jsonl")
+        val before = seedLongSession(file, workspace)
+        ChatFixture { index, exchange ->
+            if (index == 0) exchange.respondSse(delta("Partial summary"), finish("length"))
+            else exchange.respondSse(delta("Uncommitted summary"), finish())
+        }.use { fixture ->
+            fixture.rpcProcess(
+                workspace, "--session", file.toString(), "--context-window", "480", "--max-output-tokens", "64",
+            ).use { rpc ->
+                rpc.send("compact", "truncated")
+                val truncated = rpc.response("truncated", "compact", success = false)
+                assertEquals("Compaction failed. The summary reached the model's output limit.", truncated.string("error"))
+                assertEquals(before, readSnapshot(file))
+
+                FileChannel.open(workspace.resolve("manual-failure.jsonl.lock"), WRITE).use { channel ->
+                    channel.lock().use {
+                        rpc.send("compact", "conflict")
+                        assertEquals(REOPEN_SESSION, rpc.response("conflict", "compact", success = false).string("error"))
+                    }
+                }
+                rpc.send("compact", "reopen")
+                assertEquals(REOPEN_SESSION, rpc.response("reopen", "compact", success = false).string("error"))
+                rpc.send("get_state", "idle")
+                val idle = rpc.response("idle", "get_state").getValue("data").jsonObject
+                assertFalse(idle.flag("isCompacting"))
+                rpc.finish(exitCode = 1, diagnostic = "kmp-pi: $REOPEN_SESSION\n")
+                assertEquals(listOf("truncated", "conflict", "reopen", "idle"), rpc.responseIds())
+            }
+            assertEquals(2, fixture.requests.size)
+            assertEquals(before, readSnapshot(file))
         }
     }
 

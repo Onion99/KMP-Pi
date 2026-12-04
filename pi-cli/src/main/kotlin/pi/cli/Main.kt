@@ -164,14 +164,14 @@ private suspend fun runAgent(
         coroutineScope {
             val provider = OpenAiChatCompletionsProvider(client, command.endpoint, command.model, apiKey)
             val persistent = session.log?.let {
-                AgentSession.attach(this, it, provider, command.model.id, tools, command.automaticCompactionBudget)
+                AgentSession.attach(this, it, provider, command.model.id, tools, command.compactionBudget)
             }
             when (val mode = command.mode) {
                 is CliMode.OneShot -> runPrompt(
                     Message.User(mode.prompt), session, persistent, provider, tools, jsonOutput.takeIf { mode.json },
                 )
                 CliMode.Rpc -> runRpc(
-                    session, persistent, provider, tools, command.automaticCompactionBudget != null, jsonOutput, stdin,
+                    session, persistent, provider, tools, command.compactionBudget, jsonOutput, stdin,
                 )
             }
         }

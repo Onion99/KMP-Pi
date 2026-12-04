@@ -40,6 +40,9 @@ class SessionLog private constructor(
 
     suspend fun snapshot(): SessionSnapshot = mutex.withLock { state.snapshot() }
 
+    /** Returns the committed entry at the active leaf, or null for an empty branch. */
+    suspend fun activeLeaf(): SessionRecord.Entry? = mutex.withLock { state.activeLeaf() }
+
     /** Projects the current branch without copying entries from other branches. */
     suspend fun project(): SessionProjection = SessionProjector.project(mutex.withLock { state.activeBranch() })
 
