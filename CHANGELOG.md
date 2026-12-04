@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-04] - 阶段 3 · JVM RPC 切换会话
+
+- [新增] `RpcConnection` 接纳空闲时的 `switch_session`，复用 `CliSession` 的路径校验和恢复流程。成功后 `get_state` 显示目标会话及活跃分支状态，半写尾行和未确认调用在回执后的 `session_recovery` 中报告。
+- [修复] 目标打开失败时连接继续使用原会话。写入冲突后可在同一连接重开当前日志并继续提交，已发生的故障仍计入退出状态。
+- [修改] `RpcModeTest` 新增 4 项发行包回归并扩充 3 处忙碌检查。Corretto 17 和 JBR 11 各通过 191 项 JVM 测试，离线干净构建和 JBR 11 发行包跨进程恢复通过。
+- [文档] 同步工程入口、架构、阶段索引、CLI 与会话契约及兼容矩阵，记录固定上游对照和实测结果。 [第 020 轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-020-轮验收)
+
 ## [2026-12-04] - 阶段 3 · JVM RPC 新建会话
 
 - [新增] `RpcConnection` 接纳空闲时的 `new_session`。`CliSession` 复用启动时的创建和挂接路径，持久模式同步提交同目录的 `<sessionId>.jsonl`，内存模式创建空会话。`get_state` 报告新标识。

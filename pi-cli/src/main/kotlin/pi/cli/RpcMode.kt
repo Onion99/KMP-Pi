@@ -90,6 +90,7 @@ private class RpcConnection(
                 "follow_up" -> handleInput(request, fields, RpcInputQueue.FOLLOW_UP)
                 "compact" -> handleCompaction(request, fields)
                 "new_session" -> handleNewSession(request, fields)
+                "switch_session" -> handleSwitchSession(request, fields)
                 "abort" -> {
                     abort()
                     request.success()
@@ -167,6 +168,32 @@ private class RpcConnection(
         } catch (_: SessionLogException) {
             return request.failure("Could not create the new session file.")
         }
+        return replaceSession(request, next)
+    }
+
+    private suspend fun handleSwitchSession(request: RpcRequest, fields: JsonObject): JsonObject? {
+        val path = fields.string("sessionPath")
+        if (path.isNullOrBlank()) return request.failure("The sessionPath must be a non-blank string.")
+        if (isBusy) return request.failure("The session is busy.")
+        awaitSettledOutput()
+        val next = try {
+            agent.switchSession(path)
+        } catch (failure: UsageError) {
+            return request.failure(failure.message)
+        } catch (failure: SessionLogException) {
+            val error = when (failure.code) {
+                SessionLogException.Code.CONFLICT -> "The session file is in use. Try opening it again."
+                SessionLogException.Code.NOT_FOUND -> "The session file or its directory does not exist."
+                else -> "Could not open the session file."
+            }
+            return request.failure(error)
+        }
+        send(replaceSession(request, next))
+        next.recovery?.let { send(it.toJson()) }
+        return null
+    }
+
+    private fun replaceSession(request: RpcRequest, next: RpcAgent): JsonObject {
         previousPersistenceFailed = persistenceFailed
         agent = next
         return request.success(buildJsonObject { put("cancelled", false) })
@@ -337,9 +364,13 @@ private class RpcAgent(
     private val memory = if (persistent == null) AgentRunner(scope, provider, model.id, tools) else null
     val hasCompactionBudget: Boolean get() = compactionBudget != null
     val persistenceFailed: Boolean get() = persistent?.persistenceFailure != null
+    val recovery: SessionRecovery? get() = session.recovery
 
-    suspend fun createNextSession(): RpcAgent {
-        val next = session.createNext()
+    suspend fun createNextSession(): RpcAgent = attach(session.createNext())
+
+    suspend fun switchSession(path: String): RpcAgent = attach(resumeCliSession(session.cwd, path, "sessionPath"))
+
+    private suspend fun attach(next: CliSession): RpcAgent {
         val runtime = next.attach(scope, provider, tools, compactionBudget)
         return RpcAgent(scope, next, runtime, provider, tools, compactionBudget)
     }

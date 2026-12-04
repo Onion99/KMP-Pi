@@ -40,6 +40,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -298,6 +299,217 @@ class RpcModeTest {
     }
 
     @Test
+    fun switchesToTheSavedActiveBranchAndResumesItAfterRestart() = withTempDirectory { workspace ->
+        val original = workspace.resolve("original.jsonl")
+        val originalSnapshot = seedLongSession(original, workspace)
+        val originalBytes = Files.readAllBytes(original)
+        val target = Files.createDirectory(workspace.resolve("会话")).resolve("selected.jsonl")
+        val before = runBlocking {
+            val log = SessionLog.create(JvmSessionStorage(target), "selected", workspace.toRealPath().toString(), 123)
+            val user = log.append(log.snapshot().position, "user", 124, Message.User("Active task"))
+            val calls = listOf(
+                ContentBlock.ToolCall("read-1", "read", buildJsonObject { put("path", "already-read.txt") }),
+                ContentBlock.ToolCall("write-1", "write", buildJsonObject {
+                    put("path", "should-not-exist.txt")
+                    put("content", "historical side effect")
+                }),
+            )
+            val intent = log.appendToolIntent(user, "intent", 125, Message.Assistant(calls, StopReason.ToolUse))
+            val result = Message.ToolResult("read-1", "read", listOf(ContentBlock.Text("Recorded result")))
+            val active = log.appendToolResult(intent, "result", 126, "intent", result)
+            val inactive = log.append(active, "inactive", 127, Message.User("Inactive continuation"))
+            log.setLeaf(inactive, active.leafId)
+            log.snapshot()
+        }
+        val cleanTarget = Files.readAllBytes(target)
+        val tail = """{"type":"entry","payload":"半""".encodeToByteArray()
+        Files.write(target, tail, APPEND)
+
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Continued"), finish()) }.use { fixture ->
+            val tools = arrayOf("--allow-write", "--tools", "read,write")
+            fixture.rpcProcess(
+                workspace, "--session", original.toString(), "--context-window", "2048", "--max-output-tokens", "64", *tools,
+            ).use { rpc ->
+                rpc.send("get_state", "original")
+                val initial = rpc.response("original", "get_state").getValue("data").jsonObject
+                assertEquals(originalSnapshot.header.sessionId, initial.string("sessionId"))
+
+                rpc.switchSession("switch", workspace.relativize(target).toString())
+                rpc.send("get_state", "selected")
+                val switched = rpc.response("switch", "switch_session")
+                assertFalse(switched.getValue("data").jsonObject.flag("cancelled"))
+                val recovery = rpc.until("session_recovery")
+                assertEquals(switched, rpc.records[rpc.records.lastIndex - 1])
+                recovery.assertUnconfirmedWrite(tail.size.toLong())
+                val selected = rpc.response("selected", "get_state").getValue("data").jsonObject
+                assertEquals(before.header.sessionId, selected.string("sessionId"))
+                assertTrue(Files.isSameFile(target, Path.of(selected.string("sessionFile"))))
+                assertEquals(initial.getValue("model"), selected.getValue("model"))
+                assertTrue(selected.flag("autoCompactionEnabled"))
+                assertFalse(selected.flag("isStreaming"))
+                assertFalse(selected.flag("isCompacting"))
+                assertEquals(4, selected.getValue("messageCount").jsonPrimitive.int)
+                assertEquals(0, selected.getValue("pendingMessageCount").jsonPrimitive.int)
+                assertContentEquals(cleanTarget, Files.readAllBytes(target))
+                assertTrue(fixture.requests.isEmpty())
+
+                rpc.send("prompt", "continue", "Continue selected branch")
+                rpc.expectDisposition("continue", "prompt", "started")
+                assertFalse(rpc.until("agent_settled").flag("aborted"))
+                rpc.finish()
+                assertTrue(rpc.records.none { it.string("type").startsWith("tool_execution_") })
+                assertEquals(listOf("original", "switch", "selected", "continue"), rpc.responseIds())
+            }
+            val saved = readSnapshot(target)
+            assertEquals(before.entries, saved.entries.dropLast(2))
+            assertEquals(before.position.leafId, saved.entries[saved.entries.size - 2].parentId)
+            fixture.rpcProcess(workspace, "--session", target.toString(), *tools).use { rpc ->
+                rpc.until("session_recovery").assertUnconfirmedWrite(discardedTailBytes = 0)
+                rpc.send("get_state", "reopened")
+                val state = rpc.response("reopened", "get_state").getValue("data").jsonObject
+                assertEquals(before.header.sessionId, state.string("sessionId"))
+                assertEquals(6, state.getValue("messageCount").jsonPrimitive.int)
+                rpc.send("prompt", "resume", "Continue after restart")
+                rpc.expectDisposition("resume", "prompt", "started")
+                assertFalse(rpc.until("agent_settled").flag("aborted"))
+                rpc.finish()
+                assertTrue(rpc.records.none { it.string("type").startsWith("tool_execution_") })
+            }
+            assertContentEquals(originalBytes, Files.readAllBytes(original))
+            assertFalse(Files.exists(workspace.resolve("should-not-exist.txt")))
+            assertEquals(2, fixture.requests.size)
+            val firstRequest = fixture.requests.first().body
+            assertEquals(listOf("read", "write"), firstRequest.getValue("tools").jsonArray.map {
+                it.jsonObject.getValue("function").jsonObject.string("name")
+            })
+            val first = firstRequest.messages()
+            assertEquals(listOf("user", "assistant", "tool", "tool", "user"), first.map { it.string("role") })
+            assertEquals("Active task", first.first().string("content"))
+            assertEquals("read-1", first[2].string("tool_call_id"))
+            assertEquals("Recorded result", first[2].string("content"))
+            assertEquals("write-1", first[3].string("tool_call_id"))
+            assertEquals("No tool result was recorded. The outcome is unknown.", first[3].string("content"))
+            assertEquals("Continue selected branch", first.last().string("content"))
+            val resumed = fixture.requests.last().body.messages()
+            assertEquals(first, resumed.dropLast(2))
+            assertEquals("Continued", resumed[resumed.lastIndex - 1].string("content"))
+            assertEquals("Continue after restart", resumed.last().string("content"))
+        }
+    }
+
+    @Test
+    fun drainsAnIdleMemorySwitchAndPublishesTheTargetDirectoryOnEof() = withTempDirectory { workspace ->
+        val folder = Files.createDirectory(workspace.resolve("sessions"))
+        val target = folder.resolve("existing.jsonl")
+        val saved = seedLongSession(target, workspace)
+        val bytes = Files.readAllBytes(target)
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Memory reply"), finish()) }.use { fixture ->
+            fixture.rpcProcess(workspace, "--no-tools").use { rpc ->
+                rpc.send("prompt", "memory", "Memory task")
+                rpc.expectDisposition("memory", "prompt", "started")
+                rpc.until("agent_settled")
+
+                rpc.switchSession("switch", target.toString())
+                rpc.send("get_state", "selected")
+                rpc.send("new_session", "new")
+                rpc.send("get_state", "fresh")
+                rpc.finish()
+                val (switched, selected, created, fresh) = rpc.records.takeLast(4)
+                assertEquals(listOf("memory", "switch", "selected", "new", "fresh"), rpc.responseIds())
+                assertTrue(listOf(switched, selected, created, fresh).all { it.flag("success") })
+                assertFalse(switched.getValue("data").jsonObject.flag("cancelled"))
+                assertTrue(rpc.records.none { it.string("type") == "session_recovery" })
+                val selectedState = selected.getValue("data").jsonObject
+                assertEquals(saved.header.sessionId, selectedState.string("sessionId"))
+                assertTrue(Files.isSameFile(target, Path.of(selectedState.string("sessionFile"))))
+                assertFalse(selectedState.flag("autoCompactionEnabled"))
+                val freshState = fresh.getValue("data").jsonObject
+                val freshFile = Path.of(freshState.string("sessionFile"))
+                assertTrue(Files.isSameFile(folder, freshFile.parent))
+                val freshLog = readSnapshot(freshFile)
+                assertNotEquals(saved.header.sessionId, freshLog.header.sessionId)
+                assertEquals(freshState.string("sessionId"), freshLog.header.sessionId)
+                assertTrue(freshLog.entries.isEmpty())
+            }
+            assertContentEquals(bytes, Files.readAllBytes(target))
+            assertEquals("Memory task", fixture.requests.single().body.messages().single().string("content"))
+        }
+    }
+
+    @Test
+    fun keepsTheCurrentSessionWhenSwitchCannotOpenTheTarget() = withTempDirectory { workspace ->
+        val original = workspace.resolve("original.jsonl")
+        val target = workspace.resolve("target.jsonl")
+        val saved = seedLongSession(target, workspace)
+        val foreign = workspace.resolve("foreign.jsonl")
+        val otherWorkspace = Files.createDirectory(workspace.resolve("other"))
+        seedLongSession(foreign, otherWorkspace)
+        Files.writeString(foreign, "partial", APPEND)
+        val foreignBytes = Files.readAllBytes(foreign)
+        val corrupt = Files.writeString(workspace.resolve("corrupt.jsonl"), "null\npartial")
+        val future = Files.writeString(workspace.resolve("future.jsonl"), """{"type":"header","schemaVersion":2}""" + '\n')
+
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Still original"), finish()) }.use { fixture ->
+            fixture.rpcProcess(workspace, "--new-session", original.toString()).use { rpc ->
+                rpc.send("get_state", "original")
+                val initial = rpc.response("original", "get_state").getValue("data").jsonObject
+                rpc.send("switch_session", "missing-field")
+                val missingField = rpc.response("missing-field", "switch_session", success = false)
+                assertEquals("The sessionPath must be a non-blank string.", missingField.string("error"))
+                for ((index, value) in listOf("42", "null", "\"  \"", "\"\\uD800\"").withIndex()) {
+                    val id = "invalid-field-$index"
+                    rpc.writeLine("""{"id":"$id","type":"switch_session","sessionPath":$value}""")
+                    val error = rpc.response(id, "switch_session", success = false).string("error")
+                    assertEquals("The sessionPath must be a non-blank string.", error)
+                }
+                val invalidPaths = listOf(
+                    "\u0000" to "sessionPath requires a valid file path.",
+                    "missing.jsonl" to "sessionPath requires an existing regular file.",
+                    "other" to "sessionPath requires an existing regular file.",
+                    "target.jsonl/" to "sessionPath requires a file path relative to --cwd or an absolute file path.",
+                    foreign.fileName.toString() to "The session file belongs to a different workspace.",
+                    corrupt.fileName.toString() to "The session file is corrupt at line 1. The first record must be a session header.",
+                    future.fileName.toString() to "Unsupported session schema 2.",
+                )
+                for ((index, invalid) in invalidPaths.withIndex()) {
+                    val id = "invalid-path-$index"
+                    val (path, expected) = invalid
+                    rpc.switchSession(id, path)
+                    assertEquals(expected, rpc.response(id, "switch_session", success = false).string("error"))
+                }
+                FileChannel.open(target.resolveSibling("target.jsonl.lock"), WRITE).use { channel ->
+                    channel.lock().use {
+                        rpc.switchSession("locked", target.toString())
+                        val error = rpc.response("locked", "switch_session", success = false).string("error")
+                        assertEquals("The session file is in use. Try opening it again.", error)
+                    }
+                }
+                rpc.send("get_state", "unchanged")
+                assertEquals(initial, rpc.response("unchanged", "get_state").getValue("data").jsonObject)
+                assertTrue(fixture.requests.isEmpty())
+                assertContentEquals(foreignBytes, Files.readAllBytes(foreign))
+                assertEquals("null\npartial", Files.readString(corrupt))
+                assertFalse(Files.exists(workspace.resolve("missing.jsonl")))
+                assertFalse(Files.exists(workspace.resolve("missing.jsonl.lock")))
+
+                rpc.send("prompt", "original-prompt", "Continue original")
+                rpc.expectDisposition("original-prompt", "prompt", "started")
+                assertFalse("error" in rpc.until("agent_settled"))
+                assertEquals(Message.User("Continue original"), readSnapshot(original).entries.first().payload)
+                rpc.switchSession("retry", target.toString())
+                assertFalse(rpc.response("retry", "switch_session").getValue("data").jsonObject.flag("cancelled"))
+                rpc.send("get_state", "selected")
+                val selected = rpc.response("selected", "get_state").getValue("data").jsonObject
+                assertEquals(saved.header.sessionId, selected.string("sessionId"))
+                rpc.finish()
+                assertTrue(rpc.records.none { it.string("type") == "session_recovery" })
+            }
+            assertEquals(saved, readSnapshot(target))
+            assertEquals("Continue original", fixture.requests.single().body.messages().single().string("content"))
+        }
+    }
+
+    @Test
     fun deliversSteeringAndFollowUpsInOrderWithinOnePersistentRun() = withTempDirectory { workspace ->
         val file = workspace.resolve("queued.jsonl")
         val initial = "Review the file"
@@ -502,6 +714,9 @@ class RpcModeTest {
                     assertEquals("The session is busy.", rpc.response("compact-busy", "compact", success = false).string("error"))
                     rpc.send("new_session", "new-busy")
                     assertEquals("The session is busy.", rpc.response("new-busy", "new_session", success = false).string("error"))
+                    rpc.switchSession("switch-busy", file.toString())
+                    val blockedSwitch = rpc.response("switch-busy", "switch_session", success = false)
+                    assertEquals("The session is busy.", blockedSwitch.string("error"))
                     rpc.send("get_state", "during")
                     rpc.send("prompt", "busy", "Concurrent")
                     rpc.send("abort", "cancel")
@@ -525,7 +740,7 @@ class RpcModeTest {
                     assertFalse("runId" in after)
                     rpc.finish()
                     assertEquals(
-                        listOf("active", "queued", "compact-busy", "new-busy", "during", "busy", "cancel", "after"),
+                        listOf("active", "queued", "compact-busy", "new-busy", "switch-busy", "during", "busy", "cancel", "after"),
                         rpc.responseIds(),
                     )
                     runBlocking { withTimeout(10_000) { disconnected.await() } }
@@ -584,6 +799,40 @@ class RpcModeTest {
     }
 
     @Test
+    fun reopensTheSameFileAfterAWriteConflictAndRetainsTheExitStatus() = withTempDirectory { workspace ->
+        val file = workspace.resolve("conflict.jsonl")
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Recovered session"), finish()) }.use { fixture ->
+            fixture.rpcProcess(workspace, "--new-session", file.toString()).use { rpc ->
+                rpc.send("get_state", "ready")
+                val ready = rpc.response("ready", "get_state").getValue("data").jsonObject
+                runBlocking {
+                    val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(file))).log
+                    log.append(log.snapshot().position, "external", 123, Message.User("Committed elsewhere"))
+                }
+
+                rpc.send("prompt", "stale", "Conflicting write")
+                rpc.expectDisposition("stale", "prompt", "started")
+                assertEquals(REOPEN_SESSION, rpc.until("agent_settled").string("error"))
+                assertTrue(fixture.requests.isEmpty())
+                rpc.switchSession("reopen", file.fileName.toString())
+                assertFalse(rpc.response("reopen", "switch_session").getValue("data").jsonObject.flag("cancelled"))
+                rpc.send("get_state", "reopened")
+                val reopened = rpc.response("reopened", "get_state").getValue("data").jsonObject
+                assertEquals(ready.string("sessionId"), reopened.string("sessionId"))
+                assertEquals(1, reopened.getValue("messageCount").jsonPrimitive.int)
+                rpc.send("prompt", "retry", "Retry after reopening")
+                rpc.expectDisposition("retry", "prompt", "started")
+                assertFalse("error" in rpc.until("agent_settled"))
+                rpc.finish(exitCode = 1, diagnostic = "kmp-pi: $REOPEN_SESSION\n")
+                assertEquals(listOf("ready", "stale", "reopen", "reopened", "retry"), rpc.responseIds())
+            }
+            assertEquals(listOf("Committed elsewhere", "Retry after reopening"),
+                fixture.requests.single().body.messages().map { it.string("content") })
+            assertEquals("external", readSnapshot(file).entries[1].parentId)
+        }
+    }
+
+    @Test
     fun abortsPreflightCompactionWithoutAdmittingThePromptAndCanContinue() = withTempDirectory { workspace ->
         val file = workspace.resolve("compact.jsonl")
         val before = seedLongSession(file, workspace)
@@ -623,6 +872,9 @@ class RpcModeTest {
                         assertEquals("The session is busy.", rpc.response("compact-busy", "compact", success = false).string("error"))
                         rpc.send("new_session", "new-busy")
                         assertEquals("The session is busy.", rpc.response("new-busy", "new_session", success = false).string("error"))
+                        rpc.switchSession("switch-busy", file.toString())
+                        val blockedSwitch = rpc.response("switch-busy", "switch_session", success = false)
+                        assertEquals("The session is busy.", blockedSwitch.string("error"))
                         rpc.send("prompt", "queue-before-run", "Too soon", streamingBehavior = "followUp")
                         rpc.response("queue-before-run", "prompt", success = false)
                         rpc.send("steer", "steer-before-run", "Still too soon")
@@ -644,7 +896,7 @@ class RpcModeTest {
                         rpc.finish()
                         assertEquals(
                             listOf(
-                                "during", "busy", "compact-busy", "new-busy", "queue-before-run", "steer-before-run",
+                                "during", "busy", "compact-busy", "new-busy", "switch-busy", "queue-before-run", "steer-before-run",
                                 "follow-before-run", "preflight", "cancel", "next",
                             ),
                             rpc.responseIds(),
@@ -775,6 +1027,9 @@ class RpcModeTest {
                             assertEquals("The session is busy.", rpc.response("duplicate", "compact", success = false).string("error"))
                             rpc.send("new_session", "new-busy")
                             assertEquals("The session is busy.", rpc.response("new-busy", "new_session", success = false).string("error"))
+                            rpc.switchSession("switch-busy", file.toString())
+                            val blockedSwitch = rpc.response("switch-busy", "switch_session", success = false)
+                            assertEquals("The session is busy.", blockedSwitch.string("error"))
                             rpc.send("prompt", "blocked", "Do not admit", streamingBehavior = "steer")
                             val blocked = rpc.response("blocked", "prompt", success = false)
                             assertEquals("Session compaction is in progress.", blocked.string("error"))
@@ -792,7 +1047,7 @@ class RpcModeTest {
                         assertEquals("Compaction was cancelled.", cancelled.string("error"))
                         assertTrue(rpc.records.all { it.string("type") == "response" })
                         assertEquals(
-                            if (abort) listOf("during", "duplicate", "new-busy", "blocked", "summary", "abort", "after")
+                            if (abort) listOf("during", "duplicate", "new-busy", "switch-busy", "blocked", "summary", "abort", "after")
                             else listOf("during", "summary"),
                             rpc.responseIds(),
                         )
@@ -1031,6 +1286,11 @@ private class RpcProcess(private val process: Process, private val stderr: Path)
         writeLine(record.toString())
     }
 
+    fun switchSession(id: String, path: String) = writeLine(jsonRecord("switch_session") {
+        put("id", id)
+        put("sessionPath", path)
+    }.toString())
+
     fun writeLine(record: String) = write("$record\n".encodeToByteArray())
 
     fun write(bytes: ByteArray) {
@@ -1086,3 +1346,12 @@ private class RpcProcess(private val process: Process, private val stderr: Path)
 }
 
 private fun JsonObject.flag(key: String): Boolean = getValue(key).jsonPrimitive.boolean
+
+private fun JsonObject.assertUnconfirmedWrite(discardedTailBytes: Long) {
+    assertEquals(discardedTailBytes, getValue("discardedTailBytes").jsonPrimitive.long)
+    val unknown = getValue("unconfirmedToolCalls").jsonArray.single().jsonObject
+    assertEquals("intent", unknown.string("assistantEntryId"))
+    assertEquals("write-1", unknown.string("toolCallId"))
+    assertEquals("write", unknown.string("toolName"))
+    assertEquals("OUTCOME_UNKNOWN", unknown.string("outcome"))
+}

@@ -27,6 +27,8 @@ $piModel = 'your-model'
 
 空闲时发送 `{"id":"new-1","type":"new_session"}` 开启新对话。持久模式在当前日志目录创建 `<sessionId>.jsonl`。收到成功回执后，用 `get_state` 查询新路径，下次启动可用 `--session` 从该路径恢复。 [RPC 新建会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-新建会话)
 
+空闲时发送 `{"id":"resume-1","type":"switch_session","sessionPath":"review-session.jsonl"}` 恢复同一工作区的已有会话。相对路径按 `--cwd` 解析。若发现半写尾行或未确认调用，成功回执之后会发出 `session_recovery`。 [RPC 切换会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-切换会话)
+
 用 `--context-window <数量>` 为持久会话提供模型的实际上下文窗口并启用自动压缩。窗口必须大于 `--max-output-tokens`。提示前尝试生成摘要时，JSONL 在运行开始前报告摘要结果。每次已接纳的运行在 `agent_end` 后发出 `agent_settled`。配置窗口后，空闲的持久 RPC 连接也可发送 `{"id":"compact-1","type":"compact"}`，等待摘要提交或预算内跳过的响应后再关闭 stdin。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话) · [RPC 显式压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
 
 ## 开发文档
@@ -39,7 +41,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-019-轮验收)
+最新全量回归使用 Windows 11、Corretto 17、JBR 11 和 Gradle 8.11.1。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-020-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

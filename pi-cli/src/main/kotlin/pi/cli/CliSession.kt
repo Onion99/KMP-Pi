@@ -51,12 +51,14 @@ internal data class SessionRecovery(val discardedTailBytes: Long, val unconfirme
 
 internal suspend fun openCliSession(option: SessionOption?, cwd: Path): CliSession {
     if (option == null) return createCliSession(cwd, path = null)
+    if (option.create) return createCliSession(cwd, resolveSessionPath(cwd, option.path, "--new-session"))
+    return resumeCliSession(cwd, option.path, "--session")
+}
 
-    val path = option.resolve(cwd)
-    if (option.create) return createCliSession(cwd, path)
-
+internal suspend fun resumeCliSession(cwd: Path, sessionPath: String, argument: String): CliSession {
+    val path = resolveSessionPath(cwd, sessionPath, argument)
     withContext(Dispatchers.IO) {
-        if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) throw UsageError("--session requires an existing regular file.")
+        if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) throw UsageError("$argument requires an existing regular file.")
     }
     return when (val opened = SessionLog.open(JvmSessionStorage(path), expectedWorkspaceId = cwd.toString())) {
         is SessionOpenResult.Ready -> {
@@ -79,18 +81,17 @@ private suspend fun createCliSession(cwd: Path, path: Path?, id: String = UUID.r
     return log.forCli(cwd, path)
 }
 
-private fun SessionOption.resolve(cwd: Path): Path {
-    val flag = if (create) "--new-session" else "--session"
+private fun resolveSessionPath(cwd: Path, path: String, argument: String): Path {
     val file = try {
         Path.of(path)
     } catch (_: InvalidPathException) {
-        throw UsageError("$flag requires a valid file path.")
+        throw UsageError("$argument requires a valid file path.")
     }
     val name = file.fileName?.toString()
     if (path.endsWith('/') || path.endsWith(File.separatorChar) || name == null || name == "." || name == ".." ||
         (file.root != null && !file.isAbsolute)
     ) {
-        throw UsageError("$flag requires a file path relative to --cwd or an absolute file path.")
+        throw UsageError("$argument requires a file path relative to --cwd or an absolute file path.")
     }
     return cwd.resolve(file)
 }
