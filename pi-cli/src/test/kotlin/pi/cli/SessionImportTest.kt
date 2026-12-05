@@ -19,6 +19,55 @@ import pi.session.SessionRecord.Kind
 
 class SessionImportTest {
     @Test
+    fun resumesEditedContextAcrossProcessesWhileReportingRawUnknownToolOutcomes() = withTempDirectory { workspace ->
+        val source = workspace.resolve("context-edit.jsonl")
+        val target = workspace.resolve("imported.jsonl")
+        val original = checkNotNull(javaClass.getResourceAsStream("/pi-v3-context-edit.jsonl")).use { it.readAllBytes() }
+        Files.write(source, original)
+        val modified = Files.getLastModifiedTime(source)
+        val converted = runCliProcess(
+            "--cwd", workspace.toString(), "--import-session", source.toString(), "--new-session", target.toString(),
+        )
+        assertEquals(0, converted.code, converted.stderr)
+        val snapshot = readSnapshot(target)
+        assertEquals(Message.User("Original question"), snapshot.activeBranch.single { it.id == "question" }.payload)
+        assertEquals("question", snapshot.activeBranch.last().contextEdit?.targetId)
+        ChatFixture { _, exchange -> exchange.respondSse(delta("Continued"), finish()) }.use { fixture ->
+            repeat(2) {
+                val resumed = runCliProcess(
+                    "--mode", "json", "--cwd", workspace.toString(), "--session", target.toString(),
+                    "--endpoint", fixture.endpoint, "--model", "fixture-model", "--tools", "read", "Continue",
+                )
+                assertEquals(0, resumed.code, resumed.stderr)
+                val records = resumed.jsonRecords()
+                val unknown = records.single { it.string("type") == "session_recovery" }
+                    .getValue("unconfirmedToolCalls").jsonArray.single().jsonObject
+                assertEquals("pending-call", unknown.string("toolCallId"))
+                assertEquals("intent", unknown.string("assistantEntryId"))
+                assertEquals("agent_settled", records.last().string("type"))
+                assertFalse(records.any { it.string("type") == "tool_execution_start" })
+            }
+            for (request in fixture.requests) {
+                val messages = request.body.messages()
+                assertEquals(listOf("system", "user", "user", "user", "user"), messages.take(5).map { it.string("role") })
+                assertEquals("Current instructions.", messages[0].string("content"))
+                assertEquals("Summary of earlier conversation\n\nCurrent summary.", messages[1].string("content"))
+                assertEquals("Edited question.", messages[2].string("content"))
+                assertEquals("Edited hidden context.\n字🙂", messages[3].string("content"))
+                for (excluded in listOf("Original", "Other branch", "Do not send", "extension-metadata", "pending-call")) {
+                    assertFalse(request.body.toString().contains(excluded), excluded)
+                }
+                assertEquals(listOf("read"), request.body.getValue("tools").jsonArray.map {
+                    it.jsonObject.getValue("function").jsonObject.string("name")
+                })
+            }
+        }
+        assertContentEquals(original, Files.readAllBytes(source))
+        assertEquals(modified, Files.getLastModifiedTime(source))
+        assertFalse(Files.exists(workspace.resolve("should-not-write.txt")))
+    }
+
+    @Test
     fun resumesOnlyTheLatestOfRepeatedCompactionsAndRetainsRecordedToolResultsAcrossProcesses() = withTempDirectory { workspace ->
         val source = workspace.resolve("repeated-compaction.jsonl")
         val target = workspace.resolve("imported.jsonl")

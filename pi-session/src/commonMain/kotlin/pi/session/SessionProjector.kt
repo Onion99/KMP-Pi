@@ -39,10 +39,25 @@ object SessionProjector {
                 }
             }
         }
-        val projected = projectTranscript(history, checkpoint, onProjectedEntry)
+        // Edits participate only when selected by the latest compaction's retained range.
+        val edits = history.filter { it.kind == Kind.CONTEXT_EDIT }.associateBy { checkNotNull(it.contextEdit).targetId }
+        val editedHistory = history.mapNotNull { entry ->
+            if (entry.kind == Kind.CONTEXT_EDIT) return@mapNotNull null
+            val edit = edits[entry.id] ?: return@mapNotNull entry
+            if (checkNotNull(edit.contextEdit).omit) return@mapNotNull null
+            val text = (edit.payload as Message.User).text
+            val replacement = when (val message = entry.payload) {
+                is Message.User -> message.copy(text = text)
+                is Message.Assistant -> message.copy(content = listOf(ContentBlock.Text(text)))
+                is Message.ToolResult -> message.copy(content = listOf(ContentBlock.Text(text)))
+                is Message.System -> message
+            }
+            entry.copy(payload = replacement)
+        }
+        val projected = projectTranscript(editedHistory, checkpoint, onProjectedEntry)
         // A cut can start within a tool batch. Match visible results only to visible calls,
         // while recovery diagnostics still inspect every accepted call on the full branch.
-        return if (compactionEntry == null) projected else projected.copy(
+        return if (compactionEntry == null && edits.isEmpty()) projected else projected.copy(
             unconfirmedToolCalls = projectTranscript(activeBranch, includeSummaries = false).unconfirmedToolCalls,
         )
     }
@@ -91,7 +106,7 @@ object SessionProjector {
             }
 
             for (entry in entries) {
-                if (entry.kind == Kind.SYSTEM_CHECKPOINT) continue
+                if (entry.kind == Kind.SYSTEM_CHECKPOINT || entry.kind == Kind.CONTEXT_EDIT) continue
                 if (entry.kind == Kind.BRANCH_SUMMARY) {
                     closeToolBatch()
                     if (includeSummaries) {

@@ -30,6 +30,7 @@ internal class SessionState(val header: SessionRecord.Header) {
             record.compaction != null && record.kind != Kind.COMPACTION -> "Only a compaction can describe a cut."
             record.branchSummary != null && record.kind != Kind.BRANCH_SUMMARY -> "Only a branch summary can describe its origin."
             record.customMessage != null && record.kind != Kind.CUSTOM_MESSAGE -> "Only a custom message can carry custom metadata."
+            record.contextEdit != null && record.kind != Kind.CONTEXT_EDIT -> "Only a context edit can carry edit metadata."
             else -> when (record.kind) {
                 Kind.MESSAGE -> if (activeIntent != null && record.payload is Message.ToolResult) {
                     "A result for the active intent must identify the intent."
@@ -49,6 +50,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                     record.customMessage?.customType.isNullOrBlank() -> "A custom message requires a non-blank customType."
                     else -> null
                 }
+                Kind.CONTEXT_EDIT -> contextEditProblem(record)
                 Kind.SYSTEM_CHECKPOINT -> if (record.payload is Message.System) null else {
                     "A system checkpoint requires a system message."
                 }
@@ -62,6 +64,22 @@ internal class SessionState(val header: SessionRecord.Header) {
     }
 
     private fun isNextSequence(seq: Long): Boolean = seq > 0 && seq == position.seq + 1
+
+    private fun contextEditProblem(entry: SessionRecord.Entry): String? {
+        val text = entry.payload as? Message.User ?: return "A context edit requires a user text payload."
+        val edit = entry.contextEdit ?: return "A context edit requires target metadata."
+        if (edit.omit && text.text.isNotEmpty()) return "An omission must have an empty payload."
+        val target = entries[edit.targetId] ?: return "The context edit target does not exist."
+        val editable = target.kind == Kind.CUSTOM_MESSAGE || target.kind == Kind.TOOL_INTENT ||
+            target.kind == Kind.TOOL_RESULT || (target.kind == Kind.MESSAGE && target.payload !is Message.System)
+        if (!editable) return "The context edit target does not contribute editable content."
+        var ancestor = activeLeaf()
+        while (ancestor != null) {
+            if (ancestor.id == target.id) return null
+            ancestor = ancestor.parentId?.let(entries::get)
+        }
+        return "The context edit target must be on the active branch."
+    }
 
     private fun toolResultProblem(entry: SessionRecord.Entry): String? {
         val result = entry.payload as? Message.ToolResult ?: return "A tool result entry requires a tool result message."
@@ -123,7 +141,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                     Kind.TOOL_RESULT -> checkNotNull(activeIntent).pendingNames.remove(
                         (record.payload as Message.ToolResult).toolCallId,
                     )
-                    Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT -> Unit
+                    Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT -> Unit
                     Kind.BRANCH_SUMMARY, Kind.CUSTOM_MESSAGE -> activeIntent = null
                 }
                 SessionPosition(record.seq, record.id)
@@ -145,7 +163,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.MESSAGE -> if (entry.payload !is Message.System) return null
                 Kind.TOOL_INTENT -> return ActiveToolIntent(entry).apply { pendingNames.keys.removeAll(completedCalls) }
                 Kind.TOOL_RESULT -> completedCalls += (entry.payload as Message.ToolResult).toolCallId
-                Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT -> Unit
+                Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT -> Unit
                 Kind.BRANCH_SUMMARY, Kind.CUSTOM_MESSAGE -> return null
             }
             entry = entry.parentId?.let(entries::get)

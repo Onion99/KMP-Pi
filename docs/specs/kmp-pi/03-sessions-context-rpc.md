@@ -64,6 +64,17 @@ Schema 1 的 `kind=custom_message` 以 `Message.User` 保存文本，`customMess
 - 自定义消息继承父链 system 状态，之后的段落补丁继续应用，兄弟分支相互隔离。无论正文和展示标记为何，均结束此前工具批次；未落盘结果以 `OUTCOME_UNKNOWN` 回灌并报告。该边界之后的结果不能关联旧意图，选择原意图分支后可继续提交结果。
 - 正文参与 token 计量和后续摘要输入，但不构成真实用户 turn。原生切点必须保留普通用户消息，且至少省略一个当前投影中可见的真实 turn；规划、写入和重放复用同一投影。Pi 压缩可以直接保留自定义消息，元数据切点可向其映射，已被 Pi 摘要省略的旧 turn 不能用于放宽下一次原生压缩校验。
 
+### 上下文编辑
+
+Schema 1 的 `kind=context_edit` 用 `payload: Message.User` 保存替换文本，用 `contextEdit: ContextEditMetadata(targetId, omit=false)` 保存目标与省略标记。`SessionLog.appendContextEdit(expected, id, timestampMs, targetId, replacement: String?)` 追加编辑，null 表示省略，空字符串表示保留空文本消息。省略的 payload 必须为空；元数据只允许出现在该 kind，不得与意图、摘要或自定义消息元数据混用。较早严格读端遇到新增 kind 返回 `Corrupt` 和有效前缀，原文件保留。
+
+- 目标须是当前父链上的先前 `message`（user、assistant 或 tool result）、`tool_intent`、`tool_result` 或 `custom_message`。拒绝不存在的目标、兄弟分支、system、摘要、编辑和仅映射到祖先的源元数据。编辑不改变原条目、不授予工具权限、不触发历史工具执行，沿用位置校验、同步提交及取消边界。已挂接运行时由宿主独占日志；外部修改后重新挂接。
+- 先选择最近压缩的保留范围，再按目标应用该范围内的最后一次编辑。编辑本身没有模型消息和用户 turn；其目标已经被切点省略时，编辑不能恢复该目标。压缩后追加的编辑可以修改压缩前保留的目标。切换分支后重新选取编辑，无编辑的旧分支投影原文。
+- 文本替换只改变原消息内容，保留角色、停止原因、用量、工具结果 ID、名称、错误、详情和耗时，以及自定义消息的元数据。assistant 和工具结果转换成单个 Text 块；省略 assistant 调用或替换成无调用文本后，孤立工具结果被过滤。省略已有结果而保留调用时，模型历史合成 `OUTCOME_UNKNOWN`，但宿主恢复清单仍按实际落盘结果判断。
+- 编辑不结束原始工具意图，之后仍可提交该批次结果；父链恢复同样跳过编辑条目。恢复诊断从完整、未编辑的原始分支推导：省略未确认的调用仍需报告，已经落盘的结果不会被误报为未确认。该规则与用于模型请求的工具配对分开执行。
+- 上下文计量、摘要输入及原生切点校验复用编辑后的可见投影；省略的真实用户消息不计作 turn。当前分支最近编辑之前的 provider 用量失效，只有同时晚于编辑、system 边界及压缩的用量可以复用。
+- Pi v3 `context_edit` 必须携带非空白 `targetId` 和 `replacement`。null 为省略，对象必须带字符串或纯文本块数组 `content`，空字符串及空数组保留为空文本。文本块以 LF 合并，这是 KMP 文本适配层的规范化，与上游保留原块结构有差异。图像、思考、工具调用块、非法标量、缺失 content 或 replacement 拒绝导入，报告源路径和物理行号，保留源文件且不发布目标。编辑继承父链 system 状态，可作为 Pi 压缩的保留切点。
+
 ### System checkpoint
 
 Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`。`SessionLog.appendSystemCheckpoint(expected, id, timestampMs, message)` 保存完整 system 提示，替换当前分支上此前的全部 system 消息和 checkpoint。空文本表示清空此前的 system 指令。较早读端遇到该 kind 会返回 `Corrupt` 与有效前缀，并保留原文件。
@@ -86,12 +97,13 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 - 可选的 `systemMessage` 须为 system 角色的文本消息，正文与 `sections` 以全新状态解析，保存合并后的 `systemPrompt`；快照中没有的旧段落不会继承。缺省或显式空快照清除此前的 system，保留区内压缩前的 system 消息也不回放。后续段落补丁从该快照继续，兄弟分支保留自己的状态。快照内的工具声明不改变宿主授权。
 - `branch_summary` 的非空白 `summary` 与必填非空白字符串 `fromId` 写入独立摘要条目，按父链保留分支与 system 状态。源摘要生成用量、扩展详情和 `fromHook` 保留在原文件。 [分支摘要](#分支摘要)
 - `custom_message` 保存文本、非空白 `customType`、布尔 `display` 和可选 JSON 详情。隐藏的正文仍进入模型历史，空正文保留边界；自定义消息不计作真实用户 turn。 [自定义消息](#自定义消息)
-- `context_edit`、图像、命名空间工具调用、含工具调用的 `length` 回复，以及未知记录、角色和停止原因暂不支持。仅保留文本适配层可用的内容，provider 签名、成本和嵌套模型工作统计保留在原日志中。段落名称与补丁保留在原文件，KMP 日志保存合并后的完整提示。
+- `context_edit` 支持文本替换与 null 省略，按源父链验证目标和恢复编辑范围。 [上下文编辑](#上下文编辑)
+- 图像、非文本上下文替换、命名空间工具调用、含工具调用的 `length` 回复，以及未知记录、角色和停止原因暂不支持。仅保留文本适配层可用的内容，provider 签名、成本和嵌套模型工作统计保留在原日志中。段落名称与补丁保留在原文件，KMP 日志保存合并后的完整提示。
 - 格式、树或工具关联错误通过 `PiSessionImportException` 报告源路径、从 1 开始的物理行号和原因。完成解析和校验后，同步目标目录内的暂存文件，再以新文件名一次发布。竞争创建时只允许一个导入发布，已有文件和源文件字节均保留。CLI 对格式或路径错误返回 `2`，对文件访问或发布 I/O 错误返回 `1`。
 
 ### 后续日志切片
 
-后续 entry kind 包括模型切换和运行终止。Pi 的上下文编辑将确认模型可见替换、目标关联、工具批次和压缩范围，再扩展导入范围。重复压缩保留旧摘要条目的边界已纳入投影回归。 [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
+后续 entry kind 包括模型切换和运行终止。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归，CLI 发行包与全量构建仍需补齐现有基线依赖缓存。非文本编辑另行定义支持范围。 [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
 
 ## 会话运行时
 
@@ -215,6 +227,25 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
 ## 验收
+
+### 2026-12-05 上下文编辑验收
+
+运行 `20261205-175228-codex` 第 `002` 轮读取固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `ContextEditEntry`、`appendContextEdit`、`buildContextEntries`、`projectContextEntry`、`buildSessionProjection` 与 `test/session-context-edit.test.ts`，以合成夹具核对只编辑模型上下文、最后编辑优先、分支及压缩范围和编辑前用量失效。本轮不修改 `pi/` 检出或依赖基线。
+
+文档到代码审查明确了两个不同的工具视图：模型历史按编辑后的调用和结果配对，恢复诊断按原始落盘意图与结果判断。新增编辑条目在原始状态机中不关闭工具批次，在投影中不形成独立消息或真实 turn。代码到文档审查同步了 schema 元数据、追加接口、空文本与省略的区别、文本块 LF 合并差异、禁止编辑的目标及非文本替换范围。原生规划、写入和重放继续共用可见真实 turn 校验。
+
+新增 4 项公共会话测试、3 项 JVM 导入测试、1 项公共运行时测试、1 项 CLI 发行包测试及合成夹具。前 8 项通过，覆盖原始字节保护、角色与元数据、空文本、省略与恢复、分支、工具意图穿插、已确认及未知结果、切点选择、编辑后用量与摘要输入、非法记录不发布，以及恢复后实际模型请求。CLI 测试源已编译，发行包测试设计为两次独立进程恢复，因现有基线依赖未缓存而尚未执行。
+
+JDK 21 与 JDK 11 各通过 `:pi-session` 的 71 项和 `:pi-runtime` 的 24 项测试，失败、错误与跳过均为 0。JDK 21 下 CLI 测试源编译通过。核验 237 条本地 Markdown 链接（含 155 个标题锚点）、10 个改动的 Kotlin 文件格式与新增 JSONL 夹具。实际验证命令：
+
+```powershell
+.\gradlew.bat --offline :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:compileTestKotlin "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline --rerun-tasks :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=G:\App\JDK\11"
+.\gradlew.bat --offline :pi-session:jvmTest :pi-cli:test --tests pi.cli.SessionImportTest "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=G:\App\JDK\21"
+```
+
+后两项验收仍受 `org.slf4j:slf4j-nop:2.0.17` 缓存缺失阻塞，未计为通过。已请求仅为补齐现有基线依赖进行一次联网解析的授权；收到前保持 `--offline`，不移除或替换该依赖。阶段 2 的真实端点验收仍需可用端点、模型和凭据。
 
 ### 2026-12-05 重复压缩验收
 

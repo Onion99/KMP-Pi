@@ -122,6 +122,28 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                 var systemPrompt = parent?.systemPrompt
                 val timestamp = record.timestampMs()
                 val type = record.piString("type")
+                if (type == "context_edit") {
+                    val targetId = record.nonBlankPiString("targetId")
+                    if (mappedIds[targetId]?.leafId != targetId) invalidPiRecord("The context edit target must be a materialized entry.")
+                    val replacement = record["replacement"] ?: invalidPiRecord("Expected 'replacement'.")
+                    val text = if (replacement == JsonNull) "" else {
+                        val body = replacement as? JsonObject ?: invalidPiRecord("Expected a replacement object or null.")
+                        body.textContent()
+                    }
+                    select(parentId)
+                    commit(SessionRecord.Entry(
+                        seq = state.position.seq + 1,
+                        id = id,
+                        parentId = state.position.leafId,
+                        timestampMs = timestamp,
+                        kind = Kind.CONTEXT_EDIT,
+                        payload = Message.User(text),
+                        contextEdit = ContextEditMetadata(targetId, omit = replacement == JsonNull),
+                    ))
+                    lastLeaf = id
+                    mappedIds[id] = ImportedEntry(id, systemPrompt, sourceParentId)
+                    return@checked
+                }
                 if (type == "custom_message") {
                     select(parentId)
                     commit(SessionRecord.Entry(

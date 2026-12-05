@@ -30,6 +30,7 @@ sealed interface SessionRecord {
         val compaction: CompactionMetadata? = null,
         val branchSummary: BranchSummaryMetadata? = null,
         val customMessage: CustomMessageMetadata? = null,
+        val contextEdit: ContextEditMetadata? = null,
     ) : SessionRecord
 
     @Serializable
@@ -58,6 +59,9 @@ sealed interface SessionRecord {
 
         @SerialName("custom_message")
         CUSTOM_MESSAGE,
+
+        @SerialName("context_edit")
+        CONTEXT_EDIT,
     }
 
     companion object {
@@ -70,6 +74,10 @@ data class BranchSummaryMetadata(val fromId: String)
 
 @Serializable
 data class CustomMessageMetadata(val customType: String, val display: Boolean, val details: JsonElement? = null)
+
+/** The user payload carries replacement text; [omit] distinguishes omission from empty text. */
+@Serializable
+data class ContextEditMetadata(val targetId: String, val omit: Boolean = false)
 
 @Serializable
 data class CompactionMetadata(

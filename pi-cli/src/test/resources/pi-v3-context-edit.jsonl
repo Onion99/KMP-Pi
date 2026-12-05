@@ -1,0 +1,11 @@
+{"type":"session","version":3,"id":"context-edit-fixture","timestamp":"2026-12-05T01:00:00.000Z","cwd":"/original"}
+{"type":"message","id":"system","parentId":null,"timestamp":"2026-12-05T01:00:01.000Z","message":{"role":"system","content":"Parent instructions."}}
+{"type":"message","id":"question","parentId":"system","timestamp":"2026-12-05T01:00:02.000Z","message":{"role":"user","content":"Original question"}}
+{"type":"message","id":"intent","parentId":"question","timestamp":"2026-12-05T01:00:03.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"pending-call","name":"write","arguments":{"path":"should-not-write.txt","content":"never"}}],"stopReason":"toolUse"}}
+{"type":"context_edit","id":"hide-intent","parentId":"intent","timestamp":"2026-12-05T01:00:04.000Z","targetId":"intent","replacement":null}
+{"type":"custom_message","id":"custom","parentId":"hide-intent","timestamp":"2026-12-05T01:00:05.000Z","customType":"extension-metadata","display":false,"content":"Original hidden context","details":{"private":"Do not send"}}
+{"type":"context_edit","id":"edit-custom","parentId":"custom","timestamp":"2026-12-05T01:00:06.000Z","targetId":"custom","replacement":{"content":[{"type":"text","text":"Edited hidden context."},{"type":"text","text":"字🙂"}]}}
+{"type":"compaction","id":"compact","parentId":"edit-custom","timestamp":"2026-12-05T01:00:07.000Z","summary":"Current summary.","firstKeptEntryId":"question","tokensBefore":100,"systemMessage":{"role":"system","content":"Current instructions."}}
+{"type":"context_edit","id":"edit-question","parentId":"compact","timestamp":"2026-12-05T01:00:08.000Z","targetId":"question","replacement":{"content":"Edited question."}}
+{"type":"context_edit","id":"sibling","parentId":"custom","timestamp":"2026-12-05T01:00:09.000Z","targetId":"question","replacement":{"content":"Other branch question."}}
+{"type":"label","id":"selected","parentId":"edit-question","timestamp":"2026-12-05T01:00:10.000Z","targetId":"question","label":"Selected"}

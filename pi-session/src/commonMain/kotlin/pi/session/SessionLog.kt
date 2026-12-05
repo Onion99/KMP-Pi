@@ -73,6 +73,18 @@ class SessionLog private constructor(
         message: Message.System,
     ): SessionPosition = appendEntry(expected, id, timestampMs, Kind.SYSTEM_CHECKPOINT, message)
 
+    /** Changes only an ancestor's model-visible text. Null omits it; raw history is retained. */
+    suspend fun appendContextEdit(
+        expected: SessionPosition,
+        id: String,
+        timestampMs: Long,
+        targetId: String,
+        replacement: String?,
+    ): SessionPosition = appendEntry(
+        expected, id, timestampMs, Kind.CONTEXT_EDIT, Message.User(replacement.orEmpty()),
+        contextEdit = ContextEditMetadata(targetId, omit = replacement == null),
+    )
+
     /** Commits the assistant reply and all its accepted calls before the host invokes any tools in the batch. */
     suspend fun appendToolIntent(
         expected: SessionPosition,
@@ -117,6 +129,7 @@ class SessionLog private constructor(
         payload: Message,
         intentId: String? = null,
         compaction: CompactionMetadata? = null,
+        contextEdit: ContextEditMetadata? = null,
     ): SessionPosition =
         write(expected) {
             SessionRecord.Entry(
@@ -128,6 +141,7 @@ class SessionLog private constructor(
                 payload = payload.immutableCopy(),
                 intentId = intentId,
                 compaction = compaction,
+                contextEdit = contextEdit,
             )
         }
 

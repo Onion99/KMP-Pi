@@ -40,6 +40,33 @@ import pi.session.UnconfirmedToolCall
 
 class AgentSessionTest {
     @Test
+    fun restoredSessionUsesEditedContextAndPreservesRawRecoveryDiagnostics() = runTest {
+        val storage = MemoryStorage()
+        val original = SessionLog.create(storage, "session", "workspace", 1)
+        original.append(original.snapshot().position, "user", 2, Message.User("Original input"))
+        val pending = call("pending")
+        original.appendToolIntent(original.snapshot().position, "intent", 3, Message.Assistant(listOf(pending), StopReason.ToolUse))
+        original.appendContextEdit(original.snapshot().position, "omit", 4, "intent", null)
+        original.appendContextEdit(original.snapshot().position, "replace", 5, "user", "Edited input")
+        val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        val requests = mutableListOf<ModelRequest>()
+        val provider = ModelProvider { request ->
+            requests.add(request)
+            flowOf(answer("Continued"))
+        }
+        val tool = recordTool { error("Historical calls must not execute") }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        assertEquals(listOf(Message.User("Edited input")), session.agentState().messages)
+        assertEquals(listOf(UnconfirmedToolCall("intent", pending)), session.project().unconfirmedToolCalls)
+        assertEquals(RunStopReason.Completed, session.prompt("Next").accepted().awaitResult().reason)
+        assertEquals(listOf(Message.User("Edited input"), Message.User("Next")), requests.single().messages)
+        assertEquals(Message.User("Original input"), session.snapshot().entries.first().payload)
+        val restored = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        assertEquals(session.project(), restored.project())
+        assertEquals(listOf(UnconfirmedToolCall("intent", pending)), restored.project().unconfirmedToolCalls)
+    }
+
+    @Test
     fun plansWithTheCurrentRegistryAndOnlyUsageFromTheCurrentAttachment() = runTest {
         val log = SessionLog.create(MemoryStorage(), "session", "workspace", 1)
         val oldPrompt = log.append(log.snapshot().position, "old-user", 2, Message.User("Old prompt"))

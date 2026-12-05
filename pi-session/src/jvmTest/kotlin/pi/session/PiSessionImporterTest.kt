@@ -22,6 +22,90 @@ import pi.session.SessionRecord.Kind
 
 class PiSessionImporterTest {
     @Test
+    fun importsTextEditsWithBranchScopeToolMetadataAndCompactionSelection() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header, user(),
+                message("intent", "question", toolCall),
+                contextEdit("omit-intent", "intent", "intent", "null"),
+                message("result", "omit-intent", toolResult.replace("\"content\":[]", "\"content\":[{\"type\":\"text\",\"text\":\"Raw result\"}]")
+                    .dropLast(1) + ",\"durationMs\":17}"),
+                contextEdit("short", "result", "result", """{"content":"Short result"}"""),
+                contextEdit("question-edit", "short", "question", """{"content":[{"type":"text","text":"Edited"},{"type":"text","text":"字🙂"}]}"""),
+                customMessage("custom", "question-edit", "\"Hidden\""),
+                contextEdit("custom-edit", "custom", "custom", """{"content":"Edited custom"}"""),
+                compaction("compact", "custom-edit", "question"),
+                contextEdit("post", "compact", "question", """{"content":"After compaction"}"""),
+                contextEdit("sibling", "result", "question", """{"content":"Sibling"}"""),
+                record("label", "selected", "post"),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            assertEquals(listOf(summary(), Message.User("After compaction"), Message.User("Edited custom")), log.project().messages)
+            assertTrue(log.project().unconfirmedToolCalls.isEmpty())
+            val snapshot = log.snapshot()
+            assertEquals(17L, assertIs<Message.ToolResult>(snapshot.entries.single { it.id == "result" }.payload).durationMs)
+            val selected = log.setLeaf(snapshot.position, "question-edit")
+            assertEquals(listOf(Message.User("Edited\n字🙂")), log.project().messages)
+            log.setLeaf(selected, "sibling")
+            assertEquals(listOf(Message.User("Sibling")), log.project().messages)
+            log.setLeaf(log.snapshot().position, "result")
+            assertEquals(listOf(Message.User("A question")), log.project().messages)
+            log.setLeaf(log.snapshot().position, "intent")
+            assertEquals(listOf("call"), log.project().unconfirmedToolCalls.map { it.call.id })
+            assertEquals(original, Files.readString(source))
+        }
+    }
+
+    @Test
+    fun postCompactionEditCannotRestoreAnOmittedTarget() = runBlocking {
+        withImportPaths { source, target ->
+            Files.writeString(source, listOf(
+                header, user(),
+                contextEdit("before", "question", "question", """{"content":"Discarded edit"}"""),
+                message("answer", "before", """{"role":"assistant","content":[{"type":"text","text":"Raw answer"}],"stopReason":"stop"}"""),
+                compaction("first", "answer", "answer"),
+                contextEdit("after", "first", "question", """{"content":"No visible target"}"""),
+            ).joinToString("\n"))
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            assertEquals(listOf(summary(), Message.Assistant(listOf(pi.ai.ContentBlock.Text("Raw answer")), pi.ai.StopReason.Stop)), log.project().messages)
+            val state = log.snapshot()
+            assertEquals(Message.User("A question"), state.entries.single { it.id == "question" }.payload)
+            log.setLeaf(state.position, "before")
+            assertEquals(listOf(Message.User("Discarded edit")), log.project().messages)
+        }
+    }
+
+    @Test
+    fun rejectsInvalidEditTargetsAndNonTextReplacementsWithoutPublishing() = runBlocking {
+        withImportPaths { source, target ->
+            val valid = contextEdit("edit", "intent", "question", """{"content":"Replacement"}""")
+            val cases = listOf(
+                valid.replace(",\"replacement\":{\"content\":\"Replacement\"}", ""),
+                valid.replace("{\"content\":\"Replacement\"}", "17"),
+                valid.replace("{\"content\":\"Replacement\"}", "{}"),
+                valid.replace("\"content\":\"Replacement\"", "\"content\":null"),
+                valid.replace("\"content\":\"Replacement\"", "\"content\":[{\"type\":\"image\",\"data\":\"x\"}]"),
+                valid.replace("\"targetId\":\"question\"", "\"targetId\":\"missing\""),
+                valid.replace("\"targetId\":\"question\"", "\"targetId\":\"metadata\""),
+                valid.replace("\"parentId\":\"intent\"", "\"parentId\":null"),
+            )
+            for (invalid in cases) {
+                val original = listOf(header, user(), record("custom", "metadata", "question"), message("intent", "metadata", toolCall), invalid).joinToString("\n")
+                Files.writeString(source, original)
+                val failure = assertFailsWith<PiSessionImportException> { importPiSessionV3(source, target, "workspace") }
+                assertEquals(5, failure.line)
+                assertEquals(source, failure.source)
+                assertFalse(Files.exists(target))
+                assertEquals(original, Files.readString(source))
+            }
+            assertOnlySourceExists(source)
+        }
+    }
+
+    @Test
     fun importsNestedCompactionsWithoutReplayingRetainedSummariesOrLosingToolResults() = runBlocking {
         withImportPaths { source, target ->
             val original = listOf(
@@ -565,6 +649,9 @@ class PiSessionImporterTest {
 
     private fun user(id: String = "question", text: String = "A question") =
         message(id, null, """{"role":"user","content":"$text"}""")
+
+    private fun contextEdit(id: String, parent: String, target: String, replacement: String): String =
+        record("context_edit", id, parent).dropLast(1) + ",\"targetId\":\"$target\",\"replacement\":$replacement}"
 
     private fun message(id: String, parent: String?, body: String): String =
         record("message", id, parent).dropLast(1) + ",\"message\":$body}"
