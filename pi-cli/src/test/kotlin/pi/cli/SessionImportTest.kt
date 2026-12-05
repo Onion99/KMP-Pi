@@ -12,6 +12,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import pi.ai.ContentBlock
 import pi.ai.Message
+import pi.ai.ModelId
 import pi.ai.ToolFailure
 import pi.ai.Usage
 import pi.session.CompactionSource
@@ -330,12 +331,14 @@ class SessionImportTest {
         assertEquals(realWorkspace.toString(), snapshot.header.workspaceId)
         assertEquals(Instant.parse("2026-01-02T03:04:05.123Z").toEpochMilli(), snapshot.header.createdAtMs)
         assertEquals(
-            listOf("abc00002", "abc00003", "abc00004", "abc00005", "abc00006", "abc00008", "abc00009", "abc0000a"),
+            listOf("abc00001", "abc00002", "abc00003", "abc00004", "abc00005", "abc00006", "abc00008", "abc00009", "abc0000a"),
             snapshot.entries.map { it.id },
         )
-        assertEquals(listOf("abc00002", "abc00003", "abc00004", "abc00008", "abc00009"), snapshot.activeBranch.map { it.id })
-        val intent = snapshot.activeBranch[2]
-        val result = snapshot.activeBranch[3]
+        assertEquals(listOf("abc00001", "abc00002", "abc00003", "abc00004", "abc00008", "abc00009"), snapshot.activeBranch.map { it.id })
+        assertEquals(Kind.MODEL_CHANGE, snapshot.activeBranch.first().kind)
+        assertEquals(ModelId("openai", "previous-model"), snapshot.activeBranch.first().modelChange)
+        val intent = snapshot.activeBranch[3]
+        val result = snapshot.activeBranch[4]
         assertEquals(Kind.TOOL_INTENT, intent.kind)
         assertEquals(Kind.TOOL_RESULT, result.kind)
         assertEquals(intent.id, result.intentId)
@@ -381,13 +384,13 @@ class SessionImportTest {
     }
 
     @Test
-    fun reportsTheOriginalFileAndLineForAnUnsupportedContextEntry() = withTempDirectory { workspace ->
+    fun reportsTheOriginalFileAndLineForAnUnsupportedContextReplacement() = withTempDirectory { workspace ->
         val source = workspace.resolve("unsupported.jsonl")
         val target = workspace.resolve("unpublished.jsonl")
         val original = """
             {"type":"session","version":3,"id":"pi-fixture","timestamp":"2026-01-02T03:04:05Z","cwd":"/original"}
             {"type":"message","id":"user","parentId":null,"timestamp":"2026-01-02T03:04:06Z","message":{"role":"user","content":"Original question","timestamp":1767323046000}}
-            {"type":"context_edit","id":"edited","parentId":"user","timestamp":"2026-01-02T03:04:07Z","targetId":"user","replacement":null}
+            {"type":"context_edit","id":"edited","parentId":"user","timestamp":"2026-01-02T03:04:07Z","targetId":"user","replacement":{"content":[{"type":"image","data":"unsupported"}]}}
         """.trimIndent()
         Files.writeString(source, original)
         val failed = runCliProcess(
@@ -396,7 +399,7 @@ class SessionImportTest {
         assertEquals(2, failed.code)
         assertEquals("", failed.stdout)
         assertTrue(failed.stderr.contains("unsupported.jsonl' at line 3."), failed.stderr)
-        assertTrue(failed.stderr.contains("context_edit"), failed.stderr)
+        assertTrue(failed.stderr.contains("Unsupported Pi text content block \"image\""), failed.stderr)
         assertEquals(original, Files.readString(source))
         assertFalse(Files.exists(target))
 

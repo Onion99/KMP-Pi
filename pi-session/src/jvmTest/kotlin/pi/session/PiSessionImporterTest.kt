@@ -22,6 +22,98 @@ import pi.session.SessionRecord.Kind
 
 class PiSessionImporterTest {
     @Test
+    fun importsModelChangesAsBranchEntriesWithoutClosingToolsOrLosingSystemState() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header,
+                modelChange("first", null, "fixture", "first-model"),
+                message("system", "first", """{"role":"system","content":"Current instructions"}"""),
+                message("question", "system", """{"role":"user","content":"A question"}"""),
+                message("intent", "question", toolCall),
+                modelChange("next", "intent", "other", "next-字🙂"),
+                message("result", "next", toolResult),
+                modelChange("sibling", "question", "fixture", "sibling-model"),
+                record("label", "selected", "result"),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val snapshot = log.snapshot()
+            val entries = snapshot.entries.associateBy { it.id }
+            assertEquals(listOf("first", "next", "sibling"), snapshot.entries.filter { it.kind == Kind.MODEL_CHANGE }.map { it.id })
+            assertEquals(ModelId("other", "next-字🙂"), log.project().lastModelChange)
+            assertEquals(
+                listOf(Message.System("Current instructions"), Message.User("A question"),
+                    entries.getValue("intent").payload, entries.getValue("result").payload),
+                log.project().messages,
+            )
+            assertTrue(log.project().unconfirmedToolCalls.isEmpty())
+            assertEquals("next", entries.getValue("result").parentId)
+            assertEquals("intent", entries.getValue("result").intentId)
+            log.setLeaf(snapshot.position, "sibling")
+            assertEquals(ModelId("fixture", "sibling-model"), log.project().lastModelChange)
+            assertEquals(listOf(Message.System("Current instructions"), Message.User("A question")), log.project().messages)
+            log.setLeaf(log.snapshot().position, "result")
+            assertEquals(ModelId("other", "next-字🙂"), log.project().lastModelChange)
+            assertEquals(original, Files.readString(source))
+        }
+    }
+
+    @Test
+    fun compactionMayKeepAModelChangeAndRetainsSelectionBeforeASelfReferentialCut() = runBlocking {
+        withImportPaths { source, target ->
+            Files.writeString(source, listOf(
+                header, user(), message("intent", "question", toolCall),
+                modelChange("model", "intent", "fixture", "selected-model"),
+                message("result", "model", toolResult),
+                compaction("cut-at-model", "result", "model"),
+                compaction("self-cut", "cut-at-model", "self-cut"),
+            ).joinToString("\n"))
+            importPiSessionV3(source, target, "workspace")
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            assertEquals(ModelId("fixture", "selected-model"), log.project().lastModelChange)
+            assertEquals(listOf(summary()), log.project().messages)
+            assertTrue(log.project().unconfirmedToolCalls.isEmpty())
+            log.setLeaf(log.snapshot().position, "cut-at-model")
+            assertEquals("model", log.snapshot().activeBranch.last().compaction?.firstKeptEntryId)
+            assertEquals(listOf(summary()), log.project().messages)
+            assertEquals(ModelId("fixture", "selected-model"), log.project().lastModelChange)
+            assertEquals(summary().estimateTokens(), log.planContext(ContextBudget(1000, 0, 0)).estimate.contextTokens)
+            log.setLeaf(log.snapshot().position, "question")
+            assertNull(log.project().lastModelChange)
+        }
+    }
+
+    @Test
+    fun invalidModelFieldsAndEditsOfModelEntriesFailAtTheirSourceLineWithoutPublishing() = runBlocking {
+        withImportPaths { source, target ->
+            val valid = modelChange("model", "question", "fixture", "selected")
+            val cases = listOf(
+                valid.replace(",\"provider\":\"fixture\"", ""),
+                valid.replace("\"provider\":\"fixture\"", "\"provider\":null"),
+                valid.replace("\"provider\":\"fixture\"", "\"provider\":42"),
+                valid.replace("\"fixture\"", "\" \""),
+                valid.replace(",\"modelId\":\"selected\"", ""),
+                valid.replace("\"modelId\":\"selected\"", "\"modelId\":null"),
+                valid.replace("\"modelId\":\"selected\"", "\"modelId\":[]"),
+                valid.replace("\"selected\"", "\"\""),
+            ).map { listOf(header, user(), "", it) } + listOf(listOf(
+                header, user(), valid, contextEdit("edit", "model", "model", """{"content":"Invalid"}"""),
+            ))
+            for (lines in cases) {
+                val original = lines.joinToString("\n")
+                Files.writeString(source, original)
+                val failure = assertFailsWith<PiSessionImportException> { importPiSessionV3(source, target, "workspace") }
+                assertEquals(4, failure.line)
+                assertEquals(source, failure.source)
+                assertEquals(original, Files.readString(source))
+                assertFalse(Files.exists(target))
+                assertOnlySourceExists(source)
+            }
+        }
+    }
+
+    @Test
     fun importsTextEditsWithBranchScopeToolMetadataAndCompactionSelection() = runBlocking {
         withImportPaths { source, target ->
             val original = listOf(
@@ -652,6 +744,9 @@ class PiSessionImporterTest {
 
     private fun contextEdit(id: String, parent: String, target: String, replacement: String): String =
         record("context_edit", id, parent).dropLast(1) + ",\"targetId\":\"$target\",\"replacement\":$replacement}"
+
+    private fun modelChange(id: String, parent: String?, provider: String, model: String): String =
+        record("model_change", id, parent).dropLast(1) + ",\"provider\":\"$provider\",\"modelId\":\"$model\"}"
 
     private fun message(id: String, parent: String?, body: String): String =
         record("message", id, parent).dropLast(1) + ",\"message\":$body}"

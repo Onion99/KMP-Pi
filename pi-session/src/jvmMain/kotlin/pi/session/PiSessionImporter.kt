@@ -23,6 +23,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import pi.ai.ContentBlock
 import pi.ai.Message
+import pi.ai.ModelId
 import pi.ai.StopReason
 import pi.ai.hasValidJsonLiterals
 import pi.session.SessionLogException.Code
@@ -122,6 +123,21 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
                 var systemPrompt = parent?.systemPrompt
                 val timestamp = record.timestampMs()
                 val type = record.piString("type")
+                if (type == "model_change") {
+                    select(parentId)
+                    commit(SessionRecord.Entry(
+                        seq = state.position.seq + 1,
+                        id = id,
+                        parentId = state.position.leafId,
+                        timestampMs = timestamp,
+                        kind = Kind.MODEL_CHANGE,
+                        payload = Message.User(""),
+                        modelChange = ModelId(record.nonBlankPiString("provider"), record.nonBlankPiString("modelId")),
+                    ))
+                    lastLeaf = id
+                    mappedIds[id] = ImportedEntry(id, systemPrompt, sourceParentId)
+                    return@checked
+                }
                 if (type == "context_edit") {
                     val targetId = record.nonBlankPiString("targetId")
                     if (mappedIds[targetId]?.leafId != targetId) invalidPiRecord("The context edit target must be a materialized entry.")
@@ -272,8 +288,8 @@ private class PiV3Reader(private val source: Path, private val lines: SessionLin
     private data class ImportedEntry(val leafId: String?, val systemPrompt: PiSystemPrompt?, val parentId: String?)
 
     private companion object {
-        // Model, thinking level, and tools for the next request are chosen by the host.
-        val metadataTypes = setOf("label", "session_info", "custom", "usage", "model_change", "thinking_level_change")
+        // Thinking level and tool declarations are not materialized; next-request configuration stays host-owned.
+        val metadataTypes = setOf("label", "session_info", "custom", "usage", "thinking_level_change")
     }
 }
 

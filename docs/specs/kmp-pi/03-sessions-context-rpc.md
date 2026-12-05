@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共与 JVM 回归，CLI 发行包验收仍受基线依赖缓存缺失阻塞。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -31,7 +31,7 @@
 | `tool_intent` | `SessionLog.appendToolIntent(expected, id, timestampMs, assistant)` 以 `Message.Assistant` 为 `payload`，一次写入完整回复和调用批次。支持 `Stop` 和 `ToolUse`，要求至少一个调用，每个调用有非空白名称及批次内唯一的非空白 ID。 |
 | `tool_result` | `SessionLog.appendToolResult(expected, id, timestampMs, intentId, result)` 以 `Message.ToolResult` 为 `payload`，`intentId` 指向当前分支上的意图条目。用 `toolCallId` 与工具名称匹配尚未提交结果的调用，保存原始内容、错误、详情和可选耗时。 |
 
-系统消息与 system checkpoint 可穿插在工具批次中。下一个用户、assistant 消息、分支摘要或自定义消息结束当前批次。每个调用在同一分支的批次内接纳一个结果，`setLeaf` 从所选路径恢复待确认调用。同一调用 ID 可在不同意图中复用。写入或恢复会校验这些关联，普通 `message` 的工具结果用于早期消息批次。
+系统消息、system checkpoint 与模型变更记录可穿插在工具批次中。下一个用户、assistant 消息、分支摘要或自定义消息结束当前批次。每个调用在同一分支的批次内接纳一个结果，`setLeaf` 从所选路径恢复待确认调用。同一调用 ID 可在不同意图中复用。写入或恢复会校验这些关联，普通 `message` 的工具结果用于早期消息批次。
 
 `AgentSession` 在工具批次开始前同步意图，在后续工具或模型请求开始前同步已产生的结果。恢复投影读取已提交的结果和未确认调用，后续工具执行由新模型回复中的调用触发。 [会话运行时](#会话运行时)
 
@@ -85,13 +85,23 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 - checkpoint 不结束工具批次，恢复父链时仍可为原意图追加结果。上下文规划只计入实际投影的 system 文本，checkpoint 前的 provider 用量不再用于新前缀。原生压缩前后均保留当前 checkpoint，未确认调用仍由完整活跃分支推导。
 - checkpoint 复用日志的位置校验、同步提交和取消边界：提交前取消不写入；进入写入区后完成提交并发布状态。完整坏记录保留有效前缀和文件字节，半写尾行可截尾恢复。
 
+### 模型变更记录
+
+Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存显式模型选择。`SessionLog.appendModelChange(expected, id, timestampMs, model)` 复用日志的位置校验、同步提交和取消边界。`provider` 和模型 `id` 必须非空白。为满足 schema 1 的必填消息结构，`payload` 须为 `Message.User("")`，且不得携带意图、摘要、编辑或其他种类的元数据。较早严格读端遇到新 kind 或字段返回 `Corrupt` 与有效前缀，保留原文件。
+
+- `SessionProjection.lastModelChange: ModelId?` 从完整活跃父链读取最后一条显式选择；没有记录时返回 null。它不受压缩保留范围、system 快照或上下文文本编辑影响。选择旧分支恢复该分支的选择，新根不继承其他根或兄弟分支的模型。摘要生成使用的模型不改变该字段。
+- 元数据与空 payload 不产生模型消息、用户 turn、token 或后续摘要输入。记录不结束工具批次，原生 `tool_result` 与旧 `message` 结果均可在其后确认原调用；重新打开及 `setLeaf` 同样保持关联。它不能作为上下文编辑目标或原生用户 turn 切点；Pi 压缩可以直接保留该记录，切点前的孤立工具结果仍被过滤。
+- 最近模型变更之前的 provider 用量失效，重复选择相同 ID 也保守回退估算；只有同时晚于该记录、压缩、system 边界及编辑的回复用量可以复用。宿主提供的 `usageAfter` 仍须保证实际请求配置一致。
+- JVM 导入将源 `provider`、`modelId` 映射为 `ModelId`，保留源 ID、父链和时间，并沿父链继承 system 状态。字段缺失、空白或非字符串报告物理源行号，不发布目标且保留原文件。原先把该类型映射到祖先的导入结果仍可读取，重新导入源文件才会获得新记录。
+- 当前字段只表示最后一次显式选择，不从 assistant 推断实际响应模型。固定上游的 `buildSessionContext().model` 还可被后续 assistant 的模型来源覆盖，两者含义不同。`AgentSession.attach`、CLI `--model` 和 RPC `get_state.model` 仍使用宿主配置的 provider 与模型；导入元数据不会切换端点或凭据。运行时及 RPC 模型切换另设后续切片。
+
 ### Pi JSONL v3 导入
 
 `pi.session.importPiSessionV3(source: Path, target: Path, workspaceId: String)` 位于 `:pi-session` 的 `jvmMain`。CLI 通过独立的 `--import-session <源文件> --new-session <目标文件> [--cwd <目录>]` 调用。两个路径均接受绝对路径或相对于规范 `--cwd` 的路径。源路径的末段必须是常规文件。目标目录须已存在并支持硬链接。CLI 使用 `--cwd` 的真实路径绑定新日志，并在成功时将目标路径写入 stdout。导入在本地完成。之后可用 `--session` 或 RPC `switch_session` 继续。 [JVM CLI 持久会话](#jvm-cli-持久会话) · [RPC 切换会话](#rpc-切换会话)
 
 - 首行须为 `type=session`、`version=3` 的 Pi 会话头。新日志保留会话 ID 和创建时间，以宿主提供的 `workspaceId` 绑定迁移后的工作区。正文以 UTF-8 读取，接受 LF、CRLF、空白行及缺少结尾 LF 的完整末行。会话头与条目的 ISO 8601 时间转换为 Unix 毫秒。源 `cwd` 和分叉来源保存在原文件中。
 - 支持 system、user、assistant 和 toolResult 的文本记录。用户和 system 的文本块按 LF 连接。system 正文沿父链以空行累积，`sections` 按名称替换，`null` 删除，空字符串保留名称但不渲染。替换保持原有段落顺序，删除后重新加入的名称排到末尾；全部正文在段落之前渲染，非空片段间用空行。每次有效更新将完整文本写为 `system_checkpoint`，支持没有前导 system 的晚到补丁和清空全部段落。空正文且无段落变化的工具声明仍映射到最近已导入祖先。保留 assistant 文本、可读思考、工具参数与 token 用量，以及工具结果的文本、详情和错误标记。宿主选择下一次请求的模型、推理配置和工具。
-- 条目 ID 必须唯一，父节点须在文件中先出现。消息沿原父链写入，`set_leaf` 恢复分支和多个根。`label`、`session_info`、`custom`、`usage`、`model_change`、`thinking_level_change` 及空的工具声明 system 消息映射到最近的已导入祖先。按上游重开规则，以源文件最后一条树记录对应的路径确定目标活跃分支。源文件中的工具声明只用于原记录，导入时不会授予工作区工具权限。
+- 条目 ID 必须唯一，父节点须在文件中先出现。消息及 `model_change` 沿原父链写入，`set_leaf` 恢复分支和多个根。`label`、`session_info`、`custom`、`usage`、`thinking_level_change` 及空的工具声明 system 消息映射到最近的已导入祖先。按上游重开规则，以源文件最后一条树记录对应的路径确定目标活跃分支。源文件中的工具声明只用于原记录，导入时不会授予工作区工具权限。
 - 含调用的 `stop` 和 `toolUse` 回复写为 `tool_intent`，对应 `tool_result` 以活跃分支的意图 ID、调用 ID 和名称关联。每个调用在该分支接纳一个结果。缺少结果时由标准恢复投影报告 `OUTCOME_UNKNOWN`。导入和挂接只读取历史，工具调用随新模型回复产生。
 - 工具结果的可选 `durationMs` 保留为非负 64 位整毫秒数，保留 `0` 与缺省的区别。负数、小数、字符串、null 或超出范围的值报告源文件与行号，目标文件不发布。该元数据保存在日志中，模型请求仍只发送调用 ID 与结果正文。
 - `compaction` 保存非空白 `summary`、必填的非负整数 `tokensBefore`，并标注 `source=pi_v3`。源格式没有可靠的摘要模型字段，导入不使用最后一次对话模型或宿主模型填补 `summaryModel`。源摘要的用量、扩展详情与 `fromHook` 保留在原日志中，不用作对话请求用量。
@@ -105,7 +115,7 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 
 ### 后续日志切片
 
-后续 entry kind 包括模型切换和运行终止。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归，CLI 发行包与全量构建仍需补齐现有基线依赖缓存。非文本编辑另行定义支持范围。 [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
+模型变更记录已纳入公共日志与 JVM 导入，后续推进运行时及 RPC 模型切换和运行终止记录。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归，CLI 发行包与全量构建仍需补齐现有基线依赖缓存。非文本编辑另行定义支持范围。 [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
 
 ## 会话运行时
 
@@ -148,7 +158,7 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 
 - `inputLimit` 为模型窗口减去输出预留，`contextTokens` 严格大于该值时报告超限。模型窗口为正，输出预留可在 0 至模型窗口之间，`keepRecentTokens` 为非负值。
 - 优先采用同一模型、工具及稳定投影前缀下最近一条有效 assistant 回复的用量，包括工具意图中的回复。正数 `totalTokens` 优先，缺省或非正时采用输入、输出及独立记录的缓存读写分量之和。输入和输出均已计量且各分量非负、总和为正时，该分量计数可用。计数不可用时继续向前查找。`providerTokens` 报告涵盖该前缀、工具定义和回复的计数，`contextTokens` 还包括投影尾部的估算。
-- Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接时的日志位置为界采用本次挂接产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。压缩、system checkpoint 和上下文编辑改变请求前缀，只有同时晚于最近摘要、system 边界及编辑条目的回复用量可用于新前缀的估算。缺省时按当前配置估算整个模型历史。
+- Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接时的日志位置为界采用本次挂接产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。压缩、system checkpoint 和上下文编辑改变请求前缀，模型变更记录使此前请求的配置失效；只有同时晚于最近摘要、system 边界、编辑及模型变更的回复用量可用于估算。缺省时按当前配置估算整个模型历史。
 - 保守估算按 ASCII 每三字符向上取整，非 ASCII 按 UTF-8 字节宽度留量，UTF-16 代理对的两个代码单元各自留量。计算消息和工具封装、文本与思考、工具调用 ID、名称、参数和结果正文，以及工具定义的名称、描述和紧凑参数 schema。`toolSchemaTokens` 单独报告当前 schema 的估算，provider 用量已覆盖同一套 schema 时计入一次。工具结果的详情和执行耗时留在日志和事件中。
 - `ContextCompactor` 复用活跃分支投影，超限且至少有两个用户 turn 时提供切点。一个 turn 从普通用户消息开始，覆盖下一条普通用户消息前的助手回复、工具批次和注入上下文；各类摘要与自定义消息都不计作新的用户 turn。原生写入与重放按同一可见投影校验 turn。始终保留最新 turn，并在扣除 system 消息及工具定义后的输入额度内，按 `keepRecentTokens` 向前保留其他完整 turn，至少留一个旧 turn 可供摘要。最新 turn 自身超限时仍完整保留。
 - 原生规划的 `firstKeptEntryId` 指向活跃分支上首条保留的用户消息。`messagesToSummarize` 包含当前模型历史在切点前的用户、助手和工具消息，已有摘要随早期内容进入下次摘要请求。切点前的 system 消息按投影顺序移入 `retainedMessages` 的开头。`OUTCOME_UNKNOWN` 等合成反馈随对应调用。计划可直接读取现有 schema 1 日志，选取过程只读。
@@ -229,6 +239,27 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
 ## 验收
+
+### 2026-12-05 模型变更记录验收
+
+运行 `20261205-192759-codex` 第 `004` 轮通过 `git -C pi show` 读取固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `session-format.md`、`session-manager.ts` 的 `ModelChangeEntry`、`appendModelChange` 和模型投影，以及 `test/session-manager/build-context.test.ts`。保留上游显式选择的字段与父链，明确 KMP 的 `lastModelChange` 与上游可被 assistant 来源覆盖的 `model` 的区别；实际请求配置继续由宿主负责，没有修改 `pi/` 或依赖基线。
+
+文档到代码审查发现导入器忽略 `model_change`，无法保存选择来源及其分支位置。本轮增加公共追加接口、schema 元数据和完整父链投影，并让工具状态机与消息投影跳过该记录，让规划忽略旧用量。代码到文档审查明确空 user payload 仅为 schema 占位、压缩与编辑不能清除选择，以及此切片尚不提供运行时或 RPC 模型切换。另修复一项过期 CLI 断言：已支持的 null 上下文省略不再用作“不支持”输入，改为验证图像替换的拒绝及源行号。
+
+新增 5 项公共会话、3 项 JVM 导入及 1 项公共运行时回归。覆盖分支及新根、原生与 Pi 压缩、以模型记录为切点、自引用省略、文本编辑、意图和旧日志工具结果、用量失效及重新计量、非 turn 切点、坏记录和半写尾行保护、提交前及同步期间取消、非法导入不发布，以及恢复请求继续使用宿主模型。扩充现有 CLI 分支夹具断言，保留模型记录且验证 `--model` 仍决定请求。
+
+Microsoft OpenJDK 21.0.9 强制重跑六个库模块，`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session`、`:pi-runtime` 分别通过 3、22、19、48、82、26 项测试，共 200 项，失败、错误和跳过均为 0。Corretto 11.0.20.1 强制重跑会话与运行时的 108 项测试全部通过。CLI 测试源码编译通过。实际命令：
+
+```powershell
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:compileTestKotlin "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline --rerun-tasks :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=G:\App\JDK\11"
+.\gradlew.bat --offline :pi-cli:test --tests pi.cli.SessionImportTest "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline clean build projects "-Dorg.gradle.java.home=G:\App\JDK\21"
+```
+
+静态核验通过 106 个 Kotlin/Gradle Kotlin DSL 文件的 UTF-8、缩进和结尾换行检查，17 个 Markdown 文件的 272 条本地链接（含 186 个标题锚点）及 7 个 JSONL 夹具检查。七个项目 JVM JAR 的 671 个 class major 均为 55（Java 11），`git diff --check` 无错误。
+
+后两项仍因现有 `org.slf4j:slf4j-nop:2.0.17` 缺少离线缓存，在依赖解析阶段失败，未计为通过。本轮保持离线，既未替换依赖，也未排除发行包测试。CLI 最近几轮的待执行回归、两项调整后的导入断言及全量构建须在补齐该基线缓存后重新验收。阶段 2 真实端点验收仍需端点、模型和所需凭据。
 
 ### 2026-12-05 省略消息的工具批次验收
 
@@ -613,6 +644,7 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 - 重启后恢复相同活跃分支和上下文。验证分支切换、半写尾行、重复 ID、竞争写入及中段损坏。
 - 导入固定上游格式的 Pi v3 树，核对源文件保护、活跃分支、system 段落补丁及 checkpoint 清空、工具结果配对和跨进程回灌。验证自定义消息的展示与模型可见性、JSON 详情、空正文、父链提示和工具批次，不将其计作真实用户 turn。验证分支摘要的来源标记、父链提示、包裹文本、工具批次闭合和真实用户 turn 切点。验证压缩的完整快照与后续段落补丁、元数据及工具批次内切点、自引用、来源未知、再次原生压缩和切点前的恢复诊断。原生切点仅计入当前投影的真实 turn。验证 checkpoint 的分支、压缩及取消边界，变更前的用量须回退估算。无效或暂不支持的记录须报告源路径与行号。
 - 从含执行意图的中断日志恢复，核对工具不会在打开时执行，用户能看到未确认结果。
+- 验证模型变更记录沿父链恢复、不受压缩和编辑影响，不产生消息、turn 或工具批次边界，旧用量回退估算。非法模型字段保留源文件和有效前缀；实际请求模型继续由宿主决定。
 - 按模型窗口、输出预留和有效工具定义计量上下文，验证无用量、分支回退及超限时完整用户 turn 的切点。
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。
 - 在提示接纳前验证自动压缩的摘要提交、失败回退与取消，观察 `RunEnded` 后的唯一 `SessionSettled` 以及该事件对应的队列和持久状态。

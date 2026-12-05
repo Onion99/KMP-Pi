@@ -20,6 +20,7 @@ trigger: always_on
 - 将序列化和协议映射放在接口边界，保持消息、会话存储和 provider 请求的职责清晰。版本化会话结构沿用对应阶段约定。
 - 会话日志以预期序号和活跃 leaf 校验变更，文件同步成功后发布状态。公共层负责解析与分支投影，平台存储在同一文件锁内执行追加和截尾。 [阶段 3 会话日志](specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
 - 完整 system 提示用 `system_checkpoint` 保存，公共投影按活跃父链选取最近快照，保留后续普通 system 追加。checkpoint 不结束工具批次，规划时使此前的用量失效。Pi 具名段落补丁在 JVM 导入边界合并，导入不会授予源记录声明的工具权限。 [System checkpoint](specs/kmp-pi/03-sessions-context-rpc.md#system-checkpoint)
+- 显式模型选择用 `model_change` 的 `modelChange: ModelId` 保存，schema 1 的必填 payload 使用空 user 占位，投影始终跳过该占位。`lastModelChange` 从完整活跃父链读取，不受压缩切点或文本编辑影响，也不从 assistant 回复推断模型来源。记录对工具批次透明，不形成 turn、token 或摘要输入，并使此前的用量失效；实际 provider、凭据和请求模型继续由宿主配置。 [模型变更记录](specs/kmp-pi/03-sessions-context-rpc.md#模型变更记录)
 - CLI 使用规范工作区路径作为会话的 `workspaceId`。恢复时在日志锁内校验工作区，再处理半写尾行。JSONL 会话头使用日志的 ID 与创建时间，恢复诊断与新运行的工具事件分别由宿主和内核生成。 [JVM CLI 持久会话](specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - Pi JSONL 导入在 `:pi-session` 的 JVM 边界处理路径与源记录，复用公共行解码、记录编码和状态校验。原生日志写入与恢复、导入和 HTTP 工具参数共用 `:pi-ai` 的 JSON 字面量校验，覆盖对象、数组和标量详情。拒绝非法裸值后保留原位置和文件字节。导入保留可选的非负整数工具耗时，将源行号保留到错误诊断，通过目标目录内已同步的暂存文件发布新日志。 [Pi JSONL v3 导入](specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 - 压缩元数据按 `CompactionSource` 校验：原生摘要记录实际模型并保留完整用户 turn；Pi v3 摘要保留来源未知、祖先或自引用切点与完整 system 快照。导入的快照在 JVM 边界重置段落状态，公共层按最近边界投影。摘要不计作新的用户 turn，工具结果只随可见调用进入模型历史，未确认调用诊断读取完整分支。 [压缩记录](specs/kmp-pi/03-sessions-context-rpc.md#压缩记录)

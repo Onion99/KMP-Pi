@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-05。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI 的单次 print、JSONL 模式已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、活跃分支投影、公共 `AgentSession`、JVM CLI 持久会话、显式与提示前自动压缩、会话收尾事件、Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 JVM RPC 的提示、输入队列、显式压缩、新建和切换会话、取消与状态查询。上下文文本编辑及省略消息的旧日志工具批次修复已通过会话及运行时回归，CLI 发行包和全量验收仍受基线依赖缓存缺失阻塞。阶段 4–6 为后续设计。 [阶段 3 本轮验收](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-省略消息的工具批次验收)
+> 2026-12-05。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI 的单次 print、JSONL 模式已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、活跃分支投影、公共 `AgentSession`、JVM CLI 持久会话、显式与提示前自动压缩、会话收尾事件、Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 JVM RPC 的提示、输入队列、显式压缩、新建和切换会话、取消与状态查询。上下文文本编辑、旧日志工具归属修复，以及显式模型选择的记录、导入和分支投影已通过会话及运行时回归；运行时及 RPC 模型切换待后续切片，CLI 发行包和全量验收仍受基线依赖缓存缺失阻塞。阶段 4–6 为后续设计。 [阶段 3 本轮验收](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-模型变更记录验收)
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 
@@ -78,6 +78,7 @@ flowchart TD
 - `:pi-session` 追加 schema 1 JSONL，并通过显式 `set_leaf` 记录分支选择。文件锁保护创建、追加和修复，`SessionLog` 用序号和活跃 leaf 校验变更，在文件同步后发布状态。原生日志写入与恢复复用 `:pi-ai` 的 JSON 字面量校验，拒绝结构化参数和详情中的非法裸值。宿主可读取只读快照，或用 `activeLeaf()` 获取已提交的活跃条目。打开会话时可截掉完整前缀后的半写尾行，遇到完整坏记录时保留全部文件字节并报告有效前缀，未来 schema 返回版本诊断。 [会话日志](../specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
 - Schema 1 的 `tool_intent` 保存已接纳的整条 assistant 回复及调用批次。`tool_result` 以意图条目 ID 和 `toolCallId` 关联单个结果。`SessionProjector` 读取活跃分支的既有结果，以 `OUTCOME_UNKNOWN` 闭合已接纳批次中缺失结果的调用，并返回宿主可展示的未确认调用清单。 [工具意图与结果](../specs/kmp-pi/03-sessions-context-rpc.md#工具意图与结果)
 - Schema 1 的 `system_checkpoint` 以 `Message.System` 保存完整提示。公共投影将活跃分支上的最近 checkpoint 放在首部，替换此前的 system 指令，保留后续普通 system 消息。空文本可清空指令，checkpoint 与压缩均不结束工具批次。具名段落的替换和删除在 JVM Pi 导入边界合并为 checkpoint，模型契约保持文本接口。 [System checkpoint](../specs/kmp-pi/03-sessions-context-rpc.md#system-checkpoint)
+- Schema 1 的 `model_change` 以 `modelChange: ModelId` 保存显式选择，以空 user payload 满足既有记录结构。`SessionLog.appendModelChange` 同步追加；`SessionProjection.lastModelChange` 从完整活跃父链读取，不受压缩和文本编辑影响，不从 assistant 推断响应模型。记录不贡献模型消息、turn、token 或摘要输入，不结束工具批次，并使此前用量失效。Pi v3 导入保留字段、ID、父链和时间，宿主继续决定实际请求的 provider、凭据及模型。运行时及 RPC 切换另行实现。 [模型变更记录](../specs/kmp-pi/03-sessions-context-rpc.md#模型变更记录)
 - Schema 1 的 `branch_summary` 以 `Message.User` 保存摘要原文，以 `BranchSummaryMetadata.fromId` 保存离开路径的来源。`parentId` 决定摘要与 system 状态归属；来源可为 `root` 或导出文件未包含的节点。公共投影采用上游分支摘要包裹文本，关闭此前工具批次并报告缺失结果。摘要参与 token 计量和后续摘要输入，规划与原生切点校验不把它计作用户 turn。 [分支摘要](../specs/kmp-pi/03-sessions-context-rpc.md#分支摘要)
 - Schema 1 的 `custom_message` 以 `Message.User` 保存文本，以 `CustomMessageMetadata` 保存 `customType`、`display` 和可选 JSON 详情。正文不受展示标记影响，始终进入模型并闭合工具批次；元数据不进入模型。注入上下文不产生真实用户 turn，原生压缩提交与规划复用可见 turn 投影，Pi 切点可以保留自定义消息。 [自定义消息](../specs/kmp-pi/03-sessions-context-rpc.md#自定义消息)
 - Schema 1 的 `context_edit` 以 user payload 保存替换文本，以 `ContextEditMetadata(targetId, omit)` 区分空文本与省略。目标必须是同一父链上可编辑的用户、助手、工具结果或自定义消息。公共投影在最近压缩保留范围内应用最后一次编辑，保持原角色与元数据；编辑自身不发给模型、不结束原始工具意图。原日志与恢复诊断保持未编辑语义，工具结果仍须有可见调用。规划与原生切点校验使用编辑后的真实 turn，编辑前 provider 用量失效。JVM 导入支持 null 省略及文本替换，文本块以 LF 合并，图像、思考与调用块替换仍不支持。 [上下文编辑](../specs/kmp-pi/03-sessions-context-rpc.md#上下文编辑)

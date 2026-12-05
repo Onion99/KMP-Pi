@@ -40,6 +40,36 @@ import pi.session.UnconfirmedToolCall
 
 class AgentSessionTest {
     @Test
+    fun restoredModelMetadataPreservesToolsAndLeavesTheRequestModelWithTheHost() = runTest {
+        val storage = MemoryStorage()
+        val original = SessionLog.create(storage, "session", "workspace", 1)
+        original.append(original.snapshot().position, "user", 2, Message.User("Previous input"))
+        val recordedCall = call("recorded")
+        val assistant = Message.Assistant(listOf(recordedCall), StopReason.ToolUse)
+        original.appendToolIntent(original.snapshot().position, "intent", 3, assistant)
+        val recordedModel = fixtureModel.copy(provider = "recorded-provider", id = "recorded-model")
+        original.appendModelChange(original.snapshot().position, "model", 4, recordedModel)
+        val result = Message.ToolResult(recordedCall.id, recordedCall.name, listOf(ContentBlock.Text("Known")), durationMs = 17)
+        original.appendToolResult(original.snapshot().position, "result", 5, "intent", result)
+        val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        val requests = mutableListOf<ModelRequest>()
+        val provider = ModelProvider { request ->
+            requests.add(request)
+            flowOf(answer("Continued"))
+        }
+        val tool = recordTool { error("Historical calls must not execute") }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        assertEquals(recordedModel, session.project().lastModelChange)
+        assertEquals(RunStopReason.Completed, session.prompt("Next").accepted().awaitResult().reason)
+        val request = requests.single()
+        assertEquals(fixtureModel, request.model)
+        assertEquals(listOf(Message.User("Previous input"), assistant, result, Message.User("Next")), request.messages)
+        assertTrue(session.project().unconfirmedToolCalls.isEmpty())
+        assertEquals(recordedModel, session.project().lastModelChange)
+        assertEquals(session.project(), assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log.project())
+    }
+
+    @Test
     fun restoredLegacyBatchesDoNotBorrowResultsFromAnOmittedAssistant() = runTest {
         val storage = MemoryStorage()
         val original = SessionLog.create(storage, "session", "workspace", 1)

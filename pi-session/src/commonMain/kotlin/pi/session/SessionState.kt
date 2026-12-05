@@ -31,6 +31,7 @@ internal class SessionState(val header: SessionRecord.Header) {
             record.branchSummary != null && record.kind != Kind.BRANCH_SUMMARY -> "Only a branch summary can describe its origin."
             record.customMessage != null && record.kind != Kind.CUSTOM_MESSAGE -> "Only a custom message can carry custom metadata."
             record.contextEdit != null && record.kind != Kind.CONTEXT_EDIT -> "Only a context edit can carry edit metadata."
+            record.modelChange != null && record.kind != Kind.MODEL_CHANGE -> "Only a model change can carry a selected model."
             else -> when (record.kind) {
                 Kind.MESSAGE -> if (activeIntent != null && record.payload is Message.ToolResult) {
                     "A result for the active intent must identify the intent."
@@ -51,6 +52,12 @@ internal class SessionState(val header: SessionRecord.Header) {
                     else -> null
                 }
                 Kind.CONTEXT_EDIT -> contextEditProblem(record)
+                Kind.MODEL_CHANGE -> when {
+                    record.payload != Message.User("") -> "A model change requires an empty user payload."
+                    record.modelChange == null || record.modelChange.provider.isBlank() || record.modelChange.id.isBlank() ->
+                        "A model change requires a non-blank provider and model ID."
+                    else -> null
+                }
                 Kind.SYSTEM_CHECKPOINT -> if (record.payload is Message.System) null else {
                     "A system checkpoint requires a system message."
                 }
@@ -141,7 +148,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                     Kind.TOOL_RESULT -> checkNotNull(activeIntent).pendingNames.remove(
                         (record.payload as Message.ToolResult).toolCallId,
                     )
-                    Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT -> Unit
+                    Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT, Kind.MODEL_CHANGE -> Unit
                     Kind.BRANCH_SUMMARY, Kind.CUSTOM_MESSAGE -> activeIntent = null
                 }
                 SessionPosition(record.seq, record.id)
@@ -163,7 +170,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.MESSAGE -> if (entry.payload !is Message.System) return null
                 Kind.TOOL_INTENT -> return ActiveToolIntent(entry).apply { pendingNames.keys.removeAll(completedCalls) }
                 Kind.TOOL_RESULT -> completedCalls += (entry.payload as Message.ToolResult).toolCallId
-                Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT -> Unit
+                Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT, Kind.MODEL_CHANGE -> Unit
                 Kind.BRANCH_SUMMARY, Kind.CUSTOM_MESSAGE -> return null
             }
             entry = entry.parentId?.let(entries::get)

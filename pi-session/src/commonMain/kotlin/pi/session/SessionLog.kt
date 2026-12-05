@@ -85,6 +85,14 @@ class SessionLog private constructor(
         contextEdit = ContextEditMetadata(targetId, omit = replacement == null),
     )
 
+    /** Records a branch's explicit model selection without changing the host's provider. */
+    suspend fun appendModelChange(
+        expected: SessionPosition,
+        id: String,
+        timestampMs: Long,
+        model: ModelId,
+    ): SessionPosition = appendEntry(expected, id, timestampMs, Kind.MODEL_CHANGE, Message.User(""), modelChange = model)
+
     /** Commits the assistant reply and all its accepted calls before the host invokes any tools in the batch. */
     suspend fun appendToolIntent(
         expected: SessionPosition,
@@ -130,6 +138,7 @@ class SessionLog private constructor(
         intentId: String? = null,
         compaction: CompactionMetadata? = null,
         contextEdit: ContextEditMetadata? = null,
+        modelChange: ModelId? = null,
     ): SessionPosition =
         write(expected) {
             SessionRecord.Entry(
@@ -142,6 +151,7 @@ class SessionLog private constructor(
                 intentId = intentId,
                 compaction = compaction,
                 contextEdit = contextEdit,
+                modelChange = modelChange,
             )
         }
 

@@ -33,7 +33,7 @@ $piModel = 'your-model'
 
 ### 导入 Pi 会话
 
-用已安装的 `kmp-pi` 将 Pi JSONL v3 会话写成新的 KMP 日志。支持文本、工具批次、按分支合并的 system 段落补丁、自定义文本消息、分支摘要，以及带完整 system 快照的压缩摘要。自定义消息的 `display=false` 只表示界面隐藏，正文仍供模型读取，元数据和详情保存在日志中；它不构成新的用户 turn。分支摘要保留离开路径的摘要文本，沿父链继承返回路径的指令。压缩可保留部分旧消息或省略全部旧消息；缺少快照的旧压缩记录不回放此前的 system 指令。上下文编辑支持文本替换与省略，按父链和压缩范围生效，保留原始记录及恢复诊断；该能力已通过会话及运行时回归，CLI 发行包验收仍受基线依赖缓存缺失阻塞。导入仅需本地文件，并在成功后输出目标路径。随后在同一 `--cwd` 下用 `--session 'imported-session.jsonl'` 继续对话，或在空闲的 RPC 连接中切换到该文件。图像与非文本编辑等暂不支持的记录会收到源路径和行号诊断。 [支持范围](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
+用已安装的 `kmp-pi` 将 Pi JSONL v3 会话写成新的 KMP 日志。支持文本、工具批次、按分支合并的 system 段落补丁、自定义文本消息、分支摘要，以及带完整 system 快照的压缩摘要。自定义消息的 `display=false` 只表示界面隐藏，正文仍供模型读取，元数据和详情保存在日志中；它不构成新的用户 turn。分支摘要保留离开路径的摘要文本，沿父链继承返回路径的指令。压缩可保留部分旧消息或省略全部旧消息；缺少快照的旧压缩记录不回放此前的 system 指令。上下文编辑支持文本替换与省略，按父链和压缩范围生效，保留原始记录及恢复诊断。显式模型选择保存为 `model_change`，Kotlin 宿主可读取 `SessionProjection.lastModelChange`；继续对话的实际模型仍由 `--model` 配置。上述新增能力已通过会话及运行时回归，CLI 发行包验收仍受基线依赖缓存缺失阻塞。导入仅需本地文件，并在成功后输出目标路径。随后在同一 `--cwd` 下用 `--session 'imported-session.jsonl'` 继续对话，或在空闲的 RPC 连接中切换到该文件。图像与非文本编辑等暂不支持的记录会收到源路径和行号诊断。 [支持范围](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 
 ```powershell
 .\pi-cli\build\install\kmp-pi\bin\kmp-pi.bat --import-session 'pi-session.jsonl' --new-session 'imported-session.jsonl' --cwd '.'
@@ -49,7 +49,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最近一次已通过的全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。2026-12-05 本机 JDK 21 通过六个库模块的 191 项测试，JDK 11 通过会话及运行时的 99 项测试；上下文编辑的省略消息仍保留原工具批次边界，防止旧日志的同 ID 结果跨批次回灌。CLI 测试源码编译通过，CLI 发行包与完整离线构建仍受基线 `slf4j-nop:2.0.17` 缓存缺失阻塞。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-省略消息的工具批次验收) · [最近通过的全量回归](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-028-轮验收)
+最近一次已通过的全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。2026-12-05 本机 JDK 21 通过六个库模块的 200 项测试，JDK 11 通过会话及运行时的 108 项测试。模型变更记录沿分支恢复，对工具批次透明，变更前用量回退估算；上下文省略保留旧日志的工具归属边界。CLI 测试源码编译通过，CLI 发行包与完整离线构建仍受基线 `slf4j-nop:2.0.17` 缓存缺失阻塞。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-模型变更记录验收) · [最近通过的全量回归](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-028-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

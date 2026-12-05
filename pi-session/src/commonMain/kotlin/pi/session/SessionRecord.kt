@@ -31,6 +31,7 @@ sealed interface SessionRecord {
         val branchSummary: BranchSummaryMetadata? = null,
         val customMessage: CustomMessageMetadata? = null,
         val contextEdit: ContextEditMetadata? = null,
+        val modelChange: ModelId? = null,
     ) : SessionRecord
 
     @Serializable
@@ -62,6 +63,9 @@ sealed interface SessionRecord {
 
         @SerialName("context_edit")
         CONTEXT_EDIT,
+
+        @SerialName("model_change")
+        MODEL_CHANGE,
     }
 
     companion object {

@@ -2,6 +2,7 @@ package pi.session
 
 import pi.ai.ContentBlock
 import pi.ai.Message
+import pi.ai.ModelId
 import pi.ai.StopReason
 import pi.ai.ToolFailure
 import pi.session.SessionRecord.Kind
@@ -9,6 +10,8 @@ import pi.session.SessionRecord.Kind
 data class SessionProjection(
     val messages: List<Message>,
     val unconfirmedToolCalls: List<UnconfirmedToolCall>,
+    /** Latest explicit selection on the full active branch, independent of compaction and text edits. */
+    val lastModelChange: ModelId? = null,
 )
 
 data class UnconfirmedToolCall(val assistantEntryId: String, val call: ContentBlock.ToolCall)
@@ -44,8 +47,11 @@ object SessionProjector {
         val projected = projectTranscript(history, checkpoint, onProjectedEntry, edits = edits)
         // A cut can start within a tool batch. Match visible results only to visible calls,
         // while recovery diagnostics still inspect every accepted call on the full branch.
-        return if (compactionEntry == null && edits.isEmpty()) projected else projected.copy(
-            unconfirmedToolCalls = projectTranscript(activeBranch, includeSummaries = false).unconfirmedToolCalls,
+        return projected.copy(
+            lastModelChange = activeBranch.lastOrNull { it.kind == Kind.MODEL_CHANGE }?.modelChange,
+            unconfirmedToolCalls = if (compactionEntry == null && edits.isEmpty()) projected.unconfirmedToolCalls else {
+                projectTranscript(activeBranch, includeSummaries = false).unconfirmedToolCalls
+            },
         )
     }
 
@@ -102,7 +108,7 @@ object SessionProjector {
             }
 
             for (source in entries) {
-                if (source.kind == Kind.SYSTEM_CHECKPOINT || source.kind == Kind.CONTEXT_EDIT) continue
+                if (source.kind == Kind.SYSTEM_CHECKPOINT || source.kind == Kind.CONTEXT_EDIT || source.kind == Kind.MODEL_CHANGE) continue
                 val edit = edits[source.id]
                 if (edit != null && checkNotNull(edit.contextEdit).omit) {
                     // Hidden messages still separate the original tool batches. Otherwise a

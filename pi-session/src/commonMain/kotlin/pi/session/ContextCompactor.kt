@@ -30,7 +30,10 @@ internal object ContextCompactor {
         val compaction = activeBranch.latestCompaction()
         val checkpoint = activeBranch.lastOrNull { it.isSystemBoundary() }
         val edit = activeBranch.lastOrNull { it.kind == SessionRecord.Kind.CONTEXT_EDIT }
-        val usageAfterSeq = usageAfter?.let { maxOf(it.seq, compaction?.seq ?: 0L, checkpoint?.seq ?: 0L, edit?.seq ?: 0L) }
+        val modelChange = activeBranch.lastOrNull { it.kind == SessionRecord.Kind.MODEL_CHANGE }
+        val usageAfterSeq = usageAfter?.let {
+            maxOf(it.seq, compaction?.seq ?: 0L, checkpoint?.seq ?: 0L, edit?.seq ?: 0L, modelChange?.seq ?: 0L)
+        }
         val messages = SessionProjector.project(activeBranch, compaction) { entry, index ->
             if (entry.kind == SessionRecord.Kind.MESSAGE && entry.payload is Message.User) {
                 turnStarts.add(TurnStart(entry.id, index))
