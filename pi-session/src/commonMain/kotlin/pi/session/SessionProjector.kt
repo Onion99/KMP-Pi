@@ -29,7 +29,9 @@ object SessionProjector {
         val history = buildList {
             for ((index, entry) in activeBranch.withIndex()) {
                 if (index == firstKeptIndex && compactionEntry != null) add(compactionEntry)
-                if (entry == compactionEntry || entry.kind == Kind.SYSTEM_CHECKPOINT) continue
+                // A Pi cut may retain older compaction entries. Only the selected summary
+                // contributes context; older summaries must not split a retained tool batch.
+                if (entry.kind == Kind.COMPACTION || entry.kind == Kind.SYSTEM_CHECKPOINT) continue
                 if (entry.payload is Message.System) {
                     if (checkpoint == null || entry.seq > checkpoint.seq) add(entry)
                 } else if (index >= firstKeptIndex) {

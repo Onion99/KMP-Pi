@@ -22,6 +22,48 @@ import pi.session.SessionRecord.Kind
 
 class PiSessionImporterTest {
     @Test
+    fun importsNestedCompactionsWithoutReplayingRetainedSummariesOrLosingToolResults() = runBlocking {
+        withImportPaths { source, target ->
+            val original = listOf(
+                header,
+                user(),
+                message("intent", "question", toolCall),
+                compaction("older", "intent", "question", system = """{"role":"system","content":"Obsolete system"}""", summary = "Obsolete summary"),
+                message("result", "older", toolResult),
+                compaction("latest", "result", "intent", system = """{"role":"system","content":"Current system","sections":{"policy":"A"}}"""),
+                message("patch", "latest", """{"role":"system","content":"","sections":{"policy":"B"}}"""),
+                compaction("cut-at-summary", "result", "older", summary = "Sibling summary"),
+                record("label", "selected", "patch"),
+            ).joinToString("\n")
+            Files.writeString(source, original)
+            importPiSessionV3(source, target, "workspace")
+            val bytes = Files.readAllBytes(target)
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log
+            val snapshot = log.snapshot()
+            val entries = snapshot.entries.associateBy { it.id }
+            val expected = listOf(Message.System("Current system\n\nB"), summary(), entries.getValue("intent").payload, entries.getValue("result").payload)
+            assertEquals(expected, log.project().messages)
+            assertTrue(log.project().unconfirmedToolCalls.isEmpty())
+            assertEquals(3, snapshot.entries.count { it.kind == Kind.COMPACTION })
+            assertEquals("older", entries.getValue("cut-at-summary").compaction?.firstKeptEntryId)
+            assertEquals(expected.sumOf { it.estimateTokens() }, log.planContext(ContextBudget(1000, 0, 0)).estimate.contextTokens)
+            assertContentEquals(bytes, Files.readAllBytes(target))
+            val atSummary = log.setLeaf(snapshot.position, "cut-at-summary")
+            assertEquals(listOf(summary("Sibling summary")), log.project().messages)
+            assertTrue(log.project().unconfirmedToolCalls.isEmpty())
+            val previous = log.setLeaf(atSummary, "result")
+            assertEquals(
+                listOf(Message.System("Obsolete system"), summary("Obsolete summary"), Message.User("A question"),
+                    entries.getValue("intent").payload, entries.getValue("result").payload),
+                log.project().messages,
+            )
+            log.setLeaf(previous, "patch")
+            assertEquals(expected, assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(target))).log.project().messages)
+            assertEquals(original, Files.readString(source))
+        }
+    }
+
+    @Test
     fun importsCustomContextRegardlessOfDisplayAndKeepsItsParentSystemAndEmptyContent() = runBlocking {
         withImportPaths { source, target ->
             val details = """[{"source":"extension","nested":[true,null,17]}]"""

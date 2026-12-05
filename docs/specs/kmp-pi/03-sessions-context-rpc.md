@@ -91,7 +91,7 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 
 ### 后续日志切片
 
-后续 entry kind 包括模型切换和运行终止。Pi 的上下文编辑将确认模型可见替换、目标关联、工具批次和压缩范围，再扩展导入范围。 [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
+后续 entry kind 包括模型切换和运行终止。Pi 的上下文编辑将确认模型可见替换、目标关联、工具批次和压缩范围，再扩展导入范围。重复压缩保留旧摘要条目的边界已纳入投影回归。 [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
 
 ## 会话运行时
 
@@ -126,6 +126,7 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 - 遇到下一个用户消息、assistant 消息、分支摘要、自定义消息或分支末尾时，按调用的声明顺序为缺失结果生成 `OUTCOME_UNKNOWN` 工具错误，并以 `UnconfirmedToolCall(assistantEntryId, call)` 标识对应调用。合成结果只存在于投影中。
 - 早期 `message` 记录按批次匹配调用 ID 与工具名。模型历史取同一 ID 的首个有效调用及首个匹配结果。孤立、重复结果和 `Aborted`、`Error` 回复仍可从原始快照查看。`Length` 回复缺失的结果投影为 `TRUNCATED_ARGUMENTS`。
 - 活跃分支包含摘要时，模型历史按最近 system checkpoint 或 Pi 压缩快照选取首部，在切点处插入标记为 `Summary of earlier conversation` 的用户消息，并从最近一次压缩的 `firstKeptEntryId` 起保留后续消息及工具关联。原生压缩继续保留有效的普通 system 消息，Pi 压缩丢弃其边界前的 system。自引用切点仅保留摘要与压缩之后的消息。切换 leaf 重新按其父链选取摘要。原始快照保留全部条目，未确认调用清单沿完整活跃分支推导。
+- 保留范围可以包含旧的原生或 Pi 压缩条目，Pi 切点也可以直接指向旧压缩条目。只有最近一次摘要贡献模型消息，旧摘要不贡献正文、不结束工具批次，不参与计量及后续摘要输入。切点指向旧摘要而省略原调用时，后续孤立结果仍被过滤；恢复诊断继续读取完整分支。旧条目及其 system 快照保留在原始日志中，选择旧分支后按该分支重新投影。
 
 ### 上下文预算与完整 turn 切点
 
@@ -214,6 +215,26 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
 ## 验收
+
+### 2026-12-05 重复压缩验收
+
+运行 `20261205-093407-codex` 第 `001` 轮对照固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `session-manager.ts` 中 `buildContextEntries`、`buildSessionProjection` 和 `test/session-manager/build-context.test.ts` 的重复压缩用例。上游明确保留旧压缩条目的来源，但仅让最新压缩贡献 checkpoint 与摘要。文档到代码审查发现，KMP 原有循环会再次渲染保留范围内的旧摘要，在工具批次中合成未知结果并丢弃稍后的已确认结果。旧摘要还污染预算与后续摘要输入：新增回归在修复前将预期的 37 tokens 计为 5386。
+
+`SessionProjector` 现在仅在切点插入最新摘要，跳过历史压缩条目的正文。保持完整原始日志、system 边界选择和恢复诊断。代码到文档审查补充了切点直接指向旧摘要、切点穿过旧摘要及工具批次、分支重选和再次原生压缩的边界；未新增模块、依赖、公共接口或 schema 字段，工程入口和编码规范继续适用。
+
+新增 2 项公共测试（其中一项覆盖原生/Pi 旧摘要与三种切点的 6 个组合）、1 项 JVM 导入测试和 1 项 CLI 发行包测试及合成夹具。公共测试与导入测试通过，覆盖准确计量、旧 provider 用量失效、已确认结果及耗时、孤立结果过滤、完整分支未确认调用、原文件与只读字节保护、system 快照及补丁、分支重选和再次原生压缩。CLI 测试已编译，设计为连续两次独立进程恢复；其执行与全量构建当前被环境缓存缺失阻塞，尚不计为通过。
+
+本机使用 Microsoft OpenJDK 21.0.9 和 Corretto 11.0.20.1。两套 JDK 各通过 `:pi-session` 的 64 项与 `:pi-runtime` 的 23 项测试，失败、错误及跳过均为 0。JDK 21 下 CLI 测试源编译通过。核验 171 条本地 Markdown 链接（含 106 个标题锚点）、4 个改动的 Kotlin 文件格式和新增 JSONL 夹具。以下命令实际执行：
+
+```powershell
+.\gradlew.bat --offline :pi-session:jvmTest "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline :pi-runtime:jvmTest :pi-cli:compileTestKotlin "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline --rerun-tasks :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=G:\App\JDK\11"
+.\gradlew.bat --offline :pi-session:jvmTest :pi-cli:test --tests pi.cli.SessionImportTest "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=G:\App\JDK\21"
+```
+
+后两条命令在解析 `:pi-cli:runtimeClasspath` 时报告现有基线依赖 `org.slf4j:slf4j-nop:2.0.17` 未缓存，未进入测试执行。未修改依赖版本，也未去掉 `--offline`。需在允许补齐基线缓存后重跑 CLI 与全量验收；阶段 2 的真实端点验收仍需端点、模型和凭据。
 
 ### 第 028 轮验收
 
