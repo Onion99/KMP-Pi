@@ -41,20 +41,7 @@ object SessionProjector {
         }
         // Edits participate only when selected by the latest compaction's retained range.
         val edits = history.filter { it.kind == Kind.CONTEXT_EDIT }.associateBy { checkNotNull(it.contextEdit).targetId }
-        val editedHistory = history.mapNotNull { entry ->
-            if (entry.kind == Kind.CONTEXT_EDIT) return@mapNotNull null
-            val edit = edits[entry.id] ?: return@mapNotNull entry
-            if (checkNotNull(edit.contextEdit).omit) return@mapNotNull null
-            val text = (edit.payload as Message.User).text
-            val replacement = when (val message = entry.payload) {
-                is Message.User -> message.copy(text = text)
-                is Message.Assistant -> message.copy(content = listOf(ContentBlock.Text(text)))
-                is Message.ToolResult -> message.copy(content = listOf(ContentBlock.Text(text)))
-                is Message.System -> message
-            }
-            entry.copy(payload = replacement)
-        }
-        val projected = projectTranscript(editedHistory, checkpoint, onProjectedEntry)
+        val projected = projectTranscript(history, checkpoint, onProjectedEntry, edits = edits)
         // A cut can start within a tool batch. Match visible results only to visible calls,
         // while recovery diagnostics still inspect every accepted call on the full branch.
         return if (compactionEntry == null && edits.isEmpty()) projected else projected.copy(
@@ -67,6 +54,7 @@ object SessionProjector {
         checkpoint: SessionRecord.Entry? = null,
         onProjectedEntry: ((SessionRecord.Entry, Int) -> Unit)? = null,
         includeSummaries: Boolean = true,
+        edits: Map<String, SessionRecord.Entry> = emptyMap(),
     ): SessionProjection {
         val unconfirmed = mutableListOf<UnconfirmedToolCall>()
         val messages = buildList {
@@ -77,11 +65,18 @@ object SessionProjector {
             }
             var assistantEntry: SessionRecord.Entry? = null
             val pendingCalls = linkedMapOf<String, ContentBlock.ToolCall>()
+            val omittedResults = mutableSetOf<String>()
             val heldSystemEntries = mutableListOf<SessionRecord.Entry>()
 
             fun addEntry(entry: SessionRecord.Entry, message: Message = entry.payload) {
                 onProjectedEntry?.invoke(entry, size)
                 add(message)
+            }
+
+            fun matchesPendingResult(entry: SessionRecord.Entry, message: Message.ToolResult): Boolean {
+                val intentId = assistantEntry?.takeIf { it.kind == Kind.TOOL_INTENT }?.id
+                return entry.intentId == intentId && pendingCalls[message.toolCallId]?.name == message.toolName &&
+                    message.toolCallId !in omittedResults
             }
 
             fun closeToolBatch() {
@@ -101,12 +96,38 @@ object SessionProjector {
                     pendingCalls.clear()
                 }
                 assistantEntry = null
+                omittedResults.clear()
                 for (entry in heldSystemEntries) addEntry(entry)
                 heldSystemEntries.clear()
             }
 
-            for (entry in entries) {
-                if (entry.kind == Kind.SYSTEM_CHECKPOINT || entry.kind == Kind.CONTEXT_EDIT) continue
+            for (source in entries) {
+                if (source.kind == Kind.SYSTEM_CHECKPOINT || source.kind == Kind.CONTEXT_EDIT) continue
+                val edit = edits[source.id]
+                if (edit != null && checkNotNull(edit.contextEdit).omit) {
+                    // Hidden messages still separate the original tool batches. Otherwise a
+                    // later legacy result with a reused call ID could confirm an earlier call.
+                    when (val message = source.payload) {
+                        is Message.User, is Message.Assistant -> closeToolBatch()
+                        is Message.ToolResult -> if (matchesPendingResult(source, message)) {
+                            // The first recorded result still owns this call; do not promote
+                            // a later legacy duplicate when its model-visible text is omitted.
+                            omittedResults.add(message.toolCallId)
+                        }
+                        is Message.System -> Unit
+                    }
+                    continue
+                }
+                val entry = if (edit == null) source else {
+                    val text = (edit.payload as Message.User).text
+                    val replacement = when (val message = source.payload) {
+                        is Message.User -> message.copy(text = text)
+                        is Message.Assistant -> message.copy(content = listOf(ContentBlock.Text(text)))
+                        is Message.ToolResult -> message.copy(content = listOf(ContentBlock.Text(text)))
+                        is Message.System -> message
+                    }
+                    source.copy(payload = replacement)
+                }
                 if (entry.kind == Kind.BRANCH_SUMMARY) {
                     closeToolBatch()
                     if (includeSummaries) {
@@ -145,8 +166,7 @@ object SessionProjector {
                         addEntry(entry, if (content.size == message.content.size) message else message.copy(content = content))
                     }
                     is Message.ToolResult -> {
-                        val intentId = assistantEntry?.takeIf { it.kind == Kind.TOOL_INTENT }?.id
-                        if (entry.intentId == intentId && pendingCalls[message.toolCallId]?.name == message.toolName) {
+                        if (matchesPendingResult(entry, message)) {
                             pendingCalls.remove(message.toolCallId)
                             addEntry(entry)
                             if (pendingCalls.isEmpty()) closeToolBatch()

@@ -74,6 +74,89 @@ class SessionContextEditTest {
     }
 
     @Test
+    fun omittedAssistantKeepsReusedLegacyCallIdsInTheirOriginalBatches() = runTest {
+        val storage = MemorySessionStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        val call = ContentBlock.ToolCall("reused", "read", JsonObject(emptyMap()))
+        val assistant = Message.Assistant(listOf(call), StopReason.ToolUse)
+        log.append(log.snapshot().position, "earlier", 2, assistant)
+        log.append(log.snapshot().position, "later", 3, assistant)
+        val result = Message.ToolResult("reused", "read", listOf(ContentBlock.Text("Later batch only")), durationMs = 17)
+        log.append(log.snapshot().position, "result", 4, result)
+        val original = log.project()
+        log.appendContextEdit(log.snapshot().position, "omit", 5, "later", null)
+        val projection = log.project()
+        assertEquals(listOf(UnconfirmedToolCall("earlier", call)), projection.unconfirmedToolCalls)
+        assertEquals(2, projection.messages.size)
+        assertEquals(assistant, projection.messages.first())
+        assertEquals(ToolFailure.Kind.OUTCOME_UNKNOWN, assertIs<Message.ToolResult>(projection.messages.last()).failure?.kind)
+        assertEquals(projection, assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log.project())
+        assertEquals(result, log.snapshot().entries.first { it.id == "result" }.payload)
+        log.setLeaf(log.snapshot().position, "result")
+        assertEquals(original, log.project())
+    }
+
+    @Test
+    fun omittedUserAndCustomMessagesKeepLegacyOrphanResultsOutOfRetainedBatches() = runTest {
+        for (kind in listOf(Kind.MESSAGE, Kind.CUSTOM_MESSAGE)) {
+            val storage = MemorySessionStorage()
+            val initial = SessionLog.create(storage, "session", "workspace", 1)
+            val call = ContentBlock.ToolCall("reused", "read", JsonObject(emptyMap()))
+            val assistant = Message.Assistant(listOf(call), StopReason.ToolUse)
+            initial.append(initial.snapshot().position, "assistant", 2, assistant)
+            storage.bytes += encodeLine(SessionRecord.Entry(
+                2, "boundary", "assistant", 3, kind, Message.User("Hidden boundary"),
+                customMessage = if (kind == Kind.CUSTOM_MESSAGE) CustomMessageMetadata("fixture", false) else null,
+            ))
+            val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+            log.append(log.snapshot().position, "orphan", 4, Message.ToolResult(
+                "reused", "read", listOf(ContentBlock.Text("Orphan result")),
+            ))
+            log.appendContextEdit(log.snapshot().position, "omit", 5, "boundary", null)
+            val projection = log.project()
+            assertEquals(listOf(UnconfirmedToolCall("assistant", call)), projection.unconfirmedToolCalls)
+            assertEquals(ToolFailure.Kind.OUTCOME_UNKNOWN, assertIs<Message.ToolResult>(projection.messages.last()).failure?.kind)
+            assertEquals(2, projection.messages.size)
+            storage.bytes += encodeLine(SessionRecord.Entry(
+                log.snapshot().position.seq + 1, "compact", "omit", 6, Kind.COMPACTION, Message.User("Summary"),
+                compaction = CompactionMetadata("assistant", 0, source = CompactionSource.PI_V3),
+            ))
+            val restored = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+            assertEquals(
+                projection.copy(messages = listOf(Message.User("Summary of earlier conversation\n\nSummary")) + projection.messages),
+                restored.project(),
+            )
+        }
+    }
+
+    @Test
+    fun omittingLegacyResultsDoesNotPromoteDuplicatesOrLetWrongNamesConsumeCalls() = runTest {
+        val storage = MemorySessionStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        val call = ContentBlock.ToolCall("call", "read", JsonObject(emptyMap()))
+        val assistant = Message.Assistant(listOf(call), StopReason.ToolUse)
+        val result = Message.ToolResult("call", "read", listOf(ContentBlock.Text("First result")), durationMs = 17)
+        log.append(log.snapshot().position, "assistant", 2, assistant)
+        log.append(log.snapshot().position, "wrong-name", 3, result.copy(toolName = "other"))
+        log.append(log.snapshot().position, "first", 4, result)
+        log.append(log.snapshot().position, "duplicate", 5, result.copy(content = listOf(ContentBlock.Text("Duplicate"))))
+        for (target in listOf("first", "wrong-name", "duplicate")) {
+            log.setLeaf(log.snapshot().position, "duplicate")
+            log.appendContextEdit(log.snapshot().position, "omit-$target", 6, target, null)
+            val projection = log.project()
+            assertEquals(2, projection.messages.size, target)
+            assertEquals(assistant, projection.messages.first())
+            if (target == "first") {
+                assertEquals(ToolFailure.Kind.OUTCOME_UNKNOWN, assertIs<Message.ToolResult>(projection.messages.last()).failure?.kind)
+            } else {
+                assertEquals(result, projection.messages.last())
+            }
+            assertTrue(projection.unconfirmedToolCalls.isEmpty())
+            assertEquals(projection, assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log.project())
+        }
+    }
+
+    @Test
     fun compactionSelectsEditsByRetainedRangeAndPlanningUsesOnlyVisibleTurnsAndFreshUsage() = runTest {
         val storage = MemorySessionStorage()
         val log = SessionLog.create(storage, "session", "workspace", 1)

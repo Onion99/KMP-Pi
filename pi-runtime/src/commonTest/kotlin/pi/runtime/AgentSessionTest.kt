@@ -40,6 +40,36 @@ import pi.session.UnconfirmedToolCall
 
 class AgentSessionTest {
     @Test
+    fun restoredLegacyBatchesDoNotBorrowResultsFromAnOmittedAssistant() = runTest {
+        val storage = MemoryStorage()
+        val original = SessionLog.create(storage, "session", "workspace", 1)
+        val reused = call("reused")
+        val assistant = Message.Assistant(listOf(reused), StopReason.ToolUse)
+        original.append(original.snapshot().position, "earlier", 2, assistant)
+        original.append(original.snapshot().position, "later", 3, assistant)
+        original.append(original.snapshot().position, "result", 4, Message.ToolResult(
+            reused.id, reused.name, listOf(ContentBlock.Text("Later batch only")),
+        ))
+        original.appendContextEdit(original.snapshot().position, "omit", 5, "later", null)
+        val log = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        val requests = mutableListOf<ModelRequest>()
+        val provider = ModelProvider { request ->
+            requests.add(request)
+            flowOf(answer("Continued"))
+        }
+        val tool = recordTool { error("Historical calls must not execute") }
+        val session = AgentSession.attach(this, log, provider, fixtureModel, ToolRegistry(listOf(tool)))
+        assertEquals(RunStopReason.Completed, session.prompt("Next").accepted().awaitResult().reason)
+        val messages = requests.single().messages
+        assertEquals(3, messages.size)
+        assertEquals(assistant, messages.first())
+        assertEquals(Message.User("Next"), messages.last())
+        assertEquals(ToolFailure.Kind.OUTCOME_UNKNOWN, assertIs<Message.ToolResult>(messages[1]).failure?.kind)
+        assertEquals(listOf(UnconfirmedToolCall("earlier", reused)), session.project().unconfirmedToolCalls)
+        assertEquals(session.project(), assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log.project())
+    }
+
+    @Test
     fun restoredSessionUsesEditedContextAndPreservesRawRecoveryDiagnostics() = runTest {
         val storage = MemoryStorage()
         val original = SessionLog.create(storage, "session", "workspace", 1)

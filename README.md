@@ -49,7 +49,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最新全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。在 PowerShell 运行以下任务，构建项目、执行七个模块的 JVM 测试并列出项目清单。 [实测版本与回归结果](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-028-轮验收)
+最近一次已通过的全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。2026-12-05 本机 JDK 21 通过六个库模块的 191 项测试，JDK 11 通过会话及运行时的 99 项测试；上下文编辑的省略消息仍保留原工具批次边界，防止旧日志的同 ID 结果跨批次回灌。CLI 测试源码编译通过，CLI 发行包与完整离线构建仍受基线 `slf4j-nop:2.0.17` 缓存缺失阻塞。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-省略消息的工具批次验收) · [最近通过的全量回归](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-028-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

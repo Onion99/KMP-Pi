@@ -1,5 +1,11 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-05] - 双向审查 · 省略消息后的旧日志工具归属
+
+- [修复] `SessionProjector` 在工具批次遍历期间应用上下文编辑，省略 user、assistant 或自定义消息仍保留原批次边界，避免旧 `kind=message` 的工具结果因调用 ID 复用而错误确认更早的调用。省略首个有效结果也不再使后续重复结果补位；错名结果不占用调用。编辑条目仍不结束原始意图，原始日志与恢复诊断保持有效。
+- [新增] `SessionContextEditTest` 增加 3 项回归，`AgentSessionTest` 增加 1 项回归，覆盖同 ID 的多个批次、孤立及重复结果、错名结果、Pi 压缩保留区、分支重选、重新打开及实际模型请求。两项缺陷回归在修复前失败，修复后通过。
+- [文档] 同步 `AGENTS.MD`、README、编码规范、架构蓝图、阶段索引和阶段 3、6，补齐旧日志配对策略及上下文编辑的用量失效边界。JDK 21 强制重跑六库共 191 项测试，JDK 11 通过受影响两模块的 99 项测试，CLI 测试源码编译通过；CLI 发行包和完整离线构建仍被现有 `slf4j-nop:2.0.17` 缓存缺失阻塞。 [本轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-省略消息的工具批次验收)
+
 ## [2026-12-05] - 阶段 3 · 分支上下文文本编辑
 
 - [新增] `ContextEditMetadata`、`SessionRecord.Kind.CONTEXT_EDIT` 与 `SessionLog.appendContextEdit` 保存祖先消息的替换文本或省略标记。JVM Pi v3 导入支持 null、省略与空文本的区别及纯文本块 LF 合并，按源父链验证目标，非法输入保留源文件且不发布目标。

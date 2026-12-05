@@ -26,6 +26,7 @@ trigger: always_on
 - 分支摘要以独立的 `branch_summary` kind 保存正文与来源，`fromId` 仅作来源标记，父链由 `parentId` 决定。模型投影包裹正文并闭合工具批次；上下文规划和原生压缩校验仅把 `kind=message` 的用户消息作为真实 turn。system 状态继承父链，来源分支与摘要生成用量不进入当前请求。 [分支摘要](specs/kmp-pi/03-sessions-context-rpc.md#分支摘要)
 - 自定义消息以 `custom_message` kind 保存 user 文本与 `CustomMessageMetadata`。`display` 只描述界面展示，正文始终参与模型投影及 token 计量，并闭合工具批次；元数据和详情不发给模型。自定义消息不产生真实 turn，原生压缩提交复用规划器的可见 turn 投影，避免把 Pi 切点前已省略的 turn 或注入上下文当成新 turn。 [自定义消息](specs/kmp-pi/03-sessions-context-rpc.md#自定义消息)
 - 上下文编辑以 `context_edit` 保存替换文本和目标元数据。先按最近压缩选择可见编辑，再按目标应用最后一次编辑，保持原消息角色及元数据。编辑没有独立模型消息，不结束原始工具批次；工具结果仍只随可见调用投影，恢复诊断始终来自原始分支。规划与原生切点校验使用编辑后的真实 turn，编辑前用量回退估算。 [上下文编辑](specs/kmp-pi/03-sessions-context-rpc.md#上下文编辑)
+- 模型投影在遍历原条目时应用编辑。省略的 user、assistant 和自定义消息仍分隔工具批次，防止没有意图 ID 的旧 `message` 结果因调用 ID 复用而确认更早的调用。省略首个有效结果仍占用该结果的关联位置，后续重复结果不能补位，错名结果也不能占用调用。省略的消息本身不贡献正文、用户 turn 或 token。`context_edit` 条目继续保持透明，允许之后提交原始意图的结果。
 - 已接纳的工具批次在执行前持久化意图，结果通过意图条目 ID 和 `toolCallId` 关联。运行内核在状态锁外等待日志提交，提交失败时终止运行。恢复投影读取活跃分支，生成模型消息及未确认调用清单。 [会话运行时](specs/kmp-pi/03-sessions-context-rpc.md#会话运行时)
 - 上下文规划在同一日志位置捕获活跃分支，复用模型历史投影识别用户 turn 边界。provider 用量须与当前模型、工具及已计量的投影前缀匹配，压缩后的用量从新前缀重新计量。生成摘要后用计划位置校验提交，文件同步后更新内核消息，恢复诊断沿完整活跃分支推导。 [上下文构建与压缩](specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - 自动压缩占用会话直到提交中的提示完成接纳。等待摘要时在接纳锁外传播提交协程和宿主取消。`SessionRun` 沿用同一个内核事件流的背压，在 `RunEnded` 和日志收尾后交付 `SessionSettled`。 [提示前自动压缩](specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩) · [会话收尾事件](specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件)

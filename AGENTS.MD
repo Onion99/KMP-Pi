@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.29
+> **版本**：1.2.30
 > **更新时间**：2026-12-05
 
 ## KMP Pi Agent 实施入口
@@ -18,7 +18,7 @@
 - 阶段 3 的 Pi v3 `compaction` 导入用 `source=pi_v3` 保存摘要、可未知的摘要模型来源和完整 system 快照。支持祖先切点与自引用省略全部旧消息，元数据切点向后续保留条目映射。模型投影过滤孤立工具结果，恢复诊断仍覆盖完整分支；原生压缩继续使用完整用户 turn 切点。 [Pi 压缩导入](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 - 阶段 3 的 Pi v3 `branch_summary` 导入保存摘要与来源 `fromId`，按 `parentId` 继承目标分支的 system 状态，允许来源不在导出文件中或为 `root`。公共投影采用上游摘要包裹文本，闭合此前工具批次，规划时不将摘要计作用户 turn。 [分支摘要](docs/specs/kmp-pi/03-sessions-context-rpc.md#分支摘要)
 - 阶段 3 的 Pi v3 `custom_message` 导入保存文本、`customType`、`display` 和可选 JSON 详情。无论是否显示，正文都进入模型上下文并闭合工具批次；自定义消息不计作真实用户 turn。原生压缩写入与规划共同校验可见的真实 turn。 [自定义消息](docs/specs/kmp-pi/03-sessions-context-rpc.md#自定义消息)
-- 阶段 3 的 `context_edit` 与 `SessionLog.appendContextEdit` 只替换或省略祖先消息的模型可见文本，保留原始日志。投影按活跃父链和压缩保留范围选择最后一次编辑，编辑不结束原始工具意图，恢复诊断读取未编辑分支，编辑前用量失效。JVM Pi 导入支持字符串、纯文本块和 null 省略；CLI 发行包验收仍受基线依赖缓存缺失阻塞。 [上下文编辑](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文编辑)
+- 阶段 3 的 `context_edit` 与 `SessionLog.appendContextEdit` 只替换或省略祖先消息的模型可见文本，保留原始日志。投影按活跃父链和压缩保留范围选择最后一次编辑，省略消息仍保留原工具批次边界，防止旧 `message` 结果因复用调用 ID 关联到其他批次；省略首个有效结果也不允许后续重复结果补位。编辑条目不结束原始工具意图，恢复诊断读取未编辑分支，编辑前用量失效。JVM Pi 导入支持字符串、纯文本块和 null 省略；CLI 发行包验收仍受基线依赖缓存缺失阻塞。 [上下文编辑](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文编辑)
 - 阶段 3 的 `:pi-runtime` 提供公共 `AgentSession`。宿主传入已打开的日志和工具注册表。运行时在工具执行前同步意图，在下一项工具或模型请求前同步结果。JVM CLI 可用 `--new-session` 创建日志，用 `--session` 在同一工作区恢复活跃分支。结果未知的调用以 `OUTCOME_UNKNOWN` 回灌，并在恢复时向用户报告。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - 阶段 3 的 `AgentSession.planContext` 按模型窗口、输出预留和工具定义规划完整用户 turn 切点。宿主可在空闲时调用 `AgentSession.compact`，摘要按计划位置同步写入。后续请求从最近摘要和保留的工具批次继续，恢复诊断覆盖完整活跃分支。 [上下文构建与压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - 阶段 3 的 `AgentSession` 接受宿主提供的提示前自动压缩预算。持久 CLI 用 `--context-window` 启用。`promptWithSessionEvents` 在日志和内核运行收尾后交付 `SessionSettled`，CLI 将其投影为 `agent_settled`。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)

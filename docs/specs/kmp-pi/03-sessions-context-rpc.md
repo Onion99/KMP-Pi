@@ -72,6 +72,8 @@ Schema 1 的 `kind=context_edit` 用 `payload: Message.User` 保存替换文本�
 - 先选择最近压缩的保留范围，再按目标应用该范围内的最后一次编辑。编辑本身没有模型消息和用户 turn；其目标已经被切点省略时，编辑不能恢复该目标。压缩后追加的编辑可以修改压缩前保留的目标。切换分支后重新选取编辑，无编辑的旧分支投影原文。
 - 文本替换只改变原消息内容，保留角色、停止原因、用量、工具结果 ID、名称、错误、详情和耗时，以及自定义消息的元数据。assistant 和工具结果转换成单个 Text 块；省略 assistant 调用或替换成无调用文本后，孤立工具结果被过滤。省略已有结果而保留调用时，模型历史合成 `OUTCOME_UNKNOWN`，但宿主恢复清单仍按实际落盘结果判断。
 - 编辑不结束原始工具意图，之后仍可提交该批次结果；父链恢复同样跳过编辑条目。恢复诊断从完整、未编辑的原始分支推导：省略未确认的调用仍需报告，已经落盘的结果不会被误报为未确认。该规则与用于模型请求的工具配对分开执行。
+- 省略的 user、assistant 或自定义消息仍保留原工具批次的分隔边界，先闭合此前可见调用，再过滤后续孤立结果。旧 `kind=message` 的工具结果没有意图 ID，因此不能先删除省略目标再按调用 ID 配对，否则两个批次复用同一 ID 时会把后一个批次的结果回灌给前一个调用。省略目标不产生独立模型消息、用户 turn 或 token；`context_edit` 编辑条目本身仍不结束原始工具意图。该配对约束是 KMP 对旧日志的恢复策略。
+- 省略首个有效工具结果后，该调用在模型历史中仍使用 `OUTCOME_UNKNOWN`，后续旧日志中的重复结果不能被提升为有效结果。省略错名或其他原本无效的结果不会占用调用，之后原本有效的结果仍可回灌。恢复诊断始终按原始结果判断，不因模型省略而报告已确认调用。
 - 上下文计量、摘要输入及原生切点校验复用编辑后的可见投影；省略的真实用户消息不计作 turn。当前分支最近编辑之前的 provider 用量失效，只有同时晚于编辑、system 边界及压缩的用量可以复用。
 - Pi v3 `context_edit` 必须携带非空白 `targetId` 和 `replacement`。null 为省略，对象必须带字符串或纯文本块数组 `content`，空字符串及空数组保留为空文本。文本块以 LF 合并，这是 KMP 文本适配层的规范化，与上游保留原块结构有差异。图像、思考、工具调用块、非法标量、缺失 content 或 replacement 拒绝导入，报告源路径和物理行号，保留源文件且不发布目标。编辑继承父链 system 状态，可作为 Pi 压缩的保留切点。
 
@@ -146,7 +148,7 @@ Schema 1 新增 `kind=system_checkpoint`，`payload` 必须是 `Message.System`�
 
 - `inputLimit` 为模型窗口减去输出预留，`contextTokens` 严格大于该值时报告超限。模型窗口为正，输出预留可在 0 至模型窗口之间，`keepRecentTokens` 为非负值。
 - 优先采用同一模型、工具及稳定投影前缀下最近一条有效 assistant 回复的用量，包括工具意图中的回复。正数 `totalTokens` 优先，缺省或非正时采用输入、输出及独立记录的缓存读写分量之和。输入和输出均已计量且各分量非负、总和为正时，该分量计数可用。计数不可用时继续向前查找。`providerTokens` 报告涵盖该前缀、工具定义和回复的计数，`contextTokens` 还包括投影尾部的估算。
-- Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接时的日志位置为界采用本次挂接产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。压缩与 system checkpoint 改变请求前缀，只有同时晚于最近摘要和 checkpoint 条目的回复用量可用于新前缀的估算。缺省时按当前配置估算整个模型历史。
+- Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接时的日志位置为界采用本次挂接产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。压缩、system checkpoint 和上下文编辑改变请求前缀，只有同时晚于最近摘要、system 边界及编辑条目的回复用量可用于新前缀的估算。缺省时按当前配置估算整个模型历史。
 - 保守估算按 ASCII 每三字符向上取整，非 ASCII 按 UTF-8 字节宽度留量，UTF-16 代理对的两个代码单元各自留量。计算消息和工具封装、文本与思考、工具调用 ID、名称、参数和结果正文，以及工具定义的名称、描述和紧凑参数 schema。`toolSchemaTokens` 单独报告当前 schema 的估算，provider 用量已覆盖同一套 schema 时计入一次。工具结果的详情和执行耗时留在日志和事件中。
 - `ContextCompactor` 复用活跃分支投影，超限且至少有两个用户 turn 时提供切点。一个 turn 从普通用户消息开始，覆盖下一条普通用户消息前的助手回复、工具批次和注入上下文；各类摘要与自定义消息都不计作新的用户 turn。原生写入与重放按同一可见投影校验 turn。始终保留最新 turn，并在扣除 system 消息及工具定义后的输入额度内，按 `keepRecentTokens` 向前保留其他完整 turn，至少留一个旧 turn 可供摘要。最新 turn 自身超限时仍完整保留。
 - 原生规划的 `firstKeptEntryId` 指向活跃分支上首条保留的用户消息。`messagesToSummarize` 包含当前模型历史在切点前的用户、助手和工具消息，已有摘要随早期内容进入下次摘要请求。切点前的 system 消息按投影顺序移入 `retainedMessages` 的开头。`OUTCOME_UNKNOWN` 等合成反馈随对应调用。计划可直接读取现有 schema 1 日志，选取过程只读。
@@ -227,6 +229,27 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
 ## 验收
+
+### 2026-12-05 省略消息的工具批次验收
+
+运行 `20261205-192759-codex` 第 `003` 轮对照蓝图固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `session-manager.ts`（编辑范围和来源投影）、`test/session-context-edit.test.ts`、`transform-messages.ts`（工具批次）及 `agent-loop.ts`（工具执行和取消）。本地 `pi/` 的 HEAD 为其他提交，审查直接通过 `git -C pi show <固定提交>:<路径>` 读取，没有切换上游检出。
+
+文档到代码审查发现，先移除省略目标会丢失旧日志的批次边界：两个 `kind=message` assistant 复用调用 ID，第二个已有结果而第一个结果未知时，省略第二个 assistant 会把它的结果配给第一个调用。另一个回归复现了省略首个有效结果后，后续重复结果被提升为有效结果的问题；两项缺陷回归均在修复前失败。`SessionProjector` 改为在遍历工具批次期间应用编辑；省略 user、assistant 或自定义消息仍先闭合此前批次，省略有效结果仍保留结果关联，后续孤立及重复结果继续过滤。编辑条目本身保持透明，原始日志及恢复诊断沿用未编辑语义。
+
+新增 3 项公共会话回归和 1 项公共运行时回归，覆盖复用调用 ID、用户及自定义消息的省略、重复和错名结果、Pi 压缩保留区、原记录保护、重新打开、分支重选和恢复后的实际模型请求。模型收到正确的 `OUTCOME_UNKNOWN`，历史工具不会执行。代码到文档审查同步这一 KMP 旧日志配对约束，并补齐预算章节中编辑使旧用量失效的说明。核对七个已注册模块、实际生产依赖、`.editorconfig` 和统一 Java 11 字节码目标，没有变更构建或依赖基线。
+
+Microsoft OpenJDK 21.0.9 下强制重跑六个库模块，`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session`、`:pi-runtime` 分别通过 3、22、19、48、74、25 项测试，共 191 项，失败、错误和跳过均为 0。Corretto 11.0.20.1 下强制重跑会话及运行时的 99 项测试同样通过。CLI 测试源码重新编译通过，七个项目 JAR 的 class major 均为 55（Java 11）。实际命令：
+
+```powershell
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:compileTestKotlin "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline --rerun-tasks :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=G:\App\JDK\11"
+.\gradlew.bat --offline :pi-cli:test --tests pi.cli.SessionImportTest "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline clean build projects "-Dorg.gradle.java.home=G:\App\JDK\21"
+```
+
+静态核验覆盖 17 个 Markdown 文件的 265 条本地链接（含 179 个标题锚点）、105 个 Kotlin/Gradle Kotlin DSL 文件的 UTF-8 与空白格式，以及 7 个 JSONL 夹具；全部通过，`git diff --check` 无错误。
+
+后两项仍在解析现有 `org.slf4j:slf4j-nop:2.0.17` 时因离线缓存缺失失败，未计为通过。已请求仅联网补齐现有基线依赖缓存的授权；收到前保持离线，不移除或替换依赖。最近三轮的 CLI 发行包及全量验收仍待重跑，下一轮应先补齐该验收，再开始阶段 3 模型切换。阶段 2 的真实端点验收仍需外部端点、模型和凭据。
 
 ### 2026-12-05 上下文编辑验收
 
