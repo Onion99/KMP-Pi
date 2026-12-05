@@ -50,10 +50,10 @@ class AgentSession private constructor(
     private val scope: CoroutineScope,
     private val log: SessionLog,
     initial: SessionSnapshot,
-    private val provider: ModelProvider,
-    private val model: ModelId,
+    provider: ModelProvider,
+    model: ModelId,
     private val tools: ToolRegistry,
-    private val automaticCompactionBudget: ContextBudget?,
+    automaticCompactionBudget: ContextBudget?,
     private val clock: () -> Long,
 ) {
     private val attachedAt = initial.position
@@ -62,12 +62,17 @@ class AgentSession private constructor(
     private val writeFailure = MutableStateFlow<SessionLogException?>(null)
     private val admission = Mutex()
     private val compacting = MutableStateFlow(false)
+    private val changingModel = MutableStateFlow(false)
+    private val configuration = MutableStateFlow(ModelConfiguration(provider, model, automaticCompactionBudget))
     private val journal = AgentRunJournal { message -> append(message) }
 
     private val runner = AgentRunner(
         scope = scope,
         provider = ModelProvider { request ->
-            flow { emitAll(provider.stream(request.copy(messages = log.project().messages))) }
+            flow {
+                val selected = configuration.value
+                emitAll(selected.provider.stream(request.copy(model = selected.model, messages = log.project().messages)))
+            }
         },
         model = model,
         tools = tools,
@@ -77,6 +82,50 @@ class AgentSession private constructor(
 
     /** The write failure that requires reopening the log, if any. */
     val persistenceFailure: SessionLogException? get() = writeFailure.value
+
+    /** The host-selected request model, published only after a model change is persisted. */
+    val model: ModelId get() = configuration.value.model
+
+    /** The current host-supplied budget; null disables automatic compaction. */
+    val automaticCompactionBudget: ContextBudget? get() = configuration.value.automaticCompactionBudget
+
+    /**
+     * Persists an explicit selection while idle, then publishes its host-owned provider and budget together.
+     * Supply the new model's budget explicitly; omitting it disables automatic compaction.
+     */
+    suspend fun setModel(
+        model: ModelId,
+        provider: ModelProvider,
+        automaticCompactionBudget: ContextBudget? = null,
+    ): SessionPosition {
+        validateModel(model)
+        admission.withLock {
+            check(!changingModel.value && !compacting.value) { "A session operation is in progress." }
+            val activeRunId = runner.activeRunId()
+            checkWritable()
+            currentCoroutineContext().ensureActive()
+            scope.coroutineContext.ensureActive()
+            check(activeRunId == null) { "The model can only be changed between runs." }
+            changingModel.value = true
+        }
+        try {
+            val id = Uuid.random().toString()
+            val timestamp = clock()
+            currentCoroutineContext().ensureActive()
+            scope.coroutineContext.ensureActive()
+            return withContext(NonCancellable) {
+                position = try {
+                    log.appendModelChange(position, id, timestamp, model)
+                } catch (cause: Exception) {
+                    throw failedWrite(cause)
+                }
+                configuration.value = ModelConfiguration(provider, model, automaticCompactionBudget)
+                position
+            }
+        } finally {
+            changingModel.value = false
+        }
+    }
 
     suspend fun prompt(text: String): PromptResult = prompt(Message.User(text))
 
@@ -117,19 +166,22 @@ class AgentSession private constructor(
     /** Summarizes a complete-turn prefix while idle and persists it against the planned position. */
     suspend fun compact(
         budget: ContextBudget,
-        summaryProvider: ModelProvider = provider,
-        summaryModel: ModelId = model,
+        summaryProvider: ModelProvider? = null,
+        summaryModel: ModelId? = null,
     ): CompactionResult {
-        validateSummaryModel(summaryModel)
-        admission.withLock {
+        summaryModel?.let { validateModel(it) }
+        val selected = admission.withLock {
             val activeRunId = runner.activeRunId()
             checkWritable()
             scope.coroutineContext.ensureActive()
-            if (compacting.value || activeRunId != null) return CompactionResult.Busy
+            if (changingModel.value || compacting.value || activeRunId != null) return CompactionResult.Busy
+            val selected = configuration.value
+            validateModel(summaryModel ?: selected.model)
             compacting.value = true
+            selected
         }
         try {
-            return compactInSessionScope(budget, summaryProvider, summaryModel)
+            return compactInSessionScope(budget, summaryProvider ?: selected.provider, summaryModel ?: selected.model)
         } finally {
             compacting.value = false
         }
@@ -138,6 +190,7 @@ class AgentSession private constructor(
     private suspend fun startPrompt(message: Message.User, pendingEventLimit: Int?): PromptAdmission {
         require(pendingEventLimit == null || pendingEventLimit > 0) { "pendingEventLimit must be positive" }
         val budget = admission.withLock {
+            check(!changingModel.value) { "A model change is in progress." }
             check(!compacting.value) { "Session compaction is in progress." }
             // An idle runner has finished publishing any journal failure for its last run.
             val activeRunId = runner.activeRunId()
@@ -150,7 +203,8 @@ class AgentSession private constructor(
             budget
         }
         try {
-            val compaction = compactInSessionScope(budget, provider, model)
+            val selected = configuration.value
+            val compaction = compactInSessionScope(budget, selected.provider, selected.model)
             return admission.withLock {
                 currentCoroutineContext().ensureActive()
                 PromptAdmission(startRun(message, pendingEventLimit), compaction)
@@ -185,6 +239,12 @@ class AgentSession private constructor(
     }
 
     private data class PromptAdmission(val result: PromptResult, val compaction: CompactionResult? = null)
+
+    private class ModelConfiguration(
+        val provider: ModelProvider,
+        val model: ModelId,
+        val automaticCompactionBudget: ContextBudget?,
+    )
 
     private suspend fun compactBranch(
         budget: ContextBudget,
@@ -297,13 +357,19 @@ class AgentSession private constructor(
             automaticCompactionBudget: ContextBudget?,
             clock: () -> Long = { Clock.System.now().toEpochMilliseconds() },
         ): AgentSession {
-            if (automaticCompactionBudget != null) validateSummaryModel(model)
+            validateModel(model)
             return AgentSession(scope, log, log.snapshot(), provider, model, tools, automaticCompactionBudget, clock)
         }
 
-        private fun validateSummaryModel(model: ModelId) {
+        private fun validateModel(model: ModelId) {
             require(model.provider.isNotBlank() && model.id.isNotBlank()) {
-                "The summary provider and model ID must be non-blank."
+                "The provider and model ID must be non-blank."
+            }
+            try {
+                model.provider.encodeToByteArray(throwOnInvalidSequence = true)
+                model.id.encodeToByteArray(throwOnInvalidSequence = true)
+            } catch (_: CharacterCodingException) {
+                throw IllegalArgumentException("The provider and model ID must be valid Unicode.")
             }
         }
     }

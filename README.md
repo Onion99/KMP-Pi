@@ -4,6 +4,8 @@ KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform
 
 阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器、`:pi-tools` 的工作区工具及 `:pi-cli` 的 JVM 单次 print 和 JSONL 模式。阶段 3 已交付 `:pi-session` 会话日志、`:pi-runtime` 的 `AgentSession` 和 JVM CLI 持久会话入口。Kotlin 宿主可显式压缩早期完整 turn，或提供预算在接纳新提示前自动压缩，并通过 `SessionSettled` 等待会话收尾。CLI 重启后按活跃分支的摘要和保留消息继续运行，并报告结果未知的工具调用。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
 
+Kotlin 宿主可在 `AgentSession` 空闲时调用 `setModel(model, provider, automaticCompactionBudget)`。运行时同步保存显式选择后，再发布实际请求模型、宿主提供的 provider 和新预算；省略预算会关闭自动压缩。模型切换与提示、工具、摘要及日志收尾互斥，RPC 模型切换尚待实现。 [运行时模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
+
 ## 运行 CLI
 
 CLI 需要 Java 11 或更新版本。安装发行包后，将示例端点和模型替换为可用的 Chat Completions 配置。端点需要 Bearer 凭据时，在当前环境设置 `KMP_PI_API_KEY`。
@@ -49,7 +51,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最近一次已通过的全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。2026-12-05 本机 JDK 21 通过六个库模块的 200 项测试，JDK 11 通过会话及运行时的 108 项测试。模型变更记录沿分支恢复，对工具批次透明，变更前用量回退估算；上下文省略保留旧日志的工具归属边界。CLI 测试源码编译通过，CLI 发行包与完整离线构建仍受基线 `slf4j-nop:2.0.17` 缓存缺失阻塞。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-模型变更记录验收) · [最近通过的全量回归](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-028-轮验收)
+最近一次已通过的全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。2026-12-05 本机 JDK 21 通过六个库模块的 211 项测试，JDK 11 通过会话及运行时的 119 项测试。本轮 11 项运行时回归验证空闲模型切换的日志与配置发布顺序、压缩预算、用量、并发和取消边界；模型选择仍沿分支恢复。CLI 测试源码编译通过，CLI 发行包与完整离线构建仍受基线 `slf4j-nop:2.0.17` 缓存缺失阻塞。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-运行时模型切换验收) · [最近通过的全量回归](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-028-轮验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

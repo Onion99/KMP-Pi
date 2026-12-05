@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共与 JVM 回归，CLI 发行包验收仍受基线依赖缓存缺失阻塞。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共与 JVM 回归，CLI 发行包验收仍受基线依赖缓存缺失阻塞。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消；RPC 模型切换尚待实现。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -93,7 +93,18 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 - 元数据与空 payload 不产生模型消息、用户 turn、token 或后续摘要输入。记录不结束工具批次，原生 `tool_result` 与旧 `message` 结果均可在其后确认原调用；重新打开及 `setLeaf` 同样保持关联。它不能作为上下文编辑目标或原生用户 turn 切点；Pi 压缩可以直接保留该记录，切点前的孤立工具结果仍被过滤。
 - 最近模型变更之前的 provider 用量失效，重复选择相同 ID 也保守回退估算；只有同时晚于该记录、压缩、system 边界及编辑的回复用量可以复用。宿主提供的 `usageAfter` 仍须保证实际请求配置一致。
 - JVM 导入将源 `provider`、`modelId` 映射为 `ModelId`，保留源 ID、父链和时间，并沿父链继承 system 状态。字段缺失、空白或非字符串报告物理源行号，不发布目标且保留原文件。原先把该类型映射到祖先的导入结果仍可读取，重新导入源文件才会获得新记录。
-- 当前字段只表示最后一次显式选择，不从 assistant 推断实际响应模型。固定上游的 `buildSessionContext().model` 还可被后续 assistant 的模型来源覆盖，两者含义不同。`AgentSession.attach`、CLI `--model` 和 RPC `get_state.model` 仍使用宿主配置的 provider 与模型；导入元数据不会切换端点或凭据。运行时及 RPC 模型切换另设后续切片。
+- 当前字段只表示最后一次显式选择，不从 assistant 推断实际响应模型。固定上游的 `buildSessionContext().model` 还可被后续 assistant 的模型来源覆盖，两者含义不同。`AgentSession.attach`、CLI `--model` 和 RPC `get_state.model` 仍使用宿主配置的 provider 与模型；导入元数据不会切换端点或凭据。Kotlin 宿主可在挂接后显式调用 `setModel`，RPC 模型切换另设后续切片。 [运行时模型切换](#运行时模型切换)
+
+### 运行时模型切换
+
+`AgentSession.setModel(model: ModelId, provider: ModelProvider, automaticCompactionBudget: ContextBudget? = null): SessionPosition` 仅在会话空闲时接受选择。宿主负责构造已有授权和凭据的 provider，并提供新模型的实际预算。挂接和切换均要求模型的 provider 与 ID 非空白且为有效 Unicode，非法字段以 `IllegalArgumentException` 拒绝，不写入日志或设置持久化故障。该切片不执行模型发现、鉴权探测、全局默认值保存或 provider 资源关闭。
+
+- 先以当前日志位置同步追加 `model_change`，再以一个不可变配置发布 provider、模型和预算，并返回已提交位置。`AgentSession.model` 和 `automaticCompactionBudget` 提供当前只读值；写入完成前仍可读到原值。重复选择同一 ID 仍写入记录，使此前用量失效，也允许宿主替换相同 ID 所用的 provider。省略或传 null 预算会关闭自动压缩，避免沿用旧模型的窗口；显式 `compact(budget)` 仍可使用调用方预算。
+- 活动模型请求、工具执行、队列推进及取消或正常收尾的日志写入期间，`setModel` 以 `IllegalStateException` 拒绝。显式摘要、提示前自动摘要和另一项切换期间同样拒绝，原配置、队列和日志不变。切换提交期间，三种提示入口拒绝新提示，`compact` 返回 `CompactionResult.Busy`；读取模型属性和内核状态不等待文件同步。切换不生成运行或会话收尾事件，不重置消息、最近运行或运行 ID 序列。
+- 普通请求由运行时的 provider 边界从同一配置快照选择实际 provider 和 `ModelRequest.model`，继续使用当前分支投影及同一授权工具。默认显式摘要在接纳锁内捕获 provider 和模型；`compact` 的两个可选覆盖参数现在接受 null，表示采用该快照。自动摘要与其后的提示共用已选配置及新预算。独立摘要模型不写入模型选择记录。
+- 提交前检查调用方和挂接作用域取消，不写入记录；进入写入区后，即使调用方或挂接作用域取消，仍完成同步及配置发布。调用方取消仍沿原协程传播，宿主重新读取属性和日志即可确认已提交结果。挂接作用域关闭后不接纳新请求。模型选择不改变原 provider 的资源归属，宿主在请求收尾后管理其生命周期。
+- 冲突、I/O 或结果未知的写入以 `SessionLogException` 报告，运行时保留旧请求配置，并将 `persistenceFailure` 用于拒绝之后的提示、压缩和模型切换。重新打开日志后以完整记录确认结果；记录已落盘但存储仍返回错误时，也必须重新挂接。模型选择使旧用量回退估算，新配置产生的回复用量可重新使用。
+- 重新挂接仍显式使用宿主传入的 provider、模型和预算，`lastModelChange` 只供宿主决策，不授予访问其他端点的权限。CLI 和 RPC 暂无切换命令，仍沿用启动配置。固定上游 `setModel` 的鉴权和全局设置由其模型运行时管理；KMP 将这些职责保留在宿主边界。
 
 ### Pi JSONL v3 导入
 
@@ -115,7 +126,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 ### 后续日志切片
 
-模型变更记录已纳入公共日志与 JVM 导入，后续推进运行时及 RPC 模型切换和运行终止记录。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归，CLI 发行包与全量构建仍需补齐现有基线依赖缓存。非文本编辑另行定义支持范围。 [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
+模型变更记录已纳入公共日志与 JVM 导入，运行时已支持空闲切换，后续推进 RPC 模型切换和运行终止记录。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归，CLI 发行包与全量构建仍需补齐现有基线依赖缓存。非文本编辑另行定义支持范围。 [运行时模型切换](#运行时模型切换) · [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
 
 ## 会话运行时
 
@@ -125,7 +136,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 - `AgentRunJournal` 在内核状态锁外同步写入。首次请求前保存用户消息，工具执行前提交工具意图，每次工具执行路径产生的结果在下一项工具或模型请求前提交。普通消息沿用 `message`，工具批次沿用 schema 1 的 `tool_intent` 和 `tool_result`。运行时生成条目 UUID，与日志的预期序号及活跃 leaf 一起提交。
 - 每次模型请求使用已提交活跃分支的投影。`SessionLog.project()` 取该分支的只读条目，避免复制其他分支的记录。进程中断后，已提交结果保留，模型历史中的缺失结果以 `OUTCOME_UNKNOWN` 回灌。`project()` 报告完整活跃分支上的未确认调用，包括切点前的批次。恢复阶段只读日志，后续调用由模型的新回复触发。
 - 内核关闭已收到的助手回复、取消前的助手草稿和已取得的工具结果后结束运行。取消、截断或故障时合成的工具收尾消息保留在实时状态和事件中，运行时的请求历史使用日志投影补齐缺失记录。观察事件可先于写入。`RunEnded` 和 `awaitResult()` 在日志提交完成或写入失败后结束。`abortAndJoin` 同样等待写入收尾。
-- 写入失败时，内核以 `InternalError` 收尾，`persistenceFailure` 保留相应的 `SessionLogException`。运行时在检查活动运行后读取该错误，后续提示及压缩通过同一异常拒绝。宿主需重新打开日志并挂接新会话，以完整记录恢复。
+- 写入失败时，内核以 `InternalError` 收尾，`persistenceFailure` 保留相应的 `SessionLogException`。运行时在检查活动运行后读取该错误，后续提示、压缩及模型切换通过同一异常拒绝。宿主需重新打开日志并挂接新会话，以完整记录恢复。
 
 ### 会话收尾事件
 
@@ -239,6 +250,27 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
 ## 验收
+
+### 2026-12-05 运行时模型切换验收
+
+运行 `20261205-192759-codex` 第 `005` 轮通过 `git -C pi show` 查阅固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/coding-agent/src/core/agent-session.ts` 中 `setModel`。对照显式选择、日志和实际请求模型之间的关系；上游的鉴权、全局默认值与 thinking 配置由其模型运行时处理，KMP 要求宿主提供已配置的 provider。本轮未修改 `pi/`、依赖版本或构建基线。
+
+文档到代码审查确认，上一轮 `lastModelChange` 仅记录选择，运行时仍固定使用挂接配置。本轮增加 `AgentSession.setModel`、只读 `model` 和 `automaticCompactionBudget`，先同步模型记录，再一起发布 provider、模型及新预算。默认显式压缩改为在接纳锁内选取配置，避免在模型切换与压缩并发时读取过期默认参数。代码到文档审查明确省略预算关闭自动压缩、相同 ID 仍记录并使旧用量失效、重新挂接继续使用宿主配置，以及 CLI/RPC 模型切换尚未实现。
+
+新增 11 项公共运行时回归，覆盖实际工具循环和工具定义、消息与运行 ID 保留、显式和自动摘要使用新配置、预算替换及关闭、旧用量失效与重新计量、相同 ID 更换 provider、恢复时宿主模型优先、工具和排队期间拒绝、正常收尾日志尚未同步时拒绝、提交前取消、写入中的调用方及挂接作用域取消、非法字段、位置冲突、I/O 与记录已提交后的结果未知。错误后的恢复通过重新打开日志和重新挂接验证。
+
+Microsoft OpenJDK 21.0.9 强制重跑六个库模块，`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session`、`:pi-runtime` 分别通过 3、22、19、48、82、37 项测试，共 211 项，失败、错误及跳过均为 0。Corretto 11.0.20.1 强制重跑会话及运行时的 119 项测试全部通过。CLI 测试源码编译通过。实际命令：
+
+```powershell
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:compileTestKotlin "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline --rerun-tasks :pi-session:jvmTest :pi-runtime:jvmTest "-Dorg.gradle.java.home=G:\App\JDK\11"
+.\gradlew.bat --offline :pi-cli:test --tests pi.cli.SessionImportTest "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline clean build projects "-Dorg.gradle.java.home=G:\App\JDK\21"
+```
+
+静态核验通过 107 个 Kotlin/Gradle Kotlin DSL 文件的 UTF-8、缩进与结尾换行检查，17 个 Markdown 文件的 281 条本地链接（含 195 个标题锚点）及 7 个 JSONL 夹具检查。七个项目 JVM JAR 的 674 个 class major 均为 55（Java 11），`git diff --check` 无错误。
+
+后两项仍在解析现有 `org.slf4j:slf4j-nop:2.0.17` 时因离线缓存缺失失败，未计为通过。本轮保持离线，没有替换依赖或排除发行包测试。CLI 最近几轮的待执行回归及全量构建须在补齐基线缓存后重新验收。下一切片可将宿主授权的模型选择接入 RPC；阶段 2 真实端点验收仍需可用端点、模型及凭据。
 
 ### 2026-12-05 模型变更记录验收
 
@@ -644,7 +676,7 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 - 重启后恢复相同活跃分支和上下文。验证分支切换、半写尾行、重复 ID、竞争写入及中段损坏。
 - 导入固定上游格式的 Pi v3 树，核对源文件保护、活跃分支、system 段落补丁及 checkpoint 清空、工具结果配对和跨进程回灌。验证自定义消息的展示与模型可见性、JSON 详情、空正文、父链提示和工具批次，不将其计作真实用户 turn。验证分支摘要的来源标记、父链提示、包裹文本、工具批次闭合和真实用户 turn 切点。验证压缩的完整快照与后续段落补丁、元数据及工具批次内切点、自引用、来源未知、再次原生压缩和切点前的恢复诊断。原生切点仅计入当前投影的真实 turn。验证 checkpoint 的分支、压缩及取消边界，变更前的用量须回退估算。无效或暂不支持的记录须报告源路径与行号。
 - 从含执行意图的中断日志恢复，核对工具不会在打开时执行，用户能看到未确认结果。
-- 验证模型变更记录沿父链恢复、不受压缩和编辑影响，不产生消息、turn 或工具批次边界，旧用量回退估算。非法模型字段保留源文件和有效前缀；实际请求模型继续由宿主决定。
+- 验证模型变更记录沿父链恢复、不受压缩和编辑影响，不产生消息、turn 或工具批次边界，旧用量回退估算。非法模型字段保留源文件和有效前缀；实际请求模型继续由宿主决定。验证运行时空闲切换的日志与配置发布顺序、provider 与预算替换、提示和压缩互斥、最终写入及取消边界、结果未知时重新打开，以及切换后重新采用有效用量。
 - 按模型窗口、输出预留和有效工具定义计量上下文，验证无用量、分支回退及超限时完整用户 turn 的切点。
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。
 - 在提示接纳前验证自动压缩的摘要提交、失败回退与取消，观察 `RunEnded` 后的唯一 `SessionSettled` 以及该事件对应的队列和持久状态。

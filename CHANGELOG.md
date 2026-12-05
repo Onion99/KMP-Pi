@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-05] - 阶段 3 · 运行时空闲模型切换
+
+- [新增] `AgentSession.setModel(model, provider, automaticCompactionBudget)` 在空闲时同步 `model_change`，再以同一不可变配置发布宿主提供的 provider、模型与预算。只读 `model` 和 `automaticCompactionBudget` 反映已发布配置，省略预算关闭自动压缩，重新挂接继续由宿主选择配置。
+- [修复] 默认显式摘要在接纳锁内捕获 provider 和模型，普通请求与自动摘要使用已发布配置。切换与提示、工具、队列、压缩及日志收尾互斥；进入写入区后取消仍完成配置发布，冲突或结果未知的写入要求重新打开。相同 ID 的 provider 替换同样使旧用量失效；挂接与切换校验非空白和有效 Unicode 模型字段。
+- [新增] `AgentSessionModelChangeTest` 的 11 项公共回归覆盖实际工具循环、历史和运行 ID、两类摘要与预算、用量重新计量、互斥、最终日志写入、取消、无效字段、冲突、I/O 及结果未知后的恢复。
+- [文档] 同步工程入口、编码规范、README、架构蓝图、阶段索引和阶段 3、6。JDK 21 六库 211 项测试、JDK 11 会话及运行时 119 项测试，以及 CLI 测试源码编译通过；CLI 发行包和全量离线构建仍受基线 `slf4j-nop:2.0.17` 缓存缺失阻塞。RPC 模型切换留待下一切片。 [本轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-运行时模型切换验收)
+
 ## [2026-12-05] - 阶段 3 · 显式模型选择的日志与分支恢复
 
 - [新增] `SessionRecord.Kind.MODEL_CHANGE`、`modelChange: ModelId` 与 `SessionLog.appendModelChange` 保存显式选择，JVM Pi v3 导入保留源字段、ID、父链及时间。`SessionProjection.lastModelChange` 从完整活跃分支读取，不受压缩或文本编辑影响；请求配置仍由宿主提供，运行时及 RPC 切换留待后续切片。
