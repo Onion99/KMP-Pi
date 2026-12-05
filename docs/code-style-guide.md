@@ -17,6 +17,7 @@ trigger: always_on
 
 - 用类型化消息、事件和错误表示运行结果。稳定的 `toolCallId` 连接工具调用和结果，工具参数用 `JsonObject` 表示。
 - 结构化协程管理运行、工具和取消。单一协调器更新同一会话状态，宿主读取只读快照和事件。
+- 收到首个 `ModelEvent.Finished` 时先捕获权威回复，再等待 provider 的流清理和子协程退出。清理期间的取消或异常不替换已收到的正文、停止原因、用量和调用；回复仍经过正常调用校验。取消继续阻止工具执行，并在日志提交后交付运行及会话收尾；未收到终止回复时沿用草稿与流错误规则。 [内核契约](specs/kmp-pi/01-agent-core.md#运行顺序)
 - 将序列化和协议映射放在接口边界，保持消息、会话存储和 provider 请求的职责清晰。版本化会话结构沿用对应阶段约定。
 - 会话日志以预期序号和活跃 leaf 校验变更，文件同步成功后发布状态。公共层负责解析与分支投影，平台存储在同一文件锁内执行追加和截尾。 [阶段 3 会话日志](specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
 - 完整 system 提示用 `system_checkpoint` 保存，公共投影按活跃父链选取最近快照，保留后续普通 system 追加。checkpoint 不结束工具批次，规划时使此前的用量失效。Pi 具名段落补丁在 JVM 导入边界合并，导入不会授予源记录声明的工具权限。 [System checkpoint](specs/kmp-pi/03-sessions-context-rpc.md#system-checkpoint)

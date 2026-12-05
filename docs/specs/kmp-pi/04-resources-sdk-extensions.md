@@ -13,7 +13,7 @@
 
 ## SDK 和生命周期
 
-在阶段 3 的 `AgentSession.attach` 基础上扩展 Kotlin SDK 工厂。SDK 配置包含 provider、会话存储、工作区、注册工具、资源解析、权限委托和可选的自动压缩预算。SDK 复用 `promptWithSessionEvents`、`steer`、`followUp`、`abortAndJoin`、`planContext` 与 `compact`，以 `SessionSettled` 等待会话收尾，再提供分支选择和关闭入口。关闭释放运行作用域、provider 会话、订阅和扩展资源。 [会话收尾事件](03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](03-sessions-context-rpc.md#提示前自动压缩)
+在阶段 3 的 `AgentSession.attach` 基础上扩展 Kotlin SDK 工厂。SDK 配置包含 provider、会话存储、工作区、注册工具、资源解析、权限委托和可选的自动压缩预算。SDK 复用 `promptWithSessionEvents`、`steer`、`followUp`、`abortAndJoin`、`planContext`、`compact` 与空闲时的 `setModel`（宿主提供 provider、模型及预算），以 `SessionSettled` 等待会话收尾，再提供分支选择和关闭入口。关闭释放运行作用域、provider 会话、订阅和扩展资源。 [会话收尾事件](03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](03-sessions-context-rpc.md#提示前自动压缩) · [运行时模型切换](03-sessions-context-rpc.md#运行时模型切换)
 
 首批扩展使用 Kotlin 注册接口，支持提供工具、命令，以及会话开始、输入转换、工具调用和工具结果钩子。按明确顺序执行钩子，拒绝和超时走类型化结果。执行前的宿主授权总是生效。扩展版本与 SDK 版本一起记录，宿主显式装配扩展。
 

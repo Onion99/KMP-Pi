@@ -12,6 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -19,8 +20,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import pi.agent.core.PromptResult
 import pi.agent.core.RunStopReason
 import pi.agent.core.ToolRegistry
@@ -32,6 +35,7 @@ import pi.ai.ModelId
 import pi.ai.ModelProvider
 import pi.ai.ModelRequest
 import pi.ai.StopReason
+import pi.ai.ToolFailure
 import pi.ai.Usage
 import pi.session.ContextBudget
 import pi.session.SessionFile
@@ -45,6 +49,62 @@ class AgentSessionModelChangeTest {
     private val nextModel = ModelId("next-provider", "next-model")
     private val budget = ContextBudget(100, 10, 0)
     private val generousBudget = ContextBudget(100_000, 100, 100)
+
+    @Test
+    fun persistsTheSwitchedModelsReceivedIntentAfterCancellationDuringProviderCleanup() = runTest {
+        val storage = MemoryStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        val session = AgentSession.attach(this, log, ModelProvider { error("Old provider") }, fixtureModel)
+        val cleanupStarted = CompletableDeferred<Unit>()
+        val releaseCleanup = CompletableDeferred<Unit>()
+        val terminal = Message.Assistant(
+            listOf(ContentBlock.Text("Final decision"), call("received")), StopReason.ToolUse, Usage(totalTokens = 41),
+        )
+        val provider = ModelProvider { request ->
+            assertEquals(nextModel, request.model)
+            flow {
+                try {
+                    emit(ModelEvent.TextDelta(0, "Old draft"))
+                    emit(ModelEvent.Finished(terminal))
+                } finally {
+                    withContext(NonCancellable) {
+                        cleanupStarted.complete(Unit)
+                        releaseCleanup.await()
+                    }
+                }
+            }
+        }
+        session.setModel(nextModel, provider)
+        val prompt = Message.User("Start")
+        val run = assertIs<SessionPromptResult.Accepted>(session.promptWithSessionEvents(prompt)).run
+        val events = async { run.events.toList() }
+        cleanupStarted.await()
+        val abort = async(start = CoroutineStart.UNDISPATCHED) { session.abortAndJoin(run.id) }
+        assertFalse(abort.isCompleted)
+        assertFailsWith<IllegalStateException> { session.setModel(nextModel, provider) }
+        releaseCleanup.complete(Unit)
+        assertEquals(RunStopReason.Cancelled, abort.await()?.reason)
+        val settled = assertIs<SessionSettled>(events.await().last())
+        assertEquals(terminal, settled.result.messages.filterIsInstance<Message.Assistant>().single())
+        val committed = session.snapshot().entries.last()
+        assertEquals(Kind.TOOL_INTENT, committed.kind)
+        assertEquals(terminal, committed.payload)
+        assertNull(session.persistenceFailure)
+        assertEquals(41L, session.planContext(generousBudget).estimate.providerTokens)
+
+        val restored = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        assertEquals(nextModel, restored.project().lastModelChange)
+        assertEquals(call("received"), restored.project().unconfirmedToolCalls.single().call)
+        val feedback = assertIs<Message.ToolResult>(restored.project().messages.last())
+        assertEquals(ToolFailure.Kind.OUTCOME_UNKNOWN, feedback.failure?.kind)
+        val requests = mutableListOf<ModelRequest>()
+        val resumed = AgentSession.attach(this, restored, ModelProvider { request ->
+            requests.add(request)
+            flowOf(answer("Recovered"))
+        }, fixtureModel)
+        resumed.prompt("Continue").accepted().awaitResult()
+        assertEquals(listOf(prompt, terminal, feedback, Message.User("Continue")), requests.single().messages)
+    }
 
     @Test
     fun commitsSelectionBeforeRequestsAndPreservesHistoryToolsAndRunSequence() = runTest {

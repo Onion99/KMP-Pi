@@ -15,7 +15,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.firstOrNull
@@ -210,37 +209,43 @@ class AgentRunner(
     }
 
     private suspend fun ActiveRun.readAssistant(request: ModelRequest): Message.Assistant {
-        val terminal = flow { coroutineScope { emitAll(provider.stream(request)) } }
-            .catch { failure ->
-                if (failure is CancellationException || failure !is Exception) throw failure
-                val error = ModelFailure.Stream(failure.message ?: "The model stream failed")
-                emit(ModelEvent.Finished(modelError(error)))
-            }
-            .onEach { event ->
-                if (event is ModelEvent.Delta) {
-                    withEventCapacity {
-                        val draft = assistantDeltas
-                        if (activeRun === this@readAssistant && !job.isCancelled && draft != null) {
-                            draft.add(event)
-                            publish { AgentEvent.MessageUpdated(it, event) }
+        var received: Message.Assistant? = null
+        try {
+            flow { coroutineScope { emitAll(provider.stream(request)) } }
+                .onEach { event ->
+                    when (event) {
+                        is ModelEvent.Finished -> received = event.message
+                        is ModelEvent.Delta -> withEventCapacity {
+                            val draft = assistantDeltas
+                            if (activeRun === this@readAssistant && !job.isCancelled && draft != null) {
+                                draft.add(event)
+                                publish { AgentEvent.MessageUpdated(it, event) }
+                            }
                         }
                     }
                 }
+                .filterIsInstance<ModelEvent.Finished>()
+                .firstOrNull()
+        } catch (failure: Exception) {
+            // A terminal reply is authoritative before stream cleanup and child joins finish.
+            // Still wait for that cleanup, then retain the reply if cancellation wins delivery.
+            if (received == null) {
+                if (failure is CancellationException) throw failure
+                return modelError(ModelFailure.Stream(failure.message ?: "The model stream failed"))
             }
-            .filterIsInstance<ModelEvent.Finished>()
-            .firstOrNull()
-            ?: return modelError(ModelFailure.MissingTerminal)
+        }
+        val terminal = received ?: return modelError(ModelFailure.MissingTerminal)
 
-        if (terminal.message.stopReason.isInterrupted) return terminal.message
-        val calls = terminal.message.content.filterIsInstance<ContentBlock.ToolCall>()
+        if (terminal.stopReason.isInterrupted) return terminal
+        val calls = terminal.content.filterIsInstance<ContentBlock.ToolCall>()
         val seenIds = mutableSetOf<String>()
         if (calls.any { it.id.isBlank() || it.name.isBlank() || !seenIds.add(it.id) }) {
             return modelError(ModelFailure.InvalidResponse("Tool calls require names and unique, non-blank IDs"))
         }
-        if (terminal.message.stopReason == StopReason.ToolUse && calls.isEmpty()) {
+        if (terminal.stopReason == StopReason.ToolUse && calls.isEmpty()) {
             return modelError(ModelFailure.InvalidResponse("Tool use stopped without any tool calls"))
         }
-        return terminal.message
+        return terminal
     }
 
     private suspend fun ActiveRun.executeTool(call: ContentBlock.ToolCall) {

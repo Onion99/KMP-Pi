@@ -25,10 +25,122 @@ import kotlinx.coroutines.withContext
 import pi.ai.ContentBlock
 import pi.ai.Message
 import pi.ai.ModelEvent
+import pi.ai.ModelFailure
 import pi.ai.StopReason
 import pi.ai.ToolFailure
+import pi.ai.Usage
 
 class AgentCancellationTest {
+    @Test
+    fun joinsProviderChildrenBeforeCommittingAReceivedReplyAfterCancellation() = runTest {
+        val cleanupStarted = CompletableDeferred<Unit>()
+        val releaseCleanup = CompletableDeferred<Unit>()
+        var cleanedUp = false
+        val terminal = answer("Authoritative reply")
+        val provider = ScriptedProvider {
+            flow {
+                CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        withContext(NonCancellable) {
+                            cleanupStarted.complete(Unit)
+                            releaseCleanup.await()
+                            cleanedUp = true
+                        }
+                    }
+                }
+                emit(terminal)
+            }
+        }
+        val runner = AgentRunner(this, provider, testModel)
+        val run = runner.prompt("Start").accepted()
+        cleanupStarted.await()
+        val abort = async(start = CoroutineStart.UNDISPATCHED) { runner.abortAndJoin(run.id) }
+        assertFalse(abort.isCompleted)
+        releaseCleanup.complete(Unit)
+        val result = assertNotNull(abort.await())
+        assertTrue(cleanedUp)
+        assertEquals(RunStopReason.Cancelled, result.reason)
+        assertEquals(terminal.message, result.messages.last())
+        assertEquals(result, run.events.toList().filterIsInstance<AgentEvent.RunEnded>().single().result)
+    }
+
+    @Test
+    fun retainsTheFirstTerminalReplyAfterProviderCleanupFails() = runTest {
+        val terminal = Message.Assistant(listOf(ContentBlock.Text("Complete")), StopReason.Stop, Usage(totalTokens = 19))
+        val provider = ScriptedProvider {
+            flow {
+                try {
+                    emit(ModelEvent.Finished(terminal))
+                } finally {
+                    error("Provider cleanup failed after delivering the reply")
+                }
+            }
+        }
+        val runner = AgentRunner(this, provider, testModel)
+        val run = runner.prompt("Start").accepted()
+        val result = run.awaitResult()
+        assertEquals(RunStopReason.Completed, result.reason)
+        assertEquals(terminal, result.messages.last())
+        assertEquals(terminal, run.events.toList().filterIsInstance<AgentEvent.MessageEnded>().last().message)
+        assertNull(runner.snapshot().activeRun)
+    }
+
+    @Test
+    fun preservesReceivedTerminalRepliesWhenCancelledDuringProviderCleanup() = runTest {
+        for (stop in listOf(StopReason.Stop, StopReason.ToolUse, StopReason.Length,
+            StopReason.Aborted, StopReason.Error(ModelFailure.Stream("Remote failure")))) {
+            val cleanupStarted = CompletableDeferred<Unit>()
+            val allowCleanup = CompletableDeferred<Unit>()
+            var cleanedUp = false
+            val terminal = Message.Assistant(
+                listOf(ContentBlock.Text("Final reply"), toolCall("received")), stop, Usage(totalTokens = 37),
+            )
+            val provider = ScriptedProvider {
+                flow {
+                    try {
+                        emit(ModelEvent.TextDelta(0, "Earlier draft"))
+                        emit(ModelEvent.Finished(terminal))
+                    } finally {
+                        withContext(NonCancellable) {
+                            cleanupStarted.complete(Unit)
+                            allowCleanup.await()
+                            cleanedUp = true
+                        }
+                    }
+                }
+            }
+            val runner = AgentRunner(this, provider, testModel, ToolRegistry(listOf(echoTool { _, _ ->
+                error("Cancellation must prevent tool execution")
+            })))
+            val run = runner.prompt("Start").accepted()
+            cleanupStarted.await()
+            val abort = async(start = CoroutineStart.UNDISPATCHED) { runner.abortAndJoin(run.id) }
+            assertFalse(abort.isCompleted)
+            assertEquals(PromptResult.Busy(run.id), runner.prompt("Wait for cleanup"))
+            allowCleanup.complete(Unit)
+
+            val result = assertNotNull(abort.await())
+            assertTrue(cleanedUp)
+            assertEquals(RunStopReason.Cancelled, result.reason)
+            assertEquals(terminal, result.messages.filterIsInstance<Message.Assistant>().single())
+            val feedback = result.messages.filterIsInstance<Message.ToolResult>()
+            if (stop == StopReason.Aborted || stop is StopReason.Error) {
+                assertTrue(feedback.isEmpty())
+            } else {
+                assertEquals("received", feedback.single().toolCallId)
+                assertEquals(ToolFailure.Kind.CANCELLED, feedback.single().failure?.kind)
+                assertNull(feedback.single().durationMs)
+            }
+            val events = run.events.toList()
+            assertEquals(result, events.filterIsInstance<AgentEvent.RunEnded>().single().result)
+            assertEquals(terminal, events.filterIsInstance<AgentEvent.MessageEnded>()
+                .map { it.message }.filterIsInstance<Message.Assistant>().single())
+            assertNull(runner.snapshot().activeRun)
+        }
+    }
+
     @Test
     fun abortWaitsForProviderCleanupAndReturnsPendingInputs() = runTest {
         val streamStarted = CompletableDeferred<Unit>()

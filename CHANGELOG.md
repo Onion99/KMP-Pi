@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-05] - 双向审查 · 终止回复清理边界与完整验收
+
+- [修复] `AgentRunner.readAssistant` 在收到首个 `Finished` 时捕获回复，再等待 provider 流清理与子协程退出，避免清理期间取消或异常将完整回复覆盖成旧草稿或流错误。正文、停止原因、用量及工具调用保留，正常校验和取消时禁止执行工具的约束继续有效。
+- [新增] `AgentCancellationTest` 的 3 项公共回归覆盖全部停止原因、资源与子协程清理、清理异常、工具结果及唯一收尾；`AgentSessionModelChangeTest` 增加 1 项回归，验证模型切换后取消仍同步完整工具意图、会话收尾、用量及重新打开后的未知结果回灌。缺陷回归在修复前失败，修复后通过。
+- [验证] 通过一次联网发行包构建补齐既定 `slf4j-nop:2.0.17` 缓存，随后 JDK 21 完整离线构建通过 270 项测试，含此前受阻的 55 项 CLI 发行包回归。JDK 11 内核及运行时 63 项通过，CLI 在校验字节一致的 C 盘临时发行包和完整 classpath 下通过全部 55 项；本机 F 盘类加载 I/O 超时保留为环境限制，未放宽测试超时或排除用例。依赖版本及仓库构建配置未变。
+- [文档] 同步 `AGENTS.MD`、README、编码规范、架构蓝图、阶段索引及阶段 1、3、4、6，更新首个终止回复契约、SDK 模型选择入口及当前缓存状态，保留历史失败记录。RPC 模型切换继续留待下一切片。 [本轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-终止回复清理边界验收)
+
 ## [2026-12-05] - 阶段 3 · 运行时空闲模型切换
 
 - [新增] `AgentSession.setModel(model, provider, automaticCompactionBudget)` 在空闲时同步 `model_change`，再以同一不可变配置发布宿主提供的 provider、模型与预算。只读 `model` 和 `automaticCompactionBudget` 反映已发布配置，省略预算关闭自动压缩，重新挂接继续由宿主选择配置。

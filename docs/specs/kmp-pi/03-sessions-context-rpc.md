@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共与 JVM 回归，CLI 发行包验收仍受基线依赖缓存缺失阻塞。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消；RPC 模型切换尚待实现。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消；RPC 模型切换尚待实现。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -126,7 +126,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 ### 后续日志切片
 
-模型变更记录已纳入公共日志与 JVM 导入，运行时已支持空闲切换，后续推进 RPC 模型切换和运行终止记录。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归，CLI 发行包与全量构建仍需补齐现有基线依赖缓存。非文本编辑另行定义支持范围。 [运行时模型切换](#运行时模型切换) · [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
+模型变更记录已纳入公共日志与 JVM 导入，运行时已支持空闲切换，后续推进 RPC 模型切换和运行终止记录。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归。非文本编辑另行定义支持范围。 [运行时模型切换](#运行时模型切换) · [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
 
 ## 会话运行时
 
@@ -135,7 +135,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 - `prompt` 提供有界回放，`promptWithOrderedEvents` 供单一订阅者连续收集。`promptWithSessionEvents` 在同一接纳路径上提供会话收尾。`steer`、`followUp` 与 `abortAndJoin` 沿用内核的运行 ID 和队列语义。队列消息在进入模型 turn 时提交。`agentState()` 提供实时内核状态，`snapshot()` 提供已持久化的原始日志，`project()` 提供模型历史和未确认调用清单。 [内核契约](01-agent-core.md#运行顺序)
 - `AgentRunJournal` 在内核状态锁外同步写入。首次请求前保存用户消息，工具执行前提交工具意图，每次工具执行路径产生的结果在下一项工具或模型请求前提交。普通消息沿用 `message`，工具批次沿用 schema 1 的 `tool_intent` 和 `tool_result`。运行时生成条目 UUID，与日志的预期序号及活跃 leaf 一起提交。
 - 每次模型请求使用已提交活跃分支的投影。`SessionLog.project()` 取该分支的只读条目，避免复制其他分支的记录。进程中断后，已提交结果保留，模型历史中的缺失结果以 `OUTCOME_UNKNOWN` 回灌。`project()` 报告完整活跃分支上的未确认调用，包括切点前的批次。恢复阶段只读日志，后续调用由模型的新回复触发。
-- 内核关闭已收到的助手回复、取消前的助手草稿和已取得的工具结果后结束运行。取消、截断或故障时合成的工具收尾消息保留在实时状态和事件中，运行时的请求历史使用日志投影补齐缺失记录。观察事件可先于写入。`RunEnded` 和 `awaitResult()` 在日志提交完成或写入失败后结束。`abortAndJoin` 同样等待写入收尾。
+- 内核收到首个终止回复时捕获其正文、停止原因、用量和调用，等待 provider 流清理及子协程退出。期间的取消或清理异常不替换该回复；取消仍阻止工具执行，`Stop`/`ToolUse` 调用保存为意图，缺失结果在恢复时报告 `OUTCOME_UNKNOWN`。未收到终止回复时保存取消前的草稿。取消、截断或故障时合成的工具收尾消息保留在实时状态和事件中，运行时的请求历史使用日志投影补齐缺失记录。观察事件可先于写入。`RunEnded` 和 `awaitResult()` 在日志提交完成或写入失败后结束。`abortAndJoin` 同样等待 provider 与写入收尾。
 - 写入失败时，内核以 `InternalError` 收尾，`persistenceFailure` 保留相应的 `SessionLogException`。运行时在检查活动运行后读取该错误，后续提示、压缩及模型切换通过同一异常拒绝。宿主需重新打开日志并挂接新会话，以完整记录恢复。
 
 ### 会话收尾事件
@@ -250,6 +250,33 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
 ## 验收
+
+### 2026-12-05 终止回复清理边界验收
+
+运行 `20261205-192759-codex` 第 `006` 轮对照蓝图固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c`，通过 `git -C pi show` 读取 `packages/agent/src/agent-loop.ts` 的 `streamAssistantResponse`，复核首个终止回复与工具取消语义；同时审查运行时模型切换、日志投影、上下文编辑后的工具归属和用量失效。核对 `.editorconfig`、七个模块的实际依赖、版本目录及 Java 11 目标，没有修改上游检出、依赖版本或构建配置。
+
+文档到代码审查复现一项契约漏洞：provider 已交付 `Finished`，但 `firstOrNull` 仍等待流的 `finally` 或 provider 子协程退出；此时取消导致方法未返回该回复，内核转而保存较早的 `Aborted` 草稿，丢失正文、停止原因、用量与工具意图。新增回归在修复前失败，预期完整终止回复，实际得到无用量的旧草稿。`AgentRunner.readAssistant` 现在先捕获首个回复，再等待清理，清理期间取消或异常不覆盖它；流错误与未收到终止回复的取消仍按原契约处理，调用校验继续生效。
+
+新增 3 项公共内核与 1 项公共运行时回归。内核覆盖所有停止原因、正文与用量保留、取消时不执行工具、调用结果配对、等待资源清理和子协程、清理异常及唯一运行收尾。运行时覆盖空闲切换模型后收到工具意图、清理期间拒绝再次切换、取消后同步完整意图、会话收尾、用量可重新计量、重新打开及下一次请求回灌 `OUTCOME_UNKNOWN`。
+
+本轮最初的完整离线构建仍在解析既定 `org.slf4j:slf4j-nop:2.0.17` 时失败。按 README 的首次缓存填充方式，运行一次联网 `:pi-cli:installDist` 补齐该依赖，随后完整离线构建成功。Microsoft OpenJDK 21.0.9 下，`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-tools`、`:pi-session`、`:pi-runtime`、`:pi-cli` 分别通过 3、25、19、48、82、38、55 项测试，共 270 项，失败、错误及跳过均为 0。此前受阻的重复压缩、上下文编辑及模型选择导入 CLI 回归均已补跑。
+
+Corretto 11.0.20.1 强制重跑内核和运行时，共 63 项测试通过。该 JVM 从本机 F 盘加载 CLI 类时出现 15/20 秒超时，原盘 CLI 验收不计为通过；现场线程栈停在 `RandomAccessFile`/`ZipFile` 类加载，`get_state` 启动探针在 F 盘约 6.4 秒、同发行包复制至 C 盘后约 0.6 秒。仅迁移发行包的中间复测通过 54/55 项，剩余进程内 stdout 故障用例仍因测试 classpath 的 F 盘类加载超时。将完整测试 classpath 也复制到 C 盘后，全部 55 项 CLI 测试通过，失败、错误及跳过均为 0。共验证 30 个发行包 JAR 和 198 个 classpath 文件 SHA-256 一致，没有修改源码、断言、超时或筛选用例。
+
+本轮临时初始化脚本在 `gradle.projectsEvaluated` 中为 `:pi-cli:test` 复制每项 classpath 及 `testClassesDirs`，并设置其 C 盘副本和 `pi.cli.installedLibs`。脚本与副本位于 `C:/Users/Administrator/AppData/Local/Temp/kmp-pi-review-006-a89b4eaf50ef44bc9b1045b2d87ed9d8/`，未修改仓库构建配置。JDK 11 CLI 的通过范围限于这一相同内容的本机临时副本，F 盘启动 I/O 延迟仍是环境限制；JDK 21 的标准路径全量验收无需此配置。实际命令：
+
+```powershell
+.\gradlew.bat :pi-cli:installDist "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline :pi-agent-core:jvmTest "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline clean build projects "-Dorg.gradle.java.home=G:\App\JDK\21"
+.\gradlew.bat --offline --rerun-tasks :pi-agent-core:jvmTest :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=G:\App\JDK\11"
+$env:JAVA_HOME = 'G:\App\JDK\21'
+.\gradlew.bat --offline :pi-cli:test --no-configuration-cache --init-script C:/Users/Administrator/AppData/Local/Temp/kmp-pi-review-006-a89b4eaf50ef44bc9b1045b2d87ed9d8/cli-local-disk.gradle "-Dorg.gradle.java.home=G:\App\JDK\11"
+```
+
+静态核验通过 17 个 Markdown 文件的 289 条本地链接（含 203 个标题锚点）、107 个 Kotlin/Gradle Kotlin DSL 文件的编码与格式，以及 7 个 JSONL 夹具检查。发行包七个项目 JAR 的 673 个 class major 均为 55（Java 11），`git diff --check` 无错误。
+
+代码到文档同步首个终止回复的捕获时机、provider 清理与取消的优先顺序、意图及恢复边界，并将当前工程入口与兼容矩阵中的缓存阻塞状态更新为已补跑。历史验收中原先失败的离线记录保留。下一切片继续 RPC 模型切换，先明确宿主授权的模型配置、预算和 `get_state`；阶段 2 的真实端点验收仍需可用端点、模型与凭据。
 
 ### 2026-12-05 运行时模型切换验收
 

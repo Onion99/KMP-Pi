@@ -35,7 +35,7 @@ $piModel = 'your-model'
 
 ### 导入 Pi 会话
 
-用已安装的 `kmp-pi` 将 Pi JSONL v3 会话写成新的 KMP 日志。支持文本、工具批次、按分支合并的 system 段落补丁、自定义文本消息、分支摘要，以及带完整 system 快照的压缩摘要。自定义消息的 `display=false` 只表示界面隐藏，正文仍供模型读取，元数据和详情保存在日志中；它不构成新的用户 turn。分支摘要保留离开路径的摘要文本，沿父链继承返回路径的指令。压缩可保留部分旧消息或省略全部旧消息；缺少快照的旧压缩记录不回放此前的 system 指令。上下文编辑支持文本替换与省略，按父链和压缩范围生效，保留原始记录及恢复诊断。显式模型选择保存为 `model_change`，Kotlin 宿主可读取 `SessionProjection.lastModelChange`；继续对话的实际模型仍由 `--model` 配置。上述新增能力已通过会话及运行时回归，CLI 发行包验收仍受基线依赖缓存缺失阻塞。导入仅需本地文件，并在成功后输出目标路径。随后在同一 `--cwd` 下用 `--session 'imported-session.jsonl'` 继续对话，或在空闲的 RPC 连接中切换到该文件。图像与非文本编辑等暂不支持的记录会收到源路径和行号诊断。 [支持范围](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
+用已安装的 `kmp-pi` 将 Pi JSONL v3 会话写成新的 KMP 日志。支持文本、工具批次、按分支合并的 system 段落补丁、自定义文本消息、分支摘要，以及带完整 system 快照的压缩摘要。自定义消息的 `display=false` 只表示界面隐藏，正文仍供模型读取，元数据和详情保存在日志中；它不构成新的用户 turn。分支摘要保留离开路径的摘要文本，沿父链继承返回路径的指令。压缩可保留部分旧消息或省略全部旧消息；缺少快照的旧压缩记录不回放此前的 system 指令。上下文编辑支持文本替换与省略，按父链和压缩范围生效，保留原始记录及恢复诊断。显式模型选择保存为 `model_change`，Kotlin 宿主可读取 `SessionProjection.lastModelChange`；继续对话的实际模型仍由 `--model` 配置。上述新增能力已通过会话、运行时及 CLI 发行包回归。导入仅需本地文件，并在成功后输出目标路径。随后在同一 `--cwd` 下用 `--session 'imported-session.jsonl'` 继续对话，或在空闲的 RPC 连接中切换到该文件。图像与非文本编辑等暂不支持的记录会收到源路径和行号诊断。 [支持范围](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 
 ```powershell
 .\pi-cli\build\install\kmp-pi\bin\kmp-pi.bat --import-session 'pi-session.jsonl' --new-session 'imported-session.jsonl' --cwd '.'
@@ -51,7 +51,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-最近一次已通过的全量回归使用 Windows 11、Corretto 17 和 Gradle 8.11.1，受影响模块另在 JBR 11 验证。2026-12-05 本机 JDK 21 通过六个库模块的 211 项测试，JDK 11 通过会话及运行时的 119 项测试。本轮 11 项运行时回归验证空闲模型切换的日志与配置发布顺序、压缩预算、用量、并发和取消边界；模型选择仍沿分支恢复。CLI 测试源码编译通过，CLI 发行包与完整离线构建仍受基线 `slf4j-nop:2.0.17` 缓存缺失阻塞。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-运行时模型切换验收) · [最近通过的全量回归](docs/specs/kmp-pi/03-sessions-context-rpc.md#第-028-轮验收)
+2026-12-05 在 Windows 11、Microsoft OpenJDK 21.0.9 与 Gradle 8.11.1 上通过完整离线构建，七个模块共 270 项测试通过，失败、错误及跳过均为 0。既定 `slf4j-nop:2.0.17` 缓存已通过一次联网发行包构建补齐，依赖版本保持不变；此前受阻的 55 项 CLI 发行包测试已补跑。本轮修复 provider 清理期间取消导致终止回复丢失的问题，新增回归覆盖停止原因、用量、工具意图、子协程回收与会话恢复。JDK 11 通过内核及运行时 63 项测试，另以校验一致的 C 盘临时发行包及测试 classpath 通过全部 55 项 CLI 测试；本机 F 盘的 JDK 11 类加载 I/O 超时详见验收记录。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-终止回复清理边界验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-05。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI 的单次 print、JSONL 模式已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、活跃分支投影、公共 `AgentSession`、JVM CLI 持久会话、显式与提示前自动压缩、会话收尾事件、Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 JVM RPC 的提示、输入队列、显式压缩、新建和切换会话、取消与状态查询。上下文文本编辑、旧日志工具归属修复、显式模型选择的记录与导入，以及运行时空闲模型切换已通过会话及运行时回归；RPC 模型切换待后续切片，CLI 发行包和全量验收仍受基线依赖缓存缺失阻塞。阶段 4–6 为后续设计。 [阶段 3 本轮验收](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-运行时模型切换验收)
+> 2026-12-05。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI 的单次 print、JSONL 模式已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、活跃分支投影、公共 `AgentSession`、JVM CLI 持久会话、显式与提示前自动压缩、会话收尾事件、Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 JVM RPC 的提示、输入队列、显式压缩、新建和切换会话、取消与状态查询。上下文文本编辑、旧日志工具归属修复、显式模型选择和运行时空闲模型切换已通过回归；本轮修复 provider 清理期间丢失终止回复，补齐既定依赖缓存后通过 270 项测试及全量离线构建。RPC 模型切换待后续切片，阶段 4–6 为后续设计。 [本轮双向审查](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-终止回复清理边界验收)
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 
@@ -72,7 +72,7 @@ flowchart TD
 
 ## 数据和兼容性
 
-- `AgentRunner` 以协程互斥锁协调同一会话的输入、工具结果和运行结束。`snapshot()` 返回已提交消息与活动进度。`prompt` 提供有界回放和序号，`promptWithOrderedEvents` 为单一订阅者交付连续序号，在锁外等待消费。已接收的终止回复、已完成的工具结果与取消收尾在背压期间仍可提交。取消时为已接纳批次中未完成的调用补齐结果。 [内核公共契约](../specs/kmp-pi/01-agent-core.md)
+- `AgentRunner` 以协程互斥锁协调同一会话的输入、工具结果和运行结束。`snapshot()` 返回已提交消息与活动进度。`prompt` 提供有界回放和序号，`promptWithOrderedEvents` 为单一订阅者交付连续序号，在锁外等待消费。收到首个终止回复时先捕获正文、停止原因、用量与调用，再等待 provider 清理及子协程退出；清理期间的取消或异常不覆盖该回复，仍正常校验调用。已接收回复、已完成的工具结果与取消收尾在背压期间仍可提交，取消时为已接纳批次中未完成的调用补齐结果。 [内核公共契约](../specs/kmp-pi/01-agent-core.md) · [清理边界验收](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-终止回复清理边界验收)
 - `:pi-cli` 的 print 模式提交一个提示，等待 `AgentRun.awaitResult()` 并以 UTF-8 输出最终助手文本。JSON 模式在 JVM 宿主投影固定上游的会话头及 agent、turn、message、tool 事件，每条记录以 LF 结束。单一写线程负责刷新，JVM 关闭钩子取消宿主作用域并等待内核、工具和客户端清理，给 JSONL 写端保留有限的排空时间。运行诊断经 stderr 输出。 [CLI 契约](../specs/kmp-pi/02-provider-tools-cli.md#cli)
 - 工具参数用 `JsonObject` 表示，工具结果包含有序内容和可选的结构化详情。`Message.ToolResult.durationMs` 在工具实际执行时记录单调时钟测得的毫秒数，由 JSONL 投影随结果发送。宿主选取授权工具后，注册表以同一组工具提供模型可见定义和执行映射。
 - `:pi-session` 追加 schema 1 JSONL，并通过显式 `set_leaf` 记录分支选择。文件锁保护创建、追加和修复，`SessionLog` 用序号和活跃 leaf 校验变更，在文件同步后发布状态。原生日志写入与恢复复用 `:pi-ai` 的 JSON 字面量校验，拒绝结构化参数和详情中的非法裸值。宿主可读取只读快照，或用 `activeLeaf()` 获取已提交的活跃条目。打开会话时可截掉完整前缀后的半写尾行，遇到完整坏记录时保留全部文件字节并报告有效前缀，未来 schema 返回版本诊断。 [会话日志](../specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
