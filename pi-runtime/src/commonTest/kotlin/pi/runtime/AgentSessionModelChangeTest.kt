@@ -318,6 +318,8 @@ class AgentSessionModelChangeTest {
                 assertEquals(generousBudget, session.automaticCompactionBudget)
                 assertEquals(CompactionResult.Busy, session.compact(budget))
                 assertFailsWith<IllegalStateException> { session.setModel(nextModel, provider) }
+                assertFailsWith<IllegalStateException> { session.setLeaf(null) }
+                assertFailsWith<IllegalStateException> { session.planContext(budget) }
                 assertFailsWith<IllegalStateException> { session.prompt("Wait") }
                 assertFailsWith<IllegalStateException> { session.promptWithOrderedEvents(Message.User("Wait")) }
                 assertFailsWith<IllegalStateException> { session.promptWithSessionEvents(Message.User("Wait")) }

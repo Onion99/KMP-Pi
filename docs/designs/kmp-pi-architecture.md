@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-09。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI print、JSONL 已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、分支投影、上下文编辑、Pi JSONL v3 文本与摘要导入、显式及提示前压缩、空闲模型切换和会话收尾，以及 RPC 提示、队列、压缩、新建与切换会话、模型目录与切换、取消和状态查询。本轮新增 RPC 模型配置，JDK 21 完整离线构建通过 278 项测试，JDK 11 运行时和 CLI 通过 101 项。阶段 4–6 为后续设计。 [本轮双向审查](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-09-rpc-模型切换验收)
+> 2026-12-09。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI print、JSONL 已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、分支投影、上下文编辑、Pi JSONL v3 文本与摘要导入、显式及提示前压缩、空闲模型与分支切换和会话收尾，以及 RPC 提示、队列、压缩、新建与切换会话、模型目录与切换、取消和状态查询。本轮新增 Kotlin 宿主的会话内分支选择并修正旧分支的用量复用边界，JDK 21 完整离线构建通过 291 项测试，JDK 11 运行时和 CLI 通过 114 项。阶段 4–6 为后续设计。 [本轮双向审查](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-09-运行时分支选择验收)
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 
@@ -50,14 +50,14 @@ flowchart TD
 | `:pi-tools` | `:pi-agent-core` | 公共读取、列目录、glob 搜索、内容 grep、写入、编辑、diff 与进程工具夹具。`jvmTest` 使用临时工作区验证 `JvmWorkspace` 的只读与禁 shell 约束、`.gitignore` 过滤与真实路径防逃逸、路径锁、原子提交、冲突检测，以及 `JvmShellRunner` 的筛选环境、有界输出与进程树回收 |
 | `:pi-cli` | `:pi-agent-core`、`:pi-provider-http`、`:pi-runtime`、`:pi-session`、`:pi-tools`、协程 Core、序列化 JSON、Ktor CIO、运行时 SLF4J NOP | `test` 用发行包子进程与本地 SSE 端点验证 print、JSONL、工具授权及回灌、工具耗时、慢管道、取消、退出码和跨进程恢复。导入回归覆盖 Pi 文件迁移、工具结果回放和恢复诊断。RPC 回归覆盖命令关联、队列交付、显式压缩与预算内跳过、新建会话与历史隔离、切换到已有会话的活跃分支及恢复诊断、写入边界、EOF 和断管 |
 | `:pi-session` | `:pi-ai` | `commonTest` 注入存储验证序号、分支、工具结果关联、预算与完整 turn 切点，以及摘要提交、重复压缩和坏记录恢复。`jvmTest` 用临时文件验证 UTF-8 JSONL、文件锁、竞争写入、半写结果恢复及 Pi 导入的格式诊断、源文件保护和目标竞争 |
-| `:pi-runtime` | `:pi-agent-core`、`:pi-session` | `commonTest` 覆盖日志提交顺序、恢复投影、挂接用量、压缩及模型切换的并发与取消、配置发布，以及队列和持久化结束后的会话收尾。`jvmTest` 强制中断脚本化会话进程并验证恢复运行与规划 |
+| `:pi-runtime` | `:pi-agent-core`、`:pi-session` | `commonTest` 覆盖日志提交顺序、恢复投影、挂接及分支选择后的用量、压缩与模型和分支切换的并发及取消、配置发布，以及队列和持久化结束后的会话收尾。`jvmTest` 强制中断脚本化会话进程并验证恢复运行与规划，另验证分支选择在下一次提示前已落盘及重开后新根恢复 |
 
 | 层 | 责任 |
 | --- | --- |
 | `:pi-ai` | 定义角色、内容块、`ModelRequest`、`ModelEvent`、停止原因和 provider 接口。provider 私有字段由适配器保管。 |
 | `:pi-agent-core` | 串行协调一个会话的运行、消息队列和工具调用。公共代码使用 Kotlin、协程和序列化。 |
 | `:pi-session` | 维护已持久化的消息树与活跃位置。公共层从完整分支推导未确认调用，按最近摘要投影模型历史，并提供上下文规划与摘要条目校验。平台层通过 `SessionStorage` 提供文件事务。JVM 导入器验证外部 Pi 日志并发布一份工作区绑定的 schema 1 日志。 |
-| `:pi-runtime` | 以 `AgentSession` 编排活跃分支、持久化和核心运行，提供上下文规划、显式压缩、宿主启用的提示前自动压缩、空闲模型切换与会话收尾。会话级重试随阶段 3 后续切片交付。 |
+| `:pi-runtime` | 以 `AgentSession` 编排活跃分支、持久化和核心运行，提供上下文规划、显式压缩、宿主启用的提示前自动压缩、空闲模型与分支切换和会话收尾。会话级重试随阶段 3 后续切片交付。 |
 | `:pi-tools`、`:pi-resources` | 前者执行工具并检查宿主能力，后者解析资源、计算覆盖顺序并记录来源。 |
 | `:pi-provider-http` | 在 `commonMain` 用 Ktor 将 `:pi-ai` 的模型请求与 Chat Completions SSE 互相映射。宿主创建 HTTP 客户端并注入端点、模型配置和凭据。JVM CLI 与回环测试装配 CIO。 |
 | 宿主 | `:pi-cli` 管理参数、会话路径、工作区权限、客户端生命周期、进程关闭、UTF-8 标准流及 RPC 命令和事件传输。Compose 管理界面和平台生命周期。在宿主进入点组装运行时。 |
@@ -84,7 +84,8 @@ flowchart TD
 - Schema 1 的 `custom_message` 以 `Message.User` 保存文本，以 `CustomMessageMetadata` 保存 `customType`、`display` 和可选 JSON 详情。正文不受展示标记影响，始终进入模型并闭合工具批次；元数据不进入模型。注入上下文不产生真实用户 turn，原生压缩提交与规划复用可见 turn 投影，Pi 切点可以保留自定义消息。 [自定义消息](../specs/kmp-pi/03-sessions-context-rpc.md#自定义消息)
 - Schema 1 的 `context_edit` 以 user payload 保存替换文本，以 `ContextEditMetadata(targetId, omit)` 区分空文本与省略。目标必须是同一父链上可编辑的用户、助手、工具结果或自定义消息。公共投影在最近压缩保留范围内应用最后一次编辑，保持原角色与元数据；编辑自身不发给模型、不结束原始工具意图。原日志与恢复诊断保持未编辑语义，工具结果仍须有可见调用。规划与原生切点校验使用编辑后的真实 turn，编辑前 provider 用量失效。JVM 导入支持 null 省略及文本替换，文本块以 LF 合并，图像、思考与调用块替换仍不支持。 [上下文编辑](../specs/kmp-pi/03-sessions-context-rpc.md#上下文编辑)
 - 上下文编辑在工具批次遍历期间应用，省略的 user、assistant 和自定义消息仍保留原批次边界。旧 `message` 日志缺少意图 ID，这一边界防止后续同 ID 结果被错误分配给更早的调用；省略首个有效结果也不会使后续重复结果补位。隐藏消息本身不贡献正文、turn 或 token；原始恢复诊断与显式 `tool_result.intentId` 的校验保持有效。 [编辑与工具归属验收](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-省略消息的工具批次验收)
-- `ContextBudget` 用模型窗口扣除输出预留，按匹配当前请求配置的 provider 用量或保守估算衡量投影上下文。`AgentSession.planContext` 使用当前工具定义和挂接期间晚于最近压缩及 system checkpoint 条目的用量。`ContextCompactor` 从模型历史选取完整用户 turn 的切点，保全当前 system 提示、调用与结果，并返回对应日志位置。 [上下文构建与压缩](../specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
+- `AgentSession.setLeaf(leafId)` 在空闲时同步选择已有节点或 null 空分支，然后按父链刷新内核消息、摘要、编辑和恢复诊断。保留当前宿主配置、最近运行及运行 ID，历史工具只投影记录；下一次追加从所选节点或新根继续。模型、分支提交及压缩与运行互斥，选择提交中的取消仍完成同步和刷新；写入失败要求重开。选择重置用量复用基线，防止旧分支绕过当前 provider 的模型变更记录；模型或分支发布期间拒绝上下文规划，避免读到不匹配的基线。此入口目前供 Kotlin 宿主使用。 [运行时分支选择](../specs/kmp-pi/03-sessions-context-rpc.md#运行时分支选择)
+- `ContextBudget` 用模型窗口扣除输出预留，按匹配当前请求配置的 provider 用量或保守估算衡量投影上下文。`AgentSession.planContext` 使用当前工具定义及挂接或最近分支选择之后产生的用量，同时要求晚于最近摘要、system 边界、上下文编辑和模型变更。`ContextCompactor` 从模型历史选取完整用户 turn 的切点，保全当前 system 提示、调用与结果，并返回对应日志位置。 [上下文构建与压缩](../specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - `AgentSession.compact` 在空闲会话中请求摘要，以完整用户 turn 的计划位置校验并同步写入 `compaction`。摘要请求使用宿主选择的模型与空工具列表。下一次模型请求从活跃分支的最近摘要和保留的消息继续，恢复诊断覆盖完整活跃分支。 [压缩记录](../specs/kmp-pi/03-sessions-context-rpc.md#压缩记录) · [摘要生成与提交](../specs/kmp-pi/03-sessions-context-rpc.md#摘要生成与提交)
 - `CompactionMetadata.source` 缺省为 `native`，原生压缩记录实际摘要模型并校验完整用户 turn 切点。Pi 导入写入 `pi_v3`，摘要模型保持未知，token 计数可为零，切点可指向祖先或自身。其 `systemPrompt` 保存源完整快照，缺省时清除此前的 system 状态。公共投影按最近 system 边界重建提示，只为可见调用回放工具结果，并从完整分支推导恢复诊断。摘要不构成新的用户 turn。 [Pi 压缩导入](../specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 - Pi 切点可直接保留旧压缩条目，或保留穿过该条目的工具批次。模型历史只投影最近摘要；旧压缩条目保留在原始日志中，不贡献正文、不闭合工具批次，也不参与 token 计量或后续摘要输入。切换到旧分支时重新选择该分支最近摘要，完整分支的恢复诊断保持有效。 [重复压缩边界](../specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)

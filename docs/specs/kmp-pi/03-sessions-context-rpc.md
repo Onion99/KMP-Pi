@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、切换宿主预配置的模型、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型与分支切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、切换宿主预配置的模型、查询状态和取消。会话内分支选择目前提供 Kotlin 宿主入口。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -100,11 +100,24 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 `AgentSession.setModel(model: ModelId, provider: ModelProvider, automaticCompactionBudget: ContextBudget? = null): SessionPosition` 仅在会话空闲时接受选择。宿主负责构造已有授权和凭据的 provider，并提供新模型的实际预算。挂接和切换均要求模型的 provider 与 ID 非空白且为有效 Unicode，非法字段以 `IllegalArgumentException` 拒绝，不写入日志或设置持久化故障。该切片不执行模型发现、鉴权探测、全局默认值保存或 provider 资源关闭。
 
 - 先以当前日志位置同步追加 `model_change`，再以一个不可变配置发布 provider、模型和预算，并返回已提交位置。`AgentSession.model` 和 `automaticCompactionBudget` 提供当前只读值；写入完成前仍可读到原值。重复选择同一 ID 仍写入记录，使此前用量失效，也允许宿主替换相同 ID 所用的 provider。省略或传 null 预算会关闭自动压缩，避免沿用旧模型的窗口；显式 `compact(budget)` 仍可使用调用方预算。
-- 活动模型请求、工具执行、队列推进及取消或正常收尾的日志写入期间，`setModel` 以 `IllegalStateException` 拒绝。显式摘要、提示前自动摘要和另一项切换期间同样拒绝，原配置、队列和日志不变。切换提交期间，三种提示入口拒绝新提示，`compact` 返回 `CompactionResult.Busy`；读取模型属性和内核状态不等待文件同步。切换不生成运行或会话收尾事件，不重置消息、最近运行或运行 ID 序列。
+- 活动模型请求、工具执行、队列推进及取消或正常收尾的日志写入期间，`setModel` 以 `IllegalStateException` 拒绝。显式摘要、提示前自动摘要和另一项模型或分支切换期间同样拒绝，原配置、队列和日志不变。切换提交期间，三种提示入口、分支选择和上下文规划以 `IllegalStateException` 拒绝，`compact` 返回 `CompactionResult.Busy`；读取模型属性和内核状态不等待文件同步。切换不生成运行或会话收尾事件，不重置消息、最近运行或运行 ID 序列。
 - 普通请求由运行时的 provider 边界从同一配置快照选择实际 provider 和 `ModelRequest.model`，继续使用当前分支投影及同一授权工具。默认显式摘要在接纳锁内捕获 provider 和模型；`compact` 的两个可选覆盖参数现在接受 null，表示采用该快照。自动摘要与其后的提示共用已选配置及新预算。独立摘要模型不写入模型选择记录。
 - 提交前检查调用方和挂接作用域取消，不写入记录；进入写入区后，即使调用方或挂接作用域取消，仍完成同步及配置发布。调用方取消仍沿原协程传播，宿主重新读取属性和日志即可确认已提交结果。挂接作用域关闭后不接纳新请求。模型选择不改变原 provider 的资源归属，宿主在请求收尾后管理其生命周期。
 - 冲突、I/O 或结果未知的写入以 `SessionLogException` 报告，运行时保留旧请求配置，并将 `persistenceFailure` 用于拒绝之后的提示、压缩和模型切换。重新打开日志后以完整记录确认结果；记录已落盘但存储仍返回错误时，也必须重新挂接。模型选择使旧用量回退估算，新配置产生的回复用量可重新使用。
 - 重新挂接仍显式使用宿主传入的 provider、模型和预算，`lastModelChange` 只供宿主决策，不授予访问其他端点的权限。RPC `set_model` 复用此接口，CLI 负责预配置的模型目录和 provider 生命周期。固定上游 `setModel` 的鉴权和全局设置由其模型运行时管理；KMP 将这些职责保留在宿主边界。 [RPC 模型切换](#rpc-模型切换)
+
+### 运行时分支选择
+
+`AgentSession.setLeaf(leafId: String?): SessionPosition` 仅在空闲时选择日志中的已有条目。`leafId=null` 选择空分支，下一条用户消息形成新根；非空目标包含所选条目本身，可为祖先、兄弟分支或元数据节点。宿主继续独占日志句柄，已挂接时通过运行时入口选择分支。
+
+- 先检查运行时位置与日志快照一致，再验证目标存在，随后以当前序号和 leaf 同步追加 `set_leaf`。同步成功后清除运行时工具意图指针，按目标父链刷新内核消息并返回已提交位置。原始条目不改写或删除，重复选择当前 leaf 也提交一条选择记录。未知目标以 `IllegalArgumentException` 拒绝，日志、消息和 `persistenceFailure` 不变。
+- `agentState().messages` 更新为所选分支的模型投影，`project()` 返回该分支的消息、未确认调用与 `lastModelChange`。system checkpoint、最近摘要及上下文编辑均重新按父链选择。缺失工具结果以 `OUTCOME_UNKNOWN` 闭合，恢复清单仍覆盖完整原始分支。历史调用不执行，后续工具执行由新模型回复触发。
+- 选择保留当前宿主 provider、实际模型、自动压缩预算、授权工具、最近运行结果和递增运行 ID。所选分支的模型元数据只用于宿主决策，不自动恢复配置。每次成功选择后，provider 用量的复用基线前移至该 `set_leaf` 位置，包括重复选择；否则旧分支可能绕过其他路径上的模型变更，误用旧 provider 的用量。之后产生的新回复可重新计量。后续显式和自动压缩按所选分支规划。
+- 活动模型请求、工具、队列推进、取消或正常日志收尾、显式及自动压缩和模型或分支切换期间，以 `IllegalStateException` 拒绝选择。模型或分支提交期间，三种提示入口、另一项选择和 `planContext` 同样拒绝，`compact` 返回 `Busy`。规划在接纳锁内读取用量基线及日志位置，避免跨选择读取不匹配的前缀；快照和投影仍可读取已提交状态。
+- 提交前检查调用方和挂接作用域取消；进入写入区后，即使其中之一取消，仍完成日志同步和内核消息刷新。调用方取消沿原协程传播，重新读取快照确认结果。挂接作用域关闭后不接纳新运行。选择本身不生成运行或会话收尾事件。
+- 内存位置过期、其他句柄追加、I/O 或提交结果未知均以 `SessionLogException` 报告并设置 `persistenceFailure`，后续提示、压缩、模型与分支选择通过同一异常拒绝。运行时保留原内核消息；即使选择已到达存储，仍须重新打开日志并挂接，以完整记录确认活跃分支。
+
+固定上游 `SessionManager.branch` 与 `resetLeaf` 提供对应的指针操作。KMP 额外同步选择记录和运行时投影。此接口直接选择日志节点；上游 `AgentSession.navigateTree` 还有用户消息移到父节点并返回编辑文本、离开分支摘要和模型恢复等宿主策略，留待独立切片。RPC 当前未暴露会话内分支选择命令。
 
 ### Pi JSONL v3 导入
 
@@ -136,7 +149,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 - `AgentRunJournal` 在内核状态锁外同步写入。首次请求前保存用户消息，工具执行前提交工具意图，每次工具执行路径产生的结果在下一项工具或模型请求前提交。普通消息沿用 `message`，工具批次沿用 schema 1 的 `tool_intent` 和 `tool_result`。运行时生成条目 UUID，与日志的预期序号及活跃 leaf 一起提交。
 - 每次模型请求使用已提交活跃分支的投影。`SessionLog.project()` 取该分支的只读条目，避免复制其他分支的记录。进程中断后，已提交结果保留，模型历史中的缺失结果以 `OUTCOME_UNKNOWN` 回灌。`project()` 报告完整活跃分支上的未确认调用，包括切点前的批次。恢复阶段只读日志，后续调用由模型的新回复触发。
 - 内核收到首个终止回复时捕获其正文、停止原因、用量和调用，等待 provider 流清理及子协程退出。期间的取消或清理异常不替换该回复；取消仍阻止工具执行，`Stop`/`ToolUse` 调用保存为意图，缺失结果在恢复时报告 `OUTCOME_UNKNOWN`。未收到终止回复时保存取消前的草稿。取消、截断或故障时合成的工具收尾消息保留在实时状态和事件中，运行时的请求历史使用日志投影补齐缺失记录。观察事件可先于写入。`RunEnded` 和 `awaitResult()` 在日志提交完成或写入失败后结束。`abortAndJoin` 同样等待 provider 与写入收尾。
-- 写入失败时，内核以 `InternalError` 收尾，`persistenceFailure` 保留相应的 `SessionLogException`。运行时在检查活动运行后读取该错误，后续提示、压缩及模型切换通过同一异常拒绝。宿主需重新打开日志并挂接新会话，以完整记录恢复。
+- 写入失败时，内核以 `InternalError` 收尾，`persistenceFailure` 保留相应的 `SessionLogException`。运行时在检查活动运行后读取该错误，后续提示、压缩、模型与分支选择通过同一异常拒绝。宿主需重新打开日志并挂接新会话，以完整记录恢复。
 
 ### 会话收尾事件
 
@@ -169,7 +182,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 - `inputLimit` 为模型窗口减去输出预留，`contextTokens` 严格大于该值时报告超限。模型窗口为正，输出预留可在 0 至模型窗口之间，`keepRecentTokens` 为非负值。
 - 优先采用同一模型、工具及稳定投影前缀下最近一条有效 assistant 回复的用量，包括工具意图中的回复。正数 `totalTokens` 优先，缺省或非正时采用输入、输出及独立记录的缓存读写分量之和。输入和输出均已计量且各分量非负、总和为正时，该分量计数可用。计数不可用时继续向前查找。`providerTokens` 报告涵盖该前缀、工具定义和回复的计数，`contextTokens` 还包括投影尾部的估算。
-- Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接时的日志位置为界采用本次挂接产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。压缩、system checkpoint 和上下文编辑改变请求前缀，模型变更记录使此前请求的配置失效；只有同时晚于最近摘要、system 边界、编辑及模型变更的回复用量可用于估算。缺省时按当前配置估算整个模型历史。
+- Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接或最近一次成功分支选择的日志位置为界采用之后产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。压缩、system checkpoint 和上下文编辑改变请求前缀，模型变更记录使此前请求的配置失效；只有同时晚于最近摘要、system 边界、编辑及模型变更的回复用量可用于估算。缺省时按当前配置估算整个模型历史。
 - 保守估算按 ASCII 每三字符向上取整，非 ASCII 按 UTF-8 字节宽度留量，UTF-16 代理对的两个代码单元各自留量。计算消息和工具封装、文本与思考、工具调用 ID、名称、参数和结果正文，以及工具定义的名称、描述和紧凑参数 schema。`toolSchemaTokens` 单独报告当前 schema 的估算，provider 用量已覆盖同一套 schema 时计入一次。工具结果的详情和执行耗时留在日志和事件中。
 - `ContextCompactor` 复用活跃分支投影，超限且至少有两个用户 turn 时提供切点。一个 turn 从普通用户消息开始，覆盖下一条普通用户消息前的助手回复、工具批次和注入上下文；各类摘要与自定义消息都不计作新的用户 turn。原生写入与重放按同一可见投影校验 turn。始终保留最新 turn，并在扣除 system 消息及工具定义后的输入额度内，按 `keepRecentTokens` 向前保留其他完整 turn，至少留一个旧 turn 可供摘要。最新 turn 自身超限时仍完整保留。
 - 原生规划的 `firstKeptEntryId` 指向活跃分支上首条保留的用户消息。`messagesToSummarize` 包含当前模型历史在切点前的用户、助手和工具消息，已有摘要随早期内容进入下次摘要请求。切点前的 system 消息按投影顺序移入 `retainedMessages` 的开头。`OUTCOME_UNKNOWN` 等合成反馈随对应调用。计划可直接读取现有 schema 1 日志，选取过程只读。
@@ -192,7 +205,7 @@ Kotlin 宿主调用 `AgentSession.compact(budget, summaryProvider, summaryModel)
 
 ### 后续上下文切片
 
-会话级超限恢复与重试将复用 `RunEnded` 和 `SessionSettled` 边界。会话内的分支选择和重新生成将按历史位置切换或创建分支。RPC 提示已沿用会话的接纳结果与收尾事件。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约) · [RPC 子集](#rpc-子集)
+会话级超限恢复与重试将复用 `RunEnded` 和 `SessionSettled` 边界。Kotlin 宿主已可用 `setLeaf` 在会话内选择历史位置或创建新根；后续补齐 RPC 分支选择，以及面向用户编辑的重新生成和离开分支摘要。RPC 提示已沿用会话的接纳结果与收尾事件。 [运行时分支选择](#运行时分支选择) · [事件契约](02-provider-tools-cli.md#jsonl-事件契约) · [RPC 子集](#rpc-子集)
 
 ## RPC 子集
 
@@ -270,6 +283,24 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - 已接纳的同步切换按输入顺序完成；排在它后面的 `abort`、状态查询和 EOF 均等待写入、配置发布及回执，不撤销模型选择。进程关闭取消进入写入区的任务时，日志与配置仍同步完成。文件冲突或 I/O 故障返回重新打开错误并保留旧配置，之后拒绝再次切换；可用 `switch_session` 重新挂接后重试，既有写入故障仍计入最终退出码 `1`。
 
 ## 验收
+
+### 2026-12-09 运行时分支选择验收
+
+运行 `20261209-170622-codex` 第 `030` 轮通过 `git -C pi show` 读取蓝图固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/coding-agent/src/core/session-manager.ts` 中 `branch`、`resetLeaf`，以及 `src/core/agent-session.ts` 的 `navigateTree`。KMP 本切片选择包含目标本身的原始日志路径，单独定义持久化和取消边界；用户消息返回编辑框、离开分支摘要和模型自动恢复仍留给宿主策略。RPC 当前的 `switch_session` 继续表示打开另一份日志，会话内选择尚未暴露为命令。
+
+文档到代码审查确认日志层已有 `setLeaf`，运行时缺少位置及内核历史的同步入口。新增 `AgentSession.setLeaf`，按空闲、位置、目标、同步日志和刷新投影的顺序接纳。代码到文档审查发现用量来源还需额外边界：切回旧父链时可能避开当前 provider 的模型变更记录，原挂接位置不足以证明用量可复用。每次成功选择后将复用基线前移至已提交位置，规划与接纳共用锁，发布期间拒绝规划，避免交叉读取旧基线和新分支。
+
+新增 12 项公共运行时回归与 1 项 JVM 文件回归，扩充原模型切换的互斥断言。覆盖祖先、兄弟分支和新根、重复及无效选择、system 与编辑和摘要投影、已确认及未知工具结果、历史调用不重跑、运行 ID 与宿主配置保留、旧用量失效和新用量恢复、两类摘要、队列与最终写入互斥、提交前取消、提交中调用方及挂接作用域取消、同句柄及其他句柄冲突、I/O、结果未知和重开恢复。JVM 文件回归在未提交新提示前重新打开日志，确认选择已同步，随后验证正确父链及新根。
+
+Microsoft OpenJDK 21.0.9 完整离线干净构建通过七个模块的 291 项测试：`:pi-ai` 3、`:pi-agent-core` 25、`:pi-provider-http` 19、`:pi-tools` 48、`:pi-session` 82、`:pi-runtime` 51、`:pi-cli` 63。JBR 11.0.16 强制重跑运行时和 CLI，通过 114 项；失败、错误及跳过均为 0。实际命令：
+
+```powershell
+.\gradlew.bat --offline :pi-runtime:jvmTest "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline --rerun-tasks :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"
+```
+
+工程审查核对 `.editorconfig`、模块注册、实际依赖和版本目录，保持七个模块及 Java 11 目标。同步工程入口、README、编码规范、架构、阶段索引和阶段 1、3、6；静态核验通过 17 个 Markdown 文件的 311 条本地链接（含 225 个锚点）、110 个 Kotlin/Gradle Kotlin DSL 文件的编码与格式，以及发行包七个项目 JAR 的 682 个 Java 11 class。`git diff --check` 通过，上游检出无变更。下一切片可将会话内分支选择接入持久 RPC，先提供条目查询及明确的选择回执，再交付恢复诊断，沿用当前宿主模型配置。
 
 ### 2026-12-09 RPC 模型切换验收
 

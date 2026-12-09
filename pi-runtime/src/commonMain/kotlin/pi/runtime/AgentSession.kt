@@ -56,13 +56,13 @@ class AgentSession private constructor(
     automaticCompactionBudget: ContextBudget?,
     private val clock: () -> Long,
 ) {
-    private val attachedAt = initial.position
-    private var position: SessionPosition = attachedAt
+    private var usageAfter = initial.position
+    private var position: SessionPosition = initial.position
     private var intentId: String? = null
     private val writeFailure = MutableStateFlow<SessionLogException?>(null)
     private val admission = Mutex()
     private val compacting = MutableStateFlow(false)
-    private val changingModel = MutableStateFlow(false)
+    private val changingSession = MutableStateFlow(false)
     private val configuration = MutableStateFlow(ModelConfiguration(provider, model, automaticCompactionBudget))
     private val journal = AgentRunJournal { message -> append(message) }
 
@@ -100,13 +100,13 @@ class AgentSession private constructor(
     ): SessionPosition {
         validateModel(model)
         admission.withLock {
-            check(!changingModel.value && !compacting.value) { "A session operation is in progress." }
+            check(!changingSession.value && !compacting.value) { "A session operation is in progress." }
             val activeRunId = runner.activeRunId()
             checkWritable()
             currentCoroutineContext().ensureActive()
             scope.coroutineContext.ensureActive()
             check(activeRunId == null) { "The model can only be changed between runs." }
-            changingModel.value = true
+            changingSession.value = true
         }
         try {
             val id = Uuid.random().toString()
@@ -123,7 +123,46 @@ class AgentSession private constructor(
                 position
             }
         } finally {
-            changingModel.value = false
+            changingSession.value = false
+        }
+    }
+
+    /**
+     * Selects an existing entry, or an empty branch with null, between runs.
+     * Persists the selection before refreshing the transcript; the host's model configuration is retained.
+     */
+    suspend fun setLeaf(leafId: String?): SessionPosition {
+        admission.withLock {
+            check(!changingSession.value && !compacting.value) { "A session operation is in progress." }
+            val activeRunId = runner.activeRunId()
+            checkWritable()
+            currentCoroutineContext().ensureActive()
+            scope.coroutineContext.ensureActive()
+            check(activeRunId == null) { "The branch can only be changed between runs." }
+            val snapshot = log.snapshot()
+            if (snapshot.position != position) {
+                throw failedWrite(SessionLogException(SessionLogException.Code.CONFLICT, "The active session position changed."))
+            }
+            require(leafId == null || snapshot.entries.any { it.id == leafId }) { "The selected leaf does not exist." }
+            changingSession.value = true
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            scope.coroutineContext.ensureActive()
+            return withContext(NonCancellable) {
+                position = try {
+                    log.setLeaf(position, leafId)
+                } catch (cause: Exception) {
+                    throw failedWrite(cause)
+                }
+                // The selected branch may predate a provider change outside its own parent chain.
+                usageAfter = position
+                intentId = null
+                runner.replaceIdleMessages(log.project().messages)
+                position
+            }
+        } finally {
+            changingSession.value = false
         }
     }
 
@@ -159,9 +198,11 @@ class AgentSession private constructor(
 
     suspend fun project(): SessionProjection = log.project()
 
-    /** Estimates the next request from the latest committed branch and the attached tool definitions. */
-    suspend fun planContext(budget: ContextBudget): ContextPlan =
-        log.planContext(budget, tools.definitions, usageAfter = attachedAt)
+    /** Estimates the next request; rejects planning while a model or branch change is being committed. */
+    suspend fun planContext(budget: ContextBudget): ContextPlan = admission.withLock {
+        check(!changingSession.value) { "A session change is in progress." }
+        log.planContext(budget, tools.definitions, usageAfter = usageAfter)
+    }
 
     /** Summarizes a complete-turn prefix while idle and persists it against the planned position. */
     suspend fun compact(
@@ -174,7 +215,7 @@ class AgentSession private constructor(
             val activeRunId = runner.activeRunId()
             checkWritable()
             scope.coroutineContext.ensureActive()
-            if (changingModel.value || compacting.value || activeRunId != null) return CompactionResult.Busy
+            if (changingSession.value || compacting.value || activeRunId != null) return CompactionResult.Busy
             val selected = configuration.value
             validateModel(summaryModel ?: selected.model)
             compacting.value = true
@@ -190,7 +231,7 @@ class AgentSession private constructor(
     private suspend fun startPrompt(message: Message.User, pendingEventLimit: Int?): PromptAdmission {
         require(pendingEventLimit == null || pendingEventLimit > 0) { "pendingEventLimit must be positive" }
         val budget = admission.withLock {
-            check(!changingModel.value) { "A model change is in progress." }
+            check(!changingSession.value) { "A session change is in progress." }
             check(!compacting.value) { "Session compaction is in progress." }
             // An idle runner has finished publishing any journal failure for its last run.
             val activeRunId = runner.activeRunId()

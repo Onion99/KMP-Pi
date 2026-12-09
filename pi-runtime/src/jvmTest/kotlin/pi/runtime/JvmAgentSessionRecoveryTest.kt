@@ -35,6 +35,44 @@ import pi.session.SessionRecord.Kind
 
 class JvmAgentSessionRecoveryTest {
     @Test
+    fun persistsSelectedLeafBeforeTheNextPromptAndRestoresANewRoot() = runBlocking {
+        val directory = Files.createTempDirectory("pi-runtime-branch-")
+        val path = directory.resolve("session.jsonl")
+        try {
+            val log = SessionLog.create(JvmSessionStorage(path), "session", "workspace", 1)
+            log.append(log.snapshot().position, "selected", 2, Message.User("Selected branch"))
+            log.append(log.snapshot().position, "abandoned", 3, Message.User("Abandoned continuation"))
+            val requests = mutableListOf<ModelRequest>()
+            val provider = ModelProvider { request ->
+                requests.add(request)
+                flowOf(answer("Resumed"))
+            }
+            val session = AgentSession.attach(this, log, provider, fixtureModel)
+            val selected = session.setLeaf("selected")
+            val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path), "workspace")).log
+            assertEquals(selected, reopened.snapshot().position)
+            assertEquals(session.project(), reopened.project())
+            assertEquals(listOf("selected", "abandoned"), reopened.snapshot().entries.map { it.id })
+            val attached = AgentSession.attach(this, reopened, provider, fixtureModel)
+            attached.prompt("Continue").accepted().awaitResult()
+            assertEquals(listOf(Message.User("Selected branch"), Message.User("Continue")), requests.single().messages)
+            assertEquals("selected", attached.snapshot().entries[2].parentId)
+            attached.setLeaf(null)
+            val reset = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path), "workspace")).log
+            val resetSession = AgentSession.attach(this, reset, provider, fixtureModel)
+            assertTrue(resetSession.agentState().messages.isEmpty())
+            assertEquals(4, reset.snapshot().entries.size)
+            resetSession.prompt("New root").accepted().awaitResult()
+            assertNull(resetSession.snapshot().entries[4].parentId)
+            assertEquals(listOf(Message.User("New root")), requests.last().messages)
+        } finally {
+            Files.deleteIfExists(path)
+            Files.deleteIfExists(directory.resolve("session.jsonl.lock"))
+            Files.delete(directory)
+        }
+    }
+
+    @Test
     fun resumesFromSyncedResultsAfterTheSessionProcessIsKilledDuringAToolCall() = runBlocking {
         val directory = Files.createTempDirectory("pi-runtime-")
         val path = directory.resolve("session.jsonl")
