@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -114,6 +115,8 @@ private class RpcConnection(
                 "new_session" -> handleNewSession(request, fields)
                 "switch_session" -> handleSwitchSession(request, fields)
                 "set_model" -> handleSetModel(request, fields)
+                "get_entries" -> handleGetEntries(request, fields)
+                "set_leaf" -> handleSetLeaf(request, fields)
                 "get_available_models" -> request.success(buildJsonObject {
                     put("models", buildJsonArray { agent.models.forEach { add(it.toJson()) } })
                 })
@@ -217,6 +220,44 @@ private class RpcConnection(
             return request.failure(REOPEN_SESSION)
         }
         return request.success(selected.toJson())
+    }
+
+    private suspend fun handleGetEntries(request: RpcRequest, fields: JsonObject): JsonObject {
+        if (fields.keys.any { it !in setOf("id", "type", "since") }) {
+            return request.failure("Get_entries accepts only an optional since entry ID.")
+        }
+        val since = fields.string("since")
+        if ("since" in fields && since.isNullOrBlank()) {
+            return request.failure("The since cursor must be a non-blank entry ID string.")
+        }
+        if (!agent.isPersistent) return request.failure("Get_entries requires a persistent session.")
+        val entries = agent.entries(since)
+            ?: return request.failure("The since entry does not exist in this session.")
+        return request.success(entries)
+    }
+
+    private suspend fun handleSetLeaf(request: RpcRequest, fields: JsonObject): JsonObject? {
+        if (fields.keys.any { it !in setOf("id", "type", "leafId") }) {
+            return request.failure("Set_leaf accepts only a leafId entry ID or null.")
+        }
+        val leafId = fields.string("leafId")
+        if ("leafId" !in fields || (fields["leafId"] != JsonNull && leafId.isNullOrBlank())) {
+            return request.failure("The leafId must be an entry ID string or explicit null.")
+        }
+        if (!agent.isPersistent) return request.failure("Set_leaf requires a persistent session.")
+        if (isBusy) return request.failure("The session is busy.")
+        if (agent.persistenceFailed) return request.failure(REOPEN_SESSION)
+        awaitSettledOutput()
+        val position = try {
+            agent.setLeaf(leafId)
+        } catch (_: IllegalArgumentException) {
+            return request.failure("The selected leaf does not exist in this session.")
+        } catch (_: SessionLogException) {
+            return request.failure(REOPEN_SESSION)
+        }
+        send(request.success(position))
+        agent.branchRecovery()?.let { send(it.toJson()) }
+        return null
     }
 
     private suspend fun handleSwitchSession(request: RpcRequest, fields: JsonObject): JsonObject? {
@@ -424,6 +465,7 @@ private class RpcAgent(
     private val compactionBudget get() = configuration.value.compactionBudget
     val hasCompactionBudget: Boolean get() = persistent != null && compactionBudget != null
     val persistenceFailed: Boolean get() = persistent?.persistenceFailure != null
+    val isPersistent: Boolean get() = persistent != null
     val recovery: SessionRecovery? get() = session.recovery
 
     suspend fun createNextSession(): RpcAgent = attach(session.createNext())
@@ -433,6 +475,21 @@ private class RpcAgent(
     suspend fun setModel(selected: RpcModelConfiguration) = withContext(NonCancellable) {
         persistent?.setModel(selected.model.id, selected.provider, selected.compactionBudget)
         configuration.value = selected
+    }
+
+    suspend fun entries(since: String?): JsonObject? = checkNotNull(persistent).snapshot().entriesJson(since)
+
+    suspend fun setLeaf(leafId: String?): JsonObject = withContext(NonCancellable) {
+        val position = checkNotNull(persistent).setLeaf(leafId)
+        buildJsonObject {
+            put("leafId", position.leafId?.let(::JsonPrimitive) ?: JsonNull)
+            put("seq", position.seq)
+        }
+    }
+
+    suspend fun branchRecovery(): SessionRecovery? {
+        val unconfirmed = checkNotNull(persistent).project().unconfirmedToolCalls
+        return if (unconfirmed.isEmpty()) null else SessionRecovery(0, unconfirmed)
     }
 
     private suspend fun attach(next: CliSession): RpcAgent {

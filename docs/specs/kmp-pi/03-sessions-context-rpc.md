@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型与分支切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、切换宿主预配置的模型、查询状态和取消。会话内分支选择目前提供 Kotlin 宿主入口。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型与分支切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、切换宿主预配置的模型、查询状态和取消。持久 RPC 可按游标查询全部原始条目，在空闲时选择会话内节点或新根。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -117,7 +117,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 - 提交前检查调用方和挂接作用域取消；进入写入区后，即使其中之一取消，仍完成日志同步和内核消息刷新。调用方取消沿原协程传播，重新读取快照确认结果。挂接作用域关闭后不接纳新运行。选择本身不生成运行或会话收尾事件。
 - 内存位置过期、其他句柄追加、I/O 或提交结果未知均以 `SessionLogException` 报告并设置 `persistenceFailure`，后续提示、压缩、模型与分支选择通过同一异常拒绝。运行时保留原内核消息；即使选择已到达存储，仍须重新打开日志并挂接，以完整记录确认活跃分支。
 
-固定上游 `SessionManager.branch` 与 `resetLeaf` 提供对应的指针操作。KMP 额外同步选择记录和运行时投影。此接口直接选择日志节点；上游 `AgentSession.navigateTree` 还有用户消息移到父节点并返回编辑文本、离开分支摘要和模型恢复等宿主策略，留待独立切片。RPC 当前未暴露会话内分支选择命令。
+固定上游 `SessionManager.branch` 与 `resetLeaf` 提供对应的指针操作。KMP 额外同步选择记录和运行时投影。此接口直接选择日志节点；上游 `AgentSession.navigateTree` 还有用户消息移到父节点并返回编辑文本、离开分支摘要和模型恢复等宿主策略，留待独立切片。持久 RPC 通过 `set_leaf` 复用此接口。 [RPC 条目与分支](#rpc-条目与分支选择)
 
 ### Pi JSONL v3 导入
 
@@ -205,7 +205,7 @@ Kotlin 宿主调用 `AgentSession.compact(budget, summaryProvider, summaryModel)
 
 ### 后续上下文切片
 
-会话级超限恢复与重试将复用 `RunEnded` 和 `SessionSettled` 边界。Kotlin 宿主已可用 `setLeaf` 在会话内选择历史位置或创建新根；后续补齐 RPC 分支选择，以及面向用户编辑的重新生成和离开分支摘要。RPC 提示已沿用会话的接纳结果与收尾事件。 [运行时分支选择](#运行时分支选择) · [事件契约](02-provider-tools-cli.md#jsonl-事件契约) · [RPC 子集](#rpc-子集)
+会话级超限恢复与重试将复用 `RunEnded` 和 `SessionSettled` 边界。Kotlin 宿主与持久 RPC 已可在会话内选择历史位置或创建新根；后续补齐面向用户编辑的重新生成和离开分支摘要。RPC 提示已沿用会话的接纳结果与收尾事件。 [运行时分支选择](#运行时分支选择) · [事件契约](02-provider-tools-cli.md#jsonl-事件契约) · [RPC 子集](#rpc-子集)
 
 ## RPC 子集
 
@@ -223,6 +223,8 @@ stdin 每个 UTF-8 LF 记录是一个带 `type` 的命令对象，接受 CRLF。
 | `switch_session` | 在空闲连接上按 `sessionPath` 打开并挂接同一工作区的现有日志，成功回执携带 `data.cancelled: false`。 [RPC 切换会话](#rpc-切换会话) |
 | `set_model` | 空闲时按 `provider` 和 `modelId` 选择启动时已配置的模型，返回模型对象。持久会话先同步模型选择。 [RPC 模型切换](#rpc-模型切换) |
 | `get_available_models` | 返回 `data.models`，包含启动模型和 `--rpc-models` 文件中的模型，顺序固定，可在运行或摘要期间查询。 |
+| `get_entries` | 持久会话返回追加顺序的原始 `data.entries` 及同一快照的 `data.leafId`；可选 `since` 仅返回指定条目之后的记录。运行或摘要期间也可查询。 [条目查询](#rpc-条目与分支选择) |
+| `set_leaf` | 空闲持久会话选择 `leafId` 指定的已有节点或显式 null 空分支，同步并刷新投影后返回 `data.leafId` 与 `data.seq`，再交付可选恢复诊断。此命令为 KMP 扩展。 [分支选择](#rpc-条目与分支选择) |
 | `abort` | 取消待接纳的提示、活动运行或显式压缩，并等待清理。待接纳的 `prompt` 先收到取消错误，活动运行先交付 `agent_settled`，显式压缩先收到其命令响应。随后返回 `abort` 成功响应。会话空闲时直接成功。 |
 | `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示提示前检查或显式压缩尚未完成，`autoCompactionEnabled` 表示已设置压缩预算。`messageCount` 和 `pendingMessageCount` 来自内核快照，后者统计当前运行两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
 
@@ -282,7 +284,40 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - 后续普通请求、工具回灌、默认显式摘要和提示前摘要均使用当前配置。`get_state` 立即反映模型和压缩开关。内存会话即使选中带窗口的模型也不启用压缩；之后挂接持久日志才应用其预算。`new_session` 和 `switch_session` 继承当前选择与模型目录，不从目标日志的模型元数据切换配置。独立进程启动仍以新的 `--model` 参数为准。
 - 已接纳的同步切换按输入顺序完成；排在它后面的 `abort`、状态查询和 EOF 均等待写入、配置发布及回执，不撤销模型选择。进程关闭取消进入写入区的任务时，日志与配置仍同步完成。文件冲突或 I/O 故障返回重新打开错误并保留旧配置，之后拒绝再次切换；可用 `switch_session` 重新挂接后重试，既有写入故障仍计入最终退出码 `1`。
 
+### RPC 条目与分支选择
+
+两个命令仅用于持久会话。内存连接可先通过 `switch_session` 挂接同一工作区的日志。响应沿用请求 ID 和当前会话身份，命令不能打开其他路径或修改工具授权。
+
+- 发送 `{"id":"entries-1","type":"get_entries"}` 获取追加顺序的全部原始条目，包含压缩切点前的历史、兄弟分支和上下文编辑的原文。条目使用 KMP schema 1 的 `SessionRecord.Entry` JSON，含 `type: "entry"`、`seq`、`id`、`parentId`、`timestampMs`、`kind`、`payload` 及对应元数据；不是 Pi v3 的消息字段布局。header 和 `set_leaf` 控制记录不在数组中，因此条目 `seq` 可以不连续。
+- 可选 `since` 必须是当前会话已存在条目的非空白有效 Unicode 字符串。返回严格位于该条目之后的全部条目，不受活跃父链影响；游标指向最后条目时返回空数组，未知游标返回错误。`data.leafId` 从同一已提交快照获取，空分支显式返回 null；即使数组为空，leaf 仍可能因选择发生变化。游标仅在同一会话内复用，跨 `new_session` 或 `switch_session` 应重建缓存。
+- 查询不写日志，可与运行、日志收尾或摘要交错，所得快照不包含尚未同步的记录。发生持久化故障后仍可查询当前句柄已发布的快照，但不会重新扫描文件或包含其他句柄的追加；先重新打开再获取最新数据。只接受 `id`、`type`、`since`，不提供分页上限或嵌套树投影。
+- 空闲时发送 `{"id":"select-1","type":"set_leaf","leafId":"entry-id"}`，或以显式 null 选择空分支。非空 ID 必须非空白且为有效 Unicode，并已存在于当前日志；缺省 `leafId`、非法类型和未知字段返回错误。包含目标自身，允许元数据节点；不把用户消息移回编辑框，也不自动生成离开路径摘要或恢复模型。
+- CLI 等此前运行或摘要的终态输出后，调用 `AgentSession.setLeaf`。同步 `set_leaf` 并刷新历史后，成功回执给出实际提交的 `leafId` 和 64 位 `seq`。保留会话 ID、路径、当前宿主模型、provider、预算、工具和运行 ID。重复选择仍递增序号；null 后的新提示形成新根，原条目继续可查询。
+- 所选完整分支有未确认调用时，成功回执后的下一条记录为 `session_recovery`，`discardedTailBytes=0`。恢复清单不受压缩或上下文编辑隐藏影响。无未确认调用时不发此事件；每次重新选择均重新判断，不重复报告启动时的截尾字节。历史工具不执行，后续模型请求按所选投影补齐 `OUTCOME_UNKNOWN`。
+- 提示接纳、模型请求、工具、队列推进、取消或日志收尾、显式及自动摘要期间返回忙碌。选择本身不生成运行或会话收尾事件。接纳后按输入顺序完成；后续 abort、查询和 stdin EOF 等待提交、投影刷新、回执及恢复诊断，不能撤销选择。EOF 排空已完整分帧的命令和输出。
+- 未知节点不设置持久化故障，原历史和日志不变。冲突或 I/O 失败返回重新打开错误，后续修改拒绝执行；用 `switch_session` 重新打开后可恢复。已发生的写入故障仍使最终退出码为 `1`。 [运行时提交与取消边界](#运行时分支选择)
+
 ## 验收
+
+### 2026-12-09 RPC 条目与分支选择验收
+
+运行 `20261209-170622-codex` 第 `031` 轮通过 `git -C pi show` 查阅固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/coding-agent/docs/rpc-commands.md` 和 `src/modes/rpc/rpc-mode.ts` 中 `get_entries`、`get_tree` 的查询边界。沿用追加顺序、稳定 ID 游标和同一快照的活跃 leaf；条目返回明确的 KMP schema 1。选择使用 KMP `set_leaf` 扩展复用公共运行时，不声称兼容上游完整导航策略。
+
+文档到代码审查确认运行时已实现分支提交、投影和用量基线，CLI 只需接通空闲选择。代码到文档审查补齐显式 null、游标与控制记录的区别、失败后查询的快照范围、宿主模型保留，以及成功回执、恢复诊断和后续命令的顺序。新增 `RpcSessionEntries.kt` 从单个快照编码条目和 leaf，避免跨读取构造不一致响应。
+
+`RpcBranchTest` 新增 6 项回归，使用发行包子进程、本地 SSE、导入夹具和受控存储，覆盖空日志、非法字段和 Unicode、未知游标及节点、内存拒绝、原始条目及元数据往返、废弃分支和增量游标、摘要与编辑重新投影、已确认及未知工具结果、历史工具不执行、显式选中模型及预算保留、运行 ID 递增、新根重开、忙碌拒绝、运行及两类摘要期间查询、写入冲突与重新打开，以及选择提交、恢复诊断、abort、查询和 EOF 顺序。
+
+Windows 11、Gradle 8.11.1、Microsoft OpenJDK 21.0.9 完整离线干净构建通过七个模块的 297 项测试：`:pi-ai` 3、`:pi-agent-core` 25、`:pi-provider-http` 19、`:pi-tools` 48、`:pi-session` 82、`:pi-runtime` 51、`:pi-cli` 69。JBR 11.0.16 强制重跑运行时与 CLI，通过 120 项，失败、错误及跳过均为 0。实际命令：
+
+```powershell
+.\gradlew.bat --offline :pi-cli:test --tests pi.cli.RpcBranchTest "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline --rerun-tasks :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"
+python .auto-loop/review-031-check.py
+git diff --cached --check
+```
+
+静态审查核对全仓 Markdown 本地链接及标题锚点、112 个 Kotlin/Gradle Kotlin DSL 文件的 UTF-8、缩进及结尾换行，发行包七个项目 JAR 的 688 个类均为 Java 11 字节码。模块、版本目录和依赖不变。同步工程入口、README、编码规范、蓝图、阶段索引及阶段 2、3、4、6；阶段 4 SDK 说明改为复用已交付的 `setLeaf`。`git diff --check` 通过，上游检出无改动。下一切片建议补齐会话运行终止记录，按现有稳定态定义取消、失败、队列交还和进程中断后的持久诊断。
 
 ### 2026-12-09 运行时分支选择验收
 
@@ -777,3 +812,4 @@ $piRegressionJdk = Join-Path $env:USERPROFILE '.jdks\jbr_dcevm-11.0.16'
 - 压缩后的下一次请求保留完整工具关联，切换到其他分支能使用对应分支上下文。
 - 在提示接纳前验证自动压缩的摘要提交、失败回退与取消，观察 `RunEnded` 后的唯一 `SessionSettled` 以及该事件对应的队列和持久状态。
 - 启动 CLI 子进程，交错发出带 ID 的提示、入队、显式压缩、新建及切换会话、取消与状态查询命令，验证响应关联、事件顺序、队列交付与恢复、摘要提交与跳过、会话身份与历史隔离、切换后的活跃分支与恢复诊断、错误时沿原会话继续，以及取消和退出。
+- 持久 RPC 查询验证全部原始条目、稳定 ID 游标、控制记录排除和同一快照的 leaf；会话内选择验证显式 null、已有及未知节点、重复选择、原始记录保护、摘要及编辑重新投影、恢复诊断顺序、宿主模型与运行 ID、忙碌拒绝、冲突重开及 EOF 排空。

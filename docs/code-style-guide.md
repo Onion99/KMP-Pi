@@ -39,6 +39,7 @@ trigger: always_on
 - RPC 显式压缩复用 `AgentSession.compact` 和当前选中模型的压缩预算。摘要协程可取消，响应协程在摘要收尾后以已提交的活跃条目确认结果。 [RPC 显式压缩](specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
 - RPC 命令循环独占活跃会话的替换，等上一项操作交付收尾后再创建或打开日志。持久新建先同步提交 header，切换复用 `--session` 的路径校验及恢复投影。挂接成功后发布目标，再依次交付回执与可选恢复诊断。已发生的日志写入故障仍计入连接退出状态。 [RPC 新建会话](specs/kmp-pi/03-sessions-context-rpc.md#rpc-新建会话) · [RPC 切换会话](specs/kmp-pi/03-sessions-context-rpc.md#rpc-切换会话)
 - RPC 模型目录仅由宿主启动参数指定的 UTF-8 JSON 文件提供，各项显式设置输出上限和可选窗口，不允许目录或命令更改端点与凭据。模型配置在空闲且此前收尾输出结束后按命令顺序发布；持久模式先同步日志，内存模式保留同一内核和运行 ID。模型目录读取失败不得创建日志。新建和切换会话使用当前选择及预算，重启不从日志推断配置。 [RPC 模型切换](specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)
+- RPC `get_entries` 从单个已提交快照返回追加顺序的原始 KMP 条目及 leaf，游标不按活跃父链过滤。持久会话的 `set_leaf` 复用运行时提交与投影刷新；显式 null 与缺省字段分别处理。回执后再交付完整分支的恢复诊断，后续命令与 EOF 按输入顺序等待；选择保留宿主配置且不执行历史工具。 [RPC 条目与分支选择](specs/kmp-pi/03-sessions-context-rpc.md#rpc-条目与分支选择)
 - HTTP provider 将响应和传输异常映射为脱敏的 `ModelFailure`。凭据与超时由宿主配置，取消沿收集协程传播。
 - 大集合处理保持线性，避免循环内重复解析或格式化。
 

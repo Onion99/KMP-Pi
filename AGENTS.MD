@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.35
+> **版本**：1.2.36
 > **更新时间**：2026-12-09
 
 ## KMP Pi Agent 实施入口
@@ -26,6 +26,7 @@
 - 阶段 3 的 `AgentSession` 接受宿主提供的提示前自动压缩预算。持久 CLI 用 `--context-window` 启用。`promptWithSessionEvents` 在日志和内核运行收尾后交付 `SessionSettled`，CLI 将其投影为 `agent_settled`。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
 - 阶段 3 的 JVM CLI 用 `--mode rpc` 从 stdin 接收 `prompt`、`steer`、`follow_up`、`compact`、`new_session`、`switch_session`、`abort` 和 `get_state`。响应回显命令 ID，队列归属已接纳的运行，`agent_settled` 交还仍在队列中的输入。空闲时可新建会话或挂接同一工作区的现有日志，切换回执后可交付恢复诊断。配置 `--context-window` 的空闲持久会话可显式压缩。取消和 stdin EOF 等待提示、运行或摘要收尾，摘要回执反映已提交的日志。 [RPC 子集](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集) · [RPC 切换会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-切换会话)
 - 阶段 3 的 RPC 模型目录从宿主指定的 UTF-8 JSON 文件读取，各模型显式配置输出上限和可选窗口，共用宿主端点及凭据。切换保留历史和运行 ID，持久模式先写日志再发布配置；新建与切换会话继承当前选择，独立进程仍按启动参数配置。 [RPC 模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)
+- 阶段 3 的持久 RPC 用 `get_entries` 从同一快照返回 KMP 原始条目和 leaf，可选 `since` 游标按追加顺序增量读取，包含废弃分支和压缩前历史。空闲时 `set_leaf` 同步选择已有节点或显式 null，再回执位置及可选恢复诊断；保留当前宿主模型与预算。后续 abort、查询及 EOF 等待选择提交与输出，历史工具不重跑。 [RPC 条目与分支选择](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-条目与分支选择)
 - JVM 字节码目标由 `gradle/libs.versions.toml` 统一为 Java 11。Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 - 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 
