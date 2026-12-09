@@ -8,6 +8,8 @@ Kotlin 宿主可在 `AgentSession` 空闲时调用 `setModel(model, provider, au
 
 Kotlin 宿主可在空闲时调用 `AgentSession.setLeaf(leafId)` 选择会话内已有节点，传 null 从空分支开始。选择先同步日志，再更新模型历史和恢复诊断；保留当前 provider、模型、压缩预算及运行 ID，旧工具调用只回放记录。每次选择后重新估算上下文用量。持久 RPC 通过 `set_leaf` 使用同一入口。 [运行时分支选择](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时分支选择)
 
+显式和提示前自动摘要会等待 provider 清理及子协程退出，再提交有效的首个终止回复；清理异常不丢弃已完成的摘要。提交前取消仍撤回摘要和尚未接纳的提示，提交开始后完成日志同步及投影更新。 [摘要生成与提交](docs/specs/kmp-pi/03-sessions-context-rpc.md#摘要生成与提交)
+
 ## 运行 CLI
 
 CLI 需要 Java 11 或更新版本。安装发行包后，将示例端点和模型替换为可用的 Chat Completions 配置。端点需要 Bearer 凭据时，在当前环境设置 `KMP_PI_API_KEY`。

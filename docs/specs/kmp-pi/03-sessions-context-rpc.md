@@ -218,8 +218,9 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 Kotlin 宿主调用 `AgentSession.compact(budget, summaryProvider, summaryModel)`。后两个参数默认复用会话模型配置。运行时使用当前工具定义规划上下文，将选中的历史整理为带角色、工具 ID 和结果类型的文本。摘要请求由固定 system 指令与一条历史文本用户消息构成，工具列表为空。历史文本包括可见回复、工具参数与结果正文，每条工具输出最多取前 2000 个 UTF-16 代码单元，遇到代理对时退到完整字符边界。
 
 - 活动运行或另一次压缩占用会话时返回 `CompactionResult.Busy`。摘要生成和提交期间，普通与有序 prompt 均以 `IllegalStateException` 拒绝此次输入。预算内或缺少可用切点时返回携带计划的 `Skipped`。
-- 正常 `Stop` 回复以非空白可见文本生成摘要。流异常、缺少终止、出错、截断、无有效文本或请求调用工具返回 `Failed` 和 `ModelFailure`。模型终止原因为 `Aborted` 时返回 `CompactionResult.Aborted`。这些结果均沿用原 leaf，宿主可以直接继续提交提示或重试。
-- 调用协程或挂接作用域取消会取消摘要收集。进入提交区后完成文件同步和内核消息更新。成功返回携带新位置的 `Applied`，下一次请求沿用压缩后的投影及正常的工具授权。提交发生位置冲突或存储故障时以 `SessionLogException` 报告，宿主重新打开日志恢复。
+- 在独立的结构化收集作用域内捕获首个 `ModelEvent.Finished`，随后停止收集并等待 provider 流清理及子协程退出。等待期间持续占用会话，不能提前写摘要或接纳提示。已收到回复后，清理异常（含 provider 局部抛出的取消）不替换该回复；未收到时，流异常映射为固定脱敏的 `ModelFailure.Stream`，正常结束但无终止为 `MissingTerminal`，取消继续传播。
+- 正常 `Stop` 回复以非空白可见文本生成摘要。模型出错、截断、无有效文本或请求调用工具返回 `Failed` 和 `ModelFailure`，清理异常不覆盖这些校验结果。模型终止原因为 `Aborted` 时返回 `CompactionResult.Aborted`。这些结果均沿用原 leaf，宿主可以直接继续提交提示或重试。
+- 调用协程或挂接作用域取消会取消摘要收集，等待清理及子协程收尾；即使已收到终止回复，提交区之前仍丢弃可选摘要与未接纳提示。清理异常不绕过写入前的取消检查。进入提交区后完成文件同步和内核消息更新。成功返回携带新位置的 `Applied`，下一次请求沿用压缩后的投影及正常的工具授权。提交发生位置冲突或存储故障时以 `SessionLogException` 报告，宿主重新打开日志恢复。
 
 ### 提示前自动压缩
 
@@ -324,6 +325,23 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - 未知节点不设置持久化故障，原历史和日志不变。冲突或 I/O 失败返回重新打开错误，后续修改拒绝执行；用 `switch_session` 重新打开后可恢复。已发生的写入故障仍使最终退出码为 `1`。 [运行时提交与取消边界](#运行时分支选择)
 
 ## 验收
+
+### 2026-12-09 摘要清理边界验收
+
+第 `033` 轮双向审查对照固定上游 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/coding-agent/src/core/compaction/compaction.ts`：`completeSummarization` 等待完成响应，`generateSummaryWithUsage` 按停止原因与工具调用校验摘要。KMP 已在内核明确首个终止回复的权威性，但摘要直接使用 `firstOrNull()`，会在清理异常时丢弃已收到回复，且未在提交前独立等待 provider 子协程。本轮让显式与提示前自动摘要共用结构化收集及首个回复捕获，保留 KMP 的提交前取消、完整 turn 切点、空工具列表和原子写入契约。上游的摘要请求重试仍不属于当前切片。
+
+`AgentSessionSummaryCleanupTest` 新增 8 项公共回归，覆盖首个回复及正文、错误/截断/工具/空白校验、provider 局部取消、子协程清理等待及失败隔离、调用方及宿主取消、提示前摘要取消后的运行 ID、摘要到 `runStart` / `run_end` / 唯一 `SessionSettled` 的顺序，以及重新打开日志。两项清理异常回归在修复前失败，修复后通过。原有提示前、写入期间和 RPC 取消回归继续约束既有边界。
+
+Windows JDK 21 执行完整离线干净构建，禁用构建缓存，共 316 项测试通过（`:pi-ai` 3、`:pi-agent-core` 27、`:pi-provider-http` 19、`:pi-tools` 48、`:pi-session` 87、`:pi-runtime` 63、`:pi-cli` 69），失败、错误与跳过均为 0，72 项任务全部执行。
+
+```powershell
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline --rerun-tasks :pi-agent-core:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"
+python .auto-loop/review-033-check.py
+git diff --check
+```
+
+JBR 11.0.16 强制重跑内核、会话、运行时和 CLI 的 246 项测试全部通过（27、87、63、69），失败、错误和跳过均为 0，31 项任务全部执行。静态核验通过 17 个 Markdown 文件的 336 条本地链接（含 250 个标题锚点）、116 个 Kotlin/Gradle Kotlin DSL 文件的编码与格式，以及发行包七个项目 JAR 的 703 个 Java 11 class。`git diff --check` 通过。保持七个模块、既有依赖和 Java 11 字节码目标，未修改上游独立检出。下一切片继续定义宿主显式启用的会话级超限恢复与一次重试，避免重放工具副作用，保持运行终止和会话收尾的归属。
 
 ### 2026-12-09 运行终止记录验收
 

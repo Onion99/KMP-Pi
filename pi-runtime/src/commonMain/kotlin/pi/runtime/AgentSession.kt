@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -338,14 +339,23 @@ class AgentSession private constructor(
         val request = summaryRequest(summaryModel, cut.messagesToSummarize)
         currentCoroutineContext().ensureActive()
         scope.coroutineContext.ensureActive()
-        val reply = try {
-            summaryProvider.stream(request).filterIsInstance<ModelEvent.Finished>().firstOrNull()?.message
-                ?: return CompactionResult.Failed(ModelFailure.MissingTerminal)
-        } catch (cause: CancellationException) {
-            throw cause
-        } catch (_: Exception) {
-            return CompactionResult.Failed(ModelFailure.Stream("The summary model stream failed."))
+        var received: Message.Assistant? = null
+        try {
+            flow { coroutineScope { emitAll(summaryProvider.stream(request)) } }
+                .onEach { event -> if (event is ModelEvent.Finished) received = event.message }
+                .filterIsInstance<ModelEvent.Finished>()
+                .firstOrNull()
+        } catch (cause: Exception) {
+            // Capture the reply before flow cleanup or child joins can fail, as in the agent loop.
+            if (received == null) {
+                if (cause is CancellationException) throw cause
+                return CompactionResult.Failed(ModelFailure.Stream("The summary model stream failed."))
+            }
         }
+        // A summary is optional work: cancellation before the commit still discards it and its pending prompt.
+        currentCoroutineContext().ensureActive()
+        scope.coroutineContext.ensureActive()
+        val reply = received ?: return CompactionResult.Failed(ModelFailure.MissingTerminal)
         when (val stop = reply.stopReason) {
             StopReason.Stop -> Unit
             StopReason.Aborted -> return CompactionResult.Aborted

@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.37
+> **版本**：1.2.38
 > **更新时间**：2026-12-09
 
 ## KMP Pi Agent 实施入口
@@ -24,6 +24,7 @@
 - 阶段 3 的首条用户消息以 `runStart` 标记局部运行 ID，`run_end` 保存停止原因、轮数与未消费队列。内核冻结终态后等待日志再交付收尾，提交期间取消不改写原因。`runDiagnostics` 按完整活跃分支报告异常及无终止记录的 `OUTCOME_UNKNOWN`，CLI 恢复展示诊断，队列和工具不自动重放。 [运行终止记录](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行终止记录)
 - 阶段 3 的 `AgentSession.setLeaf(leafId)` 在空闲时选择已有条目，null 开始空分支。同步 `set_leaf` 后刷新内核历史和恢复投影，保留宿主模型、预算与运行 ID。选择后用量重新估算，只有新回复可恢复复用。模型或分支提交期间拒绝提示和规划，压缩返回忙碌；提交中的取消完成同步与刷新，写入失败要求重开日志。 [运行时分支选择](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时分支选择)
 - 阶段 3 的 `AgentSession.planContext` 按模型窗口、输出预留和工具定义规划完整用户 turn 切点。宿主可在空闲时调用 `AgentSession.compact`，摘要按计划位置同步写入。后续请求从最近摘要和保留的工具批次继续，恢复诊断覆盖完整活跃分支。 [上下文构建与压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
+- 阶段 3 的显式与提示前摘要先捕获首个终止回复，再等待 provider 清理和子协程退出；清理异常不替换已收到的摘要或停止原因。提交前的调用方或挂接作用域取消仍丢弃摘要及未接纳提示，进入提交区后完成同步和投影刷新。 [摘要生成与提交](docs/specs/kmp-pi/03-sessions-context-rpc.md#摘要生成与提交)
 - 阶段 3 的 `AgentSession` 接受宿主提供的提示前自动压缩预算。持久 CLI 用 `--context-window` 启用。`promptWithSessionEvents` 在日志和内核运行收尾后交付 `SessionSettled`，CLI 将其投影为 `agent_settled`。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
 - 阶段 3 的 JVM CLI 用 `--mode rpc` 从 stdin 接收 `prompt`、`steer`、`follow_up`、`compact`、`new_session`、`switch_session`、`abort` 和 `get_state`。响应回显命令 ID，队列归属已接纳的运行，`agent_settled` 交还仍在队列中的输入。空闲时可新建会话或挂接同一工作区的现有日志，切换回执后可交付恢复诊断。配置 `--context-window` 的空闲持久会话可显式压缩。取消和 stdin EOF 等待提示、运行或摘要收尾，摘要回执反映已提交的日志。 [RPC 子集](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集) · [RPC 切换会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-切换会话)
 - 阶段 3 的 RPC 模型目录从宿主指定的 UTF-8 JSON 文件读取，各模型显式配置输出上限和可选窗口，共用宿主端点及凭据。切换保留历史和运行 ID，持久模式先写日志再发布配置；新建与切换会话继承当前选择，独立进程仍按启动参数配置。 [RPC 模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)

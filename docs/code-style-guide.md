@@ -35,6 +35,7 @@ trigger: always_on
 - 运行生命周期以首条 user 消息的 `runStart` 和独立 `run_end` 保存，跨进程使用开始条目 ID 关联。内核在状态锁外等待终止钩子，冻结队列后保持忙碌直到提交；提交中的取消不覆盖终态。完整分支诊断与模型投影分离，终止元数据不计 turn、token 或摘要，不改变工具结果和用量。缺少终止记录仅表示终态未知，未收尾队列无法保证落盘；恢复不自动重放。 [运行终止记录](specs/kmp-pi/03-sessions-context-rpc.md#运行终止记录)
 - 上下文规划在同一日志位置捕获活跃分支，复用模型历史投影识别用户 turn 边界。provider 用量须与当前模型、工具及已计量的投影前缀匹配，压缩后的用量从新前缀重新计量。生成摘要后用计划位置校验提交，文件同步后更新内核消息，恢复诊断沿完整活跃分支推导。 [上下文构建与压缩](specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - 自动压缩占用会话直到提交中的提示完成接纳。等待摘要时在接纳锁外传播提交协程和宿主取消。`SessionRun` 沿用同一个内核事件流的背压，在 `RunEnded` 和日志收尾后交付 `SessionSettled`。 [提示前自动压缩](specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩) · [会话收尾事件](specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件)
+- 显式和自动摘要在独立的结构化收集作用域内捕获首个 `Finished`，等待流清理与 provider 子协程退出；清理异常不替换已收到的回复，仍校验停止原因、正文与工具调用。未收到终止回复时保留流错误和取消规则；收到后也须在写入前检查调用方及挂接作用域取消，避免提交已撤回的可选摘要或接纳提示。 [摘要生成与提交](specs/kmp-pi/03-sessions-context-rpc.md#摘要生成与提交)
 - RPC 在 JVM 宿主按 LF 读取 UTF-8 命令并用单一 stdout 写线程交付响应和事件。提交任务和有序事件收集分别受宿主作用域管理，使提示前取消能撤回待接纳的提示，使运行取消能保留内核与会话收尾。读取端和写入端使用有背压的协程通道交接，以便阻塞的标准流与运行资源独立收尾。 [RPC 子集](specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集)
 - RPC 队列命令使用已接纳的运行 ID 调用内核或 `AgentSession`，从内核快照统计待处理条数，从最终运行结果交还未消费文本。持久日志在输入成为 turn 的用户消息时写入。 [RPC 输入队列](specs/kmp-pi/03-sessions-context-rpc.md#rpc-输入队列)
 - RPC 显式压缩复用 `AgentSession.compact` 和当前选中模型的压缩预算。摘要协程可取消，响应协程在摘要收尾后以已提交的活跃条目确认结果。 [RPC 显式压缩](specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
