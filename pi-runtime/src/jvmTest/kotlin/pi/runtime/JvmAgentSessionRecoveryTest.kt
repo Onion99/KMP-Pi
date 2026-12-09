@@ -29,6 +29,7 @@ import pi.ai.StopReason
 import pi.ai.ToolFailure
 import pi.session.ContextBudget
 import pi.session.JvmSessionStorage
+import pi.session.RunOutcome
 import pi.session.SessionLog
 import pi.session.SessionOpenResult
 import pi.session.SessionRecord.Kind
@@ -61,9 +62,9 @@ class JvmAgentSessionRecoveryTest {
             val reset = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path), "workspace")).log
             val resetSession = AgentSession.attach(this, reset, provider, fixtureModel)
             assertTrue(resetSession.agentState().messages.isEmpty())
-            assertEquals(4, reset.snapshot().entries.size)
+            assertEquals(5, reset.snapshot().entries.size)
             resetSession.prompt("New root").accepted().awaitResult()
-            assertNull(resetSession.snapshot().entries[4].parentId)
+            assertNull(resetSession.snapshot().entries[5].parentId)
             assertEquals(listOf(Message.User("New root")), requests.last().messages)
         } finally {
             Files.deleteIfExists(path)
@@ -123,6 +124,10 @@ class JvmAgentSessionRecoveryTest {
             assertEquals(listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT), entries.map { it.kind })
             assertEquals(entries[1].id, entries[2].intentId)
             val recovered = session.project()
+            val interruptedRun = recovered.runDiagnostics.single()
+            assertEquals(entries.first().id, interruptedRun.startEntryId)
+            assertEquals(1L, interruptedRun.runId)
+            assertNull(interruptedRun.termination)
             assertEquals(listOf("interrupted", "unstarted"), recovered.unconfirmedToolCalls.map { it.call.id })
             val budget = ContextBudget(40, 8, 20)
             val interruptedPlan = session.planContext(budget)
@@ -148,8 +153,10 @@ class JvmAgentSessionRecoveryTest {
             val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(JvmSessionStorage(path)))
             val finalSnapshot = reopened.log.snapshot()
             val finalEntries = finalSnapshot.entries
-            assertEquals(entries, finalEntries.dropLast(2))
-            assertEquals(listOf(nextPrompt, answer("Recovered").message), finalEntries.takeLast(2).map { it.payload })
+            assertEquals(RunOutcome.COMPLETED, finalEntries.last().runEnd?.outcome)
+            assertEquals(listOf(interruptedRun), reopened.log.project().runDiagnostics)
+            assertEquals(entries, finalEntries.dropLast(3))
+            assertEquals(listOf(nextPrompt, answer("Recovered").message), finalEntries.dropLast(1).takeLast(2).map { it.payload })
             val finalBytes = Files.readAllBytes(path)
             val cut = assertNotNull(reopened.log.planContext(budget, listOf(tool.definition)).cut)
             assertEquals(finalEntries[3].id, cut.firstKeptEntryId)

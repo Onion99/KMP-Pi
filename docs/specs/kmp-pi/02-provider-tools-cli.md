@@ -54,7 +54,7 @@
 
 | 事件 | 字段与顺序 |
 | --- | --- |
-| `session_recovery` | 恢复时如修复半写尾行或发现未确认工具调用，在会话头之后和 `agent_start` 之前输出 KMP 恢复记录。 [恢复字段](03-sessions-context-rpc.md#jvm-cli-持久会话) |
+| `session_recovery` | 恢复时如修复半写尾行、发现未确认工具调用或运行终止诊断，在会话头之后和 `agent_start` 之前输出 KMP 恢复记录。 [恢复字段](03-sessions-context-rpc.md#jvm-cli-持久会话) |
 | `session_compaction` | KMP 扩展。在会话头和可选恢复记录之后、`agent_start` 之前报告已尝试的自动摘要。`status` 为 `applied`、`failed` 或 `aborted`，`failed` 携带脱敏 `errorMessage`。 |
 | `agent_start`、`turn_start` | 仅含 `type`。每次模型调用占一个 turn。 |
 | `message_start`、`message_end` | `message` 携带毫秒时间戳和角色内容。同一消息的时间戳保持一致。assistant 以 `pending` 开始，结束记录包含权威内容、`model`、`provider`、`api`、`usage` 和 `stopReason`。模型故障附脱敏的 `errorMessage`。 |

@@ -65,6 +65,25 @@ class SessionLog private constructor(
     suspend fun append(expected: SessionPosition, id: String, timestampMs: Long, message: Message): SessionPosition =
         appendEntry(expected, id, timestampMs, Kind.MESSAGE, message)
 
+    /** Persists the run marker together with its first user message, before any model or tool work. */
+    suspend fun appendRunStart(
+        expected: SessionPosition,
+        id: String,
+        timestampMs: Long,
+        message: Message.User,
+        runId: Long,
+    ): SessionPosition = appendEntry(expected, id, timestampMs, Kind.MESSAGE, message, runStart = RunStartMetadata(runId))
+
+    /** Persists a diagnostic only; pending inputs are never replayed automatically. */
+    suspend fun appendRunEnd(
+        expected: SessionPosition,
+        id: String,
+        timestampMs: Long,
+        termination: RunEndMetadata,
+    ): SessionPosition = appendEntry(
+        expected, id, timestampMs, Kind.RUN_END, Message.User(""), runEnd = termination.immutableCopy(),
+    )
+
     /** Replaces earlier system instructions with a complete prompt, including an empty prompt to clear them. */
     suspend fun appendSystemCheckpoint(
         expected: SessionPosition,
@@ -139,6 +158,8 @@ class SessionLog private constructor(
         compaction: CompactionMetadata? = null,
         contextEdit: ContextEditMetadata? = null,
         modelChange: ModelId? = null,
+        runStart: RunStartMetadata? = null,
+        runEnd: RunEndMetadata? = null,
     ): SessionPosition =
         write(expected) {
             SessionRecord.Entry(
@@ -152,6 +173,8 @@ class SessionLog private constructor(
                 compaction = compaction,
                 contextEdit = contextEdit,
                 modelChange = modelChange,
+                runStart = runStart,
+                runEnd = runEnd,
             )
         }
 
@@ -253,7 +276,7 @@ class SessionLog private constructor(
                         return SessionOpenResult.Corrupt(lines.lineNumber, it, recovered.snapshot())
                     }
                     val retained = if (record is SessionRecord.Entry) {
-                        record.copy(payload = record.payload.immutableCopy())
+                        record.copy(payload = record.payload.immutableCopy(), runEnd = record.runEnd?.immutableCopy())
                     } else {
                         record
                     }

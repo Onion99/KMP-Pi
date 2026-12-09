@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型与分支切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、切换宿主预配置的模型、查询状态和取消。持久 RPC 可按游标查询全部原始条目，在空闲时选择会话内节点或新根。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的运行终止记录与恢复诊断、JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型与分支切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、切换宿主预配置的模型、查询状态和取消。持久 RPC 可按游标查询全部原始条目，在空闲时选择会话内节点或新根。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -34,6 +34,32 @@
 系统消息、system checkpoint 与模型变更记录可穿插在工具批次中。下一个用户、assistant 消息、分支摘要或自定义消息结束当前批次。每个调用在同一分支的批次内接纳一个结果，`setLeaf` 从所选路径恢复待确认调用。同一调用 ID 可在不同意图中复用。写入或恢复会校验这些关联，普通 `message` 的工具结果用于早期消息批次。
 
 `AgentSession` 在工具批次开始前同步意图，在后续工具或模型请求开始前同步已产生的结果。恢复投影读取已提交的结果和未确认调用，后续工具执行由新模型回复中的调用触发。 [会话运行时](#会话运行时)
+
+### 运行终止记录
+
+新运行的首条普通 user 消息使用 `runStart: RunStartMetadata(runId)` 标记，仍为 `kind=message`。`SessionLog.appendRunStart(expected, id, timestampMs, message, runId)` 同步消息及标记后才允许模型或工具工作。`runId` 为正整数，仅在当前内核递增；重新挂接可以从 1 开始。首条消息的稳定条目 ID 是跨进程关联键。后续 steering 与 follow-up 成为 turn 时按普通消息提交。提示前摘要尚未接纳的提示被取消时，不创建运行标记。
+
+`SessionLog.appendRunEnd(expected, id, timestampMs, termination)` 追加 schema 1 的 `kind=run_end` 条目。其 `payload=Message.User("")` 仅满足既有必填结构，`runEnd: RunEndMetadata` 保存以下字段：
+
+| 字段 | 契约 |
+| --- | --- |
+| `startEntryId` | 同一活跃父链上的最近运行开始条目，且该路径尚无对应终止记录。选择到开始之后、终止之前时，该路径重新呈现终态未知。 |
+| `outcome` | JSON 值为 `completed`、`cancelled`、`length`、`turn_limit`、`model_error` 或 `internal_error`，对应内核六种停止原因。 |
+| `turns` | 正整数，保存冻结的 `RunResult.turns`。 |
+| `modelFailure` / `internalError` | 前者仅在模型错误时必填，复用 `ModelFailure`；后者仅在内核异常时必填，保存诊断文本。其他原因不得携带这两个字段。 |
+| `pendingSteering` / `pendingFollowUp` | 各自保持 FIFO 的 `List<Message.User>`，默认空列表。保存终止时未消费的队列文本，列表与调用方集合隔离。 |
+
+`runStart` 只允许附着在普通 user 消息，`runEnd` 只允许出现在终止条目。缺失元数据、非法引用、重复终止、非正计数或不匹配的失败字段以 `INVALID_RECORD` 拒绝。完整坏记录保留源文件和有效前缀，半写终止行沿既有截尾规则修复。无标记的旧 schema 1 和 Pi 导入消息继续投影，不推断历史运行状态。新增字段和 kind 使较早严格读端报告 `Corrupt` 并保留原文件。
+
+`SessionProjection.runDiagnostics` 从完整活跃父链读取，返回 `SessionRunDiagnostic(startEntryId, runId, endEntryId, termination)`。没有完整终止记录时后两项为 null，表示 `OUTCOME_UNKNOWN`，不能据此断言模型失败或进程崩溃；活动运行提交终止前也呈现此状态。完成且队列为空的运行不进入诊断；其他停止原因及仍有待处理输入的完成记录均保留。压缩和上下文编辑不隐藏诊断，兄弟分支及空根只报告所选路径。不写诊断确认记录，每次恢复或重新选择均可再次报告同一历史诊断。
+
+终止记录不贡献模型消息、真实用户 turn、token 或摘要输入，不使 provider 用量失效，也不结束工具批次。恢复仍用真实落盘结果及 `OUTCOME_UNKNOWN` 补齐缺失工具结果，运行终止原因不能证明工具副作用是否完成。`get_entries` 可查询终止记录及开始元数据；开始消息仍可按上下文编辑规则替换或省略模型文本。
+
+`AgentRunJournal.started(runId)` 初始化首条消息标记，`finished(result)` 保存终止元数据。两个钩子均在内核状态锁外调用，默认实现为空以保留原有 SAM 回调。收尾时冻结队列，补齐待保存的回复、已完成结果和取消草稿，再生成实时工具收尾，最后在不可取消区同步终止记录。`RunEnded`、`awaitResult()`、`SessionSettled` 和 `abortAndJoin` 等待该提交完成或报告失败；期间保持忙碌并拒绝晚到队列。终态冻结后的取消不改写原因，冻结前的取消继续按内核契约产生 `Cancelled`。
+
+开始或消息写入失败时跳过终止钩子；终止写入失败仍发布唯一 `InternalError` 收尾并设置 `persistenceFailure`，后续修改必须重开日志。完整记录已经追加、但存储随后报错时，实时收尾仍报错，重新打开后以完整记录为准。若没有完整终止记录，保持终态未知，不补写猜测的取消或失败。
+
+终止记录只在收尾时保存未消费队列。强制结束进程而没有完整终止记录时，已接纳但尚未成为 turn 的队列文本可能丢失，无法从日志推断数量或正文。恢复、分支选择与新提示均不自动重放持久队列，也不重新执行工具。宿主读取诊断后决定如何交还或重新提交文本。 [CLI 恢复字段](#jvm-cli-持久会话)
 
 ### 压缩记录
 
@@ -139,7 +165,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 ### 后续日志切片
 
-模型变更记录已纳入公共日志与 JVM 导入，运行时及 RPC 已支持空闲切换，后续推进运行终止记录。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归。非文本编辑另行定义支持范围。 [运行时模型切换](#运行时模型切换) · [RPC 模型切换](#rpc-模型切换) · [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
+模型变更记录已纳入公共日志与 JVM 导入，运行时及 RPC 已支持空闲切换，运行终止记录已通过公共日志、内核提交、运行时及 CLI 恢复接通；后续推进会话级超限恢复与重试。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归。非文本编辑另行定义支持范围。 [运行时模型切换](#运行时模型切换) · [RPC 模型切换](#rpc-模型切换) · [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
 
 ## 会话运行时
 
@@ -155,7 +181,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 `AgentSession.promptWithSessionEvents(message, pendingEventLimit)` 返回 `SessionPromptResult`。`Accepted` 提供 `SessionRun`，`Busy` 携带当前内核运行 ID，`ScopeClosed` 表示挂接作用域已关闭。`SessionRun.id` 用于队列操作与 `abortAndJoin`。省略 `pendingEventLimit` 时沿用内核的有界回放，传入正整数时在同一流启用单一订阅者的连续交付和背压。
 
-- 每个接纳的提示在 `SessionRun.events` 中依次交付 `SessionEvent.Agent` 包装的内核事件，最后在 `RunEnded` 之后交付一次 `SessionSettled`。此时提示前压缩以及该运行的模型、工具、队列推进和日志收尾均已结束。`SessionSettled.result` 携带 `RunResult`，包括终止时仍待处理的队列输入，`aborted` 表示内核运行以 `Cancelled` 收尾。
+- 每个接纳的提示在 `SessionRun.events` 中依次交付 `SessionEvent.Agent` 包装的内核事件，最后在 `RunEnded` 之后交付一次 `SessionSettled`。此时终止元数据已同步或持久化故障已发布，已冻结终态不因提交期间取消而改变。提示前压缩以及该运行的模型、工具、队列推进和日志收尾均已结束。`SessionSettled.result` 携带 `RunResult`，包括终止时仍待处理的队列输入，`aborted` 表示内核运行以 `Cancelled` 收尾。
 - `SessionRun.awaitSettled()` 等待同一终态。有序模式的宿主须及时收集事件，以便推进受背压的运行。提示接纳之前的取消与存储故障直接交给提交方处理，只有已接纳的运行产生 `SessionSettled`。
 
 ## JVM CLI 持久会话
@@ -163,7 +189,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 - `--new-session <文件>` 在现有目录创建新日志，文件已存在时拒绝覆盖。`--session <文件>` 恢复同一工作区的现有常规文件。路径为绝对路径或相对于规范的 `--cwd`，恢复时校验最终路径分量。两个参数互斥，均省略时在内存中运行。持久文件使用 KMP schema 1。Pi v3 文件可先转换为同一格式。 [Pi JSONL v3 导入](#pi-jsonl-v3-导入)
 - CLI 以规范的工作区路径字符串作为 `workspaceId`。每次调用显式提供 endpoint、model 和工具授权，恢复活跃分支上最近一次压缩的摘要及保留的消息与工具结果。模型历史中的未确认调用以 `OUTCOME_UNKNOWN` 闭合，诊断覆盖完整活跃分支。只有模型在本次运行请求的新调用会进入工具执行。 [工作区授权](02-provider-tools-cli.md#cli)
 - `--context-window <数量>` 搭配 `--new-session` 或 `--session` 启用提示前自动压缩和 RPC 显式压缩。窗口必须大于 `--max-output-tokens`，后者用于输出预留，近期对话预算为 20,000 tokens，受实际输入额度和完整 turn 边界约束。省略窗口时可继续使用保存的摘要。 [提示前自动压缩](#提示前自动压缩) · [RPC 显式压缩](#rpc-显式压缩)
-- print 在 stderr 报告截尾字节数和结果未知的调用数量。JSONL 的首条 `session` 记录使用日志的 ID、创建时间与规范工作区路径。若有半写尾行或未确认调用，紧随其后的 `session_recovery` 携带 `discardedTailBytes` 和 `unconfirmedToolCalls`。每个调用包含 `assistantEntryId`、`toolCallId`、`toolName` 与 `outcome`，其中 `outcome` 为 `OUTCOME_UNKNOWN`。当只有截尾时，调用数组为空。恢复记录属于 KMP 扩展。实时工具事件与 `agent_end.messages` 对应本次运行。 [JSONL 事件契约](02-provider-tools-cli.md#jsonl-事件契约)
+- print 在 stderr 报告截尾字节数和结果未知的调用数量。JSONL 的首条 `session` 记录使用日志的 ID、创建时间与规范工作区路径。若有半写尾行、未确认调用或运行诊断，紧随其后的 `session_recovery` 携带 `discardedTailBytes`、`unconfirmedToolCalls` 和 `runs`。每个调用包含 `assistantEntryId`、`toolCallId`、`toolName` 与 `outcome`，其中 `outcome` 为 `OUTCOME_UNKNOWN`。当只有截尾时，调用数组为空。`runs` 为完整活跃分支的运行诊断数组，每项含 `startEntryId`、局部 `runId`、可 null 的 `endEntryId`、大写 `outcome`（六种已知原因或 `OUTCOME_UNKNOWN`），以及可 null 的 `termination`。`termination` 沿用原始 `RunEndMetadata` JSON，其中原因值为小写，缺省列表和可空字段按 schema 编码省略，队列文本为 user 消息对象；无运行诊断时数组为空。print 以 stderr 报告每项原因与已记录队列数量。恢复记录属于 KMP 扩展。实时工具事件与 `agent_end.messages` 对应本次运行。 [JSONL 事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 - 单次 JSON 模式在提示获接纳后开始写出，按会话头、可选恢复记录、可选 `session_compaction`、本次内核事件的顺序输出。`SessionSettled` 在 CIO 清理后投影为 `agent_settled`。print 通过 stderr 报告摘要失败或摘要模型中止。RPC 在启动后或切换成功回执后输出可选恢复记录，每个已接纳的提示独立交付收尾。 [RPC 子集](#rpc-子集)
 - 参数冲突、指定的文件缺失、目标已存在、工作区不符、已结束的坏记录或未来 schema 返回 `2`，诊断写 stderr。文件锁冲突和存储 I/O 错误返回 `1`。运行中写入失败时，JSONL 完成本次收尾，随后进程以 `1` 退出并提示重新打开日志。自动摘要提交失败时，CLI 在提示接纳前以 `1` 退出，诊断写 stderr。Ctrl+C 沿用 CLI 的协程取消和标准流清理，持久运行同时等待内核的日志提交收尾。 [CLI 退出码](02-provider-tools-cli.md#cli)
 
@@ -293,11 +319,30 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - 查询不写日志，可与运行、日志收尾或摘要交错，所得快照不包含尚未同步的记录。发生持久化故障后仍可查询当前句柄已发布的快照，但不会重新扫描文件或包含其他句柄的追加；先重新打开再获取最新数据。只接受 `id`、`type`、`since`，不提供分页上限或嵌套树投影。
 - 空闲时发送 `{"id":"select-1","type":"set_leaf","leafId":"entry-id"}`，或以显式 null 选择空分支。非空 ID 必须非空白且为有效 Unicode，并已存在于当前日志；缺省 `leafId`、非法类型和未知字段返回错误。包含目标自身，允许元数据节点；不把用户消息移回编辑框，也不自动生成离开路径摘要或恢复模型。
 - CLI 等此前运行或摘要的终态输出后，调用 `AgentSession.setLeaf`。同步 `set_leaf` 并刷新历史后，成功回执给出实际提交的 `leafId` 和 64 位 `seq`。保留会话 ID、路径、当前宿主模型、provider、预算、工具和运行 ID。重复选择仍递增序号；null 后的新提示形成新根，原条目继续可查询。
-- 所选完整分支有未确认调用时，成功回执后的下一条记录为 `session_recovery`，`discardedTailBytes=0`。恢复清单不受压缩或上下文编辑隐藏影响。无未确认调用时不发此事件；每次重新选择均重新判断，不重复报告启动时的截尾字节。历史工具不执行，后续模型请求按所选投影补齐 `OUTCOME_UNKNOWN`。
+- 所选完整分支有未确认调用或运行诊断时，成功回执后的下一条记录为 `session_recovery`，`discardedTailBytes=0`。恢复清单不受压缩或上下文编辑隐藏影响。两类诊断均为空时不发此事件；每次重新选择均重新判断，不重复报告启动时的截尾字节。历史工具不执行，后续模型请求按所选投影补齐 `OUTCOME_UNKNOWN`。
 - 提示接纳、模型请求、工具、队列推进、取消或日志收尾、显式及自动摘要期间返回忙碌。选择本身不生成运行或会话收尾事件。接纳后按输入顺序完成；后续 abort、查询和 stdin EOF 等待提交、投影刷新、回执及恢复诊断，不能撤销选择。EOF 排空已完整分帧的命令和输出。
 - 未知节点不设置持久化故障，原历史和日志不变。冲突或 I/O 失败返回重新打开错误，后续修改拒绝执行；用 `switch_session` 重新打开后可恢复。已发生的写入故障仍使最终退出码为 `1`。 [运行时提交与取消边界](#运行时分支选择)
 
 ## 验收
+
+### 2026-12-09 运行终止记录验收
+
+运行 `20261209-170622-codex` 第 `032` 轮通过 `git -C pi show` 读取蓝图固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/agent/src/agent-loop.ts` 中 `agent_end`、错误及取消，以及 `packages/coding-agent/src/core/agent-session.ts` 中消息持久化和稳定态。KMP 单独定义生命周期持久记录，不将其声称为 Pi JSONL v3 格式，也不在导入时合成运行标记。
+
+文档到代码审查确认既有日志保存消息和工具结果，但没有可恢复的运行停止原因及待交还队列。本轮新增首条用户消息标记与 `run_end`，复用现有期望位置、文件同步和恢复校验。内核改为先冻结结果，在状态锁外保存终止元数据，再发布 `RunEnded`。代码到文档审查明确局部运行 ID 与跨进程关联 ID 的区别、历史日志无标记的兼容边界、活动运行也可能暂呈终态未知、诊断沿完整父链保留、队列不自动重放，以及强制中断前队列不保证落盘。存储在完整追加后报错时，实时错误与重新打开后的已记录原因可以不同，恢复以完整文件为准。
+
+新增 `AgentRunJournalTest` 2 项、`SessionRunTerminationTest` 5 项、`AgentSessionTerminationTest` 4 项公共回归。覆盖默认钩子与失败收尾、六种停止原因、重复与错分支终止、非法字段、调用方集合隔离、完整坏记录保护、半写修复、压缩与编辑及分支、工具意图透明性、用量复用、两类队列、终止写入期间互斥和取消，以及写入前与完整写入后的 I/O 故障。已有进程测试扩充强制结束后的未知终态、继续运行后的完整终止记录、RPC 取消后的队列恢复与不重放，以及 `get_entries` 返回运行元数据。更新原先假定日志末条必为助手或工具结果的断言，模型历史断言保留。
+
+Windows 11、Gradle 8.11.1、Microsoft OpenJDK 21.0.9 完整离线干净构建通过 308 项测试：`:pi-ai` 3、`:pi-agent-core` 27、`:pi-provider-http` 19、`:pi-tools` 48、`:pi-session` 87、`:pi-runtime` 55、`:pi-cli` 69。JBR 11.0.16 强制重跑内核、会话、运行时及 CLI，共 238 项全部通过，失败、错误和跳过均为 0。实际命令：
+
+```powershell
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline --rerun-tasks :pi-agent-core:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"
+python .auto-loop/review-032-check.py
+git diff --cached --check
+```
+
+静态核验通过 17 个 Markdown 文件的 331 条本地链接（含 245 个标题锚点）、115 个 Kotlin/Gradle Kotlin DSL 文件的编码与格式，以及发行包七个项目 JAR 的 700 个 Java 11 class。`git diff --check` 通过，上游检出无改动。保持七个模块、现有版本目录、依赖及 Java 11 字节码目标。同步工程入口、README、编码规范、架构、阶段索引和阶段 1、2、3、4、6。下一切片建议定义会话级超限恢复与一次重试策略，复用每次运行已持久化的原因、稳定态和历史投影；阶段 2 的真实端点验收仍需要可用端点、模型及所需凭据。
 
 ### 2026-12-09 RPC 条目与分支选择验收
 

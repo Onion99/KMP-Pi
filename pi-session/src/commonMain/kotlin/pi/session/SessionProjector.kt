@@ -12,6 +12,16 @@ data class SessionProjection(
     val unconfirmedToolCalls: List<UnconfirmedToolCall>,
     /** Latest explicit selection on the full active branch, independent of compaction and text edits. */
     val lastModelChange: ModelId? = null,
+    /** Full-branch diagnostics, including runs whose terminal outcome was never recorded. */
+    val runDiagnostics: List<SessionRunDiagnostic> = emptyList(),
+)
+
+/** A missing termination means OUTCOME_UNKNOWN, not proof that the process or model failed. */
+data class SessionRunDiagnostic(
+    val startEntryId: String,
+    val runId: Long,
+    val endEntryId: String?,
+    val termination: RunEndMetadata?,
 )
 
 data class UnconfirmedToolCall(val assistantEntryId: String, val call: ContentBlock.ToolCall)
@@ -48,11 +58,31 @@ object SessionProjector {
         // A cut can start within a tool batch. Match visible results only to visible calls,
         // while recovery diagnostics still inspect every accepted call on the full branch.
         return projected.copy(
+            runDiagnostics = runDiagnostics(activeBranch),
             lastModelChange = activeBranch.lastOrNull { it.kind == Kind.MODEL_CHANGE }?.modelChange,
             unconfirmedToolCalls = if (compactionEntry == null && edits.isEmpty()) projected.unconfirmedToolCalls else {
                 projectTranscript(activeBranch, includeSummaries = false).unconfirmedToolCalls
             },
         )
+    }
+
+    private fun runDiagnostics(branch: List<SessionRecord.Entry>): List<SessionRunDiagnostic> {
+        val runs = linkedMapOf<String, SessionRunDiagnostic>()
+        for (entry in branch) {
+            entry.runStart?.let { runs[entry.id] = SessionRunDiagnostic(entry.id, it.runId, null, null) }
+            entry.runEnd?.let { end ->
+                val start = checkNotNull(runs[end.startEntryId])
+                runs[end.startEntryId] = start.copy(endEntryId = entry.id, termination = end)
+            }
+        }
+        return buildList {
+            for (run in runs.values) {
+                val end = run.termination
+                if (end == null || end.outcome != RunOutcome.COMPLETED ||
+                    end.pendingSteering.isNotEmpty() || end.pendingFollowUp.isNotEmpty()
+                ) add(run)
+            }
+        }
     }
 
     private fun projectTranscript(
@@ -108,7 +138,9 @@ object SessionProjector {
             }
 
             for (source in entries) {
-                if (source.kind == Kind.SYSTEM_CHECKPOINT || source.kind == Kind.CONTEXT_EDIT || source.kind == Kind.MODEL_CHANGE) continue
+                if (source.kind == Kind.SYSTEM_CHECKPOINT || source.kind == Kind.CONTEXT_EDIT ||
+                    source.kind == Kind.MODEL_CHANGE || source.kind == Kind.RUN_END
+                ) continue
                 val edit = edits[source.id]
                 if (edit != null && checkNotNull(edit.contextEdit).omit) {
                     // Hidden messages still separate the original tool batches. Otherwise a

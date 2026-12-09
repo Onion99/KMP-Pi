@@ -59,7 +59,7 @@ class SessionModeTest {
             assertEquals(ProcessResult(0, "第一轮\n", ""), first)
             val before = readSnapshot(file)
             UUID.fromString(before.header.sessionId)
-            assertEquals(listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE), before.entries.map { it.kind })
+            assertEquals(listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE, Kind.RUN_END), before.entries.map { it.kind })
             assertEquals(before.entries[1].id, before.entries[2].intentId)
             Files.delete(workspace.resolve("note.txt"))
 
@@ -88,8 +88,8 @@ class SessionModeTest {
             assertEquals("接着回答", replay[4].string("content"))
             val after = readSnapshot(file)
             assertEquals(before.header, after.header)
-            assertEquals(before.entries, after.entries.dropLast(2))
-            assertEquals(listOf(Message.User("接着回答"), answer("继续")), after.entries.takeLast(2).map { it.payload })
+            assertEquals(before.entries, after.entries.dropLast(3))
+            assertEquals(listOf(Message.User("接着回答"), answer("继续")), after.entries.dropLast(1).takeLast(2).map { it.payload })
         }
     }
 
@@ -131,14 +131,16 @@ class SessionModeTest {
             val retained = readSnapshot(file)
             assertEquals(Message.User("Commit this prompt"), retained.entries.single().payload)
             val resumed = runCliProcess("-p", *base, "--session", file.toString(), "Continue after interruption")
-            assertEquals(ProcessResult(0, "continued\n", ""), resumed)
+            assertEquals(0, resumed.code, resumed.stderr)
+            assertEquals("continued\n", resumed.stdout)
+            assertTrue(resumed.stderr.contains("OUTCOME_UNKNOWN"))
             val recoveredRequest = fixture.requests.last().body.messages()
             assertEquals(listOf("user", "user"), recoveredRequest.map { it.string("role") })
             assertEquals(listOf("Commit this prompt", "Continue after interruption"), recoveredRequest.map { it.string("content") })
             val after = readSnapshot(file)
             assertEquals(retained.header, after.header)
-            assertEquals(retained.entries, after.entries.dropLast(2))
-            assertEquals(answer("continued"), after.entries.last().payload)
+            assertEquals(retained.entries, after.entries.dropLast(3))
+            assertEquals(answer("continued"), after.entries.dropLast(1).last().payload)
         }
     }
 
@@ -195,8 +197,8 @@ class SessionModeTest {
             assertEquals("agent_settled", records.last().string("type"))
 
             val saved = readSnapshot(file)
-            assertEquals(previousEntries, saved.entries.dropLast(2))
-            assertEquals(listOf(Message.User("恢复"), answer("已恢复")), saved.entries.takeLast(2).map { it.payload })
+            assertEquals(previousEntries, saved.entries.dropLast(3))
+            assertEquals(listOf(Message.User("恢复"), answer("已恢复")), saved.entries.dropLast(1).takeLast(2).map { it.payload })
             val print = runCliProcess("-p", *base, "--session", file.fileName.toString(), "--allow-write", "再继续")
             assertEquals(ProcessResult(
                 0,
@@ -255,7 +257,7 @@ class SessionModeTest {
             assertEquals("Recorded output", replay[4].string("content"))
             assertEquals("No tool result was recorded. The outcome is unknown.", replay[5].string("content"))
             assertEquals("Continue", replay[6].string("content"))
-            assertEquals(before.entries, readSnapshot(file).entries.dropLast(2))
+            assertEquals(before.entries, readSnapshot(file).entries.dropLast(3))
         }
     }
 
@@ -298,9 +300,9 @@ class SessionModeTest {
                 resumed.messages().map { it.string("content") },
             )
             val saved = readSnapshot(file).entries
-            assertEquals(before.entries, saved.dropLast(3))
-            assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE), saved.takeLast(3).map { it.kind })
-            assertEquals(before.entries.last().id, saved[saved.size - 3].compaction?.firstKeptEntryId)
+            assertEquals(before.entries, saved.dropLast(4))
+            assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE, Kind.RUN_END), saved.takeLast(4).map { it.kind })
+            assertEquals(before.entries.last().id, saved[saved.size - 4].compaction?.firstKeptEntryId)
         }
     }
 
@@ -339,10 +341,10 @@ class SessionModeTest {
                 assertFalse(ordinaryHistory.any { "Partial summary" in it.string("content") })
             }
             val saved = readSnapshot(file).entries
-            assertEquals(before.entries, saved.dropLast(4))
+            assertEquals(before.entries, saved.dropLast(6))
             assertEquals(
                 listOf(Message.User("First prompt"), answer("Continuing"), Message.User("Second prompt"), answer("Continuing")),
-                saved.takeLast(4).map { it.payload },
+                saved.takeLast(6).filter { it.kind != Kind.RUN_END }.map { it.payload },
             )
         }
     }

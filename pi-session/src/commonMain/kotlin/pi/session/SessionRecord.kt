@@ -4,6 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import pi.ai.Message
+import pi.ai.ModelFailure
 import pi.ai.ModelId
 
 @Serializable
@@ -32,6 +33,8 @@ sealed interface SessionRecord {
         val customMessage: CustomMessageMetadata? = null,
         val contextEdit: ContextEditMetadata? = null,
         val modelChange: ModelId? = null,
+        val runStart: RunStartMetadata? = null,
+        val runEnd: RunEndMetadata? = null,
     ) : SessionRecord
 
     @Serializable
@@ -66,6 +69,9 @@ sealed interface SessionRecord {
 
         @SerialName("model_change")
         MODEL_CHANGE,
+
+        @SerialName("run_end")
+        RUN_END,
     }
 
     companion object {
@@ -82,6 +88,47 @@ data class CustomMessageMetadata(val customType: String, val display: Boolean, v
 /** The user payload carries replacement text; [omit] distinguishes omission from empty text. */
 @Serializable
 data class ContextEditMetadata(val targetId: String, val omit: Boolean = false)
+
+/** Attached to the first user message; the entry ID identifies the run across process restarts. */
+@Serializable
+data class RunStartMetadata(val runId: Long)
+
+@Serializable
+data class RunEndMetadata(
+    val startEntryId: String,
+    val outcome: RunOutcome,
+    val turns: Int,
+    val modelFailure: ModelFailure? = null,
+    val internalError: String? = null,
+    val pendingSteering: List<Message.User> = emptyList(),
+    val pendingFollowUp: List<Message.User> = emptyList(),
+)
+
+internal fun RunEndMetadata.immutableCopy(): RunEndMetadata = copy(
+    pendingSteering = buildList { addAll(pendingSteering) },
+    pendingFollowUp = buildList { addAll(pendingFollowUp) },
+)
+
+@Serializable
+enum class RunOutcome {
+    @SerialName("completed")
+    COMPLETED,
+
+    @SerialName("cancelled")
+    CANCELLED,
+
+    @SerialName("length")
+    LENGTH,
+
+    @SerialName("turn_limit")
+    TURN_LIMIT,
+
+    @SerialName("model_error")
+    MODEL_ERROR,
+
+    @SerialName("internal_error")
+    INTERNAL_ERROR,
+}
 
 @Serializable
 data class CompactionMetadata(

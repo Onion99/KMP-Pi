@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.36
+> **版本**：1.2.37
 > **更新时间**：2026-12-09
 
 ## KMP Pi Agent 实施入口
@@ -21,6 +21,7 @@
 - 阶段 3 的 Pi v3 `custom_message` 导入保存文本、`customType`、`display` 和可选 JSON 详情。无论是否显示，正文都进入模型上下文并闭合工具批次；自定义消息不计作真实用户 turn。原生压缩写入与规划共同校验可见的真实 turn。 [自定义消息](docs/specs/kmp-pi/03-sessions-context-rpc.md#自定义消息)
 - 阶段 3 的 `context_edit` 与 `SessionLog.appendContextEdit` 只替换或省略祖先消息的模型可见文本，保留原始日志。投影按活跃父链和压缩保留范围选择最后一次编辑，省略消息仍保留原工具批次边界，防止旧 `message` 结果因复用调用 ID 关联到其他批次；省略首个有效结果也不允许后续重复结果补位。编辑条目不结束原始工具意图，恢复诊断读取未编辑分支，编辑前用量失效。JVM Pi 导入支持字符串、纯文本块和 null 省略。 [上下文编辑](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文编辑)
 - 阶段 3 的 `:pi-runtime` 提供公共 `AgentSession`。宿主传入已打开的日志和工具注册表。运行时在工具执行前同步意图，在下一项工具或模型请求前同步结果。JVM CLI 可用 `--new-session` 创建日志，用 `--session` 在同一工作区恢复活跃分支。结果未知的调用以 `OUTCOME_UNKNOWN` 回灌，并在恢复时向用户报告。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
+- 阶段 3 的首条用户消息以 `runStart` 标记局部运行 ID，`run_end` 保存停止原因、轮数与未消费队列。内核冻结终态后等待日志再交付收尾，提交期间取消不改写原因。`runDiagnostics` 按完整活跃分支报告异常及无终止记录的 `OUTCOME_UNKNOWN`，CLI 恢复展示诊断，队列和工具不自动重放。 [运行终止记录](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行终止记录)
 - 阶段 3 的 `AgentSession.setLeaf(leafId)` 在空闲时选择已有条目，null 开始空分支。同步 `set_leaf` 后刷新内核历史和恢复投影，保留宿主模型、预算与运行 ID。选择后用量重新估算，只有新回复可恢复复用。模型或分支提交期间拒绝提示和规划，压缩返回忙碌；提交中的取消完成同步与刷新，写入失败要求重开日志。 [运行时分支选择](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时分支选择)
 - 阶段 3 的 `AgentSession.planContext` 按模型窗口、输出预留和工具定义规划完整用户 turn 切点。宿主可在空闲时调用 `AgentSession.compact`，摘要按计划位置同步写入。后续请求从最近摘要和保留的工具批次继续，恢复诊断覆盖完整活跃分支。 [上下文构建与压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - 阶段 3 的 `AgentSession` 接受宿主提供的提示前自动压缩预算。持久 CLI 用 `--context-window` 启用。`promptWithSessionEvents` 在日志和内核运行收尾后交付 `SessionSettled`，CLI 将其投影为 `agent_settled`。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)

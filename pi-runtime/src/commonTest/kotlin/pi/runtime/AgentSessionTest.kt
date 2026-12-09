@@ -229,12 +229,12 @@ class AgentSessionTest {
             val savedResult = assertIs<Message.ToolResult>(snapshot.entries[2].payload)
             assertEquals(RunStopReason.Completed, result.reason)
             assertEquals(
-                listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE, Kind.MESSAGE),
+                listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE, Kind.MESSAGE, Kind.RUN_END),
                 snapshot.entries.map { it.kind },
             )
             assertEquals(snapshot.entries[1].id, snapshot.entries[2].intentId)
             assertEquals(listOf(user, assistant, savedResult, queued), requests[1].messages)
-            assertEquals(result.messages, snapshot.entries.map { it.payload })
+            assertEquals(result.messages, snapshot.entries.dropLast(1).map { it.payload })
             assertEquals(result, assertIs<AgentEvent.RunEnded>(events.await().last()).result)
             assertEquals(snapshot, assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log.snapshot())
         } finally {
@@ -334,7 +334,7 @@ class AgentSessionTest {
             release.complete(Unit)
             val result = assertNotNull(abort.await())
             assertEquals(RunStopReason.Cancelled, result.reason)
-            assertEquals(result.messages.last(), session.snapshot().entries.last().payload)
+            assertEquals(result.messages.last(), session.snapshot().entries.dropLast(1).last().payload)
             assertTrue(session.project().unconfirmedToolCalls.isEmpty())
             assertEquals(1, requests)
         } finally {
@@ -379,7 +379,7 @@ class AgentSessionTest {
             val result = assertNotNull(abort.await())
             assertEquals(RunStopReason.Cancelled, result.reason)
             val draft = Message.Assistant(listOf(ContentBlock.Text("Partial reply")), StopReason.Aborted)
-            assertEquals(listOf(prompt, draft), session.snapshot().entries.map { it.payload })
+            assertEquals(listOf(prompt, draft), session.snapshot().entries.dropLast(1).map { it.payload })
             assertEquals(listOf(prompt), session.project().messages)
             assertEquals(result, assertIs<AgentEvent.RunEnded>(run.events.toList().last()).result)
         } finally {
@@ -419,7 +419,7 @@ class AgentSessionTest {
         assertEquals(RunStopReason.Cancelled, cancelled.reason)
         assertEquals(ToolFailure.Kind.CANCELLED, assertIs<Message.ToolResult>(cancelled.messages.last()).failure?.kind)
         assertEquals(listOf(stable, prompt), requests.single().messages)
-        val intent = session.snapshot().activeBranch.last()
+        val intent = session.snapshot().activeBranch.last { it.kind == Kind.TOOL_INTENT }
         assertEquals(Kind.TOOL_INTENT, intent.kind)
         val projection = session.project()
         assertEquals(listOf(UnconfirmedToolCall(intent.id, call)), projection.unconfirmedToolCalls)

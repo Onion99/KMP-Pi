@@ -194,7 +194,7 @@ class RpcModeTest {
             }
 
             val saved = readSnapshot(created)
-            assertEquals(listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE), saved.entries.map { it.kind })
+            assertEquals(listOf(Kind.MESSAGE, Kind.TOOL_INTENT, Kind.TOOL_RESULT, Kind.MESSAGE, Kind.RUN_END), saved.entries.map { it.kind })
             fixture.rpcProcess(workspace, "--session", created.toString(), "--tools", "read").use { rpc ->
                 rpc.send("get_state", "reopened")
                 val state = rpc.response("reopened", "get_state").getValue("data").jsonObject
@@ -361,8 +361,8 @@ class RpcModeTest {
                 assertEquals(listOf("original", "switch", "selected", "continue"), rpc.responseIds())
             }
             val saved = readSnapshot(target)
-            assertEquals(before.entries, saved.entries.dropLast(2))
-            assertEquals(before.position.leafId, saved.entries[saved.entries.size - 2].parentId)
+            assertEquals(before.entries, saved.entries.dropLast(3))
+            assertEquals(before.position.leafId, saved.entries[saved.entries.size - 3].parentId)
             fixture.rpcProcess(workspace, "--session", target.toString(), *tools).use { rpc ->
                 rpc.until("session_recovery").assertUnconfirmedWrite(discardedTailBytes = 0)
                 rpc.send("get_state", "reopened")
@@ -591,7 +591,7 @@ class RpcModeTest {
                 assertEquals(listOf("tool", "user"), requests[1].takeLast(2).map { it.string("role") })
                 assertEquals("first-read", requests[1][requests[1].lastIndex - 1].string("tool_call_id"))
                 assertEquals("second-read", requests[3].last().string("tool_call_id"))
-                assertEquals(inputs, readSnapshot(file).entries.mapNotNull { (it.payload as? Message.User)?.text })
+                assertEquals(inputs, readSnapshot(file).entries.filter { it.kind == Kind.MESSAGE }.mapNotNull { (it.payload as? Message.User)?.text })
             } finally {
                 firstReply.countDown()
                 continuedReply.countDown()
@@ -748,10 +748,18 @@ class RpcModeTest {
                     val saved = readSnapshot(file)
                     assertEquals(during.string("sessionId"), saved.header.sessionId)
                     assertEquals(Message.User("Save the draft"), saved.entries.first().payload)
-                    val assistant = assertIs<Message.Assistant>(saved.entries.last().payload)
+                    val assistant = assertIs<Message.Assistant>(saved.entries.dropLast(1).last().payload)
                     assertEquals(StopReason.Aborted, assistant.stopReason)
                 }
                 fixture.rpcProcess(workspace, "--session", file.fileName.toString()).use { rpc ->
+                    val recovery = rpc.until("session_recovery")
+                    val diagnostic = recovery.getValue("runs").jsonArray.single().jsonObject
+                    assertEquals("CANCELLED", diagnostic.string("outcome"))
+                    val end = diagnostic.getValue("termination").jsonObject
+                    assertEquals("Return this on cancel", end.getValue("pendingSteering").jsonArray.single().jsonObject.string("text"))
+                    assertEquals("cancelled", end.string("outcome"))
+                    assertEquals(1, end.getValue("turns").jsonPrimitive.int)
+                    assertEquals(readSnapshot(file).entries.first().id, diagnostic.string("startEntryId"))
                     rpc.send("prompt", "resume", "Continue")
                     rpc.response("resume", "prompt")
                     assertFalse(rpc.until("agent_settled").flag("aborted"))
@@ -909,8 +917,8 @@ class RpcModeTest {
                     resumed.map { it.string("content") },
                 )
                 val entries = readSnapshot(file).entries
-                assertEquals(before.entries, entries.dropLast(3))
-                assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE), entries.takeLast(3).map { it.kind })
+                assertEquals(before.entries, entries.dropLast(4))
+                assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE, Kind.RUN_END), entries.takeLast(4).map { it.kind })
             } finally {
                 stop.countDown()
             }

@@ -32,6 +32,9 @@ internal class SessionState(val header: SessionRecord.Header) {
             record.customMessage != null && record.kind != Kind.CUSTOM_MESSAGE -> "Only a custom message can carry custom metadata."
             record.contextEdit != null && record.kind != Kind.CONTEXT_EDIT -> "Only a context edit can carry edit metadata."
             record.modelChange != null && record.kind != Kind.MODEL_CHANGE -> "Only a model change can carry a selected model."
+            record.runStart != null && (record.kind != Kind.MESSAGE || record.payload !is Message.User || record.runStart.runId <= 0) ->
+                "A run start requires a user message and a positive local run ID."
+            record.runEnd != null && record.kind != Kind.RUN_END -> "Only a run end can carry termination metadata."
             else -> when (record.kind) {
                 Kind.MESSAGE -> if (activeIntent != null && record.payload is Message.ToolResult) {
                     "A result for the active intent must identify the intent."
@@ -52,6 +55,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                     else -> null
                 }
                 Kind.CONTEXT_EDIT -> contextEditProblem(record)
+                Kind.RUN_END -> runEndProblem(record)
                 Kind.MODEL_CHANGE -> when {
                     record.payload != Message.User("") -> "A model change requires an empty user payload."
                     record.modelChange == null || record.modelChange.provider.isBlank() || record.modelChange.id.isBlank() ->
@@ -71,6 +75,27 @@ internal class SessionState(val header: SessionRecord.Header) {
     }
 
     private fun isNextSequence(seq: Long): Boolean = seq > 0 && seq == position.seq + 1
+
+    private fun runEndProblem(entry: SessionRecord.Entry): String? {
+        if (entry.payload != Message.User("")) return "A run end requires an empty user payload."
+        val end = entry.runEnd ?: return "A run end requires termination metadata."
+        if (end.turns <= 0) return "The run turn count must be positive."
+        if ((end.outcome == RunOutcome.MODEL_ERROR) != (end.modelFailure != null)) {
+            return "Only a model error requires a model failure."
+        }
+        if ((end.outcome == RunOutcome.INTERNAL_ERROR) != (end.internalError != null)) {
+            return "Only an internal error requires an internal diagnostic."
+        }
+        var ancestor = activeLeaf()
+        while (ancestor != null) {
+            if (ancestor.kind == Kind.RUN_END) return "The latest run already has a termination record."
+            if (ancestor.runStart != null) {
+                return if (ancestor.id == end.startEntryId) null else "The run end must reference the latest run start on the branch."
+            }
+            ancestor = ancestor.parentId?.let(entries::get)
+        }
+        return "The run end must reference a run start on the active branch."
+    }
 
     private fun contextEditProblem(entry: SessionRecord.Entry): String? {
         val text = entry.payload as? Message.User ?: return "A context edit requires a user text payload."
@@ -148,7 +173,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                     Kind.TOOL_RESULT -> checkNotNull(activeIntent).pendingNames.remove(
                         (record.payload as Message.ToolResult).toolCallId,
                     )
-                    Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT, Kind.MODEL_CHANGE -> Unit
+                    Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT, Kind.MODEL_CHANGE, Kind.RUN_END -> Unit
                     Kind.BRANCH_SUMMARY, Kind.CUSTOM_MESSAGE -> activeIntent = null
                 }
                 SessionPosition(record.seq, record.id)
@@ -170,7 +195,7 @@ internal class SessionState(val header: SessionRecord.Header) {
                 Kind.MESSAGE -> if (entry.payload !is Message.System) return null
                 Kind.TOOL_INTENT -> return ActiveToolIntent(entry).apply { pendingNames.keys.removeAll(completedCalls) }
                 Kind.TOOL_RESULT -> completedCalls += (entry.payload as Message.ToolResult).toolCallId
-                Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT, Kind.MODEL_CHANGE -> Unit
+                Kind.COMPACTION, Kind.SYSTEM_CHECKPOINT, Kind.CONTEXT_EDIT, Kind.MODEL_CHANGE, Kind.RUN_END -> Unit
                 Kind.BRANCH_SUMMARY, Kind.CUSTOM_MESSAGE -> return null
             }
             entry = entry.parentId?.let(entries::get)

@@ -11,9 +11,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
@@ -136,6 +140,17 @@ internal fun SessionRecovery.toJson(): JsonObject = jsonRecord("session_recovery
                 put("toolCallId", call.call.id)
                 put("toolName", call.call.name)
                 put("outcome", ToolFailure.Kind.OUTCOME_UNKNOWN.name)
+            }
+        }
+    }
+    putJsonArray("runs") {
+        for (run in runs) {
+            addJsonObject {
+                put("startEntryId", run.startEntryId)
+                put("runId", run.runId)
+                put("endEntryId", run.endEntryId?.let(::JsonPrimitive) ?: JsonNull)
+                put("outcome", run.termination?.outcome?.name ?: "OUTCOME_UNKNOWN")
+                put("termination", run.termination?.let { Json.encodeToJsonElement(it) } ?: JsonNull)
             }
         }
     }

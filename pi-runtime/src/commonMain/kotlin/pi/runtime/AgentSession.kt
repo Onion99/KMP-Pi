@@ -28,6 +28,7 @@ import pi.agent.core.AgentRunner
 import pi.agent.core.AgentState
 import pi.agent.core.PromptResult
 import pi.agent.core.RunResult
+import pi.agent.core.RunStopReason
 import pi.agent.core.ToolRegistry
 import pi.ai.ContentBlock
 import pi.ai.Message
@@ -38,6 +39,8 @@ import pi.ai.ModelProvider
 import pi.ai.StopReason
 import pi.session.ContextBudget
 import pi.session.ContextPlan
+import pi.session.RunEndMetadata
+import pi.session.RunOutcome
 import pi.session.SessionLog
 import pi.session.SessionLogException
 import pi.session.SessionPosition
@@ -64,7 +67,42 @@ class AgentSession private constructor(
     private val compacting = MutableStateFlow(false)
     private val changingSession = MutableStateFlow(false)
     private val configuration = MutableStateFlow(ModelConfiguration(provider, model, automaticCompactionBudget))
-    private val journal = AgentRunJournal { message -> append(message) }
+    private var currentRunId = 0L
+    private var runStartId: String? = null
+    private val journal = object : AgentRunJournal {
+        override suspend fun started(runId: Long) {
+            currentRunId = runId
+            runStartId = null
+        }
+
+        override suspend fun append(message: Message) = this@AgentSession.append(message)
+
+        override suspend fun finished(result: RunResult) {
+            checkWritable()
+            val outcome = when (result.reason) {
+                RunStopReason.Completed -> RunOutcome.COMPLETED
+                RunStopReason.Cancelled -> RunOutcome.CANCELLED
+                RunStopReason.Length -> RunOutcome.LENGTH
+                RunStopReason.TurnLimit -> RunOutcome.TURN_LIMIT
+                is RunStopReason.ModelError -> RunOutcome.MODEL_ERROR
+                is RunStopReason.InternalError -> RunOutcome.INTERNAL_ERROR
+            }
+            val end = RunEndMetadata(
+                startEntryId = checkNotNull(runStartId),
+                outcome = outcome,
+                turns = result.turns,
+                modelFailure = (result.reason as? RunStopReason.ModelError)?.failure,
+                internalError = (result.reason as? RunStopReason.InternalError)?.message,
+                pendingSteering = result.pendingInputs.steering,
+                pendingFollowUp = result.pendingInputs.followUp,
+            )
+            try {
+                position = log.appendRunEnd(position, Uuid.random().toString(), clock(), end)
+            } catch (cause: Exception) {
+                throw failedWrite(cause)
+            }
+        }
+    }
 
     private val runner = AgentRunner(
         scope = scope,
@@ -349,6 +387,12 @@ class AgentSession private constructor(
             val id = Uuid.random().toString()
             val time = clock()
             position = when {
+                runStartId == null && message is Message.User -> log.appendRunStart(
+                    position, id, time, message, currentRunId,
+                ).also {
+                    runStartId = id
+                    intentId = null
+                }
                 message is Message.ToolResult -> log.appendToolResult(
                     position,
                     id,

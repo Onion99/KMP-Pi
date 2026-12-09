@@ -132,7 +132,7 @@ class AgentSessionLifecycleTest {
             assertFalse(result.aborted)
             assertTrue(result.result.pendingInputs.followUp.isEmpty())
             assertEquals(context + listOf(prompt, answer("First reply").message, followUp), requests[2].messages)
-            assertEquals(answer("Follow-up reply").message, session.snapshot().entries.last().payload)
+            assertEquals(answer("Follow-up reply").message, session.snapshot().entries.dropLast(1).last().payload)
         } finally {
             releaseSummary.complete(Unit)
             releaseAnswer.complete(Unit)
@@ -165,8 +165,8 @@ class AgentSessionLifecycleTest {
             assertEquals(2, requests.size)
             assertEquals(previous + prompt, requests.last().messages)
             val after = log.snapshot()
-            assertEquals(before.entries, after.entries.dropLast(2))
-            assertEquals(listOf(prompt, answer("Continuing").message), after.entries.takeLast(2).map { it.payload })
+            assertEquals(before.entries, after.entries.dropLast(3))
+            assertEquals(listOf(prompt, answer("Continuing").message), after.entries.dropLast(1).takeLast(2).map { it.payload })
             assertNull(session.persistenceFailure)
         }
     }
@@ -231,7 +231,7 @@ class AgentSessionLifecycleTest {
         assertEquals(1L, next.id)
         assertEquals(RunStopReason.Completed, next.awaitResult().reason)
         assertEquals(3, requests)
-        assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE), log.snapshot().entries.drop(2).map { it.kind })
+        assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE, Kind.RUN_END), log.snapshot().entries.drop(2).map { it.kind })
     }
 
     @Test
@@ -355,7 +355,7 @@ class AgentSessionLifecycleTest {
         assertEquals(cancelled, settlement.result)
         assertTrue(settlement.aborted)
         assertEquals(listOf(pending), settlement.result.pendingInputs.followUp)
-        val saved = assertIs<Message.Assistant>(log.snapshot().entries.last().payload)
+        val saved = assertIs<Message.Assistant>(log.snapshot().entries.dropLast(1).last().payload)
         assertEquals(StopReason.Aborted, saved.stopReason)
         assertTrue(log.snapshot().entries.none { it.kind == Kind.COMPACTION })
     }

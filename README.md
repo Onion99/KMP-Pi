@@ -2,7 +2,7 @@
 
 KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform 实现 Agent 循环、模型流、工作区工具和可恢复会话。先交付桌面 JVM CLI，再把同一运行时接入 Kotlin SDK、Compose Desktop、Android 和 iOS。
 
-阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器、`:pi-tools` 的工作区工具及 `:pi-cli` 的 JVM 单次 print 和 JSONL 模式。阶段 3 已交付 `:pi-session` 会话日志、`:pi-runtime` 的 `AgentSession` 和 JVM CLI 持久会话入口。Kotlin 宿主可显式压缩早期完整 turn，或提供预算在接纳新提示前自动压缩，并通过 `SessionSettled` 等待会话收尾。CLI 重启后按活跃分支的摘要和保留消息继续运行，并报告结果未知的工具调用。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
+阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器、`:pi-tools` 的工作区工具及 `:pi-cli` 的 JVM 单次 print 和 JSONL 模式。阶段 3 已交付 `:pi-session` 会话日志、`:pi-runtime` 的 `AgentSession` 和 JVM CLI 持久会话入口。Kotlin 宿主可显式压缩早期完整 turn，或提供预算在接纳新提示前自动压缩，并通过 `SessionSettled` 等待会话收尾。CLI 重启后按活跃分支的摘要和保留消息继续运行，并报告结果未知的工具调用、异常终止和缺少终止记录的运行。终止日志保存未消费队列供宿主交还，恢复不会自动重放这些输入。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
 
 Kotlin 宿主可在 `AgentSession` 空闲时调用 `setModel(model, provider, automaticCompactionBudget)`。运行时同步保存显式选择后，再发布实际请求模型、宿主提供的 provider 和新预算；省略预算会关闭自动压缩。模型切换与提示、工具、摘要及日志收尾互斥，RPC 已支持从宿主预配置的目录选择模型。 [运行时模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
 

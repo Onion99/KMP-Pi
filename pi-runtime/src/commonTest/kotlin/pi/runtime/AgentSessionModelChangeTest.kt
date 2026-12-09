@@ -86,7 +86,7 @@ class AgentSessionModelChangeTest {
         assertEquals(RunStopReason.Cancelled, abort.await()?.reason)
         val settled = assertIs<SessionSettled>(events.await().last())
         assertEquals(terminal, settled.result.messages.filterIsInstance<Message.Assistant>().single())
-        val committed = session.snapshot().entries.last()
+        val committed = session.snapshot().entries.last { it.kind == Kind.TOOL_INTENT }
         assertEquals(Kind.TOOL_INTENT, committed.kind)
         assertEquals(terminal, committed.payload)
         assertNull(session.persistenceFailure)
@@ -213,7 +213,7 @@ class AgentSessionModelChangeTest {
         assertEquals(RunStopReason.Completed, accepted.run.awaitSettled().result.reason)
         assertEquals(listOf(nextModel, nextModel), requests.map { it.model })
         assertTrue(requests.first().tools.isEmpty())
-        assertEquals(listOf(Kind.MODEL_CHANGE, Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE),
+        assertEquals(listOf(Kind.MODEL_CHANGE, Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE, Kind.RUN_END),
             session.snapshot().entries.drop(2).map { it.kind })
 
         session.setModel(nextModel, provider)
@@ -459,7 +459,7 @@ class AgentSessionModelChangeTest {
         settled.await()
         storage.beforeAccess = {}
         session.setModel(nextModel, nextProvider)
-        assertEquals(listOf(Kind.MESSAGE, Kind.MESSAGE, Kind.MODEL_CHANGE), session.snapshot().entries.map { it.kind })
+        assertEquals(listOf(Kind.MESSAGE, Kind.MESSAGE, Kind.RUN_END, Kind.MODEL_CHANGE), session.snapshot().entries.map { it.kind })
         assertEquals(RunStopReason.Completed, session.prompt("Next").accepted().awaitResult().reason)
     }
 

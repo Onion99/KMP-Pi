@@ -488,8 +488,7 @@ private class RpcAgent(
     }
 
     suspend fun branchRecovery(): SessionRecovery? {
-        val unconfirmed = checkNotNull(persistent).project().unconfirmedToolCalls
-        return if (unconfirmed.isEmpty()) null else SessionRecovery(0, unconfirmed)
+        return checkNotNull(persistent).project().recovery()
     }
 
     private suspend fun attach(next: CliSession): RpcAgent {

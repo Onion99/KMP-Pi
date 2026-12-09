@@ -20,6 +20,8 @@ import pi.session.SessionLog
 import pi.session.SessionLogException
 import pi.session.SessionLogException.Code
 import pi.session.SessionOpenResult
+import pi.session.SessionProjection
+import pi.session.SessionRunDiagnostic
 import pi.session.UnconfirmedToolCall
 import pi.session.importPiSessionV3
 
@@ -44,14 +46,29 @@ internal data class CliSession(
     ): AgentSession? = log?.let { AgentSession.attach(scope, it, provider, provider.model.id, tools, compactionBudget) }
 }
 
-internal data class SessionRecovery(val discardedTailBytes: Long, val unconfirmedCalls: List<UnconfirmedToolCall>) {
+internal data class SessionRecovery(
+    val discardedTailBytes: Long,
+    val unconfirmedCalls: List<UnconfirmedToolCall>,
+    val runs: List<SessionRunDiagnostic> = emptyList(),
+) {
     fun notices(): List<String> = buildList {
         if (discardedTailBytes != 0L) add("Discarded the incomplete session tail ($discardedTailBytes bytes).")
         if (unconfirmedCalls.isNotEmpty()) {
             add("The resumed session has ${unconfirmedCalls.size} unconfirmed tool call(s) (OUTCOME_UNKNOWN).")
         }
+        for (run in runs) {
+            val end = run.termination
+            val outcome = end?.outcome?.name ?: "OUTCOME_UNKNOWN"
+            val pending = (end?.pendingSteering?.size ?: 0) + (end?.pendingFollowUp?.size ?: 0)
+            add("Session run ${run.startEntryId}: $outcome; $pending recorded pending input(s).")
+        }
     }
 }
+
+internal fun SessionProjection.recovery(discardedTailBytes: Long = 0): SessionRecovery? =
+    if (discardedTailBytes > 0 || unconfirmedToolCalls.isNotEmpty() || runDiagnostics.isNotEmpty()) {
+        SessionRecovery(discardedTailBytes, unconfirmedToolCalls, runDiagnostics)
+    } else null
 
 internal suspend fun openCliSession(option: SessionOption?, cwd: Path): CliSession {
     if (option == null) return createCliSession(cwd, path = null)
@@ -83,10 +100,7 @@ internal suspend fun resumeCliSession(cwd: Path, sessionPath: String, argument: 
     }
     return when (val opened = SessionLog.open(JvmSessionStorage(path), expectedWorkspaceId = cwd.toString())) {
         is SessionOpenResult.Ready -> {
-            val unconfirmed = opened.log.project().unconfirmedToolCalls
-            val recovery = if (opened.discardedTailBytes > 0 || unconfirmed.isNotEmpty()) {
-                SessionRecovery(opened.discardedTailBytes, unconfirmed)
-            } else null
+            val recovery = opened.log.project().recovery(opened.discardedTailBytes)
             opened.log.forCli(cwd, path, recovery)
         }
         is SessionOpenResult.Corrupt -> throw UsageError("The session file is corrupt at line ${opened.line}. ${opened.reason}")

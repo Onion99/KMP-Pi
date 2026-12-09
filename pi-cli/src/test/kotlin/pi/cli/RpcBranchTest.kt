@@ -46,6 +46,7 @@ import pi.session.SessionFile
 import pi.session.SessionLog
 import pi.session.SessionOpenResult
 import pi.session.SessionRecord
+import pi.session.SessionRecord.Kind
 import pi.session.SessionStorage
 import pi.session.importPiSessionV3
 
@@ -208,7 +209,9 @@ class RpcBranchTest {
                 rpc.response("known", "set_leaf")
                 promptAndCheckRun("known-run", "Continue known", 1)
                 val all = rpc.entries("cursor", "sibling-model")
-                assertEquals(5, all.decodeEntries().size)
+                assertEquals(7, all.decodeEntries().size)
+                assertEquals(2, all.decodeEntries().count { it.kind == Kind.RUN_END })
+                assertEquals(2, all.decodeEntries().count { it.runStart != null })
                 rpc.select("root", null)
                 rpc.response("root", "set_leaf")
                 rpc.select("root-again", null)

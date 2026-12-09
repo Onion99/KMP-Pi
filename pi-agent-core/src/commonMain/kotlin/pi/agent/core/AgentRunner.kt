@@ -136,6 +136,12 @@ class AgentRunner(
     private suspend fun ActiveRun.runLoop() {
         var interrupted: RunStopReason = RunStopReason.Cancelled
         try {
+            try {
+                withContext(NonCancellable) { journal?.started(id) }
+            } catch (failure: Exception) {
+                journalFailed = true
+                throw IllegalStateException("The agent run could not be started in the journal.", failure)
+            }
             while (true) {
                 journalNewMessages()
                 val request = mutex.withLock {
@@ -170,7 +176,7 @@ class AgentRunner(
         } catch (failure: Exception) {
             interrupted = failure.runError()
         } finally {
-            finishInterrupted(interrupted)
+            finishInterrupted(terminalReason ?: interrupted)
         }
     }
 
@@ -191,21 +197,29 @@ class AgentRunner(
     private suspend fun ActiveRun.finishInterrupted(reason: RunStopReason) = withContext(NonCancellable) {
         mutex.withLock {
             if (activeRun !== this@finishInterrupted) return@withContext
-            if (journal == null || journalFailed) {
-                finishRun(reason)
-                return@withContext
-            }
             finishing = true
             closeAssistantDraft()
         }
 
-        val finalReason = try {
+        val finalReason = if (journalFailed) reason else try {
             journalNewMessages()
             reason
         } catch (failure: Exception) {
             failure.runError()
         }
-        mutex.withLock { finishRun(finalReason) }
+        val result = mutex.withLock { prepareResult(finalReason) }
+        val persisted = if (journalFailed) result else try {
+            journal?.finished(result)
+            result
+        } catch (failure: Exception) {
+            result.copy(reason = failure.runError())
+        }
+        mutex.withLock {
+            lastRun = persisted
+            activeRun = null
+            publish { AgentEvent.RunEnded(it, persisted) }
+            completion.complete(persisted)
+        }
     }
 
     private suspend fun ActiveRun.readAssistant(request: ModelRequest): Message.Assistant {
@@ -358,7 +372,8 @@ class AgentRunner(
             }
         }
         if (reason != null) {
-            finishRun(reason)
+            finishing = true
+            terminalReason = reason
             return false
         }
 
@@ -376,7 +391,7 @@ class AgentRunner(
         if (assistantDeltas != null) endAssistant(Message.Assistant(emptyList(), StopReason.Aborted))
     }
 
-    private fun ActiveRun.finishRun(reason: RunStopReason) {
+    private fun ActiveRun.prepareResult(reason: RunStopReason): RunResult {
         closeAssistantDraft()
         if (pendingCalls.isNotEmpty()) {
             val error = when (reason) {
@@ -394,11 +409,7 @@ class AgentRunner(
         }
         publish { AgentEvent.TurnEnded(it, turn) }
 
-        val result = RunResult(id, reason, turn, transcript.subList(startIndex, transcript.size).toList(), pendingInputs())
-        lastRun = result
-        activeRun = null
-        publish { AgentEvent.RunEnded(it, result) }
-        completion.complete(result)
+        return RunResult(id, reason, turn, transcript.subList(startIndex, transcript.size).toList(), pendingInputs())
     }
 
     private fun ArrayDeque<Message.User>.takeBatch(mode: QueueMode): List<Message.User> = when (mode) {
@@ -445,6 +456,7 @@ class AgentRunner(
         var nextJournalIndex = startIndex
         var journalFailed = false
         var finishing = false
+        var terminalReason: RunStopReason? = null
         var turn = 0
         var eventSequence = 0L
         var assistantDeltas: MutableList<ModelEvent.Delta>? = null

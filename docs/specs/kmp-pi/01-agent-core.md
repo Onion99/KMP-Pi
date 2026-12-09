@@ -40,7 +40,7 @@ interface AgentTool {
 
 `promptWithOrderedEvents(message, pendingEventLimit = 64)` 供需要完整顺序的宿主使用。受理后应立即启动单一收集者，按连续序号收到从 `RunStarted` 到 `RunEnded` 的全部事件。未交付事件达到阈值时，进度更新、工具启动和轮次推进在锁外等待。初始输入、已接收的终止回复、已完成的工具结果和取消收尾可原子提交到队尾。取消收尾关闭流，状态快照和取消独立于消费速度。收集者提前退出会取消尚未结束的运行。
 
-两个提示入口均提供 `AgentRunJournal` 重载，用于按写入顺序保存已接纳的用户消息、assistant 回复、取消时的草稿和工具执行路径产生的结果。内核在状态锁外等待回调。输入保存后发起模型请求，意图保存后接纳工具批次，每个结果保存后推进运行。实时消息和工具事件可以先于对应写入，`RunEnded` 在写入完成或失败后发布。回调失败以 `InternalError` 结束运行。取消、截断或内核故障时合成的工具结果用于当前运行的事件和内存消息。 [会话运行时](03-sessions-context-rpc.md#会话运行时)
+两个提示入口均提供 `AgentRunJournal` 重载，用于按写入顺序保存已接纳的用户消息、assistant 回复、取消时的草稿和工具执行路径产生的结果。内核在状态锁外等待回调。输入保存后发起模型请求，意图保存后接纳工具批次，每个结果保存后推进运行。实时消息和工具事件可以先于对应写入，`RunEnded` 在写入完成或失败后发布。回调失败以 `InternalError` 结束运行。`AgentRunJournal` 的默认 `started(runId)` 在首条消息前调用，`finished(result)` 在队列冻结和消息保存、工具实时收尾后调用，仍在状态锁外等待。开始或消息回调失败跳过终止钩子；终止回调失败仍发布唯一 `RunEnded`。终止提交期间保持忙碌，晚到队列拒绝，取消不改写已冻结原因。 [持久终止契约](03-sessions-context-rpc.md#运行终止记录)取消、截断或内核故障时合成的工具结果用于当前运行的事件和内存消息。 [会话运行时](03-sessions-context-rpc.md#会话运行时)
 
 `replaceIdleMessages(messages)` 允许会话宿主在两次运行之间同步已持久化的模型历史，沿用运行 ID 序列和最近的运行结果。内核在状态锁内替换消息，活动运行期间以 `IllegalStateException` 拒绝替换。`AgentSession` 在摘要或分支选择同步成功后复用此入口，空分支清空历史而保留运行序列。 [摘要生成与提交](03-sessions-context-rpc.md#摘要生成与提交) · [运行时分支选择](03-sessions-context-rpc.md#运行时分支选择)
 

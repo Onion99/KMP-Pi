@@ -102,7 +102,7 @@ class AgentSessionBranchTest {
         assertEquals(continued.id + 1, newRoot.id)
         newRoot.awaitResult()
         assertEquals(listOf(Message.User("New root")), requests.last().messages)
-        assertNull(session.snapshot().entries.takeLast(2).first().parentId)
+        assertNull(session.snapshot().entries.takeLast(3).first().parentId)
         val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
         assertEquals(session.snapshot(), reopened.snapshot())
         assertEquals(session.project(), reopened.project())
@@ -157,7 +157,7 @@ class AgentSessionBranchTest {
         assertFalse(summaryInput.contains("New prompt"))
         assertEquals(listOf(Message.User("Current task"), Message.User("New prompt")), requests.last().messages.takeLast(2))
         assertFalse(requests.last().messages.any { it == Message.User("Other root") })
-        assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE), session.snapshot().entries.takeLast(3).map { it.kind })
+        assertEquals(listOf(Kind.COMPACTION, Kind.MESSAGE, Kind.MESSAGE, Kind.RUN_END), session.snapshot().entries.takeLast(4).map { it.kind })
     }
 
     @Test
