@@ -171,6 +171,11 @@ private suspend fun runAgent(
                 )
                 CliMode.Rpc -> runRpc(
                     session, persistent, provider, tools, command.compactionBudget, jsonOutput, stdin,
+                    models = listOf(RpcModelConfiguration(provider, command.compactionBudget)) + command.rpcModels.map {
+                        RpcModelConfiguration(
+                            OpenAiChatCompletionsProvider(client, command.endpoint, it.model, apiKey), it.compactionBudget,
+                        )
+                    },
                 )
             }
         }

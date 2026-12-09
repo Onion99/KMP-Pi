@@ -6,25 +6,31 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
 import pi.agent.core.AgentRunner
 import pi.agent.core.PromptResult
 import pi.agent.core.ToolRegistry
 import pi.ai.Message
+import pi.ai.ModelProvider
 import pi.provider.http.OpenAiChatCompletionsProvider
 import pi.runtime.AgentSession
 import pi.runtime.CompactionResult
@@ -36,6 +42,21 @@ import pi.session.SessionLog
 import pi.session.SessionLogException
 import pi.session.SessionRecord
 
+internal data class RpcModelConfiguration(
+    val provider: OpenAiChatCompletionsProvider,
+    val compactionBudget: ContextBudget?,
+) {
+    val model get() = provider.model
+
+    fun toJson(): JsonObject = buildJsonObject {
+        put("provider", model.id.provider)
+        put("id", model.id.id)
+        put("api", "openai-completions")
+        put("maxTokens", model.maxOutputTokens)
+        compactionBudget?.let { put("contextWindow", it.contextWindow) }
+    }
+}
+
 internal suspend fun runRpc(
     session: CliSession,
     persistent: AgentSession?,
@@ -44,13 +65,14 @@ internal suspend fun runRpc(
     compactionBudget: ContextBudget?,
     output: JsonOutput,
     stdin: InputStream,
+    models: List<RpcModelConfiguration> = listOf(RpcModelConfiguration(provider, compactionBudget)),
 ): CliResult = coroutineScope {
     val records = output.startRpc()
     try {
         launch { output.await() }
         val frames = readRpcInput(stdin)
         try {
-            val agent = RpcAgent(this, session, persistent, provider, tools, compactionBudget)
+            val agent = RpcAgent(this, session, persistent, RpcModelConfiguration(provider, compactionBudget), tools, models)
             val connection = RpcConnection(this, agent, records::send)
             session.recovery?.let { records.send(it.toJson()) }
             for (frame in frames) connection.handle(frame)
@@ -91,6 +113,10 @@ private class RpcConnection(
                 "compact" -> handleCompaction(request, fields)
                 "new_session" -> handleNewSession(request, fields)
                 "switch_session" -> handleSwitchSession(request, fields)
+                "set_model" -> handleSetModel(request, fields)
+                "get_available_models" -> request.success(buildJsonObject {
+                    put("models", buildJsonArray { agent.models.forEach { add(it.toJson()) } })
+                })
                 "abort" -> {
                     abort()
                     request.success()
@@ -151,7 +177,7 @@ private class RpcConnection(
 
     private suspend fun handleCompaction(request: RpcRequest, fields: JsonObject): JsonObject? {
         if ("customInstructions" in fields) return request.failure("Compact uses the session's fixed summary instructions.")
-        if (!agent.hasCompactionBudget) return request.failure("Compact requires a persistent session and --context-window.")
+        if (!agent.hasCompactionBudget) return request.failure("Compact requires a persistent session and a configured context window.")
         if (isBusy) return request.failure("The session is busy.")
         if (agent.persistenceFailed) return request.failure(REOPEN_SESSION)
         awaitSettledOutput()
@@ -169,6 +195,28 @@ private class RpcConnection(
             return request.failure("Could not create the new session file.")
         }
         return replaceSession(request, next)
+    }
+
+    private suspend fun handleSetModel(request: RpcRequest, fields: JsonObject): JsonObject {
+        val provider = fields.string("provider")
+        val modelId = fields.string("modelId")
+        if (provider.isNullOrBlank() || modelId.isNullOrBlank()) {
+            return request.failure("The provider and modelId must be non-blank strings.")
+        }
+        if (fields.keys.any { it !in setOf("id", "type", "provider", "modelId") }) {
+            return request.failure("Set_model accepts only a configured provider and modelId.")
+        }
+        val selected = agent.models.singleOrNull { it.model.id.provider == provider && it.model.id.id == modelId }
+            ?: return request.failure("The requested model is not configured for this connection.")
+        if (isBusy) return request.failure("The session is busy.")
+        if (agent.persistenceFailed) return request.failure(REOPEN_SESSION)
+        awaitSettledOutput()
+        try {
+            agent.setModel(selected)
+        } catch (_: SessionLogException) {
+            return request.failure(REOPEN_SESSION)
+        }
+        return request.success(selected.toJson())
     }
 
     private suspend fun handleSwitchSession(request: RpcRequest, fields: JsonObject): JsonObject? {
@@ -356,13 +404,25 @@ private class RpcAgent(
     private val scope: CoroutineScope,
     private val session: CliSession,
     private val persistent: AgentSession?,
-    private val provider: OpenAiChatCompletionsProvider,
+    initialModel: RpcModelConfiguration,
     private val tools: ToolRegistry,
-    private val compactionBudget: ContextBudget?,
+    val models: List<RpcModelConfiguration>,
 ) {
-    val model = provider.model
-    private val memory = if (persistent == null) AgentRunner(scope, provider, model.id, tools) else null
-    val hasCompactionBudget: Boolean get() = compactionBudget != null
+    private val configuration = MutableStateFlow(initialModel)
+    val model get() = configuration.value.model
+    private val memory = if (persistent == null) AgentRunner(
+        scope,
+        ModelProvider { request ->
+            flow {
+                val selected = configuration.value
+                emitAll(selected.provider.stream(request.copy(model = selected.model.id)))
+            }
+        },
+        model.id,
+        tools,
+    ) else null
+    private val compactionBudget get() = configuration.value.compactionBudget
+    val hasCompactionBudget: Boolean get() = persistent != null && compactionBudget != null
     val persistenceFailed: Boolean get() = persistent?.persistenceFailure != null
     val recovery: SessionRecovery? get() = session.recovery
 
@@ -370,9 +430,15 @@ private class RpcAgent(
 
     suspend fun switchSession(path: String): RpcAgent = attach(resumeCliSession(session.cwd, path, "sessionPath"))
 
+    suspend fun setModel(selected: RpcModelConfiguration) = withContext(NonCancellable) {
+        persistent?.setModel(selected.model.id, selected.provider, selected.compactionBudget)
+        configuration.value = selected
+    }
+
     private suspend fun attach(next: CliSession): RpcAgent {
-        val runtime = next.attach(scope, provider, tools, compactionBudget)
-        return RpcAgent(scope, next, runtime, provider, tools, compactionBudget)
+        val selected = configuration.value
+        val runtime = next.attach(scope, selected.provider, tools, selected.compactionBudget)
+        return RpcAgent(scope, next, runtime, selected, tools, models)
     }
 
     suspend fun startCompaction(request: RpcRequest, send: suspend (JsonObject) -> Unit): RpcCompaction {
@@ -411,13 +477,7 @@ private class RpcAgent(
         return buildJsonObject {
             put("sessionId", session.id)
             session.file?.let { put("sessionFile", it.toString()) }
-            putJsonObject("model") {
-                put("provider", model.id.provider)
-                put("id", model.id.id)
-                put("api", "openai-completions")
-                put("maxTokens", model.maxOutputTokens)
-                compactionBudget?.let { put("contextWindow", it.contextWindow) }
-            }
+            put("model", configuration.value.toJson())
             put("isStreaming", run != null)
             put("isCompacting", compacting && run == null)
             put("autoCompactionEnabled", hasCompactionBudget)

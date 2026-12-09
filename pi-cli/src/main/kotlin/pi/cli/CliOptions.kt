@@ -20,6 +20,7 @@ internal sealed interface CliCommand {
         val toolNames: Set<String>?,
         val session: SessionOption?,
         val compactionBudget: ContextBudget?,
+        val rpcModels: List<CliModelOptions>,
         val allowWrite: Boolean,
         val allowShell: Boolean,
     ) : CliCommand
@@ -36,11 +37,11 @@ internal class UsageError(override val message: String) : IllegalArgumentExcepti
 
 private const val DEFAULT_PROVIDER = "openai"
 private const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
-private const val DEFAULT_KEEP_RECENT_TOKENS = 20_000
+internal const val DEFAULT_KEEP_RECENT_TOKENS = 20_000
 
 private val valueOptions = setOf(
     "--mode", "--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--context-window",
-    "--tools", "--new-session", "--session", "--import-session",
+    "--tools", "--new-session", "--session", "--import-session", "--rpc-models",
 )
 private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools")
 private val importOptions = setOf("--import-session", "--new-session", "--cwd")
@@ -58,6 +59,7 @@ internal val CLI_HELP = """
       --model <id>                 Model ID at the endpoint
       --max-output-tokens <count>  Output token limit (default $DEFAULT_MAX_OUTPUT_TOKENS)
       --context-window <count>     Set the persistent session's model window for pre-prompt and RPC compaction
+      --rpc-models <file>          JSON file of additional RPC models (relative to --cwd or absolute)
       --cwd <directory>            Workspace root (default current directory)
       --new-session <file>         Create a session file (relative to --cwd or absolute)
       --session <file>             Resume an existing session file for the same workspace
@@ -148,6 +150,10 @@ internal fun parseCommand(args: Array<String>): CliCommand {
         value.toIntOrNull()?.takeIf { it > maxOutputTokens }
             ?: throw UsageError("--context-window must be an integer greater than --max-output-tokens.")
     }
+    val rpcModels = values["--rpc-models"]?.let {
+        if (mode != CliMode.Rpc) throw UsageError("--rpc-models requires --mode rpc.")
+        loadRpcModels(it, cwd, provider, modelId)
+    }.orEmpty()
 
     return CliCommand.Run(
         mode = mode,
@@ -161,6 +167,7 @@ internal fun parseCommand(args: Array<String>): CliCommand {
         toolNames = if ("--no-tools" in flags) emptySet() else toolNames,
         session = session,
         compactionBudget = contextWindow?.let { ContextBudget(it, maxOutputTokens, DEFAULT_KEEP_RECENT_TOKENS) },
+        rpcModels = rpcModels,
         allowWrite = "--allow-write" in flags,
         allowShell = "--allow-shell" in flags,
     )

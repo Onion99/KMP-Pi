@@ -1,7 +1,7 @@
 # 项目工程规范
 
-> **版本**：1.2.33
-> **更新时间**：2026-12-05
+> **版本**：1.2.34
+> **更新时间**：2026-12-09
 
 ## KMP Pi Agent 实施入口
 
@@ -15,7 +15,7 @@
 - 阶段 3 的 `:pi-session` 在 `commonMain` 定义会话日志、工具意图与结果。写入与恢复复用 `:pi-ai` 的标准 JSON 字面量校验，完整坏记录保留原文件和有效前缀。`SessionProjector` 从活跃分支生成模型历史和未确认调用清单。`JvmSessionStorage` 在宿主指定的路径加锁、同步追加和修复半写尾行。 [会话日志](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
 - 阶段 3 的 `:pi-session` 提供 JVM `importPiSessionV3`。CLI 用 `--import-session` 与 `--new-session` 将支持的 Pi JSONL v3 文本和分支写为新日志，以 `--cwd` 绑定工作区，并保留可选的非负整数工具耗时 `durationMs`。无法映射的记录报告源路径和行号。导入后的日志可通过 `--session` 或 `switch_session` 恢复。 [Pi JSONL v3 导入](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 - 阶段 3 的 `system_checkpoint` 保存分支上的完整 system 提示，空文本可清空此前指令，投影将最近 checkpoint 放在首部。Pi 导入按父链合并正文与具名段落补丁，工具声明仍由宿主授权。checkpoint 不结束工具意图，并使此前的 provider 用量失效。 [System checkpoint](docs/specs/kmp-pi/03-sessions-context-rpc.md#system-checkpoint)
-- 阶段 3 的 `model_change` 与 `SessionLog.appendModelChange` 保存显式模型选择，Pi v3 导入保留来源 ID、父链和时间。`SessionProjection.lastModelChange` 从完整活跃分支读取最近选择，不受压缩或文本编辑影响；记录不产生模型消息、用户 turn 或工具批次边界，并使此前用量失效。`AgentSession.setModel` 在空闲时先同步日志，再一起发布宿主提供的 provider、模型和自动压缩预算；省略预算会关闭自动压缩。重新挂接仍由宿主选择配置，RPC 模型切换待后续切片。 [模型变更记录](docs/specs/kmp-pi/03-sessions-context-rpc.md#模型变更记录) · [运行时切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
+- 阶段 3 的 `model_change` 与 `SessionLog.appendModelChange` 保存显式模型选择，Pi v3 导入保留来源 ID、父链和时间。`SessionProjection.lastModelChange` 从完整活跃分支读取最近选择，不受压缩或文本编辑影响；记录不产生模型消息、用户 turn 或工具批次边界，并使此前用量失效。`AgentSession.setModel` 在空闲时先同步日志，再一起发布宿主提供的 provider、模型和自动压缩预算；省略预算会关闭自动压缩。重新挂接仍由宿主选择配置。RPC 用 `--rpc-models` 预配置目录，空闲时 `set_model` 复用此接口，`get_available_models` 返回已授权的模型字段。 [模型变更记录](docs/specs/kmp-pi/03-sessions-context-rpc.md#模型变更记录) · [运行时切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
 - 阶段 3 的 Pi v3 `compaction` 导入用 `source=pi_v3` 保存摘要、可未知的摘要模型来源和完整 system 快照。支持祖先切点与自引用省略全部旧消息，元数据切点向后续保留条目映射。模型投影过滤孤立工具结果，恢复诊断仍覆盖完整分支；原生压缩继续使用完整用户 turn 切点。 [Pi 压缩导入](docs/specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 - 阶段 3 的 Pi v3 `branch_summary` 导入保存摘要与来源 `fromId`，按 `parentId` 继承目标分支的 system 状态，允许来源不在导出文件中或为 `root`。公共投影采用上游摘要包裹文本，闭合此前工具批次，规划时不将摘要计作用户 turn。 [分支摘要](docs/specs/kmp-pi/03-sessions-context-rpc.md#分支摘要)
 - 阶段 3 的 Pi v3 `custom_message` 导入保存文本、`customType`、`display` 和可选 JSON 详情。无论是否显示，正文都进入模型上下文并闭合工具批次；自定义消息不计作真实用户 turn。原生压缩写入与规划共同校验可见的真实 turn。 [自定义消息](docs/specs/kmp-pi/03-sessions-context-rpc.md#自定义消息)
@@ -24,6 +24,7 @@
 - 阶段 3 的 `AgentSession.planContext` 按模型窗口、输出预留和工具定义规划完整用户 turn 切点。宿主可在空闲时调用 `AgentSession.compact`，摘要按计划位置同步写入。后续请求从最近摘要和保留的工具批次继续，恢复诊断覆盖完整活跃分支。 [上下文构建与压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
 - 阶段 3 的 `AgentSession` 接受宿主提供的提示前自动压缩预算。持久 CLI 用 `--context-window` 启用。`promptWithSessionEvents` 在日志和内核运行收尾后交付 `SessionSettled`，CLI 将其投影为 `agent_settled`。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
 - 阶段 3 的 JVM CLI 用 `--mode rpc` 从 stdin 接收 `prompt`、`steer`、`follow_up`、`compact`、`new_session`、`switch_session`、`abort` 和 `get_state`。响应回显命令 ID，队列归属已接纳的运行，`agent_settled` 交还仍在队列中的输入。空闲时可新建会话或挂接同一工作区的现有日志，切换回执后可交付恢复诊断。配置 `--context-window` 的空闲持久会话可显式压缩。取消和 stdin EOF 等待提示、运行或摘要收尾，摘要回执反映已提交的日志。 [RPC 子集](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集) · [RPC 切换会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-切换会话)
+- 阶段 3 的 RPC 模型目录从宿主指定的 UTF-8 JSON 文件读取，各模型显式配置输出上限和可选窗口，共用宿主端点及凭据。切换保留历史和运行 ID，持久模式先写日志再发布配置；新建与切换会话继承当前选择，独立进程仍按启动参数配置。 [RPC 模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)
 - JVM 字节码目标由 `gradle/libs.versions.toml` 统一为 Java 11。Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 - 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 

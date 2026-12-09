@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-05。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI 的单次 print、JSONL 模式已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、活跃分支投影、公共 `AgentSession`、JVM CLI 持久会话、显式与提示前自动压缩、会话收尾事件、Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 JVM RPC 的提示、输入队列、显式压缩、新建和切换会话、取消与状态查询。上下文文本编辑、旧日志工具归属修复、显式模型选择和运行时空闲模型切换已通过回归；本轮修复 provider 清理期间丢失终止回复，补齐既定依赖缓存后通过 270 项测试及全量离线构建。RPC 模型切换待后续切片，阶段 4–6 为后续设计。 [本轮双向审查](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-终止回复清理边界验收)
+> 2026-12-09。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI print、JSONL 已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、分支投影、上下文编辑、Pi JSONL v3 文本与摘要导入、显式及提示前压缩、空闲模型切换和会话收尾，以及 RPC 提示、队列、压缩、新建与切换会话、模型目录与切换、取消和状态查询。本轮新增 RPC 模型配置，JDK 21 完整离线构建通过 278 项测试，JDK 11 运行时和 CLI 通过 101 项。阶段 4–6 为后续设计。 [本轮双向审查](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-09-rpc-模型切换验收)
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 
@@ -79,7 +79,7 @@ flowchart TD
 - Schema 1 的 `tool_intent` 保存已接纳的整条 assistant 回复及调用批次。`tool_result` 以意图条目 ID 和 `toolCallId` 关联单个结果。`SessionProjector` 读取活跃分支的既有结果，以 `OUTCOME_UNKNOWN` 闭合已接纳批次中缺失结果的调用，并返回宿主可展示的未确认调用清单。 [工具意图与结果](../specs/kmp-pi/03-sessions-context-rpc.md#工具意图与结果)
 - Schema 1 的 `system_checkpoint` 以 `Message.System` 保存完整提示。公共投影将活跃分支上的最近 checkpoint 放在首部，替换此前的 system 指令，保留后续普通 system 消息。空文本可清空指令，checkpoint 与压缩均不结束工具批次。具名段落的替换和删除在 JVM Pi 导入边界合并为 checkpoint，模型契约保持文本接口。 [System checkpoint](../specs/kmp-pi/03-sessions-context-rpc.md#system-checkpoint)
 - Schema 1 的 `model_change` 以 `modelChange: ModelId` 保存显式选择，以空 user payload 满足既有记录结构。`SessionLog.appendModelChange` 同步追加；`SessionProjection.lastModelChange` 从完整活跃父链读取，不受压缩和文本编辑影响，不从 assistant 推断响应模型。记录不贡献模型消息、turn、token 或摘要输入，不结束工具批次，并使此前用量失效。Pi v3 导入保留字段、ID、父链和时间，宿主继续决定实际请求的 provider、凭据及模型。 [模型变更记录](../specs/kmp-pi/03-sessions-context-rpc.md#模型变更记录)
-- `AgentSession.setModel(model, provider, automaticCompactionBudget)` 在空闲时追加模型选择，日志同步成功后以同一不可变快照发布宿主提供的 provider、模型与新预算。省略预算关闭自动压缩。运行、日志收尾、压缩及其他切换期间拒绝切换；切换写入期间拒绝新提示，显式压缩返回 `Busy`。普通模型请求和默认摘要使用已发布配置，压缩的默认值在接纳锁内读取。进入写入区后取消仍完成配置发布，写入失败保留旧配置并要求重新打开；重新挂接不从元数据推断端点或凭据。RPC 切换另行实现。 [运行时模型切换](../specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
+- `AgentSession.setModel(model, provider, automaticCompactionBudget)` 在空闲时追加模型选择，日志同步成功后以同一不可变快照发布宿主提供的 provider、模型与新预算。省略预算关闭自动压缩。运行、日志收尾、压缩及其他切换期间拒绝切换；切换写入期间拒绝新提示，显式压缩返回 `Busy`。普通模型请求和默认摘要使用已发布配置，压缩的默认值在接纳锁内读取。进入写入区后取消仍完成配置发布，写入失败保留旧配置并要求重新打开；重新挂接不从元数据推断端点或凭据。RPC 通过宿主目录提供切换入口。 [运行时模型切换](../specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
 - Schema 1 的 `branch_summary` 以 `Message.User` 保存摘要原文，以 `BranchSummaryMetadata.fromId` 保存离开路径的来源。`parentId` 决定摘要与 system 状态归属；来源可为 `root` 或导出文件未包含的节点。公共投影采用上游分支摘要包裹文本，关闭此前工具批次并报告缺失结果。摘要参与 token 计量和后续摘要输入，规划与原生切点校验不把它计作用户 turn。 [分支摘要](../specs/kmp-pi/03-sessions-context-rpc.md#分支摘要)
 - Schema 1 的 `custom_message` 以 `Message.User` 保存文本，以 `CustomMessageMetadata` 保存 `customType`、`display` 和可选 JSON 详情。正文不受展示标记影响，始终进入模型并闭合工具批次；元数据不进入模型。注入上下文不产生真实用户 turn，原生压缩提交与规划复用可见 turn 投影，Pi 切点可以保留自定义消息。 [自定义消息](../specs/kmp-pi/03-sessions-context-rpc.md#自定义消息)
 - Schema 1 的 `context_edit` 以 user payload 保存替换文本，以 `ContextEditMetadata(targetId, omit)` 区分空文本与省略。目标必须是同一父链上可编辑的用户、助手、工具结果或自定义消息。公共投影在最近压缩保留范围内应用最后一次编辑，保持原角色与元数据；编辑自身不发给模型、不结束原始工具意图。原日志与恢复诊断保持未编辑语义，工具结果仍须有可见调用。规划与原生切点校验使用编辑后的真实 turn，编辑前 provider 用量失效。JVM 导入支持 null 省略及文本替换，文本块以 LF 合并，图像、思考与调用块替换仍不支持。 [上下文编辑](../specs/kmp-pi/03-sessions-context-rpc.md#上下文编辑)
@@ -92,6 +92,7 @@ flowchart TD
 - `AgentSession` 通过 `AgentRunJournal` 在内核状态锁外等待日志写入，模型请求从同一活跃分支投影历史。观察事件可以先于日志提交。取消时保存已完成的结果和助手草稿，清理过程生成的工具结果留在运行事件中。写入失败结束运行，宿主重新打开日志后可恢复。 [会话运行时](../specs/kmp-pi/03-sessions-context-rpc.md#会话运行时)
 - JVM CLI 通过 `--new-session` 或 `--session` 显式选择日志路径，以规范工作区路径限制恢复范围。恢复持有文件锁并先检查工作区，再修复半写尾行。JSONL 会话头沿用已存的 ID 和创建时间，`session_recovery` 在新一轮事件前报告截尾和结果未知的调用。`--context-window` 为持久会话提供自动压缩预算，JSONL 通过 `session_compaction` 报告摘要结果。 [JVM CLI 持久会话](../specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - `--mode rpc` 在 JVM 宿主接收 UTF-8 JSONL 命令。回执中的请求 ID 标识命令，模型和工具事件沿用单次 JSON 的投影。提示接纳期间，命令循环可读取状态或取消提交。`steer`、`follow_up` 和 `prompt.streamingBehavior` 为已接纳的活动运行入队，用户消息进入 turn 时沿原路径提交。收尾时通过 `agent_settled.pendingInputs` 交还仍在队列中的输入。`abort` 等待收尾记录后确认。独立的标准流线程允许协程清理模型和会话，单一 stdout 写线程保留背压。 [RPC 子集](../specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集)
+- RPC `set_model` 在空闲时选择宿主配置的模型，`get_available_models` 返回固定顺序的模型字段子集。`--rpc-models` 文件在启动时读取，预先装配同一端点与凭据下各模型的 provider、输出上限和可选窗口。持久模式先同步日志，再发布配置及回执；内存模式保留同一内核、历史与运行 ID。后续请求和两类摘要使用当前配置，新建和切换会话继承当前选择，独立进程仍以启动参数为准。 [RPC 模型切换](../specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)
 - RPC `compact` 在配置窗口的空闲持久会话中复用 `AgentSession.compact`。摘要提交后从活跃条目与上下文估算构造回执，预算内或缺少切点时返回跳过。`abort` 及 EOF 等待摘要终态，写入开始后的取消按实际提交结果回执。 [RPC 显式压缩](../specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
 - RPC `new_session` 在空闲时由 CLI 创建并挂接新会话。持久连接在当前日志目录同步提交新 header，原日志可用 `--session` 恢复。内存连接替换为新的内核运行器。两种模式沿用宿主装配的模型、工具和压缩配置，`get_state` 立即反映新会话。 [RPC 新建会话](../specs/kmp-pi/03-sessions-context-rpc.md#rpc-新建会话)
 - RPC `switch_session` 在空闲时由 CLI 打开同一工作区的现有日志并挂接其活跃分支。目标发布后依次交付成功回执与可选的 `session_recovery`。打开失败时命令循环继续接受当前会话的请求。原会话的持久化故障仍计入进程退出状态。 [RPC 切换会话](../specs/kmp-pi/03-sessions-context-rpc.md#rpc-切换会话)
@@ -104,7 +105,7 @@ flowchart TD
 
 | 宿主 | 首次交付 | 能力范围 |
 | --- | --- | --- |
-| JVM CLI · Windows、macOS、Linux | 阶段 2–3 | print、JSON、RPC 提示、输入队列、显式压缩、新建和切换会话、取消、工作区文件工具，获准时运行当前平台的 shell，导入 Pi JSONL v3 文本会话并从同一工作区恢复 |
+| JVM CLI · Windows、macOS、Linux | 阶段 2–3 | print、JSON、RPC 提示、输入队列、显式压缩、新建和切换会话、模型目录与空闲切换、取消、工作区文件工具，获准时运行当前平台的 shell，导入 Pi JSONL v3 文本会话并从同一工作区恢复 |
 | JVM SDK / RPC | 阶段 3–4 | 同一会话树、运行与工具事件，SDK 提供类型安全入口 |
 | Compose Desktop / 交互 CLI | 阶段 5 | 会话、停止、差异和工具确认 |
 | Android / iOS | 阶段 5 | 应用目录及显式选择的工作区、模型和会话，能力由各平台宿主声明 |

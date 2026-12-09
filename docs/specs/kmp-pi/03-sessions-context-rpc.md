@@ -1,6 +1,6 @@
 # 阶段 3 · 会话树、上下文与 RPC
 
-阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、查询状态和取消；RPC 模型切换尚待实现。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
+阶段 3 已交付 `:pi-session` 的 JSONL 日志、活跃分支投影、上下文规划、摘要恢复和 Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 `:pi-runtime` 的可恢复 `AgentSession`、显式压缩、提示前自动压缩、空闲模型切换和会话收尾事件。上下文文本编辑与显式模型选择的日志保存、导入及分支投影已通过公共、JVM 与 CLI 发行包回归。JVM CLI 可创建、导入与恢复会话，以明确的模型窗口启用自动压缩，并通过 RPC 接纳提示、向当前运行排入输入、显式压缩、新建和切换会话、切换宿主预配置的模型、查询状态和取消。会话树与运行顺序参考固定上游的 `session-format.md`、`session-manager.ts` 和 `agent-session.ts`，压缩与 RPC 参考其 `compaction.md`、`json.md` 和 `rpc-commands.md`。 [上游基线](../../designs/kmp-pi-architecture.md#上游基线)
 
 ## 会话日志
 
@@ -93,7 +93,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 - 元数据与空 payload 不产生模型消息、用户 turn、token 或后续摘要输入。记录不结束工具批次，原生 `tool_result` 与旧 `message` 结果均可在其后确认原调用；重新打开及 `setLeaf` 同样保持关联。它不能作为上下文编辑目标或原生用户 turn 切点；Pi 压缩可以直接保留该记录，切点前的孤立工具结果仍被过滤。
 - 最近模型变更之前的 provider 用量失效，重复选择相同 ID 也保守回退估算；只有同时晚于该记录、压缩、system 边界及编辑的回复用量可以复用。宿主提供的 `usageAfter` 仍须保证实际请求配置一致。
 - JVM 导入将源 `provider`、`modelId` 映射为 `ModelId`，保留源 ID、父链和时间，并沿父链继承 system 状态。字段缺失、空白或非字符串报告物理源行号，不发布目标且保留原文件。原先把该类型映射到祖先的导入结果仍可读取，重新导入源文件才会获得新记录。
-- 当前字段只表示最后一次显式选择，不从 assistant 推断实际响应模型。固定上游的 `buildSessionContext().model` 还可被后续 assistant 的模型来源覆盖，两者含义不同。`AgentSession.attach`、CLI `--model` 和 RPC `get_state.model` 仍使用宿主配置的 provider 与模型；导入元数据不会切换端点或凭据。Kotlin 宿主可在挂接后显式调用 `setModel`，RPC 模型切换另设后续切片。 [运行时模型切换](#运行时模型切换)
+- 当前字段只表示最后一次显式选择，不从 assistant 推断实际响应模型。固定上游的 `buildSessionContext().model` 还可被后续 assistant 的模型来源覆盖，两者含义不同。`AgentSession.attach`、CLI `--model` 和 RPC `get_state.model` 使用宿主配置的 provider 与模型；导入元数据不会切换端点或凭据。Kotlin 宿主可在挂接后显式调用 `setModel`，RPC 客户端可选择启动时预配置的模型。 [运行时模型切换](#运行时模型切换) · [RPC 模型切换](#rpc-模型切换)
 
 ### 运行时模型切换
 
@@ -104,7 +104,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 - 普通请求由运行时的 provider 边界从同一配置快照选择实际 provider 和 `ModelRequest.model`，继续使用当前分支投影及同一授权工具。默认显式摘要在接纳锁内捕获 provider 和模型；`compact` 的两个可选覆盖参数现在接受 null，表示采用该快照。自动摘要与其后的提示共用已选配置及新预算。独立摘要模型不写入模型选择记录。
 - 提交前检查调用方和挂接作用域取消，不写入记录；进入写入区后，即使调用方或挂接作用域取消，仍完成同步及配置发布。调用方取消仍沿原协程传播，宿主重新读取属性和日志即可确认已提交结果。挂接作用域关闭后不接纳新请求。模型选择不改变原 provider 的资源归属，宿主在请求收尾后管理其生命周期。
 - 冲突、I/O 或结果未知的写入以 `SessionLogException` 报告，运行时保留旧请求配置，并将 `persistenceFailure` 用于拒绝之后的提示、压缩和模型切换。重新打开日志后以完整记录确认结果；记录已落盘但存储仍返回错误时，也必须重新挂接。模型选择使旧用量回退估算，新配置产生的回复用量可重新使用。
-- 重新挂接仍显式使用宿主传入的 provider、模型和预算，`lastModelChange` 只供宿主决策，不授予访问其他端点的权限。CLI 和 RPC 暂无切换命令，仍沿用启动配置。固定上游 `setModel` 的鉴权和全局设置由其模型运行时管理；KMP 将这些职责保留在宿主边界。
+- 重新挂接仍显式使用宿主传入的 provider、模型和预算，`lastModelChange` 只供宿主决策，不授予访问其他端点的权限。RPC `set_model` 复用此接口，CLI 负责预配置的模型目录和 provider 生命周期。固定上游 `setModel` 的鉴权和全局设置由其模型运行时管理；KMP 将这些职责保留在宿主边界。 [RPC 模型切换](#rpc-模型切换)
 
 ### Pi JSONL v3 导入
 
@@ -126,7 +126,7 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 ### 后续日志切片
 
-模型变更记录已纳入公共日志与 JVM 导入，运行时已支持空闲切换，后续推进 RPC 模型切换和运行终止记录。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归。非文本编辑另行定义支持范围。 [运行时模型切换](#运行时模型切换) · [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
+模型变更记录已纳入公共日志与 JVM 导入，运行时及 RPC 已支持空闲切换，后续推进运行终止记录。Pi 上下文文本编辑及重复压缩已纳入公共投影和 JVM 导入回归。非文本编辑另行定义支持范围。 [运行时模型切换](#运行时模型切换) · [RPC 模型切换](#rpc-模型切换) · [模型变更记录](#模型变更记录) · [上下文编辑](#上下文编辑) · [压缩记录](#压缩记录) · [System checkpoint](#system-checkpoint) · [分支摘要](#分支摘要) · [自定义消息](#自定义消息)
 
 ## 会话运行时
 
@@ -208,6 +208,8 @@ stdin 每个 UTF-8 LF 记录是一个带 `type` 的命令对象，接受 CRLF。
 | `compact` | 空闲且配置上下文窗口的持久会话可显式压缩。命令完成时通过 `data.status` 报告 `applied` 或 `skipped`，失败时返回 `error`。 [RPC 显式压缩](#rpc-显式压缩) |
 | `new_session` | 在空闲连接上创建并启用空会话，成功回执携带 `data.cancelled: false`。持久模式同步创建新日志。 [RPC 新建会话](#rpc-新建会话) |
 | `switch_session` | 在空闲连接上按 `sessionPath` 打开并挂接同一工作区的现有日志，成功回执携带 `data.cancelled: false`。 [RPC 切换会话](#rpc-切换会话) |
+| `set_model` | 空闲时按 `provider` 和 `modelId` 选择启动时已配置的模型，返回模型对象。持久会话先同步模型选择。 [RPC 模型切换](#rpc-模型切换) |
+| `get_available_models` | 返回 `data.models`，包含启动模型和 `--rpc-models` 文件中的模型，顺序固定，可在运行或摘要期间查询。 |
 | `abort` | 取消待接纳的提示、活动运行或显式压缩，并等待清理。待接纳的 `prompt` 先收到取消错误，活动运行先交付 `agent_settled`，显式压缩先收到其命令响应。随后返回 `abort` 成功响应。会话空闲时直接成功。 |
 | `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示提示前检查或显式压缩尚未完成，`autoCompactionEnabled` 表示已设置压缩预算。`messageCount` 和 `pendingMessageCount` 来自内核快照，后者统计当前运行两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
 
@@ -225,7 +227,7 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 
 ### RPC 显式压缩
 
-在配置 `--context-window` 的持久连接中发送 `{"id":"compact-1","type":"compact"}`。CLI 以当前模型、工具定义和启动时的自动压缩预算调用 `AgentSession.compact`，由运行时生成无工具摘要请求并提交完整用户 turn 的切点。命令使用固定摘要指令，提供 `customInstructions` 字段会得到参数错误。
+在当前模型已配置上下文窗口的持久连接中发送 `{"id":"compact-1","type":"compact"}`。窗口可来自启动参数 `--context-window` 或选中模型的目录配置。CLI 以当前模型、工具定义和当前模型预算调用 `AgentSession.compact`，由运行时生成无工具摘要请求并提交完整用户 turn 的切点。命令使用固定摘要指令，提供 `customInstructions` 字段会得到参数错误。
 
 - 活动运行、提示接纳或另一次显式压缩占用会话时，`compact` 返回忙碌错误。显式压缩期间可查询状态，`isCompacting` 为 `true`。新提示及入队请求在压缩期间返回错误。
 - 摘要同步落盘并刷新内核投影后，回执带 `data.status` 为 `applied`，包含 `summary`、`firstKeptEntryId`、`tokensBefore` 和 `estimatedTokensAfter`。前三项读取已提交条目，压缩后的计数由同一预算估算新投影及当前工具定义。预算内或缺少可用切点时，回执带 `data.status` 为 `skipped`，保留原日志且无需请求模型。
@@ -244,12 +246,48 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 
 空闲时发送 `{"id":"resume-1","type":"switch_session","sessionPath":"review-session.jsonl"}`。`sessionPath` 必须是非空白字符串，接受绝对路径及相对于规范 `--cwd` 的路径。CLI 复用 `--session` 的恢复流程，校验现有常规文件和目标日志的工作区标识，再修复半写尾行。 [JVM CLI 持久会话](#jvm-cli-持久会话)
 
-- 内存和持久连接均可挂接目标日志。运行、提示接纳或显式压缩期间返回忙碌错误。空闲时，命令循环等上一项操作的终态输出后再打开目标，挂接成功后才发布目标会话。下一项命令沿用同一工作区、模型、工具授权及启动时的压缩配置。
+- 内存和持久连接均可挂接目标日志。运行、提示接纳或显式压缩期间返回忙碌错误。空闲时，命令循环等上一项操作的终态输出后再打开目标，挂接成功后才发布目标会话。下一项命令沿用同一工作区、当前选中的模型、工具授权及该模型的压缩配置。
 - 成功响应回显请求 ID，`data.cancelled` 为 `false`。若恢复发现半写尾行或未确认调用，下一条 stdout 记录为 `session_recovery`，随后才交付后续命令的输出。`get_state` 反映目标 `sessionId`、绝对 `sessionFile` 和活跃分支的投影消息数。后续提示按该分支继续，历史未确认调用以 `OUTCOME_UNKNOWN` 回灌。后续 `new_session` 在目标目录创建日志，目标也可由另一进程通过 `--session` 恢复。
 - 目标缺失、文件无效、工作区不符、日志损坏、schema 不受支持、锁冲突或 I/O 故障时返回 `error`，连接继续使用当前会话。工作区不符、已有完整坏记录或 schema 不受支持时保留目标日志字节。命令可用相同路径重新打开当前日志。成功重新挂接后可继续写入，连接关闭时仍以 `1` 报告此前发生的会话写入故障。
 - stdin EOF 会排空已完整读取的切换命令及其回执和恢复诊断。 [RPC 子集](#rpc-子集)
 
+### RPC 模型切换
+
+启动时 `--model` 及其输出上限、可选窗口构成目录第一项。仅 RPC 模式接受 `--rpc-models <文件>`，路径相对于 `--cwd` 或为绝对路径。CLI 在创建或打开会话前读取 UTF-8 JSON 文件，只读取一次；文件变化在下次启动生效。示例：
+
+```json
+[
+    {"id": "second-model", "maxOutputTokens": 4096, "contextWindow": 128000},
+    {"id": "small-model", "maxOutputTokens": 2048}
+]
+```
+
+- 文件须为非空数组，每项仅接受非空白且为有效 Unicode 的字符串 `id`、正整数字面量 `maxOutputTokens` 和可选的整数 `contextWindow`。窗口必须大于输出上限；省略窗口表示该模型不启用压缩，不继承前一个模型的窗口。拒绝 null、字符串或小数计数、越界数值、未知字段、与启动模型或其他项重复的 ID。无效路径、UTF-8 或配置返回启动退出码 `2`，不创建会话，不连接模型，诊断不回显配置正文。
+- 所有项使用启动时的 `openai` provider、同一 endpoint、`KMP_PI_API_KEY`、HTTP 客户端和工具授权。目录不能声明端点或凭据，RPC 请求也不能覆盖这些设置。窗口与输出上限由宿主给出，不做远程发现或探测。`get_available_models` 返回 `data.models`，每项含 `provider`、`id`、`api: "openai-completions"`、`maxTokens` 及配置时的 `contextWindow`；该对象是 KMP 支持的模型字段子集。端点和凭据不进入响应。
+- 空闲时发送 `{"id":"model-1","type":"set_model","provider":"openai","modelId":"second-model"}`。请求仅接受 `id`、`type`、`provider`、`modelId`，后两项必须为非空白有效 Unicode 字符串并匹配目录。成功回执的 `data` 为选中的模型对象，与 `get_state.model` 和目录项一致。
+- 运行、工具执行、输入队列推进、提示接纳或显式/自动摘要期间返回忙碌错误。空闲后等待此前的收尾输出，再按命令顺序切换。持久模式调用 `AgentSession.setModel`，同步 `model_change` 后一起发布模型、provider 和预算，再交付回执；相同 ID 的选择也追加记录。内存模式更新同一内核 provider 边界使用的配置，不重建内核，保留消息、队列策略和运行 ID 序列。切换不请求模型，不产生运行或会话收尾事件。
+- 后续普通请求、工具回灌、默认显式摘要和提示前摘要均使用当前配置。`get_state` 立即反映模型和压缩开关。内存会话即使选中带窗口的模型也不启用压缩；之后挂接持久日志才应用其预算。`new_session` 和 `switch_session` 继承当前选择与模型目录，不从目标日志的模型元数据切换配置。独立进程启动仍以新的 `--model` 参数为准。
+- 已接纳的同步切换按输入顺序完成；排在它后面的 `abort`、状态查询和 EOF 均等待写入、配置发布及回执，不撤销模型选择。进程关闭取消进入写入区的任务时，日志与配置仍同步完成。文件冲突或 I/O 故障返回重新打开错误并保留旧配置，之后拒绝再次切换；可用 `switch_session` 重新挂接后重试，既有写入故障仍计入最终退出码 `1`。
+
 ## 验收
+
+### 2026-12-09 RPC 模型切换验收
+
+运行 `20261209-170622-codex` 第 `029` 轮对照固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/coding-agent/docs/rpc-commands.md`、`src/modes/rpc/rpc-mode.ts` 和 `src/core/agent-session.ts`，复核 `set_model`、`get_available_models` 的字段和目录选择行为。KMP 的目录由 CLI 在启动时提供，模型对象只返回已实现的字段，运行或摘要期间拒绝切换。
+
+文档到代码审查确认公共运行时已支持切换，RPC 仍把 provider 和预算固定在启动配置，显式摘要及替换会话也沿用旧值。本轮通过不可变模型配置接通目录、实际请求、预算、状态与新建/切换会话；内存运行使用同一内核的 provider 边界，避免重建后丢失历史与运行 ID。代码到文档审查补齐宿主目录、文件错误不创建日志、省略窗口关闭压缩、同 ID 记录、独立进程重新选择，以及同步写入期间命令与 EOF 的顺序。
+
+`RpcModelTest` 新增 8 项回归，覆盖非法目录及配置正文保护、非法命令、目录字段、内存工具循环和历史、运行 ID、忙碌互斥、两类摘要的实际模型及输出上限、预算关闭、模型选择落盘、日志替换与重启、重复选择、写入冲突恢复与退出码，以及受控写入期间的回执、abort、状态和 EOF。测试不需要真实端点或凭据。Windows 11、Gradle 8.11.1、Microsoft OpenJDK 21.0.9 的完整离线干净构建通过 278 项测试：六库分别为 3、25、19、48、82、38 项，CLI 为 63 项，失败、错误及跳过均为 0。JBR 11.0.16 强制重跑运行时与 CLI，共 101 项通过，本轮仓库标准路径无需临时 classpath 副本。安装后的 `kmp-pi.bat` 通过模型目录、切换和状态查询的管道探针。
+
+```powershell
+.\gradlew.bat --offline :pi-cli:test --tests pi.cli.RpcModelTest "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline --rerun-tasks :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"
+.\gradlew.bat --offline :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline :pi-cli:test --tests pi.cli.RpcModelTest --tests pi.cli.RpcModeTest "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"
+```
+
+最终补齐目录文件缺失、目录路径和非法 UTF-8 的断言，并将显式压缩诊断改为当前模型的已配置窗口；JDK 21 重新通过全部 63 项 CLI 测试，JBR 11 重新通过两个 RPC 类的 29 项测试。静态核验通过 13 个 Markdown 文件的 301 条本地链接（含 215 个锚点）、109 个 Kotlin/Gradle Kotlin DSL 文件的编码与格式，以及发行包七个项目 JAR 的 679 个 Java 11 class。`git diff --check` 无错误，上游检出无变更。下一切片优先交付 `AgentSession` 空闲时的会话内分支选择，复用日志位置校验、投影刷新和恢复诊断，实际模型仍由宿主选择。
 
 ### 2026-12-05 终止回复清理边界验收
 

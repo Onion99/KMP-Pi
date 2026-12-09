@@ -4,7 +4,7 @@ KMP Pi Agent 以 TypeScript 版 Pi 为行为基线，使用 Kotlin Multiplatform
 
 阶段 1 已交付 `:pi-ai` 模型契约和 `:pi-agent-core` 运行内核，可用脚本化 provider 验证工具调用、输入队列与取消。阶段 2 已交付 `:pi-provider-http` 的 Chat Completions 流式适配器、`:pi-tools` 的工作区工具及 `:pi-cli` 的 JVM 单次 print 和 JSONL 模式。阶段 3 已交付 `:pi-session` 会话日志、`:pi-runtime` 的 `AgentSession` 和 JVM CLI 持久会话入口。Kotlin 宿主可显式压缩早期完整 turn，或提供预算在接纳新提示前自动压缩，并通过 `SessionSettled` 等待会话收尾。CLI 重启后按活跃分支的摘要和保留消息继续运行，并报告结果未知的工具调用。 [会话收尾事件](docs/specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件) · [提示前自动压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
 
-Kotlin 宿主可在 `AgentSession` 空闲时调用 `setModel(model, provider, automaticCompactionBudget)`。运行时同步保存显式选择后，再发布实际请求模型、宿主提供的 provider 和新预算；省略预算会关闭自动压缩。模型切换与提示、工具、摘要及日志收尾互斥，RPC 模型切换尚待实现。 [运行时模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
+Kotlin 宿主可在 `AgentSession` 空闲时调用 `setModel(model, provider, automaticCompactionBudget)`。运行时同步保存显式选择后，再发布实际请求模型、宿主提供的 provider 和新预算；省略预算会关闭自动压缩。模型切换与提示、工具、摘要及日志收尾互斥，RPC 已支持从宿主预配置的目录选择模型。 [运行时模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
 
 ## 运行 CLI
 
@@ -31,6 +31,8 @@ $piModel = 'your-model'
 
 空闲时发送 `{"id":"resume-1","type":"switch_session","sessionPath":"review-session.jsonl"}` 恢复同一工作区的已有会话。相对路径按 `--cwd` 解析。若发现半写尾行或未确认调用，成功回执之后会发出 `session_recovery`。 [RPC 切换会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-切换会话)
 
+RPC 可用 `get_available_models` 查看目录，空闲时用 `{"id":"model-1","type":"set_model","provider":"openai","modelId":"second-model"}` 切换。启动参数 `--rpc-models models.json` 指定相对于 `--cwd` 或绝对路径的 UTF-8 JSON 文件，例如 `[{"id":"second-model","maxOutputTokens":4096,"contextWindow":128000}]`。各模型共用宿主端点和凭据；省略某项窗口会关闭该模型的压缩。切换保留历史，持久会话同步选择后才回执，新建和切换会话继承当前选择。 [RPC 模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)
+
 用 `--context-window <数量>` 为持久会话提供模型的实际上下文窗口并启用自动压缩。窗口必须大于 `--max-output-tokens`。提示前尝试生成摘要时，JSONL 在运行开始前报告摘要结果。每次已接纳的运行在 `agent_end` 后发出 `agent_settled`。配置窗口后，空闲的持久 RPC 连接也可发送 `{"id":"compact-1","type":"compact"}`，等待摘要提交或预算内跳过的响应后再关闭 stdin。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话) · [RPC 显式压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
 
 ### 导入 Pi 会话
@@ -51,7 +53,7 @@ $piModel = 'your-model'
 
 ## 构建与验证
 
-2026-12-05 在 Windows 11、Microsoft OpenJDK 21.0.9 与 Gradle 8.11.1 上通过完整离线构建，七个模块共 270 项测试通过，失败、错误及跳过均为 0。既定 `slf4j-nop:2.0.17` 缓存已通过一次联网发行包构建补齐，依赖版本保持不变；此前受阻的 55 项 CLI 发行包测试已补跑。本轮修复 provider 清理期间取消导致终止回复丢失的问题，新增回归覆盖停止原因、用量、工具意图、子协程回收与会话恢复。JDK 11 通过内核及运行时 63 项测试，另以校验一致的 C 盘临时发行包及测试 classpath 通过全部 55 项 CLI 测试；本机 F 盘的 JDK 11 类加载 I/O 超时详见验收记录。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-05-终止回复清理边界验收)
+2026-12-09 在 Windows 11、Microsoft OpenJDK 21.0.9 与 Gradle 8.11.1 上通过完整离线构建，七个模块共 278 项测试通过，失败、错误及跳过均为 0。新增 8 项 RPC 模型切换回归，覆盖实际请求、工具反馈、预算、摘要、持久化及会话替换。JBR 11.0.16 在仓库标准路径通过运行时及 CLI 的 101 项测试，Windows 发行包脚本也通过模型目录与切换探针。依赖版本及构建基线不变。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-09-rpc-模型切换验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

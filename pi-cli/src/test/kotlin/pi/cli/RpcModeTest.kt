@@ -989,7 +989,7 @@ class RpcModeTest {
                 fixture.rpcProcess(workspace, *options).use { rpc ->
                     rpc.send("compact", "missing-window")
                     val response = rpc.response("missing-window", "compact", success = false)
-                    assertEquals("Compact requires a persistent session and --context-window.", response.string("error"))
+                    assertEquals("Compact requires a persistent session and a configured context window.", response.string("error"))
                     rpc.finish()
                     assertEquals(listOf("missing-window"), rpc.responseIds())
                 }
@@ -1262,17 +1262,17 @@ class RpcModeTest {
     }
 }
 
-private fun rpcArgs(workspace: Path, fixture: ChatFixture): Array<String> = arrayOf(
+internal fun rpcArgs(workspace: Path, fixture: ChatFixture): Array<String> = arrayOf(
     "--mode", "rpc", "--cwd", workspace.toString(), "--endpoint", fixture.endpoint, "--model", "fixture-model",
 )
 
-private fun ChatFixture.rpcProcess(workspace: Path, vararg options: String): RpcProcess {
+internal fun ChatFixture.rpcProcess(workspace: Path, vararg options: String): RpcProcess {
     val stderr = workspace.resolve("rpc.stderr")
     val process = cliProcessBuilder(*rpcArgs(workspace, this), *options).redirectError(stderr.toFile()).start()
     return RpcProcess(process, stderr)
 }
 
-private class RpcProcess(private val process: Process, private val stderr: Path) : AutoCloseable {
+internal class RpcProcess(private val process: Process, private val stderr: Path) : AutoCloseable {
     private val reader = process.inputStream.bufferedReader(Charsets.UTF_8)
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "rpc-test-reader").apply { isDaemon = true } }
     val records = mutableListOf<JsonObject>()
@@ -1289,6 +1289,12 @@ private class RpcProcess(private val process: Process, private val stderr: Path)
     fun switchSession(id: String, path: String) = writeLine(jsonRecord("switch_session") {
         put("id", id)
         put("sessionPath", path)
+    }.toString())
+
+    fun setModel(id: String, modelId: String, provider: String = "openai") = writeLine(jsonRecord("set_model") {
+        put("id", id)
+        put("provider", provider)
+        put("modelId", modelId)
     }.toString())
 
     fun writeLine(record: String) = write("$record\n".encodeToByteArray())
@@ -1339,7 +1345,7 @@ private class RpcProcess(private val process: Process, private val stderr: Path)
     }
 
     private fun until(matches: (JsonObject) -> Boolean): JsonObject = executor.submit<JsonObject> {
-        generateSequence(::read).first(matches)
+        generateSequence(::read).firstOrNull(matches) ?: error("RPC stdout closed. ${Files.readString(stderr)}")
     }.get(15, SECONDS)
 
     private fun read(): JsonObject? = reader.readLine()?.let { Json.parseToJsonElement(it).jsonObject.also(records::add) }
