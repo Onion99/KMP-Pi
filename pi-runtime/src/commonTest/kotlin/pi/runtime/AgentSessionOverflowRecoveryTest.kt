@@ -321,10 +321,6 @@ class AgentSessionOverflowRecoveryTest {
         val session = AgentSession.attach(
             this, log, provider, fixtureModel, automaticCompactionBudget = generousBudget, overflowRecovery = true,
         )
-        val attempt1Steer = Message.User("Steer during attempt 1")
-        val attempt1FollowUp = Message.User("FollowUp during attempt 1")
-        // Pause attempt 1 via an in-flight streaming provider? Instead pause on summary and also verify attempt 1 queues in next test.
-        // Here queue during recovery compaction while summary is in flight.
         val recoverySteer = Message.User("Steer during recovery")
         val recoveryFollowUp = Message.User("FollowUp during recovery")
         val run = assertIs<SessionPromptResult.Accepted>(session.promptWithSessionEvents(Message.User("Current"))).run
@@ -355,7 +351,6 @@ class AgentSessionOverflowRecoveryTest {
         assertEquals(listOf(recoveryFollowUp), end.pendingFollowUp)
         assertTrue(log.snapshot().entries.none { it.kind == Kind.COMPACTION })
         assertTrue(log.snapshot().entries.any { it.kind == Kind.CONTEXT_EDIT && it.contextEdit?.omit == true })
-        assertFalse(attempt1Steer == attempt1FollowUp)
     }
 
     @Test
@@ -751,6 +746,62 @@ class AgentSessionOverflowRecoveryTest {
         assertEquals(RunOutcome.CANCELLED, log.snapshot().entries.last().runEnd?.outcome)
         assertTrue(log.snapshot().entries.any { it.kind == Kind.CONTEXT_EDIT && it.contextEdit?.omit == true })
         assertTrue(log.snapshot().entries.none { it.kind == Kind.COMPACTION })
+    }
+
+    @Test
+    fun reportsCumulativeTurnsInAgentStateDuringOverflowRetry() = runTest {
+        val log = seedTwoTurnHistory(MemoryStorage())
+        val overflow = ModelFailure.Provider("Rejected", "context_length_exceeded")
+        val retryStarted = CompletableDeferred<Unit>()
+        val releaseRetry = CompletableDeferred<Unit>()
+        val followUpTurnStarted = CompletableDeferred<Unit>()
+        val releaseFollowUp = CompletableDeferred<Unit>()
+        var requests = 0
+        val tool = recordTool { ToolResult(listOf(ContentBlock.Text("recorded"))) }
+        val session = AgentSession.attach(
+            this,
+            log,
+            ModelProvider {
+                when (++requests) {
+                    1 -> flowOf(ModelEvent.Finished(Message.Assistant(listOf(call("t1")), StopReason.ToolUse)))
+                    2 -> flowOf(ModelEvent.Finished(Message.Assistant(emptyList(), StopReason.Error(overflow))))
+                    3 -> flowOf(answer("Compacted"))
+                    4 -> flow {
+                        retryStarted.complete(Unit)
+                        releaseRetry.await()
+                        emit(answer("Retried"))
+                    }
+                    else -> flow {
+                        followUpTurnStarted.complete(Unit)
+                        releaseFollowUp.await()
+                        emit(answer("Followed up"))
+                    }
+                }
+            },
+            fixtureModel,
+            ToolRegistry(listOf(tool)),
+            automaticCompactionBudget = generousBudget,
+            overflowRecovery = true,
+        )
+
+        val run = assertIs<SessionPromptResult.Accepted>(session.promptWithSessionEvents(Message.User("Start"))).run
+        retryStarted.await()
+        val retryState = assertNotNull(session.agentState().activeRun)
+        assertEquals(run.id, retryState.runId)
+        assertEquals(3, retryState.turn)
+        assertTrue(session.followUp(run.id, Message.User("Next")))
+        releaseRetry.complete(Unit)
+
+        followUpTurnStarted.await()
+        val followUpState = assertNotNull(session.agentState().activeRun)
+        assertEquals(run.id, followUpState.runId)
+        assertEquals(4, followUpState.turn)
+        releaseFollowUp.complete(Unit)
+
+        val settled = run.awaitSettled()
+        assertEquals(RunStopReason.Completed, settled.result.reason)
+        assertEquals(4, settled.result.turns)
+        assertEquals(4, log.snapshot().entries.last().runEnd?.turns)
     }
 
     private suspend fun seedTwoTurnHistory(storage: SessionStorage): SessionLog {

@@ -1,5 +1,12 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-11] - 第 036 轮 · 全仓双向审查与架构/规格文档同步
+
+- [修复] `:pi-runtime` 的 `AgentSession.agentState()` 在超限恢复重试阶段除保留同一 `runId` 外同步累加 `attempt1Turns` 至 `activeRun.turn`，避免 `agentState()` 与 RPC `get_state` 在续跑阶段 `turn` 回退，并防卫 `activeSessionRun` 尚未完成 `launch` 时并发读取 `0L`；为无锁跨线程读取的 `activeSessionRun`、`lastSettled`、`attempt1Turns` 与 `recoveryCompaction` 补齐 `@Volatile`。
+- [修复] `:pi-runtime` 的 `ActiveSessionRun.runRecovery()` 为首次 `planContext` 异常兜底补齐 `CancellationException` 透传，与二次规划异常处理保持一致，避免规划期取消被误报为 `CompactionResult.Failed`。
+- [新增] `:pi-runtime` 的 `AgentSessionOverflowRecoveryTest` 清理残留未用变量并新增 `reportsCumulativeTurnsInAgentStateDuringOverflowRetry` 回归验证多轮超限后重试阶段 `agentState().activeRun` 的 `runId` 与累计 `turn`。
+- [文档] 双向审查并同步 `AGENTS.MD`（1.2.40）、`README.md`、`docs/designs/kmp-pi-architecture.md`、`docs/specs/kmp-pi/README.md`、`01-agent-core.md`、`03-sessions-context-rpc.md` 与 `06-compatibility-release.md`，修正 `ModelProvider` 的 `fun interface` 声明并补充第 `036` 轮审查及验收记录；JDK 21 全量离线干净构建与 JBR 11 强制重跑全部 7 个模块均通过 337 项测试。 [本轮审查](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-11-第-036-轮全仓双向审查与同步)
+
 ## [2026-12-11] - 第 034–035 轮 · 上下文超限恢复、单次重试与双向审查加固
 
 - [新增] `:pi-ai` 的 `ContextOverflow.kt`（`isContextOverflowErrorMessage`、`ModelFailure.isContextOverflow`、`Message.Assistant.isRecoverableLength`）识别服务端上下文超限文言（排除限流/节流报错）、零输出上下文耗尽（99% 窗口）与低于 `maxOutputTokens` 的可恢复 `Length` 停止；`:pi-provider-http` 的 `ChatCompletionFailure.kt` 将无 code 的超限消息脱敏归类为 `context_length_exceeded`。

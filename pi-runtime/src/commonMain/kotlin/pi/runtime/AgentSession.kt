@@ -1,5 +1,6 @@
 package pi.runtime
 
+import kotlin.concurrent.Volatile
 import kotlin.text.CharacterCodingException
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
@@ -83,7 +84,9 @@ class AgentSession private constructor(
     private val configuration = MutableStateFlow(
         ModelConfiguration(provider, model, automaticCompactionBudget, overflowRecovery, maxOutputTokens),
     )
+    @Volatile
     private var activeSessionRun: ActiveSessionRun? = null
+    @Volatile
     private var lastSettled: RunResult? = null
     private var currentRunId = 0L
     private var runStartId: String? = null
@@ -277,7 +280,14 @@ class AgentSession private constructor(
     suspend fun agentState(): AgentState {
         val state = runner.snapshot()
         val sessionRun = activeSessionRun
-        val active = if (sessionRun != null) state.activeRun?.copy(runId = sessionRun.id) else state.activeRun
+        val active = if (sessionRun != null && sessionRun.id != 0L) {
+            state.activeRun?.let { activeRun ->
+                val priorTurns = if (activeRun.runId != sessionRun.id) sessionRun.attempt1Turns else 0
+                activeRun.copy(runId = sessionRun.id, turn = activeRun.turn + priorTurns)
+            }
+        } else {
+            state.activeRun
+        }
         return state.copy(activeRun = active, lastRun = lastSettled ?: state.lastRun)
     }
 
@@ -560,9 +570,11 @@ class AgentSession private constructor(
         var inRetryAttempt = false
         var runEndCommitted = false
         var failedAssistantEntryId: String? = null
+        @Volatile
         var attempt1Turns = 0
         var attempt1Messages: List<Message> = emptyList()
         var attempt1Pending = PendingInputs(emptyList(), emptyList())
+        @Volatile
         var recoveryCompaction: CompactionResult? = null
         var compactionEventPublished = false
         val abortRequested = MutableStateFlow(false)
@@ -774,6 +786,7 @@ class AgentSession private constructor(
             val initialPlan = try {
                 log.planContext(budget, tools.definitions, usageAfter = usageAfter, requireOverLimit = false)
             } catch (cause: Exception) {
+                if (cause is CancellationException) throw cause
                 return RecoveryOutcome(
                     CompactionResult.Failed(ModelFailure.Stream(cause.message ?: "Context planning failed.")),
                     shouldRetry = false,

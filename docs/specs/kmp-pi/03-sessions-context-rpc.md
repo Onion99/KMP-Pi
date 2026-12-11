@@ -238,7 +238,7 @@ Kotlin 宿主调用 `AgentSession.compact(budget, summaryProvider, summaryModel)
 1. **触发条件**：未收到取消且首次运行产生持久化助手回复后，仅当停止原因为 `ModelError` 且 `ModelFailure.isContextOverflow()` 为真（含无 code 的 provider 超限报错文言，排除限流与节流报错），或停止原因为 `Length` 且 `Message.Assistant.isRecoverableLength(budget.contextWindow, maxOutputTokens)` 为真（零输出时 prompt 计数达到窗口的 99%，或截断输出量严格小于已配置的正整数 `maxOutputTokens`；达到输出上限的常规截断不触发）时，允许进入恢复。
 2. **延迟 `run_end` 与队列延续**：首次运行命中恢复条件时，`AgentRunJournal.finished` 冻结并暂存该次失败回复条目 ID 与首次收集到的待处理 `steering`/`followUp` 队列，暂不写入 `run_end`，随后立即进入 `RECOVERY_COMPACTION` 阶段（`isCompacting = true`、`agentState().activeRun == null`）。在此阶段内，客户端针对原 `runId` 发出的 `steer` / `follow_up` / `prompt.streamingBehavior` 仍被接纳并保留在恢复队列，`pendingInputCount()` 同步计入两条队列总数；开启的新运行 `new_session` / `switch_session` / `set_model` / `set_leaf` / `compact` 均按忙碌拒绝。
 3. **不重放已执行工具的规划、省略与摘要提交**：运行时以 `requireOverLimit = false` 规划上下文。若当前分支只有一个完整用户 turn（`cut == null`），无法安全分割单 turn，运行时不写入 `context_edit`，发布 `SessionEvent.Compaction(Skipped, willRetry = false)`，冻结所有待处理队列并同步写入首次运行原因的 `run_end`，随后交付 `SessionSettled` 结束本次提示。若存在可分割的早期 turn，先同步追加 `context_edit(..., targetId = failedAssistantEntryId, replacement = null)` 只省略该次失败回复（保留同一提示此前已落盘并完成的 `tool_intent` 与 `tool_result`），刷新内核历史，再以 `requireOverLimit = false` 重新规划并发起无工具摘要请求与同步写入 `compaction`。
-4. **单次重试与收尾归属**：每个被接纳的 `SessionRun` 最多重试一次。若摘要提交成功且未取消，将冻结后的恢复队列通过 `AgentRunner.continueRun` / `continueRunWithOrderedEvents` 带入第二次运行（不重复追加首条用户提示，保持同一 `runId`、`runStartId` 与累计 `turns`），发送 `SessionEvent.Compaction(Applied, willRetry = true)` 后继续交付第二次 `AgentEvent` 直到由其写入唯一 `run_end` 与 `SessionSettled`。若摘要生成失败（`Failed`）或被取消/中止（`Aborted`），保留已落盘的 `context_edit` 省略记录（不回滚日志），发布 `SessionEvent.Compaction(..., willRetry = false)`，写入最终 `run_end` 交还首次与恢复期间排入的全部待处理队列，并交付 `SessionSettled`。
+4. **单次重试与收尾归属**：每个被接纳的 `SessionRun` 最多重试一次。若摘要提交成功且未取消，将冻结后的恢复队列通过 `AgentRunner.continueRun` / `continueRunWithOrderedEvents` 带入第二次运行（不重复追加首条用户提示，保持同一 `runId`、`runStartId` 与累计 `turns`，重试期间 `agentState().activeRun` 与 RPC `get_state` 同步映射同一 `runId` 并累加 `attempt1Turns`），发送 `SessionEvent.Compaction(Applied, willRetry = true)` 后继续交付第二次 `AgentEvent` 直到由其写入唯一 `run_end` 与 `SessionSettled`。若摘要生成失败（`Failed`）或被取消/中止（`Aborted`），保留已落盘的 `context_edit` 省略记录（不回滚日志），发布 `SessionEvent.Compaction(..., willRetry = false)`，写入最终 `run_end` 交还首次与恢复期间排入的全部待处理队列，并交付 `SessionSettled`。
 5. **取消与写入故障边界**：在摘要进入 `NonCancellable` 写入区之前收到 `abortAndJoin` 或挂接作用域取消，取消摘要并停止收集，发送 `Compaction(Aborted, willRetry = false)`，写入 `run_end(CANCELLED)` 与待处理队列并交付 `SessionSettled(aborted = true)`；若摘要已进入写入区且同步提交成功，即使随即收到取消也不启动第二次运行，以 `Compaction(Applied, willRetry = false)` 与 `run_end(CANCELLED)` 收尾；恢复阶段 `context_edit` 或 `compaction` 持久化失败会设置 `persistenceFailure`，以 `InternalError` 写入收尾并要求宿主重开日志。强制终止进程时，完整 `run_end` 缺失仍由完整父链的 `runDiagnostics` 报告 `OUTCOME_UNKNOWN`。
 
 ### 后续上下文切片
@@ -264,7 +264,7 @@ stdin 每个 UTF-8 LF 记录是一个带 `type` 的命令对象，接受 CRLF。
 | `get_entries` | 持久会话返回追加顺序的原始 `data.entries` 及同一快照的 `data.leafId`；可选 `since` 仅返回指定条目之后的记录。运行或摘要期间也可查询。 [条目查询](#rpc-条目与分支选择) |
 | `set_leaf` | 空闲持久会话选择 `leafId` 指定的已有节点或显式 null 空分支，同步并刷新投影后返回 `data.leafId` 与 `data.seq`，再交付可选恢复诊断。此命令为 KMP 扩展。 [分支选择](#rpc-条目与分支选择) |
 | `abort` | 取消待接纳的提示、活动运行、超限恢复摘要或显式压缩，并等待清理。待接纳的 `prompt` 先收到取消错误，活动运行或恢复摘要先交付 `session_compaction`（如进入恢复）与 `agent_settled`，显式压缩先收到其命令响应。随后返回 `abort` 成功响应。会话空闲时直接成功。 |
-| `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示提示前检查、恢复压缩或显式压缩尚未完成且当前不在内核流式输出中，`autoCompactionEnabled` 表示已设置压缩预算，`overflowRecoveryEnabled` 表示当前持久化模型同时开启了 `--overflow-recovery` 与压缩窗口。`messageCount` 来自内核快照，`pendingMessageCount` 统计活动运行或恢复压缩阶段两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
+| `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示提示前检查、恢复压缩或显式压缩尚未完成且当前不在内核流式输出中，`autoCompactionEnabled` 表示已设置压缩预算，`overflowRecoveryEnabled` 表示当前持久化模型同时开启了 `--overflow-recovery` 与压缩窗口。`messageCount` 来自内核快照，`pendingMessageCount` 统计活动运行或恢复压缩阶段两条队列里的待处理输入。活动运行还包含 `runId` 与累计 `turn`。 |
 
 stdout 以 UTF-8 LF 写出全部协议记录，stderr 写诊断。响应可与运行事件交错，客户端以请求 ID 关联响应。内存运行用内核终态，持久运行用 `SessionSettled` 在 `agent_end` 后发送一次 `agent_settled`。接纳后的模型故障由 assistant 消息报告。内核故障或写入失败在收尾记录中携带 `error`。写入失败后可查询状态。继续使用该日志前须重新打开，可在当前连接上发送 `switch_session`，也可用 `--session` 启动新进程。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 
@@ -336,6 +336,21 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - 未知节点不设置持久化故障，原历史和日志不变。冲突或 I/O 失败返回重新打开错误，后续修改拒绝执行；用 `switch_session` 重新打开后可恢复。已发生的写入故障仍使最终退出码为 `1`。 [运行时提交与取消边界](#运行时分支选择)
 
 ## 验收
+
+### 2026-12-11 第 036 轮全仓双向审查与同步
+
+第 `036` 轮对全部七个已注册模块、测试、`.editorconfig`、`settings.gradle.kts`、`gradle/libs.versions.toml`、`AGENTS.MD`、`README.md`、`CHANGELOG.md`、架构蓝图及阶段规格执行专门的双向审查与文档同步（对照 `pi/` 固定提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `overflow.ts`、`agent-loop.ts`、`openai-completions.ts`、`messages.ts`、`agent-session.ts`）：
+
+- **代码与并发边界修复**：修复 `AgentSession.agentState()` 在超限恢复重试阶段仅映射 `runId` 而未累加 `attempt1Turns` 导致活动 `turn` 计数回退、且在 `activeSessionRun` 尚未启动 `launch` 的微窗口内可能读出 `0L` 的问题；为无锁跨线程读取的状态字段（`activeSessionRun`、`lastSettled`、`attempt1Turns`、`recoveryCompaction`）补齐 `@Volatile` 内存可见性；修复 `ActiveSessionRun.runRecovery()` 首次 `planContext` 遗漏 `CancellationException` 透传、与二次规划异常语义不一致的问题，确保取消映射为 `Aborted` 而非 `Failed`；清理 `AgentSessionOverflowRecoveryTest` 中的冗余残留变量，并新增 `reportsCumulativeTurnsInAgentStateDuringOverflowRetry` 回归验证多轮超限后重试阶段 `agentState().activeRun.runId` 与累计 `turn` 的一致性。
+- **工程与文档核对**：确认 `ModelProvider` 的 `fun interface` 声明与 `01-agent-core.md` 一致；补充 `agentState().activeRun` / `get_state` 重试期累计 `turn` 契约至阶段 3、阶段 6 与 `AGENTS.MD`；核验全仓 121 个 Kotlin/Gradle Kotlin DSL 文件的 UTF-8 无 BOM、空格缩进、尾行换行与无尾随空白（0 项问题），以及 17 个 Markdown 文件的 349 条本地链接与锚点（0 项断链或大小写偏差）。
+
+```powershell
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"
+git diff --check
+```
+
+Windows 11、Gradle 8.11.1、Microsoft OpenJDK 21.0.9 完整离线干净构建执行全部 72 项任务，7 个模块共 337 项测试全部通过（`:pi-ai` 5、`:pi-agent-core` 28、`:pi-provider-http` 20、`:pi-tools` 48、`:pi-session` 88、`:pi-runtime` 75、`:pi-cli` 73），失败、错误和跳过均为 0；JBR 11.0.16 强制重跑全部 7 个模块共 337 项测试全部通过，失败、错误和跳过均为 0；发行包 7 个项目 JAR 均为 Java 11 字节码，`git diff --check` 无异常，独立 `pi/` 检出未修改。
 
 ### 2026-12-11 超限恢复与双向审查验收
 

@@ -9,7 +9,7 @@ Kotlin 公共 Agent 循环已实现。以脚本化 provider 和内存工具验�
 3. `:pi-agent-core` 的 `pi.agent.core` 包定义 `AgentRunner`、`AgentState`、`AgentEvent` 和 `ToolRegistry`。宿主构造 runner 时提供协程作用域、provider、模型、工具注册表和可选时钟，并可传入 system 消息及已有上下文。
 
 ```kotlin
-interface ModelProvider {
+fun interface ModelProvider {
     fun stream(request: ModelRequest): Flow<ModelEvent>
 }
 
@@ -68,3 +68,5 @@ interface AgentTool {
 2026-12-03 第 `009` 轮用 `:pi-runtime` 验证有序事件、日志写入等待、写入故障及取消收尾，并重跑 `:pi-agent-core` 回归。 [本轮验收](03-sessions-context-rpc.md#第-009-轮验收)
 
 2026-12-05 增加 provider 终止回复后的流清理异常、清理期间取消和子协程回收回归。取消后保留首个回复及用量，已接纳调用只生成取消结果；运行时回归验证模型切换后的工具意图同步、会话收尾及重新打开后的未知结果回灌。 [本轮双向审查](03-sessions-context-rpc.md#2026-12-05-终止回复清理边界验收)
+
+2026-12-11 第 `034`–`036` 轮交付并复核 `:pi-ai` 上下文超限识别（`ContextOverflow.kt`，含服务端报错排除限流、零输出 99% 窗口统计补齐 `cacheWriteTokens` 与可恢复 `Length` 判定）及 `:pi-agent-core` 空闲替换和续跑入口（`replaceIdleMessages`、`continueRun`、`continueRunWithOrderedEvents`）；`:pi-ai` 5 项、`:pi-agent-core` 28 项 JVM 测试在 JDK 21 与 JBR 11 下全部通过。 [超限恢复验收](03-sessions-context-rpc.md#2026-12-11-第-036-轮全仓双向审查与同步)
