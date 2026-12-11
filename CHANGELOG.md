@@ -1,5 +1,13 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-11] - 第 038 轮 · 阶段 4 第二切片 :pi-resources Skill、模板与系统提示加载及双向审查
+
+- [新增] `:pi-resources` 的 `commonMain` 新增 `Frontmatter.kt`、`ResourcePatterns.kt`、`Skills.kt`、`PromptTemplates.kt`、`ResourceDiscovery.kt`，并扩展 `Diagnostics.kt` 与 `ResourceLoader.kt`：实现纯 Kotlin YAML frontmatter 解析（标量、`|`/`>` 块文本、嵌套集合、流式集合与行列错误报告）、`SKILL.md`（含 `~/.agents/skills` 与受信任祖先 `.agents/skills` 至 `.git` 根）及 Prompt Templates 发现（支持 `.gitignore`/`.ignore`/`.fdignore`、`!`/`+`/`-` 覆盖规则、重名 `DiagnosticKind.COLLISION` 与格式诊断）、`<available_skills>` XML 提示渲染、`/skill:name` 按需加载展开与 bash 风格引号解析和单次非递归 `/template` 占位符展开，以及受信任 `.pi/{SYSTEM.md,APPEND_SYSTEM.md}` 和 `PromptInput` 加载与不可变 `ResourceSnapshot`。
+- [新增] `:pi-resources` 的 `jvmMain` 扩展 `JvmResourcePaths.kt`（`findGitRepoRoot`）、`JvmResourceFileSystem.kt`（`JvmTreeBackend` 与项目 Skill 按需读取边界复检）与 `JvmResourceLoader.kt`，确保项目 Skill、模板、`.pi/settings.json` 路径及 `.pi/{SYSTEM.md,APPEND_SYSTEM.md}` 严格受限于规范 `workspaceRoot` 内（拦截 `../`、越界符号链接与 Windows NTFS 联接），并支持 `~/.pi/agent/skills -> ~/.agents/skills` 软链/联接去重与无效 UTF-8 诊断。
+- [修复] 双向审查修复 `findGitPaths` 仅凭 `.git/HEAD` 无法在空 `.git` 仓库目录下止步的问题（补充 `findGitRepoRoot`）、`relativePortablePath` 在 Windows 大小写路径下遗漏 `ignoreCase` 导致精确 `-skills/...` 过滤失效、内存文件系统 `InMemoryResourceFileSystem` 目录软链未逐段重定向的问题，以及 `/template` 展开结果与原指令文本相同时丢失 `matchedPrompt` 的边界问题；清零 `:pi-resources` 全部 Kotlin 编译警告。
+- [新增] 新增 `FrontmatterAndTemplatesTest`（3 项 `commonTest`）、`SkillsAndResourcesCommonTest`（4 项 `commonTest`）并扩充 `JvmResourceLoaderTest`（+2 项 `jvmTest`），`:pi-resources` 合计 26 项自包含测试全部通过；JDK 21 完整离线干净构建与 JBR 11 强制重跑全仓 8 个模块均通过 363 项测试（8 个 JAR 共 970 个 `.class` 文件均为 Java 11 字节码）。
+- [文档] 同步 `AGENTS.MD`（1.2.42）、`README.md`、`docs/code-style-guide.md`、`docs/designs/kmp-pi-architecture.md`、`docs/specs/kmp-pi/README.md`、`docs/specs/kmp-pi/04-resources-sdk-extensions.md` 与 `docs/specs/kmp-pi/06-compatibility-release.md`。 [本轮验收](docs/specs/kmp-pi/04-resources-sdk-extensions.md#2026-12-11-第-038-轮资源发现第二切片验收与双向审查)
+
 ## [2026-12-11] - 第 037 轮 · 阶段 4 首切片 :pi-resources 与双向审查
 
 - [新增] 在 `settings.gradle.kts` 新建并注册 `:pi-resources` 模块（`pi-resources/build.gradle.kts`，Kotlin Multiplatform JVM 目标，依赖 `:pi-ai` 并保持 Java 11 字节码与既有版本目录）。

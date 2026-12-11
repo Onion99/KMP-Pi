@@ -138,6 +138,21 @@ internal data class GitPaths(
     val commonGitDir: Path,
 )
 
+internal fun findGitRepoRoot(startDir: Path, stopAtRoot: Path? = null): Path? {
+    var current: Path? = canonicalizeOrNormalize(startDir)
+    val realStop = stopAtRoot?.let(::canonicalizeOrNormalize)
+    while (current != null) {
+        if (Files.exists(current.resolve(".git"), LinkOption.NOFOLLOW_LINKS)) {
+            return current
+        }
+        if (realStop != null && pathsEqual(current, realStop)) {
+            return null
+        }
+        current = current.parent
+    }
+    return null
+}
+
 internal fun findGitPaths(cwd: Path): GitPaths? {
     var current: Path? = canonicalizeOrNormalize(cwd)
     while (current != null) {

@@ -18,6 +18,12 @@ object JvmResourceLoader {
         trustOverride: Boolean? = null,
         prompter: ProjectTrustPrompter? = null,
         useTrustStore: Boolean = true,
+        additionalSkillPaths: List<String> = emptyList(),
+        additionalPromptPaths: List<String> = emptyList(),
+        noSkills: Boolean = false,
+        noPromptTemplates: Boolean = false,
+        systemPrompt: PromptInput? = null,
+        appendSystemPrompt: List<PromptInput>? = null,
     ): ResourceLoader {
         val fileSystem = JvmResourceFileSystem(
             workspaceRoot = workspaceRoot,
@@ -33,6 +39,12 @@ object JvmResourceLoader {
                 explicitSettings = explicitSettings,
                 trustOverride = trustOverride,
                 prompter = prompter,
+                additionalSkillPaths = additionalSkillPaths,
+                additionalPromptPaths = additionalPromptPaths,
+                noSkills = noSkills,
+                noPromptTemplates = noPromptTemplates,
+                systemPrompt = systemPrompt,
+                appendSystemPrompt = appendSystemPrompt,
             ),
         )
     }

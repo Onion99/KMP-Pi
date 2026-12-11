@@ -6,6 +6,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
@@ -235,6 +237,187 @@ class JvmResourceLoaderTest {
                 listOf("worktree instructions", "sub instructions"),
                 snap.contextFiles.map { it.content },
             )
+        }
+    }
+
+    @Test
+    fun loadsSkillsAgentsSkillsPromptsAndSystemPromptsRespectingTrustIgnoreAndDeduplication() = runBlocking {
+        withTempDir("pi-res-skills-e2e") { root ->
+            val userHome = Files.createDirectories(root.resolve("home"))
+            val agentDir = Files.createDirectories(userHome.resolve(".pi/agent"))
+            val workspace = Files.createDirectories(root.resolve("workspace"))
+            val repo = Files.createDirectories(workspace.resolve("repo"))
+            Files.createDirectories(repo.resolve(".git"))
+            val cwd = Files.createDirectories(repo.resolve("packages/app"))
+
+            // User ~/.agents/skills + linked ~/.pi/agent/skills (via Windows junction or symlink) dedupes cleanly.
+            val userAgentsSkill = Files.createDirectories(userHome.resolve(".agents/skills/user-agents-skill"))
+            Files.writeString(
+                userAgentsSkill.resolve("SKILL.md"),
+                "---\nname: user-agents-skill\ndescription: User agents skill\n---\nUser agents body",
+            )
+            val agentSkillsDir = agentDir.resolve("skills")
+            if (isWindowsOs()) {
+                createWindowsJunction(agentSkillsDir, userHome.resolve(".agents/skills"))
+            } else {
+                Files.createDirectories(agentDir)
+                tryCreateSymbolicLink(agentSkillsDir, userHome.resolve(".agents/skills"))
+            }
+
+            // User prompts & SYSTEM.md & APPEND_SYSTEM.md
+            val userPrompts = Files.createDirectories(agentDir.resolve("prompts"))
+            Files.writeString(userPrompts.resolve("deploy.md"), "---\ndescription: User deploy\n---\nUser deploy \$1")
+            Files.writeString(agentDir.resolve("SYSTEM.md"), "\uFEFFUser system prompt")
+            Files.writeString(agentDir.resolve("APPEND_SYSTEM.md"), "User append prompt")
+
+            // Project skills, .agents/skills, prompts, SYSTEM.md, APPEND_SYSTEM.md, plus parent .gitignore
+            Files.writeString(cwd.resolve(".gitignore"), ".pi\n")
+            val projectPi = Files.createDirectories(cwd.resolve(".pi"))
+            val projectSkill = Files.createDirectories(projectPi.resolve("skills/proj-skill"))
+            Files.writeString(
+                projectSkill.resolve("SKILL.md"),
+                "---\nname: proj-skill\ndescription: Project skill <tag> & \"q\"\n---\nProject skill body",
+            )
+            val ignoredProjSkill = Files.createDirectories(projectPi.resolve("skills/venv/ignored"))
+            Files.writeString(projectPi.resolve("skills/.gitignore"), "venv\n")
+            Files.writeString(
+                ignoredProjSkill.resolve("SKILL.md"),
+                "---\nname: ignored\ndescription: Should be ignored\n---\n",
+            )
+
+            // Ancestor .agents/skills above repo root must be skipped, inside repo root loaded when trusted.
+            val aboveRepoAgents = Files.createDirectories(workspace.resolve(".agents/skills/above-repo"))
+            Files.writeString(aboveRepoAgents.resolve("SKILL.md"), "---\nname: above-repo\ndescription: Above\n---\n")
+            val repoAgents = Files.createDirectories(repo.resolve(".agents/skills/repo-agent"))
+            Files.writeString(repoAgents.resolve("SKILL.md"), "---\nname: repo-agent\ndescription: Repo agent\n---\n")
+
+            val projectPrompts = Files.createDirectories(projectPi.resolve("prompts"))
+            Files.writeString(
+                projectPrompts.resolve("deploy.md"),
+                "---\ndescription: Project deploy\nargument-hint: \"<env>\"\n---\nDeploy to \$1",
+            )
+            Files.writeString(projectPi.resolve("SYSTEM.md"), "Project system prompt")
+            Files.writeString(projectPi.resolve("APPEND_SYSTEM.md"), "Project append prompt")
+
+            val loader = JvmResourceLoader.create(
+                workspaceRoot = workspace,
+                cwd = cwd,
+                agentDir = agentDir,
+                userHome = userHome,
+            )
+
+            // 1. Untrusted: project .pi/* and .agents/skills skipped; user ~/.agents/skills + ~/.pi/agent/* loaded.
+            val untrusted = loader.reload()
+            assertFalse(untrusted.projectTrusted)
+            assertEquals(listOf("user-agents-skill"), untrusted.skills.map { it.name })
+            assertEquals("User deploy", untrusted.prompts.single().description)
+            assertEquals("User system prompt", untrusted.systemPrompt)
+            assertEquals(listOf("User append prompt"), untrusted.appendSystemPrompt)
+            assertFalse(untrusted.diagnostics.any { it.kind == DiagnosticKind.COLLISION })
+
+            // 2. Trusted: parent .gitignore does not block .pi/skills, local .gitignore blocks venv, repo .agents/skills loads, above-repo skipped.
+            val trusted = loader.reload(ResourceLoaderOptions(trustOverride = true))
+            assertTrue(trusted.projectTrusted)
+            assertEquals(setOf("proj-skill", "repo-agent", "user-agents-skill"), trusted.skills.map { it.name }.toSet())
+            assertTrue(trusted.skills.none { it.name == "ignored" || it.name == "above-repo" })
+
+            val deployPrompt = trusted.prompts.first { it.name == "deploy" }
+            assertEquals("Project deploy", deployPrompt.description)
+            assertEquals("<env>", deployPrompt.argumentHint)
+            assertTrue(trusted.diagnostics.any { it.kind == DiagnosticKind.COLLISION && it.collision?.resourceType == CollidingResourceType.PROMPT })
+
+            assertEquals("Project system prompt", trusted.systemPrompt)
+            assertEquals(projectPi.resolve("SYSTEM.md").toRealPath().toString(), trusted.systemPromptSource)
+            assertEquals(listOf("Project append prompt"), trusted.appendSystemPrompt)
+            assertEquals(listOf(projectPi.resolve("APPEND_SYSTEM.md").toRealPath().toString()), trusted.appendSystemPromptSources)
+
+            val xml = trusted.formatSkillsForPrompt()
+            assertTrue(xml.contains("<description>Project skill &lt;tag&gt; &amp; &quot;q&quot;</description>"))
+
+            val skillExpanded = loader.expandUserInput("/skill:proj-skill arg1", trusted)
+            assertTrue(skillExpanded.expanded)
+            assertTrue(skillExpanded.text.contains("Project skill body"))
+            assertTrue(skillExpanded.text.endsWith("\n\narg1"))
+
+            val promptExpanded = loader.expandUserInput("/deploy prod", trusted)
+            assertTrue(promptExpanded.expanded)
+            assertEquals("Deploy to prod", promptExpanded.text)
+        }
+    }
+
+    @Test
+    fun blocksEscapingProjectSkillsPromptsSystemFilesAndHandlesInvalidUtf8() = runBlocking {
+        withTempDir("pi-res-sec-resources") { root ->
+            val userHome = Files.createDirectories(root.resolve("home"))
+            val agentDir = Files.createDirectories(userHome.resolve(".pi/agent"))
+            val outside = Files.createDirectories(root.resolve("outside"))
+            val outsideSkill = Files.createDirectories(outside.resolve("secret-skill"))
+            Files.writeString(
+                outsideSkill.resolve("SKILL.md"),
+                "---\nname: secret-skill\ndescription: Secret\n---\nSecret",
+            )
+            Files.writeString(outside.resolve("SYSTEM.md"), "Secret system")
+            Files.writeString(outside.resolve("secret-prompt.md"), "Secret prompt")
+
+            val workspace = Files.createDirectories(root.resolve("workspace"))
+            val projectPi = Files.createDirectories(workspace.resolve(".pi"))
+            // Project settings trying to escape via relative ../outside
+            Files.writeString(
+                projectPi.resolve("settings.json"),
+                """{"skills":["../../outside/secret-skill"],"prompts":["../../outside/secret-prompt.md"]}""",
+            )
+            val skillsDir = Files.createDirectories(projectPi.resolve("skills"))
+            val promptsDir = Files.createDirectories(projectPi.resolve("prompts"))
+            // Invalid UTF-8 SKILL.md and prompt file
+            val badUtf8Skill = Files.createDirectories(skillsDir.resolve("bad-utf8"))
+            Files.write(badUtf8Skill.resolve("SKILL.md"), byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0x41))
+            Files.write(promptsDir.resolve("bad-utf8.md"), byteArrayOf(0xff.toByte(), 0xfe.toByte()))
+            Files.writeString(promptsDir.resolve("good.md"), "Good prompt.")
+            val safeSkill = Files.createDirectories(skillsDir.resolve("safe"))
+            Files.writeString(safeSkill.resolve("SKILL.md"), "---\nname: safe\ndescription: Safe\n---\nSafe content")
+
+            if (isWindowsOs()) {
+                createWindowsJunction(skillsDir.resolve("escaped-junction"), outsideSkill)
+            } else {
+                tryCreateSymbolicLink(skillsDir.resolve("escaped-link"), outsideSkill)
+            }
+
+            // Explicit file-backed systemPrompt via PromptInput.PathOrText
+            val customSysPath = root.resolve("custom-system.md")
+            Files.writeString(customSysPath, "Custom file system prompt")
+
+            val loader = JvmResourceLoader.create(
+                workspaceRoot = workspace,
+                cwd = workspace,
+                agentDir = agentDir,
+                userHome = userHome,
+                trustOverride = true,
+                systemPrompt = PromptInput.PathOrText(customSysPath.toString()),
+            )
+            val snap = loader.reload()
+
+            assertEquals(listOf("safe"), snap.skills.map { it.name })
+            assertEquals(listOf("good"), snap.prompts.map { it.name })
+            assertEquals("Custom file system prompt", snap.systemPrompt)
+            assertEquals(customSysPath.toAbsolutePath().normalize().toString(), snap.systemPromptSource)
+            assertTrue(snap.diagnostics.count { it.severity == DiagnosticSeverity.ERROR && it.message.contains("escapes") } >= 3)
+            assertTrue(snap.diagnostics.any { it.path?.endsWith("bad-utf8\\SKILL.md") == true || it.path?.endsWith("bad-utf8/SKILL.md") == true })
+            assertTrue(snap.diagnostics.any { it.path?.endsWith("bad-utf8.md") == true })
+
+            // Missing explicit skill/prompt path reports ERROR while existing explicit works.
+            val customSkillPath = root.resolve("extra-skill")
+            Files.createDirectories(customSkillPath)
+            Files.writeString(customSkillPath.resolve("SKILL.md"), "---\nname: extra-explicit\ndescription: Extra\n---\nExtra")
+            val explicitSnap = loader.reload(
+                ResourceLoaderOptions(
+                    trustOverride = true,
+                    noSkills = true,
+                    additionalSkillPaths = listOf(customSkillPath.toString(), root.resolve("missing-skill").toString()),
+                ),
+            )
+            assertEquals(listOf("extra-explicit"), explicitSnap.skills.map { it.name })
+            assertNotNull(explicitSnap.diagnostics.firstOrNull { it.severity == DiagnosticSeverity.ERROR && it.message.contains("does not exist") })
+            assertNull(explicitSnap.systemPrompt)
         }
     }
 

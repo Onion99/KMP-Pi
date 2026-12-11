@@ -6,8 +6,8 @@
 
 1. 新增 `:pi-resources`（首切片已交付）。宿主传入用户配置目录（`agentDir`）、工作区根与 `cwd`（`JvmResourceFileSystem` 校验 `cwd` 真实路径位于 `workspaceRoot` 内）以及信任状态或 `ProjectTrustPrompter`。`SettingsMerger` 与 `SettingsParser` 按默认值（`DEFAULT`）、用户配置（`USER`）、受信任的项目配置（`PROJECT`）、显式运行参数（`EXPLICIT`）合并设置；每项有效 `SettingKey` 可通过 `EffectiveSettings.provenanceOf` / `sourceOf` 查询最终来源与参与层级（`SettingProvenance`），资源列表条目同时保留各自所属来源（`ScopedSettingValue`）。
 2. `discoverOrderedContextFiles` 读取用户上下文（`agentDir`）及从工作区根到 `cwd` 的每级目录指令文件（已交付）。在同一目录按 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` 的顺序取首个存在的常规文件（忽略同名子目录、跳过嵌套 git linked worktree 遮蔽的主仓同名文件、按规范路径去重并剔除 UTF-8 BOM）。`ContextFile` 记录绝对路径、工作区相对路径、目录及 `USER`/`WORKSPACE` 作用域，`renderContextInstructions` 输出带 `<project_instructions path="...">` 归属标记的上下文文本。`noContextFiles = true` 禁用上下文发现；项目信任拒绝不影响上下文文件发现，但上下文文本与项目设置均不可授予或提升宿主工具权限（`EffectiveSettings.resolveAuthorizedTools`）。
-3. 从许可目录读取 `SKILL.md` 和 prompt templates（待下一切片实现）。发现时从 frontmatter 取 Skill 名称、说明和路径，并给出重名或无效格式诊断。运行时只将 Skill 描述放入基础提示，选中时加载完整内容。模板在用户输入进入会话前展开。
-4. 通过经校验的资源路径和稳定排序生成不可变 `ResourceSnapshot`（首切片已覆盖设置、信任与上下文部分）。`ResourceLoader.snapshotForRun()` 在运行开始时固定快照；修改设置、文件或信任状态后，下一次 `reload()` 发布递增代际（`generation`）的新快照，取消重载保持原快照与待生效配置不变。项目文件提供的资源无法授予工具权限。
+3. 从许可目录读取 `SKILL.md` 和 prompt templates（已交付）。通过纯 Kotlin `parseFrontmatter` 解析名称、说明、`disable-model-invocation`、`argument-hint`、块文本与行列语法报错，按 `EXPLICIT -> PROJECT -> USER` 优先级发现 `~/.pi/agent/skills`、`~/.agents/skills`、受信任 `<cwd>/.pi/skills` 与 `<ancestor>/.agents/skills`（至 `.git` 根或 `workspaceRoot`）及常规/配置目录中的 `.md` 模板，尊重目录内 `.gitignore`/`.ignore`/`.fdignore` 与 `!`/`+`/`-` 过滤规则并报告重名（`DiagnosticKind.COLLISION`）与格式诊断；经由规范路径去重（如 `~/.pi/agent/skills` 指向 `~/.agents/skills` 的软链或联接）不误报重名。运行时通过 `formatSkillsForPrompt` / `formatSkillsForSystemPrompt` 仅将可见 Skill 摘要放入基础提示，在 `/skill:name` 选中时通过 `readSkillContent` / `expandSkillCommand` 按需读取并复检项目边界后展开完整内容；`/template` 经 `parseCommandArgs` 与 `substituteArgs` 完成 bash 风格引号解析和单次非递归参数展开。
+4. 通过经校验的资源路径和稳定排序生成不可变 `ResourceSnapshot`（已交付，涵盖设置、信任、上下文指令、Skill、Prompt Templates 以及受信任 `.pi/{SYSTEM.md,APPEND_SYSTEM.md}` 与显式 `PromptInput`）。`ResourceLoader.snapshotForRun()` 在运行开始时固定快照；修改设置、文件或信任状态后，下一次 `reload()` 发布递增代际（`generation`）的新快照，取消重载保持原快照与待生效配置不变。项目文件提供的资源无法授予工具权限。
 
 项目侧 `.pi/` 配置（`.pi/{settings.json, mcp.json, extensions, skills, prompts, themes, SYSTEM.md, APPEND_SYSTEM.md}`）及非用户目录的 `.agents/skills` 的装载以宿主信任决定为前提（空 `.pi/` 目录与 `~/.agents/skills` 不触发信任询问）。`ProjectTrustResolver` 按显式覆盖、`ProjectTrustStore`（JVM 实现 `JvmProjectTrustStore` 加锁原子读写 `<agentDir>/trust.json` 并按最近祖先及平台路径大小写规则匹配）、仅允许用户/显式设置的 `defaultProjectTrust`（`ask`/`always`/`never`）与可选交互回调依次解析；非交互模式在 `ask` 且无保存决定时默认拒绝（`NON_INTERACTIVE_UNDECIDED`），`trust.json` 损坏时以失败关闭（`CORRUPT_STORE`）并保留原文件字节。`defaultProjectTrust` 与 `httpProxy` 在项目层被忽略并生成警告诊断。
 
@@ -31,7 +31,7 @@
 ./gradlew :pi-resources:jvmTest :pi-runtime:jvmTest :pi-cli:test
 ```
 
-- 用临时目录覆盖同目录覆盖规则、多级指令合并、越界资源、未知信任决定和重复 Skill 名。核对非交互授权状态下的行为。（除重复 Skill 名留待 Skill 切片外，同目录覆盖、多级指令合并、越界符号链接/NTFS 联接拦截与未知信任决定已通过 `:pi-resources:jvmTest` 验收。）
+- 用临时目录覆盖同目录覆盖规则、多级指令合并、越界资源、未知信任决定和重复 Skill 名。核对非交互授权状态下的行为。（同目录覆盖、多级指令合并、越界符号链接/NTFS 联接拦截、未知信任决定、重复 Skill 与模板名碰撞、`.gitignore` 过滤、无效 YAML 行列诊断与 `SYSTEM.md`/`APPEND_SYSTEM.md` 信任加载均已通过 `:pi-resources:jvmTest` 验收。）
 - 同一输入走 Kotlin SDK 与 CLI，得到一致的模型请求和运行结果。记录扩展收到的调用顺序、拒绝及关闭行为。
 - 用本地测试服务验证工具发现、并发会话的权限隔离、列表更新、调用失败和进程关闭。
 
@@ -52,4 +52,24 @@
   - Microsoft OpenJDK 21.0.9 完整离线干净构建：`.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"`（82 个任务全部成功，列出全部 8 个模块）。
   - JBR 11.0.16 强制重跑全仓测试：`.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-resources:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"`（42 个任务全部成功）。
   - 实测通过 354 项测试（0 失败、0 错误、0 跳过）：`:pi-ai` 5、`:pi-agent-core` 28、`:pi-provider-http` 20、`:pi-tools` 48、`:pi-session` 88、`:pi-runtime` 75、`:pi-resources` 17（`commonTest` 6 + `jvmTest` 11）、`:pi-cli` 73；8 个模块 JAR 共 859 个 `.class` 文件全部为 Java 11 字节码（major version 55）。
-- **下一切片建议**：继续推进阶段 4 第二切片：在 `:pi-resources` 实现 `SKILL.md` 与 prompt templates 发现、YAML frontmatter 解析与重名/无效格式诊断、基础提示词 Skill 摘要渲染及模板 `/command` 展开，再视需求将 `ResourceSnapshot` 接入 `:pi-runtime` 或先完成 `SYSTEM.md`/`APPEND_SYSTEM.md` 信任加载与测试。
+- **下一切片建议**：将 `ResourceSnapshot`、上下文指令渲染、Skill 摘要提示与 `/skill:name`/模板展开接入 `:pi-runtime`（`AgentSession`）及 `:pi-cli`，并开始 Kotlin SDK 工厂与首批扩展注册契约。
+
+### 2026-12-11 第 038 轮资源发现第二切片验收与双向审查
+
+本轮对照架构蓝图固定上游提交 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/coding-agent/src/utils/frontmatter.ts`、`src/core/skills.ts`、`src/core/prompt-templates.ts`、`src/core/package-manager.ts`、`src/core/resource-loader.ts`、`src/core/system-prompt.ts`、`src/core/agent-session.ts`，以及 `docs/skills.md`、`docs/prompt-templates.md`、`test/{frontmatter,skills,prompt-templates,resource-loader,package-manager}.test.ts`，完成 `:pi-resources` 第二切片（Skill、Prompt Templates 与 `SYSTEM.md`/`APPEND_SYSTEM.md` 加载与展开）并执行双向审查：
+
+- **新增与扩展文件**：
+  - `commonMain` 新增 `Frontmatter.kt`、`ResourcePatterns.kt`、`Skills.kt`、`PromptTemplates.kt`、`ResourceDiscovery.kt`，并扩展 `Diagnostics.kt`（`DiagnosticKind.COLLISION`、`ResourceCollision`、`ResourceScope`/`ResourceOrigin`/`ResourceSourceInfo`）与 `ResourceLoader.kt`（`ResourceLoaderOptions` 的 `additionalSkillPaths`/`additionalPromptPaths`/`noSkills`/`noPromptTemplates`/`systemPrompt`/`appendSystemPrompt`，`ResourceSnapshot` 的 `skills`/`prompts`/`systemPrompt`/`appendSystemPrompt` 及格式化/展开方法，`ResourceLoader.readSkillContent`/`expandSkillCommand`/`expandUserInput` 和分段解析软链的 `InMemoryResourceFileSystem`）。
+  - `jvmMain` 扩展 `JvmResourcePaths.kt`（`findGitRepoRoot`）、`JvmResourceFileSystem.kt`（`JvmTreeBackend` 与按需复检 `readSkillContent`）与 `JvmResourceLoader.kt`（新选项透传）。
+- **关键兼容与安全边界**：
+  - **纯 Kotlin YAML frontmatter**：不引入额外外部 YAML 依赖，原生支持标量、多行块（`|`/`>` 及 `-`/`+` 裁切）、嵌套映射/序列、流式 `[...]`/`{...}` 与行列语法错误（如未闭合 `[`、未加引号的 `: ` 嵌套映射与前导制表符），缺省或未闭合围栏保留原始未裁切正文。
+  - **严格工作区边界与 TOCTOU 防护**：所有 `PROJECT` 级 Skill、`.agents/skills`、Prompt Templates、`settings.json` 资源条目及 `.pi/{SYSTEM.md,APPEND_SYSTEM.md}` 均在发现与加载前校验位于规范 `workspaceRoot` 内，拦截 `../`、越界符号链接与 Windows NTFS 联接并报告 `ERROR` 诊断；在运行期间执行 `/skill:name` 按需读取项目 Skill 时复检 `resolveExistingFileBounded(..., realWorkspaceRoot)` 阻断软链替换逃逸。
+  - **双向审查定位并修复的问题**：
+    1. 修复 `JvmResourcePaths` 中仅检查 `.git/HEAD` 的 `findGitPaths` 无法识别仅存在 `.git` 目录的测试仓库边界问题，新增与上游 `findGitRepoRoot` 一致的 `.git` 判定并限制不超过 `workspaceRoot`。
+    2. 修复 `ResourcePatterns` 中 `relativePortablePath` 未传递 `ignoreCase = caseInsensitivePaths` 导致 Windows 盘符或目录大小写差异下 `-skills/...` 精确覆盖失效的缺陷；修复 `InMemoryResourceFileSystem` 目录级软链前缀解析未逐段重定向导致 `listDirectory` 丢失软链子目录的问题。
+    3. 提取 `matchAndExpandPromptTemplate` 统一 `/template` 匹配，避免模板展开后与原指令相同文本时丢失 `matchedPrompt` 元数据，并清零 `:pi-resources` 全部 Kotlin 编译警告。
+- **验证命令与实测结果**（Windows 11、Gradle 8.11.1）：
+  - Microsoft OpenJDK 21.0.9 完整离线干净构建：`.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"`（82 个任务全部成功，列出全部 8 个模块）。
+  - JBR 11.0.16 强制重跑全仓测试：`.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-tools:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-resources:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"`（42 个任务全部成功）。
+  - 实测通过 363 项测试（0 失败、0 错误、0 跳过）：`:pi-ai` 5、`:pi-agent-core` 28、`:pi-provider-http` 20、`:pi-tools` 48、`:pi-session` 88、`:pi-runtime` 75、`:pi-resources` 26（`commonTest` 16 + `jvmTest` 10）、`:pi-cli` 73；8 个模块 JAR 共 970 个 `.class` 文件全部为 Java 11 字节码（major version 55）。
+- **下一切片建议**：将 `:pi-resources` 的 `ResourceSnapshot`（上下文指令、Skill 摘要、`/skill:name` 与模板展开、系统提示与配置合并）接入 `:pi-runtime` 与 `:pi-cli`，并逐步落地 Kotlin SDK 工厂及扩展钩子契约。

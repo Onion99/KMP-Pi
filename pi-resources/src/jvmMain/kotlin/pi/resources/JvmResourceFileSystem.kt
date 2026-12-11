@@ -2,7 +2,11 @@ package pi.resources
 
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.Locale
 import java.util.stream.Collectors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -11,19 +15,22 @@ import kotlinx.coroutines.withContext
 
 /**
  * JVM [ResourceFileSystem] confining workspace reads to [workspaceRoot] and enforcing
- * real-path containment for `.pi/settings.json` and workspace context instruction files.
+ * real-path containment for `.pi/settings.json`, context instruction files, project skills,
+ * project prompt templates, and `.pi/SYSTEM.md` / `.pi/APPEND_SYSTEM.md`.
  */
 class JvmResourceFileSystem(
     workspaceRoot: Path,
     cwd: Path = workspaceRoot,
     agentDir: Path = resolveAgentDirPath(),
-    private val userHome: Path = defaultUserHomePath(),
+    userHome: Path = defaultUserHomePath(),
 ) : ResourceFileSystem {
     private val realWorkspaceRoot: Path
     private val realCwd: Path
     private val canonicalAgentDir: Path
+    private val canonicalUserHome: Path
     private val userSettingsFile: Path
     private val projectSettingsFile: Path
+    private val treeBackend: JvmTreeBackend
 
     init {
         val absRoot = workspaceRoot.toAbsolutePath().normalize()
@@ -44,8 +51,10 @@ class JvmResourceFileSystem(
         }
 
         canonicalAgentDir = canonicalizeOrNormalize(agentDir)
+        canonicalUserHome = canonicalizeOrNormalize(userHome)
         userSettingsFile = canonicalAgentDir.resolve("settings.json")
         projectSettingsFile = realCwd.resolve(".pi").resolve("settings.json")
+        treeBackend = JvmTreeBackend()
     }
 
     override val workspaceRoot: String get() = realWorkspaceRoot.toString()
@@ -56,12 +65,17 @@ class JvmResourceFileSystem(
 
     override suspend fun readUserSettings(): FileReadResult = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
-        readSettingsFile(userSettingsFile, allowedRoot = null, scope = SettingSource.USER)
+        readBoundedFile(userSettingsFile, allowedRoot = null, scope = SettingSource.USER, fileDescription = "settings file")
     }
 
     override suspend fun readProjectSettings(): FileReadResult = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
-        readSettingsFile(projectSettingsFile, allowedRoot = realWorkspaceRoot, scope = SettingSource.PROJECT)
+        readBoundedFile(
+            projectSettingsFile,
+            allowedRoot = realWorkspaceRoot,
+            scope = SettingSource.PROJECT,
+            fileDescription = "settings file",
+        )
     }
 
     override suspend fun detectTrustRequiringResources(): List<TrustRequiringResourceKind> = withContext(Dispatchers.IO) {
@@ -69,7 +83,7 @@ class JvmResourceFileSystem(
         detectTrustRequiringProjectResources(
             cwd = realCwd,
             workspaceRoot = realWorkspaceRoot,
-            userHome = userHome,
+            userHome = canonicalUserHome,
         )
     }
 
@@ -97,16 +111,37 @@ class JvmResourceFileSystem(
         )
     }
 
-    private fun readSettingsFile(
+    override suspend fun discoverSkills(request: SkillDiscoveryRequest): LoadSkillsResult =
+        ResourceDiscoveryEngine.discoverSkills(treeBackend, request)
+
+    override suspend fun discoverPromptTemplates(request: PromptDiscoveryRequest): LoadPromptTemplatesResult =
+        ResourceDiscoveryEngine.discoverPromptTemplates(treeBackend, request)
+
+    override suspend fun loadSystemPrompts(request: SystemPromptRequest): SystemPromptLoadResult =
+        ResourceDiscoveryEngine.loadSystemPrompts(treeBackend, request)
+
+    override suspend fun readSkillContent(skill: Skill): FileReadResult = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        val allowedRoot = if (skill.sourceInfo.scope == ResourceScope.PROJECT) realWorkspaceRoot else null
+        readBoundedFile(
+            path = Path.of(skill.filePath),
+            allowedRoot = allowedRoot,
+            scope = if (skill.sourceInfo.scope == ResourceScope.PROJECT) SettingSource.PROJECT else null,
+            fileDescription = "skill file",
+        )
+    }
+
+    private fun readBoundedFile(
         path: Path,
         allowedRoot: Path?,
-        scope: SettingSource,
+        scope: SettingSource?,
+        fileDescription: String,
     ): FileReadResult = when (val checked = resolveExistingFileBounded(path, allowedRoot)) {
         BoundFileResult.Missing -> FileReadResult.NotFound
         BoundFileResult.Directory -> FileReadResult.Failure(
             ResourceDiagnostic(
                 severity = DiagnosticSeverity.ERROR,
-                message = "Expected settings file but found a directory at '$path'.",
+                message = "Expected $fileDescription but found a directory at '$path'.",
                 path = path.toString(),
                 source = scope,
             ),
@@ -133,7 +168,7 @@ class JvmResourceFileSystem(
             FileReadResult.Failure(
                 ResourceDiagnostic(
                     severity = DiagnosticSeverity.ERROR,
-                    message = "Failed to read settings file '${checked.displayPath}': ${error.message}",
+                    message = "Failed to read $fileDescription '${checked.displayPath}': ${error.message}",
                     path = checked.displayPath.toString(),
                     source = scope,
                 ),
@@ -227,5 +262,245 @@ class JvmResourceFileSystem(
             }
         }
         return null
+    }
+
+    private inner class JvmTreeBackend : ResourceTreeBackend {
+        override val workspaceRoot: String get() = realWorkspaceRoot.toString()
+        override val cwd: String get() = realCwd.toString()
+        override val agentDir: String get() = canonicalAgentDir.toString()
+        override val userHome: String get() = canonicalUserHome.toString()
+        override val userAgentsSkillsDir: String = canonicalUserHome.resolve(".agents").resolve("skills").toString()
+        override val caseInsensitivePaths: Boolean get() = isWindowsOs()
+
+        override fun resolvePath(baseDir: String, rawPath: String): String {
+            val trimmed = rawPath.trim()
+            if (trimmed == "~" || trimmed.startsWith("~/") || (isWindowsOs() && trimmed.startsWith("~\\"))) {
+                return expandTildePath(trimmed, canonicalUserHome).toAbsolutePath().normalize().toString()
+            }
+            val parsed = Path.of(trimmed)
+            return if (parsed.isAbsolute) {
+                parsed.normalize().toString()
+            } else {
+                Path.of(baseDir).resolve(parsed).toAbsolutePath().normalize().toString()
+            }
+        }
+
+        override fun joinPath(baseDir: String, child: String): String =
+            Path.of(baseDir).resolve(child).normalize().toString()
+
+        override fun parentPath(path: String): String? =
+            Path.of(path).parent?.toString()
+
+        override fun relativePath(root: String, target: String): String {
+            val rootPath = Path.of(root)
+            val targetPath = Path.of(target)
+            return try {
+                val rel = rootPath.relativize(targetPath).toString().replace('\\', '/')
+                rel.ifEmpty { "." }
+            } catch (_: IllegalArgumentException) {
+                targetPath.fileName?.toString() ?: target
+            }
+        }
+
+        override fun ancestorAgentsSkillDirs(): List<String> {
+            val userAgentsPath = canonicalUserHome.resolve(".agents").resolve("skills")
+            val stopAtGit = findGitRepoRoot(realCwd, realWorkspaceRoot)
+            val dirs = mutableListOf<String>()
+            var current: Path? = realCwd
+            while (current != null) {
+                val candidate = current.resolve(".agents").resolve("skills")
+                if (!pathsEqual(candidate, userAgentsPath)) {
+                    dirs.add(candidate.toString())
+                }
+                if ((stopAtGit != null && pathsEqual(current, stopAtGit)) || pathsEqual(current, realWorkspaceRoot)) {
+                    break
+                }
+                current = current.parent
+            }
+            return dirs
+        }
+
+        override suspend fun canonicalKey(path: String): String = withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            pathComparisonKey(canonicalizeOrNormalize(Path.of(path)))
+        }
+
+        override suspend fun inspectPath(
+            path: String,
+            allowedRoot: String?,
+            settingSource: SettingSource?,
+        ): ResourcePathKind = withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            val candidate = Path.of(path).toAbsolutePath().normalize()
+            val allowed = allowedRoot?.let { canonicalizeOrNormalize(Path.of(it)) }
+            if (allowed != null && !isPathWithin(allowed, candidate)) {
+                return@withContext ResourcePathKind.OutOfBounds(
+                    path = candidate.toString(),
+                    message = "Resource path escapes allowed root '$allowed': $candidate.",
+                )
+            }
+            if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                return@withContext ResourcePathKind.Missing
+            }
+            val realTarget = try {
+                candidate.toRealPath()
+            } catch (_: NoSuchFileException) {
+                // Broken symlink is treated as missing so directory scans skip it silently.
+                return@withContext ResourcePathKind.Missing
+            } catch (error: IOException) {
+                return@withContext ResourcePathKind.Unreadable(
+                    path = candidate.toString(),
+                    message = "Could not resolve resource '$candidate': ${error.message ?: "I/O error"}.",
+                )
+            }
+            if (allowed != null && !isPathWithin(allowed, realTarget)) {
+                return@withContext ResourcePathKind.OutOfBounds(
+                    path = candidate.toString(),
+                    message = "Resource path escapes allowed root: $candidate -> $realTarget.",
+                )
+            }
+            val realKey = pathComparisonKey(realTarget)
+            when {
+                Files.isDirectory(realTarget) -> ResourcePathKind.Directory(candidate.toString(), realKey)
+                Files.isRegularFile(realTarget) -> ResourcePathKind.File(candidate.toString(), realKey)
+                else -> ResourcePathKind.Unreadable(
+                    path = candidate.toString(),
+                    message = "Resource path is not a regular file or directory: $candidate.",
+                )
+            }
+        }
+
+        override suspend fun listDirectory(
+            dir: String,
+            allowedRoot: String?,
+            settingSource: SettingSource?,
+        ): ResourceDirListing = withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            val dirPath = Path.of(dir).toAbsolutePath().normalize()
+            val allowed = allowedRoot?.let { canonicalizeOrNormalize(Path.of(it)) }
+            if (allowed != null && !isPathWithin(allowed, dirPath)) {
+                return@withContext ResourceDirListing.OutOfBounds(
+                    path = dirPath.toString(),
+                    message = "Resource path escapes allowed root '$allowed': $dirPath.",
+                )
+            }
+            if (!Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+                return@withContext ResourceDirListing.Missing
+            }
+            val realDir = try {
+                dirPath.toRealPath()
+            } catch (_: NoSuchFileException) {
+                return@withContext ResourceDirListing.Missing
+            } catch (error: IOException) {
+                return@withContext ResourceDirListing.Unreadable(
+                    path = dirPath.toString(),
+                    message = "Could not open directory '$dirPath': ${error.message ?: "I/O error"}.",
+                )
+            }
+            if (allowed != null && !isPathWithin(allowed, realDir)) {
+                return@withContext ResourceDirListing.OutOfBounds(
+                    path = dirPath.toString(),
+                    message = "Resource path escapes allowed root: $dirPath -> $realDir.",
+                )
+            }
+            if (!Files.isDirectory(realDir)) {
+                return@withContext ResourceDirListing.Missing
+            }
+
+            val entries = mutableListOf<ResourceDirEntry>()
+            val diagnostics = mutableListOf<ResourceDiagnostic>()
+            try {
+                Files.newDirectoryStream(dirPath).use { stream ->
+                    for (child in stream) {
+                        currentCoroutineContext().ensureActive()
+                        val name = child.fileName?.toString() ?: continue
+                        val attrs = try {
+                            Files.readAttributes(child, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                        } catch (error: IOException) {
+                            diagnostics += ResourceDiagnostic(
+                                severity = DiagnosticSeverity.WARNING,
+                                message = "Could not inspect resource '$child': ${error.message ?: "I/O error"}.",
+                                path = child.toString(),
+                                source = settingSource,
+                            )
+                            continue
+                        }
+                        if (!attrs.isSymbolicLink && !attrs.isOther) {
+                            if (attrs.isDirectory) {
+                                entries.add(ResourceDirEntry(name = name, path = child.toString(), isDirectory = true))
+                            } else if (attrs.isRegularFile) {
+                                entries.add(ResourceDirEntry(name = name, path = child.toString(), isDirectory = false))
+                            }
+                            continue
+                        }
+
+                        val realChild = try {
+                            child.toRealPath()
+                        } catch (_: NoSuchFileException) {
+                            // Broken symlink: skip silently.
+                            continue
+                        } catch (error: IOException) {
+                            diagnostics += ResourceDiagnostic(
+                                severity = DiagnosticSeverity.WARNING,
+                                message = "Could not resolve resource '$child': ${error.message ?: "I/O error"}.",
+                                path = child.toString(),
+                                source = settingSource,
+                            )
+                            continue
+                        }
+                        if (allowed != null && !isPathWithin(allowed, realChild)) {
+                            diagnostics += ResourceDiagnostic(
+                                severity = DiagnosticSeverity.ERROR,
+                                message = "Resource path escapes allowed root: $child -> $realChild.",
+                                path = child.toString(),
+                                source = settingSource,
+                            )
+                            continue
+                        }
+                        if (Files.isDirectory(realChild)) {
+                            entries.add(ResourceDirEntry(name = name, path = child.toString(), isDirectory = true))
+                        } else if (Files.isRegularFile(realChild)) {
+                            entries.add(ResourceDirEntry(name = name, path = child.toString(), isDirectory = false))
+                        }
+                    }
+                }
+            } catch (error: IOException) {
+                return@withContext ResourceDirListing.Unreadable(
+                    path = dirPath.toString(),
+                    message = "Failed to list directory '$dirPath': ${error.message ?: "I/O error"}.",
+                )
+            }
+
+            entries.sortWith(
+                compareBy<ResourceDirEntry> { it.name.lowercase(Locale.ROOT) }.thenBy { it.name },
+            )
+            ResourceDirListing.Listed(entries = entries, diagnostics = diagnostics)
+        }
+
+        override suspend fun readFile(
+            path: String,
+            allowedRoot: String?,
+            settingSource: SettingSource?,
+        ): FileReadResult = withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            val candidate = Path.of(path).toAbsolutePath().normalize()
+            val allowed = allowedRoot?.let { canonicalizeOrNormalize(Path.of(it)) }
+            if (allowed != null && !isPathWithin(allowed, candidate)) {
+                return@withContext FileReadResult.Failure(
+                    ResourceDiagnostic(
+                        severity = DiagnosticSeverity.ERROR,
+                        message = "Resource path escapes allowed root '$allowed': $candidate.",
+                        path = candidate.toString(),
+                        source = settingSource,
+                    ),
+                )
+            }
+            readBoundedFile(
+                path = candidate,
+                allowedRoot = allowed,
+                scope = settingSource,
+                fileDescription = "resource file",
+            )
+        }
     }
 }

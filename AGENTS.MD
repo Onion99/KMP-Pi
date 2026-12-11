@@ -1,6 +1,6 @@
 # 项目工程规范
 
-> **版本**：1.2.41
+> **版本**：1.2.42
 > **更新时间**：2026-12-11
 
 ## KMP Pi Agent 实施入口
@@ -29,7 +29,7 @@
 - 阶段 3 的 JVM CLI 用 `--mode rpc` 从 stdin 接收 `prompt`、`steer`、`follow_up`、`compact`、`new_session`、`switch_session`、`abort` 和 `get_state`。响应回显命令 ID，队列归属已接纳的运行（含恢复压缩阶段），`get_state` 报告 `isCompacting`、`overflowRecoveryEnabled` 与待处理条数，`agent_settled` 交还仍在队列中的输入。空闲时可新建会话或挂接同一工作区的现有日志，切换回执后可交付恢复诊断。配置 `--context-window` 的空闲持久会话可显式压缩。取消和 stdin EOF 等待提示、运行或摘要收尾，摘要回执反映已提交的日志。 [RPC 子集](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集) · [RPC 切换会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-切换会话)
 - 阶段 3 的 RPC 模型目录从宿主指定的 UTF-8 JSON 文件读取，各模型显式配置输出上限和可选窗口，共用宿主端点及凭据。切换保留历史和运行 ID，持久模式先写日志再发布配置；新建与切换会话继承当前选择，独立进程仍按启动参数配置。 [RPC 模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)
 - 阶段 3 的持久 RPC 用 `get_entries` 从同一快照返回 KMP 原始条目和 leaf，可选 `since` 游标按追加顺序增量读取，包含废弃分支和压缩前历史。空闲时 `set_leaf` 同步选择已有节点或显式 null，再回执位置及可选恢复诊断；保留当前宿主模型与预算。后续 abort、查询及 EOF 等待选择提交与输出，历史工具不重跑。 [RPC 条目与分支选择](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-条目与分支选择)
-- 阶段 4 的 `:pi-resources` 在 `commonMain` 提供设置合并（`DEFAULT -> USER -> PROJECT -> EXPLICIT`，支持每项 `SettingKey` 来源追踪、`defaultTools` 修饰符及宿主授权过滤、用户独占 `defaultProjectTrust`/`httpProxy`）、项目信任策略与 `InMemoryProjectTrustStore`，以及按 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` 优先级发现工作区指令并生成不可变运行快照。`jvmMain` 提供严格工作区边界校验（拦截越界符号链接/NTFS 联接与非法 UTF-8）、文件锁原子写入的 `JvmProjectTrustStore` 与嵌套 git worktree 遮蔽。 [资源发现与信任](docs/specs/kmp-pi/04-resources-sdk-extensions.md#资源发现)
+- 阶段 4 的 `:pi-resources` 在 `commonMain` 提供设置合并（`DEFAULT -> USER -> PROJECT -> EXPLICIT`，支持每项 `SettingKey` 来源追踪、`defaultTools` 修饰符及宿主授权过滤、用户独占 `defaultProjectTrust`/`httpProxy`）、项目信任策略与 `InMemoryProjectTrustStore`、按 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` 优先级发现工作区指令、纯 Kotlin YAML `Frontmatter` 解析、Skill（含 `~/.agents/skills` 与受信任祖先 `.agents/skills`）、Prompt Template 发现（支持 `.gitignore`/`.ignore`/`.fdignore`、settings `!`/`+`/`-` 过滤及重名/格式诊断）、`<available_skills>` XML 提示渲染、`/skill:name` 按需读取展开与 bash 风格 `/template` 参数替换展开、`SYSTEM.md`/`APPEND_SYSTEM.md` 解析并生成不可变运行快照。`jvmMain` 提供严格工作区边界校验（拦截项目设置/上下文/Skill/Prompt/系统提示越界符号链接与 NTFS 联接、`.git` 停止边界与 TOCTOU 复检、非法 UTF-8 警告）、文件锁原子写入的 `JvmProjectTrustStore` 与嵌套 git worktree 遮蔽。 [资源发现与信任](docs/specs/kmp-pi/04-resources-sdk-extensions.md#资源发现)
 - JVM 字节码目标由 `gradle/libs.versions.toml` 统一为 Java 11。Kotlin 与 Gradle Kotlin DSL 格式由 [.editorconfig](.editorconfig) 记录。
 - 面向 Codex CLI 与 Antigravity CLI 的多轮自循环/自驱动开发脚本位于 `scripts/auto-loop/`，运行状态与日志隔离在 `.auto-loop/`（已忽略提交）。 [自主迭代脚本](docs/agents/auto-loop.md)
 
