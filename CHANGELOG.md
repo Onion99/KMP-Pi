@@ -1,5 +1,14 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-11] - 第 037 轮 · 阶段 4 首切片 :pi-resources 与双向审查
+
+- [新增] 在 `settings.gradle.kts` 新建并注册 `:pi-resources` 模块（`pi-resources/build.gradle.kts`，Kotlin Multiplatform JVM 目标，依赖 `:pi-ai` 并保持 Java 11 字节码与既有版本目录）。
+- [新增] `:pi-resources` 的 `commonMain` 交付 `Diagnostics.kt`、`Settings.kt`、`SettingsLoader.kt`、`ProjectTrust.kt`、`ContextFiles.kt` 与 `ResourceLoader.kt`：实现 `DEFAULT -> USER -> 受信任 PROJECT -> EXPLICIT` 四层设置合并、每项 `SettingKey` 来源追踪（`SettingProvenance`）及 scoped 资源条目、严格 JSON 字面量校验与旧格式迁移、`defaultTools` 修饰符与 `resolveAuthorizedTools` 宿主权限边界、用户独占 `defaultProjectTrust`/`httpProxy` 隔离、项目信任策略解析与 `InMemoryProjectTrustStore`、五级优先级（`AGENTS.override.md > AGENTS.md > AGENTS.MD > CLAUDE.md > CLAUDE.MD`）上下文指令发现与 `<project_instructions>` 渲染，以及运行期固定的不可变 `ResourceSnapshot`。
+- [新增] `:pi-resources` 的 `jvmMain` 交付 `JvmResourcePaths.kt`、`JvmProjectTrustStore.kt`、`JvmResourceFileSystem.kt` 与 `JvmResourceLoader.kt`：实现规范工作区与 `cwd` 边界校验（拦截越界符号链接与 Windows NTFS 联接）、严格 UTF-8 解码与 BOM 剥离、文件锁保护的 `<agentDir>/trust.json` 原子持久化与祖先路径继承（支持 Windows 大小写键去重及 `~/.agents/skills` 排除）、只读不脏盘保证以及嵌套 git linked worktree 主仓同名指令遮蔽。
+- [修复] 双向审查修复 `JvmResourceFileSystem` 中 `Stream.toList()`（JDK 16+）改用 `Collectors.toList()` 以确保 Java 11 兼容、规避 `MutableList += Path` 的 `Iterable<Path>` 重载歧义、补充每目录候选文件列表缓存，并修复 `ResourceLoader.reload(reloadOptions)` 在重载取消时提前覆盖待生效 `options` 的状态泄漏。
+- [新增] 新增 17 项自包含回归测试（`SettingsMergeTest`、`ResourceLoaderCommonTest`、`JvmProjectTrustStoreTest`、`JvmResourceLoaderTest`），覆盖四层设置与每项来源、非信任与越界阻断、损坏 `trust.json` 失败关闭、撤销重载原子性、多级目录指令与 git worktree 遮蔽；JDK 21 完整离线干净构建与 JBR 11 强制重跑全仓 8 个模块均通过 354 项测试（859 个类均为 Java 11 字节码）。
+- [文档] 同步 `AGENTS.MD`（1.2.41）、`README.md`、`docs/code-style-guide.md`、`docs/designs/kmp-pi-architecture.md`、`docs/specs/kmp-pi/README.md`、`docs/specs/kmp-pi/04-resources-sdk-extensions.md` 与 `docs/specs/kmp-pi/06-compatibility-release.md`。 [本轮验收](docs/specs/kmp-pi/04-resources-sdk-extensions.md#2026-12-11-第-037-轮资源发现首切片验收与双向审查)
+
 ## [2026-12-11] - 第 036 轮 · 全仓双向审查与架构/规格文档同步
 
 - [修复] `:pi-runtime` 的 `AgentSession.agentState()` 在超限恢复重试阶段除保留同一 `runId` 外同步累加 `attempt1Turns` 至 `activeRun.turn`，避免 `agentState()` 与 RPC `get_state` 在续跑阶段 `turn` 回退，并防卫 `activeSessionRun` 尚未完成 `launch` 时并发读取 `0L`；为无锁跨线程读取的 `activeSessionRun`、`lastSettled`、`attempt1Turns` 与 `recoveryCompaction` 补齐 `@Volatile`。

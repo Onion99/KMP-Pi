@@ -1,6 +1,6 @@
 # Kotlin Multiplatform Pi Agent 架构蓝图
 
-> 2026-12-11。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI print、JSONL 已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、分支投影、上下文编辑、Pi JSONL v3 文本与摘要导入、显式及提示前自动压缩、单次上下文超限恢复与重试、空闲模型与分支切换、运行终止记录与恢复诊断和会话收尾，以及 RPC 提示、队列、压缩、新建与切换会话、模型目录与切换、取消和状态查询。第 034–036 轮完成超限恢复切片及全仓双向审查同步，JDK 21 完整离线干净构建与 JBR 11 强制重跑七个模块均通过 337 项测试。阶段 4–6 为后续设计。 [本轮审查](../specs/kmp-pi/03-sessions-context-rpc.md#2026-12-11-第-036-轮全仓双向审查与同步)
+> 2026-12-11。阶段 0–1 已完成。阶段 2 的 HTTP provider、工作区工具和 JVM CLI print、JSONL 已通过本地验收，待真实端点 smoke test。阶段 3 已交付会话日志、分支投影、上下文编辑、Pi JSONL v3 文本与摘要导入、显式及提示前自动压缩、单次上下文超限恢复与重试、空闲模型与分支切换、运行终止记录与恢复诊断和会话收尾，以及 RPC 提示、队列、压缩、新建与切换会话、模型目录与切换、取消和状态查询。第 037 轮开启阶段 4 首个垂直切片，新建并注册 `:pi-resources` 模块（设置合并优先级与每项来源追踪、项目信任边界与 `trust.json` 持久化、工作区指令发现与不可变运行快照）；JDK 21 完整离线干净构建与 JBR 11 强制重跑八个模块均通过 354 项测试。阶段 4 其余切片与阶段 5–6 为后续设计。 [阶段 4 首切片验收](../specs/kmp-pi/04-resources-sdk-extensions.md#2026-12-11-第-037-轮资源发现首切片验收与双向审查)
 
 KMP Pi Agent 首先交付可在本地项目中运行的 JVM CLI。它流式请求模型，执行获准的工具，并把结果交回模型。随后加入历史会话恢复，并将 Kotlin 公共模块接入 SDK、Compose Desktop、Android 和 iOS。
 
@@ -32,6 +32,7 @@ flowchart TD
     Runtime --> Core
     Runtime --> Session
     Runtime --> Resources["pi-resources · 设置 / 上下文 / Skill"]
+    Resources --> AI
     Session --> AI
     Tools --> Core
     Core --> AI["pi-ai · 统一消息 / ModelProvider"]
@@ -40,7 +41,7 @@ flowchart TD
 
 图中箭头指向目标结构的编译依赖。当前 CLI 装配 HTTP provider 和 `JvmWorkspace`，用 `AgentRunner` 执行内存运行，或用 `JvmSessionStorage`、`SessionLog` 和 `AgentSession` 执行持久运行。
 
-`settings.gradle.kts` 当前注册以下七个模块。六个库模块配置 Kotlin JVM 目标，公共实现放在 `commonMain`，平台文件访问放在 `jvmMain`。JVM 应用 `:pi-cli` 使用 `src/main`。库和应用共用版本目录中的 Java 11 字节码目标。版本目录固定 Kotlin 2.4.0、协程 1.10.2、序列化 1.8.1 和 Ktor 3.2.3，Wrapper 使用 Gradle 8.11.1。
+`settings.gradle.kts` 当前注册以下八个模块。七个库模块配置 Kotlin JVM 目标，公共实现放在 `commonMain`，平台文件访问放在 `jvmMain`。JVM 应用 `:pi-cli` 使用 `src/main`。库和应用共用版本目录中的 Java 11 字节码目标。版本目录固定 Kotlin 2.4.0、协程 1.10.2、序列化 1.8.1 和 Ktor 3.2.3，Wrapper 使用 Gradle 8.11.1。
 
 | 已注册模块 | 主要生产依赖 | JVM 测试装配 |
 | --- | --- | --- |
@@ -51,6 +52,7 @@ flowchart TD
 | `:pi-cli` | `:pi-agent-core`、`:pi-provider-http`、`:pi-runtime`、`:pi-session`、`:pi-tools`、协程 Core、序列化 JSON、Ktor CIO、运行时 SLF4J NOP | `test` 用发行包子进程与本地 SSE 端点验证 print、JSONL、工具授权及回灌、工具耗时、慢管道、取消、退出码和跨进程恢复。导入回归覆盖 Pi 文件迁移、工具结果回放和恢复诊断。RPC 回归覆盖命令关联、队列交付、显式压缩与预算内跳过、新建会话与历史隔离、切换到已有会话的活跃分支及恢复诊断、写入边界、EOF 和断管 |
 | `:pi-session` | `:pi-ai` | `commonTest` 注入存储验证序号、分支、工具结果关联、预算与完整 turn 切点，以及摘要提交、重复压缩和坏记录恢复。`jvmTest` 用临时文件验证 UTF-8 JSONL、文件锁、竞争写入、半写结果恢复及 Pi 导入的格式诊断、源文件保护和目标竞争 |
 | `:pi-runtime` | `:pi-agent-core`、`:pi-session` | `commonTest` 覆盖日志提交顺序、恢复投影、挂接及分支选择后的用量、压缩与模型和分支切换的并发及取消、配置发布，以及队列和持久化结束后的会话收尾。`jvmTest` 强制中断脚本化会话进程并验证恢复运行与规划，另验证分支选择在下一次提示前已落盘及重开后新根恢复 |
+| `:pi-resources` | `:pi-ai` | `commonTest` 覆盖四层设置合并优先级、每项 `SettingKey` 来源追踪、用户独占字段与宿主工具权限边界、非交互/持久化/父目录继承项目信任解析、同目录五级指令优先级、不可变运行快照及重载取消保留。`jvmTest` 使用临时工作区与文件锁验证 `trust.json` 原子提交、损坏拒写、Windows 大小写键去重、`~/.agents/skills` 排除、越界符号链接与 NTFS 联接拦截、非法 UTF-8 诊断及嵌套 git worktree 上下文遮蔽 |
 
 | 层 | 责任 |
 | --- | --- |
@@ -103,6 +105,7 @@ flowchart TD
 - 阶段 2 的 `OpenAiChatCompletionsProvider` 依据显式停止原因、工具参数和用量构造最终消息。工具片段按索引合并，空字符串占位保留此前的调用标识。宿主提供的非空白 `apiKey` 用于 Bearer 鉴权。请求历史保留可重放的回复及对应的工具结果，在下一条用户或 assistant 消息前补齐缺失结果，再发送批次内暂存的 system 消息。可恢复错误仅在可见增量、工具片段和停止原因出现前重试。阶段 5 在桌面及移动宿主中复用该适配器。 [阶段 2 HTTP provider](../specs/kmp-pi/02-provider-tools-cli.md#http-provider)
 - 项目信任、工作区路径和工具权限由宿主赋予。`JvmWorkspace` 默认授权 `read`、`ls`、`find`、`grep`，并在文件操作前校验真实路径。`read` 与 `grep` 使用取消安全的文件流交接。`find` 和 `grep` 逐目录应用 `.gitignore`，确认有额外命中后才报告条数上限。`grep` 验证候选文件的完整 UTF-8 字节流，缩短长行时保全字符边界。项目文档、模型输出和工具结果都作为普通输入处理。 [阶段 2 工作区工具](../specs/kmp-pi/02-provider-tools-cli.md#工具)
 - 获准的写入和编辑按规范路径串行化，在同目录暂存并校验文件版本后原子提交。`edit` 保留替换范围外的原始字节，包括 BOM 和混合行尾。获准的进程使用工作区根作为 `cwd`，筛选继承环境后合并宿主显式提供的值，先启动计时和输出读取，再写入 stdin。进程工具按 UTF-8 字节保留输出尾部，并在启动交接取消、执行取消或超时时回收 shell 及当时可追踪的后代进程。部署环境提供操作系统级隔离。 [阶段 2 工作区工具](../specs/kmp-pi/02-provider-tools-cli.md#工具)
+- 阶段 4 的 `:pi-resources` 按 `DEFAULT -> USER -> 受信任 PROJECT -> EXPLICIT` 合并设置，复用 `:pi-ai` 的严格 JSON 字面量校验并为每项 `SettingKey` 记录 `SettingProvenance`。`defaultProjectTrust` 与 `httpProxy` 仅允许用户或显式配置；`defaultTools`（默认只读 `read`、`ls`、`find`、`grep`）通过 `resolveAuthorizedTools` 受宿主工具授权约束，项目设置与资源不可提权。项目信任按显式覆盖、`trust.json` 最近祖先规则、用户 `defaultProjectTrust` 与交互回调（非交互未决默认拒绝）解析，文件损坏时失败关闭。上下文指令按用户目录与工作区根到 `cwd` 依次发现（每目录优先 `AGENTS.override.md > AGENTS.md > AGENTS.MD > CLAUDE.md > CLAUDE.MD`，忽略同名子目录、跳过嵌套 git worktree 遮蔽文件，并以真实路径校验拦截逃逸出工作区根的文件与 `cwd`），由 `ResourceLoader` 发布不可变 `ResourceSnapshot`。 [阶段 4 资源发现](../specs/kmp-pi/04-resources-sdk-extensions.md#资源发现)
 
 ## 平台路线
 

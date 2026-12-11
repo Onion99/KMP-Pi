@@ -11,6 +11,7 @@ trigger: always_on
 - 在 `commonMain` 定义模型契约、Agent 循环、会话投影和公共生命周期接口。JVM 进程、平台文件与 HTTP 引擎由宿主或平台 source set 提供。
 - 通过构造参数提供 provider、存储、工具及宿主策略。CLI 和后续界面从同一运行时读取状态，界面 ViewModel 负责映射显示状态。
 - JVM CLI 使用 Gradle Application 插件。参数、环境变量、会话路径、进程关闭、JSONL 投影和 UTF-8 标准流处理位于 `pi-cli/src/main`。内存运行使用 `:pi-agent-core`，持久会话使用 `:pi-runtime` 与 `:pi-session`，端点协议共用 `:pi-provider-http`。
+- `:pi-resources` 在 `commonMain` 定义设置合并、每项来源追踪、项目信任策略、上下文指令发现与不可变 `ResourceSnapshot`，`jvmMain` 负责基于真实路径的工作区边界校验、严格 UTF-8 读取与文件锁保护的 `trust.json` 持久化。
 - 复用 Gradle 版本目录中的 Kotlin、协程、序列化和测试依赖。JVM 库和 CLI 从同一版本目录读取字节码目标，目前为 Java 11。新增模块、依赖和入口随对应阶段引入。 [架构蓝图](designs/kmp-pi-architecture.md)
 
 ## 状态与数据
@@ -43,6 +44,7 @@ trigger: always_on
 - RPC 模型目录仅由宿主启动参数指定的 UTF-8 JSON 文件提供，各项显式设置输出上限和可选窗口，不允许目录或命令更改端点与凭据。模型配置在空闲且此前收尾输出结束后按命令顺序发布；持久模式先同步日志，内存模式保留同一内核和运行 ID。模型目录读取失败不得创建日志。新建和切换会话使用当前选择及预算，重启不从日志推断配置。 [RPC 模型切换](specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)
 - RPC `get_entries` 从单个已提交快照返回追加顺序的原始 KMP 条目及 leaf，游标不按活跃父链过滤。持久会话的 `set_leaf` 复用运行时提交与投影刷新；显式 null 与缺省字段分别处理。回执后再交付完整分支的恢复诊断，后续命令与 EOF 按输入顺序等待；选择保留宿主配置且不执行历史工具。 [RPC 条目与分支选择](specs/kmp-pi/03-sessions-context-rpc.md#rpc-条目与分支选择)
 - HTTP provider 将响应和传输异常映射为脱敏的 `ModelFailure`。凭据与超时由宿主配置，取消沿收集协程传播。
+- `:pi-resources` 按 `DEFAULT -> USER -> 受信任 PROJECT -> EXPLICIT` 合并设置并记录所有参与层；`defaultProjectTrust` 与 `httpProxy` 仅允许用户或显式配置，项目配置与上下文指令不可越界读取或提升宿主工具授权。信任文件损坏时以失败关闭（`CORRUPT_STORE`）拒绝装载项目配置，重载取消保持原快照和配置不变。 [阶段 4 资源发现](specs/kmp-pi/04-resources-sdk-extensions.md#资源发现)
 - 大集合处理保持线性，避免循环内重复解析或格式化。
 
 ## 验证与记录
