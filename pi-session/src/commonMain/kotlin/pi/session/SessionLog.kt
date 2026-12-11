@@ -56,9 +56,20 @@ class SessionLog private constructor(
         budget: ContextBudget,
         tools: List<ToolDefinition> = emptyList(),
         usageAfter: SessionPosition? = null,
+    ): ContextPlan = planContext(budget, tools, usageAfter, requireOverLimit = true)
+
+    /**
+     * Evaluates the model history and selects a cut even within [budget] when [requireOverLimit] is false,
+     * for provider-reported overflow recovery.
+     */
+    suspend fun planContext(
+        budget: ContextBudget,
+        tools: List<ToolDefinition> = emptyList(),
+        usageAfter: SessionPosition? = null,
+        requireOverLimit: Boolean,
     ): ContextPlan {
         val (position, branch) = mutex.withLock { state.position to state.activeBranch() }
-        return ContextCompactor.plan(position, branch, budget, tools, usageAfter)
+        return ContextCompactor.plan(position, branch, budget, tools, usageAfter, requireOverLimit)
     }
 
     /** Appends a transcript message. Use [appendToolIntent] and [appendToolResult] for new tool batches. */

@@ -46,6 +46,7 @@ import pi.session.SessionRecord
 internal data class RpcModelConfiguration(
     val provider: OpenAiChatCompletionsProvider,
     val compactionBudget: ContextBudget?,
+    val overflowRecovery: Boolean = false,
 ) {
     val model get() = provider.model
 
@@ -68,12 +69,13 @@ internal suspend fun runRpc(
     stdin: InputStream,
     models: List<RpcModelConfiguration> = listOf(RpcModelConfiguration(provider, compactionBudget)),
 ): CliResult = coroutineScope {
+    require(models.isNotEmpty()) { "RPC mode requires at least one model configuration." }
     val records = output.startRpc()
     try {
         launch { output.await() }
         val frames = readRpcInput(stdin)
         try {
-            val agent = RpcAgent(this, session, persistent, RpcModelConfiguration(provider, compactionBudget), tools, models)
+            val agent = RpcAgent(this, session, persistent, models.first(), tools, models)
             val connection = RpcConnection(this, agent, records::send)
             session.recovery?.let { records.send(it.toJson()) }
             for (frame in frames) connection.handle(frame)
@@ -125,7 +127,9 @@ private class RpcConnection(
                     request.success()
                 }
                 "get_state" -> {
-                    val compacting = compaction?.isBusy == true || (agent.hasCompactionBudget && prompt?.isAdmitting == true)
+                    val compacting = compaction?.isBusy == true ||
+                        (agent.hasCompactionBudget && prompt?.isAdmitting == true) ||
+                        agent.isCompacting
                     request.success(agent.state(compacting))
                 }
                 else -> request.failure("Unknown command: $name")
@@ -336,6 +340,7 @@ private class RpcPrompt(
                 outcome.run.events.collect { event ->
                     when (event) {
                         is SessionEvent.Agent -> projection.emit(event.event)
+                        is SessionEvent.Compaction -> event.toJson()?.let { send(it) }
                         is SessionSettled -> {
                             val error = if (agent.persistenceFailed) REOPEN_SESSION else event.result.jsonDiagnostic()
                             terminal = true
@@ -463,7 +468,10 @@ private class RpcAgent(
         tools,
     ) else null
     private val compactionBudget get() = configuration.value.compactionBudget
+    private val overflowRecovery get() = configuration.value.overflowRecovery
     val hasCompactionBudget: Boolean get() = persistent != null && compactionBudget != null
+    val hasOverflowRecovery: Boolean get() = persistent != null && overflowRecovery
+    val isCompacting: Boolean get() = persistent?.isCompacting == true
     val persistenceFailed: Boolean get() = persistent?.persistenceFailure != null
     val isPersistent: Boolean get() = persistent != null
     val recovery: SessionRecovery? get() = session.recovery
@@ -473,7 +481,13 @@ private class RpcAgent(
     suspend fun switchSession(path: String): RpcAgent = attach(resumeCliSession(session.cwd, path, "sessionPath"))
 
     suspend fun setModel(selected: RpcModelConfiguration) = withContext(NonCancellable) {
-        persistent?.setModel(selected.model.id, selected.provider, selected.compactionBudget)
+        persistent?.setModel(
+            selected.model.id,
+            selected.provider,
+            selected.compactionBudget,
+            selected.overflowRecovery && selected.compactionBudget != null,
+            selected.compactionBudget?.let { selected.model.maxOutputTokens },
+        )
         configuration.value = selected
     }
 
@@ -493,7 +507,7 @@ private class RpcAgent(
 
     private suspend fun attach(next: CliSession): RpcAgent {
         val selected = configuration.value
-        val runtime = next.attach(scope, selected.provider, tools, selected.compactionBudget)
+        val runtime = next.attach(scope, selected.provider, tools, selected.compactionBudget, selected.overflowRecovery)
         return RpcAgent(scope, next, runtime, selected, tools, models)
     }
 
@@ -530,6 +544,9 @@ private class RpcAgent(
     suspend fun state(compacting: Boolean): JsonObject {
         val state = persistent?.agentState() ?: checkNotNull(memory).snapshot()
         val run = state.activeRun
+        val pendingCount = run?.pendingInputs?.let { it.steering.size + it.followUp.size }
+            ?: persistent?.pendingInputCount()
+            ?: 0
         return buildJsonObject {
             put("sessionId", session.id)
             session.file?.let { put("sessionFile", it.toString()) }
@@ -537,8 +554,9 @@ private class RpcAgent(
             put("isStreaming", run != null)
             put("isCompacting", compacting && run == null)
             put("autoCompactionEnabled", hasCompactionBudget)
+            put("overflowRecoveryEnabled", hasOverflowRecovery)
             put("messageCount", state.messages.size)
-            put("pendingMessageCount", run?.pendingInputs?.let { it.steering.size + it.followUp.size } ?: 0)
+            put("pendingMessageCount", pendingCount)
             run?.let {
                 put("runId", it.runId)
                 put("turn", it.turn)

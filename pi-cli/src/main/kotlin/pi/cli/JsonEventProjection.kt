@@ -26,7 +26,15 @@ internal class JsonEventProjection(private val model: ModelId, private val write
 
     suspend fun emit(event: AgentEvent) {
         when (event) {
-            is AgentEvent.RunStarted -> write(jsonRecord("agent_start"))
+            is AgentEvent.RunStarted -> {
+                messages.clear()
+                toolResults.clear()
+                openBlocks.clear()
+                activeTool = null
+                messageStart = null
+                lastAssistant = null
+                write(jsonRecord("agent_start"))
+            }
             is AgentEvent.TurnStarted -> write(jsonRecord("turn_start"))
             is AgentEvent.MessageStarted -> {
                 messageTimestamp = event.metadata.timestampMillis
@@ -76,10 +84,13 @@ internal class JsonEventProjection(private val model: ModelId, private val write
                 })
                 toolResults.clear()
             }
-            is AgentEvent.RunEnded -> write(jsonRecord("agent_end") {
-                put("messages", JsonArray(messages.toList()))
-                put("willRetry", false)
-            })
+            is AgentEvent.RunEnded -> {
+                write(jsonRecord("agent_end") {
+                    put("messages", JsonArray(messages.toList()))
+                    put("willRetry", false)
+                })
+                messages.clear()
+            }
         }
     }
 

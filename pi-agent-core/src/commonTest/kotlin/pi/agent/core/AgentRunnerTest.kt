@@ -277,4 +277,46 @@ class AgentRunnerTest {
         val tool = echoTool { value, _ -> textResult(value) }
         assertFailsWith<IllegalArgumentException> { ToolRegistry(listOf(tool, tool)) }
     }
+
+    @Test
+    fun continuesIdleTranscriptWithoutDuplicatingUserPromptAndCarriesPendingInputs() = runTest {
+        val provider = ScriptedProvider { index ->
+            when (index) {
+                0 -> flowOf(ModelEvent.Finished(Message.Assistant(emptyList(), StopReason.Error(ModelFailure.Provider("overflow", "context_length_exceeded")))))
+                1 -> finalAnswer("retried reply")
+                else -> finalAnswer("follow-up reply")
+            }
+        }
+        val runner = AgentRunner(this, provider, testModel)
+        assertFailsWith<IllegalStateException> { runner.continueRun() }
+        runner.replaceIdleMessages(listOf(Message.System("keep")))
+        assertFailsWith<IllegalStateException> { runner.continueRun() }
+
+        val first = runner.prompt("start").accepted().awaitResult()
+        assertIs<RunStopReason.ModelError>(first.reason)
+        assertFailsWith<IllegalStateException> { runner.continueRun() }
+
+        runner.replaceIdleMessages(listOf(Message.User("start")))
+        val pending = PendingInputs(
+            steering = listOf(Message.User("steer")),
+            followUp = listOf(Message.User("follow-up")),
+        )
+        val continued = runner.continueRunWithOrderedEvents(pendingEventLimit = 16, pendingInputs = pending).accepted()
+        assertEquals(first.runId + 1, continued.id)
+        val events = continued.events.toList()
+        val result = continued.awaitResult()
+        assertEquals(RunStopReason.Completed, result.reason)
+        assertEquals(2, result.turns)
+        assertEquals(listOf(Message.User("start"), Message.User("steer")), provider.requests[1].messages)
+        assertEquals(
+            listOf(
+                Message.User("start"),
+                Message.User("steer"),
+                answer("retried reply").message,
+                Message.User("follow-up"),
+            ),
+            provider.requests[2].messages,
+        )
+        assertEquals(result, assertIs<AgentEvent.RunEnded>(events.last()).result)
+    }
 }

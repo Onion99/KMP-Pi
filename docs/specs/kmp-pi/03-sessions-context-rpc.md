@@ -123,10 +123,10 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 ### 运行时模型切换
 
-`AgentSession.setModel(model: ModelId, provider: ModelProvider, automaticCompactionBudget: ContextBudget? = null): SessionPosition` 仅在会话空闲时接受选择。宿主负责构造已有授权和凭据的 provider，并提供新模型的实际预算。挂接和切换均要求模型的 provider 与 ID 非空白且为有效 Unicode，非法字段以 `IllegalArgumentException` 拒绝，不写入日志或设置持久化故障。该切片不执行模型发现、鉴权探测、全局默认值保存或 provider 资源关闭。
+`AgentSession.setModel(model: ModelId, provider: ModelProvider, automaticCompactionBudget: ContextBudget? = null, overflowRecovery: Boolean = false, maxOutputTokens: Int? = automaticCompactionBudget?.reservedOutputTokens?.takeIf { it > 0 }): SessionPosition` 仅在会话空闲时接受选择。宿主负责构造已有授权和凭据的 provider，并提供新模型的实际预算、是否启用单次超限恢复及其输出上限。挂接和切换均要求模型的 provider 与 ID 非空白且为有效 Unicode，且仅允许在提供 `automaticCompactionBudget` 时启用 `overflowRecovery`（若提供 `maxOutputTokens` 须位于 `1..budget.contextWindow`）；非法字段或不一致策略以 `IllegalArgumentException` 拒绝，不写入日志或设置持久化故障。该切片不执行模型发现、鉴权探测、全局默认值保存或 provider 资源关闭。
 
-- 先以当前日志位置同步追加 `model_change`，再以一个不可变配置发布 provider、模型和预算，并返回已提交位置。`AgentSession.model` 和 `automaticCompactionBudget` 提供当前只读值；写入完成前仍可读到原值。重复选择同一 ID 仍写入记录，使此前用量失效，也允许宿主替换相同 ID 所用的 provider。省略或传 null 预算会关闭自动压缩，避免沿用旧模型的窗口；显式 `compact(budget)` 仍可使用调用方预算。
-- 活动模型请求、工具执行、队列推进及取消或正常收尾的日志写入期间，`setModel` 以 `IllegalStateException` 拒绝。显式摘要、提示前自动摘要和另一项模型或分支切换期间同样拒绝，原配置、队列和日志不变。切换提交期间，三种提示入口、分支选择和上下文规划以 `IllegalStateException` 拒绝，`compact` 返回 `CompactionResult.Busy`；读取模型属性和内核状态不等待文件同步。切换不生成运行或会话收尾事件，不重置消息、最近运行或运行 ID 序列。
+- 先以当前日志位置同步追加 `model_change`，再以一个不可变配置发布 provider、模型、预算、超限恢复开关与输出上限，并返回已提交位置。`AgentSession.model`、`automaticCompactionBudget` 和 `overflowRecoveryEnabled` 提供当前只读值；写入完成前仍可读到原值。重复选择同一 ID 仍写入记录，使此前用量失效，也允许宿主替换相同 ID 所用的 provider。省略或传 null 预算会关闭自动压缩，并须保持 `overflowRecovery = false`，避免沿用旧模型的窗口；显式 `compact(budget)` 仍可使用调用方预算。
+- 活动模型请求、工具执行、恢复压缩阶段、队列推进及取消或正常收尾的日志写入期间，`setModel` 以 `IllegalStateException` 拒绝。显式摘要、提示前自动摘要和另一项模型或分支切换期间同样拒绝，原配置、队列和日志不变。切换提交期间，三种提示入口、分支选择和上下文规划以 `IllegalStateException` 拒绝，`compact` 返回 `CompactionResult.Busy`；读取模型属性和内核状态不等待文件同步。切换不生成运行或会话收尾事件，不重置消息、最近运行或运行 ID 序列。
 - 普通请求由运行时的 provider 边界从同一配置快照选择实际 provider 和 `ModelRequest.model`，继续使用当前分支投影及同一授权工具。默认显式摘要在接纳锁内捕获 provider 和模型；`compact` 的两个可选覆盖参数现在接受 null，表示采用该快照。自动摘要与其后的提示共用已选配置及新预算。独立摘要模型不写入模型选择记录。
 - 提交前检查调用方和挂接作用域取消，不写入记录；进入写入区后，即使调用方或挂接作用域取消，仍完成同步及配置发布。调用方取消仍沿原协程传播，宿主重新读取属性和日志即可确认已提交结果。挂接作用域关闭后不接纳新请求。模型选择不改变原 provider 的资源归属，宿主在请求收尾后管理其生命周期。
 - 冲突、I/O 或结果未知的写入以 `SessionLogException` 报告，运行时保留旧请求配置，并将 `persistenceFailure` 用于拒绝之后的提示、压缩和模型切换。重新打开日志后以完整记录确认结果；记录已落盘但存储仍返回错误时，也必须重新挂接。模型选择使旧用量回退估算，新配置产生的回复用量可重新使用。
@@ -181,16 +181,17 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 `AgentSession.promptWithSessionEvents(message, pendingEventLimit)` 返回 `SessionPromptResult`。`Accepted` 提供 `SessionRun`，`Busy` 携带当前内核运行 ID，`ScopeClosed` 表示挂接作用域已关闭。`SessionRun.id` 用于队列操作与 `abortAndJoin`。省略 `pendingEventLimit` 时沿用内核的有界回放，传入正整数时在同一流启用单一订阅者的连续交付和背压。
 
-- 每个接纳的提示在 `SessionRun.events` 中依次交付 `SessionEvent.Agent` 包装的内核事件，最后在 `RunEnded` 之后交付一次 `SessionSettled`。此时终止元数据已同步或持久化故障已发布，已冻结终态不因提交期间取消而改变。提示前压缩以及该运行的模型、工具、队列推进和日志收尾均已结束。`SessionSettled.result` 携带 `RunResult`，包括终止时仍待处理的队列输入，`aborted` 表示内核运行以 `Cancelled` 收尾。
-- `SessionRun.awaitSettled()` 等待同一终态。有序模式的宿主须及时收集事件，以便推进受背压的运行。提示接纳之前的取消与存储故障直接交给提交方处理，只有已接纳的运行产生 `SessionSettled`。
+- 每个接纳的提示在 `SessionRun.events` 中依次交付 `SessionEvent.Agent` 包装的内核事件；若启用超限恢复并进入恢复摘要，还在首次与重试之间交付一次 `SessionEvent.Compaction(result, willRetry)`（`SessionRun.recoveryCompaction` 保存同一结果）；最后在终态 `RunEnded` 之后交付唯一一次 `SessionSettled`。此时终止元数据已同步或持久化故障已发布，已冻结终态不因提交期间取消而改变。提示前压缩、恢复压缩以及该运行的模型、工具、队列推进和日志收尾均已结束。`SessionSettled.result` 携带合并后的 `RunResult`，包括终止时仍待处理的队列输入，`aborted` 表示运行以 `Cancelled` 收尾。
+- `SessionRun.awaitSettled()` 等待同一终态。有序模式的宿主须及时收集事件，以便推进受背压的运行，收集者提前退出或挂接作用域取消会解除内部背压阻塞并触发 `abortAndJoin`。提示接纳之前的取消与存储故障直接交给提交方处理，只有已接纳的运行产生 `SessionSettled`。
+- `AgentSession.isCompacting` 在提示前压缩、显式压缩及恢复压缩阶段为 `true`；`AgentSession.pendingInputCount()` 统一统计活动运行或恢复压缩阶段队列中的待处理输入条数。
 
 ## JVM CLI 持久会话
 
 - `--new-session <文件>` 在现有目录创建新日志，文件已存在时拒绝覆盖。`--session <文件>` 恢复同一工作区的现有常规文件。路径为绝对路径或相对于规范的 `--cwd`，恢复时校验最终路径分量。两个参数互斥，均省略时在内存中运行。持久文件使用 KMP schema 1。Pi v3 文件可先转换为同一格式。 [Pi JSONL v3 导入](#pi-jsonl-v3-导入)
 - CLI 以规范的工作区路径字符串作为 `workspaceId`。每次调用显式提供 endpoint、model 和工具授权，恢复活跃分支上最近一次压缩的摘要及保留的消息与工具结果。模型历史中的未确认调用以 `OUTCOME_UNKNOWN` 闭合，诊断覆盖完整活跃分支。只有模型在本次运行请求的新调用会进入工具执行。 [工作区授权](02-provider-tools-cli.md#cli)
-- `--context-window <数量>` 搭配 `--new-session` 或 `--session` 启用提示前自动压缩和 RPC 显式压缩。窗口必须大于 `--max-output-tokens`，后者用于输出预留，近期对话预算为 20,000 tokens，受实际输入额度和完整 turn 边界约束。省略窗口时可继续使用保存的摘要。 [提示前自动压缩](#提示前自动压缩) · [RPC 显式压缩](#rpc-显式压缩)
-- print 在 stderr 报告截尾字节数和结果未知的调用数量。JSONL 的首条 `session` 记录使用日志的 ID、创建时间与规范工作区路径。若有半写尾行、未确认调用或运行诊断，紧随其后的 `session_recovery` 携带 `discardedTailBytes`、`unconfirmedToolCalls` 和 `runs`。每个调用包含 `assistantEntryId`、`toolCallId`、`toolName` 与 `outcome`，其中 `outcome` 为 `OUTCOME_UNKNOWN`。当只有截尾时，调用数组为空。`runs` 为完整活跃分支的运行诊断数组，每项含 `startEntryId`、局部 `runId`、可 null 的 `endEntryId`、大写 `outcome`（六种已知原因或 `OUTCOME_UNKNOWN`），以及可 null 的 `termination`。`termination` 沿用原始 `RunEndMetadata` JSON，其中原因值为小写，缺省列表和可空字段按 schema 编码省略，队列文本为 user 消息对象；无运行诊断时数组为空。print 以 stderr 报告每项原因与已记录队列数量。恢复记录属于 KMP 扩展。实时工具事件与 `agent_end.messages` 对应本次运行。 [JSONL 事件契约](02-provider-tools-cli.md#jsonl-事件契约)
-- 单次 JSON 模式在提示获接纳后开始写出，按会话头、可选恢复记录、可选 `session_compaction`、本次内核事件的顺序输出。`SessionSettled` 在 CIO 清理后投影为 `agent_settled`。print 通过 stderr 报告摘要失败或摘要模型中止。RPC 在启动后或切换成功回执后输出可选恢复记录，每个已接纳的提示独立交付收尾。 [RPC 子集](#rpc-子集)
+- `--context-window <数量>` 搭配 `--new-session` 或 `--session` 启用提示前自动压缩和 RPC 显式压缩。窗口必须大于 `--max-output-tokens`，后者用于输出预留，近期对话预算为 20,000 tokens，受实际输入额度和完整 turn 边界约束。省略窗口时可继续使用保存的摘要。搭配 `--overflow-recovery` 时显式启用单次上下文超限恢复与重试；RPC 下若启动参数未提供 `--context-window`，只要 `--rpc-models` 目录至少包含一项带窗口的模型也允许启动，并按当前选中模型切换启用状态。 [提示前自动压缩](#提示前自动压缩) · [超限恢复与单次重试](#超限恢复与单次重试) · [RPC 显式压缩](#rpc-显式压缩)
+- print 在 stderr 报告截尾字节数和结果未知的调用数量，以及失败或中止的恢复摘要提示（`Context overflow recovery failed.` / `The summary model aborted context overflow recovery.`）。JSONL 的首条 `session` 记录使用日志的 ID、创建时间与规范工作区路径。若有半写尾行、未确认调用或运行诊断，紧随其后的 `session_recovery` 携带 `discardedTailBytes`、`unconfirmedToolCalls` 和 `runs`。每个调用包含 `assistantEntryId`、`toolCallId`、`toolName` 与 `outcome`，其中 `outcome` 为 `OUTCOME_UNKNOWN`。当只有截尾时，调用数组为空。`runs` 为完整活跃分支的运行诊断数组，每项含 `startEntryId`、局部 `runId`、可 null 的 `endEntryId`、大写 `outcome`（六种已知原因或 `OUTCOME_UNKNOWN`），以及可 null 的 `termination`。`termination` 沿用原始 `RunEndMetadata` JSON，其中原因值为小写，缺省列表和可空字段按 schema 编码省略，队列文本为 user 消息对象；无运行诊断时数组为空。print 以 stderr 报告每项原因与已记录队列数量。恢复记录属于 KMP 扩展。实时工具事件与 `agent_end.messages` 对应各自内核运行。 [JSONL 事件契约](02-provider-tools-cli.md#jsonl-事件契约)
+- 单次 JSON 模式在提示获接纳后开始写出，按会话头、可选恢复记录、可选提示前 `session_compaction`、首次运行的内核事件（以 `agent_end` 结束）、可选恢复 `session_compaction`（带 `reason: "overflow"` 与 `willRetry`）、可选重试运行事件，以及最终 `agent_settled` 的顺序输出。`JsonEventProjection` 在每次运行起止清理当次 `messages` 与 `toolResults`，避免首次失败内容混入重试 `agent_end`。print 通过 stderr 报告摘要失败或摘要模型中止。RPC 在启动后或切换成功回执后输出可选恢复记录，每个已接纳的提示独立交付收尾。 [RPC 子集](#rpc-子集)
 - 参数冲突、指定的文件缺失、目标已存在、工作区不符、已结束的坏记录或未来 schema 返回 `2`，诊断写 stderr。文件锁冲突和存储 I/O 错误返回 `1`。运行中写入失败时，JSONL 完成本次收尾，随后进程以 `1` 退出并提示重新打开日志。自动摘要提交失败时，CLI 在提示接纳前以 `1` 退出，诊断写 stderr。Ctrl+C 沿用 CLI 的协程取消和标准流清理，持久运行同时等待内核的日志提交收尾。 [CLI 退出码](02-provider-tools-cli.md#cli)
 
 ## 上下文构建与压缩
@@ -204,9 +205,9 @@ Schema 1 的 `kind=model_change` 以 `modelChange: ModelId(provider, id)` 保存
 
 ### 上下文预算与完整 turn 切点
 
-`:pi-session` 在 `commonMain` 提供 `ContextBudget(contextWindow, reservedOutputTokens, keepRecentTokens)` 和 `SessionLog.planContext(budget, tools, usageAfter)`。`:pi-runtime` 的 `AgentSession.planContext(budget)` 使用当前注册表中发给模型的工具定义。宿主提供实际模型窗口、输出预留及希望保留的近期对话预算。计划包含同一次捕获的 `SessionPosition`、`ContextEstimate` 和可选的 `CompactionCut`，供后续提交核验活跃位置。
+`:pi-session` 在 `commonMain` 提供 `ContextBudget(contextWindow, reservedOutputTokens, keepRecentTokens)` 和 `SessionLog.planContext(budget, tools, usageAfter, requireOverLimit)`（默认 `requireOverLimit = true`）。`:pi-runtime` 的 `AgentSession.planContext(budget)` 使用当前注册表中发给模型的工具定义且默认要求超限。宿主提供实际模型窗口、输出预留及希望保留的近期对话预算。计划包含同一次捕获的 `SessionPosition`、`ContextEstimate` 和可选的 `CompactionCut`，供后续提交核验活跃位置。
 
-- `inputLimit` 为模型窗口减去输出预留，`contextTokens` 严格大于该值时报告超限。模型窗口为正，输出预留可在 0 至模型窗口之间，`keepRecentTokens` 为非负值。
+- `inputLimit` 为模型窗口减去输出预留，`contextTokens` 严格大于该值时报告超限。模型窗口为正，输出预留可在 0 至模型窗口之间，`keepRecentTokens` 为非负值。显式与提示前压缩在 `requireOverLimit = true` 时仅当 `contextTokens > inputLimit` 且至少有两个完整用户 turn 时生成切点；超限恢复调用传入 `requireOverLimit = false`，只要活跃分支至少有两个完整用户 turn 即选取切点，不依赖本地估算是否已超过 `inputLimit`。
 - 优先采用同一模型、工具及稳定投影前缀下最近一条有效 assistant 回复的用量，包括工具意图中的回复。正数 `totalTokens` 优先，缺省或非正时采用输入、输出及独立记录的缓存读写分量之和。输入和输出均已计量且各分量非负、总和为正时，该分量计数可用。计数不可用时继续向前查找。`providerTokens` 报告涵盖该前缀、工具定义和回复的计数，`contextTokens` 还包括投影尾部的估算。
 - Schema 1 的回复缺少原请求配置的来源记录。`AgentSession` 以挂接或最近一次成功分支选择的日志位置为界采用之后产生的用量。`SessionLog.planContext` 的 `usageAfter` 可由掌握相同配置和稳定投影前缀的宿主提供。压缩、system checkpoint 和上下文编辑改变请求前缀，模型变更记录使此前请求的配置失效；只有同时晚于最近摘要、system 边界、编辑及模型变更的回复用量可用于估算。缺省时按当前配置估算整个模型历史。
 - 保守估算按 ASCII 每三字符向上取整，非 ASCII 按 UTF-8 字节宽度留量，UTF-16 代理对的两个代码单元各自留量。计算消息和工具封装、文本与思考、工具调用 ID、名称、参数和结果正文，以及工具定义的名称、描述和紧凑参数 schema。`toolSchemaTokens` 单独报告当前 schema 的估算，provider 用量已覆盖同一套 schema 时计入一次。工具结果的详情和执行耗时留在日志和事件中。
@@ -230,9 +231,19 @@ Kotlin 宿主调用 `AgentSession.compact(budget, summaryProvider, summaryModel)
 - 自动压缩与其后的提示接纳占用同一个会话。期间其他新提示以 `IllegalStateException` 拒绝，显式压缩返回 `Busy`。当前内核运行结束后，新的提示可再次评估上下文。
 - 提示接纳前，提交方可取消提交协程，宿主可关闭挂接作用域。两者都会丢弃该提示并收尾摘要请求。若已进入摘要提交区，继续完成摘要落盘和投影更新。摘要写入冲突或 I/O 失败通过 `SessionLogException` 拒绝新提示，并要求重新打开日志。提示接纳后用运行 ID 取消并收尾。
 
+### 超限恢复与单次重试
+
+宿主通过 `AgentSession.attach(..., automaticCompactionBudget, overflowRecovery = true, maxOutputTokens)`（或 `setModel` 与 CLI `--overflow-recovery`）显式启用会话级上下文超限恢复与单次重试。标准 `prompt` / `promptWithOrderedEvents` 保持单次内核运行；超限恢复仅在具备 `SessionSettled` 协调边界的 `promptWithSessionEvents` 路径生效，并与 `ActiveSessionRun` 独占同一会话。
+
+1. **触发条件**：未收到取消且首次运行产生持久化助手回复后，仅当停止原因为 `ModelError` 且 `ModelFailure.isContextOverflow()` 为真（含无 code 的 provider 超限报错文言，排除限流与节流报错），或停止原因为 `Length` 且 `Message.Assistant.isRecoverableLength(budget.contextWindow, maxOutputTokens)` 为真（零输出时 prompt 计数达到窗口的 99%，或截断输出量严格小于已配置的正整数 `maxOutputTokens`；达到输出上限的常规截断不触发）时，允许进入恢复。
+2. **延迟 `run_end` 与队列延续**：首次运行命中恢复条件时，`AgentRunJournal.finished` 冻结并暂存该次失败回复条目 ID 与首次收集到的待处理 `steering`/`followUp` 队列，暂不写入 `run_end`，随后立即进入 `RECOVERY_COMPACTION` 阶段（`isCompacting = true`、`agentState().activeRun == null`）。在此阶段内，客户端针对原 `runId` 发出的 `steer` / `follow_up` / `prompt.streamingBehavior` 仍被接纳并保留在恢复队列，`pendingInputCount()` 同步计入两条队列总数；开启的新运行 `new_session` / `switch_session` / `set_model` / `set_leaf` / `compact` 均按忙碌拒绝。
+3. **不重放已执行工具的规划、省略与摘要提交**：运行时以 `requireOverLimit = false` 规划上下文。若当前分支只有一个完整用户 turn（`cut == null`），无法安全分割单 turn，运行时不写入 `context_edit`，发布 `SessionEvent.Compaction(Skipped, willRetry = false)`，冻结所有待处理队列并同步写入首次运行原因的 `run_end`，随后交付 `SessionSettled` 结束本次提示。若存在可分割的早期 turn，先同步追加 `context_edit(..., targetId = failedAssistantEntryId, replacement = null)` 只省略该次失败回复（保留同一提示此前已落盘并完成的 `tool_intent` 与 `tool_result`），刷新内核历史，再以 `requireOverLimit = false` 重新规划并发起无工具摘要请求与同步写入 `compaction`。
+4. **单次重试与收尾归属**：每个被接纳的 `SessionRun` 最多重试一次。若摘要提交成功且未取消，将冻结后的恢复队列通过 `AgentRunner.continueRun` / `continueRunWithOrderedEvents` 带入第二次运行（不重复追加首条用户提示，保持同一 `runId`、`runStartId` 与累计 `turns`），发送 `SessionEvent.Compaction(Applied, willRetry = true)` 后继续交付第二次 `AgentEvent` 直到由其写入唯一 `run_end` 与 `SessionSettled`。若摘要生成失败（`Failed`）或被取消/中止（`Aborted`），保留已落盘的 `context_edit` 省略记录（不回滚日志），发布 `SessionEvent.Compaction(..., willRetry = false)`，写入最终 `run_end` 交还首次与恢复期间排入的全部待处理队列，并交付 `SessionSettled`。
+5. **取消与写入故障边界**：在摘要进入 `NonCancellable` 写入区之前收到 `abortAndJoin` 或挂接作用域取消，取消摘要并停止收集，发送 `Compaction(Aborted, willRetry = false)`，写入 `run_end(CANCELLED)` 与待处理队列并交付 `SessionSettled(aborted = true)`；若摘要已进入写入区且同步提交成功，即使随即收到取消也不启动第二次运行，以 `Compaction(Applied, willRetry = false)` 与 `run_end(CANCELLED)` 收尾；恢复阶段 `context_edit` 或 `compaction` 持久化失败会设置 `persistenceFailure`，以 `InternalError` 写入收尾并要求宿主重开日志。强制终止进程时，完整 `run_end` 缺失仍由完整父链的 `runDiagnostics` 报告 `OUTCOME_UNKNOWN`。
+
 ### 后续上下文切片
 
-会话级超限恢复与重试将复用 `RunEnded` 和 `SessionSettled` 边界。Kotlin 宿主与持久 RPC 已可在会话内选择历史位置或创建新根；后续补齐面向用户编辑的重新生成和离开分支摘要。RPC 提示已沿用会话的接纳结果与收尾事件。 [运行时分支选择](#运行时分支选择) · [事件契约](02-provider-tools-cli.md#jsonl-事件契约) · [RPC 子集](#rpc-子集)
+会话级超限恢复与单次重试、运行终止记录及运行时分支选择均已接通；后续按需补充面向用户编辑的重新生成、离开分支摘要及模型自动选择恢复。 [运行终止记录](#运行终止记录) · [运行时分支选择](#运行时分支选择) · [超限恢复与单次重试](#超限恢复与单次重试) · [事件契约](02-provider-tools-cli.md#jsonl-事件契约) · [RPC 子集](#rpc-子集)
 
 ## RPC 子集
 
@@ -242,18 +253,18 @@ stdin 每个 UTF-8 LF 记录是一个带 `type` 的命令对象，接受 CRLF。
 
 | 命令 | 当前行为 |
 | --- | --- |
-| `prompt` | 空闲时开启新运行，先回执 `data.disposition: "started"`，再发出可选的 `session_compaction` 和运行事件。运行中可用 `streamingBehavior: "steer"` 或 `"followUp"` 入队，省略时返回忙碌错误。 |
-| `steer` | 在已接纳的活动运行中排入 steering，成功回执 `data.disposition: "queued"`。 |
-| `follow_up` | 在已接纳的活动运行中排入 follow-up，成功回执 `data.disposition: "queued"`。 |
+| `prompt` | 空闲时开启新运行，先回执 `data.disposition: "started"`，再发出可选的 `session_compaction` 和运行事件（包含超限恢复期间的 `session_compaction` 与续跑事件）。运行中（含恢复摘要阶段）可用 `streamingBehavior: "steer"` 或 `"followUp"` 入队，省略时返回忙碌错误。 |
+| `steer` | 在已接纳的活动运行或恢复摘要阶段排入 steering，成功回执 `data.disposition: "queued"`。 |
+| `follow_up` | 在已接纳的活动运行或恢复摘要阶段排入 follow-up，成功回执 `data.disposition: "queued"`。 |
 | `compact` | 空闲且配置上下文窗口的持久会话可显式压缩。命令完成时通过 `data.status` 报告 `applied` 或 `skipped`，失败时返回 `error`。 [RPC 显式压缩](#rpc-显式压缩) |
-| `new_session` | 在空闲连接上创建并启用空会话，成功回执携带 `data.cancelled: false`。持久模式同步创建新日志。 [RPC 新建会话](#rpc-新建会话) |
-| `switch_session` | 在空闲连接上按 `sessionPath` 打开并挂接同一工作区的现有日志，成功回执携带 `data.cancelled: false`。 [RPC 切换会话](#rpc-切换会话) |
-| `set_model` | 空闲时按 `provider` 和 `modelId` 选择启动时已配置的模型，返回模型对象。持久会话先同步模型选择。 [RPC 模型切换](#rpc-模型切换) |
+| `new_session` | 在空闲连接上创建并启用空会话，成功回执携带 `data.cancelled: false`。持久模式同步创建新日志，并继承当前模型的压缩预算与 `--overflow-recovery` 策略。 [RPC 新建会话](#rpc-新建会话) |
+| `switch_session` | 在空闲连接上按 `sessionPath` 打开并挂接同一工作区的现有日志，成功回执携带 `data.cancelled: false`，并继承当前模型的压缩预算与 `--overflow-recovery` 策略。 [RPC 切换会话](#rpc-切换会话) |
+| `set_model` | 空闲时按 `provider` 和 `modelId` 选择启动时已配置的模型，返回模型对象。持久会话先同步模型选择，并按新模型是否配置 `contextWindow` 与 `--overflow-recovery` 同步开关自动压缩和超限恢复。 [RPC 模型切换](#rpc-模型切换) |
 | `get_available_models` | 返回 `data.models`，包含启动模型和 `--rpc-models` 文件中的模型，顺序固定，可在运行或摘要期间查询。 |
 | `get_entries` | 持久会话返回追加顺序的原始 `data.entries` 及同一快照的 `data.leafId`；可选 `since` 仅返回指定条目之后的记录。运行或摘要期间也可查询。 [条目查询](#rpc-条目与分支选择) |
 | `set_leaf` | 空闲持久会话选择 `leafId` 指定的已有节点或显式 null 空分支，同步并刷新投影后返回 `data.leafId` 与 `data.seq`，再交付可选恢复诊断。此命令为 KMP 扩展。 [分支选择](#rpc-条目与分支选择) |
-| `abort` | 取消待接纳的提示、活动运行或显式压缩，并等待清理。待接纳的 `prompt` 先收到取消错误，活动运行先交付 `agent_settled`，显式压缩先收到其命令响应。随后返回 `abort` 成功响应。会话空闲时直接成功。 |
-| `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示提示前检查或显式压缩尚未完成，`autoCompactionEnabled` 表示已设置压缩预算。`messageCount` 和 `pendingMessageCount` 来自内核快照，后者统计当前运行两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
+| `abort` | 取消待接纳的提示、活动运行、超限恢复摘要或显式压缩，并等待清理。待接纳的 `prompt` 先收到取消错误，活动运行或恢复摘要先交付 `session_compaction`（如进入恢复）与 `agent_settled`，显式压缩先收到其命令响应。随后返回 `abort` 成功响应。会话空闲时直接成功。 |
+| `get_state` | 返回 `sessionId`、可选 `sessionFile`，以及 `model` 的 `provider`、`id`、`api`、`maxTokens` 和配置的 `contextWindow`。其中 `isStreaming` 表示内核运行活跃，`isCompacting` 表示提示前检查、恢复压缩或显式压缩尚未完成且当前不在内核流式输出中，`autoCompactionEnabled` 表示已设置压缩预算，`overflowRecoveryEnabled` 表示当前持久化模型同时开启了 `--overflow-recovery` 与压缩窗口。`messageCount` 来自内核快照，`pendingMessageCount` 统计活动运行或恢复压缩阶段两条队列里的待处理输入。活动运行还包含 `runId` 与 `turn`。 |
 
 stdout 以 UTF-8 LF 写出全部协议记录，stderr 写诊断。响应可与运行事件交错，客户端以请求 ID 关联响应。内存运行用内核终态，持久运行用 `SessionSettled` 在 `agent_end` 后发送一次 `agent_settled`。接纳后的模型故障由 assistant 消息报告。内核故障或写入失败在收尾记录中携带 `error`。写入失败后可查询状态。继续使用该日志前须重新打开，可在当前连接上发送 `switch_session`，也可用 `--session` 启动新进程。 [事件契约](02-provider-tools-cli.md#jsonl-事件契约)
 
@@ -261,7 +272,7 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 
 ### RPC 输入队列
 
-`prompt`、`steer` 和 `follow_up` 接受非空白 UTF-8 文本 `message`。携带 `images`、无效的 `streamingBehavior`，或在 `steer` 和 `follow_up` 中使用 `streamingBehavior` 时返回错误。空闲会话中的 `prompt` 可携带任一受支持的 `streamingBehavior`，仍按普通提示启动。直接入队命令在空闲时返回错误。提示接纳前的上下文检查或摘要期间，以及目标运行已经开始收尾时，入队请求返回错误。
+`prompt`、`steer` 和 `follow_up` 接受非空白 UTF-8 文本 `message`。携带 `images`、无效的 `streamingBehavior`，或在 `steer` 和 `follow_up` 中使用 `streamingBehavior` 时返回错误。空闲会话中的 `prompt` 可携带任一受支持的 `streamingBehavior`，仍按普通提示启动。直接入队命令在空闲时返回错误。提示接纳前的上下文检查或提示前摘要期间、显式压缩期间以及目标运行已经开始最终收尾时，入队请求返回错误；在超限恢复的 `RECOVERY_COMPACTION` 阶段，队列仍对原运行 ID 开放接纳，随后顺延进入续跑或于中止/失败时在 `agent_settled.pendingInputs` 中交还。
 
 - `steer` 与带 `streamingBehavior: "steer"` 的 `prompt` 使用同一条队列，在当前 turn 的工具批次完成后进入下一次模型请求。`follow_up` 与带 `streamingBehavior: "followUp"` 的 `prompt` 在工具与 steering 均处理完后进入模型请求。两条队列分别按提交顺序每次取一条，均归属同一运行 ID。
 - `queued` 回执确认内核接纳，消息可在回执被客户端读取前进入 turn。取出的输入通过该运行的用户消息事件交付，并在下一次模型请求前随普通用户消息同步写入持久日志。
@@ -308,7 +319,7 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 - 所有项使用启动时的 `openai` provider、同一 endpoint、`KMP_PI_API_KEY`、HTTP 客户端和工具授权。目录不能声明端点或凭据，RPC 请求也不能覆盖这些设置。窗口与输出上限由宿主给出，不做远程发现或探测。`get_available_models` 返回 `data.models`，每项含 `provider`、`id`、`api: "openai-completions"`、`maxTokens` 及配置时的 `contextWindow`；该对象是 KMP 支持的模型字段子集。端点和凭据不进入响应。
 - 空闲时发送 `{"id":"model-1","type":"set_model","provider":"openai","modelId":"second-model"}`。请求仅接受 `id`、`type`、`provider`、`modelId`，后两项必须为非空白有效 Unicode 字符串并匹配目录。成功回执的 `data` 为选中的模型对象，与 `get_state.model` 和目录项一致。
 - 运行、工具执行、输入队列推进、提示接纳或显式/自动摘要期间返回忙碌错误。空闲后等待此前的收尾输出，再按命令顺序切换。持久模式调用 `AgentSession.setModel`，同步 `model_change` 后一起发布模型、provider 和预算，再交付回执；相同 ID 的选择也追加记录。内存模式更新同一内核 provider 边界使用的配置，不重建内核，保留消息、队列策略和运行 ID 序列。切换不请求模型，不产生运行或会话收尾事件。
-- 后续普通请求、工具回灌、默认显式摘要和提示前摘要均使用当前配置。`get_state` 立即反映模型和压缩开关。内存会话即使选中带窗口的模型也不启用压缩；之后挂接持久日志才应用其预算。`new_session` 和 `switch_session` 继承当前选择与模型目录，不从目标日志的模型元数据切换配置。独立进程启动仍以新的 `--model` 参数为准。
+- 后续普通请求、工具回灌、默认显式摘要、提示前摘要与超限恢复均使用当前配置。`get_state` 立即反映模型、压缩开关和 `overflowRecoveryEnabled`。内存会话即使选中带窗口的模型也不启用压缩和超限恢复；之后挂接持久日志才按 `--context-window` / 模型目录窗口和 `--overflow-recovery` 生效。`new_session` 和 `switch_session` 继承当前选择与模型目录，不从目标日志的模型元数据切换配置。独立进程启动仍以新的 `--model` 参数为准。
 - 已接纳的同步切换按输入顺序完成；排在它后面的 `abort`、状态查询和 EOF 均等待写入、配置发布及回执，不撤销模型选择。进程关闭取消进入写入区的任务时，日志与配置仍同步完成。文件冲突或 I/O 故障返回重新打开错误并保留旧配置，之后拒绝再次切换；可用 `switch_session` 重新挂接后重试，既有写入故障仍计入最终退出码 `1`。
 
 ### RPC 条目与分支选择

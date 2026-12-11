@@ -43,7 +43,15 @@ internal data class CliSession(
         provider: OpenAiChatCompletionsProvider,
         tools: ToolRegistry,
         compactionBudget: ContextBudget?,
-    ): AgentSession? = log?.let { AgentSession.attach(scope, it, provider, provider.model.id, tools, compactionBudget) }
+        overflowRecovery: Boolean = false,
+    ): AgentSession? = log?.let {
+        AgentSession.attach(
+            scope, it, provider, provider.model.id, tools,
+            automaticCompactionBudget = compactionBudget,
+            overflowRecovery = overflowRecovery && compactionBudget != null,
+            maxOutputTokens = compactionBudget?.let { provider.model.maxOutputTokens },
+        )
+    }
 }
 
 internal data class SessionRecovery(

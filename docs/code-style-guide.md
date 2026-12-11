@@ -4,7 +4,7 @@ trigger: always_on
 
 # Kotlin Multiplatform 项目编码规范
 
-当前状态：2026-12-09
+当前状态：2026-12-11
 
 ## 模块与依赖
 
@@ -22,7 +22,7 @@ trigger: always_on
 - 会话日志以预期序号和活跃 leaf 校验变更，文件同步成功后发布状态。公共层负责解析与分支投影，平台存储在同一文件锁内执行追加和截尾。 [阶段 3 会话日志](specs/kmp-pi/03-sessions-context-rpc.md#会话日志)
 - 完整 system 提示用 `system_checkpoint` 保存，公共投影按活跃父链选取最近快照，保留后续普通 system 追加。checkpoint 不结束工具批次，规划时使此前的用量失效。Pi 具名段落补丁在 JVM 导入边界合并，导入不会授予源记录声明的工具权限。 [System checkpoint](specs/kmp-pi/03-sessions-context-rpc.md#system-checkpoint)
 - 显式模型选择用 `model_change` 的 `modelChange: ModelId` 保存，schema 1 的必填 payload 使用空 user 占位，投影始终跳过该占位。`lastModelChange` 从完整活跃父链读取，不受压缩切点或文本编辑影响，也不从 assistant 回复推断模型来源。记录对工具批次透明，不形成 turn、token 或摘要输入，并使此前的用量失效；实际 provider、凭据和请求模型继续由宿主配置。 [模型变更记录](specs/kmp-pi/03-sessions-context-rpc.md#模型变更记录)
-- 运行时模型切换仅在空闲时接纳，使用 `AgentSession.setModel(model, provider, automaticCompactionBudget)` 同步记录后发布不可变配置。provider、凭据及新模型的预算由宿主明确提供，省略预算关闭自动压缩；导入元数据和重新挂接不隐式切换配置。提示、工具、取消收尾、显式与自动压缩和另一次模型切换期间不得修改配置。压缩默认配置在接纳锁内从同一快照选取，进入写入区后的取消须完成日志与配置发布；写入失败要求重新打开。模型字段在挂接和切换时校验非空白及有效 Unicode。 [运行时模型切换](specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
+- 运行时模型切换仅在空闲时接纳，使用 `AgentSession.setModel(model, provider, automaticCompactionBudget, overflowRecovery, maxOutputTokens)` 同步记录后发布不可变配置。provider、凭据、新模型的预算与超限恢复开关由宿主明确提供，省略预算关闭自动压缩；导入元数据和重新挂接不隐式切换配置。提示、工具、取消收尾、显式与自动或恢复压缩和另一次模型切换期间不得修改配置。压缩默认配置在接纳锁内从同一快照选取，进入写入区后的取消须完成日志与配置发布；写入失败要求重新打开。模型字段在挂接和切换时校验非空白及有效 Unicode。 [运行时模型切换](specs/kmp-pi/03-sessions-context-rpc.md#运行时模型切换)
 - 会话内分支选择使用 `AgentSession.setLeaf`，在空闲时同步记录后刷新内核消息；null 选择空分支，已有条目包含所选节点本身。模型、provider、预算、最近运行和运行 ID 保留，历史工具不重新执行。每次选择重置用量复用基线，避免旧分支绕过当前 provider 的变更记录。模型与分支提交期间拒绝提示及规划，压缩返回忙碌。取消完成已接纳提交，写入结果未知时重新打开并挂接。 [运行时分支选择](specs/kmp-pi/03-sessions-context-rpc.md#运行时分支选择)
 - CLI 使用规范工作区路径作为会话的 `workspaceId`。恢复时在日志锁内校验工作区，再处理半写尾行。JSONL 会话头使用日志的 ID 与创建时间，恢复诊断与新运行的工具事件分别由宿主和内核生成。 [JVM CLI 持久会话](specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
 - Pi JSONL 导入在 `:pi-session` 的 JVM 边界处理路径与源记录，复用公共行解码、记录编码和状态校验。原生日志写入与恢复、导入和 HTTP 工具参数共用 `:pi-ai` 的 JSON 字面量校验，覆盖对象、数组和标量详情。拒绝非法裸值后保留原位置和文件字节。导入保留可选的非负整数工具耗时，将源行号保留到错误诊断，通过目标目录内已同步的暂存文件发布新日志。 [Pi JSONL v3 导入](specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
@@ -34,7 +34,7 @@ trigger: always_on
 - 已接纳的工具批次在执行前持久化意图，结果通过意图条目 ID 和 `toolCallId` 关联。运行内核在状态锁外等待日志提交，提交失败时终止运行。恢复投影读取活跃分支，生成模型消息及未确认调用清单。 [会话运行时](specs/kmp-pi/03-sessions-context-rpc.md#会话运行时)
 - 运行生命周期以首条 user 消息的 `runStart` 和独立 `run_end` 保存，跨进程使用开始条目 ID 关联。内核在状态锁外等待终止钩子，冻结队列后保持忙碌直到提交；提交中的取消不覆盖终态。完整分支诊断与模型投影分离，终止元数据不计 turn、token 或摘要，不改变工具结果和用量。缺少终止记录仅表示终态未知，未收尾队列无法保证落盘；恢复不自动重放。 [运行终止记录](specs/kmp-pi/03-sessions-context-rpc.md#运行终止记录)
 - 上下文规划在同一日志位置捕获活跃分支，复用模型历史投影识别用户 turn 边界。provider 用量须与当前模型、工具及已计量的投影前缀匹配，压缩后的用量从新前缀重新计量。生成摘要后用计划位置校验提交，文件同步后更新内核消息，恢复诊断沿完整活跃分支推导。 [上下文构建与压缩](specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
-- 自动压缩占用会话直到提交中的提示完成接纳。等待摘要时在接纳锁外传播提交协程和宿主取消。`SessionRun` 沿用同一个内核事件流的背压，在 `RunEnded` 和日志收尾后交付 `SessionSettled`。 [提示前自动压缩](specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩) · [会话收尾事件](specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件)
+- 自动压缩占用会话直到提交中的提示完成接纳。宿主显式启用 `--overflow-recovery` / `overflowRecovery` 且首次运行因上下文超限或可恢复长度截断失败时，会话进入单一 `ActiveSessionRun` 协调：先延迟 `run_end`、用 `context_edit(replacement = null)` 省略失败助手回复（保留已落盘工具结果以防重放副作用）、在不要求本地估算超限的前提下压缩至少一个完整早期 turn，再以 `continueRun` 单次重试，并保持 `RECOVERY_COMPACTION` 期间 `steer`/`follow_up` 与取消队列归属。仅有一个用户 turn 时跳过压缩与重试；每个提示最多重试一次。`SessionRun` 沿用背压规则并在唯一最终 `run_end` 后交付 `SessionSettled`。 [提示前自动压缩](specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩) · [超限恢复与单次重试](specs/kmp-pi/03-sessions-context-rpc.md#超限恢复与单次重试) · [会话收尾事件](specs/kmp-pi/03-sessions-context-rpc.md#会话收尾事件)
 - 显式和自动摘要在独立的结构化收集作用域内捕获首个 `Finished`，等待流清理与 provider 子协程退出；清理异常不替换已收到的回复，仍校验停止原因、正文与工具调用。未收到终止回复时保留流错误和取消规则；收到后也须在写入前检查调用方及挂接作用域取消，避免提交已撤回的可选摘要或接纳提示。 [摘要生成与提交](specs/kmp-pi/03-sessions-context-rpc.md#摘要生成与提交)
 - RPC 在 JVM 宿主按 LF 读取 UTF-8 命令并用单一 stdout 写线程交付响应和事件。提交任务和有序事件收集分别受宿主作用域管理，使提示前取消能撤回待接纳的提示，使运行取消能保留内核与会话收尾。读取端和写入端使用有背压的协程通道交接，以便阻塞的标准流与运行资源独立收尾。 [RPC 子集](specs/kmp-pi/03-sessions-context-rpc.md#rpc-子集)
 - RPC 队列命令使用已接纳的运行 ID 调用内核或 `AgentSession`，从内核快照统计待处理条数，从最终运行结果交还未消费文本。持久日志在输入成为 turn 的用户消息时写入。 [RPC 输入队列](specs/kmp-pi/03-sessions-context-rpc.md#rpc-输入队列)

@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import pi.ai.ModelFailure
+import pi.ai.isContextOverflowErrorMessage
 
 internal val chatJson = Json { ignoreUnknownKeys = true }
 internal const val DEFAULT_RETRY_DELAY_MILLIS = 250L
@@ -40,8 +41,14 @@ internal enum class ChatProviderError(
 internal data class ChatErrorEnvelope(val error: ChatError? = null)
 
 @Serializable
-internal data class ChatError(val code: JsonPrimitive? = null, val type: String? = null) {
-    fun category(): ChatProviderError? = categoryOf(code?.contentOrNull) ?: categoryOf(type)
+internal data class ChatError(
+    val code: JsonPrimitive? = null,
+    val type: String? = null,
+    val message: String? = null,
+) {
+    fun category(): ChatProviderError? = categoryOf(code?.contentOrNull)
+        ?: categoryOf(type)
+        ?: message?.takeIf(::isContextOverflowErrorMessage)?.let { ChatProviderError.CONTEXT_LIMIT }
 
     private fun categoryOf(code: String?): ChatProviderError? = when (code) {
         "invalid_api_key", "authentication_error", "permission_denied" -> ChatProviderError.AUTHENTICATION

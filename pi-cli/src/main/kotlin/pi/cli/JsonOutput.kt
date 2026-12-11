@@ -45,8 +45,13 @@ internal class JsonOutput(private val stdout: PrintStream) {
 
     fun start(session: CliSession, model: ModelId, run: SessionRun) = start(session, model) {
         run.compaction?.toJson()?.let(::write)
-        run.events.onEach { if (it is SessionEvent.Agent) emit(it.event) }
-            .filterIsInstance<SessionSettled>().first().aborted
+        run.events.onEach {
+            when (it) {
+                is SessionEvent.Agent -> emit(it.event)
+                is SessionEvent.Compaction -> it.toJson()?.let(::write)
+                is SessionSettled -> Unit
+            }
+        }.filterIsInstance<SessionSettled>().first().aborted
     }
 
     fun startRpc(): SendChannel<JsonObject> {
@@ -121,14 +126,29 @@ internal fun agentSettledRecord(
     }
 }
 
-internal fun CompactionResult.toJson(): JsonObject? = when (this) {
-    is CompactionResult.Applied -> jsonRecord("session_compaction") { put("status", "applied") }
-    is CompactionResult.Failed -> jsonRecord("session_compaction") {
-        put("status", "failed")
-        put("errorMessage", failure.diagnostic())
+internal fun CompactionResult.toJson(): JsonObject? = compactionRecord(this)
+
+internal fun SessionEvent.Compaction.toJson(): JsonObject? =
+    compactionRecord(result, reason = "overflow", willRetry = if (result is CompactionResult.Applied) willRetry else false)
+
+private fun compactionRecord(
+    result: CompactionResult,
+    reason: String? = null,
+    willRetry: Boolean? = null,
+): JsonObject? {
+    val status = when (result) {
+        is CompactionResult.Applied -> "applied"
+        is CompactionResult.Failed -> "failed"
+        CompactionResult.Aborted -> "aborted"
+        is CompactionResult.Skipped -> if (reason == null) return null else "skipped"
+        CompactionResult.Busy -> return null
     }
-    CompactionResult.Aborted -> jsonRecord("session_compaction") { put("status", "aborted") }
-    is CompactionResult.Skipped, CompactionResult.Busy -> null
+    return jsonRecord("session_compaction") {
+        put("status", status)
+        reason?.let { put("reason", it) }
+        willRetry?.let { put("willRetry", it) }
+        if (result is CompactionResult.Failed) put("errorMessage", result.failure.diagnostic())
+    }
 }
 
 internal fun SessionRecovery.toJson(): JsonObject = jsonRecord("session_recovery") {

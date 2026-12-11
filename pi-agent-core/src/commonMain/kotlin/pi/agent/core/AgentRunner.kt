@@ -79,18 +79,70 @@ class AgentRunner(
         pendingEventLimit: Int = 64,
     ): PromptResult = startPrompt(message, OrderedRunEvents(pendingEventLimit), journal)
 
+    /** Continues a new run from the current idle transcript without duplicating the prompt message. */
+    suspend fun continueRun(
+        pendingInputs: PendingInputs = PendingInputs(emptyList(), emptyList()),
+    ): PromptResult = startContinuation(orderedEvents = null, journal = null, pendingInputs = pendingInputs)
+
+    suspend fun continueRun(
+        journal: AgentRunJournal,
+        pendingInputs: PendingInputs = PendingInputs(emptyList(), emptyList()),
+    ): PromptResult = startContinuation(orderedEvents = null, journal = journal, pendingInputs = pendingInputs)
+
+    suspend fun continueRunWithOrderedEvents(
+        pendingEventLimit: Int = 64,
+        pendingInputs: PendingInputs = PendingInputs(emptyList(), emptyList()),
+    ): PromptResult = startContinuation(OrderedRunEvents(pendingEventLimit), journal = null, pendingInputs = pendingInputs)
+
+    suspend fun continueRunWithOrderedEvents(
+        journal: AgentRunJournal,
+        pendingEventLimit: Int = 64,
+        pendingInputs: PendingInputs = PendingInputs(emptyList(), emptyList()),
+    ): PromptResult = startContinuation(OrderedRunEvents(pendingEventLimit), journal = journal, pendingInputs = pendingInputs)
+
     private suspend fun startPrompt(
         message: Message.User,
         orderedEvents: OrderedRunEvents?,
         journal: AgentRunJournal?,
+    ): PromptResult = launchRun(orderedEvents, journal) { listOf(message) to null }
+
+    private suspend fun startContinuation(
+        orderedEvents: OrderedRunEvents?,
+        journal: AgentRunJournal?,
+        pendingInputs: PendingInputs,
+    ): PromptResult = launchRun(orderedEvents, journal) {
+        val last = transcript.lastOrNull()
+        check(last != null && transcript.any { it !is Message.System }) { "No messages to continue from." }
+        val remainingSteering = ArrayDeque(pendingInputs.steering)
+        val remainingFollowUp = ArrayDeque(pendingInputs.followUp)
+        val initialInputs = when {
+            remainingSteering.isNotEmpty() -> remainingSteering.takeBatch(steeringMode)
+            last is Message.Assistant -> {
+                check(remainingFollowUp.isNotEmpty()) { "Cannot continue from an assistant message without queued input." }
+                remainingFollowUp.takeBatch(followUpMode)
+            }
+            else -> emptyList()
+        }
+        initialInputs to PendingInputs(remainingSteering.toList(), remainingFollowUp.toList())
+    }
+
+    private suspend fun launchRun(
+        orderedEvents: OrderedRunEvents?,
+        journal: AgentRunJournal?,
+        prepareTurn: () -> Pair<List<Message.User>, PendingInputs?>,
     ): PromptResult = mutex.withLock {
         activeRun?.let { return@withLock PromptResult.Busy(it.id) }
         if (!scope.isActive) return@withLock PromptResult.ScopeClosed
 
+        val (initialInputs, carriedInputs) = prepareTurn()
         val run = ActiveRun(nextRunId++, transcript.size, eventReplay, orderedEvents, journal)
+        carriedInputs?.let {
+            run.steering.addAll(it.steering)
+            run.followUp.addAll(it.followUp)
+        }
         activeRun = run
         run.publish { AgentEvent.RunStarted(it) }
-        run.beginTurn(listOf(message))
+        run.beginTurn(initialInputs)
         // Enter runLoop even if the parent is cancelled before the first dispatch.
         run.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run.runLoop() }
         PromptResult.Accepted(run.handle)

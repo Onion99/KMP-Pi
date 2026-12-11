@@ -22,7 +22,7 @@ interface AgentTool {
 
 每次收集 provider 流对应一次逻辑模型请求。适配器提供带索引的文本和思考增量，同一索引的内容类型固定。内核在收到第一个 `ModelEvent.Finished` 时捕获其中的 assistant 消息，再结束收集并等待流清理和 provider 子协程退出。清理期间的取消或异常不替换已收到的正文、停止原因、用量与工具调用，回复仍经过正常调用校验。`ModelFailure` 区分 provider 报告的错误、流异常、缺失终止及无效响应。未收到终止回复时沿用流错误及取消规则；失败或取消的最终消息没有内容时，内核按内容索引合并已收到的文本和思考增量并提交到会话。
 
-`:pi-ai` 的 `JsonObject.hasValidJsonLiterals()` 和 `JsonElement.hasValidJsonLiterals()` 校验标准 JSON 标量字面量，供 HTTP 参数、会话日志与导入边界复用。后者也接受数组和原始标量，工具结果的 `details` 可采用这些合法 JSON 形态。带引号的文本与非法裸值严格区分。
+`:pi-ai` 的 `JsonObject.hasValidJsonLiterals()` 和 `JsonElement.hasValidJsonLiterals()` 校验标准 JSON 标量字面量，供 HTTP 参数、会话日志与导入边界复用。后者也接受数组和原始标量，工具结果的 `details` 可采用这些合法 JSON 形态。带引号的文本与非法裸值严格区分。`:pi-ai` 同时提供 `isContextOverflowErrorMessage`、`ModelFailure.isContextOverflow()` 与 `Message.Assistant.isRecoverableLength(contextWindow, maxOutputTokens)`，用于识别服务端上下文超限错误文言（排除限流/节流报错），以及零输出上下文耗尽（prompt 用量达到窗口 99%）或输出量严格低于 `maxOutputTokens` 的可恢复长度停止。
 
 工具调用包含稳定的 ID、名称与已解析的 `JsonObject`。`Stop`、`ToolUse` 和 `Length` 回复中的调用 ID 必须非空且唯一，名称必须非空。`Error` 和 `Aborted` 回复保留原终止原因与已有内容，仅生成消息和运行收尾事件。适配器可通过 `argumentsError` 指示解析失败。工具注册表按注册顺序提供模型可见定义并拒绝重名。工具的 `validate` 按自身定义校验参数，返回 `null` 表示通过，返回诊断文本生成 `INVALID_ARGUMENTS` 结果。`ToolContext.reportProgress` 用于发布当前调用的进度。`Message.ToolResult.durationMs` 记录 `AgentTool.execute` 从进入到返回或抛出时由单调时钟测得的整毫秒数。未执行的调用和旧序列化记录允许该字段缺省。
 
@@ -42,7 +42,7 @@ interface AgentTool {
 
 两个提示入口均提供 `AgentRunJournal` 重载，用于按写入顺序保存已接纳的用户消息、assistant 回复、取消时的草稿和工具执行路径产生的结果。内核在状态锁外等待回调。输入保存后发起模型请求，意图保存后接纳工具批次，每个结果保存后推进运行。实时消息和工具事件可以先于对应写入，`RunEnded` 在写入完成或失败后发布。回调失败以 `InternalError` 结束运行。`AgentRunJournal` 的默认 `started(runId)` 在首条消息前调用，`finished(result)` 在队列冻结和消息保存、工具实时收尾后调用，仍在状态锁外等待。开始或消息回调失败跳过终止钩子；终止回调失败仍发布唯一 `RunEnded`。终止提交期间保持忙碌，晚到队列拒绝，取消不改写已冻结原因。 [持久终止契约](03-sessions-context-rpc.md#运行终止记录)取消、截断或内核故障时合成的工具结果用于当前运行的事件和内存消息。 [会话运行时](03-sessions-context-rpc.md#会话运行时)
 
-`replaceIdleMessages(messages)` 允许会话宿主在两次运行之间同步已持久化的模型历史，沿用运行 ID 序列和最近的运行结果。内核在状态锁内替换消息，活动运行期间以 `IllegalStateException` 拒绝替换。`AgentSession` 在摘要或分支选择同步成功后复用此入口，空分支清空历史而保留运行序列。 [摘要生成与提交](03-sessions-context-rpc.md#摘要生成与提交) · [运行时分支选择](03-sessions-context-rpc.md#运行时分支选择)
+`replaceIdleMessages(messages)` 允许会话宿主在两次运行之间同步已持久化的模型历史，沿用运行 ID 序列和最近的运行结果。内核在状态锁内替换消息，活动运行期间以 `IllegalStateException` 拒绝替换。`continueRun`、`continueRunWithOrderedEvents`（均含 `AgentRunJournal` 与 `PendingInputs` 重载）用于在空闲且存在非 system 历史时续跑，不重复插入用户消息；若队列非空则消费首批 steering（或末尾为 assistant 时的 follow-up）并将剩余输入并入新运行。`AgentSession` 在摘要、分支选择和超限恢复重试路径上复用这两个入口。 [摘要生成与提交](03-sessions-context-rpc.md#摘要生成与提交) · [运行时分支选择](03-sessions-context-rpc.md#运行时分支选择) · [超限恢复与单次重试](03-sessions-context-rpc.md#超限恢复与单次重试)
 
 ## 验收
 

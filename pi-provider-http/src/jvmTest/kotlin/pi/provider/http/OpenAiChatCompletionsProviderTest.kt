@@ -383,6 +383,36 @@ class OpenAiChatCompletionsProviderTest {
         }
     }
 
+    @Test
+    fun classifiesContextOverflowMessagesWithoutCodesAndPreservesRedaction() = runBlocking {
+        ChatFixture { index, exchange ->
+            when (index) {
+                0 -> exchange.respondJsonError(
+                    400,
+                    """{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 4096 tokens (secret-marker)"}}""",
+                )
+                1 -> exchange.respondSse(
+                    frame("""{"error":{"message":"prompt is too long: 9000 > 8192 (secret-marker)"}}"""),
+                )
+                else -> exchange.respondJsonError(
+                    429,
+                    """{"error":{"message":"Rate limit reached: too many tokens per minute"}}""",
+                    retryAfter = "600",
+                )
+            }
+        }.use { fixture ->
+            HttpClient(CIO).use { client ->
+                val provider = fixture.provider(client, maxRetries = 1)
+                val failures = withTimeout(10_000) {
+                    List(3) { assertIs<ModelFailure.Provider>(provider.stream(request).toList().terminal().failure()) }
+                }
+                assertEquals(listOf("context_length_exceeded", "context_length_exceeded", "rate_limit"), failures.map { it.code })
+                assertTrue(failures.none { "secret-marker" in it.message })
+                assertEquals(3, fixture.requests.size)
+            }
+        }
+    }
+
     private class ChatFixture(respond: (Int, HttpExchange) -> Unit) : AutoCloseable {
         val requests = ConcurrentLinkedQueue<RecordedRequest>()
         private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -431,10 +461,13 @@ class OpenAiChatCompletionsProviderTest {
 
         fun HttpExchange.respondSse(data: String) = startSse().write(data.encodeToByteArray())
 
-        fun HttpExchange.respondError(status: Int, code: String, retryAfter: String) {
-            val body = """{"error":{"code":"$code","message":"fixture-key"}}""".encodeToByteArray()
+        fun HttpExchange.respondError(status: Int, code: String, retryAfter: String) =
+            respondJsonError(status, """{"error":{"code":"$code","message":"fixture-key"}}""", retryAfter)
+
+        fun HttpExchange.respondJsonError(status: Int, jsonBody: String, retryAfter: String? = null) {
+            val body = jsonBody.encodeToByteArray()
             responseHeaders.set("Content-Type", "application/json")
-            responseHeaders.set("Retry-After", retryAfter)
+            retryAfter?.let { responseHeaders.set("Retry-After", it) }
             sendResponseHeaders(status, body.size.toLong())
             responseBody.write(body)
         }

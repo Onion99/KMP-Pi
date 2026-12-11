@@ -57,7 +57,7 @@ flowchart TD
 | `:pi-ai` | 定义角色、内容块、`ModelRequest`、`ModelEvent`、停止原因和 provider 接口。provider 私有字段由适配器保管。 |
 | `:pi-agent-core` | 串行协调一个会话的运行、消息队列和工具调用。公共代码使用 Kotlin、协程和序列化。 |
 | `:pi-session` | 维护已持久化的消息树与活跃位置。公共层从完整分支推导未确认调用，按最近摘要投影模型历史，并提供上下文规划与摘要条目校验。平台层通过 `SessionStorage` 提供文件事务。JVM 导入器验证外部 Pi 日志并发布一份工作区绑定的 schema 1 日志。 |
-| `:pi-runtime` | 以 `AgentSession` 编排活跃分支、持久化和核心运行，提供上下文规划、显式压缩、宿主启用的提示前自动压缩、空闲模型与分支切换和会话收尾。会话级重试随阶段 3 后续切片交付。 |
+| `:pi-runtime` | 以 `AgentSession` 编排活跃分支、持久化和核心运行，提供上下文规划、显式压缩、宿主启用的提示前自动压缩与单次超限恢复重试、空闲模型与分支切换和会话收尾。 |
 | `:pi-tools`、`:pi-resources` | 前者执行工具并检查宿主能力，后者解析资源、计算覆盖顺序并记录来源。 |
 | `:pi-provider-http` | 在 `commonMain` 用 Ktor 将 `:pi-ai` 的模型请求与 Chat Completions SSE 互相映射。宿主创建 HTTP 客户端并注入端点、模型配置和凭据。JVM CLI 与回环测试装配 CIO。 |
 | 宿主 | `:pi-cli` 管理参数、会话路径、工作区权限、客户端生命周期、进程关闭、UTF-8 标准流及 RPC 命令和事件传输。Compose 管理界面和平台生命周期。在宿主进入点组装运行时。 |
@@ -89,7 +89,7 @@ flowchart TD
 - `AgentSession.compact` 在空闲会话中请求摘要，以完整用户 turn 的计划位置校验并同步写入 `compaction`。摘要请求使用宿主选择的模型与空工具列表。收集在独立子作用域内捕获首个终止回复，等待 provider 清理和子协程退出；清理异常不替换已收到的正文与停止原因，仍校验摘要。提交前调用方或挂接作用域取消会丢弃摘要，进入写入区后完成同步及投影更新。下一次模型请求从活跃分支的最近摘要和保留消息继续，恢复诊断覆盖完整活跃分支。 [压缩记录](../specs/kmp-pi/03-sessions-context-rpc.md#压缩记录) · [摘要生成与提交](../specs/kmp-pi/03-sessions-context-rpc.md#摘要生成与提交)
 - `CompactionMetadata.source` 缺省为 `native`，原生压缩记录实际摘要模型并校验完整用户 turn 切点。Pi 导入写入 `pi_v3`，摘要模型保持未知，token 计数可为零，切点可指向祖先或自身。其 `systemPrompt` 保存源完整快照，缺省时清除此前的 system 状态。公共投影按最近 system 边界重建提示，只为可见调用回放工具结果，并从完整分支推导恢复诊断。摘要不构成新的用户 turn。 [Pi 压缩导入](../specs/kmp-pi/03-sessions-context-rpc.md#pi-jsonl-v3-导入)
 - Pi 切点可直接保留旧压缩条目，或保留穿过该条目的工具批次。模型历史只投影最近摘要；旧压缩条目保留在原始日志中，不贡献正文、不闭合工具批次，也不参与 token 计量或后续摘要输入。切换到旧分支时重新选择该分支最近摘要，完整分支的恢复诊断保持有效。 [重复压缩边界](../specs/kmp-pi/03-sessions-context-rpc.md#上下文构建与压缩)
-- `AgentSession` 在启用自动压缩时为当前提示保留会话。摘要模型失败或中止后沿原投影继续，提交协程或挂接作用域取消会丢弃尚未接纳的提示。进入摘要写入区后仍完成同步和投影更新，写入失败由宿主重新打开日志。 [提示前自动压缩](../specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩)
+- `AgentSession` 在启用自动压缩时为当前提示保留会话，可在提示前检查并在超限时生成摘要；若宿主显式启用 `overflowRecovery`，首次运行因上下文超限或可恢复长度停止失败且分支至少有两个完整用户 turn 时，会延迟 `run_end`、用 `context_edit(omit)` 省略失败助手回复（保留已落盘工具结果不重放副作用）、在不要求本地估算超限的前提下压缩早先 turn，并通过 `continueRun` 单次重试，随后在 `SessionSettled` 前同步唯一 `run_end`。摘要失败或中止沿已有省略结果交还恢复队列，提交协程或挂接作用域取消按进入提交区先后决定撤回或完成落盘。 [提示前自动压缩](../specs/kmp-pi/03-sessions-context-rpc.md#提示前自动压缩) · [超限恢复与单次重试](../specs/kmp-pi/03-sessions-context-rpc.md#超限恢复与单次重试)
 - Schema 1 在首条普通 user 消息上以 `runStart` 保存局部运行 ID，`run_end` 保存停止原因、轮数和冻结的未消费队列，以开始条目 ID 跨进程关联。终止钩子在锁外等待同步，收尾和取消回执在其后交付，提交期间取消不覆盖冻结结果。`SessionProjection.runDiagnostics` 沿完整活跃父链报告异常及终态未知，不进入模型上下文、turn 或用量，也不证明工具结果。CLI 恢复记录携带诊断，队列与工具不自动重放，未完整收尾前的队列不保证落盘。 [运行终止记录](../specs/kmp-pi/03-sessions-context-rpc.md#运行终止记录)
 - `AgentSession` 通过 `AgentRunJournal` 在内核状态锁外等待日志写入，模型请求从同一活跃分支投影历史。观察事件可以先于日志提交。取消时保存已完成的结果和助手草稿，清理过程生成的工具结果留在运行事件中。写入失败结束运行，宿主重新打开日志后可恢复。 [会话运行时](../specs/kmp-pi/03-sessions-context-rpc.md#会话运行时)
 - JVM CLI 通过 `--new-session` 或 `--session` 显式选择日志路径，以规范工作区路径限制恢复范围。恢复持有文件锁并先检查工作区，再修复半写尾行。JSONL 会话头沿用已存的 ID 和创建时间，`session_recovery` 在新一轮事件前报告截尾和结果未知的调用。`--context-window` 为持久会话提供自动压缩预算，JSONL 通过 `session_compaction` 报告摘要结果。 [JVM CLI 持久会话](../specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话)
@@ -108,7 +108,7 @@ flowchart TD
 
 | 宿主 | 首次交付 | 能力范围 |
 | --- | --- | --- |
-| JVM CLI · Windows、macOS、Linux | 阶段 2–3 | print、JSON、RPC 提示、输入队列、显式压缩、新建和切换会话、条目游标查询与分支选择、模型目录与空闲切换、取消、工作区文件工具，获准时运行当前平台的 shell，导入 Pi JSONL v3 文本会话并从同一工作区恢复 |
+| JVM CLI · Windows、macOS、Linux | 阶段 2–3 | print、JSON、RPC 提示、输入队列、显式压缩、单次超限恢复与重试、新建和切换会话、条目游标查询与分支选择、模型目录与空闲切换、取消、工作区文件工具，获准时运行当前平台的 shell，导入 Pi JSONL v3 文本会话并从同一工作区恢复 |
 | JVM SDK / RPC | 阶段 3–4 | 同一会话树、运行与工具事件，SDK 提供类型安全入口 |
 | Compose Desktop / 交互 CLI | 阶段 5 | 会话、停止、差异和工具确认 |
 | Android / iOS | 阶段 5 | 应用目录及显式选择的工作区、模型和会话，能力由各平台宿主声明 |

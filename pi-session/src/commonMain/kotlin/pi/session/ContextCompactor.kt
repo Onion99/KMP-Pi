@@ -24,6 +24,7 @@ internal object ContextCompactor {
         budget: ContextBudget,
         tools: List<ToolDefinition>,
         usageAfter: SessionPosition?,
+        requireOverLimit: Boolean = true,
     ): ContextPlan {
         val turnStarts = mutableListOf<TurnStart>()
         var firstEligibleUsageIndex: Int? = null
@@ -44,7 +45,7 @@ internal object ContextCompactor {
             }
         }.messages
         val estimate = budget.estimate(messages, tools, firstEligibleUsageIndex ?: messages.size)
-        val cut = if (estimate.exceedsInputLimit && turnStarts.size > 1) {
+        val cut = if ((estimate.exceedsInputLimit || !requireOverLimit) && turnStarts.size > 1) {
             findCut(messages, turnStarts, estimate, budget.keepRecentTokens)
         } else {
             null

@@ -23,6 +23,7 @@ internal sealed interface CliCommand {
         val rpcModels: List<CliModelOptions>,
         val allowWrite: Boolean,
         val allowShell: Boolean,
+        val overflowRecovery: Boolean = false,
     ) : CliCommand
 }
 
@@ -43,7 +44,7 @@ private val valueOptions = setOf(
     "--mode", "--cwd", "--endpoint", "--provider", "--model", "--max-output-tokens", "--context-window",
     "--tools", "--new-session", "--session", "--import-session", "--rpc-models",
 )
-private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools")
+private val flagOptions = setOf("-p", "--print", "--allow-write", "--allow-shell", "--no-tools", "--overflow-recovery")
 private val importOptions = setOf("--import-session", "--new-session", "--cwd")
 
 internal const val CLI_USAGE =
@@ -59,6 +60,7 @@ internal val CLI_HELP = """
       --model <id>                 Model ID at the endpoint
       --max-output-tokens <count>  Output token limit (default $DEFAULT_MAX_OUTPUT_TOKENS)
       --context-window <count>     Set the persistent session's model window for pre-prompt and RPC compaction
+      --overflow-recovery          Retry once after compacting on context overflow (requires a persistent session and window)
       --rpc-models <file>          JSON file of additional RPC models (relative to --cwd or absolute)
       --cwd <directory>            Workspace root (default current directory)
       --new-session <file>         Create a session file (relative to --cwd or absolute)
@@ -154,6 +156,18 @@ internal fun parseCommand(args: Array<String>): CliCommand {
         if (mode != CliMode.Rpc) throw UsageError("--rpc-models requires --mode rpc.")
         loadRpcModels(it, cwd, provider, modelId)
     }.orEmpty()
+    val overflowRecovery = "--overflow-recovery" in flags
+    if (overflowRecovery && session == null) {
+        throw UsageError("--overflow-recovery requires --new-session or --session.")
+    }
+    if (overflowRecovery && contextWindow == null && rpcModels.none { it.compactionBudget != null }) {
+        val diagnostic = if (mode == CliMode.Rpc) {
+            "--overflow-recovery requires --context-window or a budgeted --rpc-models entry."
+        } else {
+            "--overflow-recovery requires --context-window."
+        }
+        throw UsageError(diagnostic)
+    }
 
     return CliCommand.Run(
         mode = mode,
@@ -170,6 +184,7 @@ internal fun parseCommand(args: Array<String>): CliCommand {
         rpcModels = rpcModels,
         allowWrite = "--allow-write" in flags,
         allowShell = "--allow-shell" in flags,
+        overflowRecovery = overflowRecovery,
     )
 }
 

@@ -164,16 +164,22 @@ private suspend fun runAgent(
     return try {
         coroutineScope {
             val provider = OpenAiChatCompletionsProvider(client, command.endpoint, command.model, apiKey)
-            val persistent = session.attach(this, provider, tools, command.compactionBudget)
+            val persistent = session.attach(this, provider, tools, command.compactionBudget, command.overflowRecovery)
             when (val mode = command.mode) {
                 is CliMode.OneShot -> runPrompt(
                     Message.User(mode.prompt), session, persistent, provider, tools, jsonOutput.takeIf { mode.json },
                 )
                 CliMode.Rpc -> runRpc(
                     session, persistent, provider, tools, command.compactionBudget, jsonOutput, stdin,
-                    models = listOf(RpcModelConfiguration(provider, command.compactionBudget)) + command.rpcModels.map {
+                    models = listOf(
                         RpcModelConfiguration(
-                            OpenAiChatCompletionsProvider(client, command.endpoint, it.model, apiKey), it.compactionBudget,
+                            provider, command.compactionBudget, command.overflowRecovery && command.compactionBudget != null,
+                        ),
+                    ) + command.rpcModels.map {
+                        RpcModelConfiguration(
+                            OpenAiChatCompletionsProvider(client, command.endpoint, it.model, apiKey),
+                            it.compactionBudget,
+                            command.overflowRecovery && it.compactionBudget != null,
                         )
                     },
                 )
@@ -215,7 +221,11 @@ private suspend fun CoroutineScope.runPrompt(
         check(prompt is SessionPromptResult.Accepted) { "The CLI session run could not start" }
         if (output == null) prompt.run.compaction.notice()?.let(notices::add)
         output?.start(session, model, prompt.run)
-        suspend { prompt.run.awaitSettled().result }
+        suspend {
+            val settled = prompt.run.awaitSettled()
+            if (output == null) prompt.run.recoveryCompaction.recoveryNotice()?.let(notices::add)
+            settled.result
+        }
     }
     val outputMonitor = output?.let { launch { it.await() } }
     val result = try {
@@ -237,6 +247,12 @@ private suspend fun CoroutineScope.runPrompt(
 private fun CompactionResult?.notice(): String? = when (this) {
     is CompactionResult.Failed -> "Automatic compaction failed. ${failure.diagnostic()}"
     CompactionResult.Aborted -> "The summary model aborted automatic compaction."
+    else -> null
+}
+
+private fun CompactionResult?.recoveryNotice(): String? = when (this) {
+    is CompactionResult.Failed -> "Context overflow recovery failed. ${failure.diagnostic()}"
+    CompactionResult.Aborted -> "The summary model aborted context overflow recovery."
     else -> null
 }
 

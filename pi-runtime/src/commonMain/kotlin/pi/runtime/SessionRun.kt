@@ -15,6 +15,9 @@ sealed interface SessionPromptResult {
 
 sealed interface SessionEvent {
     data class Agent(val event: AgentEvent) : SessionEvent
+
+    /** Recovery compaction attempted after a provider context overflow or recoverable length stop. */
+    data class Compaction(val result: CompactionResult, val willRetry: Boolean) : SessionEvent
 }
 
 /** The run and its automatic work have finished. */
@@ -23,18 +26,26 @@ data class SessionSettled(val result: RunResult) : SessionEvent {
 }
 
 class SessionRun internal constructor(
-    private val run: AgentRun,
+    val id: Long,
     /** The automatic check completed before the agent run was admitted, when enabled. */
     val compaction: CompactionResult?,
+    val events: Flow<SessionEvent>,
+    private val settlement: suspend () -> SessionSettled,
+    private val recoveryCompactionProvider: () -> CompactionResult? = { null },
 ) {
-    val id: Long get() = run.id
+    internal constructor(run: AgentRun, compaction: CompactionResult?) : this(
+        id = run.id,
+        compaction = compaction,
+        events = flow {
+            run.events.collect { emit(SessionEvent.Agent(it)) }
+            emit(SessionSettled(run.awaitResult()))
+        },
+        settlement = { SessionSettled(run.awaitResult()) },
+    )
 
-    /** Delivers the agent events and then one SessionSettled. Ordered mode accepts one collector. */
-    val events: Flow<SessionEvent> = flow {
-        run.events.collect { emit(SessionEvent.Agent(it)) }
-        emit(awaitSettled())
-    }
+    /** The recovery compaction attempted after an overflow or recoverable length stop, if any. */
+    val recoveryCompaction: CompactionResult? get() = recoveryCompactionProvider()
 
     /** Waits for settlement independently of event consumption, subject to ordered backpressure. */
-    suspend fun awaitSettled(): SessionSettled = SessionSettled(run.awaitResult())
+    suspend fun awaitSettled(): SessionSettled = settlement()
 }

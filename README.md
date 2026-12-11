@@ -39,7 +39,7 @@ $piModel = 'your-model'
 
 RPC 可用 `get_available_models` 查看目录，空闲时用 `{"id":"model-1","type":"set_model","provider":"openai","modelId":"second-model"}` 切换。启动参数 `--rpc-models models.json` 指定相对于 `--cwd` 或绝对路径的 UTF-8 JSON 文件，例如 `[{"id":"second-model","maxOutputTokens":4096,"contextWindow":128000}]`。各模型共用宿主端点和凭据；省略某项窗口会关闭该模型的压缩。切换保留历史，持久会话同步选择后才回执，新建和切换会话继承当前选择。 [RPC 模型切换](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-模型切换)
 
-用 `--context-window <数量>` 为持久会话提供模型的实际上下文窗口并启用自动压缩。窗口必须大于 `--max-output-tokens`。提示前尝试生成摘要时，JSONL 在运行开始前报告摘要结果。每次已接纳的运行在 `agent_end` 后发出 `agent_settled`。配置窗口后，空闲的持久 RPC 连接也可发送 `{"id":"compact-1","type":"compact"}`，等待摘要提交或预算内跳过的响应后再关闭 stdin。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话) · [RPC 显式压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
+用 `--context-window <数量>` 为持久会话提供模型的实际上下文窗口并启用自动压缩。窗口必须大于 `--max-output-tokens`。提示前尝试生成摘要时，JSONL 在运行开始前报告摘要结果。每次已接纳的运行在 `agent_end` 后发出 `agent_settled`。搭配 `--overflow-recovery` 可在服务端返回上下文超限或可恢复长度停止时自动省略失败回复、压缩早先 turn 并单次重试，保留已落盘工具结果不重放副作用（RPC 下若已配置含窗口的 `--rpc-models` 项也可启用）。配置窗口后，空闲的持久 RPC 连接也可发送 `{"id":"compact-1","type":"compact"}`，等待摘要提交或预算内跳过的响应后再关闭 stdin。 [JVM CLI 持久会话](docs/specs/kmp-pi/03-sessions-context-rpc.md#jvm-cli-持久会话) · [超限恢复与单次重试](docs/specs/kmp-pi/03-sessions-context-rpc.md#超限恢复与单次重试) · [RPC 显式压缩](docs/specs/kmp-pi/03-sessions-context-rpc.md#rpc-显式压缩)
 
 ### 导入 Pi 会话
 

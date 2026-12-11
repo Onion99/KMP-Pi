@@ -183,6 +183,36 @@ class ContextCompactorTest {
         assertNull(log.planContext(budget).estimate.providerTokens)
     }
 
+    @Test
+    fun findsACompleteTurnCutBelowInputLimitWhenNotRequiringOverLimit() = runTest {
+        val storage = MemorySessionStorage()
+        val log = SessionLog.create(storage, "session", "workspace", 1)
+        val first = log.append(log.snapshot().position, "first-user", 2, Message.User("earlier"))
+        val reply = log.append(first, "first-reply", 3, Message.Assistant(listOf(ContentBlock.Text("ok")), StopReason.Stop))
+        val second = log.append(reply, "second-user", 4, Message.User("latest"))
+        val budget = ContextBudget(10_000, 100, 5_000)
+
+        val normal = log.planContext(budget)
+        assertFalse(normal.estimate.exceedsInputLimit)
+        assertNull(normal.cut)
+
+        val forced = log.planContext(budget, requireOverLimit = false)
+        val cut = assertNotNull(forced.cut)
+        assertEquals("second-user", cut.firstKeptEntryId)
+        assertEquals(listOf(Message.User("earlier"), Message.Assistant(listOf(ContentBlock.Text("ok")), StopReason.Stop)), cut.messagesToSummarize)
+        assertEquals(listOf(Message.User("latest")), cut.retainedMessages)
+        log.appendCompaction(forced, "summary", 5, "Earlier summarized", ModelId("fixture", "summarizer"))
+        val reopened = assertIs<SessionOpenResult.Ready>(SessionLog.open(storage)).log
+        assertEquals(
+            listOf(Message.User("Summary of earlier conversation\n\nEarlier summarized"), Message.User("latest")),
+            reopened.project().messages,
+        )
+
+        val singleTurn = SessionLog.create(MemorySessionStorage(), "single", "workspace", 1)
+        singleTurn.append(singleTurn.snapshot().position, "only-user", 2, Message.User("only"))
+        assertNull(singleTurn.planContext(budget, requireOverLimit = false).cut)
+    }
+
     private fun call(id: String) = ContentBlock.ToolCall(id, "record", buildJsonObject {})
 
     private fun result(call: ContentBlock.ToolCall, text: String) =

@@ -7,7 +7,7 @@
 | [0 · 仓库整备](00-repository-baseline.md) | 工作区中的 Pi 源码检出 | 出清旧应用和原生构建，固定参考版本，验证纯 Kotlin/Gradle 基线 | 已完成 |
 | [1 · Agent 内核](01-agent-core.md) | 0 | 脚本化 provider 驱动完整 tool-calling 循环、排队和取消 | 已完成 |
 | [2 · Provider、工具与 CLI](02-provider-tools-cli.md) | 1 | JVM 命令行使用一个远程 provider 在临时工作区完成代码任务 | 进行中，HTTP provider、工作区工具与 JVM CLI print、JSONL 已通过本地验证，待真实端点验收 |
-| [3 · 会话、上下文与 RPC](03-sessions-context-rpc.md) | 2 | 重启后恢复会话树，按分支做压缩，RPC 客户端等待稳定态 | 进行中，运行终止记录与完整分支恢复诊断、持久会话、显式和提示前自动压缩、运行时空闲模型与分支切换、`SessionSettled`、Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 RPC 提示、输入队列、显式压缩、新建和切换会话、条目游标查询与分支选择、模型目录及空闲切换、取消和状态查询已通过本地验收 |
+| [3 · 会话、上下文与 RPC](03-sessions-context-rpc.md) | 2 | 重启后恢复会话树，按分支做压缩，RPC 客户端等待稳定态 | 进行中，运行终止记录与完整分支恢复诊断、持久会话、显式和提示前自动压缩、单次上下文超限恢复与重试、运行时空闲模型与分支切换、`SessionSettled`、Pi JSONL v3 文本、system 段落补丁、自定义消息、分支摘要及压缩导入，以及 RPC 提示、输入队列、显式压缩、新建和切换会话、条目游标查询与分支选择、模型目录及空闲切换、取消和状态查询已通过本地验收 |
 | [4 · 资源、SDK 与扩展](04-resources-sdk-extensions.md) | 3 | 项目指令、Skill、模板、Kotlin SDK 与经过授权的 MCP 工具 | 待实现 |
 | [5 · 交互终端和多端宿主](05-interactive-multiplatform.md) | 4 | 交互终端和新 Compose 宿主复用 Kotlin 运行时与 HTTP provider | 待实现 |
 | [6 · 兼容性与发布验证](06-compatibility-release.md) | 5 | 以固定上游夹具验证已承诺的行为和平台能力 | 待实现 |
