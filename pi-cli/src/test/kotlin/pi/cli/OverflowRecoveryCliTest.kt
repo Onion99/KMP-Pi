@@ -362,6 +362,76 @@ class OverflowRecoveryCliTest {
             assertTrue(projection.unconfirmedToolCalls.isEmpty())
         }
     }
+
+    @Test
+    fun reportsFailedRecoveryInPrintModeAndTogglesViaRpcModelsWithoutCliWindow() = withTempDirectory { workspace ->
+        val printSession = workspace.resolve("print-missing-terminal.jsonl")
+        seedTwoTurnCliSession(printSession, workspace)
+        ChatFixture { index, exchange ->
+            when (index) {
+                0 -> exchange.respondJsonError(400, "prompt is too long: 9000 > 8192")
+                1 -> exchange.respondSse(delta("partial"))
+                else -> error("Unexpected request $index")
+            }
+        }.use { fixture ->
+            val outcome = runCliProcess(
+                "-p", "--cwd", workspace.toString(), "--endpoint", fixture.endpoint, "--model", "fixture-model",
+                "--session", printSession.toString(), "--context-window", "25000", "--max-output-tokens", "64",
+                "--overflow-recovery", "Missing terminal recovery",
+            )
+            assertEquals(1, outcome.code)
+            assertTrue("kmp-pi: Context overflow recovery failed." in outcome.stderr, outcome.stderr)
+        }
+
+        val rpcSession = workspace.resolve("rpc-unbudgeted-start.jsonl")
+        seedTwoTurnCliSession(rpcSession, workspace)
+        Files.writeString(workspace.resolve("models.json"), OVERFLOW_RPC_MODELS)
+        ChatFixture { index, exchange ->
+            when (index) {
+                0 -> exchange.respondJsonError(400, "This model's maximum context length is 8192 tokens.")
+                1 -> exchange.respondJsonError(400, "This model's maximum context length is 8192 tokens.")
+                2 -> exchange.respondSse(delta("Recovered on budgeted model."), finish())
+                else -> exchange.respondSse(delta("Success on budgeted model."), finish())
+            }
+        }.use { fixture ->
+            fixture.rpcProcess(
+                workspace,
+                "--session", rpcSession.toString(),
+                "--rpc-models", "models.json",
+                "--no-tools",
+                "--overflow-recovery",
+            ).use { rpc ->
+                rpc.send("get_state", id = "s0")
+                val s0 = rpc.response("s0", "get_state").getValue("data").jsonObject
+                assertFalse(s0.getValue("autoCompactionEnabled").jsonPrimitive.boolean)
+                assertFalse(s0.getValue("overflowRecoveryEnabled").jsonPrimitive.boolean)
+
+                val beforeInitial = rpc.records.size
+                rpc.send("prompt", id = "p1", message = "No recovery yet")
+                rpc.expectDisposition("p1", "prompt", "started")
+                assertFalse(rpc.until("agent_settled").getValue("aborted").jsonPrimitive.boolean)
+                assertTrue(rpc.records.subList(beforeInitial, rpc.records.size).none { it.string("type") == "session_compaction" })
+
+                rpc.setModel("m1", "budgeted")
+                rpc.response("m1", "set_model")
+                rpc.send("get_state", id = "s1")
+                val s1 = rpc.response("s1", "get_state").getValue("data").jsonObject
+                assertTrue(s1.getValue("autoCompactionEnabled").jsonPrimitive.boolean)
+                assertTrue(s1.getValue("overflowRecoveryEnabled").jsonPrimitive.boolean)
+
+                rpc.send("prompt", id = "p2", message = "Recover now")
+                rpc.expectDisposition("p2", "prompt", "started")
+                val comp = rpc.until("session_compaction")
+                assertEquals("applied", comp.string("status"))
+                assertEquals("overflow", comp.string("reason"))
+                assertTrue(comp.getValue("willRetry").jsonPrimitive.boolean)
+                assertFalse(rpc.until("agent_settled").getValue("aborted").jsonPrimitive.boolean)
+                assertEquals("Success on budgeted model.", rpc.lastAssistant().textContent())
+                rpc.finish()
+            }
+            assertEquals(4, fixture.requests.size)
+        }
+    }
 }
 
 private fun seedTwoTurnCliSession(path: Path, workspace: Path) = runBlocking {

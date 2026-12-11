@@ -38,6 +38,10 @@ class ContextOverflowTest {
             Usage(inputTokens = 90, cacheReadTokens = 9, outputTokens = 0),
         )
         assertTrue(zeroOutputOverflow.isRecoverableLength(contextWindow = 100, maxOutputTokens = null))
+        assertTrue(
+            zeroOutputOverflow.copy(usage = Usage(inputTokens = 0, cacheReadTokens = 50, cacheWriteTokens = 49, outputTokens = 0))
+                .isRecoverableLength(contextWindow = 100, maxOutputTokens = null),
+        )
         assertFalse(
             zeroOutputOverflow.copy(usage = Usage(inputTokens = 98, outputTokens = 0))
                 .isRecoverableLength(contextWindow = 100, maxOutputTokens = null),

@@ -1,5 +1,15 @@
 # KMP Pi Agent 变更记录
 
+## [2026-12-11] - 第 034–035 轮 · 上下文超限恢复、单次重试与双向审查加固
+
+- [新增] `:pi-ai` 的 `ContextOverflow.kt`（`isContextOverflowErrorMessage`、`ModelFailure.isContextOverflow`、`Message.Assistant.isRecoverableLength`）识别服务端上下文超限文言（排除限流/节流报错）、零输出上下文耗尽（99% 窗口）与低于 `maxOutputTokens` 的可恢复 `Length` 停止；`:pi-provider-http` 的 `ChatCompletionFailure.kt` 将无 code 的超限消息脱敏归类为 `context_length_exceeded`。
+- [新增] `:pi-agent-core` 的 `AgentRunner.kt` 增加 `replaceIdleMessages`、`continueRun` 与 `continueRunWithOrderedEvents`，支持在空闲分支历史基础上不重复追加用户提示续跑并携带队列；`:pi-session` 的 `SessionLog.planContext` 与 `ContextCompactor.plan` 增加 `requireOverLimit` 参数支持超限恢复下的强制完整 turn 切点规划。
+- [新增] `:pi-runtime` 的 `AgentSession.kt`、`SessionRun.kt` 与 `OrderedSessionEvents.kt` 实现显式启用的单次超限恢复重试协调：延迟 `run_end`、用 `context_edit` 省略失败回复而不重放已执行工具、`RECOVERY_COMPACTION` 期间保持 `steer`/`follow_up` 归属与 `isCompacting`/`pendingInputCount` 状态、提交唯一 `run_end` 与 `SessionSettled`，并在 `attach` 与 `setModel` 公开 `overflowRecovery` / `maxOutputTokens` 策略校验及 `overflowRecoveryEnabled`。
+- [新增] `:pi-cli` 的 `CliOptions.kt`、`CliSession.kt`、`Main.kt`、`JsonEventProjection.kt`、`JsonOutput.kt` 与 `RpcMode.kt` 接入 `--overflow-recovery`，支持 print/JSONL/RPC 恢复事件 `session_compaction`（含 `reason: "overflow"`、`willRetry`）及 `get_state`、`set_model`、`new_session`、`switch_session` 策略继承。
+- [修复] 双向审查修复 `AgentSession.startPrompt` 提示前 `finally` 可能在即时超限下误清 `RECOVERY_COMPACTION` 的 `compacting` 标志、`ActiveSessionRun` 在 `startAttempt2` 之前释放 `compacting` 导致的短暂空闲窗口、`startAttempt2` 返回边界取消时漏发 `SessionEvent.Compaction(..., willRetry = true)`、首轮到恢复期过渡取消丢失 `pendingInputs`、`runRecovery` 二次 `planContext` 异常未捕获，以及 `ContextOverflow.isRecoverableLength` 零输出提示 token 计数漏算 `cacheWriteTokens` 的问题。
+- [新增] 补齐并验证 20 项回归测试（`ContextOverflowTest` 2 项、`AgentRunnerTest` 1 项、`OpenAiChatCompletionsProviderTest` 1 项、`ContextCompactorTest` 1 项、`AgentSessionOverflowRecoveryTest` 11 项、`OverflowRecoveryCliTest` 4 项），覆盖即时超限状态连续性、仅 `follow_up` 续跑、切换期与提交期取消、摘要模型中止恢复与无 `--context-window` 时 `--rpc-models` 动态开关。
+- [文档] 同步 `AGENTS.MD`、`README.md`、`docs/code-style-guide.md`、`docs/designs/kmp-pi-architecture.md`、`docs/specs/kmp-pi/README.md` 及阶段 1–4、6 文档并补齐 `2026-12-11` 验收记录。JDK 21 完整离线干净构建执行 72 项任务通过 336 项测试，JBR 11 强制重跑受影响六个模块通过 288 项测试，7 个发行包 JAR 的 749 个类均为 Java 11 字节码。 [本轮验收](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-11-超限恢复与双向审查验收)
+
 ## [2026-12-09] - 第 033 轮双向审查 · 摘要终止回复与清理边界
 
 - [修复] `AgentSession.compactBranch` 在独立的结构化收集作用域内捕获首个终止回复，等待 provider 流清理及子协程退出。清理异常不再使完整摘要丢失或覆盖原停止原因及校验结果，子协程失败不再泄漏到提示提交方；摘要生成期间保持会话互斥。

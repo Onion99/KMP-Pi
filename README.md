@@ -59,7 +59,7 @@ RPC 可用 `get_available_models` 查看目录，空闲时用 `{"id":"model-1","
 
 ## 构建与验证
 
-2026-12-09 在 Windows 11、Microsoft OpenJDK 21.0.9 与 Gradle 8.11.1 上通过完整离线干净构建，七个模块共 297 项测试通过，失败、错误及跳过均为 0。新增 6 项 RPC 条目查询与分支选择回归，覆盖游标、原始日志、摘要和编辑投影、工具结果、宿主配置与运行 ID、忙碌、冲突恢复及 EOF 顺序。JBR 11.0.16 强制重跑运行时及 CLI，通过 120 项测试。依赖版本及构建基线不变。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-09-rpc-条目与分支选择验收)
+2026-12-11 在 Windows 11、Microsoft OpenJDK 21.0.9 与 Gradle 8.11.1 上通过完整离线干净构建，七个模块共 336 项测试通过，失败、错误及跳过均为 0。第 034–035 轮交付会话级上下文超限恢复与单次重试，并完成并发与取消边界双向审查及回归补齐。JBR 11.0.16 强制重跑受影响六个模块（`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-session`、`:pi-runtime`、`:pi-cli`）通过 288 项测试。依赖版本及构建基线不变。在 PowerShell 运行以下任务可执行全量验收。 [本轮审查与验证](docs/specs/kmp-pi/03-sessions-context-rpc.md#2026-12-11-超限恢复与双向审查验收)
 
 ```powershell
 .\gradlew.bat --offline clean build projects

@@ -353,6 +353,7 @@ class AgentSession private constructor(
             compacting.value = true
             budget
         }
+        var prePromptCompacting = true
         try {
             val selected = configuration.value
             val compaction = compactInSessionScope(budget, selected.provider, selected.model)
@@ -362,7 +363,10 @@ class AgentSession private constructor(
                 val current = configuration.value
                 lastSettled = null
                 if (!enableOverflowRecovery || !current.overflowRecovery) {
-                    PromptAdmission(startRun(message, pendingEventLimit), compaction)
+                    val result = startRun(message, pendingEventLimit)
+                    compacting.value = false
+                    prePromptCompacting = false
+                    PromptAdmission(result, compaction)
                 } else {
                     val runState = ActiveSessionRun(current, pendingEventLimit, compaction)
                     activeSessionRun = runState
@@ -371,12 +375,15 @@ class AgentSession private constructor(
                         activeSessionRun = null
                         return@withLock PromptAdmission(first, compaction)
                     }
+                    // Clear pre-prompt compacting before launching execute(), which can enter recovery compaction immediately.
+                    compacting.value = false
+                    prePromptCompacting = false
                     runState.launch(first.run)
                     PromptAdmission(first, compaction, runState.handle)
                 }
             }
         } finally {
-            compacting.value = false
+            if (prePromptCompacting) compacting.value = false
         }
     }
 
@@ -555,7 +562,9 @@ class AgentSession private constructor(
         var failedAssistantEntryId: String? = null
         var attempt1Turns = 0
         var attempt1Messages: List<Message> = emptyList()
+        var attempt1Pending = PendingInputs(emptyList(), emptyList())
         var recoveryCompaction: CompactionResult? = null
+        var compactionEventPublished = false
         val abortRequested = MutableStateFlow(false)
         private val queueMutex = Mutex()
         private val recoverySteering = ArrayDeque<Message.User>()
@@ -642,6 +651,7 @@ class AgentSession private constructor(
                 val firstResult = withContext(NonCancellable) { collectAttempt(attempt1) }
                 attempt1Turns = firstResult.turns
                 attempt1Messages = firstResult.messages
+                attempt1Pending = firstResult.pendingInputs
 
                 if (abortRequested.value || !scope.isActive || !shouldAttemptRecoveryAfter(firstResult)) {
                     withContext(NonCancellable) {
@@ -655,16 +665,18 @@ class AgentSession private constructor(
                     return
                 }
 
-                val enteredRecovery = queueMutex.withLock {
-                    if (abortRequested.value || !scope.isActive) {
-                        phase = RunPhase.FINISHING
-                        false
-                    } else {
-                        phase = RunPhase.RECOVERY_COMPACTION
-                        recoverySteering.addAll(firstResult.pendingInputs.steering)
-                        recoveryFollowUp.addAll(firstResult.pendingInputs.followUp)
-                        compacting.value = true
-                        true
+                val enteredRecovery = withContext(NonCancellable) {
+                    queueMutex.withLock {
+                        if (abortRequested.value || !scope.isActive) {
+                            phase = RunPhase.FINISHING
+                            false
+                        } else {
+                            phase = RunPhase.RECOVERY_COMPACTION
+                            recoverySteering.addAll(firstResult.pendingInputs.steering)
+                            recoveryFollowUp.addAll(firstResult.pendingInputs.followUp)
+                            compacting.value = true
+                            true
+                        }
                     }
                 }
                 if (!enteredRecovery) {
@@ -675,13 +687,13 @@ class AgentSession private constructor(
                 }
 
                 val recovery = runRecovery()
-                compacting.value = false
                 recoveryCompaction = recovery.compaction
 
                 if (!recovery.shouldRetry) {
                     withContext(NonCancellable) {
-                        publish(SessionEvent.Compaction(recovery.compaction, willRetry = false))
                         val frozen = freezeRecoveryQueues()
+                        compacting.value = false
+                        publishCompaction(recovery.compaction, willRetry = false)
                         val reason = when {
                             persistenceFailure != null -> RunStopReason.InternalError("Reopen the session log after a failed write.")
                             recovery.aborted || abortRequested.value || !scope.isActive -> RunStopReason.Cancelled
@@ -692,16 +704,15 @@ class AgentSession private constructor(
                     return
                 }
 
-                val startResult = withContext(NonCancellable) { startAttempt2() }
+                val startResult = withContext(NonCancellable) { startAttempt2(recovery.compaction) }
                 when (startResult) {
                     is Attempt2Start.Cancelled -> withContext(NonCancellable) {
-                        publish(SessionEvent.Compaction(recovery.compaction, willRetry = false))
+                        publishCompaction(recovery.compaction, willRetry = false)
                         settled = SessionSettled(
                             commitTerminalRunEnd(firstResult.copy(reason = RunStopReason.Cancelled, pendingInputs = startResult.pending)),
                         )
                     }
                     is Attempt2Start.Started -> {
-                        publish(SessionEvent.Compaction(recovery.compaction, willRetry = true))
                         if (!abortRequested.value) orderedEvents?.awaitCapacity()
                         val secondResult = withContext(NonCancellable) { collectAttempt(startResult.run) }
                         val combined = secondResult.copy(
@@ -799,7 +810,22 @@ class AgentSession private constructor(
                 )
             }
 
-            val recoveryPlan = log.planContext(budget, tools.definitions, usageAfter = usageAfter, requireOverLimit = false)
+            val recoveryPlan = try {
+                log.planContext(budget, tools.definitions, usageAfter = usageAfter, requireOverLimit = false)
+            } catch (cause: Exception) {
+                if (cause is CancellationException) throw cause
+                return RecoveryOutcome(
+                    CompactionResult.Failed(ModelFailure.Stream(cause.message ?: "Context planning failed.")),
+                    shouldRetry = false,
+                )
+            }
+            if (recoveryPlan.position != position) {
+                failedWrite(SessionLogException(SessionLogException.Code.CONFLICT, "The active session position changed."))
+                return RecoveryOutcome(
+                    CompactionResult.Failed(ModelFailure.Stream("The active session position changed.")),
+                    shouldRetry = false,
+                )
+            }
             val cut = recoveryPlan.cut ?: return RecoveryOutcome(CompactionResult.Skipped(recoveryPlan), shouldRetry = false)
             if (abortRequested.value || !scope.isActive) {
                 return RecoveryOutcome(CompactionResult.Aborted, shouldRetry = false, aborted = true)
@@ -851,12 +877,13 @@ class AgentSession private constructor(
             frozen
         }
 
-        private suspend fun startAttempt2(): Attempt2Start = queueMutex.withLock {
+        private suspend fun startAttempt2(compaction: CompactionResult): Attempt2Start = queueMutex.withLock {
             val pending = PendingInputs(recoverySteering.toList(), recoveryFollowUp.toList())
             recoverySteering.clear()
             recoveryFollowUp.clear()
             if (abortRequested.value || !scope.isActive) {
                 phase = RunPhase.FINISHING
+                compacting.value = false
                 return@withLock Attempt2Start.Cancelled(pending)
             }
             inRetryAttempt = true
@@ -869,11 +896,14 @@ class AgentSession private constructor(
                 is PromptResult.Accepted -> {
                     attempt2 = next.run
                     phase = RunPhase.ATTEMPT_2
+                    compacting.value = false
+                    publishCompaction(compaction, willRetry = true)
                     Attempt2Start.Started(next.run)
                 }
                 PromptResult.ScopeClosed -> {
                     inRetryAttempt = false
                     phase = RunPhase.FINISHING
+                    compacting.value = false
                     Attempt2Start.Cancelled(pending)
                 }
                 is PromptResult.Busy -> error("Unexpected busy runner during session overflow retry.")
@@ -882,10 +912,18 @@ class AgentSession private constructor(
 
         private suspend fun settleAfterScopeCancellation(): SessionSettled {
             abortRequested.value = true
-            val (currentPhase, activeAttempt2) = queueMutex.withLock {
+            val (currentPhase, activeAttempt2, frozen) = queueMutex.withLock {
                 val p = phase
                 if (p == RunPhase.RECOVERY_COMPACTION) phase = RunPhase.FINISHING
-                p to attempt2
+                val queued = if (p == RunPhase.ATTEMPT_1) {
+                    attempt1Pending
+                } else {
+                    PendingInputs(recoverySteering.toList(), recoveryFollowUp.toList()).also {
+                        recoverySteering.clear()
+                        recoveryFollowUp.clear()
+                    }
+                }
+                Triple(p, attempt2, queued)
             }
             if (currentPhase == RunPhase.ATTEMPT_2 && activeAttempt2 != null) {
                 val second = collectAttempt(activeAttempt2)
@@ -899,13 +937,10 @@ class AgentSession private constructor(
                     ),
                 )
             }
-            val frozen = PendingInputs(recoverySteering.toList(), recoveryFollowUp.toList())
-            recoverySteering.clear()
-            recoveryFollowUp.clear()
             val compaction = recoveryCompaction ?: CompactionResult.Aborted.takeIf { currentPhase == RunPhase.RECOVERY_COMPACTION }
-            if (compaction != null && recoveryCompaction == null) {
-                recoveryCompaction = compaction
-                publish(SessionEvent.Compaction(compaction, willRetry = false))
+            if (compaction != null) {
+                if (recoveryCompaction == null) recoveryCompaction = compaction
+                publishCompaction(compaction, willRetry = false)
             }
             val base = RunResult(
                 id,
@@ -915,6 +950,13 @@ class AgentSession private constructor(
                 frozen,
             )
             return SessionSettled(commitTerminalRunEnd(base))
+        }
+
+        private fun publishCompaction(compaction: CompactionResult, willRetry: Boolean) {
+            if (!compactionEventPublished) {
+                compactionEventPublished = true
+                publish(SessionEvent.Compaction(compaction, willRetry = willRetry))
+            }
         }
 
         private suspend fun commitTerminalRunEnd(result: RunResult): RunResult {

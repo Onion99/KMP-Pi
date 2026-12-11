@@ -12,6 +12,7 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import pi.agent.core.AgentEvent
@@ -622,6 +624,133 @@ class AgentSessionOverflowRecoveryTest {
             assertTrue(reopened.project().runDiagnostics.isNotEmpty())
             assertContentEquals(failBacking.bytes, failBacking.bytes)
         }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun retainsCompactingStateAcrossImmediateOverflowAndDeliversFollowUpOnlyRetry() = runTest {
+        val log = seedTwoTurnHistory(MemoryStorage())
+        val overflow = ModelFailure.Provider("prompt is too long", "invalid_request")
+        val summaryStarted = CompletableDeferred<Unit>()
+        val releaseSummary = CompletableDeferred<Unit>()
+        val retryStarted = CompletableDeferred<Unit>()
+        val releaseRetry = CompletableDeferred<Unit>()
+        val requests = mutableListOf<ModelRequest>()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob() + UnconfinedTestDispatcher(testScheduler))
+        try {
+            val session = AgentSession.attach(
+                scope, log, ModelProvider { request ->
+                    requests.add(request)
+                    when (requests.size) {
+                        1 -> flowOf(ModelEvent.Finished(Message.Assistant(emptyList(), StopReason.Error(overflow))))
+                        2 -> flow {
+                            summaryStarted.complete(Unit)
+                            releaseSummary.await()
+                            emit(answer("Compacted synchronously"))
+                        }
+                        3 -> flow {
+                            retryStarted.complete(Unit)
+                            releaseRetry.await()
+                            emit(answer("Retried answer"))
+                        }
+                        else -> flowOf(answer("Follow-up answer"))
+                    }
+                },
+                fixtureModel,
+                automaticCompactionBudget = generousBudget,
+                overflowRecovery = true,
+            )
+            val run = assertIs<SessionPromptResult.Accepted>(session.promptWithSessionEvents(Message.User("Start"))).run
+            summaryStarted.await()
+            assertTrue(session.isCompacting)
+            assertNull(session.agentState().activeRun)
+            assertTrue(session.followUp(run.id, Message.User("Only follow-up")))
+            assertEquals(1, session.pendingInputCount())
+            releaseSummary.complete(Unit)
+
+            retryStarted.await()
+            assertFalse(session.isCompacting)
+            assertEquals(run.id, session.agentState().activeRun?.runId)
+            releaseRetry.complete(Unit)
+
+            val settled = run.awaitSettled()
+            assertEquals(RunStopReason.Completed, settled.result.reason)
+            assertEquals(3, settled.result.turns)
+            assertTrue(settled.result.pendingInputs.followUp.isEmpty())
+            assertEquals(listOf(Message.User("Summary of earlier conversation\n\nCompacted synchronously"), Message.User("Start")), requests[2].messages)
+            assertEquals(Message.User("Only follow-up"), requests[3].messages.last())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun publishesCompactionBeforeAttempt2WhenScopeCancelsDuringRetryTransition() = runTest {
+        val log = seedTwoTurnHistory(MemoryStorage())
+        val overflow = ModelFailure.Provider("Rejected", "context_length_exceeded")
+        val retryStarted = CompletableDeferred<Unit>()
+        val scopeOwner = CoroutineScope(coroutineContext + SupervisorJob())
+        var calls = 0
+        val session = AgentSession.attach(
+            scopeOwner, log, ModelProvider {
+                when (++calls) {
+                    1 -> flowOf(ModelEvent.Finished(Message.Assistant(emptyList(), StopReason.Error(overflow))))
+                    2 -> flowOf(answer("Compacted before cancel"))
+                    else -> flow {
+                        retryStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            },
+            fixtureModel,
+            automaticCompactionBudget = generousBudget,
+            overflowRecovery = true,
+        )
+        val run = assertIs<SessionPromptResult.Accepted>(
+            session.promptWithSessionEvents(Message.User("Cancel during transition"), pendingEventLimit = 1),
+        ).run
+        val events = mutableListOf<SessionEvent>()
+        val collector = launch { run.events.collect(events::add) }
+        retryStarted.await()
+        scopeOwner.cancel()
+        collector.join()
+        val settled = assertIs<SessionSettled>(events.last())
+        assertTrue(settled.aborted)
+        val compactionIndex = events.indexOfFirst { it is SessionEvent.Compaction }
+        val secondStartIndex = events.indexOfLast { it is SessionEvent.Agent && it.event is AgentEvent.RunStarted }
+        assertTrue(compactionIndex in 1 until secondStartIndex)
+        val compaction = assertIs<SessionEvent.Compaction>(events[compactionIndex])
+        assertIs<CompactionResult.Applied>(compaction.result)
+        assertTrue(compaction.willRetry)
+        assertEquals(RunOutcome.CANCELLED, log.snapshot().entries.last().runEnd?.outcome)
+    }
+
+    @Test
+    fun settlesCancelledWithPreservedOmissionWhenSummaryModelAbortsRecovery() = runTest {
+        val log = seedTwoTurnHistory(MemoryStorage())
+        val overflow = ModelFailure.Provider("Rejected", "context_length_exceeded")
+        var calls = 0
+        val session = AgentSession.attach(
+            this, log, ModelProvider {
+                when (++calls) {
+                    1 -> flowOf(ModelEvent.Finished(Message.Assistant(emptyList(), StopReason.Error(overflow))))
+                    else -> flowOf(ModelEvent.Finished(Message.Assistant(emptyList(), StopReason.Aborted)))
+                }
+            },
+            fixtureModel,
+            automaticCompactionBudget = generousBudget,
+            overflowRecovery = true,
+        )
+        val run = assertIs<SessionPromptResult.Accepted>(session.promptWithSessionEvents(Message.User("Abort by summary"))).run
+        val events = run.events.toList()
+        val settled = assertIs<SessionSettled>(events.last())
+        assertTrue(settled.aborted)
+        val compactionEvent = events.filterIsInstance<SessionEvent.Compaction>().single()
+        assertEquals(CompactionResult.Aborted, compactionEvent.result)
+        assertFalse(compactionEvent.willRetry)
+        assertEquals(RunOutcome.CANCELLED, log.snapshot().entries.last().runEnd?.outcome)
+        assertTrue(log.snapshot().entries.any { it.kind == Kind.CONTEXT_EDIT && it.contextEdit?.omit == true })
+        assertTrue(log.snapshot().entries.none { it.kind == Kind.COMPACTION })
     }
 
     private suspend fun seedTwoTurnHistory(storage: SessionStorage): SessionLog {

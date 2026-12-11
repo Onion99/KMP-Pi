@@ -337,6 +337,22 @@ stdin EOF 丢弃未结束的尾行，按 `abort` 的资源清理顺序收尾，�
 
 ## 验收
 
+### 2026-12-11 超限恢复与双向审查验收
+
+第 `034`–`035` 轮对照固定上游 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/ai/src/utils/overflow.ts`、`packages/ai/test/overflow.test.ts`、`packages/coding-agent/src/core/agent-session.ts`、`packages/coding-agent/test/suite/regressions/request-size-overflow.test.ts` 与 `packages/coding-agent/test/suite/agent-session-compaction.test.ts`，完成会话级上下文超限恢复与单次重试，以及后续生命周期/取消边界双向审查：
+
+- `:pi-ai` 新增 `ContextOverflow.kt`（`isContextOverflowErrorMessage`、`ModelFailure.isContextOverflow`、`Message.Assistant.isRecoverableLength`）；`:pi-provider-http` 将无 code 的服务端超限消息脱敏归类为 `context_length_exceeded`（保留限流/节流排除）；`:pi-agent-core` 新增 `replaceIdleMessages`、`continueRun` 与 `continueRunWithOrderedEvents`；`:pi-session` 为 `SessionLog.planContext` 增加 `requireOverLimit` 参数；`:pi-runtime` 与 `:pi-cli` 接入 `ActiveSessionRun`、`OrderedSessionEvents`、`SessionEvent.Compaction`、`overflowRecovery` / `--overflow-recovery`、`isCompacting`、`overflowRecoveryEnabled` 与 `session_compaction`。
+- 双向审查发现并修复以下实现边界：`ContextOverflow.isRecoverableLength` 零输出提示计数补齐 `cacheWriteTokens`，与 Chat Completions 从 `prompt_tokens` 扣除缓存分量的口径一致；`AgentSession.startPrompt` 改在 `runState.launch` 之前清零提示前 `compacting` 标志，防止立即超限进入 `RECOVERY_COMPACTION` 时被 `finally` 误清；`ActiveSessionRun` 在 `NonCancellable` 中完成 `enterRecovery` 与 `startAttempt2`，保证取消不丢失首轮待处理队列、切换期间 `isCompacting`/`isStreaming` 无空窗、且取消落在 `startAttempt2` 返回边界时仍优先发布 `SessionEvent.Compaction(..., willRetry = true)`；二次 `planContext` 增加异常处理与位置核验。
+- 相比 round 033（316 项），新增 20 项回归测试：`ContextOverflowTest` 2 项、`AgentRunnerTest` 1 项、`OpenAiChatCompletionsProviderTest` 1 项、`ContextCompactorTest` 1 项、`AgentSessionOverflowRecoveryTest` 11 项（含无分发器即时超限、仅 `follow_up` 续跑、切换期作用域取消及摘要模型主动中止恢复）、`OverflowRecoveryCliTest` 4 项（含无 `--context-window` 时通过 `--rpc-models` 动态启用恢复）。
+
+```powershell
+.\gradlew.bat --offline clean build projects --no-build-cache "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\ms-21.0.9"
+.\gradlew.bat --offline --rerun-tasks :pi-ai:jvmTest :pi-agent-core:jvmTest :pi-provider-http:jvmTest :pi-session:jvmTest :pi-runtime:jvmTest :pi-cli:test "-Dorg.gradle.java.home=C:\Users\Administrator\.jdks\jbr_dcevm-11.0.16"
+git diff --check
+```
+
+Windows 11、Gradle 8.11.1、Microsoft OpenJDK 21.0.9 完整离线干净构建执行全部 72 项任务，7 个模块共 336 项测试全部通过（`:pi-ai` 5、`:pi-agent-core` 28、`:pi-provider-http` 20、`:pi-tools` 48、`:pi-session` 88、`:pi-runtime` 74、`:pi-cli` 73），失败、错误和跳过均为 0。JBR 11.0.16 强制重跑受影响的 6 个模块（`:pi-ai`、`:pi-agent-core`、`:pi-provider-http`、`:pi-session`、`:pi-runtime`、`:pi-cli`）共 288 项测试全部通过，失败、错误与跳过均为 0；JBR 11 启动已安装 `kmp-pi` `--help` 确认 `--overflow-recovery` 选项生效。发行包 7 个项目 JAR 的 749 个类字节码均为 Java 11，121 个追踪的 Kotlin/Gradle Kotlin DSL 文件格式与全仓 Markdown 本地链接及锚点校验通过，`git diff --check` 无异常，未修改 `pi/` 检出。阶段 3 本地验收全部闭合，下一切片转入阶段 4 `:pi-resources`（设置合并、`AGENTS.md`/`CLAUDE.md` 项目指令发现与工作区信任策略）。
+
 ### 2026-12-09 摘要清理边界验收
 
 第 `033` 轮双向审查对照固定上游 `cb4589849c018d39d096ebe8b1ccf61a90579f7c` 的 `packages/coding-agent/src/core/compaction/compaction.ts`：`completeSummarization` 等待完成响应，`generateSummaryWithUsage` 按停止原因与工具调用校验摘要。KMP 已在内核明确首个终止回复的权威性，但摘要直接使用 `firstOrNull()`，会在清理异常时丢弃已收到回复，且未在提交前独立等待 provider 子协程。本轮让显式与提示前自动摘要共用结构化收集及首个回复捕获，保留 KMP 的提交前取消、完整 turn 切点、空工具列表和原子写入契约。上游的摘要请求重试仍不属于当前切片。

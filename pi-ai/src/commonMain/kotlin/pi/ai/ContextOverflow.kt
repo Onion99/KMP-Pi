@@ -69,10 +69,13 @@ fun Message.Assistant.isRecoverableLength(contextWindow: Int, maxOutputTokens: I
     if (contextWindow > 0 && output == 0L) {
         val input = reported.inputTokens
         val cacheRead = reported.cacheReadTokens
-        val prompt = if (input != null || cacheRead != null) {
+        val cacheWrite = reported.cacheWriteTokens
+        val prompt = if (input != null || cacheRead != null || cacheWrite != null) {
             val left = (input ?: 0L).coerceAtLeast(0L)
-            val right = (cacheRead ?: 0L).coerceAtLeast(0L)
-            left + minOf(right, Long.MAX_VALUE - left)
+            val mid = (cacheRead ?: 0L).coerceAtLeast(0L)
+            val right = (cacheWrite ?: 0L).coerceAtLeast(0L)
+            val sum1 = left + minOf(mid, Long.MAX_VALUE - left)
+            sum1 + minOf(right, Long.MAX_VALUE - sum1)
         } else {
             (reported.totalTokens ?: 0L).coerceAtLeast(0L)
         }
