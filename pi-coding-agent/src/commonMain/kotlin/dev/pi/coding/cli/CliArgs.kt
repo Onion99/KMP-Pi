@@ -14,6 +14,8 @@ public enum class CliMode {
 public data class CliArgs(
     val mode: CliMode? = null,
     val print: Boolean = false,
+    val fullscreen: Boolean = false,
+    val demo: Boolean = false,
     val provider: String? = null,
     val model: String? = null,
     val baseUrl: String? = null,
@@ -47,6 +49,8 @@ public fun parseCliArgs(args: Array<String>): CliArgs = parseCliArgs(args.toList
 public fun parseCliArgs(args: List<String>): CliArgs {
     var mode: CliMode? = null
     var print = false
+    var fullscreen = false
+    var demo = false
     var provider: String? = null
     var model: String? = null
     var baseUrl: String? = null
@@ -95,6 +99,8 @@ public fun parseCliArgs(args: List<String>): CliArgs {
             "-h", "--help" -> help = true
             "-v", "--version" -> version = true
             "-p", "--print" -> print = true
+            "--fullscreen" -> fullscreen = true
+            "--demo" -> demo = true
             "-c", "--continue" -> continueRecent = true
             "--no-session" -> noSession = true
             "-nt", "--no-tools" -> noTools = true
@@ -162,6 +168,8 @@ public fun parseCliArgs(args: List<String>): CliArgs {
     return CliArgs(
         mode = mode,
         print = print,
+        fullscreen = fullscreen,
+        demo = demo,
         provider = provider,
         model = model,
         baseUrl = baseUrl,
@@ -212,6 +220,8 @@ MCP Commands:
 Options:
   -p, --print                     Run in print mode (non-interactive text output)
       --mode <tui|text|json|rpc>  Output/interaction mode (default: tui when interactive, text with prompt)
+      --fullscreen                Use alternate-screen fullscreen viewport in TUI mode
+      --demo                      Run with offline mock streaming model (no API key required)
       --provider <name>           Provider name or alias (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, anthropic, ...)
   -m, --model <id>                Model ID or provider/modelId
       --base-url <url>            Override provider API base URL

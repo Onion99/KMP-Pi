@@ -3,6 +3,10 @@ package dev.pi.tui.core
 import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.input.StdinBuffer
+import org.jline.terminal.Attributes
+import org.jline.terminal.Terminal as JLineTerminal
+import org.jline.terminal.TerminalBuilder
+import org.jline.utils.NonBlockingReader
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
@@ -12,74 +16,129 @@ public actual fun createSystemTerminal(columns: Int, rows: Int): Terminal =
     JvmProcessTerminal(defaultColumns = columns, defaultRows = rows)
 
 /**
- * JVM terminal driver supporting ANSI rendering, Unix raw mode via `stty`, bracketed paste,
- * and automatic graceful line-mode fallback on non-TTY / Windows consoles.
+ * JVM terminal driver backed by JLine 3 JNI raw mode on interactive Windows/macOS/Linux consoles
+ * (enabling per-keystroke arrows, Tab, Shift+Tab, Esc, Ctrl+C, and real window dimensions),
+ * with automatic fallback to portable UTF-8 line mode when stdin/stdout is piped or non-TTY.
  */
 public class JvmProcessTerminal(
     private val defaultColumns: Int = 100,
     private val defaultRows: Int = 30,
 ) : Terminal {
-    private val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
-    private var _columns: Int = detectColumns(defaultColumns)
-    private var _rows: Int = detectRows(defaultRows)
+    private var jlineTerminal: JLineTerminal? = null
+    private var savedAttributes: Attributes? = null
+    private var _columns: Int = detectEnvInt("COLUMNS", defaultColumns, min = 20)
+    private var _rows: Int = detectEnvInt("LINES", defaultRows, min = 6)
     private var running = false
-    private var rawModeEnabled = false
-    private var savedStty: String? = null
+    private var rawModeActive = false
     private var readerThread: Thread? = null
+    private var resizeWatcherThread: Thread? = null
 
-    override val columns: Int get() = _columns
-    override val rows: Int get() = _rows
-    override val isTty: Boolean get() = System.console() != null
+    override val columns: Int
+        get() {
+            val w = jlineTerminal?.width ?: 0
+            return if (w >= 20) w else _columns
+        }
+
+    override val rows: Int
+        get() {
+            val h = jlineTerminal?.height ?: 0
+            return if (h >= 6) h else _rows
+        }
+
+    override val isTty: Boolean
+        get() = rawModeActive || System.console() != null
 
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
         if (running) return
         running = true
-        _columns = detectColumns(defaultColumns)
-        _rows = detectRows(defaultRows)
 
-        if (!isWindows && isTty) {
-            rawModeEnabled = enableUnixRawMode()
-        }
+        val jline = if (System.console() != null) tryOpenJLineTerminal() else null
+        if (jline != null) {
+            jlineTerminal = jline
+            savedAttributes = runCatching { jline.enterRawMode() }.getOrNull()
+            rawModeActive = true
+            refreshDimensions(jline)
 
-        if (rawModeEnabled) {
-            write("\u001B[?2004h") // enable bracketed paste
-        }
+            runCatching {
+                jline.handle(JLineTerminal.Signal.WINCH) {
+                    if (refreshDimensions(jline)) onResize()
+                }
+            }
 
-        val stdinBuffer = StdinBuffer(
-            onData = { seq -> onInput(seq) },
-            onPaste = { pasted -> onInput("$BRACKETED_PASTE_START$pasted$BRACKETED_PASTE_END") },
-        )
+            // Enable bracketed paste in raw mode
+            write("\u001B[?2004h")
 
-        readerThread = thread(start = true, isDaemon = true, name = "pi-tui-stdin") {
-            try {
-                if (rawModeEnabled) {
-                    val input = System.`in`
-                    val buf = ByteArray(1024)
+            val stdinBuffer = StdinBuffer(
+                onData = { seq -> onInput(seq) },
+                onPaste = { pasted -> onInput("$BRACKETED_PASTE_START$pasted$BRACKETED_PASTE_END") },
+            )
+
+            // Periodic size check handles Windows Terminal / conhost resizes where SIGWINCH may not fire
+            resizeWatcherThread = thread(start = true, isDaemon = true, name = "pi-tui-resize") {
+                while (running) {
+                    try {
+                        Thread.sleep(250L)
+                        if (running && refreshDimensions(jline)) {
+                            onResize()
+                        }
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            readerThread = thread(start = true, isDaemon = true, name = "pi-tui-jline-stdin") {
+                val reader: NonBlockingReader = jline.reader()
+                try {
                     while (running) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n > 0) {
-                            val chunk = String(buf, 0, n, StandardCharsets.UTF_8)
-                            stdinBuffer.process(chunk)
-                            // Flush lone ESC immediately if chunk was a single escape byte
-                            if (n == 1 && buf[0] == 0x1B.toByte()) {
+                        val ch = reader.read()
+                        if (ch == NonBlockingReader.EOF || ch < 0) {
+                            if (running) onInput("\u0004")
+                            break
+                        }
+                        if (ch == 0x1B) {
+                            // Discriminate lone ESC vs escape sequence (CSI/SS3/Alt/Paste) with a short 25ms peek
+                            stdinBuffer.process("\u001B")
+                            var next = reader.read(25L)
+                            if (next == NonBlockingReader.READ_EXPIRED) {
                                 stdinBuffer.flush()
+                            } else {
+                                while (next >= 0) {
+                                    stdinBuffer.process(next.toChar().toString())
+                                    if (!reader.ready()) {
+                                        // Wait briefly for remaining bytes of multi-byte CSI/OSC/paste sequences
+                                        next = reader.read(10L)
+                                        if (next == NonBlockingReader.READ_EXPIRED) break
+                                    } else {
+                                        next = reader.read()
+                                    }
+                                }
                             }
+                        } else {
+                            stdinBuffer.process(ch.toChar().toString())
                         }
                     }
-                } else {
-                    // Portable line-mode fallback (Windows / redirected stdin / IDE console)
-                    val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
-                    while (running) {
-                        val line = reader.readLine() ?: break
-                        for (ch in line) onInput(ch.toString())
-                        onInput("\r")
-                    }
-                    // EOF on non-raw stdin -> signal Ctrl+D to exit gracefully
-                    if (running) onInput("\u0004")
+                } catch (_: Throwable) {
+                    // Closed during stop()
                 }
+            }
+            return
+        }
+
+        // Portable line-mode fallback for piped stdin, redirected streams, or non-TTY CI consoles
+        _columns = detectEnvInt("COLUMNS", defaultColumns, min = 20)
+        _rows = detectEnvInt("LINES", defaultRows, min = 6)
+        readerThread = thread(start = true, isDaemon = true, name = "pi-tui-line-stdin") {
+            try {
+                val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
+                while (running) {
+                    val line = reader.readLine() ?: break
+                    for (ch in line) onInput(ch.toString())
+                    onInput("\r")
+                }
+                if (running) onInput("\u0004")
             } catch (_: Throwable) {
-                // Stream closed on shutdown
             }
         }
     }
@@ -87,68 +146,69 @@ public class JvmProcessTerminal(
     override fun stop() {
         if (!running) return
         running = false
-        if (rawModeEnabled) {
+        val jline = jlineTerminal
+        jlineTerminal = null
+
+        if (rawModeActive) {
             runCatching { write("\u001B[?2004l") }
-            restoreUnixStty()
-            rawModeEnabled = false
+            rawModeActive = false
         }
         runCatching { showCursor() }
+        runCatching { resizeWatcherThread?.interrupt() }
+        resizeWatcherThread = null
         runCatching { readerThread?.interrupt() }
         readerThread = null
+
+        if (jline != null) {
+            savedAttributes?.let { attrs -> runCatching { jline.attributes = attrs } }
+            savedAttributes = null
+            runCatching { jline.writer().flush() }
+            runCatching { jline.close() }
+        }
     }
 
     override fun write(data: String) {
-        synchronized(System.out) {
-            System.out.print(data)
-            System.out.flush()
-        }
-    }
-
-    private fun enableUnixRawMode(): Boolean = runCatching {
-        val saveProc = ProcessBuilder("/bin/sh", "-c", "stty -g < /dev/tty").start()
-        val saved = saveProc.inputStream.bufferedReader().readText().trim()
-        if (saveProc.waitFor() == 0 && saved.isNotBlank()) {
-            savedStty = saved
-            val rawProc = ProcessBuilder("/bin/sh", "-c", "stty raw -echo < /dev/tty").start()
-            rawProc.waitFor() == 0
+        val jline = jlineTerminal
+        if (jline != null) {
+            synchronized(jline) {
+                val w = jline.writer()
+                w.print(data)
+                w.flush()
+            }
         } else {
-            false
-        }
-    }.getOrDefault(false)
-
-    private fun restoreUnixStty() {
-        val saved = savedStty ?: return
-        savedStty = null
-        runCatching {
-            ProcessBuilder("/bin/sh", "-c", "stty '$saved' < /dev/tty").start().waitFor()
-        }
-    }
-
-    private fun detectColumns(fallback: Int): Int {
-        System.getenv("COLUMNS")?.toIntOrNull()?.takeIf { it >= 20 }?.let { return it }
-        if (!isWindows) {
-            runCatching {
-                val p = ProcessBuilder("/bin/sh", "-c", "stty size < /dev/tty").start()
-                val out = p.inputStream.bufferedReader().readText().trim()
-                if (p.waitFor() == 0) {
-                    out.split(Regex("\\s+")).getOrNull(1)?.toIntOrNull()?.takeIf { it >= 20 }?.let { return it }
-                }
+            synchronized(System.out) {
+                System.out.print(data)
+                System.out.flush()
             }
         }
-        return fallback
     }
 
-    private fun detectRows(fallback: Int): Int {
-        System.getenv("LINES")?.toIntOrNull()?.takeIf { it >= 6 }?.let { return it }
-        if (!isWindows) {
-            runCatching {
-                val p = ProcessBuilder("/bin/sh", "-c", "stty size < /dev/tty").start()
-                val out = p.inputStream.bufferedReader().readText().trim()
-                if (p.waitFor() == 0) {
-                    out.split(Regex("\\s+")).getOrNull(0)?.toIntOrNull()?.takeIf { it >= 6 }?.let { return it }
-                }
-            }
+    private fun tryOpenJLineTerminal(): JLineTerminal? = runCatching {
+        val t = TerminalBuilder.builder()
+            .system(true)
+            .jni(true)
+            .dumb(false)
+            .encoding(StandardCharsets.UTF_8)
+            .build()
+        if (t.type == JLineTerminal.TYPE_DUMB || t.type == JLineTerminal.TYPE_DUMB_COLOR) {
+            runCatching { t.close() }
+            null
+        } else {
+            t
         }
-        return fallback
+    }.getOrNull()
+
+    private fun refreshDimensions(jline: JLineTerminal): Boolean {
+        val w = jline.width
+        val h = jline.height
+        val nextW = if (w >= 20) w else _columns
+        val nextH = if (h >= 6) h else _rows
+        val changed = nextW != _columns || nextH != _rows
+        _columns = nextW
+        _rows = nextH
+        return changed
     }
+
+    private fun detectEnvInt(name: String, fallback: Int, min: Int): Int =
+        System.getenv(name)?.toIntOrNull()?.takeIf { it >= min } ?: fallback
 }

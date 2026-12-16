@@ -25,6 +25,41 @@ All core libraries live in pure `commonMain` (Kotlin Multiplatform + Coroutines 
 | `macosArm64` / `linuxX64` / `mingwX64` | Darwin / CIO / WinHttp | POSIX `FileSystem` + `popen`/`_popen` | `NativeFileCredentialStore` |
 | `js` (Node.js & Browser) | JS (`fetch`) | Node `fs`/`child_process` (in-memory fallback in browser) | `NodeFileCredentialStore` (in-memory fallback in browser) |
 
+## Direct CLI Installation (`pi` & `pitest`)
+
+Install standalone `pi` (no Gradle overhead, ~250ms startup, with JLine 3 Windows/macOS/Linux raw-mode TUI) and `pitest` (1-word fast test runner) into `~/.pi/bin` and User `PATH`:
+
+```powershell
+# Build & install `pi` and `pitest` into ~/.pi/bin + User PATH
+powershell -ExecutionPolicy Bypass -File .\scripts\install-pi.ps1
+
+# Then open a new terminal and run directly from any directory:
+pi                                  # Launch interactive TUI (raw mode)
+pi --demo                           # Launch offline demo TUI (no API key needed)
+pi --fullscreen                     # Launch alternate-screen fullscreen TUI
+pi -p "Summarize README.md"         # Single-shot print mode
+pi auth login openai                # Log in via OAuth or API key
+pi mcp list                         # List MCP servers & tools
+```
+
+## Fast Dev & Test Workflow (`pitest`)
+
+```powershell
+pitest                  # Fast JVM tests across all 6 modules (~3-5s)
+pitest tui              # Run :pi-tui + InteractiveMode integration tests
+pitest mcp              # Run :pi-mcp + coding-agent MCP integration tests
+pitest watch            # Continuous watch mode (auto-reruns on file save)
+pitest watch tui        # Continuous watch mode for TUI tests
+pitest -k TuiCore       # Filter JVM tests by class/method pattern
+pitest pi-ai            # Run jvmTest for a single module
+pitest android          # Run Android host tests across all 6 modules
+pitest js               # Run Node.js JS tests across all 6 modules
+pitest native           # Run Windows MinGW native tests across all 6 modules
+pitest all              # Full cross-platform check (JVM + Android + Native + JS)
+pitest install          # Rebuild & update global `pi` CLI
+pitest demo             # Rebuild & launch offline demo TUI
+```
+
 ## Authentication (GPT & Gemini)
 
 Credentials are saved in `~/.pi/agent/auth.json` (compatible with TS Pi) and automatically refreshed for OAuth tokens:

@@ -29,6 +29,10 @@ kotlin {
         commonMain.dependencies {
             api(libs.kotlinx.coroutines.core)
         }
+        jvmMain.dependencies {
+            implementation(libs.jline.terminal)
+            implementation(libs.jline.terminal.jni)
+        }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
             implementation(libs.kotlinx.coroutines.test)

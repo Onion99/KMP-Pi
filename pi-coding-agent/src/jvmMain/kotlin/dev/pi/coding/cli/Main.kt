@@ -1,12 +1,25 @@
 package dev.pi.coding.cli
 
+import dev.pi.ai.api.FauxProvider
 import dev.pi.ai.auth.AuthCheckStatus
 import dev.pi.ai.auth.AuthManager
 import dev.pi.ai.auth.defaultCredentialStore
 import dev.pi.ai.auth.openBrowserUrl
+import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.BuiltInModels
 import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.Usage
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.util.contentText
+import dev.pi.ai.util.currentTimeMillis
 import dev.pi.coding.mcp.runMcpCli
 import dev.pi.coding.modes.PrintModeOptions
 import dev.pi.coding.modes.PrintOutputMode
@@ -19,7 +32,9 @@ import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
+import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.createSystemTerminal
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -89,15 +104,19 @@ public suspend fun runCli(args: List<String>): Int {
     val cwd = currentWorkingDir()
 
     val sessionManager = when {
-        parsed.noSession -> SessionManager.inMemory(cwd, fs)
+        parsed.noSession || parsed.demo -> SessionManager.inMemory(cwd, fs)
         parsed.session != null -> SessionManager.open(parsed.session, cwd, parsed.sessionDir, fs)
         parsed.continueRecent -> SessionManager.continueRecent(cwd, parsed.sessionDir, fs)
         else -> SessionManager.create(cwd, parsed.sessionDir, fs)
     }
 
+    val demoModel = if (parsed.demo) createDemoModel() else null
+    val demoStreamFn = if (parsed.demo) createDemoStreamFn() else null
+
     val session = createAgentSession(
         CreateAgentSessionOptions(
             cwd = cwd,
+            model = demoModel,
             provider = parsed.provider,
             modelSpec = parsed.model,
             baseUrl = parsed.baseUrl,
@@ -105,11 +124,12 @@ public suspend fun runCli(args: List<String>): Int {
             thinkingLevel = parsed.thinking,
             systemPrompt = parsed.systemPrompt,
             appendSystemPrompt = parsed.appendSystemPrompt,
-            toolNames = parsed.tools,
+            toolNames = parsed.tools ?: if (parsed.demo) listOf("ls", "read", "bash") else null,
             noTools = parsed.noTools,
             enableMcp = !parsed.noMcp,
             sessionManager = sessionManager,
             authManager = authManager,
+            streamFn = demoStreamFn,
             includeContextFiles = !parsed.noContextFiles,
             includeSkills = !parsed.noSkills,
             includePromptTemplates = !parsed.noPromptTemplates,
@@ -143,7 +163,10 @@ public suspend fun runCli(args: List<String>): Int {
                 val interactive = InteractiveMode(
                     session = session,
                     terminal = createSystemTerminal(),
-                    options = InteractiveModeOptions(initialPrompt = initial),
+                    options = InteractiveModeOptions(
+                        tuiMode = if (parsed.fullscreen) TuiMode.FULLSCREEN else TuiMode.REGULAR,
+                        initialPrompt = initial,
+                    ),
                 )
                 interactive.run()
             }
@@ -276,4 +299,85 @@ private class JvmAuthTerminal : AuthTerminal {
     }
 
     override fun openBrowser(url: String): Boolean = openBrowserUrl(url)
+}
+
+private fun createDemoModel(): Model = Model(
+    id = "demo-local",
+    name = "Pi Offline Demo",
+    api = KnownApi.FAUX,
+    provider = "faux",
+    baseUrl = "https://faux.local",
+    reasoning = true,
+    contextWindow = 128_000,
+    maxTokens = 8192,
+)
+
+private fun createDemoStreamFn(): dev.pi.agent.StreamFn {
+    val provider = FauxProvider { model, ctx, _ ->
+        val lastMsg = ctx.messages.lastOrNull()
+        if (lastMsg is ToolResultMessage) {
+            val toolOut = lastMsg.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+            val lineCount = toolOut.lines().size
+            AssistantMessage(
+                content = listOf(
+                    ThinkingContent("Summarising real workspace tool output ($lineCount lines)."),
+                    TextContent(
+                        "### Tool Result Summary\n\n" +
+                            "Tool `${lastMsg.toolName}` completed (**$lineCount** lines).\n\n" +
+                            "Try `/tools`, `/stats`, `Ctrl+O` (toggle tool output), `Ctrl+T` (fold thinking), or `/quit`.",
+                    ),
+                ),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 120, output = 48, totalTokens = 168),
+                stopReason = StopReason.STOP,
+                timestamp = currentTimeMillis(),
+            )
+        } else {
+            val promptText = (lastMsg as? UserMessage)?.let { contentText(it.content) }.orEmpty()
+            val wantsTool = "ls" in promptText.lowercase() || "tool" in promptText.lowercase() || "文件" in promptText
+            if (wantsTool) {
+                AssistantMessage(
+                    content = listOf(
+                        ThinkingContent("User asked to inspect files; calling built-in `ls` tool."),
+                        ToolCall(id = "demo-ls-1", name = "ls", arguments = buildJsonObject {}),
+                    ),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(input = 80, output = 24, totalTokens = 104),
+                    stopReason = StopReason.TOOL_USE,
+                    timestamp = currentTimeMillis(),
+                )
+            } else {
+                AssistantMessage(
+                    content = listOf(
+                        ThinkingContent("Offline demo mode active — echoing user prompt with formatted Markdown."),
+                        TextContent(
+                            """
+                            ### Pi KMP Offline Demo
+
+                            Received: **$promptText**
+
+                            | Feature | Shortcut / Command |
+                            | --- | --- |
+                            | Trigger real `ls` tool box | Ask `list files` or `tool` |
+                            | Run local shell | `!echo hello` |
+                            | Switch model / thinking | `/model`, `/thinking`, `Shift+Tab` |
+                            | Fold thinking / expand tools | `Ctrl+T`, `Ctrl+O` |
+                            """.trimIndent(),
+                        ),
+                    ),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(input = 90, output = 65, totalTokens = 155),
+                    stopReason = StopReason.STOP,
+                    timestamp = currentTimeMillis(),
+                )
+            }
+        }
+    }
+    return { m, c, o -> provider.stream(m, c, o) }
 }
