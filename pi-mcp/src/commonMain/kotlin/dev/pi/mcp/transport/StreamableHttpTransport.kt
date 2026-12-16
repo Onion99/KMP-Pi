@@ -20,6 +20,7 @@ import dev.pi.mcp.protocol.STATELESS_PROTOCOL_VERSION
 import dev.pi.mcp.protocol.encodeJsonRpcMessageToString
 import dev.pi.mcp.protocol.parseJsonRpcMessage
 import dev.pi.mcp.protocol.standardRequestHeaders
+import dev.pi.mcp.protocol.utf8ByteLength
 import io.ktor.client.HttpClient
 import io.ktor.client.request.delete
 import io.ktor.client.request.headers
@@ -36,6 +37,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -43,6 +45,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -74,7 +77,7 @@ public class StreamableHttpTransport(
 
     private val ownsClient: Boolean = options.httpClient == null
     private val httpClient: HttpClient = options.httpClient ?: createDefaultHttpClient()
-    private val transportJob = SupervisorJob()
+    private val transportJob = SupervisorJob(options.scope.coroutineContext[Job])
     private val scope = CoroutineScope(options.scope.coroutineContext + transportJob)
 
     private var started = false
@@ -83,6 +86,7 @@ public class StreamableHttpTransport(
     private var protocolVersion: String? = null
     private var lastToken: String? = null
     private var lastEventId: String? = null
+    private var serverRetryMs: Long? = null
     private var getStreamDisabled = false
     private var getStreamJob: Job? = null
 
@@ -217,9 +221,10 @@ public class StreamableHttpTransport(
     }
 
     private fun parseAndEmitJsonPayload(rawText: String) {
-        if (rawText.encodeToByteArray().size > options.maxMessageBytes) {
-            emitError(McpHttpError(413, "MCP HTTP payload exceeds maxMessageBytes (${options.maxMessageBytes})"))
-            return
+        if (utf8ByteLength(rawText) > options.maxMessageBytes) {
+            val err = McpHttpError(413, "MCP HTTP payload exceeds maxMessageBytes (${options.maxMessageBytes})")
+            emitError(err)
+            throw err
         }
         val elem = PiAiJson.parseToJsonElement(rawText)
         when (elem) {
@@ -238,47 +243,73 @@ public class StreamableHttpTransport(
     private suspend fun consumeSseResponse(
         response: HttpResponse,
         expectedRequestId: dev.pi.mcp.protocol.JsonRpcId?,
-    ) {
+    ): Int {
         val channel = response.bodyAsChannel()
         val decoder = SseDecoder()
         val buf = ByteArray(8192)
         var gotExpectedResponse = expectedRequestId == null
+        var receivedEvents = 0
+
+        fun handleEvent(ev: dev.pi.ai.util.ServerSentEvent) {
+            ev.id?.let { lastEventId = it }
+            ev.retryMs?.let { if (it >= 0L) serverRetryMs = it }
+            val data = ev.data.trim()
+            if (data.isEmpty()) return
+            if (utf8ByteLength(data) > options.maxMessageBytes) {
+                val err = McpHttpError(413, "MCP SSE event exceeds maxMessageBytes (${options.maxMessageBytes})")
+                emitError(err)
+                if (expectedRequestId != null && !gotExpectedResponse) {
+                    gotExpectedResponse = true
+                    emitMessage(
+                        JsonRpcErrorResponse(
+                            id = expectedRequestId,
+                            error = JsonRpcErrorObject(
+                                code = JsonRpcErrorCodes.INVALID_REQUEST,
+                                message = err.message ?: "SSE payload too large",
+                            ),
+                        ),
+                    )
+                }
+                return
+            }
+            try {
+                val msg = parseJsonRpcMessage(data)
+                receivedEvents++
+                if (msg is JsonRpcResponse && msg.id == expectedRequestId) {
+                    gotExpectedResponse = true
+                }
+                emitMessage(msg)
+            } catch (t: Throwable) {
+                emitError(t)
+            }
+        }
 
         try {
             while (!channel.isClosedForRead && !closed) {
                 val n = channel.readAvailable(buf, 0, buf.size)
                 if (n > 0) {
                     for (ev in decoder.push(buf, n)) {
-                        ev.id?.let { lastEventId = it }
-                        val data = ev.data.trim()
-                        if (data.isEmpty()) continue
-                        try {
-                            val msg = parseJsonRpcMessage(data)
-                            if (msg is JsonRpcResponse && msg.id == expectedRequestId) {
-                                gotExpectedResponse = true
-                            }
-                            emitMessage(msg)
-                        } catch (t: Throwable) {
-                            emitError(t)
-                        }
+                        handleEvent(ev)
                     }
                 } else if (n < 0) {
                     break
                 }
             }
             for (ev in decoder.end()) {
-                ev.id?.let { lastEventId = it }
-                val data = ev.data.trim()
-                if (data.isEmpty()) continue
-                runCatching { parseJsonRpcMessage(data) }
-                    .onSuccess { msg ->
-                        if (msg is JsonRpcResponse && msg.id == expectedRequestId) {
-                            gotExpectedResponse = true
-                        }
-                        emitMessage(msg)
-                    }
-                    .onFailure { emitError(it) }
+                handleEvent(ev)
             }
+            if (!gotExpectedResponse && expectedRequestId != null && !closed) {
+                emitMessage(
+                    JsonRpcErrorResponse(
+                        id = expectedRequestId,
+                        error = JsonRpcErrorObject(
+                            code = JsonRpcErrorCodes.INTERNAL_ERROR,
+                            message = "SSE response stream ended before receiving response",
+                        ),
+                    ),
+                )
+            }
+            return receivedEvents
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -292,9 +323,13 @@ public class StreamableHttpTransport(
                         ),
                     ),
                 )
-            } else {
-                emitError(e)
+                return receivedEvents
             }
+            emitError(e)
+            if (expectedRequestId == null) {
+                throw e
+            }
+            return receivedEvents
         }
     }
 
@@ -306,6 +341,8 @@ public class StreamableHttpTransport(
         getStreamJob = scope.launch {
             var attempt = 0
             while (!closed && !getStreamDisabled) {
+                var receivedEvents = 0
+                var connected = false
                 try {
                     val token = options.authProvider?.token()?.also { lastToken = it }
                     httpClient.prepareGet(options.url) {
@@ -324,15 +361,33 @@ public class StreamableHttpTransport(
                             return@execute
                         }
                         if (status in 200..299 && response.headers["Content-Type"].orEmpty().lowercase().contains("text/event-stream")) {
-                            attempt = 0
-                            consumeSseResponse(response, expectedRequestId = null)
+                            connected = true
+                            receivedEvents = consumeSseResponse(response, expectedRequestId = null)
                         } else {
                             getStreamDisabled = true
                         }
                     }
+                    if (closed || getStreamDisabled) break
+                    if (connected && receivedEvents > 0) {
+                        attempt = 0
+                        val waitMs = max(serverRetryMs ?: 0L, options.reconnect.initialDelayMs)
+                        if (waitMs > 0L) delay(waitMs)
+                    } else {
+                        if (attempt >= options.reconnect.maxRetries) {
+                            getStreamDisabled = true
+                            break
+                        }
+                        val backoff = min(
+                            (options.reconnect.initialDelayMs * 2.0.pow(attempt)).toLong(),
+                            options.reconnect.maxDelayMs,
+                        )
+                        val waitMs = max(serverRetryMs ?: 0L, backoff)
+                        attempt++
+                        if (waitMs > 0L) delay(waitMs)
+                    }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Throwable) {
+                } catch (_: Throwable) {
                     if (closed || attempt >= options.reconnect.maxRetries) {
                         getStreamDisabled = true
                         break
@@ -341,8 +396,9 @@ public class StreamableHttpTransport(
                         (options.reconnect.initialDelayMs * 2.0.pow(attempt)).toLong(),
                         options.reconnect.maxDelayMs,
                     )
+                    val waitMs = max(serverRetryMs ?: 0L, backoff)
                     attempt++
-                    delay(backoff)
+                    if (waitMs > 0L) delay(waitMs)
                 }
             }
         }
@@ -353,26 +409,29 @@ public class StreamableHttpTransport(
         closed = true
         getStreamJob?.cancel()
         val activeSession = sessionId
-        if (activeSession != null && protocolVersion != STATELESS_PROTOCOL_VERSION) {
-            withContext(Dispatchers.Default) {
-                withTimeoutOrNull(1_000L) {
-                    runCatching {
-                        httpClient.delete(options.url) {
-                            headers {
-                                options.headers.forEach { (k, v) -> append(k, v) }
-                                append("Mcp-Session-Id", activeSession)
-                                protocolVersion?.let { append("MCP-Protocol-Version", it) }
-                                lastToken?.takeIf { it.isNotBlank() }?.let { append("Authorization", "Bearer $it") }
+        try {
+            if (activeSession != null && protocolVersion != STATELESS_PROTOCOL_VERSION) {
+                withContext(NonCancellable + Dispatchers.Default) {
+                    withTimeoutOrNull(1_000L) {
+                        runCatching {
+                            httpClient.delete(options.url) {
+                                headers {
+                                    options.headers.forEach { (k, v) -> append(k, v) }
+                                    append("Mcp-Session-Id", activeSession)
+                                    protocolVersion?.let { append("MCP-Protocol-Version", it) }
+                                    lastToken?.takeIf { it.isNotBlank() }?.let { append("Authorization", "Bearer $it") }
+                                }
                             }
                         }
                     }
                 }
             }
+        } finally {
+            transportJob.cancel()
+            if (ownsClient) {
+                runCatching { httpClient.close() }
+            }
+            emitClose()
         }
-        transportJob.cancel()
-        if (ownsClient) {
-            runCatching { httpClient.close() }
-        }
-        emitClose()
     }
 }

@@ -5,11 +5,40 @@ import dev.pi.ai.model.Tool
 import dev.pi.ai.model.ToolCall
 import dev.pi.schema.CompileOptions
 import dev.pi.schema.ParseResult
+import dev.pi.schema.SchemaValidator
 import dev.pi.schema.StandardFormats
 import dev.pi.schema.UnresolvedRefPolicy
 import dev.pi.schema.compileSchema
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
+import kotlin.concurrent.Volatile
+
+private const val MAX_CACHED_TOOL_VALIDATORS: Int = 256
+
+private val defaultToolCompileOptions = CompileOptions(
+    coerce = true,
+    unresolvedRefs = UnresolvedRefPolicy.REJECT,
+    formats = StandardFormats.all,
+)
+
+@Volatile
+private var cachedToolValidators: Map<JsonObject, SchemaValidator> = emptyMap()
+
+private fun getOrCompileToolValidator(schema: JsonObject): SchemaValidator {
+    val current = cachedToolValidators
+    current[schema]?.let { return it }
+    val compiled = compileSchema(schema = schema, options = defaultToolCompileOptions)
+    val next = if (current.size >= MAX_CACHED_TOOL_VALIDATORS) {
+        HashMap<JsonObject, SchemaValidator>(32).apply { put(schema, compiled) }
+    } else {
+        HashMap<JsonObject, SchemaValidator>(current.size + 4).apply {
+            putAll(current)
+            put(schema, compiled)
+        }
+    }
+    cachedToolValidators = next
+    return compiled
+}
 
 private fun formatValidationPath(pointer: String): String {
     if (pointer.isEmpty()) return "root"
@@ -38,14 +67,7 @@ public fun validateToolArguments(tool: Tool, toolCall: ToolCall): JsonObject {
     if (toolCall.argumentsError != null) {
         throw IllegalArgumentException("""Invalid arguments for tool "${toolCall.name}": ${toolCall.argumentsError}""")
     }
-    val validator = compileSchema(
-        schema = tool.parameters,
-        options = CompileOptions(
-            coerce = true,
-            unresolvedRefs = UnresolvedRefPolicy.REJECT,
-            formats = StandardFormats.all,
-        ),
-    )
+    val validator = getOrCompileToolValidator(tool.parameters)
     return when (val result = validator.parse(toolCall.arguments)) {
         is ParseResult.Ok -> (result.value as? JsonObject) ?: toolCall.arguments
         is ParseResult.Err -> {

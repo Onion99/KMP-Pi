@@ -75,9 +75,12 @@ private class PosixFileSystem : FileSystem {
     }
 
     override fun writeText(path: String, content: String) {
+        writeBytes(path, content.encodeToByteArray())
+    }
+
+    override fun writeBytes(path: String, bytes: ByteArray) {
         val p = expandHome(path)
         parent(p)?.let { mkdirs(it) }
-        val bytes = content.encodeToByteArray()
         val fp = fopen(p, "wb") ?: throw IllegalStateException("Cannot write file: $path")
         try {
             if (bytes.isNotEmpty()) {

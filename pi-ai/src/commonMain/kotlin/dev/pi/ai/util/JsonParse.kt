@@ -3,6 +3,7 @@ package dev.pi.ai.util
 import dev.pi.ai.model.PiAiJson
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlin.time.TimeSource
 
 private val validJsonEscapes = setOf('"', '\\', '/', 'b', 'f', 'n', 'r', 't')
 
@@ -123,17 +124,109 @@ public fun parseToolCallArguments(json: String?): ParsedToolCallArguments {
  */
 public fun parseStreamingJson(partialJson: String?): JsonObject {
     if (partialJson.isNullOrBlank()) return JsonObject(emptyMap())
-    try {
-        val parsed = parseJsonWithRepair(partialJson)
-        if (parsed is JsonObject) return parsed
-    } catch (_: Exception) {
-        // Fall through to partial completion
+    val trimmed = partialJson.trimEnd()
+    if (trimmed.isEmpty()) return JsonObject(emptyMap())
+
+    // Fast path: only attempt direct parse (avoiding exception/stacktrace churn on every partial token)
+    // when the buffer looks structurally closed.
+    if (trimmed.endsWith("}")) {
+        try {
+            val parsed = parseJsonWithRepair(trimmed)
+            if (parsed is JsonObject) return parsed
+        } catch (_: Exception) {
+            // Fall through to partial completion
+        }
     }
-    val completed = completePartialJson(repairJson(partialJson))
+
+    val repaired = repairJson(trimmed)
+    val completed = completePartialJson(repaired)
     return try {
         (PiAiJson.parseToJsonElement(completed) as? JsonObject) ?: JsonObject(emptyMap())
     } catch (_: Exception) {
         JsonObject(emptyMap())
+    }
+}
+
+/**
+ * Accumulates streamed tool-call JSON deltas in O(N) time while throttling partial JSON preview
+ * parsing to avoid O(N^2) re-parsing across thousands of chunks.
+ */
+internal class StreamingToolJsonAccumulator(
+    private val previewThrottleMs: Long = 120L,
+) {
+    private val buffer = StringBuilder()
+    private var lastPreviewArgs: JsonObject = JsonObject(emptyMap())
+    private var lastPreviewMark: TimeSource.Monotonic.ValueTimeMark? = null
+    private var hasParsedOnce: Boolean = false
+
+    val isNotEmpty: Boolean get() = buffer.isNotEmpty()
+
+    fun append(delta: String): JsonObject {
+        if (delta.isEmpty()) return lastPreviewArgs
+        buffer.append(delta)
+        val mark = lastPreviewMark
+        val shouldParse = !hasParsedOnce ||
+            mark == null ||
+            mark.elapsedNow().inWholeMilliseconds >= previewThrottleMs ||
+            (buffer.length <= 2048 && '}' in delta)
+        if (shouldParse) {
+            hasParsedOnce = true
+            lastPreviewMark = TimeSource.Monotonic.markNow()
+            lastPreviewArgs = parseStreamingJson(buffer.toString())
+        }
+        return lastPreviewArgs
+    }
+
+    fun rawText(): String = buffer.toString()
+
+    fun finalize(overrideRaw: String? = null): ParsedToolCallArguments {
+        val raw = if (!overrideRaw.isNullOrEmpty()) overrideRaw else buffer.toString()
+        return parseToolCallArguments(raw)
+    }
+}
+
+/**
+ * Accumulates streamed text/thinking deltas in O(N) via a [StringBuilder] while throttling
+ * immutable `String` snapshot materialization on large (>4 KiB) blocks to prevent O(N^2) copy churn.
+ */
+internal class StreamingTextAccumulator(
+    initial: String = "",
+    private val immediateThresholdChars: Int = 4096,
+    private val snapshotIntervalMs: Long = 32L,
+) {
+    private val buffer = StringBuilder(initial)
+    private var cachedSnapshot: String = initial
+    private var lastSnapshotLen: Int = initial.length
+    private var lastSnapshotMark: TimeSource.Monotonic.ValueTimeMark? = null
+
+    fun append(delta: String) {
+        if (delta.isNotEmpty()) buffer.append(delta)
+    }
+
+    /** Returns an up-to-date snapshot (throttled once the block grows large) and whether it changed. */
+    fun previewSnapshot(): Pair<String, Boolean> {
+        val len = buffer.length
+        if (len == lastSnapshotLen) return cachedSnapshot to false
+        val mark = lastSnapshotMark
+        val shouldMaterialize = len <= immediateThresholdChars ||
+            mark == null ||
+            mark.elapsedNow().inWholeMilliseconds >= snapshotIntervalMs
+        if (shouldMaterialize) {
+            cachedSnapshot = buffer.toString()
+            lastSnapshotLen = len
+            lastSnapshotMark = TimeSource.Monotonic.markNow()
+            return cachedSnapshot to true
+        }
+        return cachedSnapshot to false
+    }
+
+    /** Materializes the complete accumulated text (for block-end / done events). */
+    fun fullText(): String {
+        if (buffer.length != lastSnapshotLen) {
+            cachedSnapshot = buffer.toString()
+            lastSnapshotLen = buffer.length
+        }
+        return cachedSnapshot
     }
 }
 
@@ -145,9 +238,11 @@ private fun completePartialJson(input: String): String {
     if (trimmed.isEmpty()) return "{}"
 
     val stack = mutableListOf<Char>()
+    val openPositions = mutableListOf<Int>()
     var inString = false
     var escaped = false
-    for (c in trimmed) {
+    for (i in trimmed.indices) {
+        val c = trimmed[i]
         if (inString) {
             if (escaped) {
                 escaped = false
@@ -159,9 +254,18 @@ private fun completePartialJson(input: String): String {
         } else {
             when (c) {
                 '"' -> inString = true
-                '{' -> stack.add('}')
-                '[' -> stack.add(']')
-                '}', ']' -> if (stack.isNotEmpty() && stack.last() == c) stack.removeAt(stack.lastIndex)
+                '{' -> {
+                    stack.add('}')
+                    openPositions.add(i)
+                }
+                '[' -> {
+                    stack.add(']')
+                    openPositions.add(i)
+                }
+                '}', ']' -> if (stack.isNotEmpty() && stack.last() == c) {
+                    stack.removeAt(stack.lastIndex)
+                    openPositions.removeAt(openPositions.lastIndex)
+                }
             }
         }
     }
@@ -173,31 +277,64 @@ private fun completePartialJson(input: String): String {
         }
         work += "\""
     }
-    // Strip trailing comma or colon (e.g. `{"a": 1,` or `{"a":`)
-    work = work.trimEnd()
-    while (work.endsWith(",") || work.endsWith(":")) {
-        if (work.endsWith(":")) {
-            // Remove incomplete key-value pair `"key":`
-            val lastComma = findLastTopLevelComma(work)
-            work = if (lastComma >= 0) work.substring(0, lastComma) else "{"
-        } else {
-            work = work.dropLast(1).trimEnd()
-        }
-    }
 
-    val sb = StringBuilder(work)
+    // Trim incomplete trailing syntax inside the innermost open container (e.g. `{"a": 1,`, `{"a":`, `{"a": 1, "b"`).
+    work = trimIncompleteTail(work, stack, openPositions)
+
+    val sb = StringBuilder(work.length + stack.size)
+    sb.append(work)
     for (i in stack.lastIndex downTo 0) {
         sb.append(stack[i])
     }
     return sb.toString()
 }
 
-private fun findLastTopLevelComma(s: String): Int {
-    var depth = 0
+private fun trimIncompleteTail(
+    initial: String,
+    stack: List<Char>,
+    openPositions: List<Int>,
+): String {
+    var work = initial.trimEnd()
+    val currentDepth = stack.size
+    val innermostOpen = openPositions.lastOrNull() ?: 0
+    val inObject = stack.lastOrNull() == '}'
+
+    while (work.isNotEmpty()) {
+        val last = work.last()
+        when {
+            last == ',' -> {
+                work = work.dropLast(1).trimEnd()
+            }
+            last == ':' -> {
+                val lastComma = findLastCommaAtDepth(work, currentDepth, innermostOpen)
+                work = if (lastComma >= 0) work.substring(0, lastComma).trimEnd()
+                else work.substring(0, innermostOpen + 1)
+            }
+            // Dangling key without `:` inside an object, e.g. `{"a": 1, "b"` or `{"b"`
+            inObject && last == '"' && isDanglingObjectKey(work, currentDepth, innermostOpen) -> {
+                val lastComma = findLastCommaAtDepth(work, currentDepth, innermostOpen)
+                work = if (lastComma >= 0) work.substring(0, lastComma).trimEnd()
+                else work.substring(0, innermostOpen + 1)
+            }
+            // Incomplete bare token after `:` or `,` (e.g. `{"a": tr`, `{"a": 1.`, `{"a": -`)
+            last != '"' && last != '}' && last != ']' && last != '{' && last != '[' &&
+                !hasCompleteTrailingScalar(work, innermostOpen) -> {
+                val lastComma = findLastCommaAtDepth(work, currentDepth, innermostOpen)
+                work = if (lastComma >= 0) work.substring(0, lastComma).trimEnd()
+                else work.substring(0, innermostOpen + 1)
+            }
+            else -> break
+        }
+    }
+    return work
+}
+
+private fun isDanglingObjectKey(s: String, targetDepth: Int, innermostOpen: Int): Boolean {
+    val startOfEntry = findLastCommaAtDepth(s, targetDepth, innermostOpen).let { if (it >= 0) it + 1 else innermostOpen + 1 }
+    var depth = targetDepth
     var inStr = false
     var esc = false
-    var lastComma = -1
-    for (i in s.indices) {
+    for (i in startOfEntry until s.length) {
         val c = s[i]
         if (inStr) {
             if (esc) esc = false
@@ -208,9 +345,50 @@ private fun findLastTopLevelComma(s: String): Int {
                 '"' -> inStr = true
                 '{', '[' -> depth++
                 '}', ']' -> depth--
-                ',' -> if (depth == 1) lastComma = i
+                ':' -> if (depth == targetDepth) return false
             }
         }
+    }
+    return true
+}
+
+private fun hasCompleteTrailingScalar(s: String, innermostOpen: Int): Boolean {
+    var i = s.lastIndex
+    while (i > innermostOpen) {
+        val c = s[i]
+        if (c == ':' || c == ',' || c == '[' || c == '{' || c.isWhitespace()) break
+        i--
+    }
+    val token = s.substring(i + 1)
+    if (token.isEmpty()) return true
+    if (token == "true" || token == "false" || token == "null") return true
+    if (token.endsWith('.') || token.endsWith('e') || token.endsWith('E') || token.endsWith('-') || token.endsWith('+')) {
+        return false
+    }
+    return token.toDoubleOrNull()?.isFinite() == true
+}
+
+private fun findLastCommaAtDepth(s: String, targetDepth: Int, fromIndex: Int): Int {
+    var depth = targetDepth
+    var inStr = false
+    var esc = false
+    var lastComma = -1
+    var i = fromIndex + 1
+    while (i < s.length) {
+        val c = s[i]
+        if (inStr) {
+            if (esc) esc = false
+            else if (c == '\\') esc = true
+            else if (c == '"') inStr = false
+        } else {
+            when (c) {
+                '"' -> inStr = true
+                '{', '[' -> depth++
+                '}', ']' -> depth--
+                ',' -> if (depth == targetDepth) lastComma = i
+            }
+        }
+        i++
     }
     return lastComma
 }

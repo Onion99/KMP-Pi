@@ -15,6 +15,9 @@ import dev.pi.tui.input.findWordForward
 import dev.pi.tui.input.matchesKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.CURSOR_MARKER
+import dev.pi.tui.util.codePointAt
+import dev.pi.tui.util.codePointStep
+import dev.pi.tui.util.codePointWidth
 import dev.pi.tui.util.renderFakeCursor
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
@@ -65,7 +68,7 @@ public open class Editor(
     private var pasteCounter = 0
 
     // Prompt history
-    private val history = mutableListOf<String>()
+    private val history = ArrayDeque<String>()
     private var historyIndex = -1
     private var historyDraft = ""
 
@@ -74,6 +77,7 @@ public open class Editor(
     private var autocompleteList: SelectList? = null
     private var autocompletePrefix: String = ""
     private var autocompleteJob: Job? = null
+    private var autocompleteRequestSeq: Long = 0L
 
     // Embedded top-border status text
     private var embeddedStatus: String? = null
@@ -90,6 +94,7 @@ public open class Editor(
     public fun isAutocompleteOpen(): Boolean = autocompleteList != null
 
     public fun closeAutocomplete() {
+        autocompleteRequestSeq++
         autocompleteJob?.cancel()
         autocompleteJob = null
         autocompleteList = null
@@ -100,6 +105,7 @@ public open class Editor(
 
     public fun getExpandedText(): String {
         var text = getText()
+        if (pastes.isEmpty()) return text
         for ((id, content) in pastes) {
             val regex = Regex("\\[paste #$id [^\\]]+\\]")
             text = text.replace(regex) { content }
@@ -126,8 +132,8 @@ public open class Editor(
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         if (history.lastOrNull() != trimmed) {
-            history += trimmed
-            if (history.size > 200) history.removeAt(0)
+            history.addLast(trimmed)
+            if (history.size > 200) history.removeFirst()
         }
         historyIndex = -1
     }
@@ -288,8 +294,9 @@ public open class Editor(
         if (cursorCol > 0) {
             pushUndo()
             val cur = lines[cursorLine]
-            lines[cursorLine] = cur.substring(0, cursorCol - 1) + cur.substring(cursorCol)
-            cursorCol--
+            val prevCol = prevCodePointIndex(cur, cursorCol)
+            lines[cursorLine] = cur.substring(0, prevCol) + cur.substring(cursorCol)
+            cursorCol = prevCol
             onChange?.invoke(getText())
             maybeTriggerAutocomplete()
         } else if (cursorLine > 0) {
@@ -306,7 +313,8 @@ public open class Editor(
         val cur = lines[cursorLine]
         if (cursorCol < cur.length) {
             pushUndo()
-            lines[cursorLine] = cur.substring(0, cursorCol) + cur.substring(cursorCol + 1)
+            val nextCol = cursorCol + codePointStep(cur, cursorCol)
+            lines[cursorLine] = cur.substring(0, cursorCol) + cur.substring(nextCol)
             onChange?.invoke(getText())
         } else if (cursorLine < lines.lastIndex) {
             pushUndo()
@@ -367,7 +375,7 @@ public open class Editor(
 
     private fun moveLeft() {
         if (cursorCol > 0) {
-            cursorCol--
+            cursorCol = prevCodePointIndex(lines[cursorLine], cursorCol)
         } else if (cursorLine > 0) {
             cursorLine--
             cursorCol = lines[cursorLine].length
@@ -375,11 +383,21 @@ public open class Editor(
     }
 
     private fun moveRight() {
-        if (cursorCol < lines[cursorLine].length) {
-            cursorCol++
+        val cur = lines[cursorLine]
+        if (cursorCol < cur.length) {
+            cursorCol += codePointStep(cur, cursorCol)
         } else if (cursorLine < lines.lastIndex) {
             cursorLine++
             cursorCol = 0
+        }
+    }
+
+    private fun prevCodePointIndex(line: String, index: Int): Int {
+        if (index <= 0) return 0
+        return if (index >= 2 && line[index - 1].isLowSurrogate() && line[index - 2].isHighSurrogate()) {
+            index - 2
+        } else {
+            index - 1
         }
     }
 
@@ -437,11 +455,13 @@ public open class Editor(
     public fun triggerAutocomplete(force: Boolean = false) {
         val provider = autocompleteProvider ?: return
         autocompleteJob?.cancel()
+        val requestId = ++autocompleteRequestSeq
         val snapLines = lines.toList()
         val snapLine = cursorLine
         val snapCol = cursorCol
         autocompleteJob = scope.launch {
             val res = runCatching { provider.getSuggestions(snapLines, snapLine, snapCol, force) }.getOrNull()
+            if (requestId != autocompleteRequestSeq) return@launch
             if (res == null || res.items.isEmpty()) {
                 autocompleteList = null
                 autocompletePrefix = ""
@@ -535,16 +555,17 @@ public open class Editor(
                 rows += VisualRow(rendered, isCursorLine)
                 continue
             }
-            // Slice logical line into chunks fitting contentWidth
+            // Slice logical line into chunks fitting contentWidth without per-char String allocations
             var pos = 0
             while (pos < line.length) {
                 val startPos = pos
                 var w = 0
                 while (pos < line.length) {
-                    val chW = visibleWidth(line[pos].toString())
+                    val step = codePointStep(line, pos)
+                    val chW = codePointWidth(codePointAt(line, pos))
                     if (w + chW > contentWidth && pos > startPos) break
                     w += chW
-                    pos++
+                    pos += step
                 }
                 val endPos = pos
                 val cursorInChunk = isCursorLine && (
@@ -555,8 +576,10 @@ public open class Editor(
                     val localCol = (cursorCol - startPos).coerceIn(0, endPos - startPos)
                     val chunk = line.substring(startPos, endPos)
                     val before = chunk.substring(0, localCol)
-                    val at = if (localCol < chunk.length) chunk[localCol].toString() else " "
-                    val after = if (localCol + 1 <= chunk.length) chunk.substring(localCol + 1) else ""
+                    val atStep = if (localCol < chunk.length) codePointStep(chunk, localCol) else 0
+                    val at = if (atStep > 0) chunk.substring(localCol, localCol + atStep) else " "
+                    val afterStart = (localCol + atStep).coerceAtMost(chunk.length)
+                    val after = if (afterStart < chunk.length) chunk.substring(afterStart) else ""
                     before + CURSOR_MARKER + renderFakeCursor(at) + after
                 } else {
                     line.substring(startPos, endPos)

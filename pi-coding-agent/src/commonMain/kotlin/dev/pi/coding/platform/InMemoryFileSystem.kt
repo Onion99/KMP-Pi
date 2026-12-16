@@ -31,9 +31,13 @@ public class InMemoryFileSystem(
     }
 
     override fun writeText(path: String, content: String) {
+        writeBytes(path, content.encodeToByteArray())
+    }
+
+    override fun writeBytes(path: String, bytes: ByteArray) {
         val p = cleanPath(path)
         ensureParents(p)
-        files[p] = FileNode(content.encodeToByteArray(), currentTimeMillis())
+        files[p] = FileNode(bytes.copyOf(), currentTimeMillis())
     }
 
     override fun appendText(path: String, content: String) {

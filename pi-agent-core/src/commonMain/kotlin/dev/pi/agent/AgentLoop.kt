@@ -20,6 +20,7 @@ import dev.pi.ai.util.normalizeContext
 import dev.pi.ai.util.validateToolArguments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -28,6 +29,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlin.time.TimeSource
 
@@ -99,8 +101,15 @@ public fun CoroutineScope.agentLoop(
         extractResult = { (it as? AgentEvent.AgentEnd)?.messages ?: emptyList() },
     )
     val job = launch {
-        val result = runAgentLoop(prompts, context, config, { stream.push(it) }, streamFn)
-        stream.end(result)
+        try {
+            val result = runAgentLoop(prompts, context, config, { stream.push(it) }, streamFn)
+            stream.end(result)
+        } catch (e: CancellationException) {
+            stream.end(null)
+            throw e
+        } catch (e: Throwable) {
+            stream.fail(e)
+        }
     }
     stream.attachJob(job)
     return stream
@@ -122,8 +131,15 @@ public fun CoroutineScope.agentLoopContinue(
         extractResult = { (it as? AgentEvent.AgentEnd)?.messages ?: emptyList() },
     )
     val job = launch {
-        val result = runAgentLoopContinue(context, config, { stream.push(it) }, streamFn)
-        stream.end(result)
+        try {
+            val result = runAgentLoopContinue(context, config, { stream.push(it) }, streamFn)
+            stream.end(result)
+        } catch (e: CancellationException) {
+            stream.end(null)
+            throw e
+        } catch (e: Throwable) {
+            stream.fail(e)
+        }
     }
     stream.attachJob(job)
     return stream
@@ -164,16 +180,25 @@ private suspend fun runLoop(
     var lastCompletedTurn: AgentTurnContext? = null
     var explicitContinuation = false
     var pendingMessages: List<AgentMessage> = config.getSteeringMessages?.invoke().orEmpty()
+    var lastDeclaredTools: List<AgentTool>? = null
 
     while (true) {
         var hasMoreToolCalls = true
 
         while (hasMoreToolCalls || pendingMessages.isNotEmpty()) {
+            if (!currentCoroutineContext().isActive) {
+                withContext(NonCancellable) { emit(AgentEvent.AgentEnd(newMessages.toList())) }
+                return
+            }
+
             var preparedMessages: List<AgentMessage> = emptyList()
             if (lastCompletedTurn != null) {
                 val nextUpdate = config.prepareNextTurn?.invoke(lastCompletedTurn)
                 if (nextUpdate != null) {
-                    currentContext = nextUpdate.context ?: currentContext
+                    if (nextUpdate.context != null) {
+                        currentContext = nextUpdate.context
+                        lastDeclaredTools = null
+                    }
                     preparedMessages = nextUpdate.messages.orEmpty()
                     config = config.copy(
                         model = nextUpdate.model ?: config.model,
@@ -190,7 +215,15 @@ private suspend fun runLoop(
                 emit(AgentEvent.TurnStart)
             }
 
-            val toInject = declareToolChanges(currentContext, preparedMessages + pendingMessages)
+            val incomingMessages = if (preparedMessages.isEmpty()) pendingMessages else preparedMessages + pendingMessages
+            val needsToolDiff = lastDeclaredTools !== currentContext.tools ||
+                incomingMessages.any { it.role == "system" }
+            val toInject = if (needsToolDiff) {
+                lastDeclaredTools = currentContext.tools
+                declareToolChanges(currentContext, incomingMessages)
+            } else {
+                incomingMessages
+            }
             for (msg in toInject) {
                 emit(AgentEvent.MessageStart(msg))
                 emit(AgentEvent.MessageEnd(msg))
@@ -207,7 +240,10 @@ private suspend fun runLoop(
                 ),
             )
             if (requestUpdate != null) {
-                currentContext = requestUpdate.context ?: currentContext
+                if (requestUpdate.context != null) {
+                    currentContext = requestUpdate.context
+                    lastDeclaredTools = null
+                }
                 config = config.copy(
                     model = requestUpdate.model ?: config.model,
                     reasoning = when (requestUpdate.thinkingLevel) {
@@ -230,15 +266,18 @@ private suspend fun runLoop(
                     newMessages = newMessages.toList(),
                 )
                 lastCompletedTurn = turnCtx
-                config.finishTurn?.invoke(turnCtx)
-                emit(AgentEvent.TurnEnd(assistantAgentMsg, emptyList()))
-                emit(AgentEvent.AgentEnd(newMessages.toList()))
+                withContext(NonCancellable) {
+                    config.finishTurn?.invoke(turnCtx)
+                    emit(AgentEvent.TurnEnd(assistantAgentMsg, emptyList()))
+                    emit(AgentEvent.AgentEnd(newMessages.toList()))
+                }
                 return
             }
 
             val toolCalls = assistantMsg.toolCalls()
             val toolResults = mutableListOf<ToolResultMessage>()
             hasMoreToolCalls = false
+            var cancelledDuringTools = false
             if (toolCalls.isNotEmpty()) {
                 val batch = if (assistantMsg.stopReason == StopReason.LENGTH) {
                     failToolCallsFromTruncatedMessage(toolCalls, emit)
@@ -246,7 +285,8 @@ private suspend fun runLoop(
                     executeToolCalls(currentContext, assistantMsg, toolCalls, config, emit)
                 }
                 toolResults.addAll(batch.messages)
-                hasMoreToolCalls = !batch.terminate
+                cancelledDuringTools = batch.cancelled
+                hasMoreToolCalls = !batch.terminate && !batch.cancelled
                 for (tr in batch.messages) {
                     val agentTr = tr.toAgentMessage()
                     currentContext.messages.add(agentTr)
@@ -261,6 +301,15 @@ private suspend fun runLoop(
                 newMessages = newMessages.toList(),
             )
             lastCompletedTurn = turnCtx
+            if (cancelledDuringTools || !currentCoroutineContext().isActive) {
+                withContext(NonCancellable) {
+                    config.finishTurn?.invoke(turnCtx)
+                    emit(AgentEvent.TurnEnd(assistantAgentMsg, toolResults.toList()))
+                    emit(AgentEvent.AgentEnd(newMessages.toList()))
+                }
+                return
+            }
+
             val decision = config.finishTurn?.invoke(turnCtx)
             emit(AgentEvent.TurnEnd(assistantAgentMsg, toolResults.toList()))
 
@@ -436,13 +485,15 @@ private suspend fun streamAssistantResponse(
             errorMessage = e.message ?: "Operation aborted",
             thinkingLevel = requestedThinkingLevel,
         )
-        if (addedPartial) {
-            context.messages[context.messages.lastIndex] = aborted.toAgentMessage()
-        } else {
-            context.messages.add(aborted.toAgentMessage())
-            emit(AgentEvent.MessageStart(aborted.toAgentMessage()))
+        withContext(NonCancellable) {
+            if (addedPartial) {
+                context.messages[context.messages.lastIndex] = aborted.toAgentMessage()
+            } else {
+                context.messages.add(aborted.toAgentMessage())
+                emit(AgentEvent.MessageStart(aborted.toAgentMessage()))
+            }
+            emit(AgentEvent.MessageEnd(aborted.toAgentMessage()))
         }
-        emit(AgentEvent.MessageEnd(aborted.toAgentMessage()))
         return aborted
     } finally {
         response.cancel()
@@ -477,6 +528,7 @@ private fun extractPartial(event: AssistantMessageEvent): AssistantMessage? = wh
 private data class ExecutedToolCallBatch(
     val messages: List<ToolResultMessage>,
     val terminate: Boolean,
+    val cancelled: Boolean = false,
 )
 
 private suspend fun failToolCallsFromTruncatedMessage(
@@ -508,48 +560,125 @@ private suspend fun executeToolCalls(
     config: AgentLoopConfig,
     emit: AgentEventSink,
 ): ExecutedToolCallBatch {
-    val hasSequentialOverride = toolCalls.any { tc ->
-        currentContext.tools.firstOrNull { it.name == tc.name }?.executionMode == ToolExecutionMode.SEQUENTIAL
+    val toolsByName = LinkedHashMap<String, AgentTool>(currentContext.tools.size * 2)
+    for (t in currentContext.tools) {
+        if (t.name !in toolsByName) toolsByName[t.name] = t
     }
-    return if (config.toolExecution == ToolExecutionMode.SEQUENTIAL || hasSequentialOverride) {
-        executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, emit)
-    } else {
-        executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, emit)
+    if (config.toolExecution == ToolExecutionMode.SEQUENTIAL) {
+        return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, toolsByName, config, emit)
     }
+
+    // Partition into contiguous parallel runs separated by sequential-barrier tools
+    val allOutcomes = mutableListOf<AgentToolCallOutcome>()
+    val allMessages = mutableListOf<ToolResultMessage>()
+    var anyCancelled = false
+
+    var i = 0
+    while (i < toolCalls.size) {
+        val tc = toolCalls[i]
+        val isSeq = toolsByName[tc.name]?.executionMode == ToolExecutionMode.SEQUENTIAL
+        if (isSeq) {
+            val batch = executeToolCallsSequential(currentContext, assistantMessage, listOf(tc), toolsByName, config, emit)
+            allMessages.addAll(batch.messages)
+            if (batch.cancelled) anyCancelled = true
+            if (batch.terminate) {
+                allOutcomes += batch.messages.map { tr ->
+                    AgentToolCallOutcome(tc, AgentToolResult(tr.content, tr.details, isError = tr.isError, terminate = true), tr.isError)
+                }
+            } else {
+                allOutcomes += batch.messages.map { tr ->
+                    AgentToolCallOutcome(tc, AgentToolResult(tr.content, tr.details, isError = tr.isError), tr.isError)
+                }
+            }
+            i++
+        } else {
+            val start = i
+            while (i < toolCalls.size && toolsByName[toolCalls[i].name]?.executionMode != ToolExecutionMode.SEQUENTIAL) {
+                i++
+            }
+            val slice = toolCalls.subList(start, i)
+            val batch = if (slice.size == 1) {
+                executeToolCallsSequential(currentContext, assistantMessage, slice, toolsByName, config, emit)
+            } else {
+                executeToolCallsParallel(currentContext, assistantMessage, slice, toolsByName, config, emit)
+            }
+            allMessages.addAll(batch.messages)
+            if (batch.cancelled) anyCancelled = true
+            for (idx in slice.indices) {
+                val tr = batch.messages[idx]
+                allOutcomes += AgentToolCallOutcome(
+                    slice[idx],
+                    AgentToolResult(tr.content, tr.details, isError = tr.isError, terminate = batch.terminate),
+                    tr.isError,
+                )
+            }
+        }
+    }
+
+    return ExecutedToolCallBatch(
+        messages = allMessages,
+        terminate = shouldTerminateToolBatch(allOutcomes),
+        cancelled = anyCancelled || !currentCoroutineContext().isActive,
+    )
 }
 
 private suspend fun executeToolCallsSequential(
     currentContext: AgentContext,
     assistantMessage: AssistantMessage,
     toolCalls: List<ToolCall>,
+    toolsByName: Map<String, AgentTool>,
     config: AgentLoopConfig,
     emit: AgentEventSink,
 ): ExecutedToolCallBatch {
     val finalizedCalls = mutableListOf<AgentToolCallOutcome>()
     val messages = mutableListOf<ToolResultMessage>()
+    var cancelled = false
 
     for (tc in toolCalls) {
-        emit(AgentEvent.ToolExecutionStart(tc.id, tc.name, tc.arguments))
-        val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, currentContext.tools)
+        withContext(NonCancellable) { emit(AgentEvent.ToolExecutionStart(tc.id, tc.name, tc.arguments)) }
+        if (!currentCoroutineContext().isActive) {
+            cancelled = true
+            val outcome = AgentToolCallOutcome(tc, createErrorToolResult("Operation aborted"), isError = true)
+            withContext(NonCancellable) {
+                emitToolExecutionEnd(outcome, emit)
+                val tr = createToolResultMessage(outcome)
+                emitToolResultMessage(tr, emit)
+                messages += tr
+            }
+            finalizedCalls += outcome
+            continue
+        }
+        val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, toolsByName)
         val finalized = when (prep) {
-            is ToolCallPreparation.Immediate -> AgentToolCallOutcome(tc, prep.result, prep.isError)
+            is ToolCallPreparation.Immediate -> {
+                if (prep.cancelled) cancelled = true
+                AgentToolCallOutcome(tc, prep.result, prep.isError)
+            }
             is ToolCallPreparation.Prepared -> {
                 val executed = executePreparedToolCall(prep) { partial ->
                     emit(AgentEvent.ToolExecutionUpdate(tc.id, tc.name, tc.arguments, partial))
                 }
-                finalizeExecutedToolCall(currentContext, assistantMessage, prep, executed, config.afterToolCall)
+                if (executed.cancelled) {
+                    cancelled = true
+                    AgentToolCallOutcome(tc, executed.result, executed.isError, executed.durationMs)
+                } else {
+                    finalizeExecutedToolCall(currentContext, assistantMessage, prep, executed, config.afterToolCall)
+                }
             }
         }
-        emitToolExecutionEnd(finalized, emit)
-        val tr = createToolResultMessage(finalized)
-        emitToolResultMessage(tr, emit)
+        withContext(NonCancellable) {
+            emitToolExecutionEnd(finalized, emit)
+            val tr = createToolResultMessage(finalized)
+            emitToolResultMessage(tr, emit)
+            messages += tr
+        }
         finalizedCalls += finalized
-        messages += tr
     }
 
     return ExecutedToolCallBatch(
         messages = messages,
         terminate = shouldTerminateToolBatch(finalizedCalls),
+        cancelled = cancelled || !currentCoroutineContext().isActive,
     )
 }
 
@@ -562,18 +691,23 @@ private suspend fun executeToolCallsParallel(
     currentContext: AgentContext,
     assistantMessage: AssistantMessage,
     toolCalls: List<ToolCall>,
+    toolsByName: Map<String, AgentTool>,
     config: AgentLoopConfig,
     emit: AgentEventSink,
 ): ExecutedToolCallBatch {
     val emitMutex = Mutex()
-    suspend fun safeEmit(event: AgentEvent) = emitMutex.withLock { emit(event) }
+    suspend fun safeEmit(event: AgentEvent) = withContext(NonCancellable) {
+        emitMutex.withLock { emit(event) }
+    }
 
+    var cancelled = false
     val entries = mutableListOf<ParallelToolEntry>()
     for (tc in toolCalls) {
         safeEmit(AgentEvent.ToolExecutionStart(tc.id, tc.name, tc.arguments))
-        val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, currentContext.tools)
+        val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, toolsByName)
         when (prep) {
             is ToolCallPreparation.Immediate -> {
+                if (prep.cancelled) cancelled = true
                 val outcome = AgentToolCallOutcome(tc, prep.result, prep.isError)
                 emitToolExecutionEnd(outcome, ::safeEmit)
                 entries += ParallelToolEntry.Done(outcome)
@@ -584,54 +718,106 @@ private suspend fun executeToolCallsParallel(
         }
     }
 
-    val orderedFinalized = coroutineScope {
-        entries.map { entry ->
-            when (entry) {
-                is ParallelToolEntry.Done -> async { entry.outcome }
-                is ParallelToolEntry.Ready -> async {
-                    if (!currentCoroutineContext().isActive) {
-                        val outcome = AgentToolCallOutcome(
-                            toolCall = entry.prep.toolCall,
-                            result = createErrorToolResult("Operation aborted"),
-                            isError = true,
-                        )
-                        emitToolExecutionEnd(outcome, ::safeEmit)
-                        return@async outcome
-                    }
-                    val executed = executePreparedToolCall(entry.prep) { partial ->
-                        safeEmit(
-                            AgentEvent.ToolExecutionUpdate(
-                                entry.prep.toolCall.id,
-                                entry.prep.toolCall.name,
-                                entry.prep.toolCall.arguments,
-                                partial,
-                            ),
-                        )
-                    }
-                    val finalized = finalizeExecutedToolCall(
-                        currentContext,
-                        assistantMessage,
-                        entry.prep,
-                        executed,
-                        config.afterToolCall,
-                    )
-                    emitToolExecutionEnd(finalized, ::safeEmit)
-                    finalized
-                }
-            }
-        }.awaitAll()
+    val outcomesByIndex = arrayOfNulls<AgentToolCallOutcome>(entries.size)
+    val endedByIndex = BooleanArray(entries.size)
+    var anyChildCancelled = false
+    for (idx in entries.indices) {
+        val entry = entries[idx]
+        if (entry is ParallelToolEntry.Done) {
+            outcomesByIndex[idx] = entry.outcome
+            endedByIndex[idx] = true
+        }
     }
 
-    val messages = mutableListOf<ToolResultMessage>()
-    for (finalized in orderedFinalized) {
-        val tr = createToolResultMessage(finalized)
-        emitToolResultMessage(tr, emit)
-        messages += tr
+    if (entries.any { it is ParallelToolEntry.Ready }) {
+        try {
+            coroutineScope {
+                entries.mapIndexedNotNull { idx, entry ->
+                    if (entry !is ParallelToolEntry.Ready) return@mapIndexedNotNull null
+                    async {
+                        if (!currentCoroutineContext().isActive) {
+                            val outcome = AgentToolCallOutcome(
+                                toolCall = entry.prep.toolCall,
+                                result = createErrorToolResult("Operation aborted"),
+                                isError = true,
+                            )
+                            outcomesByIndex[idx] = outcome
+                            endedByIndex[idx] = true
+                            anyChildCancelled = true
+                            emitToolExecutionEnd(outcome, ::safeEmit)
+                            return@async
+                        }
+                        val executed = executePreparedToolCall(entry.prep) { partial ->
+                            safeEmit(
+                                AgentEvent.ToolExecutionUpdate(
+                                    entry.prep.toolCall.id,
+                                    entry.prep.toolCall.name,
+                                    entry.prep.toolCall.arguments,
+                                    partial,
+                                ),
+                            )
+                        }
+                        val finalized = if (executed.cancelled) {
+                            anyChildCancelled = true
+                            AgentToolCallOutcome(
+                                toolCall = entry.prep.toolCall,
+                                result = executed.result,
+                                isError = executed.isError,
+                                durationMs = executed.durationMs,
+                            )
+                        } else {
+                            finalizeExecutedToolCall(
+                                currentContext,
+                                assistantMessage,
+                                entry.prep,
+                                executed,
+                                config.afterToolCall,
+                            )
+                        }
+                        outcomesByIndex[idx] = finalized
+                        endedByIndex[idx] = true
+                        emitToolExecutionEnd(finalized, ::safeEmit)
+                    }
+                }.awaitAll()
+            }
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+    }
+
+    if (anyChildCancelled) cancelled = true
+
+    val outcomes = ArrayList<AgentToolCallOutcome>(entries.size)
+    val messages = ArrayList<ToolResultMessage>(entries.size)
+    withContext(NonCancellable) {
+        for (idx in entries.indices) {
+            val existing = outcomesByIndex[idx]
+            val finalized = if (existing != null) {
+                existing
+            } else {
+                cancelled = true
+                val aborted = AgentToolCallOutcome(
+                    toolCall = toolCalls[idx],
+                    result = createErrorToolResult("Operation aborted"),
+                    isError = true,
+                )
+                if (!endedByIndex[idx]) {
+                    endedByIndex[idx] = true
+                    emitToolExecutionEnd(aborted, ::safeEmit)
+                }
+                aborted
+            }
+            outcomes += finalized
+            val tr = createToolResultMessage(finalized)
+            emitToolResultMessage(tr, emit)
+            messages += tr
+        }
     }
 
     return ExecutedToolCallBatch(
         messages = messages,
-        terminate = shouldTerminateToolBatch(orderedFinalized),
+        terminate = shouldTerminateToolBatch(outcomes),
+        cancelled = cancelled || !currentCoroutineContext().isActive,
     )
 }
 
@@ -645,6 +831,7 @@ private sealed interface ToolCallPreparation {
     data class Immediate(
         val result: AgentToolResult,
         val isError: Boolean,
+        val cancelled: Boolean = false,
     ) : ToolCallPreparation
 }
 
@@ -652,6 +839,7 @@ private data class ExecutedToolCallOutcome(
     val result: AgentToolResult,
     val isError: Boolean,
     val durationMs: Long,
+    val cancelled: Boolean = false,
 )
 
 private suspend fun prepareToolCall(
@@ -661,10 +849,22 @@ private suspend fun prepareToolCall(
     beforeToolCall: (suspend (BeforeToolCallContext) -> BeforeToolCallResult?)?,
     tools: List<AgentTool>,
 ): ToolCallPreparation {
+    val map = LinkedHashMap<String, AgentTool>(tools.size * 2)
+    for (t in tools) if (t.name !in map) map[t.name] = t
+    return prepareToolCall(currentContext, assistantMessage, toolCall, beforeToolCall, map)
+}
+
+private suspend fun prepareToolCall(
+    currentContext: AgentContext,
+    assistantMessage: AssistantMessage,
+    toolCall: ToolCall,
+    beforeToolCall: (suspend (BeforeToolCallContext) -> BeforeToolCallResult?)?,
+    toolsByName: Map<String, AgentTool>,
+): ToolCallPreparation {
     if (!currentCoroutineContext().isActive) {
-        return ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true)
+        return ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true, cancelled = true)
     }
-    val tool = tools.firstOrNull { it.name == toolCall.name }
+    val tool = toolsByName[toolCall.name]
         ?: return ToolCallPreparation.Immediate(createErrorToolResult("Tool ${toolCall.name} not found"), isError = true)
 
     return try {
@@ -681,7 +881,7 @@ private suspend fun prepareToolCall(
                 ),
             )
             if (!currentCoroutineContext().isActive) {
-                return ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true)
+                return ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true, cancelled = true)
             }
             if (beforeResult?.block == true) {
                 val res = createErrorToolResult(beforeResult.reason ?: "Tool execution was blocked")
@@ -690,8 +890,8 @@ private suspend fun prepareToolCall(
             }
         }
         ToolCallPreparation.Prepared(toolCall, tool, validatedArgs)
-    } catch (e: CancellationException) {
-        ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true)
+    } catch (_: CancellationException) {
+        ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true, cancelled = true)
     } catch (e: Throwable) {
         ToolCallPreparation.Immediate(createErrorToolResult(e.message ?: e.toString()), isError = true)
     }
@@ -709,12 +909,13 @@ private suspend fun executePreparedToolCall(
         }
         acceptingUpdates = false
         ExecutedToolCallOutcome(res, isError = res.isError, durationMs = mark.elapsedNow().inWholeMilliseconds)
-    } catch (e: CancellationException) {
+    } catch (_: CancellationException) {
         acceptingUpdates = false
         ExecutedToolCallOutcome(
             result = createErrorToolResult("Operation aborted"),
             isError = true,
             durationMs = mark.elapsedNow().inWholeMilliseconds,
+            cancelled = true,
         )
     } catch (e: Throwable) {
         acceptingUpdates = false

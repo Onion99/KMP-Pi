@@ -22,7 +22,9 @@ import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentSystemMessage
 import dev.pi.ai.util.normalizeContext
 import dev.pi.coding.messages.convertCodingMessagesToLlm
+import dev.pi.coding.session.BranchSummaryEntry
 import dev.pi.coding.session.CompactionEntry
+import dev.pi.coding.session.CustomMessageEntry
 import dev.pi.coding.session.SessionEntry
 import dev.pi.coding.session.SessionMessageEntry
 import kotlinx.serialization.Serializable
@@ -139,7 +141,8 @@ public fun shouldCompact(
 
 /**
  * Finds the entry index where kept recent history should start so we keep roughly [keepRecentTokens]
- * without ever starting on a `toolResult` entry (which would orphan its matching `toolCall`).
+ * without ever starting on a `toolResult`, `system`, `compaction`, or metadata entry
+ * (which could orphan a toolResult from its matching toolCall).
  */
 public fun findCutPointIndex(
     branchEntries: List<SessionEntry>,
@@ -149,9 +152,12 @@ public fun findCutPointIndex(
     val validCutIndices = mutableListOf<Int>()
     for (i in startIndex until branchEntries.size) {
         val entry = branchEntries[i]
-        val isToolResult = entry is SessionMessageEntry && entry.message.role == "toolResult"
-        val isSystem = entry is SessionMessageEntry && entry.message.role == "system"
-        if (!isToolResult && !isSystem) {
+        val isValidCutPoint = when (entry) {
+            is SessionMessageEntry -> entry.message.role != "toolResult" && entry.message.role != "system"
+            is BranchSummaryEntry, is CustomMessageEntry -> true
+            else -> false
+        }
+        if (isValidCutPoint) {
             validCutIndices += i
         }
     }
@@ -189,32 +195,43 @@ public fun extractFileOps(messages: List<AgentMessage>): CompactionDetails {
     return CompactionDetails(readFiles = readOnly, modifiedFiles = modified.sorted())
 }
 
-public fun serializeConversationForSummary(messages: List<AgentMessage>): String {
+private const val MAX_SUMMARY_INPUT_CHARS: Int = 200_000
+
+public fun serializeConversationForSummary(
+    messages: List<AgentMessage>,
+    maxChars: Int = MAX_SUMMARY_INPUT_CHARS,
+): String {
     val llmMessages = convertCodingMessagesToLlm(messages)
-    return buildString {
-        for (m in llmMessages) {
-            when (m) {
-                is UserMessage -> {
-                    val txt = contentText(m.content)
-                    if (txt.isNotBlank()) appendLine("[User]: $txt\n")
-                }
-                is AssistantMessage -> {
-                    val txt = m.textContent()
-                    if (txt.isNotBlank()) appendLine("[Assistant]: $txt")
-                    for (tc in m.toolCalls()) {
-                        appendLine("[Assistant tool call]: ${tc.name}(${PiAiJson.encodeToString(tc.arguments)})")
-                    }
-                    appendLine()
-                }
-                is ToolResultMessage -> {
-                    val txt = contentText(m.content)
-                    val clipped = if (txt.length > 2000) txt.substring(0, 2000) + "...[truncated]" else txt
-                    appendLine("[Tool result (${m.toolName}${if (m.isError) ", error" else ""})]: $clipped\n")
-                }
-                is SystemMessage -> Unit
-            }
+    val sb = StringBuilder()
+    for (m in llmMessages) {
+        if (sb.length >= maxChars) {
+            sb.appendLine("\n...[earlier transcript truncated to fit summarization budget]")
+            break
         }
-    }.trim()
+        when (m) {
+            is UserMessage -> {
+                val txt = contentText(m.content)
+                if (txt.isNotBlank()) sb.appendLine("[User]: $txt\n")
+            }
+            is AssistantMessage -> {
+                val txt = m.textContent()
+                if (txt.isNotBlank()) sb.appendLine("[Assistant]: $txt")
+                for (tc in m.toolCalls()) {
+                    val argsStr = PiAiJson.encodeToString(tc.arguments)
+                    val clippedArgs = if (argsStr.length > 2000) argsStr.substring(0, 2000) + "...[truncated]" else argsStr
+                    sb.appendLine("[Assistant tool call]: ${tc.name}($clippedArgs)")
+                }
+                sb.appendLine()
+            }
+            is ToolResultMessage -> {
+                val txt = contentText(m.content)
+                val clipped = if (txt.length > 2000) txt.substring(0, 2000) + "...[truncated]" else txt
+                sb.appendLine("[Tool result (${m.toolName}${if (m.isError) ", error" else ""})]: $clipped\n")
+            }
+            is SystemMessage -> Unit
+        }
+    }
+    return sb.toString().trim()
 }
 
 /**
@@ -233,10 +250,26 @@ public suspend fun compactBranch(
 ): Pair<CompactionResult, SystemMessage?> {
     val lastCompactionIdx = branchEntries.indexOfLast { it is CompactionEntry }
     val prevCompaction = if (lastCompactionIdx >= 0) branchEntries[lastCompactionIdx] as CompactionEntry else null
-    val startIdx = if (lastCompactionIdx >= 0) lastCompactionIdx + 1 else 0
+    // On 2nd+ compaction, active history starts at prevCompaction.firstKeptEntryId so previously-kept
+    // turns are folded into the new summary rather than silently dropped.
+    val startIdx = if (prevCompaction != null) {
+        branchEntries.indexOfFirst { it.id == prevCompaction.firstKeptEntryId }
+            .takeIf { it in 0 until lastCompactionIdx }
+            ?: (lastCompactionIdx + 1)
+    } else {
+        0
+    }
 
-    val allMessages = branchEntries.filterIsInstance<SessionMessageEntry>().map { it.message }
-    val tokensBefore = estimateContextTokens(allMessages)
+    val activeMessages = branchEntries.subList(startIdx, branchEntries.size)
+        .filterIsInstance<SessionMessageEntry>()
+        .map { it.message }
+    val hasActiveUsage = activeMessages.any { msg ->
+        val asst = msg.asAssistantOrNull()
+        asst != null && asst.stopReason != StopReason.ERROR && asst.stopReason != StopReason.ABORTED &&
+            calculateContextTokens(asst.usage) > 0L
+    }
+    val prevSummaryTokens = if (!hasActiveUsage) (prevCompaction?.summary?.length?.toLong() ?: 0L) / 4L else 0L
+    val tokensBefore = estimateContextTokens(activeMessages) + prevSummaryTokens
 
     val cutIdx = findCutPointIndex(branchEntries, startIdx, settings.keepRecentTokens)
     val toSummarizeEntries = branchEntries.subList(startIdx, cutIdx.coerceAtLeast(startIdx))
@@ -249,7 +282,24 @@ public suspend fun compactBranch(
         ?: branchEntries.lastOrNull()?.id
         ?: ""
 
-    val fileOps = extractFileOps(toSummarizeMsgs)
+    val prevDetails = prevCompaction?.details?.let { elem ->
+        runCatching { PiAiJson.decodeFromJsonElement(CompactionDetails.serializer(), elem) }.getOrNull()
+    }
+    val newFileOps = extractFileOps(toSummarizeMsgs)
+    val mergedModified = LinkedHashSet<String>().apply {
+        prevDetails?.modifiedFiles?.let(::addAll)
+        addAll(newFileOps.modifiedFiles)
+    }
+    val mergedReadOnly = LinkedHashSet<String>().apply {
+        prevDetails?.readFiles?.let(::addAll)
+        addAll(newFileOps.readFiles)
+        removeAll(mergedModified)
+    }
+    val fileOps = CompactionDetails(
+        readFiles = mergedReadOnly.sorted(),
+        modifiedFiles = mergedModified.sorted(),
+    )
+
     val prevSummary = prevCompaction?.summary
     val conversationText = serializeConversationForSummary(toSummarizeMsgs)
 

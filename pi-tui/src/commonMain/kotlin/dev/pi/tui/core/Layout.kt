@@ -138,11 +138,12 @@ private fun paintComponent(
     rect: LayoutRect,
     canvas: MutableList<String>,
     totalWidth: Int,
+    preRenderedLines: List<String>? = null,
 ) {
     if (rect.width <= 0 || rect.height <= 0) return
     val node = (component as? LayoutProvider)?.layoutNode()
     if (node == null) {
-        val rendered = component.render(rect.width)
+        val rendered = preRenderedLines ?: component.render(rect.width)
         // Auto-scroll leaf if CURSOR_MARKER lies below rect.height
         val cursorIdx = rendered.indexOfLast { CURSOR_MARKER in it }
         val offset = if (cursorIdx >= rect.height) (cursorIdx - rect.height + 1).coerceAtLeast(0) else 0
@@ -152,7 +153,7 @@ private fun paintComponent(
 
     when (node) {
         is LayoutNode.Scroll -> {
-            val contentLines = node.child.render(rect.width)
+            val contentLines = preRenderedLines ?: node.child.render(rect.width)
             val scrollTop = node.onLayoutUpdate(contentLines.size, rect.height)
             paintLines(contentLines, scrollTop, rect, canvas, totalWidth)
         }
@@ -160,8 +161,16 @@ private fun paintComponent(
             val visible = node.entries.filter { it.visible?.invoke(rect.width, rect.height) ?: true }
             if (visible.isEmpty()) return
             if (node.direction == StackDirection.VERTICAL) {
-                val intrinsics = visible.map { e ->
-                    if (e.basis != null) e.basis else e.component.render(rect.width).size
+                val preRendered = arrayOfNulls<List<String>>(visible.size)
+                val intrinsics = List(visible.size) { i ->
+                    val e = visible[i]
+                    if (e.basis != null) {
+                        e.basis
+                    } else {
+                        val rendered = e.component.render(rect.width)
+                        preRendered[i] = rendered
+                        rendered.size
+                    }
                 }
                 val heights = allocateStackSizes(visible, intrinsics, rect.height, node.gap)
                 var curY = rect.y
@@ -173,6 +182,7 @@ private fun paintComponent(
                             LayoutRect(rect.x, curY, rect.width, h),
                             canvas,
                             totalWidth,
+                            preRenderedLines = preRendered[i],
                         )
                     }
                     curY += h + node.gap

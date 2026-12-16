@@ -38,9 +38,13 @@ import dev.pi.mcp.transport.StreamableHttpTransportOptions
 import dev.pi.mcp.transport.createStdioTransport
 import dev.pi.schema.schemaObject
 import dev.pi.schema.schemaString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -130,8 +134,8 @@ public class McpManager(
 
     public suspend fun connectAll(): List<McpServerSnapshot> {
         val names = configs.entries.filter { it.value.enabled }.map { it.key }
-        for (name in names) {
-            connectServer(name)
+        coroutineScope {
+            names.map { name -> async { connectServer(name) } }.awaitAll()
         }
         return getSnapshots()
     }
@@ -198,6 +202,9 @@ public class McpManager(
             conn.errorMessage = e.message
             runCatching { client.close() }
             snapshotOf(conn)
+        } catch (e: CancellationException) {
+            runCatching { client.close() }
+            throw e
         } catch (e: Throwable) {
             conn.status = McpConnectionStatus.FAILED
             conn.errorMessage = e.message ?: e.toString()
@@ -408,7 +415,7 @@ private class McpAgentToolAdapter(
             result = rawResult,
             saveOutput = { bytes, ext ->
                 val p = fs.createTempFile("pi-mcp-", ext)
-                fs.writeText(p, bytes.decodeToString())
+                fs.writeBytes(p, bytes)
                 p
             },
         )

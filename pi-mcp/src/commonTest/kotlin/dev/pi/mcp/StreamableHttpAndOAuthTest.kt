@@ -12,11 +12,14 @@ import dev.pi.mcp.oauth.StoredMcpOAuthProvider
 import dev.pi.mcp.oauth.UnauthorizedContext
 import dev.pi.mcp.oauth.buildAuthorizationUrl
 import dev.pi.mcp.oauth.discoverMcpOAuthServerInfo
+import dev.pi.mcp.oauth.isHttpsOrLoopback
 import dev.pi.mcp.oauth.parseWwwAuthenticate
 import dev.pi.mcp.protocol.LATEST_PROTOCOL_VERSION
 import dev.pi.mcp.protocol.McpContentBlock
 import dev.pi.mcp.protocol.McpSessionExpiredError
+import dev.pi.mcp.protocol.McpTimeoutError
 import dev.pi.mcp.protocol.ProgressNotification
+import dev.pi.mcp.transport.StreamableHttpReconnectOptions
 import dev.pi.mcp.transport.StreamableHttpTransport
 import dev.pi.mcp.transport.StreamableHttpTransportOptions
 import io.ktor.client.HttpClient
@@ -28,12 +31,18 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -252,5 +261,180 @@ class StreamableHttpAndOAuthTest {
         assertEquals("rotated-access", provider.token())
         assertEquals("rotated-refresh", store.load("k1")?.tokens?.refreshToken)
         httpClient.close()
+    }
+
+    @Test
+    fun httpRequestTimeoutCancelsHungPostPromptly() = runTest {
+        val engine = MockEngine { req ->
+            val bodyText = req.body.toByteArray().decodeToString()
+            when {
+                "\"method\":\"initialize\"" in bodyText -> respond(
+                    content = """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"$LATEST_PROTOCOL_VERSION","capabilities":{"tools":{}}}}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                )
+                "\"method\":\"notifications/initialized\"" in bodyText -> respond("", HttpStatusCode.Accepted)
+                "\"method\":\"tools/call\"" in bodyText -> {
+                    delay(60_000L)
+                    respond("""{"jsonrpc":"2.0","id":2,"result":{"content":[]}}""", HttpStatusCode.OK)
+                }
+                else -> respond("", HttpStatusCode.Accepted)
+            }
+        }
+        val httpClient = HttpClient(engine)
+        val transport = StreamableHttpTransport(
+            StreamableHttpTransportOptions(
+                url = "https://mcp.test/mcp",
+                httpClient = httpClient,
+                openGetStream = false,
+            ),
+        )
+        val client = McpClient(McpClientOptions())
+        client.connect(transport)
+
+        assertFailsWith<McpTimeoutError> {
+            client.callTool(
+                "hung_tool",
+                buildJsonObject {},
+                dev.pi.mcp.client.McpRequestOptions(timeoutMs = 80L),
+            )
+        }
+        client.close()
+        httpClient.close()
+    }
+
+    @Test
+    fun getStreamEmptyEofStopsAfterMaxRetriesWithBackoff() = runTest {
+        var getCalls = 0
+        val engine = MockEngine { req ->
+            if (req.method == HttpMethod.Get) {
+                getCalls++
+                return@MockEngine respond(
+                    content = "",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString()),
+                )
+            }
+            val bodyText = req.body.toByteArray().decodeToString()
+            if ("\"method\":\"initialize\"" in bodyText) {
+                respond(
+                    content = """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"$LATEST_PROTOCOL_VERSION","capabilities":{}}}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(
+                        HttpHeaders.ContentType to listOf(ContentType.Application.Json.toString()),
+                        "Mcp-Session-Id" to listOf("sess-get"),
+                    ),
+                )
+            } else {
+                respond("", HttpStatusCode.Accepted)
+            }
+        }
+        val httpClient = HttpClient(engine)
+        val transport = StreamableHttpTransport(
+            StreamableHttpTransportOptions(
+                url = "https://mcp.test/mcp",
+                httpClient = httpClient,
+                openGetStream = true,
+                reconnect = StreamableHttpReconnectOptions(initialDelayMs = 15L, maxDelayMs = 60L, maxRetries = 2),
+            ),
+        )
+        val client = McpClient(McpClientOptions())
+        client.connect(transport)
+        withContext(Dispatchers.Default) {
+            delay(250L)
+        }
+        assertEquals(3, getCalls, "Expected 1 initial GET + 2 retries before disabling GET stream")
+        client.close()
+        httpClient.close()
+    }
+
+    @Test
+    fun concurrentOAuthRefreshCallsTokenEndpointOnlyOnce() = runTest {
+        var tokenCalls = 0
+        val engine = MockEngine { req ->
+            if (req.url.encodedPath == "/token") {
+                tokenCalls++
+                delay(50L)
+                respond(
+                    content = """{"access_token":"single-rotated","refresh_token":"single-refresh","expires_in":3600}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                )
+            } else {
+                respond("not found", HttpStatusCode.NotFound)
+            }
+        }
+        val httpClient = HttpClient(engine)
+        val store = InMemoryOAuthStateStore()
+        store.save(
+            "k-concurrent",
+            McpOAuthState(
+                serverUrl = "https://api.test/mcp",
+                clientInfo = OAuthClientInfo("cid-1"),
+                tokens = OAuthTokens(accessToken = "expired-access", refreshToken = "old-refresh", expiresIn = 1),
+                tokensExpireAt = 1L,
+                resource = "https://api.test/mcp",
+                authServerMetadata = AuthorizationServerMetadata(
+                    issuer = "https://auth.test",
+                    authorizationEndpoint = "https://auth.test/authorize",
+                    tokenEndpoint = "https://auth.test/token",
+                ),
+            ),
+        )
+        val provider = StoredMcpOAuthProvider(
+            stateKey = "k-concurrent",
+            serverUrl = "https://api.test/mcp",
+            store = store,
+            httpClientFactory = { httpClient },
+            ownsHttpClient = false,
+        )
+
+        val tokens = (1..5).map { async { provider.token() } }.awaitAll()
+        assertEquals(1, tokenCalls, "Concurrent refreshes must coalesce to a single /token call")
+        assertTrue(tokens.all { it == "single-rotated" }, "All callers should receive the refreshed token: $tokens")
+        httpClient.close()
+    }
+
+    @Test
+    fun oauthUrlSecurityRejectsInsecureAuthEndpointAndUserinfoSpoofing() {
+        assertTrue(isHttpsOrLoopback("https://auth.example.com/authorize"))
+        assertTrue(isHttpsOrLoopback("http://127.0.0.1:8080/mcp"))
+        assertTrue(isHttpsOrLoopback("http://localhost:3000/mcp"))
+        assertTrue(isHttpsOrLoopback("http://[::1]:8080/mcp"))
+
+        assertFalse(isHttpsOrLoopback("http://evil.com/mcp"))
+        assertFalse(isHttpsOrLoopback("http://localhost@evil.com/mcp"))
+        assertFalse(isHttpsOrLoopback("http://127.0.0.1@evil.com/mcp"))
+        assertFalse(isHttpsOrLoopback("https://user@evil.com/mcp"))
+        assertFalse(isHttpsOrLoopback("javascript:alert(1)"))
+
+        assertFailsWith<IllegalArgumentException> {
+            buildAuthorizationUrl(
+                metadata = AuthorizationServerMetadata(
+                    issuer = "https://auth.test",
+                    authorizationEndpoint = "http://evil.com/authorize",
+                    tokenEndpoint = "https://auth.test/token",
+                ),
+                clientId = "cid",
+                redirectUri = "http://127.0.0.1:9999/callback",
+                codeChallenge = "ch",
+                state = "st",
+                resource = "https://api.test/mcp",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            buildAuthorizationUrl(
+                metadata = AuthorizationServerMetadata(
+                    issuer = "https://auth.test",
+                    authorizationEndpoint = "javascript:alert(1)",
+                    tokenEndpoint = "https://auth.test/token",
+                ),
+                clientId = "cid",
+                redirectUri = "http://127.0.0.1:9999/callback",
+                codeChallenge = "ch",
+                state = "st",
+                resource = "https://api.test/mcp",
+            )
+        }
     }
 }

@@ -114,6 +114,14 @@ class AiUtilitiesTest {
         assertEquals("src/App.kt", partial["path"]?.jsonPrimitive?.content)
         assertEquals(50, partial["limit"]?.jsonPrimitive?.int)
 
+        // Nested incomplete JSON and dangling keys/literals must preserve outer fields
+        val nestedPartial = parseStreamingJson("""{"outer": {"a": 1, "inner":""")
+        assertEquals(1, (nestedPartial["outer"] as? JsonObject)?.get("a")?.jsonPrimitive?.int)
+        val danglingKey = parseStreamingJson("""{"path": "a.kt", "unfinish""")
+        assertEquals("a.kt", danglingKey["path"]?.jsonPrimitive?.content)
+        val partialLiteral = parseStreamingJson("""{"path": "a.kt", "ok": tr""")
+        assertEquals("a.kt", partialLiteral["path"]?.jsonPrimitive?.content)
+
         val tool = Tool(
             name = "read",
             description = "Read file",

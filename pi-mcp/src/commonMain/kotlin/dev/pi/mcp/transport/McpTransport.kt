@@ -5,6 +5,7 @@ import dev.pi.mcp.protocol.McpConnectionClosedError
 import dev.pi.mcp.protocol.McpError
 import dev.pi.mcp.protocol.JsonRpcErrorCodes
 import dev.pi.mcp.protocol.parseJsonRpcMessage
+import dev.pi.mcp.protocol.utf8ByteLength
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -126,9 +127,15 @@ public class JsonRpcLineReader(
     }
 
     public fun feedStderr(chunk: String) {
-        if (chunk.isEmpty()) return
+        if (chunk.isEmpty() || maxStderrBytes <= 0) return
+        if (chunk.length >= maxStderrBytes) {
+            stderrTail.clear()
+            stderrTail.append(chunk, chunk.length - maxStderrBytes, chunk.length)
+            return
+        }
         stderrTail.append(chunk)
-        if (stderrTail.length > maxStderrBytes) {
+        val compactThreshold = maxStderrBytes.coerceAtMost(Int.MAX_VALUE / 2) * 2
+        if (stderrTail.length >= compactThreshold) {
             stderrTail.deleteRange(0, stderrTail.length - maxStderrBytes)
         }
     }
@@ -143,11 +150,16 @@ public class JsonRpcLineReader(
         droppingOversizedLine = false
     }
 
-    public fun getStderrTail(): String = stderrTail.toString()
+    public fun getStderrTail(): String =
+        if (stderrTail.length <= maxStderrBytes) {
+            stderrTail.toString()
+        } else {
+            stderrTail.substring(stderrTail.length - maxStderrBytes)
+        }
 
     private fun appendPending(segment: String) {
         if (droppingOversizedLine) return
-        val byteLen = segment.encodeToByteArray().size
+        val byteLen = utf8ByteLength(segment)
         if (stdoutBufferBytes + byteLen > maxMessageBytes) {
             droppingOversizedLine = true
             stdoutBuffer.clear()

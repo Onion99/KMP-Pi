@@ -47,6 +47,18 @@ private class NodeFileSystem : FileSystem {
         fs.writeFileSync(p, content, "utf8")
     }
 
+    override fun writeBytes(path: String, bytes: ByteArray) {
+        val p = expandHome(path)
+        val dir = pathMod.dirname(p).toString()
+        fs.mkdirSync(dir, js("{ recursive: true }"))
+        val len = bytes.size
+        val u8: dynamic = js("new Uint8Array(len)")
+        for (i in 0 until len) {
+            u8[i] = bytes[i].toInt() and 0xFF
+        }
+        fs.writeFileSync(p, u8)
+    }
+
     override fun appendText(path: String, content: String) {
         val p = expandHome(path)
         val dir = pathMod.dirname(p).toString()

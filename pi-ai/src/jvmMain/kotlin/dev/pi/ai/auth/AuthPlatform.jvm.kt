@@ -60,16 +60,20 @@ public actual fun defaultDeviceId(agentDir: String?): String {
 }
 
 public actual fun openBrowserUrl(url: String): Boolean {
+    val parsed = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+    val scheme = parsed.scheme?.lowercase()
+    if (scheme != "https" && scheme != "http") return false
     return runCatching {
         if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-            Desktop.getDesktop().browse(URI(url))
+            Desktop.getDesktop().browse(parsed)
             return true
         }
         val os = System.getProperty("os.name").orEmpty().lowercase()
+        val safeUrl = parsed.toASCIIString()
         val cmd = when {
-            os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", url)
-            os.contains("mac") -> listOf("open", url)
-            else -> listOf("xdg-open", url)
+            os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", safeUrl)
+            os.contains("mac") -> listOf("open", safeUrl)
+            else -> listOf("xdg-open", safeUrl)
         }
         ProcessBuilder(cmd).start()
         true
@@ -161,6 +165,10 @@ public actual fun startOAuthCallbackServer(
     path: String,
     expectedState: String?,
 ): OAuthCallbackHandle {
+    val normalizedHost = host.trim().lowercase()
+    require(normalizedHost == "127.0.0.1" || normalizedHost == "localhost" || normalizedHost == "::1" || normalizedHost == "[::1]") {
+        "OAuth callback server must bind only to a loopback address (got: $host)"
+    }
     val result = CompletableDeferred<Map<String, String>>()
     val executor = Executors.newCachedThreadPool { r -> Thread(r, "pi-oauth-callback").apply { isDaemon = true } }
     val servers = mutableListOf<HttpServer>()
@@ -181,9 +189,16 @@ public actual fun startOAuthCallbackServer(
                     result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
                     return@createContext
                 }
-                if (expectedState != null && query["state"] != expectedState) {
-                    sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "OAuth state mismatch."))
-                    return@createContext
+                if (expectedState != null) {
+                    val actualState = query["state"]
+                    val stateMatches = actualState != null && MessageDigest.isEqual(
+                        expectedState.toByteArray(StandardCharsets.UTF_8),
+                        actualState.toByteArray(StandardCharsets.UTF_8),
+                    )
+                    if (!stateMatches) {
+                        sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "OAuth state mismatch."))
+                        return@createContext
+                    }
                 }
                 if (query["code"].isNullOrBlank()) {
                     sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "Missing authorization code."))
@@ -242,6 +257,8 @@ private fun sendHtml(exchange: com.sun.net.httpserver.HttpExchange, status: Int,
     val bytes = html.toByteArray(StandardCharsets.UTF_8)
     exchange.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
     exchange.responseHeaders.set("Cache-Control", "no-store")
+    exchange.responseHeaders.set("X-Content-Type-Options", "nosniff")
+    exchange.responseHeaders.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
     exchange.responseHeaders.set("Connection", "close")
     exchange.sendResponseHeaders(status, bytes.size.toLong())
     exchange.responseBody.use { it.write(bytes) }
@@ -260,12 +277,28 @@ private fun parseQueryParams(rawQuery: String?): Map<String, String> {
     return out
 }
 
-private fun renderOAuthHtml(title: String, message: String): String = """
+internal fun escapeOAuthHtml(raw: String): String = buildString(raw.length) {
+    for (ch in raw) {
+        when (ch) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&#39;")
+            else -> append(ch)
+        }
+    }
+}
+
+internal fun renderOAuthHtml(title: String, message: String): String {
+    val safeTitle = escapeOAuthHtml(title)
+    val safeMessage = escapeOAuthHtml(message)
+    return """
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>$title</title>
+  <title>$safeTitle</title>
   <style>
     body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
            background:#09090b; color:#fafafa; font-family:system-ui,sans-serif; text-align:center; padding:24px; }
@@ -273,9 +306,10 @@ private fun renderOAuthHtml(title: String, message: String): String = """
     p { color:#a1a1aa; line-height:1.6; }
   </style>
 </head>
-<body><main><h1>$title</h1><p>$message</p></main></body>
+<body><main><h1>$safeTitle</h1><p>$safeMessage</p></main></body>
 </html>
 """.trimIndent()
+}
 
 private fun expandHome(path: String): String = when {
     path == "~" -> System.getProperty("user.home") ?: "."

@@ -55,11 +55,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -114,7 +118,7 @@ public typealias McpNotificationHandler = (params: JsonObject?) -> Unit
 public class McpClient(
     private val options: McpClientOptions = McpClientOptions(),
 ) {
-    private val clientJob = SupervisorJob()
+    private val clientJob = SupervisorJob(options.scope.coroutineContext[Job])
     private val scope = CoroutineScope(options.scope.coroutineContext + clientJob)
     private val stateMutex = Mutex()
 
@@ -142,6 +146,7 @@ public class McpClient(
         val onProgress: ((ProgressNotification) -> Unit)?,
         val timeoutMs: Long,
         var timeoutJob: Job?,
+        var sendJob: Job? = null,
     )
 
     private val pending = LinkedHashMap<JsonRpcId, PendingRequest>()
@@ -589,24 +594,48 @@ public class McpClient(
             timeoutJob = null,
         )
         stateMutex.withLock {
+            if (_state == McpClientState.CLOSED) throw McpConnectionClosedError()
             pending[id] = entry
             armTimeoutLocked(entry, allowCancelNotification)
         }
 
         try {
-            activeTransport.send(JsonRpcRequest(id = id, method = method, params = finalParams), McpSendOptions(headers))
-            return deferred.await()
+            return coroutineScope {
+                val sendJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    activeTransport.send(JsonRpcRequest(id = id, method = method, params = finalParams), McpSendOptions(headers))
+                }
+                stateMutex.withLock {
+                    if (pending[id] === entry) {
+                        entry.sendJob = sendJob
+                    } else if (deferred.isCompleted) {
+                        sendJob.cancel()
+                    }
+                }
+                val result = deferred.await()
+                sendJob.join()
+                result
+            }
         } catch (e: CancellationException) {
-            val removed = stateMutex.withLock {
-                pending.remove(id)?.also { it.timeoutJob?.cancel() }
+            val removed = withContext(NonCancellable) {
+                stateMutex.withLock {
+                    pending.remove(id)?.also {
+                        it.timeoutJob?.cancel()
+                        it.sendJob?.cancel()
+                    }
+                }
             }
             if (removed != null && allowCancelNotification) {
                 sendCancelledNotificationBestEffort(id, e.message ?: "Request cancelled")
             }
             throw e
         } catch (e: Throwable) {
-            stateMutex.withLock {
-                pending.remove(id)?.timeoutJob?.cancel()
+            withContext(NonCancellable) {
+                stateMutex.withLock {
+                    pending.remove(id)?.also {
+                        it.timeoutJob?.cancel()
+                        it.sendJob?.cancel()
+                    }
+                }
             }
             throw e
         }
@@ -618,10 +647,11 @@ public class McpClient(
         entry.timeoutJob = scope.launch {
             delay(entry.timeoutMs)
             val removed = stateMutex.withLock { pending.remove(entry.id) } ?: return@launch
-            if (allowCancelNotification) {
-                sendCancelledNotificationNow(entry.id, "Request timed out after ${entry.timeoutMs}ms")
-            }
             removed.deferred.completeExceptionally(McpTimeoutError(entry.timeoutMs))
+            removed.sendJob?.cancel(CancellationException("Request timed out after ${entry.timeoutMs}ms"))
+            if (allowCancelNotification) {
+                sendCancelledNotificationBestEffort(entry.id, "Request timed out after ${entry.timeoutMs}ms")
+            }
         }
     }
 
@@ -641,8 +671,10 @@ public class McpClient(
     }
 
     private fun sendCancelledNotificationBestEffort(id: JsonRpcId, reason: String) {
-        scope.launch {
-            sendCancelledNotificationNow(id, reason)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withTimeoutOrNull(2_000L) {
+                sendCancelledNotificationNow(id, reason)
+            }
         }
     }
 
@@ -726,58 +758,70 @@ public class McpClient(
             }
             return
         }
-        val job = scope.launch {
-            try {
-                val res = handler(request.params)
-                activeTransport.send(JsonRpcSuccessResponse(id = request.id, result = res))
-            } catch (_: CancellationException) {
-                // Server cancelled the request; no response needed
-            } catch (e: McpError) {
-                runCatching {
-                    activeTransport.send(
-                        JsonRpcErrorResponse(
-                            id = request.id,
-                            error = JsonRpcErrorObject(code = e.code, message = e.message ?: "MCP error", data = e.data),
-                        ),
-                    )
-                }
-            } catch (e: Throwable) {
-                runCatching {
-                    activeTransport.send(
-                        JsonRpcErrorResponse(
-                            id = request.id,
-                            error = JsonRpcErrorObject(
-                                code = JsonRpcErrorCodes.INTERNAL_ERROR,
-                                message = e.message ?: e.toString(),
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            lateinit var handlerJob: Job
+            handlerJob = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val res = handler(request.params)
+                    activeTransport.send(JsonRpcSuccessResponse(id = request.id, result = res))
+                } catch (_: CancellationException) {
+                    // Server cancelled the request; no response needed
+                } catch (e: McpError) {
+                    runCatching {
+                        activeTransport.send(
+                            JsonRpcErrorResponse(
+                                id = request.id,
+                                error = JsonRpcErrorObject(code = e.code, message = e.message ?: "MCP error", data = e.data),
                             ),
-                        ),
-                    )
+                        )
+                    }
+                } catch (e: Throwable) {
+                    runCatching {
+                        activeTransport.send(
+                            JsonRpcErrorResponse(
+                                id = request.id,
+                                error = JsonRpcErrorObject(
+                                    code = JsonRpcErrorCodes.INTERNAL_ERROR,
+                                    message = e.message ?: e.toString(),
+                                ),
+                            ),
+                        )
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        stateMutex.withLock {
+                            if (incomingJobs[request.id] === handlerJob) {
+                                incomingJobs.remove(request.id)
+                            }
+                        }
+                    }
                 }
-            } finally {
-                stateMutex.withLock { incomingJobs.remove(request.id) }
             }
-        }
-        scope.launch {
-            stateMutex.withLock { incomingJobs[request.id] = job }
+            val registered = stateMutex.withLock {
+                if (_state == McpClientState.CLOSED) {
+                    false
+                } else {
+                    incomingJobs[request.id] = handlerJob
+                    true
+                }
+            }
+            if (registered) {
+                handlerJob.start()
+            } else {
+                handlerJob.cancel()
+            }
         }
     }
 
     public suspend fun close() {
         val t = transport
-        markClosed()
-        unsubTransport.forEach { runCatching { it() } }
-        unsubTransport = emptyList()
-        if (t != null) {
-            runCatching { t.close() }
-        }
-        clientJob.cancel()
-    }
-
-    private fun markClosed() {
         _state = McpClientState.CLOSED
         transport = null
+        unsubTransport.forEach { runCatching { it() } }
+        unsubTransport = emptyList()
+
         val err = McpConnectionClosedError()
-        scope.launch {
+        withContext(NonCancellable) {
             val toFail = stateMutex.withLock {
                 val list = pending.values.toList()
                 pending.clear()
@@ -787,9 +831,58 @@ public class McpClient(
             }
             for (req in toFail) {
                 req.timeoutJob?.cancel()
+                req.sendJob?.cancel(CancellationException("MCP connection closed"))
                 req.deferred.completeExceptionally(err)
             }
+            emitCloseOnce()
+            if (t != null) {
+                runCatching { t.close() }
+            }
+            clientJob.cancel()
         }
+    }
+
+    private fun markClosed() {
+        _state = McpClientState.CLOSED
+        transport = null
+        val err = McpConnectionClosedError()
+        if (stateMutex.tryLock()) {
+            val toFail = try {
+                val list = pending.values.toList()
+                pending.clear()
+                incomingJobs.values.forEach { it.cancel() }
+                incomingJobs.clear()
+                list
+            } finally {
+                stateMutex.unlock()
+            }
+            for (req in toFail) {
+                req.timeoutJob?.cancel()
+                req.sendJob?.cancel(CancellationException("MCP connection closed"))
+                req.deferred.completeExceptionally(err)
+            }
+        } else {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                withContext(NonCancellable) {
+                    val toFail = stateMutex.withLock {
+                        val list = pending.values.toList()
+                        pending.clear()
+                        incomingJobs.values.forEach { it.cancel() }
+                        incomingJobs.clear()
+                        list
+                    }
+                    for (req in toFail) {
+                        req.timeoutJob?.cancel()
+                        req.sendJob?.cancel(CancellationException("MCP connection closed"))
+                        req.deferred.completeExceptionally(err)
+                    }
+                }
+            }
+        }
+        emitCloseOnce()
+    }
+
+    private fun emitCloseOnce() {
         if (!closeEmitted) {
             closeEmitted = true
             for (l in closeListeners.toList()) runCatching { l() }

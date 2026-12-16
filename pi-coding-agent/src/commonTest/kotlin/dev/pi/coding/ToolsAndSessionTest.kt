@@ -1,5 +1,6 @@
 package dev.pi.coding
 
+import dev.pi.agent.QueueMode
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.api.FauxProvider
 import dev.pi.ai.model.AssistantMessage
@@ -8,10 +9,12 @@ import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
+import dev.pi.coding.compaction.CompactionDetails
 import dev.pi.coding.compaction.CompactionSettings
 import dev.pi.coding.compaction.compactBranch
 import dev.pi.coding.messages.convertCodingMessagesToLlm
@@ -19,6 +22,7 @@ import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.resources.ResourceLoader
+import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.resources.expandPromptTemplate
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.BashTool
@@ -28,7 +32,9 @@ import dev.pi.coding.tools.GrepTool
 import dev.pi.coding.tools.LsTool
 import dev.pi.coding.tools.ReadTool
 import dev.pi.coding.tools.WriteTool
+import dev.pi.coding.tools.truncateTail
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -215,5 +221,267 @@ class ToolsAndSessionTest {
 
         val withDefault = expandPromptTemplate("/review Main.kt", res.promptTemplates)
         assertEquals("Review Main.kt focusing on correctness with all: Main.kt", withDefault)
+    }
+
+    @Test
+    fun editToolPreservesUntouchedSmartQuotesCrlfAndEmitsCompactMultiHunkDiff() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val lines = mutableListOf<String>()
+        lines += "val preserved = \u201Csmart quotes untouched\u201D   "
+        lines += "val targetFuzzy = \u201Cold\u201D   "
+        for (i in 3..120) {
+            lines += "val filler$i = $i"
+        }
+        lines += "val targetExact = 1"
+        val original = lines.joinToString("\r\n") + "\r\n"
+        fs.writeText("/repo/sample.kt", original)
+
+        val edit = EditTool("/repo", fs)
+        val res = edit.execute(
+            "e-mixed",
+            buildJsonObject {
+                put("path", "sample.kt")
+                put(
+                    "edits",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("oldText", "val targetFuzzy = \"old\"")
+                                put("newText", "val targetFuzzy = \"new\"")
+                            },
+                        )
+                        add(
+                            buildJsonObject {
+                                put("oldText", "val targetExact = 1")
+                                put("newText", "val targetExact = 2")
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        assertFalse(res.isError)
+        val after = fs.readText("/repo/sample.kt")
+        assertTrue(after.startsWith("val preserved = \u201Csmart quotes untouched\u201D   \r\n"), "Untouched line corrupted:\n$after")
+        assertTrue(after.contains("val targetFuzzy = \"new\"\r\n"))
+        assertTrue(after.contains("val targetExact = 2\r\n"))
+
+        val diff = (res.content.first() as TextContent).text
+        val hunkHeaders = diff.lineSequence().count { it.startsWith("@@ ") }
+        assertEquals(2, hunkHeaders, "Expected 2 compact diff hunks, got:\n$diff")
+        assertFalse(diff.contains("filler60"), "Diff should not include distant unchanged lines")
+    }
+
+    @Test
+    fun secondCompactionRetainsPreviouslyKeptTurnsAndMergesFileTracking() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val mgr = SessionManager.inMemory("/repo", fs)
+        val model = Model("faux-1", "Faux", KnownApi.FAUX, KnownProvider.FAUX, "faux://local")
+
+        mgr.appendMessage(UserMessage("Turn 1 request").toAgentMessage())
+        mgr.appendMessage(
+            AssistantMessage(
+                content = listOf(ToolCall("t1", "read", buildJsonObject { put("path", "early.kt") })),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.TOOL_USE,
+            ).toAgentMessage(),
+        )
+        mgr.appendMessage(ToolResultMessage("t1", "read", listOf(TextContent("early body"))).toAgentMessage())
+        mgr.appendMessage(UserMessage("Turn 2 kept-by-first-compaction unique marker XYZ").toAgentMessage())
+        mgr.appendMessage(
+            AssistantMessage(
+                content = listOf(TextContent("Reply to turn 2 with details")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.STOP,
+            ).toAgentMessage(),
+        )
+
+        val seenPrompts = mutableListOf<String>()
+        val faux = FauxProvider(scope = this) { m, ctx, _ ->
+            val promptTxt = ctx.messages.filterIsInstance<UserMessage>()
+                .joinToString("\n") { (it.content.first() as TextContent).text }
+            seenPrompts += promptTxt
+            AssistantMessage(
+                content = listOf(TextContent("## Goal\nSummary #${seenPrompts.size}")),
+                api = m.api,
+                provider = m.provider,
+                model = m.id,
+                stopReason = StopReason.STOP,
+            )
+        }
+
+        // First compaction keeps Turn 2
+        val (comp1, sys1) = compactBranch(
+            branchEntries = mgr.getBranch(),
+            model = model,
+            streamFn = { m, c, o -> faux.stream(m, c, o) },
+            settings = CompactionSettings(keepRecentTokens = 15),
+        )
+        mgr.appendCompaction(
+            summary = comp1.summary,
+            firstKeptEntryId = comp1.firstKeptEntryId,
+            tokensBefore = comp1.tokensBefore,
+            details = comp1.details,
+            usage = comp1.usage,
+            systemMessage = sys1,
+        )
+
+        // Add later turns modifying another file
+        mgr.appendMessage(UserMessage("Turn 3 new work").toAgentMessage())
+        mgr.appendMessage(
+            AssistantMessage(
+                content = listOf(ToolCall("t2", "edit", buildJsonObject { put("path", "later.kt") })),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.TOOL_USE,
+            ).toAgentMessage(),
+        )
+        mgr.appendMessage(ToolResultMessage("t2", "edit", listOf(TextContent("edited"))).toAgentMessage())
+        mgr.appendMessage(UserMessage("Turn 4 latest turn to keep now").toAgentMessage())
+        mgr.appendMessage(
+            AssistantMessage(
+                content = listOf(TextContent("Latest answer")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.STOP,
+            ).toAgentMessage(),
+        )
+
+        // Second compaction MUST include Turn 2 (previously kept) and preserve early.kt in CompactionDetails
+        val (comp2, _) = compactBranch(
+            branchEntries = mgr.getBranch(),
+            model = model,
+            streamFn = { m, c, o -> faux.stream(m, c, o) },
+            settings = CompactionSettings(keepRecentTokens = 10),
+        )
+        assertEquals(2, seenPrompts.size)
+        assertTrue(
+            seenPrompts[1].contains("Turn 2 kept-by-first-compaction unique marker XYZ"),
+            "Second compaction dropped turns kept by first compaction:\n${seenPrompts[1]}",
+        )
+        val details = dev.pi.ai.model.PiAiJson.decodeFromJsonElement(CompactionDetails.serializer(), comp2.details!!)
+        assertTrue("early.kt" in details.readFiles, "Lost prior readFiles: $details")
+        assertTrue("later.kt" in details.modifiedFiles, "Missing new modifiedFiles: $details")
+    }
+
+    @Test
+    fun sessionManagerLightweightListContinueRecentAndIterativeDeepTree() {
+        val fs = InMemoryFileSystem("/repo")
+        val dir = "/repo/.sessions"
+        val s1 = SessionManager.create("/repo", dir, fs)
+        s1.appendSessionInfo("Older Session")
+        s1.appendMessage(UserMessage("Hello older").toAgentMessage())
+        s1.flush()
+
+        val s2 = SessionManager.create("/repo", dir, fs)
+        s2.appendSessionInfo("Newest Session")
+        s2.appendMessage(UserMessage("Hello newest").toAgentMessage())
+        s2.flush()
+
+        val infos = SessionManager.list(dir, fs)
+        assertEquals(2, infos.size)
+        val newestInfo = infos.first { it.id == s2.getSessionId() }
+        assertEquals("Newest Session", newestInfo.name)
+        assertEquals(1, newestInfo.messageCount)
+        assertEquals("Hello newest", newestInfo.firstMessage)
+
+        val continued = SessionManager.continueRecent("/repo", dir, fs)
+        assertTrue(continued.getSessionId() in setOf(s1.getSessionId(), s2.getSessionId()))
+
+        // Deep 2500-node chain must not StackOverflowError in getTree()
+        val deep = SessionManager.inMemory("/repo", fs)
+        repeat(2500) { idx ->
+            deep.appendMessage(UserMessage("msg-$idx").toAgentMessage())
+        }
+        val tree = deep.getTree()
+        assertEquals(1, tree.size)
+    }
+
+    @Test
+    fun grepAndFindHonorGitIgnoreAndEarlyLimit() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        fs.writeText("/repo/.gitignore", "*.log\nignored_dir/\n")
+        fs.writeText("/repo/debug.log", "needle inside ignored log\n")
+        fs.writeText("/repo/ignored_dir/a.kt", "needle inside ignored dir\n")
+        fs.writeText("/repo/src/a.kt", "needle one\n")
+        fs.writeText("/repo/src/b.kt", "needle two\n")
+
+        val grep = GrepTool("/repo", fs)
+        val grepRes = grep.execute("g", buildJsonObject { put("pattern", "needle"); put("limit", 1) })
+        val grepText = (grepRes.content.first() as TextContent).text
+        assertTrue("src/a.kt" in grepText)
+        assertFalse("debug.log" in grepText)
+        assertFalse("ignored_dir" in grepText)
+        assertTrue("1 matches limit reached" in grepText)
+
+        val find = FindTool("/repo", fs)
+        val findRes = find.execute("f", buildJsonObject { put("pattern", "**/*") })
+        val findText = (findRes.content.first() as TextContent).text
+        assertFalse("debug.log" in findText)
+        assertFalse("ignored_dir" in findText)
+        assertTrue("src/a.kt" in findText)
+        assertTrue("src/b.kt" in findText)
+    }
+
+    @Test
+    fun settingsManagerDeepMergesProjectOverridesWithoutClobberingOrLeakingGlobal() {
+        val fs = InMemoryFileSystem("/repo")
+        fs.writeText(
+            "/home/.pi/agent/settings.json",
+            """{"defaultProvider":"anthropic","defaultThinkingLevel":"high","steeringMode":"all","compaction":{"keepRecentTokens":32000},"retry":{"maxRetries":5}}""",
+        )
+        fs.writeText(
+            "/repo/.pi/settings.json",
+            """{"defaultModel":"claude-sonnet-4-5","compaction":{"reserveTokens":8192}}""",
+        )
+
+        val mgr = SettingsManager.load(cwd = "/repo", agentDir = "/home/.pi/agent", fs = fs)
+        assertEquals("anthropic", mgr.getDefaultProvider())
+        assertEquals("claude-sonnet-4-5", mgr.getDefaultModel())
+        assertEquals(ThinkingLevel.HIGH, mgr.getDefaultThinkingLevel())
+        assertEquals(QueueMode.ALL, mgr.getSteeringMode())
+        assertEquals(32000, mgr.getCompactionSettings().keepRecentTokens)
+        assertEquals(8192, mgr.getCompactionSettings().reserveTokens)
+        assertEquals(5, mgr.getRetrySettings().maxRetries)
+
+        // Saving global must NOT leak project-only overrides (defaultModel / reserveTokens)
+        mgr.setFollowUpMode(QueueMode.ALL)
+        mgr.saveGlobal()
+        val reloadedGlobalOnly = SettingsManager.load(cwd = "/other-repo", agentDir = "/home/.pi/agent", fs = fs)
+        assertEquals(null, reloadedGlobalOnly.getDefaultModel())
+        assertEquals(16_384, reloadedGlobalOnly.getCompactionSettings().reserveTokens)
+        assertEquals(QueueMode.ALL, reloadedGlobalOnly.getFollowUpMode())
+        assertEquals(ThinkingLevel.HIGH, reloadedGlobalOnly.getDefaultThinkingLevel())
+    }
+
+    @Test
+    fun truncateChunkedScannerHandlesSurrogatesAcross8KbChunkBoundaries() {
+        // Place a 4-byte UTF-8 surrogate pair (😀 = \uD83D\uDE00) straddling the 8,192-char chunk boundary
+        val emoji = "\uD83D\uDE00"
+        val lineStraddlingBoundary = "a".repeat(8_191) + emoji + "b".repeat(8_191)
+        val expectedBytes = lineStraddlingBoundary.encodeToByteArray().size
+        val res = truncateTail(lineStraddlingBoundary, maxLines = 10, maxBytes = 8_194)
+        assertTrue(res.truncated)
+        assertTrue(res.lastLinePartial)
+        assertEquals(expectedBytes, res.totalBytes)
+        assertEquals(1, res.totalLines)
+        assertEquals(res.content.encodeToByteArray().size, res.outputBytes)
+        assertTrue(res.outputBytes <= 8_194)
+        // Must never split the surrogate pair (no unpaired leading low surrogate)
+        assertFalse(res.content.first().isLowSurrogate())
+
+        val multi = (1..200).joinToString("\n") { i -> "line-$i-${"x".repeat(60)}-$emoji" } + "\n"
+        val tail = truncateTail(multi, maxLines = 10, maxBytes = 100_000)
+        assertEquals(200, tail.totalLines)
+        assertEquals(multi.encodeToByteArray().size, tail.totalBytes)
+        assertEquals(10, tail.outputLines)
+        assertEquals(tail.content.encodeToByteArray().size, tail.outputBytes)
+        assertTrue(tail.content.endsWith("line-200-${"x".repeat(60)}-$emoji"))
     }
 }

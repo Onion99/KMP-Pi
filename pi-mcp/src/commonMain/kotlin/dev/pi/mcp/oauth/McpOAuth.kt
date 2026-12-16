@@ -208,10 +208,15 @@ public data class McpOAuthServerInfo(
 )
 
 public fun isHttpsOrLoopback(url: String): Boolean {
-    val lower = url.lowercase()
-    if (lower.startsWith("https://")) return true
+    val trimmed = url.trim()
+    val lower = trimmed.lowercase()
+    if (lower.startsWith("https://")) {
+        val authority = lower.removePrefix("https://").substringBefore('/').substringBefore('?').substringBefore('#')
+        return authority.isNotEmpty() && '@' !in authority
+    }
     if (!lower.startsWith("http://")) return false
-    val authority = lower.removePrefix("http://").substringBefore('/').substringBefore('?')
+    val authority = lower.removePrefix("http://").substringBefore('/').substringBefore('?').substringBefore('#')
+    if (authority.isEmpty() || '@' in authority) return false
     val host = if (authority.startsWith("[")) {
         authority.substringBefore(']') + "]"
     } else {
@@ -374,6 +379,9 @@ public fun buildAuthorizationUrl(
     resource: String,
     scope: String? = null,
 ): String {
+    require(isHttpsOrLoopback(metadata.authorizationEndpoint)) {
+        "Refusing insecure authorization endpoint: ${metadata.authorizationEndpoint}"
+    }
     val params = linkedMapOf(
         "response_type" to "code",
         "client_id" to clientId,
@@ -519,7 +527,15 @@ public class StoredMcpOAuthProvider(
 
     private suspend fun tryRefresh(initial: McpOAuthState): OAuthTokens? = refreshMutex.withLock {
         val current = store.load(stateKey) ?: initial
-        val refreshTok = current.tokens?.refreshToken?.takeIf { it.isNotBlank() } ?: return@withLock null
+        val currentTokens = current.tokens
+        if (
+            currentTokens != null &&
+            currentTokens.accessToken != initial.tokens?.accessToken &&
+            (current.tokensExpireAt == null || currentTimeMillis() + REFRESH_SKEW_MS < current.tokensExpireAt)
+        ) {
+            return@withLock currentTokens
+        }
+        val refreshTok = currentTokens?.refreshToken?.takeIf { it.isNotBlank() } ?: return@withLock null
         val clientInfo = current.clientInfo ?: return@withLock null
         val meta = current.authServerMetadata ?: return@withLock null
         val resource = current.resource ?: serverUrl
@@ -530,6 +546,8 @@ public class StoredMcpOAuthProvider(
             val expiresAt = merged.expiresIn?.let { currentTimeMillis() + it * 1000L }
             store.save(stateKey, current.copy(tokens = merged, tokensExpireAt = expiresAt))
             merged
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         } finally {
@@ -600,6 +618,7 @@ public suspend fun signInMcpOAuth(
             )
             onAuthorizationUrl(authUrl)
             val params = callback.awaitCallback()
+            require(params["state"] == state) { "OAuth state mismatch" }
             val code = params["code"]?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Missing OAuth authorization code")
             val tokens = exchangeOAuthCode(

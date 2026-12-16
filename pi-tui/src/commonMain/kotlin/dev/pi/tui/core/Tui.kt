@@ -16,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.concurrent.Volatile
 
 public enum class TuiMode {
     REGULAR,
@@ -69,9 +70,11 @@ public class TUI(
     public var showHardwareCursor: Boolean = false,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : Container() {
-    private val tuiJob = SupervisorJob()
+    private val tuiJob = SupervisorJob(scope.coroutineContext[Job])
     private val renderScope = CoroutineScope(scope.coroutineContext + tuiJob)
+    private val renderLock: TuiLock = createTuiLock()
 
+    @Volatile
     private var started = false
     private var focusedComponent: Component? = null
     private var layoutRoot: Component? = null
@@ -86,73 +89,95 @@ public class TUI(
 
     private val overlays = mutableListOf<OverlayEntry>()
 
-    // Differential renderer state
+    // Differential renderer state (guarded by renderLock)
     private var previousLines: List<String> = emptyList()
+    private var previousSourceLines: List<String> = emptyList()
+    private var previousFinalizedWidth: Int = -1
     private var previousWidth: Int = 0
     private var previousHeight: Int = 0
     private var hardwareCursorRow: Int = 0
     private var maxLinesRendered: Int = 0
     private var pendingRenderJob: Job? = null
     private var forceNextRender: Boolean = false
+    private var dirtyDuringRender: Boolean = false
+    private var isRendering: Boolean = false
 
     public var onDebug: (() -> Unit)? = null
 
     public fun setLayoutRoot(root: Component?) {
-        layoutRoot = root
+        renderLock.withLock {
+            layoutRoot = root
+        }
         requestRender(force = true)
     }
 
-    public fun getFocusedComponent(): Component? = focusedComponent
+    public fun getFocusedComponent(): Component? = renderLock.withLock { focusedComponent }
 
     public fun setFocus(component: Component?) {
-        if (focusedComponent === component) return
-        (focusedComponent as? Focusable)?.focused = false
-        focusedComponent = component
-        (focusedComponent as? Focusable)?.focused = true
+        renderLock.withLock {
+            if (focusedComponent === component) return@withLock
+            (focusedComponent as? Focusable)?.focused = false
+            focusedComponent = component
+            (focusedComponent as? Focusable)?.focused = true
+        }
     }
 
     public fun addInputListener(listener: TuiInputListener): () -> Unit {
-        inputListeners += listener
-        return { inputListeners.remove(listener) }
+        renderLock.withLock { inputListeners += listener }
+        return { renderLock.withLock { inputListeners.remove(listener) } }
     }
 
-    public fun hasOverlay(): Boolean = overlays.any { !it.hidden }
+    public fun hasOverlay(): Boolean = renderLock.withLock { overlays.any { !it.hidden } }
 
     public fun showOverlay(component: Component, options: OverlayOptions = OverlayOptions()): OverlayHandle {
-        val entry = OverlayEntry(
-            component = component,
-            options = options,
-            preFocus = focusedComponent,
-        )
-        overlays += entry
-        if (!options.nonCapturing) {
-            setFocus(component)
+        val entry = renderLock.withLock {
+            val e = OverlayEntry(
+                component = component,
+                options = options,
+                preFocus = focusedComponent,
+            )
+            overlays += e
+            if (!options.nonCapturing) {
+                setFocus(component)
+            }
+            e
         }
         requestRender()
         return object : OverlayHandle {
             override fun hide() {
-                if (overlays.remove(entry)) {
-                    restoreFocusAfterOverlay(entry)
-                    requestRender()
+                val removed = renderLock.withLock {
+                    if (overlays.remove(entry)) {
+                        restoreFocusAfterOverlay(entry)
+                        true
+                    } else {
+                        false
+                    }
                 }
+                if (removed) requestRender()
             }
 
             override fun setHidden(hidden: Boolean) {
-                if (entry.hidden == hidden) return
-                entry.hidden = hidden
-                if (hidden) restoreFocusAfterOverlay(entry)
-                else if (!entry.options.nonCapturing) setFocus(entry.component)
-                requestRender()
+                val changed = renderLock.withLock {
+                    if (entry.hidden == hidden) return@withLock false
+                    entry.hidden = hidden
+                    if (hidden) restoreFocusAfterOverlay(entry)
+                    else if (!entry.options.nonCapturing) setFocus(entry.component)
+                    true
+                }
+                if (changed) requestRender()
             }
 
-            override fun isHidden(): Boolean = entry.hidden
+            override fun isHidden(): Boolean = renderLock.withLock { entry.hidden }
         }
     }
 
     public fun hideOverlay() {
-        val top = overlays.removeLastOrNull() ?: return
-        restoreFocusAfterOverlay(top)
-        requestRender()
+        val removed = renderLock.withLock {
+            val top = overlays.removeLastOrNull() ?: return@withLock false
+            restoreFocusAfterOverlay(top)
+            true
+        }
+        if (removed) requestRender()
     }
 
     private fun restoreFocusAfterOverlay(removed: OverlayEntry) {
@@ -180,78 +205,118 @@ public class TUI(
     }
 
     public fun stop() {
-        if (!started) return
-        started = false
-        pendingRenderJob?.cancel()
-        pendingRenderJob = null
-        if (mode == TuiMode.FULLSCREEN) {
-            terminal.write("\u001B[?7h\u001B[?1049l")
-        } else if (previousLines.isNotEmpty()) {
-            val targetBottom = previousLines.size - 1
-            val delta = targetBottom - hardwareCursorRow
-            if (delta > 0) terminal.moveBy(delta)
-            terminal.write("\r\n")
+        renderLock.withLock {
+            if (!started) return@withLock
+            started = false
+            pendingRenderJob?.cancel()
+            pendingRenderJob = null
+            dirtyDuringRender = false
+            forceNextRender = false
+            if (mode == TuiMode.FULLSCREEN) {
+                terminal.write("\u001B[?7h\u001B[?1049l")
+            } else if (previousLines.isNotEmpty()) {
+                val targetBottom = previousLines.size - 1
+                val delta = targetBottom - hardwareCursorRow
+                if (delta > 0) terminal.moveBy(delta)
+                terminal.write("\r\n")
+            }
+            previousLines = emptyList()
+            previousSourceLines = emptyList()
+            previousFinalizedWidth = -1
+            previousWidth = 0
+            previousHeight = 0
+            hardwareCursorRow = 0
+            maxLinesRendered = 0
+            terminal.showCursor()
+            terminal.stop()
+            tuiJob.cancel()
         }
-        terminal.showCursor()
-        terminal.stop()
-        tuiJob.cancel()
     }
 
     public fun requestRender(force: Boolean = false) {
-        if (force) forceNextRender = true
-        if (!started) return
-        if (pendingRenderJob?.isActive == true) return
+        renderLock.withLock {
+            if (force) forceNextRender = true
+            if (!started) return@withLock
+            if (isRendering) {
+                dirtyDuringRender = true
+                return@withLock
+            }
+            if (pendingRenderJob?.isActive == true) return@withLock
+            scheduleDebouncedRenderLocked()
+        }
+    }
+
+    private fun scheduleDebouncedRenderLocked() {
         pendingRenderJob = renderScope.launch {
             delay(16L)
-            val f = forceNextRender
-            forceNextRender = false
-            if (started) renderNow(force = f)
+            val (shouldRun, forceFlag) = renderLock.withLock {
+                pendingRenderJob = null
+                val f = forceNextRender
+                forceNextRender = false
+                started to f
+            }
+            if (shouldRun) renderNow(force = forceFlag)
         }
     }
 
     public fun renderNow(force: Boolean = false) {
-        if (!started) return
-        val width = terminal.columns.coerceAtLeast(10)
-        val height = terminal.rows.coerceAtLeast(4)
+        renderLock.withLock {
+            if (!started) return@withLock
+            isRendering = true
+            try {
+                val width = terminal.columns.coerceAtLeast(10)
+                val height = terminal.rows.coerceAtLeast(4)
 
-        val rawLines: List<String> = if (mode == TuiMode.FULLSCREEN) {
-            val root = layoutRoot ?: this
-            renderLayoutFrame(root, width, height).lines
-        } else {
-            render(width)
-        }
+                val rawLines: List<String> = if (mode == TuiMode.FULLSCREEN) {
+                    val root = layoutRoot ?: this
+                    renderLayoutFrame(root, width, height).lines
+                } else {
+                    render(width)
+                }
 
-        val withCursors = resolveFakeCursors(rawLines, showHardwareCursor)
-        val withOverlays = compositeOverlays(withCursors, width, height)
-        val (cleanLines, cursorPos) = extractCursorPositionAndFinalize(withOverlays, width, height)
+                val withCursors = resolveFakeCursors(rawLines, showHardwareCursor)
+                val withOverlays = compositeOverlays(withCursors, width, height)
+                val (cleanLines, cursorPos) = extractCursorPositionAndFinalize(withOverlays, width, height)
 
-        (terminal as? VirtualTerminal)?.recordRenderedLines(cleanLines)
+                (terminal as? VirtualTerminal)?.recordRenderedLines(cleanLines)
 
-        if (mode == TuiMode.FULLSCREEN) {
-            renderFullscreenDiff(cleanLines, width, height, cursorPos, force)
-        } else {
-            renderRegularDiff(cleanLines, width, height, cursorPos, force)
+                if (mode == TuiMode.FULLSCREEN) {
+                    renderFullscreenDiff(cleanLines, width, height, cursorPos, force)
+                } else {
+                    renderRegularDiff(cleanLines, width, height, cursorPos, force)
+                }
+                previousSourceLines = withOverlays
+                previousFinalizedWidth = width
+            } finally {
+                isRendering = false
+                if (dirtyDuringRender && started && pendingRenderJob?.isActive != true) {
+                    dirtyDuringRender = false
+                    scheduleDebouncedRenderLocked()
+                }
+            }
         }
     }
 
     private fun handleTerminalInput(rawData: String) {
-        var data = rawData
-        for (listener in inputListeners.toList()) {
-            val res = listener(data) ?: continue
-            if (res.consume) return
-            if (res.data != null) data = res.data
-        }
+        renderLock.withLock {
+            var data = rawData
+            for (listener in inputListeners.toList()) {
+                val res = listener(data) ?: continue
+                if (res.consume) return@withLock
+                if (res.data != null) data = res.data
+            }
 
-        if (matchesKey(data, Key.ctrlShift("d"))) {
-            onDebug?.invoke()
-            return
-        }
+            if (matchesKey(data, Key.ctrlShift("d"))) {
+                onDebug?.invoke()
+                return@withLock
+            }
 
-        val target = focusedComponent
-        if (target != null) {
-            if (isKeyRelease(data) && !target.wantsKeyRelease) return
-            target.handleInput(data)
-            if (started) renderNow()
+            val target = focusedComponent
+            if (target != null) {
+                if (isKeyRelease(data) && !target.wantsKeyRelease) return@withLock
+                target.handleInput(data)
+                if (started) renderNow()
+            }
         }
     }
 
@@ -314,15 +379,28 @@ public class TUI(
     ): Pair<List<String>, CursorPos?> {
         var found: CursorPos? = null
         val scanStart = (lines.size - height).coerceAtLeast(0)
+        val canReuse = previousFinalizedWidth == width &&
+            previousSourceLines.isNotEmpty() &&
+            previousLines.size == previousSourceLines.size
+        val prevSrc = previousSourceLines
+        val prevClean = previousLines
         val out = ArrayList<String>(lines.size)
+
         for (i in lines.indices) {
-            var line = lines[i]
-            if (i >= scanStart && CURSOR_MARKER in line) {
-                val idx = line.indexOf(CURSOR_MARKER)
-                val col = visibleWidth(line.substring(0, idx)).coerceIn(0, width - 1)
-                found = CursorPos(row = i, col = col)
+            val raw = lines[i]
+            if (canReuse && i < prevSrc.size && raw === prevSrc[i]) {
+                if (i < scanStart || CURSOR_MARKER !in raw) {
+                    out += prevClean[i]
+                    continue
+                }
             }
-            if (CURSOR_MARKER in line) {
+            var line = raw
+            val markerIdx = line.indexOf(CURSOR_MARKER)
+            if (markerIdx >= 0) {
+                if (i >= scanStart) {
+                    val col = visibleWidth(line.substring(0, markerIdx)).coerceIn(0, width - 1)
+                    found = CursorPos(row = i, col = col)
+                }
                 line = line.replace(CURSOR_MARKER, "")
             }
             line = normalizeTerminalOutput(line)
@@ -439,24 +517,50 @@ public class TUI(
         else if (moveDelta < 0) sb.append("\u001B[${-moveDelta}A")
         curRow = firstChanged
 
-        val renderEnd = minOf(lastChanged, newLines.lastIndex)
-        for (i in firstChanged..renderEnd) {
-            if (i > firstChanged) {
-                sb.append("\r\n")
-                curRow++
-            }
-            sb.append("\r\u001B[2K").append(newLines[i])
-        }
-
-        // Clear trailing lines when content shrank
-        if (previousLines.size > newLines.size) {
-            val extra = previousLines.size - newLines.size
-            for (k in 0 until extra) {
+        if (firstChanged >= newLines.size) {
+            // Pure shrink at the bottom: clear deleted rows [firstChanged..previousLines.lastIndex] cleanly
+            sb.append("\r\u001B[2K")
+            for (r in (firstChanged + 1) until previousLines.size) {
                 sb.append("\r\n\u001B[2K")
                 curRow++
             }
-            sb.append("\u001B[${extra}A")
-            curRow -= extra
+            val targetRow = (newLines.size - 1).coerceAtLeast(0)
+            val up = curRow - targetRow
+            if (up > 0) {
+                sb.append("\u001B[${up}A")
+                curRow = targetRow
+            }
+        } else {
+            val renderEnd = minOf(lastChanged, newLines.lastIndex)
+            for (i in firstChanged..renderEnd) {
+                if (i > firstChanged) {
+                    sb.append("\r\n")
+                    curRow++
+                }
+                sb.append("\r\u001B[2K").append(newLines[i])
+            }
+
+            // Clear trailing lines when content shrank
+            if (previousLines.size > newLines.size) {
+                val gap = newLines.size - curRow
+                if (gap == 1) {
+                    sb.append("\r\n\u001B[2K")
+                    curRow++
+                } else if (gap > 1) {
+                    sb.append("\u001B[${gap}B\r\u001B[2K")
+                    curRow = newLines.size
+                }
+                for (r in (newLines.size + 1) until previousLines.size) {
+                    sb.append("\r\n\u001B[2K")
+                    curRow++
+                }
+                val targetRow = newLines.lastIndex
+                val up = curRow - targetRow
+                if (up > 0) {
+                    sb.append("\u001B[${up}A")
+                    curRow = targetRow
+                }
+            }
         }
 
         hardwareCursorRow = curRow

@@ -1,6 +1,8 @@
 package dev.pi.tui.components
 
 import dev.pi.tui.core.Component
+import dev.pi.tui.core.TuiLock
+import dev.pi.tui.core.createTuiLock
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
@@ -45,43 +47,164 @@ public class Markdown(
 
     private var cachedText: String? = null
     private var cachedWidth: Int = -1
+    private var cachedBgFn: ((String) -> String)? = null
     private var cachedLines: List<String>? = null
 
+    private val lock: TuiLock = createTuiLock()
+
+    // Incremental block-level cache: unchanged prefix blocks reuse rendered lines during streaming
+    private var cachedBlockWidth: Int = -1
+    private var cachedBlockBgFn: ((String) -> String)? = null
+    private var cachedEmptyLine: String? = null
+    private var cachedBlockRaw: List<String> = emptyList()
+    private var cachedBlockRendered: List<List<String>> = emptyList()
+
     public fun setText(newText: String) {
-        if (text != newText) {
-            text = newText
-            invalidate()
+        lock.withLock {
+            if (text != newText) {
+                text = newText
+                cachedLines = null
+            }
         }
     }
 
     override fun invalidate() {
-        cachedWidth = -1
-        cachedLines = null
+        lock.withLock {
+            cachedWidth = -1
+            cachedLines = null
+            cachedBlockWidth = -1
+            cachedEmptyLine = null
+            cachedBlockRaw = emptyList()
+            cachedBlockRendered = emptyList()
+        }
     }
 
-    override fun render(width: Int): List<String> {
-        if (cachedWidth == width && cachedText == text && cachedLines != null) {
-            return cachedLines!!
+    override fun render(width: Int): List<String> = lock.withLock {
+        val currentText = text
+        val currentBgFn = bgFn
+        if (cachedWidth == width && cachedBgFn === currentBgFn && cachedText == currentText && cachedLines != null) {
+            return@withLock cachedLines!!
         }
         val innerW = (width - paddingX * 2).coerceAtLeast(8)
-        val rendered = renderMarkdownBlocks(text, innerW)
         val pad = " ".repeat(paddingX.coerceAtLeast(0))
-        val out = mutableListOf<String>()
-        val emptyLine = padToWidth("", width).let { bgFn?.invoke(it) ?: it }
+        val canReusePrefix = cachedBlockWidth == width && cachedBlockBgFn === currentBgFn && cachedBlockRaw.isNotEmpty()
+        val emptyLine = if (cachedBlockWidth == width && cachedBlockBgFn === currentBgFn && cachedEmptyLine != null) {
+            cachedEmptyLine!!
+        } else {
+            padToWidth("", width).let { currentBgFn?.invoke(it) ?: it }
+        }
+
+        val normalized = if ('\r' in currentText) currentText.replace("\r\n", "\n").replace('\r', '\n') else currentText
+        val blocks = splitTopLevelBlocks(normalized)
+
+        var reusablePrefix = 0
+        if (canReusePrefix) {
+            val maxShared = minOf(blocks.size, cachedBlockRaw.size)
+            while (reusablePrefix < maxShared && blocks[reusablePrefix] == cachedBlockRaw[reusablePrefix]) {
+                reusablePrefix++
+            }
+        }
+
+        val nextBlockRendered = ArrayList<List<String>>(blocks.size)
+        for (idx in 0 until reusablePrefix) {
+            nextBlockRendered += cachedBlockRendered[idx]
+        }
+        for (idx in reusablePrefix until blocks.size) {
+            val rawRendered = renderMarkdownBlocks(blocks[idx], innerW)
+            val paddedBlock = if (rawRendered.isEmpty()) {
+                emptyList()
+            } else {
+                ArrayList<String>(rawRendered.size).apply {
+                    for (line in rawRendered) {
+                        val padded = padToWidth(if (pad.isEmpty()) line else pad + line, width)
+                        add(currentBgFn?.invoke(padded) ?: padded)
+                    }
+                }
+            }
+            nextBlockRendered += paddedBlock
+        }
+
+        var totalLines = paddingY * 2
+        for (idx in nextBlockRendered.indices) {
+            val blockLines = nextBlockRendered[idx]
+            if (blockLines.isNotEmpty()) {
+                if (totalLines > paddingY * 2) totalLines++ // separator blank line between blocks
+                totalLines += blockLines.size
+            }
+        }
+
+        val out = ArrayList<String>(totalLines.coerceAtLeast(0))
         repeat(paddingY) { out += emptyLine }
-        for (line in rendered) {
-            val padded = padToWidth(pad + line, width)
-            out += bgFn?.invoke(padded) ?: padded
+        var emittedAnyBlock = false
+        for (blockLines in nextBlockRendered) {
+            if (blockLines.isEmpty()) continue
+            if (emittedAnyBlock) out += emptyLine
+            out.addAll(blockLines)
+            emittedAnyBlock = true
         }
         repeat(paddingY) { out += emptyLine }
-        cachedText = text
+
+        cachedText = currentText
         cachedWidth = width
+        cachedBgFn = currentBgFn
         cachedLines = out
-        return out
+        cachedBlockWidth = width
+        cachedBlockBgFn = currentBgFn
+        cachedEmptyLine = emptyLine
+        cachedBlockRaw = blocks
+        cachedBlockRendered = nextBlockRendered
+        out
+    }
+
+    /**
+     * Splits normalized markdown into independent top-level blocks separated by blank lines outside
+     * fenced code blocks, so streaming appends only re-parse and re-wrap the active trailing block.
+     */
+    private fun splitTopLevelBlocks(normalized: String): List<String> {
+        if (normalized.isEmpty()) return emptyList()
+        val blocks = mutableListOf<String>()
+        var openFence: String? = null
+        var blockStart = -1
+        var blockEnd = -1
+
+        var pos = 0
+        val len = normalized.length
+        while (pos <= len) {
+            val nl = normalized.indexOf('\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            val line = normalized.substring(pos, lineEnd)
+            val trimmed = line.trim()
+
+            if (openFence != null) {
+                blockEnd = lineEnd
+                if (trimmed.startsWith(openFence)) {
+                    openFence = null
+                }
+            } else if (trimmed.isEmpty()) {
+                if (blockStart >= 0) {
+                    blocks += normalized.substring(blockStart, blockEnd)
+                    blockStart = -1
+                    blockEnd = -1
+                }
+            } else {
+                if (blockStart < 0) blockStart = pos
+                blockEnd = lineEnd
+                if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                    openFence = trimmed.substring(0, 3)
+                }
+            }
+
+            if (nl < 0) break
+            pos = nl + 1
+        }
+        if (blockStart >= 0) {
+            blocks += normalized.substring(blockStart, blockEnd)
+        }
+        return blocks
     }
 
     private fun renderMarkdownBlocks(markdown: String, width: Int): List<String> {
-        val rawLines = markdown.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        val rawLines = markdown.split('\n')
         val out = mutableListOf<String>()
         var i = 0
 
@@ -120,14 +243,14 @@ public class Markdown(
             }
 
             // Horizontal rule
-            if (trimmed.matches(Regex("^(-{3,}|\\*{3,}|_{3,})$"))) {
+            if (HR_REGEX.matches(trimmed)) {
                 out += theme.hr("─".repeat(width))
                 i++
                 continue
             }
 
             // ATX Heading
-            val headingMatch = Regex("^(#{1,6})\\s+(.+)$").matchEntire(trimmed)
+            val headingMatch = HEADING_REGEX.matchEntire(trimmed)
             if (headingMatch != null) {
                 val level = headingMatch.groupValues[1].length
                 val title = renderInline(headingMatch.groupValues[2].trim())
@@ -167,7 +290,7 @@ public class Markdown(
             }
 
             // Unordered / task list item
-            val ulMatch = Regex("^(\\s*)[-*+]\\s+(.*)$").matchEntire(line)
+            val ulMatch = UL_REGEX.matchEntire(line)
             if (ulMatch != null) {
                 val indent = ulMatch.groupValues[1].length.coerceAtMost(width / 3)
                 val body = ulMatch.groupValues[2]
@@ -187,7 +310,7 @@ public class Markdown(
             }
 
             // Ordered list item
-            val olMatch = Regex("^(\\s*)(\\d+)\\.\\s+(.*)$").matchEntire(line)
+            val olMatch = OL_REGEX.matchEntire(line)
             if (olMatch != null) {
                 val indent = olMatch.groupValues[1].length.coerceAtMost(width / 3)
                 val numStr = "${olMatch.groupValues[2]}. "
@@ -208,8 +331,8 @@ public class Markdown(
                 val next = rawLines[i]
                 val nt = next.trim()
                 if (nt.isEmpty() || nt.startsWith("#") || nt.startsWith("```") || nt.startsWith("~~~") ||
-                    nt.startsWith(">") || nt.matches(Regex("^[-*+]\\s+.*")) || nt.matches(Regex("^\\d+\\.\\s+.*")) ||
-                    nt.matches(Regex("^(-{3,}|\\*{3,}|_{3,})$"))
+                    nt.startsWith(">") || PARA_UL_REGEX.matches(nt) || PARA_OL_REGEX.matches(nt) ||
+                    HR_REGEX.matches(nt)
                 ) {
                     break
                 }
@@ -227,7 +350,7 @@ public class Markdown(
 
     private fun isTableSeparator(line: String): Boolean {
         val cells = splitTableRow(line)
-        return cells.isNotEmpty() && cells.all { it.matches(Regex("^:?-{3,}:?$")) }
+        return cells.isNotEmpty() && cells.all { TABLE_SEP_REGEX.matches(it) }
     }
 
     private fun splitTableRow(line: String): List<String> =
@@ -284,17 +407,32 @@ public class Markdown(
     }
 
     private fun renderInline(input: String): String {
+        var hasInlineSyntax = false
+        for (idx in input.indices) {
+            val ch = input[idx]
+            if (ch == '`' || ch == '[' || ch == '*' || ch == '~') {
+                hasInlineSyntax = true
+                break
+            }
+        }
+        if (!hasInlineSyntax) return input
+
         val sb = StringBuilder(input.length)
+        var noMoreBacktick = false
+        var noMoreBold = false
+        var noMoreStrike = false
+        var noMoreItalic = false
         var i = 0
         while (i < input.length) {
             when {
                 // Inline code `...`
                 input[i] == '`' -> {
-                    val close = input.indexOf('`', i + 1)
+                    val close = if (noMoreBacktick) -1 else input.indexOf('`', i + 1)
                     if (close > i) {
                         sb.append(theme.codeInline(input.substring(i + 1, close)))
                         i = close + 1
                     } else {
+                        noMoreBacktick = true
                         sb.append('`')
                         i++
                     }
@@ -317,33 +455,36 @@ public class Markdown(
                 }
                 // Bold **...**
                 input.startsWith("**", i) -> {
-                    val close = input.indexOf("**", i + 2)
+                    val close = if (noMoreBold) -1 else input.indexOf("**", i + 2)
                     if (close > i + 1) {
                         sb.append(AnsiColors.bold(renderInline(input.substring(i + 2, close))))
                         i = close + 2
                     } else {
+                        noMoreBold = true
                         sb.append("**")
                         i += 2
                     }
                 }
                 // Strikethrough ~~...~~
                 input.startsWith("~~", i) -> {
-                    val close = input.indexOf("~~", i + 2)
+                    val close = if (noMoreStrike) -1 else input.indexOf("~~", i + 2)
                     if (close > i + 1) {
                         sb.append(AnsiColors.strikethrough(renderInline(input.substring(i + 2, close))))
                         i = close + 2
                     } else {
+                        noMoreStrike = true
                         sb.append("~~")
                         i += 2
                     }
                 }
                 // Italic *...*
                 input[i] == '*' && (i == 0 || input[i - 1] != '*') -> {
-                    val close = input.indexOf('*', i + 1)
+                    val close = if (noMoreItalic) -1 else input.indexOf('*', i + 1)
                     if (close > i + 1) {
                         sb.append(AnsiColors.italic(renderInline(input.substring(i + 1, close))))
                         i = close + 1
                     } else {
+                        noMoreItalic = true
                         sb.append('*')
                         i++
                     }
@@ -355,5 +496,15 @@ public class Markdown(
             }
         }
         return sb.toString()
+    }
+
+    private companion object {
+        val HR_REGEX = Regex("^(-{3,}|\\*{3,}|_{3,})$")
+        val HEADING_REGEX = Regex("^(#{1,6})\\s+(.+)$")
+        val UL_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
+        val OL_REGEX = Regex("^(\\s*)(\\d+)\\.\\s+(.*)$")
+        val PARA_UL_REGEX = Regex("^[-*+]\\s+.*")
+        val PARA_OL_REGEX = Regex("^\\d+\\.\\s+.*")
+        val TABLE_SEP_REGEX = Regex("^:?-{3,}:?$")
     }
 }

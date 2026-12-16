@@ -1,16 +1,22 @@
 package dev.pi.coding.platform
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
@@ -33,6 +39,12 @@ private class JvmFileSystem : FileSystem {
         val p = toPath(path)
         p.parent?.let { Files.createDirectories(it) }
         Files.writeString(p, content, StandardCharsets.UTF_8)
+    }
+
+    override fun writeBytes(path: String, bytes: ByteArray) {
+        val p = toPath(path)
+        p.parent?.let { Files.createDirectories(it) }
+        Files.write(p, bytes)
     }
 
     override fun appendText(path: String, content: String) {
@@ -102,45 +114,95 @@ private class JvmProcessExecutor : ProcessExecutor {
         timeoutMs: Long?,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = withContext(Dispatchers.IO) {
-        val cmdList = if (isWindowsPlatform()) {
-            listOf("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
-        } else {
-            listOf("/bin/sh", "-c", command)
-        }
-
-        val builder = ProcessBuilder(cmdList)
-            .directory(File(cwd))
-            .redirectErrorStream(true)
-
-        val process = builder.start()
-        val output = StringBuilder()
-
-        suspend fun readProcess(): ProcessResult {
-            val reader = process.inputStream.bufferedReader(StandardCharsets.UTF_8)
-            val buf = CharArray(4096)
-            while (true) {
-                val n = reader.read(buf)
-                if (n < 0) break
-                val chunk = String(buf, 0, n)
-                output.append(chunk)
-                onOutputChunk(chunk)
-            }
-            val code = process.waitFor()
-            return ProcessResult(output = output.toString(), exitCode = code)
-        }
-
-        try {
-            if (timeoutMs != null && timeoutMs > 0L) {
-                withTimeout(timeoutMs) { readProcess() }
+        coroutineScope {
+            ensureActive()
+            val cmdList = if (isWindowsPlatform()) {
+                listOf("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
             } else {
-                readProcess()
+                listOf("/bin/sh", "-c", command)
             }
-        } catch (_: TimeoutCancellationException) {
-            destroyProcessTree(process)
-            ProcessResult(output = output.toString(), exitCode = null, timedOut = true)
-        } catch (e: CancellationException) {
-            destroyProcessTree(process)
-            throw e
+
+            val builder = ProcessBuilder(cmdList)
+                .directory(File(cwd))
+                .redirectErrorStream(true)
+
+            val process = builder.start()
+            val output = StringBuilder()
+            val finished = AtomicBoolean(false)
+            val timedOut = AtomicBoolean(false)
+            val cancelled = AtomicBoolean(false)
+
+            fun terminateNow() {
+                destroyProcessTree(process)
+                runCatching { process.inputStream.close() }
+                runCatching { process.outputStream.close() }
+            }
+
+            // Fires immediately when parent coroutine enters Cancelling state (unlike Job.invokeOnCompletion)
+            val cancelWatcher = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (finished.compareAndSet(false, true)) {
+                        cancelled.set(true)
+                        terminateNow()
+                    }
+                }
+            }
+            val watchdogJob = if (timeoutMs != null && timeoutMs > 0L) {
+                launch(Dispatchers.Default) {
+                    delay(timeoutMs)
+                    if (finished.compareAndSet(false, true)) {
+                        timedOut.set(true)
+                        terminateNow()
+                    }
+                }
+            } else {
+                null
+            }
+
+            try {
+                val reader = process.inputStream.bufferedReader(StandardCharsets.UTF_8)
+                val buf = CharArray(4096)
+                try {
+                    while (true) {
+                        val n = reader.read(buf)
+                        if (n < 0) break
+                        val chunk = String(buf, 0, n)
+                        output.append(chunk)
+                        onOutputChunk(chunk)
+                    }
+                } catch (ioe: IOException) {
+                    if (!timedOut.get() && !cancelled.get()) throw ioe
+                }
+
+                if (timedOut.get()) {
+                    return@coroutineScope ProcessResult(output = output.toString(), exitCode = null, timedOut = true)
+                }
+                if (cancelled.get()) {
+                    throw CancellationException("Process execution cancelled")
+                }
+                val code = process.waitFor()
+                if (timedOut.get()) {
+                    ProcessResult(output = output.toString(), exitCode = null, timedOut = true)
+                } else {
+                    ProcessResult(output = output.toString(), exitCode = code)
+                }
+            } catch (e: CancellationException) {
+                if (finished.compareAndSet(false, true)) {
+                    cancelled.set(true)
+                    terminateNow()
+                }
+                throw e
+            } finally {
+                finished.set(true)
+                watchdogJob?.cancel()
+                cancelWatcher.cancel()
+                runCatching { process.inputStream.close() }
+                if (timedOut.get() || cancelled.get()) {
+                    destroyProcessTree(process)
+                }
+            }
         }
     }
 

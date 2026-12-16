@@ -56,7 +56,7 @@ public class InteractiveMode(
     private val options: InteractiveModeOptions = InteractiveModeOptions(),
     parentScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
-    private val modeJob = SupervisorJob()
+    private val modeJob = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + modeJob)
 
     public val tui: TUI = TUI(terminal = terminal, mode = options.tuiMode, scope = scope)
@@ -321,7 +321,7 @@ public class InteractiveMode(
 
     private fun handleSlashCommand(raw: String): Boolean {
         val trimmed = raw.removePrefix("/").trim()
-        val parts = trimmed.split(Regex("\\s+"), limit = 2)
+        val parts = trimmed.split(WHITESPACE_REGEX, limit = 2)
         val cmd = parts[0].lowercase()
         val arg = parts.getOrNull(1)?.trim().orEmpty()
 
@@ -439,7 +439,7 @@ public class InteractiveMode(
             addNotice("MCP is disabled or no MCP servers are configured (use `pi mcp add`).")
             return
         }
-        val parts = arg.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val parts = arg.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
         when (parts.firstOrNull()?.lowercase()) {
             null, "status", "list" -> {
                 val snaps = mgr.getSnapshots()
@@ -706,5 +706,9 @@ public class InteractiveMode(
                 }.getOrDefault(emptyList())
             },
         )
+    }
+
+    private companion object {
+        val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

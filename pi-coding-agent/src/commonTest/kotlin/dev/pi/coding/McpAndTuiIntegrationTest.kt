@@ -45,9 +45,14 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class McpAndTuiIntegrationTest {
@@ -406,6 +411,150 @@ class McpAndTuiIntegrationTest {
         val exitCode = runJob.await()
         assertEquals(0, exitCode)
         assertNotNull(session.getLastAssistantText())
+        session.close()
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    @Test
+    fun mcpBinaryEmbeddedResourceSavesExactBytesWithoutUtf8Corruption() = runTest {
+        val fs = InMemoryFileSystem("/workspace")
+        val rawBinary = byteArrayOf(
+            0x89.toByte(),
+            0x50,
+            0x4E,
+            0x47,
+            0xFF.toByte(),
+            0xFE.toByte(),
+            0x00,
+            0x80.toByte(),
+            0xC3.toByte(),
+            0x28,
+        )
+        val rawB64 = Base64.encode(rawBinary)
+
+        val (clientT, serverT) = createInMemoryTransportPair(this)
+        serverT.onMessage { msg ->
+            if (msg is JsonRpcRequest) {
+                launch {
+                    when (msg.method) {
+                        "initialize" -> serverT.send(
+                            JsonRpcSuccessResponse(
+                                msg.id,
+                                buildJsonObject {
+                                    put("protocolVersion", LATEST_PROTOCOL_VERSION)
+                                    put("capabilities", buildJsonObject { put("tools", buildJsonObject {}) })
+                                    put("serverInfo", buildJsonObject { put("name", "bin-mcp"); put("version", "1.0") })
+                                },
+                            ),
+                        )
+                        "tools/list" -> serverT.send(
+                            JsonRpcSuccessResponse(
+                                msg.id,
+                                buildJsonObject {
+                                    put("tools", buildJsonArray {
+                                        add(buildJsonObject {
+                                            put("name", "get_blob")
+                                            put("description", "Returns binary blob")
+                                            put("inputSchema", buildJsonObject { put("type", "object") })
+                                        })
+                                    })
+                                },
+                            ),
+                        )
+                        "tools/call" -> serverT.send(
+                            JsonRpcSuccessResponse(
+                                msg.id,
+                                buildJsonObject {
+                                    put("content", buildJsonArray {
+                                        add(buildJsonObject {
+                                            put("type", "resource")
+                                            put("resource", buildJsonObject {
+                                                put("uri", "file:///artifact/data.bin")
+                                                put("mimeType", "application/octet-stream")
+                                                put("blob", rawB64)
+                                            })
+                                        })
+                                    })
+                                },
+                            ),
+                        )
+                        else -> serverT.send(JsonRpcSuccessResponse(msg.id, buildJsonObject {}))
+                    }
+                }
+            }
+        }
+        serverT.start()
+
+        val mgr = dev.pi.coding.mcp.McpManager(
+            cwd = "/workspace",
+            initialServers = mapOf("bin" to McpHttpServerConfig(url = "https://bin.local/mcp")),
+            fs = fs,
+            transportFactory = { _, _, _ -> clientT },
+            scope = this,
+        )
+        mgr.connectAll()
+        val tool = mgr.buildAgentTools().first { it.name == "mcp__bin__get_blob" }
+        val result = tool.execute("tc-bin", buildJsonObject {})
+        val text = (result.content.first() as TextContent).text
+        val savedPath = Regex("saved to ([^\\]]+)").find(text)?.groupValues?.get(1)
+        assertNotNull(savedPath, "Expected saved binary path in: $text")
+        assertContentEquals(rawBinary, fs.readBytes(savedPath))
+        mgr.closeAll()
+    }
+
+    @Test
+    fun interactiveComponentsCacheRenderedLinesAndInvalidateOnMutations() = runTest {
+        val fs = InMemoryFileSystem("/workspace")
+        val model = testModel()
+        val faux = FauxProvider(scope = this) { _, _, _ ->
+            AssistantMessage(
+                content = listOf(TextContent("cached reply")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.STOP,
+            )
+        }
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/workspace",
+                agentDir = "/agent",
+                model = model,
+                noTools = true,
+                enableMcp = false,
+                sessionManager = SessionManager.inMemory("/workspace", fs),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                fs = fs,
+            ),
+        )
+
+        val userComp = dev.pi.coding.modes.interactive.UserMessageComponent("Hello cached user")
+        assertSame(userComp.render(80), userComp.render(80))
+
+        val asstMsg = AssistantMessage(
+            content = listOf(ThinkingContent("step 1\nstep 2"), TextContent("answer")),
+            api = model.api,
+            provider = model.provider,
+            model = model.id,
+            stopReason = StopReason.STOP,
+        )
+        val asstComp = dev.pi.coding.modes.interactive.AssistantMessageComponent(asstMsg, showThinking = true)
+        val a1 = asstComp.render(80)
+        assertSame(a1, asstComp.render(80))
+        asstComp.setShowThinking(false)
+        assertNotSame(a1, asstComp.render(80))
+
+        val toolComp = dev.pi.coding.modes.interactive.ToolExecutionComponent("tc1", "read", buildJsonObject { put("path", "a.kt") })
+        val t1 = toolComp.render(80)
+        assertSame(t1, toolComp.render(80))
+        toolComp.complete(dev.pi.agent.AgentToolResult(listOf(TextContent("file contents"))), isError = false)
+        assertNotSame(t1, toolComp.render(80))
+
+        val footer = dev.pi.coding.modes.interactive.FooterComponent(session)
+        val f1 = footer.render(80)
+        assertSame(f1, footer.render(80))
+        session.setSessionName("Cached Footer")
+        assertNotSame(f1, footer.render(80))
         session.close()
     }
 }

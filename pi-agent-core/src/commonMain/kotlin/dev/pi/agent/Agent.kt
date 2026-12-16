@@ -21,13 +21,16 @@ import dev.pi.ai.util.getCurrentSystemPrompt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlin.concurrent.Volatile
 
 /**
  * Immutable snapshot of public [Agent] state suitable for reactive UIs (Compose, TUI, RPC).
@@ -78,10 +81,10 @@ public data class AgentOptions(
 )
 
 private class PendingMessageQueue(var mode: QueueMode) {
-    private val items = mutableListOf<AgentMessage>()
+    private val items = ArrayDeque<AgentMessage>()
 
     fun enqueue(message: AgentMessage) {
-        items.add(message)
+        items.addLast(message)
     }
 
     fun hasItems(): Boolean = items.isNotEmpty()
@@ -93,13 +96,23 @@ private class PendingMessageQueue(var mode: QueueMode) {
         QueueMode.ONE_AT_A_TIME -> items.firstOrNull()?.let(::listOf) ?: emptyList()
     }
 
-    fun drain(): List<AgentMessage> {
-        val drained = peek()
-        repeat(drained.size) { items.removeAt(0) }
-        return drained
+    fun drain(): List<AgentMessage> = when (mode) {
+        QueueMode.ALL -> {
+            if (items.isEmpty()) emptyList()
+            else {
+                val all = items.toList()
+                items.clear()
+                all
+            }
+        }
+        QueueMode.ONE_AT_A_TIME -> {
+            val first = items.removeFirstOrNull()
+            if (first != null) listOf(first) else emptyList()
+        }
     }
 
     fun clear(): List<AgentMessage> {
+        if (items.isEmpty()) return emptyList()
         val copy = items.toList()
         items.clear()
         return copy
@@ -145,7 +158,22 @@ public class Agent(options: AgentOptions) {
     private var _pendingToolCalls: MutableSet<String> = LinkedHashSet()
     private var _errorMessage: String? = null
 
+    // Cached immutable snapshot components so streaming MessageUpdate stays O(1) with reference equality
+    private var cachedTools: List<AgentTool> = _tools.toList()
+    private var cachedMessages: List<AgentMessage> = _messages.toList()
+    private var cachedSystemPrompt: String = computeSystemPrompt(_messages)
+    private var cachedPendingToolCalls: Set<String> = emptySet()
+
+    @Volatile
+    private var runActive: Boolean = false
+
+    @Volatile
+    private var abortRequested: Boolean = false
+
+    @Volatile
     private var activeJob: Job? = null
+
+    @Volatile
     private var idleSignal: CompletableDeferred<Unit>? = null
 
     private val _stateFlow = MutableStateFlow(snapshot())
@@ -154,7 +182,7 @@ public class Agent(options: AgentOptions) {
     public val state: AgentStateSnapshot get() = _stateFlow.value
 
     public val systemPrompt: String
-        get() = getCurrentSystemPrompt(_messages.mapNotNull { it.asLlmOrNull() })
+        get() = cachedSystemPrompt
 
     public var model: Model
         get() = _model
@@ -171,16 +199,19 @@ public class Agent(options: AgentOptions) {
         }
 
     public var tools: List<AgentTool>
-        get() = _tools.toList()
+        get() = cachedTools
         set(value) {
             _tools = value.toMutableList()
+            cachedTools = _tools.toList()
             publishSnapshot()
         }
 
     public var messages: List<AgentMessage>
-        get() = _messages.toList()
+        get() = cachedMessages
         set(value) {
             _messages = value.toMutableList()
+            cachedMessages = _messages.toList()
+            cachedSystemPrompt = computeSystemPrompt(_messages)
             publishSnapshot()
         }
 
@@ -225,6 +256,7 @@ public class Agent(options: AgentOptions) {
     }
 
     public fun abort() {
+        abortRequested = true
         activeJob?.cancel(CancellationException("Aborted"))
     }
 
@@ -233,12 +265,15 @@ public class Agent(options: AgentOptions) {
     }
 
     public fun reset() {
-        check(activeJob == null) { "Agent is already processing. Wait for completion before resetting." }
+        check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before resetting." }
         val baseline = getCurrentSystemMessage(_messages.mapNotNull { it.asLlmOrNull() })
         _messages = if (baseline != null) mutableListOf(baseline.toAgentMessage()) else mutableListOf()
+        cachedMessages = _messages.toList()
+        cachedSystemPrompt = computeSystemPrompt(_messages)
         _isStreaming = false
         _streamingMessage = null
         _pendingToolCalls.clear()
+        cachedPendingToolCalls = emptySet()
         _errorMessage = null
         clearAllQueues()
         publishSnapshot()
@@ -254,14 +289,14 @@ public class Agent(options: AgentOptions) {
     }
 
     public suspend fun prompt(messages: List<AgentMessage>) {
-        check(activeJob == null) {
+        check(!runActive && activeJob == null) {
             "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion."
         }
         runPromptMessages(messages, skipInitialSteeringPoll = false)
     }
 
     public suspend fun continueRun() {
-        check(activeJob == null) { "Agent is already processing. Wait for completion before continuing." }
+        check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before continuing." }
         val last = _messages.lastOrNull()
         require(last != null && _messages.any { it.role != "system" }) { "No messages to continue from" }
 
@@ -342,7 +377,9 @@ public class Agent(options: AgentOptions) {
     }
 
     private suspend fun runWithLifecycle(executor: suspend () -> Unit) {
-        check(activeJob == null) { "Agent is already processing." }
+        check(!runActive && activeJob == null) { "Agent is already processing." }
+        runActive = true
+        abortRequested = false
         val done = CompletableDeferred<Unit>()
         idleSignal = done
         _isStreaming = true
@@ -356,19 +393,29 @@ public class Agent(options: AgentOptions) {
                     try {
                         executor()
                     } catch (e: CancellationException) {
-                        handleRunFailure(e, aborted = true)
+                        withContext(NonCancellable) {
+                            handleRunFailure(e, aborted = true)
+                        }
                     } catch (e: Throwable) {
-                        handleRunFailure(e, aborted = false)
+                        withContext(NonCancellable) {
+                            handleRunFailure(e, aborted = false)
+                        }
                     }
                 }
                 activeJob = job
+                if (abortRequested) {
+                    job.cancel(CancellationException("Aborted"))
+                }
                 job.join()
             }
         } finally {
             _isStreaming = false
             _streamingMessage = null
             _pendingToolCalls.clear()
+            cachedPendingToolCalls = emptySet()
             activeJob = null
+            runActive = false
+            abortRequested = false
             publishSnapshot()
             done.complete(Unit)
             idleSignal = null
@@ -394,14 +441,32 @@ public class Agent(options: AgentOptions) {
 
     private suspend fun processEvent(event: AgentEvent) {
         when (event) {
+            is AgentEvent.MessageUpdate -> {
+                // O(1) hot path: reuse cached messages/tools/systemPrompt/pendingToolCalls references
+                _streamingMessage = event.message
+                _stateFlow.value = _stateFlow.value.copy(streamingMessage = event.message)
+                for (listener in listeners.toList()) {
+                    listener(event)
+                }
+                return
+            }
             is AgentEvent.MessageStart -> _streamingMessage = event.message
-            is AgentEvent.MessageUpdate -> _streamingMessage = event.message
             is AgentEvent.MessageEnd -> {
                 _streamingMessage = null
                 _messages.add(event.message)
+                cachedMessages = _messages.toList()
+                if (event.message.role == "system") {
+                    cachedSystemPrompt = computeSystemPrompt(_messages)
+                }
             }
-            is AgentEvent.ToolExecutionStart -> _pendingToolCalls.add(event.toolCallId)
-            is AgentEvent.ToolExecutionEnd -> _pendingToolCalls.remove(event.toolCallId)
+            is AgentEvent.ToolExecutionStart -> {
+                _pendingToolCalls.add(event.toolCallId)
+                cachedPendingToolCalls = _pendingToolCalls.toSet()
+            }
+            is AgentEvent.ToolExecutionEnd -> {
+                _pendingToolCalls.remove(event.toolCallId)
+                cachedPendingToolCalls = _pendingToolCalls.toSet()
+            }
             is AgentEvent.TurnEnd -> {
                 val err = event.message.asAssistantOrNull()?.errorMessage
                 if (err != null) _errorMessage = err
@@ -417,14 +482,14 @@ public class Agent(options: AgentOptions) {
     }
 
     private fun snapshot(): AgentStateSnapshot = AgentStateSnapshot(
-        systemPrompt = systemPrompt,
+        systemPrompt = cachedSystemPrompt,
         model = _model,
         thinkingLevel = _thinkingLevel,
-        tools = _tools.toList(),
-        messages = _messages.toList(),
+        tools = cachedTools,
+        messages = cachedMessages,
         isStreaming = _isStreaming,
         streamingMessage = _streamingMessage,
-        pendingToolCalls = _pendingToolCalls.toSet(),
+        pendingToolCalls = cachedPendingToolCalls,
         errorMessage = _errorMessage,
     )
 
@@ -433,6 +498,9 @@ public class Agent(options: AgentOptions) {
     }
 
     private companion object {
+        fun computeSystemPrompt(messages: List<AgentMessage>): String =
+            getCurrentSystemPrompt(messages.mapNotNull { it.asLlmOrNull() })
+
         fun buildInitialMessages(init: AgentInitialState): MutableList<AgentMessage> {
             val msgs = init.messages.toMutableList()
             val sysMsg = createInitialSystemMessage(

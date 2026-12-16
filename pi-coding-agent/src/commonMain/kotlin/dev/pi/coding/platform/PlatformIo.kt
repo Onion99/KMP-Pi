@@ -17,6 +17,7 @@ public interface FileSystem {
     public fun readText(path: String): String
     public fun readBytes(path: String): ByteArray
     public fun writeText(path: String, content: String)
+    public fun writeBytes(path: String, bytes: ByteArray)
     public fun appendText(path: String, content: String)
     public fun mkdirs(path: String)
     public fun listDir(path: String): List<DirEntry>

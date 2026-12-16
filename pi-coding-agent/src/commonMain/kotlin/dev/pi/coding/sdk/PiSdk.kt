@@ -116,8 +116,13 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         modelRegistry.setApiKey(resolvedModel.provider, options.apiKey)
     }
 
+    val hasStoredThinking = sessionManager.getBranch().any { it is dev.pi.coding.session.ThinkingLevelChangeEntry }
     val resolvedThinking = options.thinkingLevel
-        ?: ThinkingLevel.entries.firstOrNull { it.name.equals(restored.thinkingLevel, ignoreCase = true) }
+        ?: if (hasStoredThinking) {
+            ThinkingLevel.entries.firstOrNull { it.name.equals(restored.thinkingLevel, ignoreCase = true) }
+        } else {
+            null
+        }
         ?: settingsManager.getDefaultThinkingLevel()
 
     val resources = ResourceLoader.load(
@@ -173,10 +178,10 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     )
     val leadingSystem = buildInitialSystemMessage(promptOptions, allTools.map { it.toToolDeclaration() })
 
-    val initialMessages = if (restored.messages.isNotEmpty()) {
-        restored.messages
-    } else {
-        listOf(leadingSystem.toAgentMessage())
+    val initialMessages = when {
+        restored.messages.isEmpty() -> listOf(leadingSystem.toAgentMessage())
+        restored.messages.firstOrNull()?.role == "system" -> restored.messages
+        else -> listOf(leadingSystem.toAgentMessage()) + restored.messages
     }
 
     val effectiveStreamFn: StreamFn = options.streamFn ?: { m, ctx, opts ->
@@ -220,6 +225,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         authManager = authManager,
         mcpManager = resolvedMcpManager,
         baseTools = allTools,
+        defaultSystemMessage = leadingSystem,
         onDispose = { ownedApiRegistry?.close() },
     )
 }

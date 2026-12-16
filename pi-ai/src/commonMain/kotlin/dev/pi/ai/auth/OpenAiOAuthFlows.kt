@@ -430,7 +430,8 @@ internal suspend fun raceCallbackOrManual(
     }
 
     val winner = CompletableDeferred<Map<String, String>>()
-    val raceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val raceParent = SupervisorJob()
+    val raceScope = CoroutineScope(raceParent + Dispatchers.Default)
 
     val callbackJob = raceScope.launch {
         try {
@@ -473,6 +474,7 @@ internal suspend fun raceCallbackOrManual(
     } finally {
         callbackJob.cancel()
         manualJob.cancel()
+        raceParent.cancel()
     }
 }
 

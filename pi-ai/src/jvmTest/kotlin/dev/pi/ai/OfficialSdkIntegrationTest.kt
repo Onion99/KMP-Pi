@@ -5,18 +5,22 @@ import dev.pi.ai.api.ApiRegistry
 import dev.pi.ai.api.GoogleGenAiSdkApi
 import dev.pi.ai.api.OpenAiSdkCompletionsApi
 import dev.pi.ai.api.OpenAiSdkResponsesApi
+import dev.pi.ai.api.SdkClientPool
 import dev.pi.ai.auth.ApiKeyCredential
 import dev.pi.ai.auth.AuthEvent
 import dev.pi.ai.auth.AuthInteraction
 import dev.pi.ai.auth.AuthPrompt
 import dev.pi.ai.auth.FileCredentialStore
 import dev.pi.ai.auth.OAuthCredential
+import dev.pi.ai.auth.openBrowserUrl
 import dev.pi.ai.auth.raceCallbackOrManual
+import dev.pi.ai.auth.renderOAuthHtml
 import dev.pi.ai.auth.startOAuthCallbackServer
 import dev.pi.ai.model.Context
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelCompat
 import dev.pi.ai.model.ModelCost
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.SimpleStreamOptions
@@ -47,9 +51,12 @@ import java.util.Base64
 import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -550,6 +557,184 @@ data: {"type":"response.completed","sequence_number":11,"response":{"id":"resp_s
             val params = withTimeout(3_000) { raceDeferred.await() }
             assertEquals("cb_eof_1", params["code"])
             assertEquals("cid_2", params["client_id"])
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test
+    fun sdkClientPoolReusesClientsDefersCloseWhileInFlightAndApiRegistryCleansUp() = runBlocking {
+        val closed = mutableListOf<String>()
+        var counter = 0
+        val pool = SdkClientPool<String, String>(maxEntries = 2) { closed += it }
+
+        val leaseA1 = pool.acquire("a") { "client-${++counter}" }
+        val leaseA2 = pool.acquire("a") { "client-${++counter}" }
+        assertSame(leaseA1.client, leaseA2.client)
+        assertEquals(1, counter)
+        assertEquals(1, pool.size())
+        pool.release(leaseA2) // leaseA1 still active (refCount == 1)
+
+        val leaseB = pool.acquire("b") { "client-${++counter}" }
+        pool.release(leaseB) // idle in pool
+
+        // Adding "c" evicts LRU ("a"), which is still held by leaseA1 -> must NOT close yet
+        val leaseC = pool.acquire("c") { "client-${++counter}" }
+        assertEquals(2, pool.size())
+        assertTrue(closed.isEmpty(), "Evicted in-flight client must not be closed before release: $closed")
+
+        pool.release(leaseA1)
+        assertEquals(listOf("client-1"), closed)
+
+        pool.release(leaseC)
+        pool.closeAll()
+        assertEquals(0, pool.size())
+        assertEquals(setOf("client-1", "client-2", "client-3"), closed.toSet())
+
+        // Verify real OpenAiSdkCompletionsApi pools client across turns and releases on registry.close()
+        val sse = listOf(
+            """data: {"id":"chatcmpl-pool","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        withLoopbackServer(handler = { _, _, _, _ -> 200 to sse }) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            val api = assertIs<OpenAiSdkCompletionsApi>(registry.get(KnownApi.OPENAI_COMPLETIONS))
+            val model = Model(
+                id = "gpt-4.1",
+                name = "GPT-4.1",
+                api = KnownApi.OPENAI_COMPLETIONS,
+                provider = KnownProvider.OPENAI,
+                baseUrl = "$baseUrl/v1",
+            )
+            repeat(2) {
+                val msg = registry.complete(
+                    model = model,
+                    context = Context(messages = listOf(UserMessage("ping $it"))),
+                    options = SimpleStreamOptions(apiKey = "sk-pool-test"),
+                )
+                assertEquals("ok", msg.textContent())
+            }
+            assertEquals(1, api.clientPool.size())
+            registry.close()
+            assertEquals(0, api.clientPool.size())
+        }
+    }
+
+    @Test
+    fun openAiSdkCompletionsHonorsModelCompatAndCustomReasoningField() = runBlocking {
+        val capturedBodies = mutableListOf<String>()
+        val sse = listOf(
+            """data: {"id":"chatcmpl-compat","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"thought_delta":"Step 1. "},"finish_reason":null}]}""",
+            """data: {"id":"chatcmpl-compat","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        withLoopbackServer(
+            handler = { _, _, _, body ->
+                capturedBodies += body
+                200 to sse
+            },
+        ) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                // 1) Third-party OpenAI-compatible reasoning model with custom reasoningField & stream_options disabled
+                val deepSeekLike = Model(
+                    id = "deepseek-reasoner",
+                    name = "DeepSeek Reasoner",
+                    api = KnownApi.OPENAI_COMPLETIONS,
+                    provider = KnownProvider.DEEPSEEK,
+                    baseUrl = "$baseUrl/v1",
+                    reasoning = true,
+                    maxTokens = 256,
+                    compat = ModelCompat(
+                        supportsStreamUsage = false,
+                        reasoningField = "thought_delta",
+                    ),
+                )
+                val msg1 = registry.complete(
+                    model = deepSeekLike,
+                    context = Context(systemPrompt = "Be precise", messages = listOf(UserMessage("Solve"))),
+                    options = SimpleStreamOptions(apiKey = "ds-key", reasoning = ThinkingLevel.HIGH),
+                )
+                assertEquals("Step 1. ", msg1.thinkingContent())
+                assertEquals("Done.", msg1.textContent())
+
+                val req1 = PiAiJson.parseToJsonElement(capturedBodies[0]).jsonObject
+                assertEquals("system", req1["messages"]?.jsonArray?.first()?.jsonObject?.get("role")?.jsonPrimitive?.content)
+                assertEquals("256", req1["max_tokens"]?.jsonPrimitive?.content)
+                assertNull(req1["max_completion_tokens"])
+                assertNull(req1["stream_options"])
+                assertNull(req1["reasoning_effort"])
+                assertNull(req1["thought_delta"])
+
+                // 2) Explicit ModelCompat enabling developer role, max_completion_tokens, stream_options, reasoning_effort
+                val compatEnabled = deepSeekLike.copy(
+                    compat = ModelCompat(
+                        supportsDeveloperRole = true,
+                        maxTokensField = "max_completion_tokens",
+                        supportsStreamUsage = true,
+                        supportsReasoningEffort = true,
+                    ),
+                )
+                registry.complete(
+                    model = compatEnabled,
+                    context = Context(systemPrompt = "Be precise", messages = listOf(UserMessage("Solve"))),
+                    options = SimpleStreamOptions(apiKey = "ds-key", reasoning = ThinkingLevel.MEDIUM),
+                )
+                val req2 = PiAiJson.parseToJsonElement(capturedBodies[1]).jsonObject
+                assertEquals("developer", req2["messages"]?.jsonArray?.first()?.jsonObject?.get("role")?.jsonPrimitive?.content)
+                assertEquals("256", req2["max_completion_tokens"]?.jsonPrimitive?.content)
+                assertNull(req2["max_tokens"])
+                assertNotNull(req2["stream_options"])
+                assertEquals("medium", req2["reasoning_effort"]?.jsonPrimitive?.content)
+            } finally {
+                registry.close()
+            }
+        }
+    }
+
+    @Test
+    fun oauthCallbackServerEscapesXssRejectsNonLoopbackAndValidatesBrowserUrl() = runBlocking {
+        // 1) HTML escaping helper prevents reflected XSS
+        val rendered = renderOAuthHtml("Auth <Failed>", "<script>alert('xss')</script>")
+        assertFalse("<script>" in rendered)
+        assertTrue("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;" in rendered)
+
+        // 2) Non-loopback host binding is rejected
+        assertFailsWith<IllegalArgumentException> {
+            startOAuthCallbackServer(
+                providerName = "OpenAI",
+                host = "0.0.0.0",
+                port = 0,
+                path = "/auth/callback",
+                expectedState = "st",
+            )
+        }
+
+        // 3) Unsafe browser URL schemes are rejected before OS dispatch
+        assertFalse(openBrowserUrl("file:///etc/passwd"))
+        assertFalse(openBrowserUrl("javascript:alert(1)"))
+
+        // 4) Live callback error response escapes HTML and emits security headers
+        val freePort = ServerSocket(0).use { it.localPort }
+        val handle = startOAuthCallbackServer(
+            providerName = "OpenAI",
+            host = "127.0.0.1",
+            port = freePort,
+            path = "/auth/callback",
+            expectedState = "st_xss",
+        )
+        try {
+            val conn = URL("http://127.0.0.1:$freePort/auth/callback?error=access_denied&error_description=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E")
+                .openConnection() as HttpURLConnection
+            assertEquals(400, conn.responseCode)
+            assertEquals("nosniff", conn.getHeaderField("X-Content-Type-Options"))
+            assertTrue(conn.getHeaderField("Content-Security-Policy").orEmpty().contains("default-src 'none'"))
+            val body = conn.errorStream.readAllBytes().toString(StandardCharsets.UTF_8)
+            assertFalse("<img" in body, "Raw HTML tag must not appear in callback error page: $body")
+            assertTrue("&lt;img src=x onerror=alert(1)&gt;" in body, "Expected escaped error_description in: $body")
+            conn.disconnect()
         } finally {
             handle.close()
         }

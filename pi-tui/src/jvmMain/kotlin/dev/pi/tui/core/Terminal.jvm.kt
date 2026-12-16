@@ -10,10 +10,24 @@ import org.jline.utils.NonBlockingReader
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.Volatile
 import kotlin.concurrent.thread
 
 public actual fun createSystemTerminal(columns: Int, rows: Int): Terminal =
     JvmProcessTerminal(defaultColumns = columns, defaultRows = rows)
+
+internal actual fun createTuiLock(): TuiLock = object : TuiLock {
+    private val lock = ReentrantLock()
+    override fun <T> withLock(block: () -> T): T {
+        lock.lock()
+        return try {
+            block()
+        } finally {
+            lock.unlock()
+        }
+    }
+}
 
 /**
  * JVM terminal driver backed by JLine 3 JNI raw mode on interactive Windows/macOS/Linux consoles
@@ -24,11 +38,16 @@ public class JvmProcessTerminal(
     private val defaultColumns: Int = 100,
     private val defaultRows: Int = 30,
 ) : Terminal {
+    @Volatile
     private var jlineTerminal: JLineTerminal? = null
     private var savedAttributes: Attributes? = null
+    @Volatile
     private var _columns: Int = detectEnvInt("COLUMNS", defaultColumns, min = 20)
+    @Volatile
     private var _rows: Int = detectEnvInt("LINES", defaultRows, min = 6)
+    @Volatile
     private var running = false
+    @Volatile
     private var rawModeActive = false
     private var readerThread: Thread? = null
     private var resizeWatcherThread: Thread? = null

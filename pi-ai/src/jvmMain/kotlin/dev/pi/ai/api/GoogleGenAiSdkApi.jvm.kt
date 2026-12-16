@@ -35,6 +35,7 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.StreamingTextAccumulator
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.currentTimeMillis
@@ -45,9 +46,7 @@ import dev.pi.ai.util.sanitizeSurrogates
 import dev.pi.ai.util.withoutInitialSystemMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -63,13 +62,20 @@ public class GoogleGenAiSdkApi(
     private val scope: CoroutineScope,
 ) : ApiStreamProvider {
     private val isVertex: Boolean = api == KnownApi.GOOGLE_VERTEX
+    internal val clientPool: SdkClientPool<GoogleClientKey, Client> =
+        SdkClientPool(maxEntries = 16) { it.close() }
+
+    override fun close() {
+        clientPool.closeAll()
+    }
 
     override fun stream(
         model: Model,
         context: TranscriptContext,
         options: SimpleStreamOptions,
     ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
-        val client = buildGoogleGenAiClient(model, options)
+        val lease = acquireGoogleGenAiClient(model, options)
+        val client = lease.client
         val normalized = collapseSystemMessages(context)
         val contents = convertContents(withoutInitialSystemMessage(normalized.messages))
         val config = buildGenerateContentConfig(model, normalized, options)
@@ -79,6 +85,7 @@ public class GoogleGenAiSdkApi(
         var started = false
         var activeBlockType: String? = null
         var activeBlockIndex = -1
+        var activeAcc: StreamingTextAccumulator? = null
         var callCounter = 0
 
         fun emitStartIfNeeded() {
@@ -90,29 +97,29 @@ public class GoogleGenAiSdkApi(
 
         fun closeActiveBlock() {
             if (activeBlockType == "text" && activeBlockIndex in blocks.indices) {
-                val txt = (blocks[activeBlockIndex] as TextContent).text
+                val prev = blocks[activeBlockIndex] as TextContent
+                val txt = activeAcc?.fullText() ?: prev.text
+                blocks[activeBlockIndex] = prev.copy(text = txt)
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
             } else if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
-                val th = (blocks[activeBlockIndex] as ThinkingContent).thinking
+                val prev = blocks[activeBlockIndex] as ThinkingContent
+                val th = activeAcc?.fullText() ?: prev.thinking
+                blocks[activeBlockIndex] = prev.copy(thinking = th)
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
             }
             activeBlockType = null
             activeBlockIndex = -1
+            activeAcc = null
         }
 
         try {
             withContext(Dispatchers.IO) {
-                val job = currentCoroutineContext().job
-                client.models.generateContentStream(model.id, contents, config).use { responseStream ->
-                    val cancelHandle = job.invokeOnCompletion { cause ->
-                        if (cause != null) runCatching { responseStream.close() }
-                    }
-                    try {
-                        for (chunk in responseStream) {
-                            coroutineContext.ensureActive()
-                            emitStartIfNeeded()
+                withCloseOnCancel(client.models.generateContentStream(model.id, contents, config)) { responseStream ->
+                    for (chunk in responseStream) {
+                        ensureActive()
+                        emitStartIfNeeded()
 
                             chunk.responseId().ifPresent { rid ->
                                 if (output.responseId == null && rid.isNotEmpty()) {
@@ -149,31 +156,42 @@ public class GoogleGenAiSdkApi(
                                                 blocks.add(ThinkingContent("", thinkingSignature = thoughtSig))
                                                 activeBlockIndex = blocks.lastIndex
                                                 activeBlockType = "thinking"
+                                                activeAcc = StreamingTextAccumulator()
                                                 output = output.copy(content = blocks.toList())
                                                 stream.push(AssistantMessageEvent.ThinkingStart(activeBlockIndex, output))
                                             } else {
                                                 blocks.add(TextContent("", textSignature = thoughtSig))
                                                 activeBlockIndex = blocks.lastIndex
                                                 activeBlockType = "text"
+                                                activeAcc = StreamingTextAccumulator()
                                                 output = output.copy(content = blocks.toList())
                                                 stream.push(AssistantMessageEvent.TextStart(activeBlockIndex, output))
                                             }
                                         }
+                                        val acc = activeAcc!!
+                                        acc.append(text)
+                                        val (snap, changed) = acc.previewSnapshot()
                                         if (isThought) {
                                             val prev = blocks[activeBlockIndex] as ThinkingContent
-                                            blocks[activeBlockIndex] = prev.copy(
-                                                thinking = prev.thinking + text,
-                                                thinkingSignature = thoughtSig ?: prev.thinkingSignature,
-                                            )
-                                            output = output.copy(content = blocks.toList())
+                                            val nextSig = thoughtSig ?: prev.thinkingSignature
+                                            if (changed || nextSig != prev.thinkingSignature) {
+                                                blocks[activeBlockIndex] = prev.copy(
+                                                    thinking = snap,
+                                                    thinkingSignature = nextSig,
+                                                )
+                                                output = output.copy(content = blocks.toList())
+                                            }
                                             stream.push(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, text, output))
                                         } else {
                                             val prev = blocks[activeBlockIndex] as TextContent
-                                            blocks[activeBlockIndex] = prev.copy(
-                                                text = prev.text + text,
-                                                textSignature = thoughtSig ?: prev.textSignature,
-                                            )
-                                            output = output.copy(content = blocks.toList())
+                                            val nextSig = thoughtSig ?: prev.textSignature
+                                            if (changed || nextSig != prev.textSignature) {
+                                                blocks[activeBlockIndex] = prev.copy(
+                                                    text = snap,
+                                                    textSignature = nextSig,
+                                                )
+                                                output = output.copy(content = blocks.toList())
+                                            }
                                             stream.push(AssistantMessageEvent.TextDelta(activeBlockIndex, text, output))
                                         }
                                     }
@@ -232,14 +250,11 @@ public class GoogleGenAiSdkApi(
                                 )
                                 output = output.copy(usage = raw.copy(cost = calculateCost(model, raw)))
                             }
-                        }
-                    } finally {
-                        cancelHandle.dispose()
                     }
                 }
             }
         } finally {
-            runCatching { client.close() }
+            clientPool.release(lease)
         }
 
         emitStartIfNeeded()
@@ -255,72 +270,108 @@ public class GoogleGenAiSdkApi(
         stream.end(finalMsg)
     }
 
-    private fun buildGoogleGenAiClient(model: Model, options: SimpleStreamOptions): Client {
-        val builder = Client.builder()
-        val apiKey = resolveApiKey(model, options)
+    internal data class GoogleClientKey(
+        val isVertex: Boolean,
+        val baseUrl: String?,
+        val apiVersion: String?,
+        val apiKey: String?,
+        val project: String?,
+        val location: String?,
+        val credsPath: String?,
+        val headers: Map<String, String>,
+    )
 
+    private fun acquireGoogleGenAiClient(model: Model, options: SimpleStreamOptions): SdkClientPool.Lease<Client> {
+        val apiKey = resolveApiKey(model, options)
         val mergedHeaders = mergeRequestHeaders(
             defaults = emptyMap(),
             modelHeaders = model.headers,
             optionHeaders = options.headers,
         )
+        val (rootBase, version) = if (model.baseUrl.isNotBlank()) {
+            splitBaseUrlAndVersion(model.baseUrl)
+        } else {
+            null to null
+        }
 
-        val httpOptionsBuilder = HttpOptions.builder()
-        var hasHttpOptions = false
-
-        if (model.baseUrl.isNotBlank()) {
-            val (rootBase, version) = splitBaseUrlAndVersion(model.baseUrl)
-            httpOptionsBuilder.baseUrl(rootBase)
-            if (version != null) {
-                httpOptionsBuilder.apiVersion(version)
-            }
-            hasHttpOptions = true
-        }
-        if (mergedHeaders.isNotEmpty()) {
-            httpOptionsBuilder.headers(mergedHeaders)
-            hasHttpOptions = true
-        }
-        if (hasHttpOptions) {
-            builder.httpOptions(httpOptionsBuilder.build())
-        }
+        val env = options.providerEnv.orEmpty()
+        var effectiveKey: String? = null
+        var project: String? = null
+        var location: String? = null
+        var credsPath: String? = null
 
         if (isVertex) {
-            builder.vertexAI(true)
-            val env = options.providerEnv.orEmpty()
             val vertexApiKey = apiKey
                 ?: env["GOOGLE_CLOUD_API_KEY"]?.takeIf { it.isNotBlank() }
                 ?: getEnv("GOOGLE_CLOUD_API_KEY")?.takeIf { it.isNotBlank() }
             if (vertexApiKey != null) {
-                builder.apiKey(vertexApiKey)
+                effectiveKey = vertexApiKey
             } else {
-                val project = env["GOOGLE_CLOUD_PROJECT"]?.takeIf { it.isNotBlank() }
+                project = env["GOOGLE_CLOUD_PROJECT"]?.takeIf { it.isNotBlank() }
                     ?: env["GCLOUD_PROJECT"]?.takeIf { it.isNotBlank() }
                     ?: getEnv("GOOGLE_CLOUD_PROJECT")?.takeIf { it.isNotBlank() }
                     ?: getEnv("GCLOUD_PROJECT")?.takeIf { it.isNotBlank() }
-                val location = env["GOOGLE_CLOUD_LOCATION"]?.takeIf { it.isNotBlank() }
+                location = env["GOOGLE_CLOUD_LOCATION"]?.takeIf { it.isNotBlank() }
                     ?: getEnv("GOOGLE_CLOUD_LOCATION")?.takeIf { it.isNotBlank() }
                 if (project == null || location == null) {
                     throw IllegalStateException(
                         "Vertex AI requires GOOGLE_CLOUD_API_KEY or GOOGLE_CLOUD_PROJECT + GOOGLE_CLOUD_LOCATION. Run `pi auth login google-vertex`.",
                     )
                 }
-                builder.project(project).location(location)
-                val credsPath = env["GOOGLE_APPLICATION_CREDENTIALS"]?.takeIf { it.isNotBlank() }
+                credsPath = env["GOOGLE_APPLICATION_CREDENTIALS"]?.takeIf { it.isNotBlank() }
                     ?: getEnv("GOOGLE_APPLICATION_CREDENTIALS")?.takeIf { it.isNotBlank() }
-                if (credsPath != null) {
-                    val creds = FileInputStream(credsPath).use { GoogleCredentials.fromStream(it) }
-                        .createScoped(listOf("https://www.googleapis.com/auth/cloud-platform"))
-                    builder.credentials(creds)
-                }
             }
         } else {
             if (apiKey.isNullOrBlank()) {
                 throw IllegalStateException("No API key for provider: ${model.provider}. Run `pi auth login google` or set GEMINI_API_KEY.")
             }
-            builder.apiKey(apiKey)
+            effectiveKey = apiKey
         }
 
-        return builder.build()
+        val key = GoogleClientKey(
+            isVertex = isVertex,
+            baseUrl = rootBase,
+            apiVersion = version,
+            apiKey = effectiveKey,
+            project = project,
+            location = location,
+            credsPath = credsPath,
+            headers = LinkedHashMap(mergedHeaders),
+        )
+
+        return clientPool.acquire(key) {
+            val builder = Client.builder()
+            val httpOptionsBuilder = HttpOptions.builder()
+            var hasHttpOptions = false
+            if (rootBase != null) {
+                httpOptionsBuilder.baseUrl(rootBase)
+                if (version != null) httpOptionsBuilder.apiVersion(version)
+                hasHttpOptions = true
+            }
+            if (mergedHeaders.isNotEmpty()) {
+                httpOptionsBuilder.headers(mergedHeaders)
+                hasHttpOptions = true
+            }
+            if (hasHttpOptions) {
+                builder.httpOptions(httpOptionsBuilder.build())
+            }
+            if (isVertex) {
+                builder.vertexAI(true)
+                if (effectiveKey != null) {
+                    builder.apiKey(effectiveKey)
+                } else {
+                    builder.project(project!!).location(location!!)
+                    if (credsPath != null) {
+                        val creds = FileInputStream(credsPath).use { GoogleCredentials.fromStream(it) }
+                            .createScoped(listOf("https://www.googleapis.com/auth/cloud-platform"))
+                        builder.credentials(creds)
+                    }
+                }
+            } else {
+                builder.apiKey(effectiveKey!!)
+            }
+            builder.build()
+        }
     }
 
     private fun buildGenerateContentConfig(
@@ -511,10 +562,11 @@ public class GoogleGenAiSdkApi(
     }
 
     internal companion object {
+        private val VERSION_REGEX = Regex("^(.*)/(v1beta1|v1beta|v1alpha|v1)$")
+
         internal fun splitBaseUrlAndVersion(baseUrl: String): Pair<String, String?> {
             val trimmed = baseUrl.trimEnd('/')
-            val versionRegex = Regex("^(.*)/(v1beta1|v1beta|v1alpha|v1)$")
-            val match = versionRegex.matchEntire(trimmed)
+            val match = VERSION_REGEX.matchEntire(trimmed)
             return if (match != null) {
                 match.groupValues[1] to match.groupValues[2]
             } else {

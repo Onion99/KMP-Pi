@@ -4,6 +4,7 @@ import dev.pi.mcp.protocol.JsonRpcMessage
 import dev.pi.mcp.protocol.McpConnectionClosedError
 import dev.pi.mcp.protocol.encodeJsonRpcMessageToString
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -13,6 +14,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.Volatile
 import kotlin.concurrent.thread
 
 public actual fun createStdioTransport(options: StdioTransportOptions): McpTransport =
@@ -28,8 +30,11 @@ public class JvmStdioTransport(
         onMessage = ::emitMessage,
         onError = ::emitError,
     )
+    @Volatile
     private var process: Process? = null
+    @Volatile
     private var stdinWriter: BufferedWriter? = null
+    @Volatile
     private var closed = false
 
     public fun getStderrTail(): String = lineReader.getStderrTail()
@@ -99,7 +104,7 @@ public class JvmStdioTransport(
         closed = true
         val proc = process
         process = null
-        withContext(Dispatchers.IO) {
+        withContext(NonCancellable + Dispatchers.IO) {
             runCatching { stdinWriter?.close() }
             stdinWriter = null
             if (proc != null && proc.isAlive) {

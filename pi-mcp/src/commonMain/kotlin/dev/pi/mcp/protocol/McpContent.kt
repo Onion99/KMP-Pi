@@ -205,16 +205,17 @@ public suspend fun limitMcpContent(
     if (textBlocks.isEmpty()) return content
 
     val combined = textBlocks.joinToString("\n") { it.text }
-    val rawBytes = combined.encodeToByteArray()
-    if (rawBytes.size <= maxBytes) {
+    val rawByteLen = utf8ByteLength(combined)
+    if (rawByteLen <= maxBytes) {
         return content
     }
 
-    val halfBudget = (maxBytes / 2).coerceAtLeast(64)
+    val halfBudget = (maxBytes / 2).coerceAtLeast(1)
     val head = takeLeadingUtf8(combined, halfBudget)
-    val tail = takeTrailingUtf8(combined, halfBudget)
+    val remainingForTail = combined.substring(head.length)
+    val tail = takeTrailingUtf8(remainingForTail, halfBudget)
     val truncatedChars = (combined.length - head.length - tail.length).coerceAtLeast(0)
-    val originalTokens = ceil(rawBytes.size / 4.0).toInt()
+    val originalTokens = ceil(rawByteLen / 4.0).toInt()
     val totalLines = combined.count { it == '\n' } + 1
     val savedPath = saveOutput?.invoke(combined, ".txt")
 
@@ -284,4 +285,27 @@ private fun utf8Size(text: String, start: Int, end: Int): Int {
         c < 0x800 -> 2
         else -> 3
     }
+}
+
+internal fun utf8ByteLength(text: CharSequence): Int {
+    var bytes = 0
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        val c = text[i]
+        if (c.code < 0x80) {
+            bytes += 1
+            i += 1
+        } else if (c.code < 0x800) {
+            bytes += 2
+            i += 1
+        } else if (c.isHighSurrogate() && i + 1 < len && text[i + 1].isLowSurrogate()) {
+            bytes += 4
+            i += 2
+        } else {
+            bytes += 3
+            i += 1
+        }
+    }
+    return bytes
 }

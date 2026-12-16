@@ -10,8 +10,22 @@ public class StdinBuffer(
     private val onPaste: (String) -> Unit = {},
 ) {
     private val buffer = StringBuilder()
+    private var readPos = 0
     private var inPaste = false
     private val pasteBuffer = StringBuilder()
+
+    private fun remaining(): Int = buffer.length - readPos
+
+    private fun consume(count: Int) {
+        readPos += count
+        if (readPos >= buffer.length) {
+            buffer.clear()
+            readPos = 0
+        } else if (readPos >= 4096 && readPos * 2 >= buffer.length) {
+            buffer.deleteRange(0, readPos)
+            readPos = 0
+        }
+    }
 
     public fun process(chunk: String) {
         if (chunk.isEmpty()) return
@@ -22,14 +36,20 @@ public class StdinBuffer(
     public fun flush(): List<String> {
         val flushed = mutableListOf<String>()
         if (inPaste) {
+            if (remaining() > 0) {
+                pasteBuffer.append(buffer, readPos, buffer.length)
+                buffer.clear()
+                readPos = 0
+            }
             val content = pasteBuffer.toString()
             pasteBuffer.clear()
             inPaste = false
             onPaste(content)
         }
-        if (buffer.isNotEmpty()) {
-            val rem = buffer.toString()
+        if (remaining() > 0) {
+            val rem = buffer.substring(readPos, buffer.length)
             buffer.clear()
+            readPos = 0
             flushed += rem
             onData(rem)
         }
@@ -38,103 +58,139 @@ public class StdinBuffer(
 
     public fun clear() {
         buffer.clear()
+        readPos = 0
         pasteBuffer.clear()
         inPaste = false
     }
 
     private fun drainComplete() {
-        while (buffer.isNotEmpty()) {
+        while (remaining() > 0) {
             if (inPaste) {
-                val endIdx = buffer.indexOf(BRACKETED_PASTE_END)
+                val endIdx = indexOfInBuffer(BRACKETED_PASTE_END, readPos)
                 if (endIdx >= 0) {
-                    pasteBuffer.append(buffer.substring(0, endIdx))
-                    buffer.deleteRange(0, endIdx + BRACKETED_PASTE_END.length)
+                    pasteBuffer.append(buffer, readPos, endIdx)
+                    consume((endIdx - readPos) + BRACKETED_PASTE_END.length)
                     val pasted = pasteBuffer.toString()
                     pasteBuffer.clear()
                     inPaste = false
                     onPaste(pasted)
                     continue
                 }
-                // Keep trailing tail of potential partial end marker
                 val keepTail = BRACKETED_PASTE_END.length - 1
-                if (buffer.length > keepTail) {
-                    val safeLen = buffer.length - keepTail
-                    pasteBuffer.append(buffer.substring(0, safeLen))
-                    buffer.deleteRange(0, safeLen)
+                val rem = remaining()
+                if (rem > keepTail) {
+                    val safeLen = rem - keepTail
+                    pasteBuffer.append(buffer, readPos, readPos + safeLen)
+                    consume(safeLen)
                 }
                 return
             }
 
-            if (buffer.startsWith(BRACKETED_PASTE_START)) {
-                buffer.deleteRange(0, BRACKETED_PASTE_START.length)
+            if (startsWithAt(BRACKETED_PASTE_START)) {
+                consume(BRACKETED_PASTE_START.length)
                 inPaste = true
                 pasteBuffer.clear()
                 continue
             }
-            if (BRACKETED_PASTE_START.startsWith(buffer.toString())) {
-                // Partial bracketed paste start sequence; wait for more bytes
+            if (isPrefixOfPasteStart()) {
                 return
             }
 
-            if (buffer[0] != '\u001B') {
-                val c0 = buffer[0]
-                val step = if (c0.isHighSurrogate() && buffer.length >= 2 && buffer[1].isLowSurrogate()) 2 else 1
-                val token = buffer.substring(0, step)
-                buffer.deleteRange(0, step)
+            val c0 = buffer[readPos]
+            if (c0 != '\u001B') {
+                val step = if (c0.isHighSurrogate() && remaining() >= 2 && buffer[readPos + 1].isLowSurrogate()) 2 else 1
+                val token = buffer.substring(readPos, readPos + step)
+                consume(step)
                 onData(token)
                 continue
             }
 
-            // Starts with ESC
-            if (buffer.length == 1) {
-                // Lone ESC waits for flush or next byte; if buffer arrived as lone ESC chunk, emit via flush or next
+            if (remaining() == 1) {
                 return
             }
-            when (buffer[1]) {
+            when (buffer[readPos + 1]) {
                 '[' -> {
-                    val seqLen = findCsiEnd(buffer)
+                    val seqLen = findCsiEnd(buffer, readPos)
                     if (seqLen < 0) return
-                    val token = buffer.substring(0, seqLen)
-                    buffer.deleteRange(0, seqLen)
+                    val token = buffer.substring(readPos, readPos + seqLen)
+                    consume(seqLen)
                     onData(token)
                 }
                 ']', '_', 'P' -> {
-                    val seqLen = findStringTerminatorEnd(buffer)
+                    val seqLen = findStringTerminatorEnd(buffer, readPos)
                     if (seqLen < 0) return
-                    val token = buffer.substring(0, seqLen)
-                    buffer.deleteRange(0, seqLen)
+                    val token = buffer.substring(readPos, readPos + seqLen)
+                    consume(seqLen)
                     onData(token)
                 }
                 'O' -> {
-                    if (buffer.length < 3) return
-                    val token = buffer.substring(0, 3)
-                    buffer.deleteRange(0, 3)
+                    if (remaining() < 3) return
+                    val token = buffer.substring(readPos, readPos + 3)
+                    consume(3)
                     onData(token)
                 }
                 else -> {
-                    val token = buffer.substring(0, 2)
-                    buffer.deleteRange(0, 2)
+                    val token = buffer.substring(readPos, readPos + 2)
+                    consume(2)
                     onData(token)
                 }
             }
         }
     }
 
-    private fun findCsiEnd(sb: StringBuilder): Int {
-        var i = 2
-        while (i < sb.length) {
-            val c = sb[i].code
-            if (c in 0x40..0x7E) return i + 1
+    private fun startsWithAt(prefix: String): Boolean {
+        if (remaining() < prefix.length) return false
+        for (i in prefix.indices) {
+            if (buffer[readPos + i] != prefix[i]) return false
+        }
+        return true
+    }
+
+    private fun isPrefixOfPasteStart(): Boolean {
+        val rem = remaining()
+        if (rem <= 0 || rem >= BRACKETED_PASTE_START.length) return false
+        for (i in 0 until rem) {
+            if (buffer[readPos + i] != BRACKETED_PASTE_START[i]) return false
+        }
+        return true
+    }
+
+    private fun indexOfInBuffer(needle: String, from: Int): Int {
+        val maxStart = buffer.length - needle.length
+        if (from > maxStart) return -1
+        val first = needle[0]
+        var i = from
+        while (i <= maxStart) {
+            if (buffer[i] == first) {
+                var match = true
+                for (j in 1 until needle.length) {
+                    if (buffer[i + j] != needle[j]) {
+                        match = false
+                        break
+                    }
+                }
+                if (match) return i
+            }
             i++
         }
         return -1
     }
 
-    private fun findStringTerminatorEnd(sb: StringBuilder): Int {
-        var i = 2
+    private fun findCsiEnd(sb: StringBuilder, start: Int): Int {
+        var i = start + 2
         while (i < sb.length) {
-            if (sb[i] == '\u0007') return i + 1
-            if (sb[i] == '\u001B' && i + 1 < sb.length && sb[i + 1] == '\\') return i + 2
+            val c = sb[i].code
+            if (c in 0x40..0x7E) return (i - start) + 1
+            i++
+        }
+        return -1
+    }
+
+    private fun findStringTerminatorEnd(sb: StringBuilder, start: Int): Int {
+        var i = start + 2
+        while (i < sb.length) {
+            if (sb[i] == '\u0007') return (i - start) + 1
+            if (sb[i] == '\u001B' && i + 1 < sb.length && sb[i + 1] == '\\') return (i - start) + 2
             i++
         }
         return -1

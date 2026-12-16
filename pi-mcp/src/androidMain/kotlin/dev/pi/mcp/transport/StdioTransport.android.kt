@@ -4,6 +4,7 @@ import dev.pi.mcp.protocol.JsonRpcMessage
 import dev.pi.mcp.protocol.McpConnectionClosedError
 import dev.pi.mcp.protocol.encodeJsonRpcMessageToString
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -12,7 +13,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.TimeUnit
+import kotlin.concurrent.Volatile
 import kotlin.concurrent.thread
 
 public actual fun createStdioTransport(options: StdioTransportOptions): McpTransport =
@@ -28,8 +29,11 @@ public class AndroidStdioTransport(
         onMessage = ::emitMessage,
         onError = ::emitError,
     )
+    @Volatile
     private var process: Process? = null
+    @Volatile
     private var stdinWriter: BufferedWriter? = null
+    @Volatile
     private var closed = false
 
     override suspend fun start() {
@@ -95,16 +99,51 @@ public class AndroidStdioTransport(
         closed = true
         val proc = process
         process = null
-        withContext(Dispatchers.IO) {
+        withContext(NonCancellable + Dispatchers.IO) {
             runCatching { stdinWriter?.close() }
             stdinWriter = null
-            if (proc != null && proc.isAlive) {
+            if (proc != null && isProcessAliveCompat(proc)) {
                 proc.destroy()
-                if (!proc.waitFor(options.closeTimeoutMs, TimeUnit.MILLISECONDS)) {
-                    proc.destroyForcibly()
+                if (!waitForProcessExitCompat(proc, options.closeTimeoutMs)) {
+                    destroyForciblyCompat(proc)
                 }
             }
         }
         emitClose()
+    }
+
+    private fun isProcessAliveCompat(proc: Process): Boolean = try {
+        proc.exitValue()
+        false
+    } catch (_: IllegalThreadStateException) {
+        true
+    }
+
+    private fun waitForProcessExitCompat(proc: Process, timeoutMs: Long): Boolean {
+        if (!isProcessAliveCompat(proc)) return true
+        if (timeoutMs <= 0L) return false
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (isProcessAliveCompat(proc)) {
+            val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0L) return false
+            try {
+                Thread.sleep(minOf(20L, remainingMs))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return !isProcessAliveCompat(proc)
+            }
+        }
+        return true
+    }
+
+    private fun destroyForciblyCompat(proc: Process) {
+        val invoked = runCatching {
+            val method = Process::class.java.getMethod("destroyForcibly")
+            method.invoke(proc)
+            true
+        }.getOrDefault(false)
+        if (!invoked) {
+            runCatching { proc.destroy() }
+        }
     }
 }

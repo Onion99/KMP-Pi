@@ -1,16 +1,20 @@
 package dev.pi.coding.modes.interactive
 
+import dev.pi.agent.AgentMessage
 import dev.pi.agent.AgentToolResult
 import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.coding.cli.PI_KMP_VERSION
 import dev.pi.coding.compaction.estimateContextTokens
 import dev.pi.coding.mcp.McpConnectionStatus
 import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.runtime.AgentSession
+import dev.pi.coding.runtime.SessionStats
 import dev.pi.tui.components.Box
 import dev.pi.tui.components.Markdown
 import dev.pi.tui.components.Text
@@ -28,22 +32,49 @@ import kotlin.math.roundToInt
 public class HeaderComponent(
     private val session: AgentSession,
 ) : Component {
+    private var cachedWidth: Int = -1
+    private var cachedModel: Model? = null
+    private var cachedMcpConnected: Int = -1
+    private var cachedMcpTotal: Int = -1
+    private var cachedLines: List<String>? = null
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
+    }
+
     override fun render(width: Int): List<String> {
         val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
-        val mcpInfo = if (mcpSnaps.isEmpty()) "" else {
-            val connected = mcpSnaps.count { it.status == McpConnectionStatus.CONNECTED }
-            " • MCP $connected/${mcpSnaps.size}"
+        val mcpTotal = mcpSnaps.size
+        val mcpConnected = if (mcpTotal == 0) 0 else mcpSnaps.count { it.status == McpConnectionStatus.CONNECTED }
+        val model = session.model
+        if (
+            cachedLines != null &&
+            cachedWidth == width &&
+            cachedModel == model &&
+            cachedMcpConnected == mcpConnected &&
+            cachedMcpTotal == mcpTotal
+        ) {
+            return cachedLines!!
         }
+
+        val mcpInfo = if (mcpTotal == 0) "" else " • MCP $mcpConnected/$mcpTotal"
         val title = InteractiveTheme.accentBold("π pi-kmp") + " " + InteractiveTheme.dim("v$PI_KMP_VERSION") +
-            "  " + InteractiveTheme.dim("${session.model.provider}/${session.model.id}$mcpInfo")
+            "  " + InteractiveTheme.dim("${model.provider}/${model.id}$mcpInfo")
         val hints = InteractiveTheme.dim(
             "/help commands • !cmd bash • Shift+Tab thinking • Ctrl+O tools • Ctrl+T thinking view • Esc abort • Ctrl+C clear/quit",
         )
-        return listOf(
+        val lines = listOf(
             truncateToWidth(title, width),
             truncateToWidth(hints, width),
             InteractiveTheme.dim("─".repeat(width.coerceAtLeast(10))),
         )
+        cachedWidth = width
+        cachedModel = model
+        cachedMcpConnected = mcpConnected
+        cachedMcpTotal = mcpTotal
+        cachedLines = lines
+        return lines
     }
 }
 
@@ -54,12 +85,26 @@ public class UserMessageComponent(
     private val text: String,
 ) : Component {
     private val md = Markdown(text = text, paddingX = 2, theme = InteractiveTheme.markdownTheme)
+    private var cachedWidth: Int = -1
+    private var cachedLines: List<String>? = null
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
+        md.invalidate()
+    }
 
     override fun render(width: Int): List<String> {
-        val out = mutableListOf<String>()
+        if (cachedWidth == width && cachedLines != null) {
+            return cachedLines!!
+        }
+        val mdLines = md.render(width)
+        val out = ArrayList<String>(mdLines.size + 2)
         out += ""
         out += InteractiveTheme.userLabel("▸ You")
-        out.addAll(md.render(width))
+        out.addAll(mdLines)
+        cachedWidth = width
+        cachedLines = out
         return out
     }
 }
@@ -71,18 +116,34 @@ public class AssistantMessageComponent(
     private var message: AssistantMessage,
     private var showThinking: Boolean = true,
 ) : Component {
-    private val markdown = Markdown(text = "", paddingX = 2, theme = InteractiveTheme.markdownTheme)
+    private val markdown = Markdown(text = extractText(message), paddingX = 2, theme = InteractiveTheme.markdownTheme)
+    private var cachedWidth: Int = -1
+    private var cachedLines: List<String>? = null
 
     public fun update(next: AssistantMessage) {
+        if (message === next) return
         message = next
         markdown.setText(extractText(next))
+        cachedLines = null
     }
 
     public fun setShowThinking(show: Boolean) {
-        showThinking = show
+        if (showThinking != show) {
+            showThinking = show
+            cachedLines = null
+        }
+    }
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
+        markdown.invalidate()
     }
 
     override fun render(width: Int): List<String> {
+        if (cachedWidth == width && cachedLines != null) {
+            return cachedLines!!
+        }
         val out = mutableListOf<String>()
         out += ""
         out += InteractiveTheme.accentBold("◆ Assistant") + " " + InteractiveTheme.dim("(${message.model})")
@@ -93,12 +154,13 @@ public class AssistantMessageComponent(
         if (thinkingText.isNotEmpty()) {
             if (showThinking) {
                 val innerW = (width - 4).coerceAtLeast(8)
-                val preview = thinkingText.lines().take(20)
-                for (line in preview) {
-                    out += "  " + InteractiveTheme.thinking("│ " + truncateToWidth(line, innerW))
+                val thinkingLines = thinkingText.lines()
+                val previewCount = minOf(thinkingLines.size, 20)
+                for (i in 0 until previewCount) {
+                    out += "  " + InteractiveTheme.thinking("│ " + truncateToWidth(thinkingLines[i], innerW))
                 }
-                if (thinkingText.lines().size > 20) {
-                    out += "  " + InteractiveTheme.dim("│ … (${thinkingText.lines().size - 20} more thinking lines; Ctrl+T to fold)")
+                if (thinkingLines.size > 20) {
+                    out += "  " + InteractiveTheme.dim("│ … (${thinkingLines.size - 20} more thinking lines; Ctrl+T to fold)")
                 }
             } else {
                 out += "  " + InteractiveTheme.dim("▸ Thinking… (${thinkingText.length} chars; press Ctrl+T to expand)")
@@ -117,6 +179,8 @@ public class AssistantMessageComponent(
             StopReason.LENGTH -> out += "  " + InteractiveTheme.warning("⚠ Output truncated (max token limit reached)")
             else -> Unit
         }
+        cachedWidth = width
+        cachedLines = out
         return out
     }
 
@@ -142,21 +206,43 @@ public class ToolExecutionComponent(
     private var state: ToolBoxState = ToolBoxState.PENDING
     private var argsSummary: String = formatArgsSummary(args)
     private var outputText: String = ""
+    private var cachedWidth: Int = -1
+    private var cachedLines: List<String>? = null
 
     public fun setExpanded(value: Boolean) {
-        expanded = value
+        if (expanded != value) {
+            expanded = value
+            cachedLines = null
+        }
     }
 
     public fun updatePartial(result: AgentToolResult) {
-        outputText = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+        val next = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+        if (outputText != next) {
+            outputText = next
+            cachedLines = null
+        }
     }
 
     public fun complete(result: AgentToolResult, isError: Boolean) {
-        state = if (isError || result.isError) ToolBoxState.ERROR else ToolBoxState.SUCCESS
-        outputText = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+        val nextState = if (isError || result.isError) ToolBoxState.ERROR else ToolBoxState.SUCCESS
+        val nextOutput = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+        if (state != nextState || outputText != nextOutput) {
+            state = nextState
+            outputText = nextOutput
+            cachedLines = null
+        }
+    }
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
     }
 
     override fun render(width: Int): List<String> {
+        if (cachedWidth == width && cachedLines != null) {
+            return cachedLines!!
+        }
         val (icon, borderColor) = when (state) {
             ToolBoxState.PENDING -> InteractiveTheme.warning("⋯") to InteractiveTheme::warning
             ToolBoxState.SUCCESS -> InteractiveTheme.success("✓") to InteractiveTheme::success
@@ -177,7 +263,10 @@ public class ToolExecutionComponent(
             }
             box.addChild(Text(InteractiveTheme.dim(shown)))
         }
-        return box.render(width)
+        val rendered = box.render(width)
+        cachedWidth = width
+        cachedLines = rendered
+        return rendered
     }
 
     private fun formatArgsSummary(args: JsonObject): String {
@@ -195,11 +284,23 @@ public class BashExecutionComponent(
     private val excludedFromContext: Boolean,
     private var result: ProcessResult? = null,
 ) : Component {
+    private var cachedWidth: Int = -1
+    private var cachedLines: List<String>? = null
+
     public fun setResult(res: ProcessResult) {
         result = res
+        cachedLines = null
+    }
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
     }
 
     override fun render(width: Int): List<String> {
+        if (cachedWidth == width && cachedLines != null) {
+            return cachedLines!!
+        }
         val res = result
         val borderFn: (String) -> String = when {
             excludedFromContext -> InteractiveTheme::dim
@@ -224,7 +325,10 @@ public class BashExecutionComponent(
             }
             box.addChild(Text(shown))
         }
-        return box.render(width)
+        val rendered = box.render(width)
+        cachedWidth = width
+        cachedLines = rendered
+        return rendered
     }
 }
 
@@ -235,8 +339,13 @@ public class SystemNoticeComponent(
     private val text: String,
     private val style: (String) -> String = InteractiveTheme::dim,
 ) : Component {
-    override fun render(width: Int): List<String> =
-        Text(style(text), paddingX = 1).render(width)
+    private val textComponent = Text(style(text), paddingX = 1)
+
+    override fun invalidate() {
+        textComponent.invalidate()
+    }
+
+    override fun render(width: Int): List<String> = textComponent.render(width)
 }
 
 /**
@@ -246,10 +355,60 @@ public class SystemNoticeComponent(
 public class FooterComponent(
     private val session: AgentSession,
 ) : Component {
+    private var cachedMessagesRef: List<AgentMessage>? = null
+    private var cachedStats: SessionStats? = null
+    private var cachedEstTokens: Long = 0L
+
+    private var cachedWidth: Int = -1
+    private var cachedModel: Model? = null
+    private var cachedThinkingLevel: ThinkingLevel? = null
+    private var cachedSessionName: String? = null
+    private var cachedMcpConnected: Int = -1
+    private var cachedMcpTotal: Int = -1
+    private var cachedLines: List<String>? = null
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
+    }
+
     override fun render(width: Int): List<String> {
-        val stats = session.getSessionStats()
-        val estTokens = estimateContextTokens(session.messages)
-        val ctxWindow = session.model.contextWindow.coerceAtLeast(1)
+        val msgs = session.messages
+        val messagesChanged = msgs !== cachedMessagesRef
+        val stats: SessionStats
+        val estTokens: Long
+        if (messagesChanged || cachedStats == null) {
+            stats = session.getSessionStats()
+            estTokens = estimateContextTokens(msgs)
+            cachedMessagesRef = msgs
+            cachedStats = stats
+            cachedEstTokens = estTokens
+        } else {
+            stats = cachedStats!!
+            estTokens = cachedEstTokens
+        }
+
+        val model = session.model
+        val thinking = session.thinkingLevel
+        val sessionName = session.sessionName
+        val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
+        val mcpTotal = mcpSnaps.size
+        val mcpConnected = if (mcpTotal == 0) 0 else mcpSnaps.count { it.status == McpConnectionStatus.CONNECTED }
+
+        if (
+            !messagesChanged &&
+            cachedLines != null &&
+            cachedWidth == width &&
+            cachedModel == model &&
+            cachedThinkingLevel == thinking &&
+            cachedSessionName == sessionName &&
+            cachedMcpConnected == mcpConnected &&
+            cachedMcpTotal == mcpTotal
+        ) {
+            return cachedLines!!
+        }
+
+        val ctxWindow = model.contextWindow.coerceAtLeast(1)
         val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
         val pctLabel = "${pct}%/${ctxWindow / 1000}k"
         val pctStyled = when {
@@ -258,7 +417,7 @@ public class FooterComponent(
             else -> InteractiveTheme.dim(pctLabel)
         }
 
-        val sessionTag = session.sessionName?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+        val sessionTag = sessionName?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
         val line1 = InteractiveTheme.dim(truncateToWidth("${session.cwd}$sessionTag", width))
 
         val costStr = formatUsd(stats.cost)
@@ -266,13 +425,9 @@ public class FooterComponent(
             "↑${formatCount(stats.tokens.input)} ↓${formatCount(stats.tokens.output)} $costStr ",
         ) + pctStyled
 
-        val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
-        val mcpBadge = if (mcpSnaps.isEmpty()) "" else {
-            val ok = mcpSnaps.count { it.status == McpConnectionStatus.CONNECTED }
-            " • mcp:$ok/${mcpSnaps.size}"
-        }
+        val mcpBadge = if (mcpTotal == 0) "" else " • mcp:$mcpConnected/$mcpTotal"
         val right = InteractiveTheme.dim(
-            "(${session.model.provider}) ${session.model.id} • ${session.thinkingLevel.name.lowercase()}$mcpBadge",
+            "(${model.provider}) ${model.id} • ${thinking.name.lowercase()}$mcpBadge",
         )
 
         val leftW = visibleWidth(left)
@@ -282,7 +437,15 @@ public class FooterComponent(
         } else {
             truncateToWidth("$left  $right", width)
         }
-        return listOf(padToWidth(line1, width), padToWidth(line2, width))
+        val rendered = listOf(padToWidth(line1, width), padToWidth(line2, width))
+        cachedWidth = width
+        cachedModel = model
+        cachedThinkingLevel = thinking
+        cachedSessionName = sessionName
+        cachedMcpConnected = mcpConnected
+        cachedMcpTotal = mcpTotal
+        cachedLines = rendered
+        return rendered
     }
 
     private fun formatCount(n: Long): String = when {

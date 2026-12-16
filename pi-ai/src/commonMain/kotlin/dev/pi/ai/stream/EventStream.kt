@@ -2,11 +2,13 @@ package dev.pi.ai.stream
 
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.util.currentTimeMillis
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.consumeAsFlow
+import kotlin.concurrent.Volatile
 import kotlin.time.TimeSource
 
 /**
@@ -19,15 +21,26 @@ public open class EventStream<T, R>(
 ) {
     private val channel = Channel<T>(Channel.UNLIMITED)
     private val finalResult = CompletableDeferred<R>()
+
+    @Volatile
     private var producerJob: Job? = null
+
+    @Volatile
+    private var cancelRequested: Boolean = false
+
+    @Volatile
     protected var done: Boolean = false
         private set
 
     public fun attachJob(job: Job) {
         producerJob = job
+        if (cancelRequested) {
+            job.cancel()
+        }
     }
 
     public fun cancel() {
+        cancelRequested = true
         producerJob?.cancel()
     }
 
@@ -48,8 +61,18 @@ public open class EventStream<T, R>(
         done = true
         if (result != null) {
             finalResult.complete(result)
+        } else if (!finalResult.isCompleted) {
+            finalResult.completeExceptionally(CancellationException("EventStream ended without a terminal result"))
         }
         channel.close()
+    }
+
+    public open fun fail(cause: Throwable) {
+        done = true
+        if (!finalResult.isCompleted) {
+            finalResult.completeExceptionally(cause)
+        }
+        channel.close(cause)
     }
 
     public fun asFlow(): Flow<T> = channel.consumeAsFlow()

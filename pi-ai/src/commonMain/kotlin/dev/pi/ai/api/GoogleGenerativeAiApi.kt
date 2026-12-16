@@ -21,6 +21,7 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.StreamingTextAccumulator
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.currentTimeMillis
@@ -75,6 +76,7 @@ public class GoogleGenerativeAiApi(
         var started = false
         var activeBlockType: String? = null // "text" | "thinking"
         var activeBlockIndex = -1
+        var activeAcc: StreamingTextAccumulator? = null
         var callCounter = 0
 
         fun emitStartIfNeeded() {
@@ -86,16 +88,21 @@ public class GoogleGenerativeAiApi(
 
         fun closeActiveBlock() {
             if (activeBlockType == "text" && activeBlockIndex in blocks.indices) {
-                val txt = (blocks[activeBlockIndex] as TextContent).text
+                val prev = blocks[activeBlockIndex] as TextContent
+                val txt = activeAcc?.fullText() ?: prev.text
+                blocks[activeBlockIndex] = prev.copy(text = txt)
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
             } else if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
-                val th = (blocks[activeBlockIndex] as ThinkingContent).thinking
+                val prev = blocks[activeBlockIndex] as ThinkingContent
+                val th = activeAcc?.fullText() ?: prev.thinking
+                blocks[activeBlockIndex] = prev.copy(thinking = th)
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
             }
             activeBlockType = null
             activeBlockIndex = -1
+            activeAcc = null
         }
 
         executeSsePost(httpClient, url, payload, headers, model, options) { sse ->
@@ -134,31 +141,42 @@ public class GoogleGenerativeAiApi(
                                 blocks.add(ThinkingContent("", thinkingSignature = thoughtSig))
                                 activeBlockIndex = blocks.lastIndex
                                 activeBlockType = "thinking"
+                                activeAcc = StreamingTextAccumulator()
                                 output = output.copy(content = blocks.toList())
                                 stream.push(AssistantMessageEvent.ThinkingStart(activeBlockIndex, output))
                             } else {
                                 blocks.add(TextContent("", textSignature = thoughtSig))
                                 activeBlockIndex = blocks.lastIndex
                                 activeBlockType = "text"
+                                activeAcc = StreamingTextAccumulator()
                                 output = output.copy(content = blocks.toList())
                                 stream.push(AssistantMessageEvent.TextStart(activeBlockIndex, output))
                             }
                         }
+                        val acc = activeAcc!!
+                        acc.append(text)
+                        val (snap, changed) = acc.previewSnapshot()
                         if (isThought) {
                             val prev = blocks[activeBlockIndex] as ThinkingContent
-                            blocks[activeBlockIndex] = prev.copy(
-                                thinking = prev.thinking + text,
-                                thinkingSignature = thoughtSig ?: prev.thinkingSignature,
-                            )
-                            output = output.copy(content = blocks.toList())
+                            val nextSig = thoughtSig ?: prev.thinkingSignature
+                            if (changed || nextSig != prev.thinkingSignature) {
+                                blocks[activeBlockIndex] = prev.copy(
+                                    thinking = snap,
+                                    thinkingSignature = nextSig,
+                                )
+                                output = output.copy(content = blocks.toList())
+                            }
                             stream.push(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, text, output))
                         } else {
                             val prev = blocks[activeBlockIndex] as TextContent
-                            blocks[activeBlockIndex] = prev.copy(
-                                text = prev.text + text,
-                                textSignature = thoughtSig ?: prev.textSignature,
-                            )
-                            output = output.copy(content = blocks.toList())
+                            val nextSig = thoughtSig ?: prev.textSignature
+                            if (changed || nextSig != prev.textSignature) {
+                                blocks[activeBlockIndex] = prev.copy(
+                                    text = snap,
+                                    textSignature = nextSig,
+                                )
+                                output = output.copy(content = blocks.toList())
+                            }
                             stream.push(AssistantMessageEvent.TextDelta(activeBlockIndex, text, output))
                         }
                     }

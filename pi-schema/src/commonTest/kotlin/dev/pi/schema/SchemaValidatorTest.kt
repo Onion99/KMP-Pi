@@ -153,4 +153,47 @@ class SchemaValidatorTest {
         assertFalse(jsonDeepEqual(JsonPrimitive("1"), JsonPrimitive(1)))
         assertTrue(jsonDeepEqual(JsonArray(listOf(JsonNull, JsonPrimitive(true))), JsonArray(listOf(JsonNull, JsonPrimitive(true)))))
     }
+
+    @Test
+    fun cyclicRefDoesNotStackOverflowAndRecursiveTreeWorks() {
+        val selfCyclic = json.parseToJsonElement("""{"${'$'}ref": "#"}""")
+        val cyclicValidator = compileSchema(selfCyclic)
+        assertTrue(cyclicValidator.check(JsonObject(emptyMap())))
+        assertTrue(cyclicValidator.errors(JsonPrimitive("ok")).isEmpty())
+
+        val treeSchema = json.parseToJsonElement(
+            """
+            {
+              "type": "object",
+              "properties": {
+                "value": { "type": "integer" },
+                "child": { "${'$'}ref": "#" }
+              },
+              "required": ["value"]
+            }
+            """.trimIndent(),
+        )
+        val treeValidator = compileSchema(treeSchema, CompileOptions(coerce = true))
+        val validTree = json.parseToJsonElement("""{"value": "1", "child": {"value": "2", "child": {"value": 3}}}""")
+        val parsed = assertIs<ParseResult.Ok<JsonElement>>(treeValidator.parse(validTree))
+        assertEquals(2, parsed.value.jsonObject["child"]?.jsonObject?.get("value")?.jsonPrimitive?.int)
+
+        val badTree = json.parseToJsonElement("""{"value": 1, "child": {"value": "not-an-int"}}""")
+        assertFalse(treeValidator.check(badTree))
+    }
+
+    @Test
+    fun uniqueItemsHandlesLargeArraysAndSemanticDuplicatesInLinearTime() {
+        val schema = json.parseToJsonElement("""{"type": "array", "uniqueItems": true}""")
+        val validator = compileSchema(schema)
+
+        val uniqueLarge = JsonArray(List(5_000) { JsonPrimitive(it) })
+        assertTrue(validator.check(uniqueLarge))
+
+        val dupNumeric = json.parseToJsonElement("""[1, 2, 1.0]""")
+        assertFalse(validator.check(dupNumeric))
+
+        val dupObjectDifferentKeyOrder = json.parseToJsonElement("""[{"a": 1, "b": 2}, {"b": 2, "a": 1.0}]""")
+        assertFalse(validator.check(dupObjectDifferentKeyOrder))
+    }
 }

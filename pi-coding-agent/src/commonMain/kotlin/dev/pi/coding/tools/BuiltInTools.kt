@@ -28,8 +28,26 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlin.time.TimeSource
 
-private val DEFAULT_IGNORED_DIRS = setOf(".git", "node_modules", ".gradle", ".kotlin", "build", ".idea", ".next", "dist")
+private val DEFAULT_IGNORED_DIRS = setOf(
+    ".git",
+    "node_modules",
+    ".gradle",
+    ".kotlin",
+    "build",
+    "target",
+    "out",
+    ".idea",
+    ".next",
+    "dist",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+)
+private const val MAX_GREP_FILE_BYTES: Long = 10L * 1024L * 1024L
+private const val BASH_LIVE_UPDATE_INTERVAL_MS: Long = 50L
 
 /**
  * Read tool: reads UTF-8 text files (with 1-indexed offset/limit and head truncation) or images as base64.
@@ -86,14 +104,34 @@ public class ReadTool(
         }
 
         val text = fs.readText(absPath)
-        val allLines = text.split("\n")
-        val totalFileLines = allLines.size
         val startIdx = ((offset ?: 1) - 1).coerceAtLeast(0)
-        if (startIdx >= totalFileLines) {
+        val maxLinesToExtract = (limit ?: Int.MAX_VALUE).coerceAtMost(DEFAULT_MAX_LINES + 1)
+        val endTargetLine = startIdx + maxLinesToExtract
+
+        // Single-pass scan: locate [sliceStart, sliceEnd) while counting totalFileLines without splitting the whole file
+        var totalFileLines = 1
+        var sliceStart = if (startIdx == 0) 0 else -1
+        var sliceEnd = text.length
+        var lineIdx = 0
+        var pos = 0
+        while (pos < text.length) {
+            val nl = text.indexOf('\n', pos)
+            if (nl < 0) break
+            totalFileLines++
+            lineIdx++
+            if (lineIdx == startIdx) {
+                sliceStart = nl + 1
+            }
+            if (lineIdx == endTargetLine) {
+                sliceEnd = nl
+            }
+            pos = nl + 1
+        }
+        if (startIdx >= totalFileLines || sliceStart < 0) {
             throw IllegalArgumentException("Offset ${offset ?: 1} is beyond end of file ($totalFileLines lines total)")
         }
         val endIdx = if (limit != null) (startIdx + limit).coerceAtMost(totalFileLines) else totalFileLines
-        val selected = allLines.subList(startIdx, endIdx).joinToString("\n")
+        val selected = if (sliceStart == 0 && sliceEnd == text.length) text else text.substring(sliceStart, sliceEnd)
         val truncation = truncateHead(selected)
 
         val outputText = buildString {
@@ -165,7 +203,7 @@ public class WriteTool(
 
         val absPath = fs.resolve(cwd, rawPath)
         fs.writeText(absPath, content)
-        val byteLen = content.encodeToByteArray().size
+        val byteLen = utf8ByteLength(content)
         return AgentToolResult(
             content = listOf(TextContent("Successfully wrote $byteLen bytes to $rawPath")),
             details = buildJsonObject {
@@ -318,11 +356,22 @@ public class BashTool(
         val timeoutSec = params["timeout"]?.jsonPrimitive?.intOrNull
         val timeoutMs = timeoutSec?.let { it.toLong() * 1000L }
 
-        val liveBuf = StringBuilder()
+        val tailBuffer = RollingTailBuffer()
+        var lastEmitMark: TimeSource.Monotonic.ValueTimeMark? = null
+        var dirtyAfterLastEmit = false
         val res = executor.execute(command = command, cwd = cwd, timeoutMs = timeoutMs) { chunk ->
-            liveBuf.append(chunk)
-            val truncatedLive = truncateTail(liveBuf.toString())
-            onUpdate(AgentToolResult(content = listOf(TextContent(truncatedLive.content))))
+            tailBuffer.append(chunk)
+            val prev = lastEmitMark
+            if (prev == null || prev.elapsedNow().inWholeMilliseconds >= BASH_LIVE_UPDATE_INTERVAL_MS) {
+                lastEmitMark = TimeSource.Monotonic.markNow()
+                dirtyAfterLastEmit = false
+                onUpdate(AgentToolResult(content = listOf(TextContent(tailBuffer.renderTail()))))
+            } else {
+                dirtyAfterLastEmit = true
+            }
+        }
+        if (dirtyAfterLastEmit) {
+            onUpdate(AgentToolResult(content = listOf(TextContent(tailBuffer.renderTail()))))
         }
 
         val trunc = truncateTail(res.output)
@@ -405,19 +454,22 @@ public class GrepTool(
         val regex = if (literal) Regex(Regex.escape(pattern), regexOptions) else Regex(pattern, regexOptions)
         val globRegex = glob?.let(::globToRegex)
 
-        val files = collectFiles(fs, targetPath, targetPath)
         val outputLines = mutableListOf<String>()
         var matchCount = 0
         var hitLimit = false
 
-        for ((absFile, relFile) in files) {
-            if (globRegex != null && !globRegex.matches(relFile) && !globRegex.matches(fs.fileName(absFile))) continue
+        walkFiles(fs, targetPath) { absFile, relFile ->
+            if (globRegex != null && !globRegex.matches(relFile) && !globRegex.matches(fs.fileName(absFile))) {
+                return@walkFiles true
+            }
+            val size = runCatching { fs.fileSize(absFile) }.getOrDefault(0L)
+            if (size > MAX_GREP_FILE_BYTES) return@walkFiles true
             val content = try {
                 fs.readText(absFile)
             } catch (_: Throwable) {
-                continue
+                return@walkFiles true
             }
-            if ('\u0000' in content) continue // skip binary files
+            if (hasBinaryNulPrefix(content)) return@walkFiles true
             val lines = content.split("\n")
             for (i in lines.indices) {
                 if (regex.containsMatchIn(lines[i])) {
@@ -436,11 +488,11 @@ public class GrepTool(
                     }
                     if (matchCount >= limit) {
                         hitLimit = true
-                        break
+                        return@walkFiles false
                     }
                 }
             }
-            if (hitLimit) break
+            true
         }
 
         val resultText = if (outputLines.isEmpty()) {
@@ -497,17 +549,17 @@ public class FindTool(
         }
 
         val regex = globToRegex(pattern)
-        val allFiles = collectFiles(fs, targetPath, targetPath)
         val matched = mutableListOf<String>()
         var hitLimit = false
-        for ((abs, rel) in allFiles) {
+        walkFiles(fs, targetPath) { abs, rel ->
             if (regex.matches(rel) || regex.matches(fs.fileName(abs))) {
                 matched += rel
                 if (matched.size >= limit) {
                     hitLimit = true
-                    break
+                    return@walkFiles false
                 }
             }
+            true
         }
 
         val text = if (matched.isEmpty()) {
@@ -631,29 +683,86 @@ public val builtInToolGuidelines: Map<String, List<String>> = mapOf(
     "ls" to listOf("Prefer ls over bash for listing directory contents."),
 )
 
-private fun collectFiles(
+private fun hasBinaryNulPrefix(content: String, prefixChars: Int = 8192): Boolean {
+    val limit = content.length.coerceAtMost(prefixChars)
+    for (i in 0 until limit) {
+        if (content[i] == '\u0000') return true
+    }
+    return false
+}
+
+private data class GitIgnoreRule(val regex: Regex, val dirOnly: Boolean, val hasSlash: Boolean)
+
+private fun loadRootGitIgnoreRules(fs: FileSystem, rootDir: String): List<GitIgnoreRule> {
+    val giPath = fs.resolve(rootDir, ".gitignore")
+    if (!fs.exists(giPath) || !fs.isFile(giPath)) return emptyList()
+    val text = runCatching { fs.readText(giPath) }.getOrNull() ?: return emptyList()
+    val rules = mutableListOf<GitIgnoreRule>()
+    for (rawLine in text.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith('#') || line.startsWith('!')) continue
+        val dirOnly = line.endsWith('/')
+        val clean = line.trimStart('/').trimEnd('/')
+        if (clean.isEmpty()) continue
+        val hasSlash = '/' in clean
+        val regex = runCatching { globToRegex(clean) }.getOrNull() ?: continue
+        rules += GitIgnoreRule(regex = regex, dirOnly = dirOnly, hasSlash = hasSlash)
+    }
+    return rules
+}
+
+private fun isIgnoredByGitIgnore(
+    rules: List<GitIgnoreRule>,
+    name: String,
+    relPath: String,
+    isDir: Boolean,
+): Boolean {
+    if (rules.isEmpty()) return false
+    for (rule in rules) {
+        if (rule.dirOnly && !isDir) continue
+        val matched = if (rule.hasSlash) rule.regex.matches(relPath) else rule.regex.matches(name)
+        if (matched) return true
+    }
+    return false
+}
+
+/**
+ * Lazy DFS traversal with early-stop callback, symlink cycle guard, default ignored directories,
+ * and basic root `.gitignore` filtering.
+ */
+private fun walkFiles(
     fs: FileSystem,
     root: String,
-    current: String,
-    relPrefix: String = "",
-    out: MutableList<Pair<String, String>> = mutableListOf(),
-): List<Pair<String, String>> {
-    if (fs.isFile(current)) {
-        out += current to fs.fileName(current)
-        return out
+    onFile: (absPath: String, relPath: String) -> Boolean,
+) {
+    if (fs.isFile(root)) {
+        onFile(root, fs.fileName(root))
+        return
     }
-    val entries = fs.listDir(current).sortedBy { it.name.lowercase() }
-    for (entry in entries) {
-        if (entry.isDirectory) {
-            if (entry.name in DEFAULT_IGNORED_DIRS) continue
-            val nextPrefix = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
-            collectFiles(fs, root, entry.path, nextPrefix, out)
-        } else {
+    val gitIgnoreRules = loadRootGitIgnoreRules(fs, root)
+    val visitedDirs = HashSet<String>()
+    visitedDirs.add(fs.normalize(root))
+
+    fun visit(dirPath: String, relPrefix: String): Boolean {
+        val entries = runCatching { fs.listDir(dirPath) }.getOrDefault(emptyList())
+            .sortedBy { it.name.lowercase() }
+        for (entry in entries) {
             val rel = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
-            out += entry.path to rel
+            if (entry.isDirectory) {
+                if (entry.name in DEFAULT_IGNORED_DIRS) continue
+                if (isIgnoredByGitIgnore(gitIgnoreRules, entry.name, rel, isDir = true)) continue
+                val canonical = fs.normalize(entry.path)
+                if (!visitedDirs.add(canonical)) continue
+                if (!visit(entry.path, rel)) return false
+            } else {
+                if (isIgnoredByGitIgnore(gitIgnoreRules, entry.name, rel, isDir = false)) continue
+                if (!onFile(entry.path, rel)) return false
+            }
         }
+        return true
     }
-    return out
+
+    visit(root, "")
 }
 
 internal fun globToRegex(glob: String): Regex {

@@ -54,6 +54,8 @@ public interface ApiStreamProvider {
         context: TranscriptContext,
         options: SimpleStreamOptions = SimpleStreamOptions(),
     ): AssistantMessageEventStream
+
+    public fun close() {}
 }
 
 /**
@@ -250,6 +252,9 @@ public class ApiRegistry(
     ): AssistantMessage = streamTranscript(model, context, options).result()
 
     public fun close() {
+        for (provider in providers.values) {
+            runCatching { provider.close() }
+        }
         httpClient.close()
     }
 }

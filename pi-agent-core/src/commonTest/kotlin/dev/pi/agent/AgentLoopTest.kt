@@ -13,8 +13,12 @@ import dev.pi.ai.util.getCurrentTools
 import dev.pi.schema.schemaInteger
 import dev.pi.schema.schemaObject
 import dev.pi.schema.schemaString
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
@@ -302,5 +306,201 @@ class AgentLoopTest {
         val tr = agent.messages.firstNotNullOf { it.asToolResultOrNull() }
         assertTrue(tr.isError)
         assertEquals("Denied by policy", (tr.content.first() as TextContent).text)
+    }
+
+    @Test
+    fun messageUpdateReusesCachedSnapshotReferences() = runTest {
+        val agent = Agent(
+            AgentOptions(
+                initialState = AgentInitialState(systemPrompt = "Keep refs", model = fauxModel),
+                streamFn = { model, _, _ ->
+                    val stream = dev.pi.ai.stream.AssistantMessageEventStream()
+                    val chunks = listOf("Hello ", "streaming ", "world ", "with ", "chunks!")
+                    var acc = ""
+                    val base = AssistantMessage(
+                        content = listOf(TextContent("")),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        stopReason = StopReason.STOP,
+                    )
+                    stream.push(dev.pi.ai.stream.AssistantMessageEvent.Start(base))
+                    for (c in chunks) {
+                        acc += c
+                        val partial = base.copy(content = listOf(TextContent(acc)))
+                        stream.push(dev.pi.ai.stream.AssistantMessageEvent.TextDelta(0, c, partial))
+                    }
+                    val finalMsg = base.copy(content = listOf(TextContent(acc)))
+                    stream.push(dev.pi.ai.stream.AssistantMessageEvent.Done(StopReason.STOP, finalMsg))
+                    stream
+                },
+            ),
+        )
+        var initialMessagesRef: List<AgentMessage>? = null
+        var initialToolsRef: List<AgentTool>? = null
+        var updateCount = 0
+        agent.subscribe { ev ->
+            if (ev is AgentEvent.MessageUpdate) {
+                updateCount++
+                val snap = agent.state
+                if (initialMessagesRef == null) {
+                    initialMessagesRef = snap.messages
+                    initialToolsRef = snap.tools
+                } else {
+                    assertSame(initialMessagesRef, snap.messages)
+                    assertSame(initialToolsRef, snap.tools)
+                }
+            }
+        }
+
+        agent.prompt("Stream please")
+        assertTrue(updateCount >= 3, "Expected multiple MessageUpdate events, got $updateCount")
+    }
+
+    @Test
+    fun mixedParallelAndSequentialToolsRespectSequentialBarriers() = runTest {
+        var turn = 0
+        val provider = FauxProvider(scope = this) { model, _, _ ->
+            turn++
+            if (turn == 1) {
+                AssistantMessage(
+                    content = listOf(
+                        ToolCall("p1", "par", buildJsonObject { put("id", "p1"); put("ms", 60) }),
+                        ToolCall("p2", "par", buildJsonObject { put("id", "p2"); put("ms", 10) }),
+                        ToolCall("s1", "seq", buildJsonObject { put("id", "s1"); put("ms", 20) }),
+                        ToolCall("p3", "par", buildJsonObject { put("id", "p3"); put("ms", 50) }),
+                        ToolCall("p4", "par", buildJsonObject { put("id", "p4"); put("ms", 10) }),
+                    ),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    stopReason = StopReason.TOOL_USE,
+                )
+            } else {
+                AssistantMessage(
+                    content = listOf(TextContent("all done")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    stopReason = StopReason.STOP,
+                )
+            }
+        }
+
+        val timeline = mutableListOf<String>()
+        val parTool = object : AgentTool {
+            override val name = "par"
+            override val description = "Parallel tool"
+            override val executionMode = ToolExecutionMode.PARALLEL
+            override val parameters = schemaObject {
+                required("id", schemaString())
+                required("ms", schemaInteger())
+            }
+            override suspend fun execute(toolCallId: String, params: JsonObject, onUpdate: suspend (AgentToolResult) -> Unit): AgentToolResult {
+                val id = params["id"]!!.jsonPrimitive.content
+                timeline += "start:$id"
+                delay(params["ms"]!!.jsonPrimitive.int.toLong())
+                timeline += "end:$id"
+                return AgentToolResult(content = listOf(TextContent(id)))
+            }
+        }
+        val seqTool = object : AgentTool {
+            override val name = "seq"
+            override val description = "Sequential barrier tool"
+            override val executionMode = ToolExecutionMode.SEQUENTIAL
+            override val parameters = schemaObject {
+                required("id", schemaString())
+                required("ms", schemaInteger())
+            }
+            override suspend fun execute(toolCallId: String, params: JsonObject, onUpdate: suspend (AgentToolResult) -> Unit): AgentToolResult {
+                val id = params["id"]!!.jsonPrimitive.content
+                timeline += "start:$id"
+                delay(params["ms"]!!.jsonPrimitive.int.toLong())
+                timeline += "end:$id"
+                return AgentToolResult(content = listOf(TextContent(id)))
+            }
+        }
+
+        val agent = Agent(
+            AgentOptions(
+                initialState = AgentInitialState(model = fauxModel, tools = listOf(parTool, seqTool)),
+                streamFn = { m, c, o -> provider.stream(m, c, o) },
+                toolExecution = ToolExecutionMode.PARALLEL,
+            ),
+        )
+        agent.prompt("Run mixed batch")
+
+        assertEquals(listOf("p1", "p2", "s1", "p3", "p4"), agent.messages.mapNotNull { it.asToolResultOrNull()?.toolCallId })
+        assertTrue(timeline.indexOf("end:p2") < timeline.indexOf("end:p1"), "p2 should finish before p1: $timeline")
+        assertTrue(timeline.indexOf("end:p1") < timeline.indexOf("start:s1"), "p1 must finish before s1 barrier: $timeline")
+        assertTrue(timeline.indexOf("end:s1") < timeline.indexOf("start:p3"), "s1 barrier must finish before p3: $timeline")
+        assertTrue(timeline.indexOf("end:s1") < timeline.indexOf("start:p4"), "s1 barrier must finish before p4: $timeline")
+        assertTrue(timeline.indexOf("end:p4") < timeline.indexOf("end:p3"), "p4 should finish before p3: $timeline")
+    }
+
+    @Test
+    fun abortDuringParallelToolExecutionStopsLoopWithoutOrphanedToolCalls() = runTest {
+        var llmTurns = 0
+        val provider = FauxProvider(scope = this) { model, _, _ ->
+            llmTurns++
+            AssistantMessage(
+                content = listOf(
+                    ToolCall("tc_a", "slow", buildJsonObject { put("id", "a") }),
+                    ToolCall("tc_b", "slow", buildJsonObject { put("id", "b") }),
+                ),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.TOOL_USE,
+            )
+        }
+        val toolStarted = CompletableDeferred<Unit>()
+        val slowTool = object : AgentTool {
+            override val name = "slow"
+            override val description = "Suspends until aborted"
+            override val parameters = schemaObject { required("id", schemaString()) }
+            override suspend fun execute(toolCallId: String, params: JsonObject, onUpdate: suspend (AgentToolResult) -> Unit): AgentToolResult {
+                toolStarted.complete(Unit)
+                delay(60_000)
+                return AgentToolResult(content = listOf(TextContent("should not finish")))
+            }
+        }
+
+        val events = mutableListOf<AgentEvent>()
+        val agent = Agent(
+            AgentOptions(
+                initialState = AgentInitialState(model = fauxModel, tools = listOf(slowTool)),
+                streamFn = { m, c, o -> provider.stream(m, c, o) },
+                toolExecution = ToolExecutionMode.PARALLEL,
+            ),
+        )
+        agent.subscribe { events += it }
+
+        val runJob = launch { agent.prompt("Start slow tools") }
+        toolStarted.await()
+        agent.abort()
+        runJob.join()
+
+        assertEquals(1, llmTurns, "Abort during tool execution must not start another LLM turn")
+        assertFalse(agent.state.isStreaming)
+        assertTrue(agent.state.pendingToolCalls.isEmpty())
+        val toolResults = agent.messages.mapNotNull { it.asToolResultOrNull() }
+        assertEquals(listOf("tc_a", "tc_b"), toolResults.map { it.toolCallId })
+        assertTrue(toolResults.all { it.isError })
+        assertTrue(events.any { it is AgentEvent.AgentEnd })
+    }
+
+    @Test
+    fun agentLoopStreamFailsCleanlyOnExceptionWithoutHanging() = runTest {
+        val stream = agentLoop(
+            prompts = listOf(UserMessage("boom").toAgentMessage()),
+            context = AgentContext(messages = mutableListOf()),
+            config = AgentLoopConfig(model = fauxModel),
+            streamFn = { _, _, _ -> throw IllegalStateException("stream exploded") },
+        )
+        val err = assertFailsWith<IllegalStateException> {
+            stream.result()
+        }
+        assertEquals("stream exploded", err.message)
     }
 }

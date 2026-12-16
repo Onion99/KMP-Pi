@@ -37,6 +37,7 @@ import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.SimpleStreamOptions
 import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.SystemMessage
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
 import dev.pi.ai.model.ThinkingLevel
@@ -50,19 +51,24 @@ import dev.pi.ai.model.calculateCost
 import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.StreamingTextAccumulator
+import dev.pi.ai.util.StreamingToolJsonAccumulator
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
-import dev.pi.ai.util.parseStreamingJson
-import dev.pi.ai.util.parseToolCallArguments
+import dev.pi.ai.util.getSystemMessageText
+import dev.pi.ai.util.renderSystemMessageUpdate
+import dev.pi.ai.util.resolveTranscript
 import dev.pi.ai.util.sanitizeSurrogates
 import dev.pi.ai.util.withoutInitialSystemMessage
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
@@ -82,14 +88,21 @@ public class OpenAiSdkCompletionsApi(
     private val scope: CoroutineScope,
 ) : ApiStreamProvider {
     override val api: String = KnownApi.OPENAI_COMPLETIONS
+    internal val clientPool: SdkClientPool<OpenAiSdkClientKey, OpenAIClient> =
+        SdkClientPool(maxEntries = 16) { it.close() }
+
+    override fun close() {
+        clientPool.closeAll()
+    }
 
     override fun stream(
         model: Model,
         context: TranscriptContext,
         options: SimpleStreamOptions,
     ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
-        val client = buildOpenAiSdkClient(model, options)
-        val normalized = collapseSystemMessages(context)
+        val lease = acquireOpenAiSdkClient(clientPool, model, options)
+        val client = lease.client
+        val normalized = resolveTranscript(context, model.compat?.supportsMidConvoSystemMessages)
         val params = buildChatCompletionParams(model, normalized, options)
 
         val blocks = mutableListOf<ContentBlock>()
@@ -97,6 +110,7 @@ public class OpenAiSdkCompletionsApi(
         var started = false
         var activeBlockType: String? = null
         var activeBlockIndex = -1
+        var activeAcc: StreamingTextAccumulator? = null
 
         val toolCallsByIndex = LinkedHashMap<Int, ToolCallAccHolder>()
 
@@ -109,60 +123,59 @@ public class OpenAiSdkCompletionsApi(
 
         fun closeActiveBlock() {
             if (activeBlockType == "text" && activeBlockIndex in blocks.indices) {
-                val txt = (blocks[activeBlockIndex] as TextContent).text
+                val prev = blocks[activeBlockIndex] as TextContent
+                val txt = activeAcc?.fullText() ?: prev.text
+                blocks[activeBlockIndex] = prev.copy(text = txt)
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
             } else if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
-                val th = (blocks[activeBlockIndex] as ThinkingContent).thinking
+                val prev = blocks[activeBlockIndex] as ThinkingContent
+                val th = activeAcc?.fullText() ?: prev.thinking
+                blocks[activeBlockIndex] = prev.copy(thinking = th)
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
             }
             activeBlockType = null
             activeBlockIndex = -1
+            activeAcc = null
         }
 
         try {
             withContext(Dispatchers.IO) {
-                val job = currentCoroutineContext().job
-                client.chat().completions().createStreaming(params).use { responseStream ->
-                    val cancelHandle = job.invokeOnCompletion { cause ->
-                        if (cause != null) runCatching { responseStream.close() }
-                    }
-                    try {
-                        val iter = responseStream.stream().iterator()
-                        while (iter.hasNext()) {
-                            coroutineContext.ensureActive()
-                            val chunk = iter.next()
-                            processChunk(
-                                chunk = chunk,
-                                model = model,
-                                blocks = blocks,
-                                toolCallsByIndex = toolCallsByIndex,
-                                getOutput = { output },
-                                setOutput = { output = it },
-                                getActiveType = { activeBlockType },
-                                setActiveType = { activeBlockType = it },
-                                getActiveIdx = { activeBlockIndex },
-                                setActiveIdx = { activeBlockIndex = it },
-                                emitStartIfNeeded = ::emitStartIfNeeded,
-                                closeActiveBlock = ::closeActiveBlock,
-                                stream = stream,
-                            )
-                        }
-                    } finally {
-                        cancelHandle.dispose()
+                withCloseOnCancel(client.chat().completions().createStreaming(params)) { responseStream ->
+                    val iter = responseStream.stream().iterator()
+                    while (iter.hasNext()) {
+                        ensureActive()
+                        val chunk = iter.next()
+                        processChunk(
+                            chunk = chunk,
+                            model = model,
+                            blocks = blocks,
+                            toolCallsByIndex = toolCallsByIndex,
+                            getOutput = { output },
+                            setOutput = { output = it },
+                            getActiveType = { activeBlockType },
+                            setActiveType = { activeBlockType = it },
+                            getActiveIdx = { activeBlockIndex },
+                            setActiveIdx = { activeBlockIndex = it },
+                            getActiveAcc = { activeAcc },
+                            setActiveAcc = { activeAcc = it },
+                            emitStartIfNeeded = ::emitStartIfNeeded,
+                            closeActiveBlock = ::closeActiveBlock,
+                            stream = stream,
+                        )
                     }
                 }
             }
         } finally {
-            runCatching { client.close() }
+            clientPool.release(lease)
         }
 
         emitStartIfNeeded()
         closeActiveBlock()
 
         for ((_, acc) in toolCallsByIndex) {
-            val parsed = parseToolCallArguments(acc.argsJson.toString())
+            val parsed = acc.argsAcc.finalize()
             val tc = ToolCall(
                 id = acc.id,
                 name = acc.name,
@@ -195,6 +208,8 @@ public class OpenAiSdkCompletionsApi(
         setActiveType: (String?) -> Unit,
         getActiveIdx: () -> Int,
         setActiveIdx: (Int) -> Unit,
+        getActiveAcc: () -> StreamingTextAccumulator?,
+        setActiveAcc: (StreamingTextAccumulator?) -> Unit,
         emitStartIfNeeded: () -> Unit,
         closeActiveBlock: () -> Unit,
         stream: AssistantMessageEventStream,
@@ -233,23 +248,29 @@ public class OpenAiSdkCompletionsApi(
         val choice = chunk.choices().orElse(emptyList()).firstOrNull() ?: return
         val delta = choice.delta().orElse(null) ?: return
 
-        val reasoningDelta = extractReasoningDelta(delta)
+        val reasoningDelta = extractReasoningDelta(delta, model)
         if (!reasoningDelta.isNullOrEmpty()) {
             if (getActiveType() != "thinking") {
                 closeActiveBlock()
                 blocks.add(ThinkingContent(""))
                 setActiveIdx(blocks.lastIndex)
                 setActiveType("thinking")
+                setActiveAcc(StreamingTextAccumulator())
                 output = getOutput().copy(content = blocks.toList())
                 setOutput(output)
                 stream.push(AssistantMessageEvent.ThinkingStart(getActiveIdx(), output))
             }
             val idx = getActiveIdx()
-            val prev = blocks[idx] as ThinkingContent
-            blocks[idx] = prev.copy(thinking = prev.thinking + reasoningDelta)
-            output = getOutput().copy(content = blocks.toList())
-            setOutput(output)
-            stream.push(AssistantMessageEvent.ThinkingDelta(idx, reasoningDelta, output))
+            val acc = getActiveAcc()!!
+            acc.append(reasoningDelta)
+            val (snap, changed) = acc.previewSnapshot()
+            if (changed) {
+                val prev = blocks[idx] as ThinkingContent
+                blocks[idx] = prev.copy(thinking = snap)
+                output = getOutput().copy(content = blocks.toList())
+                setOutput(output)
+            }
+            stream.push(AssistantMessageEvent.ThinkingDelta(idx, reasoningDelta, getOutput()))
         }
 
         val textDelta = delta.content().orElse(null)
@@ -259,16 +280,22 @@ public class OpenAiSdkCompletionsApi(
                 blocks.add(TextContent(""))
                 setActiveIdx(blocks.lastIndex)
                 setActiveType("text")
+                setActiveAcc(StreamingTextAccumulator())
                 output = getOutput().copy(content = blocks.toList())
                 setOutput(output)
                 stream.push(AssistantMessageEvent.TextStart(getActiveIdx(), output))
             }
             val idx = getActiveIdx()
-            val prev = blocks[idx] as TextContent
-            blocks[idx] = prev.copy(text = prev.text + textDelta)
-            output = getOutput().copy(content = blocks.toList())
-            setOutput(output)
-            stream.push(AssistantMessageEvent.TextDelta(idx, textDelta, output))
+            val acc = getActiveAcc()!!
+            acc.append(textDelta)
+            val (snap, changed) = acc.previewSnapshot()
+            if (changed) {
+                val prev = blocks[idx] as TextContent
+                blocks[idx] = prev.copy(text = snap)
+                output = getOutput().copy(content = blocks.toList())
+                setOutput(output)
+            }
+            stream.push(AssistantMessageEvent.TextDelta(idx, textDelta, getOutput()))
         }
 
         val tcDeltas = delta.toolCalls().orElse(null)
@@ -294,15 +321,18 @@ public class OpenAiSdkCompletionsApi(
                 if (!tcId.isNullOrEmpty()) acc.id = tcId
                 if (!fnName.isNullOrEmpty()) acc.name = fnName
                 if (!fnArgs.isNullOrEmpty()) {
-                    acc.argsJson.append(fnArgs)
-                    blocks[acc.contentIndex] = ToolCall(
-                        id = acc.id,
-                        name = acc.name,
-                        arguments = parseStreamingJson(acc.argsJson.toString()),
-                    )
-                    output = getOutput().copy(content = blocks.toList())
-                    setOutput(output)
-                    stream.push(AssistantMessageEvent.ToolCallDelta(acc.contentIndex, fnArgs, output))
+                    val prev = blocks[acc.contentIndex] as ToolCall
+                    val previewArgs = acc.argsAcc.append(fnArgs)
+                    if (previewArgs !== prev.arguments || prev.id != acc.id || prev.name != acc.name) {
+                        blocks[acc.contentIndex] = ToolCall(
+                            id = acc.id,
+                            name = acc.name,
+                            arguments = previewArgs,
+                        )
+                        output = getOutput().copy(content = blocks.toList())
+                        setOutput(output)
+                    }
+                    stream.push(AssistantMessageEvent.ToolCallDelta(acc.contentIndex, fnArgs, getOutput()))
                 }
             }
         }
@@ -321,36 +351,48 @@ public class OpenAiSdkCompletionsApi(
         }
     }
 
-    private fun extractReasoningDelta(delta: ChatCompletionChunk.Choice.Delta): String? {
+    private fun extractReasoningDelta(delta: ChatCompletionChunk.Choice.Delta, model: Model): String? {
         val props = delta._allProperties()
-        for (key in listOf("reasoning_content", "reasoning", "reasoning_text")) {
+        val customField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
+        if (customField != null) {
+            val customVal = props[customField]?.asStringOrNull()
+            if (!customVal.isNullOrEmpty()) return customVal
+        }
+        for (key in DEFAULT_SDK_REASONING_KEYS) {
             val value = props[key]?.asStringOrNull()
             if (!value.isNullOrEmpty()) return value
         }
         return null
     }
 
-    private fun buildChatCompletionParams(
+    internal fun buildChatCompletionParams(
         model: Model,
         context: TranscriptContext,
         options: SimpleStreamOptions,
     ): ChatCompletionCreateParams {
         val builder = ChatCompletionCreateParams.builder()
             .model(model.id)
-            .streamOptions(ChatCompletionStreamOptions.builder().includeUsage(true).build())
-
-        val systemPrompt = getCurrentSystemPrompt(context.messages)
-        if (systemPrompt.isNotEmpty()) {
-            val cleaned = sanitizeSurrogates(systemPrompt)
-            if (model.reasoning) {
-                builder.addDeveloperMessage(cleaned)
-            } else {
-                builder.addSystemMessage(cleaned)
-            }
+        if (model.compat?.supportsStreamUsage != false) {
+            builder.streamOptions(ChatCompletionStreamOptions.builder().includeUsage(true).build())
         }
 
-        for (msg in withoutInitialSystemMessage(context.messages)) {
+        val isOpenAiProvider = model.provider.equals(dev.pi.ai.model.KnownProvider.OPENAI, ignoreCase = true)
+        val useDeveloperRole = model.compat?.supportsDeveloperRole ?: (isOpenAiProvider && model.reasoning)
+        var seenSystem = false
+        for (msg in context.messages) {
             when (msg) {
+                is SystemMessage -> {
+                    val text = if (!seenSystem) getSystemMessageText(msg) else renderSystemMessageUpdate(msg)
+                    seenSystem = true
+                    if (text.isNotEmpty()) {
+                        val cleaned = sanitizeSurrogates(text)
+                        if (useDeveloperRole) {
+                            builder.addDeveloperMessage(cleaned)
+                        } else {
+                            builder.addSystemMessage(cleaned)
+                        }
+                    }
+                }
                 is UserMessage -> {
                     val hasImage = msg.content.any { it is ImageContent }
                     if (!hasImage) {
@@ -414,14 +456,45 @@ public class OpenAiSdkCompletionsApi(
                             .content(sanitizeSurrogates(text))
                             .build(),
                     )
+                    val images = msg.content.filterIsInstance<ImageContent>()
+                    if (images.isNotEmpty()) {
+                        val parts = mutableListOf<ChatCompletionContentPart>()
+                        parts += ChatCompletionContentPart.ofText(
+                            ChatCompletionContentPartText.builder()
+                                .text("Attached image(s) from tool result (${msg.toolName}):")
+                                .build(),
+                        )
+                        for (img in images) {
+                            parts += ChatCompletionContentPart.ofImageUrl(
+                                ChatCompletionContentPartImage.builder()
+                                    .imageUrl(
+                                        ChatCompletionContentPartImage.ImageUrl.builder()
+                                            .url("data:${img.mimeType};base64,${img.data}")
+                                            .build(),
+                                    )
+                                    .build(),
+                            )
+                        }
+                        builder.addMessage(
+                            ChatCompletionUserMessageParam.builder()
+                                .contentOfArrayOfContentParts(parts)
+                                .build(),
+                        )
+                    }
                 }
-                else -> Unit
             }
         }
 
         val maxTok = options.maxTokens ?: model.maxTokens.takeIf { it > 0 }
         if (maxTok != null) {
-            builder.maxCompletionTokens(maxTok.toLong())
+            val useMaxTokens = model.compat?.maxTokensField == "max_tokens" ||
+                (model.compat?.maxTokensField == null && !isOpenAiProvider)
+            if (useMaxTokens) {
+                @Suppress("DEPRECATION")
+                builder.maxTokens(maxTok.toLong())
+            } else {
+                builder.maxCompletionTokens(maxTok.toLong())
+            }
         }
         options.temperature?.let { builder.temperature(it) }
 
@@ -452,7 +525,8 @@ public class OpenAiSdkCompletionsApi(
         }
 
         val reasoning = options.reasoning
-        if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF) {
+        val supportsReasoningEffort = model.compat?.supportsReasoningEffort ?: isOpenAiProvider
+        if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF && supportsReasoningEffort) {
             val effort = mapReasoningEffort(clampThinkingLevel(model, reasoning))
             if (effort != null) {
                 builder.reasoningEffort(effort)
@@ -470,7 +544,7 @@ public class OpenAiSdkCompletionsApi(
         val contentIndex: Int,
         var id: String,
         var name: String,
-        val argsJson: StringBuilder = StringBuilder(),
+        val argsAcc: StreamingToolJsonAccumulator = StreamingToolJsonAccumulator(),
     )
 }
 
@@ -481,13 +555,20 @@ public class OpenAiSdkResponsesApi(
     private val scope: CoroutineScope,
 ) : ApiStreamProvider {
     override val api: String = KnownApi.OPENAI_RESPONSES
+    internal val clientPool: SdkClientPool<OpenAiSdkClientKey, OpenAIClient> =
+        SdkClientPool(maxEntries = 16) { it.close() }
+
+    override fun close() {
+        clientPool.closeAll()
+    }
 
     override fun stream(
         model: Model,
         context: TranscriptContext,
         options: SimpleStreamOptions,
     ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
-        val client = buildOpenAiSdkClient(model, options)
+        val lease = acquireOpenAiSdkClient(clientPool, model, options)
+        val client = lease.client
         val normalized = collapseSystemMessages(context)
         val params = buildResponseCreateParams(model, normalized, options)
 
@@ -499,11 +580,14 @@ public class OpenAiSdkResponsesApi(
             val contentIndex: Int,
             val callId: String,
             val name: String,
-            val argsJson: StringBuilder = StringBuilder(),
+            val argsAcc: StreamingToolJsonAccumulator = StreamingToolJsonAccumulator(),
+            var finalized: Boolean = false,
         )
         val toolItemsById = LinkedHashMap<String, ToolItemAcc>()
         var activeTextIdx = -1
+        var activeTextAcc: StreamingTextAccumulator? = null
         var activeThinkingIdx = -1
+        var activeThinkingAcc: StreamingTextAccumulator? = null
 
         fun emitStartIfNeeded() {
             if (!started) {
@@ -514,16 +598,11 @@ public class OpenAiSdkResponsesApi(
 
         try {
             withContext(Dispatchers.IO) {
-                val job = currentCoroutineContext().job
-                client.responses().createStreaming(params).use { responseStream ->
-                    val cancelHandle = job.invokeOnCompletion { cause ->
-                        if (cause != null) runCatching { responseStream.close() }
-                    }
-                    try {
-                        val iter = responseStream.stream().iterator()
-                        while (iter.hasNext()) {
-                            coroutineContext.ensureActive()
-                            val ev = iter.next()
+                withCloseOnCancel(client.responses().createStreaming(params)) { responseStream ->
+                    val iter = responseStream.stream().iterator()
+                    while (iter.hasNext()) {
+                        ensureActive()
+                        val ev = iter.next()
 
                             ev.created().ifPresent { created ->
                                 val resp = created.response().orElse(null)
@@ -542,12 +621,14 @@ public class OpenAiSdkResponsesApi(
                                     item.isMessage() -> {
                                         blocks.add(TextContent(""))
                                         activeTextIdx = blocks.lastIndex
+                                        activeTextAcc = StreamingTextAccumulator()
                                         output = output.copy(content = blocks.toList())
                                         stream.push(AssistantMessageEvent.TextStart(activeTextIdx, output))
                                     }
                                     item.isReasoning() -> {
                                         blocks.add(ThinkingContent(""))
                                         activeThinkingIdx = blocks.lastIndex
+                                        activeThinkingAcc = StreamingTextAccumulator()
                                         output = output.copy(content = blocks.toList())
                                         stream.push(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                                     }
@@ -572,22 +653,31 @@ public class OpenAiSdkResponsesApi(
                                 if (activeTextIdx < 0) {
                                     blocks.add(TextContent(""))
                                     activeTextIdx = blocks.lastIndex
+                                    activeTextAcc = StreamingTextAccumulator()
                                     output = output.copy(content = blocks.toList())
                                     stream.push(AssistantMessageEvent.TextStart(activeTextIdx, output))
                                 }
-                                val prev = blocks[activeTextIdx] as TextContent
-                                blocks[activeTextIdx] = prev.copy(text = prev.text + delta)
-                                output = output.copy(content = blocks.toList())
+                                val acc = activeTextAcc ?: StreamingTextAccumulator((blocks[activeTextIdx] as TextContent).text).also { activeTextAcc = it }
+                                acc.append(delta)
+                                val (snap, changed) = acc.previewSnapshot()
+                                if (changed) {
+                                    val prev = blocks[activeTextIdx] as TextContent
+                                    blocks[activeTextIdx] = prev.copy(text = snap)
+                                    output = output.copy(content = blocks.toList())
+                                }
                                 stream.push(AssistantMessageEvent.TextDelta(activeTextIdx, delta, output))
                             }
 
                             ev.outputTextDone().ifPresent { textDone ->
                                 if (activeTextIdx in blocks.indices) {
-                                    val full = textDone.text().orElse("").ifEmpty { (blocks[activeTextIdx] as TextContent).text }
+                                    val full = textDone.text().orElse("").ifEmpty {
+                                        activeTextAcc?.fullText() ?: (blocks[activeTextIdx] as TextContent).text
+                                    }
                                     blocks[activeTextIdx] = TextContent(full)
                                     output = output.copy(content = blocks.toList())
                                     stream.push(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
                                     activeTextIdx = -1
+                                    activeTextAcc = null
                                 }
                             }
 
@@ -598,22 +688,32 @@ public class OpenAiSdkResponsesApi(
                                 if (activeThinkingIdx < 0) {
                                     blocks.add(ThinkingContent(""))
                                     activeThinkingIdx = blocks.lastIndex
+                                    activeThinkingAcc = StreamingTextAccumulator()
                                     output = output.copy(content = blocks.toList())
                                     stream.push(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                                 }
-                                val prev = blocks[activeThinkingIdx] as ThinkingContent
-                                blocks[activeThinkingIdx] = prev.copy(thinking = prev.thinking + delta)
-                                output = output.copy(content = blocks.toList())
+                                val acc = activeThinkingAcc
+                                    ?: StreamingTextAccumulator((blocks[activeThinkingIdx] as ThinkingContent).thinking).also { activeThinkingAcc = it }
+                                acc.append(delta)
+                                val (snap, changed) = acc.previewSnapshot()
+                                if (changed) {
+                                    val prev = blocks[activeThinkingIdx] as ThinkingContent
+                                    blocks[activeThinkingIdx] = prev.copy(thinking = snap)
+                                    output = output.copy(content = blocks.toList())
+                                }
                                 stream.push(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, delta, output))
                             }
 
                             ev.reasoningSummaryTextDone().ifPresent { rd ->
                                 if (activeThinkingIdx in blocks.indices) {
-                                    val full = rd.text().orElse("").ifEmpty { (blocks[activeThinkingIdx] as ThinkingContent).thinking }
+                                    val full = rd.text().orElse("").ifEmpty {
+                                        activeThinkingAcc?.fullText() ?: (blocks[activeThinkingIdx] as ThinkingContent).thinking
+                                    }
                                     blocks[activeThinkingIdx] = ThinkingContent(full)
                                     output = output.copy(content = blocks.toList())
                                     stream.push(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
                                     activeThinkingIdx = -1
+                                    activeThinkingAcc = null
                                 }
                             }
 
@@ -624,22 +724,32 @@ public class OpenAiSdkResponsesApi(
                                 if (activeThinkingIdx < 0) {
                                     blocks.add(ThinkingContent(""))
                                     activeThinkingIdx = blocks.lastIndex
+                                    activeThinkingAcc = StreamingTextAccumulator()
                                     output = output.copy(content = blocks.toList())
                                     stream.push(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                                 }
-                                val prev = blocks[activeThinkingIdx] as ThinkingContent
-                                blocks[activeThinkingIdx] = prev.copy(thinking = prev.thinking + delta)
-                                output = output.copy(content = blocks.toList())
+                                val acc = activeThinkingAcc
+                                    ?: StreamingTextAccumulator((blocks[activeThinkingIdx] as ThinkingContent).thinking).also { activeThinkingAcc = it }
+                                acc.append(delta)
+                                val (snap, changed) = acc.previewSnapshot()
+                                if (changed) {
+                                    val prev = blocks[activeThinkingIdx] as ThinkingContent
+                                    blocks[activeThinkingIdx] = prev.copy(thinking = snap)
+                                    output = output.copy(content = blocks.toList())
+                                }
                                 stream.push(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, delta, output))
                             }
 
                             ev.reasoningTextDone().ifPresent { rd ->
                                 if (activeThinkingIdx in blocks.indices) {
-                                    val full = rd.text().orElse("").ifEmpty { (blocks[activeThinkingIdx] as ThinkingContent).thinking }
+                                    val full = rd.text().orElse("").ifEmpty {
+                                        activeThinkingAcc?.fullText() ?: (blocks[activeThinkingIdx] as ThinkingContent).thinking
+                                    }
                                     blocks[activeThinkingIdx] = ThinkingContent(full)
                                     output = output.copy(content = blocks.toList())
                                     stream.push(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
                                     activeThinkingIdx = -1
+                                    activeThinkingAcc = null
                                 }
                             }
 
@@ -648,27 +758,27 @@ public class OpenAiSdkResponsesApi(
                                 val acc = toolItemsById[itemId] ?: return@ifPresent
                                 val delta = fcd.delta().orElse("")
                                 if (delta.isEmpty()) return@ifPresent
-                                acc.argsJson.append(delta)
-                                blocks[acc.contentIndex] = ToolCall(
-                                    id = acc.callId,
-                                    name = acc.name,
-                                    arguments = parseStreamingJson(acc.argsJson.toString()),
-                                )
-                                output = output.copy(content = blocks.toList())
+                                val prev = blocks[acc.contentIndex] as ToolCall
+                                val previewArgs = acc.argsAcc.append(delta)
+                                if (previewArgs !== prev.arguments) {
+                                    blocks[acc.contentIndex] = prev.copy(arguments = previewArgs)
+                                    output = output.copy(content = blocks.toList())
+                                }
                                 stream.push(AssistantMessageEvent.ToolCallDelta(acc.contentIndex, delta, output))
                             }
 
                             ev.functionCallArgumentsDone().ifPresent { fcd ->
                                 val itemId = fcd.itemId().orElse("")
                                 val acc = toolItemsById[itemId] ?: return@ifPresent
-                                val raw = fcd.arguments().orElse("").ifEmpty { acc.argsJson.toString() }
-                                val parsed = parseToolCallArguments(raw)
+                                val rawOverride = fcd.arguments().orElse("").ifEmpty { null }
+                                val parsed = acc.argsAcc.finalize(rawOverride)
                                 val tc = ToolCall(
                                     id = acc.callId,
                                     name = acc.name,
                                     arguments = parsed.arguments,
                                     argumentsError = parsed.argumentsError,
                                 )
+                                acc.finalized = true
                                 blocks[acc.contentIndex] = tc
                                 output = output.copy(content = blocks.toList())
                                 stream.push(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
@@ -704,17 +814,40 @@ public class OpenAiSdkResponsesApi(
                             ev.error().ifPresent { err ->
                                 throw IllegalStateException(err.message().orElse("OpenAI Responses error"))
                             }
-                        }
-                    } finally {
-                        cancelHandle.dispose()
                     }
                 }
             }
         } finally {
-            runCatching { client.close() }
+            clientPool.release(lease)
         }
 
         emitStartIfNeeded()
+        if (activeTextIdx in blocks.indices && activeTextAcc != null) {
+            val full = activeTextAcc!!.fullText()
+            blocks[activeTextIdx] = TextContent(full)
+            output = output.copy(content = blocks.toList())
+            stream.push(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
+        }
+        if (activeThinkingIdx in blocks.indices && activeThinkingAcc != null) {
+            val full = activeThinkingAcc!!.fullText()
+            blocks[activeThinkingIdx] = ThinkingContent(full)
+            output = output.copy(content = blocks.toList())
+            stream.push(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
+        }
+        for (acc in toolItemsById.values) {
+            if (!acc.finalized) {
+                val parsed = acc.argsAcc.finalize()
+                val tc = ToolCall(
+                    id = acc.callId,
+                    name = acc.name,
+                    arguments = parsed.arguments,
+                    argumentsError = parsed.argumentsError,
+                )
+                blocks[acc.contentIndex] = tc
+                output = output.copy(content = blocks.toList())
+                stream.push(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
+            }
+        }
         val finalReason = when {
             output.stopReason != StopReason.PENDING -> output.stopReason
             blocks.any { it is ToolCall } -> StopReason.TOOL_USE
@@ -878,7 +1011,117 @@ public class OpenAiSdkResponsesApi(
     }
 }
 
-private fun buildOpenAiSdkClient(model: Model, options: SimpleStreamOptions): OpenAIClient {
+private val DEFAULT_SDK_REASONING_KEYS = listOf("reasoning_content", "reasoning", "reasoning_text")
+
+/**
+ * Runs [block] while ensuring [closeable] is closed immediately when the coroutine enters
+ * the Cancelling state, unblocking blocking SDK stream iterators promptly on abort.
+ */
+internal suspend fun <T : AutoCloseable, R> withCloseOnCancel(
+    closeable: T,
+    block: suspend CoroutineScope.(T) -> R,
+): R = coroutineScope {
+    val done = java.util.concurrent.atomic.AtomicBoolean(false)
+    val cancelWatcher = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } finally {
+            if (done.compareAndSet(false, true)) {
+                runCatching { closeable.close() }
+            }
+        }
+    }
+    try {
+        closeable.use { block(it) }
+    } finally {
+        done.set(true)
+        cancelWatcher.cancel()
+    }
+}
+
+/**
+ * Thread-safe bounded LRU SDK client pool with in-flight reference counting so HTTP/2 & TLS
+ * keep-alive connections are reused across turns without ever closing a client mid-stream.
+ */
+internal class SdkClientPool<K : Any, C : Any>(
+    private val maxEntries: Int = 16,
+    private val closeClient: (C) -> Unit,
+) {
+    internal class Lease<C : Any>(
+        val client: C,
+        var refCount: Int = 0,
+        var evicted: Boolean = false,
+    )
+
+    private val entries = object : LinkedHashMap<K, Lease<C>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, Lease<C>>): Boolean = false
+    }
+
+    @Synchronized
+    fun acquire(key: K, factory: () -> C): Lease<C> {
+        val existing = entries[key]
+        if (existing != null) {
+            existing.refCount++
+            return existing
+        }
+        val created = Lease(factory(), refCount = 1)
+        entries[key] = created
+        val toClose = mutableListOf<C>()
+        while (entries.size > maxEntries) {
+            val it = entries.entries.iterator()
+            if (!it.hasNext()) break
+            val oldest = it.next().value
+            if (oldest === created) break
+            it.remove()
+            oldest.evicted = true
+            if (oldest.refCount == 0) {
+                toClose += oldest.client
+            }
+        }
+        for (c in toClose) runCatching { closeClient(c) }
+        return created
+    }
+
+    fun release(lease: Lease<C>) {
+        val shouldClose = synchronized(this) {
+            lease.refCount = (lease.refCount - 1).coerceAtLeast(0)
+            lease.evicted && lease.refCount == 0
+        }
+        if (shouldClose) {
+            runCatching { closeClient(lease.client) }
+        }
+    }
+
+    @Synchronized
+    fun size(): Int = entries.size
+
+    fun closeAll() {
+        val toClose = synchronized(this) {
+            val ready = mutableListOf<C>()
+            for (lease in entries.values) {
+                lease.evicted = true
+                if (lease.refCount == 0) ready += lease.client
+            }
+            entries.clear()
+            ready
+        }
+        for (c in toClose) runCatching { closeClient(c) }
+    }
+}
+
+internal data class OpenAiSdkClientKey(
+    val baseUrl: String,
+    val apiKey: String,
+    val maxRetries: Int,
+    val timeoutMs: Long,
+    val headers: Map<String, String>,
+)
+
+internal fun acquireOpenAiSdkClient(
+    pool: SdkClientPool<OpenAiSdkClientKey, OpenAIClient>,
+    model: Model,
+    options: SimpleStreamOptions,
+): SdkClientPool.Lease<OpenAIClient> {
     val apiKey = resolveApiKey(model, options)
     val mergedHeaders = mergeRequestHeaders(
         defaults = emptyMap(),
@@ -888,19 +1131,30 @@ private fun buildOpenAiSdkClient(model: Model, options: SimpleStreamOptions): Op
     if (apiKey.isNullOrBlank() && mergedHeaders.keys.none { it.equals("authorization", ignoreCase = true) }) {
         throw IllegalStateException("No API key for provider: ${model.provider}. Run `pi auth login ${model.provider}` or set OPENAI_API_KEY.")
     }
-
-    val builder = OpenAIOkHttpClient.builder()
-        .apiKey(apiKey ?: "placeholder")
-        .maxRetries(options.maxRetries ?: 2)
-        .timeout(Duration.ofMinutes(10))
-
-    if (model.baseUrl.isNotBlank()) {
-        builder.baseUrl(model.baseUrl.trimEnd('/'))
+    val effectiveBaseUrl = model.baseUrl.trimEnd('/')
+    val effectiveKey = apiKey ?: "placeholder"
+    val maxRetries = options.maxRetries ?: 2
+    val timeoutMs = options.timeoutMs?.takeIf { it > 0L } ?: Duration.ofMinutes(10).toMillis()
+    val cacheKey = OpenAiSdkClientKey(
+        baseUrl = effectiveBaseUrl,
+        apiKey = effectiveKey,
+        maxRetries = maxRetries,
+        timeoutMs = timeoutMs,
+        headers = LinkedHashMap(mergedHeaders),
+    )
+    return pool.acquire(cacheKey) {
+        val builder = OpenAIOkHttpClient.builder()
+            .apiKey(effectiveKey)
+            .maxRetries(maxRetries)
+            .timeout(Duration.ofMillis(timeoutMs))
+        if (effectiveBaseUrl.isNotBlank()) {
+            builder.baseUrl(effectiveBaseUrl)
+        }
+        for ((k, v) in mergedHeaders) {
+            builder.putHeader(k, v)
+        }
+        builder.build()
     }
-    for ((k, v) in mergedHeaders) {
-        builder.putHeader(k, v)
-    }
-    return builder.build()
 }
 
 private fun mapReasoningEffort(level: ThinkingLevel): ReasoningEffort? = when (level) {

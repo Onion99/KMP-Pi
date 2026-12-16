@@ -211,22 +211,59 @@ internal fun readCodePoint(str: String, index: Int): Pair<Int, Int> {
     return c1.code to 1
 }
 
+internal fun codePointStep(str: String, index: Int): Int =
+    if (str[index].isHighSurrogate() && index + 1 < str.length && str[index + 1].isLowSurrogate()) 2 else 1
+
+internal fun codePointAt(str: String, index: Int): Int {
+    val c1 = str[index]
+    if (c1.isHighSurrogate() && index + 1 < str.length) {
+        val c2 = str[index + 1]
+        if (c2.isLowSurrogate()) {
+            return 0x10000 + ((c1.code - 0xD800) shl 10) + (c2.code - 0xDC00)
+        }
+    }
+    return c1.code
+}
+
 /**
  * Computes visible terminal column width of [str], ignoring ANSI CSI/OSC/APC escape sequences.
+ * Uses a zero-allocation ASCII fast path for common printable text.
  */
 public fun visibleWidth(str: String): Int {
-    if (str.isEmpty()) return 0
+    val len = str.length
+    if (len == 0) return 0
     var width = 0
     var i = 0
-    while (i < str.length) {
-        val ansiLen = ansiCodeLength(str, i)
-        if (ansiLen > 0) {
-            i += ansiLen
+    while (i < len) {
+        val c = str[i]
+        val code = c.code
+        if (code in 0x20..0x7E) {
+            width++
+            i++
             continue
         }
-        val (cp, step) = readCodePoint(str, i)
-        width += codePointWidth(cp)
-        i += step
+        if (c == '\u001B') {
+            val ansiLen = ansiCodeLength(str, i)
+            i += if (ansiLen > 0) ansiLen else 1
+            continue
+        }
+        if (c == '\t') {
+            width += 3
+            i++
+            continue
+        }
+        if (code < 0x20 || code in 0x7F..0x9F) {
+            i++
+            continue
+        }
+        if (c.isHighSurrogate() && i + 1 < len && str[i + 1].isLowSurrogate()) {
+            val cp = 0x10000 + ((code - 0xD800) shl 10) + (str[i + 1].code - 0xDC00)
+            width += codePointWidth(cp)
+            i += 2
+        } else {
+            width += codePointWidth(code)
+            i++
+        }
     }
     return width
 }
@@ -247,22 +284,58 @@ public class AnsiCodeTracker {
     private var bgColor: String? = null
     private var hyperlinkOpen: String? = null
 
+    public val hasActiveStyles: Boolean
+        get() = bold || dim || italic || underline || blink || inverse || hidden || strikethrough ||
+            fgColor != null || bgColor != null || hyperlinkOpen != null
+
     public fun process(code: String) {
-        if (code.startsWith("\u001B]8;")) {
-            val emptyLink = code == "\u001B]8;;\u0007" || code == "\u001B]8;;\u001B\\"
-            hyperlinkOpen = if (emptyLink) null else code
+        processSlice(code, 0, code.length)
+    }
+
+    internal fun processSlice(str: String, start: Int, end: Int) {
+        val len = end - start
+        if (len < 3 || str[start] != '\u001B') return
+        if (str[start + 1] == ']') {
+            if (len >= 4 && str[start + 2] == '8' && str[start + 3] == ';') {
+                val emptyLink = (len == 6 && str[start + 4] == ';' && str[start + 5] == '\u0007') ||
+                    (len == 7 && str[start + 4] == ';' && str[start + 5] == '\u001B' && str[start + 6] == '\\')
+                hyperlinkOpen = if (emptyLink) null else str.substring(start, end)
+            }
             return
         }
-        if (!code.startsWith("\u001B[") || !code.endsWith("m")) return
-        val body = code.substring(2, code.length - 1)
-        if (body.isEmpty() || body == "0") {
+        if (str[start + 1] != '[' || str[end - 1] != 'm') return
+
+        val bodyStart = start + 2
+        val bodyEnd = end - 1
+        if (bodyStart == bodyEnd || (bodyEnd - bodyStart == 1 && str[bodyStart] == '0')) {
             resetSgr()
             return
         }
-        val parts = body.split(';')
-        var idx = 0
-        while (idx < parts.size) {
-            when (val p = parts[idx].toIntOrNull() ?: 0) {
+
+        var pos = bodyStart
+        fun nextParam(): Int {
+            if (pos >= bodyEnd) return -1
+            var value = 0
+            var hasDigit = false
+            while (pos < bodyEnd) {
+                val ch = str[pos]
+                if (ch == ';') {
+                    pos++
+                    break
+                }
+                if (ch in '0'..'9') {
+                    value = value * 10 + (ch - '0')
+                    hasDigit = true
+                }
+                pos++
+            }
+            return if (hasDigit) value else 0
+        }
+
+        while (pos < bodyEnd) {
+            val p = nextParam()
+            if (p < 0) break
+            when (p) {
                 0 -> resetSgr()
                 1 -> bold = true
                 2 -> dim = true
@@ -284,48 +357,57 @@ public class AnsiCodeTracker {
                 in 40..47, in 100..107 -> bgColor = "\u001B[${p}m"
                 49 -> bgColor = null
                 38 -> {
-                    val mode = parts.getOrNull(idx + 1)?.toIntOrNull()
-                    if (mode == 5 && idx + 2 < parts.size) {
-                        fgColor = "\u001B[38;5;${parts[idx + 2]}m"
-                        idx += 2
-                    } else if (mode == 2 && idx + 4 < parts.size) {
-                        fgColor = "\u001B[38;2;${parts[idx + 2]};${parts[idx + 3]};${parts[idx + 4]}m"
-                        idx += 4
+                    val mode = nextParam()
+                    if (mode == 5) {
+                        val idxColor = nextParam()
+                        if (idxColor >= 0) fgColor = "\u001B[38;5;${idxColor}m"
+                    } else if (mode == 2) {
+                        val r = nextParam()
+                        val g = nextParam()
+                        val b = nextParam()
+                        if (r >= 0 && g >= 0 && b >= 0) fgColor = "\u001B[38;2;$r;$g;${b}m"
                     }
                 }
                 48 -> {
-                    val mode = parts.getOrNull(idx + 1)?.toIntOrNull()
-                    if (mode == 5 && idx + 2 < parts.size) {
-                        bgColor = "\u001B[48;5;${parts[idx + 2]}m"
-                        idx += 2
-                    } else if (mode == 2 && idx + 4 < parts.size) {
-                        bgColor = "\u001B[48;2;${parts[idx + 2]};${parts[idx + 3]};${parts[idx + 4]}m"
-                        idx += 4
+                    val mode = nextParam()
+                    if (mode == 5) {
+                        val idxColor = nextParam()
+                        if (idxColor >= 0) bgColor = "\u001B[48;5;${idxColor}m"
+                    } else if (mode == 2) {
+                        val r = nextParam()
+                        val g = nextParam()
+                        val b = nextParam()
+                        if (r >= 0 && g >= 0 && b >= 0) bgColor = "\u001B[48;2;$r;$g;${b}m"
                     }
                 }
             }
-            idx++
         }
     }
 
-    public fun getActiveCodes(): String = buildString {
-        if (bold) append("\u001B[1m")
-        if (dim) append("\u001B[2m")
-        if (italic) append("\u001B[3m")
-        if (underline) append("\u001B[4m")
-        if (blink) append("\u001B[5m")
-        if (inverse) append("\u001B[7m")
-        if (hidden) append("\u001B[8m")
-        if (strikethrough) append("\u001B[9m")
-        fgColor?.let(::append)
-        bgColor?.let(::append)
-        hyperlinkOpen?.let(::append)
+    public fun getActiveCodes(): String {
+        if (!hasActiveStyles) return ""
+        return buildString {
+            if (bold) append("\u001B[1m")
+            if (dim) append("\u001B[2m")
+            if (italic) append("\u001B[3m")
+            if (underline) append("\u001B[4m")
+            if (blink) append("\u001B[5m")
+            if (inverse) append("\u001B[7m")
+            if (hidden) append("\u001B[8m")
+            if (strikethrough) append("\u001B[9m")
+            fgColor?.let(::append)
+            bgColor?.let(::append)
+            hyperlinkOpen?.let(::append)
+        }
     }
 
-    public fun getLineEndReset(): String = buildString {
-        if (underline) append("\u001B[24m")
-        if (strikethrough) append("\u001B[29m")
-        if (hyperlinkOpen != null) append("\u001B]8;;\u0007")
+    public fun getLineEndReset(): String {
+        if (!underline && !strikethrough && hyperlinkOpen == null) return ""
+        return buildString {
+            if (underline) append("\u001B[24m")
+            if (strikethrough) append("\u001B[29m")
+            if (hyperlinkOpen != null) append("\u001B]8;;\u0007")
+        }
     }
 
     public fun reset() {
@@ -347,71 +429,105 @@ public class AnsiCodeTracker {
     }
 }
 
+private class WrapToken(
+    val text: String,
+    val width: Int,
+    val isBlank: Boolean,
+    val hasAnsi: Boolean,
+)
+
 /**
  * Word-wraps [text] to fit within [width] display columns while preserving active ANSI codes
  * across line breaks and allowing breaks around CJK wide characters.
  */
 public fun wrapTextWithAnsi(text: String, width: Int): List<String> {
     if (width <= 0) return listOf("")
-    val normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if ('\r' !in text && '\n' !in text && '\u001B' !in text && visibleWidth(text) <= width) {
+        return listOf(text)
+    }
+    val normalized = if ('\r' in text) text.replace("\r\n", "\n").replace("\r", "\n") else text
     val tracker = AnsiCodeTracker()
     val result = mutableListOf<String>()
 
-    for (rawLine in normalized.split('\n')) {
-        val activeBefore = tracker.getActiveCodes()
+    var lineStart = 0
+    while (lineStart <= normalized.length) {
+        val nl = normalized.indexOf('\n', lineStart)
+        val rawLine = if (nl < 0) normalized.substring(lineStart) else normalized.substring(lineStart, nl)
         if (rawLine.isEmpty()) {
-            result += activeBefore
-            continue
+            result += tracker.getActiveCodes()
+        } else if (!tracker.hasActiveStyles && '\u001B' !in rawLine && visibleWidth(rawLine) <= width) {
+            result += rawLine
+        } else {
+            result.addAll(wrapSingleLine(rawLine, width, tracker))
         }
-        val wrapped = wrapSingleLine(rawLine, width, tracker)
-        for (line in wrapped) {
-            result += line
-        }
+        if (nl < 0) break
+        lineStart = nl + 1
     }
     return result
 }
 
 private fun wrapSingleLine(line: String, width: Int, tracker: AnsiCodeTracker): List<String> {
-    // Tokenize into words, spaces, and individual CJK wide chars, preserving ANSI sequences inline
-    val tokens = mutableListOf<String>()
+    // Tokenize into words, spaces, and individual CJK wide chars while computing width/blank/ansi flags in one pass
+    val tokens = mutableListOf<WrapToken>()
     val curToken = StringBuilder()
+    var curWidth = 0
+    var curHasNonSpace = false
+    var curHasAnsi = false
     var curIsSpace: Boolean? = null
 
     fun flushToken() {
         if (curToken.isNotEmpty()) {
-            tokens += curToken.toString()
+            tokens += WrapToken(
+                text = curToken.toString(),
+                width = curWidth,
+                isBlank = !curHasNonSpace,
+                hasAnsi = curHasAnsi,
+            )
             curToken.clear()
+            curWidth = 0
+            curHasNonSpace = false
+            curHasAnsi = false
         }
         curIsSpace = null
     }
 
     var i = 0
-    while (i < line.length) {
-        val ansiLen = ansiCodeLength(line, i)
-        if (ansiLen > 0) {
-            curToken.append(line, i, i + ansiLen)
-            i += ansiLen
-            continue
+    val len = line.length
+    while (i < len) {
+        if (line[i] == '\u001B') {
+            val ansiLen = ansiCodeLength(line, i)
+            if (ansiLen > 0) {
+                curToken.append(line, i, i + ansiLen)
+                curHasAnsi = true
+                i += ansiLen
+                continue
+            }
         }
-        val (cp, step) = readCodePoint(line, i)
-        val chStr = line.substring(i, i + step)
+        val step = codePointStep(line, i)
+        val cp = codePointAt(line, i)
+        val cw = codePointWidth(cp)
         val isSpace = cp == ' '.code
-        val isWide = codePointWidth(cp) == 2
+        val isWide = cw == 2
 
         when {
             isWide -> {
                 if (curIsSpace != null) flushToken()
-                curToken.append(chStr)
+                curToken.append(line, i, i + step)
+                curWidth += cw
+                curHasNonSpace = true
                 flushToken()
             }
             isSpace -> {
                 if (curIsSpace == false) flushToken()
-                curToken.append(chStr)
+                curToken.append(' ')
+                curWidth += cw
                 curIsSpace = true
             }
             else -> {
                 if (curIsSpace == true) flushToken()
-                curToken.append(chStr)
+                curToken.append(line, i, i + step)
+                curWidth += cw
+                if (cp != '\t'.code) curHasNonSpace = true
                 curIsSpace = false
             }
         }
@@ -421,72 +537,82 @@ private fun wrapSingleLine(line: String, width: Int, tracker: AnsiCodeTracker): 
 
     val out = mutableListOf<String>()
     val curLine = StringBuilder(tracker.getActiveCodes())
-    var curWidth = 0
+    var lineWidth = 0
 
     fun finishLine() {
         val lineReset = tracker.getLineEndReset()
-        out += curLine.toString() + lineReset
+        if (lineReset.isNotEmpty()) curLine.append(lineReset)
+        out += curLine.toString()
         curLine.clear()
-        curLine.append(tracker.getActiveCodes())
-        curWidth = 0
+        val active = tracker.getActiveCodes()
+        if (active.isNotEmpty()) curLine.append(active)
+        lineWidth = 0
     }
 
     for (token in tokens) {
-        val tokWidth = visibleWidth(token)
+        val tokWidth = token.width
         if (tokWidth > width) {
-            // Hard-break oversized token at codepoint boundaries
-            if (curWidth > 0) finishLine()
+            if (lineWidth > 0) finishLine()
+            val tokText = token.text
             var ti = 0
-            while (ti < token.length) {
-                val ansiLen = ansiCodeLength(token, ti)
-                if (ansiLen > 0) {
-                    val code = token.substring(ti, ti + ansiLen)
-                    tracker.process(code)
-                    curLine.append(code)
-                    ti += ansiLen
-                    continue
+            while (ti < tokText.length) {
+                if (tokText[ti] == '\u001B') {
+                    val ansiLen = ansiCodeLength(tokText, ti)
+                    if (ansiLen > 0) {
+                        tracker.processSlice(tokText, ti, ti + ansiLen)
+                        curLine.append(tokText, ti, ti + ansiLen)
+                        ti += ansiLen
+                        continue
+                    }
                 }
-                val (cp, step) = readCodePoint(token, ti)
-                val cw = codePointWidth(cp)
-                if (curWidth + cw > width && curWidth > 0) {
+                val step = codePointStep(tokText, ti)
+                val cw = codePointWidth(codePointAt(tokText, ti))
+                if (lineWidth + cw > width && lineWidth > 0) {
                     finishLine()
                 }
-                curLine.append(token, ti, ti + step)
-                curWidth += cw
+                curLine.append(tokText, ti, ti + step)
+                lineWidth += cw
                 ti += step
             }
             continue
         }
 
-        if (curWidth + tokWidth > width && curWidth > 0) {
+        if (lineWidth + tokWidth > width && lineWidth > 0) {
             finishLine()
-            // Drop leading spaces on wrapped continuation line
-            if (stripAnsi(token).isBlank()) {
-                updateTracker(token, tracker)
-                curLine.clear()
-                curLine.append(tracker.getActiveCodes())
+            if (token.isBlank) {
+                if (token.hasAnsi) {
+                    updateTracker(token.text, tracker)
+                    curLine.clear()
+                    val active = tracker.getActiveCodes()
+                    if (active.isNotEmpty()) curLine.append(active)
+                }
                 continue
             }
         }
-        updateTracker(token, tracker)
-        curLine.append(token)
-        curWidth += tokWidth
+        if (token.hasAnsi) updateTracker(token.text, tracker)
+        curLine.append(token.text)
+        lineWidth += tokWidth
     }
 
-    out += curLine.toString() + tracker.getLineEndReset()
+    val endReset = tracker.getLineEndReset()
+    if (endReset.isNotEmpty()) curLine.append(endReset)
+    out += curLine.toString()
     return out
 }
 
 private fun updateTracker(str: String, tracker: AnsiCodeTracker) {
     var i = 0
-    while (i < str.length) {
-        val len = ansiCodeLength(str, i)
-        if (len > 0) {
-            tracker.process(str.substring(i, i + len))
-            i += len
-        } else {
-            i++
+    val len = str.length
+    while (i < len) {
+        if (str[i] == '\u001B') {
+            val ansiLen = ansiCodeLength(str, i)
+            if (ansiLen > 0) {
+                tracker.processSlice(str, i, i + ansiLen)
+                i += ansiLen
+                continue
+            }
         }
+        i++
     }
 }
 
@@ -501,36 +627,55 @@ public fun truncateToWidth(
     pad: Boolean = false,
 ): String {
     if (maxWidth <= 0) return ""
-    val total = visibleWidth(text)
-    if (total <= maxWidth) {
-        return if (pad && total < maxWidth) text + " ".repeat(maxWidth - total) else text
-    }
-    val ellipsisWidth = visibleWidth(ellipsis)
+    val len = text.length
+    if (len == 0) return if (pad) " ".repeat(maxWidth) else ""
+
+    val ellipsisWidth = if (ellipsis.isEmpty()) 0 else visibleWidth(ellipsis)
     val budget = (maxWidth - ellipsisWidth).coerceAtLeast(0)
-    val sb = StringBuilder()
-    var width = 0
+
+    var totalWidth = 0
+    var cutIdx = -1
+    var widthAtCut = 0
+    var hasAnsi = false
+    var hasAnsiBeforeCut = false
     var i = 0
-    while (i < text.length) {
-        val ansiLen = ansiCodeLength(text, i)
-        if (ansiLen > 0) {
-            sb.append(text, i, i + ansiLen)
-            i += ansiLen
-            continue
+    while (i < len) {
+        val c = text[i]
+        if (c == '\u001B') {
+            val ansiLen = ansiCodeLength(text, i)
+            if (ansiLen > 0) {
+                hasAnsi = true
+                i += ansiLen
+                continue
+            }
         }
-        val (cp, step) = readCodePoint(text, i)
-        val cw = codePointWidth(cp)
-        if (width + cw > budget) break
-        sb.append(text, i, i + step)
-        width += cw
+        val step = codePointStep(text, i)
+        val cw = if (c.code in 0x20..0x7E) 1 else codePointWidth(codePointAt(text, i))
+        if (cutIdx < 0 && totalWidth + cw > budget) {
+            cutIdx = i
+            widthAtCut = totalWidth
+            hasAnsiBeforeCut = hasAnsi
+        }
+        totalWidth += cw
+        if (totalWidth > maxWidth) {
+            val sb = StringBuilder(cutIdx + ellipsis.length + 16)
+            if (cutIdx > 0) sb.append(text, 0, cutIdx)
+            if (hasAnsiBeforeCut) sb.append(SEGMENT_RESET)
+            val addedEllipsisW = if (ellipsisWidth <= maxWidth) {
+                sb.append(ellipsis)
+                ellipsisWidth
+            } else {
+                0
+            }
+            if (pad) {
+                val padCount = maxWidth - (widthAtCut + addedEllipsisW)
+                if (padCount > 0) sb.append(" ".repeat(padCount))
+            }
+            return sb.toString()
+        }
         i += step
     }
-    val out = buildString {
-        append(sb)
-        if ('\u001B' in sb) append(SEGMENT_RESET)
-        if (ellipsisWidth <= maxWidth) append(ellipsis)
-    }
-    val finalWidth = visibleWidth(out)
-    return if (pad && finalWidth < maxWidth) out + " ".repeat(maxWidth - finalWidth) else out
+    return if (pad && totalWidth < maxWidth) text + " ".repeat(maxWidth - totalWidth) else text
 }
 
 public fun padToWidth(text: String, width: Int): String {
@@ -547,36 +692,38 @@ public fun sliceByColumn(
     length: Int,
     strict: Boolean = false,
 ): String {
-    if (length <= 0) return ""
+    if (length <= 0 || line.isEmpty()) return ""
     val endCol = startCol + length
     val tracker = AnsiCodeTracker()
     val out = StringBuilder()
     var col = 0
     var started = false
     var i = 0
-    while (i < line.length) {
-        val ansiLen = ansiCodeLength(line, i)
-        if (ansiLen > 0) {
-            val code = line.substring(i, i + ansiLen)
-            val isApc = code.startsWith("\u001B_")
-            if (!isApc) tracker.process(code)
-            if (started) out.append(code)
-            i += ansiLen
-            continue
+    val len = line.length
+    while (i < len) {
+        if (line[i] == '\u001B') {
+            val ansiLen = ansiCodeLength(line, i)
+            if (ansiLen > 0) {
+                val isApc = i + 1 < len && line[i + 1] == '_'
+                if (!isApc) tracker.processSlice(line, i, i + ansiLen)
+                if (started) out.append(line, i, i + ansiLen)
+                i += ansiLen
+                continue
+            }
         }
-        val (cp, step) = readCodePoint(line, i)
-        val cw = codePointWidth(cp)
+        val step = codePointStep(line, i)
+        val cw = if (line[i].code in 0x20..0x7E) 1 else codePointWidth(codePointAt(line, i))
         if (col >= endCol) break
         if (col + cw > startCol) {
             if (!started) {
                 started = true
-                out.append(tracker.getActiveCodes())
+                val active = tracker.getActiveCodes()
+                if (active.isNotEmpty()) out.append(active)
             }
             if (strict && col + cw > endCol) {
                 break
             }
             if (col < startCol && cw == 2) {
-                // Wide character straddling left edge: emit single space replacement
                 out.append(' ')
             } else {
                 out.append(line, i, i + step)
@@ -594,7 +741,7 @@ public data class LineSegments(
 )
 
 /**
- * Single-pass slicer for overlay compositing: returns prefix `[0, beforeEnd)` and suffix
+ * True single-pass slicer for overlay compositing: returns prefix `[0, beforeEnd)` and suffix
  * `[afterStart, afterStart + afterLen)` with inherited ANSI formatting.
  */
 public fun extractSegments(
@@ -603,9 +750,73 @@ public fun extractSegments(
     afterStart: Int,
     afterLen: Int,
 ): LineSegments {
-    val before = if (beforeEnd > 0) sliceByColumn(line, 0, beforeEnd, strict = true) else ""
-    val after = if (afterLen > 0) sliceByColumn(line, afterStart, afterLen, strict = true) else ""
-    return LineSegments(before = before, after = after)
+    val wantBefore = beforeEnd > 0
+    val wantAfter = afterLen > 0
+    if ((!wantBefore && !wantAfter) || line.isEmpty()) {
+        return LineSegments(before = "", after = "")
+    }
+    val afterEnd = if (wantAfter) afterStart + afterLen else 0
+    val stopCol = maxOf(if (wantBefore) beforeEnd else 0, afterEnd)
+
+    val tracker = AnsiCodeTracker()
+    val beforeSb = if (wantBefore) StringBuilder(beforeEnd + 16) else null
+    val afterSb = if (wantAfter) StringBuilder(afterLen + 16) else null
+    var col = 0
+    var beforeStarted = false
+    var afterStarted = false
+    var i = 0
+    val len = line.length
+
+    while (i < len) {
+        if (line[i] == '\u001B') {
+            val ansiLen = ansiCodeLength(line, i)
+            if (ansiLen > 0) {
+                val isApc = i + 1 < len && line[i + 1] == '_'
+                if (!isApc) tracker.processSlice(line, i, i + ansiLen)
+                if (beforeSb != null && beforeStarted && col < beforeEnd) {
+                    beforeSb.append(line, i, i + ansiLen)
+                }
+                if (afterSb != null && afterStarted && col < afterEnd) {
+                    afterSb.append(line, i, i + ansiLen)
+                }
+                i += ansiLen
+                continue
+            }
+        }
+        if (col >= stopCol) break
+        val step = codePointStep(line, i)
+        val cw = if (line[i].code in 0x20..0x7E) 1 else codePointWidth(codePointAt(line, i))
+
+        if (beforeSb != null && col < beforeEnd && col + cw <= beforeEnd) {
+            if (!beforeStarted) {
+                beforeStarted = true
+                val active = tracker.getActiveCodes()
+                if (active.isNotEmpty()) beforeSb.append(active)
+            }
+            beforeSb.append(line, i, i + step)
+        }
+        if (afterSb != null && col < afterEnd && col + cw > afterStart) {
+            if (!afterStarted) {
+                afterStarted = true
+                val active = tracker.getActiveCodes()
+                if (active.isNotEmpty()) afterSb.append(active)
+            }
+            if (col + cw <= afterEnd) {
+                if (col < afterStart && cw == 2) {
+                    afterSb.append(' ')
+                } else {
+                    afterSb.append(line, i, i + step)
+                }
+            }
+        }
+        col += cw
+        i += step
+    }
+
+    return LineSegments(
+        before = beforeSb?.toString().orEmpty(),
+        after = afterSb?.toString().orEmpty(),
+    )
 }
 
 /**
@@ -619,14 +830,14 @@ public fun compositeTuiLine(
     totalWidth: Int,
 ): String {
     val clampedCol = col.coerceIn(0, totalWidth)
-    val clippedOverlay = truncateToWidth(overlayLine, (totalWidth - clampedCol).coerceAtLeast(0), ellipsis = "", pad = true)
-        .let { sliceByColumn(it, 0, overlayWidth.coerceAtMost(totalWidth - clampedCol), strict = true) }
-    val actualOverlayW = visibleWidth(clippedOverlay)
-    val afterStart = clampedCol + actualOverlayW
+    val availW = (totalWidth - clampedCol).coerceAtLeast(0)
+    val targetOverlayW = overlayWidth.coerceIn(0, availW)
+    val clippedOverlay = truncateToWidth(overlayLine, targetOverlayW, ellipsis = "", pad = true)
+    val afterStart = clampedCol + targetOverlayW
     val afterLen = (totalWidth - afterStart).coerceAtLeast(0)
     val segs = extractSegments(baseLine, beforeEnd = clampedCol, afterStart = afterStart, afterLen = afterLen)
     val paddedBefore = padToWidth(segs.before, clampedCol)
-    return buildString {
+    return buildString(paddedBefore.length + clippedOverlay.length + segs.after.length + 24) {
         append(paddedBefore)
         append(SEGMENT_RESET)
         append(clippedOverlay)
@@ -641,8 +852,17 @@ public fun renderFakeCursor(text: String): String = "$FAKE_CURSOR_START$text$FAK
  * Resolves [FAKE_CURSOR_START]..[FAKE_CURSOR_END] markers to reverse video (or strips the focused
  * fake cursor immediately following [CURSOR_MARKER] when [showHardwareCursor] is enabled).
  */
-public fun resolveFakeCursors(lines: List<String>, showHardwareCursor: Boolean): List<String> =
-    lines.map { line ->
+public fun resolveFakeCursors(lines: List<String>, showHardwareCursor: Boolean): List<String> {
+    var hasAny = false
+    for (line in lines) {
+        if (FAKE_CURSOR_START in line) {
+            hasAny = true
+            break
+        }
+    }
+    if (!hasAny) return lines
+
+    return lines.map { line ->
         if (FAKE_CURSOR_START !in line) return@map line
         val sb = StringBuilder(line.length)
         var i = 0
@@ -650,16 +870,16 @@ public fun resolveFakeCursors(lines: List<String>, showHardwareCursor: Boolean):
             if (line.startsWith(FAKE_CURSOR_START, i)) {
                 val endIdx = line.indexOf(FAKE_CURSOR_END, i + FAKE_CURSOR_START.length)
                 if (endIdx < 0) {
-                    sb.append(line.substring(i + FAKE_CURSOR_START.length))
+                    sb.append(line, i + FAKE_CURSOR_START.length, line.length)
                     break
                 }
-                val inner = line.substring(i + FAKE_CURSOR_START.length, endIdx)
+                val innerStart = i + FAKE_CURSOR_START.length
                 val immediatelyAfterCursorMarker =
                     i >= CURSOR_MARKER.length && line.startsWith(CURSOR_MARKER, i - CURSOR_MARKER.length)
                 if (showHardwareCursor && immediatelyAfterCursorMarker) {
-                    sb.append(inner)
+                    sb.append(line, innerStart, endIdx)
                 } else {
-                    sb.append("\u001B[7m").append(inner).append("\u001B[27m")
+                    sb.append("\u001B[7m").append(line, innerStart, endIdx).append("\u001B[27m")
                 }
                 i = endIdx + FAKE_CURSOR_END.length
             } else {
@@ -669,3 +889,4 @@ public fun resolveFakeCursors(lines: List<String>, showHardwareCursor: Boolean):
         }
         sb.toString()
     }
+}

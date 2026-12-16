@@ -5,24 +5,30 @@ import dev.pi.ai.model.Context
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelCompat
+import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.SimpleStreamOptions
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.stream.AssistantMessageEvent
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.toByteArray
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ProvidersMockTest {
@@ -210,6 +216,91 @@ class ProvidersMockTest {
         assertEquals("Hi there", msg.textContent())
         assertEquals("call_42", msg.toolCalls().single().id)
         assertEquals("foo", msg.toolCalls().single().arguments["pattern"]?.jsonPrimitive?.content)
+        client.close()
+    }
+
+    @Test
+    fun anthropicLargeStreamedToolCallAndTextCompletesAccurately() = runTest {
+        val payloadBuilder = StringBuilder()
+        payloadBuilder.append("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_big\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n")
+        payloadBuilder.append("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_big\",\"name\":\"write\",\"input\":{}}}\n\n")
+        val contentValue = "line of kotlin code ".repeat(1500) // ~30 KB
+        val rawJson = """{"path":"Big.kt","content":"$contentValue"}"""
+        val chunkSize = 16
+        var pos = 0
+        while (pos < rawJson.length) {
+            val end = (pos + chunkSize).coerceAtMost(rawJson.length)
+            val piece = rawJson.substring(pos, end).replace("\\", "\\\\").replace("\"", "\\\"")
+            payloadBuilder.append("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"$piece\"}}\n\n")
+            pos = end
+        }
+        payloadBuilder.append("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+        payloadBuilder.append("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":500}}\n\n")
+        payloadBuilder.append("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+
+        val client = HttpClient(MockEngine {
+            respond(
+                content = payloadBuilder.toString(),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("claude-sonnet-4-5", "Claude", KnownApi.ANTHROPIC_MESSAGES, KnownProvider.ANTHROPIC, "https://mock.local")
+        val msg = registry.complete(
+            model,
+            Context(messages = listOf(UserMessage("Write file"))),
+            SimpleStreamOptions(apiKey = "ant-key"),
+        )
+        val tc = assertIs<ToolCall>(msg.content.single())
+        assertEquals("Big.kt", tc.arguments["path"]?.jsonPrimitive?.content)
+        assertEquals(contentValue, tc.arguments["content"]?.jsonPrimitive?.content)
+        client.close()
+    }
+
+    @Test
+    fun openAiCompletionsHonorsCustomCompatReasoningField() = runTest {
+        var capturedRequest = ""
+        val sseBody = listOf(
+            """data: {"id":"chatcmpl-custom","model":"custom-reasoner","choices":[{"index":0,"delta":{"thought_delta":"Custom thought. "},"finish_reason":null}]}""",
+            """data: {"id":"chatcmpl-custom","model":"custom-reasoner","choices":[{"index":0,"delta":{"content":"Answer."},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        val client = HttpClient(MockEngine { req ->
+            capturedRequest = req.body.toByteArray().decodeToString()
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model(
+            id = "custom-reasoner",
+            name = "Custom Reasoner",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = KnownProvider.DEEPSEEK,
+            baseUrl = "https://mock.local/v1",
+            reasoning = true,
+            compat = ModelCompat(
+                supportsStreamUsage = false,
+                supportsReasoningEffort = true,
+                reasoningField = "thought_delta",
+            ),
+        )
+        val msg = registry.complete(
+            model = model,
+            context = Context(messages = listOf(UserMessage("Reason"))),
+            options = SimpleStreamOptions(apiKey = "sk-custom", reasoning = ThinkingLevel.HIGH),
+        )
+
+        assertEquals("Custom thought. ", msg.thinkingContent())
+        assertEquals("Answer.", msg.textContent())
+        val reqJson = PiAiJson.parseToJsonElement(capturedRequest).jsonObject
+        assertEquals("high", reqJson["reasoning_effort"]?.jsonPrimitive?.content)
+        assertNull(reqJson["thought_delta"])
+        assertNull(reqJson["stream_options"])
         client.close()
     }
 }

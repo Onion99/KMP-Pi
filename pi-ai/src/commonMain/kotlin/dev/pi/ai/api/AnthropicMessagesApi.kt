@@ -22,12 +22,12 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.StreamingTextAccumulator
+import dev.pi.ai.util.StreamingToolJsonAccumulator
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
-import dev.pi.ai.util.parseStreamingJson
-import dev.pi.ai.util.parseToolCallArguments
 import dev.pi.ai.util.sanitizeSurrogates
 import dev.pi.ai.util.withoutInitialSystemMessage
 import io.ktor.client.HttpClient
@@ -82,9 +82,12 @@ public class AnthropicMessagesApi(
         var output = initial
         var started = false
 
-        // Anthropic SSE indices -> local blocks index & accumulator
+        // Anthropic SSE indices -> local blocks index & O(N) accumulators
         val blockIndexMap = LinkedHashMap<Int, Int>()
-        val toolJsonBuffers = LinkedHashMap<Int, StringBuilder>()
+        val textAccumulators = LinkedHashMap<Int, StreamingTextAccumulator>()
+        val signatureBuffers = LinkedHashMap<Int, StringBuilder>()
+        val toolJsonBuffers = LinkedHashMap<Int, StreamingToolJsonAccumulator>()
+        val finalizedTools = HashSet<Int>()
 
         var usageInput = 0L
         var usageOutput = 0L
@@ -144,6 +147,7 @@ public class AnthropicMessagesApi(
                             blocks.add(TextContent(initialText))
                             val localIdx = blocks.lastIndex
                             blockIndexMap[anthropicIdx] = localIdx
+                            textAccumulators[anthropicIdx] = StreamingTextAccumulator(initialText)
                             output = output.copy(content = blocks.toList())
                             stream.push(AssistantMessageEvent.TextStart(localIdx, output))
                         }
@@ -152,6 +156,7 @@ public class AnthropicMessagesApi(
                             blocks.add(ThinkingContent(initialThinking))
                             val localIdx = blocks.lastIndex
                             blockIndexMap[anthropicIdx] = localIdx
+                            textAccumulators[anthropicIdx] = StreamingTextAccumulator(initialThinking)
                             output = output.copy(content = blocks.toList())
                             stream.push(AssistantMessageEvent.ThinkingStart(localIdx, output))
                         }
@@ -170,7 +175,7 @@ public class AnthropicMessagesApi(
                             blocks.add(ToolCall(id = id, name = name, arguments = initialInput))
                             val localIdx = blocks.lastIndex
                             blockIndexMap[anthropicIdx] = localIdx
-                            toolJsonBuffers[anthropicIdx] = StringBuilder()
+                            toolJsonBuffers[anthropicIdx] = StreamingToolJsonAccumulator()
                             output = output.copy(content = blocks.toList())
                             stream.push(AssistantMessageEvent.ToolCallStart(localIdx, output))
                         }
@@ -184,30 +189,42 @@ public class AnthropicMessagesApi(
                         "text_delta" -> {
                             val txt = delta["text"]?.jsonPrimitive?.contentOrNull ?: ""
                             val prev = blocks[localIdx] as? TextContent ?: return@executeSsePost
-                            blocks[localIdx] = prev.copy(text = prev.text + txt)
-                            output = output.copy(content = blocks.toList())
+                            val acc = textAccumulators.getOrPut(anthropicIdx) { StreamingTextAccumulator(prev.text) }
+                            acc.append(txt)
+                            val (snap, changed) = acc.previewSnapshot()
+                            if (changed) {
+                                blocks[localIdx] = prev.copy(text = snap)
+                                output = output.copy(content = blocks.toList())
+                            }
                             stream.push(AssistantMessageEvent.TextDelta(localIdx, txt, output))
                         }
                         "thinking_delta" -> {
                             val th = delta["thinking"]?.jsonPrimitive?.contentOrNull ?: ""
                             val prev = blocks[localIdx] as? ThinkingContent ?: return@executeSsePost
-                            blocks[localIdx] = prev.copy(thinking = prev.thinking + th)
-                            output = output.copy(content = blocks.toList())
+                            val acc = textAccumulators.getOrPut(anthropicIdx) { StreamingTextAccumulator(prev.thinking) }
+                            acc.append(th)
+                            val (snap, changed) = acc.previewSnapshot()
+                            if (changed) {
+                                blocks[localIdx] = prev.copy(thinking = snap)
+                                output = output.copy(content = blocks.toList())
+                            }
                             stream.push(AssistantMessageEvent.ThinkingDelta(localIdx, th, output))
                         }
                         "signature_delta" -> {
                             val sig = delta["signature"]?.jsonPrimitive?.contentOrNull ?: ""
-                            val prev = blocks[localIdx] as? ThinkingContent ?: return@executeSsePost
-                            blocks[localIdx] = prev.copy(thinkingSignature = (prev.thinkingSignature ?: "") + sig)
-                            output = output.copy(content = blocks.toList())
+                            if (sig.isNotEmpty() && blocks[localIdx] is ThinkingContent) {
+                                signatureBuffers.getOrPut(anthropicIdx) { StringBuilder() }.append(sig)
+                            }
                         }
                         "input_json_delta" -> {
                             val partial = delta["partial_json"]?.jsonPrimitive?.contentOrNull ?: ""
-                            val buf = toolJsonBuffers.getOrPut(anthropicIdx) { StringBuilder() }
-                            buf.append(partial)
+                            val acc = toolJsonBuffers.getOrPut(anthropicIdx) { StreamingToolJsonAccumulator() }
                             val prev = blocks[localIdx] as? ToolCall ?: return@executeSsePost
-                            blocks[localIdx] = prev.copy(arguments = parseStreamingJson(buf.toString()))
-                            output = output.copy(content = blocks.toList())
+                            val previewArgs = acc.append(partial)
+                            if (previewArgs !== prev.arguments) {
+                                blocks[localIdx] = prev.copy(arguments = previewArgs)
+                                output = output.copy(content = blocks.toList())
+                            }
                             stream.push(AssistantMessageEvent.ToolCallDelta(localIdx, partial, output))
                         }
                     }
@@ -217,21 +234,27 @@ public class AnthropicMessagesApi(
                     val localIdx = blockIndexMap[anthropicIdx] ?: return@executeSsePost
                     when (val b = blocks[localIdx]) {
                         is TextContent -> {
+                            val full = textAccumulators[anthropicIdx]?.fullText() ?: b.text
+                            blocks[localIdx] = b.copy(text = full)
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.TextEnd(localIdx, b.text, output))
+                            stream.push(AssistantMessageEvent.TextEnd(localIdx, full, output))
                         }
                         is ThinkingContent -> {
+                            val full = textAccumulators[anthropicIdx]?.fullText() ?: b.thinking
+                            val sig = signatureBuffers[anthropicIdx]?.toString() ?: b.thinkingSignature
+                            blocks[localIdx] = b.copy(thinking = full, thinkingSignature = sig)
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.ThinkingEnd(localIdx, b.thinking, output))
+                            stream.push(AssistantMessageEvent.ThinkingEnd(localIdx, full, output))
                         }
                         is ToolCall -> {
-                            val buf = toolJsonBuffers[anthropicIdx]?.toString()
-                            val finalized = if (!buf.isNullOrEmpty()) {
-                                val parsed = parseToolCallArguments(buf)
+                            val acc = toolJsonBuffers[anthropicIdx]
+                            val finalized = if (acc != null && acc.isNotEmpty) {
+                                val parsed = acc.finalize()
                                 b.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
                             } else {
                                 b
                             }
+                            finalizedTools.add(anthropicIdx)
                             blocks[localIdx] = finalized
                             output = output.copy(content = blocks.toList())
                             stream.push(AssistantMessageEvent.ToolCallEnd(localIdx, finalized, output))
@@ -258,6 +281,28 @@ public class AnthropicMessagesApi(
                     val errMsg = errObj?.get("message")?.jsonPrimitive?.contentOrNull ?: data
                     throw IllegalStateException("Anthropic stream error ($errType): $errMsg")
                 }
+            }
+        }
+
+        // Ensure any unstopped blocks (e.g. stream EOF) materialize complete buffered content
+        for ((anthropicIdx, localIdx) in blockIndexMap) {
+            when (val b = blocks[localIdx]) {
+                is TextContent -> textAccumulators[anthropicIdx]?.let {
+                    blocks[localIdx] = b.copy(text = it.fullText())
+                }
+                is ThinkingContent -> {
+                    val full = textAccumulators[anthropicIdx]?.fullText() ?: b.thinking
+                    val sig = signatureBuffers[anthropicIdx]?.toString() ?: b.thinkingSignature
+                    blocks[localIdx] = b.copy(thinking = full, thinkingSignature = sig)
+                }
+                is ToolCall -> if (anthropicIdx !in finalizedTools) {
+                    val acc = toolJsonBuffers[anthropicIdx]
+                    if (acc != null && acc.isNotEmpty) {
+                        val parsed = acc.finalize()
+                        blocks[localIdx] = b.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
+                    }
+                }
+                else -> Unit
             }
         }
 

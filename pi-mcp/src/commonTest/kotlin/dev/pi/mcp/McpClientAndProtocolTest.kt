@@ -24,6 +24,7 @@ import dev.pi.mcp.protocol.JsonRpcNotification
 import dev.pi.mcp.protocol.JsonRpcRequest
 import dev.pi.mcp.protocol.JsonRpcSuccessResponse
 import dev.pi.mcp.protocol.LATEST_PROTOCOL_VERSION
+import dev.pi.mcp.protocol.McpConnectionClosedError
 import dev.pi.mcp.protocol.McpContentBlock
 import dev.pi.mcp.protocol.McpError
 import dev.pi.mcp.protocol.McpResourceContents
@@ -42,7 +43,9 @@ import dev.pi.mcp.protocol.toolParamHeaders
 import dev.pi.mcp.protocol.ToolHeaderBindingsResult
 import dev.pi.mcp.transport.JsonRpcLineReader
 import dev.pi.mcp.transport.createInMemoryTransportPair
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
@@ -522,5 +525,61 @@ class McpClientAndProtocolTest {
         assertTrue(limitedText.contains("chars truncated"))
         assertTrue(limitedText.contains("/tmp/out.txt"))
         assertEquals(huge, savedFull)
+    }
+
+    @Test
+    fun closeImmediatelyFailsPendingRequestsWithoutDeadlock() = runTest {
+        val (clientTransport, serverTransport) = createInMemoryTransportPair(this)
+        val slowReceived = CompletableDeferred<Unit>()
+        serverTransport.onMessage { msg ->
+            if (msg is JsonRpcRequest) {
+                launch {
+                    when (msg.method) {
+                        "initialize" -> serverTransport.send(
+                            JsonRpcSuccessResponse(
+                                id = msg.id,
+                                result = buildJsonObject {
+                                    put("protocolVersion", LATEST_PROTOCOL_VERSION)
+                                    put("capabilities", buildJsonObject { put("tools", buildJsonObject {}) })
+                                    put("serverInfo", buildJsonObject { put("name", "hang"); put("version", "1") })
+                                },
+                            ),
+                        )
+                        "tools/call" -> slowReceived.complete(Unit) // never replies
+                    }
+                }
+            }
+        }
+        serverTransport.start()
+
+        val client = McpClient(McpClientOptions(scope = this, requestTimeoutMs = 60_000L))
+        client.connect(clientTransport)
+
+        val pendingCall = async {
+            assertFailsWith<McpConnectionClosedError> {
+                client.callTool("never_replies", JsonObject(emptyMap()))
+            }
+        }
+        slowReceived.await()
+        client.close()
+        pendingCall.await()
+        assertEquals(McpClientState.CLOSED, client.state)
+    }
+
+    @Test
+    fun limitMcpContentSmallMaxBytesAndStderrTailRingAccuracy() = runTest {
+        val text = "0123456789abcdefghijklmnopqrstuvwxyz"
+        val limited = limitMcpContent(listOf(TextContent(text)), maxBytes = 20)
+        val out = (limited.single() as TextContent).text
+        assertTrue(out.contains("0123456789\n…16 chars truncated…\nqrstuvwxyz"), "Unexpected small-budget output: $out")
+
+        val reader = JsonRpcLineReader(maxStderrBytes = 32, onMessage = {}, onError = {})
+        val expected = StringBuilder()
+        for (i in 0 until 200) {
+            val piece = "chunk-$i|"
+            reader.feedStderr(piece)
+            expected.append(piece)
+        }
+        assertEquals(expected.toString().takeLast(32), reader.getStderrTail())
     }
 }

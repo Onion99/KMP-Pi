@@ -24,11 +24,11 @@ import dev.pi.ai.model.calculateCost
 import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.StreamingTextAccumulator
+import dev.pi.ai.util.StreamingToolJsonAccumulator
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentTools
 import dev.pi.ai.util.getSystemMessageText
-import dev.pi.ai.util.parseStreamingJson
-import dev.pi.ai.util.parseToolCallArguments
 import dev.pi.ai.util.renderSystemMessageUpdate
 import dev.pi.ai.util.resolveTranscript
 import dev.pi.ai.util.sanitizeSurrogates
@@ -87,12 +87,13 @@ public class OpenAiCompletionsApi(
         var started = false
         var activeBlockType: String? = null // "text" | "thinking"
         var activeBlockIndex = -1
+        var activeTextAcc: StreamingTextAccumulator? = null
 
         data class ToolCallAcc(
             val contentIndex: Int,
             var id: String,
             var name: String,
-            val argsJson: StringBuilder = StringBuilder(),
+            val argsAcc: StreamingToolJsonAccumulator = StreamingToolJsonAccumulator(),
         )
         val toolAccs = LinkedHashMap<Int, ToolCallAcc>()
 
@@ -105,16 +106,21 @@ public class OpenAiCompletionsApi(
 
         fun closeActiveTextOrThinking() {
             if (activeBlockType == "text" && activeBlockIndex in blocks.indices) {
-                val txt = (blocks[activeBlockIndex] as TextContent).text
+                val prev = blocks[activeBlockIndex] as TextContent
+                val txt = activeTextAcc?.fullText() ?: prev.text
+                blocks[activeBlockIndex] = prev.copy(text = txt)
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
             } else if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
-                val th = (blocks[activeBlockIndex] as ThinkingContent).thinking
+                val prev = blocks[activeBlockIndex] as ThinkingContent
+                val th = activeTextAcc?.fullText() ?: prev.thinking
+                blocks[activeBlockIndex] = prev.copy(thinking = th)
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
             }
             activeBlockType = null
             activeBlockIndex = -1
+            activeTextAcc = null
         }
 
         executeSsePost(httpClient, url, payload, headers, model, options) { sse ->
@@ -162,20 +168,26 @@ public class OpenAiCompletionsApi(
             val delta = choice["delta"] as? JsonObject
 
             if (delta != null) {
-                // Reasoning delta (DeepSeek / OpenRouter / vLLM)
-                val reasoningDelta = extractReasoningDelta(delta)
+                // Reasoning delta (DeepSeek / OpenRouter / vLLM / custom compat reasoningField)
+                val reasoningDelta = extractReasoningDelta(delta, model)
                 if (!reasoningDelta.isNullOrEmpty()) {
                     if (activeBlockType != "thinking") {
                         closeActiveTextOrThinking()
                         blocks.add(ThinkingContent(""))
                         activeBlockIndex = blocks.lastIndex
                         activeBlockType = "thinking"
+                        activeTextAcc = StreamingTextAccumulator()
                         output = output.copy(content = blocks.toList())
                         stream.push(AssistantMessageEvent.ThinkingStart(activeBlockIndex, output))
                     }
-                    val prev = blocks[activeBlockIndex] as ThinkingContent
-                    blocks[activeBlockIndex] = prev.copy(thinking = prev.thinking + reasoningDelta)
-                    output = output.copy(content = blocks.toList())
+                    val acc = activeTextAcc!!
+                    acc.append(reasoningDelta)
+                    val (snap, changed) = acc.previewSnapshot()
+                    if (changed) {
+                        val prev = blocks[activeBlockIndex] as ThinkingContent
+                        blocks[activeBlockIndex] = prev.copy(thinking = snap)
+                        output = output.copy(content = blocks.toList())
+                    }
                     stream.push(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, reasoningDelta, output))
                 }
 
@@ -187,12 +199,18 @@ public class OpenAiCompletionsApi(
                         blocks.add(TextContent(""))
                         activeBlockIndex = blocks.lastIndex
                         activeBlockType = "text"
+                        activeTextAcc = StreamingTextAccumulator()
                         output = output.copy(content = blocks.toList())
                         stream.push(AssistantMessageEvent.TextStart(activeBlockIndex, output))
                     }
-                    val prev = blocks[activeBlockIndex] as TextContent
-                    blocks[activeBlockIndex] = prev.copy(text = prev.text + textDelta)
-                    output = output.copy(content = blocks.toList())
+                    val acc = activeTextAcc!!
+                    acc.append(textDelta)
+                    val (snap, changed) = acc.previewSnapshot()
+                    if (changed) {
+                        val prev = blocks[activeBlockIndex] as TextContent
+                        blocks[activeBlockIndex] = prev.copy(text = snap)
+                        output = output.copy(content = blocks.toList())
+                    }
                     stream.push(AssistantMessageEvent.TextDelta(activeBlockIndex, textDelta, output))
                 }
 
@@ -223,14 +241,16 @@ public class OpenAiCompletionsApi(
                         if (!tcId.isNullOrEmpty()) acc.id = tcId
                         if (!fnName.isNullOrEmpty()) acc.name = fnName
                         if (!fnArgsDelta.isNullOrEmpty()) {
-                            acc.argsJson.append(fnArgsDelta)
-                            val partialArgs = parseStreamingJson(acc.argsJson.toString())
-                            blocks[acc.contentIndex] = ToolCall(
-                                id = acc.id,
-                                name = acc.name,
-                                arguments = partialArgs,
-                            )
-                            output = output.copy(content = blocks.toList())
+                            val prev = blocks[acc.contentIndex] as ToolCall
+                            val partialArgs = acc.argsAcc.append(fnArgsDelta)
+                            if (partialArgs !== prev.arguments || prev.id != acc.id || prev.name != acc.name) {
+                                blocks[acc.contentIndex] = ToolCall(
+                                    id = acc.id,
+                                    name = acc.name,
+                                    arguments = partialArgs,
+                                )
+                                output = output.copy(content = blocks.toList())
+                            }
                             stream.push(AssistantMessageEvent.ToolCallDelta(acc.contentIndex, fnArgsDelta, output))
                         }
                     }
@@ -250,7 +270,7 @@ public class OpenAiCompletionsApi(
 
         // Finalize all streamed tool calls with strict argument parsing
         for (acc in toolAccs.values) {
-            val parsed = parseToolCallArguments(acc.argsJson.toString())
+            val parsed = acc.argsAcc.finalize()
             val finalCall = ToolCall(
                 id = acc.id,
                 name = acc.name,
@@ -436,9 +456,13 @@ public class OpenAiCompletionsApi(
         return out
     }
 
-    private fun extractReasoningDelta(delta: JsonObject): String? {
-        val candidates = listOf("reasoning_content", "reasoning", "reasoning_text")
-        for (key in candidates) {
+    private fun extractReasoningDelta(delta: JsonObject, model: Model): String? {
+        val customField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
+        if (customField != null) {
+            val customVal = delta[customField]?.jsonPrimitive?.contentOrNull
+            if (!customVal.isNullOrEmpty()) return customVal
+        }
+        for (key in DEFAULT_REASONING_KEYS) {
             val v = delta[key]?.jsonPrimitive?.contentOrNull
             if (!v.isNullOrEmpty()) return v
         }
@@ -451,5 +475,9 @@ public class OpenAiCompletionsApi(
         "tool_calls", "function_call" -> StopReason.TOOL_USE
         "content_filter" -> StopReason.ERROR
         else -> StopReason.STOP
+    }
+
+    private companion object {
+        val DEFAULT_REASONING_KEYS = listOf("reasoning_content", "reasoning", "reasoning_text")
     }
 }

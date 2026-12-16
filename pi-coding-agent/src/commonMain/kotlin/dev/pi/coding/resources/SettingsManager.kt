@@ -9,6 +9,8 @@ import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.userHomeDir
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 
 @Serializable
 public data class RetrySettings(
@@ -35,6 +37,7 @@ public data class PiSettings(
  */
 public class SettingsManager private constructor(
     private var settings: PiSettings,
+    private var globalSettings: PiSettings,
     private val globalPath: String?,
     private val fs: FileSystem,
 ) {
@@ -49,28 +52,32 @@ public class SettingsManager private constructor(
 
     public fun setCompactionEnabled(enabled: Boolean) {
         settings = settings.copy(compaction = settings.compaction.copy(enabled = enabled))
+        globalSettings = globalSettings.copy(compaction = globalSettings.compaction.copy(enabled = enabled))
     }
 
     public fun setRetryEnabled(enabled: Boolean) {
         settings = settings.copy(retry = settings.retry.copy(enabled = enabled))
+        globalSettings = globalSettings.copy(retry = globalSettings.retry.copy(enabled = enabled))
     }
 
     public fun setSteeringMode(mode: QueueMode) {
         settings = settings.copy(steeringMode = mode)
+        globalSettings = globalSettings.copy(steeringMode = mode)
     }
 
     public fun setFollowUpMode(mode: QueueMode) {
         settings = settings.copy(followUpMode = mode)
+        globalSettings = globalSettings.copy(followUpMode = mode)
     }
 
     public fun saveGlobal() {
         val path = globalPath ?: return
-        fs.writeText(path, PiAiJson.encodeToString(settings))
+        fs.writeText(path, PiAiJson.encodeToString(globalSettings))
     }
 
     public companion object {
         public fun inMemory(initial: PiSettings = PiSettings(), fs: FileSystem = defaultFileSystem()): SettingsManager =
-            SettingsManager(initial, null, fs)
+            SettingsManager(initial, initial, null, fs)
 
         public fun load(
             cwd: String,
@@ -80,37 +87,41 @@ public class SettingsManager private constructor(
             val resolvedAgentDir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
             val globalFile = fs.resolve(resolvedAgentDir, "settings.json")
             val projectFile = fs.resolve(cwd, ".pi/settings.json")
-            val global = readSettingsFile(globalFile, fs)
-            val project = readSettingsFile(projectFile, fs)
-            val merged = mergeSettings(global, project)
-            return SettingsManager(merged, globalFile, fs)
+            val globalJson = readSettingsJson(globalFile, fs)
+            val projectJson = readSettingsJson(projectFile, fs)
+            val globalParsed = globalJson?.let(::decodeSettings) ?: PiSettings()
+            val mergedJson = when {
+                globalJson != null && projectJson != null -> deepMergeJson(globalJson, projectJson)
+                projectJson != null -> projectJson
+                globalJson != null -> globalJson
+                else -> null
+            }
+            val mergedParsed = mergedJson?.let(::decodeSettings) ?: globalParsed
+            return SettingsManager(mergedParsed, globalParsed, globalFile, fs)
         }
 
-        private fun readSettingsFile(path: String, fs: FileSystem): PiSettings? {
+        private fun readSettingsJson(path: String, fs: FileSystem): JsonObject? {
             if (!fs.exists(path) || !fs.isFile(path)) return null
             return runCatching {
-                PiAiJson.decodeFromString(PiSettings.serializer(), fs.readText(path))
+                PiAiJson.parseToJsonElement(fs.readText(path)) as? JsonObject
             }.getOrNull()
         }
 
-        private fun mergeSettings(base: PiSettings?, override: PiSettings?): PiSettings {
-            if (base == null && override == null) return PiSettings()
-            if (base == null) return override!!
-            if (override == null) return base
-            return PiSettings(
-                defaultProvider = override.defaultProvider ?: base.defaultProvider,
-                defaultModel = override.defaultModel ?: base.defaultModel,
-                defaultThinkingLevel = if (override.defaultThinkingLevel != ThinkingLevel.OFF) {
-                    override.defaultThinkingLevel
+        private fun decodeSettings(obj: JsonObject): PiSettings? =
+            runCatching { PiAiJson.decodeFromJsonElement(PiSettings.serializer(), obj) }.getOrNull()
+
+        private fun deepMergeJson(base: JsonObject, override: JsonObject): JsonObject {
+            val merged = LinkedHashMap<String, JsonElement>(base.size + override.size)
+            for ((k, v) in base) merged[k] = v
+            for ((k, v) in override) {
+                val existing = merged[k]
+                merged[k] = if (existing is JsonObject && v is JsonObject) {
+                    deepMergeJson(existing, v)
                 } else {
-                    base.defaultThinkingLevel
-                },
-                steeringMode = override.steeringMode,
-                followUpMode = override.followUpMode,
-                compaction = override.compaction,
-                retry = override.retry,
-                enabledTools = override.enabledTools ?: base.enabledTools,
-            )
+                    v
+                }
+            }
+            return JsonObject(merged)
         }
     }
 }

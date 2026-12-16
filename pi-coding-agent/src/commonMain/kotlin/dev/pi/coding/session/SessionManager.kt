@@ -274,24 +274,48 @@ public class SessionManager private constructor(
         return result.toList()
     }
 
-    /** Build a tree view of all entries in this session. */
+    /** Build a tree view of all entries in this session (iterative + cycle-safe). */
     public fun getTree(): List<SessionTreeNode> {
         val childrenMap = LinkedHashMap<String?, MutableList<SessionEntry>>()
         for (entry in entries) {
             childrenMap.getOrPut(entry.parentId) { mutableListOf() }.add(entry)
         }
-        fun buildNode(entry: SessionEntry): SessionTreeNode {
-            val lbl = labelsById[entry.id]
-            val kids = childrenMap[entry.id].orEmpty().map(::buildNode)
-            return SessionTreeNode(
-                entry = entry,
-                children = kids,
-                label = lbl?.first,
-                labelTimestamp = lbl?.second,
-            )
-        }
         val roots = entries.filter { it.parentId == null || it.parentId !in byId }
-        return roots.map(::buildNode)
+        val visited = HashSet<String>(entries.size * 2)
+        val built = HashMap<String, SessionTreeNode>(entries.size * 2)
+        val stack = ArrayDeque<Pair<SessionEntry, Boolean>>()
+
+        for (i in roots.lastIndex downTo 0) {
+            val root = roots[i]
+            if (visited.add(root.id)) {
+                stack.addLast(root to false)
+            }
+        }
+        while (stack.isNotEmpty()) {
+            val (entry, expanded) = stack.removeLast()
+            if (!expanded) {
+                stack.addLast(entry to true)
+                val kids = childrenMap[entry.id]
+                if (kids != null) {
+                    for (i in kids.lastIndex downTo 0) {
+                        val child = kids[i]
+                        if (visited.add(child.id)) {
+                            stack.addLast(child to false)
+                        }
+                    }
+                }
+            } else {
+                val lbl = labelsById[entry.id]
+                val kidNodes = childrenMap[entry.id].orEmpty().mapNotNull { built[it.id] }
+                built[entry.id] = SessionTreeNode(
+                    entry = entry,
+                    children = kidNodes,
+                    label = lbl?.first,
+                    labelTimestamp = lbl?.second,
+                )
+            }
+        }
+        return roots.mapNotNull { built[it.id] }
     }
 
     /** Reconstruct model-visible [SessionContext] from root to [targetLeafId]. */
@@ -308,8 +332,8 @@ public class SessionManager private constructor(
     private fun persistEntry(entry: SessionEntry) {
         if (!persist) return
         val file = sessionFile ?: return
-        val hasAssistant = entries.any { it is SessionMessageEntry && it.message.role == "assistant" }
         if (!flushedToDisk) {
+            val hasAssistant = entries.any { it is SessionMessageEntry && it.message.role == "assistant" }
             // Defer creating file on disk until at least one assistant response or explicit message exists
             if (!hasAssistant && entries.size < 2) return
             rewriteFile()
@@ -421,8 +445,23 @@ public class SessionManager private constructor(
             fs: FileSystem = defaultFileSystem(),
         ): SessionManager {
             val dir = sessionDir ?: defaultSessionDir(cwd, fs)
-            val recent = list(dir, fs).maxByOrNull { it.modifiedMs }
-            return if (recent != null) open(recent.path, cwd, dir, fs) else create(cwd, dir, fs)
+            if (fs.exists(dir) && fs.isDirectory(dir)) {
+                val candidates = fs.listDir(dir)
+                    .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
+                    .sortedByDescending { runCatching { fs.lastModifiedMs(it.path) }.getOrDefault(0L) }
+                for (cand in candidates) {
+                    val firstLine = runCatching {
+                        fs.readText(cand.path).lineSequence().firstOrNull { it.isNotBlank() }
+                    }.getOrNull() ?: continue
+                    val isHeader = runCatching {
+                        PiAiJson.decodeFromString(FileEntry.serializer(), firstLine) is SessionHeader
+                    }.getOrDefault(false)
+                    if (isHeader) {
+                        return open(cand.path, cwd, dir, fs)
+                    }
+                }
+            }
+            return create(cwd, dir, fs)
         }
 
         public fun list(sessionDir: String, fs: FileSystem = defaultFileSystem()): List<SessionInfo> {
@@ -439,18 +478,33 @@ public class SessionManager private constructor(
             var name: String? = null
             var msgCount = 0
             var firstMsg = ""
-            for (line in content.lineSequence().filter { it.isNotBlank() }) {
-                val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull() ?: continue
-                when (parsed) {
-                    is SessionHeader -> header = parsed
-                    is SessionInfoEntry -> name = parsed.name
-                    is SessionMessageEntry -> {
+            for (line in content.lineSequence()) {
+                if (line.isBlank()) continue
+                val typeTag = extractJsonStringField(line, "type")
+                when (typeTag) {
+                    "session" -> {
+                        val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                        if (parsed is SessionHeader) header = parsed
+                    }
+                    "session_info" -> {
+                        val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                        if (parsed is SessionInfoEntry) name = parsed.name
+                    }
+                    "message" -> {
                         msgCount++
-                        if (firstMsg.isEmpty() && parsed.message.role == "user") {
-                            firstMsg = parsed.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
+                        if (firstMsg.isEmpty() && extractJsonStringField(line, "role") == "user") {
+                            val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                            if (parsed is SessionMessageEntry && parsed.message.role == "user") {
+                                firstMsg = parsed.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
+                            }
                         }
                     }
-                    else -> Unit
+                    null -> {
+                        if (header == null) {
+                            val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                            if (parsed is SessionHeader) header = parsed
+                        }
+                    }
                 }
             }
             val hdr = header ?: return null
@@ -466,6 +520,43 @@ public class SessionManager private constructor(
                 messageCount = msgCount,
                 firstMessage = firstMsg,
             )
+        }
+
+        /**
+         * Fast allocation-light scanner for simple top-level/shallow string fields like `"type":"message"`
+         * in JSONL session lines, avoiding full deserialization of megabyte tool-result/image payloads.
+         */
+        private fun extractJsonStringField(line: String, key: String): String? {
+            val needle = "\"$key\""
+            var searchFrom = 0
+            while (searchFrom < line.length) {
+                val idx = line.indexOf(needle, searchFrom)
+                if (idx < 0) return null
+                var i = idx + needle.length
+                while (i < line.length && line[i].isWhitespace()) i++
+                if (i < line.length && line[i] == ':') {
+                    i++
+                    while (i < line.length && line[i].isWhitespace()) i++
+                    if (i < line.length && line[i] == '"') {
+                        val start = i + 1
+                        var end = start
+                        while (end < line.length) {
+                            val ch = line[end]
+                            if (ch == '\\') {
+                                end += 2
+                                continue
+                            }
+                            if (ch == '"') {
+                                return line.substring(start, end)
+                            }
+                            end++
+                        }
+                        return null
+                    }
+                }
+                searchFrom = idx + needle.length
+            }
+            return null
         }
 
         /**

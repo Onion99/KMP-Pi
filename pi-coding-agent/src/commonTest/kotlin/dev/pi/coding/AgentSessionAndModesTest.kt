@@ -361,4 +361,76 @@ class AgentSessionAndModesTest {
         val bad = parseCliArgs(listOf("--mode", "invalid", "--tools", "read,bogus"))
         assertEquals(2, bad.errors.size)
     }
+
+    @Test
+    fun resumedSwitchedAndForkedSessionsPreserveSystemPromptAndSettingsThinkingLevel() = runTest {
+        val fs = InMemoryFileSystem("/project")
+        val provider = FauxProvider(scope = this) { model, _, _ ->
+            AssistantMessage(
+                content = listOf(TextContent("ok")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.STOP,
+            )
+        }
+        val settingsMgr = SettingsManager.inMemory(
+            PiSettings(defaultThinkingLevel = ThinkingLevel.MEDIUM),
+            fs = fs,
+        )
+
+        val sessionDir = "/project/.sessions"
+        val mgr1 = SessionManager.create("/project", sessionDir, fs)
+        val session1 = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/project",
+                agentDir = "/home/.pi/agent",
+                model = fauxModel,
+                systemPrompt = "CUSTOM-SYSTEM-PROMPT",
+                sessionManager = mgr1,
+                settingsManager = settingsMgr,
+                streamFn = { m, c, o -> provider.stream(m, c, o) },
+                fs = fs,
+                processExecutor = noopExec,
+            ),
+        )
+        // New session honors settingsManager.getDefaultThinkingLevel()
+        assertEquals(ThinkingLevel.MEDIUM, session1.thinkingLevel)
+        session1.prompt("First prompt")
+        val firstUserEntryId = mgr1.getEntries().first {
+            it is dev.pi.coding.session.SessionMessageEntry && it.message.role == "user"
+        }.id
+        session1.prompt("Second prompt")
+        val savedPath = session1.sessionFile!!
+        session1.dispose()
+
+        // 1. Resuming from disk must prepend the system prompt
+        val reopenedMgr = SessionManager.open(savedPath, "/project", fs = fs)
+        val resumed = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/project",
+                agentDir = "/home/.pi/agent",
+                model = fauxModel,
+                systemPrompt = "CUSTOM-SYSTEM-PROMPT",
+                sessionManager = reopenedMgr,
+                settingsManager = settingsMgr,
+                streamFn = { m, c, o -> provider.stream(m, c, o) },
+                fs = fs,
+                processExecutor = noopExec,
+            ),
+        )
+        assertEquals("system", resumed.messages.first().role)
+        assertTrue("CUSTOM-SYSTEM-PROMPT" in resumed.agent.systemPrompt)
+
+        // 2. switchSession must preserve the system prompt
+        resumed.switchSession(savedPath)
+        assertEquals("system", resumed.messages.first().role)
+        assertTrue("CUSTOM-SYSTEM-PROMPT" in resumed.agent.systemPrompt)
+
+        // 3. fork must preserve the system prompt
+        resumed.fork(firstUserEntryId)
+        assertEquals("system", resumed.messages.first().role)
+        assertTrue("CUSTOM-SYSTEM-PROMPT" in resumed.agent.systemPrompt)
+        resumed.dispose()
+    }
 }

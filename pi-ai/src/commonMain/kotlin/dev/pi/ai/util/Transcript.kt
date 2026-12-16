@@ -2,13 +2,12 @@ package dev.pi.ai.util
 
 import dev.pi.ai.model.Context
 import dev.pi.ai.model.Message
-import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.SystemMessage
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.Tool
 import dev.pi.ai.model.ToolReference
 import dev.pi.ai.model.TranscriptContext
-import kotlinx.serialization.encodeToString
+import dev.pi.schema.jsonDeepEqual
 
 /**
  * Build the leading [SystemMessage] for a prompt and tool set, or null when both are empty.
@@ -62,6 +61,7 @@ public fun getCurrentTools(messages: List<Message>): List<Tool> {
 public fun getCurrentSystemMessage(messages: List<Message>): SystemMessage? {
     val contentParts = mutableListOf<String>()
     val sections = LinkedHashMap<String, String>()
+    val tools = LinkedHashMap<String, Tool>()
     var timestamp: Long? = null
     for (msg in messages) {
         if (msg !is SystemMessage) continue
@@ -71,14 +71,16 @@ public fun getCurrentSystemMessage(messages: List<Message>): SystemMessage? {
         msg.sections?.forEach { (name, value) ->
             if (value == null) sections.remove(name) else sections[name] = value
         }
+        msg.toolsRemoved?.forEach { tools.remove(it.name) }
+        msg.toolsAdded?.forEach { tools[it.name] = it }
     }
-    val tools = getCurrentTools(messages)
-    if (timestamp == null && tools.isEmpty()) return null
+    val toolList = tools.values.toList()
+    if (timestamp == null && toolList.isEmpty()) return null
     val mergedContent = contentParts.joinToString("\n\n")
     return SystemMessage(
         content = if (mergedContent.isEmpty()) emptyList() else listOf(TextContent(mergedContent)),
         sections = sections.takeIf { it.isNotEmpty() },
-        toolsAdded = tools.takeIf { it.isNotEmpty() },
+        toolsAdded = toolList.takeIf { it.isNotEmpty() },
         timestamp = timestamp ?: 0L,
     )
 }
@@ -106,8 +108,12 @@ public fun toToolDeclaration(tool: Tool): Tool = Tool(
     parameters = tool.parameters,
 )
 
-public fun declarationsEqual(left: Tool, right: Tool): Boolean =
-    PiAiJson.encodeToString(toToolDeclaration(left)) == PiAiJson.encodeToString(toToolDeclaration(right))
+public fun declarationsEqual(left: Tool, right: Tool): Boolean {
+    if (left === right) return true
+    return left.name == right.name &&
+        left.description == right.description &&
+        jsonDeepEqual(left.parameters, right.parameters)
+}
 
 public data class ToolStateChanges(
     val toolsAdded: List<Tool> = emptyList(),
@@ -118,16 +124,26 @@ public data class ToolStateChanges(
 
 /** Compare two complete tool states. A changed definition is a removal followed by an addition. */
 public fun getToolStateChanges(previous: List<Tool>, current: List<Tool>): ToolStateChanges {
-    val prevMap = previous.associateBy { it.name }
-    val currMap = current.associateBy { it.name }
-    val added = current.filter { tool ->
+    if (previous.isEmpty() && current.isEmpty()) return ToolStateChanges()
+    val prevMap = LinkedHashMap<String, Tool>(previous.size * 2)
+    for (t in previous) prevMap[t.name] = t
+
+    val added = mutableListOf<Tool>()
+    val unchangedNames = HashSet<String>(current.size * 2)
+    for (tool in current) {
         val prev = prevMap[tool.name]
-        prev == null || !declarationsEqual(prev, tool)
-    }.map(::toToolDeclaration)
-    val removed = previous.filter { tool ->
-        val curr = currMap[tool.name]
-        curr == null || !declarationsEqual(tool, curr)
-    }.map { ToolReference(it.name) }
+        if (prev != null && declarationsEqual(prev, tool)) {
+            unchangedNames.add(tool.name)
+        } else {
+            added += toToolDeclaration(tool)
+        }
+    }
+    val removed = mutableListOf<ToolReference>()
+    for (tool in previous) {
+        if (tool.name !in unchangedNames) {
+            removed += ToolReference(tool.name)
+        }
+    }
     return ToolStateChanges(toolsAdded = added, toolsRemoved = removed)
 }
 

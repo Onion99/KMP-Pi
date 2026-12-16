@@ -13,8 +13,12 @@ public data class ServerSentEvent(
  * Incremental UTF-8 Server-Sent Events decoder supporting LF, CRLF, and CR line endings
  * across arbitrary chunk boundaries. Mirrors TS `@earendil-works/pi-ai` `SseDecoder`.
  */
-public class SseDecoder {
-    private val pendingBytes = mutableListOf<Byte>()
+public class SseDecoder(
+    private val captureRaw: Boolean = false,
+) {
+    private val pendingBytes = ByteArray(4)
+    private var pendingByteCount = 0
+    private var seenAnyText = false
     private var pendingLine = StringBuilder()
     private var skipLeadingLf = false
     private var eventName: String? = null
@@ -26,20 +30,23 @@ public class SseDecoder {
     /** Feed next chunk of UTF-8 bytes and return any completed SSE events. */
     public fun push(bytes: ByteArray, length: Int = bytes.size): List<ServerSentEvent> {
         if (length <= 0) return emptyList()
-        val combined = if (pendingBytes.isEmpty()) {
-            if (length == bytes.size) bytes else bytes.copyOf(length)
+        val combinedLen = pendingByteCount + length
+        val combined = if (pendingByteCount == 0) {
+            bytes
         } else {
-            val out = ByteArray(pendingBytes.size + length)
-            for (i in pendingBytes.indices) out[i] = pendingBytes[i]
-            bytes.copyInto(out, destinationOffset = pendingBytes.size, startIndex = 0, endIndex = length)
-            pendingBytes.clear()
+            val out = ByteArray(combinedLen)
+            pendingBytes.copyInto(out, destinationOffset = 0, startIndex = 0, endIndex = pendingByteCount)
+            bytes.copyInto(out, destinationOffset = pendingByteCount, startIndex = 0, endIndex = length)
+            pendingByteCount = 0
             out
         }
 
-        val validLen = completeUtf8PrefixLength(combined)
-        if (validLen < combined.size) {
-            for (i in validLen until combined.size) {
-                pendingBytes.add(combined[i])
+        val validLen = completeUtf8PrefixLength(combined, combinedLen)
+        if (validLen < combinedLen) {
+            val rem = combinedLen - validLen
+            if (rem <= pendingBytes.size) {
+                combined.copyInto(pendingBytes, destinationOffset = 0, startIndex = validLen, endIndex = combinedLen)
+                pendingByteCount = rem
             }
         }
         if (validLen == 0) return emptyList()
@@ -52,10 +59,10 @@ public class SseDecoder {
     /** Flush any remaining buffered bytes, incomplete line, and pending event. */
     public fun end(): List<ServerSentEvent> {
         val events = mutableListOf<ServerSentEvent>()
-        if (pendingBytes.isNotEmpty()) {
-            val leftover = ByteArray(pendingBytes.size) { pendingBytes[it] }
-            pendingBytes.clear()
-            events += decodeText(leftover.decodeToString())
+        if (pendingByteCount > 0) {
+            val len = pendingByteCount
+            pendingByteCount = 0
+            events += decodeText(pendingBytes.decodeToString(0, len))
         }
         if (pendingLine.isNotEmpty()) {
             decodeLine(pendingLine.toString())?.let { events += it }
@@ -66,7 +73,14 @@ public class SseDecoder {
         return events
     }
 
-    private fun decodeText(text: String): List<ServerSentEvent> {
+    private fun decodeText(rawText: String): List<ServerSentEvent> {
+        if (rawText.isEmpty()) return emptyList()
+        val text = if (!seenAnyText) {
+            seenAnyText = true
+            if (rawText[0] == '\uFEFF') rawText.substring(1) else rawText
+        } else {
+            rawText
+        }
         if (text.isEmpty()) return emptyList()
         val events = mutableListOf<ServerSentEvent>()
         var start = if (skipLeadingLf && text[0] == '\n') 1 else 0
@@ -105,7 +119,7 @@ public class SseDecoder {
 
     private fun decodeLine(line: String): ServerSentEvent? {
         if (line.isEmpty()) return flush()
-        rawLines += line
+        if (captureRaw) rawLines += line
         if (line.startsWith(':')) return null
         val colon = line.indexOf(':')
         val field = if (colon == -1) line else line.substring(0, colon)
@@ -122,13 +136,18 @@ public class SseDecoder {
 
     private fun flush(): ServerSentEvent? {
         if (eventName == null && dataLines.isEmpty() && eventId == null && eventRetryMs == null) {
-            rawLines.clear()
+            if (captureRaw) rawLines.clear()
             return null
+        }
+        val data = when (dataLines.size) {
+            0 -> ""
+            1 -> dataLines[0]
+            else -> dataLines.joinToString("\n")
         }
         val ev = ServerSentEvent(
             event = eventName,
-            data = dataLines.joinToString("\n"),
-            raw = rawLines.toList(),
+            data = data,
+            raw = if (captureRaw) rawLines.toList() else emptyList(),
             id = eventId,
             retryMs = eventRetryMs,
         )
@@ -136,18 +155,17 @@ public class SseDecoder {
         eventId = null
         eventRetryMs = null
         dataLines.clear()
-        rawLines.clear()
+        if (captureRaw) rawLines.clear()
         return ev
     }
 }
 
 /**
- * Finds the longest prefix of [bytes] ending on a complete UTF-8 codepoint boundary,
+ * Finds the longest prefix of `bytes[0 until len]` ending on a complete UTF-8 codepoint boundary,
  * so multi-byte sequences split across network chunks never produce U+FFFD corruption.
  */
-private fun completeUtf8PrefixLength(bytes: ByteArray): Int {
-    if (bytes.isEmpty()) return 0
-    val len = bytes.size
+private fun completeUtf8PrefixLength(bytes: ByteArray, len: Int): Int {
+    if (len <= 0) return 0
     var i = len - 1
     // Scan back up to 3 continuation bytes (10xxxxxx)
     var continuations = 0

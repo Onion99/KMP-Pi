@@ -13,11 +13,17 @@ import dev.pi.tui.components.SettingsItem
 import dev.pi.tui.components.SettingsList
 import dev.pi.tui.components.Text
 import dev.pi.tui.components.VStack
+import dev.pi.tui.core.Component
 import dev.pi.tui.core.OverlayAnchor
 import dev.pi.tui.core.OverlayOptions
 import dev.pi.tui.core.TUI
 import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.VirtualTerminal
+import dev.pi.tui.core.renderLayoutFrame
+import dev.pi.tui.input.AppliedCompletion
+import dev.pi.tui.input.AutocompleteItem
+import dev.pi.tui.input.AutocompleteProvider
+import dev.pi.tui.input.AutocompleteSuggestions
 import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.input.CombinedAutocompleteProvider
@@ -34,17 +40,21 @@ import dev.pi.tui.input.isKeyRelease
 import dev.pi.tui.input.matchesKey
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
+import dev.pi.tui.util.compositeTuiLine
+import dev.pi.tui.util.extractSegments
 import dev.pi.tui.util.sliceByColumn
 import dev.pi.tui.util.stripAnsi
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
 import dev.pi.tui.util.wrapTextWithAnsi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class TuiCoreAndComponentsTest {
@@ -272,5 +282,135 @@ class TuiCoreAndComponentsTest {
         assertTrue("LEFT" in hsPlain && "RIGHT" in hsPlain)
 
         tui.stop()
+    }
+
+    @Test
+    fun incrementalMarkdownReusesUnchangedBlocksAndMatchesFreshRender() {
+        val block1 = """
+            # Architecture
+
+            ```kotlin
+            fun first() = 1
+
+            fun second() = 2
+            ```
+
+            Paragraph one with **bold** text.
+        """.trimIndent()
+        val md = Markdown(text = block1, paddingX = 2)
+        val firstLines = md.render(60)
+
+        val fullText = "$block1\n\nStreaming paragraph two grows incrementally."
+        md.setText(fullText)
+        val updatedLines = md.render(60)
+
+        val freshLines = Markdown(text = fullText, paddingX = 2).render(60)
+        assertEquals(freshLines, updatedLines)
+        for (i in firstLines.indices) {
+            assertSame(firstLines[i], updatedLines[i], "Expected completed prefix line #$i to reuse exact String reference")
+        }
+
+        // Unclosed inline markers inside a paragraph should stay linear and preserve content
+        val manyStars = "prefix " + "`".repeat(1) + "a" + " *b".repeat(100)
+        val starMd = Markdown(manyStars).render(80)
+        assertTrue(starMd.joinToString("") { stripAnsi(it).trim() }.contains("prefix"))
+    }
+
+    @Test
+    fun tuiRegularDiffPureBottomShrinkClearsExactDeletedRowsAndCachesPrefix() {
+        val term = VirtualTerminal(columns = 40, rows = 12)
+        val tui = TUI(term, mode = TuiMode.REGULAR)
+        val top = Text("Row 0\nRow 1\nRow 2\nRow 3")
+        val bottom = Text("Row 4\nRow 5")
+        tui.addChild(top)
+        tui.addChild(bottom)
+
+        tui.start()
+        val initialLines = term.getRenderedLines()
+        assertEquals(6, initialLines.size)
+
+        // Pure bottom shrink from 6 lines down to 4 lines (rows 4 and 5 removed)
+        term.clearWrites()
+        bottom.setText("")
+        tui.renderNow()
+        val afterShrink = term.getRenderedLines()
+        assertEquals(4, afterShrink.size)
+        for (i in 0 until 4) {
+            assertSame(initialLines[i], afterShrink[i], "Unchanged prefix line #$i should reuse finalized cache")
+        }
+
+        val diffWrite = term.writes.joinToString("")
+        // Starting at hardwareCursorRow=5: move UP 1 to row 4 (\x1b[1A), clear row 4 (\r\x1b[2K),
+        // move down to row 5 and clear (\r\n\x1b[2K), then move UP 2 back to row 3 (\x1b[2A).
+        assertTrue("\u001B[1A\r\u001B[2K\r\n\u001B[2K\u001B[2A" in diffWrite, "Unexpected shrink ANSI sequence: ${diffWrite.replace("\u001B", "<ESC>")}")
+        tui.stop()
+    }
+
+    @Test
+    fun layoutVStackRendersAutoSizedChildOnlyOncePerFrame() {
+        var renderCount = 0
+        val probe = object : Component {
+            override fun render(width: Int): List<String> {
+                renderCount++
+                return listOf("line-1", "line-2")
+            }
+        }
+        val layout = VStack().apply {
+            add(probe, basis = null, grow = 0.0)
+            add(Text("fill"), basis = 0, grow = 1.0)
+        }
+        val frame = renderLayoutFrame(layout, width = 40, height = 10)
+        assertEquals(1, renderCount, "VStack must not render auto-sized children twice per frame")
+        assertTrue(stripAnsi(frame.lines[0]).startsWith("line-1"))
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun stdinBufferLargeInputEditorSurrogatesAndStaleAutocompleteProtection() = runTest {
+        // 1. StdinBuffer large input with cursor-based O(N) consumption
+        var tokenCount = 0
+        val stdinBuf = StdinBuffer(onData = { tokenCount++ })
+        stdinBuf.process("a".repeat(20_000))
+        assertEquals(20_000, tokenCount)
+
+        // 2. Single-pass extractSegments & compositeTuiLine with wide CJK + ANSI
+        val base = AnsiColors.fg256(39) + "你好世界ABCD" + AnsiColors.RESET
+        val segs = extractSegments(base, beforeEnd = 4, afterStart = 8, afterLen = 4)
+        assertEquals("你好", stripAnsi(segs.before))
+        assertEquals("ABCD", stripAnsi(segs.after))
+        assertTrue("\u001B[38;5;39m" in segs.after)
+        val comp = compositeTuiLine(base, "XX", col = 3, overlayWidth = 2, totalWidth = 12)
+        assertEquals(12, visibleWidth(comp))
+
+        // 3. Editor surrogate-pair backspace & stale async autocomplete race guard
+        val gate = CompletableDeferred<Unit>()
+        val slowProvider = object : AutocompleteProvider {
+            override suspend fun getSuggestions(lines: List<String>, cursorLine: Int, cursorCol: Int, force: Boolean): AutocompleteSuggestions {
+                gate.await()
+                return AutocompleteSuggestions(listOf(AutocompleteItem("/help", "/help")), prefix = "/h")
+            }
+
+            override fun applyCompletion(lines: List<String>, cursorLine: Int, cursorCol: Int, item: AutocompleteItem, prefix: String): AppliedCompletion =
+                AppliedCompletion(lines, cursorLine, cursorCol)
+        }
+        val editor = Editor(scope = this).apply { focused = true }
+        editor.setAutocompleteProvider(slowProvider)
+
+        // Emoji surrogate pair insertion + single backspace must delete full code point
+        editor.handleInput("h")
+        editor.handleInput("i")
+        editor.handleInput("😀")
+        assertEquals("hi😀", editor.getText())
+        editor.handleInput("\u007F")
+        assertEquals("hi", editor.getText())
+
+        // Trigger slow autocomplete, then close/clear BEFORE provider resolves
+        editor.clear()
+        editor.handleInput("/")
+        editor.handleInput("h")
+        editor.closeAutocomplete()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(editor.isAutocompleteOpen(), "Stale async autocomplete result must not reopen closed dropdown")
     }
 }

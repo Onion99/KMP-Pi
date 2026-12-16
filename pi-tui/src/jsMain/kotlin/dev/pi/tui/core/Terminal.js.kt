@@ -11,6 +11,10 @@ private fun isNodeTty(): Boolean =
 public actual fun createSystemTerminal(columns: Int, rows: Int): Terminal =
     if (isNodeTty()) NodeProcessTerminal(columns, rows) else VirtualTerminal(columns, rows, isTty = false)
 
+internal actual fun createTuiLock(): TuiLock = object : TuiLock {
+    override fun <T> withLock(block: () -> T): T = block()
+}
+
 public class NodeProcessTerminal(
     private val defaultColumns: Int = 80,
     private val defaultRows: Int = 24,

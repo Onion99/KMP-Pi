@@ -8,6 +8,7 @@ import dev.pi.agent.AgentTool
 import dev.pi.agent.QueueMode
 import dev.pi.agent.StreamFn
 import dev.pi.agent.asAssistantOrNull
+import dev.pi.agent.asSystemOrNull
 import dev.pi.agent.asUserOrNull
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.auth.AuthManager
@@ -17,6 +18,7 @@ import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.SystemMessage
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.Usage
@@ -88,25 +90,13 @@ public fun AgentSessionEvent.toJsonWireObject(): JsonObject = when (this) {
     is AgentSessionEvent.Agent -> when (val ev = event) {
         is AgentEvent.MessageUpdate -> {
             val asst = ev.message.asAssistantOrNull()
-            val ameObj = PiAiJson.encodeToJsonElement(AssistantMessageEvent.serializer(), ev.assistantMessageEvent).jsonObject
-            val stripped = LinkedHashMap<String, JsonElement>(ameObj.size)
-            for ((k, v) in ameObj) {
-                if (k != "partial") stripped[k] = v
-            }
-            val ame = ev.assistantMessageEvent
-            if (ame is AssistantMessageEvent.ToolCallStart && asst != null) {
-                val tc = asst.content.getOrNull(ame.contentIndex) as? ToolCall
-                if (tc != null) {
-                    stripped["id"] = kotlinx.serialization.json.JsonPrimitive(tc.id)
-                    stripped["toolName"] = kotlinx.serialization.json.JsonPrimitive(tc.name)
-                }
-            }
+            val ameJson = encodeCompactAssistantMessageEvent(ev.assistantMessageEvent, asst)
             buildJsonObject {
                 put("type", "message_update")
                 if (asst != null) {
                     put("usage", PiAiJson.encodeToJsonElement(Usage.serializer(), asst.usage))
                 }
-                put("assistantMessageEvent", JsonObject(stripped))
+                put("assistantMessageEvent", ameJson)
             }
         }
         else -> PiAiJson.encodeToJsonElement(AgentEvent.serializer(), ev).jsonObject
@@ -137,6 +127,72 @@ public fun AgentSessionEvent.toJsonWireObject(): JsonObject = when (this) {
     }
     AgentSessionEvent.AgentSettled -> buildJsonObject {
         put("type", "agent_settled")
+    }
+}
+
+private fun encodeCompactAssistantMessageEvent(
+    ame: AssistantMessageEvent,
+    asst: AssistantMessage?,
+): JsonObject = buildJsonObject {
+    when (ame) {
+        is AssistantMessageEvent.Start -> put("type", "start")
+        is AssistantMessageEvent.TextStart -> {
+            put("type", "text_start")
+            put("contentIndex", ame.contentIndex)
+        }
+        is AssistantMessageEvent.TextDelta -> {
+            put("type", "text_delta")
+            put("contentIndex", ame.contentIndex)
+            put("delta", ame.delta)
+        }
+        is AssistantMessageEvent.TextEnd -> {
+            put("type", "text_end")
+            put("contentIndex", ame.contentIndex)
+            put("content", ame.content)
+        }
+        is AssistantMessageEvent.ThinkingStart -> {
+            put("type", "thinking_start")
+            put("contentIndex", ame.contentIndex)
+        }
+        is AssistantMessageEvent.ThinkingDelta -> {
+            put("type", "thinking_delta")
+            put("contentIndex", ame.contentIndex)
+            put("delta", ame.delta)
+        }
+        is AssistantMessageEvent.ThinkingEnd -> {
+            put("type", "thinking_end")
+            put("contentIndex", ame.contentIndex)
+            put("content", ame.content)
+        }
+        is AssistantMessageEvent.ToolCallStart -> {
+            put("type", "toolcall_start")
+            put("contentIndex", ame.contentIndex)
+            val tc = asst?.content?.getOrNull(ame.contentIndex) as? ToolCall
+            if (tc != null) {
+                put("id", tc.id)
+                put("toolName", tc.name)
+            }
+        }
+        is AssistantMessageEvent.ToolCallDelta -> {
+            put("type", "toolcall_delta")
+            put("contentIndex", ame.contentIndex)
+            put("delta", ame.delta)
+        }
+        is AssistantMessageEvent.ToolCallEnd -> {
+            put("type", "toolcall_end")
+            put("contentIndex", ame.contentIndex)
+            put("toolCall", PiAiJson.encodeToJsonElement(ToolCall.serializer(), ame.toolCall))
+        }
+        is AssistantMessageEvent.Done -> {
+            put("type", "done")
+            put("reason", PiAiJson.encodeToJsonElement(StopReason.serializer(), ame.reason))
+            put("message", PiAiJson.encodeToJsonElement(AssistantMessage.serializer(), ame.message))
+        }
+        is AssistantMessageEvent.Error -> {
+            put("type", "error")
+            put("reason", PiAiJson.encodeToJsonElement(StopReason.serializer(), ame.reason))
+            put("error", PiAiJson.encodeToJsonElement(AssistantMessage.serializer(), ame.error))
+        }
     }
 }
 
@@ -185,6 +241,7 @@ public class AgentSession(
     public val authManager: AuthManager? = null,
     public val mcpManager: McpManager? = null,
     private val baseTools: List<AgentTool> = agent.tools,
+    private val defaultSystemMessage: SystemMessage? = agent.messages.firstOrNull()?.asSystemOrNull(),
     private val onDispose: () -> Unit = {},
 ) {
     private val listeners = LinkedHashSet<suspend (AgentSessionEvent) -> Unit>()
@@ -388,7 +445,7 @@ public class AgentSession(
                 systemMessage = boundarySys,
             )
             val rebuilt = sessionManager.buildSessionContext()
-            agent.messages = rebuilt.messages
+            agent.messages = ensureSystemMessage(rebuilt.messages)
             emit(AgentSessionEvent.CompactionEnd(reason = reason, result = result))
             return result
         } catch (e: Throwable) {
@@ -429,6 +486,7 @@ public class AgentSession(
         check(!isStreaming) { "Cannot start new session while streaming" }
         sessionManager.newSession(parentSession = parentSession)
         agent.reset()
+        agent.messages = ensureSystemMessage(agent.messages)
         agent.sessionId = sessionManager.getSessionId()
     }
 
@@ -539,15 +597,22 @@ public class AgentSession(
         onDispose()
     }
 
+    private fun ensureSystemMessage(messages: List<AgentMessage>): List<AgentMessage> {
+        val sys = defaultSystemMessage ?: return messages
+        return if (messages.firstOrNull()?.role == "system") messages else listOf(sys.toAgentMessage()) + messages
+    }
+
     private fun restoreFromSessionManager() {
         val ctx = sessionManager.buildSessionContext()
-        agent.messages = ctx.messages
+        agent.messages = ensureSystemMessage(ctx.messages)
         agent.sessionId = sessionManager.getSessionId()
         ctx.model?.let { ref ->
             modelRegistry.find(ref.provider, ref.modelId)?.let { agent.model = it }
         }
-        ThinkingLevel.entries.firstOrNull { it.name.equals(ctx.thinkingLevel, ignoreCase = true) }?.let {
-            agent.thinkingLevel = it
+        if (sessionManager.getBranch().any { it is dev.pi.coding.session.ThinkingLevelChangeEntry }) {
+            ThinkingLevel.entries.firstOrNull { it.name.equals(ctx.thinkingLevel, ignoreCase = true) }?.let {
+                agent.thinkingLevel = it
+            }
         }
     }
 

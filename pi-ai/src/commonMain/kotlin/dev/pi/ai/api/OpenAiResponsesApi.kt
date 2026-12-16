@@ -22,12 +22,12 @@ import dev.pi.ai.model.calculateCost
 import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.StreamingTextAccumulator
+import dev.pi.ai.util.StreamingToolJsonAccumulator
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
-import dev.pi.ai.util.parseStreamingJson
-import dev.pi.ai.util.parseToolCallArguments
 import dev.pi.ai.util.sanitizeSurrogates
 import dev.pi.ai.util.withoutInitialSystemMessage
 import io.ktor.client.HttpClient
@@ -109,11 +109,14 @@ internal suspend fun consumeOpenAiResponsesSse(
         val contentIndex: Int,
         val callId: String,
         val name: String,
-        val argsJson: StringBuilder = StringBuilder(),
+        val argsAcc: StreamingToolJsonAccumulator = StreamingToolJsonAccumulator(),
+        var finalized: Boolean = false,
     )
     val toolItemsById = LinkedHashMap<String, ToolItemAcc>()
     var activeTextIdx = -1
+    var activeTextAcc: StreamingTextAccumulator? = null
     var activeThinkingIdx = -1
+    var activeThinkingAcc: StreamingTextAccumulator? = null
 
     fun emitStartIfNeeded() {
         if (!started) {
@@ -148,12 +151,14 @@ internal suspend fun consumeOpenAiResponsesSse(
                     "message" -> {
                         blocks.add(TextContent(""))
                         activeTextIdx = blocks.lastIndex
+                        activeTextAcc = StreamingTextAccumulator()
                         output = output.copy(content = blocks.toList())
                         stream.push(AssistantMessageEvent.TextStart(activeTextIdx, output))
                     }
                     "reasoning" -> {
                         blocks.add(ThinkingContent(""))
                         activeThinkingIdx = blocks.lastIndex
+                        activeThinkingAcc = StreamingTextAccumulator()
                         output = output.copy(content = blocks.toList())
                         stream.push(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                     }
@@ -175,21 +180,30 @@ internal suspend fun consumeOpenAiResponsesSse(
                 if (activeTextIdx < 0) {
                     blocks.add(TextContent(""))
                     activeTextIdx = blocks.lastIndex
+                    activeTextAcc = StreamingTextAccumulator()
                     output = output.copy(content = blocks.toList())
                     stream.push(AssistantMessageEvent.TextStart(activeTextIdx, output))
                 }
-                val prev = blocks[activeTextIdx] as TextContent
-                blocks[activeTextIdx] = prev.copy(text = prev.text + delta)
-                output = output.copy(content = blocks.toList())
+                val acc = activeTextAcc ?: StreamingTextAccumulator((blocks[activeTextIdx] as TextContent).text).also { activeTextAcc = it }
+                acc.append(delta)
+                val (snap, changed) = acc.previewSnapshot()
+                if (changed) {
+                    val prev = blocks[activeTextIdx] as TextContent
+                    blocks[activeTextIdx] = prev.copy(text = snap)
+                    output = output.copy(content = blocks.toList())
+                }
                 stream.push(AssistantMessageEvent.TextDelta(activeTextIdx, delta, output))
             }
             "response.output_text.done" -> {
                 if (activeTextIdx in blocks.indices) {
-                    val full = obj["text"]?.jsonPrimitive?.contentOrNull ?: (blocks[activeTextIdx] as TextContent).text
+                    val full = obj["text"]?.jsonPrimitive?.contentOrNull
+                        ?: activeTextAcc?.fullText()
+                        ?: (blocks[activeTextIdx] as TextContent).text
                     blocks[activeTextIdx] = TextContent(full)
                     output = output.copy(content = blocks.toList())
                     stream.push(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
                     activeTextIdx = -1
+                    activeTextAcc = null
                 }
             }
             "response.reasoning_summary_text.delta", "response.reasoning_text.delta" -> {
@@ -198,48 +212,56 @@ internal suspend fun consumeOpenAiResponsesSse(
                 if (activeThinkingIdx < 0) {
                     blocks.add(ThinkingContent(""))
                     activeThinkingIdx = blocks.lastIndex
+                    activeThinkingAcc = StreamingTextAccumulator()
                     output = output.copy(content = blocks.toList())
                     stream.push(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                 }
-                val prev = blocks[activeThinkingIdx] as ThinkingContent
-                blocks[activeThinkingIdx] = prev.copy(thinking = prev.thinking + delta)
-                output = output.copy(content = blocks.toList())
+                val acc = activeThinkingAcc
+                    ?: StreamingTextAccumulator((blocks[activeThinkingIdx] as ThinkingContent).thinking).also { activeThinkingAcc = it }
+                acc.append(delta)
+                val (snap, changed) = acc.previewSnapshot()
+                if (changed) {
+                    val prev = blocks[activeThinkingIdx] as ThinkingContent
+                    blocks[activeThinkingIdx] = prev.copy(thinking = snap)
+                    output = output.copy(content = blocks.toList())
+                }
                 stream.push(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, delta, output))
             }
             "response.reasoning_summary_text.done", "response.reasoning_text.done" -> {
                 if (activeThinkingIdx in blocks.indices) {
                     val full = obj["text"]?.jsonPrimitive?.contentOrNull
+                        ?: activeThinkingAcc?.fullText()
                         ?: (blocks[activeThinkingIdx] as ThinkingContent).thinking
                     blocks[activeThinkingIdx] = ThinkingContent(full)
                     output = output.copy(content = blocks.toList())
                     stream.push(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
                     activeThinkingIdx = -1
+                    activeThinkingAcc = null
                 }
             }
             "response.function_call_arguments.delta" -> {
                 val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull ?: return@executeSsePost
                 val delta = obj["delta"]?.jsonPrimitive?.contentOrNull ?: return@executeSsePost
                 val acc = toolItemsById[itemId] ?: return@executeSsePost
-                acc.argsJson.append(delta)
-                blocks[acc.contentIndex] = ToolCall(
-                    id = acc.callId,
-                    name = acc.name,
-                    arguments = parseStreamingJson(acc.argsJson.toString()),
-                )
-                output = output.copy(content = blocks.toList())
+                val prev = blocks[acc.contentIndex] as ToolCall
+                val previewArgs = acc.argsAcc.append(delta)
+                if (previewArgs !== prev.arguments) {
+                    blocks[acc.contentIndex] = prev.copy(arguments = previewArgs)
+                    output = output.copy(content = blocks.toList())
+                }
                 stream.push(AssistantMessageEvent.ToolCallDelta(acc.contentIndex, delta, output))
             }
             "response.function_call_arguments.done" -> {
                 val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull ?: return@executeSsePost
                 val acc = toolItemsById[itemId] ?: return@executeSsePost
-                val raw = obj["arguments"]?.jsonPrimitive?.contentOrNull ?: acc.argsJson.toString()
-                val parsed = parseToolCallArguments(raw)
+                val parsed = acc.argsAcc.finalize(obj["arguments"]?.jsonPrimitive?.contentOrNull)
                 val tc = ToolCall(
                     id = acc.callId,
                     name = acc.name,
                     arguments = parsed.arguments,
                     argumentsError = parsed.argumentsError,
                 )
+                acc.finalized = true
                 blocks[acc.contentIndex] = tc
                 output = output.copy(content = blocks.toList())
                 stream.push(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
@@ -284,6 +306,32 @@ internal suspend fun consumeOpenAiResponsesSse(
     }
 
     emitStartIfNeeded()
+    if (activeTextIdx in blocks.indices && activeTextAcc != null) {
+        val full = activeTextAcc!!.fullText()
+        blocks[activeTextIdx] = TextContent(full)
+        output = output.copy(content = blocks.toList())
+        stream.push(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
+    }
+    if (activeThinkingIdx in blocks.indices && activeThinkingAcc != null) {
+        val full = activeThinkingAcc!!.fullText()
+        blocks[activeThinkingIdx] = ThinkingContent(full)
+        output = output.copy(content = blocks.toList())
+        stream.push(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
+    }
+    for (acc in toolItemsById.values) {
+        if (!acc.finalized) {
+            val parsed = acc.argsAcc.finalize()
+            val tc = ToolCall(
+                id = acc.callId,
+                name = acc.name,
+                arguments = parsed.arguments,
+                argumentsError = parsed.argumentsError,
+            )
+            blocks[acc.contentIndex] = tc
+            output = output.copy(content = blocks.toList())
+            stream.push(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
+        }
+    }
     val finalReason = when {
         output.stopReason != StopReason.PENDING -> output.stopReason
         blocks.any { it is ToolCall } -> StopReason.TOOL_USE

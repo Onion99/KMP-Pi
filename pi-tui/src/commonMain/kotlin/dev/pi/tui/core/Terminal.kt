@@ -35,6 +35,12 @@ public interface Terminal {
  */
 public expect fun createSystemTerminal(columns: Int = 80, rows: Int = 24): Terminal
 
+internal interface TuiLock {
+    fun <T> withLock(block: () -> T): T
+}
+
+internal expect fun createTuiLock(): TuiLock
+
 /**
  * Pure Kotlin Multiplatform in-memory terminal emulator for deterministic TUI and interactive-mode tests
  * (and headless / embedded environments).

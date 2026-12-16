@@ -19,32 +19,39 @@ public class SchemaValidator internal constructor(
     private val rootSchema: JsonElement,
     private val options: CompileOptions,
 ) {
+    private val resolvedRefs: Map<String, JsonElement?>
+    private val compiledRegexes: Map<String, Regex>
+
     init {
-        validateRefs(rootSchema, mutableSetOf())
+        val refs = HashMap<String, JsonElement?>()
+        val regexes = HashMap<String, Regex>()
+        precompileSchema(rootSchema, mutableSetOf(), refs, regexes)
+        resolvedRefs = refs
+        compiledRegexes = regexes
     }
 
     /** Returns true when [value] satisfies the schema without coercion. */
-    public fun check(value: JsonElement): Boolean = errors(value).isEmpty()
+    public fun check(value: JsonElement): Boolean = checkNode(rootSchema, value, emptySet())
 
     /** Returns all validation errors for [value] without coercion. */
     public fun errors(value: JsonElement): List<ValidationError> {
         val out = mutableListOf<ValidationError>()
-        validateNode(rootSchema, value, "", out)
+        validateNode(rootSchema, value, "", out, emptySet())
         return out
     }
 
     /** Validates [value] strictly without coercion. */
     public fun validate(value: JsonElement): ParseResult<JsonElement> {
-        val errs = errors(value)
-        return if (errs.isEmpty()) ParseResult.Ok(value) else ParseResult.Err(errs)
+        if (check(value)) return ParseResult.Ok(value)
+        return ParseResult.Err(errors(value))
     }
 
     /** Coerces [value] towards the schema when [CompileOptions.coerce] is enabled. */
     public fun coerce(value: JsonElement): JsonElement {
         if (!options.coerce) return value
-        val withoutNulls = dropOptionalNulls(value, rootSchema)
+        val withoutNulls = dropOptionalNulls(value, rootSchema, mutableSetOf())
         val converted = convert(rootSchema, withoutNulls, mutableSetOf())
-        return coerceTypes(converted, rootSchema)
+        return coerceTypes(converted, rootSchema, mutableSetOf())
     }
 
     /** Coerces [value] (when coercion is enabled) and validates the result. */
@@ -53,33 +60,51 @@ public class SchemaValidator internal constructor(
         return validate(candidate)
     }
 
-    private fun validateRefs(schema: JsonElement, visited: MutableSet<String>) {
+    private fun regexFor(pattern: String): Regex = compiledRegexes[pattern] ?: Regex(pattern)
+
+    private fun lookupRef(ref: String): JsonElement? =
+        if (ref in resolvedRefs) resolvedRefs[ref] else resolveRef(ref)
+
+    private fun precompileSchema(
+        schema: JsonElement,
+        visitedRefs: MutableSet<String>,
+        refs: MutableMap<String, JsonElement?>,
+        regexes: MutableMap<String, Regex>,
+    ) {
         if (schema !is JsonObject) return
         val ref = (schema["\$ref"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        if (ref != null && visited.add(ref)) {
+        if (ref != null && visitedRefs.add(ref)) {
             val target = resolveRef(ref)
+            refs[ref] = target
             if (target == null && options.unresolvedRefs == UnresolvedRefPolicy.THROW) {
                 throw IllegalArgumentException("Unresolved schema \$ref: $ref")
             }
             if (target != null) {
-                validateRefs(target, visited)
+                precompileSchema(target, visitedRefs, refs, regexes)
             }
         }
-        val nestedKeys = listOf("properties", "patternProperties", "\$defs", "definitions")
-        for (key in nestedKeys) {
+        (schema["pattern"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { pat ->
+            if (pat !in regexes) {
+                runCatching { Regex(pat) }.getOrNull()?.let { regexes[pat] = it }
+            }
+        }
+        (schema["patternProperties"] as? JsonObject)?.keys?.forEach { pat ->
+            if (pat !in regexes) {
+                runCatching { Regex(pat) }.getOrNull()?.let { regexes[pat] = it }
+            }
+        }
+        for (key in NESTED_MAP_KEYS) {
             val map = schema[key] as? JsonObject ?: continue
-            for (child in map.values) validateRefs(child, visited)
+            for (child in map.values) precompileSchema(child, visitedRefs, refs, regexes)
         }
-        val singleKeys = listOf("items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames")
-        for (key in singleKeys) {
+        for (key in SINGLE_OR_ARRAY_KEYS) {
             val child = schema[key] ?: continue
-            if (child is JsonObject) validateRefs(child, visited)
-            else if (child is JsonArray) child.forEach { validateRefs(it, visited) }
+            if (child is JsonObject) precompileSchema(child, visitedRefs, refs, regexes)
+            else if (child is JsonArray) child.forEach { precompileSchema(it, visitedRefs, refs, regexes) }
         }
-        val arrayKeys = listOf("allOf", "anyOf", "oneOf", "prefixItems")
-        for (key in arrayKeys) {
+        for (key in ARRAY_SCHEMA_KEYS) {
             val arr = schema[key] as? JsonArray ?: continue
-            for (child in arr) validateRefs(child, visited)
+            for (child in arr) precompileSchema(child, visitedRefs, refs, regexes)
         }
     }
 
@@ -102,10 +127,180 @@ public class SchemaValidator internal constructor(
         return current
     }
 
-    private fun passes(schema: JsonElement, value: JsonElement): Boolean {
-        val temp = mutableListOf<ValidationError>()
-        validateNode(schema, value, "", temp)
-        return temp.isEmpty()
+    private fun passes(schema: JsonElement, value: JsonElement, activeRefsOnValue: Set<String> = emptySet()): Boolean =
+        checkNode(schema, value, activeRefsOnValue)
+
+    private fun checkNode(
+        schema: JsonElement,
+        value: JsonElement,
+        activeRefsOnValue: Set<String>,
+    ): Boolean {
+        if (schema is JsonPrimitive && schema.booleanOrNull != null) {
+            return schema.booleanOrNull != false
+        }
+        if (schema !is JsonObject) return true
+
+        val ref = (schema["\$ref"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (ref != null) {
+            if (ref !in activeRefsOnValue) {
+                val target = lookupRef(ref) ?: return false
+                if (!checkNode(target, value, activeRefsOnValue + ref)) return false
+            }
+        }
+
+        if ("const" in schema) {
+            if (!jsonDeepEqual(value, schema["const"]!!)) return false
+        }
+
+        val enumArr = schema["enum"] as? JsonArray
+        if (enumArr != null && enumArr.none { jsonDeepEqual(value, it) }) return false
+
+        val types = extractTypes(schema)
+        if (types.isNotEmpty() && types.none { matchesJsonType(value, it) }) return false
+
+        if (value is JsonPrimitive && value.isString) {
+            val text = value.content
+            val minLen = (schema["minLength"] as? JsonPrimitive)?.longOrNull
+            val maxLen = (schema["maxLength"] as? JsonPrimitive)?.longOrNull
+            if (minLen != null || maxLen != null) {
+                val cpCount = countCodePoints(text)
+                if (minLen != null && cpCount < minLen) return false
+                if (maxLen != null && cpCount > maxLen) return false
+            }
+            (schema["pattern"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { pat ->
+                if (!regexFor(pat).containsMatchIn(text)) return false
+            }
+            (schema["format"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { fmt ->
+                val check = options.formats[fmt]
+                if (check != null && !check(text)) return false
+            }
+        }
+
+        if (value is JsonPrimitive && !value.isString && value !is JsonNull && value.booleanOrNull == null) {
+            val num = value.doubleOrNull
+            if (num != null && num.isFinite()) {
+                (schema["minimum"] as? JsonPrimitive)?.doubleOrNull?.let { if (num < it) return false }
+                (schema["maximum"] as? JsonPrimitive)?.doubleOrNull?.let { if (num > it) return false }
+                (schema["exclusiveMinimum"] as? JsonPrimitive)?.doubleOrNull?.let { if (num <= it) return false }
+                (schema["exclusiveMaximum"] as? JsonPrimitive)?.doubleOrNull?.let { if (num >= it) return false }
+                (schema["multipleOf"] as? JsonPrimitive)?.doubleOrNull?.let { mult ->
+                    if (mult > 0.0) {
+                        val quotient = num / mult
+                        if (abs(quotient - kotlin.math.round(quotient)) > 1e-9) return false
+                    }
+                }
+            }
+        }
+
+        if (value is JsonArray) {
+            (schema["minItems"] as? JsonPrimitive)?.longOrNull?.let { if (value.size < it) return false }
+            (schema["maxItems"] as? JsonPrimitive)?.longOrNull?.let { if (value.size > it) return false }
+            if ((schema["uniqueItems"] as? JsonPrimitive)?.booleanOrNull == true && !hasUniqueItems(value)) {
+                return false
+            }
+            val prefixItems = (schema["prefixItems"] as? JsonArray) ?: (schema["items"] as? JsonArray)
+            val restItems = when (val items = schema["items"]) {
+                is JsonObject, is JsonPrimitive -> items
+                else -> null
+            }
+            if (prefixItems != null) {
+                for (i in value.indices) {
+                    if (i < prefixItems.size) {
+                        if (!checkNode(prefixItems[i], value[i], emptySet())) return false
+                    } else if (restItems != null) {
+                        if (!checkNode(restItems, value[i], emptySet())) return false
+                    }
+                }
+            } else if (restItems != null) {
+                for (i in value.indices) {
+                    if (!checkNode(restItems, value[i], emptySet())) return false
+                }
+            }
+            val contains = schema["contains"]
+            if (contains != null) {
+                val minContains = (schema["minContains"] as? JsonPrimitive)?.longOrNull ?: 1L
+                val maxContains = (schema["maxContains"] as? JsonPrimitive)?.longOrNull
+                var matchCount = 0L
+                for (item in value) {
+                    if (checkNode(contains, item, emptySet())) {
+                        matchCount++
+                        if (maxContains != null && matchCount > maxContains) return false
+                    }
+                }
+                if (matchCount < minContains) return false
+            }
+        }
+
+        if (value is JsonObject) {
+            (schema["minProperties"] as? JsonPrimitive)?.longOrNull?.let { if (value.size < it) return false }
+            (schema["maxProperties"] as? JsonPrimitive)?.longOrNull?.let { if (value.size > it) return false }
+            val required = schema["required"] as? JsonArray
+            if (required != null) {
+                for (reqElem in required) {
+                    val key = (reqElem as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+                    if (key !in value) return false
+                }
+            }
+            val properties = schema["properties"] as? JsonObject
+            val patternPropertiesObj = schema["patternProperties"] as? JsonObject
+            val additionalProperties = schema["additionalProperties"]
+            val propertyNamesSchema = schema["propertyNames"]
+            if (properties != null || patternPropertiesObj != null || additionalProperties != null || propertyNamesSchema != null) {
+                for ((key, propValue) in value) {
+                    if (propertyNamesSchema != null && !checkNode(propertyNamesSchema, JsonPrimitive(key), emptySet())) {
+                        return false
+                    }
+                    var matched = false
+                    if (properties != null && key in properties) {
+                        matched = true
+                        if (!checkNode(properties[key]!!, propValue, emptySet())) return false
+                    }
+                    if (patternPropertiesObj != null) {
+                        for ((pat, patSchema) in patternPropertiesObj) {
+                            if (regexFor(pat).containsMatchIn(key)) {
+                                matched = true
+                                if (!checkNode(patSchema, propValue, emptySet())) return false
+                            }
+                        }
+                    }
+                    if (!matched && additionalProperties != null) {
+                        if (additionalProperties is JsonPrimitive && additionalProperties.booleanOrNull == false) {
+                            return false
+                        } else if (additionalProperties is JsonObject && !checkNode(additionalProperties, propValue, emptySet())) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+
+        (schema["allOf"] as? JsonArray)?.let { subs ->
+            for (sub in subs) if (!checkNode(sub, value, activeRefsOnValue)) return false
+        }
+        (schema["anyOf"] as? JsonArray)?.let { branches ->
+            if (branches.none { checkNode(it, value, activeRefsOnValue) }) return false
+        }
+        (schema["oneOf"] as? JsonArray)?.let { branches ->
+            var matched = 0
+            for (branch in branches) {
+                if (checkNode(branch, value, activeRefsOnValue)) {
+                    matched++
+                    if (matched > 1) return false
+                }
+            }
+            if (matched != 1) return false
+        }
+        schema["not"]?.let { notSchema ->
+            if (checkNode(notSchema, value, activeRefsOnValue)) return false
+        }
+        schema["if"]?.let { ifSchema ->
+            if (checkNode(ifSchema, value, activeRefsOnValue)) {
+                schema["then"]?.let { if (!checkNode(it, value, activeRefsOnValue)) return false }
+            } else {
+                schema["else"]?.let { if (!checkNode(it, value, activeRefsOnValue)) return false }
+            }
+        }
+        return true
     }
 
     private fun validateNode(
@@ -113,6 +308,7 @@ public class SchemaValidator internal constructor(
         value: JsonElement,
         path: String,
         errors: MutableList<ValidationError>,
+        activeRefsOnValue: Set<String>,
     ) {
         if (schema is JsonPrimitive && schema.booleanOrNull != null) {
             if (schema.booleanOrNull == false) {
@@ -122,15 +318,15 @@ public class SchemaValidator internal constructor(
         }
         if (schema !is JsonObject) return
 
-        // $ref
+        // $ref (guarded against cyclic self-reference on the same value)
         val ref = (schema["\$ref"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        if (ref != null) {
-            val target = resolveRef(ref)
+        if (ref != null && ref !in activeRefsOnValue) {
+            val target = lookupRef(ref)
             if (target == null) {
                 errors += ValidationError(path, "\$ref", "unresolved reference: $ref")
                 return
             }
-            validateNode(target, value, path, errors)
+            validateNode(target, value, path, errors, activeRefsOnValue + ref)
         }
 
         // const
@@ -159,19 +355,19 @@ public class SchemaValidator internal constructor(
         // string keywords
         if (value is JsonPrimitive && value.isString) {
             val text = value.content
-            val cpCount = countCodePoints(text)
-            (schema["minLength"] as? JsonPrimitive)?.longOrNull?.let { min ->
-                if (cpCount < min) {
-                    errors += ValidationError(path, "minLength", "must have at least $min characters")
+            val minLen = (schema["minLength"] as? JsonPrimitive)?.longOrNull
+            val maxLen = (schema["maxLength"] as? JsonPrimitive)?.longOrNull
+            if (minLen != null || maxLen != null) {
+                val cpCount = countCodePoints(text)
+                if (minLen != null && cpCount < minLen) {
+                    errors += ValidationError(path, "minLength", "must have at least $minLen characters")
                 }
-            }
-            (schema["maxLength"] as? JsonPrimitive)?.longOrNull?.let { max ->
-                if (cpCount > max) {
-                    errors += ValidationError(path, "maxLength", "must have at most $max characters")
+                if (maxLen != null && cpCount > maxLen) {
+                    errors += ValidationError(path, "maxLength", "must have at most $maxLen characters")
                 }
             }
             (schema["pattern"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { pat ->
-                if (!Regex(pat).containsMatchIn(text)) {
+                if (!regexFor(pat).containsMatchIn(text)) {
                     errors += ValidationError(path, "pattern", "must match pattern /$pat/")
                 }
             }
@@ -218,20 +414,8 @@ public class SchemaValidator internal constructor(
             (schema["maxItems"] as? JsonPrimitive)?.longOrNull?.let { max ->
                 if (value.size > max) errors += ValidationError(path, "maxItems", "must contain at most $max items")
             }
-            if ((schema["uniqueItems"] as? JsonPrimitive)?.booleanOrNull == true) {
-                var duplicate = false
-                for (i in value.indices) {
-                    for (j in i + 1 until value.size) {
-                        if (jsonDeepEqual(value[i], value[j])) {
-                            duplicate = true
-                            break
-                        }
-                    }
-                    if (duplicate) break
-                }
-                if (duplicate) {
-                    errors += ValidationError(path, "uniqueItems", "array items must be unique")
-                }
+            if ((schema["uniqueItems"] as? JsonPrimitive)?.booleanOrNull == true && !hasUniqueItems(value)) {
+                errors += ValidationError(path, "uniqueItems", "array items must be unique")
             }
 
             val prefixItems = (schema["prefixItems"] as? JsonArray) ?: (schema["items"] as? JsonArray)
@@ -244,14 +428,14 @@ public class SchemaValidator internal constructor(
                 for (i in value.indices) {
                     val itemPath = appendPointer(path, i.toString())
                     if (i < prefixItems.size) {
-                        validateNode(prefixItems[i], value[i], itemPath, errors)
+                        validateNode(prefixItems[i], value[i], itemPath, errors, emptySet())
                     } else if (restItems != null) {
-                        validateNode(restItems, value[i], itemPath, errors)
+                        validateNode(restItems, value[i], itemPath, errors, emptySet())
                     }
                 }
             } else if (restItems != null) {
                 for (i in value.indices) {
-                    validateNode(restItems, value[i], appendPointer(path, i.toString()), errors)
+                    validateNode(restItems, value[i], appendPointer(path, i.toString()), errors, emptySet())
                 }
             }
 
@@ -289,33 +473,33 @@ public class SchemaValidator internal constructor(
             }
 
             val properties = schema["properties"] as? JsonObject
-            val patternProperties = (schema["patternProperties"] as? JsonObject)?.entries?.map { (pat, sub) ->
-                Regex(pat) to sub
-            }.orEmpty()
+            val patternPropertiesObj = schema["patternProperties"] as? JsonObject
             val additionalProperties = schema["additionalProperties"]
             val propertyNamesSchema = schema["propertyNames"]
 
             for ((key, propValue) in value) {
                 val propPath = appendPointer(path, key)
                 if (propertyNamesSchema != null) {
-                    validateNode(propertyNamesSchema, JsonPrimitive(key), propPath, errors)
+                    validateNode(propertyNamesSchema, JsonPrimitive(key), propPath, errors, emptySet())
                 }
                 var matched = false
                 if (properties != null && key in properties) {
                     matched = true
-                    validateNode(properties[key]!!, propValue, propPath, errors)
+                    validateNode(properties[key]!!, propValue, propPath, errors, emptySet())
                 }
-                for ((regex, patSchema) in patternProperties) {
-                    if (regex.containsMatchIn(key)) {
-                        matched = true
-                        validateNode(patSchema, propValue, propPath, errors)
+                if (patternPropertiesObj != null) {
+                    for ((pat, patSchema) in patternPropertiesObj) {
+                        if (regexFor(pat).containsMatchIn(key)) {
+                            matched = true
+                            validateNode(patSchema, propValue, propPath, errors, emptySet())
+                        }
                     }
                 }
                 if (!matched && additionalProperties != null) {
                     if (additionalProperties is JsonPrimitive && additionalProperties.booleanOrNull == false) {
                         errors += ValidationError(propPath, "additionalProperties", "unexpected property \"$key\"")
                     } else if (additionalProperties is JsonObject) {
-                        validateNode(additionalProperties, propValue, propPath, errors)
+                        validateNode(additionalProperties, propValue, propPath, errors, emptySet())
                     }
                 }
             }
@@ -323,15 +507,15 @@ public class SchemaValidator internal constructor(
 
         // combinators
         (schema["allOf"] as? JsonArray)?.forEach { sub ->
-            validateNode(sub, value, path, errors)
+            validateNode(sub, value, path, errors, activeRefsOnValue)
         }
         (schema["anyOf"] as? JsonArray)?.let { branches ->
-            if (branches.none { passes(it, value) }) {
+            if (branches.none { passes(it, value, activeRefsOnValue) }) {
                 errors += ValidationError(path, "anyOf", "must match at least one schema in anyOf")
             }
         }
         (schema["oneOf"] as? JsonArray)?.let { branches ->
-            val matchCount = branches.count { passes(it, value) }
+            val matchCount = branches.count { passes(it, value, activeRefsOnValue) }
             if (matchCount != 1) {
                 errors += ValidationError(
                     path,
@@ -341,15 +525,15 @@ public class SchemaValidator internal constructor(
             }
         }
         schema["not"]?.let { notSchema ->
-            if (passes(notSchema, value)) {
+            if (passes(notSchema, value, activeRefsOnValue)) {
                 errors += ValidationError(path, "not", "must not match disallowed schema")
             }
         }
         schema["if"]?.let { ifSchema ->
-            if (passes(ifSchema, value)) {
-                schema["then"]?.let { validateNode(it, value, path, errors) }
+            if (passes(ifSchema, value, activeRefsOnValue)) {
+                schema["then"]?.let { validateNode(it, value, path, errors, activeRefsOnValue) }
             } else {
-                schema["else"]?.let { validateNode(it, value, path, errors) }
+                schema["else"]?.let { validateNode(it, value, path, errors, activeRefsOnValue) }
             }
         }
     }
@@ -358,14 +542,28 @@ public class SchemaValidator internal constructor(
     // Coercion pipeline (mirrors TS pi-schema's 3-pass Coercer)
     // -------------------------------------------------------------------------
 
-    private fun dropOptionalNulls(value: JsonElement, schema: JsonElement): JsonElement {
+    private fun dropOptionalNulls(
+        value: JsonElement,
+        schema: JsonElement,
+        activeRefs: MutableSet<String>,
+    ): JsonElement {
         if (schema !is JsonObject) return value
+        val ref = (schema["\$ref"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (ref != null) {
+            if (!activeRefs.add(ref)) return value
+            return try {
+                val target = lookupRef(ref) ?: return value
+                dropOptionalNulls(value, target, activeRefs)
+            } finally {
+                activeRefs.remove(ref)
+            }
+        }
         return when (value) {
             is JsonArray -> {
                 var changed = false
                 val items = value.mapIndexed { idx, item ->
                     val itemSchema = itemSchemaAt(schema, idx)
-                    val next = if (itemSchema != null) dropOptionalNulls(item, itemSchema) else item
+                    val next = if (itemSchema != null) dropOptionalNulls(item, itemSchema, activeRefs) else item
                     if (next !== item) changed = true
                     next
                 }
@@ -373,11 +571,9 @@ public class SchemaValidator internal constructor(
             }
             is JsonObject -> {
                 val props = schema["properties"] as? JsonObject
-                val patProps = (schema["patternProperties"] as? JsonObject)?.entries?.map { (p, s) ->
-                    Regex(p) to s
-                }.orEmpty()
+                val patPropsObj = schema["patternProperties"] as? JsonObject
                 val addl = schema["additionalProperties"] as? JsonObject
-                if (props == null && patProps.isEmpty() && addl == null) return value
+                if (props == null && patPropsObj == null && addl == null) return value
 
                 val required = (schema["required"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
@@ -394,23 +590,27 @@ public class SchemaValidator internal constructor(
                             changed = true
                             continue
                         }
-                        var next = dropOptionalNulls(v, propSchema)
-                        for ((rx, ps) in patProps) {
-                            if (rx.containsMatchIn(key)) next = dropOptionalNulls(next, ps)
+                        var next = dropOptionalNulls(v, propSchema, activeRefs)
+                        if (patPropsObj != null) {
+                            for ((pat, ps) in patPropsObj) {
+                                if (regexFor(pat).containsMatchIn(key)) next = dropOptionalNulls(next, ps, activeRefs)
+                            }
                         }
                         if (next !== v) changed = true
                         out[key] = next
                     } else {
                         var matched = false
                         var next = v
-                        for ((rx, ps) in patProps) {
-                            if (rx.containsMatchIn(key)) {
-                                matched = true
-                                next = dropOptionalNulls(next, ps)
+                        if (patPropsObj != null) {
+                            for ((pat, ps) in patPropsObj) {
+                                if (regexFor(pat).containsMatchIn(key)) {
+                                    matched = true
+                                    next = dropOptionalNulls(next, ps, activeRefs)
+                                }
                             }
                         }
                         if (!matched && addl != null) {
-                            next = dropOptionalNulls(v, addl)
+                            next = dropOptionalNulls(v, addl, activeRefs)
                         }
                         if (next !== v) changed = true
                         out[key] = next
@@ -429,7 +629,7 @@ public class SchemaValidator internal constructor(
         if (ref != null) {
             if (!activeRefs.add(ref)) return value
             return try {
-                val target = resolveRef(ref) ?: return value
+                val target = lookupRef(ref) ?: return value
                 convert(target, value, activeRefs)
             } finally {
                 activeRefs.remove(ref)
@@ -549,10 +749,9 @@ public class SchemaValidator internal constructor(
     ): JsonElement {
         if (value !is JsonObject) return value
         val props = schema["properties"] as? JsonObject
-        val patProps = (schema["patternProperties"] as? JsonObject)?.entries?.map { (p, s) ->
-            Regex(p) to s
-        }.orEmpty()
+        val patPropsObj = schema["patternProperties"] as? JsonObject
         val addl = schema["additionalProperties"] as? JsonObject
+        if (props == null && patPropsObj == null && addl == null) return value
 
         var changed = false
         val out = LinkedHashMap<String, JsonElement>(value.size)
@@ -563,10 +762,12 @@ public class SchemaValidator internal constructor(
                 matched = true
                 next = convert(props[key]!!, next, activeRefs)
             }
-            for ((rx, ps) in patProps) {
-                if (rx.containsMatchIn(key)) {
-                    matched = true
-                    next = convert(ps, next, activeRefs)
+            if (patPropsObj != null) {
+                for ((pat, ps) in patPropsObj) {
+                    if (regexFor(pat).containsMatchIn(key)) {
+                        matched = true
+                        next = convert(ps, next, activeRefs)
+                    }
                 }
             }
             if (!matched && addl != null) {
@@ -578,12 +779,26 @@ public class SchemaValidator internal constructor(
         return if (changed) JsonObject(out) else value
     }
 
-    private fun coerceTypes(value: JsonElement, schema: JsonElement): JsonElement {
+    private fun coerceTypes(
+        value: JsonElement,
+        schema: JsonElement,
+        activeRefs: MutableSet<String>,
+    ): JsonElement {
         if (schema !is JsonObject) return value
+        val ref = (schema["\$ref"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (ref != null) {
+            if (!activeRefs.add(ref)) return value
+            return try {
+                val target = lookupRef(ref) ?: return value
+                coerceTypes(value, target, activeRefs)
+            } finally {
+                activeRefs.remove(ref)
+            }
+        }
         var next = value
-        (schema["allOf"] as? JsonArray)?.forEach { member -> next = coerceTypes(next, member) }
-        (schema["anyOf"] as? JsonArray)?.let { branches -> next = coerceUnion(next, branches) }
-        (schema["oneOf"] as? JsonArray)?.let { branches -> next = coerceUnion(next, branches) }
+        (schema["allOf"] as? JsonArray)?.forEach { member -> next = coerceTypes(next, member, activeRefs) }
+        (schema["anyOf"] as? JsonArray)?.let { branches -> next = coerceUnion(next, branches, activeRefs) }
+        (schema["oneOf"] as? JsonArray)?.let { branches -> next = coerceUnion(next, branches, activeRefs) }
 
         val types = extractTypes(schema)
         val matchesUnionMember = types.size > 1 && types.any { matchesJsonType(next, it) }
@@ -596,33 +811,41 @@ public class SchemaValidator internal constructor(
                 }
             }
         }
-        if ("object" in types && next is JsonObject) {
-            next = coerceObjectProperties(next, schema)
+        val isObjSchema = "object" in types || (types.isEmpty() && ("properties" in schema || "patternProperties" in schema || "additionalProperties" in schema))
+        if (isObjSchema && next is JsonObject) {
+            next = coerceObjectProperties(next, schema, activeRefs)
         }
-        if ("array" in types && next is JsonArray) {
-            next = coerceArrayItems(next, schema)
+        val isArrSchema = "array" in types || (types.isEmpty() && ("items" in schema || "prefixItems" in schema))
+        if (isArrSchema && next is JsonArray) {
+            next = coerceArrayItems(next, schema, activeRefs)
         }
         return next
     }
 
-    private fun coerceUnion(value: JsonElement, branches: JsonArray): JsonElement {
+    private fun coerceUnion(
+        value: JsonElement,
+        branches: JsonArray,
+        activeRefs: MutableSet<String>,
+    ): JsonElement {
         for (branch in branches) {
             if (passes(branch, value)) return value
         }
         for (branch in branches) {
-            val coerced = coerceTypes(value, branch)
+            val coerced = coerceTypes(value, branch, activeRefs)
             if (passes(branch, coerced)) return coerced
         }
         return value
     }
 
-    private fun coerceObjectProperties(value: JsonObject, schema: JsonObject): JsonObject {
+    private fun coerceObjectProperties(
+        value: JsonObject,
+        schema: JsonObject,
+        activeRefs: MutableSet<String>,
+    ): JsonObject {
         val props = schema["properties"] as? JsonObject
-        val patProps = (schema["patternProperties"] as? JsonObject)?.entries?.map { (p, s) ->
-            Regex(p) to s
-        }.orEmpty()
+        val patPropsObj = schema["patternProperties"] as? JsonObject
         val addl = schema["additionalProperties"] as? JsonObject
-        if (props == null && patProps.isEmpty() && addl == null) return value
+        if (props == null && patPropsObj == null && addl == null) return value
 
         var changed = false
         val out = LinkedHashMap<String, JsonElement>(value.size)
@@ -631,16 +854,18 @@ public class SchemaValidator internal constructor(
             var matched = false
             if (props != null && key in props) {
                 matched = true
-                next = coerceTypes(next, props[key]!!)
+                next = coerceTypes(next, props[key]!!, activeRefs)
             }
-            for ((rx, ps) in patProps) {
-                if (rx.containsMatchIn(key)) {
-                    matched = true
-                    next = coerceTypes(next, ps)
+            if (patPropsObj != null) {
+                for ((pat, ps) in patPropsObj) {
+                    if (regexFor(pat).containsMatchIn(key)) {
+                        matched = true
+                        next = coerceTypes(next, ps, activeRefs)
+                    }
                 }
             }
             if (!matched && addl != null) {
-                next = coerceTypes(next, addl)
+                next = coerceTypes(next, addl, activeRefs)
             }
             if (next !== v) changed = true
             out[key] = next
@@ -648,16 +873,84 @@ public class SchemaValidator internal constructor(
         return if (changed) JsonObject(out) else value
     }
 
-    private fun coerceArrayItems(value: JsonArray, schema: JsonObject): JsonArray {
+    private fun coerceArrayItems(
+        value: JsonArray,
+        schema: JsonObject,
+        activeRefs: MutableSet<String>,
+    ): JsonArray {
         var changed = false
         val out = value.mapIndexed { idx, item ->
             val itemSchema = itemSchemaAt(schema, idx)
-            val next = if (itemSchema != null) coerceTypes(item, itemSchema) else item
+            val next = if (itemSchema != null) coerceTypes(item, itemSchema, activeRefs) else item
             if (next !== item) changed = true
             next
         }
         return if (changed) JsonArray(out) else value
     }
+
+    private companion object {
+        val NESTED_MAP_KEYS = listOf("properties", "patternProperties", "\$defs", "definitions")
+        val SINGLE_OR_ARRAY_KEYS = listOf("items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames")
+        val ARRAY_SCHEMA_KEYS = listOf("allOf", "anyOf", "oneOf", "prefixItems")
+    }
+}
+
+private class CanonicalJsonKey(val element: JsonElement) {
+    private val hash: Int = canonicalJsonHash(element)
+
+    override fun hashCode(): Int = hash
+
+    override fun equals(other: Any?): Boolean =
+        other is CanonicalJsonKey && jsonDeepEqual(element, other.element)
+}
+
+private const val MAX_EXACT_DOUBLE_LONG: Long = 1L shl 53
+
+private fun canonicalJsonHash(el: JsonElement): Int = when (el) {
+    is JsonNull -> 0
+    is JsonPrimitive -> {
+        if (el.isString) {
+            31 + el.content.hashCode()
+        } else {
+            val b = el.booleanOrNull
+            if (b != null) {
+                if (b) 1231 else 1237
+            } else {
+                val l = el.longOrNull
+                if (l != null && abs(l) > MAX_EXACT_DOUBLE_LONG) {
+                    l.hashCode()
+                } else {
+                    val d = el.doubleOrNull
+                    if (d != null && !d.isNaN()) {
+                        val normalized = if (d == 0.0) 0.0 else d
+                        normalized.toBits().hashCode()
+                    } else {
+                        el.content.hashCode()
+                    }
+                }
+            }
+        }
+    }
+    is JsonArray -> {
+        var h = 1
+        for (item in el) h = 31 * h + canonicalJsonHash(item)
+        h
+    }
+    is JsonObject -> {
+        // Order-independent hash for object key-value pairs
+        var h = 0
+        for ((k, v) in el) h += k.hashCode() xor (31 * canonicalJsonHash(v))
+        h
+    }
+}
+
+private fun hasUniqueItems(array: JsonArray): Boolean {
+    if (array.size <= 1) return true
+    val seen = HashSet<CanonicalJsonKey>(array.size * 2)
+    for (item in array) {
+        if (!seen.add(CanonicalJsonKey(item))) return false
+    }
+    return true
 }
 
 /**
