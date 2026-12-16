@@ -1,0 +1,285 @@
+package dev.pi.ai.auth
+
+import com.sun.net.httpserver.HttpServer
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.util.uuidv7
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import java.awt.Desktop
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.Executors
+
+private val secureRandom = SecureRandom()
+
+public actual fun sha256(bytes: ByteArray): ByteArray =
+    MessageDigest.getInstance("SHA-256").digest(bytes)
+
+public actual fun secureRandomBytes(size: Int): ByteArray =
+    ByteArray(size).also(secureRandom::nextBytes)
+
+public actual fun localFileExists(path: String): Boolean {
+    val expanded = expandHome(path)
+    return runCatching { Files.isRegularFile(Paths.get(expanded)) }.getOrDefault(false)
+}
+
+public actual fun defaultCredentialStore(agentDir: String?): CredentialStore {
+    val dir = agentDir ?: Paths.get(System.getProperty("user.home") ?: ".", ".pi", "agent").toString()
+    val authFile = Paths.get(dir, "auth.json").toAbsolutePath().normalize()
+    return FileCredentialStore(authFile)
+}
+
+public actual fun defaultDeviceId(agentDir: String?): String {
+    val dir = agentDir ?: Paths.get(System.getProperty("user.home") ?: ".", ".pi", "agent").toString()
+    val file = Paths.get(dir, "device-id").toAbsolutePath().normalize()
+    if (Files.isRegularFile(file)) {
+        val existing = runCatching { Files.readString(file, StandardCharsets.UTF_8).trim() }.getOrNull()
+        if (!existing.isNullOrBlank()) return existing
+    }
+    val generated = uuidv7()
+    runCatching {
+        file.parent?.let { Files.createDirectories(it) }
+        Files.writeString(file, generated + "\n", StandardCharsets.UTF_8)
+    }
+    return generated
+}
+
+public actual fun openBrowserUrl(url: String): Boolean {
+    return runCatching {
+        if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+            Desktop.getDesktop().browse(URI(url))
+            return true
+        }
+        val os = System.getProperty("os.name").orEmpty().lowercase()
+        val cmd = when {
+            os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", url)
+            os.contains("mac") -> listOf("open", url)
+            else -> listOf("xdg-open", url)
+        }
+        ProcessBuilder(cmd).start()
+        true
+    }.getOrDefault(false)
+}
+
+/**
+ * File-backed [CredentialStore] persisting `~/.pi/agent/auth.json` in exact TS Pi format,
+ * preserving unknown provider entries and serializing per-provider read-modify-write operations.
+ */
+public class FileCredentialStore(
+    public val authPath: Path,
+) : CredentialStore {
+    private val fileMutex = Mutex()
+    private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
+
+    override suspend fun read(providerId: String): Credential? = fileMutex.withLock {
+        val raw = readRawMap()
+        val elem = raw[providerId] ?: return@withLock null
+        runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+    }
+
+    override suspend fun list(): List<CredentialInfo> = fileMutex.withLock {
+        readRawMap().entries.mapNotNull { (id, elem) ->
+            val cred = runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+                ?: return@mapNotNull null
+            CredentialInfo(
+                providerId = id,
+                type = when (cred) {
+                    is ApiKeyCredential -> AuthType.API_KEY
+                    is OAuthCredential -> AuthType.OAUTH
+                },
+            )
+        }
+    }
+
+    override suspend fun modify(providerId: String, fn: suspend (Credential?) -> Credential?): Credential? =
+        fileMutex.withLock {
+            val raw = readRawMap().toMutableMap()
+            val current = raw[providerId]?.let {
+                runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
+            }
+            val next = fn(current)
+            if (next != null) {
+                raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
+                writeRawMap(raw)
+                next
+            } else {
+                current
+            }
+        }
+
+    override suspend fun delete(providerId: String) {
+        fileMutex.withLock {
+            val raw = readRawMap().toMutableMap()
+            if (raw.remove(providerId) != null) {
+                writeRawMap(raw)
+            }
+        }
+    }
+
+    private fun readRawMap(): Map<String, JsonElement> {
+        if (!Files.isRegularFile(authPath)) return emptyMap()
+        val text = runCatching { Files.readString(authPath, StandardCharsets.UTF_8) }.getOrNull()
+            ?.removePrefix("\uFEFF")
+            ?.trim()
+            .orEmpty()
+        if (text.isEmpty()) return emptyMap()
+        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return emptyMap()
+        return obj
+    }
+
+    private fun writeRawMap(map: Map<String, JsonElement>) {
+        authPath.parent?.let { Files.createDirectories(it) }
+        val json = PiAiJson.encodeToString(rawMapSerializer, map)
+        val tmp = authPath.resolveSibling("${authPath.fileName}.tmp")
+        Files.writeString(tmp, json + "\n", StandardCharsets.UTF_8)
+        runCatching {
+            Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"))
+        }
+        Files.move(tmp, authPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+public actual fun startOAuthCallbackServer(
+    providerName: String,
+    host: String,
+    port: Int,
+    path: String,
+    expectedState: String?,
+): OAuthCallbackHandle {
+    val result = CompletableDeferred<Map<String, String>>()
+    val executor = Executors.newCachedThreadPool { r -> Thread(r, "pi-oauth-callback").apply { isDaemon = true } }
+    val servers = mutableListOf<HttpServer>()
+
+    fun attachContext(server: HttpServer) {
+        server.executor = executor
+        server.createContext(path) { exchange ->
+            try {
+                if (!exchange.requestMethod.equals("GET", ignoreCase = true)) {
+                    sendHtml(exchange, 405, renderOAuthHtml("Authentication failed", "Method not allowed."))
+                    return@createContext
+                }
+                val query = parseQueryParams(exchange.requestURI.rawQuery)
+                val err = query["error"]
+                if (!err.isNullOrBlank()) {
+                    val desc = query["error_description"] ?: err
+                    sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "$providerName authorization failed: $desc"))
+                    result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
+                    return@createContext
+                }
+                if (expectedState != null && query["state"] != expectedState) {
+                    sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "OAuth state mismatch."))
+                    return@createContext
+                }
+                if (query["code"].isNullOrBlank()) {
+                    sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "Missing authorization code."))
+                    return@createContext
+                }
+                sendHtml(
+                    exchange,
+                    200,
+                    renderOAuthHtml(
+                        "Authentication successful",
+                        "Signed in to $providerName. You may now close this window and return to Pi.",
+                    ),
+                )
+                result.complete(query)
+            } catch (t: Throwable) {
+                runCatching { sendHtml(exchange, 500, renderOAuthHtml("Authentication failed", t.message ?: "Internal error")) }
+                result.completeExceptionally(t)
+            }
+        }
+    }
+
+    val primary = HttpServer.create(InetSocketAddress(host, port), 0)
+    attachContext(primary)
+    primary.start()
+    servers += primary
+    val boundPort = primary.address.port
+
+    // On Windows/macOS, `localhost` often resolves to IPv6 `::1` first. Best-effort bind `::1` as well.
+    if (host == "127.0.0.1" || host.equals("localhost", ignoreCase = true)) {
+        runCatching {
+            val ipv6 = HttpServer.create(InetSocketAddress("::1", boundPort), 0)
+            attachContext(ipv6)
+            ipv6.start()
+            servers += ipv6
+        }
+    }
+
+    val uri = "http://$host:$boundPort$path"
+
+    return object : OAuthCallbackHandle {
+        override val redirectUri: String = uri
+
+        override suspend fun awaitCallback(): Map<String, String> = result.await()
+
+        override fun close() {
+            result.cancel()
+            for (srv in servers) {
+                runCatching { srv.stop(0) }
+            }
+            runCatching { executor.shutdownNow() }
+        }
+    }
+}
+
+private fun sendHtml(exchange: com.sun.net.httpserver.HttpExchange, status: Int, html: String) {
+    val bytes = html.toByteArray(StandardCharsets.UTF_8)
+    exchange.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
+    exchange.responseHeaders.set("Cache-Control", "no-store")
+    exchange.responseHeaders.set("Connection", "close")
+    exchange.sendResponseHeaders(status, bytes.size.toLong())
+    exchange.responseBody.use { it.write(bytes) }
+}
+
+private fun parseQueryParams(rawQuery: String?): Map<String, String> {
+    if (rawQuery.isNullOrEmpty()) return emptyMap()
+    val out = LinkedHashMap<String, String>()
+    for (pair in rawQuery.split('&')) {
+        if (pair.isEmpty()) continue
+        val eq = pair.indexOf('=')
+        val k = URLDecoder.decode(if (eq >= 0) pair.substring(0, eq) else pair, StandardCharsets.UTF_8)
+        val v = if (eq >= 0) URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8) else ""
+        out[k] = v
+    }
+    return out
+}
+
+private fun renderOAuthHtml(title: String, message: String): String = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>$title</title>
+  <style>
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+           background:#09090b; color:#fafafa; font-family:system-ui,sans-serif; text-align:center; padding:24px; }
+    main { max-width:520px; }
+    p { color:#a1a1aa; line-height:1.6; }
+  </style>
+</head>
+<body><main><h1>$title</h1><p>$message</p></main></body>
+</html>
+""".trimIndent()
+
+private fun expandHome(path: String): String = when {
+    path == "~" -> System.getProperty("user.home") ?: "."
+    path.startsWith("~/") || path.startsWith("~\\") ->
+        (System.getProperty("user.home") ?: ".") + File.separator + path.substring(2)
+    else -> path
+}

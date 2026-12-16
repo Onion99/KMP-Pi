@@ -1,0 +1,623 @@
+package dev.pi.coding.cli
+
+import dev.pi.ai.auth.ApiKeyCredential
+import dev.pi.ai.auth.AuthCheckResult
+import dev.pi.ai.auth.AuthCheckStatus
+import dev.pi.ai.auth.AuthEvent
+import dev.pi.ai.auth.AuthInteraction
+import dev.pi.ai.auth.AuthManager
+import dev.pi.ai.auth.AuthPrompt
+import dev.pi.ai.auth.AuthResult
+import dev.pi.ai.auth.AuthSelectOption
+import dev.pi.ai.auth.AuthType
+import dev.pi.ai.auth.OAuthCredential
+import dev.pi.ai.model.ModelRegistry
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.util.currentTimeMillis
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * Platform-independent terminal abstraction for `pi auth` CLI subcommands.
+ */
+public interface AuthTerminal {
+    public val isInteractive: Boolean
+    public fun stdout(text: String)
+    public fun stderr(text: String)
+    public suspend fun readLine(prompt: String): String?
+    public suspend fun readSecret(prompt: String): String?
+    public fun openBrowser(url: String): Boolean
+}
+
+/**
+ * Parses duration strings such as `30s`, `5m`, `1h`, `500ms`, `2d`, or bare seconds (`60`).
+ */
+public fun parseDurationMs(raw: String): Long? {
+    val trimmed = raw.trim().lowercase()
+    if (trimmed.isEmpty()) return null
+    val match = Regex("^(\\d+(?:\\.\\d+)?)(ms|s|m|h|d)?$").matchEntire(trimmed) ?: return null
+    val amount = match.groupValues[1].toDoubleOrNull() ?: return null
+    val unit = match.groupValues[2].ifEmpty { "s" }
+    val multiplier = when (unit) {
+        "ms" -> 1.0
+        "s" -> 1_000.0
+        "m" -> 60_000.0
+        "h" -> 3_600_000.0
+        "d" -> 86_400_000.0
+        else -> return null
+    }
+    return (amount * multiplier).toLong().coerceAtLeast(0L)
+}
+
+public fun formatAuthHelp(): String = """
+pi auth - Manage provider authentication (GPT / OpenAI, Codex, Gemini, Vertex AI)
+
+Usage:
+  pi auth <command> [options]
+
+Commands:
+  login [provider] [--api-key] [--no-browser]
+      Log in to a provider and save credentials to ~/.pi/agent/auth.json.
+      Providers & aliases:
+        openai (gpt, chatgpt)    OpenAI ChatGPT OAuth (browser) or API key
+        openai-codex (codex)     OpenAI Codex OAuth (browser PKCE or headless device code)
+        google (gemini)          Google Gemini API key
+        google-vertex (vertex)   Google Vertex AI (API key, gcloud ADC, or service account JSON)
+        anthropic, deepseek, groq, openrouter, xai
+
+  logout [provider]
+      Remove saved credentials for a provider from ~/.pi/agent/auth.json.
+
+  check [--provider <name>] [--model <spec>] [--json] [--credentials] [--no-refresh]
+      Check authentication status. Exit codes: 0=ready, 1=not ready, 2=usage error.
+
+  print-api-key [--provider <name>] [--model <spec>]
+      Print the resolved API key or OAuth access token to stdout.
+
+  print-bearer-token [--provider <name>] [--model <spec>] [--min-expiry <dur>]
+      Print a bearer token, refreshing OAuth tokens expiring within <dur> (e.g. 5m, 30s).
+
+  status
+      Show authentication summary for all registered providers.
+
+  help
+      Show this help message.
+""".trimIndent()
+
+public suspend fun runAuthCli(
+    args: List<String>,
+    authManager: AuthManager,
+    modelRegistry: ModelRegistry = ModelRegistry(),
+    terminal: AuthTerminal,
+): Int {
+    val subcommand = args.firstOrNull()?.lowercase()
+    if (subcommand == null || subcommand == "help" || subcommand == "-h" || subcommand == "--help") {
+        terminal.stdout(formatAuthHelp() + "\n")
+        return 0
+    }
+    val rest = args.drop(1)
+    return when (subcommand) {
+        "login" -> runAuthLogin(rest, authManager, terminal)
+        "logout" -> runAuthLogout(rest, authManager, terminal)
+        "check" -> runAuthCheck(rest, authManager, modelRegistry, terminal)
+        "print-api-key" -> runPrintToken(rest, authManager, modelRegistry, terminal, bearerMode = false)
+        "print-bearer-token" -> runPrintToken(rest, authManager, modelRegistry, terminal, bearerMode = true)
+        "status" -> runAuthStatus(authManager, terminal)
+        else -> {
+            terminal.stderr("Unknown auth command: $subcommand\nRun `pi auth help` for usage.\n")
+            2
+        }
+    }
+}
+
+private suspend fun runAuthLogin(
+    args: List<String>,
+    authManager: AuthManager,
+    terminal: AuthTerminal,
+): Int {
+    var providerArg: String? = null
+    var forceApiKey = false
+    var noBrowser = false
+
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-h", "--help" -> {
+                terminal.stdout(formatAuthHelp() + "\n")
+                return 0
+            }
+            "--api-key" -> forceApiKey = true
+            "--no-browser" -> noBrowser = true
+            "--provider", "-p" -> {
+                if (i + 1 >= args.size) {
+                    terminal.stderr("Error: $a requires a value\n")
+                    return 2
+                }
+                providerArg = args[++i]
+            }
+            else -> {
+                if (a.startsWith("-")) {
+                    terminal.stderr("Error: Unknown option for auth login: $a\n")
+                    return 2
+                }
+                if (providerArg == null) {
+                    providerArg = a
+                } else {
+                    terminal.stderr("Error: Unexpected argument: $a\n")
+                    return 2
+                }
+            }
+        }
+        i++
+    }
+
+    val providerId = if (providerArg != null) {
+        val resolved = authManager.resolveProviderId(providerArg)
+        if (resolved == null) {
+            terminal.stderr(
+                "Unknown provider: $providerArg\nSupported providers: ${authManager.getProviders().joinToString(", ") { it.id }}\n",
+            )
+            return 2
+        }
+        resolved
+    } else {
+        if (!terminal.isInteractive) {
+            terminal.stderr("Error: Specify a provider in non-interactive mode (e.g. `pi auth login openai` or `pi auth login google`).\n")
+            return 2
+        }
+        val providers = authManager.getProviders()
+        promptSelect(
+            terminal = terminal,
+            message = "Select provider to log in",
+            options = providers.map { def ->
+                val modes = buildList {
+                    if (def.oauth != null) add("OAuth")
+                    if (def.apiKey != null) add("API key")
+                }.joinToString(" / ")
+                AuthSelectOption(
+                    id = def.id,
+                    label = "${def.id} — ${def.name}",
+                    description = modes,
+                )
+            },
+        ) ?: return 1
+    }
+
+    val interaction = TerminalAuthInteraction(terminal = terminal, noBrowser = noBrowser)
+    return try {
+        val (def, saved) = authManager.login(
+            providerRef = providerId,
+            interaction = interaction,
+            preferApiKey = forceApiKey,
+            preferBrowser = !noBrowser,
+        )
+        val kind = when (saved) {
+            is OAuthCredential -> "OAuth"
+            is ApiKeyCredential -> if (saved.key.isNullOrBlank()) "Environment/ADC" else "API key"
+        }
+        terminal.stdout("\nSuccessfully logged in to ${def.id} ($kind). Credentials saved to ~/.pi/agent/auth.json\n")
+        0
+    } catch (e: Throwable) {
+        terminal.stderr("Login failed for $providerId: ${e.message ?: e}\n")
+        1
+    }
+}
+
+private suspend fun runAuthLogout(
+    args: List<String>,
+    authManager: AuthManager,
+    terminal: AuthTerminal,
+): Int {
+    var providerArg: String? = null
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-h", "--help" -> {
+                terminal.stdout(formatAuthHelp() + "\n")
+                return 0
+            }
+            "--provider", "-p" -> {
+                if (i + 1 >= args.size) {
+                    terminal.stderr("Error: $a requires a value\n")
+                    return 2
+                }
+                providerArg = args[++i]
+            }
+            else -> {
+                if (a.startsWith("-")) {
+                    terminal.stderr("Error: Unknown option for auth logout: $a\n")
+                    return 2
+                }
+                if (providerArg == null) providerArg = a
+                else {
+                    terminal.stderr("Error: Unexpected argument: $a\n")
+                    return 2
+                }
+            }
+        }
+        i++
+    }
+
+    val providerId = if (providerArg != null) {
+        authManager.resolveProviderId(providerArg) ?: providerArg
+    } else {
+        val stored = authManager.credentialStore.list().map { it.providerId }.sorted()
+        if (stored.isEmpty()) {
+            terminal.stdout("No stored credentials to remove.\n")
+            return 0
+        }
+        if (!terminal.isInteractive) {
+            terminal.stderr("Error: Specify a provider to log out (stored: ${stored.joinToString(", ")}).\n")
+            return 2
+        }
+        promptSelect(
+            terminal = terminal,
+            message = "Select provider to log out",
+            options = stored.map { AuthSelectOption(id = it, label = it) },
+        ) ?: return 1
+    }
+
+    val existed = authManager.logout(providerId)
+    if (existed) {
+        terminal.stdout("Removed stored credentials for $providerId.\n")
+    } else {
+        terminal.stdout("No stored credentials found for $providerId.\n")
+    }
+    return 0
+}
+
+private suspend fun runAuthCheck(
+    args: List<String>,
+    authManager: AuthManager,
+    modelRegistry: ModelRegistry,
+    terminal: AuthTerminal,
+): Int {
+    var providerArg: String? = null
+    var modelArg: String? = null
+    var jsonOutput = false
+    var includeCredentials = false
+    var refresh = true
+
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-h", "--help" -> {
+                terminal.stdout(formatAuthHelp() + "\n")
+                return 0
+            }
+            "--provider", "-p" -> {
+                if (i + 1 >= args.size) {
+                    terminal.stderr("Error: $a requires a value\n")
+                    return 2
+                }
+                providerArg = args[++i]
+            }
+            "--model", "-m" -> {
+                if (i + 1 >= args.size) {
+                    terminal.stderr("Error: $a requires a value\n")
+                    return 2
+                }
+                modelArg = args[++i]
+            }
+            "--json" -> jsonOutput = true
+            "--credentials" -> includeCredentials = true
+            "--no-refresh" -> refresh = false
+            else -> {
+                if (a.startsWith("-")) {
+                    terminal.stderr("Error: Unknown option for auth check: $a\n")
+                    return 2
+                }
+                if (providerArg == null) providerArg = a
+                else {
+                    terminal.stderr("Error: Unexpected argument: $a\n")
+                    return 2
+                }
+            }
+        }
+        i++
+    }
+
+    val resolvedProvider = resolveProviderFromArgs(providerArg, modelArg, authManager, modelRegistry)
+    if (providerArg != null || modelArg != null) {
+        if (resolvedProvider == null) {
+            terminal.stderr("Error: Could not resolve provider from arguments.\n")
+            return 2
+        }
+        val check = authManager.checkAuth(resolvedProvider, refresh = refresh)
+        val storedCred = authManager.credentialStore.read(resolvedProvider)
+        val authRes = if (includeCredentials && check.status == AuthCheckStatus.READY) {
+            runCatching { authManager.resolveAuth(resolvedProvider, allowRefresh = false) }.getOrNull()
+        } else null
+        if (jsonOutput) {
+            terminal.stdout(PiAiJson.encodeToString(checkToJson(check, storedCred, authRes)) + "\n")
+        } else {
+            terminal.stdout(formatCheckHuman(check, storedCred) + "\n")
+        }
+        return if (check.status == AuthCheckStatus.READY) 0 else 1
+    }
+
+    val results = authManager.getProviders().map { def ->
+        val check = authManager.checkAuth(def.id, refresh = refresh)
+        val storedCred = authManager.credentialStore.read(def.id)
+        val authRes = if (includeCredentials && check.status == AuthCheckStatus.READY) {
+            runCatching { authManager.resolveAuth(def.id, allowRefresh = false) }.getOrNull()
+        } else null
+        Triple(check, storedCred, authRes)
+    }
+    if (jsonOutput) {
+        val arr = JsonArray(results.map { (c, cred, res) -> checkToJson(c, cred, res) })
+        terminal.stdout(PiAiJson.encodeToString(arr) + "\n")
+    } else {
+        for ((check, storedCred, _) in results) {
+            terminal.stdout(formatCheckHuman(check, storedCred) + "\n")
+        }
+    }
+    return if (results.any { it.first.status == AuthCheckStatus.READY }) 0 else 1
+}
+
+private suspend fun runPrintToken(
+    args: List<String>,
+    authManager: AuthManager,
+    modelRegistry: ModelRegistry,
+    terminal: AuthTerminal,
+    bearerMode: Boolean,
+): Int {
+    var providerArg: String? = null
+    var modelArg: String? = null
+    var minExpiryMs: Long? = null
+
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-h", "--help" -> {
+                terminal.stdout(formatAuthHelp() + "\n")
+                return 0
+            }
+            "--provider", "-p" -> {
+                if (i + 1 >= args.size) {
+                    terminal.stderr("Error: $a requires a value\n")
+                    return 2
+                }
+                providerArg = args[++i]
+            }
+            "--model", "-m" -> {
+                if (i + 1 >= args.size) {
+                    terminal.stderr("Error: $a requires a value\n")
+                    return 2
+                }
+                modelArg = args[++i]
+            }
+            "--min-expiry" -> {
+                if (!bearerMode) {
+                    terminal.stderr("Error: --min-expiry is only valid for print-bearer-token\n")
+                    return 2
+                }
+                if (i + 1 >= args.size) {
+                    terminal.stderr("Error: --min-expiry requires a duration (e.g. 5m, 30s)\n")
+                    return 2
+                }
+                val parsed = parseDurationMs(args[++i])
+                if (parsed == null) {
+                    terminal.stderr("Error: Invalid duration for --min-expiry\n")
+                    return 2
+                }
+                minExpiryMs = parsed
+            }
+            else -> {
+                if (a.startsWith("-")) {
+                    terminal.stderr("Error: Unknown option: $a\n")
+                    return 2
+                }
+                if (providerArg == null) providerArg = a
+                else {
+                    terminal.stderr("Error: Unexpected argument: $a\n")
+                    return 2
+                }
+            }
+        }
+        i++
+    }
+
+    val provider = resolveProviderFromArgs(providerArg, modelArg, authManager, modelRegistry)
+    if (provider == null) {
+        terminal.stderr("Error: Specify --provider <name> or --model <spec>\n")
+        return 2
+    }
+
+    return try {
+        val result = authManager.resolveAuth(
+            providerRef = provider,
+            minOAuthValidityMs = minExpiryMs ?: (5 * 60 * 1000L),
+        )
+        val token = result?.auth?.apiKey?.takeIf { it.isNotBlank() }
+        if (token == null) {
+            terminal.stderr("No API key/token available for $provider. Run `pi auth login $provider`.\n")
+            1
+        } else {
+            terminal.stdout(token + "\n")
+            0
+        }
+    } catch (e: Throwable) {
+        terminal.stderr("Failed to resolve credentials for $provider: ${e.message ?: e}\n")
+        1
+    }
+}
+
+private suspend fun runAuthStatus(
+    authManager: AuthManager,
+    terminal: AuthTerminal,
+): Int {
+    terminal.stdout("Provider Authentication Status:\n")
+    for (def in authManager.getProviders()) {
+        val check = authManager.checkAuth(def.id, refresh = false)
+        val storedCred = authManager.credentialStore.read(def.id)
+        terminal.stdout("  ${formatCheckHuman(check, storedCred)}\n")
+    }
+    return 0
+}
+
+private fun resolveProviderFromArgs(
+    providerArg: String?,
+    modelArg: String?,
+    authManager: AuthManager,
+    modelRegistry: ModelRegistry,
+): String? {
+    if (!providerArg.isNullOrBlank()) {
+        return authManager.resolveProviderId(providerArg) ?: providerArg
+    }
+    if (!modelArg.isNullOrBlank()) {
+        val slash = modelArg.indexOf('/')
+        if (slash > 0) {
+            val raw = modelArg.substring(0, slash)
+            return authManager.resolveProviderId(raw) ?: raw
+        }
+        val found = modelRegistry.resolve(modelArg)
+        if (found != null) return authManager.resolveProviderId(found.provider) ?: found.provider
+    }
+    return null
+}
+
+private fun formatCheckHuman(check: AuthCheckResult, storedCred: dev.pi.ai.auth.Credential?): String {
+    val isReady = check.status == AuthCheckStatus.READY
+    val mark = if (isReady) "[OK]" else "[  ]"
+    val detail = when (check.status) {
+        AuthCheckStatus.READY -> buildString {
+            append(check.authType?.name?.lowercase() ?: "ready")
+            check.source?.let { append(" via ").append(it) }
+            if (storedCred is OAuthCredential) {
+                val remainingSec = ((storedCred.expires - currentTimeMillis()) / 1000L)
+                if (remainingSec > 0) append(" (expires in ${formatRemainingTime(remainingSec)})")
+                else append(" (expired; will refresh)")
+            }
+        }
+        AuthCheckStatus.INVALID -> "invalid: ${check.reason ?: "error"}"
+        AuthCheckStatus.NOT_READY -> "not configured"
+    }
+    return "$mark ${check.provider.padEnd(15)} $detail"
+}
+
+private fun formatRemainingTime(seconds: Long): String = when {
+    seconds < 60 -> "${seconds}s"
+    seconds < 3600 -> "${seconds / 60}m"
+    seconds < 86_400 -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+    else -> "${seconds / 86_400}d"
+}
+
+private fun checkToJson(
+    check: AuthCheckResult,
+    storedCred: dev.pi.ai.auth.Credential?,
+    authRes: AuthResult?,
+): JsonObject = buildJsonObject {
+    put("provider", check.provider)
+    put("status", when (check.status) {
+        AuthCheckStatus.READY -> "ready"
+        AuthCheckStatus.NOT_READY -> "not_ready"
+        AuthCheckStatus.INVALID -> "invalid"
+    })
+    put("authenticated", check.status == AuthCheckStatus.READY)
+    check.authType?.let {
+        put(
+            "authType",
+            when (it) {
+                AuthType.API_KEY -> "api_key"
+                AuthType.OAUTH -> "oauth"
+            },
+        )
+    }
+    check.source?.let { put("source", it) }
+    if (storedCred is OAuthCredential) {
+        put("expiresAt", storedCred.expires)
+    }
+    check.reason?.let { put("reason", it) }
+    if (authRes != null) {
+        put(
+            "credentials",
+            buildJsonObject {
+                authRes.auth.apiKey?.let { put("apiKey", it) }
+                authRes.auth.headers?.let { hdrs ->
+                    put("headers", JsonObject(hdrs.mapValues { (_, v) -> JsonPrimitive(v ?: "") }))
+                }
+                authRes.env?.let { env ->
+                    put("env", JsonObject(env.mapValues { (_, v) -> JsonPrimitive(v) }))
+                }
+            },
+        )
+    }
+}
+
+private suspend fun promptSelect(
+    terminal: AuthTerminal,
+    message: String,
+    options: List<AuthSelectOption>,
+): String? {
+    terminal.stderr("$message\n")
+    options.forEachIndexed { idx, opt ->
+        val desc = opt.description?.let { " ($it)" } ?: ""
+        terminal.stderr("  ${idx + 1}. ${opt.label}$desc\n")
+    }
+    val raw = terminal.readLine("Select [1-${options.size}]: ")?.trim() ?: return null
+    if (raw.isEmpty()) return options.firstOrNull()?.id
+    val num = raw.toIntOrNull()
+    if (num != null && num in 1..options.size) {
+        return options[num - 1].id
+    }
+    return options.firstOrNull {
+        it.id.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true)
+    }?.id ?: throw IllegalArgumentException("Invalid selection: $raw")
+}
+
+private class TerminalAuthInteraction(
+    private val terminal: AuthTerminal,
+    private val noBrowser: Boolean,
+) : AuthInteraction {
+    override suspend fun prompt(prompt: AuthPrompt): String = when (prompt) {
+        is AuthPrompt.Text -> {
+            val phHint = prompt.placeholder?.takeIf { it.isNotEmpty() }?.let { " [$it]" } ?: ""
+            terminal.readLine("${prompt.message}$phHint: ")?.trim().orEmpty()
+        }
+        is AuthPrompt.ManualCode -> {
+            val phHint = prompt.placeholder?.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""
+            terminal.readLine("${prompt.message}$phHint: ")?.trim().orEmpty()
+        }
+        is AuthPrompt.Secret -> {
+            terminal.readSecret("${prompt.message}: ")?.trim()
+                ?: throw IllegalStateException("Input cancelled")
+        }
+        is AuthPrompt.Select -> {
+            promptSelect(terminal, prompt.message, prompt.options)
+                ?: throw IllegalStateException("Selection cancelled")
+        }
+    }
+
+    override fun notify(event: AuthEvent) {
+        when (event) {
+            is AuthEvent.AuthUrl -> {
+                terminal.stderr("\nAuthorize in browser:\n  ${event.url}\n")
+                event.instructions?.let { terminal.stderr("  $it\n") }
+                if (!noBrowser && terminal.openBrowser(event.url)) {
+                    terminal.stderr("  (Opened browser automatically)\n")
+                }
+            }
+            is AuthEvent.DeviceCode -> {
+                terminal.stderr("\nOpen: ${event.verificationUri}\n")
+                terminal.stderr("Enter code: ${event.userCode}\n")
+                if (!noBrowser) {
+                    terminal.openBrowser(event.verificationUri)
+                }
+            }
+            is AuthEvent.Progress -> {
+                terminal.stderr("\n${event.message}\n")
+            }
+            is AuthEvent.Info -> {
+                terminal.stderr("${event.message}\n")
+                for ((label, url) in event.links) {
+                    terminal.stderr("  $label: $url\n")
+                }
+            }
+        }
+    }
+}

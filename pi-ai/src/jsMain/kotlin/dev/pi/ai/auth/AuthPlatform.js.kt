@@ -1,0 +1,265 @@
+package dev.pi.ai.auth
+
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.util.sha256PureKotlin
+import dev.pi.ai.util.uuidv7
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import org.khronos.webgl.Uint8Array
+import org.khronos.webgl.get
+import kotlin.random.Random
+
+private fun isNodeRuntime(): Boolean =
+    js("typeof process !== 'undefined' && process != null && process.versions != null && process.versions.node != null")
+        .unsafeCast<Boolean>()
+
+private fun nodeRequire(moduleName: String): dynamic {
+    val req: dynamic = js("(typeof require === 'function') ? require : null")
+    if (req != null) return req(moduleName)
+    return null
+}
+
+public actual fun sha256(bytes: ByteArray): ByteArray = sha256PureKotlin(bytes)
+
+public actual fun secureRandomBytes(size: Int): ByteArray {
+    if (size <= 0) return ByteArray(0)
+    val webCrypto: dynamic = js("(typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') ? globalThis.crypto : null")
+    if (webCrypto != null) {
+        val arr = Uint8Array(size)
+        webCrypto.getRandomValues(arr)
+        return ByteArray(size) { i -> arr[i] }
+    }
+    if (isNodeRuntime()) {
+        val crypto = nodeRequire("crypto")
+        if (crypto != null) {
+            val buf: dynamic = crypto.randomBytes(size)
+            return ByteArray(size) { i -> (buf[i] as Int).toByte() }
+        }
+    }
+    return Random.Default.nextBytes(size)
+}
+
+public actual fun localFileExists(path: String): Boolean {
+    if (!isNodeRuntime()) return false
+    val fs = nodeRequire("fs") ?: return false
+    return runCatching {
+        val expanded = expandNodeHome(path)
+        fs.existsSync(expanded) == true && fs.statSync(expanded).isFile() == true
+    }.getOrDefault(false)
+}
+
+public actual fun defaultCredentialStore(agentDir: String?): CredentialStore {
+    if (!isNodeRuntime()) return InMemoryCredentialStore()
+    val pathMod = nodeRequire("path") ?: return InMemoryCredentialStore()
+    val dir = agentDir ?: pathMod.join(nodeHomeDir(), ".pi", "agent").toString()
+    val authPath = pathMod.join(dir, "auth.json").toString()
+    return NodeFileCredentialStore(authPath)
+}
+
+public actual fun defaultDeviceId(agentDir: String?): String {
+    if (!isNodeRuntime()) return uuidv7()
+    val fs = nodeRequire("fs") ?: return uuidv7()
+    val pathMod = nodeRequire("path") ?: return uuidv7()
+    val dir = agentDir ?: pathMod.join(nodeHomeDir(), ".pi", "agent").toString()
+    val file = pathMod.join(dir, "device-id").toString()
+    val existing = runCatching {
+        if (fs.existsSync(file) == true) fs.readFileSync(file, "utf8").toString().trim() else null
+    }.getOrNull()
+    if (!existing.isNullOrBlank()) return existing
+    val generated = uuidv7()
+    runCatching {
+        fs.mkdirSync(dir, js("{ recursive: true }"))
+        fs.writeFileSync(file, generated + "\n", "utf8")
+    }
+    return generated
+}
+
+public actual fun openBrowserUrl(url: String): Boolean {
+    val win: dynamic = js("(typeof window !== 'undefined' && typeof window.open === 'function') ? window : null")
+    if (win != null) {
+        return runCatching {
+            win.open(url, "_blank", "noopener,noreferrer")
+            true
+        }.getOrDefault(false)
+    }
+    return false
+}
+
+public actual fun startOAuthCallbackServer(
+    providerName: String,
+    host: String,
+    port: Int,
+    path: String,
+    expectedState: String?,
+): OAuthCallbackHandle {
+    if (!isNodeRuntime()) {
+        throw UnsupportedOperationException(
+            "Local OAuth callback server is not available in browser JS; complete redirect manually.",
+        )
+    }
+    val http = nodeRequire("http")
+        ?: throw UnsupportedOperationException("Node http module unavailable")
+    val result = CompletableDeferred<Map<String, String>>()
+    val normalizedPath = if (path.startsWith("/")) path else "/$path"
+
+    val server: dynamic = http.createServer { req: dynamic, res: dynamic ->
+        runCatching {
+            val method = (req.method ?: "").toString()
+            val rawUrl = (req.url ?: "/").toString()
+            val reqPath = rawUrl.substringBefore('?')
+            val rawQuery = if ('?' in rawUrl) rawUrl.substringAfter('?') else null
+
+            fun sendHtml(status: Int, html: String) {
+                res.writeHead(
+                    status,
+                    js("{ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Connection': 'close' }"),
+                )
+                res.end(html)
+            }
+
+            if (reqPath != normalizedPath) {
+                sendHtml(404, renderOAuthCallbackHtml("Not found", "Unknown callback path."))
+                return@runCatching
+            }
+            if (!method.equals("GET", ignoreCase = true)) {
+                sendHtml(405, renderOAuthCallbackHtml("Authentication failed", "Method not allowed."))
+                return@runCatching
+            }
+            val query = parseOAuthQueryParams(rawQuery)
+            val err = query["error"]
+            if (!err.isNullOrBlank()) {
+                val desc = query["error_description"] ?: err
+                sendHtml(400, renderOAuthCallbackHtml("Authentication failed", "$providerName authorization failed: $desc"))
+                result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
+                return@runCatching
+            }
+            if (expectedState != null && query["state"] != expectedState) {
+                sendHtml(400, renderOAuthCallbackHtml("Authentication failed", "OAuth state mismatch."))
+                return@runCatching
+            }
+            if (query["code"].isNullOrBlank()) {
+                sendHtml(400, renderOAuthCallbackHtml("Authentication failed", "Missing authorization code."))
+                return@runCatching
+            }
+            sendHtml(
+                200,
+                renderOAuthCallbackHtml(
+                    "Authentication successful",
+                    "Signed in to $providerName. You may now close this window and return to Pi.",
+                ),
+            )
+            result.complete(query)
+        }
+    }
+
+    server.listen(port, host)
+    val addr = server.address()
+    val boundPort = if (addr != null && addr.port != null) (addr.port as Int) else port
+    val uri = "http://$host:$boundPort$normalizedPath"
+
+    return object : OAuthCallbackHandle {
+        override val redirectUri: String = uri
+
+        override suspend fun awaitCallback(): Map<String, String> = result.await()
+
+        override fun close() {
+            result.cancel()
+            runCatching { server.close() }
+        }
+    }
+}
+
+public class NodeFileCredentialStore(
+    public val authPath: String,
+) : CredentialStore {
+    private val fileMutex = Mutex()
+    private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
+
+    override suspend fun read(providerId: String): Credential? = fileMutex.withLock {
+        val raw = readRawMap()
+        val elem = raw[providerId] ?: return@withLock null
+        runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+    }
+
+    override suspend fun list(): List<CredentialInfo> = fileMutex.withLock {
+        readRawMap().entries.mapNotNull { (id, elem) ->
+            val cred = runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+                ?: return@mapNotNull null
+            CredentialInfo(
+                providerId = id,
+                type = when (cred) {
+                    is ApiKeyCredential -> AuthType.API_KEY
+                    is OAuthCredential -> AuthType.OAUTH
+                },
+            )
+        }
+    }
+
+    override suspend fun modify(providerId: String, fn: suspend (Credential?) -> Credential?): Credential? =
+        fileMutex.withLock {
+            val raw = readRawMap().toMutableMap()
+            val current = raw[providerId]?.let {
+                runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
+            }
+            val next = fn(current)
+            if (next != null) {
+                raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
+                writeRawMap(raw)
+                next
+            } else {
+                current
+            }
+        }
+
+    override suspend fun delete(providerId: String) {
+        fileMutex.withLock {
+            val raw = readRawMap().toMutableMap()
+            if (raw.remove(providerId) != null) {
+                writeRawMap(raw)
+            }
+        }
+    }
+
+    private fun readRawMap(): Map<String, JsonElement> {
+        val fs = nodeRequire("fs") ?: return emptyMap()
+        if (fs.existsSync(authPath) != true) return emptyMap()
+        val text = runCatching { fs.readFileSync(authPath, "utf8").toString() }.getOrNull()
+            ?.removePrefix("\uFEFF")
+            ?.trim()
+            .orEmpty()
+        if (text.isEmpty()) return emptyMap()
+        return runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: emptyMap()
+    }
+
+    private fun writeRawMap(map: Map<String, JsonElement>) {
+        val fs = nodeRequire("fs") ?: return
+        val pathMod = nodeRequire("path") ?: return
+        val parent = pathMod.dirname(authPath).toString()
+        fs.mkdirSync(parent, js("{ recursive: true }"))
+        val json = PiAiJson.encodeToString(rawMapSerializer, map) + "\n"
+        val tmp = "$authPath.tmp"
+        fs.writeFileSync(tmp, json, js("{ encoding: 'utf8', mode: 0o600 }"))
+        fs.renameSync(tmp, authPath)
+    }
+}
+
+private fun nodeHomeDir(): String {
+    val osMod = nodeRequire("os") ?: return "."
+    return runCatching { osMod.homedir().toString() }.getOrDefault(".")
+}
+
+private fun expandNodeHome(path: String): String {
+    val home = nodeHomeDir()
+    val pathMod = nodeRequire("path")
+    return when {
+        path == "~" -> home
+        path.startsWith("~/") || path.startsWith("~\\") ->
+            if (pathMod != null) pathMod.join(home, path.substring(2)).toString() else "$home/${path.substring(2)}"
+        else -> path
+    }
+}

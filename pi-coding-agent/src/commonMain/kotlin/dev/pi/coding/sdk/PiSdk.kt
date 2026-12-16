@@ -1,0 +1,225 @@
+package dev.pi.coding.sdk
+
+import dev.pi.agent.Agent
+import dev.pi.agent.AgentInitialState
+import dev.pi.agent.AgentOptions
+import dev.pi.agent.AgentTool
+import dev.pi.agent.StreamFn
+import dev.pi.agent.toAgentMessage
+import dev.pi.ai.api.ApiRegistry
+import dev.pi.ai.auth.AuthManager
+import dev.pi.ai.auth.defaultCredentialStore
+import dev.pi.ai.model.BuiltInModels
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelRegistry
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.coding.mcp.McpConfigLoader
+import dev.pi.coding.mcp.McpManager
+import dev.pi.coding.messages.convertCodingMessagesToLlm
+import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.ProcessExecutor
+import dev.pi.coding.platform.currentWorkingDir
+import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.defaultProcessExecutor
+import dev.pi.coding.resources.BuildSystemPromptOptions
+import dev.pi.coding.resources.ResourceLoader
+import dev.pi.coding.resources.SettingsManager
+import dev.pi.coding.resources.buildInitialSystemMessage
+import dev.pi.coding.runtime.AgentSession
+import dev.pi.coding.session.SessionManager
+import dev.pi.coding.tools.createAllBuiltInTools
+import dev.pi.mcp.config.McpServerConfig
+import dev.pi.mcp.oauth.McpAuthProvider
+import dev.pi.mcp.transport.McpTransport
+
+public data class CreateAgentSessionOptions(
+    val cwd: String = currentWorkingDir(),
+    val agentDir: String? = null,
+    val model: Model? = null,
+    val modelSpec: String? = null,
+    val provider: String? = null,
+    val baseUrl: String? = null,
+    val apiKey: String? = null,
+    val thinkingLevel: ThinkingLevel? = null,
+    val systemPrompt: String? = null,
+    val appendSystemPrompt: List<String> = emptyList(),
+    val toolNames: List<String>? = null,
+    val noTools: Boolean = false,
+    val customTools: List<AgentTool> = emptyList(),
+    val sessionManager: SessionManager? = null,
+    val settingsManager: SettingsManager? = null,
+    val modelRegistry: ModelRegistry? = null,
+    val authManager: AuthManager? = null,
+    val apiRegistry: ApiRegistry? = null,
+    val streamFn: StreamFn? = null,
+    val includeContextFiles: Boolean = true,
+    val includeSkills: Boolean = true,
+    val includePromptTemplates: Boolean = true,
+    val enableMcp: Boolean = true,
+    val mcpManager: McpManager? = null,
+    val mcpServers: Map<String, McpServerConfig> = emptyMap(),
+    val mcpTransportFactory: ((name: String, config: McpServerConfig, authProvider: McpAuthProvider?) -> McpTransport)? = null,
+    val fs: FileSystem = defaultFileSystem(),
+    val processExecutor: ProcessExecutor = defaultProcessExecutor(),
+)
+
+/**
+ * Primary Kotlin SDK factory for creating a configured [AgentSession].
+ * Mirrors TS `@earendil-works/pi-coding-agent` `createAgentSession()`.
+ */
+public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSessionOptions()): AgentSession {
+    val fs = options.fs
+    val cwd = fs.normalize(options.cwd)
+    val settingsManager = options.settingsManager ?: SettingsManager.load(cwd = cwd, agentDir = options.agentDir, fs = fs)
+    val modelRegistry = options.modelRegistry ?: ModelRegistry()
+    val authManager = options.authManager ?: AuthManager(credentialStore = defaultCredentialStore(options.agentDir))
+    val ownedApiRegistry = if (options.apiRegistry == null && options.streamFn == null) ApiRegistry() else null
+    val apiRegistry = options.apiRegistry ?: ownedApiRegistry
+
+    val sessionManager = options.sessionManager ?: SessionManager.create(cwd = cwd, fs = fs)
+    val restored = sessionManager.buildSessionContext()
+
+    val normalizedProvider = options.provider?.let { authManager.resolveProviderId(it) ?: it }
+    val explicitProvider = normalizedProvider ?: options.model?.provider ?: settingsManager.getDefaultProvider()
+    if (!options.apiKey.isNullOrBlank() && !explicitProvider.isNullOrBlank()) {
+        modelRegistry.setApiKey(explicitProvider, options.apiKey)
+    }
+
+    val normalizedModelSpec = options.modelSpec?.let { spec ->
+        val slash = spec.indexOf('/')
+        if (slash > 0 && normalizedProvider == null) {
+            val rawProv = spec.substring(0, slash)
+            "${authManager.resolveProviderId(rawProv) ?: rawProv}/${spec.substring(slash + 1)}"
+        } else {
+            spec
+        }
+    }
+
+    // Resolve model priority: explicit Model > CLI modelSpec > CLI provider > restored session model > settings > available model > fallback
+    val resolvedModel = options.model
+        ?: normalizedModelSpec?.let { spec ->
+            modelRegistry.resolve(spec, providerHint = normalizedProvider, baseUrlOverride = options.baseUrl)
+        }
+        ?: normalizedProvider?.let { p ->
+            modelRegistry.getAll(p).firstOrNull()?.let { m ->
+                if (options.baseUrl != null) m.copy(baseUrl = options.baseUrl) else m
+            }
+        }
+        ?: restored.model?.let { ref -> modelRegistry.find(ref.provider, ref.modelId) }
+        ?: settingsManager.getDefaultModel()?.let { spec ->
+            modelRegistry.resolve(spec, providerHint = settingsManager.getDefaultProvider(), baseUrlOverride = options.baseUrl)
+        }
+        ?: modelRegistry.getAvailable().firstOrNull()
+        ?: BuiltInModels.all.first()
+
+    if (!options.apiKey.isNullOrBlank()) {
+        modelRegistry.setApiKey(resolvedModel.provider, options.apiKey)
+    }
+
+    val resolvedThinking = options.thinkingLevel
+        ?: ThinkingLevel.entries.firstOrNull { it.name.equals(restored.thinkingLevel, ignoreCase = true) }
+        ?: settingsManager.getDefaultThinkingLevel()
+
+    val resources = ResourceLoader.load(
+        cwd = cwd,
+        agentDir = options.agentDir,
+        includeContextFiles = options.includeContextFiles,
+        includeSkills = options.includeSkills,
+        includePromptTemplates = options.includePromptTemplates,
+        fs = fs,
+    )
+
+    val selectedToolNames = if (options.noTools) {
+        emptyList()
+    } else {
+        options.toolNames ?: settingsManager.getSettings().enabledTools ?: listOf("read", "bash", "edit", "write")
+    }
+    val allBuiltIns = createAllBuiltInTools(cwd, fs, options.processExecutor)
+    val builtInTools = selectedToolNames.mapNotNull { allBuiltIns[it] }
+    val allTools = builtInTools + options.customTools
+
+    val resolvedMcpManager: McpManager? = when {
+        !options.enableMcp -> null
+        options.mcpManager != null -> options.mcpManager
+        else -> {
+            val loadedMcp = McpConfigLoader.load(cwd = cwd, agentDir = options.agentDir, fs = fs)
+            val mergedServers = LinkedHashMap<String, McpServerConfig>().apply {
+                putAll(loadedMcp.servers)
+                putAll(options.mcpServers)
+            }
+            if (mergedServers.isEmpty()) null else McpManager(
+                cwd = cwd,
+                initialServers = mergedServers,
+                authManager = authManager,
+                oauthStateStore = McpManager.defaultOAuthStore(options.agentDir, fs),
+                fs = fs,
+                transportFactory = options.mcpTransportFactory,
+            )
+        }
+    }
+
+    val mcpCustomSections = buildMap<String, String> {
+        resolvedMcpManager?.formatPromptSummary()?.let { put("mcp_servers", it) }
+    }
+
+    val promptOptions = BuildSystemPromptOptions(
+        cwd = cwd,
+        customPrompt = options.systemPrompt,
+        appendSystemPrompt = options.appendSystemPrompt,
+        selectedTools = allTools.map { it.name },
+        contextFiles = resources.contextFiles,
+        skills = resources.skills,
+        customSections = mcpCustomSections,
+    )
+    val leadingSystem = buildInitialSystemMessage(promptOptions, allTools.map { it.toToolDeclaration() })
+
+    val initialMessages = if (restored.messages.isNotEmpty()) {
+        restored.messages
+    } else {
+        listOf(leadingSystem.toAgentMessage())
+    }
+
+    val effectiveStreamFn: StreamFn = options.streamFn ?: { m, ctx, opts ->
+        requireNotNull(apiRegistry).streamTranscript(m, ctx, opts)
+    }
+
+    val agent = Agent(
+        AgentOptions(
+            initialState = AgentInitialState(
+                model = resolvedModel,
+                thinkingLevel = resolvedThinking,
+                tools = allTools,
+                messages = initialMessages,
+            ),
+            streamFn = effectiveStreamFn,
+            convertToLlm = ::convertCodingMessagesToLlm,
+            getApiKey = { providerId ->
+                options.apiKey?.takeIf { it.isNotBlank() }
+                    ?: modelRegistry.getApiKeyOverride(providerId)
+            },
+            resolveAuth = { providerId ->
+                if (!options.apiKey.isNullOrBlank() || modelRegistry.getApiKeyOverride(providerId) != null) null
+                else authManager.resolveAuth(providerId)
+            },
+            steeringMode = settingsManager.getSteeringMode(),
+            followUpMode = settingsManager.getFollowUpMode(),
+            sessionId = sessionManager.getSessionId(),
+        ),
+    )
+
+    return AgentSession(
+        cwd = cwd,
+        agent = agent,
+        sessionManager = sessionManager,
+        settingsManager = settingsManager,
+        modelRegistry = modelRegistry,
+        resources = resources,
+        fs = fs,
+        processExecutor = options.processExecutor,
+        streamFn = effectiveStreamFn,
+        authManager = authManager,
+        mcpManager = resolvedMcpManager,
+        baseTools = allTools,
+        onDispose = { ownedApiRegistry?.close() },
+    )
+}

@@ -1,0 +1,325 @@
+package dev.pi.ai.api
+
+import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.ContentBlock
+import dev.pi.ai.model.Context
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.ProviderResponse
+import dev.pi.ai.model.SimpleStreamOptions
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.StreamOptions
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.TranscriptContext
+import dev.pi.ai.model.Usage
+import dev.pi.ai.model.getEnvApiKey
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.ProviderHttpException
+import dev.pi.ai.util.ServerSentEvent
+import dev.pi.ai.util.SseDecoder
+import dev.pi.ai.util.createDefaultHttpClient
+import dev.pi.ai.util.currentTimeMillis
+import dev.pi.ai.util.normalizeContext
+import dev.pi.ai.util.parseRetryAfterMs
+import dev.pi.ai.util.withProviderRetry
+import io.ktor.client.HttpClient
+import io.ktor.client.request.headers
+import io.ktor.client.request.preparePost
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+
+/**
+ * Contract for an LLM wire-protocol adapter (OpenAI Completions, Anthropic Messages, Google Gemini, etc.).
+ */
+public interface ApiStreamProvider {
+    public val api: String
+
+    public fun stream(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions = SimpleStreamOptions(),
+    ): AssistantMessageEventStream
+}
+
+/**
+ * Shared Ktor SSE POST helper used by HTTP-based provider adapters.
+ */
+internal suspend fun executeSsePost(
+    httpClient: HttpClient,
+    url: String,
+    payload: JsonObject,
+    requestHeaders: Map<String, String>,
+    model: Model,
+    options: StreamOptions,
+    onEvent: suspend (ServerSentEvent) -> Unit,
+) {
+    val finalPayload = options.onPayload?.invoke(payload, model) ?: payload
+    val bodyText = PiAiJson.encodeToString(finalPayload)
+
+    withProviderRetry(
+        maxRetries = options.maxRetries ?: 2,
+        maxRetryDelayMs = options.maxRetryDelayMs ?: 60_000L,
+    ) {
+        httpClient.preparePost(url) {
+            contentType(ContentType.Application.Json)
+            headers {
+                requestHeaders.forEach { (k, v) -> append(k, v) }
+            }
+            setBody(bodyText)
+        }.execute { response ->
+            val statusCode = response.status.value
+            val respHeaders = response.headers.entries().associate { (k, v) -> k.lowercase() to v.joinToString(", ") }
+            options.onResponse?.invoke(ProviderResponse(statusCode, respHeaders), model)
+
+            if (statusCode !in 200..299) {
+                val errBody = response.bodyAsText()
+                val retryAfter = parseRetryAfterMs(respHeaders["retry-after"])
+                throw ProviderHttpException(
+                    statusCode = statusCode,
+                    responseBody = errBody,
+                    retryAfterMs = retryAfter,
+                    message = "${model.provider} API error ($statusCode): $errBody",
+                )
+            }
+
+            val channel = response.bodyAsChannel()
+            val decoder = SseDecoder()
+            val buffer = ByteArray(8192)
+            while (!channel.isClosedForRead) {
+                val read = channel.readAvailable(buffer, 0, buffer.size)
+                if (read > 0) {
+                    for (ev in decoder.push(buffer, read)) {
+                        onEvent(ev)
+                    }
+                } else if (read < 0) {
+                    break
+                }
+            }
+            for (ev in decoder.end()) {
+                onEvent(ev)
+            }
+        }
+    }
+}
+
+internal fun mergeRequestHeaders(
+    defaults: Map<String, String>,
+    modelHeaders: Map<String, String>?,
+    optionHeaders: Map<String, String?>?,
+): Map<String, String> {
+    val result = LinkedHashMap<String, String>()
+    fun putCaseInsensitive(key: String, value: String?) {
+        val existing = result.keys.firstOrNull { it.equals(key, ignoreCase = true) }
+        if (existing != null) result.remove(existing)
+        if (value != null) result[key] = value
+    }
+    defaults.forEach { (k, v) -> putCaseInsensitive(k, v) }
+    modelHeaders?.forEach { (k, v) -> putCaseInsensitive(k, v) }
+    optionHeaders?.forEach { (k, v) -> putCaseInsensitive(k, v) }
+    return result
+}
+
+internal fun resolveApiKey(model: Model, options: StreamOptions): String? =
+    options.apiKey?.takeIf { it.isNotBlank() } ?: getEnvApiKey(model.provider)
+
+internal fun launchProviderStream(
+    scope: CoroutineScope,
+    model: Model,
+    block: suspend (AssistantMessageEventStream, AssistantMessage) -> Unit,
+): AssistantMessageEventStream {
+    val stream = AssistantMessageEventStream()
+    val initial = AssistantMessage(
+        content = emptyList(),
+        api = model.api,
+        provider = model.provider,
+        model = model.id,
+        usage = Usage.empty(),
+        stopReason = StopReason.PENDING,
+        timestamp = currentTimeMillis(),
+    )
+    val job = scope.launch {
+        try {
+            block(stream, initial)
+        } catch (e: CancellationException) {
+            val aborted = initial.copy(
+                stopReason = StopReason.ABORTED,
+                errorMessage = e.message ?: "Request was aborted",
+            )
+            stream.push(AssistantMessageEvent.Error(StopReason.ABORTED, aborted))
+            stream.end(aborted)
+        } catch (e: Throwable) {
+            val failed = initial.copy(
+                stopReason = StopReason.ERROR,
+                errorMessage = e.message ?: e.toString(),
+            )
+            stream.push(AssistantMessageEvent.Error(StopReason.ERROR, failed))
+            stream.end(failed)
+        }
+    }
+    stream.attachJob(job)
+    return stream
+}
+
+internal fun kmpDefaultApiProviders(
+    httpClient: HttpClient,
+    scope: CoroutineScope,
+): List<ApiStreamProvider> = listOf(
+    OpenAiCompletionsApi(httpClient, scope),
+    OpenAiResponsesApi(httpClient, scope),
+    OpenAiCodexResponsesApi(httpClient, scope),
+    AnthropicMessagesApi(httpClient, scope),
+    GoogleGenerativeAiApi(httpClient, scope, KnownApi.GOOGLE_GENERATIVE_AI),
+    GoogleGenerativeAiApi(httpClient, scope, KnownApi.GOOGLE_VERTEX),
+)
+
+internal expect fun platformDefaultApiProviders(
+    httpClient: HttpClient,
+    scope: CoroutineScope,
+    useOfficialSdks: Boolean,
+): List<ApiStreamProvider>
+
+/**
+ * Registry mapping [Model.api] identifiers to [ApiStreamProvider] implementations.
+ *
+ * When [useOfficialSdks] is `true` (default), platforms with official vendor SDKs (e.g. JVM with
+ * `com.openai:openai-java` and `com.google.genai:google-genai`) use those SDKs for OpenAI & Gemini.
+ * Set [useOfficialSdks] to `false` to force the pure-KMP Ktor HTTP adapters (e.g. for Ktor `MockEngine` tests).
+ */
+public class ApiRegistry(
+    private val httpClient: HttpClient = createDefaultHttpClient(),
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    useOfficialSdks: Boolean = true,
+) {
+    private val providers = LinkedHashMap<String, ApiStreamProvider>()
+
+    init {
+        for (provider in platformDefaultApiProviders(httpClient, scope, useOfficialSdks)) {
+            register(provider)
+        }
+    }
+
+    public fun register(provider: ApiStreamProvider) {
+        providers[provider.api] = provider
+    }
+
+    public fun get(api: String): ApiStreamProvider? = providers[api]
+
+    public fun stream(
+        model: Model,
+        context: Context,
+        options: SimpleStreamOptions = SimpleStreamOptions(),
+    ): AssistantMessageEventStream = streamTranscript(model, normalizeContext(context), options)
+
+    public fun streamTranscript(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions = SimpleStreamOptions(),
+    ): AssistantMessageEventStream {
+        val provider = providers[model.api]
+            ?: return launchProviderStream(scope, model) { _, _ ->
+                throw IllegalArgumentException("No API provider registered for api: ${model.api}")
+            }
+        return provider.stream(model, context, options)
+    }
+
+    public suspend fun complete(
+        model: Model,
+        context: Context,
+        options: SimpleStreamOptions = SimpleStreamOptions(),
+    ): AssistantMessage = stream(model, context, options).result()
+
+    public suspend fun completeTranscript(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions = SimpleStreamOptions(),
+    ): AssistantMessage = streamTranscript(model, context, options).result()
+
+    public fun close() {
+        httpClient.close()
+    }
+}
+
+/**
+ * Scriptable mock provider for deterministic unit and integration testing without network calls.
+ * Mirrors TS `@earendil-works/pi-ai` `faux.ts`.
+ */
+public class FauxProvider(
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val responder: suspend (Model, TranscriptContext, SimpleStreamOptions) -> AssistantMessage,
+) : ApiStreamProvider {
+    override val api: String = KnownApi.FAUX
+
+    override fun stream(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions,
+    ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
+        val finalMsg = responder(model, context, options)
+        if (finalMsg.stopReason == StopReason.ERROR || finalMsg.stopReason == StopReason.ABORTED) {
+            stream.push(AssistantMessageEvent.Error(finalMsg.stopReason, finalMsg))
+            stream.end(finalMsg)
+            return@launchProviderStream
+        }
+
+        val blocks = mutableListOf<ContentBlock>()
+        var partial = initial.copy(content = emptyList())
+        stream.push(AssistantMessageEvent.Start(partial))
+
+        for (block in finalMsg.content) {
+            val idx = blocks.size
+            when (block) {
+                is TextContent -> {
+                    blocks.add(TextContent(""))
+                    partial = partial.copy(content = blocks.toList())
+                    stream.push(AssistantMessageEvent.TextStart(idx, partial))
+                    blocks[idx] = block
+                    partial = partial.copy(content = blocks.toList())
+                    stream.push(AssistantMessageEvent.TextDelta(idx, block.text, partial))
+                    stream.push(AssistantMessageEvent.TextEnd(idx, block.text, partial))
+                }
+                is ThinkingContent -> {
+                    blocks.add(ThinkingContent(""))
+                    partial = partial.copy(content = blocks.toList())
+                    stream.push(AssistantMessageEvent.ThinkingStart(idx, partial))
+                    blocks[idx] = block
+                    partial = partial.copy(content = blocks.toList())
+                    stream.push(AssistantMessageEvent.ThinkingDelta(idx, block.thinking, partial))
+                    stream.push(AssistantMessageEvent.ThinkingEnd(idx, block.thinking, partial))
+                }
+                is ToolCall -> {
+                    blocks.add(block)
+                    partial = partial.copy(content = blocks.toList())
+                    stream.push(AssistantMessageEvent.ToolCallStart(idx, partial))
+                    stream.push(AssistantMessageEvent.ToolCallDelta(idx, PiAiJson.encodeToString(block.arguments), partial))
+                    stream.push(AssistantMessageEvent.ToolCallEnd(idx, block, partial))
+                }
+                else -> {
+                    blocks.add(block)
+                }
+            }
+        }
+
+        val doneMsg = finalMsg.copy(
+            api = finalMsg.api.ifEmpty { model.api },
+            provider = finalMsg.provider.ifEmpty { model.provider },
+            model = finalMsg.model.ifEmpty { model.id },
+        )
+        stream.push(AssistantMessageEvent.Done(doneMsg.stopReason, doneMsg))
+        stream.end(doneMsg)
+    }
+}

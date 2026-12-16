@@ -1,0 +1,156 @@
+package dev.pi.schema
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+class SchemaValidatorTest {
+    private val json = Json
+
+    @Test
+    fun validatesObjectWithRequiredAndTypes() {
+        val schema = schemaObject {
+            required("path", schemaString(minLength = 1))
+            optional("offset", schemaInteger(minimum = 1))
+            optional("limit", schemaInteger(minimum = 1))
+            additionalProperties = false
+        }
+        val validator = compileSchema(schema)
+
+        val valid = json.parseToJsonElement("""{"path": "README.md", "offset": 10}""")
+        assertTrue(validator.check(valid))
+
+        val missingRequired = json.parseToJsonElement("""{"offset": 1}""")
+        val errs = validator.errors(missingRequired)
+        assertEquals(1, errs.size)
+        assertEquals("/path", errs[0].path)
+        assertEquals("required", errs[0].keyword)
+
+        val extraProp = json.parseToJsonElement("""{"path": "a.kt", "unknown": true}""")
+        val extraErrs = validator.errors(extraProp)
+        assertEquals(1, extraErrs.size)
+        assertEquals("/unknown", extraErrs[0].path)
+        assertEquals("additionalProperties", extraErrs[0].keyword)
+    }
+
+    @Test
+    fun coercesLlmToolArguments() {
+        val schema = schemaObject {
+            required("path", schemaString())
+            optional("offset", schemaInteger(minimum = 1))
+            optional("recursive", schemaBoolean())
+            optional("tags", schemaArray(schemaString()))
+        }
+        val validator = compileSchema(schema, CompileOptions(coerce = true))
+
+        val input = json.parseToJsonElement(
+            """{"path": "src/App.kt", "offset": "42", "recursive": "true", "tags": "core", "limit": null}""",
+        )
+        // Also test optional null dropped for declared optional property
+        val withNullOffset = json.parseToJsonElement(
+            """{"path": "src/App.kt", "offset": null, "recursive": "false", "tags": "single"}""",
+        )
+
+        val res1 = assertIs<ParseResult.Ok<JsonElement>>(validator.parse(input))
+        val obj1 = res1.value.jsonObject
+        assertEquals(42, obj1["offset"]?.jsonPrimitive?.int)
+        assertEquals("true", obj1["recursive"]?.jsonPrimitive?.content)
+        assertFalse(obj1["recursive"]!!.jsonPrimitive.isString)
+        assertEquals(listOf("core"), obj1["tags"]?.jsonArray?.map { it.jsonPrimitive.content })
+
+        val res2 = assertIs<ParseResult.Ok<JsonElement>>(validator.parse(withNullOffset))
+        val obj2 = res2.value.jsonObject
+        assertFalse("offset" in obj2)
+        assertEquals("false", obj2["recursive"]?.jsonPrimitive?.content)
+        assertEquals(listOf("single"), obj2["tags"]?.jsonArray?.map { it.jsonPrimitive.content })
+    }
+
+    @Test
+    fun supportsLocalRefsAndUnresolvedRefPolicies() {
+        val schema = json.parseToJsonElement(
+            """
+            {
+              "type": "object",
+              "${'$'}defs": {
+                "edit": {
+                  "type": "object",
+                  "properties": {
+                    "oldText": { "type": "string" },
+                    "newText": { "type": "string" }
+                  },
+                  "required": ["oldText", "newText"]
+                }
+              },
+              "properties": {
+                "edits": {
+                  "type": "array",
+                  "items": { "${'$'}ref": "#/${'$'}defs/edit" }
+                }
+              },
+              "required": ["edits"]
+            }
+            """.trimIndent(),
+        )
+        val validator = compileSchema(schema)
+        assertTrue(validator.check(json.parseToJsonElement("""{"edits": [{"oldText": "a", "newText": "b"}]}""")))
+        val errs = validator.errors(json.parseToJsonElement("""{"edits": [{"oldText": "a"}]}"""))
+        assertEquals(1, errs.size)
+        assertEquals("/edits/0/newText", errs[0].path)
+
+        val brokenSchema = json.parseToJsonElement(
+            """{"type": "object", "properties": {"x": {"${'$'}ref": "#/${'$'}defs/missing"}}}""",
+        )
+        assertFailsWith<IllegalArgumentException> {
+            compileSchema(brokenSchema, CompileOptions(unresolvedRefs = UnresolvedRefPolicy.THROW))
+        }
+        val forgiving = compileSchema(brokenSchema, CompileOptions(unresolvedRefs = UnresolvedRefPolicy.REJECT))
+        assertTrue(forgiving.check(JsonObject(emptyMap())))
+        val missingErrs = forgiving.errors(buildJsonObject { put("x", 1) })
+        assertEquals(1, missingErrs.size)
+        assertEquals("\$ref", missingErrs[0].keyword)
+    }
+
+    @Test
+    fun supportsFormatsAndCombinators() {
+        val schema = schemaObject {
+            required("id", schemaString(format = "uuid"))
+            required("mode", schemaEnum(listOf("text", "json", "rpc")))
+            optional("count", schemaAnyOf(schemaInteger(minimum = 0), buildJsonObject { put("type", "null") }))
+        }
+        val validator = compileSchema(schema, CompileOptions(formats = StandardFormats.all))
+
+        assertTrue(
+            validator.check(
+                json.parseToJsonElement("""{"id": "123e4567-e89b-12d3-a456-426614174000", "mode": "rpc", "count": null}"""),
+            ),
+        )
+        val bad = validator.errors(
+            json.parseToJsonElement("""{"id": "not-a-uuid", "mode": "bad"}"""),
+        )
+        assertEquals(2, bad.size)
+        assertTrue(bad.any { it.path == "/id" && it.keyword == "format" })
+        assertTrue(bad.any { it.path == "/mode" && it.keyword == "enum" })
+    }
+
+    @Test
+    fun supportsDeepEqualNumericEquivalence() {
+        assertTrue(jsonDeepEqual(JsonPrimitive(1), JsonPrimitive(1.0)))
+        assertFalse(jsonDeepEqual(JsonPrimitive("1"), JsonPrimitive(1)))
+        assertTrue(jsonDeepEqual(JsonArray(listOf(JsonNull, JsonPrimitive(true))), JsonArray(listOf(JsonNull, JsonPrimitive(true)))))
+    }
+}

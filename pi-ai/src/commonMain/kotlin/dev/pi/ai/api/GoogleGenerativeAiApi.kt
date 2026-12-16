@@ -1,0 +1,395 @@
+package dev.pi.ai.api
+
+import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.ContentBlock
+import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.Message
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.SimpleStreamOptions
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.ToolChoice
+import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.TranscriptContext
+import dev.pi.ai.model.Usage
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.calculateCost
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.collapseSystemMessages
+import dev.pi.ai.util.contentText
+import dev.pi.ai.util.currentTimeMillis
+import dev.pi.ai.util.getCurrentSystemPrompt
+import dev.pi.ai.util.getCurrentTools
+import dev.pi.ai.util.sanitizeSurrogates
+import dev.pi.ai.util.withoutInitialSystemMessage
+import io.ktor.client.HttpClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+/**
+ * Google Generative AI (Gemini) streaming API adapter (`google-generative-ai`).
+ * Uses `POST {baseUrl}/models/{modelId}:streamGenerateContent?alt=sse`.
+ */
+public class GoogleGenerativeAiApi(
+    private val httpClient: HttpClient,
+    private val scope: CoroutineScope,
+    override val api: String = KnownApi.GOOGLE_GENERATIVE_AI,
+) : ApiStreamProvider {
+
+    override fun stream(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions,
+    ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
+        val apiKey = resolveApiKey(model, options)
+            ?: throw IllegalStateException("No API key for provider: ${model.provider}")
+
+        val headers = mergeRequestHeaders(
+            defaults = mapOf("x-goog-api-key" to apiKey),
+            modelHeaders = model.headers,
+            optionHeaders = options.headers,
+        )
+
+        val normalized = collapseSystemMessages(context)
+        val payload = buildRequestPayload(model, normalized, options)
+        val url = "${model.baseUrl.trimEnd('/')}/models/${model.id}:streamGenerateContent?alt=sse"
+
+        val blocks = mutableListOf<ContentBlock>()
+        var output = initial
+        var started = false
+        var activeBlockType: String? = null // "text" | "thinking"
+        var activeBlockIndex = -1
+        var callCounter = 0
+
+        fun emitStartIfNeeded() {
+            if (!started) {
+                started = true
+                stream.push(AssistantMessageEvent.Start(output))
+            }
+        }
+
+        fun closeActiveBlock() {
+            if (activeBlockType == "text" && activeBlockIndex in blocks.indices) {
+                val txt = (blocks[activeBlockIndex] as TextContent).text
+                output = output.copy(content = blocks.toList())
+                stream.push(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
+            } else if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
+                val th = (blocks[activeBlockIndex] as ThinkingContent).thinking
+                output = output.copy(content = blocks.toList())
+                stream.push(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
+            }
+            activeBlockType = null
+            activeBlockIndex = -1
+        }
+
+        executeSsePost(httpClient, url, payload, headers, model, options) { sse ->
+            val data = sse.data.trim()
+            if (data.isEmpty()) return@executeSsePost
+            val chunk = try {
+                PiAiJson.parseToJsonElement(data).jsonObject
+            } catch (_: Exception) {
+                return@executeSsePost
+            }
+
+            emitStartIfNeeded()
+
+            chunk["responseId"]?.jsonPrimitive?.contentOrNull?.let { rid ->
+                if (output.responseId == null) output = output.copy(responseId = rid)
+            }
+
+            (chunk["promptFeedback"] as? JsonObject)?.get("blockReason")?.jsonPrimitive?.contentOrNull?.let { reason ->
+                throw IllegalStateException("Google prompt blocked: $reason")
+            }
+
+            val candidate = (chunk["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject
+            val parts = ((candidate?.get("content") as? JsonObject)?.get("parts") as? JsonArray)
+            if (parts != null) {
+                for (partElem in parts) {
+                    val part = partElem as? JsonObject ?: continue
+                    val text = part["text"]?.jsonPrimitive?.contentOrNull
+                    val isThought = part["thought"]?.jsonPrimitive?.booleanOrNull == true
+                    val thoughtSig = part["thoughtSignature"]?.jsonPrimitive?.contentOrNull
+
+                    if (text != null) {
+                        val targetType = if (isThought) "thinking" else "text"
+                        if (activeBlockType != targetType) {
+                            closeActiveBlock()
+                            if (isThought) {
+                                blocks.add(ThinkingContent("", thinkingSignature = thoughtSig))
+                                activeBlockIndex = blocks.lastIndex
+                                activeBlockType = "thinking"
+                                output = output.copy(content = blocks.toList())
+                                stream.push(AssistantMessageEvent.ThinkingStart(activeBlockIndex, output))
+                            } else {
+                                blocks.add(TextContent("", textSignature = thoughtSig))
+                                activeBlockIndex = blocks.lastIndex
+                                activeBlockType = "text"
+                                output = output.copy(content = blocks.toList())
+                                stream.push(AssistantMessageEvent.TextStart(activeBlockIndex, output))
+                            }
+                        }
+                        if (isThought) {
+                            val prev = blocks[activeBlockIndex] as ThinkingContent
+                            blocks[activeBlockIndex] = prev.copy(
+                                thinking = prev.thinking + text,
+                                thinkingSignature = thoughtSig ?: prev.thinkingSignature,
+                            )
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, text, output))
+                        } else {
+                            val prev = blocks[activeBlockIndex] as TextContent
+                            blocks[activeBlockIndex] = prev.copy(
+                                text = prev.text + text,
+                                textSignature = thoughtSig ?: prev.textSignature,
+                            )
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.TextDelta(activeBlockIndex, text, output))
+                        }
+                    }
+
+                    val fnCall = part["functionCall"] as? JsonObject
+                    if (fnCall != null) {
+                        closeActiveBlock()
+                        val name = fnCall["name"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val providedId = fnCall["id"]?.jsonPrimitive?.contentOrNull
+                        val duplicate = providedId != null && blocks.any { it is ToolCall && it.id == providedId }
+                        val id = if (providedId.isNullOrEmpty() || duplicate) {
+                            "${name}_${currentTimeMillis()}_${++callCounter}"
+                        } else {
+                            providedId
+                        }
+                        val args = (fnCall["args"] as? JsonObject) ?: JsonObject(emptyMap())
+                        val tc = ToolCall(id = id, name = name, arguments = args, thoughtSignature = thoughtSig)
+                        blocks.add(tc)
+                        val idx = blocks.lastIndex
+                        output = output.copy(content = blocks.toList())
+                        stream.push(AssistantMessageEvent.ToolCallStart(idx, output))
+                        stream.push(AssistantMessageEvent.ToolCallDelta(idx, PiAiJson.encodeToString(args), output))
+                        stream.push(AssistantMessageEvent.ToolCallEnd(idx, tc, output))
+                    }
+                }
+            }
+
+            candidate?.get("finishReason")?.jsonPrimitive?.contentOrNull?.let { fr ->
+                var mapped = mapGoogleFinishReason(fr)
+                if (mapped == StopReason.STOP && blocks.any { it is ToolCall }) {
+                    mapped = StopReason.TOOL_USE
+                }
+                output = output.copy(rawStopReason = fr, stopReason = mapped)
+            }
+
+            (chunk["usageMetadata"] as? JsonObject)?.let { um ->
+                val promptTokens = um["promptTokenCount"]?.jsonPrimitive?.longOrNull ?: 0L
+                val cachedTokens = um["cachedContentTokenCount"]?.jsonPrimitive?.longOrNull ?: 0L
+                val candTokens = um["candidatesTokenCount"]?.jsonPrimitive?.longOrNull ?: 0L
+                val thoughtTokens = um["thoughtsTokenCount"]?.jsonPrimitive?.longOrNull ?: 0L
+                val totalTokens = um["totalTokenCount"]?.jsonPrimitive?.longOrNull
+                    ?: (promptTokens + candTokens + thoughtTokens)
+                val raw = Usage(
+                    input = (promptTokens - cachedTokens).coerceAtLeast(0L),
+                    output = candTokens + thoughtTokens,
+                    cacheRead = cachedTokens,
+                    cacheWrite = 0L,
+                    reasoning = thoughtTokens.takeIf { it > 0L },
+                    totalTokens = totalTokens,
+                )
+                output = output.copy(usage = raw.copy(cost = calculateCost(model, raw)))
+            }
+        }
+
+        emitStartIfNeeded()
+        closeActiveBlock()
+
+        val finalReason = when {
+            output.stopReason != StopReason.PENDING -> output.stopReason
+            blocks.any { it is ToolCall } -> StopReason.TOOL_USE
+            else -> StopReason.STOP
+        }
+        val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
+        stream.push(AssistantMessageEvent.Done(finalReason, finalMsg))
+        stream.end(finalMsg)
+    }
+
+    internal fun buildRequestPayload(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions,
+    ): JsonObject {
+        val systemPrompt = getCurrentSystemPrompt(context.messages)
+        val tools = getCurrentTools(context.messages)
+
+        return buildJsonObject {
+            if (systemPrompt.isNotEmpty()) {
+                put("systemInstruction", buildJsonObject {
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", sanitizeSurrogates(systemPrompt)) })
+                    })
+                })
+            }
+
+            put("contents", JsonArray(convertContents(withoutInitialSystemMessage(context.messages))))
+
+            if (tools.isNotEmpty()) {
+                put("tools", buildJsonArray {
+                    add(buildJsonObject {
+                        put("functionDeclarations", buildJsonArray {
+                            for (tool in tools) {
+                                add(buildJsonObject {
+                                    put("name", tool.name)
+                                    put("description", tool.description)
+                                    put("parameters", tool.parameters)
+                                })
+                            }
+                        })
+                    })
+                })
+                val mode = when (options.toolChoice) {
+                    ToolChoice.AUTO -> "AUTO"
+                    ToolChoice.NONE -> "NONE"
+                    null -> null
+                }
+                if (mode != null) {
+                    put("toolConfig", buildJsonObject {
+                        put("functionCallingConfig", buildJsonObject { put("mode", mode) })
+                    })
+                }
+            }
+
+            val genConfig = buildJsonObject {
+                options.temperature?.let { put("temperature", it) }
+                (options.maxTokens ?: model.maxTokens.takeIf { it > 0 })?.let { put("maxOutputTokens", it) }
+                val reasoning = options.reasoning
+                if (model.reasoning && reasoning != null) {
+                    val budget = when (reasoning) {
+                        ThinkingLevel.OFF -> 0
+                        ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
+                        ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
+                        ThinkingLevel.MEDIUM -> options.thinkingBudgets?.medium ?: 8192
+                        ThinkingLevel.HIGH, ThinkingLevel.XHIGH, ThinkingLevel.MAX -> options.thinkingBudgets?.high ?: 16384
+                    }
+                    put("thinkingConfig", buildJsonObject {
+                        put("includeThoughts", budget > 0)
+                        put("thinkingBudget", budget)
+                    })
+                }
+            }
+            if (genConfig.isNotEmpty()) {
+                put("generationConfig", genConfig)
+            }
+        }
+    }
+
+    private fun convertContents(messages: List<Message>): List<JsonObject> {
+        val out = mutableListOf<JsonObject>()
+        var i = 0
+        while (i < messages.size) {
+            when (val msg = messages[i]) {
+                is UserMessage -> {
+                    out += buildJsonObject {
+                        put("role", "user")
+                        put("parts", buildJsonArray {
+                            for (b in msg.content) {
+                                when (b) {
+                                    is TextContent -> add(buildJsonObject { put("text", sanitizeSurrogates(b.text)) })
+                                    is ImageContent -> add(buildJsonObject {
+                                        put("inlineData", buildJsonObject {
+                                            put("mimeType", b.mimeType)
+                                            put("data", b.data)
+                                        })
+                                    })
+                                    else -> Unit
+                                }
+                            }
+                        })
+                    }
+                    i++
+                }
+                is AssistantMessage -> {
+                    val parts = buildJsonArray {
+                        for (b in msg.content) {
+                            when (b) {
+                                is TextContent -> if (b.text.isNotEmpty()) {
+                                    add(buildJsonObject {
+                                        put("text", sanitizeSurrogates(b.text))
+                                        b.textSignature?.let { put("thoughtSignature", it) }
+                                    })
+                                }
+                                is ThinkingContent -> if (b.thinking.isNotEmpty()) {
+                                    add(buildJsonObject {
+                                        put("text", sanitizeSurrogates(b.thinking))
+                                        put("thought", true)
+                                        b.thinkingSignature?.let { put("thoughtSignature", it) }
+                                    })
+                                }
+                                is ToolCall -> add(buildJsonObject {
+                                    put("functionCall", buildJsonObject {
+                                        put("id", b.id)
+                                        put("name", b.name)
+                                        put("args", b.arguments)
+                                    })
+                                    b.thoughtSignature?.let { put("thoughtSignature", it) }
+                                })
+                                else -> Unit
+                            }
+                        }
+                    }
+                    if (parts.isNotEmpty()) {
+                        out += buildJsonObject {
+                            put("role", "model")
+                            put("parts", parts)
+                        }
+                    }
+                    i++
+                }
+                is ToolResultMessage -> {
+                    val parts = buildJsonArray {
+                        while (i < messages.size && messages[i] is ToolResultMessage) {
+                            val tr = messages[i] as ToolResultMessage
+                            val text = contentText(tr.content).ifEmpty { "(no output)" }
+                            add(buildJsonObject {
+                                put("functionResponse", buildJsonObject {
+                                    put("id", tr.toolCallId)
+                                    put("name", tr.toolName)
+                                    put("response", buildJsonObject {
+                                        if (tr.isError) put("error", sanitizeSurrogates(text))
+                                        else put("output", sanitizeSurrogates(text))
+                                    })
+                                })
+                            })
+                            i++
+                        }
+                    }
+                    out += buildJsonObject {
+                        put("role", "user")
+                        put("parts", parts)
+                    }
+                }
+                else -> i++
+            }
+        }
+        return out
+    }
+
+    private fun mapGoogleFinishReason(reason: String): StopReason = when (reason) {
+        "STOP" -> StopReason.STOP
+        "MAX_TOKENS" -> StopReason.LENGTH
+        "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "MALFORMED_FUNCTION_CALL" -> StopReason.ERROR
+        else -> StopReason.STOP
+    }
+}

@@ -1,0 +1,494 @@
+package dev.pi.ai.model
+
+import dev.pi.ai.util.getEnv
+
+/**
+ * Calculates catalog cost breakdown from token usage and model per-1M token rates.
+ */
+public fun calculateCost(model: Model, usage: Usage): UsageCost {
+    val inputCost = (model.cost.input / 1_000_000.0) * usage.input
+    val outputCost = (model.cost.output / 1_000_000.0) * usage.output
+    val cacheReadCost = (model.cost.cacheRead / 1_000_000.0) * usage.cacheRead
+    val cacheWriteCost = (model.cost.cacheWrite / 1_000_000.0) * usage.cacheWrite
+    val total = if (usage.cost.totalFromProvider == true) {
+        usage.cost.total
+    } else {
+        inputCost + outputCost + cacheReadCost + cacheWriteCost
+    }
+    return UsageCost(
+        input = inputCost,
+        output = outputCost,
+        cacheRead = cacheReadCost,
+        cacheWrite = cacheWriteCost,
+        total = total,
+        totalFromProvider = usage.cost.totalFromProvider,
+    )
+}
+
+/**
+ * Resolves a default API key for a provider from standard environment variables.
+ */
+public fun getEnvApiKey(provider: String): String? {
+    val envVars = when (provider.lowercase()) {
+        KnownProvider.OPENAI -> listOf("OPENAI_API_KEY")
+        KnownProvider.ANTHROPIC -> listOf("ANTHROPIC_API_KEY")
+        KnownProvider.GOOGLE -> listOf("GEMINI_API_KEY", "GOOGLE_API_KEY")
+        KnownProvider.DEEPSEEK -> listOf("DEEPSEEK_API_KEY")
+        KnownProvider.GROQ -> listOf("GROQ_API_KEY")
+        KnownProvider.OPENROUTER -> listOf("OPENROUTER_API_KEY")
+        KnownProvider.XAI -> listOf("XAI_API_KEY")
+        KnownProvider.OLLAMA -> listOf("OLLAMA_API_KEY")
+        else -> listOf("${provider.uppercase().replace('-', '_')}_API_KEY")
+    }
+    return envVars.firstNotNullOfOrNull { name -> getEnv(name)?.takeIf { it.isNotBlank() } }
+}
+
+/**
+ * Returns supported thinking levels for a given model.
+ */
+public fun availableThinkingLevels(model: Model): List<ThinkingLevel> {
+    if (!model.reasoning) return listOf(ThinkingLevel.OFF)
+    return listOf(
+        ThinkingLevel.OFF,
+        ThinkingLevel.MINIMAL,
+        ThinkingLevel.LOW,
+        ThinkingLevel.MEDIUM,
+        ThinkingLevel.HIGH,
+    )
+}
+
+public fun clampThinkingLevel(model: Model, level: ThinkingLevel): ThinkingLevel {
+    if (!model.reasoning) return ThinkingLevel.OFF
+    return when (level) {
+        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> ThinkingLevel.HIGH
+        else -> level
+    }
+}
+
+/**
+ * Built-in curated catalog of major models across OpenAI, Anthropic, Google, DeepSeek, Groq, and OpenRouter.
+ */
+public object BuiltInModels {
+    public val all: List<Model> = listOf(
+        // Anthropic
+        Model(
+            id = "claude-sonnet-4-5",
+            name = "Claude Sonnet 4.5",
+            api = KnownApi.ANTHROPIC_MESSAGES,
+            provider = KnownProvider.ANTHROPIC,
+            baseUrl = "https://api.anthropic.com",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 3.0, output = 15.0, cacheRead = 0.3, cacheWrite = 3.75),
+            contextWindow = 200_000,
+            maxTokens = 64_000,
+        ),
+        Model(
+            id = "claude-opus-4-1",
+            name = "Claude Opus 4.1",
+            api = KnownApi.ANTHROPIC_MESSAGES,
+            provider = KnownProvider.ANTHROPIC,
+            baseUrl = "https://api.anthropic.com",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 15.0, output = 75.0, cacheRead = 1.5, cacheWrite = 18.75),
+            contextWindow = 200_000,
+            maxTokens = 32_000,
+        ),
+        Model(
+            id = "claude-haiku-4-5",
+            name = "Claude Haiku 4.5",
+            api = KnownApi.ANTHROPIC_MESSAGES,
+            provider = KnownProvider.ANTHROPIC,
+            baseUrl = "https://api.anthropic.com",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 1.0, output = 5.0, cacheRead = 0.1, cacheWrite = 1.25),
+            contextWindow = 200_000,
+            maxTokens = 64_000,
+        ),
+        // OpenAI (Responses API supports both API keys and Sign in with ChatGPT OAuth tokens)
+        Model(
+            id = "gpt-6.2-sol",
+            name = "GPT-6.2 Sol",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 2.0, output = 10.0, cacheRead = 0.1, cacheWrite = 2.5),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-6.2-astra",
+            name = "GPT-6.2 Astra",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 8.0, output = 40.0, cacheRead = 0.4, cacheWrite = 10.0),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-6-sol",
+            name = "GPT-6 Sol",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 2.0, output = 10.0, cacheRead = 0.2, cacheWrite = 2.5),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-6-luna",
+            name = "GPT-6 Luna",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.1, output = 0.5, cacheRead = 0.01, cacheWrite = 0.125),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-5.6-luna",
+            name = "GPT-5.6 Luna",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.2, output = 1.2, cacheRead = 0.02, cacheWrite = 0.25),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-4.1",
+            name = "GPT-4.1",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = false,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 2.0, output = 8.0, cacheRead = 0.5, cacheWrite = 0.0),
+            contextWindow = 1_047_576,
+            maxTokens = 32_768,
+        ),
+        Model(
+            id = "gpt-4.1-mini",
+            name = "GPT-4.1 Mini",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = false,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.4, output = 1.6, cacheRead = 0.1, cacheWrite = 0.0),
+            contextWindow = 1_047_576,
+            maxTokens = 32_768,
+        ),
+        Model(
+            id = "gpt-5",
+            name = "GPT-5",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 1.25, output = 10.0, cacheRead = 0.125, cacheWrite = 0.0),
+            contextWindow = 400_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-5-mini",
+            name = "GPT-5 Mini",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.25, output = 2.0, cacheRead = 0.025, cacheWrite = 0.0),
+            contextWindow = 400_000,
+            maxTokens = 128_000,
+        ),
+        // OpenAI Codex (ChatGPT Plus/Pro OAuth subscription)
+        Model(
+            id = "gpt-6.2-sol",
+            name = "GPT-6.2 Sol",
+            api = KnownApi.OPENAI_CODEX_RESPONSES,
+            provider = KnownProvider.OPENAI_CODEX,
+            baseUrl = "https://chatgpt.com/backend-api",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 2.0, output = 10.0, cacheRead = 0.1, cacheWrite = 2.5),
+            contextWindow = 500_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-6.2-astra",
+            name = "GPT-6.2 Astra",
+            api = KnownApi.OPENAI_CODEX_RESPONSES,
+            provider = KnownProvider.OPENAI_CODEX,
+            baseUrl = "https://chatgpt.com/backend-api",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 8.0, output = 40.0, cacheRead = 0.4, cacheWrite = 10.0),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-6-luna",
+            name = "GPT-6 Luna",
+            api = KnownApi.OPENAI_CODEX_RESPONSES,
+            provider = KnownProvider.OPENAI_CODEX,
+            baseUrl = "https://chatgpt.com/backend-api",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.1, output = 0.5, cacheRead = 0.01, cacheWrite = 0.125),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-5.6-luna",
+            name = "GPT-5.6 Luna",
+            api = KnownApi.OPENAI_CODEX_RESPONSES,
+            provider = KnownProvider.OPENAI_CODEX,
+            baseUrl = "https://chatgpt.com/backend-api",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.2, output = 1.2, cacheRead = 0.02, cacheWrite = 0.25),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "o4-mini",
+            name = "o4-mini",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 1.1, output = 4.4, cacheRead = 0.275, cacheWrite = 0.0),
+            contextWindow = 200_000,
+            maxTokens = 100_000,
+            compat = ModelCompat(supportsDeveloperRole = true, maxTokensField = "max_completion_tokens", supportsReasoningEffort = true),
+        ),
+        // Google Gemini
+        Model(
+            id = "gemini-2.5-pro",
+            name = "Gemini 2.5 Pro",
+            api = KnownApi.GOOGLE_GENERATIVE_AI,
+            provider = KnownProvider.GOOGLE,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 1.25, output = 10.0, cacheRead = 0.3125, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "gemini-2.5-flash",
+            name = "Gemini 2.5 Flash",
+            api = KnownApi.GOOGLE_GENERATIVE_AI,
+            provider = KnownProvider.GOOGLE,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.15, output = 0.6, cacheRead = 0.0375, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        // Google Vertex AI
+        Model(
+            id = "gemini-2.5-pro",
+            name = "Gemini 2.5 Pro (Vertex AI)",
+            api = KnownApi.GOOGLE_VERTEX,
+            provider = KnownProvider.GOOGLE_VERTEX,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 1.25, output = 10.0, cacheRead = 0.3125, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "gemini-2.5-flash",
+            name = "Gemini 2.5 Flash (Vertex AI)",
+            api = KnownApi.GOOGLE_VERTEX,
+            provider = KnownProvider.GOOGLE_VERTEX,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.15, output = 0.6, cacheRead = 0.0375, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        // DeepSeek
+        Model(
+            id = "deepseek-chat",
+            name = "DeepSeek Chat",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = KnownProvider.DEEPSEEK,
+            baseUrl = "https://api.deepseek.com/v1",
+            reasoning = false,
+            input = listOf(ModelInputModality.TEXT),
+            cost = ModelCost(input = 0.27, output = 1.1, cacheRead = 0.07, cacheWrite = 0.0),
+            contextWindow = 128_000,
+            maxTokens = 8_192,
+        ),
+        Model(
+            id = "deepseek-reasoner",
+            name = "DeepSeek Reasoner",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = KnownProvider.DEEPSEEK,
+            baseUrl = "https://api.deepseek.com/v1",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT),
+            cost = ModelCost(input = 0.55, output = 2.19, cacheRead = 0.14, cacheWrite = 0.0),
+            contextWindow = 128_000,
+            maxTokens = 64_000,
+            compat = ModelCompat(reasoningField = "reasoning_content"),
+        ),
+        // Groq
+        Model(
+            id = "llama-3.3-70b-versatile",
+            name = "Llama 3.3 70B Versatile",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = KnownProvider.GROQ,
+            baseUrl = "https://api.groq.com/openai/v1",
+            reasoning = false,
+            input = listOf(ModelInputModality.TEXT),
+            cost = ModelCost(input = 0.59, output = 0.79),
+            contextWindow = 128_000,
+            maxTokens = 32_768,
+        ),
+    )
+
+    public val unknownModel: Model = Model(
+        id = "unknown",
+        name = "unknown",
+        api = "unknown",
+        provider = "unknown",
+        baseUrl = "",
+        reasoning = false,
+        input = emptyList(),
+        cost = ModelCost(),
+        contextWindow = 0,
+        maxTokens = 0,
+    )
+}
+
+/**
+ * In-memory registry of known and custom models with API key resolution.
+ */
+public class ModelRegistry(
+    initialModels: List<Model> = BuiltInModels.all,
+    private val apiKeyOverrides: MutableMap<String, String> = mutableMapOf(),
+) {
+    private val models = LinkedHashMap<Pair<String, String>, Model>()
+
+    init {
+        initialModels.forEach(::register)
+    }
+
+    public fun register(model: Model) {
+        models[model.provider to model.id] = model
+    }
+
+    public fun getAll(provider: String? = null): List<Model> =
+        if (provider == null) models.values.toList()
+        else models.values.filter { it.provider.equals(provider, ignoreCase = true) }
+
+    public fun find(provider: String, modelId: String): Model? =
+        models[provider to modelId]
+            ?: models.values.firstOrNull {
+                it.provider.equals(provider, ignoreCase = true) && it.id.equals(modelId, ignoreCase = true)
+            }
+
+    /**
+     * Resolves a model spec (`provider/modelId` or bare `modelId`), optionally falling back to
+     * creating an OpenAI-compatible model definition when `baseUrl` is supplied.
+     */
+    public fun resolve(
+        spec: String,
+        providerHint: String? = null,
+        baseUrlOverride: String? = null,
+        apiOverride: String? = null,
+    ): Model? {
+        val slash = spec.indexOf('/')
+        val (provider, modelId) = if (slash > 0 && providerHint == null) {
+            spec.substring(0, slash) to spec.substring(slash + 1)
+        } else {
+            providerHint to spec
+        }
+
+        val found = if (provider != null) {
+            find(provider, modelId)
+        } else {
+            models.values.firstOrNull { it.id.equals(modelId, ignoreCase = true) }
+        }
+
+        if (found != null) {
+            return found.copy(
+                baseUrl = baseUrlOverride ?: found.baseUrl,
+                api = apiOverride ?: found.api,
+            )
+        }
+
+        val resolvedProvider = provider ?: KnownProvider.OPENAI
+        val resolvedApi = apiOverride ?: defaultApiForProvider(resolvedProvider)
+        val resolvedBaseUrl = baseUrlOverride ?: defaultBaseUrlForProvider(resolvedProvider) ?: return null
+        return Model(
+            id = modelId,
+            name = modelId,
+            api = resolvedApi,
+            provider = resolvedProvider,
+            baseUrl = resolvedBaseUrl,
+        )
+    }
+
+    public fun setApiKey(provider: String, apiKey: String) {
+        apiKeyOverrides[provider.lowercase()] = apiKey
+    }
+
+    public fun getApiKeyOverride(provider: String): String? =
+        apiKeyOverrides[provider.lowercase()]
+
+    public fun resolveApiKey(provider: String): String? =
+        apiKeyOverrides[provider.lowercase()] ?: getEnvApiKey(provider)
+
+    public fun getAvailable(): List<Model> =
+        models.values.filter { model ->
+            model.provider == KnownProvider.OLLAMA ||
+                model.provider == KnownProvider.FAUX ||
+                resolveApiKey(model.provider) != null
+        }
+
+    private fun defaultApiForProvider(provider: String): String = when (provider.lowercase()) {
+        KnownProvider.OPENAI -> KnownApi.OPENAI_RESPONSES
+        KnownProvider.OPENAI_CODEX -> KnownApi.OPENAI_CODEX_RESPONSES
+        KnownProvider.ANTHROPIC -> KnownApi.ANTHROPIC_MESSAGES
+        KnownProvider.GOOGLE -> KnownApi.GOOGLE_GENERATIVE_AI
+        KnownProvider.GOOGLE_VERTEX -> KnownApi.GOOGLE_VERTEX
+        else -> KnownApi.OPENAI_COMPLETIONS
+    }
+
+    private fun defaultBaseUrlForProvider(provider: String): String? = when (provider.lowercase()) {
+        KnownProvider.OPENAI -> "https://api.openai.com/v1"
+        KnownProvider.OPENAI_CODEX -> "https://chatgpt.com/backend-api"
+        KnownProvider.ANTHROPIC -> "https://api.anthropic.com"
+        KnownProvider.GOOGLE -> "https://generativelanguage.googleapis.com/v1beta"
+        KnownProvider.GOOGLE_VERTEX -> ""
+        KnownProvider.DEEPSEEK -> "https://api.deepseek.com/v1"
+        KnownProvider.GROQ -> "https://api.groq.com/openai/v1"
+        KnownProvider.OPENROUTER -> "https://openrouter.ai/api/v1"
+        KnownProvider.XAI -> "https://api.x.ai/v1"
+        KnownProvider.OLLAMA -> "http://localhost:11434/v1"
+        else -> null
+    }
+}

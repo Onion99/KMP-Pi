@@ -1,0 +1,279 @@
+package dev.pi.coding.cli
+
+import dev.pi.ai.auth.AuthCheckStatus
+import dev.pi.ai.auth.AuthManager
+import dev.pi.ai.auth.defaultCredentialStore
+import dev.pi.ai.auth.openBrowserUrl
+import dev.pi.ai.model.BuiltInModels
+import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.ModelRegistry
+import dev.pi.coding.mcp.runMcpCli
+import dev.pi.coding.modes.PrintModeOptions
+import dev.pi.coding.modes.PrintOutputMode
+import dev.pi.coding.modes.interactive.InteractiveMode
+import dev.pi.coding.modes.interactive.InteractiveModeOptions
+import dev.pi.coding.modes.runPrintMode
+import dev.pi.coding.modes.runRpcMode
+import dev.pi.coding.platform.currentWorkingDir
+import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.sdk.CreateAgentSessionOptions
+import dev.pi.coding.sdk.createAgentSession
+import dev.pi.coding.session.SessionManager
+import dev.pi.tui.core.createSystemTerminal
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlin.system.exitProcess
+
+public fun main(args: Array<String>) {
+    val code = runBlocking { runCli(args.toList()) }
+    System.out.flush()
+    System.err.flush()
+    exitProcess(code)
+}
+
+@OptIn(ExperimentalEncodingApi::class)
+public suspend fun runCli(args: List<String>): Int {
+    val authManager = AuthManager(credentialStore = defaultCredentialStore())
+    if (args.firstOrNull() == "auth") {
+        return runAuthCli(
+            args = args.drop(1),
+            authManager = authManager,
+            modelRegistry = ModelRegistry(),
+            terminal = JvmAuthTerminal(),
+        )
+    }
+    if (args.firstOrNull() == "mcp") {
+        return runMcpCli(
+            args = args.drop(1),
+            cwd = currentWorkingDir(),
+            fs = defaultFileSystem(),
+            authManager = authManager,
+            terminal = JvmAuthTerminal(),
+        )
+    }
+
+    val parsed = parseCliArgs(args)
+    if (parsed.errors.isNotEmpty()) {
+        for (err in parsed.errors) System.err.println("Error: $err")
+        return 1
+    }
+    if (parsed.help) {
+        println(formatCliHelp())
+        return 0
+    }
+    if (parsed.version) {
+        println("pi-kmp $PI_KMP_VERSION")
+        return 0
+    }
+    if (parsed.listModels) {
+        val statusByProvider = LinkedHashMap<String, dev.pi.ai.auth.AuthCheckResult>()
+        for (m in BuiltInModels.all) {
+            val check = statusByProvider.getOrPut(m.provider) {
+                authManager.checkAuth(m.provider, refresh = false)
+            }
+            val isReady = check.status == AuthCheckStatus.READY
+            val authMark = if (isReady) "*" else " "
+            val authInfo = if (isReady) " [${check.authType?.name?.lowercase() ?: "ok"}]" else ""
+            println("[$authMark] ${m.provider}/${m.id} (${m.api}, ctx=${m.contextWindow})$authInfo")
+        }
+        return 0
+    }
+
+    val fs = defaultFileSystem()
+    val cwd = currentWorkingDir()
+
+    val sessionManager = when {
+        parsed.noSession -> SessionManager.inMemory(cwd, fs)
+        parsed.session != null -> SessionManager.open(parsed.session, cwd, parsed.sessionDir, fs)
+        parsed.continueRecent -> SessionManager.continueRecent(cwd, parsed.sessionDir, fs)
+        else -> SessionManager.create(cwd, parsed.sessionDir, fs)
+    }
+
+    val session = createAgentSession(
+        CreateAgentSessionOptions(
+            cwd = cwd,
+            provider = parsed.provider,
+            modelSpec = parsed.model,
+            baseUrl = parsed.baseUrl,
+            apiKey = parsed.apiKey,
+            thinkingLevel = parsed.thinking,
+            systemPrompt = parsed.systemPrompt,
+            appendSystemPrompt = parsed.appendSystemPrompt,
+            toolNames = parsed.tools,
+            noTools = parsed.noTools,
+            enableMcp = !parsed.noMcp,
+            sessionManager = sessionManager,
+            authManager = authManager,
+            includeContextFiles = !parsed.noContextFiles,
+            includeSkills = !parsed.noSkills,
+            includePromptTemplates = !parsed.noPromptTemplates,
+            fs = fs,
+        ),
+    )
+
+    if (!parsed.name.isNullOrBlank()) {
+        session.setSessionName(parsed.name)
+    }
+
+    return try {
+        val hasInlinePrompt = parsed.messages.isNotEmpty() || parsed.fileArgs.isNotEmpty()
+        val hasPipedStdin = System.`in`.available() > 0
+        val effectiveMode = when {
+            parsed.mode != null -> parsed.mode
+            parsed.print || hasInlinePrompt || hasPipedStdin -> CliMode.TEXT
+            System.console() != null -> CliMode.TUI
+            else -> CliMode.TEXT
+        }
+        when (effectiveMode) {
+            CliMode.TUI -> {
+                val (filePrefix, _) = loadFileArgs(cwd, parsed.fileArgs, fs)
+                val initial = buildString {
+                    if (filePrefix.isNotEmpty()) append(filePrefix)
+                    if (parsed.messages.isNotEmpty()) {
+                        if (isNotEmpty()) append("\n\n")
+                        append(parsed.messages.joinToString("\n"))
+                    }
+                }.ifBlank { null }
+                val interactive = InteractiveMode(
+                    session = session,
+                    terminal = createSystemTerminal(),
+                    options = InteractiveModeOptions(initialPrompt = initial),
+                )
+                interactive.run()
+            }
+            CliMode.RPC -> {
+                if (session.mcpManager != null) {
+                    session.connectMcpServers()
+                }
+                val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
+                runRpcMode(
+                    session = session,
+                    readLine = { withContext(Dispatchers.IO) { reader.readLine() } },
+                    writeLine = { line ->
+                        print(line)
+                        print('\n')
+                        System.out.flush()
+                    },
+                )
+                0
+            }
+            CliMode.TEXT, CliMode.JSON -> {
+                if (session.mcpManager != null) {
+                    session.connectMcpServers()
+                }
+                val (filePrefix, fileImages) = loadFileArgs(cwd, parsed.fileArgs, fs)
+                val promptList = parsed.messages.toMutableList()
+                if (promptList.isEmpty() && System.`in`.available() > 0) {
+                    val stdinText = System.`in`.bufferedReader(StandardCharsets.UTF_8).readText().trim()
+                    if (stdinText.isNotEmpty()) promptList += stdinText
+                }
+                if (promptList.isEmpty() && filePrefix.isEmpty() && fileImages.isEmpty()) {
+                    System.err.println("No prompt provided. Pass a prompt, pipe stdin, use --mode tui, or --mode rpc. Run --help for usage.")
+                    return 1
+                }
+                val initial = buildString {
+                    if (filePrefix.isNotEmpty()) {
+                        append(filePrefix)
+                        if (promptList.isNotEmpty()) append("\n\n")
+                    }
+                    if (promptList.isNotEmpty()) append(promptList.removeAt(0))
+                }
+                runPrintMode(
+                    session = session,
+                    options = PrintModeOptions(
+                        mode = if (effectiveMode == CliMode.JSON) PrintOutputMode.JSON else PrintOutputMode.TEXT,
+                        initialMessage = initial,
+                        initialImages = fileImages,
+                        messages = promptList,
+                    ),
+                    writeStdout = { chunk ->
+                        print(chunk)
+                        System.out.flush()
+                    },
+                    writeStderr = { chunk ->
+                        System.err.print(chunk)
+                        System.err.flush()
+                    },
+                )
+            }
+        }
+    } finally {
+        session.close()
+    }
+}
+
+@OptIn(ExperimentalEncodingApi::class)
+private fun loadFileArgs(
+    cwd: String,
+    fileArgs: List<String>,
+    fs: dev.pi.coding.platform.FileSystem,
+): Pair<String, List<ImageContent>> {
+    if (fileArgs.isEmpty()) return "" to emptyList()
+    val textBlocks = mutableListOf<String>()
+    val images = mutableListOf<ImageContent>()
+    for (raw in fileArgs) {
+        val abs = fs.resolve(cwd, raw)
+        val ext = abs.substringAfterLast('.', "").lowercase()
+        val mime = when (ext) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            else -> null
+        }
+        if (mime != null) {
+            images += ImageContent(data = Base64.encode(fs.readBytes(abs)), mimeType = mime)
+        } else {
+            val content = fs.readText(abs)
+            textBlocks += """<file name="$raw">${'\n'}$content${'\n'}</file>"""
+        }
+    }
+    return textBlocks.joinToString("\n\n") to images
+}
+
+private class JvmAuthTerminal : AuthTerminal {
+    private val reader by lazy { BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8)) }
+
+    override val isInteractive: Boolean
+        get() = System.console() != null
+
+    override fun stdout(text: String) {
+        print(text)
+        System.out.flush()
+    }
+
+    override fun stderr(text: String) {
+        System.err.print(text)
+        System.err.flush()
+    }
+
+    override suspend fun readLine(prompt: String): String? = withContext(Dispatchers.IO) {
+        val console = System.console()
+        if (console != null) {
+            console.readLine("%s", prompt)
+        } else {
+            System.err.print(prompt)
+            System.err.flush()
+            reader.readLine()
+        }
+    }
+
+    override suspend fun readSecret(prompt: String): String? = withContext(Dispatchers.IO) {
+        val console = System.console()
+        if (console != null) {
+            console.readPassword("%s", prompt)?.concatToString()
+        } else {
+            System.err.print(prompt)
+            System.err.flush()
+            reader.readLine()
+        }
+    }
+
+    override fun openBrowser(url: String): Boolean = openBrowserUrl(url)
+}

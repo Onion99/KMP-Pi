@@ -1,0 +1,378 @@
+package dev.pi.mcp.transport
+
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.util.SseDecoder
+import dev.pi.ai.util.createDefaultHttpClient
+import dev.pi.mcp.oauth.McpAuthProvider
+import dev.pi.mcp.oauth.UnauthorizedContext
+import dev.pi.mcp.protocol.JsonRpcErrorCodes
+import dev.pi.mcp.protocol.JsonRpcErrorObject
+import dev.pi.mcp.protocol.JsonRpcErrorResponse
+import dev.pi.mcp.protocol.JsonRpcMessage
+import dev.pi.mcp.protocol.JsonRpcNotification
+import dev.pi.mcp.protocol.JsonRpcRequest
+import dev.pi.mcp.protocol.JsonRpcResponse
+import dev.pi.mcp.protocol.McpAuthRequiredError
+import dev.pi.mcp.protocol.McpConnectionClosedError
+import dev.pi.mcp.protocol.McpHttpError
+import dev.pi.mcp.protocol.McpSessionExpiredError
+import dev.pi.mcp.protocol.STATELESS_PROTOCOL_VERSION
+import dev.pi.mcp.protocol.encodeJsonRpcMessageToString
+import dev.pi.mcp.protocol.parseJsonRpcMessage
+import dev.pi.mcp.protocol.standardRequestHeaders
+import io.ktor.client.HttpClient
+import io.ktor.client.request.delete
+import io.ktor.client.request.headers
+import io.ktor.client.request.prepareGet
+import io.ktor.client.request.preparePost
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlin.math.min
+import kotlin.math.pow
+
+public data class StreamableHttpReconnectOptions(
+    val initialDelayMs: Long = 1_000L,
+    val maxDelayMs: Long = 30_000L,
+    val maxRetries: Int = 5,
+)
+
+public data class StreamableHttpTransportOptions(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val httpClient: HttpClient? = null,
+    val openGetStream: Boolean = true,
+    val maxMessageBytes: Int = DEFAULT_MAX_MESSAGE_BYTES,
+    val authProvider: McpAuthProvider? = null,
+    val reconnect: StreamableHttpReconnectOptions = StreamableHttpReconnectOptions(),
+    val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+)
+
+/**
+ * Pure KMP Streamable HTTP transport for MCP (`2025-11-25` stateful & `2026-07-28` stateless).
+ * Mirrors TS `@earendil-works/pi-mcp` `transports/streamable-http.ts`.
+ */
+public class StreamableHttpTransport(
+    private val options: StreamableHttpTransportOptions,
+) : TransportEvents() {
+    override val sendsHeaders: Boolean = true
+
+    private val ownsClient: Boolean = options.httpClient == null
+    private val httpClient: HttpClient = options.httpClient ?: createDefaultHttpClient()
+    private val transportJob = SupervisorJob()
+    private val scope = CoroutineScope(options.scope.coroutineContext + transportJob)
+
+    private var started = false
+    private var closed = false
+    private var sessionId: String? = null
+    private var protocolVersion: String? = null
+    private var lastToken: String? = null
+    private var lastEventId: String? = null
+    private var getStreamDisabled = false
+    private var getStreamJob: Job? = null
+
+    public fun getSessionId(): String? = sessionId
+
+    override fun setProtocolVersion(version: String) {
+        protocolVersion = version
+    }
+
+    override suspend fun start() {
+        if (closed) throw McpConnectionClosedError("StreamableHttpTransport already closed")
+        started = true
+    }
+
+    override suspend fun send(message: JsonRpcMessage, options: McpSendOptions) {
+        if (closed) throw McpConnectionClosedError("StreamableHttpTransport is closed")
+        if (!started) start()
+
+        val isStateless = protocolVersion == STATELESS_PROTOCOL_VERSION
+        if (isStateless && message is JsonRpcNotification && message.method == "notifications/cancelled") {
+            return
+        }
+
+        val bodyText = encodeJsonRpcMessageToString(message)
+        val extraHeaders = buildMap<String, String> {
+            putAll(this@StreamableHttpTransport.options.headers)
+            if (!isStateless) {
+                sessionId?.let { put("Mcp-Session-Id", it) }
+            }
+            protocolVersion?.let { put("MCP-Protocol-Version", it) }
+            if (isStateless && message is JsonRpcRequest) {
+                putAll(standardRequestHeaders(message.method, message.params))
+            }
+            putAll(options.headers)
+        }
+
+        executeAuthorizedPost(message, bodyText, extraHeaders, retriedAuth = false)
+    }
+
+    private suspend fun executeAuthorizedPost(
+        message: JsonRpcMessage,
+        bodyText: String,
+        extraHeaders: Map<String, String>,
+        retriedAuth: Boolean,
+    ) {
+        val token = options.authProvider?.token()?.also { lastToken = it }
+        var retryWithFreshAuth = false
+
+        httpClient.preparePost(options.url) {
+            contentType(ContentType.Application.Json)
+            headers {
+                append("Accept", "application/json, text/event-stream")
+                extraHeaders.forEach { (k, v) -> append(k, v) }
+                if (!token.isNullOrBlank()) {
+                    append("Authorization", "Bearer $token")
+                }
+            }
+            setBody(bodyText)
+        }.execute { response ->
+            val status = response.status.value
+            val wwwAuth = response.headers["WWW-Authenticate"]
+            val isInsufficientScope = status == 403 && wwwAuth?.contains("insufficient_scope", ignoreCase = true) == true
+            if ((status == 401 || isInsufficientScope) && !retriedAuth && options.authProvider != null) {
+                options.authProvider.onUnauthorized(
+                    UnauthorizedContext(
+                        status = status,
+                        wwwAuthenticate = wwwAuth,
+                        serverUrl = options.url,
+                        token = token,
+                    ),
+                )
+                retryWithFreshAuth = true
+                return@execute
+            }
+
+            if (status == 401 || isInsufficientScope) {
+                throw McpAuthRequiredError(status = status, wwwAuthenticate = wwwAuth)
+            }
+
+            if (status == 404 && sessionId != null) {
+                sessionId = null
+                throw McpSessionExpiredError()
+            }
+
+            if (protocolVersion != STATELESS_PROTOCOL_VERSION) {
+                response.headers["Mcp-Session-Id"]?.takeIf { it.isNotBlank() }?.let {
+                    sessionId = it
+                }
+            }
+
+            if (status == 202 || status == 204) {
+                if (message is JsonRpcNotification && message.method == "notifications/initialized") {
+                    maybeStartGetStream()
+                }
+                return@execute
+            }
+
+            if (status !in 200..299) {
+                val errBody = response.bodyAsText().take(8192)
+                if (status in 400..499 && tryEmitJsonRpcErrorBody(errBody)) {
+                    return@execute
+                }
+                val snippet = errBody.take(500)
+                throw McpHttpError(status = status, message = "MCP HTTP error ($status): $snippet", body = errBody)
+            }
+
+            val contentTypeHeader = response.headers["Content-Type"].orEmpty().lowercase()
+            if (contentTypeHeader.contains("text/event-stream")) {
+                consumeSseResponse(response, expectedRequestId = (message as? JsonRpcRequest)?.id)
+            } else {
+                val respText = response.bodyAsText()
+                if (respText.isNotBlank()) {
+                    parseAndEmitJsonPayload(respText)
+                }
+            }
+        }
+
+        if (retryWithFreshAuth) {
+            executeAuthorizedPost(message, bodyText, extraHeaders, retriedAuth = true)
+        }
+    }
+
+    private fun tryEmitJsonRpcErrorBody(body: String): Boolean {
+        val trimmed = body.trim()
+        if (!trimmed.startsWith("{")) return false
+        val parsed = runCatching { parseJsonRpcMessage(trimmed) }.getOrNull() ?: return false
+        if (parsed is JsonRpcErrorResponse) {
+            emitMessage(parsed)
+            return true
+        }
+        return false
+    }
+
+    private fun parseAndEmitJsonPayload(rawText: String) {
+        if (rawText.encodeToByteArray().size > options.maxMessageBytes) {
+            emitError(McpHttpError(413, "MCP HTTP payload exceeds maxMessageBytes (${options.maxMessageBytes})"))
+            return
+        }
+        val elem = PiAiJson.parseToJsonElement(rawText)
+        when (elem) {
+            is JsonArray -> {
+                for (item in elem) {
+                    emitMessage(parseJsonRpcMessage(item))
+                }
+            }
+            is JsonObject -> {
+                emitMessage(parseJsonRpcMessage(elem))
+            }
+            else -> throw McpHttpError(500, "Unexpected non-object JSON-RPC HTTP response")
+        }
+    }
+
+    private suspend fun consumeSseResponse(
+        response: HttpResponse,
+        expectedRequestId: dev.pi.mcp.protocol.JsonRpcId?,
+    ) {
+        val channel = response.bodyAsChannel()
+        val decoder = SseDecoder()
+        val buf = ByteArray(8192)
+        var gotExpectedResponse = expectedRequestId == null
+
+        try {
+            while (!channel.isClosedForRead && !closed) {
+                val n = channel.readAvailable(buf, 0, buf.size)
+                if (n > 0) {
+                    for (ev in decoder.push(buf, n)) {
+                        ev.id?.let { lastEventId = it }
+                        val data = ev.data.trim()
+                        if (data.isEmpty()) continue
+                        try {
+                            val msg = parseJsonRpcMessage(data)
+                            if (msg is JsonRpcResponse && msg.id == expectedRequestId) {
+                                gotExpectedResponse = true
+                            }
+                            emitMessage(msg)
+                        } catch (t: Throwable) {
+                            emitError(t)
+                        }
+                    }
+                } else if (n < 0) {
+                    break
+                }
+            }
+            for (ev in decoder.end()) {
+                ev.id?.let { lastEventId = it }
+                val data = ev.data.trim()
+                if (data.isEmpty()) continue
+                runCatching { parseJsonRpcMessage(data) }
+                    .onSuccess { msg ->
+                        if (msg is JsonRpcResponse && msg.id == expectedRequestId) {
+                            gotExpectedResponse = true
+                        }
+                        emitMessage(msg)
+                    }
+                    .onFailure { emitError(it) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (!gotExpectedResponse && expectedRequestId != null) {
+                emitMessage(
+                    JsonRpcErrorResponse(
+                        id = expectedRequestId,
+                        error = JsonRpcErrorObject(
+                            code = JsonRpcErrorCodes.INTERNAL_ERROR,
+                            message = "SSE response stream interrupted: ${e.message ?: e}",
+                        ),
+                    ),
+                )
+            } else {
+                emitError(e)
+            }
+        }
+    }
+
+    private fun maybeStartGetStream() {
+        if (closed || !options.openGetStream || getStreamDisabled || protocolVersion == STATELESS_PROTOCOL_VERSION) {
+            return
+        }
+        if (getStreamJob?.isActive == true) return
+        getStreamJob = scope.launch {
+            var attempt = 0
+            while (!closed && !getStreamDisabled) {
+                try {
+                    val token = options.authProvider?.token()?.also { lastToken = it }
+                    httpClient.prepareGet(options.url) {
+                        headers {
+                            append("Accept", "text/event-stream")
+                            options.headers.forEach { (k, v) -> append(k, v) }
+                            sessionId?.let { append("Mcp-Session-Id", it) }
+                            protocolVersion?.let { append("MCP-Protocol-Version", it) }
+                            lastEventId?.let { append("Last-Event-ID", it) }
+                            if (!token.isNullOrBlank()) append("Authorization", "Bearer $token")
+                        }
+                    }.execute { response ->
+                        val status = response.status.value
+                        if (status == 405 || status == 404 || status == 401 || status == 403) {
+                            getStreamDisabled = true
+                            return@execute
+                        }
+                        if (status in 200..299 && response.headers["Content-Type"].orEmpty().lowercase().contains("text/event-stream")) {
+                            attempt = 0
+                            consumeSseResponse(response, expectedRequestId = null)
+                        } else {
+                            getStreamDisabled = true
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (closed || attempt >= options.reconnect.maxRetries) {
+                        getStreamDisabled = true
+                        break
+                    }
+                    val backoff = min(
+                        (options.reconnect.initialDelayMs * 2.0.pow(attempt)).toLong(),
+                        options.reconnect.maxDelayMs,
+                    )
+                    attempt++
+                    delay(backoff)
+                }
+            }
+        }
+    }
+
+    override suspend fun close() {
+        if (closed) return
+        closed = true
+        getStreamJob?.cancel()
+        val activeSession = sessionId
+        if (activeSession != null && protocolVersion != STATELESS_PROTOCOL_VERSION) {
+            withContext(Dispatchers.Default) {
+                withTimeoutOrNull(1_000L) {
+                    runCatching {
+                        httpClient.delete(options.url) {
+                            headers {
+                                options.headers.forEach { (k, v) -> append(k, v) }
+                                append("Mcp-Session-Id", activeSession)
+                                protocolVersion?.let { append("MCP-Protocol-Version", it) }
+                                lastToken?.takeIf { it.isNotBlank() }?.let { append("Authorization", "Bearer $it") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        transportJob.cancel()
+        if (ownsClient) {
+            runCatching { httpClient.close() }
+        }
+        emitClose()
+    }
+}

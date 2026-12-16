@@ -1,0 +1,502 @@
+package dev.pi.ai.api
+
+import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.CacheRetention
+import dev.pi.ai.model.ContentBlock
+import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.Message
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.SimpleStreamOptions
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.ToolChoice
+import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.TranscriptContext
+import dev.pi.ai.model.Usage
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.calculateCost
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.collapseSystemMessages
+import dev.pi.ai.util.contentText
+import dev.pi.ai.util.getCurrentSystemPrompt
+import dev.pi.ai.util.getCurrentTools
+import dev.pi.ai.util.parseStreamingJson
+import dev.pi.ai.util.parseToolCallArguments
+import dev.pi.ai.util.sanitizeSurrogates
+import dev.pi.ai.util.withoutInitialSystemMessage
+import io.ktor.client.HttpClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+/**
+ * Anthropic Messages streaming API adapter (`anthropic-messages`).
+ * Supports prompt caching, extended thinking (including redacted thinking), and tool calling.
+ */
+public class AnthropicMessagesApi(
+    private val httpClient: HttpClient,
+    private val scope: CoroutineScope,
+) : ApiStreamProvider {
+    override val api: String = KnownApi.ANTHROPIC_MESSAGES
+
+    override fun stream(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions,
+    ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
+        val apiKey = resolveApiKey(model, options)
+        val headers = mergeRequestHeaders(
+            defaults = buildMap {
+                put("anthropic-version", "2023-06-01")
+                if (!apiKey.isNullOrBlank()) put("x-api-key", apiKey)
+            },
+            modelHeaders = model.headers,
+            optionHeaders = options.headers,
+        )
+        if (apiKey == null &&
+            headers.keys.none { it.equals("x-api-key", ignoreCase = true) || it.equals("authorization", ignoreCase = true) }
+        ) {
+            throw IllegalStateException("No API key for provider: ${model.provider}")
+        }
+
+        val normalized = collapseSystemMessages(context)
+        val payload = buildRequestPayload(model, normalized, options)
+        val base = model.baseUrl.trimEnd('/')
+        val url = if (base.endsWith("/v1")) "$base/messages" else "$base/v1/messages"
+
+        val blocks = mutableListOf<ContentBlock>()
+        var output = initial
+        var started = false
+
+        // Anthropic SSE indices -> local blocks index & accumulator
+        val blockIndexMap = LinkedHashMap<Int, Int>()
+        val toolJsonBuffers = LinkedHashMap<Int, StringBuilder>()
+
+        var usageInput = 0L
+        var usageOutput = 0L
+        var usageCacheRead = 0L
+        var usageCacheWrite = 0L
+
+        fun updateUsage() {
+            val raw = Usage(
+                input = usageInput,
+                output = usageOutput,
+                cacheRead = usageCacheRead,
+                cacheWrite = usageCacheWrite,
+                totalTokens = usageInput + usageOutput + usageCacheRead + usageCacheWrite,
+            )
+            output = output.copy(usage = raw.copy(cost = calculateCost(model, raw)))
+        }
+
+        executeSsePost(httpClient, url, payload, headers, model, options) { sse ->
+            val data = sse.data.trim()
+            if (data.isEmpty()) return@executeSsePost
+            val obj = try {
+                PiAiJson.parseToJsonElement(data).jsonObject
+            } catch (_: Exception) {
+                return@executeSsePost
+            }
+            val eventType = obj["type"]?.jsonPrimitive?.contentOrNull ?: sse.event ?: return@executeSsePost
+
+            when (eventType) {
+                "message_start" -> {
+                    val msgObj = obj["message"] as? JsonObject
+                    output = output.copy(
+                        responseId = msgObj?.get("id")?.jsonPrimitive?.contentOrNull ?: output.responseId,
+                        responseModel = msgObj?.get("model")?.jsonPrimitive?.contentOrNull ?: output.responseModel,
+                    )
+                    (msgObj?.get("usage") as? JsonObject)?.let { u ->
+                        usageInput = u["input_tokens"]?.jsonPrimitive?.longOrNull ?: usageInput
+                        usageOutput = u["output_tokens"]?.jsonPrimitive?.longOrNull ?: usageOutput
+                        usageCacheRead = u["cache_read_input_tokens"]?.jsonPrimitive?.longOrNull ?: usageCacheRead
+                        usageCacheWrite = u["cache_creation_input_tokens"]?.jsonPrimitive?.longOrNull ?: usageCacheWrite
+                        updateUsage()
+                    }
+                    if (!started) {
+                        started = true
+                        stream.push(AssistantMessageEvent.Start(output))
+                    }
+                }
+                "content_block_start" -> {
+                    if (!started) {
+                        started = true
+                        stream.push(AssistantMessageEvent.Start(output))
+                    }
+                    val anthropicIdx = obj["index"]?.jsonPrimitive?.intOrNull ?: blocks.size
+                    val cb = obj["content_block"] as? JsonObject ?: return@executeSsePost
+                    when (cb["type"]?.jsonPrimitive?.contentOrNull) {
+                        "text" -> {
+                            val initialText = cb["text"]?.jsonPrimitive?.contentOrNull ?: ""
+                            blocks.add(TextContent(initialText))
+                            val localIdx = blocks.lastIndex
+                            blockIndexMap[anthropicIdx] = localIdx
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.TextStart(localIdx, output))
+                        }
+                        "thinking" -> {
+                            val initialThinking = cb["thinking"]?.jsonPrimitive?.contentOrNull ?: ""
+                            blocks.add(ThinkingContent(initialThinking))
+                            val localIdx = blocks.lastIndex
+                            blockIndexMap[anthropicIdx] = localIdx
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ThinkingStart(localIdx, output))
+                        }
+                        "redacted_thinking" -> {
+                            val sig = cb["data"]?.jsonPrimitive?.contentOrNull
+                            blocks.add(ThinkingContent(thinking = "[Redacted]", thinkingSignature = sig, redacted = true))
+                            val localIdx = blocks.lastIndex
+                            blockIndexMap[anthropicIdx] = localIdx
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ThinkingStart(localIdx, output))
+                        }
+                        "tool_use" -> {
+                            val id = cb["id"]?.jsonPrimitive?.contentOrNull ?: "toolu_$anthropicIdx"
+                            val name = cb["name"]?.jsonPrimitive?.contentOrNull ?: ""
+                            val initialInput = (cb["input"] as? JsonObject) ?: JsonObject(emptyMap())
+                            blocks.add(ToolCall(id = id, name = name, arguments = initialInput))
+                            val localIdx = blocks.lastIndex
+                            blockIndexMap[anthropicIdx] = localIdx
+                            toolJsonBuffers[anthropicIdx] = StringBuilder()
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ToolCallStart(localIdx, output))
+                        }
+                    }
+                }
+                "content_block_delta" -> {
+                    val anthropicIdx = obj["index"]?.jsonPrimitive?.intOrNull ?: return@executeSsePost
+                    val localIdx = blockIndexMap[anthropicIdx] ?: return@executeSsePost
+                    val delta = obj["delta"] as? JsonObject ?: return@executeSsePost
+                    when (delta["type"]?.jsonPrimitive?.contentOrNull) {
+                        "text_delta" -> {
+                            val txt = delta["text"]?.jsonPrimitive?.contentOrNull ?: ""
+                            val prev = blocks[localIdx] as? TextContent ?: return@executeSsePost
+                            blocks[localIdx] = prev.copy(text = prev.text + txt)
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.TextDelta(localIdx, txt, output))
+                        }
+                        "thinking_delta" -> {
+                            val th = delta["thinking"]?.jsonPrimitive?.contentOrNull ?: ""
+                            val prev = blocks[localIdx] as? ThinkingContent ?: return@executeSsePost
+                            blocks[localIdx] = prev.copy(thinking = prev.thinking + th)
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ThinkingDelta(localIdx, th, output))
+                        }
+                        "signature_delta" -> {
+                            val sig = delta["signature"]?.jsonPrimitive?.contentOrNull ?: ""
+                            val prev = blocks[localIdx] as? ThinkingContent ?: return@executeSsePost
+                            blocks[localIdx] = prev.copy(thinkingSignature = (prev.thinkingSignature ?: "") + sig)
+                            output = output.copy(content = blocks.toList())
+                        }
+                        "input_json_delta" -> {
+                            val partial = delta["partial_json"]?.jsonPrimitive?.contentOrNull ?: ""
+                            val buf = toolJsonBuffers.getOrPut(anthropicIdx) { StringBuilder() }
+                            buf.append(partial)
+                            val prev = blocks[localIdx] as? ToolCall ?: return@executeSsePost
+                            blocks[localIdx] = prev.copy(arguments = parseStreamingJson(buf.toString()))
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ToolCallDelta(localIdx, partial, output))
+                        }
+                    }
+                }
+                "content_block_stop" -> {
+                    val anthropicIdx = obj["index"]?.jsonPrimitive?.intOrNull ?: return@executeSsePost
+                    val localIdx = blockIndexMap[anthropicIdx] ?: return@executeSsePost
+                    when (val b = blocks[localIdx]) {
+                        is TextContent -> {
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.TextEnd(localIdx, b.text, output))
+                        }
+                        is ThinkingContent -> {
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ThinkingEnd(localIdx, b.thinking, output))
+                        }
+                        is ToolCall -> {
+                            val buf = toolJsonBuffers[anthropicIdx]?.toString()
+                            val finalized = if (!buf.isNullOrEmpty()) {
+                                val parsed = parseToolCallArguments(buf)
+                                b.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
+                            } else {
+                                b
+                            }
+                            blocks[localIdx] = finalized
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ToolCallEnd(localIdx, finalized, output))
+                        }
+                        else -> Unit
+                    }
+                }
+                "message_delta" -> {
+                    val delta = obj["delta"] as? JsonObject
+                    delta?.get("stop_reason")?.jsonPrimitive?.contentOrNull?.let { sr ->
+                        output = output.copy(rawStopReason = sr, stopReason = mapAnthropicStopReason(sr))
+                    }
+                    (obj["usage"] as? JsonObject)?.let { u ->
+                        u["input_tokens"]?.jsonPrimitive?.longOrNull?.let { usageInput = it }
+                        u["output_tokens"]?.jsonPrimitive?.longOrNull?.let { usageOutput = it }
+                        u["cache_read_input_tokens"]?.jsonPrimitive?.longOrNull?.let { usageCacheRead = it }
+                        u["cache_creation_input_tokens"]?.jsonPrimitive?.longOrNull?.let { usageCacheWrite = it }
+                        updateUsage()
+                    }
+                }
+                "error" -> {
+                    val errObj = obj["error"] as? JsonObject
+                    val errType = errObj?.get("type")?.jsonPrimitive?.contentOrNull ?: "error"
+                    val errMsg = errObj?.get("message")?.jsonPrimitive?.contentOrNull ?: data
+                    throw IllegalStateException("Anthropic stream error ($errType): $errMsg")
+                }
+            }
+        }
+
+        if (!started) {
+            stream.push(AssistantMessageEvent.Start(output))
+        }
+        val finalReason = when {
+            output.stopReason != StopReason.PENDING -> output.stopReason
+            blocks.any { it is ToolCall } -> StopReason.TOOL_USE
+            else -> StopReason.STOP
+        }
+        val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
+        stream.push(AssistantMessageEvent.Done(finalReason, finalMsg))
+        stream.end(finalMsg)
+    }
+
+    internal fun buildRequestPayload(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions,
+    ): JsonObject {
+        val systemPrompt = getCurrentSystemPrompt(context.messages)
+        val tools = getCurrentTools(context.messages)
+        val cacheControl = if ((options.cacheRetention ?: CacheRetention.SHORT) != CacheRetention.NONE) {
+            buildJsonObject {
+                put("type", "ephemeral")
+                if (options.cacheRetention == CacheRetention.LONG) put("ttl", "1h")
+            }
+        } else {
+            null
+        }
+
+        val reasoning = options.reasoning
+        val thinkingBudget = if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF) {
+            when (reasoning) {
+                ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
+                ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
+                ThinkingLevel.MEDIUM -> options.thinkingBudgets?.medium ?: 8192
+                ThinkingLevel.HIGH, ThinkingLevel.XHIGH, ThinkingLevel.MAX -> options.thinkingBudgets?.high ?: 16384
+                ThinkingLevel.OFF -> null
+            }
+        } else {
+            null
+        }
+
+        val baseMaxTokens = options.maxTokens ?: model.maxTokens.takeIf { it > 0 } ?: 8192
+        val effectiveMaxTokens = if (thinkingBudget != null && baseMaxTokens <= thinkingBudget) {
+            (thinkingBudget + 4096).coerceAtMost(model.maxTokens.coerceAtLeast(thinkingBudget + 1024))
+        } else {
+            baseMaxTokens
+        }
+
+        return buildJsonObject {
+            put("model", model.id)
+            put("stream", true)
+            put("max_tokens", effectiveMaxTokens)
+            if (thinkingBudget != null) {
+                put("thinking", buildJsonObject {
+                    put("type", "enabled")
+                    put("budget_tokens", thinkingBudget)
+                })
+            } else {
+                options.temperature?.let { put("temperature", it) }
+            }
+
+            if (systemPrompt.isNotEmpty()) {
+                put("system", buildJsonArray {
+                    add(buildJsonObject {
+                        put("type", "text")
+                        put("text", sanitizeSurrogates(systemPrompt))
+                        if (cacheControl != null) put("cache_control", cacheControl)
+                    })
+                })
+            }
+
+            if (tools.isNotEmpty()) {
+                put("tools", buildJsonArray {
+                    tools.forEachIndexed { idx, tool ->
+                        add(buildJsonObject {
+                            put("name", tool.name)
+                            put("description", tool.description)
+                            put("input_schema", tool.parameters)
+                            if (cacheControl != null && idx == tools.lastIndex) {
+                                put("cache_control", cacheControl)
+                            }
+                        })
+                    }
+                })
+                when (options.toolChoice) {
+                    ToolChoice.AUTO -> put("tool_choice", buildJsonObject { put("type", "auto") })
+                    ToolChoice.NONE -> put("tool_choice", buildJsonObject { put("type", "none") })
+                    null -> Unit
+                }
+            }
+
+            put("messages", JsonArray(convertMessages(withoutInitialSystemMessage(context.messages), cacheControl)))
+        }
+    }
+
+    private fun convertMessages(messages: List<Message>, cacheControl: JsonObject?): List<JsonObject> {
+        val out = mutableListOf<JsonObject>()
+        var i = 0
+        while (i < messages.size) {
+            when (val msg = messages[i]) {
+                is UserMessage -> {
+                    out += buildJsonObject {
+                        put("role", "user")
+                        put("content", convertUserBlocks(msg.content))
+                    }
+                    i++
+                }
+                is AssistantMessage -> {
+                    val blocks = buildJsonArray {
+                        for (b in msg.content) {
+                            when (b) {
+                                is ThinkingContent -> {
+                                    if (b.redacted == true && b.thinkingSignature != null) {
+                                        add(buildJsonObject {
+                                            put("type", "redacted_thinking")
+                                            put("data", b.thinkingSignature)
+                                        })
+                                    } else if (b.thinkingSignature != null) {
+                                        add(buildJsonObject {
+                                            put("type", "thinking")
+                                            put("thinking", sanitizeSurrogates(b.thinking))
+                                            put("signature", b.thinkingSignature)
+                                        })
+                                    }
+                                }
+                                is TextContent -> {
+                                    if (b.text.isNotEmpty()) {
+                                        add(buildJsonObject {
+                                            put("type", "text")
+                                            put("text", sanitizeSurrogates(b.text))
+                                        })
+                                    }
+                                }
+                                is ToolCall -> {
+                                    add(buildJsonObject {
+                                        put("type", "tool_use")
+                                        put("id", b.id)
+                                        put("name", b.name)
+                                        put("input", b.arguments)
+                                    })
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+                    if (blocks.isNotEmpty()) {
+                        out += buildJsonObject {
+                            put("role", "assistant")
+                            put("content", blocks)
+                        }
+                    }
+                    i++
+                }
+                is ToolResultMessage -> {
+                    // Anthropic requires consecutive tool results batched into one user message
+                    val toolBlocks = buildJsonArray {
+                        while (i < messages.size && messages[i] is ToolResultMessage) {
+                            val tr = messages[i] as ToolResultMessage
+                            add(buildJsonObject {
+                                put("type", "tool_result")
+                                put("tool_use_id", tr.toolCallId)
+                                put("content", convertUserBlocks(tr.content))
+                                if (tr.isError) put("is_error", true)
+                            })
+                            i++
+                        }
+                    }
+                    out += buildJsonObject {
+                        put("role", "user")
+                        put("content", toolBlocks)
+                    }
+                }
+                else -> i++
+            }
+        }
+        // Apply cache breakpoint on the last user message if enabled
+        if (cacheControl != null && out.isNotEmpty()) {
+            val lastIdx = out.indexOfLast { it["role"]?.jsonPrimitive?.contentOrNull == "user" }
+            if (lastIdx >= 0) {
+                val userMsg = out[lastIdx]
+                val contentArr = userMsg["content"] as? JsonArray
+                if (contentArr != null && contentArr.isNotEmpty()) {
+                    val updated = contentArr.mapIndexed { idx, elem ->
+                        if (idx == contentArr.lastIndex && elem is JsonObject) {
+                            JsonObject(elem + ("cache_control" to cacheControl))
+                        } else {
+                            elem
+                        }
+                    }
+                    out[lastIdx] = JsonObject(userMsg + ("content" to JsonArray(updated)))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun convertUserBlocks(content: List<ContentBlock>): JsonArray = buildJsonArray {
+        val hasText = content.any { it is TextContent && it.text.isNotEmpty() }
+        val hasImages = content.any { it is ImageContent }
+        if (!hasText && hasImages) {
+            add(buildJsonObject {
+                put("type", "text")
+                put("text", "(see attached image)")
+            })
+        }
+        for (block in content) {
+            when (block) {
+                is TextContent -> add(buildJsonObject {
+                    put("type", "text")
+                    put("text", sanitizeSurrogates(block.text))
+                })
+                is ImageContent -> add(buildJsonObject {
+                    put("type", "image")
+                    put("source", buildJsonObject {
+                        put("type", "base64")
+                        put("media_type", block.mimeType)
+                        put("data", block.data)
+                    })
+                })
+                else -> Unit
+            }
+        }
+        if (content.isEmpty()) {
+            add(buildJsonObject {
+                put("type", "text")
+                put("text", "(empty)")
+            })
+        }
+    }
+
+    private fun mapAnthropicStopReason(reason: String): StopReason = when (reason) {
+        "end_turn", "stop_sequence", "pause_turn" -> StopReason.STOP
+        "max_tokens" -> StopReason.LENGTH
+        "tool_use" -> StopReason.TOOL_USE
+        "refusal", "sensitive" -> StopReason.ERROR
+        else -> StopReason.STOP
+    }
+}

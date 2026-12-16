@@ -1,0 +1,455 @@
+package dev.pi.ai.api
+
+import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.ContentBlock
+import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.Message
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.SimpleStreamOptions
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.SystemMessage
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.Tool
+import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.ToolChoice
+import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.TranscriptContext
+import dev.pi.ai.model.Usage
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.calculateCost
+import dev.pi.ai.model.clampThinkingLevel
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.contentText
+import dev.pi.ai.util.getCurrentTools
+import dev.pi.ai.util.getSystemMessageText
+import dev.pi.ai.util.parseStreamingJson
+import dev.pi.ai.util.parseToolCallArguments
+import dev.pi.ai.util.renderSystemMessageUpdate
+import dev.pi.ai.util.resolveTranscript
+import dev.pi.ai.util.sanitizeSurrogates
+import io.ktor.client.HttpClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+/**
+ * OpenAI Chat Completions streaming API adapter (`openai-completions`).
+ * Works with OpenAI, DeepSeek, Groq, OpenRouter, xAI, Ollama, vLLM, and OpenAI-compatible gateways.
+ */
+public class OpenAiCompletionsApi(
+    private val httpClient: HttpClient,
+    private val scope: CoroutineScope,
+) : ApiStreamProvider {
+    override val api: String = KnownApi.OPENAI_COMPLETIONS
+
+    override fun stream(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions,
+    ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
+        val apiKey = resolveApiKey(model, options)
+        val headers = mergeRequestHeaders(
+            defaults = buildMap {
+                if (!apiKey.isNullOrBlank()) put("Authorization", "Bearer $apiKey")
+            },
+            modelHeaders = model.headers,
+            optionHeaders = options.headers,
+        )
+        if (apiKey == null && headers.keys.none { it.equals("authorization", ignoreCase = true) } &&
+            model.provider != "ollama"
+        ) {
+            throw IllegalStateException("No API key for provider: ${model.provider}")
+        }
+
+        val normalized = resolveTranscript(context, model.compat?.supportsMidConvoSystemMessages)
+        val payload = buildRequestPayload(model, normalized, options)
+        val url = "${model.baseUrl.trimEnd('/')}/chat/completions"
+
+        val blocks = mutableListOf<ContentBlock>()
+        var output = initial
+        var started = false
+        var activeBlockType: String? = null // "text" | "thinking"
+        var activeBlockIndex = -1
+
+        data class ToolCallAcc(
+            val contentIndex: Int,
+            var id: String,
+            var name: String,
+            val argsJson: StringBuilder = StringBuilder(),
+        )
+        val toolAccs = LinkedHashMap<Int, ToolCallAcc>()
+
+        fun emitStartIfNeeded() {
+            if (!started) {
+                started = true
+                stream.push(AssistantMessageEvent.Start(output))
+            }
+        }
+
+        fun closeActiveTextOrThinking() {
+            if (activeBlockType == "text" && activeBlockIndex in blocks.indices) {
+                val txt = (blocks[activeBlockIndex] as TextContent).text
+                output = output.copy(content = blocks.toList())
+                stream.push(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
+            } else if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
+                val th = (blocks[activeBlockIndex] as ThinkingContent).thinking
+                output = output.copy(content = blocks.toList())
+                stream.push(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
+            }
+            activeBlockType = null
+            activeBlockIndex = -1
+        }
+
+        executeSsePost(httpClient, url, payload, headers, model, options) { sse ->
+            val data = sse.data.trim()
+            if (data.isEmpty() || data == "[DONE]") return@executeSsePost
+
+            val chunk = try {
+                PiAiJson.parseToJsonElement(data).jsonObject
+            } catch (_: Exception) {
+                return@executeSsePost
+            }
+
+            emitStartIfNeeded()
+
+            chunk["id"]?.jsonPrimitive?.contentOrNull?.let { id ->
+                if (output.responseId == null) output = output.copy(responseId = id)
+            }
+            chunk["model"]?.jsonPrimitive?.contentOrNull?.let { rm ->
+                if (output.responseModel == null) output = output.copy(responseModel = rm)
+            }
+
+            // Usage block
+            (chunk["usage"] as? JsonObject)?.let { usageObj ->
+                val promptTokens = usageObj["prompt_tokens"]?.jsonPrimitive?.longOrNull ?: 0L
+                val completionTokens = usageObj["completion_tokens"]?.jsonPrimitive?.longOrNull ?: 0L
+                val cachedTokens = (usageObj["prompt_tokens_details"] as? JsonObject)
+                    ?.get("cached_tokens")?.jsonPrimitive?.longOrNull ?: 0L
+                val reasoningTokens = (usageObj["completion_tokens_details"] as? JsonObject)
+                    ?.get("reasoning_tokens")?.jsonPrimitive?.longOrNull
+                val inputTokens = (promptTokens - cachedTokens).coerceAtLeast(0L)
+                val totalTokens = usageObj["total_tokens"]?.jsonPrimitive?.longOrNull
+                    ?: (promptTokens + completionTokens)
+                val rawUsage = Usage(
+                    input = inputTokens,
+                    output = completionTokens,
+                    cacheRead = cachedTokens,
+                    cacheWrite = 0L,
+                    reasoning = reasoningTokens,
+                    totalTokens = totalTokens,
+                )
+                output = output.copy(usage = rawUsage.copy(cost = calculateCost(model, rawUsage)))
+            }
+
+            val choice = (chunk["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return@executeSsePost
+            val delta = choice["delta"] as? JsonObject
+
+            if (delta != null) {
+                // Reasoning delta (DeepSeek / OpenRouter / vLLM)
+                val reasoningDelta = extractReasoningDelta(delta)
+                if (!reasoningDelta.isNullOrEmpty()) {
+                    if (activeBlockType != "thinking") {
+                        closeActiveTextOrThinking()
+                        blocks.add(ThinkingContent(""))
+                        activeBlockIndex = blocks.lastIndex
+                        activeBlockType = "thinking"
+                        output = output.copy(content = blocks.toList())
+                        stream.push(AssistantMessageEvent.ThinkingStart(activeBlockIndex, output))
+                    }
+                    val prev = blocks[activeBlockIndex] as ThinkingContent
+                    blocks[activeBlockIndex] = prev.copy(thinking = prev.thinking + reasoningDelta)
+                    output = output.copy(content = blocks.toList())
+                    stream.push(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, reasoningDelta, output))
+                }
+
+                // Text content delta
+                val textDelta = delta["content"]?.jsonPrimitive?.contentOrNull
+                if (!textDelta.isNullOrEmpty()) {
+                    if (activeBlockType != "text") {
+                        closeActiveTextOrThinking()
+                        blocks.add(TextContent(""))
+                        activeBlockIndex = blocks.lastIndex
+                        activeBlockType = "text"
+                        output = output.copy(content = blocks.toList())
+                        stream.push(AssistantMessageEvent.TextStart(activeBlockIndex, output))
+                    }
+                    val prev = blocks[activeBlockIndex] as TextContent
+                    blocks[activeBlockIndex] = prev.copy(text = prev.text + textDelta)
+                    output = output.copy(content = blocks.toList())
+                    stream.push(AssistantMessageEvent.TextDelta(activeBlockIndex, textDelta, output))
+                }
+
+                // Tool calls delta
+                val toolCallsDelta = delta["tool_calls"] as? JsonArray
+                if (toolCallsDelta != null) {
+                    closeActiveTextOrThinking()
+                    for (tcElem in toolCallsDelta) {
+                        val tcObj = tcElem as? JsonObject ?: continue
+                        val tcIndex = tcObj["index"]?.jsonPrimitive?.intOrNull ?: 0
+                        val tcId = tcObj["id"]?.jsonPrimitive?.contentOrNull
+                        val fnObj = tcObj["function"] as? JsonObject
+                        val fnName = fnObj?.get("name")?.jsonPrimitive?.contentOrNull
+                        val fnArgsDelta = fnObj?.get("arguments")?.jsonPrimitive?.contentOrNull
+
+                        val acc = toolAccs.getOrPut(tcIndex) {
+                            val block = ToolCall(
+                                id = tcId ?: "call_$tcIndex",
+                                name = fnName ?: "",
+                                arguments = JsonObject(emptyMap()),
+                            )
+                            blocks.add(block)
+                            val ci = blocks.lastIndex
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ToolCallStart(ci, output))
+                            ToolCallAcc(ci, block.id, block.name)
+                        }
+                        if (!tcId.isNullOrEmpty()) acc.id = tcId
+                        if (!fnName.isNullOrEmpty()) acc.name = fnName
+                        if (!fnArgsDelta.isNullOrEmpty()) {
+                            acc.argsJson.append(fnArgsDelta)
+                            val partialArgs = parseStreamingJson(acc.argsJson.toString())
+                            blocks[acc.contentIndex] = ToolCall(
+                                id = acc.id,
+                                name = acc.name,
+                                arguments = partialArgs,
+                            )
+                            output = output.copy(content = blocks.toList())
+                            stream.push(AssistantMessageEvent.ToolCallDelta(acc.contentIndex, fnArgsDelta, output))
+                        }
+                    }
+                }
+            }
+
+            choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { reason ->
+                output = output.copy(
+                    rawStopReason = reason,
+                    stopReason = mapOpenAiFinishReason(reason),
+                )
+            }
+        }
+
+        emitStartIfNeeded()
+        closeActiveTextOrThinking()
+
+        // Finalize all streamed tool calls with strict argument parsing
+        for (acc in toolAccs.values) {
+            val parsed = parseToolCallArguments(acc.argsJson.toString())
+            val finalCall = ToolCall(
+                id = acc.id,
+                name = acc.name,
+                arguments = parsed.arguments,
+                argumentsError = parsed.argumentsError,
+            )
+            blocks[acc.contentIndex] = finalCall
+            output = output.copy(content = blocks.toList())
+            stream.push(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, finalCall, output))
+        }
+
+        val resolvedStopReason = when {
+            output.stopReason != StopReason.PENDING -> output.stopReason
+            blocks.any { it is ToolCall } -> StopReason.TOOL_USE
+            else -> StopReason.STOP
+        }
+        val finalMsg = output.copy(
+            content = blocks.toList(),
+            stopReason = resolvedStopReason,
+        )
+        stream.push(AssistantMessageEvent.Done(resolvedStopReason, finalMsg))
+        stream.end(finalMsg)
+    }
+
+    internal fun buildRequestPayload(
+        model: Model,
+        context: TranscriptContext,
+        options: SimpleStreamOptions,
+    ): JsonObject {
+        val useDeveloperRole = model.compat?.supportsDeveloperRole == true
+        val maxTokensField = model.compat?.maxTokensField ?: "max_tokens"
+        val messages = convertMessages(context.messages, useDeveloperRole)
+        val tools = getCurrentTools(context.messages)
+
+        return buildJsonObject {
+            put("model", model.id)
+            put("messages", JsonArray(messages))
+            put("stream", true)
+            if (model.compat?.supportsStreamUsage != false) {
+                put("stream_options", buildJsonObject { put("include_usage", true) })
+            }
+            val maxTok = options.maxTokens ?: model.maxTokens.takeIf { it > 0 }
+            if (maxTok != null) {
+                put(maxTokensField, maxTok)
+            }
+            options.temperature?.let { put("temperature", it) }
+
+            if (tools.isNotEmpty()) {
+                put("tools", JsonArray(tools.map(::convertTool)))
+                when (options.toolChoice) {
+                    ToolChoice.AUTO -> put("tool_choice", "auto")
+                    ToolChoice.NONE -> put("tool_choice", "none")
+                    null -> Unit
+                }
+            }
+
+            val reasoning = options.reasoning
+            if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF &&
+                model.compat?.supportsReasoningEffort == true
+            ) {
+                val effort = when (clampThinkingLevel(model, reasoning)) {
+                    ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> "low"
+                    ThinkingLevel.MEDIUM -> "medium"
+                    ThinkingLevel.HIGH, ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "high"
+                    ThinkingLevel.OFF -> null
+                }
+                if (effort != null) put("reasoning_effort", effort)
+            }
+
+            options.samplingParams?.forEach { (k, v) -> put(k, v) }
+        }
+    }
+
+    private fun convertTool(tool: Tool): JsonObject = buildJsonObject {
+        put("type", "function")
+        put("function", buildJsonObject {
+            put("name", tool.name)
+            put("description", tool.description)
+            put("parameters", tool.parameters)
+        })
+    }
+
+    private fun convertMessages(messages: List<Message>, useDeveloperRole: Boolean): List<JsonObject> {
+        val out = mutableListOf<JsonObject>()
+        var seenSystem = false
+        for (msg in messages) {
+            when (msg) {
+                is SystemMessage -> {
+                    val text = if (!seenSystem) getSystemMessageText(msg) else renderSystemMessageUpdate(msg)
+                    seenSystem = true
+                    if (text.isNotEmpty()) {
+                        out += buildJsonObject {
+                            put("role", if (useDeveloperRole) "developer" else "system")
+                            put("content", sanitizeSurrogates(text))
+                        }
+                    }
+                }
+                is UserMessage -> {
+                    val hasImages = msg.content.any { it is ImageContent }
+                    if (!hasImages) {
+                        out += buildJsonObject {
+                            put("role", "user")
+                            put("content", sanitizeSurrogates(contentText(msg.content)))
+                        }
+                    } else {
+                        out += buildJsonObject {
+                            put("role", "user")
+                            put("content", buildJsonArray {
+                                for (block in msg.content) {
+                                    when (block) {
+                                        is TextContent -> add(buildJsonObject {
+                                            put("type", "text")
+                                            put("text", sanitizeSurrogates(block.text))
+                                        })
+                                        is ImageContent -> add(buildJsonObject {
+                                            put("type", "image_url")
+                                            put("image_url", buildJsonObject {
+                                                put("url", "data:${block.mimeType};base64,${block.data}")
+                                            })
+                                        })
+                                        else -> Unit
+                                    }
+                                }
+                            })
+                        }
+                    }
+                }
+                is AssistantMessage -> {
+                    val text = msg.textContent()
+                    val toolCalls = msg.toolCalls()
+                    out += buildJsonObject {
+                        put("role", "assistant")
+                        if (text.isNotEmpty() || toolCalls.isEmpty()) {
+                            put("content", sanitizeSurrogates(text))
+                        }
+                        if (toolCalls.isNotEmpty()) {
+                            put("tool_calls", buildJsonArray {
+                                for (tc in toolCalls) {
+                                    add(buildJsonObject {
+                                        put("id", tc.id)
+                                        put("type", "function")
+                                        put("function", buildJsonObject {
+                                            put("name", tc.name)
+                                            put("arguments", PiAiJson.encodeToString(tc.arguments))
+                                        })
+                                    })
+                                }
+                            })
+                        }
+                    }
+                }
+                is ToolResultMessage -> {
+                    val text = contentText(msg.content).ifEmpty { "(no output)" }
+                    out += buildJsonObject {
+                        put("role", "tool")
+                        put("tool_call_id", msg.toolCallId)
+                        put("content", sanitizeSurrogates(text))
+                    }
+                    // Forward any tool-result images as a follow-up user message since OpenAI tool role is text-only
+                    val images = msg.content.filterIsInstance<ImageContent>()
+                    if (images.isNotEmpty()) {
+                        out += buildJsonObject {
+                            put("role", "user")
+                            put("content", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("type", "text")
+                                    put("text", "Attached image(s) from tool result (${msg.toolName}):")
+                                })
+                                for (img in images) {
+                                    add(buildJsonObject {
+                                        put("type", "image_url")
+                                        put("image_url", buildJsonObject {
+                                            put("url", "data:${img.mimeType};base64,${img.data}")
+                                        })
+                                    })
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun extractReasoningDelta(delta: JsonObject): String? {
+        val candidates = listOf("reasoning_content", "reasoning", "reasoning_text")
+        for (key in candidates) {
+            val v = delta[key]?.jsonPrimitive?.contentOrNull
+            if (!v.isNullOrEmpty()) return v
+        }
+        return null
+    }
+
+    private fun mapOpenAiFinishReason(reason: String): StopReason = when (reason) {
+        "stop" -> StopReason.STOP
+        "length" -> StopReason.LENGTH
+        "tool_calls", "function_call" -> StopReason.TOOL_USE
+        "content_filter" -> StopReason.ERROR
+        else -> StopReason.STOP
+    }
+}

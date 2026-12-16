@@ -1,0 +1,85 @@
+package dev.pi.tui.core
+
+import dev.pi.tui.input.BRACKETED_PASTE_END
+import dev.pi.tui.input.BRACKETED_PASTE_START
+import dev.pi.tui.input.StdinBuffer
+
+private fun isNodeTty(): Boolean =
+    js("typeof process !== 'undefined' && process != null && process.stdout != null && process.stdin != null")
+        .unsafeCast<Boolean>()
+
+public actual fun createSystemTerminal(columns: Int, rows: Int): Terminal =
+    if (isNodeTty()) NodeProcessTerminal(columns, rows) else VirtualTerminal(columns, rows, isTty = false)
+
+public class NodeProcessTerminal(
+    private val defaultColumns: Int = 80,
+    private val defaultRows: Int = 24,
+) : Terminal {
+    private var dataListener: ((dynamic) -> Unit)? = null
+    private var resizeListener: (() -> Unit)? = null
+    private var rawMode = false
+
+    override val columns: Int
+        get() = runCatching {
+            val c: dynamic = js("process.stdout.columns")
+            if (c != null && c != undefined) (c as Number).toInt().coerceAtLeast(10) else defaultColumns
+        }.getOrDefault(defaultColumns)
+
+    override val rows: Int
+        get() = runCatching {
+            val r: dynamic = js("process.stdout.rows")
+            if (r != null && r != undefined) (r as Number).toInt().coerceAtLeast(4) else defaultRows
+        }.getOrDefault(defaultRows)
+
+    override val isTty: Boolean
+        get() = runCatching { js("Boolean(process.stdout.isTTY && process.stdin.isTTY)").unsafeCast<Boolean>() }
+            .getOrDefault(false)
+
+    override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
+        val stdin: dynamic = js("process.stdin")
+        val stdout: dynamic = js("process.stdout")
+        if (isTty && js("typeof process.stdin.setRawMode === 'function'").unsafeCast<Boolean>()) {
+            stdin.setRawMode(true)
+            rawMode = true
+            write("\u001B[?2004h")
+        }
+        stdin.setEncoding("utf8")
+        stdin.resume()
+
+        val buf = StdinBuffer(
+            onData = { onInput(it) },
+            onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
+        )
+        val onDataFn: (dynamic) -> Unit = { chunk: dynamic ->
+            val str = chunk.toString()
+            buf.process(str)
+            if (str == "\u001B") buf.flush()
+        }
+        val onResizeFn: () -> Unit = { onResize() }
+        dataListener = onDataFn
+        resizeListener = onResizeFn
+        stdin.on("data", onDataFn)
+        stdout.on("resize", onResizeFn)
+    }
+
+    override fun stop() {
+        val stdin: dynamic = js("process.stdin")
+        val stdout: dynamic = js("process.stdout")
+        dataListener?.let { stdin.off("data", it) }
+        resizeListener?.let { stdout.off("resize", it) }
+        dataListener = null
+        resizeListener = null
+        if (rawMode) {
+            write("\u001B[?2004l")
+            runCatching { stdin.setRawMode(false) }
+            rawMode = false
+        }
+        showCursor()
+        runCatching { stdin.pause() }
+    }
+
+    override fun write(data: String) {
+        val stdout: dynamic = js("process.stdout")
+        stdout.write(data)
+    }
+}

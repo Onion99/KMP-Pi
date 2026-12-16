@@ -1,0 +1,104 @@
+package dev.pi.coding.resources
+
+import dev.pi.ai.model.SystemMessage
+import dev.pi.ai.model.Tool
+import dev.pi.coding.tools.builtInToolGuidelines
+import dev.pi.coding.tools.builtInToolSnippets
+
+public data class BuildSystemPromptOptions(
+    val cwd: String,
+    val customPrompt: String? = null,
+    val appendSystemPrompt: List<String> = emptyList(),
+    val selectedTools: List<String> = listOf("read", "bash", "edit", "write"),
+    val toolSnippets: Map<String, String> = builtInToolSnippets,
+    val toolGuidelines: Map<String, List<String>> = builtInToolGuidelines,
+    val promptGuidelines: List<String> = emptyList(),
+    val contextFiles: List<ContextFile> = emptyList(),
+    val skills: List<Skill> = emptyList(),
+    val customSections: Map<String, String> = emptyMap(),
+)
+
+/**
+ * Builds structured system prompt sections matching TS Pi (`preamble`, `<tools>`, `<rules>`,
+ * `<addendum>`, `<project_context>`, `<skills>`, `<cwd>`).
+ */
+public fun buildSystemPromptSections(options: BuildSystemPromptOptions): Map<String, String> {
+    val raw = LinkedHashMap<String, String>()
+    if (!options.customPrompt.isNullOrBlank()) {
+        raw["preamble"] = options.customPrompt.trim()
+    } else {
+        raw["preamble"] =
+            "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code."
+        val visibleTools = options.selectedTools.filter { it in options.toolSnippets }
+        val toolsText = if (visibleTools.isEmpty()) "(none)" else {
+            visibleTools.joinToString("\n") { "- $it: ${options.toolSnippets[it]}" }
+        }
+        raw["tools"] = "$toolsText\n\nAdditional tools may be available."
+        raw["rules"] = buildRules(options.selectedTools, options.toolGuidelines, options.promptGuidelines)
+    }
+
+    val addendum = options.appendSystemPrompt.filter { it.isNotBlank() }.joinToString("\n\n")
+    if (addendum.isNotEmpty()) raw["addendum"] = addendum
+
+    if (options.contextFiles.isNotEmpty()) {
+        raw["project_context"] = buildString {
+            appendLine("Project-specific instructions and guidelines:")
+            for (file in options.contextFiles) {
+                appendLine()
+                appendLine("""<project_instructions path="${file.path.replace('\\', '/')}">""")
+                appendLine(file.content)
+                appendLine("</project_instructions>")
+            }
+        }.trim()
+    }
+
+    val readerTool = when {
+        "read" in options.selectedTools -> "read"
+        "bash" in options.selectedTools -> "bash"
+        else -> null
+    }
+    if (readerTool != null && options.skills.isNotEmpty()) {
+        val formatted = formatSkillsForPrompt(options.skills, readerTool)
+        if (formatted.isNotEmpty()) raw["skills"] = formatted
+    }
+
+    raw["cwd"] = options.cwd.replace('\\', '/')
+    options.customSections.forEach { (k, v) -> if (v.isNotBlank()) raw[k] = v }
+
+    val sections = LinkedHashMap<String, String>()
+    sections["preamble"] = raw["preamble"].orEmpty()
+    for ((k, v) in raw) {
+        if (k != "preamble") {
+            sections[k] = "<$k>\n$v\n</$k>"
+        }
+    }
+    return sections
+}
+
+public fun buildInitialSystemMessage(
+    options: BuildSystemPromptOptions,
+    tools: List<Tool>,
+): SystemMessage = SystemMessage(
+    content = emptyList(),
+    sections = buildSystemPromptSections(options),
+    toolsAdded = tools.takeIf { it.isNotEmpty() },
+    timestamp = 0L,
+)
+
+private fun buildRules(
+    selectedTools: List<String>,
+    toolGuidelines: Map<String, List<String>>,
+    promptGuidelines: List<String>,
+): String {
+    val rules = LinkedHashSet<String>()
+    if ("bash" in selectedTools && "grep" !in selectedTools && "find" !in selectedTools && "ls" !in selectedTools) {
+        rules += "Use bash for file operations like listing, searching, and finding files."
+    }
+    for (name in selectedTools) {
+        toolGuidelines[name]?.forEach { r -> if (r.isNotBlank()) rules += r.trim() }
+    }
+    promptGuidelines.forEach { r -> if (r.isNotBlank()) rules += r.trim() }
+    rules += "Be concise in your responses."
+    rules += "Show file paths clearly when working with files."
+    return rules.joinToString("\n") { "- $it" }
+}

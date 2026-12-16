@@ -1,0 +1,220 @@
+package dev.pi.tui.core
+
+import dev.pi.tui.util.CURSOR_MARKER
+import dev.pi.tui.util.compositeTuiLine
+import dev.pi.tui.util.padToWidth
+import dev.pi.tui.util.truncateToWidth
+import kotlin.math.floor
+
+public enum class StackAlign {
+    STRETCH,
+    START,
+    CENTER,
+    END,
+}
+
+public data class StackEntry(
+    val component: Component,
+    val basis: Int? = null, // null = auto
+    val grow: Double = 0.0,
+    val shrink: Double = 1.0,
+    val minSize: Int = 0,
+    val maxSize: Int = Int.MAX_VALUE,
+    val visible: ((width: Int, height: Int) -> Boolean)? = null,
+)
+
+public enum class StackDirection {
+    VERTICAL,
+    HORIZONTAL,
+}
+
+public sealed interface LayoutNode {
+    public data class Stack(
+        val direction: StackDirection,
+        val entries: List<StackEntry>,
+        val gap: Int = 0,
+        val align: StackAlign = StackAlign.STRETCH,
+    ) : LayoutNode
+
+    public data class Scroll(
+        val child: Component,
+        val scrollOffsetProvider: () -> Int,
+        val onLayoutUpdate: (contentHeight: Int, viewportHeight: Int) -> Int,
+    ) : LayoutNode
+}
+
+public interface LayoutProvider : Component {
+    public fun layoutNode(): LayoutNode
+}
+
+public data class LayoutRect(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+)
+
+public data class LayoutFrame(
+    val width: Int,
+    val height: Int,
+    val lines: List<String>,
+)
+
+/**
+ * Flex size allocator for [VStack] and [HStack] (mirrors TS `allocateStackSizes`).
+ */
+public fun allocateStackSizes(
+    entries: List<StackEntry>,
+    intrinsicSizes: List<Int>,
+    availableSize: Int,
+    gap: Int = 0,
+): IntArray {
+    val n = entries.size
+    if (n == 0) return IntArray(0)
+    val totalGap = gap * (n - 1).coerceAtLeast(0)
+    val budget = (availableSize - totalGap).coerceAtLeast(0)
+
+    val sizes = DoubleArray(n) { i ->
+        val e = entries[i]
+        val base = e.basis ?: intrinsicSizes[i]
+        base.coerceIn(e.minSize, e.maxSize).toDouble()
+    }
+
+    val used = sizes.sum()
+    val diff = budget - used
+    if (diff > 0.0) {
+        val totalGrow = entries.sumOf { it.grow.coerceAtLeast(0.0) }
+        if (totalGrow > 0.0) {
+            for (i in 0 until n) {
+                val g = entries[i].grow.coerceAtLeast(0.0)
+                if (g > 0.0) {
+                    val next = sizes[i] + diff * (g / totalGrow)
+                    sizes[i] = next.coerceIn(entries[i].minSize.toDouble(), entries[i].maxSize.toDouble())
+                }
+            }
+        }
+    } else if (diff < 0.0) {
+        val deficit = -diff
+        val weightedShrink = DoubleArray(n) { i -> entries[i].shrink.coerceAtLeast(0.0) * sizes[i] }
+        val totalShrink = weightedShrink.sum()
+        if (totalShrink > 0.0) {
+            for (i in 0 until n) {
+                if (weightedShrink[i] > 0.0) {
+                    val next = sizes[i] - deficit * (weightedShrink[i] / totalShrink)
+                    sizes[i] = next.coerceIn(entries[i].minSize.toDouble(), entries[i].maxSize.toDouble())
+                }
+            }
+        }
+    }
+
+    val out = IntArray(n) { i -> floor(sizes[i]).toInt().coerceAtLeast(0) }
+    var remainder = budget - out.sum()
+    var idx = 0
+    while (remainder > 0 && idx < n) {
+        if (entries[idx].grow > 0.0 && out[idx] < entries[idx].maxSize) {
+            out[idx]++
+            remainder--
+        }
+        idx++
+    }
+    return out
+}
+
+/**
+ * Renders a [Component] (or [LayoutProvider] tree) into a fixed `(width x height)` fullscreen frame.
+ */
+public fun renderLayoutFrame(
+    root: Component,
+    width: Int,
+    height: Int,
+): LayoutFrame {
+    val canvas = MutableList(height.coerceAtLeast(1)) { " ".repeat(width.coerceAtLeast(1)) }
+    paintComponent(root, LayoutRect(0, 0, width.coerceAtLeast(1), height.coerceAtLeast(1)), canvas, width.coerceAtLeast(1))
+    return LayoutFrame(width = width, height = height, lines = canvas)
+}
+
+private fun paintComponent(
+    component: Component,
+    rect: LayoutRect,
+    canvas: MutableList<String>,
+    totalWidth: Int,
+) {
+    if (rect.width <= 0 || rect.height <= 0) return
+    val node = (component as? LayoutProvider)?.layoutNode()
+    if (node == null) {
+        val rendered = component.render(rect.width)
+        // Auto-scroll leaf if CURSOR_MARKER lies below rect.height
+        val cursorIdx = rendered.indexOfLast { CURSOR_MARKER in it }
+        val offset = if (cursorIdx >= rect.height) (cursorIdx - rect.height + 1).coerceAtLeast(0) else 0
+        paintLines(rendered, offset, rect, canvas, totalWidth)
+        return
+    }
+
+    when (node) {
+        is LayoutNode.Scroll -> {
+            val contentLines = node.child.render(rect.width)
+            val scrollTop = node.onLayoutUpdate(contentLines.size, rect.height)
+            paintLines(contentLines, scrollTop, rect, canvas, totalWidth)
+        }
+        is LayoutNode.Stack -> {
+            val visible = node.entries.filter { it.visible?.invoke(rect.width, rect.height) ?: true }
+            if (visible.isEmpty()) return
+            if (node.direction == StackDirection.VERTICAL) {
+                val intrinsics = visible.map { e ->
+                    if (e.basis != null) e.basis else e.component.render(rect.width).size
+                }
+                val heights = allocateStackSizes(visible, intrinsics, rect.height, node.gap)
+                var curY = rect.y
+                for (i in visible.indices) {
+                    val h = heights[i]
+                    if (h > 0) {
+                        paintComponent(
+                            visible[i].component,
+                            LayoutRect(rect.x, curY, rect.width, h),
+                            canvas,
+                            totalWidth,
+                        )
+                    }
+                    curY += h + node.gap
+                }
+            } else {
+                val intrinsics = visible.map { e -> e.basis ?: (rect.width / visible.size).coerceAtLeast(1) }
+                val widths = allocateStackSizes(visible, intrinsics, rect.width, node.gap)
+                var curX = rect.x
+                for (i in visible.indices) {
+                    val w = widths[i]
+                    if (w > 0) {
+                        paintComponent(
+                            visible[i].component,
+                            LayoutRect(curX, rect.y, w, rect.height),
+                            canvas,
+                            totalWidth,
+                        )
+                    }
+                    curX += w + node.gap
+                }
+            }
+        }
+    }
+}
+
+private fun paintLines(
+    lines: List<String>,
+    lineOffset: Int,
+    rect: LayoutRect,
+    canvas: MutableList<String>,
+    totalWidth: Int,
+) {
+    for (row in 0 until rect.height) {
+        val targetY = rect.y + row
+        if (targetY !in canvas.indices) continue
+        val srcIdx = lineOffset + row
+        val line = if (srcIdx in lines.indices) lines[srcIdx] else ""
+        val fitted = padToWidth(truncateToWidth(line, rect.width, ellipsis = ""), rect.width)
+        canvas[targetY] = if (rect.x == 0 && rect.width == totalWidth) {
+            fitted
+        } else {
+            compositeTuiLine(canvas[targetY], fitted, rect.x, rect.width, totalWidth)
+        }
+    }
+}

@@ -1,0 +1,104 @@
+package dev.pi.tui.core
+
+import dev.pi.tui.util.stripAnsi
+
+/**
+ * Platform-independent terminal I/O contract (mirrors TS `@earendil-works/pi-tui` `terminal.ts`).
+ */
+public interface Terminal {
+    public val columns: Int
+    public val rows: Int
+    public val kittyProtocolActive: Boolean get() = false
+    public val isTty: Boolean get() = true
+
+    public fun start(onInput: (String) -> Unit, onResize: () -> Unit)
+    public fun stop()
+
+    public fun write(data: String)
+    public fun moveBy(lines: Int) {
+        if (lines > 0) write("\u001B[${lines}B")
+        else if (lines < 0) write("\u001B[${-lines}A")
+    }
+    public fun hideCursor() { write("\u001B[?25l") }
+    public fun showCursor() { write("\u001B[?25h") }
+    public fun clearLine() { write("\r\u001B[2K") }
+    public fun clearFromCursor() { write("\u001B[J") }
+    public fun clearScreen() { write("\u001B[2J\u001B[H") }
+    public fun setTitle(title: String) {
+        val clean = title.filter { it.code >= 0x20 && it.code != 0x7F }
+        write("\u001B]0;$clean\u0007")
+    }
+}
+
+/**
+ * Creates the default platform [Terminal] (real console on JVM/Node/POSIX, virtual fallback on mobile/browser).
+ */
+public expect fun createSystemTerminal(columns: Int = 80, rows: Int = 24): Terminal
+
+/**
+ * Pure Kotlin Multiplatform in-memory terminal emulator for deterministic TUI and interactive-mode tests
+ * (and headless / embedded environments).
+ */
+public class VirtualTerminal(
+    columns: Int = 80,
+    rows: Int = 24,
+    override val isTty: Boolean = true,
+) : Terminal {
+    private var _columns: Int = columns.coerceAtLeast(10)
+    private var _rows: Int = rows.coerceAtLeast(4)
+    private var onInputCallback: ((String) -> Unit)? = null
+    private var onResizeCallback: (() -> Unit)? = null
+    private var _started: Boolean = false
+
+    private val _writes = mutableListOf<String>()
+    private var _lastLines: List<String> = emptyList()
+
+    override val columns: Int get() = _columns
+    override val rows: Int get() = _rows
+    public val isStarted: Boolean get() = _started
+    public val writes: List<String> get() = _writes
+
+    override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
+        onInputCallback = onInput
+        onResizeCallback = onResize
+        _started = true
+    }
+
+    override fun stop() {
+        _started = false
+        onInputCallback = null
+        onResizeCallback = null
+    }
+
+    override fun write(data: String) {
+        _writes += data
+    }
+
+    public fun sendInput(data: String) {
+        onInputCallback?.invoke(data)
+    }
+
+    public fun sendText(text: String) {
+        for (ch in text) {
+            sendInput(ch.toString())
+        }
+    }
+
+    public fun resize(newColumns: Int, newRows: Int) {
+        _columns = newColumns.coerceAtLeast(10)
+        _rows = newRows.coerceAtLeast(4)
+        onResizeCallback?.invoke()
+    }
+
+    internal fun recordRenderedLines(lines: List<String>) {
+        _lastLines = lines
+    }
+
+    public fun getRenderedLines(): List<String> = _lastLines
+
+    public fun plainScreenText(): String = _lastLines.joinToString("\n") { stripAnsi(it).trimEnd() }
+
+    public fun clearWrites() {
+        _writes.clear()
+    }
+}

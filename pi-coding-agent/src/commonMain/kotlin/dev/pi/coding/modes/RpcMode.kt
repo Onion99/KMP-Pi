@@ -1,0 +1,428 @@
+package dev.pi.coding.modes
+
+import dev.pi.agent.AgentMessage
+import dev.pi.agent.QueueMode
+import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.coding.compaction.CompactionResult
+import dev.pi.coding.runtime.AgentSession
+import dev.pi.coding.runtime.PromptOptions
+import dev.pi.coding.runtime.SessionStats
+import dev.pi.coding.runtime.toJsonWireObject
+import dev.pi.coding.session.SessionEntry
+import dev.pi.coding.session.SessionTreeNode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+
+@Serializable
+public data class RpcSessionState(
+    val model: Model,
+    val thinkingLevel: ThinkingLevel,
+    val isStreaming: Boolean,
+    val isCompacting: Boolean,
+    val steeringMode: QueueMode,
+    val followUpMode: QueueMode,
+    val sessionFile: String? = null,
+    val sessionId: String,
+    val sessionName: String? = null,
+    val autoCompactionEnabled: Boolean,
+    val messageCount: Int,
+    val pendingMessageCount: Int,
+)
+
+/**
+ * Headless JSONL RPC mode compatible with TS `packages/coding-agent/src/modes/rpc/rpc-mode.ts`.
+ * Reads one JSON command per line from [readLine] and writes JSON responses & session events to [writeLine].
+ */
+public suspend fun runRpcMode(
+    session: AgentSession,
+    readLine: suspend () -> String?,
+    writeLine: suspend (String) -> Unit,
+): Unit = coroutineScope {
+    val writeMutex = Mutex()
+    suspend fun emitJson(obj: JsonObject) {
+        val line = PiAiJson.encodeToString(obj)
+        writeMutex.withLock { writeLine(line) }
+    }
+
+    val unsub = session.subscribe { event ->
+        emitJson(event.toJsonWireObject())
+    }
+
+    val activePromptJobs = mutableListOf<Job>()
+
+    try {
+        while (true) {
+            val rawLine = readLine() ?: break
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) continue
+
+            val cmdObj = try {
+                PiAiJson.parseToJsonElement(trimmed).jsonObject
+            } catch (e: Exception) {
+                emitJson(rpcError(null, "parse", "Failed to parse JSON command: ${e.message}"))
+                continue
+            }
+
+            val id = cmdObj["id"]?.jsonPrimitive?.contentOrNull
+            val type = cmdObj["type"]?.jsonPrimitive?.contentOrNull
+            if (type.isNullOrEmpty()) {
+                emitJson(rpcError(id, "unknown", "Missing required 'type' field"))
+                continue
+            }
+
+            try {
+                handleRpcCommand(
+                    scope = this,
+                    session = session,
+                    id = id,
+                    type = type,
+                    cmd = cmdObj,
+                    activePromptJobs = activePromptJobs,
+                    emit = ::emitJson,
+                )
+            } catch (e: Throwable) {
+                emitJson(rpcError(id, type, e.message ?: e.toString()))
+            }
+        }
+        activePromptJobs.forEach { it.join() }
+    } finally {
+        unsub()
+    }
+}
+
+private fun rpcSuccess(id: String?, command: String, data: JsonElement? = null): JsonObject = buildJsonObject {
+    id?.let { put("id", it) }
+    put("type", "response")
+    put("command", command)
+    put("success", true)
+    if (data != null) put("data", data)
+}
+
+private fun rpcError(id: String?, command: String, message: String): JsonObject = buildJsonObject {
+    id?.let { put("id", it) }
+    put("type", "response")
+    put("command", command)
+    put("success", false)
+    put("error", message)
+}
+
+private suspend fun handleRpcCommand(
+    scope: CoroutineScope,
+    session: AgentSession,
+    id: String?,
+    type: String,
+    cmd: JsonObject,
+    activePromptJobs: MutableList<Job>,
+    emit: suspend (JsonObject) -> Unit,
+) {
+    when (type) {
+        "prompt" -> {
+            val message = cmd["message"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'message'"))
+            val images = parseImages(cmd["images"])
+            val streamingBehavior = cmd["streamingBehavior"]?.jsonPrimitive?.contentOrNull
+
+            if (session.isStreaming) {
+                val disposition = session.prompt(message, PromptOptions(images = images, streamingBehavior = streamingBehavior))
+                emit(rpcSuccess(id, type, buildJsonObject { put("disposition", disposition) }))
+            } else {
+                emit(rpcSuccess(id, type, buildJsonObject { put("disposition", "started") }))
+                val job = scope.launch {
+                    runCatching { session.prompt(message, PromptOptions(images = images)) }
+                }
+                activePromptJobs += job
+            }
+        }
+        "steer" -> {
+            val message = cmd["message"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'message'"))
+            session.steer(message, parseImages(cmd["images"]))
+            emit(rpcSuccess(id, type, buildJsonObject { put("disposition", "queued") }))
+        }
+        "follow_up" -> {
+            val message = cmd["message"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'message'"))
+            session.followUp(message, parseImages(cmd["images"]))
+            emit(rpcSuccess(id, type, buildJsonObject { put("disposition", "queued") }))
+        }
+        "abort" -> {
+            session.abort()
+            emit(rpcSuccess(id, type))
+        }
+        "clear_queue" -> {
+            val (steering, followUp) = session.clearQueue()
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("steering", JsonArray(steering.map(::JsonPrimitive)))
+                        put("followUp", JsonArray(followUp.map(::JsonPrimitive)))
+                    },
+                ),
+            )
+        }
+        "new_session" -> {
+            val parentSession = cmd["parentSession"]?.jsonPrimitive?.contentOrNull
+            session.newSession(parentSession)
+            emit(rpcSuccess(id, type, buildJsonObject { put("cancelled", false) }))
+        }
+        "get_state" -> {
+            val state = RpcSessionState(
+                model = session.model,
+                thinkingLevel = session.thinkingLevel,
+                isStreaming = session.isStreaming,
+                isCompacting = session.isCompacting,
+                steeringMode = session.steeringMode,
+                followUpMode = session.followUpMode,
+                sessionFile = session.sessionFile,
+                sessionId = session.sessionId,
+                sessionName = session.sessionName,
+                autoCompactionEnabled = session.autoCompactionEnabled,
+                messageCount = session.messages.size,
+                pendingMessageCount = session.pendingMessageCount,
+            )
+            emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(RpcSessionState.serializer(), state)))
+        }
+        "set_model" -> {
+            val provider = cmd["provider"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'provider'"))
+            val modelId = cmd["modelId"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'modelId'"))
+            val model = session.modelRegistry.find(provider, modelId)
+                ?: return emit(rpcError(id, type, "Model not found: $provider/$modelId"))
+            session.setModel(model)
+            emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(Model.serializer(), model)))
+        }
+        "cycle_model" -> {
+            val next = session.cycleModel()
+            val data = if (next == null) JsonNull else buildJsonObject {
+                put("model", PiAiJson.encodeToJsonElement(Model.serializer(), next))
+                put("thinkingLevel", PiAiJson.encodeToJsonElement(ThinkingLevel.serializer(), session.thinkingLevel))
+                put("isScoped", false)
+            }
+            emit(rpcSuccess(id, type, data))
+        }
+        "get_available_models" -> {
+            val models = session.modelRegistry.getAvailable()
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("models", PiAiJson.encodeToJsonElement(ListSerializer(Model.serializer()), models))
+                    },
+                ),
+            )
+        }
+        "set_thinking_level" -> {
+            val raw = cmd["level"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'level'"))
+            val level = ThinkingLevel.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+                ?: return emit(rpcError(id, type, "Invalid thinking level: $raw"))
+            session.setThinkingLevel(level)
+            emit(rpcSuccess(id, type))
+        }
+        "cycle_thinking_level" -> {
+            val next = session.cycleThinkingLevel()
+            val data = if (next == null) JsonNull else buildJsonObject {
+                put("level", PiAiJson.encodeToJsonElement(ThinkingLevel.serializer(), next))
+            }
+            emit(rpcSuccess(id, type, data))
+        }
+        "get_available_thinking_levels" -> {
+            val levels = session.getAvailableThinkingLevels()
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("levels", PiAiJson.encodeToJsonElement(ListSerializer(ThinkingLevel.serializer()), levels))
+                    },
+                ),
+            )
+        }
+        "set_steering_mode" -> {
+            val mode = parseQueueMode(cmd["mode"]?.jsonPrimitive?.contentOrNull)
+                ?: return emit(rpcError(id, type, "Invalid mode"))
+            session.setSteeringMode(mode)
+            emit(rpcSuccess(id, type))
+        }
+        "set_follow_up_mode" -> {
+            val mode = parseQueueMode(cmd["mode"]?.jsonPrimitive?.contentOrNull)
+                ?: return emit(rpcError(id, type, "Invalid mode"))
+            session.setFollowUpMode(mode)
+            emit(rpcSuccess(id, type))
+        }
+        "compact" -> {
+            val instructions = cmd["customInstructions"]?.jsonPrimitive?.contentOrNull
+            val result = session.compact(customInstructions = instructions)
+            emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(CompactionResult.serializer(), result)))
+        }
+        "set_auto_compaction" -> {
+            val enabled = cmd["enabled"]?.jsonPrimitive?.booleanOrNull
+                ?: return emit(rpcError(id, type, "Missing boolean 'enabled'"))
+            session.setAutoCompactionEnabled(enabled)
+            emit(rpcSuccess(id, type))
+        }
+        "set_auto_retry" -> {
+            val enabled = cmd["enabled"]?.jsonPrimitive?.booleanOrNull
+                ?: return emit(rpcError(id, type, "Missing boolean 'enabled'"))
+            session.setAutoRetryEnabled(enabled)
+            emit(rpcSuccess(id, type))
+        }
+        "bash" -> {
+            val command = cmd["command"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'command'"))
+            val exclude = cmd["excludeFromContext"]?.jsonPrimitive?.booleanOrNull == true
+            val res = session.executeBash(command, excludeFromContext = exclude)
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("output", res.output)
+                        res.exitCode?.let { put("exitCode", it) }
+                        put("cancelled", res.cancelled)
+                        put("truncated", false)
+                    },
+                ),
+            )
+        }
+        "get_session_stats" -> {
+            val stats = session.getSessionStats()
+            emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(SessionStats.serializer(), stats)))
+        }
+        "switch_session" -> {
+            val path = cmd["sessionPath"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'sessionPath'"))
+            session.switchSession(path)
+            emit(rpcSuccess(id, type, buildJsonObject { put("cancelled", false) }))
+        }
+        "fork" -> {
+            val entryId = cmd["entryId"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'entryId'"))
+            val text = session.fork(entryId) ?: ""
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("text", text)
+                        put("cancelled", false)
+                    },
+                ),
+            )
+        }
+        "get_entries" -> {
+            val entries = session.sessionManager.getEntries()
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("entries", PiAiJson.encodeToJsonElement(ListSerializer(SessionEntry.serializer()), entries))
+                        put("leafId", session.sessionManager.getLeafId()?.let(::JsonPrimitive) ?: JsonNull)
+                    },
+                ),
+            )
+        }
+        "get_tree" -> {
+            val tree = session.sessionManager.getTree()
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("tree", PiAiJson.encodeToJsonElement(ListSerializer(SessionTreeNode.serializer()), tree))
+                        put("leafId", session.sessionManager.getLeafId()?.let(::JsonPrimitive) ?: JsonNull)
+                    },
+                ),
+            )
+        }
+        "get_last_assistant_text" -> {
+            val txt = session.getLastAssistantText()
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject { put("text", txt?.let(::JsonPrimitive) ?: JsonNull) },
+                ),
+            )
+        }
+        "set_session_name" -> {
+            val name = cmd["name"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'name'"))
+            session.setSessionName(name)
+            emit(rpcSuccess(id, type))
+        }
+        "get_messages" -> {
+            val msgs = session.messages
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("messages", PiAiJson.encodeToJsonElement(ListSerializer(AgentMessage.serializer()), msgs))
+                    },
+                ),
+            )
+        }
+        "get_commands" -> {
+            val commands = buildJsonArray {
+                for (tpl in session.resources.promptTemplates) {
+                    add(buildJsonObject {
+                        put("name", tpl.name)
+                        put("description", tpl.description)
+                        put("source", "prompt")
+                    })
+                }
+                for (skill in session.resources.skills) {
+                    add(buildJsonObject {
+                        put("name", "skill:${skill.name}")
+                        put("description", skill.description)
+                        put("source", "skill")
+                    })
+                }
+            }
+            emit(rpcSuccess(id, type, buildJsonObject { put("commands", commands) }))
+        }
+        else -> emit(rpcError(id, type, "Unknown command: $type"))
+    }
+}
+
+private fun parseImages(elem: JsonElement?): List<ImageContent> {
+    if (elem !is JsonArray) return emptyList()
+    return elem.mapNotNull { item ->
+        runCatching { PiAiJson.decodeFromJsonElement(ImageContent.serializer(), item) }.getOrNull()
+    }
+}
+
+private fun parseQueueMode(raw: String?): QueueMode? = when (raw) {
+    "all" -> QueueMode.ALL
+    "one-at-a-time" -> QueueMode.ONE_AT_A_TIME
+    else -> null
+}

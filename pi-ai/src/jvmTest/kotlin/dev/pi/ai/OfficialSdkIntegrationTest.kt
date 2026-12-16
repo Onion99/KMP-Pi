@@ -1,0 +1,557 @@
+package dev.pi.ai
+
+import com.sun.net.httpserver.HttpServer
+import dev.pi.ai.api.ApiRegistry
+import dev.pi.ai.api.GoogleGenAiSdkApi
+import dev.pi.ai.api.OpenAiSdkCompletionsApi
+import dev.pi.ai.api.OpenAiSdkResponsesApi
+import dev.pi.ai.auth.ApiKeyCredential
+import dev.pi.ai.auth.AuthEvent
+import dev.pi.ai.auth.AuthInteraction
+import dev.pi.ai.auth.AuthPrompt
+import dev.pi.ai.auth.FileCredentialStore
+import dev.pi.ai.auth.OAuthCredential
+import dev.pi.ai.auth.raceCallbackOrManual
+import dev.pi.ai.auth.startOAuthCallbackServer
+import dev.pi.ai.model.Context
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.KnownProvider
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelCost
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.SimpleStreamOptions
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.Tool
+import dev.pi.ai.model.ToolChoice
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.stream.AssistantMessageEvent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.Base64
+import java.util.concurrent.Executors
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * End-to-end integration tests exercising the REAL official JVM SDKs
+ * (`com.openai:openai-java` and `com.google.genai:google-genai`),
+ * real JDK loopback HTTP servers, [FileCredentialStore] (`auth.json`), and [startOAuthCallbackServer].
+ */
+class OfficialSdkIntegrationTest {
+
+    private suspend fun <T> withLoopbackServer(
+        handler: (path: String, query: String?, headers: Map<String, String>, body: String) -> Pair<Int, String>,
+        block: suspend (baseUrl: String) -> T,
+    ): T {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = Executors.newCachedThreadPool()
+        server.executor = executor
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val query = ex.requestURI.rawQuery
+            val hdrs = ex.requestHeaders.entries.associate { (k, v) -> k.lowercase() to v.joinToString(", ") }
+            val body = ex.requestBody.readAllBytes().toString(StandardCharsets.UTF_8)
+            val (status, ssePayload) = handler(path, query, hdrs, body)
+            val bytes = ssePayload.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        return try {
+            block("http://127.0.0.1:${server.address.port}")
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun defaultJvmApiRegistryRegistersOfficialSdkProviders() {
+        val registry = ApiRegistry()
+        try {
+            assertIs<OpenAiSdkCompletionsApi>(registry.get(KnownApi.OPENAI_COMPLETIONS))
+            assertIs<OpenAiSdkResponsesApi>(registry.get(KnownApi.OPENAI_RESPONSES))
+            assertIs<GoogleGenAiSdkApi>(registry.get(KnownApi.GOOGLE_GENERATIVE_AI))
+            assertIs<GoogleGenAiSdkApi>(registry.get(KnownApi.GOOGLE_VERTEX))
+            assertNotNull(registry.get(KnownApi.OPENAI_CODEX_RESPONSES))
+        } finally {
+            registry.close()
+        }
+    }
+
+    @Test
+    fun officialOpenAiSdkStreamsChatCompletionsWithReasoningAndToolCalls() = runBlocking {
+        var capturedPath = ""
+        var capturedAuth = ""
+        var capturedCustomHeader = ""
+        var capturedBody = ""
+
+        val sse = listOf(
+            """data: {"id":"chatcmpl-sdk-1","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Checking README. "},"finish_reason":null}]}""",
+            """data: {"id":"chatcmpl-sdk-1","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"Opening file."},"finish_reason":null}]}""",
+            """data: {"id":"chatcmpl-sdk-1","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_sdk_1","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]},"finish_reason":null}]}""",
+            """data: {"id":"chatcmpl-sdk-1","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"arguments":"\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}""",
+            """data: {"id":"chatcmpl-sdk-1","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":20}}}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        withLoopbackServer(
+            handler = { path, _, headers, body ->
+                capturedPath = path
+                capturedAuth = headers["authorization"].orEmpty()
+                capturedCustomHeader = headers["x-pi-trace"].orEmpty()
+                capturedBody = body
+                200 to sse
+            },
+        ) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val model = Model(
+                    id = "gpt-4.1",
+                    name = "GPT-4.1",
+                    api = KnownApi.OPENAI_COMPLETIONS,
+                    provider = KnownProvider.OPENAI,
+                    baseUrl = "$baseUrl/v1",
+                    cost = ModelCost(input = 2.0, output = 8.0, cacheRead = 0.5),
+                )
+                val readTool = Tool(
+                    name = "read",
+                    description = "Read a file",
+                    parameters = buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject { put("path", buildJsonObject { put("type", "string") }) })
+                    },
+                )
+                val events = mutableListOf<AssistantMessageEvent>()
+                val stream = registry.stream(
+                    model = model,
+                    context = Context(
+                        systemPrompt = "Be concise",
+                        messages = listOf(UserMessage("Read README.md")),
+                        tools = listOf(readTool),
+                    ),
+                    options = SimpleStreamOptions(
+                        apiKey = "sk-real-sdk-test",
+                        headers = mapOf("X-Pi-Trace" to "trace-99"),
+                        toolChoice = ToolChoice.AUTO,
+                    ),
+                )
+                stream.collect { events += it }
+                val msg = stream.result()
+
+                assertEquals("/v1/chat/completions", capturedPath)
+                assertEquals("Bearer sk-real-sdk-test", capturedAuth)
+                assertEquals("trace-99", capturedCustomHeader)
+                val reqJson = PiAiJson.parseToJsonElement(capturedBody).jsonObject
+                assertEquals("gpt-4.1", reqJson["model"]?.jsonPrimitive?.content)
+                assertEquals("read", reqJson["tools"]?.jsonArray?.first()?.jsonObject?.get("function")?.jsonObject?.get("name")?.jsonPrimitive?.content)
+
+                assertEquals(StopReason.TOOL_USE, msg.stopReason, "Unexpected error: ${msg.errorMessage}")
+                assertEquals("chatcmpl-sdk-1", msg.responseId)
+                assertEquals("Checking README. ", msg.thinkingContent())
+                assertEquals("Opening file.", msg.textContent())
+                val tc = msg.toolCalls().single()
+                assertEquals("call_sdk_1", tc.id)
+                assertEquals("read", tc.name)
+                assertEquals("README.md", tc.arguments["path"]?.jsonPrimitive?.content)
+                assertEquals(80L, msg.usage.input)
+                assertEquals(20L, msg.usage.cacheRead)
+                assertEquals(30L, msg.usage.output)
+                assertTrue(msg.usage.cost.total > 0.0)
+                assertTrue(events.any { it is AssistantMessageEvent.TextDelta })
+                assertTrue(events.any { it is AssistantMessageEvent.ToolCallEnd })
+            } finally {
+                registry.close()
+            }
+        }
+    }
+
+    @Test
+    fun officialOpenAiSdkStreamsResponsesApiWithReasoningAndFunctionCall() = runBlocking {
+        var capturedPath = ""
+        var capturedBody = ""
+
+        val sse = listOf(
+            """event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_sdk_42","object":"response","created_at":1700000000,"status":"in_progress","model":"gpt-5","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[]}}""",
+            """event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}""",
+            """event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","sequence_number":2,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Analyzing request."}""",
+            """event: response.reasoning_summary_text.done
+data: {"type":"response.reasoning_summary_text.done","sequence_number":3,"item_id":"rs_1","output_index":0,"summary_index":0,"text":"Analyzing request."}""",
+            """event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"id":"msg_1","type":"message","status":"in_progress","role":"assistant","content":[]}}""",
+            """event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":5,"item_id":"msg_1","output_index":1,"content_index":0,"delta":"Hello "}""",
+            """event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":6,"item_id":"msg_1","output_index":1,"content_index":0,"delta":"from GPT-5!"}""",
+            """event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":7,"item_id":"msg_1","output_index":1,"content_index":0,"text":"Hello from GPT-5!"}""",
+            """event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":8,"output_index":2,"item":{"id":"fc_item_7","type":"function_call","call_id":"call_77","name":"ls","arguments":""}}""",
+            """event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":9,"item_id":"fc_item_7","output_index":2,"delta":"{\"path\":\".\"}"}""",
+            """event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":10,"item_id":"fc_item_7","output_index":2,"arguments":"{\"path\":\".\"}"}""",
+            """event: response.completed
+data: {"type":"response.completed","sequence_number":11,"response":{"id":"resp_sdk_42","object":"response","created_at":1700000000,"status":"completed","model":"gpt-5","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[],"usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":10},"output_tokens":25,"output_tokens_details":{"reasoning_tokens":8},"total_tokens":75}}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        withLoopbackServer(
+            handler = { path, _, _, body ->
+                capturedPath = path
+                capturedBody = body
+                200 to sse
+            },
+        ) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val model = Model(
+                    id = "gpt-5",
+                    name = "GPT-5",
+                    api = KnownApi.OPENAI_RESPONSES,
+                    provider = KnownProvider.OPENAI,
+                    baseUrl = "$baseUrl/v1",
+                    reasoning = true,
+                )
+                val lsTool = Tool(
+                    name = "ls",
+                    description = "List dir",
+                    parameters = buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject { put("path", buildJsonObject { put("type", "string") }) })
+                    },
+                )
+                val msg = registry.complete(
+                    model = model,
+                    context = Context(
+                        systemPrompt = "Act as coder",
+                        messages = listOf(UserMessage("List files")),
+                        tools = listOf(lsTool),
+                    ),
+                    options = SimpleStreamOptions(apiKey = "sk-resp-sdk", reasoning = ThinkingLevel.MEDIUM),
+                )
+
+                assertEquals("/v1/responses", capturedPath)
+                val reqJson = PiAiJson.parseToJsonElement(capturedBody).jsonObject
+                assertEquals("gpt-5", reqJson["model"]?.jsonPrimitive?.content)
+                assertEquals("Act as coder", reqJson["instructions"]?.jsonPrimitive?.content)
+
+                assertEquals(StopReason.TOOL_USE, msg.stopReason, "Unexpected error: ${msg.errorMessage}")
+                assertEquals("resp_sdk_42", msg.responseId)
+                assertEquals("Analyzing request.", msg.thinkingContent())
+                assertEquals("Hello from GPT-5!", msg.textContent())
+                val tc = msg.toolCalls().single()
+                assertEquals("call_77", tc.id)
+                assertEquals("ls", tc.name)
+                assertEquals(".", tc.arguments["path"]?.jsonPrimitive?.content)
+                assertEquals(40L, msg.usage.input)
+                assertEquals(10L, msg.usage.cacheRead)
+                assertEquals(25L, msg.usage.output)
+                assertEquals(8L, msg.usage.reasoning)
+            } finally {
+                registry.close()
+            }
+        }
+    }
+
+    @Test
+    fun officialGoogleGenAiSdkStreamsDeveloperApiWithThoughtAndToolCall() = runBlocking {
+        var capturedPath = ""
+        var capturedQuery = ""
+        var capturedApiKey = ""
+        var capturedBody = ""
+
+        val sigBytes = Base64.getEncoder().encodeToString("sig-gemini-1".toByteArray(StandardCharsets.UTF_8))
+        val sse = listOf(
+            """data: {"responseId":"gem_resp_1","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"Planning steps...","thought":true,"thoughtSignature":"$sigBytes"}]}}]}""",
+            """data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Running grep."},{"functionCall":{"id":"gfc_1","name":"grep","args":{"pattern":"TODO"}},"thoughtSignature":"$sigBytes"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":60,"cachedContentTokenCount":15,"candidatesTokenCount":18,"thoughtsTokenCount":12,"totalTokenCount":90}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        withLoopbackServer(
+            handler = { path, query, headers, body ->
+                capturedPath = path
+                capturedQuery = query.orEmpty()
+                capturedApiKey = headers["x-goog-api-key"].orEmpty()
+                capturedBody = body
+                200 to sse
+            },
+        ) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val model = Model(
+                    id = "gemini-2.5-pro",
+                    name = "Gemini 2.5 Pro",
+                    api = KnownApi.GOOGLE_GENERATIVE_AI,
+                    provider = KnownProvider.GOOGLE,
+                    baseUrl = "$baseUrl/v1beta",
+                    reasoning = true,
+                    cost = ModelCost(input = 1.25, output = 10.0, cacheRead = 0.3125),
+                )
+                val grepTool = Tool(
+                    name = "grep",
+                    description = "Search text",
+                    parameters = buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject { put("pattern", buildJsonObject { put("type", "string") }) })
+                    },
+                )
+                val msg = registry.complete(
+                    model = model,
+                    context = Context(
+                        systemPrompt = "Search cleanly",
+                        messages = listOf(UserMessage("Find TODOs")),
+                        tools = listOf(grepTool),
+                    ),
+                    options = SimpleStreamOptions(
+                        apiKey = "AIza-sdk-real-test",
+                        reasoning = ThinkingLevel.LOW,
+                        toolChoice = ToolChoice.AUTO,
+                    ),
+                )
+
+                assertTrue(capturedPath.endsWith("/v1beta/models/gemini-2.5-pro:streamGenerateContent"), "Unexpected path: $capturedPath")
+                assertTrue("alt=sse" in capturedQuery)
+                assertEquals("AIza-sdk-real-test", capturedApiKey)
+                val reqJson = PiAiJson.parseToJsonElement(capturedBody).jsonObject
+                assertNotNull(reqJson["systemInstruction"])
+                assertNotNull(reqJson["tools"])
+
+                assertEquals(StopReason.TOOL_USE, msg.stopReason, "Unexpected error: ${msg.errorMessage}")
+                assertEquals("gem_resp_1", msg.responseId)
+                assertEquals("Planning steps...", msg.thinkingContent())
+                assertEquals("Running grep.", msg.textContent())
+                val tc = msg.toolCalls().single()
+                assertEquals("gfc_1", tc.id)
+                assertEquals("grep", tc.name)
+                assertEquals("TODO", tc.arguments["pattern"]?.jsonPrimitive?.content)
+                assertEquals(sigBytes, tc.thoughtSignature)
+                assertEquals(45L, msg.usage.input)
+                assertEquals(15L, msg.usage.cacheRead)
+                assertEquals(30L, msg.usage.output)
+                assertEquals(12L, msg.usage.reasoning)
+                assertTrue(msg.usage.cost.total > 0.0)
+            } finally {
+                registry.close()
+            }
+        }
+    }
+
+    @Test
+    fun officialGoogleGenAiSdkStreamsVertexAiExpressMode() = runBlocking {
+        var capturedPath = ""
+        val sse = """data: {"responseId":"vtx_1","candidates":[{"content":{"role":"model","parts":[{"text":"Hello from Vertex AI!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18}}""" + "\n\n"
+
+        withLoopbackServer(
+            handler = { path, _, _, _ ->
+                capturedPath = path
+                200 to sse
+            },
+        ) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val model = Model(
+                    id = "gemini-2.5-flash",
+                    name = "Gemini 2.5 Flash (Vertex)",
+                    api = KnownApi.GOOGLE_VERTEX,
+                    provider = KnownProvider.GOOGLE_VERTEX,
+                    baseUrl = "$baseUrl/v1beta1",
+                )
+                val msg = registry.complete(
+                    model = model,
+                    context = Context(messages = listOf(UserMessage("Say hi"))),
+                    options = SimpleStreamOptions(apiKey = "vertex-express-key"),
+                )
+
+                assertTrue(capturedPath.contains("gemini-2.5-flash:streamGenerateContent"), "Unexpected path: $capturedPath")
+                assertEquals(StopReason.STOP, msg.stopReason)
+                assertEquals("Hello from Vertex AI!", msg.textContent())
+                assertEquals(12L, msg.usage.input)
+                assertEquals(6L, msg.usage.output)
+            } finally {
+                registry.close()
+            }
+        }
+    }
+
+    @Test
+    fun fileCredentialStoreRoundTripsAndPreservesUnknownEntries() = runBlocking {
+        val tempDir = Files.createTempDirectory("pi-auth-test-")
+        try {
+            val authFile = tempDir.resolve("auth.json")
+            Files.writeString(
+                authFile,
+                """{"custom-provider":{"type":"api_key","key":"keep-me","extra":"preserved"}}""",
+                StandardCharsets.UTF_8,
+            )
+
+            val store = FileCredentialStore(authFile)
+            store.modify("google") { ApiKeyCredential(key = "AIza-saved") }
+            store.modify("openai-codex") {
+                OAuthCredential(
+                    access = "acc_1",
+                    refresh = "ref_1",
+                    expires = 1999999999999L,
+                    accountId = "acct_9",
+                )
+            }
+
+            // Reload from disk in fresh instance
+            val reloaded = FileCredentialStore(authFile)
+            val googleCred = assertIs<ApiKeyCredential>(reloaded.read("google"))
+            assertEquals("AIza-saved", googleCred.key)
+            val codexCred = assertIs<OAuthCredential>(reloaded.read("openai-codex"))
+            assertEquals("acc_1", codexCred.access)
+            assertEquals("acct_9", codexCred.accountId)
+
+            // Verify unknown provider entry survived untouched on disk
+            val rawJson = PiAiJson.parseToJsonElement(Files.readString(authFile)).jsonObject
+            assertEquals("preserved", rawJson["custom-provider"]?.jsonObject?.get("extra")?.jsonPrimitive?.content)
+
+            reloaded.delete("google")
+            assertNull(FileCredentialStore(authFile).read("google"))
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localOAuthCallbackServerReceivesCodeAndState() = runBlocking {
+        val freePort = ServerSocket(0).use { it.localPort }
+        val handle = startOAuthCallbackServer(
+            providerName = "OpenAI",
+            host = "127.0.0.1",
+            port = freePort,
+            path = "/auth/callback",
+            expectedState = "state-xyz",
+        )
+        try {
+            val deferred = async(Dispatchers.IO) { handle.awaitCallback() }
+            val conn = URL("http://127.0.0.1:$freePort/auth/callback?code=code_ok_123&state=state-xyz")
+                .openConnection() as HttpURLConnection
+            val status = conn.responseCode
+            val html = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            conn.disconnect()
+
+            val params = deferred.await()
+            assertEquals(200, status)
+            assertTrue("Authentication successful" in html || "OpenAI" in html)
+            assertEquals("code_ok_123", params["code"])
+            assertEquals("state-xyz", params["state"])
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test
+    fun oauthCallbackWinsImmediatelyEvenWhenManualStdinBlocksForever() = runBlocking {
+        val freePort = ServerSocket(0).use { it.localPort }
+        val handle = startOAuthCallbackServer(
+            providerName = "OpenAI",
+            host = "127.0.0.1",
+            port = freePort,
+            path = "/auth/callback",
+            expectedState = "st_block",
+        )
+        val neverCompletingLatch = java.util.concurrent.CountDownLatch(1)
+        val blockingInteraction = object : AuthInteraction {
+            override suspend fun prompt(prompt: AuthPrompt): String = withContext(Dispatchers.IO) {
+                // Simulates non-interruptible blocking Windows System.in.readLine()
+                while (true) {
+                    try {
+                        neverCompletingLatch.await()
+                        break
+                    } catch (_: InterruptedException) {
+                        // Windows ReadFile ignores thread interrupt
+                    }
+                }
+                ""
+            }
+
+            override fun notify(event: AuthEvent) = Unit
+        }
+        try {
+            val raceDeferred = async {
+                raceCallbackOrManual(
+                    callbackServer = handle,
+                    interaction = blockingInteraction,
+                    prompt = AuthPrompt.ManualCode("Paste URL"),
+                    parseManual = { error("should not parse") },
+                )
+            }
+            delay(50)
+            val conn = URL("http://127.0.0.1:$freePort/auth/callback?code=cb_fast_1&state=st_block&client_id=cid_1")
+                .openConnection() as HttpURLConnection
+            assertEquals(200, conn.responseCode)
+            conn.inputStream.close()
+            conn.disconnect()
+
+            val params = withTimeout(3_000) { raceDeferred.await() }
+            assertEquals("cb_fast_1", params["code"])
+            assertEquals("cid_1", params["client_id"])
+        } finally {
+            neverCompletingLatch.countDown()
+            handle.close()
+        }
+    }
+
+    @Test
+    fun oauthCallbackSurvivesImmediateStdinEofUnderGradlePipe() = runBlocking {
+        val freePort = ServerSocket(0).use { it.localPort }
+        val handle = startOAuthCallbackServer(
+            providerName = "OpenAI",
+            host = "127.0.0.1",
+            port = freePort,
+            path = "/auth/callback",
+            expectedState = "st_eof",
+        )
+        val eofInteraction = object : AuthInteraction {
+            override suspend fun prompt(prompt: AuthPrompt): String = "" // immediate EOF
+            override fun notify(event: AuthEvent) = Unit
+        }
+        try {
+            val raceDeferred = async {
+                raceCallbackOrManual(
+                    callbackServer = handle,
+                    interaction = eofInteraction,
+                    prompt = AuthPrompt.ManualCode("Paste URL"),
+                    parseManual = { error("EOF must not trigger parse failure") },
+                )
+            }
+            delay(100)
+            val conn = URL("http://127.0.0.1:$freePort/auth/callback?code=cb_eof_1&state=st_eof&client_id=cid_2")
+                .openConnection() as HttpURLConnection
+            assertEquals(200, conn.responseCode)
+            conn.inputStream.close()
+            conn.disconnect()
+
+            val params = withTimeout(3_000) { raceDeferred.await() }
+            assertEquals("cb_eof_1", params["code"])
+            assertEquals("cid_2", params["client_id"])
+        } finally {
+            handle.close()
+        }
+    }
+}

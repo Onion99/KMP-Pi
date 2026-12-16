@@ -1,0 +1,152 @@
+package dev.pi.coding.messages
+
+import dev.pi.agent.AgentMessage
+import dev.pi.agent.asLlmOrNull
+import dev.pi.ai.model.ContentBlock
+import dev.pi.ai.model.FlexibleContentListSerializer
+import dev.pi.ai.model.Message
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.util.currentTimeMillis
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+
+public const val COMPACTION_SUMMARY_PREFIX: String =
+    "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+public const val COMPACTION_SUMMARY_SUFFIX: String = "\n</summary>"
+
+public const val BRANCH_SUMMARY_PREFIX: String =
+    "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
+public const val BRANCH_SUMMARY_SUFFIX: String = "\n</summary>"
+
+@Serializable
+public data class BashExecutionMessage(
+    val command: String,
+    val output: String,
+    val exitCode: Int? = null,
+    val cancelled: Boolean = false,
+    val truncated: Boolean = false,
+    val fullOutputPath: String? = null,
+    val excludeFromContext: Boolean = false,
+    val timestamp: Long = currentTimeMillis(),
+) {
+    public fun toAgentMessage(): AgentMessage.Custom = AgentMessage.Custom(
+        role = "bashExecution",
+        payload = PiAiJson.encodeToJsonElement(serializer(), this).jsonObject,
+        timestamp = timestamp,
+    )
+
+    public fun toPromptText(): String = buildString {
+        append("Ran `").append(command).append("`\n")
+        if (output.isNotEmpty()) {
+            append("```\n").append(output).append("\n```")
+        } else {
+            append("(no output)")
+        }
+        if (cancelled) {
+            append("\n\n(command cancelled)")
+        } else if (exitCode != null && exitCode != 0) {
+            append("\n\nCommand exited with code ").append(exitCode)
+        }
+        if (truncated) {
+            val note = if (fullOutputPath != null) {
+                "Output truncated. Full output: $fullOutputPath"
+            } else {
+                "Output truncated"
+            }
+            append("\n\n[").append(note).append("]")
+        }
+    }
+}
+
+@Serializable
+public data class CustomAppMessage(
+    val customType: String,
+    @Serializable(with = FlexibleContentListSerializer::class)
+    val content: List<ContentBlock>,
+    val display: Boolean = true,
+    val details: JsonElement? = null,
+    val timestamp: Long = currentTimeMillis(),
+) {
+    public fun toAgentMessage(): AgentMessage.Custom = AgentMessage.Custom(
+        role = "custom",
+        payload = PiAiJson.encodeToJsonElement(serializer(), this).jsonObject,
+        timestamp = timestamp,
+    )
+}
+
+@Serializable
+public data class BranchSummaryMessage(
+    val summary: String,
+    val fromId: String? = null,
+    val timestamp: Long = currentTimeMillis(),
+) {
+    public fun toAgentMessage(): AgentMessage.Custom = AgentMessage.Custom(
+        role = "branchSummary",
+        payload = PiAiJson.encodeToJsonElement(serializer(), this).jsonObject,
+        timestamp = timestamp,
+    )
+}
+
+@Serializable
+public data class CompactionSummaryMessage(
+    val summary: String,
+    val tokensBefore: Long,
+    val timestamp: Long = currentTimeMillis(),
+) {
+    public fun toAgentMessage(): AgentMessage.Custom = AgentMessage.Custom(
+        role = "compactionSummary",
+        payload = PiAiJson.encodeToJsonElement(serializer(), this).jsonObject,
+        timestamp = timestamp,
+    )
+}
+
+/**
+ * Converts coding-agent [AgentMessage]s (including `bashExecution`, `custom`, `branchSummary`, `compactionSummary`)
+ * into LLM-compatible [Message]s. Mirrors TS `packages/coding-agent/src/core/messages.ts`.
+ */
+public fun convertCodingMessagesToLlm(messages: List<AgentMessage>): List<Message> =
+    messages.mapNotNull { msg ->
+        msg.asLlmOrNull() ?: when (msg) {
+            is AgentMessage.Custom -> convertCustomToLlm(msg)
+            is AgentMessage.Llm -> msg.message
+        }
+    }
+
+private fun convertCustomToLlm(msg: AgentMessage.Custom): Message? = when (msg.role) {
+    "bashExecution" -> {
+        val parsed = runCatching {
+            PiAiJson.decodeFromJsonElement(BashExecutionMessage.serializer(), msg.payload)
+        }.getOrNull() ?: return null
+        if (parsed.excludeFromContext) null
+        else UserMessage(content = listOf(TextContent(parsed.toPromptText())), timestamp = parsed.timestamp)
+    }
+    "custom" -> {
+        val parsed = runCatching {
+            PiAiJson.decodeFromJsonElement(CustomAppMessage.serializer(), msg.payload)
+        }.getOrNull() ?: return null
+        UserMessage(content = parsed.content, timestamp = parsed.timestamp)
+    }
+    "branchSummary" -> {
+        val parsed = runCatching {
+            PiAiJson.decodeFromJsonElement(BranchSummaryMessage.serializer(), msg.payload)
+        }.getOrNull() ?: return null
+        UserMessage(
+            content = listOf(TextContent(BRANCH_SUMMARY_PREFIX + parsed.summary + BRANCH_SUMMARY_SUFFIX)),
+            timestamp = parsed.timestamp,
+        )
+    }
+    "compactionSummary" -> {
+        val parsed = runCatching {
+            PiAiJson.decodeFromJsonElement(CompactionSummaryMessage.serializer(), msg.payload)
+        }.getOrNull() ?: return null
+        UserMessage(
+            content = listOf(TextContent(COMPACTION_SUMMARY_PREFIX + parsed.summary + COMPACTION_SUMMARY_SUFFIX)),
+            timestamp = parsed.timestamp,
+        )
+    }
+    else -> null
+}

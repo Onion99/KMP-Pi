@@ -1,0 +1,122 @@
+package dev.pi.tui.input
+
+public data class AutocompleteItem(
+    val value: String,
+    val label: String = value,
+    val description: String? = null,
+)
+
+public data class SlashCommand(
+    val name: String,
+    val description: String = "",
+    val getArgumentCompletions: ((prefix: String) -> List<AutocompleteItem>)? = null,
+)
+
+public data class AutocompleteSuggestions(
+    val items: List<AutocompleteItem>,
+    val prefix: String,
+)
+
+public data class AppliedCompletion(
+    val lines: List<String>,
+    val cursorLine: Int,
+    val cursorCol: Int,
+)
+
+public interface AutocompleteProvider {
+    public suspend fun getSuggestions(
+        lines: List<String>,
+        cursorLine: Int,
+        cursorCol: Int,
+        force: Boolean = false,
+    ): AutocompleteSuggestions?
+
+    public fun applyCompletion(
+        lines: List<String>,
+        cursorLine: Int,
+        cursorCol: Int,
+        item: AutocompleteItem,
+        prefix: String,
+    ): AppliedCompletion
+}
+
+/**
+ * Combined autocomplete provider supporting `/slash` commands (with argument completions)
+ * and `@file` fuzzy path completions.
+ */
+public class CombinedAutocompleteProvider(
+    private val commandsProvider: () -> List<SlashCommand>,
+    private val fileCandidatesProvider: suspend (query: String) -> List<String> = { emptyList() },
+) : AutocompleteProvider {
+
+    override suspend fun getSuggestions(
+        lines: List<String>,
+        cursorLine: Int,
+        cursorCol: Int,
+        force: Boolean,
+    ): AutocompleteSuggestions? {
+        val line = lines.getOrNull(cursorLine) ?: return null
+        val beforeCursor = line.substring(0, cursorCol.coerceIn(0, line.length))
+
+        // 1. Leading slash command completion on line 0
+        if (cursorLine == 0 && beforeCursor.startsWith("/")) {
+            val spaceIdx = beforeCursor.indexOf(' ')
+            val commands = commandsProvider()
+            if (spaceIdx < 0) {
+                val query = beforeCursor.substring(1)
+                val filtered = fuzzyFilter(commands, query) { it.name }
+                if (filtered.isEmpty()) return null
+                return AutocompleteSuggestions(
+                    items = filtered.map { AutocompleteItem(value = "/${it.name}", label = "/${it.name}", description = it.description) },
+                    prefix = beforeCursor,
+                )
+            } else {
+                val cmdName = beforeCursor.substring(1, spaceIdx)
+                val argPrefix = beforeCursor.substring(spaceIdx + 1)
+                val cmd = commands.firstOrNull { it.name == cmdName } ?: return null
+                val argItems = cmd.getArgumentCompletions?.invoke(argPrefix).orEmpty()
+                if (argItems.isEmpty()) return null
+                return AutocompleteSuggestions(items = argItems, prefix = argPrefix)
+            }
+        }
+
+        // 2. `@file` fuzzy reference completion
+        val atIdx = beforeCursor.lastIndexOf('@')
+        if (atIdx >= 0 && (atIdx == 0 || beforeCursor[atIdx - 1].isWhitespace())) {
+            val token = beforeCursor.substring(atIdx + 1)
+            if (' ' !in token) {
+                val candidates = fileCandidatesProvider(token)
+                val matched = fuzzyFilter(candidates, token) { it }.take(20)
+                if (matched.isEmpty()) return null
+                return AutocompleteSuggestions(
+                    items = matched.map { AutocompleteItem(value = "@$it", label = it) },
+                    prefix = "@$token",
+                )
+            }
+        }
+
+        return null
+    }
+
+    override fun applyCompletion(
+        lines: List<String>,
+        cursorLine: Int,
+        cursorCol: Int,
+        item: AutocompleteItem,
+        prefix: String,
+    ): AppliedCompletion {
+        val nextLines = lines.toMutableList()
+        val line = nextLines.getOrElse(cursorLine) { "" }
+        val safeCol = cursorCol.coerceIn(0, line.length)
+        val replaceStart = (safeCol - prefix.length).coerceAtLeast(0)
+        val suffix = if (item.value.startsWith("/") && line.substring(safeCol).isEmpty()) " " else ""
+        val insertion = item.value + suffix
+        val updated = line.substring(0, replaceStart) + insertion + line.substring(safeCol)
+        nextLines[cursorLine] = updated
+        return AppliedCompletion(
+            lines = nextLines,
+            cursorLine = cursorLine,
+            cursorCol = replaceStart + insertion.length,
+        )
+    }
+}

@@ -1,0 +1,215 @@
+package dev.pi.ai
+
+import dev.pi.ai.api.ApiRegistry
+import dev.pi.ai.model.Context
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.KnownProvider
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.SimpleStreamOptions
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.stream.AssistantMessageEvent
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+class ProvidersMockTest {
+    @Test
+    fun openAiCompletionsStreamsTextReasoningAndToolCalls() = runTest {
+        val sseBody = listOf(
+            """data: {"id":"chatcmpl-1","model":"gpt-4.1","choices":[{"index":0,"delta":{"reasoning_content":"Let me check. "},"finish_reason":null}]}""",
+            """data: {"id":"chatcmpl-1","model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"Reading file."},"finish_reason":null}]}""",
+            """data: {"id":"chatcmpl-1","model":"gpt-4.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]},"finish_reason":null}]}""",
+            """data: {"id":"chatcmpl-1","model":"gpt-4.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}""",
+            """data: {"id":"chatcmpl-1","model":"gpt-4.1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":25,"total_tokens":125,"prompt_tokens_details":{"cached_tokens":20}}}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        val client = HttpClient(MockEngine {
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("gpt-4.1", "GPT-4.1", KnownApi.OPENAI_COMPLETIONS, KnownProvider.OPENAI, "https://mock.local/v1")
+        val stream = registry.stream(
+            model,
+            Context(systemPrompt = "Be helpful", messages = listOf(UserMessage("Read README"))),
+            SimpleStreamOptions(apiKey = "sk-test"),
+        )
+
+        val events = mutableListOf<AssistantMessageEvent>()
+        stream.collect { events += it }
+        val result = stream.result()
+
+        assertEquals(StopReason.TOOL_USE, result.stopReason)
+        assertEquals("Let me check. ", result.thinkingContent())
+        assertEquals("Reading file.", result.textContent())
+        assertEquals(1, result.toolCalls().size)
+        assertEquals("call_1", result.toolCalls()[0].id)
+        assertEquals("read", result.toolCalls()[0].name)
+        assertEquals("README.md", result.toolCalls()[0].arguments["path"]?.jsonPrimitive?.content)
+        assertEquals(80L, result.usage.input)
+        assertEquals(20L, result.usage.cacheRead)
+        assertEquals(25L, result.usage.output)
+        assertTrue(events.any { it is AssistantMessageEvent.Start })
+        assertTrue(events.any { it is AssistantMessageEvent.ToolCallEnd })
+        assertIs<AssistantMessageEvent.Done>(events.last())
+        client.close()
+    }
+
+    @Test
+    fun anthropicMessagesStreamsThinkingTextAndToolUse() = runTest {
+        val sseBody = """
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":50,"cache_read_input_tokens":10,"cache_creation_input_tokens":5,"output_tokens":1}}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan"}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":0}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello!"}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":1}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"ls","input":{}}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\".\"}"}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":2}
+
+            event: message_delta
+            data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}
+
+            event: message_stop
+            data: {"type":"message_stop"}
+        """.trimIndent() + "\n\n"
+
+        val client = HttpClient(MockEngine {
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("claude-sonnet-4-5", "Claude", KnownApi.ANTHROPIC_MESSAGES, KnownProvider.ANTHROPIC, "https://mock.local")
+        val msg = registry.complete(
+            model,
+            Context(systemPrompt = "System", messages = listOf(UserMessage("Hi"))),
+            SimpleStreamOptions(apiKey = "ant-key"),
+        )
+
+        assertEquals(StopReason.TOOL_USE, msg.stopReason)
+        assertEquals("Plan", (msg.content[0] as ThinkingContent).thinking)
+        assertEquals("sig_abc", (msg.content[0] as ThinkingContent).thinkingSignature)
+        assertEquals("Hello!", (msg.content[1] as TextContent).text)
+        val tc = assertIs<ToolCall>(msg.content[2])
+        assertEquals("ls", tc.name)
+        assertEquals(".", tc.arguments["path"]?.jsonPrimitive?.content)
+        assertEquals(50L, msg.usage.input)
+        assertEquals(10L, msg.usage.cacheRead)
+        assertEquals(5L, msg.usage.cacheWrite)
+        assertEquals(30L, msg.usage.output)
+        client.close()
+    }
+
+    @Test
+    fun googleGeminiStreamsThoughtTextAndFunctionCall() = runTest {
+        val sseBody = listOf(
+            """data: {"responseId":"resp_g1","candidates":[{"content":{"parts":[{"text":"Thinking...","thought":true,"thoughtSignature":"ts1"}]}}]}""",
+            """data: {"candidates":[{"content":{"parts":[{"text":"Done!"},{"functionCall":{"id":"fc_1","name":"read","args":{"path":"a.txt"}},"thoughtSignature":"ts2"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":40,"cachedContentTokenCount":10,"candidatesTokenCount":12,"thoughtsTokenCount":8,"totalTokenCount":60}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        val client = HttpClient(MockEngine {
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("gemini-2.5-pro", "Gemini", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "https://mock.local/v1beta")
+        val msg = registry.complete(
+            model,
+            Context(messages = listOf(UserMessage("Go"))),
+            SimpleStreamOptions(apiKey = "goog-key"),
+        )
+
+        assertEquals(StopReason.TOOL_USE, msg.stopReason)
+        assertEquals("Thinking...", msg.thinkingContent())
+        assertEquals("Done!", msg.textContent())
+        assertEquals("fc_1", msg.toolCalls().single().id)
+        assertEquals("ts2", msg.toolCalls().single().thoughtSignature)
+        assertEquals(30L, msg.usage.input)
+        assertEquals(20L, msg.usage.output)
+        assertEquals(10L, msg.usage.cacheRead)
+        client.close()
+    }
+
+    @Test
+    fun openAiResponsesStreamsTextAndFunctionCall() = runTest {
+        val sseBody = listOf(
+            """data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5"}}""",
+            """data: {"type":"response.output_item.added","item":{"type":"message","id":"msg_1"}}""",
+            """data: {"type":"response.output_text.delta","delta":"Hi "}""",
+            """data: {"type":"response.output_text.delta","delta":"there"}""",
+            """data: {"type":"response.output_text.done","text":"Hi there"}""",
+            """data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc_item_1","call_id":"call_42","name":"grep"}}""",
+            """data: {"type":"response.function_call_arguments.delta","item_id":"fc_item_1","delta":"{\"pattern\":\"foo\"}"}""",
+            """data: {"type":"response.function_call_arguments.done","item_id":"fc_item_1","arguments":"{\"pattern\":\"foo\"}"}""",
+            """data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":20,"output_tokens":15,"total_tokens":35}}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        val client = HttpClient(MockEngine {
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("gpt-5", "GPT-5", KnownApi.OPENAI_RESPONSES, KnownProvider.OPENAI, "https://mock.local/v1")
+        val msg = registry.complete(
+            model,
+            Context(messages = listOf(UserMessage("Search"))),
+            SimpleStreamOptions(apiKey = "sk-test"),
+        )
+
+        assertEquals(StopReason.TOOL_USE, msg.stopReason)
+        assertEquals("Hi there", msg.textContent())
+        assertEquals("call_42", msg.toolCalls().single().id)
+        assertEquals("foo", msg.toolCalls().single().arguments["pattern"]?.jsonPrimitive?.content)
+        client.close()
+    }
+}
