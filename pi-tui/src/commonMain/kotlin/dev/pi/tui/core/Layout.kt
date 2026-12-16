@@ -4,6 +4,7 @@ import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.compositeTuiLine
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
+import dev.pi.tui.util.visibleWidth
 import kotlin.math.floor
 
 public enum class StackAlign {
@@ -153,9 +154,13 @@ private fun paintComponent(
 
     when (node) {
         is LayoutNode.Scroll -> {
-            val contentLines = preRenderedLines ?: node.child.render(rect.width)
-            val scrollTop = node.onLayoutUpdate(contentLines.size, rect.height)
-            paintLines(contentLines, scrollTop, rect, canvas, totalWidth)
+            if (preRenderedLines == null && node.child::class == Container::class) {
+                paintScrollContainer(node.child as Container, node.onLayoutUpdate, rect, canvas, totalWidth)
+            } else {
+                val contentLines = preRenderedLines ?: node.child.render(rect.width)
+                val scrollTop = node.onLayoutUpdate(contentLines.size, rect.height)
+                paintLines(contentLines, scrollTop, rect, canvas, totalWidth)
+            }
         }
         is LayoutNode.Stack -> {
             val visible = node.entries.filter { it.visible?.invoke(rect.width, rect.height) ?: true }
@@ -166,6 +171,9 @@ private fun paintComponent(
                     val e = visible[i]
                     if (e.basis != null) {
                         e.basis
+                    } else if (e.grow > 0.0 && e.component is LayoutProvider && e.component.layoutNode() is LayoutNode.Scroll) {
+                        // Flexible scroll viewport fills remaining space; avoid flattening 10k+ history lines just to measure intrinsic size.
+                        e.minSize
                     } else {
                         val rendered = e.component.render(rect.width)
                         preRendered[i] = rendered
@@ -208,6 +216,57 @@ private fun paintComponent(
     }
 }
 
+/**
+ * Viewport-only painting for plain [Container] trees inside a [LayoutNode.Scroll]:
+ * avoids flattening 20,000+ historical lines into a fresh ArrayList every frame, instead
+ * summing cached per-child heights and slicing only the rows intersecting `[scrollTop, scrollTop + rect.height)`.
+ */
+private fun paintScrollContainer(
+    root: Container,
+    onLayoutUpdate: (contentHeight: Int, viewportHeight: Int) -> Int,
+    rect: LayoutRect,
+    canvas: MutableList<String>,
+    totalWidth: Int,
+) {
+    val segments = ArrayList<List<String>>(32)
+    var totalHeight = 0
+
+    fun collectSegments(container: Container) {
+        for (child in container.children) {
+            if (child::class == Container::class) {
+                collectSegments(child as Container)
+            } else {
+                val rendered = child.render(rect.width)
+                if (rendered.isNotEmpty()) {
+                    segments += rendered
+                    totalHeight += rendered.size
+                }
+            }
+        }
+    }
+
+    collectSegments(root)
+    val scrollTop = onLayoutUpdate(totalHeight, rect.height)
+    val viewportEnd = scrollTop + rect.height
+    val visibleSlice = ArrayList<String>(rect.height)
+    var offset = 0
+
+    for (seg in segments) {
+        val segEnd = offset + seg.size
+        if (segEnd > scrollTop && offset < viewportEnd) {
+            val from = (scrollTop - offset).coerceAtLeast(0)
+            val to = (viewportEnd - offset).coerceAtMost(seg.size)
+            for (i in from until to) {
+                visibleSlice += seg[i]
+            }
+        }
+        offset = segEnd
+        if (offset >= viewportEnd) break
+    }
+
+    paintLines(visibleSlice, 0, rect, canvas, totalWidth)
+}
+
 private fun paintLines(
     lines: List<String>,
     lineOffset: Int,
@@ -215,12 +274,17 @@ private fun paintLines(
     canvas: MutableList<String>,
     totalWidth: Int,
 ) {
+    val blankLine = if (rect.x == 0 && rect.width == totalWidth) " ".repeat(rect.width) else ""
     for (row in 0 until rect.height) {
         val targetY = rect.y + row
         if (targetY !in canvas.indices) continue
         val srcIdx = lineOffset + row
         val line = if (srcIdx in lines.indices) lines[srcIdx] else ""
-        val fitted = padToWidth(truncateToWidth(line, rect.width, ellipsis = ""), rect.width)
+        val fitted = when {
+            line.isEmpty() -> if (blankLine.isNotEmpty()) blankLine else " ".repeat(rect.width)
+            visibleWidth(line) == rect.width -> line // Preserve exact String reference for TUI diff fast-path
+            else -> padToWidth(truncateToWidth(line, rect.width, ellipsis = ""), rect.width)
+        }
         canvas[targetY] = if (rect.x == 0 && rect.width == totalWidth) {
             fitted
         } else {

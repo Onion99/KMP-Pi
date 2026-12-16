@@ -83,6 +83,7 @@ public class HeaderComponent(
  */
 public class UserMessageComponent(
     private val text: String,
+    private val imageCount: Int = 0,
 ) : Component {
     private val md = Markdown(text = text, paddingX = 2, theme = InteractiveTheme.markdownTheme)
     private var cachedWidth: Int = -1
@@ -98,10 +99,15 @@ public class UserMessageComponent(
         if (cachedWidth == width && cachedLines != null) {
             return cachedLines!!
         }
-        val mdLines = md.render(width)
+        val mdLines = if (text.isBlank()) emptyList() else md.render(width)
         val out = ArrayList<String>(mdLines.size + 2)
         out += ""
-        out += InteractiveTheme.userLabel("▸ You")
+        val attachmentBadge = when {
+            imageCount == 1 -> " " + InteractiveTheme.dim("[+1 image]")
+            imageCount > 1 -> " " + InteractiveTheme.dim("[+$imageCount images]")
+            else -> ""
+        }
+        out += InteractiveTheme.userLabel("▸ You") + attachmentBadge
         out.addAll(mdLines)
         cachedWidth = width
         cachedLines = out
@@ -116,14 +122,17 @@ public class AssistantMessageComponent(
     private var message: AssistantMessage,
     private var showThinking: Boolean = true,
 ) : Component {
-    private val markdown = Markdown(text = extractText(message), paddingX = 2, theme = InteractiveTheme.markdownTheme)
+    private var extractedText: String = extractText(message)
+    private val markdown = Markdown(text = extractedText, paddingX = 2, theme = InteractiveTheme.markdownTheme)
     private var cachedWidth: Int = -1
     private var cachedLines: List<String>? = null
 
     public fun update(next: AssistantMessage) {
         if (message === next) return
         message = next
-        markdown.setText(extractText(next))
+        val nextText = extractText(next)
+        extractedText = nextText
+        markdown.setText(nextText)
         cachedLines = null
     }
 
@@ -148,9 +157,7 @@ public class AssistantMessageComponent(
         out += ""
         out += InteractiveTheme.accentBold("◆ Assistant") + " " + InteractiveTheme.dim("(${message.model})")
 
-        val thinkingText = message.content.filterIsInstance<ThinkingContent>()
-            .joinToString("\n\n") { it.thinking }
-            .trim()
+        val thinkingText = extractThinking(message)
         if (thinkingText.isNotEmpty()) {
             if (showThinking) {
                 val innerW = (width - 4).coerceAtLeast(8)
@@ -167,9 +174,7 @@ public class AssistantMessageComponent(
             }
         }
 
-        val text = extractText(message)
-        if (text.isNotEmpty()) {
-            markdown.setText(text)
+        if (extractedText.isNotEmpty()) {
             out.addAll(markdown.render(width))
         }
 
@@ -184,8 +189,39 @@ public class AssistantMessageComponent(
         return out
     }
 
-    private fun extractText(msg: AssistantMessage): String =
-        msg.content.filterIsInstance<TextContent>().joinToString("") { it.text }.trim()
+    private fun extractText(msg: AssistantMessage): String {
+        var single: String? = null
+        var sb: StringBuilder? = null
+        for (block in msg.content) {
+            if (block is TextContent) {
+                if (sb != null) {
+                    sb.append(block.text)
+                } else if (single == null) {
+                    single = block.text
+                } else {
+                    sb = StringBuilder(single.length + block.text.length).append(single).append(block.text)
+                }
+            }
+        }
+        return (sb?.toString() ?: single ?: "").trim()
+    }
+
+    private fun extractThinking(msg: AssistantMessage): String {
+        var single: String? = null
+        var sb: StringBuilder? = null
+        for (block in msg.content) {
+            if (block is ThinkingContent) {
+                if (sb != null) {
+                    sb.append("\n\n").append(block.thinking)
+                } else if (single == null) {
+                    single = block.thinking
+                } else {
+                    sb = StringBuilder(single.length + block.thinking.length + 2).append(single).append("\n\n").append(block.thinking)
+                }
+            }
+        }
+        return (sb?.toString() ?: single ?: "").trim()
+    }
 }
 
 public enum class ToolBoxState {

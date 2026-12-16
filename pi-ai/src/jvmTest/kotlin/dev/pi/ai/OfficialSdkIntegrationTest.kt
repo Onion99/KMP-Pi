@@ -16,7 +16,9 @@ import dev.pi.ai.auth.openBrowserUrl
 import dev.pi.ai.auth.raceCallbackOrManual
 import dev.pi.ai.auth.renderOAuthHtml
 import dev.pi.ai.auth.startOAuthCallbackServer
+import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.Context
+import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
@@ -25,9 +27,13 @@ import dev.pi.ai.model.ModelCost
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.SimpleStreamOptions
 import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Tool
+import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.ToolChoice
+import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.stream.AssistantMessageEvent
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +42,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -737,6 +744,103 @@ data: {"type":"response.completed","sequence_number":11,"response":{"id":"resp_s
             conn.disconnect()
         } finally {
             handle.close()
+        }
+    }
+
+    @Test
+    fun officialOpenAiAndGoogleSdksHandleMultimodalParallelToolResults() = runBlocking {
+        val samplePngB64 = Base64.getEncoder().encodeToString("PNGDATA".toByteArray(StandardCharsets.UTF_8))
+        val capturedBodies = mutableListOf<String>()
+
+        val chatSse = listOf(
+            """data: {"id":"chatcmpl-mm","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+        val respSse = listOf(
+            """event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_mm","object":"response","created_at":1700000000,"status":"in_progress","model":"gpt-5","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[]}}""",
+            """event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"m1","type":"message","status":"in_progress","role":"assistant","content":[]}}""",
+            """event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"m1","output_index":0,"content_index":0,"delta":"ok"}""",
+            """event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":3,"item_id":"m1","output_index":0,"content_index":0,"text":"ok"}""",
+            """event: response.completed
+data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_mm","object":"response","created_at":1700000000,"status":"completed","model":"gpt-5","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[]}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+        val geminiSse = """data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}""" + "\n\n"
+
+        withLoopbackServer(
+            handler = { path, _, _, body ->
+                capturedBodies += body
+                when {
+                    "/chat/completions" in path -> 200 to chatSse
+                    "/responses" in path -> 200 to respSse
+                    else -> 200 to geminiSse
+                }
+            },
+        ) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val asst = AssistantMessage(
+                    content = listOf(
+                        ToolCall("c1", "read", buildJsonObject { put("path", "shot.png") }),
+                        ToolCall("c2", "read", buildJsonObject { put("path", "info.txt") }),
+                    ),
+                    api = KnownApi.OPENAI_COMPLETIONS,
+                    provider = KnownProvider.OPENAI,
+                    model = "gpt-4.1",
+                    usage = Usage.empty(),
+                    stopReason = StopReason.TOOL_USE,
+                )
+                val tr1 = ToolResultMessage("c1", "read", listOf(TextContent("img"), ImageContent(samplePngB64, "image/png")), isError = false)
+                val tr2 = ToolResultMessage("c2", "read", listOf(TextContent("txt")), isError = false)
+                val ctx = Context(messages = listOf(UserMessage("Inspect"), asst, tr1, tr2))
+
+                // 1) OpenAI SDK Chat Completions: contiguous tool messages followed by single user image message
+                registry.complete(
+                    Model("gpt-4.1", "GPT-4.1", KnownApi.OPENAI_COMPLETIONS, KnownProvider.OPENAI, "$baseUrl/v1"),
+                    ctx,
+                    SimpleStreamOptions(apiKey = "sk-test"),
+                )
+                val chatJson = PiAiJson.parseToJsonElement(capturedBodies[0]).jsonObject
+                val chatRoles = chatJson["messages"]!!.jsonArray.map { it.jsonObject["role"]!!.jsonPrimitive.content }
+                assertEquals(listOf("user", "assistant", "tool", "tool", "user"), chatRoles)
+
+                // 2) OpenAI SDK Responses: function_call_output with image uses array output
+                registry.complete(
+                    Model("gpt-5", "GPT-5", KnownApi.OPENAI_RESPONSES, KnownProvider.OPENAI, "$baseUrl/v1"),
+                    ctx,
+                    SimpleStreamOptions(apiKey = "sk-test"),
+                )
+                val respInput = PiAiJson.parseToJsonElement(capturedBodies[1]).jsonObject["input"]!!.jsonArray
+                val fnOutputs = respInput.filter { it.jsonObject["type"]?.jsonPrimitive?.content == "function_call_output" }
+                assertEquals(2, fnOutputs.size)
+                val outArr = assertIs<JsonArray>(fnOutputs[0].jsonObject["output"])
+                assertTrue(outArr.any { it.jsonObject["type"]?.jsonPrimitive?.content == "input_image" })
+                assertEquals("txt", fnOutputs[1].jsonObject["output"]?.jsonPrimitive?.content)
+
+                // 3) Google GenAI SDK Gemini 2.5 vs Gemini 3
+                val googleApi = assertIs<GoogleGenAiSdkApi>(registry.get(KnownApi.GOOGLE_GENERATIVE_AI))
+                val contents25 = googleApi.convertContents(
+                    ctx.messages,
+                    Model("gemini-2.5-pro", "Gemini 2.5", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "$baseUrl/v1beta"),
+                )
+                assertEquals(4, contents25.size)
+                assertEquals(2, contents25[2].parts().get().size)
+                assertTrue(contents25[3].parts().get().any { it.inlineData().isPresent })
+
+                val contents3 = googleApi.convertContents(
+                    ctx.messages,
+                    Model("gemini-3.0-pro", "Gemini 3", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "$baseUrl/v1beta"),
+                )
+                assertEquals(3, contents3.size)
+                val fnResp3 = contents3[2].parts().get()[0].functionResponse().get()
+                assertTrue(fnResp3.parts().isPresent && fnResp3.parts().get().size == 1)
+                assertEquals("image/png", fnResp3.parts().get()[0].inlineData().get().mimeType().get())
+            } finally {
+                registry.close()
+            }
         }
     }
 }

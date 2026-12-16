@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlin.concurrent.Volatile
 
 private const val MAX_CACHED_TOOL_VALIDATORS: Int = 256
+private const val EVICT_BATCH_SIZE: Int = 32
 
 private val defaultToolCompileOptions = CompileOptions(
     coerce = true,
@@ -22,20 +23,26 @@ private val defaultToolCompileOptions = CompileOptions(
 )
 
 @Volatile
-private var cachedToolValidators: Map<JsonObject, SchemaValidator> = emptyMap()
+private var cachedToolValidators: LinkedHashMap<JsonObject, SchemaValidator> = LinkedHashMap()
 
 private fun getOrCompileToolValidator(schema: JsonObject): SchemaValidator {
     val current = cachedToolValidators
     current[schema]?.let { return it }
     val compiled = compileSchema(schema = schema, options = defaultToolCompileOptions)
-    val next = if (current.size >= MAX_CACHED_TOOL_VALIDATORS) {
-        HashMap<JsonObject, SchemaValidator>(32).apply { put(schema, compiled) }
-    } else {
-        HashMap<JsonObject, SchemaValidator>(current.size + 4).apply {
-            putAll(current)
-            put(schema, compiled)
+    val next = LinkedHashMap<JsonObject, SchemaValidator>(minOf(current.size + 4, MAX_CACHED_TOOL_VALIDATORS + 4))
+    if (current.size >= MAX_CACHED_TOOL_VALIDATORS) {
+        var skip = EVICT_BATCH_SIZE
+        for ((k, v) in current) {
+            if (skip > 0) {
+                skip--
+                continue
+            }
+            next[k] = v
         }
+    } else {
+        next.putAll(current)
     }
+    next[schema] = compiled
     cachedToolValidators = next
     return compiled
 }

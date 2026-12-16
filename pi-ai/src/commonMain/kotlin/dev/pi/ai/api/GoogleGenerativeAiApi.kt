@@ -261,7 +261,7 @@ public class GoogleGenerativeAiApi(
                 })
             }
 
-            put("contents", JsonArray(convertContents(withoutInitialSystemMessage(context.messages))))
+            put("contents", JsonArray(convertContents(withoutInitialSystemMessage(context.messages), model)))
 
             if (tools.isNotEmpty()) {
                 put("tools", buildJsonArray {
@@ -313,8 +313,9 @@ public class GoogleGenerativeAiApi(
         }
     }
 
-    private fun convertContents(messages: List<Message>): List<JsonObject> {
+    private fun convertContents(messages: List<Message>, model: Model): List<JsonObject> {
         val out = mutableListOf<JsonObject>()
+        val multimodalFnResponse = supportsMultimodalFunctionResponse(model.id)
         var i = 0
         while (i < messages.size) {
             when (val msg = messages[i]) {
@@ -376,10 +377,14 @@ public class GoogleGenerativeAiApi(
                     i++
                 }
                 is ToolResultMessage -> {
+                    val trailingImages = mutableListOf<ImageContent>()
                     val parts = buildJsonArray {
                         while (i < messages.size && messages[i] is ToolResultMessage) {
                             val tr = messages[i] as ToolResultMessage
-                            val text = contentText(tr.content).ifEmpty { "(no output)" }
+                            val images = tr.content.filterIsInstance<ImageContent>()
+                            val text = contentText(tr.content).ifEmpty {
+                                if (images.isNotEmpty()) "(see attached image)" else "(no output)"
+                            }
                             add(buildJsonObject {
                                 put("functionResponse", buildJsonObject {
                                     put("id", tr.toolCallId)
@@ -388,14 +393,45 @@ public class GoogleGenerativeAiApi(
                                         if (tr.isError) put("error", sanitizeSurrogates(text))
                                         else put("output", sanitizeSurrogates(text))
                                     })
+                                    if (images.isNotEmpty() && multimodalFnResponse) {
+                                        put("parts", buildJsonArray {
+                                            for (img in images) {
+                                                add(buildJsonObject {
+                                                    put("inlineData", buildJsonObject {
+                                                        put("mimeType", img.mimeType)
+                                                        put("data", img.data)
+                                                    })
+                                                })
+                                            }
+                                        })
+                                    }
                                 })
                             })
+                            if (images.isNotEmpty() && !multimodalFnResponse) {
+                                trailingImages += images
+                            }
                             i++
                         }
                     }
                     out += buildJsonObject {
                         put("role", "user")
                         put("parts", parts)
+                    }
+                    if (trailingImages.isNotEmpty()) {
+                        out += buildJsonObject {
+                            put("role", "user")
+                            put("parts", buildJsonArray {
+                                add(buildJsonObject { put("text", "Tool result image:") })
+                                for (img in trailingImages) {
+                                    add(buildJsonObject {
+                                        put("inlineData", buildJsonObject {
+                                            put("mimeType", img.mimeType)
+                                            put("data", img.data)
+                                        })
+                                    })
+                                }
+                            })
+                        }
                     }
                 }
                 else -> i++
@@ -410,4 +446,16 @@ public class GoogleGenerativeAiApi(
         "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "MALFORMED_FUNCTION_CALL" -> StopReason.ERROR
         else -> StopReason.STOP
     }
+}
+
+private val GEMINI_MAJOR_VERSION_REGEX = Regex("""gemini(?:-live)?-(\d+)""", RegexOption.IGNORE_CASE)
+
+/**
+ * Gemini 3+ supports multimodal `functionResponse.parts` natively; Gemini 2.x and older require
+ * tool-result images to be sent in a follow-up `role: "user"` turn.
+ */
+internal fun supportsMultimodalFunctionResponse(modelId: String): Boolean {
+    val match = GEMINI_MAJOR_VERSION_REGEX.find(modelId) ?: return true
+    val major = match.groupValues[1].toIntOrNull() ?: return true
+    return major >= 3
 }

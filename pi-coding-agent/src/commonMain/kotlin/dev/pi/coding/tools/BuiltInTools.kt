@@ -7,11 +7,17 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.TextContent
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
+import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.runNativeSearchBinary
 import dev.pi.schema.schemaArray
 import dev.pi.schema.schemaBoolean
 import dev.pi.schema.schemaInteger
 import dev.pi.schema.schemaObject
 import dev.pi.schema.schemaString
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -47,6 +53,9 @@ private val DEFAULT_IGNORED_DIRS = setOf(
     ".cache",
 )
 private const val MAX_GREP_FILE_BYTES: Long = 10L * 1024L * 1024L
+private const val GREP_STREAM_THRESHOLD_BYTES: Long = 256L * 1024L
+private const val GREP_PARALLEL_BATCH_SIZE: Int = 8
+private const val EDIT_LOCK_MAP_MAX_ENTRIES: Int = 128
 private const val BASH_LIVE_UPDATE_INTERVAL_MS: Long = 50L
 
 /**
@@ -103,56 +112,103 @@ public class ReadTool(
             )
         }
 
-        val text = fs.readText(absPath)
         val startIdx = ((offset ?: 1) - 1).coerceAtLeast(0)
-        val maxLinesToExtract = (limit ?: Int.MAX_VALUE).coerceAtMost(DEFAULT_MAX_LINES + 1)
-        val endTargetLine = startIdx + maxLinesToExtract
+        val requestedLimit = limit?.coerceAtLeast(1)
+        val effectiveMaxLines = minOf(requestedLimit ?: DEFAULT_MAX_LINES, DEFAULT_MAX_LINES)
+        val fileBytes = runCatching { fs.fileSize(absPath) }.getOrDefault(-1L)
 
-        // Single-pass scan: locate [sliceStart, sliceEnd) while counting totalFileLines without splitting the whole file
-        var totalFileLines = 1
-        var sliceStart = if (startIdx == 0) 0 else -1
-        var sliceEnd = text.length
+        // Stream line-by-line and stop immediately once limit or DEFAULT_MAX_BYTES is reached,
+        // avoiding loading multi-hundred-MB files into memory.
+        val collected = ArrayList<String>(minOf(effectiveMaxLines, 256))
         var lineIdx = 0
-        var pos = 0
-        while (pos < text.length) {
-            val nl = text.indexOf('\n', pos)
-            if (nl < 0) break
-            totalFileLines++
+        var outBytes = 0
+        var firstLineExceedsLimit = false
+        var hitByteLimit = false
+        var hitDefaultLineLimit = false
+        var hasMoreLines = false
+        var stoppedEarly = false
+
+        fs.forEachLine(absPath) { line ->
+            if (lineIdx < startIdx) {
+                lineIdx++
+                return@forEachLine true
+            }
+            if (collected.size >= effectiveMaxLines) {
+                hasMoreLines = true
+                if (requestedLimit == null || requestedLimit > DEFAULT_MAX_LINES) {
+                    hitDefaultLineLimit = true
+                }
+                stoppedEarly = true
+                return@forEachLine false
+            }
+            val lineByteLen = utf8ByteLength(line)
+            val addBytes = if (collected.isEmpty()) lineByteLen else lineByteLen + 1
+            if (collected.isEmpty() && lineByteLen > DEFAULT_MAX_BYTES) {
+                firstLineExceedsLimit = true
+                stoppedEarly = true
+                return@forEachLine false
+            }
+            if (outBytes + addBytes > DEFAULT_MAX_BYTES) {
+                hitByteLimit = true
+                hasMoreLines = true
+                stoppedEarly = true
+                return@forEachLine false
+            }
+            collected.add(line)
+            outBytes += addBytes
             lineIdx++
-            if (lineIdx == startIdx) {
-                sliceStart = nl + 1
-            }
-            if (lineIdx == endTargetLine) {
-                sliceEnd = nl
-            }
-            pos = nl + 1
+            true
         }
-        if (startIdx >= totalFileLines || sliceStart < 0) {
-            throw IllegalArgumentException("Offset ${offset ?: 1} is beyond end of file ($totalFileLines lines total)")
+
+        val totalKnownLines = if (stoppedEarly) lineIdx else lineIdx.coerceAtLeast(1)
+        if (!stoppedEarly && startIdx >= totalKnownLines && !(startIdx == 0 && lineIdx == 0)) {
+            throw IllegalArgumentException("Offset ${offset ?: 1} is beyond end of file ($totalKnownLines lines total)")
         }
-        val endIdx = if (limit != null) (startIdx + limit).coerceAtMost(totalFileLines) else totalFileLines
-        val selected = if (sliceStart == 0 && sliceEnd == text.length) text else text.substring(sliceStart, sliceEnd)
-        val truncation = truncateHead(selected)
+        if (stoppedEarly && !firstLineExceedsLimit && collected.isEmpty()) {
+            throw IllegalArgumentException("Offset ${offset ?: 1} is beyond end of file ($totalKnownLines lines total)")
+        }
+
+        val truncated = firstLineExceedsLimit || hitByteLimit || hitDefaultLineLimit
+        val truncatedBy = when {
+            firstLineExceedsLimit || hitByteLimit -> "bytes"
+            hitDefaultLineLimit -> "lines"
+            else -> null
+        }
+        val contentStr = if (firstLineExceedsLimit) "" else collected.joinToString("\n")
+        val truncation = TruncationResult(
+            content = contentStr,
+            truncated = truncated,
+            truncatedBy = truncatedBy,
+            totalLines = if (stoppedEarly) collected.size else lineIdx.coerceAtLeast(1),
+            totalBytes = if (fileBytes in 0L..Int.MAX_VALUE.toLong()) fileBytes.toInt() else Int.MAX_VALUE,
+            outputLines = collected.size,
+            outputBytes = outBytes,
+            lastLinePartial = false,
+            firstLineExceedsLimit = firstLineExceedsLimit,
+            maxLines = DEFAULT_MAX_LINES,
+            maxBytes = DEFAULT_MAX_BYTES,
+        )
 
         val outputText = buildString {
-            if (truncation.firstLineExceedsLimit) {
+            if (firstLineExceedsLimit) {
                 append(
                     "[Line ${startIdx + 1} exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. " +
                         "Use bash to inspect a slice of this line.]",
                 )
             } else {
-                append(truncation.content)
-                if (truncation.truncated) {
-                    val startLineNum = startIdx + 1
-                    val endLineNum = startLineNum + truncation.outputLines - 1
-                    val nextOffset = endLineNum + 1
+                append(contentStr)
+                val startLineNum = startIdx + 1
+                val endLineNum = startLineNum + collected.size - 1
+                val nextOffset = endLineNum + 1
+                if (truncated) {
+                    val sizeHint = if (fileBytes >= 0L) " of ${formatSize(fileBytes)}" else ""
                     append(
-                        "\n\n[Showing lines $startLineNum-$endLineNum of $totalFileLines " +
-                            "(${formatSize(truncation.outputBytes)}). Use offset=$nextOffset to continue.]",
+                        "\n\n[Showing lines $startLineNum-$endLineNum " +
+                            "(${formatSize(outBytes)}$sizeHint). Use offset=$nextOffset to continue.]",
                     )
-                } else if (endIdx < totalFileLines) {
-                    val remaining = totalFileLines - endIdx
-                    append("\n\n[$remaining more lines in file. Use offset=${endIdx + 1} to continue.]")
+                } else if (hasMoreLines) {
+                    val sizeHint = if (fileBytes >= 0L) " (${formatSize(fileBytes)} total)" else ""
+                    append("\n\n[More lines remain in file$sizeHint. Use offset=$nextOffset to continue.]")
                 }
             }
         }
@@ -300,7 +356,18 @@ public class EditTool(
         }
 
         val absPath = fs.resolve(cwd, rawPath)
-        val mutex = lockMapMutex.withLock { fileLocks.getOrPut(absPath) { Mutex() } }
+        val mutex = lockMapMutex.withLock {
+            if (fileLocks.size >= EDIT_LOCK_MAP_MAX_ENTRIES) {
+                val iter = fileLocks.entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    if (entry.key != absPath && !entry.value.isLocked) {
+                        iter.remove()
+                    }
+                }
+            }
+            fileLocks.getOrPut(absPath) { Mutex() }
+        }
 
         return mutex.withLock {
             if (!fs.exists(absPath) || fs.isDirectory(absPath)) {
@@ -359,7 +426,13 @@ public class BashTool(
         val tailBuffer = RollingTailBuffer()
         var lastEmitMark: TimeSource.Monotonic.ValueTimeMark? = null
         var dirtyAfterLastEmit = false
-        val res = executor.execute(command = command, cwd = cwd, timeoutMs = timeoutMs) { chunk ->
+        val res = executor.executeWithSpill(
+            command = command,
+            cwd = cwd,
+            timeoutMs = timeoutMs,
+            maxTailBytes = DEFAULT_MAX_BYTES,
+            createSpillFile = { fs.createTempFile("pi-bash-", ".log") },
+        ) { chunk ->
             tailBuffer.append(chunk)
             val prev = lastEmitMark
             if (prev == null || prev.elapsedNow().inWholeMilliseconds >= BASH_LIVE_UPDATE_INTERVAL_MS) {
@@ -375,18 +448,21 @@ public class BashTool(
         }
 
         val trunc = truncateTail(res.output)
-        var fullOutputPath: String? = null
-        if (trunc.truncated) {
+        var fullOutputPath: String? = res.fullOutputPath
+        val wasTruncated = trunc.truncated || fullOutputPath != null
+        if (trunc.truncated && fullOutputPath == null) {
             fullOutputPath = fs.createTempFile("pi-bash-", ".log")
             fs.writeText(fullOutputPath, res.output)
         }
+        val reportedTotalLines = if (res.totalLines >= 0) res.totalLines else trunc.totalLines
+        val reportedTotalBytes = if (res.totalBytes >= 0L) res.totalBytes else trunc.totalBytes.toLong()
 
         val body = buildString {
             append(trunc.content.ifEmpty { "(no output)" })
-            if (trunc.truncated && fullOutputPath != null) {
+            if (wasTruncated && fullOutputPath != null) {
                 append(
-                    "\n\n[Showing last ${trunc.outputLines} of ${trunc.totalLines} lines " +
-                        "(${formatSize(trunc.outputBytes)} of ${formatSize(trunc.totalBytes)}). " +
+                    "\n\n[Showing last ${trunc.outputLines} of $reportedTotalLines lines " +
+                        "(${formatSize(trunc.outputBytes)} of ${formatSize(reportedTotalBytes)}). " +
                         "Full output saved to: $fullOutputPath]",
                 )
             }
@@ -402,7 +478,7 @@ public class BashTool(
             content = listOf(TextContent(body)),
             details = buildJsonObject {
                 res.exitCode?.let { put("exitCode", it) }
-                put("truncated", trunc.truncated)
+                put("truncated", wasTruncated)
                 fullOutputPath?.let { put("fullOutputPath", it) }
             },
             isError = isErr,
@@ -450,51 +526,356 @@ public class GrepTool(
             throw IllegalArgumentException("Path not found: $rawPath")
         }
 
+        // Fast path: delegate to native ripgrep (`rg --json`) on real OS filesystems when installed
+        if (fs === defaultFileSystem()) {
+            tryRipgrep(targetPath, pattern, glob, ignoreCase, literal, context, limit)?.let { return it }
+        }
+
         val regexOptions = if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
-        val regex = if (literal) Regex(Regex.escape(pattern), regexOptions) else Regex(pattern, regexOptions)
+        val lineRegex = if (literal) null else Regex(pattern, regexOptions)
+        val prefilterRegex = if (literal) null else Regex(pattern, regexOptions + RegexOption.MULTILINE)
         val globRegex = glob?.let(::globToRegex)
 
-        val outputLines = mutableListOf<String>()
-        var matchCount = 0
-        var hitLimit = false
-
+        val candidates = ArrayList<Pair<String, String>>(64)
         walkFiles(fs, targetPath) { absFile, relFile ->
             if (globRegex != null && !globRegex.matches(relFile) && !globRegex.matches(fs.fileName(absFile))) {
                 return@walkFiles true
             }
             val size = runCatching { fs.fileSize(absFile) }.getOrDefault(0L)
-            if (size > MAX_GREP_FILE_BYTES) return@walkFiles true
-            val content = try {
-                fs.readText(absFile)
-            } catch (_: Throwable) {
-                return@walkFiles true
-            }
-            if (hasBinaryNulPrefix(content)) return@walkFiles true
-            val lines = content.split("\n")
-            for (i in lines.indices) {
-                if (regex.containsMatchIn(lines[i])) {
-                    matchCount++
-                    val ctxStart = (i - context).coerceAtLeast(0)
-                    val ctxEnd = (i + context).coerceAtMost(lines.lastIndex)
-                    for (j in ctxStart..ctxEnd) {
-                        val sep = if (j == i) ":" else "-"
-                        val rawLine = lines[j].trimEnd('\r')
-                        val clipped = if (rawLine.length > GREP_MAX_LINE_LENGTH) {
-                            rawLine.substring(0, GREP_MAX_LINE_LENGTH) + "... [truncated]"
-                        } else {
-                            rawLine
-                        }
-                        outputLines += "$relFile$sep${j + 1}$sep $clipped"
-                    }
-                    if (matchCount >= limit) {
-                        hitLimit = true
-                        return@walkFiles false
-                    }
-                }
+            if (size <= MAX_GREP_FILE_BYTES) {
+                candidates += absFile to relFile
             }
             true
         }
 
+        val outputLines = mutableListOf<String>()
+        var matchCount = 0
+        var hitLimit = false
+
+        if (candidates.size <= 1) {
+            for ((absFile, relFile) in candidates) {
+                val res = scanFileForMatches(
+                    absFile = absFile,
+                    relFile = relFile,
+                    pattern = pattern,
+                    literal = literal,
+                    ignoreCase = ignoreCase,
+                    lineRegex = lineRegex,
+                    prefilterRegex = prefilterRegex,
+                    context = context,
+                    remainingLimit = limit - matchCount,
+                )
+                outputLines += res.entries.map { it.line }
+                matchCount += res.matches
+                if (matchCount >= limit) {
+                    hitLimit = true
+                    break
+                }
+            }
+        } else {
+            // Bounded parallel scanning in deterministic batches so large repositories utilize all cores
+            var idx = 0
+            while (idx < candidates.size && !hitLimit) {
+                val batchEnd = (idx + GREP_PARALLEL_BATCH_SIZE).coerceAtMost(candidates.size)
+                val remaining = (limit - matchCount).coerceAtLeast(1)
+                val batchResults = coroutineScope {
+                    (idx until batchEnd).map { pos ->
+                        val (absFile, relFile) = candidates[pos]
+                        async(Dispatchers.Default) {
+                            scanFileForMatches(
+                                absFile = absFile,
+                                relFile = relFile,
+                                pattern = pattern,
+                                literal = literal,
+                                ignoreCase = ignoreCase,
+                                lineRegex = lineRegex,
+                                prefilterRegex = prefilterRegex,
+                                context = context,
+                                remainingLimit = remaining,
+                            )
+                        }
+                    }.awaitAll()
+                }
+                for (res in batchResults) {
+                    if (res.matches == 0) continue
+                    val room = limit - matchCount
+                    if (res.matches <= room) {
+                        for (e in res.entries) outputLines += e.line
+                        matchCount += res.matches
+                        if (matchCount >= limit) {
+                            hitLimit = true
+                            break
+                        }
+                    } else {
+                        // Trim excess matches from the last file in the parallel batch
+                        var keptMatches = 0
+                        for (e in res.entries) {
+                            if (e.isMatch) {
+                                if (keptMatches >= room) break
+                                keptMatches++
+                            }
+                            outputLines += e.line
+                        }
+                        matchCount = limit
+                        hitLimit = true
+                        break
+                    }
+                }
+                idx = batchEnd
+            }
+        }
+
+        return buildGrepResult(outputLines, matchCount, hitLimit, limit)
+    }
+
+    private data class GrepEntry(val isMatch: Boolean, val line: String)
+    private data class FileScanResult(val entries: List<GrepEntry>, val matches: Int)
+
+    private suspend fun tryRipgrep(
+        targetPath: String,
+        pattern: String,
+        glob: String?,
+        ignoreCase: Boolean,
+        literal: Boolean,
+        context: Int,
+        limit: Int,
+    ): AgentToolResult? {
+        val isSingleFile = fs.isFile(targetPath)
+        val runDir = if (isSingleFile) (fs.parent(targetPath) ?: cwd) else targetPath
+        val targetArg = if (isSingleFile) fs.fileName(targetPath) else "."
+        val args = buildList {
+            add("--json")
+            add("--max-filesize")
+            add("${MAX_GREP_FILE_BYTES}b")
+            if (ignoreCase) add("-i")
+            if (literal) add("-F")
+            if (context > 0) {
+                add("-C")
+                add(context.toString())
+            }
+            if (!glob.isNullOrBlank()) {
+                add("-g")
+                add(glob)
+            }
+            add("--max-count")
+            add(limit.toString())
+            add("--")
+            add(pattern)
+            add(targetArg)
+        }
+        val nativeRes = runNativeSearchBinary("rg", args, runDir) ?: return null
+        if (nativeRes.exitCode != 0 && nativeRes.exitCode != 1) return null
+
+        val outputLines = mutableListOf<String>()
+        var matchCount = 0
+        var hitLimit = false
+        var lastMatchFile: String? = null
+        var lastEmittedFile: String? = null
+        var lastEmittedLine = -1
+
+        for (rawLine in nativeRes.stdout.lineSequence()) {
+            if (rawLine.isBlank()) continue
+            val isMatch = "\"type\":\"match\"" in rawLine
+            val isContext = !isMatch && "\"type\":\"context\"" in rawLine
+            if (!isMatch && !isContext) continue
+
+            val obj = runCatching { PiAiJson.parseToJsonElement(rawLine).jsonObject }.getOrNull() ?: continue
+            val data = obj["data"]?.jsonObject ?: continue
+            val rawFile = data["path"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull ?: continue
+            val relFile = rawFile.replace('\\', '/').removePrefix("./")
+            val lineNum = data["line_number"]?.jsonPrimitive?.intOrNull ?: continue
+            val lineText = data["lines"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
+                ?.trimEnd('\r', '\n')
+                ?: continue
+
+            if (isMatch) {
+                if (matchCount >= limit) {
+                    hitLimit = true
+                    break
+                }
+                matchCount++
+                lastMatchFile = relFile
+                if (matchCount >= limit) hitLimit = true
+            } else if (hitLimit && relFile != lastMatchFile) {
+                break
+            }
+
+            if (relFile == lastEmittedFile && lineNum <= lastEmittedLine) continue
+            lastEmittedFile = relFile
+            lastEmittedLine = lineNum
+            val sep = if (isMatch) ":" else "-"
+            val clipped = clipGrepLine(lineText)
+            outputLines += "$relFile$sep$lineNum$sep $clipped"
+        }
+
+        return buildGrepResult(outputLines, matchCount, hitLimit, limit)
+    }
+
+    private fun scanFileForMatches(
+        absFile: String,
+        relFile: String,
+        pattern: String,
+        literal: Boolean,
+        ignoreCase: Boolean,
+        lineRegex: Regex?,
+        prefilterRegex: Regex?,
+        context: Int,
+        remainingLimit: Int,
+    ): FileScanResult {
+        val size = runCatching { fs.fileSize(absFile) }.getOrDefault(0L)
+        if (size > GREP_STREAM_THRESHOLD_BYTES) {
+            return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit)
+        }
+        val content = try {
+            fs.readText(absFile)
+        } catch (_: Throwable) {
+            return FileScanResult(emptyList(), 0)
+        }
+        if (hasBinaryNulPrefix(content)) return FileScanResult(emptyList(), 0)
+
+        // Fast zero-split pre-filter skips non-matching files without allocating line strings
+        val hasAnyMatch = if (literal) {
+            content.indexOf(pattern, ignoreCase = ignoreCase) >= 0
+        } else {
+            prefilterRegex!!.containsMatchIn(content)
+        }
+        if (!hasAnyMatch) return FileScanResult(emptyList(), 0)
+
+        // Zero-split single-pass line scanner with rolling context buffer and overlap deduplication
+        val out = mutableListOf<GrepEntry>()
+        var matches = 0
+        val beforeWindow = if (context > 0) ArrayDeque<Pair<Int, String>>(context + 1) else null
+        var afterRemaining = 0
+        var lastEmittedLine = -1
+        var lineNumber = 0
+        var pos = 0
+        val len = content.length
+
+        while (pos < len) {
+            val nl = content.indexOf('\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            val trimmedEnd = if (lineEnd > pos && content[lineEnd - 1] == '\r') lineEnd - 1 else lineEnd
+            lineNumber++
+            val line = content.substring(pos, trimmedEnd)
+
+            val matched = if (literal) {
+                line.indexOf(pattern, ignoreCase = ignoreCase) >= 0
+            } else {
+                lineRegex!!.containsMatchIn(line)
+            }
+
+            if (matched && matches < remainingLimit) {
+                matches++
+                if (beforeWindow != null) {
+                    for ((prevNum, prevText) in beforeWindow) {
+                        if (prevNum > lastEmittedLine) {
+                            out += GrepEntry(false, "$relFile-$prevNum- ${clipGrepLine(prevText)}")
+                            lastEmittedLine = prevNum
+                        }
+                    }
+                    beforeWindow.clear()
+                }
+                if (lineNumber > lastEmittedLine) {
+                    out += GrepEntry(true, "$relFile:$lineNumber: ${clipGrepLine(line)}")
+                    lastEmittedLine = lineNumber
+                }
+                afterRemaining = context
+                if (matches >= remainingLimit && afterRemaining == 0) break
+            } else if (afterRemaining > 0) {
+                if (lineNumber > lastEmittedLine) {
+                    out += GrepEntry(false, "$relFile-$lineNumber- ${clipGrepLine(line)}")
+                    lastEmittedLine = lineNumber
+                }
+                afterRemaining--
+                if (matches >= remainingLimit && afterRemaining == 0) break
+            } else if (beforeWindow != null) {
+                if (beforeWindow.size >= context) beforeWindow.removeFirst()
+                beforeWindow.addLast(lineNumber to line)
+            }
+
+            if (nl < 0) break
+            pos = nl + 1
+        }
+        return FileScanResult(out, matches)
+    }
+
+    private fun scanFileStreaming(
+        absFile: String,
+        relFile: String,
+        pattern: String,
+        literal: Boolean,
+        ignoreCase: Boolean,
+        lineRegex: Regex?,
+        context: Int,
+        remainingLimit: Int,
+    ): FileScanResult {
+        val out = mutableListOf<GrepEntry>()
+        var matches = 0
+        val beforeWindow = if (context > 0) ArrayDeque<Pair<Int, String>>(context + 1) else null
+        var afterRemaining = 0
+        var lastEmittedLine = -1
+        var lineNumber = 0
+        var checkedBinary = false
+
+        runCatching {
+            fs.forEachLine(absFile) { line ->
+                lineNumber++
+                if (!checkedBinary) {
+                    checkedBinary = true
+                    if (hasBinaryNulPrefix(line)) return@forEachLine false
+                }
+                val matched = if (literal) {
+                    line.indexOf(pattern, ignoreCase = ignoreCase) >= 0
+                } else {
+                    lineRegex!!.containsMatchIn(line)
+                }
+                if (matched && matches < remainingLimit) {
+                    matches++
+                    if (beforeWindow != null) {
+                        for ((prevNum, prevText) in beforeWindow) {
+                            if (prevNum > lastEmittedLine) {
+                                out += GrepEntry(false, "$relFile-$prevNum- ${clipGrepLine(prevText)}")
+                                lastEmittedLine = prevNum
+                            }
+                        }
+                        beforeWindow.clear()
+                    }
+                    if (lineNumber > lastEmittedLine) {
+                        out += GrepEntry(true, "$relFile:$lineNumber: ${clipGrepLine(line)}")
+                        lastEmittedLine = lineNumber
+                    }
+                    afterRemaining = context
+                    if (matches >= remainingLimit && afterRemaining == 0) return@forEachLine false
+                } else if (afterRemaining > 0) {
+                    if (lineNumber > lastEmittedLine) {
+                        out += GrepEntry(false, "$relFile-$lineNumber- ${clipGrepLine(line)}")
+                        lastEmittedLine = lineNumber
+                    }
+                    afterRemaining--
+                    if (matches >= remainingLimit && afterRemaining == 0) return@forEachLine false
+                } else if (beforeWindow != null) {
+                    if (beforeWindow.size >= context) beforeWindow.removeFirst()
+                    beforeWindow.addLast(lineNumber to line)
+                }
+                true
+            }
+        }
+        return FileScanResult(out, matches)
+    }
+
+    private fun clipGrepLine(rawLine: String): String =
+        if (rawLine.length > GREP_MAX_LINE_LENGTH) {
+            rawLine.substring(0, GREP_MAX_LINE_LENGTH) + "... [truncated]"
+        } else {
+            rawLine
+        }
+
+    private fun buildGrepResult(
+        outputLines: List<String>,
+        matchCount: Int,
+        hitLimit: Boolean,
+        limit: Int,
+    ): AgentToolResult {
         val resultText = if (outputLines.isEmpty()) {
             "No matches found."
         } else {
@@ -505,7 +886,6 @@ public class GrepTool(
                 else if (truncated.truncated) append("\n\n[Output truncated at ${formatSize(DEFAULT_MAX_BYTES)}.]")
             }
         }
-
         return AgentToolResult(
             content = listOf(TextContent(resultText)),
             details = buildJsonObject {
@@ -548,6 +928,11 @@ public class FindTool(
             throw IllegalArgumentException("Path not found: $rawPath")
         }
 
+        // Fast path: delegate to native `fd` on real OS filesystems when installed
+        if (fs === defaultFileSystem() && fs.isDirectory(targetPath)) {
+            tryFd(targetPath, pattern, limit)?.let { return it }
+        }
+
         val regex = globToRegex(pattern)
         val matched = mutableListOf<String>()
         var hitLimit = false
@@ -562,6 +947,40 @@ public class FindTool(
             true
         }
 
+        return buildFindResult(matched, pattern, hitLimit, limit)
+    }
+
+    private suspend fun tryFd(targetPath: String, pattern: String, limit: Int): AgentToolResult? {
+        val args = buildList {
+            add("--type")
+            add("f")
+            add("--glob")
+            add("--color=never")
+            if ('/' in pattern || '\\' in pattern) {
+                add("--full-path")
+            }
+            add("--max-results")
+            add(limit.toString())
+            add("--")
+            add(pattern.replace('\\', '/'))
+            add(".")
+        }
+        val nativeRes = runNativeSearchBinary("fd", args, targetPath) ?: return null
+        if (nativeRes.exitCode != 0) return null
+        val matched = nativeRes.stdout.lineSequence()
+            .map { it.trim().replace('\\', '/').removePrefix("./") }
+            .filter { it.isNotEmpty() }
+            .take(limit)
+            .toList()
+        return buildFindResult(matched, pattern, hitLimit = matched.size >= limit, limit = limit)
+    }
+
+    private fun buildFindResult(
+        matched: List<String>,
+        pattern: String,
+        hitLimit: Boolean,
+        limit: Int,
+    ): AgentToolResult {
         val text = if (matched.isEmpty()) {
             "No files found matching pattern: $pattern"
         } else {
@@ -608,7 +1027,7 @@ public class LsTool(
         if (!fs.isDirectory(absPath)) throw IllegalArgumentException("Not a directory: $rawPath")
 
         val entries = fs.listDir(absPath)
-            .sortedBy { it.name.lowercase() }
+            .sortedWith { a, b -> a.name.compareTo(b.name, ignoreCase = true) }
         val sliced = entries.take(limit)
         val formatted = sliced.map { if (it.isDirectory) "${it.name}/" else it.name }
         val text = if (formatted.isEmpty()) {
@@ -691,44 +1110,95 @@ private fun hasBinaryNulPrefix(content: String, prefixChars: Int = 8192): Boolea
     return false
 }
 
-private data class GitIgnoreRule(val regex: Regex, val dirOnly: Boolean, val hasSlash: Boolean)
+private data class GitIgnoreRule(
+    val regex: Regex,
+    val dirOnly: Boolean,
+    val hasSlash: Boolean,
+    val negated: Boolean,
+)
 
-private fun loadRootGitIgnoreRules(fs: FileSystem, rootDir: String): List<GitIgnoreRule> {
-    val giPath = fs.resolve(rootDir, ".gitignore")
-    if (!fs.exists(giPath) || !fs.isFile(giPath)) return emptyList()
-    val text = runCatching { fs.readText(giPath) }.getOrNull() ?: return emptyList()
-    val rules = mutableListOf<GitIgnoreRule>()
-    for (rawLine in text.lineSequence()) {
-        val line = rawLine.trim()
-        if (line.isEmpty() || line.startsWith('#') || line.startsWith('!')) continue
-        val dirOnly = line.endsWith('/')
-        val clean = line.trimStart('/').trimEnd('/')
-        if (clean.isEmpty()) continue
-        val hasSlash = '/' in clean
-        val regex = runCatching { globToRegex(clean) }.getOrNull() ?: continue
-        rules += GitIgnoreRule(regex = regex, dirOnly = dirOnly, hasSlash = hasSlash)
+private class CompiledGitIgnore(
+    private val rules: List<GitIgnoreRule>,
+    private val combinedAnyName: Regex?,
+    private val combinedDirName: Regex?,
+    private val combinedAnyPath: Regex?,
+    private val combinedDirPath: Regex?,
+    private val hasNegation: Boolean,
+) {
+    fun isIgnored(name: String, relPath: String, isDir: Boolean): Boolean {
+        if (rules.isEmpty()) return false
+        if (!hasNegation) {
+            if (combinedAnyName != null && combinedAnyName.matches(name)) return true
+            if (isDir && combinedDirName != null && combinedDirName.matches(name)) return true
+            if (combinedAnyPath != null && combinedAnyPath.matches(relPath)) return true
+            if (isDir && combinedDirPath != null && combinedDirPath.matches(relPath)) return true
+            return false
+        }
+        var ignored = false
+        for (rule in rules) {
+            if (rule.dirOnly && !isDir) continue
+            val matched = if (rule.hasSlash) rule.regex.matches(relPath) else rule.regex.matches(name)
+            if (matched) ignored = !rule.negated
+        }
+        return ignored
     }
-    return rules
+
+    companion object {
+        val EMPTY = CompiledGitIgnore(emptyList(), null, null, null, null, false)
+    }
 }
 
-private fun isIgnoredByGitIgnore(
-    rules: List<GitIgnoreRule>,
-    name: String,
-    relPath: String,
-    isDir: Boolean,
-): Boolean {
-    if (rules.isEmpty()) return false
-    for (rule in rules) {
-        if (rule.dirOnly && !isDir) continue
-        val matched = if (rule.hasSlash) rule.regex.matches(relPath) else rule.regex.matches(name)
-        if (matched) return true
+private fun loadRootGitIgnore(fs: FileSystem, rootDir: String): CompiledGitIgnore {
+    val giPath = fs.resolve(rootDir, ".gitignore")
+    if (!fs.exists(giPath) || !fs.isFile(giPath)) return CompiledGitIgnore.EMPTY
+    val text = runCatching { fs.readText(giPath) }.getOrNull() ?: return CompiledGitIgnore.EMPTY
+    val rules = mutableListOf<GitIgnoreRule>()
+    val anyNameParts = mutableListOf<String>()
+    val dirNameParts = mutableListOf<String>()
+    val anyPathParts = mutableListOf<String>()
+    val dirPathParts = mutableListOf<String>()
+    var hasNegation = false
+
+    for (rawLine in text.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith('#')) continue
+        val negated = line.startsWith('!')
+        val body = if (negated) line.substring(1).trim() else line
+        if (body.isEmpty()) continue
+        if (negated) hasNegation = true
+        val dirOnly = body.endsWith('/')
+        val clean = body.trimStart('/').trimEnd('/')
+        if (clean.isEmpty()) continue
+        val hasSlash = '/' in clean
+        val patternStr = globToRegexPattern(clean)
+        val regex = runCatching { Regex("^$patternStr$") }.getOrNull() ?: continue
+        rules += GitIgnoreRule(regex = regex, dirOnly = dirOnly, hasSlash = hasSlash, negated = negated)
+        if (!negated) {
+            when {
+                !hasSlash && !dirOnly -> anyNameParts += "(?:$patternStr)"
+                !hasSlash && dirOnly -> dirNameParts += "(?:$patternStr)"
+                hasSlash && !dirOnly -> anyPathParts += "(?:$patternStr)"
+                else -> dirPathParts += "(?:$patternStr)"
+            }
+        }
     }
-    return false
+    if (rules.isEmpty()) return CompiledGitIgnore.EMPTY
+    fun combine(parts: List<String>): Regex? =
+        if (parts.isEmpty()) null else runCatching { Regex("^(?:${parts.joinToString("|")})$") }.getOrNull()
+
+    return CompiledGitIgnore(
+        rules = rules,
+        combinedAnyName = if (hasNegation) null else combine(anyNameParts),
+        combinedDirName = if (hasNegation) null else combine(dirNameParts),
+        combinedAnyPath = if (hasNegation) null else combine(anyPathParts),
+        combinedDirPath = if (hasNegation) null else combine(dirPathParts),
+        hasNegation = hasNegation,
+    )
 }
 
 /**
  * Lazy DFS traversal with early-stop callback, symlink cycle guard, default ignored directories,
- * and basic root `.gitignore` filtering.
+ * and compiled root `.gitignore` filtering.
  */
 private fun walkFiles(
     fs: FileSystem,
@@ -739,23 +1209,23 @@ private fun walkFiles(
         onFile(root, fs.fileName(root))
         return
     }
-    val gitIgnoreRules = loadRootGitIgnoreRules(fs, root)
+    val gitIgnore = loadRootGitIgnore(fs, root)
     val visitedDirs = HashSet<String>()
     visitedDirs.add(fs.normalize(root))
 
     fun visit(dirPath: String, relPrefix: String): Boolean {
         val entries = runCatching { fs.listDir(dirPath) }.getOrDefault(emptyList())
-            .sortedBy { it.name.lowercase() }
+            .sortedWith { a, b -> a.name.compareTo(b.name, ignoreCase = true) }
         for (entry in entries) {
             val rel = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
             if (entry.isDirectory) {
                 if (entry.name in DEFAULT_IGNORED_DIRS) continue
-                if (isIgnoredByGitIgnore(gitIgnoreRules, entry.name, rel, isDir = true)) continue
+                if (gitIgnore.isIgnored(entry.name, rel, isDir = true)) continue
                 val canonical = fs.normalize(entry.path)
                 if (!visitedDirs.add(canonical)) continue
                 if (!visit(entry.path, rel)) return false
             } else {
-                if (isIgnoredByGitIgnore(gitIgnoreRules, entry.name, rel, isDir = false)) continue
+                if (gitIgnore.isIgnored(entry.name, rel, isDir = false)) continue
                 if (!onFile(entry.path, rel)) return false
             }
         }
@@ -765,9 +1235,11 @@ private fun walkFiles(
     visit(root, "")
 }
 
-internal fun globToRegex(glob: String): Regex {
+internal fun globToRegex(glob: String): Regex = Regex("^${globToRegexPattern(glob)}$")
+
+private fun globToRegexPattern(glob: String): String {
     val norm = glob.replace('\\', '/')
-    val sb = StringBuilder("^")
+    val sb = StringBuilder()
     var i = 0
     while (i < norm.length) {
         val c = norm[i]
@@ -799,6 +1271,5 @@ internal fun globToRegex(glob: String): Regex {
             }
         }
     }
-    sb.append('$')
-    return Regex(sb.toString())
+    return sb.toString()
 }

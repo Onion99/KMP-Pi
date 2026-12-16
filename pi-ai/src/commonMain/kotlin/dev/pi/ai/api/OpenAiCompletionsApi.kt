@@ -356,8 +356,9 @@ public class OpenAiCompletionsApi(
     private fun convertMessages(messages: List<Message>, useDeveloperRole: Boolean): List<JsonObject> {
         val out = mutableListOf<JsonObject>()
         var seenSystem = false
-        for (msg in messages) {
-            when (msg) {
+        var i = 0
+        while (i < messages.size) {
+            when (val msg = messages[i]) {
                 is SystemMessage -> {
                     val text = if (!seenSystem) getSystemMessageText(msg) else renderSystemMessageUpdate(msg)
                     seenSystem = true
@@ -367,6 +368,7 @@ public class OpenAiCompletionsApi(
                             put("content", sanitizeSurrogates(text))
                         }
                     }
+                    i++
                 }
                 is UserMessage -> {
                     val hasImages = msg.content.any { it is ImageContent }
@@ -397,6 +399,7 @@ public class OpenAiCompletionsApi(
                             })
                         }
                     }
+                    i++
                 }
                 is AssistantMessage -> {
                     val text = msg.textContent()
@@ -421,25 +424,44 @@ public class OpenAiCompletionsApi(
                             })
                         }
                     }
+                    i++
                 }
                 is ToolResultMessage -> {
-                    val text = contentText(msg.content).ifEmpty { "(no output)" }
-                    out += buildJsonObject {
-                        put("role", "tool")
-                        put("tool_call_id", msg.toolCallId)
-                        put("content", sanitizeSurrogates(text))
+                    // Emit all contiguous tool messages first so parallel tool_calls remain valid,
+                    // then append a single follow-up user message carrying any collected images.
+                    val pendingImages = mutableListOf<ImageContent>()
+                    val imageToolNames = LinkedHashSet<String>()
+                    while (i < messages.size && messages[i] is ToolResultMessage) {
+                        val tr = messages[i] as ToolResultMessage
+                        val trImages = tr.content.filterIsInstance<ImageContent>()
+                        val text = contentText(tr.content).ifEmpty {
+                            if (trImages.isNotEmpty()) "(see attached image)" else "(no output)"
+                        }
+                        out += buildJsonObject {
+                            put("role", "tool")
+                            put("tool_call_id", tr.toolCallId)
+                            put("content", sanitizeSurrogates(text))
+                        }
+                        if (trImages.isNotEmpty()) {
+                            pendingImages += trImages
+                            imageToolNames += tr.toolName
+                        }
+                        i++
                     }
-                    // Forward any tool-result images as a follow-up user message since OpenAI tool role is text-only
-                    val images = msg.content.filterIsInstance<ImageContent>()
-                    if (images.isNotEmpty()) {
+                    if (pendingImages.isNotEmpty()) {
+                        val label = if (imageToolNames.size == 1) {
+                            "Attached image(s) from tool result (${imageToolNames.first()}):"
+                        } else {
+                            "Attached image(s) from tool results (${imageToolNames.joinToString(", ")}):"
+                        }
                         out += buildJsonObject {
                             put("role", "user")
                             put("content", buildJsonArray {
                                 add(buildJsonObject {
                                     put("type", "text")
-                                    put("text", "Attached image(s) from tool result (${msg.toolName}):")
+                                    put("text", label)
                                 })
-                                for (img in images) {
+                                for (img in pendingImages) {
                                     add(buildJsonObject {
                                         put("type", "image_url")
                                         put("image_url", buildJsonObject {

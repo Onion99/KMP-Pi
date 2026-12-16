@@ -15,6 +15,7 @@ import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.SimpleStreamOptions
 import dev.pi.ai.model.StopReason
@@ -274,5 +275,65 @@ class AuthCliTest {
         assertEquals("us-central1", capturedOpts?.providerEnv?.get("GOOGLE_CLOUD_LOCATION"))
         assertEquals("/tmp/sa.json", capturedOpts?.providerEnv?.get("GOOGLE_APPLICATION_CREDENTIALS"))
         vertexSession.dispose()
+    }
+
+    @Test
+    fun createAgentSessionAutoSelectsOAuthAuthenticatedModelAndSupportsCycling() = runTest {
+        val fs = InMemoryFileSystem()
+        val store = InMemoryCredentialStore(
+            mapOf(
+                KnownProvider.OPENAI_CODEX to OAuthCredential(
+                    access = "codex-token",
+                    refresh = "codex-refresh",
+                    expires = currentTimeMillis() + 3_600_000L,
+                ),
+            ),
+        )
+        val auth = AuthManager(credentialStore = store)
+        val unconfiguredModel = Model(
+            id = "unconfigured-model",
+            name = "Unconfigured",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = "unconfigured-provider",
+            baseUrl = "https://example.invalid/v1",
+        )
+        val codexModel1 = Model(
+            id = "gpt-5.3-codex",
+            name = "GPT-5.3 Codex",
+            api = KnownApi.OPENAI_CODEX_RESPONSES,
+            provider = KnownProvider.OPENAI_CODEX,
+            baseUrl = "https://chatgpt.com/backend-api",
+        )
+        val codexModel2 = Model(
+            id = "gpt-5.4-codex",
+            name = "GPT-5.4 Codex",
+            api = KnownApi.OPENAI_CODEX_RESPONSES,
+            provider = KnownProvider.OPENAI_CODEX,
+            baseUrl = "https://chatgpt.com/backend-api",
+        )
+        val registry = ModelRegistry(initialModels = listOf(unconfiguredModel, codexModel1, codexModel2))
+
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                noTools = true,
+                sessionManager = SessionManager.inMemory("/repo", fs),
+                modelRegistry = registry,
+                authManager = auth,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+                fs = fs,
+            ),
+        )
+        try {
+            assertEquals("gpt-5.3-codex", session.model.id)
+            assertEquals(KnownProvider.OPENAI_CODEX, session.model.provider)
+            val cycled = session.cycleModel()
+            assertNotNull(cycled)
+            assertEquals("gpt-5.4-codex", cycled.id)
+        } finally {
+            session.dispose()
+        }
     }
 }

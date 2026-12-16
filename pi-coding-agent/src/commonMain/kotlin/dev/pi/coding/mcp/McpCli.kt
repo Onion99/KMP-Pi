@@ -5,6 +5,7 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.coding.cli.AuthTerminal
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.mcp.config.McpExposure
 import dev.pi.mcp.config.McpHttpServerConfig
 import dev.pi.mcp.config.McpStdioServerConfig
@@ -151,6 +152,9 @@ private fun handleMcpAdd(
         McpConfigLoader.globalConfigPath(agentDir, fs)
     }
     McpConfigLoader.saveServerEntry(targetPath, name, McpConfigLoader.encodeServerConfigToJson(cfg), fs)
+    if (local) {
+        ProjectTrustStore(agentDir = agentDir, fs = fs).trust(cwd)
+    }
     terminal.stdout("Added MCP server '$name' to $targetPath\n")
     return 0
 }
@@ -193,7 +197,14 @@ private suspend fun handleMcpList(
 ): Int {
     val asJson = "--json" in args
     val noConnect = "--no-connect" in args
-    val loaded = McpConfigLoader.load(cwd = cwd, agentDir = agentDir, fs = fs)
+    val trustFlag = "--trust-project" in args
+    val includeProject = noConnect || trustFlag || ProjectTrustStore(agentDir = agentDir, fs = fs).isTrusted(cwd)
+    val loaded = McpConfigLoader.load(
+        cwd = cwd,
+        agentDir = agentDir,
+        fs = fs,
+        includeProjectConfig = includeProject,
+    )
     val manager = McpManager(
         cwd = cwd,
         initialServers = loaded.servers,

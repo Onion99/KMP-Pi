@@ -136,7 +136,15 @@ public fun applyEditsToNormalizedContent(
     }
 
     val base = normalizedContent
-    val sb = StringBuilder(base.length)
+    val anyChanged = sorted.any { rep ->
+        rep.matchLength != rep.newText.length ||
+            !base.regionMatches(rep.matchIndex, rep.newText, 0, rep.matchLength)
+    }
+    if (!anyChanged) {
+        throw IllegalArgumentException("No changes made to $filePath: replacement produced identical content.")
+    }
+
+    val sb = StringBuilder(base.length + sorted.sumOf { it.newText.length - it.matchLength })
     var pos = 0
     for (rep in sorted) {
         sb.append(base, pos, rep.matchIndex)
@@ -146,12 +154,7 @@ public fun applyEditsToNormalizedContent(
     sb.append(base, pos, base.length)
     val newContent = sb.toString()
 
-    if (newContent == base) {
-        throw IllegalArgumentException("No changes made to $filePath: replacement produced identical content.")
-    }
-
-    val firstChangedLine = countNewlinesBefore(base, sorted.first().matchIndex) + 1
-    val diff = generateUnifiedDiffFromReplacements(filePath, base, sorted)
+    val (diff, firstChangedLine) = generateUnifiedDiffFromReplacements(filePath, base, sorted)
 
     return AppliedEditsResult(
         baseContent = base,
@@ -160,15 +163,6 @@ public fun applyEditsToNormalizedContent(
         diff = diff,
         firstChangedLine = firstChangedLine,
     )
-}
-
-private fun countNewlinesBefore(text: String, endExclusive: Int): Int {
-    var count = 0
-    val limit = endExclusive.coerceAtMost(text.length)
-    for (i in 0 until limit) {
-        if (text[i] == '\n') count++
-    }
-    return count
 }
 
 /**
@@ -226,32 +220,47 @@ private fun generateUnifiedDiffFromReplacements(
     base: String,
     sortedReplacements: List<TextReplacement>,
     contextLines: Int = 3,
-): String {
-    if (sortedReplacements.isEmpty()) return ""
-    val oldLines = base.split("\n")
-    val lineStarts = IntArray(oldLines.size)
-    var off = 0
-    for (i in oldLines.indices) {
-        lineStarts[i] = off
-        off += oldLines[i].length + 1
-    }
+): Pair<String, Int?> {
+    if (sortedReplacements.isEmpty()) return "" to null
 
-    fun lineIndexOfOffset(charOffset: Int): Int {
-        var lo = 0
-        var hi = lineStarts.lastIndex
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (lineStarts[mid] <= charOffset) lo = mid + 1 else hi = mid - 1
+    // Single forward scan over `base` to resolve each replacement's line indices and bounding line offsets
+    // without allocating full-file `base.split("\n")` arrays.
+    data class RepRange(
+        val rep: TextReplacement,
+        val startLine: Int,
+        val endLine: Int,
+        val startLineOffset: Int,
+        val endLineEndOffset: Int,
+    )
+
+    val ranges = ArrayList<RepRange>(sortedReplacements.size)
+    var scanPos = 0
+    var scanLine = 0
+    var currentLineStart = 0
+
+    fun advanceTo(targetOffset: Int) {
+        val clamped = targetOffset.coerceIn(0, base.length)
+        var i = scanPos
+        while (i < clamped) {
+            if (base[i] == '\n') {
+                scanLine++
+                currentLineStart = i + 1
+            }
+            i++
         }
-        return hi.coerceIn(0, oldLines.lastIndex)
+        scanPos = clamped
     }
 
-    data class RepRange(val rep: TextReplacement, val startLine: Int, val endLine: Int)
-    val ranges = sortedReplacements.map { rep ->
-        val startLine = lineIndexOfOffset(rep.matchIndex)
+    for (rep in sortedReplacements) {
+        advanceTo(rep.matchIndex)
+        val startLine = scanLine
+        val startLineOffset = currentLineStart
         val endOffset = (rep.matchIndex + rep.matchLength).coerceAtMost(base.length)
-        val endLine = lineIndexOfOffset(endOffset)
-        RepRange(rep, startLine, endLine)
+        advanceTo(endOffset)
+        val endLine = scanLine
+        val nextNl = base.indexOf('\n', scanPos)
+        val endLineEndOffset = if (nextNl < 0) base.length else nextNl
+        ranges += RepRange(rep, startLine, endLine, startLineOffset, endLineEndOffset)
     }
 
     // Group replacements whose context windows touch or overlap into hunks
@@ -271,11 +280,30 @@ private fun generateUnifiedDiffFromReplacements(
 
     var cumulativeDelta = 0
     for (cluster in clusters) {
-        val rawOldStart = (cluster.first().startLine - contextLines).coerceAtLeast(0)
-        val rawOldEnd = (cluster.last().endLine + 1 + contextLines).coerceAtMost(oldLines.size)
+        val first = cluster.first()
+        val last = cluster.last()
 
-        val sliceStartChar = lineStarts[rawOldStart]
-        val sliceEndChar = if (rawOldEnd < oldLines.size) lineStarts[rawOldEnd] - 1 else base.length
+        // Walk backward up to contextLines newlines from first.startLineOffset
+        var rawOldStart = first.startLine
+        var sliceStartChar = first.startLineOffset
+        var back = 0
+        while (back < contextLines && sliceStartChar > 0) {
+            // sliceStartChar - 1 is the '\n' ending the previous line
+            val prevNl = if (sliceStartChar >= 2) base.lastIndexOf('\n', sliceStartChar - 2) else -1
+            sliceStartChar = if (prevNl < 0) 0 else prevNl + 1
+            rawOldStart--
+            back++
+        }
+
+        // Walk forward up to contextLines newlines after last.endLineEndOffset
+        var sliceEndChar = last.endLineEndOffset
+        var fwd = 0
+        while (fwd < contextLines && sliceEndChar < base.length) {
+            // base[sliceEndChar] == '\n'; advance past the next line
+            val nextNl = base.indexOf('\n', sliceEndChar + 1)
+            sliceEndChar = if (nextNl < 0) base.length else nextNl
+            fwd++
+        }
 
         val patchedSlice = StringBuilder(sliceEndChar - sliceStartChar + 64)
         var cursor = sliceStartChar
@@ -286,7 +314,7 @@ private fun generateUnifiedDiffFromReplacements(
         }
         patchedSlice.append(base, cursor, sliceEndChar)
 
-        val hunkOld = oldLines.subList(rawOldStart, rawOldEnd)
+        val hunkOld = base.substring(sliceStartChar, sliceEndChar).split("\n")
         val hunkNew = patchedSlice.toString().split("\n")
 
         var prefix = 0
@@ -318,7 +346,7 @@ private fun generateUnifiedDiffFromReplacements(
         cumulativeDelta += hunkNew.size - hunkOld.size
     }
 
-    return sb.toString().trimEnd()
+    return sb.toString().trimEnd() to (ranges.first().startLine + 1)
 }
 
 /**

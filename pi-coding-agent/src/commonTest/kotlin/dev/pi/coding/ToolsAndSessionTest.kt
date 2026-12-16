@@ -18,6 +18,7 @@ import dev.pi.coding.compaction.CompactionDetails
 import dev.pi.coding.compaction.CompactionSettings
 import dev.pi.coding.compaction.compactBranch
 import dev.pi.coding.messages.convertCodingMessagesToLlm
+import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
@@ -483,5 +484,148 @@ class ToolsAndSessionTest {
         assertEquals(10, tail.outputLines)
         assertEquals(tail.content.encodeToByteArray().size, tail.outputBytes)
         assertTrue(tail.content.endsWith("line-200-${"x".repeat(60)}-$emoji"))
+    }
+
+    @Test
+    fun readToolAndSessionContinueRecentStreamWithoutFullFileRead() = runTest {
+        val delegate = InMemoryFileSystem("/repo")
+        var fullReads = 0
+        var streamedLinesVisited = 0
+
+        val hugeContent = (1..5000).joinToString("\n") { "log-entry-$it-payload" }
+        delegate.writeText("/repo/huge.log", hugeContent)
+
+        val spyFs = object : FileSystem by delegate {
+            override fun readText(path: String): String {
+                fullReads++
+                return delegate.readText(path)
+            }
+
+            override fun forEachLine(path: String, action: (String) -> Boolean) {
+                delegate.forEachLine(path) { line ->
+                    streamedLinesVisited++
+                    action(line)
+                }
+            }
+        }
+
+        // 1. ReadTool streams and stops immediately after offset+limit without calling readText
+        val read = ReadTool("/repo", spyFs)
+        val res = read.execute("r-stream", buildJsonObject { put("path", "huge.log"); put("offset", 1); put("limit", 25) })
+        val text = (res.content.first() as TextContent).text
+        assertEquals(0, fullReads, "ReadTool must stream lines rather than calling readText()")
+        assertEquals(26, streamedLinesVisited, "ReadTool should stop immediately after confirming 1 extra line")
+        assertTrue("log-entry-1-payload" in text)
+        assertTrue("log-entry-25-payload" in text)
+        assertFalse("log-entry-26-payload" in text)
+        assertTrue("Use offset=26 to continue." in text)
+
+        // 2. SessionManager.continueRecent checks only the first line of candidates via streaming
+        val sm = SessionManager.create("/repo", "/repo/.sessions", delegate)
+        repeat(20) { i -> sm.appendMessage(UserMessage("msg $i").toAgentMessage()) }
+        sm.flush()
+        fullReads = 0
+        val resumed = SessionManager.continueRecent("/repo", "/repo/.sessions", spyFs)
+        assertEquals(0, fullReads, "SessionManager.continueRecent/open must stream JSONL via forEachLine")
+        assertEquals(20, resumed.buildSessionContext().messages.size)
+    }
+
+    @Test
+    fun grepDeduplicatesContextSupportsGitIgnoreNegationAndBashUsesSpillToDisk() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        fs.writeText("/repo/.gitignore", "*.log\n!important.log\n")
+        fs.writeText("/repo/drop.log", "needle here\n")
+        fs.writeText("/repo/important.log", "needle kept\n")
+        fs.writeText(
+            "/repo/src/adjacent.kt",
+            listOf("line1", "needle A", "needle B", "line4", "line5").joinToString("\n"),
+        )
+        // Multiple files to exercise parallel batch scanning
+        for (i in 1..12) {
+            fs.writeText("/repo/src/file$i.kt", "package demo\nfun f$i() = ${if (i == 9) "\"needle hit\"" else "\"other\""}\n")
+        }
+
+        val grep = GrepTool("/repo", fs)
+        val res = grep.execute(
+            "g-ctx",
+            buildJsonObject {
+                put("pattern", "needle")
+                put("literal", true)
+                put("context", 2)
+            },
+        )
+        val out = (res.content.first() as TextContent).text
+        assertFalse("drop.log" in out, "Ignored .log should be skipped")
+        assertTrue("important.log:1: needle kept" in out, "Negated !important.log must be included")
+        assertTrue("src/file9.kt:2: fun f9() = \"needle hit\"" in out)
+
+        // Adjacent matches on lines 2 and 3 with context=2 must not duplicate line 1, 2, 3, or 4
+        val adjLines = out.lines().filter { it.startsWith("src/adjacent.kt") }
+        assertEquals(
+            listOf(
+                "src/adjacent.kt-1- line1",
+                "src/adjacent.kt:2: needle A",
+                "src/adjacent.kt:3: needle B",
+                "src/adjacent.kt-4- line4",
+                "src/adjacent.kt-5- line5",
+            ),
+            adjLines,
+        )
+
+        // BashTool respects executeWithSpill pre-spilled output without re-writing
+        val spillFs = InMemoryFileSystem("/repo")
+        spillFs.writeText("/tmp/spilled.log", "full huge log on disk")
+        var executeSpillCalled = false
+        val spillExec = object : ProcessExecutor {
+            override suspend fun execute(command: String, cwd: String, timeoutMs: Long?, onOutputChunk: suspend (String) -> Unit): ProcessResult =
+                error("BashTool should call executeWithSpill")
+
+            override suspend fun executeWithSpill(
+                command: String,
+                cwd: String,
+                timeoutMs: Long?,
+                maxTailBytes: Int,
+                createSpillFile: (() -> String)?,
+                onOutputChunk: suspend (String) -> Unit,
+            ): ProcessResult {
+                executeSpillCalled = true
+                return ProcessResult(
+                    output = "tail-line-1\ntail-line-2",
+                    exitCode = 0,
+                    truncated = true,
+                    totalBytes = 10_000_000L,
+                    totalLines = 200_000,
+                    fullOutputPath = "/tmp/spilled.log",
+                )
+            }
+        }
+        val bash = BashTool("/repo", spillFs, spillExec)
+        val bashRes = bash.execute("b-spill", buildJsonObject { put("command", "big-build") })
+        assertTrue(executeSpillCalled)
+        val bashText = (bashRes.content.first() as TextContent).text
+        assertTrue("tail-line-2" in bashText)
+        assertTrue("of 200000 lines" in bashText)
+        assertTrue("Full output saved to: /tmp/spilled.log" in bashText)
+    }
+
+    @Test
+    fun editDiffGeneratesAccurateLocalHunksOnLargeFile() {
+        val base = (1..2000).joinToString("\n") { "val line$it = $it" }
+        val applied = dev.pi.coding.tools.applyEditsToNormalizedContent(
+            normalizedContent = base,
+            edits = listOf(
+                dev.pi.coding.tools.TextEdit("val line10 = 10", "val line10 = 100"),
+                dev.pi.coding.tools.TextEdit("val line1500 = 1500", "val line1500 = 15000\nval extra = true"),
+            ),
+            filePath = "Big.kt",
+        )
+        assertEquals(10, applied.firstChangedLine)
+        assertTrue("@@ -7,7 +7,7 @@" in applied.diff, applied.diff)
+        assertTrue("-val line10 = 10" in applied.diff)
+        assertTrue("+val line10 = 100" in applied.diff)
+        assertTrue("@@ -1497,7 +1497,8 @@" in applied.diff, applied.diff)
+        assertTrue("-val line1500 = 1500" in applied.diff)
+        assertTrue("+val line1500 = 15000" in applied.diff)
+        assertTrue("+val extra = true" in applied.diff)
     }
 }

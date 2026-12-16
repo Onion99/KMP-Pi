@@ -28,6 +28,7 @@ internal expect fun nativeMkdir(path: String): Boolean
 internal expect fun nativeHomeDir(): String
 internal expect val nativePathSeparator: Char
 internal expect fun nativeOpenBrowserUrl(url: String): Boolean
+internal expect fun nativeRestrictFilePermissions(path: String)
 
 public actual fun sha256(bytes: ByteArray): ByteArray = sha256PureKotlin(bytes)
 
@@ -58,7 +59,10 @@ public actual fun defaultDeviceId(agentDir: String?): String {
     return generated
 }
 
-public actual fun openBrowserUrl(url: String): Boolean = nativeOpenBrowserUrl(url)
+public actual fun openBrowserUrl(url: String): Boolean {
+    if (!isSafeBrowserUrl(url)) return false
+    return nativeOpenBrowserUrl(url.trim())
+}
 
 public actual fun startOAuthCallbackServer(
     providerName: String,
@@ -77,6 +81,12 @@ public class NativeFileCredentialStore(
 ) : CredentialStore {
     private val fileMutex = Mutex()
     private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
+
+    override fun readSyncOrNull(providerId: String): Credential? {
+        val raw = readRawMap()
+        val elem = raw[providerId] ?: return null
+        return runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+    }
 
     override suspend fun read(providerId: String): Credential? = fileMutex.withLock {
         val raw = readRawMap()
@@ -137,10 +147,12 @@ public class NativeFileCredentialStore(
         val json = PiAiJson.encodeToString(rawMapSerializer, map) + "\n"
         val tmp = "$authPath.tmp"
         writeNativeText(tmp, json)
+        nativeRestrictFilePermissions(tmp)
         if (rename(tmp, authPath) != 0) {
             remove(authPath)
             if (rename(tmp, authPath) != 0) {
                 writeNativeText(authPath, json)
+                nativeRestrictFilePermissions(authPath)
                 remove(tmp)
             }
         }

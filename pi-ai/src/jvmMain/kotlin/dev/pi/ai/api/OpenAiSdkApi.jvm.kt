@@ -22,11 +22,14 @@ import com.openai.models.chat.completions.ChatCompletionUserMessageParam
 import com.openai.models.responses.EasyInputMessage
 import com.openai.models.responses.FunctionTool
 import com.openai.models.responses.ResponseCreateParams
+import com.openai.models.responses.ResponseFunctionCallOutputItem
 import com.openai.models.responses.ResponseFunctionToolCall
 import com.openai.models.responses.ResponseInputContent
 import com.openai.models.responses.ResponseInputImage
+import com.openai.models.responses.ResponseInputImageContent
 import com.openai.models.responses.ResponseInputItem
 import com.openai.models.responses.ResponseInputText
+import com.openai.models.responses.ResponseInputTextContent
 import com.openai.models.responses.ToolChoiceOptions
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.ContentBlock
@@ -379,8 +382,10 @@ public class OpenAiSdkCompletionsApi(
         val isOpenAiProvider = model.provider.equals(dev.pi.ai.model.KnownProvider.OPENAI, ignoreCase = true)
         val useDeveloperRole = model.compat?.supportsDeveloperRole ?: (isOpenAiProvider && model.reasoning)
         var seenSystem = false
-        for (msg in context.messages) {
-            when (msg) {
+        var i = 0
+        val messages = context.messages
+        while (i < messages.size) {
+            when (val msg = messages[i]) {
                 is SystemMessage -> {
                     val text = if (!seenSystem) getSystemMessageText(msg) else renderSystemMessageUpdate(msg)
                     seenSystem = true
@@ -392,6 +397,7 @@ public class OpenAiSdkCompletionsApi(
                             builder.addSystemMessage(cleaned)
                         }
                     }
+                    i++
                 }
                 is UserMessage -> {
                     val hasImage = msg.content.any { it is ImageContent }
@@ -426,6 +432,7 @@ public class OpenAiSdkCompletionsApi(
                                 .build(),
                         )
                     }
+                    i++
                 }
                 is AssistantMessage -> {
                     val assistantBuilder = ChatCompletionAssistantMessageParam.builder()
@@ -447,24 +454,44 @@ public class OpenAiSdkCompletionsApi(
                         )
                     }
                     builder.addMessage(assistantBuilder.build())
+                    i++
                 }
                 is ToolResultMessage -> {
-                    val text = contentText(msg.content).ifEmpty { "(no output)" }
-                    builder.addMessage(
-                        ChatCompletionToolMessageParam.builder()
-                            .toolCallId(msg.toolCallId)
-                            .content(sanitizeSurrogates(text))
-                            .build(),
-                    )
-                    val images = msg.content.filterIsInstance<ImageContent>()
-                    if (images.isNotEmpty()) {
+                    // Emit all contiguous tool messages first so parallel tool_calls remain valid,
+                    // then append a single follow-up user message carrying any collected images.
+                    val pendingImages = mutableListOf<ImageContent>()
+                    val imageToolNames = LinkedHashSet<String>()
+                    while (i < messages.size && messages[i] is ToolResultMessage) {
+                        val tr = messages[i] as ToolResultMessage
+                        val trImages = tr.content.filterIsInstance<ImageContent>()
+                        val text = contentText(tr.content).ifEmpty {
+                            if (trImages.isNotEmpty()) "(see attached image)" else "(no output)"
+                        }
+                        builder.addMessage(
+                            ChatCompletionToolMessageParam.builder()
+                                .toolCallId(tr.toolCallId)
+                                .content(sanitizeSurrogates(text))
+                                .build(),
+                        )
+                        if (trImages.isNotEmpty()) {
+                            pendingImages += trImages
+                            imageToolNames += tr.toolName
+                        }
+                        i++
+                    }
+                    if (pendingImages.isNotEmpty()) {
+                        val label = if (imageToolNames.size == 1) {
+                            "Attached image(s) from tool result (${imageToolNames.first()}):"
+                        } else {
+                            "Attached image(s) from tool results (${imageToolNames.joinToString(", ")}):"
+                        }
                         val parts = mutableListOf<ChatCompletionContentPart>()
                         parts += ChatCompletionContentPart.ofText(
                             ChatCompletionContentPartText.builder()
-                                .text("Attached image(s) from tool result (${msg.toolName}):")
+                                .text(label)
                                 .build(),
                         )
-                        for (img in images) {
+                        for (img in pendingImages) {
                             parts += ChatCompletionContentPart.ofImageUrl(
                                 ChatCompletionContentPartImage.builder()
                                     .imageUrl(
@@ -997,12 +1024,32 @@ public class OpenAiSdkResponsesApi(
                     }
                 }
                 is ToolResultMessage -> {
-                    items += ResponseInputItem.ofFunctionCallOutput(
-                        ResponseInputItem.FunctionCallOutput.builder()
-                            .callId(msg.toolCallId)
-                            .output(sanitizeSurrogates(contentText(msg.content).ifEmpty { "(no output)" }))
-                            .build(),
+                    val images = msg.content.filterIsInstance<ImageContent>()
+                    val text = sanitizeSurrogates(
+                        contentText(msg.content).ifEmpty {
+                            if (images.isNotEmpty()) "(see attached image)" else "(no output)"
+                        },
                     )
+                    val outBuilder = ResponseInputItem.FunctionCallOutput.builder()
+                        .callId(msg.toolCallId)
+                    if (images.isEmpty()) {
+                        outBuilder.output(text)
+                    } else {
+                        val outputItems = mutableListOf<ResponseFunctionCallOutputItem>()
+                        outputItems += ResponseFunctionCallOutputItem.ofInputText(
+                            ResponseInputTextContent.builder().text(text).build(),
+                        )
+                        for (img in images) {
+                            outputItems += ResponseFunctionCallOutputItem.ofInputImage(
+                                ResponseInputImageContent.builder()
+                                    .detail(ResponseInputImageContent.Detail.AUTO)
+                                    .imageUrl("data:${img.mimeType};base64,${img.data}")
+                                    .build(),
+                            )
+                        }
+                        outBuilder.outputOfResponseFunctionCallOutputItemList(outputItems)
+                    }
+                    items += ResponseInputItem.ofFunctionCallOutput(outBuilder.build())
                 }
                 else -> Unit
             }

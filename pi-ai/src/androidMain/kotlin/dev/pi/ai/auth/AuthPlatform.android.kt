@@ -17,6 +17,7 @@ import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import kotlin.concurrent.Volatile
 import kotlin.concurrent.thread
 
 /**
@@ -60,8 +61,10 @@ public actual fun defaultDeviceId(agentDir: String?): String {
     return generated
 }
 
-public actual fun openBrowserUrl(url: String): Boolean =
-    runCatching { AndroidAuthHooks.browserUrlOpener?.invoke(url) == true }.getOrDefault(false)
+public actual fun openBrowserUrl(url: String): Boolean {
+    if (!isSafeBrowserUrl(url)) return false
+    return runCatching { AndroidAuthHooks.browserUrlOpener?.invoke(url.trim()) == true }.getOrDefault(false)
+}
 
 /**
  * API 24+ compatible file-backed [CredentialStore] using `java.io.File` (no Java 11 NIO dependency).
@@ -71,6 +74,21 @@ public class AndroidFileCredentialStore(
 ) : CredentialStore {
     private val fileMutex = Mutex()
     private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
+
+    private data class CachedAuthFile(
+        val mtimeMs: Long,
+        val size: Long,
+        val map: Map<String, JsonElement>,
+    )
+
+    @Volatile
+    private var cachedFile: CachedAuthFile? = null
+
+    override fun readSyncOrNull(providerId: String): Credential? {
+        val raw = readRawMap()
+        val elem = raw[providerId] ?: return null
+        return runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+    }
 
     override suspend fun read(providerId: String): Credential? = fileMutex.withLock {
         val raw = readRawMap()
@@ -118,13 +136,29 @@ public class AndroidFileCredentialStore(
     }
 
     private fun readRawMap(): Map<String, JsonElement> {
-        if (!authFile.isFile) return emptyMap()
+        if (!authFile.isFile) {
+            cachedFile = null
+            return emptyMap()
+        }
+        val mtime = authFile.lastModified()
+        val size = authFile.length()
+        val cached = cachedFile
+        if (cached != null && mtime > 0L && cached.mtimeMs == mtime && cached.size == size) {
+            return cached.map
+        }
         val text = runCatching { authFile.readText(StandardCharsets.UTF_8) }.getOrNull()
             ?.removePrefix("\uFEFF")
             ?.trim()
             .orEmpty()
-        if (text.isEmpty()) return emptyMap()
-        return runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: emptyMap()
+        if (text.isEmpty()) {
+            cachedFile = null
+            return emptyMap()
+        }
+        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return emptyMap()
+        if (mtime > 0L) {
+            cachedFile = CachedAuthFile(mtime, size, obj)
+        }
+        return obj
     }
 
     private fun writeRawMap(map: Map<String, JsonElement>) {
@@ -140,6 +174,9 @@ public class AndroidFileCredentialStore(
             authFile.writeText(json + "\n", StandardCharsets.UTF_8)
             tmp.delete()
         }
+        val mtime = authFile.lastModified()
+        val size = authFile.length()
+        cachedFile = if (mtime > 0L) CachedAuthFile(mtime, size, LinkedHashMap(map)) else null
     }
 }
 
@@ -150,6 +187,7 @@ public actual fun startOAuthCallbackServer(
     path: String,
     expectedState: String?,
 ): OAuthCallbackHandle {
+    requireLoopbackOAuthHost(host)
     val result = CompletableDeferred<Map<String, String>>()
     val bindAddr = InetAddress.getByName(host)
     val serverSocket = ServerSocket(port, 8, bindAddr)
@@ -194,7 +232,7 @@ public actual fun startOAuthCallbackServer(
                         result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
                         return@runCatching
                     }
-                    if (expectedState != null && query["state"] != expectedState) {
+                    if (expectedState != null && !constantTimeEquals(expectedState, query["state"])) {
                         writeHttpHtml(s, 400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "OAuth state mismatch."))
                         return@runCatching
                     }
@@ -237,6 +275,8 @@ private fun writeHttpHtml(socket: java.net.Socket, code: Int, reason: String, ht
         "Content-Type: text/html; charset=utf-8\r\n" +
         "Content-Length: ${body.size}\r\n" +
         "Cache-Control: no-store\r\n" +
+        "X-Content-Type-Options: nosniff\r\n" +
+        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n" +
         "Connection: close\r\n\r\n"
     val out = socket.getOutputStream()
     out.write(header.toByteArray(StandardCharsets.US_ASCII))

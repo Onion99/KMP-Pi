@@ -20,6 +20,13 @@ public class EnvApiKeyAuthHandler(
         return ApiKeyCredential(key = key)
     }
 
+    override fun hasAuthSync(credential: ApiKeyCredential?, envOverride: Map<String, String>?): Boolean {
+        if (!credential?.key.isNullOrBlank()) return true
+        return envVars.any { envVar ->
+            !envOverride?.get(envVar).isNullOrBlank() || !getEnv(envVar).isNullOrBlank()
+        }
+    }
+
     override suspend fun resolve(credential: ApiKeyCredential?, envOverride: Map<String, String>?): AuthResult? {
         val storedKey = credential?.key?.takeIf { it.isNotBlank() }
         if (storedKey != null) {
@@ -98,6 +105,21 @@ public class GoogleVertexAuthHandler(
             if (!credPath.isNullOrBlank()) put("GOOGLE_APPLICATION_CREDENTIALS", credPath)
         }
         return ApiKeyCredential(env = envMap)
+    }
+
+    override fun hasAuthSync(credential: ApiKeyCredential?, envOverride: Map<String, String>?): Boolean {
+        fun envVal(key: String): String? =
+            envOverride?.get(key)?.takeIf { it.isNotBlank() }
+                ?: credential?.env?.get(key)?.takeIf { it.isNotBlank() }
+                ?: getEnv(key)?.takeIf { it.isNotBlank() }
+
+        if (!credential?.key.isNullOrBlank() || envVal("GOOGLE_CLOUD_API_KEY") != null) {
+            return true
+        }
+        val adcPath = envVal("GOOGLE_APPLICATION_CREDENTIALS") ?: VERTEX_DEFAULT_ADC_PATH
+        val project = envVal("GOOGLE_CLOUD_PROJECT") ?: envVal("GCLOUD_PROJECT")
+        val location = envVal("GOOGLE_CLOUD_LOCATION")
+        return project != null && location != null && fileExists(adcPath)
     }
 
     override suspend fun resolve(credential: ApiKeyCredential?, envOverride: Map<String, String>?): AuthResult? {
@@ -290,6 +312,31 @@ public class AuthManager(
 
         // Ambient env / ADC fallback when nothing is stored for this provider
         return provider?.apiKey?.resolve(null, envOverride)
+    }
+
+    /**
+     * Synchronous check for whether [providerRef] has stored credentials (OAuth or API key)
+     * or ambient environment / ADC credentials available.
+     * Used by non-suspending callers such as [dev.pi.ai.model.ModelRegistry.getAvailable].
+     */
+    public fun isProviderConfiguredSync(
+        providerRef: String,
+        envOverride: Map<String, String>? = null,
+    ): Boolean {
+        val id = resolveProviderId(providerRef) ?: providerRef
+        val provider = providersById[id]
+        val stored = credentialStore.readSyncOrNull(id)
+        if (stored != null) {
+            return when (stored) {
+                is OAuthCredential -> stored.access.isNotBlank() || stored.refresh.isNotBlank()
+                is ApiKeyCredential -> {
+                    val mergedEnv = if (envOverride != null) (stored.env.orEmpty() + envOverride) else stored.env
+                    val cred = stored.copy(env = mergedEnv)
+                    provider?.apiKey?.hasAuthSync(cred, envOverride) ?: !cred.key.isNullOrBlank()
+                }
+            }
+        }
+        return provider?.apiKey?.hasAuthSync(null, envOverride) == true
     }
 
     public suspend fun checkAuth(providerRef: String, refresh: Boolean = false): AuthCheckResult {

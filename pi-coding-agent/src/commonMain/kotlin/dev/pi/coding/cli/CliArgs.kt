@@ -26,6 +26,7 @@ public data class CliArgs(
     val tools: List<String>? = null,
     val noTools: Boolean = false,
     val noMcp: Boolean = false,
+    val trustProject: Boolean? = null,
     val session: String? = null,
     val noSession: Boolean = false,
     val continueRecent: Boolean = false,
@@ -61,6 +62,7 @@ public fun parseCliArgs(args: List<String>): CliArgs {
     var tools: List<String>? = null
     var noTools = false
     var noMcp = false
+    var trustProject: Boolean? = null
     var session: String? = null
     var noSession = false
     var continueRecent = false
@@ -105,6 +107,8 @@ public fun parseCliArgs(args: List<String>): CliArgs {
             "--no-session" -> noSession = true
             "-nt", "--no-tools" -> noTools = true
             "--no-mcp" -> noMcp = true
+            "--trust-project" -> trustProject = true
+            "--no-trust-project" -> trustProject = false
             "-ns", "--no-skills" -> noSkills = true
             "-np", "--no-prompt-templates" -> noPromptTemplates = true
             "-nc", "--no-context-files" -> noContextFiles = true
@@ -180,6 +184,7 @@ public fun parseCliArgs(args: List<String>): CliArgs {
         tools = tools,
         noTools = noTools,
         noMcp = noMcp,
+        trustProject = trustProject,
         session = session,
         noSession = noSession,
         continueRecent = continueRecent,
@@ -195,6 +200,19 @@ public fun parseCliArgs(args: List<String>): CliArgs {
         fileArgs = fileArgs,
         errors = errors,
     )
+}
+
+public fun resolveEffectiveCliMode(
+    parsed: CliArgs,
+    isInteractiveTty: Boolean,
+): CliMode {
+    if (parsed.mode != null) return parsed.mode
+    val hasInlinePrompt = parsed.messages.isNotEmpty() || parsed.fileArgs.isNotEmpty()
+    return when {
+        parsed.print || hasInlinePrompt -> CliMode.TEXT
+        isInteractiveTty -> CliMode.TUI
+        else -> CliMode.TEXT
+    }
 }
 
 public fun formatCliHelp(): String = """
@@ -232,6 +250,8 @@ Options:
   -t, --tools <list>              Comma-separated built-in tools (read,bash,edit,write,grep,find,ls)
   -nt, --no-tools                 Disable all built-in tools
       --no-mcp                    Disable MCP server loading and tools
+      --trust-project             Trust project-local .pi/mcp.json for this run
+      --no-trust-project          Disallow project-local .pi/mcp.json for this run
       --session <path>            Open or create a specific JSONL session file
       --no-session                Run in-memory without writing session JSONL
   -c, --continue                  Continue most recent session in current directory

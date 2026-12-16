@@ -69,12 +69,59 @@ public fun generateHexState(byteLength: Int = 16): String {
     }
 }
 
-internal fun renderOAuthCallbackHtml(title: String, message: String): String = """
+internal fun escapeOAuthHtml(raw: String): String = buildString(raw.length) {
+    for (ch in raw) {
+        when (ch) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&#39;")
+            else -> append(ch)
+        }
+    }
+}
+
+internal fun requireLoopbackOAuthHost(host: String) {
+    val normalizedHost = host.trim().lowercase()
+    require(
+        normalizedHost == "127.0.0.1" ||
+            normalizedHost == "localhost" ||
+            normalizedHost == "::1" ||
+            normalizedHost == "[::1]",
+    ) {
+        "OAuth callback server must bind only to a loopback address (got: $host)"
+    }
+}
+
+internal fun constantTimeEquals(expected: String, actual: String?): Boolean {
+    if (actual == null) return false
+    val a = expected.encodeToByteArray()
+    val b = actual.encodeToByteArray()
+    val maxLen = maxOf(a.size, b.size)
+    var diff = a.size xor b.size
+    for (i in 0 until maxLen) {
+        val ba = if (i < a.size) a[i].toInt() else 0
+        val bb = if (i < b.size) b[i].toInt() else 0
+        diff = diff or (ba xor bb)
+    }
+    return diff == 0
+}
+
+internal fun isSafeBrowserUrl(url: String): Boolean {
+    val trimmed = url.trim().lowercase()
+    return trimmed.startsWith("https://") || trimmed.startsWith("http://")
+}
+
+internal fun renderOAuthCallbackHtml(title: String, message: String): String {
+    val safeTitle = escapeOAuthHtml(title)
+    val safeMessage = escapeOAuthHtml(message)
+    return """
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>$title</title>
+  <title>$safeTitle</title>
   <style>
     body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
            background:#09090b; color:#fafafa; font-family:system-ui,sans-serif; text-align:center; padding:24px; }
@@ -82,9 +129,10 @@ internal fun renderOAuthCallbackHtml(title: String, message: String): String = "
     p { color:#a1a1aa; line-height:1.6; }
   </style>
 </head>
-<body><main><h1>$title</h1><p>$message</p></main></body>
+<body><main><h1>$safeTitle</h1><p>$safeMessage</p></main></body>
 </html>
 """.trimIndent()
+}
 
 internal fun parseOAuthQueryParams(rawQuery: String?): Map<String, String> {
     if (rawQuery.isNullOrEmpty()) return emptyMap()

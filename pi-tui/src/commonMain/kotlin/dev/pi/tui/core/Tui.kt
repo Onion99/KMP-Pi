@@ -104,6 +104,12 @@ public class TUI(
 
     public var onDebug: (() -> Unit)? = null
 
+    /**
+     * Runs [block] while holding the TUI's reentrant render/input lock so background
+     * component tree mutations cannot race with differential rendering.
+     */
+    public fun <T> withRenderLock(block: () -> T): T = renderLock.withLock(block)
+
     public fun setLayoutRoot(root: Component?) {
         renderLock.withLock {
             layoutRoot = root

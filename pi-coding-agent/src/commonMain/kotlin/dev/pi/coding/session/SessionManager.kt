@@ -362,15 +362,16 @@ public class SessionManager private constructor(
     }
 
     private fun loadFromFile(path: String) {
-        val lines = fs.readText(path).lineSequence().filter { it.isNotBlank() }
         entries.clear()
         byId.clear()
         labelsById.clear()
         leafId = null
         header = null
 
-        for (line in lines) {
-            val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull() ?: continue
+        fs.forEachLine(path) { line ->
+            if (line.isBlank()) return@forEachLine true
+            val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                ?: return@forEachLine true
             when (parsed) {
                 is SessionHeader -> header = parsed
                 is SessionEntry -> {
@@ -383,6 +384,7 @@ public class SessionManager private constructor(
                     leafId = parsed.id
                 }
             }
+            true
         }
         if (header == null) {
             header = SessionHeader(
@@ -451,7 +453,7 @@ public class SessionManager private constructor(
                     .sortedByDescending { runCatching { fs.lastModifiedMs(it.path) }.getOrDefault(0L) }
                 for (cand in candidates) {
                     val firstLine = runCatching {
-                        fs.readText(cand.path).lineSequence().firstOrNull { it.isNotBlank() }
+                        fs.readFirstLine(cand.path, skipBlank = true)
                     }.getOrNull() ?: continue
                     val isHeader = runCatching {
                         PiAiJson.decodeFromString(FileEntry.serializer(), firstLine) is SessionHeader
@@ -473,40 +475,48 @@ public class SessionManager private constructor(
         }
 
         private fun readSessionInfo(path: String, fs: FileSystem): SessionInfo? {
-            val content = runCatching { fs.readText(path) }.getOrNull() ?: return null
             var header: SessionHeader? = null
             var name: String? = null
             var msgCount = 0
             var firstMsg = ""
-            for (line in content.lineSequence()) {
-                if (line.isBlank()) continue
-                val typeTag = extractJsonStringField(line, "type")
-                when (typeTag) {
-                    "session" -> {
-                        val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
-                        if (parsed is SessionHeader) header = parsed
-                    }
-                    "session_info" -> {
-                        val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
-                        if (parsed is SessionInfoEntry) name = parsed.name
-                    }
-                    "message" -> {
-                        msgCount++
-                        if (firstMsg.isEmpty() && extractJsonStringField(line, "role") == "user") {
-                            val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
-                            if (parsed is SessionMessageEntry && parsed.message.role == "user") {
-                                firstMsg = parsed.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
-                            }
-                        }
-                    }
-                    null -> {
-                        if (header == null) {
+            var sawNonBlank = false
+            val ok = runCatching {
+                fs.forEachLine(path) { line ->
+                    if (line.isBlank()) return@forEachLine true
+                    val isFirstLine = !sawNonBlank
+                    sawNonBlank = true
+                    val typeTag = extractJsonStringField(line, "type")
+                    when (typeTag) {
+                        "session" -> {
                             val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
                             if (parsed is SessionHeader) header = parsed
                         }
+                        "session_info" -> {
+                            val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                            if (parsed is SessionInfoEntry) name = parsed.name
+                        }
+                        "message" -> {
+                            msgCount++
+                            if (firstMsg.isEmpty() && extractJsonStringField(line, "role") == "user") {
+                                val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                                if (parsed is SessionMessageEntry && parsed.message.role == "user") {
+                                    firstMsg = parsed.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
+                                }
+                            }
+                        }
+                        null -> {
+                            if (header == null) {
+                                val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                                if (parsed is SessionHeader) header = parsed
+                            }
+                        }
                     }
+                    // Valid Pi session JSONL always begins with SessionHeader; bail immediately on non-session files.
+                    if (isFirstLine && header == null) return@forEachLine false
+                    true
                 }
-            }
+            }.isSuccess
+            if (!ok) return null
             val hdr = header ?: return null
             val mod = fs.lastModifiedMs(path)
             return SessionInfo(

@@ -242,6 +242,7 @@ public class AgentSession(
     public val mcpManager: McpManager? = null,
     private val baseTools: List<AgentTool> = agent.tools,
     private val defaultSystemMessage: SystemMessage? = agent.messages.firstOrNull()?.asSystemOrNull(),
+    public val projectTrustBlockedMcp: Boolean = false,
     private val onDispose: () -> Unit = {},
 ) {
     private val listeners = LinkedHashSet<suspend (AgentSessionEvent) -> Unit>()

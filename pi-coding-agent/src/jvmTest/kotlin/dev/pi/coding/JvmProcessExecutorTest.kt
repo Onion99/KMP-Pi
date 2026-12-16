@@ -1,13 +1,23 @@
 package dev.pi.coding
 
+import dev.pi.ai.model.TextContent
 import dev.pi.coding.platform.currentWorkingDir
+import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
 import dev.pi.coding.platform.isWindowsPlatform
+import dev.pi.coding.tools.FindTool
+import dev.pi.coding.tools.GrepTool
+import dev.pi.coding.tools.ReadTool
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.nio.file.Files
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.TimeSource
@@ -48,5 +58,75 @@ class JvmProcessExecutorTest {
         }
         val elapsedMs = start.elapsedNow().inWholeMilliseconds
         assertTrue(elapsedMs < 10_000L, "Expected prompt cancellation (<10s), got ${elapsedMs}ms")
+    }
+
+    @Test
+    fun jvmProcessExecutorSpillsLargeOutputToDiskWithBoundedTailMemory() = runBlocking {
+        val fs = defaultFileSystem()
+        val cmd = if (isWindowsPlatform()) {
+            "for (\$i=1; \$i -le 3000; \$i++) { [Console]::WriteLine('line-' + \$i + '-0123456789abcdefghijklmnopqrstuvwxyz0123456789') }"
+        } else {
+            "i=1; while [ \$i -le 3000 ]; do echo \"line-\$i-0123456789abcdefghijklmnopqrstuvwxyz0123456789\"; i=\$((i+1)); done"
+        }
+        val res = defaultProcessExecutor().executeWithSpill(
+            command = cmd,
+            cwd = currentWorkingDir(),
+            timeoutMs = 15_000L,
+            maxTailBytes = 16 * 1024,
+            createSpillFile = { fs.createTempFile("pi-spill-test-", ".log") },
+        )
+        assertEquals(0, res.exitCode)
+        assertTrue(res.truncated, "Expected >16KB output to spill to disk")
+        val spillPath = assertNotNull(res.fullOutputPath)
+        try {
+            assertTrue(res.totalBytes > 100_000L, "Expected >100KB total bytes, got ${res.totalBytes}")
+            assertTrue(res.output.length < 40_000, "In-memory tail should remain bounded (got ${res.output.length} chars)")
+            assertTrue("line-3000-" in res.output, "Tail buffer must retain final lines")
+            val firstLineOnDisk = fs.readFirstLine(spillPath)
+            assertTrue(firstLineOnDisk?.startsWith("line-1-") == true, "Spill file must begin with line-1, got: $firstLineOnDisk")
+            assertTrue(fs.fileSize(spillPath) == res.totalBytes)
+        } finally {
+            runCatching { Files.deleteIfExists(java.nio.file.Paths.get(spillPath)) }
+        }
+    }
+
+    @Test
+    fun realDiskReadGrepAndFindStreamAndSearchCleanly() = runBlocking {
+        val tmpDir = Files.createTempDirectory("pi-p1-disk-test")
+        try {
+            val fs = defaultFileSystem()
+            val bigFile = tmpDir.resolve("large.log")
+            // Write ~8MB file (~100,000 lines)
+            Files.newBufferedWriter(bigFile).use { w ->
+                for (i in 1..100_000) {
+                    w.write("entry-")
+                    w.write(i.toString())
+                    w.write("-0123456789abcdefghijklmnopqrstuvwxyz01234567890123456789\n")
+                }
+            }
+            val needleFile = tmpDir.resolve("hello.kt")
+            Files.writeString(needleFile, "package demo\nfun greet() = \"p1-fast-search-marker\"\n")
+
+            // Streaming ReadTool head read on 8MB file
+            val read = ReadTool(tmpDir.toString(), fs)
+            val readRes = read.execute("r1", buildJsonObject { put("path", "large.log"); put("offset", 1); put("limit", 20) })
+            val readTxt = (readRes.content.first() as TextContent).text
+            assertTrue("entry-1-" in readTxt)
+            assertTrue("entry-20-" in readTxt)
+            assertTrue("Use offset=21 to continue." in readTxt)
+
+            // GrepTool & FindTool on real OS disk (uses rg/fd if present, else parallel KMP fallback)
+            val grep = GrepTool(tmpDir.toString(), fs)
+            val grepRes = grep.execute("g1", buildJsonObject { put("pattern", "p1-fast-search-marker"); put("literal", true) })
+            val grepTxt = (grepRes.content.first() as TextContent).text
+            assertTrue("hello.kt:2:" in grepTxt, "Unexpected grep output:\n$grepTxt")
+
+            val find = FindTool(tmpDir.toString(), fs)
+            val findRes = find.execute("f1", buildJsonObject { put("pattern", "*.kt") })
+            val findTxt = (findRes.content.first() as TextContent).text
+            assertTrue("hello.kt" in findTxt, "Unexpected find output:\n$findTxt")
+        } finally {
+            tmpDir.toFile().deleteRecursively()
+        }
     }
 }

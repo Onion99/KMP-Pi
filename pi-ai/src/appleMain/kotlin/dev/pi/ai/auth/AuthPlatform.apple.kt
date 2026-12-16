@@ -8,6 +8,7 @@ import kotlinx.cinterop.convert
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import platform.posix.arc4random_buf
+import platform.posix.chmod
 import platform.posix.getenv
 import platform.posix.mkdir
 
@@ -35,3 +36,7 @@ internal actual val nativePathSeparator: Char = '/'
 
 internal actual fun nativeOpenBrowserUrl(url: String): Boolean =
     runCatching { AppleAuthHooks.browserUrlOpener?.invoke(url) == true }.getOrDefault(false)
+
+internal actual fun nativeRestrictFilePermissions(path: String) {
+    chmod(path, 0x180.convert())
+}

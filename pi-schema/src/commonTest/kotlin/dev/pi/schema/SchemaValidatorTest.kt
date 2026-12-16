@@ -17,6 +17,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class SchemaValidatorTest {
@@ -195,5 +196,54 @@ class SchemaValidatorTest {
 
         val dupObjectDifferentKeyOrder = json.parseToJsonElement("""[{"a": 1, "b": 2}, {"b": 2, "a": 1.0}]""")
         assertFalse(validator.check(dupObjectDifferentKeyOrder))
+    }
+
+    @Test
+    fun compiledIrFastPathReturnsIdenticalReferenceForValidInputAndHandlesCoercionEdgeCases() {
+        val schema = schemaObject {
+            required("path", schemaString(minLength = 1))
+            optional("offset", schemaInteger(minimum = 1))
+            optional("mode", schemaEnum(listOf("fast", "safe", "strict", "auto", "debug")))
+            optional("nested", schemaObject {
+                required("count", schemaInteger(minimum = 0))
+            })
+        }
+        val validator = compileSchema(schema, CompileOptions(coerce = true))
+
+        // Already-valid input hits zero-allocation fast path and returns exact same JsonElement instance
+        val valid = json.parseToJsonElement("""{"path": "App.kt", "offset": 5, "mode": "fast", "nested": {"count": 3}}""")
+        val ok = assertIs<ParseResult.Ok<JsonElement>>(validator.parse(valid))
+        assertSame(valid, ok.value)
+
+        // Integer encoded as floating-point literal (5.0) falls through to coercion and normalizes to integer 5
+        val floatInt = json.parseToJsonElement("""{"path": "App.kt", "offset": 5.0}""")
+        val okFloat = assertIs<ParseResult.Ok<JsonElement>>(validator.parse(floatInt))
+        assertEquals("5", okFloat.value.jsonObject["offset"]?.jsonPrimitive?.content)
+
+        // Mutually recursive $defs cycle compiles and validates without stack overflow
+        val mutualSchema = json.parseToJsonElement(
+            """
+            {
+              "${'$'}defs": {
+                "node": {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "integer" },
+                    "next": { "${'$'}ref": "#/${'$'}defs/node" }
+                  },
+                  "required": ["id"]
+                }
+              },
+              "${'$'}ref": "#/${'$'}defs/node"
+            }
+            """.trimIndent(),
+        )
+        val mutualValidator = compileSchema(mutualSchema, CompileOptions(coerce = true))
+        val validChain = json.parseToJsonElement("""{"id": 1, "next": {"id": 2}}""")
+        val okChain = assertIs<ParseResult.Ok<JsonElement>>(mutualValidator.parse(validChain))
+        assertSame(validChain, okChain.value)
+        val coercedChain = json.parseToJsonElement("""{"id": "1", "next": {"id": "2"}}""")
+        val okCoerced = assertIs<ParseResult.Ok<JsonElement>>(mutualValidator.parse(coercedChain))
+        assertEquals(2, okCoerced.value.jsonObject["next"]?.jsonObject?.get("id")?.jsonPrimitive?.int)
     }
 }

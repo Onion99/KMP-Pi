@@ -14,12 +14,17 @@ import dev.pi.ai.auth.OAuthCredential
 import dev.pi.ai.auth.OpenAiChatGptOAuthHandler
 import dev.pi.ai.auth.OpenAiCodexOAuthHandler
 import dev.pi.ai.auth.ProviderAuthDefinition
+import dev.pi.ai.auth.constantTimeEquals
 import dev.pi.ai.auth.extractChatGptAccountIdFromJwt
 import dev.pi.ai.auth.generatePkce
+import dev.pi.ai.auth.isSafeBrowserUrl
+import dev.pi.ai.auth.renderOAuthCallbackHtml
+import dev.pi.ai.auth.requireLoopbackOAuthHost
 import dev.pi.ai.model.Context
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.SimpleStreamOptions
 import dev.pi.ai.model.StopReason
@@ -41,6 +46,7 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
@@ -383,5 +389,93 @@ class AuthManagerTest {
         assertEquals("Codex ready", msg.textContent())
         assertEquals("resp_codex_1", msg.responseId)
         client.close()
+    }
+
+    @Test
+    fun modelRegistryRecognizesStoredOAuthAndVertexAdcViaAuthManager() = runTest {
+        val store = InMemoryCredentialStore()
+        val auth = AuthManager(
+            credentialStore = store,
+            providers = AuthManager.defaultProviderAuthDefinitions().map { def ->
+                if (def.id == KnownProvider.GOOGLE_VERTEX) {
+                    def.copy(apiKey = GoogleVertexAuthHandler(fileExists = { it == "/tmp/adc.json" }))
+                } else def
+            },
+        )
+        val codexModel = Model(
+            id = "gpt-5.3-codex",
+            name = "GPT-5.3 Codex",
+            api = KnownApi.OPENAI_CODEX_RESPONSES,
+            provider = KnownProvider.OPENAI_CODEX,
+            baseUrl = "https://chatgpt.com/backend-api",
+        )
+        val vertexModel = Model(
+            id = "gemini-2.5-pro",
+            name = "Gemini 2.5 Pro (Vertex)",
+            api = KnownApi.GOOGLE_VERTEX,
+            provider = KnownProvider.GOOGLE_VERTEX,
+            baseUrl = "",
+        )
+        val registry = ModelRegistry(
+            initialModels = listOf(codexModel, vertexModel),
+            authAvailabilityChecker = auth::isProviderConfiguredSync,
+        )
+
+        assertFalse(registry.isProviderAvailable(KnownProvider.OPENAI_CODEX))
+        assertFalse(registry.isProviderAvailable(KnownProvider.GOOGLE_VERTEX))
+        assertTrue(registry.getAvailable().isEmpty())
+
+        store.modify(KnownProvider.OPENAI_CODEX) {
+            OAuthCredential(
+                access = "codex-access",
+                refresh = "codex-refresh",
+                expires = currentTimeMillis() + 3_600_000L,
+            )
+        }
+        assertTrue(registry.isProviderAvailable(KnownProvider.OPENAI_CODEX))
+        assertEquals(listOf(codexModel), registry.getAvailable())
+
+        store.modify(KnownProvider.GOOGLE_VERTEX) {
+            ApiKeyCredential(
+                key = null,
+                env = mapOf(
+                    "GOOGLE_CLOUD_PROJECT" to "demo-proj",
+                    "GOOGLE_CLOUD_LOCATION" to "us-central1",
+                    "GOOGLE_APPLICATION_CREDENTIALS" to "/tmp/adc.json",
+                ),
+            )
+        }
+        assertTrue(registry.isProviderAvailable(KnownProvider.GOOGLE_VERTEX))
+        assertEquals(listOf(codexModel, vertexModel), registry.getAvailable())
+
+        assertTrue(auth.logout(KnownProvider.OPENAI_CODEX))
+        assertFalse(registry.isProviderAvailable(KnownProvider.OPENAI_CODEX))
+        assertEquals(listOf(vertexModel), registry.getAvailable())
+    }
+
+    @Test
+    fun oauthSecurityHelpersEscapeHtmlValidateLoopbackAndCompareConstantTime() {
+        val html = renderOAuthCallbackHtml("Err <1>", "<img src=x onerror=\"alert('pwn')\" & />")
+        assertFalse("<img" in html)
+        assertFalse("<1>" in html)
+        assertTrue("&lt;img src=x onerror=&quot;alert(&#39;pwn&#39;)&quot; &amp; /&gt;" in html)
+
+        requireLoopbackOAuthHost("127.0.0.1")
+        requireLoopbackOAuthHost("localhost")
+        requireLoopbackOAuthHost("::1")
+        requireLoopbackOAuthHost("[::1]")
+        assertFailsWith<IllegalArgumentException> { requireLoopbackOAuthHost("0.0.0.0") }
+        assertFailsWith<IllegalArgumentException> { requireLoopbackOAuthHost("192.168.1.5") }
+        assertFailsWith<IllegalArgumentException> { requireLoopbackOAuthHost("example.com") }
+
+        assertTrue(constantTimeEquals("secret_state_123", "secret_state_123"))
+        assertFalse(constantTimeEquals("secret_state_123", "secret_state_124"))
+        assertFalse(constantTimeEquals("secret_state_123", "secret_state_12"))
+        assertFalse(constantTimeEquals("secret_state_123", null))
+
+        assertTrue(isSafeBrowserUrl("https://auth.openai.com/authorize"))
+        assertTrue(isSafeBrowserUrl("http://127.0.0.1:1455/callback"))
+        assertFalse(isSafeBrowserUrl("javascript:alert(1)"))
+        assertFalse(isSafeBrowserUrl("file:///etc/passwd"))
     }
 }

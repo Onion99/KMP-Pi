@@ -1,6 +1,7 @@
 package dev.pi.ai.model
 
 import dev.pi.ai.util.getEnv
+import kotlin.concurrent.Volatile
 
 /**
  * Calculates catalog cost breakdown from token usage and model per-1M token rates.
@@ -389,8 +390,11 @@ public object BuiltInModels {
 public class ModelRegistry(
     initialModels: List<Model> = BuiltInModels.all,
     private val apiKeyOverrides: MutableMap<String, String> = mutableMapOf(),
+    authAvailabilityChecker: ((String) -> Boolean)? = null,
 ) {
     private val models = LinkedHashMap<Pair<String, String>, Model>()
+    @Volatile
+    private var authAvailabilityChecker: ((String) -> Boolean)? = authAvailabilityChecker
 
     init {
         initialModels.forEach(::register)
@@ -462,12 +466,31 @@ public class ModelRegistry(
     public fun resolveApiKey(provider: String): String? =
         apiKeyOverrides[provider.lowercase()] ?: getEnvApiKey(provider)
 
-    public fun getAvailable(): List<Model> =
-        models.values.filter { model ->
-            model.provider == KnownProvider.OLLAMA ||
-                model.provider == KnownProvider.FAUX ||
-                resolveApiKey(model.provider) != null
+    /**
+     * Installs a synchronous auth availability predicate (e.g. `authManager::isProviderConfiguredSync`)
+     * so [getAvailable] recognizes OAuth-stored credentials and Vertex ADC in addition to API keys.
+     */
+    public fun setAuthAvailabilityChecker(checker: ((String) -> Boolean)?) {
+        authAvailabilityChecker = checker
+    }
+
+    public fun hasAuthAvailabilityChecker(): Boolean = authAvailabilityChecker != null
+
+    public fun isProviderAvailable(provider: String): Boolean {
+        val norm = provider.lowercase()
+        if (norm == KnownProvider.OLLAMA || norm == KnownProvider.FAUX) return true
+        if (resolveApiKey(provider) != null) return true
+        return authAvailabilityChecker?.invoke(provider) == true
+    }
+
+    public fun getAvailable(): List<Model> {
+        val providerCache = HashMap<String, Boolean>()
+        return models.values.filter { model ->
+            providerCache.getOrPut(model.provider.lowercase()) {
+                isProviderAvailable(model.provider)
+            }
         }
+    }
 
     private fun defaultApiForProvider(provider: String): String = when (provider.lowercase()) {
         KnownProvider.OPENAI -> KnownApi.OPENAI_RESPONSES

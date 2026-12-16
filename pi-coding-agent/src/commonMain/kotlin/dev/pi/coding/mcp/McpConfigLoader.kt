@@ -291,6 +291,6 @@ public class FileMcpOAuthStateStore(
     }
 
     private fun writeAll(map: Map<String, McpOAuthState>) {
-        fs.writeText(authFilePath, PiAiJson.encodeToString(mapSerializer, map) + "\n")
+        fs.writePrivateText(authFilePath, PiAiJson.encodeToString(mapSerializer, map) + "\n")
     }
 }

@@ -51,6 +51,10 @@ internal actual fun nativeUserHomeDir(): String =
 
 internal actual fun nativeIsWindows(): Boolean = true
 
+internal actual fun nativeRestrictPrivateFile(path: String) {
+    // Windows ACLs govern user profile directories; POSIX mode bits do not apply.
+}
+
 internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : ProcessExecutor {
     override suspend fun execute(
         command: String,

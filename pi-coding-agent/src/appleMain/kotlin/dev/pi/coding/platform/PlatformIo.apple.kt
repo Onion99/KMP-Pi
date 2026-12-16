@@ -4,12 +4,14 @@ package dev.pi.coding.platform
 
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
 import platform.posix.S_IFDIR
 import platform.posix.S_IFMT
 import platform.posix.S_IFREG
+import platform.posix.chmod
 import platform.posix.getenv
 import platform.posix.mkdir
 import platform.posix.stat
@@ -39,3 +41,7 @@ internal actual fun nativeUserHomeDir(): String =
     getenv("HOME")?.toKString()?.takeIf { it.isNotBlank() } ?: "."
 
 internal actual fun nativeIsWindows(): Boolean = false
+
+internal actual fun nativeRestrictPrivateFile(path: String) {
+    chmod(path, 0x180.convert())
+}

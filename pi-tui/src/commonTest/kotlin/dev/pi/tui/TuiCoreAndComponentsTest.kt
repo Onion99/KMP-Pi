@@ -14,6 +14,7 @@ import dev.pi.tui.components.SettingsList
 import dev.pi.tui.components.Text
 import dev.pi.tui.components.VStack
 import dev.pi.tui.core.Component
+import dev.pi.tui.core.Container
 import dev.pi.tui.core.OverlayAnchor
 import dev.pi.tui.core.OverlayOptions
 import dev.pi.tui.core.TUI
@@ -53,6 +54,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -412,5 +414,58 @@ class TuiCoreAndComponentsTest {
         gate.complete(Unit)
         advanceUntilIdle()
         assertFalse(editor.isAutocompleteOpen(), "Stale async autocomplete result must not reopen closed dropdown")
+    }
+
+    @Test
+    fun markdownStreamingFencedCodeBlockMatchesFreshRenderAndEditorCachesFrames() {
+        // 1. Stream a long markdown doc with prose + 150-line fenced code block + trailing prose incrementally
+        val md = Markdown(paddingX = 1)
+        val sb = StringBuilder()
+        sb.append("# Summary\n\nHere is a long implementation:\n\n```kotlin\n")
+        md.setText(sb.toString())
+        md.render(72)
+
+        for (i in 1..150) {
+            sb.append("val item$i = ")
+            md.setText(sb.toString())
+            md.render(72)
+            sb.append("\"value-$i\"\n")
+            md.setText(sb.toString())
+            md.render(72)
+        }
+        sb.append("```\n\nDone streaming **all** lines.")
+        md.setText(sb.toString())
+        val streamedResult = md.render(72)
+
+        val freshResult = Markdown(text = sb.toString(), paddingX = 1).render(72)
+        assertEquals(freshResult, streamedResult, "Incremental streaming Markdown must match fresh render exactly")
+
+        // 2. Editor render(width) returns cached reference when idle and invalidates on state change
+        val editor = Editor().apply { focused = true }
+        val r1 = editor.render(80)
+        val r2 = editor.render(80)
+        assertSame(r1, r2, "Idle Editor.render must reuse cached line list reference")
+        editor.handleInput("a")
+        val r3 = editor.render(80)
+        assertNotSame(r1, r3)
+        editor.setEmbeddedStatus("Working...")
+        val r4 = editor.render(80)
+        assertNotSame(r3, r4)
+        editor.focused = false
+        val r5 = editor.render(80)
+        assertNotSame(r4, r5)
+
+        // 3. ScrollView over large Container renders exact visible viewport slice
+        val bigContainer = Container()
+        repeat(500) { idx ->
+            bigContainer.addChild(Text("row-$idx"))
+        }
+        val scroll = ScrollView(bigContainer, follow = ScrollFollow.END)
+        val layout = VStack().apply { add(scroll, basis = 0, grow = 1.0) }
+        val bottomFrame = renderLayoutFrame(layout, width = 40, height = 10)
+        assertEquals("row-499", stripAnsi(bottomFrame.lines.last()).trim())
+        scroll.scrollToStart()
+        val topFrame = renderLayoutFrame(layout, width = 40, height = 10)
+        assertEquals("row-0", stripAnsi(topFrame.lines.first()).trim())
     }
 }

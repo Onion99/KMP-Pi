@@ -80,10 +80,11 @@ public actual fun defaultDeviceId(agentDir: String?): String {
 }
 
 public actual fun openBrowserUrl(url: String): Boolean {
+    if (!isSafeBrowserUrl(url)) return false
     val win: dynamic = js("(typeof window !== 'undefined' && typeof window.open === 'function') ? window : null")
     if (win != null) {
         return runCatching {
-            win.open(url, "_blank", "noopener,noreferrer")
+            win.open(url.trim(), "_blank", "noopener,noreferrer")
             true
         }.getOrDefault(false)
     }
@@ -102,6 +103,7 @@ public actual fun startOAuthCallbackServer(
             "Local OAuth callback server is not available in browser JS; complete redirect manually.",
         )
     }
+    requireLoopbackOAuthHost(host)
     val http = nodeRequire("http")
         ?: throw UnsupportedOperationException("Node http module unavailable")
     val result = CompletableDeferred<Map<String, String>>()
@@ -117,7 +119,7 @@ public actual fun startOAuthCallbackServer(
             fun sendHtml(status: Int, html: String) {
                 res.writeHead(
                     status,
-                    js("{ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Connection': 'close' }"),
+                    js("{ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': \"default-src 'none'; style-src 'unsafe-inline'\", 'Connection': 'close' }"),
                 )
                 res.end(html)
             }
@@ -138,7 +140,7 @@ public actual fun startOAuthCallbackServer(
                 result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
                 return@runCatching
             }
-            if (expectedState != null && query["state"] != expectedState) {
+            if (expectedState != null && !constantTimeEquals(expectedState, query["state"])) {
                 sendHtml(400, renderOAuthCallbackHtml("Authentication failed", "OAuth state mismatch."))
                 return@runCatching
             }
@@ -179,6 +181,12 @@ public class NodeFileCredentialStore(
 ) : CredentialStore {
     private val fileMutex = Mutex()
     private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
+
+    override fun readSyncOrNull(providerId: String): Credential? {
+        val raw = readRawMap()
+        val elem = raw[providerId] ?: return null
+        return runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+    }
 
     override suspend fun read(providerId: String): Credential? = fileMutex.withLock {
         val raw = readRawMap()

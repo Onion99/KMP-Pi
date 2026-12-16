@@ -22,6 +22,7 @@ import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
 import dev.pi.coding.resources.BuildSystemPromptOptions
+import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.coding.resources.ResourceLoader
 import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.resources.buildInitialSystemMessage
@@ -56,6 +57,7 @@ public data class CreateAgentSessionOptions(
     val includeSkills: Boolean = true,
     val includePromptTemplates: Boolean = true,
     val enableMcp: Boolean = true,
+    val trustProjectConfig: Boolean? = null,
     val mcpManager: McpManager? = null,
     val mcpServers: Map<String, McpServerConfig> = emptyMap(),
     val mcpTransportFactory: ((name: String, config: McpServerConfig, authProvider: McpAuthProvider?) -> McpTransport)? = null,
@@ -73,6 +75,9 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     val settingsManager = options.settingsManager ?: SettingsManager.load(cwd = cwd, agentDir = options.agentDir, fs = fs)
     val modelRegistry = options.modelRegistry ?: ModelRegistry()
     val authManager = options.authManager ?: AuthManager(credentialStore = defaultCredentialStore(options.agentDir))
+    if (!modelRegistry.hasAuthAvailabilityChecker()) {
+        modelRegistry.setAuthAvailabilityChecker(authManager::isProviderConfiguredSync)
+    }
     val ownedApiRegistry = if (options.apiRegistry == null && options.streamFn == null) ApiRegistry() else null
     val apiRegistry = options.apiRegistry ?: ownedApiRegistry
 
@@ -143,11 +148,23 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     val builtInTools = selectedToolNames.mapNotNull { allBuiltIns[it] }
     val allTools = builtInTools + options.customTools
 
+    val projectTrusted = options.trustProjectConfig
+        ?: ProjectTrustStore(agentDir = options.agentDir, fs = fs).isTrusted(cwd)
+    val projectTrustBlockedMcp = options.enableMcp &&
+        options.mcpManager == null &&
+        !projectTrusted &&
+        ProjectTrustStore.hasProjectMcpConfig(cwd, fs)
+
     val resolvedMcpManager: McpManager? = when {
         !options.enableMcp -> null
         options.mcpManager != null -> options.mcpManager
         else -> {
-            val loadedMcp = McpConfigLoader.load(cwd = cwd, agentDir = options.agentDir, fs = fs)
+            val loadedMcp = McpConfigLoader.load(
+                cwd = cwd,
+                agentDir = options.agentDir,
+                fs = fs,
+                includeProjectConfig = projectTrusted,
+            )
             val mergedServers = LinkedHashMap<String, McpServerConfig>().apply {
                 putAll(loadedMcp.servers)
                 putAll(options.mcpServers)
@@ -226,6 +243,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         mcpManager = resolvedMcpManager,
         baseTools = allTools,
         defaultSystemMessage = leadingSystem,
+        projectTrustBlockedMcp = projectTrustBlockedMcp,
         onDispose = { ownedApiRegistry?.close() },
     )
 }

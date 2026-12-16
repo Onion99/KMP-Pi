@@ -6,6 +6,7 @@ import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
@@ -14,6 +15,7 @@ import kotlinx.coroutines.withContext
 import platform.posix.S_IFDIR
 import platform.posix.S_IFMT
 import platform.posix.S_IFREG
+import platform.posix.chmod
 import platform.posix.fgets
 import platform.posix.getenv
 import platform.posix.mkdir
@@ -46,6 +48,10 @@ internal actual fun nativeUserHomeDir(): String =
     getenv("HOME")?.toKString()?.takeIf { it.isNotBlank() } ?: "."
 
 internal actual fun nativeIsWindows(): Boolean = false
+
+internal actual fun nativeRestrictPrivateFile(path: String) {
+    chmod(path, 0x180.convert())
+}
 
 internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : ProcessExecutor {
     override suspend fun execute(

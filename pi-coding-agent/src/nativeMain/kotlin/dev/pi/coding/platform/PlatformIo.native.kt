@@ -20,6 +20,8 @@ import platform.posix.fwrite
 import platform.posix.getcwd
 import platform.posix.opendir
 import platform.posix.readdir
+import platform.posix.remove
+import platform.posix.rename
 
 internal data class NativePathInfo(
     val exists: Boolean,
@@ -34,6 +36,7 @@ internal expect fun nativeMakeDir(path: String): Boolean
 internal expect fun nativeTempDir(): String
 internal expect fun nativeUserHomeDir(): String
 internal expect fun nativeIsWindows(): Boolean
+internal expect fun nativeRestrictPrivateFile(path: String)
 internal expect fun createNativeProcessExecutor(): ProcessExecutor
 
 private class PosixFileSystem : FileSystem {
@@ -47,28 +50,110 @@ private class PosixFileSystem : FileSystem {
 
     override fun readText(path: String): String = readBytes(path).decodeToString()
 
-    override fun readBytes(path: String): ByteArray {
+    override fun forEachLine(path: String, action: (String) -> Boolean) {
         val p = expandHome(path)
         val fp = fopen(p, "rb") ?: throw IllegalStateException("File not found: $path")
-        return try {
-            val chunks = mutableListOf<ByteArray>()
-            var total = 0
-            val buf = ByteArray(4096)
-            buf.usePinned { pinned ->
-                while (true) {
-                    val n = fread(pinned.addressOf(0), 1u, buf.size.convert(), fp).toInt()
+        try {
+            val chunk = ByteArray(16384)
+            var lineBuf = ByteArray(1024)
+            var lineLen = 0
+            var stop = false
+
+            fun emitLine(): Boolean {
+                val end = if (lineLen > 0 && lineBuf[lineLen - 1] == '\r'.code.toByte()) lineLen - 1 else lineLen
+                val str = if (end == 0) "" else lineBuf.decodeToString(0, end)
+                lineLen = 0
+                return action(str)
+            }
+
+            fun appendSlice(src: ByteArray, from: Int, to: Int) {
+                val count = to - from
+                if (count <= 0) return
+                val needed = lineLen + count
+                if (needed > lineBuf.size) {
+                    var newSize = lineBuf.size * 2
+                    while (newSize < needed) newSize *= 2
+                    lineBuf = lineBuf.copyOf(newSize)
+                }
+                src.copyInto(lineBuf, destinationOffset = lineLen, startIndex = from, endIndex = to)
+                lineLen = needed
+            }
+
+            chunk.usePinned { pinned ->
+                while (!stop) {
+                    val n = fread(pinned.addressOf(0), 1u, chunk.size.convert(), fp).toInt()
                     if (n <= 0) break
-                    chunks += buf.copyOf(n)
-                    total += n
+                    var segStart = 0
+                    for (i in 0 until n) {
+                        if (chunk[i] == '\n'.code.toByte()) {
+                            if (lineLen == 0) {
+                                val end = if (i > segStart && chunk[i - 1] == '\r'.code.toByte()) i - 1 else i
+                                val str = if (end == segStart) "" else chunk.decodeToString(segStart, end)
+                                if (!action(str)) {
+                                    stop = true
+                                    break
+                                }
+                            } else {
+                                appendSlice(chunk, segStart, i)
+                                if (!emitLine()) {
+                                    stop = true
+                                    break
+                                }
+                            }
+                            segStart = i + 1
+                        }
+                    }
+                    if (!stop && segStart < n) {
+                        appendSlice(chunk, segStart, n)
+                    }
                 }
             }
-            val out = ByteArray(total)
-            var pos = 0
-            for (c in chunks) {
-                c.copyInto(out, pos)
-                pos += c.size
+            if (!stop && lineLen > 0) {
+                emitLine()
             }
-            out
+        } finally {
+            fclose(fp)
+        }
+    }
+
+    override fun readBytes(path: String): ByteArray {
+        val p = expandHome(path)
+        val info = nativePathInfo(p)
+        val fp = fopen(p, "rb") ?: throw IllegalStateException("File not found: $path")
+        return try {
+            if (info.isFile && info.size >= 0L && info.size <= Int.MAX_VALUE.toLong()) {
+                val expected = info.size.toInt()
+                if (expected == 0) return ByteArray(0)
+                val out = ByteArray(expected)
+                var pos = 0
+                out.usePinned { pinned ->
+                    while (pos < expected) {
+                        val n = fread(pinned.addressOf(pos), 1u, (expected - pos).convert(), fp).toInt()
+                        if (n <= 0) break
+                        pos += n
+                    }
+                }
+                if (pos == expected) out else out.copyOf(pos)
+            } else {
+                val chunks = mutableListOf<ByteArray>()
+                var total = 0
+                val buf = ByteArray(16384)
+                buf.usePinned { pinned ->
+                    while (true) {
+                        val n = fread(pinned.addressOf(0), 1u, buf.size.convert(), fp).toInt()
+                        if (n <= 0) break
+                        chunks += buf.copyOf(n)
+                        total += n
+                    }
+                }
+                val out = ByteArray(total)
+                var pos = 0
+                for (c in chunks) {
+                    c.copyInto(out, pos)
+                    pos += c.size
+                }
+                out
+            }
         } finally {
             fclose(fp)
         }
@@ -76,6 +161,23 @@ private class PosixFileSystem : FileSystem {
 
     override fun writeText(path: String, content: String) {
         writeBytes(path, content.encodeToByteArray())
+    }
+
+    override fun writePrivateText(path: String, content: String) {
+        val p = expandHome(path)
+        parent(p)?.let { mkdirs(it) }
+        val tmp = "$p.${shortHexId(4)}.tmp"
+        val bytes = content.encodeToByteArray()
+        writeBytes(tmp, bytes)
+        nativeRestrictPrivateFile(tmp)
+        if (rename(tmp, p) != 0) {
+            remove(p)
+            if (rename(tmp, p) != 0) {
+                writeBytes(p, bytes)
+                nativeRestrictPrivateFile(p)
+                remove(tmp)
+            }
+        }
     }
 
     override fun writeBytes(path: String, bytes: ByteArray) {
@@ -252,3 +354,10 @@ public actual fun currentWorkingDir(): String = memScoped {
 public actual fun userHomeDir(): String = nativeUserHomeDir()
 
 public actual fun isWindowsPlatform(): Boolean = nativeIsWindows()
+
+public actual suspend fun runNativeSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    maxOutputBytes: Int,
+): NativeSearchResult? = null

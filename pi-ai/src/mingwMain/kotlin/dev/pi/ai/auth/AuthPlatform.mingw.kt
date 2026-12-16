@@ -67,3 +67,7 @@ internal actual fun nativeOpenBrowserUrl(url: String): Boolean {
     val res = ShellExecuteW(null, "open", url, null, null, SW_SHOWNORMAL)
     return res != null && res.rawValue.toLong() > 32L
 }
+
+internal actual fun nativeRestrictFilePermissions(path: String) {
+    // Windows ACLs govern user profile directories; POSIX mode bits do not apply.
+}

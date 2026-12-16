@@ -7,6 +7,7 @@ import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
+import platform.posix.chmod
 import platform.posix.fclose
 import platform.posix.fopen
 import platform.posix.fread
@@ -38,3 +39,7 @@ internal actual fun nativeHomeDir(): String = getenv("HOME")?.toKString() ?: "."
 internal actual val nativePathSeparator: Char = '/'
 
 internal actual fun nativeOpenBrowserUrl(url: String): Boolean = false
+
+internal actual fun nativeRestrictFilePermissions(path: String) {
+    chmod(path, 0x180.convert())
+}

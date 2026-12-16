@@ -24,6 +24,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.Executors
+import kotlin.concurrent.Volatile
 
 private val secureRandom = SecureRandom()
 
@@ -90,6 +91,21 @@ public class FileCredentialStore(
     private val fileMutex = Mutex()
     private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
 
+    private data class CachedAuthFile(
+        val mtimeNanos: Long,
+        val size: Long,
+        val map: Map<String, JsonElement>,
+    )
+
+    @Volatile
+    private var cachedFile: CachedAuthFile? = null
+
+    override fun readSyncOrNull(providerId: String): Credential? {
+        val raw = readRawMap()
+        val elem = raw[providerId] ?: return null
+        return runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+    }
+
     override suspend fun read(providerId: String): Credential? = fileMutex.withLock {
         val raw = readRawMap()
         val elem = raw[providerId] ?: return@withLock null
@@ -136,13 +152,28 @@ public class FileCredentialStore(
     }
 
     private fun readRawMap(): Map<String, JsonElement> {
-        if (!Files.isRegularFile(authPath)) return emptyMap()
+        if (!Files.isRegularFile(authPath)) {
+            cachedFile = null
+            return emptyMap()
+        }
+        val mtime = runCatching { Files.getLastModifiedTime(authPath).toInstant().let { it.epochSecond * 1_000_000_000L + it.nano } }.getOrDefault(-1L)
+        val size = runCatching { Files.size(authPath) }.getOrDefault(-1L)
+        val cached = cachedFile
+        if (cached != null && mtime >= 0L && size >= 0L && cached.mtimeNanos == mtime && cached.size == size) {
+            return cached.map
+        }
         val text = runCatching { Files.readString(authPath, StandardCharsets.UTF_8) }.getOrNull()
             ?.removePrefix("\uFEFF")
             ?.trim()
             .orEmpty()
-        if (text.isEmpty()) return emptyMap()
+        if (text.isEmpty()) {
+            cachedFile = null
+            return emptyMap()
+        }
         val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return emptyMap()
+        if (mtime >= 0L && size >= 0L) {
+            cachedFile = CachedAuthFile(mtime, size, obj)
+        }
         return obj
     }
 
@@ -155,6 +186,9 @@ public class FileCredentialStore(
             Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"))
         }
         Files.move(tmp, authPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        val mtime = runCatching { Files.getLastModifiedTime(authPath).toInstant().let { it.epochSecond * 1_000_000_000L + it.nano } }.getOrDefault(-1L)
+        val size = runCatching { Files.size(authPath) }.getOrDefault(-1L)
+        cachedFile = if (mtime >= 0L && size >= 0L) CachedAuthFile(mtime, size, LinkedHashMap(map)) else null
     }
 }
 
@@ -165,10 +199,7 @@ public actual fun startOAuthCallbackServer(
     path: String,
     expectedState: String?,
 ): OAuthCallbackHandle {
-    val normalizedHost = host.trim().lowercase()
-    require(normalizedHost == "127.0.0.1" || normalizedHost == "localhost" || normalizedHost == "::1" || normalizedHost == "[::1]") {
-        "OAuth callback server must bind only to a loopback address (got: $host)"
-    }
+    requireLoopbackOAuthHost(host)
     val result = CompletableDeferred<Map<String, String>>()
     val executor = Executors.newCachedThreadPool { r -> Thread(r, "pi-oauth-callback").apply { isDaemon = true } }
     val servers = mutableListOf<HttpServer>()
@@ -277,39 +308,8 @@ private fun parseQueryParams(rawQuery: String?): Map<String, String> {
     return out
 }
 
-internal fun escapeOAuthHtml(raw: String): String = buildString(raw.length) {
-    for (ch in raw) {
-        when (ch) {
-            '&' -> append("&amp;")
-            '<' -> append("&lt;")
-            '>' -> append("&gt;")
-            '"' -> append("&quot;")
-            '\'' -> append("&#39;")
-            else -> append(ch)
-        }
-    }
-}
-
-internal fun renderOAuthHtml(title: String, message: String): String {
-    val safeTitle = escapeOAuthHtml(title)
-    val safeMessage = escapeOAuthHtml(message)
-    return """
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>$safeTitle</title>
-  <style>
-    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-           background:#09090b; color:#fafafa; font-family:system-ui,sans-serif; text-align:center; padding:24px; }
-    main { max-width:520px; }
-    p { color:#a1a1aa; line-height:1.6; }
-  </style>
-</head>
-<body><main><h1>$safeTitle</h1><p>$safeMessage</p></main></body>
-</html>
-""".trimIndent()
-}
+internal fun renderOAuthHtml(title: String, message: String): String =
+    renderOAuthCallbackHtml(title, message)
 
 private fun expandHome(path: String): String = when {
     path == "~" -> System.getProperty("user.home") ?: "."

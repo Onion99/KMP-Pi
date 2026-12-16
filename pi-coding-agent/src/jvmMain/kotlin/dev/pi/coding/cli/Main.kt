@@ -29,6 +29,8 @@ import dev.pi.coding.modes.runPrintMode
 import dev.pi.coding.modes.runRpcMode
 import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.resources.ProjectTrustStore
+import dev.pi.coding.resources.TrustStatus
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
@@ -113,6 +115,35 @@ public suspend fun runCli(args: List<String>): Int {
     val demoModel = if (parsed.demo) createDemoModel() else null
     val demoStreamFn = if (parsed.demo) createDemoStreamFn() else null
 
+    val isInteractiveTty = System.console() != null
+    val trustStore = ProjectTrustStore(fs = fs)
+    var trustProjectOverride: Boolean? = parsed.trustProject
+    if (
+        !parsed.noMcp &&
+        trustProjectOverride == null &&
+        trustStore.getStatus(cwd) == TrustStatus.UNDECIDED &&
+        ProjectTrustStore.hasProjectMcpConfig(cwd, fs)
+    ) {
+        if (isInteractiveTty && parsed.mode != CliMode.RPC && parsed.mode != CliMode.JSON) {
+            System.err.println("Project '$cwd' contains .pi/mcp.json with project-scoped MCP servers.")
+            System.err.print("Trust this project and allow loading .pi/mcp.json? [y/N/a(lways)]: ")
+            System.err.flush()
+            val answer = withContext(Dispatchers.IO) { System.console()?.readLine() }?.trim()?.lowercase().orEmpty()
+            when (answer) {
+                "a", "always" -> {
+                    trustStore.trust(cwd)
+                    trustProjectOverride = true
+                }
+                "y", "yes" -> {
+                    trustProjectOverride = true
+                }
+                else -> {
+                    trustProjectOverride = false
+                }
+            }
+        }
+    }
+
     val session = createAgentSession(
         CreateAgentSessionOptions(
             cwd = cwd,
@@ -127,6 +158,7 @@ public suspend fun runCli(args: List<String>): Int {
             toolNames = parsed.tools ?: if (parsed.demo) listOf("ls", "read", "bash") else null,
             noTools = parsed.noTools,
             enableMcp = !parsed.noMcp,
+            trustProjectConfig = trustProjectOverride,
             sessionManager = sessionManager,
             authManager = authManager,
             streamFn = demoStreamFn,
@@ -137,22 +169,19 @@ public suspend fun runCli(args: List<String>): Int {
         ),
     )
 
+    if (session.projectTrustBlockedMcp && parsed.mode != CliMode.RPC && parsed.mode != CliMode.JSON) {
+        System.err.println("Warning: Skipped untrusted project .pi/mcp.json in $cwd (pass --trust-project to allow).")
+    }
+
     if (!parsed.name.isNullOrBlank()) {
         session.setSessionName(parsed.name)
     }
 
     return try {
-        val hasInlinePrompt = parsed.messages.isNotEmpty() || parsed.fileArgs.isNotEmpty()
-        val hasPipedStdin = System.`in`.available() > 0
-        val effectiveMode = when {
-            parsed.mode != null -> parsed.mode
-            parsed.print || hasInlinePrompt || hasPipedStdin -> CliMode.TEXT
-            System.console() != null -> CliMode.TUI
-            else -> CliMode.TEXT
-        }
+        val effectiveMode = resolveEffectiveCliMode(parsed, isInteractiveTty = isInteractiveTty)
         when (effectiveMode) {
             CliMode.TUI -> {
-                val (filePrefix, _) = loadFileArgs(cwd, parsed.fileArgs, fs)
+                val (filePrefix, fileImages) = loadFileArgs(cwd, parsed.fileArgs, fs)
                 val initial = buildString {
                     if (filePrefix.isNotEmpty()) append(filePrefix)
                     if (parsed.messages.isNotEmpty()) {
@@ -166,6 +195,7 @@ public suspend fun runCli(args: List<String>): Int {
                     options = InteractiveModeOptions(
                         tuiMode = if (parsed.fullscreen) TuiMode.FULLSCREEN else TuiMode.REGULAR,
                         initialPrompt = initial,
+                        initialImages = fileImages,
                     ),
                 )
                 interactive.run()
@@ -192,9 +222,21 @@ public suspend fun runCli(args: List<String>): Int {
                 }
                 val (filePrefix, fileImages) = loadFileArgs(cwd, parsed.fileArgs, fs)
                 val promptList = parsed.messages.toMutableList()
-                if (promptList.isEmpty() && System.`in`.available() > 0) {
-                    val stdinText = System.`in`.bufferedReader(StandardCharsets.UTF_8).readText().trim()
-                    if (stdinText.isNotEmpty()) promptList += stdinText
+                val shouldReadPipedStdin = !isInteractiveTty && (
+                    (promptList.isEmpty() && filePrefix.isEmpty() && fileImages.isEmpty()) ||
+                        System.`in`.available() > 0
+                    )
+                if (shouldReadPipedStdin) {
+                    val stdinText = withContext(Dispatchers.IO) {
+                        System.`in`.bufferedReader(StandardCharsets.UTF_8).readText().trim()
+                    }
+                    if (stdinText.isNotEmpty()) {
+                        if (promptList.isEmpty()) {
+                            promptList += stdinText
+                        } else {
+                            promptList[0] = "$stdinText\n\n${promptList[0]}"
+                        }
+                    }
                 }
                 if (promptList.isEmpty() && filePrefix.isEmpty() && fileImages.isEmpty()) {
                     System.err.println("No prompt provided. Pass a prompt, pipe stdin, use --mode tui, or --mode rpc. Run --help for usage.")

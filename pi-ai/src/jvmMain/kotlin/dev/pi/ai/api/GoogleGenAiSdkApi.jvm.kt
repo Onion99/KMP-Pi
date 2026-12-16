@@ -9,6 +9,8 @@ import com.google.genai.types.FunctionCallingConfig
 import com.google.genai.types.FunctionCallingConfigMode
 import com.google.genai.types.FunctionDeclaration
 import com.google.genai.types.FunctionResponse
+import com.google.genai.types.FunctionResponseBlob
+import com.google.genai.types.FunctionResponsePart
 import com.google.genai.types.GenerateContentConfig
 import com.google.genai.types.HttpOptions
 import com.google.genai.types.Part
@@ -77,7 +79,7 @@ public class GoogleGenAiSdkApi(
         val lease = acquireGoogleGenAiClient(model, options)
         val client = lease.client
         val normalized = collapseSystemMessages(context)
-        val contents = convertContents(withoutInitialSystemMessage(normalized.messages))
+        val contents = convertContents(withoutInitialSystemMessage(normalized.messages), model)
         val config = buildGenerateContentConfig(model, normalized, options)
 
         val blocks = mutableListOf<ContentBlock>()
@@ -453,8 +455,9 @@ public class GoogleGenAiSdkApi(
         return builder.build()
     }
 
-    private fun convertContents(messages: List<Message>): List<Content> {
+    internal fun convertContents(messages: List<Message>, model: Model): List<Content> {
         val out = mutableListOf<Content>()
+        val multimodalFnResponse = supportsMultimodalFunctionResponse(model.id)
         var i = 0
         while (i < messages.size) {
             when (val msg = messages[i]) {
@@ -512,26 +515,54 @@ public class GoogleGenAiSdkApi(
                 }
                 is ToolResultMessage -> {
                     val parts = mutableListOf<Part>()
+                    val trailingImages = mutableListOf<ImageContent>()
                     while (i < messages.size && messages[i] is ToolResultMessage) {
                         val tr = messages[i] as ToolResultMessage
-                        val text = contentText(tr.content).ifEmpty { "(no output)" }
+                        val images = tr.content.filterIsInstance<ImageContent>()
+                        val text = contentText(tr.content).ifEmpty {
+                            if (images.isNotEmpty()) "(see attached image)" else "(no output)"
+                        }
                         val respMap: Map<String, Any> = if (tr.isError) {
                             mapOf("error" to sanitizeSurrogates(text))
                         } else {
                             mapOf("output" to sanitizeSurrogates(text))
                         }
+                        val fnRespBuilder = FunctionResponse.builder()
+                            .id(tr.toolCallId)
+                            .name(tr.toolName)
+                            .response(respMap)
+                        if (images.isNotEmpty() && multimodalFnResponse) {
+                            val fnParts = images.map { img ->
+                                FunctionResponsePart.builder()
+                                    .inlineData(
+                                        FunctionResponseBlob.builder()
+                                            .mimeType(img.mimeType)
+                                            .data(Base64.getDecoder().decode(img.data))
+                                            .build(),
+                                    )
+                                    .build()
+                            }
+                            fnRespBuilder.parts(fnParts)
+                        } else if (images.isNotEmpty()) {
+                            trailingImages += images
+                        }
                         parts += Part.builder()
-                            .functionResponse(
-                                FunctionResponse.builder()
-                                    .id(tr.toolCallId)
-                                    .name(tr.toolName)
-                                    .response(respMap)
-                                    .build(),
-                            )
+                            .functionResponse(fnRespBuilder.build())
                             .build()
                         i++
                     }
                     out += Content.builder().role("user").parts(parts).build()
+                    if (trailingImages.isNotEmpty()) {
+                        val imageParts = mutableListOf<Part>()
+                        imageParts += Part.fromText("Tool result image:")
+                        for (img in trailingImages) {
+                            imageParts += Part.fromBytes(
+                                Base64.getDecoder().decode(img.data),
+                                img.mimeType,
+                            )
+                        }
+                        out += Content.builder().role("user").parts(imageParts).build()
+                    }
                 }
                 else -> i++
             }

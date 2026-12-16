@@ -21,10 +21,35 @@ public data class TruncationResult(
     val maxBytes: Int,
 )
 
-public fun formatSize(bytes: Int): String = when {
-    bytes < 1024 -> "${bytes}B"
-    bytes < 1024 * 1024 -> "${((bytes / 1024.0) * 10).toInt() / 10.0}KB"
-    else -> "${((bytes / (1024.0 * 1024.0)) * 10).toInt() / 10.0}MB"
+public fun formatSize(bytes: Int): String = formatSize(bytes.toLong())
+
+public fun formatSize(bytes: Long): String = when {
+    bytes < 1024L -> "${bytes}B"
+    bytes < 1024L * 1024L -> "${((bytes / 1024.0) * 10).toLong() / 10.0}KB"
+    bytes < 1024L * 1024L * 1024L -> "${((bytes / (1024.0 * 1024.0)) * 10).toLong() / 10.0}MB"
+    else -> "${((bytes / (1024.0 * 1024.0 * 1024.0)) * 10).toLong() / 10.0}GB"
+}
+
+/** Zero-allocation UTF-8 encoded byte length of [text]. */
+internal fun utf8ByteLength(text: String): Int {
+    val len = text.length
+    var bytes = len
+    var i = 0
+    while (i < len) {
+        val c = text[i].code
+        if (c >= 0x80) {
+            if (c < 0x800) {
+                bytes += 1
+            } else if (c in 0xD800..0xDBFF && i + 1 < len && text[i + 1].code in 0xDC00..0xDFFF) {
+                bytes += 2
+                i++
+            } else {
+                bytes += 2
+            }
+        }
+        i++
+    }
+    return bytes
 }
 
 private const val CHUNK_SCAN_THRESHOLD: Int = 1024

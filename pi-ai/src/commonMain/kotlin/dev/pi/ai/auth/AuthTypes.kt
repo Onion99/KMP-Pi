@@ -8,6 +8,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonClassDiscriminator
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.concurrent.Volatile
 
 @Serializable
 public enum class AuthType {
@@ -82,18 +83,32 @@ public interface CredentialStore {
     public suspend fun list(): List<CredentialInfo>
     public suspend fun modify(providerId: String, fn: suspend (Credential?) -> Credential?): Credential?
     public suspend fun delete(providerId: String)
+
+    /**
+     * Best-effort synchronous read for non-suspending discovery paths (e.g. `ModelRegistry.getAvailable()`).
+     */
+    public fun readSyncOrNull(providerId: String): Credential? = null
+
+    /**
+     * Best-effort synchronous check for whether a credential is stored for [providerId].
+     */
+    public fun hasStoredCredentialSync(providerId: String): Boolean = readSyncOrNull(providerId) != null
 }
 
 public class InMemoryCredentialStore(
     initial: Map<String, Credential> = emptyMap(),
 ) : CredentialStore {
     private val map = LinkedHashMap<String, Credential>(initial)
+    @Volatile
+    private var snapshot: Map<String, Credential> = LinkedHashMap(initial)
     private val globalMutex = Mutex()
     private val providerLocks = LinkedHashMap<String, Mutex>()
 
     private suspend fun lockFor(providerId: String): Mutex = globalMutex.withLock {
         providerLocks.getOrPut(providerId) { Mutex() }
     }
+
+    override fun readSyncOrNull(providerId: String): Credential? = snapshot[providerId]
 
     override suspend fun read(providerId: String): Credential? = globalMutex.withLock { map[providerId] }
 
@@ -114,7 +129,10 @@ public class InMemoryCredentialStore(
             val current = globalMutex.withLock { map[providerId] }
             val next = fn(current)
             if (next != null) {
-                globalMutex.withLock { map[providerId] = next }
+                globalMutex.withLock {
+                    map[providerId] = next
+                    snapshot = LinkedHashMap(map)
+                }
                 next
             } else {
                 current
@@ -123,7 +141,11 @@ public class InMemoryCredentialStore(
 
     override suspend fun delete(providerId: String) {
         lockFor(providerId).withLock {
-            globalMutex.withLock { map.remove(providerId) }
+            globalMutex.withLock {
+                if (map.remove(providerId) != null) {
+                    snapshot = LinkedHashMap(map)
+                }
+            }
         }
     }
 }
@@ -170,6 +192,12 @@ public interface ApiKeyAuthHandler {
     public val name: String
     public suspend fun login(interaction: AuthInteraction): ApiKeyCredential
     public suspend fun resolve(credential: ApiKeyCredential?, envOverride: Map<String, String>? = null): AuthResult?
+
+    /**
+     * Synchronous check for whether [credential] or ambient environment provides valid credentials.
+     */
+    public fun hasAuthSync(credential: ApiKeyCredential?, envOverride: Map<String, String>? = null): Boolean =
+        !credential?.key.isNullOrBlank()
 }
 
 public interface OAuthAuthHandler {

@@ -15,8 +15,26 @@ public interface FileSystem {
     public fun isDirectory(path: String): Boolean
     public fun isFile(path: String): Boolean
     public fun readText(path: String): String
+    public fun forEachLine(path: String, action: (String) -> Boolean) {
+        streamStringLines(readText(path), action)
+    }
+    public fun readFirstLine(path: String, skipBlank: Boolean = true): String? {
+        var found: String? = null
+        forEachLine(path) { line ->
+            if (!skipBlank || line.isNotBlank()) {
+                found = line
+                false
+            } else {
+                true
+            }
+        }
+        return found
+    }
     public fun readBytes(path: String): ByteArray
     public fun writeText(path: String, content: String)
+    public fun writePrivateText(path: String, content: String) {
+        writeText(path, content)
+    }
     public fun writeBytes(path: String, bytes: ByteArray)
     public fun appendText(path: String, content: String)
     public fun mkdirs(path: String)
@@ -35,6 +53,10 @@ public data class ProcessResult(
     val exitCode: Int?,
     val cancelled: Boolean = false,
     val timedOut: Boolean = false,
+    val truncated: Boolean = false,
+    val totalBytes: Long = -1L,
+    val totalLines: Int = -1,
+    val fullOutputPath: String? = null,
 )
 
 /**
@@ -47,7 +69,36 @@ public interface ProcessExecutor {
         timeoutMs: Long? = null,
         onOutputChunk: suspend (String) -> Unit = {},
     ): ProcessResult
+
+    /**
+     * Executes [command] while keeping at most ~[maxTailBytes] in memory and streaming full output
+     * directly to a spill file created by [createSpillFile] if output grows larger than [maxTailBytes].
+     */
+    public suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long? = null,
+        maxTailBytes: Int = 50 * 1024,
+        createSpillFile: (() -> String)? = null,
+        onOutputChunk: suspend (String) -> Unit = {},
+    ): ProcessResult = execute(command, cwd, timeoutMs, onOutputChunk)
 }
+
+public data class NativeSearchResult(
+    val stdout: String,
+    val exitCode: Int,
+)
+
+/**
+ * Optional platform fast-path to invoke native search binaries (`rg` / `fd`) directly without shell interpolation.
+ * Returns `null` when unavailable or unsupported on the target platform.
+ */
+public expect suspend fun runNativeSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    maxOutputBytes: Int = 2 * 1024 * 1024,
+): NativeSearchResult?
 
 public expect fun defaultFileSystem(): FileSystem
 
@@ -58,3 +109,20 @@ public expect fun currentWorkingDir(): String
 public expect fun userHomeDir(): String
 
 public expect fun isWindowsPlatform(): Boolean
+
+/**
+ * Zero-split streaming line iterator over an in-memory [text], matching `BufferedReader.readLine()`
+ * semantics (strips trailing `\r`/`\n`, empty string yields 0 lines, trailing `\n` does not yield a phantom empty line).
+ */
+internal fun streamStringLines(text: String, action: (String) -> Boolean) {
+    val len = text.length
+    var pos = 0
+    while (pos < len) {
+        val nl = text.indexOf('\n', pos)
+        val lineEnd = if (nl < 0) len else nl
+        val trimmedEnd = if (lineEnd > pos && text[lineEnd - 1] == '\r') lineEnd - 1 else lineEnd
+        if (!action(text.substring(pos, trimmedEnd))) return
+        if (nl < 0) break
+        pos = nl + 1
+    }
+}

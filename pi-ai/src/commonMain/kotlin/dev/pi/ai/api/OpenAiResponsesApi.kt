@@ -462,10 +462,32 @@ private fun convertResponsesInputItems(messages: List<Message>): List<JsonObject
                 }
             }
             is ToolResultMessage -> {
+                val images = msg.content.filterIsInstance<ImageContent>()
+                val text = sanitizeSurrogates(
+                    contentText(msg.content).ifEmpty {
+                        if (images.isNotEmpty()) "(see attached image)" else "(no output)"
+                    },
+                )
                 items += buildJsonObject {
                     put("type", "function_call_output")
                     put("call_id", msg.toolCallId)
-                    put("output", sanitizeSurrogates(contentText(msg.content).ifEmpty { "(no output)" }))
+                    if (images.isEmpty()) {
+                        put("output", text)
+                    } else {
+                        put("output", buildJsonArray {
+                            add(buildJsonObject {
+                                put("type", "input_text")
+                                put("text", text)
+                            })
+                            for (img in images) {
+                                add(buildJsonObject {
+                                    put("type", "input_image")
+                                    put("detail", "auto")
+                                    put("image_url", "data:${img.mimeType};base64,${img.data}")
+                                })
+                            }
+                        })
+                    }
                 }
             }
             else -> Unit

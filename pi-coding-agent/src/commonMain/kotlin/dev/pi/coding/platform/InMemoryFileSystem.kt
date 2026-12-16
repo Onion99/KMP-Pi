@@ -25,6 +25,13 @@ public class InMemoryFileSystem(
 
     override fun readText(path: String): String = readBytes(path).decodeToString()
 
+    override fun forEachLine(path: String, action: (String) -> Boolean) {
+        val p = cleanPath(path)
+        val bytes = files[p]?.bytes ?: throw IllegalStateException("File not found: $path")
+        val text = bytes.decodeToString()
+        streamStringLines(text, action)
+    }
+
     override fun readBytes(path: String): ByteArray {
         val p = cleanPath(path)
         return files[p]?.bytes?.copyOf() ?: throw IllegalStateException("File not found: $path")
@@ -83,7 +90,10 @@ public class InMemoryFileSystem(
         return seen.values.toList()
     }
 
-    override fun fileSize(path: String): Long = readBytes(path).size.toLong()
+    override fun fileSize(path: String): Long {
+        val p = cleanPath(path)
+        return files[p]?.bytes?.size?.toLong() ?: throw IllegalStateException("File not found: $path")
+    }
 
     override fun lastModifiedMs(path: String): Long =
         files[cleanPath(path)]?.modifiedMs ?: 0L

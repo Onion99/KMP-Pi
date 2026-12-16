@@ -1,5 +1,6 @@
 package dev.pi.coding.platform
 
+import dev.pi.ai.util.shortHexId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -9,7 +10,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -34,12 +37,55 @@ private class AndroidFileSystem : FileSystem {
 
     override fun readText(path: String): String = toFile(path).readText(StandardCharsets.UTF_8)
 
+    override fun forEachLine(path: String, action: (String) -> Boolean) {
+        FileInputStream(toFile(path)).use { input ->
+            streamUtf8LinesAndroid(input, bufferSize = 65536, action = action)
+        }
+    }
+
+    override fun readFirstLine(path: String, skipBlank: Boolean): String? {
+        var result: String? = null
+        FileInputStream(toFile(path)).use { input ->
+            streamUtf8LinesAndroid(input, bufferSize = 4096) { line ->
+                if (!skipBlank || line.isNotBlank()) {
+                    result = line
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+        return result
+    }
+
     override fun readBytes(path: String): ByteArray = toFile(path).readBytes()
 
     override fun writeText(path: String, content: String) {
         val f = toFile(path)
         f.parentFile?.mkdirs()
         f.writeText(content, StandardCharsets.UTF_8)
+    }
+
+    override fun writePrivateText(path: String, content: String) {
+        val f = toFile(path)
+        f.parentFile?.mkdirs()
+        val tmp = File(f.parentFile, "${f.name}.${shortHexId(4)}.tmp")
+        try {
+            tmp.writeText(content, StandardCharsets.UTF_8)
+            tmp.setReadable(false, false)
+            tmp.setReadable(true, true)
+            tmp.setWritable(false, false)
+            tmp.setWritable(true, true)
+            if (!tmp.renameTo(f)) {
+                f.writeText(content, StandardCharsets.UTF_8)
+                f.setReadable(false, false)
+                f.setReadable(true, true)
+                f.setWritable(false, false)
+                f.setWritable(true, true)
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
     }
 
     override fun writeBytes(path: String, bytes: ByteArray) {
@@ -105,11 +151,97 @@ private class AndroidFileSystem : FileSystem {
     }
 }
 
+private fun streamUtf8LinesAndroid(
+    input: java.io.InputStream,
+    bufferSize: Int,
+    action: (String) -> Boolean,
+) {
+    val buf = ByteArray(bufferSize)
+    var carry: java.io.ByteArrayOutputStream? = null
+    var skipNextLf = false
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        var pos = 0
+        if (skipNextLf && pos < n) {
+            if (buf[pos] == 10.toByte()) pos++
+            skipNextLf = false
+        }
+        var lineStart = pos
+        var i = pos
+        while (i < n) {
+            val b = buf[i]
+            if (b == 10.toByte() || b == 13.toByte()) {
+                val line = if (carry != null && carry.size() > 0) {
+                    if (i > lineStart) carry.write(buf, lineStart, i - lineStart)
+                    val s = carry.toString("UTF-8")
+                    carry.reset()
+                    s
+                } else {
+                    String(buf, lineStart, i - lineStart, StandardCharsets.UTF_8)
+                }
+                if (!action(line)) return
+                if (b == 13.toByte()) {
+                    if (i + 1 < n) {
+                        if (buf[i + 1] == 10.toByte()) i++
+                    } else {
+                        skipNextLf = true
+                    }
+                }
+                i++
+                lineStart = i
+            } else {
+                i++
+            }
+        }
+        if (lineStart < n) {
+            val c = carry ?: java.io.ByteArrayOutputStream((n - lineStart).coerceAtLeast(1024)).also { carry = it }
+            c.write(buf, lineStart, n - lineStart)
+        }
+    }
+    val remaining = carry
+    if (remaining != null && remaining.size() > 0) {
+        action(remaining.toString("UTF-8"))
+    }
+}
+
 private class AndroidProcessExecutor : ProcessExecutor {
     override suspend fun execute(
         command: String,
         cwd: String,
         timeoutMs: Long?,
+        onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runProcess(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = null,
+        createSpillFile = null,
+        onOutputChunk = onOutputChunk,
+    )
+
+    override suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int,
+        createSpillFile: (() -> String)?,
+        onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runProcess(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        onOutputChunk = onOutputChunk,
+    )
+
+    private suspend fun runProcess(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int?,
+        createSpillFile: (() -> String)?,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = withContext(Dispatchers.IO) {
         coroutineScope {
@@ -123,7 +255,16 @@ private class AndroidProcessExecutor : ProcessExecutor {
                 .directory(File(cwd))
                 .redirectErrorStream(true)
                 .start()
-            val output = StringBuilder()
+            val unboundedOutput = if (maxTailBytes == null) StringBuilder() else null
+            val tailChunks = if (maxTailBytes != null) ArrayDeque<String>() else null
+            val tailChunkBytes = if (maxTailBytes != null) ArrayDeque<Int>() else null
+            var tailBytesCount = 0
+            val tailLimit = (maxTailBytes ?: 0) + 8192
+            var totalBytes = 0L
+            var totalNewlines = 0
+            var spillPath: String? = null
+            var spillOut: BufferedOutputStream? = null
+
             val finished = AtomicBoolean(false)
             val timedOut = AtomicBoolean(false)
             val cancelled = AtomicBoolean(false)
@@ -132,6 +273,58 @@ private class AndroidProcessExecutor : ProcessExecutor {
                 runCatching { process.destroy() }
                 runCatching { process.inputStream.close() }
                 runCatching { process.outputStream.close() }
+            }
+
+            fun recordChunk(chunk: String) {
+                for (c in chunk) {
+                    if (c == '\n') totalNewlines++
+                }
+                if (unboundedOutput != null) {
+                    unboundedOutput.append(chunk)
+                    return
+                }
+                val bytes = chunk.toByteArray(StandardCharsets.UTF_8)
+                totalBytes += bytes.size.toLong()
+                if (spillOut != null) {
+                    spillOut!!.write(bytes)
+                } else if (maxTailBytes != null && totalBytes > maxTailBytes.toLong() && createSpillFile != null) {
+                    val path = createSpillFile()
+                    spillPath = path
+                    val out = BufferedOutputStream(FileOutputStream(File(path)), 32768)
+                    spillOut = out
+                    for (prev in tailChunks!!) {
+                        out.write(prev.toByteArray(StandardCharsets.UTF_8))
+                    }
+                    out.write(bytes)
+                }
+                tailChunks!!.addLast(chunk)
+                tailChunkBytes!!.addLast(bytes.size)
+                tailBytesCount += bytes.size
+                while (tailBytesCount > tailLimit && tailChunks.size > 1) {
+                    tailChunks.removeFirst()
+                    tailBytesCount -= tailChunkBytes.removeFirst()
+                }
+            }
+
+            fun assembleOutput(): String {
+                if (unboundedOutput != null) return unboundedOutput.toString()
+                val sb = StringBuilder(tailBytesCount)
+                for (c in tailChunks!!) sb.append(c)
+                return sb.toString()
+            }
+
+            fun makeResult(exitCode: Int?, isTimedOut: Boolean): ProcessResult {
+                val outStr = assembleOutput()
+                val linesCount = if (totalBytes == 0L && outStr.isEmpty()) 0 else totalNewlines + 1
+                return ProcessResult(
+                    output = outStr,
+                    exitCode = exitCode,
+                    timedOut = isTimedOut,
+                    truncated = spillPath != null,
+                    totalBytes = if (maxTailBytes != null) totalBytes else -1L,
+                    totalLines = if (maxTailBytes != null) linesCount else -1,
+                    fullOutputPath = spillPath,
+                )
             }
 
             // Fires immediately when parent coroutine enters Cancelling state (unlike Job.invokeOnCompletion)
@@ -159,30 +352,33 @@ private class AndroidProcessExecutor : ProcessExecutor {
 
             try {
                 val reader = process.inputStream.bufferedReader(StandardCharsets.UTF_8)
-                val buf = CharArray(4096)
+                val buf = CharArray(8192)
                 try {
                     while (true) {
                         val n = reader.read(buf)
                         if (n < 0) break
                         val chunk = String(buf, 0, n)
-                        output.append(chunk)
+                        recordChunk(chunk)
                         onOutputChunk(chunk)
                     }
                 } catch (ioe: IOException) {
                     if (!timedOut.get() && !cancelled.get()) throw ioe
+                } finally {
+                    runCatching { spillOut?.flush() }
+                    runCatching { spillOut?.close() }
                 }
 
                 if (timedOut.get()) {
-                    return@coroutineScope ProcessResult(output = output.toString(), exitCode = null, timedOut = true)
+                    return@coroutineScope makeResult(exitCode = null, isTimedOut = true)
                 }
                 if (cancelled.get()) {
                     throw CancellationException("Process execution cancelled")
                 }
                 val code = process.waitFor()
                 if (timedOut.get()) {
-                    ProcessResult(output = output.toString(), exitCode = null, timedOut = true)
+                    makeResult(exitCode = null, isTimedOut = true)
                 } else {
-                    ProcessResult(output = output.toString(), exitCode = code)
+                    makeResult(exitCode = code, isTimedOut = false)
                 }
             } catch (e: CancellationException) {
                 if (finished.compareAndSet(false, true)) {
@@ -194,6 +390,7 @@ private class AndroidProcessExecutor : ProcessExecutor {
                 finished.set(true)
                 watchdogJob?.cancel()
                 cancelWatcher.cancel()
+                runCatching { spillOut?.close() }
                 runCatching { process.inputStream.close() }
                 if (timedOut.get() || cancelled.get()) {
                     runCatching { process.destroy() }
@@ -222,3 +419,10 @@ public actual fun userHomeDir(): String =
 
 public actual fun isWindowsPlatform(): Boolean =
     System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
+public actual suspend fun runNativeSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    maxOutputBytes: Int,
+): NativeSearchResult? = null

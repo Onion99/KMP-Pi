@@ -95,7 +95,7 @@ public fun estimateMessageTokens(message: AgentMessage): Long {
                 when (b) {
                     is TextContent -> chars += b.text.length
                     is ThinkingContent -> chars += b.thinking.length
-                    is ToolCall -> chars += b.name.length + PiAiJson.encodeToString(b.arguments).length
+                    is ToolCall -> chars += b.name.length + estimateJsonElementChars(b.arguments)
                     else -> Unit
                 }
             }
@@ -110,9 +110,40 @@ public fun estimateMessageTokens(message: AgentMessage): Long {
             }
         }
         is SystemMessage -> chars += contentText(llm.content).length
-        null -> chars += PiAiJson.encodeToString(AgentMessage.serializer(), message).length
+        null -> when (message) {
+            is AgentMessage.Custom -> chars += message.role.length + estimateJsonElementChars(message.payload) + 16L
+            is AgentMessage.Llm -> Unit
+        }
     }
     return ((chars + 3) / 4) + extraTokens
+}
+
+/**
+ * Zero-allocation character-length estimator for [kotlinx.serialization.json.JsonElement],
+ * avoiding `PiAiJson.encodeToString(...)` string allocations during token counting.
+ */
+private fun estimateJsonElementChars(elem: kotlinx.serialization.json.JsonElement): Long = when (elem) {
+    is kotlinx.serialization.json.JsonNull -> 4L
+    is kotlinx.serialization.json.JsonPrimitive ->
+        if (elem.isString) elem.content.length.toLong() + 2L else elem.content.length.toLong()
+    is kotlinx.serialization.json.JsonArray -> {
+        var total = 2L
+        for (i in elem.indices) {
+            if (i > 0) total += 1L
+            total += estimateJsonElementChars(elem[i])
+        }
+        total
+    }
+    is kotlinx.serialization.json.JsonObject -> {
+        var total = 2L
+        var first = true
+        for ((k, v) in elem) {
+            if (!first) total += 1L
+            first = false
+            total += k.length.toLong() + 3L + estimateJsonElementChars(v)
+        }
+        total
+    }
 }
 
 public fun estimateContextTokens(messages: List<AgentMessage>): Long {

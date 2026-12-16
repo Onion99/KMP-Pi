@@ -1,7 +1,9 @@
 package dev.pi.ai
 
 import dev.pi.ai.api.ApiRegistry
+import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.Context
+import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
@@ -13,6 +15,8 @@ import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.stream.AssistantMessageEvent
 import io.ktor.client.HttpClient
@@ -23,8 +27,12 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -301,6 +309,212 @@ class ProvidersMockTest {
         assertEquals("high", reqJson["reasoning_effort"]?.jsonPrimitive?.content)
         assertNull(reqJson["thought_delta"])
         assertNull(reqJson["stream_options"])
+        client.close()
+    }
+
+    @Test
+    fun openAiCompletionsBatchesParallelToolResultsBeforeImageUserMessage() = runTest {
+        var capturedRequest = ""
+        val sseBody = listOf(
+            """data: {"id":"chatcmpl-img","model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"Seen both."},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        val client = HttpClient(MockEngine { req ->
+            capturedRequest = req.body.toByteArray().decodeToString()
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("gpt-4.1", "GPT-4.1", KnownApi.OPENAI_COMPLETIONS, KnownProvider.OPENAI, "https://mock.local/v1")
+
+        val assistantWithTwoCalls = AssistantMessage(
+            content = listOf(
+                ToolCall("call_img", "read", buildJsonObject { put("path", "a.png") }),
+                ToolCall("call_txt", "read", buildJsonObject { put("path", "b.txt") }),
+            ),
+            api = model.api,
+            provider = model.provider,
+            model = model.id,
+            usage = Usage.empty(),
+            stopReason = StopReason.TOOL_USE,
+        )
+        val imgToolResult = ToolResultMessage(
+            toolCallId = "call_img",
+            toolName = "read",
+            content = listOf(TextContent("Read image a.png"), ImageContent("iVBORw0KGgo=", "image/png")),
+            isError = false,
+        )
+        val txtToolResult = ToolResultMessage(
+            toolCallId = "call_txt",
+            toolName = "read",
+            content = listOf(TextContent("hello world")),
+            isError = false,
+        )
+
+        registry.complete(
+            model = model,
+            context = Context(
+                messages = listOf(
+                    UserMessage("Inspect both"),
+                    assistantWithTwoCalls,
+                    imgToolResult,
+                    txtToolResult,
+                ),
+            ),
+            options = SimpleStreamOptions(apiKey = "sk-test"),
+        )
+
+        val messages = PiAiJson.parseToJsonElement(capturedRequest).jsonObject["messages"]!!.jsonArray
+        val roles = messages.map { it.jsonObject["role"]!!.jsonPrimitive.content }
+        // All tool messages MUST stay contiguous before the trailing user image message
+        assertEquals(listOf("user", "assistant", "tool", "tool", "user"), roles)
+        assertEquals("call_img", messages[2].jsonObject["tool_call_id"]?.jsonPrimitive?.content)
+        assertEquals("call_txt", messages[3].jsonObject["tool_call_id"]?.jsonPrimitive?.content)
+        val imageParts = messages[4].jsonObject["content"]!!.jsonArray
+        assertTrue(imageParts.any {
+            it.jsonObject["type"]?.jsonPrimitive?.content == "image_url" &&
+                it.jsonObject["image_url"]?.jsonObject?.get("url")?.jsonPrimitive?.content == "data:image/png;base64,iVBORw0KGgo="
+        })
+        client.close()
+    }
+
+    @Test
+    fun openAiResponsesEncodesToolResultImagesInFunctionCallOutputArray() = runTest {
+        var capturedRequest = ""
+        val sseBody = listOf(
+            """data: {"type":"response.created","response":{"id":"resp_img","model":"gpt-5"}}""",
+            """data: {"type":"response.output_item.added","item":{"type":"message","id":"m1"}}""",
+            """data: {"type":"response.output_text.delta","delta":"Nice image."}""",
+            """data: {"type":"response.output_text.done","text":"Nice image."}""",
+            """data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        val client = HttpClient(MockEngine { req ->
+            capturedRequest = req.body.toByteArray().decodeToString()
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("gpt-5", "GPT-5", KnownApi.OPENAI_RESPONSES, KnownProvider.OPENAI, "https://mock.local/v1")
+
+        val assistantMsg = AssistantMessage(
+            content = listOf(
+                ToolCall("call_img", "read", buildJsonObject { put("path", "shot.png") }),
+                ToolCall("call_txt", "read", buildJsonObject { put("path", "note.txt") }),
+            ),
+            api = model.api,
+            provider = model.provider,
+            model = model.id,
+            usage = Usage.empty(),
+            stopReason = StopReason.TOOL_USE,
+        )
+        val imgResult = ToolResultMessage(
+            toolCallId = "call_img",
+            toolName = "read",
+            content = listOf(TextContent("Loaded shot.png"), ImageContent("AAAA", "image/png")),
+            isError = false,
+        )
+        val txtResult = ToolResultMessage(
+            toolCallId = "call_txt",
+            toolName = "read",
+            content = listOf(TextContent("plain text")),
+            isError = false,
+        )
+
+        registry.complete(
+            model = model,
+            context = Context(messages = listOf(UserMessage("Check"), assistantMsg, imgResult, txtResult)),
+            options = SimpleStreamOptions(apiKey = "sk-test"),
+        )
+
+        val input = PiAiJson.parseToJsonElement(capturedRequest).jsonObject["input"]!!.jsonArray
+        val fnOutputs = input.filter { it.jsonObject["type"]?.jsonPrimitive?.content == "function_call_output" }
+        assertEquals(2, fnOutputs.size)
+
+        val imgOutput = fnOutputs[0].jsonObject["output"]
+        assertIs<JsonArray>(imgOutput)
+        assertEquals("input_text", imgOutput[0].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("Loaded shot.png", imgOutput[0].jsonObject["text"]?.jsonPrimitive?.content)
+        assertEquals("input_image", imgOutput[1].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("data:image/png;base64,AAAA", imgOutput[1].jsonObject["image_url"]?.jsonPrimitive?.content)
+
+        // Text-only tool result stays a plain string for compatibility
+        assertEquals("plain text", fnOutputs[1].jsonObject["output"]?.jsonPrimitive?.content)
+        client.close()
+    }
+
+    @Test
+    fun googleGeminiRoutesToolResultImagesByModelGeneration() = runTest {
+        val capturedBodies = mutableListOf<String>()
+        val sseBody = listOf(
+            """data: {"candidates":[{"content":{"parts":[{"text":"Analyzed."}]},"finishReason":"STOP"}]}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        val client = HttpClient(MockEngine { req ->
+            capturedBodies += req.body.toByteArray().decodeToString()
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+
+        val toolCallsMsg = AssistantMessage(
+            content = listOf(
+                ToolCall("fc_1", "read", buildJsonObject { put("path", "chart.png") }),
+                ToolCall("fc_2", "read", buildJsonObject { put("path", "data.csv") }),
+            ),
+            api = KnownApi.GOOGLE_GENERATIVE_AI,
+            provider = KnownProvider.GOOGLE,
+            model = "gemini-2.5-pro",
+            usage = Usage.empty(),
+            stopReason = StopReason.TOOL_USE,
+        )
+        val imgTr = ToolResultMessage(
+            toolCallId = "fc_1",
+            toolName = "read",
+            content = listOf(TextContent("chart"), ImageContent("QkJC", "image/png")),
+            isError = false,
+        )
+        val txtTr = ToolResultMessage(
+            toolCallId = "fc_2",
+            toolName = "read",
+            content = listOf(TextContent("a,b")),
+            isError = false,
+        )
+        val ctx = Context(messages = listOf(UserMessage("Inspect"), toolCallsMsg, imgTr, txtTr))
+
+        // 1) Gemini 2.5 -> batches all functionResponses in one user turn, then emits trailing user image turn
+        val gemini25 = Model("gemini-2.5-pro", "Gemini 2.5", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "https://mock.local/v1beta")
+        registry.complete(gemini25, ctx, SimpleStreamOptions(apiKey = "goog-key"))
+        val contents25 = PiAiJson.parseToJsonElement(capturedBodies[0]).jsonObject["contents"]!!.jsonArray
+        assertEquals(4, contents25.size) // user, model, user(2 functionResponses), user(image)
+        val fnTurn25 = contents25[2].jsonObject["parts"]!!.jsonArray
+        assertEquals(2, fnTurn25.size)
+        assertNull(fnTurn25[0].jsonObject["functionResponse"]?.jsonObject?.get("parts"))
+        val imgTurn25 = contents25[3].jsonObject["parts"]!!.jsonArray
+        assertEquals("Tool result image:", imgTurn25[0].jsonObject["text"]?.jsonPrimitive?.content)
+        assertEquals("QkJC", imgTurn25[1].jsonObject["inlineData"]?.jsonObject?.get("data")?.jsonPrimitive?.content)
+
+        // 2) Gemini 3 -> embeds inlineData inside functionResponse.parts with no extra user turn
+        val gemini3 = Model("gemini-3.0-pro", "Gemini 3", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "https://mock.local/v1beta")
+        registry.complete(gemini3, ctx, SimpleStreamOptions(apiKey = "goog-key"))
+        val contents3 = PiAiJson.parseToJsonElement(capturedBodies[1]).jsonObject["contents"]!!.jsonArray
+        assertEquals(3, contents3.size) // user, model, user(2 functionResponses with embedded parts)
+        val fnTurn3 = contents3[2].jsonObject["parts"]!!.jsonArray
+        assertEquals(2, fnTurn3.size)
+        val nestedParts = fnTurn3[0].jsonObject["functionResponse"]!!.jsonObject["parts"]!!.jsonArray
+        assertEquals("image/png", nestedParts[0].jsonObject["inlineData"]?.jsonObject?.get("mimeType")?.jsonPrimitive?.content)
+        assertEquals("QkJC", nestedParts[0].jsonObject["inlineData"]?.jsonObject?.get("data")?.jsonPrimitive?.content)
+
         client.close()
     }
 }

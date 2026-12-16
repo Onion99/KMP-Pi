@@ -853,19 +853,21 @@ public fun renderFakeCursor(text: String): String = "$FAKE_CURSOR_START$text$FAK
  * fake cursor immediately following [CURSOR_MARKER] when [showHardwareCursor] is enabled).
  */
 public fun resolveFakeCursors(lines: List<String>, showHardwareCursor: Boolean): List<String> {
-    var hasAny = false
-    for (line in lines) {
-        if (FAKE_CURSOR_START in line) {
-            hasAny = true
-            break
+    var result: ArrayList<String>? = null
+    for (idx in lines.indices) {
+        val line = lines[idx]
+        val startPos = line.indexOf(FAKE_CURSOR_START)
+        if (startPos < 0) {
+            result?.add(line)
+            continue
         }
-    }
-    if (!hasAny) return lines
-
-    return lines.map { line ->
-        if (FAKE_CURSOR_START !in line) return@map line
+        if (result == null) {
+            result = ArrayList<String>(lines.size)
+            if (idx > 0) result.addAll(lines.subList(0, idx))
+        }
         val sb = StringBuilder(line.length)
-        var i = 0
+        if (startPos > 0) sb.append(line, 0, startPos)
+        var i = startPos
         while (i < line.length) {
             if (line.startsWith(FAKE_CURSOR_START, i)) {
                 val endIdx = line.indexOf(FAKE_CURSOR_END, i + FAKE_CURSOR_START.length)
@@ -887,6 +889,7 @@ public fun resolveFakeCursors(lines: List<String>, showHardwareCursor: Boolean):
                 i++
             }
         }
-        sb.toString()
+        result.add(sb.toString())
     }
+    return result ?: lines
 }

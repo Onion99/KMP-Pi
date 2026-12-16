@@ -1,10 +1,23 @@
 package dev.pi.coding.modes.interactive
 
 import dev.pi.agent.AgentEvent
+import dev.pi.agent.AgentMessage
+import dev.pi.agent.AgentToolResult
 import dev.pi.agent.asAssistantOrNull
+import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.util.contentText
 import dev.pi.coding.mcp.McpConnectionStatus
+import dev.pi.coding.messages.BashExecutionMessage
+import dev.pi.coding.messages.BranchSummaryMessage
+import dev.pi.coding.messages.CompactionSummaryMessage
+import dev.pi.coding.messages.CustomAppMessage
+import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
 import dev.pi.coding.runtime.PromptOptions
@@ -36,12 +49,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
 
 public data class InteractiveModeOptions(
     val tuiMode: TuiMode = TuiMode.REGULAR,
     val showThinking: Boolean = true,
     val expandTools: Boolean = false,
     val initialPrompt: String? = null,
+    val initialImages: List<ImageContent> = emptyList(),
     val connectMcpOnStart: Boolean = true,
 )
 
@@ -64,6 +79,8 @@ public class InteractiveMode(
     private val headerContainer = Container()
     private val chatContainer = Container()
     private val footerContainer = Container()
+    internal var scrollView: ScrollView? = null
+        private set
 
     private val assistantComponents = mutableListOf<AssistantMessageComponent>()
     private val toolComponents = LinkedHashMap<String, ToolExecutionComponent>()
@@ -97,6 +114,7 @@ public class InteractiveMode(
                 addChild(chatContainer)
             }
             val scroll = ScrollView(doc, follow = ScrollFollow.END)
+            scrollView = scroll
             val dock = VStack().apply {
                 add(editor)
                 add(footerContainer)
@@ -114,8 +132,99 @@ public class InteractiveMode(
             tui.addChild(footerContainer)
         }
 
+        restoreTranscriptFromSession()
+        if (session.projectTrustBlockedMcp) {
+            addNotice(
+                "Skipped untrusted project .pi/mcp.json (restart with --trust-project to allow).",
+                InteractiveTheme::warning,
+            )
+        }
+
         tui.setFocus(editor)
         installGlobalKeyHandlers()
+    }
+
+    private fun restoreTranscriptFromSession() {
+        val existing = session.messages
+        if (existing.isEmpty()) return
+        for (msg in existing) {
+            when (msg) {
+                is AgentMessage.Llm -> when (val llm = msg.message) {
+                    is UserMessage -> {
+                        val text = contentText(llm.content)
+                        val imageCount = llm.content.count { it is ImageContent }
+                        if (text.isNotBlank() || imageCount > 0) {
+                            chatContainer.addChild(UserMessageComponent(text, imageCount = imageCount))
+                        }
+                    }
+                    is AssistantMessage -> {
+                        val comp = AssistantMessageComponent(llm, showThinking = showThinking)
+                        assistantComponents += comp
+                        chatContainer.addChild(comp)
+                        for (tc in llm.toolCalls()) {
+                            val toolComp = ToolExecutionComponent(tc.id, tc.name, tc.arguments, expanded = expandTools)
+                            toolComponents[tc.id] = toolComp
+                            chatContainer.addChild(toolComp)
+                        }
+                    }
+                    is ToolResultMessage -> {
+                        val toolComp = toolComponents[llm.toolCallId] ?: ToolExecutionComponent(
+                            toolCallId = llm.toolCallId,
+                            toolName = llm.toolName,
+                            args = JsonObject(emptyMap()),
+                            expanded = expandTools,
+                        ).also {
+                            toolComponents[llm.toolCallId] = it
+                            chatContainer.addChild(it)
+                        }
+                        toolComp.complete(
+                            AgentToolResult(content = llm.content, details = llm.details),
+                            isError = llm.isError,
+                        )
+                    }
+                    else -> Unit
+                }
+                is AgentMessage.Custom -> when (msg.role) {
+                    "bashExecution" -> {
+                        val parsed = runCatching {
+                            PiAiJson.decodeFromJsonElement(BashExecutionMessage.serializer(), msg.payload)
+                        }.getOrNull() ?: continue
+                        val comp = BashExecutionComponent(parsed.command, excludedFromContext = parsed.excludeFromContext)
+                        comp.setResult(
+                            ProcessResult(
+                                output = parsed.output,
+                                exitCode = parsed.exitCode,
+                                cancelled = parsed.cancelled,
+                            ),
+                        )
+                        chatContainer.addChild(comp)
+                    }
+                    "compactionSummary" -> {
+                        val parsed = runCatching {
+                            PiAiJson.decodeFromJsonElement(CompactionSummaryMessage.serializer(), msg.payload)
+                        }.getOrNull() ?: continue
+                        val preview = parsed.summary.trim().lineSequence().firstOrNull().orEmpty()
+                        addNotice("Compacted summary (${parsed.tokensBefore} tokens before): $preview")
+                    }
+                    "branchSummary" -> {
+                        val parsed = runCatching {
+                            PiAiJson.decodeFromJsonElement(BranchSummaryMessage.serializer(), msg.payload)
+                        }.getOrNull() ?: continue
+                        val preview = parsed.summary.trim().lineSequence().firstOrNull().orEmpty()
+                        addNotice("Branch summary: $preview")
+                    }
+                    "custom" -> {
+                        val parsed = runCatching {
+                            PiAiJson.decodeFromJsonElement(CustomAppMessage.serializer(), msg.payload)
+                        }.getOrNull() ?: continue
+                        if (parsed.display) {
+                            val text = contentText(parsed.content)
+                            if (text.isNotBlank()) addNotice(text)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -126,20 +235,26 @@ public class InteractiveMode(
         tui.start()
 
         if (options.connectMcpOnStart && session.mcpManager != null) {
-            editor.setEmbeddedStatus(InteractiveTheme.dim("Connecting MCP servers..."))
-            tui.renderNow()
-            val snaps = runCatching { session.connectMcpServers() }.getOrDefault(emptyList())
-            editor.setEmbeddedStatus(null)
-            if (snaps.isNotEmpty()) {
-                val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
-                val toolsCount = snaps.sumOf { it.tools.size }
-                addNotice("MCP connected: $ok/${snaps.size} server(s), $toolsCount tool(s).")
+            tui.withRenderLock {
+                editor.setEmbeddedStatus(InteractiveTheme.dim("Connecting MCP servers..."))
+                tui.renderNow()
             }
-            tui.renderNow()
+            val snaps = runCatching { session.connectMcpServers() }.getOrDefault(emptyList())
+            tui.withRenderLock {
+                editor.setEmbeddedStatus(null)
+                if (snaps.isNotEmpty()) {
+                    val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
+                    val toolsCount = snaps.sumOf { it.tools.size }
+                    addNotice("MCP connected: $ok/${snaps.size} server(s), $toolsCount tool(s).")
+                }
+                tui.renderNow()
+            }
         }
 
-        if (!options.initialPrompt.isNullOrBlank()) {
-            handleEditorSubmit(options.initialPrompt)
+        if (!options.initialPrompt.isNullOrBlank() || options.initialImages.isNotEmpty()) {
+            tui.withRenderLock {
+                handleEditorSubmit(options.initialPrompt.orEmpty(), options.initialImages)
+            }
         }
 
         return try {
@@ -253,6 +368,26 @@ public class InteractiveMode(
                     tui.renderNow()
                     InputListenerResult(consume = true)
                 }
+                // Fullscreen viewport scroll navigation (when no overlay or autocomplete dropdown is active)
+                scrollView != null && activeOverlay == null && !editor.isAutocompleteOpen() && (
+                    matchesKey(data, "pageup") ||
+                        matchesKey(data, Key.shift("pageup")) ||
+                        matchesKey(data, "pagedown") ||
+                        matchesKey(data, Key.shift("pagedown")) ||
+                        matchesKey(data, Key.ctrl("home")) ||
+                        matchesKey(data, Key.ctrl("end"))
+                    ) -> {
+                    val sv = scrollView!!
+                    val pageStep = (terminal.rows - 6).coerceAtLeast(4)
+                    when {
+                        matchesKey(data, "pageup") || matchesKey(data, Key.shift("pageup")) -> sv.scrollBy(-pageStep)
+                        matchesKey(data, "pagedown") || matchesKey(data, Key.shift("pagedown")) -> sv.scrollBy(pageStep)
+                        matchesKey(data, Key.ctrl("home")) -> sv.scrollToStart()
+                        matchesKey(data, Key.ctrl("end")) -> sv.scrollToEnd()
+                    }
+                    tui.renderNow()
+                    InputListenerResult(consume = true)
+                }
                 else -> null
             }
         }
@@ -263,15 +398,17 @@ public class InteractiveMode(
         editor.theme = InteractiveTheme.editorTheme(session.thinkingLevel, isBashMode = isBash)
     }
 
-    private fun handleEditorSubmit(rawInput: String) {
+    private fun handleEditorSubmit(rawInput: String, images: List<ImageContent> = emptyList()) {
         val text = rawInput.trim()
-        if (text.isEmpty()) return
-        editor.addToHistory(text)
+        if (text.isEmpty() && images.isEmpty()) return
+        if (text.isNotEmpty()) {
+            editor.addToHistory(text)
+        }
         editor.clear()
         updateEditorAppearance("")
 
         // 1. Direct bash execution (!cmd or !!cmd)
-        if (text.startsWith("!")) {
+        if (images.isEmpty() && text.startsWith("!")) {
             val exclude = text.startsWith("!!")
             val cmd = text.removePrefix(if (exclude) "!!" else "!").trim()
             if (cmd.isEmpty()) return
@@ -282,15 +419,17 @@ public class InteractiveMode(
             scope.launch {
                 val res = runCatching { session.executeBash(cmd, excludeFromContext = exclude) }
                     .getOrElse { e -> dev.pi.coding.platform.ProcessResult(e.message ?: e.toString(), 1) }
-                comp.setResult(res)
-                editor.setEmbeddedStatus(null)
-                tui.renderNow()
+                tui.withRenderLock {
+                    comp.setResult(res)
+                    editor.setEmbeddedStatus(null)
+                    tui.renderNow()
+                }
             }
             return
         }
 
         // 2. Slash commands
-        if (text.startsWith("/")) {
+        if (images.isEmpty() && text.startsWith("/")) {
             if (handleSlashCommand(text)) return
         }
 
@@ -303,18 +442,22 @@ public class InteractiveMode(
         }
 
         // 4. Normal user prompt
-        chatContainer.addChild(UserMessageComponent(text))
+        chatContainer.addChild(UserMessageComponent(text, imageCount = images.size))
         editor.setEmbeddedStatus(InteractiveTheme.accent("Working... (Esc to abort)"))
         tui.renderNow()
 
         activePromptJob = scope.launch {
             try {
-                session.prompt(text)
+                session.prompt(text, PromptOptions(images = images))
             } catch (e: Throwable) {
-                addNotice("Error: ${e.message ?: e}", InteractiveTheme::error)
+                tui.withRenderLock {
+                    addNotice("Error: ${e.message ?: e}", InteractiveTheme::error)
+                }
             } finally {
-                editor.setEmbeddedStatus(null)
-                tui.renderNow()
+                tui.withRenderLock {
+                    editor.setEmbeddedStatus(null)
+                    tui.renderNow()
+                }
             }
         }
     }
@@ -341,6 +484,7 @@ public class InteractiveMode(
                       /new, /clear         Start a fresh session and clear transcript
                       /quit, /exit         Exit interactive mode
                       !cmd / !!cmd         Run shell command (!! excludes output from LLM context)
+                      PgUp/PgDn, Ctrl+Home/End  Scroll transcript in --fullscreen mode
                     """.trimIndent(),
                 )
             }
@@ -414,11 +558,14 @@ public class InteractiveMode(
                 editor.setEmbeddedStatus(InteractiveTheme.accent("Compacting context..."))
                 tui.renderNow()
                 scope.launch {
-                    runCatching { session.compact(customInstructions = arg.ifBlank { null }) }
-                        .onSuccess { res -> addNotice("Compacted session (tokens before: ${res.tokensBefore}).") }
-                        .onFailure { e -> addNotice("Compaction failed: ${e.message}", InteractiveTheme::error) }
-                    editor.setEmbeddedStatus(null)
-                    tui.renderNow()
+                    val outcome = runCatching { session.compact(customInstructions = arg.ifBlank { null }) }
+                    tui.withRenderLock {
+                        outcome
+                            .onSuccess { res -> addNotice("Compacted session (tokens before: ${res.tokensBefore}).") }
+                            .onFailure { e -> addNotice("Compaction failed: ${e.message}", InteractiveTheme::error) }
+                        editor.setEmbeddedStatus(null)
+                        tui.renderNow()
+                    }
                 }
             }
             else -> {
@@ -461,19 +608,26 @@ public class InteractiveMode(
                 tui.renderNow()
                 scope.launch {
                     if (target != null) {
-                        runCatching { mgr.connectServer(target) }
-                            .onSuccess { snap ->
-                                session.refreshMcpTools()
-                                addNotice("MCP '$target': ${snap.status.name.lowercase()} (${snap.tools.size} tools)")
-                            }
-                            .onFailure { e -> addNotice("MCP reconnect failed: ${e.message}", InteractiveTheme::error) }
+                        val outcome = runCatching { mgr.connectServer(target) }
+                        tui.withRenderLock {
+                            outcome
+                                .onSuccess { snap ->
+                                    session.refreshMcpTools()
+                                    addNotice("MCP '$target': ${snap.status.name.lowercase()} (${snap.tools.size} tools)")
+                                }
+                                .onFailure { e -> addNotice("MCP reconnect failed: ${e.message}", InteractiveTheme::error) }
+                            editor.setEmbeddedStatus(null)
+                            tui.renderNow()
+                        }
                     } else {
                         val snaps = session.connectMcpServers()
-                        val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
-                        addNotice("Reconnected MCP: $ok/${snaps.size} connected.")
+                        tui.withRenderLock {
+                            val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
+                            addNotice("Reconnected MCP: $ok/${snaps.size} connected.")
+                            editor.setEmbeddedStatus(null)
+                            tui.renderNow()
+                        }
                     }
-                    editor.setEmbeddedStatus(null)
-                    tui.renderNow()
                 }
             }
             else -> addNotice("Usage: /mcp [status|list|reconnect [server]]", InteractiveTheme::warning)
@@ -584,78 +738,80 @@ public class InteractiveMode(
     }
 
     private fun handleSessionEvent(event: AgentSessionEvent) {
-        when (event) {
-            is AgentSessionEvent.Agent -> when (val ev = event.event) {
-                is AgentEvent.MessageStart -> {
-                    val asst = ev.message.asAssistantOrNull() ?: return
-                    val comp = AssistantMessageComponent(asst, showThinking = showThinking)
-                    activeAssistant = comp
-                    assistantComponents += comp
-                    chatContainer.addChild(comp)
-                    tui.renderNow()
-                }
-                is AgentEvent.MessageUpdate -> {
-                    val asst = ev.message.asAssistantOrNull() ?: return
-                    val comp = activeAssistant ?: AssistantMessageComponent(asst, showThinking = showThinking).also {
-                        activeAssistant = it
-                        assistantComponents += it
-                        chatContainer.addChild(it)
-                    }
-                    comp.update(asst)
-                    tui.requestRender()
-                }
-                is AgentEvent.MessageEnd -> {
-                    val asst = ev.message.asAssistantOrNull()
-                    if (asst != null) {
-                        activeAssistant?.update(asst)
-                        activeAssistant = null
+        tui.withRenderLock {
+            when (event) {
+                is AgentSessionEvent.Agent -> when (val ev = event.event) {
+                    is AgentEvent.MessageStart -> {
+                        val asst = ev.message.asAssistantOrNull() ?: return@withRenderLock
+                        val comp = AssistantMessageComponent(asst, showThinking = showThinking)
+                        activeAssistant = comp
+                        assistantComponents += comp
+                        chatContainer.addChild(comp)
                         tui.renderNow()
                     }
+                    is AgentEvent.MessageUpdate -> {
+                        val asst = ev.message.asAssistantOrNull() ?: return@withRenderLock
+                        val comp = activeAssistant ?: AssistantMessageComponent(asst, showThinking = showThinking).also {
+                            activeAssistant = it
+                            assistantComponents += it
+                            chatContainer.addChild(it)
+                        }
+                        comp.update(asst)
+                        tui.requestRender()
+                    }
+                    is AgentEvent.MessageEnd -> {
+                        val asst = ev.message.asAssistantOrNull()
+                        if (asst != null) {
+                            activeAssistant?.update(asst)
+                            activeAssistant = null
+                            tui.renderNow()
+                        }
+                    }
+                    is AgentEvent.ToolExecutionStart -> {
+                        val comp = ToolExecutionComponent(ev.toolCallId, ev.toolName, ev.args, expanded = expandTools)
+                        toolComponents[ev.toolCallId] = comp
+                        chatContainer.addChild(comp)
+                        editor.setEmbeddedStatus(InteractiveTheme.warning("Running tool: ${ev.toolName}..."))
+                        tui.renderNow()
+                    }
+                    is AgentEvent.ToolExecutionUpdate -> {
+                        toolComponents[ev.toolCallId]?.updatePartial(ev.partialResult)
+                        tui.requestRender()
+                    }
+                    is AgentEvent.ToolExecutionEnd -> {
+                        toolComponents[ev.toolCallId]?.complete(ev.result, ev.isError)
+                        editor.setEmbeddedStatus(InteractiveTheme.accent("Working... (Esc to abort)"))
+                        tui.renderNow()
+                    }
+                    else -> Unit
                 }
-                is AgentEvent.ToolExecutionStart -> {
-                    val comp = ToolExecutionComponent(ev.toolCallId, ev.toolName, ev.args, expanded = expandTools)
-                    toolComponents[ev.toolCallId] = comp
-                    chatContainer.addChild(comp)
-                    editor.setEmbeddedStatus(InteractiveTheme.warning("Running tool: ${ev.toolName}..."))
+                is AgentSessionEvent.CompactionStart -> {
+                    editor.setEmbeddedStatus(InteractiveTheme.accent("Compacting context (${event.reason})..."))
                     tui.renderNow()
                 }
-                is AgentEvent.ToolExecutionUpdate -> {
-                    toolComponents[ev.toolCallId]?.updatePartial(ev.partialResult)
-                    tui.requestRender()
-                }
-                is AgentEvent.ToolExecutionEnd -> {
-                    toolComponents[ev.toolCallId]?.complete(ev.result, ev.isError)
-                    editor.setEmbeddedStatus(InteractiveTheme.accent("Working... (Esc to abort)"))
+                is AgentSessionEvent.CompactionEnd -> {
+                    editor.setEmbeddedStatus(null)
+                    if (event.result != null) {
+                        addNotice("Context compacted (${event.reason}).")
+                    }
                     tui.renderNow()
                 }
-                else -> Unit
-            }
-            is AgentSessionEvent.CompactionStart -> {
-                editor.setEmbeddedStatus(InteractiveTheme.accent("Compacting context (${event.reason})..."))
-                tui.renderNow()
-            }
-            is AgentSessionEvent.CompactionEnd -> {
-                editor.setEmbeddedStatus(null)
-                if (event.result != null) {
-                    addNotice("Context compacted (${event.reason}).")
+                is AgentSessionEvent.AutoRetryStart -> {
+                    editor.setEmbeddedStatus(
+                        InteractiveTheme.warning("Retrying (${event.attempt}/${event.maxAttempts}) in ${event.delayMs / 1000}s..."),
+                    )
+                    tui.renderNow()
                 }
-                tui.renderNow()
-            }
-            is AgentSessionEvent.AutoRetryStart -> {
-                editor.setEmbeddedStatus(
-                    InteractiveTheme.warning("Retrying (${event.attempt}/${event.maxAttempts}) in ${event.delayMs / 1000}s..."),
-                )
-                tui.renderNow()
-            }
-            is AgentSessionEvent.AutoRetryEnd -> {
-                if (!event.success) {
-                    addNotice("Retry exhausted: ${event.finalError}", InteractiveTheme::error)
+                is AgentSessionEvent.AutoRetryEnd -> {
+                    if (!event.success) {
+                        addNotice("Retry exhausted: ${event.finalError}", InteractiveTheme::error)
+                    }
+                    tui.renderNow()
                 }
-                tui.renderNow()
-            }
-            AgentSessionEvent.AgentSettled -> {
-                editor.setEmbeddedStatus(null)
-                tui.renderNow()
+                AgentSessionEvent.AgentSettled -> {
+                    editor.setEmbeddedStatus(null)
+                    tui.renderNow()
+                }
             }
         }
     }

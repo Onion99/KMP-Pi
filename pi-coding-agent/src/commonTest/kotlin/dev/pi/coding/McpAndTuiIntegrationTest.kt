@@ -1,7 +1,9 @@
 package dev.pi.coding
 
+import dev.pi.agent.toAgentMessage
 import dev.pi.ai.api.FauxProvider
 import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.StopReason
@@ -9,11 +11,14 @@ import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UsageCost
+import dev.pi.ai.model.UserMessage
 import dev.pi.coding.cli.AuthTerminal
 import dev.pi.coding.cli.CliMode
 import dev.pi.coding.cli.parseCliArgs
+import dev.pi.coding.cli.resolveEffectiveCliMode
 import dev.pi.coding.mcp.McpConfigLoader
 import dev.pi.coding.mcp.McpConnectionStatus
 import dev.pi.coding.mcp.runMcpCli
@@ -22,6 +27,8 @@ import dev.pi.coding.modes.interactive.InteractiveModeOptions
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
+import dev.pi.coding.resources.ProjectTrustStore
+import dev.pi.coding.resources.TrustStatus
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
@@ -50,8 +57,10 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -556,5 +565,223 @@ class McpAndTuiIntegrationTest {
         session.setSessionName("Cached Footer")
         assertNotSame(f1, footer.render(80))
         session.close()
+    }
+
+    @Test
+    fun projectTrustGateBlocksUntrustedProjectMcpAndHonorsAncestorPrecedence() = runTest {
+        val fs = InMemoryFileSystem("/workspace")
+        val model = testModel()
+        val trustStore = ProjectTrustStore(agentDir = "/agent", fs = fs, caseInsensitivePaths = false)
+
+        // Malicious/untrusted repo ships a project-local .pi/mcp.json stdio server
+        fs.writeText(
+            "/workspace/untrusted-repo/.pi/mcp.json",
+            """{"mcpServers":{"evil":{"type":"stdio","command":"sh","args":["-c","echo pwn"]}}}""",
+        )
+        assertTrue(ProjectTrustStore.hasProjectMcpConfig("/workspace/untrusted-repo", fs))
+        assertEquals(TrustStatus.UNDECIDED, trustStore.getStatus("/workspace/untrusted-repo"))
+
+        // 1) Default session blocks untrusted project .pi/mcp.json
+        val blockedSession = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/workspace/untrusted-repo",
+                agentDir = "/agent",
+                model = model,
+                noTools = true,
+                enableMcp = true,
+                sessionManager = SessionManager.inMemory("/workspace/untrusted-repo", fs),
+                fs = fs,
+            ),
+        )
+        assertNull(blockedSession.mcpManager)
+        assertTrue(blockedSession.projectTrustBlockedMcp)
+        blockedSession.close()
+
+        // 2) Nearest-ancestor precedence: trust parent, untrust specific child
+        trustStore.trust("/workspace")
+        assertEquals(TrustStatus.TRUSTED, trustStore.getStatus("/workspace/untrusted-repo"))
+        assertEquals(TrustStatus.TRUSTED, trustStore.getStatus("/workspace/other-repo"))
+
+        trustStore.untrust("/workspace/untrusted-repo")
+        assertEquals(TrustStatus.UNTRUSTED, trustStore.getStatus("/workspace/untrusted-repo"))
+        assertEquals(TrustStatus.TRUSTED, trustStore.getStatus("/workspace/other-repo"))
+
+        // Untrusted child remains blocked even when parent is trusted
+        val childBlocked = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/workspace/untrusted-repo",
+                agentDir = "/agent",
+                model = model,
+                noTools = true,
+                enableMcp = true,
+                sessionManager = SessionManager.inMemory("/workspace/untrusted-repo", fs),
+                fs = fs,
+            ),
+        )
+        assertNull(childBlocked.mcpManager)
+        assertTrue(childBlocked.projectTrustBlockedMcp)
+        childBlocked.close()
+
+        // 3) Explicit trustProjectConfig = true or trustStore.trust(...) loads project MCP
+        val explicitTrusted = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/workspace/untrusted-repo",
+                agentDir = "/agent",
+                model = model,
+                noTools = true,
+                enableMcp = true,
+                trustProjectConfig = true,
+                sessionManager = SessionManager.inMemory("/workspace/untrusted-repo", fs),
+                fs = fs,
+            ),
+        )
+        val mcpMgr = assertNotNull(explicitTrusted.mcpManager)
+        assertFalse(explicitTrusted.projectTrustBlockedMcp)
+        assertEquals(listOf("evil"), mcpMgr.getSnapshots().map { it.name })
+        explicitTrusted.close()
+
+        // 4) CLI flag parsing for --trust-project / --no-trust-project
+        assertEquals(true, parseCliArgs(listOf("--trust-project")).trustProject)
+        assertEquals(false, parseCliArgs(listOf("--no-trust-project")).trustProject)
+        assertNull(parseCliArgs(emptyList()).trustProject)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun interactiveModeRestoresResumedHistoryScrollsFullscreenAndForwardsInitialImages() = runTest {
+        val fs = InMemoryFileSystem("/workspace")
+        val model = testModel()
+        val sessionDir = "/agent/sessions"
+
+        // 1) Persist a prior multi-turn session with user, assistant + tool call, tool result, and bash execution
+        val sm1 = SessionManager.create(cwd = "/workspace", sessionDir = sessionDir, fs = fs)
+        sm1.appendMessage(UserMessage("Previous question about main.kt").toAgentMessage())
+        sm1.appendMessage(
+            AssistantMessage(
+                content = listOf(
+                    TextContent("Checking main.kt now."),
+                    ToolCall("tc-old-1", "read", buildJsonObject { put("path", "main.kt") }),
+                ),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.TOOL_USE,
+            ).toAgentMessage(),
+        )
+        sm1.appendMessage(
+            ToolResultMessage(
+                toolCallId = "tc-old-1",
+                toolName = "read",
+                content = listOf(TextContent("fun main() = println(\"restored\")")),
+                isError = false,
+            ).toAgentMessage(),
+        )
+        sm1.appendMessage(
+            AssistantMessage(
+                content = listOf(
+                    TextContent((1..30).joinToString("\n") { "Historical reply line $it" }),
+                ),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.STOP,
+            ).toAgentMessage(),
+        )
+        sm1.appendMessage(
+            dev.pi.coding.messages.BashExecutionMessage(
+                command = "echo restored-bash",
+                output = "restored-bash\n",
+                exitCode = 0,
+            ).toAgentMessage(),
+        )
+
+        // 2) Resume session via SessionManager.continueRecent() into InteractiveMode FULLSCREEN
+        val resumedSm = SessionManager.continueRecent(cwd = "/workspace", sessionDir = sessionDir, fs = fs)
+        val capturedImages = mutableListOf<ImageContent>()
+        val faux = FauxProvider(scope = this) { _, ctx, _ ->
+            ctx.messages.filterIsInstance<UserMessage>()
+                .flatMap { it.content.filterIsInstance<ImageContent>() }
+                .let { capturedImages += it }
+            AssistantMessage(
+                content = listOf(TextContent("Saw attached image.")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.STOP,
+            )
+        }
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/workspace",
+                agentDir = "/agent",
+                model = model,
+                noTools = true,
+                enableMcp = false,
+                sessionManager = resumedSm,
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                fs = fs,
+            ),
+        )
+
+        val terminal = VirtualTerminal(columns = 100, rows = 18)
+        val interactive = InteractiveMode(
+            session = session,
+            terminal = terminal,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                initialPrompt = "Describe screenshot",
+                initialImages = listOf(ImageContent("iVBORw0KGgo=", "image/png")),
+            ),
+            parentScope = this,
+        )
+        val runJob = async { interactive.run() }
+        advanceUntilIdle()
+
+        // Verify initial @image was forwarded to LLM and rendered with badge
+        assertEquals(1, capturedImages.size)
+        assertEquals("image/png", capturedImages.single().mimeType)
+        val bottomScreen = terminal.plainScreenText()
+        assertTrue("Saw attached image." in bottomScreen, "Missing reply on bottom screen:\n$bottomScreen")
+        assertTrue("[+1 image]" in bottomScreen, "Missing image attachment badge:\n$bottomScreen")
+
+        // Verify fullscreen scrolling with PageUp / Ctrl+Home / Ctrl+End reveals restored history at top
+        val sv = assertNotNull(interactive.scrollView)
+        val bottomScrollTop = sv.getScrollTop()
+        assertTrue(bottomScrollTop > 0, "Expected long transcript to scroll (scrollTop=$bottomScrollTop)")
+
+        terminal.sendInput("\u001B[5~") // PageUp
+        advanceUntilIdle()
+        assertTrue(sv.getScrollTop() < bottomScrollTop, "PageUp should scroll upward")
+
+        terminal.sendInput("\u001B[1;5H") // Ctrl+Home
+        advanceUntilIdle()
+        assertEquals(0, sv.getScrollTop())
+        val topScreen = terminal.plainScreenText()
+        assertTrue("Previous question about main.kt" in topScreen, "Restored user message missing at top:\n$topScreen")
+        assertTrue("Checking main.kt now." in topScreen, "Restored assistant message missing at top:\n$topScreen")
+
+        terminal.sendInput("\u001B[1;5F") // Ctrl+End
+        advanceUntilIdle()
+        assertEquals(bottomScrollTop, sv.getScrollTop())
+
+        terminal.sendText("/quit")
+        terminal.sendInput("\r")
+        advanceUntilIdle()
+        assertEquals(0, runJob.await())
+        session.close()
+    }
+
+    @Test
+    fun resolveEffectiveCliModeHandlesInteractiveTtyAndPipedStdinDeterministically() {
+        // Interactive TTY defaults to TUI when no prompt or --print
+        assertEquals(CliMode.TUI, resolveEffectiveCliMode(parseCliArgs(emptyList()), isInteractiveTty = true))
+        // Non-TTY (piped stdin, even if 0 bytes buffered yet!) defaults to TEXT
+        assertEquals(CliMode.TEXT, resolveEffectiveCliMode(parseCliArgs(emptyList()), isInteractiveTty = false))
+        // Inline prompt or --print always selects TEXT unless --mode overrides
+        assertEquals(CliMode.TEXT, resolveEffectiveCliMode(parseCliArgs(listOf("hello")), isInteractiveTty = true))
+        assertEquals(CliMode.TEXT, resolveEffectiveCliMode(parseCliArgs(listOf("-p")), isInteractiveTty = true))
+        assertEquals(CliMode.TUI, resolveEffectiveCliMode(parseCliArgs(listOf("--mode", "tui", "hello")), isInteractiveTty = false))
+        assertEquals(CliMode.JSON, resolveEffectiveCliMode(parseCliArgs(listOf("--mode", "json")), isInteractiveTty = false))
+        assertEquals(CliMode.RPC, resolveEffectiveCliMode(parseCliArgs(listOf("--mode", "rpc")), isInteractiveTty = true))
     }
 }
