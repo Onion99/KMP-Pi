@@ -3,8 +3,12 @@ package dev.pi.coding.mcp
 import dev.pi.agent.AgentTool
 import dev.pi.agent.AgentToolResult
 import dev.pi.ai.auth.AuthManager
+import dev.pi.ai.model.ContentBlock
+import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.TextContent
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.coding.cli.PI_KMP_VERSION
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
@@ -25,17 +29,22 @@ import dev.pi.mcp.oauth.McpAuthProvider
 import dev.pi.mcp.oauth.McpOAuthAuthorizationRequiredError
 import dev.pi.mcp.oauth.McpOAuthStateStore
 import dev.pi.mcp.oauth.StoredMcpOAuthProvider
+import dev.pi.mcp.protocol.GetPromptResult
+import dev.pi.mcp.protocol.MCP_OUTPUT_MAX_BYTES
 import dev.pi.mcp.protocol.McpAuthRequiredError
+import dev.pi.mcp.protocol.McpConnectionClosedError
+import dev.pi.mcp.protocol.McpContentBlock
+import dev.pi.mcp.protocol.McpPrompt
 import dev.pi.mcp.protocol.McpRoot
 import dev.pi.mcp.protocol.McpSessionExpiredError
 import dev.pi.mcp.protocol.McpTool
 import dev.pi.mcp.protocol.limitMcpContent
 import dev.pi.mcp.protocol.toMcpModelContent
+import dev.pi.mcp.transport.McpSharedHttpClient
 import dev.pi.mcp.transport.McpTransport
 import dev.pi.mcp.transport.StdioTransportOptions
-import dev.pi.mcp.transport.StreamableHttpTransport
-import dev.pi.mcp.transport.StreamableHttpTransportOptions
 import dev.pi.mcp.transport.createStdioTransport
+import dev.pi.schema.schemaArray
 import dev.pi.schema.schemaObject
 import dev.pi.schema.schemaString
 import kotlinx.coroutines.CancellationException
@@ -48,12 +57,17 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 public enum class McpConnectionStatus {
     DISCONNECTED,
@@ -69,9 +83,18 @@ public data class McpServerSnapshot(
     val config: McpServerConfig,
     val status: McpConnectionStatus,
     val tools: List<McpTool> = emptyList(),
+    val prompts: List<McpPrompt> = emptyList(),
     val hasResources: Boolean = false,
     val instructions: String? = null,
     val errorMessage: String? = null,
+)
+
+public data class DeferredMcpToolInfo(
+    val serverName: String,
+    val toolName: String,
+    val registeredName: String,
+    val description: String?,
+    val activated: Boolean,
 )
 
 /**
@@ -88,66 +111,140 @@ public class McpManager(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
     private val mutex = Mutex()
+    private val stateLock: PiLock = createPiLock()
     private val configs = LinkedHashMap(initialServers)
     private val connections = LinkedHashMap<String, ManagedConnection>()
+    private val activatedDeferredTools = HashSet<String>()
     private val changeListeners = LinkedHashSet<() -> Unit>()
+    @Volatile
+    private var changeListenersSnapshot: List<() -> Unit> = emptyList()
+    @Volatile
+    private var cachedSnapshots: List<McpServerSnapshot> = buildSnapshotsLocked()
+    @Volatile
+    private var cachedConnectedCount: Int = 0
+    @Volatile
+    private var cachedTotalCount: Int = initialServers.size
+    private var sharedHttpClient: McpSharedHttpClient? = null
+
+    private class CompiledToolExposure(
+        val exact: Map<String, McpExposure>,
+        val globs: List<Pair<Regex, McpExposure>>,
+        val fallback: McpExposure,
+    ) {
+        fun resolve(toolName: String): McpExposure {
+            exact[toolName]?.let { return it }
+            for (i in globs.indices) {
+                val (regex, exp) = globs[i]
+                if (regex.matches(toolName)) return exp
+            }
+            return fallback
+        }
+    }
 
     private class ManagedConnection(
         val name: String,
         val config: McpServerConfig,
+        val exposureMatcher: CompiledToolExposure,
         var status: McpConnectionStatus = McpConnectionStatus.DISCONNECTED,
         var client: McpClient? = null,
         var authProvider: McpAuthProvider? = null,
         var tools: List<McpTool> = emptyList(),
+        var prompts: List<McpPrompt> = emptyList(),
         var hasResources: Boolean = false,
         var instructions: String? = null,
         var errorMessage: String? = null,
     )
 
     public fun onToolsChanged(listener: () -> Unit): () -> Unit {
-        changeListeners += listener
-        return { changeListeners.remove(listener) }
+        stateLock.withLock {
+            changeListeners += listener
+            changeListenersSnapshot = changeListeners.toList()
+        }
+        return {
+            stateLock.withLock {
+                changeListeners.remove(listener)
+                changeListenersSnapshot = changeListeners.toList()
+            }
+        }
     }
 
-    public fun getConfiguredServers(): Map<String, McpServerConfig> = LinkedHashMap(configs)
+    public fun getConfiguredServers(): Map<String, McpServerConfig> =
+        stateLock.withLock { LinkedHashMap(configs) }
 
     public fun registerServer(name: String, config: McpServerConfig) {
-        configs[name] = config
+        stateLock.withLock {
+            configs[name] = config
+            refreshSnapshotsCache()
+        }
     }
 
-    public fun getSnapshots(): List<McpServerSnapshot> = configs.map { (name, cfg) ->
+    /**
+     * Returns an immutable volatile snapshot list without allocating per frame or racing with background connects.
+     */
+    public fun getSnapshots(): List<McpServerSnapshot> = cachedSnapshots
+
+    /**
+     * Zero-allocation `(connected, total)` counts for TUI header/footer status badges.
+     */
+    public fun getStatusCounts(): Pair<Int, Int> = cachedConnectedCount to cachedTotalCount
+
+    private fun buildSnapshotsLocked(): List<McpServerSnapshot> = configs.map { (name, cfg) ->
         val conn = connections[name]
         if (conn == null) {
             McpServerSnapshot(name = name, config = cfg, status = McpConnectionStatus.DISCONNECTED)
         } else {
-            McpServerSnapshot(
-                name = name,
-                config = conn.config,
-                status = conn.status,
-                tools = conn.tools,
-                hasResources = conn.hasResources,
-                instructions = conn.instructions,
-                errorMessage = conn.errorMessage,
-            )
+            snapshotOf(conn)
+        }
+    }
+
+    private fun refreshSnapshotsCache() {
+        stateLock.withLock {
+            val snaps = buildSnapshotsLocked()
+            var connected = 0
+            for (i in snaps.indices) {
+                if (snaps[i].status == McpConnectionStatus.CONNECTED) connected++
+            }
+            cachedConnectedCount = connected
+            cachedTotalCount = snaps.size
+            cachedSnapshots = snaps
         }
     }
 
     public suspend fun connectAll(): List<McpServerSnapshot> {
-        val names = configs.entries.filter { it.value.enabled }.map { it.key }
+        val names = stateLock.withLock { configs.entries.filter { it.value.enabled }.map { it.key } }
+        if (names.isEmpty()) return getSnapshots()
+        var anyConnected = false
         coroutineScope {
-            names.map { name -> async { connectServer(name) } }.awaitAll()
+            val results = names.map { name -> async { connectServerInternal(name, notify = false) } }.awaitAll()
+            anyConnected = results.any { it.status == McpConnectionStatus.CONNECTED }
         }
+        refreshSnapshotsCache()
+        if (anyConnected) notifyChanged()
         return getSnapshots()
     }
 
-    public suspend fun connectServer(name: String): McpServerSnapshot {
-        val cfg = configs[name] ?: throw IllegalArgumentException("Unknown MCP server: $name")
-        val conn = mutex.withLock {
-            connections[name]?.client?.let { old -> runCatching { old.close() } }
-            ManagedConnection(name = name, config = cfg, status = McpConnectionStatus.CONNECTING).also {
-                connections[name] = it
+    public suspend fun connectServer(name: String): McpServerSnapshot =
+        connectServerInternal(name, notify = true)
+
+    private suspend fun connectServerInternal(name: String, notify: Boolean): McpServerSnapshot {
+        val cfg = stateLock.withLock { configs[name] }
+            ?: throw IllegalArgumentException("Unknown MCP server: $name")
+        val compiledExposure = compileToolExposure(cfg)
+        val (conn, oldClient) = mutex.withLock {
+            stateLock.withLock {
+                val prev = connections[name]?.client
+                val nextConn = ManagedConnection(
+                    name = name,
+                    config = cfg,
+                    exposureMatcher = compiledExposure,
+                    status = McpConnectionStatus.CONNECTING,
+                )
+                connections[name] = nextConn
+                refreshSnapshotsCache()
+                nextConn to prev
             }
         }
+        oldClient?.let { runCatching { it.close() } }
 
         val authProvider = buildAuthProvider(name, cfg)
         conn.authProvider = authProvider
@@ -169,37 +266,63 @@ public class McpManager(
         return try {
             client.connect(transport)
             val tools = runCatching { client.listTools() }.getOrDefault(emptyList())
+            val prompts = if (client.serverCapabilities.prompts != null) {
+                runCatching { client.listPrompts() }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
             conn.client = client
             conn.tools = tools
+            conn.prompts = prompts
             conn.hasResources = client.serverCapabilities.resources != null
             conn.instructions = client.instructions
             conn.status = McpConnectionStatus.CONNECTED
             conn.errorMessage = null
+            mutex.withLock { refreshSnapshotsCache() }
 
             client.onNotification("notifications/tools/list_changed") {
                 scope.launch {
                     runCatching {
                         val updated = client.listTools()
                         conn.tools = updated
+                        mutex.withLock { refreshSnapshotsCache() }
+                        notifyChanged()
+                    }
+                }
+            }
+            client.onNotification("notifications/prompts/list_changed") {
+                scope.launch {
+                    runCatching {
+                        val updated = client.listPrompts()
+                        conn.prompts = updated
+                        mutex.withLock { refreshSnapshotsCache() }
                         notifyChanged()
                     }
                 }
             }
             client.onClose {
-                if (conn.status == McpConnectionStatus.CONNECTED) {
-                    conn.status = McpConnectionStatus.DISCONNECTED
+                stateLock.withLock {
+                    if (conn.client === client) {
+                        conn.client = null
+                        if (conn.status == McpConnectionStatus.CONNECTED) {
+                            conn.status = McpConnectionStatus.DISCONNECTED
+                        }
+                        refreshSnapshotsCache()
+                    }
                 }
             }
-            notifyChanged()
+            if (notify) notifyChanged()
             snapshotOf(conn)
         } catch (e: McpOAuthAuthorizationRequiredError) {
             conn.status = McpConnectionStatus.NEEDS_AUTH
             conn.errorMessage = e.message
+            mutex.withLock { refreshSnapshotsCache() }
             runCatching { client.close() }
             snapshotOf(conn)
         } catch (e: McpAuthRequiredError) {
             conn.status = McpConnectionStatus.NEEDS_AUTH
             conn.errorMessage = e.message
+            mutex.withLock { refreshSnapshotsCache() }
             runCatching { client.close() }
             snapshotOf(conn)
         } catch (e: CancellationException) {
@@ -208,30 +331,142 @@ public class McpManager(
         } catch (e: Throwable) {
             conn.status = McpConnectionStatus.FAILED
             conn.errorMessage = e.message ?: e.toString()
+            mutex.withLock { refreshSnapshotsCache() }
             runCatching { client.close() }
             snapshotOf(conn)
         }
     }
 
     /**
-     * Builds all currently active [AgentTool]s across connected MCP servers (including resource tools
-     * if any connected server advertises `resources` capability).
+     * Searches deferred MCP tools across connected servers.
+     */
+    public fun searchDeferredTools(
+        query: String? = null,
+        server: String? = null,
+    ): List<DeferredMcpToolInfo> {
+        val needle = query?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val serverFilter = server?.trim()?.takeIf { it.isNotEmpty() }
+        val usedNames = HashSet<String>()
+        val out = mutableListOf<DeferredMcpToolInfo>()
+        val (connEntries, activatedCopy) = stateLock.withLock {
+            connections.entries.map { it.key to it.value } to HashSet(activatedDeferredTools)
+        }
+        for ((serverName, conn) in connEntries) {
+            if (conn.status != McpConnectionStatus.CONNECTED) continue
+            if (!conn.config.enabled || conn.config.exposure == McpExposure.HIDDEN) continue
+            val exposureMatcher = conn.exposureMatcher
+            for (tool in conn.tools) {
+                val toolExp = exposureMatcher.resolve(tool.name)
+                if (toolExp == McpExposure.HIDDEN) continue
+                val agentToolName = createMcpToolName(serverName, tool.name) { it in usedNames }
+                usedNames += agentToolName
+                if (toolExp != McpExposure.DEFERRED) continue
+                if (serverFilter != null && !serverName.equals(serverFilter, ignoreCase = true) &&
+                    !mcpNamespace(serverName).equals(serverFilter, ignoreCase = true)
+                ) {
+                    continue
+                }
+                if (needle != null) {
+                    val haystack = "${serverName} ${tool.name} ${agentToolName} ${tool.title ?: ""} ${tool.description ?: ""}".lowercase()
+                    if (needle !in haystack) continue
+                }
+                val isActivated = agentToolName in activatedCopy || "$serverName::${tool.name}" in activatedCopy
+                out += DeferredMcpToolInfo(
+                    serverName = serverName,
+                    toolName = tool.name,
+                    registeredName = agentToolName,
+                    description = tool.description,
+                    activated = isActivated,
+                )
+            }
+        }
+        return out
+    }
+
+    /**
+     * Activates one or more deferred MCP tools by registered name (`mcp__...`), `server/tool`, or raw tool name.
+     * Triggers [onToolsChanged] listeners so active sessions receive the newly loaded tools immediately.
+     */
+    public fun activateDeferredTools(identifiers: Collection<String>): List<String> {
+        if (identifiers.isEmpty()) return emptyList()
+        val wanted = identifiers.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (wanted.isEmpty()) return emptyList()
+
+        val allDeferred = searchDeferredTools()
+        val matched = mutableListOf<String>()
+        var changed = false
+        stateLock.withLock {
+            for (info in allDeferred) {
+                val hits = info.registeredName in wanted ||
+                    info.toolName in wanted ||
+                    "${info.serverName}/${info.toolName}" in wanted ||
+                    "${info.serverName}::${info.toolName}" in wanted
+                if (hits) {
+                    matched += info.registeredName
+                    val key = "${info.serverName}::${info.toolName}"
+                    if (activatedDeferredTools.add(key) || activatedDeferredTools.add(info.registeredName)) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        if (changed) notifyChanged()
+        return matched
+    }
+
+    public fun getAvailablePrompts(): List<Pair<String, McpPrompt>> = stateLock.withLock {
+        val out = mutableListOf<Pair<String, McpPrompt>>()
+        for ((serverName, conn) in connections) {
+            if (conn.status != McpConnectionStatus.CONNECTED) continue
+            if (!conn.config.enabled || conn.config.exposure == McpExposure.HIDDEN) continue
+            for (p in conn.prompts) {
+                out += serverName to p
+            }
+        }
+        out
+    }
+
+    public suspend fun getPrompt(
+        serverName: String,
+        promptName: String,
+        arguments: Map<String, String>? = null,
+    ): GetPromptResult = withClient(serverName) { client ->
+        client.getPrompt(name = promptName, arguments = arguments)
+    }
+
+    /**
+     * Builds all currently active [AgentTool]s across connected MCP servers (including resource tools,
+     * `mcp_load_tools` for deferred tools, and `get_mcp_prompt` for advertised MCP prompts).
      */
     public fun buildAgentTools(): List<AgentTool> {
         val result = mutableListOf<AgentTool>()
         val usedNames = HashSet<String>()
         var anyResources = false
+        var anyPrompts = false
+        var anyUnactivatedDeferred = false
+        val (connEntries, activatedCopy) = stateLock.withLock {
+            connections.entries.map { it.key to it.value } to HashSet(activatedDeferredTools)
+        }
 
-        for ((serverName, conn) in connections) {
+        for ((serverName, conn) in connEntries) {
             if (conn.status != McpConnectionStatus.CONNECTED) continue
             if (!conn.config.enabled || conn.config.exposure == McpExposure.HIDDEN) continue
             if (conn.hasResources) anyResources = true
+            if (conn.prompts.isNotEmpty()) anyPrompts = true
 
+            val exposureMatcher = conn.exposureMatcher
             for (tool in conn.tools) {
-                val toolExp = resolveToolExposure(conn.config, tool.name)
+                val toolExp = exposureMatcher.resolve(tool.name)
                 if (toolExp == McpExposure.HIDDEN) continue
                 val agentToolName = createMcpToolName(serverName, tool.name) { it in usedNames }
                 usedNames += agentToolName
+                if (toolExp == McpExposure.DEFERRED) {
+                    val isActivated = agentToolName in activatedCopy || "$serverName::${tool.name}" in activatedCopy
+                    if (!isActivated) {
+                        anyUnactivatedDeferred = true
+                        continue
+                    }
+                }
                 result += McpAgentToolAdapter(
                     serverName = serverName,
                     mcpTool = tool,
@@ -242,22 +477,38 @@ public class McpManager(
             }
         }
 
+        if (anyUnactivatedDeferred) {
+            result += LoadMcpToolsTool(this)
+        }
         if (anyResources) {
             result += ListMcpResourcesTool(this)
             result += ListMcpResourceTemplatesTool(this)
-            result += ReadMcpResourceTool(this)
+            result += ReadMcpResourceTool(this, fs)
+        }
+        if (anyPrompts) {
+            result += GetMcpPromptTool(this)
         }
         return result
     }
 
     public fun formatPromptSummary(): String? {
         val lines = mutableListOf<String>()
+        val deferredByServer = searchDeferredTools().groupBy { it.serverName }
         for (snap in getSnapshots()) {
             if (!snap.config.enabled || snap.config.exposure == McpExposure.HIDDEN) continue
             val ns = mcpNamespace(snap.name)
             val summary = mcpServerSummary(snap.config.description, snap.instructions)?.take(200)
             val statusStr = when (snap.status) {
-                McpConnectionStatus.CONNECTED -> "${snap.tools.size} tool(s)"
+                McpConnectionStatus.CONNECTED -> {
+                    val deferredList = deferredByServer[snap.name].orEmpty()
+                    val unactivated = deferredList.count { !it.activated }
+                    val directCount = (snap.tools.size - unactivated).coerceAtLeast(0)
+                    buildList {
+                        add("$directCount active tool(s)")
+                        if (unactivated > 0) add("$unactivated deferred — load via mcp_load_tools")
+                        if (snap.prompts.isNotEmpty()) add("${snap.prompts.size} prompt(s)")
+                    }.joinToString(", ")
+                }
                 McpConnectionStatus.NEEDS_AUTH -> "needs auth (`pi mcp login ${snap.name}`)"
                 McpConnectionStatus.FAILED -> "failed: ${snap.errorMessage?.take(80)}"
                 else -> snap.status.name.lowercase()
@@ -271,15 +522,16 @@ public class McpManager(
     }
 
     public suspend fun <T> withClient(serverName: String, block: suspend (McpClient) -> T): T {
-        val conn = connections[serverName] ?: run {
+        val conn = stateLock.withLock { connections[serverName] } ?: run {
             connectServer(serverName)
-            connections[serverName] ?: throw IllegalArgumentException("Unknown MCP server: $serverName")
+            stateLock.withLock { connections[serverName] }
+                ?: throw IllegalArgumentException("Unknown MCP server: $serverName")
         }
-        val active = conn.client ?: run {
+        val active = stateLock.withLock { conn.client } ?: run {
             connectServer(serverName)
-            connections[serverName]?.client
+            stateLock.withLock { connections[serverName]?.client }
                 ?: throw IllegalStateException(
-                    "MCP server '$serverName' is not connected (${connections[serverName]?.errorMessage ?: connections[serverName]?.status})",
+                    "MCP server '$serverName' is not connected (${stateLock.withLock { connections[serverName]?.errorMessage ?: connections[serverName]?.status }})",
                 )
         }
         return try {
@@ -287,31 +539,61 @@ public class McpManager(
         } catch (_: McpSessionExpiredError) {
             // Reconnect once with a fresh session on HTTP 404
             connectServer(serverName)
-            val fresh = connections[serverName]?.client
+            val fresh = stateLock.withLock { connections[serverName]?.client }
                 ?: throw IllegalStateException("Failed to reconnect MCP server '$serverName' after session expiry")
+            block(fresh)
+        } catch (_: McpConnectionClosedError) {
+            // Reconnect once if transport closed between checks and send
+            connectServer(serverName)
+            val fresh = stateLock.withLock { connections[serverName]?.client }
+                ?: throw IllegalStateException("Failed to reconnect MCP server '$serverName' after connection close")
             block(fresh)
         }
     }
 
-    public fun getConnectedResourceServers(): List<String> =
+    public fun getConnectedResourceServers(): List<String> = stateLock.withLock {
         connections.values
             .filter { it.status == McpConnectionStatus.CONNECTED && it.hasResources && it.config.exposure != McpExposure.HIDDEN }
             .map { it.name }
-
-    public suspend fun closeAll() {
-        val all = mutex.withLock {
-            val copy = connections.values.toList()
-            connections.clear()
-            copy
-        }
-        for (conn in all) {
-            conn.status = McpConnectionStatus.CLOSED
-            runCatching { conn.client?.close() }
-            runCatching { conn.authProvider?.settled() }
-        }
     }
 
-    private fun buildAuthProvider(name: String, cfg: McpServerConfig): McpAuthProvider? {
+    public suspend fun closeAll() {
+        val (all, httpToClose) = mutex.withLock {
+            val copy = stateLock.withLock {
+                val list = connections.values.toList()
+                connections.clear()
+                refreshSnapshotsCache()
+                list
+            }
+            val hc = sharedHttpClient
+            sharedHttpClient = null
+            copy to hc
+        }
+        if (all.size <= 1) {
+            for (conn in all) {
+                conn.status = McpConnectionStatus.CLOSED
+                runCatching { conn.client?.close() }
+                runCatching { conn.authProvider?.settled() }
+            }
+        } else {
+            coroutineScope {
+                all.map { conn ->
+                    async {
+                        conn.status = McpConnectionStatus.CLOSED
+                        runCatching { conn.client?.close() }
+                        runCatching { conn.authProvider?.settled() }
+                    }
+                }.awaitAll()
+            }
+        }
+        runCatching { httpToClose?.close() }
+    }
+
+    private suspend fun getOrCreateSharedHttpClient(): McpSharedHttpClient = mutex.withLock {
+        sharedHttpClient ?: McpSharedHttpClient().also { sharedHttpClient = it }
+    }
+
+    private suspend fun buildAuthProvider(name: String, cfg: McpServerConfig): McpAuthProvider? {
         if (cfg !is McpHttpServerConfig) return null
         cfg.auth?.provider?.let { providerRef ->
             val am = authManager ?: return null
@@ -320,12 +602,16 @@ public class McpManager(
         if (cfg.oauth != null || oauthStateStore != null) {
             val store = oauthStateStore ?: return null
             val key = "${mcpNamespace(name)}|${cfg.url}"
-            return StoredMcpOAuthProvider(stateKey = key, serverUrl = cfg.url, store = store)
+            return if (transportFactory == null) {
+                getOrCreateSharedHttpClient().createOAuthProvider(stateKey = key, serverUrl = cfg.url, store = store)
+            } else {
+                StoredMcpOAuthProvider(stateKey = key, serverUrl = cfg.url, store = store)
+            }
         }
         return null
     }
 
-    private fun createTransport(
+    private suspend fun createTransport(
         name: String,
         cfg: McpServerConfig,
         authProvider: McpAuthProvider?,
@@ -340,28 +626,27 @@ public class McpManager(
                     cwd = cfg.cwd ?: cwd,
                 ),
             )
-            is McpHttpServerConfig -> StreamableHttpTransport(
-                StreamableHttpTransportOptions(
-                    url = cfg.url,
-                    headers = cfg.headers,
-                    authProvider = authProvider,
-                    scope = scope,
-                ),
+            is McpHttpServerConfig -> getOrCreateSharedHttpClient().createTransport(
+                url = cfg.url,
+                headers = cfg.headers,
+                authProvider = authProvider,
+                scope = scope,
             )
         }
     }
 
-    private fun resolveToolExposure(cfg: McpServerConfig, toolName: String): McpExposure {
-        cfg.toolExposure[toolName]?.let { return it }
+    private fun compileToolExposure(cfg: McpServerConfig): CompiledToolExposure {
+        val exact = HashMap<String, McpExposure>()
+        val globs = ArrayList<Pair<Regex, McpExposure>>()
         for ((pattern, exp) in cfg.toolExposure) {
-            if ('*' in pattern && matchSimpleGlob(pattern, toolName)) return exp
+            if ('*' in pattern) {
+                val regex = Regex("^" + pattern.split('*').joinToString(".*") { Regex.escape(it) } + "$")
+                globs.add(regex to exp)
+            } else {
+                exact[pattern] = exp
+            }
         }
-        return cfg.exposure
-    }
-
-    private fun matchSimpleGlob(pattern: String, text: String): Boolean {
-        val regex = Regex("^" + pattern.split('*').joinToString(".*") { Regex.escape(it) } + "$")
-        return regex.matches(text)
+        return CompiledToolExposure(exact = exact, globs = globs, fallback = cfg.exposure)
     }
 
     private fun snapshotOf(conn: ManagedConnection): McpServerSnapshot = McpServerSnapshot(
@@ -369,13 +654,15 @@ public class McpManager(
         config = conn.config,
         status = conn.status,
         tools = conn.tools,
+        prompts = conn.prompts,
         hasResources = conn.hasResources,
         instructions = conn.instructions,
         errorMessage = conn.errorMessage,
     )
 
     private fun notifyChanged() {
-        for (l in changeListeners.toList()) runCatching { l() }
+        val snap = changeListenersSnapshot
+        for (i in snap.indices) runCatching { snap[i]() }
     }
 
     public companion object {
@@ -457,10 +744,18 @@ private class ListMcpResourcesTool(
     ): AgentToolResult {
         val filterServer = params["server"]?.jsonPrimitive?.contentOrNull
         val targets = if (filterServer != null) listOf(filterServer) else manager.getConnectedResourceServers()
+        val fetched = if (targets.size <= 1) {
+            targets.map { srv -> srv to manager.withClient(srv) { it.listResources() } }
+        } else {
+            coroutineScope {
+                targets.map { srv ->
+                    async { srv to manager.withClient(srv) { it.listResources() } }
+                }.awaitAll()
+            }
+        }
         val lines = mutableListOf<String>()
         val itemsArr = buildJsonArray {
-            for (srv in targets) {
-                val resources = manager.withClient(srv) { it.listResources() }
+            for ((srv, resources) in fetched) {
                 for (r in resources) {
                     if (r.uri.startsWith("ui://")) continue
                     lines += "[$srv] ${r.uri} — ${r.title ?: r.name}${r.mimeType?.let { " ($it)" }.orEmpty()}"
@@ -498,9 +793,21 @@ private class ListMcpResourceTemplatesTool(
     ): AgentToolResult {
         val filterServer = params["server"]?.jsonPrimitive?.contentOrNull
         val targets = if (filterServer != null) listOf(filterServer) else manager.getConnectedResourceServers()
+        val fetched = if (targets.size <= 1) {
+            targets.map { srv ->
+                srv to runCatching { manager.withClient(srv) { it.listResourceTemplates() } }.getOrDefault(emptyList())
+            }
+        } else {
+            coroutineScope {
+                targets.map { srv ->
+                    async {
+                        srv to runCatching { manager.withClient(srv) { it.listResourceTemplates() } }.getOrDefault(emptyList())
+                    }
+                }.awaitAll()
+            }
+        }
         val lines = mutableListOf<String>()
-        for (srv in targets) {
-            val templates = runCatching { manager.withClient(srv) { it.listResourceTemplates() } }.getOrDefault(emptyList())
+        for ((srv, templates) in fetched) {
             for (t in templates) {
                 lines += "[$srv] ${t.uriTemplate} — ${t.title ?: t.name}"
             }
@@ -511,8 +818,141 @@ private class ListMcpResourceTemplatesTool(
     }
 }
 
+private class LoadMcpToolsTool(
+    private val manager: McpManager,
+) : AgentTool {
+    override val name: String = "mcp_load_tools"
+    override val label: String = "mcp_load_tools"
+    override val description: String =
+        "Search or activate deferred MCP tools so they become directly callable in subsequent turns."
+    override val parameters: JsonObject = schemaObject {
+        optional("query", schemaString("Optional keyword filter to search available deferred MCP tools"))
+        optional("server", schemaString("Optional MCP server name to filter deferred tools"))
+        optional("tools", schemaArray(schemaString(), "Tool names (mcp__..., server/tool, or raw tool name) to activate"))
+    }
+
+    override suspend fun execute(
+        toolCallId: String,
+        params: JsonObject,
+        onUpdate: suspend (AgentToolResult) -> Unit,
+    ): AgentToolResult {
+        val query = params["query"]?.jsonPrimitive?.contentOrNull
+        val server = params["server"]?.jsonPrimitive?.contentOrNull
+        val toActivate = (params["tools"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+            .orEmpty()
+
+        val activated = if (toActivate.isNotEmpty()) {
+            manager.activateDeferredTools(toActivate)
+        } else {
+            emptyList()
+        }
+        val matches = manager.searchDeferredTools(query = query, server = server)
+        val lines = mutableListOf<String>()
+        if (toActivate.isNotEmpty()) {
+            if (activated.isEmpty()) {
+                lines += "No matching deferred tools found for: ${toActivate.joinToString(", ")}"
+            } else {
+                lines += "Activated ${activated.size} MCP tool(s): ${activated.joinToString(", ")}"
+            }
+        }
+        if (matches.isEmpty()) {
+            lines += "No deferred MCP tools match the current filter."
+        } else {
+            lines += "Deferred MCP tools (${matches.size}):"
+            for (m in matches) {
+                val badge = if (m.activated) "[active]" else "[deferred]"
+                val desc = m.description?.take(120)?.let { " — $it" }.orEmpty()
+                lines += "- $badge ${m.registeredName} (${m.serverName}/${m.toolName})$desc"
+            }
+        }
+        return AgentToolResult(
+            content = listOf(TextContent(lines.joinToString("\n"))),
+            details = buildJsonObject {
+                put("activated", JsonArray(activated.map(::JsonPrimitive)))
+                put("matchedCount", matches.size)
+            },
+        )
+    }
+}
+
+private class GetMcpPromptTool(
+    private val manager: McpManager,
+) : AgentTool {
+    override val name: String = "get_mcp_prompt"
+    override val label: String = "get_mcp_prompt"
+    override val description: String =
+        "Retrieve and render a prompt template advertised by a connected MCP server. Omit server/name to list available prompts."
+    override val parameters: JsonObject = schemaObject {
+        optional("server", schemaString("MCP server name"))
+        optional("name", schemaString("Prompt name on the MCP server"))
+        optional("arguments", schemaObject {
+            description = "Optional string arguments for the prompt"
+            additionalProperties = true
+        })
+    }
+
+    override suspend fun execute(
+        toolCallId: String,
+        params: JsonObject,
+        onUpdate: suspend (AgentToolResult) -> Unit,
+    ): AgentToolResult {
+        val server = params["server"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val promptName = params["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        if (server == null || promptName == null) {
+            val all = manager.getAvailablePrompts()
+            if (all.isEmpty()) {
+                return AgentToolResult(content = listOf(TextContent("No MCP prompts available.")))
+            }
+            val text = all.joinToString("\n") { (srv, p) ->
+                val argsDesc = p.arguments.orEmpty().joinToString(", ") { arg ->
+                    if (arg.required == true) "${arg.name}*" else arg.name
+                }.let { if (it.isNotEmpty()) " ($it)" else "" }
+                val desc = p.description?.let { " — $it" }.orEmpty()
+                "- /mcp:$srv:${p.name}$argsDesc$desc"
+            }
+            return AgentToolResult(content = listOf(TextContent(text)))
+        }
+        val argMap = (params["arguments"] as? JsonObject)?.entries
+            ?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }
+            ?.toMap()
+        val result = manager.getPrompt(server, promptName, argMap)
+        val rendered = formatMcpPromptResult(result)
+        return AgentToolResult(
+            content = listOf(TextContent(rendered.ifEmpty { "(empty prompt)" })),
+            details = buildJsonObject {
+                put("server", server)
+                put("name", promptName)
+                put("messageCount", result.messages.size)
+            },
+        )
+    }
+}
+
+public fun formatMcpPromptResult(result: GetPromptResult): String = buildString {
+    result.description?.takeIf { it.isNotBlank() }?.let {
+        append(it)
+        if (result.messages.isNotEmpty()) append("\n\n")
+    }
+    result.messages.forEachIndexed { idx, msg ->
+        if (idx > 0) append("\n\n")
+        val contentText = when (val block = msg.content) {
+            is McpContentBlock.Text -> block.text
+            is McpContentBlock.Image -> "[image ${block.mimeType}]"
+            is McpContentBlock.Audio -> "[audio ${block.mimeType}]"
+            is McpContentBlock.ResourceLink -> "[resource ${block.uri}: ${block.title ?: block.name}]"
+            is McpContentBlock.EmbeddedResource -> block.resource.text ?: "[binary resource ${block.resource.uri}]"
+        }
+        if (result.messages.size > 1) {
+            append("[${msg.role}]\n")
+        }
+        append(contentText)
+    }
+}
+
 private class ReadMcpResourceTool(
     private val manager: McpManager,
+    private val fs: FileSystem,
 ) : AgentTool {
     override val name: String = "read_mcp_resource"
     override val label: String = "read_mcp_resource"
@@ -522,6 +962,7 @@ private class ReadMcpResourceTool(
         required("uri", schemaString("Resource URI to read"))
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
     override suspend fun execute(
         toolCallId: String,
         params: JsonObject,
@@ -532,11 +973,44 @@ private class ReadMcpResourceTool(
         val uri = params["uri"]?.jsonPrimitive?.contentOrNull
             ?: throw IllegalArgumentException("Missing required parameter: uri")
         val res = manager.withClient(server) { it.readResource(uri) }
-        val text = res.contents.joinToString("\n\n") { item ->
-            item.text ?: "[binary resource ${item.uri} (${item.mimeType ?: "application/octet-stream"})]"
+        val blocks = mutableListOf<ContentBlock>()
+        for (item in res.contents) {
+            when {
+                item.text != null -> blocks += TextContent(item.text!!)
+                item.blob != null && item.mimeType?.startsWith("image/", ignoreCase = true) == true -> {
+                    blocks += ImageContent(data = item.blob!!, mimeType = item.mimeType!!)
+                }
+                item.blob != null -> {
+                    val mime = item.mimeType ?: "application/octet-stream"
+                    val isTextMime = mime.startsWith("text/", ignoreCase = true) ||
+                        mime.equals("application/json", ignoreCase = true) ||
+                        mime.endsWith("+json", ignoreCase = true) ||
+                        mime.endsWith("+xml", ignoreCase = true) ||
+                        mime.equals("application/xml", ignoreCase = true)
+                    val decoded = runCatching { Base64.decode(item.blob!!) }.getOrNull()
+                    if (decoded != null && isTextMime) {
+                        blocks += TextContent(decoded.decodeToString())
+                    } else if (decoded != null) {
+                        val spillPath = fs.createTempFile("pi-mcp-res-", ".bin")
+                        fs.writeBytes(spillPath, decoded)
+                        blocks += TextContent("[Binary resource ${item.uri} ($mime, ${decoded.size} bytes) saved to $spillPath]")
+                    } else {
+                        blocks += TextContent("[binary resource ${item.uri} ($mime)]")
+                    }
+                }
+            }
         }
+        val limited = limitMcpContent(
+            content = blocks.ifEmpty { listOf(TextContent("(empty resource)")) },
+            maxBytes = MCP_OUTPUT_MAX_BYTES,
+            saveOutput = { text, ext ->
+                val p = fs.createTempFile("pi-mcp-res-", ext)
+                fs.writeText(p, text)
+                p
+            },
+        )
         return AgentToolResult(
-            content = listOf(TextContent(text.ifEmpty { "(empty resource)" })),
+            content = limited,
             details = buildJsonObject {
                 put("server", server)
                 put("uri", uri)

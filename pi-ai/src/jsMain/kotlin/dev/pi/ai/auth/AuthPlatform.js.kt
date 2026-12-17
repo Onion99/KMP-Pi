@@ -12,7 +12,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import org.khronos.webgl.Uint8Array
 import org.khronos.webgl.get
-import kotlin.random.Random
+
+private val browserDefaultCredentialStore: CredentialStore by lazy { InMemoryCredentialStore() }
 
 private fun isNodeRuntime(): Boolean =
     js("typeof process !== 'undefined' && process != null && process.versions != null && process.versions.node != null")
@@ -41,7 +42,7 @@ public actual fun secureRandomBytes(size: Int): ByteArray {
             return ByteArray(size) { i -> (buf[i] as Int).toByte() }
         }
     }
-    return Random.Default.nextBytes(size)
+    throw IllegalStateException("Cryptographically secure random generator unavailable (WebCrypto and Node crypto are unavailable)")
 }
 
 public actual fun localFileExists(path: String): Boolean {
@@ -54,8 +55,8 @@ public actual fun localFileExists(path: String): Boolean {
 }
 
 public actual fun defaultCredentialStore(agentDir: String?): CredentialStore {
-    if (!isNodeRuntime()) return InMemoryCredentialStore()
-    val pathMod = nodeRequire("path") ?: return InMemoryCredentialStore()
+    if (!isNodeRuntime()) return browserDefaultCredentialStore
+    val pathMod = nodeRequire("path") ?: return browserDefaultCredentialStore
     val dir = agentDir ?: pathMod.join(nodeHomeDir(), ".pi", "agent").toString()
     val authPath = pathMod.join(dir, "auth.json").toString()
     return NodeFileCredentialStore(authPath)
@@ -91,7 +92,7 @@ public actual fun openBrowserUrl(url: String): Boolean {
     return false
 }
 
-public actual fun startOAuthCallbackServer(
+public actual suspend fun startOAuthCallbackServer(
     providerName: String,
     host: String,
     port: Int,
@@ -107,6 +108,7 @@ public actual fun startOAuthCallbackServer(
     val http = nodeRequire("http")
         ?: throw UnsupportedOperationException("Node http module unavailable")
     val result = CompletableDeferred<Map<String, String>>()
+    val listeningPort = CompletableDeferred<Int>()
     val normalizedPath = if (path.startsWith("/")) path else "/$path"
 
     val server: dynamic = http.createServer { req: dynamic, res: dynamic ->
@@ -159,9 +161,28 @@ public actual fun startOAuthCallbackServer(
         }
     }
 
+    server.on("error") { err: dynamic ->
+        val ex = IllegalStateException("OAuth callback server error: ${err?.message ?: err}")
+        if (!listeningPort.isCompleted) {
+            listeningPort.completeExceptionally(ex)
+        }
+        if (!result.isCompleted) {
+            result.completeExceptionally(ex)
+        }
+    }
+    server.once("listening") {
+        val addr = server.address()
+        val bound = if (addr != null && addr.port != null) (addr.port as Number).toInt() else port
+        listeningPort.complete(bound)
+    }
     server.listen(port, host)
-    val addr = server.address()
-    val boundPort = if (addr != null && addr.port != null) (addr.port as Int) else port
+
+    val boundPort = try {
+        listeningPort.await()
+    } catch (t: Throwable) {
+        runCatching { server.close() }
+        throw t
+    }
     val uri = "http://$host:$boundPort$normalizedPath"
 
     return object : OAuthCallbackHandle {
@@ -171,6 +192,11 @@ public actual fun startOAuthCallbackServer(
 
         override fun close() {
             result.cancel()
+            runCatching {
+                if (js("typeof server.closeAllConnections === 'function'").unsafeCast<Boolean>()) {
+                    server.closeAllConnections()
+                }
+            }
             runCatching { server.close() }
         }
     }
@@ -180,7 +206,21 @@ public class NodeFileCredentialStore(
     public val authPath: String,
 ) : CredentialStore {
     private val fileMutex = Mutex()
+    private val providerLocksMutex = Mutex()
+    private val providerLocks = LinkedHashMap<String, Mutex>()
     private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
+
+    private data class CachedAuthFile(
+        val mtimeMs: Double,
+        val size: Double,
+        val map: Map<String, JsonElement>,
+    )
+
+    private var cachedFile: CachedAuthFile? = null
+
+    private suspend fun providerMutex(providerId: String): Mutex = providerLocksMutex.withLock {
+        providerLocks.getOrPut(providerId) { Mutex() }
+    }
 
     override fun readSyncOrNull(providerId: String): Credential? {
         val raw = readRawMap()
@@ -209,15 +249,19 @@ public class NodeFileCredentialStore(
     }
 
     override suspend fun modify(providerId: String, fn: suspend (Credential?) -> Credential?): Credential? =
-        fileMutex.withLock {
-            val raw = readRawMap().toMutableMap()
-            val current = raw[providerId]?.let {
-                runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
+        providerMutex(providerId).withLock {
+            val current = fileMutex.withLock {
+                readRawMap()[providerId]?.let {
+                    runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
+                }
             }
             val next = fn(current)
             if (next != null) {
-                raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
-                writeRawMap(raw)
+                fileMutex.withLock {
+                    val raw = readRawMap().toMutableMap()
+                    raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
+                    writeRawMap(raw)
+                }
                 next
             } else {
                 current
@@ -235,13 +279,30 @@ public class NodeFileCredentialStore(
 
     private fun readRawMap(): Map<String, JsonElement> {
         val fs = nodeRequire("fs") ?: return emptyMap()
-        if (fs.existsSync(authPath) != true) return emptyMap()
+        val stat: dynamic = runCatching { fs.statSync(authPath) }.getOrNull()
+        if (stat == null || stat == undefined) {
+            cachedFile = null
+            return emptyMap()
+        }
+        val mtimeMs = (stat.mtimeMs as? Number)?.toDouble() ?: -1.0
+        val size = (stat.size as? Number)?.toDouble() ?: -1.0
+        val cached = cachedFile
+        if (cached != null && mtimeMs >= 0.0 && size >= 0.0 && cached.mtimeMs == mtimeMs && cached.size == size) {
+            return cached.map
+        }
         val text = runCatching { fs.readFileSync(authPath, "utf8").toString() }.getOrNull()
             ?.removePrefix("\uFEFF")
             ?.trim()
             .orEmpty()
-        if (text.isEmpty()) return emptyMap()
-        return runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: emptyMap()
+        if (text.isEmpty()) {
+            cachedFile = null
+            return emptyMap()
+        }
+        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return emptyMap()
+        if (mtimeMs >= 0.0 && size >= 0.0) {
+            cachedFile = CachedAuthFile(mtimeMs, size, obj)
+        }
+        return obj
     }
 
     private fun writeRawMap(map: Map<String, JsonElement>) {
@@ -250,9 +311,19 @@ public class NodeFileCredentialStore(
         val parent = pathMod.dirname(authPath).toString()
         fs.mkdirSync(parent, js("{ recursive: true }"))
         val json = PiAiJson.encodeToString(rawMapSerializer, map) + "\n"
-        val tmp = "$authPath.tmp"
-        fs.writeFileSync(tmp, json, js("{ encoding: 'utf8', mode: 0o600 }"))
-        fs.renameSync(tmp, authPath)
+        val tmp = "$authPath.${uuidv7()}.tmp"
+        try {
+            // Atomic exclusive create with 0600 permissions before writing secret contents.
+            fs.writeFileSync(tmp, json, js("{ encoding: 'utf8', mode: 0o600, flag: 'wx' }"))
+            fs.renameSync(tmp, authPath)
+        } catch (t: Throwable) {
+            runCatching { fs.unlinkSync(tmp) }
+            throw t
+        }
+        val stat: dynamic = runCatching { fs.statSync(authPath) }.getOrNull()
+        val mtimeMs = (stat?.mtimeMs as? Number)?.toDouble() ?: -1.0
+        val size = (stat?.size as? Number)?.toDouble() ?: -1.0
+        cachedFile = if (mtimeMs >= 0.0 && size >= 0.0) CachedAuthFile(mtimeMs, size, LinkedHashMap(map)) else null
     }
 }
 

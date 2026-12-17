@@ -29,11 +29,13 @@ import dev.pi.coding.modes.runPrintMode
 import dev.pi.coding.modes.runRpcMode
 import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.resources.ModelsConfigLoader
 import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.coding.resources.TrustStatus
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
+import dev.pi.coding.session.exportSessionToHtml
 import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.createSystemTerminal
 import kotlinx.serialization.json.buildJsonObject
@@ -88,35 +90,59 @@ public suspend fun runCli(args: List<String>): Int {
         println("pi-kmp $PI_KMP_VERSION")
         return 0
     }
+
+    val fs = defaultFileSystem()
+    val cwd = currentWorkingDir()
+    val effectiveAuthManager = if (parsed.agentDir != null) {
+        AuthManager(credentialStore = defaultCredentialStore(parsed.agentDir))
+    } else {
+        authManager
+    }
+
     if (parsed.listModels) {
+        val reg = ModelRegistry()
+        val customLoaded = ModelsConfigLoader.load(
+            cwd = cwd,
+            agentDir = parsed.agentDir,
+            explicitPath = parsed.modelsPath,
+            includeProjectConfig = parsed.trustProject ?: ProjectTrustStore(agentDir = parsed.agentDir, fs = fs).isTrusted(cwd),
+            fs = fs,
+        )
+        ModelsConfigLoader.applyTo(reg, customLoaded)
         val statusByProvider = LinkedHashMap<String, dev.pi.ai.auth.AuthCheckResult>()
-        for (m in BuiltInModels.all) {
+        for (m in reg.getAll()) {
             val check = statusByProvider.getOrPut(m.provider) {
-                authManager.checkAuth(m.provider, refresh = false)
+                effectiveAuthManager.checkAuth(m.provider, refresh = false)
             }
-            val isReady = check.status == AuthCheckStatus.READY
+            val isReady = check.status == AuthCheckStatus.READY || reg.isProviderAvailable(m.provider)
             val authMark = if (isReady) "*" else " "
-            val authInfo = if (isReady) " [${check.authType?.name?.lowercase() ?: "ok"}]" else ""
+            val authInfo = if (check.status == AuthCheckStatus.READY) " [${check.authType?.name?.lowercase() ?: "ok"}]" else ""
             println("[$authMark] ${m.provider}/${m.id} (${m.api}, ctx=${m.contextWindow})$authInfo")
         }
         return 0
     }
 
-    val fs = defaultFileSystem()
-    val cwd = currentWorkingDir()
-
     val sessionManager = when {
         parsed.noSession || parsed.demo -> SessionManager.inMemory(cwd, fs)
         parsed.session != null -> SessionManager.open(parsed.session, cwd, parsed.sessionDir, fs)
+        parsed.resume -> resolveResumedSession(cwd, parsed.resumeQuery, parsed.sessionDir, fs)
         parsed.continueRecent -> SessionManager.continueRecent(cwd, parsed.sessionDir, fs)
         else -> SessionManager.create(cwd, parsed.sessionDir, fs)
+    }
+
+    if (!parsed.exportHtmlPath.isNullOrBlank()) {
+        val html = exportSessionToHtml(sessionManager)
+        val outPath = fs.resolve(cwd, parsed.exportHtmlPath)
+        fs.writeText(outPath, html)
+        println("Exported session ${sessionManager.getSessionId()} to $outPath")
+        return 0
     }
 
     val demoModel = if (parsed.demo) createDemoModel() else null
     val demoStreamFn = if (parsed.demo) createDemoStreamFn() else null
 
     val isInteractiveTty = System.console() != null
-    val trustStore = ProjectTrustStore(fs = fs)
+    val trustStore = ProjectTrustStore(agentDir = parsed.agentDir, fs = fs)
     var trustProjectOverride: Boolean? = parsed.trustProject
     if (
         !parsed.noMcp &&
@@ -147,6 +173,8 @@ public suspend fun runCli(args: List<String>): Int {
     val session = createAgentSession(
         CreateAgentSessionOptions(
             cwd = cwd,
+            agentDir = parsed.agentDir,
+            modelsConfigPath = parsed.modelsPath,
             model = demoModel,
             provider = parsed.provider,
             modelSpec = parsed.model,
@@ -157,10 +185,10 @@ public suspend fun runCli(args: List<String>): Int {
             appendSystemPrompt = parsed.appendSystemPrompt,
             toolNames = parsed.tools ?: if (parsed.demo) listOf("ls", "read", "bash") else null,
             noTools = parsed.noTools,
-            enableMcp = !parsed.noMcp,
+            enableMcp = !parsed.noMcp && !parsed.noTools,
             trustProjectConfig = trustProjectOverride,
             sessionManager = sessionManager,
-            authManager = authManager,
+            authManager = effectiveAuthManager,
             streamFn = demoStreamFn,
             includeContextFiles = !parsed.noContextFiles,
             includeSkills = !parsed.noSkills,
@@ -168,6 +196,20 @@ public suspend fun runCli(args: List<String>): Int {
             fs = fs,
         ),
     )
+
+    if (!parsed.forkEntryId.isNullOrBlank()) {
+        try {
+            session.fork(parsed.forkEntryId)
+        } catch (e: Throwable) {
+            System.err.println("Error: Failed to fork from entry '${parsed.forkEntryId}': ${e.message}")
+            session.close()
+            return 1
+        }
+    }
+
+    if (!parsed.theme.isNullOrBlank()) {
+        session.settingsManager.setTheme(parsed.theme)
+    }
 
     if (session.projectTrustBlockedMcp && parsed.mode != CliMode.RPC && parsed.mode != CliMode.JSON) {
         System.err.println("Warning: Skipped untrusted project .pi/mcp.json in $cwd (pass --trust-project to allow).")
@@ -194,6 +236,7 @@ public suspend fun runCli(args: List<String>): Int {
                     terminal = createSystemTerminal(),
                     options = InteractiveModeOptions(
                         tuiMode = if (parsed.fullscreen) TuiMode.FULLSCREEN else TuiMode.REGULAR,
+                        theme = parsed.theme,
                         initialPrompt = initial,
                         initialImages = fileImages,
                     ),
@@ -217,15 +260,9 @@ public suspend fun runCli(args: List<String>): Int {
                 0
             }
             CliMode.TEXT, CliMode.JSON -> {
-                if (session.mcpManager != null) {
-                    session.connectMcpServers()
-                }
                 val (filePrefix, fileImages) = loadFileArgs(cwd, parsed.fileArgs, fs)
                 val promptList = parsed.messages.toMutableList()
-                val shouldReadPipedStdin = !isInteractiveTty && (
-                    (promptList.isEmpty() && filePrefix.isEmpty() && fileImages.isEmpty()) ||
-                        System.`in`.available() > 0
-                    )
+                val shouldReadPipedStdin = !isInteractiveTty
                 if (shouldReadPipedStdin) {
                     val stdinText = withContext(Dispatchers.IO) {
                         System.`in`.bufferedReader(StandardCharsets.UTF_8).readText().trim()
@@ -241,6 +278,9 @@ public suspend fun runCli(args: List<String>): Int {
                 if (promptList.isEmpty() && filePrefix.isEmpty() && fileImages.isEmpty()) {
                     System.err.println("No prompt provided. Pass a prompt, pipe stdin, use --mode tui, or --mode rpc. Run --help for usage.")
                     return 1
+                }
+                if (session.mcpManager != null) {
+                    session.connectMcpServers()
                 }
                 val initial = buildString {
                     if (filePrefix.isNotEmpty()) {
@@ -271,6 +311,31 @@ public suspend fun runCli(args: List<String>): Int {
     } finally {
         session.close()
     }
+}
+
+private fun resolveResumedSession(
+    cwd: String,
+    query: String?,
+    sessionDir: String?,
+    fs: dev.pi.coding.platform.FileSystem,
+): SessionManager {
+    if (!query.isNullOrBlank()) {
+        val candidatePath = fs.resolve(cwd, query)
+        if (fs.exists(candidatePath) && fs.isFile(candidatePath)) {
+            return SessionManager.open(candidatePath, cwd, sessionDir, fs)
+        }
+        val dir = sessionDir ?: SessionManager.defaultSessionDir(cwd, fs)
+        val needle = query.trim().lowercase()
+        val match = SessionManager.list(dir, fs).firstOrNull { info ->
+            info.id.lowercase().startsWith(needle) ||
+                info.name?.lowercase()?.contains(needle) == true ||
+                info.firstMessage.lowercase().contains(needle)
+        }
+        if (match != null) {
+            return SessionManager.open(match.path, cwd, dir, fs)
+        }
+    }
+    return SessionManager.continueRecent(cwd, sessionDir, fs)
 }
 
 @OptIn(ExperimentalEncodingApi::class)

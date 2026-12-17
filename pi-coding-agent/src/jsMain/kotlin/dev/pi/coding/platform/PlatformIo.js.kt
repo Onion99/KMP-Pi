@@ -43,7 +43,7 @@ private class NodeFileSystem : FileSystem {
         val fd: dynamic = fs.openSync(p, "r")
         val chunkSize = 65536
         val buf: dynamic = js("Buffer.allocUnsafe(chunkSize)")
-        var pending: dynamic = null
+        var pendingParts: dynamic = null
         var stop = false
         try {
             while (!stop) {
@@ -53,13 +53,16 @@ private class NodeFileSystem : FileSystem {
                 while (start < n) {
                     val nl = (buf.indexOf(10, start) as Number).toInt()
                     if (nl < 0 || nl >= n) break
-                    val line: String = if (pending == null) {
+                    val line: String = if (pendingParts == null) {
                         val end = if (nl > start && (buf[nl - 1] as Int) == 13) nl - 1 else nl
                         buf.toString("utf8", start, end).toString()
                     } else {
-                        val tail: dynamic = buf.subarray(start, nl)
-                        val combined: dynamic = js("Buffer.concat([pending, tail])")
-                        pending = null
+                        if (nl > start) {
+                            val tail: dynamic = buf.subarray(start, nl)
+                            pendingParts.push(tail)
+                        }
+                        val combined: dynamic = js("Buffer.concat(pendingParts)")
+                        pendingParts = null
                         val cLen = (combined.length as Number).toInt()
                         val end = if (cLen > 0 && (combined[cLen - 1] as Int) == 13) cLen - 1 else cLen
                         combined.toString("utf8", 0, end).toString()
@@ -72,14 +75,19 @@ private class NodeFileSystem : FileSystem {
                 }
                 if (!stop && start < n) {
                     val rem: dynamic = js("Buffer.from(buf.subarray(start, n))")
-                    pending = if (pending == null) rem else js("Buffer.concat([pending, rem])")
+                    if (pendingParts == null) {
+                        pendingParts = js("[rem]")
+                    } else {
+                        pendingParts.push(rem)
+                    }
                 }
             }
-            if (!stop && pending != null) {
-                val cLen = (pending.length as Number).toInt()
+            if (!stop && pendingParts != null) {
+                val combined: dynamic = js("Buffer.concat(pendingParts)")
+                val cLen = (combined.length as Number).toInt()
                 if (cLen > 0) {
-                    val end = if ((pending[cLen - 1] as Int) == 13) cLen - 1 else cLen
-                    action(pending.toString("utf8", 0, end).toString())
+                    val end = if ((combined[cLen - 1] as Int) == 13) cLen - 1 else cLen
+                    action(combined.toString("utf8", 0, end).toString())
                 }
             }
         } finally {
@@ -89,8 +97,11 @@ private class NodeFileSystem : FileSystem {
 
     override fun readBytes(path: String): ByteArray {
         val buf: dynamic = fs.readFileSync(expandHome(path))
-        val len = buf.length as Int
-        return ByteArray(len) { i -> (buf[i] as Int).toByte() }
+        val len = (buf.length as Number).toInt()
+        if (len == 0) return ByteArray(0)
+        val out = ByteArray(len)
+        js("out.set(new Int8Array(buf.buffer, buf.byteOffset, buf.byteLength))")
+        return out
     }
 
     override fun writeText(path: String, content: String) {
@@ -104,20 +115,21 @@ private class NodeFileSystem : FileSystem {
         val p = expandHome(path)
         val dir = pathMod.dirname(p).toString()
         fs.mkdirSync(dir, js("{ recursive: true }"))
-        val tmp = "$p.${shortHexId(4)}.tmp"
-        fs.writeFileSync(tmp, content, js("{ encoding: 'utf8', mode: 0o600 }"))
-        fs.renameSync(tmp, p)
+        val tmp = "$p.${shortHexId(6)}.tmp"
+        try {
+            fs.writeFileSync(tmp, content, js("{ encoding: 'utf8', mode: 0o600, flag: 'wx' }"))
+            fs.renameSync(tmp, p)
+        } catch (t: Throwable) {
+            runCatching { fs.unlinkSync(tmp) }
+            throw t
+        }
     }
 
     override fun writeBytes(path: String, bytes: ByteArray) {
         val p = expandHome(path)
         val dir = pathMod.dirname(p).toString()
         fs.mkdirSync(dir, js("{ recursive: true }"))
-        val len = bytes.size
-        val u8: dynamic = js("new Uint8Array(len)")
-        for (i in 0 until len) {
-            u8[i] = bytes[i].toInt() and 0xFF
-        }
+        val u8: dynamic = js("new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)")
         fs.writeFileSync(p, u8)
     }
 
@@ -158,6 +170,12 @@ private class NodeFileSystem : FileSystem {
 
     override fun normalize(path: String): String =
         pathMod.resolve(expandHome(path)).toString()
+
+    override fun realPath(path: String): String {
+        val expanded = expandHome(path)
+        return runCatching { fs.realpathSync(expanded).toString() }
+            .getOrElse { pathMod.resolve(expanded).toString() }
+    }
 
     override fun parent(path: String): String? {
         val resolved = pathMod.resolve(expandHome(path)).toString()
@@ -206,6 +224,7 @@ private class NodeProcessExecutor : ProcessExecutor {
         timeoutMs: Long?,
         maxTailBytes: Int,
         createSpillFile: (() -> String)?,
+        shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = runNodeProcess(
         command = command,
@@ -213,6 +232,7 @@ private class NodeProcessExecutor : ProcessExecutor {
         timeoutMs = timeoutMs,
         maxTailBytes = maxTailBytes,
         createSpillFile = createSpillFile,
+        shellKind = shell,
         onOutputChunk = onOutputChunk,
     )
 
@@ -222,14 +242,20 @@ private class NodeProcessExecutor : ProcessExecutor {
         timeoutMs: Long?,
         maxTailBytes: Int?,
         createSpillFile: (() -> String)?,
+        shellKind: ShellKind = ShellKind.AUTO,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = coroutineScope {
         val cp = requireNode("child_process")
             ?: return@coroutineScope ProcessResult(output = "child_process unavailable", exitCode = 1)
         val fs = requireNode("fs")
         val isWin = isWindowsPlatform()
-        val shell = if (isWin) "powershell.exe" else "/bin/sh"
-        val args = if (isWin) {
+        val usePowerShell = shellKind == ShellKind.POWERSHELL || (isWin && shellKind == ShellKind.AUTO)
+        val shell = when {
+            usePowerShell -> if (isWin) "powershell.exe" else "pwsh"
+            isWin -> "powershell.exe"
+            else -> "/bin/sh"
+        }
+        val args = if (usePowerShell || isWin) {
             arrayOf("-NoProfile", "-NonInteractive", "-Command", command)
         } else {
             arrayOf("-c", command)
@@ -399,9 +425,57 @@ public actual fun isWindowsPlatform(): Boolean {
     return runCatching { js("process.platform").toString() == "win32" }.getOrDefault(false)
 }
 
+public actual fun copyToClipboard(text: String): Boolean {
+    if (!isNodeEnv()) return false
+    val cp = requireNode("child_process") ?: return false
+    val platform = runCatching { js("process.platform").toString() }.getOrDefault("")
+    val cmdAndArgs: Pair<String, Array<String>> = when (platform) {
+        "win32" -> "clip" to emptyArray()
+        "darwin" -> "pbcopy" to emptyArray()
+        else -> "xclip" to arrayOf("-selection", "clipboard")
+    }
+    return runCatching {
+        val opts = js("{}")
+        opts.input = text
+        opts.encoding = "utf8"
+        val res = cp.spawnSync(cmdAndArgs.first, cmdAndArgs.second, opts)
+        (res.status as? Number)?.toInt() == 0
+    }.getOrDefault(false)
+}
+
+public actual suspend fun openExternalEditor(initialText: String, extension: String): String? {
+    if (!isNodeEnv()) return null
+    val cp = requireNode("child_process") ?: return null
+    val fs = requireNode("fs") ?: return null
+    val osMod = requireNode("os") ?: return null
+    val pathMod = requireNode("path") ?: return null
+    val env = js("process.env")
+    val editor = (env.VISUAL as? String)?.takeIf { it.isNotBlank() }
+        ?: (env.EDITOR as? String)?.takeIf { it.isNotBlank() }
+        ?: if (isWindowsPlatform()) "notepad.exe" else "vi"
+    val tmp = pathMod.join(osMod.tmpdir().toString(), "pi-edit-${shortHexId(6)}$extension").toString()
+    return try {
+        fs.writeFileSync(tmp, initialText, "utf8")
+        val parts = editor.trim().split(Regex("\\s+"))
+        val res = cp.spawnSync(parts.first(), (parts.drop(1) + tmp).toTypedArray(), js("{ stdio: 'inherit' }"))
+        if ((res.status as? Number)?.toInt() != 0) null else fs.readFileSync(tmp, "utf8").toString()
+    } catch (_: Throwable) {
+        null
+    } finally {
+        runCatching { fs.unlinkSync(tmp) }
+    }
+}
+
 public actual suspend fun runNativeSearchBinary(
     binary: String,
     args: List<String>,
     cwd: String,
     maxOutputBytes: Int,
 ): NativeSearchResult? = null
+
+public actual suspend fun streamNativeSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int? = null

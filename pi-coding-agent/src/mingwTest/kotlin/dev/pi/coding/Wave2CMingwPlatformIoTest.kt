@@ -1,0 +1,113 @@
+package dev.pi.coding
+
+import dev.pi.ai.util.currentTimeMillis
+import dev.pi.ai.util.shortHexId
+import dev.pi.coding.platform.ShellKind
+import dev.pi.coding.platform.currentWorkingDir
+import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.defaultProcessExecutor
+import dev.pi.coding.platform.nativeRemove
+import dev.pi.coding.platform.nativeTempDir
+import dev.pi.tui.core.createSystemTerminal
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class Wave2CMingwPlatformIoTest {
+
+    @Test
+    fun mingwFileSystemSupportsUnicodeChinesePathsAndAccurate64BitMetadata() {
+        val fs = defaultFileSystem()
+        val tempRoot = fs.resolve(nativeTempDir(), "pi-w2c-测试目录-${shortHexId(6)}")
+        val unicodeFile = fs.resolve(tempRoot, "中文数据🚀.txt")
+        val content = "第一行你好世界\n第二行Wave2C🚀\n"
+        try {
+            fs.mkdirs(tempRoot)
+            assertTrue(fs.exists(tempRoot))
+            assertTrue(fs.isDirectory(tempRoot))
+
+            fs.writeText(unicodeFile, content)
+            assertTrue(fs.exists(unicodeFile))
+            assertTrue(fs.isFile(unicodeFile))
+            assertEquals(content.encodeToByteArray().size.toLong(), fs.fileSize(unicodeFile))
+            assertTrue(fs.lastModifiedMs(unicodeFile) > 1_700_000_000_000L, "Expected valid Unix epoch ms from FILETIME")
+            assertEquals(content, fs.readText(unicodeFile))
+
+            val lines = mutableListOf<String>()
+            fs.forEachLine(unicodeFile) { line ->
+                lines += line
+                true
+            }
+            assertEquals(listOf("第一行你好世界", "第二行Wave2C🚀"), lines)
+
+            val entries = fs.listDir(tempRoot)
+            val found = entries.firstOrNull { it.name == "中文数据🚀.txt" }
+            assertNotNull(found, "FindFirstFileW must enumerate Unicode filename")
+            assertFalse(found.isDirectory)
+
+            // Exercise MoveFileExW atomic private overwrite on Unicode path
+            fs.writePrivateText(unicodeFile, "秘密配置-中文")
+            assertEquals("秘密配置-中文", fs.readText(unicodeFile))
+        } finally {
+            nativeRemove(unicodeFile)
+        }
+    }
+
+    @Test
+    fun mingwProcessExecutorSupportsSpillToDiskPowerShellAndTimeout() = runTest {
+        withContext(Dispatchers.Default) {
+            val fs = defaultFileSystem()
+            val exec = defaultProcessExecutor()
+            val cwd = currentWorkingDir()
+
+            // 1. Spill-to-disk with PowerShell output > maxTailBytes
+            val spillResult = exec.executeWithSpill(
+                command = "1..200 | ForEach-Object { \"line-\$_-\" + ('x' * 40) }",
+                cwd = cwd,
+                timeoutMs = 15_000L,
+                maxTailBytes = 1024,
+                createSpillFile = { fs.createTempFile("pi-w2c-spill-", ".log") },
+                shell = ShellKind.POWERSHELL,
+            )
+            try {
+                assertEquals(0, spillResult.exitCode)
+                assertFalse(spillResult.timedOut)
+                assertTrue(spillResult.truncated, "Expected spill-to-disk when output exceeds maxTailBytes")
+                val spillPath = assertNotNull(spillResult.fullOutputPath)
+                assertTrue(spillResult.totalBytes > 4096L)
+                assertTrue("line-200-" in spillResult.output)
+                val fullText = fs.readText(spillPath)
+                assertTrue("line-1-" in fullText)
+                assertTrue("line-200-" in fullText)
+            } finally {
+                spillResult.fullOutputPath?.let { nativeRemove(it) }
+            }
+
+            // 2. Timeout enforcement terminates hung process promptly
+            val t0 = currentTimeMillis()
+            val timeoutResult = exec.executeWithSpill(
+                command = "Start-Sleep -Seconds 10",
+                cwd = cwd,
+                timeoutMs = 400L,
+                shell = ShellKind.POWERSHELL,
+            )
+            val elapsed = currentTimeMillis() - t0
+            assertTrue(timeoutResult.timedOut, "Expected timeoutResult.timedOut == true")
+            assertNull(timeoutResult.exitCode)
+            assertTrue(elapsed < 5_000L, "Process timeout should terminate promptly (took ${elapsed}ms)")
+        }
+    }
+
+    @Test
+    fun mingwSystemTerminalInitializesSafelyInHeadlessRunner() {
+        val term = createSystemTerminal(columns = 100, rows = 30)
+        assertTrue(term.columns > 0)
+        assertTrue(term.rows > 0)
+    }
+}

@@ -92,23 +92,28 @@ public class JvmProcessTerminal(
                 onPaste = { pasted -> onInput("$BRACKETED_PASTE_START$pasted$BRACKETED_PASTE_END") },
             )
 
-            // Periodic size check handles Windows Terminal / conhost resizes where SIGWINCH may not fire
-            resizeWatcherThread = thread(start = true, isDaemon = true, name = "pi-tui-resize") {
-                while (running) {
-                    try {
-                        Thread.sleep(250L)
-                        if (running && refreshDimensions(jline)) {
-                            onResize()
+            // Periodic size check only on Windows Terminal / conhost where SIGWINCH may not fire;
+            // POSIX platforms deliver SIGWINCH directly via jline.handle(Signal.WINCH).
+            val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+            if (isWindows) {
+                resizeWatcherThread = thread(start = true, isDaemon = true, name = "pi-tui-resize") {
+                    while (running) {
+                        try {
+                            Thread.sleep(250L)
+                            if (running && refreshDimensions(jline)) {
+                                onResize()
+                            }
+                        } catch (_: InterruptedException) {
+                            break
+                        } catch (_: Throwable) {
                         }
-                    } catch (_: InterruptedException) {
-                        break
-                    } catch (_: Throwable) {
                     }
                 }
             }
 
             readerThread = thread(start = true, isDaemon = true, name = "pi-tui-jline-stdin") {
                 val reader: NonBlockingReader = jline.reader()
+                val batchBuf = StringBuilder(256)
                 try {
                     while (running) {
                         val ch = reader.read()
@@ -121,21 +126,48 @@ public class JvmProcessTerminal(
                             stdinBuffer.process("\u001B")
                             var next = reader.read(25L)
                             if (next == NonBlockingReader.READ_EXPIRED) {
-                                stdinBuffer.flush()
+                                stdinBuffer.flushIncompleteSequence()
                             } else {
                                 while (next >= 0) {
-                                    stdinBuffer.process(next.toChar().toString())
+                                    batchBuf.clear()
+                                    batchBuf.append(next.toChar())
+                                    while (batchBuf.length < 4096 && reader.ready()) {
+                                        val c = reader.read()
+                                        if (c < 0) break
+                                        batchBuf.append(c.toChar())
+                                    }
+                                    if (batchBuf.isNotEmpty() && batchBuf.last().isHighSurrogate()) {
+                                        val low = reader.read(5L)
+                                        if (low >= 0) batchBuf.append(low.toChar())
+                                    }
+                                    stdinBuffer.process(batchBuf.toString())
                                     if (!reader.ready()) {
                                         // Wait briefly for remaining bytes of multi-byte CSI/OSC/paste sequences
                                         next = reader.read(10L)
-                                        if (next == NonBlockingReader.READ_EXPIRED) break
+                                        if (next == NonBlockingReader.READ_EXPIRED) {
+                                            stdinBuffer.flushIncompleteSequence()
+                                            break
+                                        }
                                     } else {
                                         next = reader.read()
                                     }
                                 }
                             }
                         } else {
-                            stdinBuffer.process(ch.toChar().toString())
+                            batchBuf.clear()
+                            batchBuf.append(ch.toChar())
+                            while (batchBuf.length < 4096 && reader.ready()) {
+                                val nextCh = reader.peek(0L)
+                                if (nextCh < 0 || nextCh == 0x1B) break
+                                val c = reader.read()
+                                if (c < 0) break
+                                batchBuf.append(c.toChar())
+                            }
+                            if (batchBuf.isNotEmpty() && batchBuf.last().isHighSurrogate()) {
+                                val low = reader.read(5L)
+                                if (low >= 0) batchBuf.append(low.toChar())
+                            }
+                            stdinBuffer.process(batchBuf.toString())
                         }
                     }
                 } catch (_: Throwable) {
@@ -153,7 +185,20 @@ public class JvmProcessTerminal(
                 val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
                 while (running) {
                     val line = reader.readLine() ?: break
-                    for (ch in line) onInput(ch.toString())
+                    var i = 0
+                    while (i < line.length) {
+                        val step = if (
+                            line[i].isHighSurrogate() &&
+                            i + 1 < line.length &&
+                            line[i + 1].isLowSurrogate()
+                        ) {
+                            2
+                        } else {
+                            1
+                        }
+                        onInput(line.substring(i, i + step))
+                        i += step
+                    }
                     onInput("\r")
                 }
                 if (running) onInput("\u0004")

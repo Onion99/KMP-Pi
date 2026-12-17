@@ -20,6 +20,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -89,7 +91,13 @@ public class FileCredentialStore(
     public val authPath: Path,
 ) : CredentialStore {
     private val fileMutex = Mutex()
+    private val providerLocksMutex = Mutex()
+    private val providerLocks = LinkedHashMap<String, Mutex>()
     private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
+
+    private suspend fun providerMutex(providerId: String): Mutex = providerLocksMutex.withLock {
+        providerLocks.getOrPut(providerId) { Mutex() }
+    }
 
     private data class CachedAuthFile(
         val mtimeNanos: Long,
@@ -127,15 +135,20 @@ public class FileCredentialStore(
     }
 
     override suspend fun modify(providerId: String, fn: suspend (Credential?) -> Credential?): Credential? =
-        fileMutex.withLock {
-            val raw = readRawMap().toMutableMap()
-            val current = raw[providerId]?.let {
-                runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
+        providerMutex(providerId).withLock {
+            // Only hold fileMutex around brief disk reads/writes, never across network OAuth refreshes inside `fn`
+            val current = fileMutex.withLock {
+                readRawMap()[providerId]?.let {
+                    runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
+                }
             }
             val next = fn(current)
             if (next != null) {
-                raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
-                writeRawMap(raw)
+                fileMutex.withLock {
+                    val raw = readRawMap().toMutableMap()
+                    raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
+                    writeRawMap(raw)
+                }
                 next
             } else {
                 current
@@ -179,20 +192,39 @@ public class FileCredentialStore(
 
     private fun writeRawMap(map: Map<String, JsonElement>) {
         authPath.parent?.let { Files.createDirectories(it) }
-        val json = PiAiJson.encodeToString(rawMapSerializer, map)
-        val tmp = authPath.resolveSibling("${authPath.fileName}.tmp")
-        Files.writeString(tmp, json + "\n", StandardCharsets.UTF_8)
-        runCatching {
-            Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"))
+        val json = PiAiJson.encodeToString(rawMapSerializer, map) + "\n"
+        val tmp = authPath.resolveSibling("${authPath.fileName}.${uuidv7()}.tmp")
+        try {
+            // Create the temp file with owner-only permissions (0600) BEFORE writing secrets (no TOCTOU window).
+            try {
+                val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+                Files.createFile(tmp, attrs)
+            } catch (_: UnsupportedOperationException) {
+                Files.createFile(tmp)
+            }
+            Files.writeString(
+                tmp,
+                json,
+                StandardCharsets.UTF_8,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+            )
+            try {
+                Files.move(tmp, authPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: Throwable) {
+                Files.move(tmp, authPath, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(tmp) }
+            throw t
         }
-        Files.move(tmp, authPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         val mtime = runCatching { Files.getLastModifiedTime(authPath).toInstant().let { it.epochSecond * 1_000_000_000L + it.nano } }.getOrDefault(-1L)
         val size = runCatching { Files.size(authPath) }.getOrDefault(-1L)
         cachedFile = if (mtime >= 0L && size >= 0L) CachedAuthFile(mtime, size, LinkedHashMap(map)) else null
     }
 }
 
-public actual fun startOAuthCallbackServer(
+public actual suspend fun startOAuthCallbackServer(
     providerName: String,
     host: String,
     port: Int,

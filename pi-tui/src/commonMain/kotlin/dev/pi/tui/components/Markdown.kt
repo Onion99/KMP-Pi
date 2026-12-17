@@ -4,6 +4,7 @@ import dev.pi.tui.core.Component
 import dev.pi.tui.core.TuiLock
 import dev.pi.tui.core.createTuiLock
 import dev.pi.tui.util.AnsiColors
+import dev.pi.tui.util.SyntaxHighlight
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
@@ -16,6 +17,9 @@ public data class MarkdownTheme(
     },
     val codeInline: (String) -> String = { AnsiColors.fg256(215) + it + AnsiColors.RESET },
     val codeBlock: (String) -> String = { AnsiColors.fg256(250) + it + AnsiColors.RESET },
+    val highlightCodeLine: ((line: String, language: String?) -> String?)? = { line, lang ->
+        if (SyntaxHighlight.isSupported(lang)) SyntaxHighlight.highlightLine(line, lang) else null
+    },
     val codeBlockBorder: (String) -> String = { AnsiColors.dim(it) },
     val quote: (String) -> String = { AnsiColors.italic(AnsiColors.fg256(245) + it + AnsiColors.RESET) },
     val quoteBorder: (String) -> String = { AnsiColors.fg256(240) + it + AnsiColors.RESET },
@@ -42,8 +46,16 @@ public class Markdown(
     public val theme: MarkdownTheme = MarkdownTheme(),
     public var bgFn: ((String) -> String)? = null,
 ) : Component {
-    public var text: String = text
-        private set
+    private var textBacking: String = text
+    private val pendingAppend = StringBuilder()
+    private var pendingAppendHasCr: Boolean = false
+    private var confirmedAppendFromCached: Boolean = false
+
+    public val text: String
+        get() = lock.withLock {
+            flushPendingAppendLocked()
+            textBacking
+        }
 
     private var cachedText: String? = null
     private var cachedWidth: Int = -1
@@ -71,17 +83,51 @@ public class Markdown(
     private var trailFenceClosingLine: String = ""
     private var trailFenceBlankCodeLine: String = ""
 
+    // Line-level incremental cache for a streaming trailing tight bullet/ordered list block
+    private var trailListWidth: Int = -1
+    private var trailListBgFn: ((String) -> String)? = null
+    private var trailListCommittedLen: Int = 0
+    private var trailListSourceBlock: String = ""
+    private var trailListCommittedRendered: ArrayList<String> = ArrayList()
+
+    private fun flushPendingAppendLocked() {
+        if (pendingAppend.isNotEmpty()) {
+            textBacking += pendingAppend.toString()
+            pendingAppend.clear()
+            pendingAppendHasCr = false
+            confirmedAppendFromCached = false
+        }
+    }
+
     public fun setText(newText: String) {
         lock.withLock {
-            if (text != newText) {
-                text = newText
-                cachedLines = null
+            if (pendingAppend.isEmpty() && (textBacking === newText || textBacking == newText)) return@withLock
+            pendingAppend.clear()
+            pendingAppendHasCr = false
+            confirmedAppendFromCached = false
+            textBacking = newText
+            cachedLines = null
+        }
+    }
+
+    /**
+     * Appends streaming [delta] in O(delta) without rescanning or copying the full document per token.
+     */
+    public fun appendText(delta: String) {
+        if (delta.isEmpty()) return
+        lock.withLock {
+            if (pendingAppend.isEmpty() && cachedText != null && textBacking === cachedText) {
+                confirmedAppendFromCached = true
             }
+            if ('\r' in delta) pendingAppendHasCr = true
+            pendingAppend.append(delta)
+            cachedLines = null
         }
     }
 
     override fun invalidate() {
         lock.withLock {
+            flushPendingAppendLocked()
             cachedWidth = -1
             cachedLines = null
             cachedNormalized = ""
@@ -91,6 +137,7 @@ public class Markdown(
             cachedBlockStarts = IntArray(0)
             cachedBlockRendered = emptyList()
             clearTrailFenceCache()
+            clearTrailListCache()
         }
     }
 
@@ -105,10 +152,20 @@ public class Markdown(
         trailFenceBlankCodeLine = ""
     }
 
+    private fun clearTrailListCache() {
+        trailListWidth = -1
+        trailListBgFn = null
+        trailListCommittedLen = 0
+        trailListSourceBlock = ""
+        trailListCommittedRendered = ArrayList()
+    }
+
     override fun render(width: Int): List<String> = lock.withLock {
-        val currentText = text
         val currentBgFn = bgFn
-        if (cachedWidth == width && cachedBgFn === currentBgFn && cachedText == currentText && cachedLines != null) {
+        val hasPending = pendingAppend.isNotEmpty()
+        if (!hasPending && cachedWidth == width && cachedBgFn === currentBgFn &&
+            (cachedText === textBacking || cachedText == textBacking) && cachedLines != null
+        ) {
             return@withLock cachedLines!!
         }
         val innerW = (width - paddingX * 2).coerceAtLeast(8)
@@ -120,19 +177,46 @@ public class Markdown(
             padToWidth("", width).let { currentBgFn?.invoke(it) ?: it }
         }
 
-        val normalized = if ('\r' in currentText) currentText.replace("\r\n", "\n").replace('\r', '\n') else currentText
+        val currentText: String
+        val normalized: String
+        val isPureAppend: Boolean
+        if (hasPending) {
+            val deltaStr = pendingAppend.toString()
+            val deltaHasCr = pendingAppendHasCr
+            val wasConfirmed = confirmedAppendFromCached
+            pendingAppend.clear()
+            pendingAppendHasCr = false
+            confirmedAppendFromCached = false
+            val splitCrLf = textBacking.endsWith('\r') && deltaStr.startsWith('\n')
+            textBacking += deltaStr
+            currentText = textBacking
+            if (wasConfirmed && canReusePrefix && cachedNormalized.isNotEmpty() &&
+                cachedBlockStarts.size == cachedBlockRaw.size && !splitCrLf
+            ) {
+                val deltaNorm = if (deltaHasCr) deltaStr.replace("\r\n", "\n").replace('\r', '\n') else deltaStr
+                normalized = cachedNormalized + deltaNorm
+                isPureAppend = true
+            } else {
+                normalized = if ('\r' in currentText) currentText.replace("\r\n", "\n").replace('\r', '\n') else currentText
+                isPureAppend = canReusePrefix &&
+                    cachedNormalized.isNotEmpty() &&
+                    cachedBlockStarts.size == cachedBlockRaw.size &&
+                    normalized.length >= cachedNormalized.length &&
+                    normalized.startsWith(cachedNormalized)
+            }
+        } else {
+            currentText = textBacking
+            normalized = if ('\r' in currentText) currentText.replace("\r\n", "\n").replace('\r', '\n') else currentText
+            isPureAppend = canReusePrefix &&
+                cachedNormalized.isNotEmpty() &&
+                cachedBlockStarts.size == cachedBlockRaw.size &&
+                normalized.length >= cachedNormalized.length &&
+                normalized.startsWith(cachedNormalized)
+        }
 
         val blocks: List<String>
         val blockStarts: IntArray
         var reusablePrefix = 0
-
-        // Pure append fast-path: when streaming appends to cachedNormalized, skip re-splitting and
-        // re-comparing all already-closed prefix blocks [0 until lastBlock).
-        val isPureAppend = canReusePrefix &&
-            cachedNormalized.isNotEmpty() &&
-            cachedBlockStarts.size == cachedBlockRaw.size &&
-            normalized.length >= cachedNormalized.length &&
-            normalized.startsWith(cachedNormalized)
 
         if (isPureAppend) {
             val keepCount = cachedBlockRaw.size - 1
@@ -179,6 +263,7 @@ public class Markdown(
             val paddedBlock = if (isTrailing) {
                 val prefixVerified = isPureAppend && idx == cachedBlockRaw.lastIndex
                 tryRenderTrailingFencedBlock(blocks[idx], innerW, width, pad, currentBgFn, prefixVerified)
+                    ?: tryRenderTrailingListBlock(blocks[idx], innerW, width, pad, currentBgFn, prefixVerified)
                     ?: renderAndPadBlock(blocks[idx], innerW, width, pad, currentBgFn)
             } else {
                 renderAndPadBlock(blocks[idx], innerW, width, pad, currentBgFn)
@@ -262,6 +347,7 @@ public class Markdown(
             return null
         }
         val fence = trimmedOpen.substring(0, 3)
+        val lang = trimmedOpen.substring(3).trim()
         val codeWrapW = (innerW - 2).coerceAtLeast(4)
 
         val canExtend = trailFenceWidth == width &&
@@ -314,11 +400,13 @@ public class Markdown(
                 break
             }
 
-            val wrapped = wrapTextWithAnsi(codeLine, codeWrapW)
+            val highlighted = theme.highlightCodeLine?.invoke(codeLine, lang)
+            val wrapped = wrapTextWithAnsi(highlighted ?: codeLine, codeWrapW)
             if (nl >= 0) {
                 // Complete code line terminated by '\n' -> permanently commit into incremental cache
                 for (wl in wrapped) {
-                    trailFenceCommittedRendered.add(padStyledLine("  " + theme.codeBlock(wl), width, pad, bgFn))
+                    val styled = if (highlighted != null) wl else theme.codeBlock(wl)
+                    trailFenceCommittedRendered.add(padStyledLine("  " + styled, width, pad, bgFn))
                 }
                 newCommittedEnd = nl + 1
                 pos = nl + 1
@@ -326,7 +414,8 @@ public class Markdown(
                 // Still-streaming active last line -> render without committing yet
                 val active = ArrayList<String>(wrapped.size)
                 for (wl in wrapped) {
-                    active.add(padStyledLine("  " + theme.codeBlock(wl), width, pad, bgFn))
+                    val styled = if (highlighted != null) wl else theme.codeBlock(wl)
+                    active.add(padStyledLine("  " + styled, width, pad, bgFn))
                 }
                 trailingActiveLines = active
                 break
@@ -350,6 +439,131 @@ public class Markdown(
         }
         result.add(trailFenceClosingLine)
         return result
+    }
+
+    /**
+     * Incremental line-cached renderer for a trailing tight bullet/ordered list block.
+     * Each newline-terminated list item is independent and permanently committed so streaming
+     * a 300-item list renders in O(N) instead of O(N^2).
+     */
+    private fun tryRenderTrailingListBlock(
+        block: String,
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+        prefixVerified: Boolean,
+    ): List<String>? {
+        val len = block.length
+        if (len == 0) {
+            clearTrailListCache()
+            return null
+        }
+        var firstNonWs = 0
+        while (firstNonWs < len && block[firstNonWs] == ' ') firstNonWs++
+        if (firstNonWs >= len) {
+            clearTrailListCache()
+            return null
+        }
+        val leadCh = block[firstNonWs]
+        if (leadCh != '-' && leadCh != '*' && leadCh != '+' && leadCh !in '0'..'9') {
+            clearTrailListCache()
+            return null
+        }
+
+        val canExtend = trailListWidth == width &&
+            trailListBgFn === bgFn &&
+            trailListCommittedLen > 0 &&
+            len >= trailListCommittedLen &&
+            (prefixVerified || block.regionMatches(0, trailListSourceBlock, 0, trailListCommittedLen))
+
+        if (!canExtend) {
+            trailListWidth = width
+            trailListBgFn = bgFn
+            trailListCommittedLen = 0
+            trailListSourceBlock = ""
+            trailListCommittedRendered = ArrayList(32)
+        }
+
+        var pos = trailListCommittedLen
+        var newCommittedEnd = trailListCommittedLen
+        var trailingActiveLines: List<String>? = null
+
+        while (pos < len) {
+            val nl = block.indexOf('\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            val rawLine = block.substring(pos, lineEnd)
+            // Pipe character could participate in a pipe table; fall back to full block parser
+            if ('|' in rawLine) {
+                clearTrailListCache()
+                return null
+            }
+            val renderedItem = renderSingleListItemLine(rawLine, innerW)
+            if (renderedItem == null) {
+                clearTrailListCache()
+                return null
+            }
+            if (nl >= 0) {
+                for (rl in renderedItem) {
+                    trailListCommittedRendered.add(padStyledLine(rl, width, pad, bgFn))
+                }
+                newCommittedEnd = nl + 1
+                pos = nl + 1
+            } else {
+                val active = ArrayList<String>(renderedItem.size)
+                for (rl in renderedItem) {
+                    active.add(padStyledLine(rl, width, pad, bgFn))
+                }
+                trailingActiveLines = active
+                break
+            }
+        }
+
+        if (newCommittedEnd > trailListCommittedLen) {
+            trailListCommittedLen = newCommittedEnd
+            trailListSourceBlock = block
+        }
+
+        val activeCount = trailingActiveLines?.size ?: 0
+        val result = ArrayList<String>(trailListCommittedRendered.size + activeCount)
+        result.addAll(trailListCommittedRendered)
+        if (trailingActiveLines != null) result.addAll(trailingActiveLines)
+        return result
+    }
+
+    private fun renderSingleListItemLine(line: String, width: Int): List<String>? {
+        val ulMatch = UL_REGEX.matchEntire(line)
+        if (ulMatch != null) {
+            val indent = ulMatch.groupValues[1].length.coerceAtMost(width / 3)
+            val body = ulMatch.groupValues[2]
+            val (bullet, content) = when {
+                body.startsWith("[x] ", ignoreCase = true) -> "☑ " to body.substring(4)
+                body.startsWith("[ ] ") -> "☐ " to body.substring(4)
+                else -> "• " to body
+            }
+            val prefixW = indent + 2
+            val wrapped = wrapTextWithAnsi(renderInline(content), (width - prefixW).coerceAtLeast(4))
+            val out = ArrayList<String>(wrapped.size)
+            wrapped.forEachIndexed { idx, wl ->
+                val lead = if (idx == 0) " ".repeat(indent) + theme.listBullet(bullet) else " ".repeat(prefixW)
+                out += lead + theme.defaultText(wl)
+            }
+            return out
+        }
+        val olMatch = OL_REGEX.matchEntire(line)
+        if (olMatch != null) {
+            val indent = olMatch.groupValues[1].length.coerceAtMost(width / 3)
+            val numStr = "${olMatch.groupValues[2]}. "
+            val prefixW = indent + numStr.length
+            val wrapped = wrapTextWithAnsi(renderInline(olMatch.groupValues[3]), (width - prefixW).coerceAtLeast(4))
+            val out = ArrayList<String>(wrapped.size)
+            wrapped.forEachIndexed { idx, wl ->
+                val lead = if (idx == 0) " ".repeat(indent) + theme.listBullet(numStr) else " ".repeat(prefixW)
+                out += lead + theme.defaultText(wl)
+            }
+            return out
+        }
+        return null
     }
 
     /**
@@ -436,9 +650,11 @@ public class Markdown(
                         i++
                         break
                     }
-                    val wrapped = wrapTextWithAnsi(codeLine, (width - 2).coerceAtLeast(4))
+                    val highlighted = theme.highlightCodeLine?.invoke(codeLine, lang)
+                    val wrapped = wrapTextWithAnsi(highlighted ?: codeLine, (width - 2).coerceAtLeast(4))
                     for (wl in wrapped) {
-                        out += "  " + theme.codeBlock(wl)
+                        val styled = if (highlighted != null) wl else theme.codeBlock(wl)
+                        out += "  " + styled
                     }
                     i++
                 }
@@ -597,7 +813,7 @@ public class Markdown(
                 val sb = StringBuilder(theme.tableBorder("│"))
                 for (c in 0 until colCount) {
                     val cellLine = wrappedCols[c].getOrElse(h) { "" }
-                    val fitted = padToWidth(truncateToWidth(cellLine, colWidths[c]), colWidths[c])
+                    val fitted = truncateToWidth(cellLine, colWidths[c], pad = true)
                     sb.append(' ').append(fitted).append(' ').append(theme.tableBorder("│"))
                 }
                 out += sb.toString()
@@ -623,6 +839,8 @@ public class Markdown(
 
         val sb = StringBuilder(input.length)
         var noMoreBacktick = false
+        var noMoreCloseBracket = false
+        var noMoreCloseParen = false
         var noMoreBold = false
         var noMoreStrike = false
         var noMoreItalic = false
@@ -643,15 +861,21 @@ public class Markdown(
                 }
                 // Link [text](url)
                 input[i] == '[' -> {
-                    val closeBracket = input.indexOf(']', i + 1)
-                    if (closeBracket > i && closeBracket + 1 < input.length && input[closeBracket + 1] == '(') {
-                        val closeParen = input.indexOf(')', closeBracket + 2)
-                        if (closeParen > closeBracket + 1) {
-                            val label = input.substring(i + 1, closeBracket)
-                            val url = input.substring(closeBracket + 2, closeParen)
-                            sb.append(theme.link(label, url))
-                            i = closeParen + 1
-                            continue
+                    if (!noMoreCloseBracket) {
+                        val closeBracket = input.indexOf(']', i + 1)
+                        if (closeBracket < 0) {
+                            noMoreCloseBracket = true
+                        } else if (closeBracket + 1 < input.length && input[closeBracket + 1] == '(' && !noMoreCloseParen) {
+                            val closeParen = input.indexOf(')', closeBracket + 2)
+                            if (closeParen < 0) {
+                                noMoreCloseParen = true
+                            } else if (closeParen > closeBracket + 1) {
+                                val label = input.substring(i + 1, closeBracket)
+                                val url = input.substring(closeBracket + 2, closeParen)
+                                sb.append(theme.link(label, url))
+                                i = closeParen + 1
+                                continue
+                            }
                         }
                     }
                     sb.append('[')

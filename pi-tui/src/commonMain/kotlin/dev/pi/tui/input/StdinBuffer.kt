@@ -14,6 +14,9 @@ public class StdinBuffer(
     private var inPaste = false
     private val pasteBuffer = StringBuilder()
 
+    public val isInPaste: Boolean get() = inPaste
+    public val hasPendingInput: Boolean get() = remaining() > 0
+
     private fun remaining(): Int = buffer.length - readPos
 
     private fun consume(count: Int) {
@@ -31,6 +34,19 @@ public class StdinBuffer(
         if (chunk.isEmpty()) return
         buffer.append(chunk)
         drainComplete()
+    }
+
+    /**
+     * Flushes any incomplete non-paste escape sequence (e.g. lone `ESC`, `Alt+]`, `Alt+P`, `Alt+_`)
+     * after an inter-byte read timeout, without prematurely terminating an active bracketed paste.
+     */
+    public fun flushIncompleteSequence(): List<String> {
+        if (inPaste || remaining() == 0) return emptyList()
+        val rem = buffer.substring(readPos, buffer.length)
+        buffer.clear()
+        readPos = 0
+        onData(rem)
+        return listOf(rem)
     }
 
     public fun flush(): List<String> {
@@ -193,6 +209,13 @@ public class StdinBuffer(
             if (sb[i] == '\u001B' && i + 1 < sb.length && sb[i + 1] == '\\') return (i - start) + 2
             i++
         }
+        // Safety valve: if an unterminated OSC/DCS/APC sequence grows unboundedly without BEL/ST,
+        // release the 2-byte Alt+]/Alt+P/Alt+_ prefix so subsequent input is never permanently wedged.
+        if (sb.length - start >= MAX_STRING_SEQUENCE_LENGTH) return 2
         return -1
+    }
+
+    private companion object {
+        private const val MAX_STRING_SEQUENCE_LENGTH: Int = 4096
     }
 }

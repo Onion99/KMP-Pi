@@ -246,4 +246,84 @@ class SchemaValidatorTest {
         val okCoerced = assertIs<ParseResult.Ok<JsonElement>>(mutualValidator.parse(coercedChain))
         assertEquals(2, okCoerced.value.jsonObject["next"]?.jsonObject?.get("id")?.jsonPrimitive?.int)
     }
+
+    @Test
+    fun recursiveArrayCoercionAndDeepUnionCoercionTerminateQuickly() {
+        // Previously threw StackOverflowError when wrapping a non-array primitive into a recursive array schema
+        val recursiveArraySchema = json.parseToJsonElement(
+            """{"type": "array", "items": {"${'$'}ref": "#"}}""",
+        )
+        val recArrValidator = compileSchema(recursiveArraySchema, CompileOptions(coerce = true))
+        val recArrRes = recArrValidator.parse(JsonPrimitive("x"))
+        assertIs<ParseResult.Err>(recArrRes)
+
+        // Deep recursive union with 4 branches at depth 12 would blow up exponentially without memoization
+        val deepUnionSchema = json.parseToJsonElement(
+            """
+            {
+              "${'$'}defs": {
+                "expr": {
+                  "anyOf": [
+                    {"type": "object", "properties": {"a": {"${'$'}ref": "#/${'$'}defs/expr"}}, "required": ["a"], "additionalProperties": false},
+                    {"type": "object", "properties": {"b": {"${'$'}ref": "#/${'$'}defs/expr"}}, "required": ["b"], "additionalProperties": false},
+                    {"type": "object", "properties": {"c": {"${'$'}ref": "#/${'$'}defs/expr"}}, "required": ["c"], "additionalProperties": false},
+                    {"type": "object", "properties": {"v": {"type": "integer"}}, "required": ["v"], "additionalProperties": false}
+                  ]
+                }
+              },
+              "${'$'}ref": "#/${'$'}defs/expr"
+            }
+            """.trimIndent(),
+        )
+        val deepValidator = compileSchema(deepUnionSchema, CompileOptions(coerce = true))
+        var invalidNested: JsonElement = buildJsonObject { put("v", "not-an-int") }
+        repeat(12) {
+            invalidNested = buildJsonObject { put("c", invalidNested) }
+        }
+        assertIs<ParseResult.Err>(deepValidator.parse(invalidNested))
+    }
+
+    @Test
+    fun utf16LengthFastPathHandlesSurrogatesAndLargeStringsCorrectly() {
+        val min2 = compileSchema(schemaString(minLength = 2))
+        assertFalse(min2.check(JsonPrimitive("😀"))) // 2 UTF-16 code units, 1 code point
+        assertTrue(min2.check(JsonPrimitive("ab")))
+        assertTrue(min2.check(JsonPrimitive("😀a")))
+
+        val max2 = compileSchema(schemaString(maxLength = 2))
+        assertTrue(max2.check(JsonPrimitive("😀😀"))) // 4 UTF-16 code units, 2 code points
+        assertFalse(max2.check(JsonPrimitive("😀😀a"))) // 5 UTF-16 code units -> fast reject
+
+        val min1 = compileSchema(schemaString(minLength = 1, maxLength = 2_000_000))
+        val big = JsonPrimitive("x".repeat(500_000))
+        assertTrue(min1.check(big))
+    }
+
+    @Test
+    fun taggedUnionAndConstUnionDispatchMatchSpecAndTruncateLargeEnumErrors() {
+        val branches = (0 until 50).map { i ->
+            """{"type":"object","properties":{"kind":{"const":"k$i"},"n":{"type":"integer"}},"required":["kind","n"]}"""
+        }
+        val taggedOneOf = json.parseToJsonElement("""{"oneOf":[${branches.joinToString(",")}]}""")
+        val taggedValidator = compileSchema(taggedOneOf, CompileOptions(coerce = true))
+        assertTrue(taggedValidator.check(json.parseToJsonElement("""{"kind":"k49","n":7}""")))
+        assertFalse(taggedValidator.check(json.parseToJsonElement("""{"kind":"unknown","n":7}""")))
+        assertFalse(taggedValidator.check(JsonPrimitive("not-an-object")))
+        val coerced = assertIs<ParseResult.Ok<JsonElement>>(
+            taggedValidator.parse(json.parseToJsonElement("""{"kind":"k35","n":"42"}""")),
+        )
+        assertEquals(42, coerced.value.jsonObject["n"]?.jsonPrimitive?.int)
+
+        // Duplicate const in oneOf must NOT match
+        val dupOneOf = json.parseToJsonElement("""{"oneOf":[{"const":"a"},{"const":"a"},{"const":"b"}]}""")
+        val dupValidator = compileSchema(dupOneOf)
+        assertFalse(dupValidator.check(JsonPrimitive("a")))
+        assertTrue(dupValidator.check(JsonPrimitive("b")))
+
+        // Enum error truncates at 20 listed values
+        val hugeEnum = compileSchema(schemaEnum((1..30).map { "v$it" }))
+        val errs = hugeEnum.errors(JsonPrimitive("nope"))
+        assertEquals(1, errs.size)
+        assertTrue("10 more" in errs[0].message, "Expected truncated enum error, got: ${errs[0].message}")
+    }
 }

@@ -19,7 +19,7 @@ public interface OAuthCallbackHandle {
 /**
  * Starts a local loopback HTTP callback server on [host]:[port][path], or throws if unsupported/in-use.
  */
-public expect fun startOAuthCallbackServer(
+public expect suspend fun startOAuthCallbackServer(
     providerName: String,
     host: String,
     port: Int,
@@ -94,7 +94,7 @@ internal fun requireLoopbackOAuthHost(host: String) {
     }
 }
 
-internal fun constantTimeEquals(expected: String, actual: String?): Boolean {
+public fun constantTimeEquals(expected: String, actual: String?): Boolean {
     if (actual == null) return false
     val a = expected.encodeToByteArray()
     val b = actual.encodeToByteArray()
@@ -134,7 +134,7 @@ internal fun renderOAuthCallbackHtml(title: String, message: String): String {
 """.trimIndent()
 }
 
-internal fun parseOAuthQueryParams(rawQuery: String?): Map<String, String> {
+public fun parseOAuthQueryParams(rawQuery: String?): Map<String, String> {
     if (rawQuery.isNullOrEmpty()) return emptyMap()
     val out = LinkedHashMap<String, String>()
     for (pair in rawQuery.substringBefore('#').split('&')) {

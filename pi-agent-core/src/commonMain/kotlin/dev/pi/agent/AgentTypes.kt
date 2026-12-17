@@ -5,6 +5,7 @@ package dev.pi.agent
 import dev.pi.ai.auth.AuthResult
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.CacheRetention
+import dev.pi.ai.model.ClientIdentity
 import dev.pi.ai.model.ContentBlock
 import dev.pi.ai.model.Message
 import dev.pi.ai.model.Model
@@ -108,19 +109,20 @@ public object AgentMessageSerializer : KSerializer<AgentMessage> {
     private val standardRoles = setOf("system", "user", "assistant", "toolResult")
 
     override fun serialize(encoder: Encoder, value: AgentMessage) {
-        val jsonEncoder = encoder as? JsonEncoder
-            ?: error("AgentMessageSerializer only supports JSON encoding")
-        val jsonObj = when (value) {
-            is AgentMessage.Llm -> jsonEncoder.json.encodeToJsonElement(Message.serializer(), value.message).jsonObject
+        when (value) {
+            // Stream directly without constructing an intermediate JsonObject DOM tree;
+            // must go through encodeSerializableValue so kotlinx.serialization emits the polymorphic "role" discriminator.
+            is AgentMessage.Llm -> encoder.encodeSerializableValue(Message.serializer(), value.message)
             is AgentMessage.Custom -> {
+                val jsonEncoder = encoder as? JsonEncoder
+                    ?: error("AgentMessageSerializer only supports JSON encoding")
                 val merged = LinkedHashMap<String, JsonElement>(value.payload.size + 2)
-                merged["role"] = JsonPrimitive(value.role)
                 merged.putAll(value.payload)
+                merged["role"] = JsonPrimitive(value.role)
                 merged["timestamp"] = JsonPrimitive(value.timestamp)
-                JsonObject(merged)
+                jsonEncoder.encodeJsonElement(JsonObject(merged))
             }
         }
-        jsonEncoder.encodeJsonElement(jsonObj)
     }
 
     override fun deserialize(decoder: Decoder): AgentMessage {
@@ -164,6 +166,9 @@ public interface AgentTool {
 
     /** Optional compatibility shim transforming raw model args before schema validation. */
     public fun prepareArguments(rawArgs: JsonObject): JsonObject = rawArgs
+
+    /** Optional hook invoked when replaying a recorded tool result (e.g. session restore / durable replay). */
+    public fun replay(params: JsonObject, result: AgentToolResult): AgentToolResult = result
 
     public suspend fun execute(
         toolCallId: String,
@@ -268,6 +273,9 @@ public data class AgentLoopConfig(
     val thinkingBudgets: ThinkingBudgets? = null,
     val onPayload: (suspend (JsonObject, Model) -> JsonObject?)? = null,
     val onResponse: (suspend (ProviderResponse, Model) -> Unit)? = null,
+    val onProviderStreamEvent: (suspend (AssistantMessageEvent) -> Unit)? = null,
+    val identity: ClientIdentity? = null,
+    val missingToolError: ((ToolCall) -> String)? = null,
     val samplingParams: Map<String, JsonElement>? = null,
     val toolExecution: ToolExecutionMode = ToolExecutionMode.PARALLEL,
     val convertToLlm: suspend (List<AgentMessage>) -> List<Message> = ::defaultConvertToLlm,

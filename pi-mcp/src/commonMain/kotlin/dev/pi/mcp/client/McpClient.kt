@@ -46,7 +46,7 @@ import dev.pi.mcp.protocol.GetPromptResult
 import dev.pi.mcp.protocol.readStatelessResult
 import dev.pi.mcp.protocol.toolHeaderBindings
 import dev.pi.mcp.protocol.toolParamHeaders
-import dev.pi.mcp.protocol.withStatelessMeta
+import dev.pi.mcp.protocol.withStatelessMetaPreEncoded
 import dev.pi.mcp.transport.McpSendOptions
 import dev.pi.mcp.transport.McpTransport
 import kotlinx.coroutines.CancellationException
@@ -139,6 +139,12 @@ public class McpClient(
         } else {
             options.capabilities
         }
+    // Pre-encoded once so stateless 2026-07-28 requests avoid re-serializing static client metadata every call
+    private val clientInfoJson: JsonElement =
+        PiAiJson.encodeToJsonElement(McpImplementation.serializer(), clientInfo)
+    private val effectiveCapabilitiesJson: JsonElement =
+        PiAiJson.encodeToJsonElement(McpClientCapabilities.serializer(), effectiveCapabilities)
+    private val logLevelName: String? = options.logLevel?.name?.lowercase()
 
     private data class PendingRequest(
         val id: JsonRpcId,
@@ -279,12 +285,12 @@ public class McpClient(
 
     private suspend fun discoverStateless(transport: McpTransport, timeoutMs: Long) {
         transport.setProtocolVersion(STATELESS_PROTOCOL_VERSION)
-        val metaParams = withStatelessMeta(
+        val metaParams = withStatelessMetaPreEncoded(
             params = null,
             protocolVersion = STATELESS_PROTOCOL_VERSION,
-            clientInfo = clientInfo,
-            clientCapabilities = effectiveCapabilities,
-            logLevel = options.logLevel,
+            clientInfoJson = clientInfoJson,
+            clientCapabilitiesJson = effectiveCapabilitiesJson,
+            logLevelName = logLevelName,
         )
         val raw = sendRawRequest(
             method = "server/discover",
@@ -487,7 +493,13 @@ public class McpClient(
         val activeTransport = transport ?: throw McpConnectionClosedError("MCP client is not connected")
         if (_state == McpClientState.CLOSED) throw McpConnectionClosedError()
         val effectiveParams = if (isStateless) {
-            withStatelessMeta(params, STATELESS_PROTOCOL_VERSION, clientInfo, effectiveCapabilities, options.logLevel)
+            withStatelessMetaPreEncoded(
+                params = params,
+                protocolVersion = STATELESS_PROTOCOL_VERSION,
+                clientInfoJson = clientInfoJson,
+                clientCapabilitiesJson = effectiveCapabilitiesJson,
+                logLevelName = logLevelName,
+            )
         } else {
             params
         }
@@ -513,12 +525,12 @@ public class McpClient(
         }
 
         // Stateless 2026-07-28 multi-round input_required loop
-        var currentParams = withStatelessMeta(
+        var currentParams = withStatelessMetaPreEncoded(
             params = params,
             protocolVersion = STATELESS_PROTOCOL_VERSION,
-            clientInfo = clientInfo,
-            clientCapabilities = effectiveCapabilities,
-            logLevel = options.logLevel,
+            clientInfoJson = clientInfoJson,
+            clientCapabilitiesJson = effectiveCapabilitiesJson,
+            logLevelName = logLevelName,
         )
         repeat(MAX_INPUT_ROUNDS) {
             val raw = sendRawRequest(
@@ -533,15 +545,15 @@ public class McpClient(
                 is StatelessResult.Complete -> return sr.result
                 is StatelessResult.Extension -> return sr.result
                 is StatelessResult.InputRequired -> {
-                    val responses = buildJsonArray {
-                        for (req in sr.inputRequests) {
+                    val responses = buildJsonObject {
+                        for ((key, req) in sr.inputRequests) {
                             val handler = requestHandlers[req.method]
                                 ?: throw McpError(
                                     JsonRpcErrorCodes.METHOD_NOT_FOUND,
                                     "No client handler for stateless input request '${req.method}'",
                                 )
                             val resElem = handler(req.params)
-                            add(buildJsonObject { put("result", resElem) })
+                            put(key, resElem)
                         }
                     }
                     currentParams = buildJsonObject {
@@ -602,7 +614,13 @@ public class McpClient(
         try {
             return coroutineScope {
                 val sendJob = launch(start = CoroutineStart.UNDISPATCHED) {
-                    activeTransport.send(JsonRpcRequest(id = id, method = method, params = finalParams), McpSendOptions(headers))
+                    try {
+                        activeTransport.send(JsonRpcRequest(id = id, method = method, params = finalParams), McpSendOptions(headers))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        deferred.completeExceptionally(t)
+                    }
                 }
                 stateMutex.withLock {
                     if (pending[id] === entry) {
@@ -612,7 +630,9 @@ public class McpClient(
                     }
                 }
                 val result = deferred.await()
-                sendJob.join()
+                if (sendJob.isActive) {
+                    sendJob.cancel()
+                }
                 result
             }
         } catch (e: CancellationException) {
@@ -861,25 +881,31 @@ public class McpClient(
                 req.sendJob?.cancel(CancellationException("MCP connection closed"))
                 req.deferred.completeExceptionally(err)
             }
+            emitCloseOnce()
+            clientJob.cancel()
         } else {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                withContext(NonCancellable) {
-                    val toFail = stateMutex.withLock {
-                        val list = pending.values.toList()
-                        pending.clear()
-                        incomingJobs.values.forEach { it.cancel() }
-                        incomingJobs.clear()
-                        list
+                try {
+                    withContext(NonCancellable) {
+                        val toFail = stateMutex.withLock {
+                            val list = pending.values.toList()
+                            pending.clear()
+                            incomingJobs.values.forEach { it.cancel() }
+                            incomingJobs.clear()
+                            list
+                        }
+                        for (req in toFail) {
+                            req.timeoutJob?.cancel()
+                            req.sendJob?.cancel(CancellationException("MCP connection closed"))
+                            req.deferred.completeExceptionally(err)
+                        }
                     }
-                    for (req in toFail) {
-                        req.timeoutJob?.cancel()
-                        req.sendJob?.cancel(CancellationException("MCP connection closed"))
-                        req.deferred.completeExceptionally(err)
-                    }
+                } finally {
+                    emitCloseOnce()
+                    clientJob.cancel()
                 }
             }
         }
-        emitCloseOnce()
     }
 
     private fun emitCloseOnce() {

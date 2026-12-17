@@ -27,7 +27,11 @@ import dev.pi.ai.util.contentText
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
+import dev.pi.ai.util.getEnv
+import dev.pi.ai.util.normalizeSafeToolCallId
+import dev.pi.ai.util.rewriteConstAsEnumForGemini
 import dev.pi.ai.util.sanitizeSurrogates
+import dev.pi.ai.util.transformMessages
 import dev.pi.ai.util.withoutInitialSystemMessage
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
@@ -61,15 +65,20 @@ public class GoogleGenerativeAiApi(
         val apiKey = resolveApiKey(model, options)
             ?: throw IllegalStateException("No API key for provider: ${model.provider}")
 
+        val defaultAuthHeader = if (api == KnownApi.GOOGLE_VERTEX && apiKey.startsWith("ya29.")) {
+            "Authorization" to "Bearer $apiKey"
+        } else {
+            "x-goog-api-key" to apiKey
+        }
         val headers = mergeRequestHeaders(
-            defaults = mapOf("x-goog-api-key" to apiKey),
+            defaults = mapOf(defaultAuthHeader),
             modelHeaders = model.headers,
             optionHeaders = options.headers,
         )
 
         val normalized = collapseSystemMessages(context)
         val payload = buildRequestPayload(model, normalized, options)
-        val url = "${model.baseUrl.trimEnd('/')}/models/${model.id}:streamGenerateContent?alt=sse"
+        val url = resolveEndpointUrl(model)
 
         val blocks = mutableListOf<ContentBlock>()
         var output = initial
@@ -244,6 +253,33 @@ public class GoogleGenerativeAiApi(
         stream.end(finalMsg)
     }
 
+    internal fun resolveEndpointUrl(
+        model: Model,
+        envLookup: (String) -> String? = ::getEnv,
+    ): String {
+        val explicitBase = model.baseUrl.trim().trimEnd('/')
+        val baseUrl = when {
+            explicitBase.isNotEmpty() -> explicitBase
+            api == KnownApi.GOOGLE_VERTEX -> {
+                val project = envLookup("GOOGLE_CLOUD_PROJECT")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: envLookup("GCLOUD_PROJECT")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: throw IllegalStateException(
+                        "Google Vertex AI requires model.baseUrl or GOOGLE_CLOUD_PROJECT environment variable",
+                    )
+                val location = envLookup("GOOGLE_CLOUD_LOCATION")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "us-central1"
+                val host = if (location.equals("global", ignoreCase = true)) {
+                    "https://aiplatform.googleapis.com"
+                } else {
+                    "https://$location-aiplatform.googleapis.com"
+                }
+                "$host/v1/projects/$project/locations/$location/publishers/google"
+            }
+            else -> "https://generativelanguage.googleapis.com/v1beta"
+        }
+        return "$baseUrl/models/${model.id}:streamGenerateContent?alt=sse"
+    }
+
     internal fun buildRequestPayload(
         model: Model,
         context: TranscriptContext,
@@ -261,7 +297,10 @@ public class GoogleGenerativeAiApi(
                 })
             }
 
-            put("contents", JsonArray(convertContents(withoutInitialSystemMessage(context.messages), model)))
+            val transformed = transformMessages(withoutInitialSystemMessage(context.messages), model) { id, _, _ ->
+                normalizeSafeToolCallId(id)
+            }
+            put("contents", JsonArray(convertContents(transformed, model)))
 
             if (tools.isNotEmpty()) {
                 put("tools", buildJsonArray {
@@ -271,7 +310,7 @@ public class GoogleGenerativeAiApi(
                                 add(buildJsonObject {
                                     put("name", tool.name)
                                     put("description", tool.description)
-                                    put("parameters", tool.parameters)
+                                    put("parametersJsonSchema", rewriteConstAsEnumForGemini(tool.parameters))
                                 })
                             }
                         })
@@ -294,17 +333,21 @@ public class GoogleGenerativeAiApi(
                 (options.maxTokens ?: model.maxTokens.takeIf { it > 0 })?.let { put("maxOutputTokens", it) }
                 val reasoning = options.reasoning
                 if (model.reasoning && reasoning != null) {
-                    val budget = when (reasoning) {
-                        ThinkingLevel.OFF -> 0
-                        ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
-                        ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
-                        ThinkingLevel.MEDIUM -> options.thinkingBudgets?.medium ?: 8192
-                        ThinkingLevel.HIGH, ThinkingLevel.XHIGH, ThinkingLevel.MAX -> options.thinkingBudgets?.high ?: 16384
+                    val isGemini25Pro = model.id.contains("2.5-pro", ignoreCase = true)
+                    if (reasoning != ThinkingLevel.OFF || !isGemini25Pro) {
+                        val budget = when (reasoning) {
+                            ThinkingLevel.OFF -> 0
+                            ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
+                            ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
+                            ThinkingLevel.MEDIUM -> options.thinkingBudgets?.medium ?: 8192
+                            ThinkingLevel.HIGH -> options.thinkingBudgets?.high ?: 16384
+                            ThinkingLevel.XHIGH, ThinkingLevel.MAX -> options.thinkingBudgets?.high ?: 24576
+                        }
+                        put("thinkingConfig", buildJsonObject {
+                            put("includeThoughts", budget > 0)
+                            put("thinkingBudget", budget)
+                        })
                     }
-                    put("thinkingConfig", buildJsonObject {
-                        put("includeThoughts", budget > 0)
-                        put("thinkingBudget", budget)
-                    })
                 }
             }
             if (genConfig.isNotEmpty()) {

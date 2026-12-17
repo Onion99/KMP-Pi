@@ -41,21 +41,40 @@ public class KeybindingsManager(
     overrides: Map<String, List<String>> = emptyMap(),
 ) {
     private val resolved = LinkedHashMap<String, List<String>>()
+    private val keyToActions = HashMap<String, MutableSet<String>>()
 
     init {
-        defaults.forEach { (k, v) -> resolved[k] = v.map(::normalizeKeyId) }
-        overrides.forEach { (k, v) -> resolved[k] = v.map(::normalizeKeyId) }
+        defaults.forEach { (k, v) -> register(k, v) }
+        overrides.forEach { (k, v) -> register(k, v) }
     }
 
     public fun register(action: String, keys: List<String>) {
-        resolved[action] = keys.map(::normalizeKeyId)
+        resolved[action]?.forEach { oldKey ->
+            keyToActions[oldKey]?.let { set ->
+                set.remove(action)
+                if (set.isEmpty()) keyToActions.remove(oldKey)
+            }
+        }
+        val normalized = keys.map(::normalizeKeyId)
+        resolved[action] = normalized
+        for (key in normalized) {
+            keyToActions.getOrPut(key) { LinkedHashSet(2) }.add(action)
+        }
     }
 
     public fun getKeys(action: String): List<String> = resolved[action].orEmpty()
 
+    /**
+     * Returns all actions bound to an already-normalized key ID (such as the return value of [parseKey]).
+     */
+    public fun actionsForParsedKey(parsedKey: String): Set<String> =
+        keyToActions[parsedKey] ?: emptySet()
+
+    public fun matchesParsed(parsedKey: String?, action: String): Boolean =
+        parsedKey != null && keyToActions[parsedKey]?.contains(action) == true
+
     public fun matches(data: String, action: String): Boolean {
-        val keys = resolved[action] ?: return false
-        val parsed = parseKey(data)?.let(::normalizeKeyId) ?: return false
-        return parsed in keys
+        val parsed = parseKey(data) ?: return false
+        return keyToActions[parsed]?.contains(action) == true
     }
 }

@@ -3,6 +3,7 @@ package dev.pi.tui.components
 import dev.pi.tui.core.Component
 import dev.pi.tui.input.KeybindingsManager
 import dev.pi.tui.input.fuzzyFilter
+import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
@@ -58,29 +59,32 @@ public class SelectList(
     public fun getFilteredItems(): List<SelectItem> = filteredItems
 
     override fun handleInput(data: String) {
-        if (keybindings.matches(data, "tui.select.cancel")) {
+        val parsed = parseKey(data) ?: return
+        val actions = keybindings.actionsForParsedKey(parsed)
+        if (actions.isEmpty()) return
+        if ("tui.select.cancel" in actions) {
             onCancel?.invoke()
             return
         }
         if (filteredItems.isEmpty()) return
         when {
-            keybindings.matches(data, "tui.select.up") -> {
+            "tui.select.up" in actions -> {
                 selectedIndex = if (selectedIndex <= 0) filteredItems.lastIndex else selectedIndex - 1
                 getSelectedItem()?.let { onSelectionChange?.invoke(it) }
             }
-            keybindings.matches(data, "tui.select.down") -> {
+            "tui.select.down" in actions -> {
                 selectedIndex = if (selectedIndex >= filteredItems.lastIndex) 0 else selectedIndex + 1
                 getSelectedItem()?.let { onSelectionChange?.invoke(it) }
             }
-            keybindings.matches(data, "tui.select.pageUp") -> {
+            "tui.select.pageUp" in actions -> {
                 selectedIndex = (selectedIndex - maxVisible).coerceAtLeast(0)
                 getSelectedItem()?.let { onSelectionChange?.invoke(it) }
             }
-            keybindings.matches(data, "tui.select.pageDown") -> {
+            "tui.select.pageDown" in actions -> {
                 selectedIndex = (selectedIndex + maxVisible).coerceAtMost(filteredItems.lastIndex)
                 getSelectedItem()?.let { onSelectionChange?.invoke(it) }
             }
-            keybindings.matches(data, "tui.select.confirm") -> {
+            "tui.select.confirm" in actions -> {
                 getSelectedItem()?.let { onSelect?.invoke(it) }
             }
         }
@@ -148,19 +152,21 @@ public class SettingsList(
     private var selectedIndex = 0
 
     override fun handleInput(data: String) {
-        if (keybindings.matches(data, "tui.select.cancel")) {
+        val parsed = parseKey(data)
+        val actions = if (parsed != null) keybindings.actionsForParsedKey(parsed) else emptySet()
+        if ("tui.select.cancel" in actions) {
             onCancel?.invoke()
             return
         }
         if (itemsState.isEmpty()) return
         when {
-            keybindings.matches(data, "tui.select.up") -> {
+            "tui.select.up" in actions -> {
                 selectedIndex = if (selectedIndex <= 0) itemsState.lastIndex else selectedIndex - 1
             }
-            keybindings.matches(data, "tui.select.down") -> {
+            "tui.select.down" in actions -> {
                 selectedIndex = if (selectedIndex >= itemsState.lastIndex) 0 else selectedIndex + 1
             }
-            keybindings.matches(data, "tui.select.confirm") || data == " " -> {
+            "tui.select.confirm" in actions || data == " " -> {
                 val item = itemsState[selectedIndex]
                 if (item.values.isNotEmpty()) {
                     val idx = item.values.indexOf(item.currentValue)
@@ -174,14 +180,23 @@ public class SettingsList(
 
     override fun render(width: Int): List<String> {
         val out = mutableListOf<String>()
-        for (i in itemsState.indices.take(maxVisible)) {
-            val item = itemsState[i]
-            val selected = i == selectedIndex
-            val prefix = if (selected) AnsiColors.fg256(39) + "→ " + AnsiColors.RESET else "  "
-            val labelW = (width / 2).coerceIn(12, 32)
-            val label = padToWidth(truncateToWidth(item.label, labelW), labelW)
-            val valStyled = if (selected) AnsiColors.bold(item.currentValue) else AnsiColors.dim(item.currentValue)
-            out += truncateToWidth("$prefix$label  $valStyled", width)
+        if (itemsState.isNotEmpty()) {
+            val visibleCount = maxVisible.coerceAtLeast(1).coerceAtMost(itemsState.size)
+            val half = visibleCount / 2
+            val start = (selectedIndex - half).coerceIn(0, (itemsState.size - visibleCount).coerceAtLeast(0))
+            val end = (start + visibleCount).coerceAtMost(itemsState.size)
+            for (i in start until end) {
+                val item = itemsState[i]
+                val selected = i == selectedIndex
+                val prefix = if (selected) AnsiColors.fg256(39) + "→ " + AnsiColors.RESET else "  "
+                val labelW = (width / 2).coerceIn(12, 32)
+                val label = padToWidth(truncateToWidth(item.label, labelW), labelW)
+                val valStyled = if (selected) AnsiColors.bold(item.currentValue) else AnsiColors.dim(item.currentValue)
+                out += truncateToWidth("$prefix$label  $valStyled", width)
+            }
+            if (itemsState.size > visibleCount) {
+                out += AnsiColors.dim(truncateToWidth("  (${selectedIndex + 1}/${itemsState.size})", width))
+            }
         }
         itemsState.getOrNull(selectedIndex)?.description?.let { desc ->
             out += ""

@@ -797,9 +797,10 @@ data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_mm
                 val tr2 = ToolResultMessage("c2", "read", listOf(TextContent("txt")), isError = false)
                 val ctx = Context(messages = listOf(UserMessage("Inspect"), asst, tr1, tr2))
 
+                val visionInput = listOf(dev.pi.ai.model.ModelInputModality.TEXT, dev.pi.ai.model.ModelInputModality.IMAGE)
                 // 1) OpenAI SDK Chat Completions: contiguous tool messages followed by single user image message
                 registry.complete(
-                    Model("gpt-4.1", "GPT-4.1", KnownApi.OPENAI_COMPLETIONS, KnownProvider.OPENAI, "$baseUrl/v1"),
+                    Model("gpt-4.1", "GPT-4.1", KnownApi.OPENAI_COMPLETIONS, KnownProvider.OPENAI, "$baseUrl/v1", input = visionInput),
                     ctx,
                     SimpleStreamOptions(apiKey = "sk-test"),
                 )
@@ -809,7 +810,7 @@ data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_mm
 
                 // 2) OpenAI SDK Responses: function_call_output with image uses array output
                 registry.complete(
-                    Model("gpt-5", "GPT-5", KnownApi.OPENAI_RESPONSES, KnownProvider.OPENAI, "$baseUrl/v1"),
+                    Model("gpt-5", "GPT-5", KnownApi.OPENAI_RESPONSES, KnownProvider.OPENAI, "$baseUrl/v1", input = visionInput),
                     ctx,
                     SimpleStreamOptions(apiKey = "sk-test"),
                 )
@@ -824,7 +825,7 @@ data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_mm
                 val googleApi = assertIs<GoogleGenAiSdkApi>(registry.get(KnownApi.GOOGLE_GENERATIVE_AI))
                 val contents25 = googleApi.convertContents(
                     ctx.messages,
-                    Model("gemini-2.5-pro", "Gemini 2.5", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "$baseUrl/v1beta"),
+                    Model("gemini-2.5-pro", "Gemini 2.5", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "$baseUrl/v1beta", input = visionInput),
                 )
                 assertEquals(4, contents25.size)
                 assertEquals(2, contents25[2].parts().get().size)
@@ -832,7 +833,7 @@ data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_mm
 
                 val contents3 = googleApi.convertContents(
                     ctx.messages,
-                    Model("gemini-3.0-pro", "Gemini 3", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "$baseUrl/v1beta"),
+                    Model("gemini-3.0-pro", "Gemini 3", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "$baseUrl/v1beta", input = visionInput),
                 )
                 assertEquals(3, contents3.size)
                 val fnResp3 = contents3[2].parts().get()[0].functionResponse().get()

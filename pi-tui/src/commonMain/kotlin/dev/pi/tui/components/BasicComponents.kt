@@ -8,7 +8,7 @@ import dev.pi.tui.core.StackAlign
 import dev.pi.tui.core.StackDirection
 import dev.pi.tui.core.StackEntry
 import dev.pi.tui.core.allocateStackSizes
-import dev.pi.tui.util.compositeTuiLine
+import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.wrapTextWithAnsi
@@ -42,8 +42,9 @@ public open class Text(
     }
 
     override fun render(width: Int): List<String> {
-        if (cachedWidth == width && cachedText == text && cachedLines != null) {
-            return cachedLines!!
+        val existing = cachedLines
+        if (cachedWidth == width && existing != null && (cachedText === text || cachedText == text)) {
+            return existing
         }
         if (text.isBlank()) {
             cachedWidth = width
@@ -80,19 +81,38 @@ public class TruncatedText(
     public var text: String = text
         private set
 
+    private var cachedWidth: Int = -1
+    private var cachedText: String? = null
+    private var cachedLines: List<String>? = null
+
     public fun setText(newText: String) {
-        text = newText
+        if (text != newText) {
+            text = newText
+            cachedLines = null
+        }
+    }
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
     }
 
     override fun render(width: Int): List<String> {
+        val existing = cachedLines
+        if (cachedWidth == width && existing != null && (cachedText === text || cachedText == text)) {
+            return existing
+        }
         val firstLine = text.substringBefore('\n')
         val innerW = (width - paddingX * 2).coerceAtLeast(1)
-        val trunc = truncateToWidth(firstLine, innerW)
-        val line = padToWidth(" ".repeat(paddingX) + trunc, width)
-        val out = mutableListOf<String>()
+        val trunc = truncateToWidth(firstLine, innerW, pad = paddingX == 0)
+        val line = if (paddingX == 0) trunc else padToWidth(" ".repeat(paddingX) + trunc, width)
+        val out = ArrayList<String>(1 + paddingY * 2)
         repeat(paddingY) { out += "" }
         out += line
         repeat(paddingY) { out += "" }
+        cachedWidth = width
+        cachedText = text
+        cachedLines = out
         return out
     }
 }
@@ -103,11 +123,17 @@ public class TruncatedText(
 public class Spacer(
     private var lines: Int = 1,
 ) : Component {
+    private var cachedLines: List<String> = List(lines.coerceAtLeast(0)) { "" }
+
     public fun setLines(n: Int) {
-        lines = n.coerceAtLeast(0)
+        val clamped = n.coerceAtLeast(0)
+        if (lines != clamped) {
+            lines = clamped
+            cachedLines = List(clamped) { "" }
+        }
     }
 
-    override fun render(width: Int): List<String> = List(lines) { "" }
+    override fun render(width: Int): List<String> = cachedLines
 }
 
 /**
@@ -120,44 +146,97 @@ public class Box(
     public var borderColorFn: ((String) -> String)? = null,
     public var bordered: Boolean = false,
 ) : Container() {
+    private var cachedWidth: Int = -1
+    private var cachedBordered: Boolean = false
+    private var cachedBgFn: ((String) -> String)? = null
+    private var cachedBorderColorFn: ((String) -> String)? = null
+    private var cachedChildLines: List<String>? = null
+    private var cachedOut: List<String>? = null
+
+    override fun invalidate() {
+        super.invalidate()
+        cachedWidth = -1
+        cachedChildLines = null
+        cachedOut = null
+    }
+
     override fun render(width: Int): List<String> {
-        val borderCols = if (bordered) 2 else 0
+        val curBordered = bordered
+        val curBgFn = bgFn
+        val curBorderColorFn = borderColorFn
+        val borderCols = if (curBordered) 2 else 0
         val innerW = (width - paddingX * 2 - borderCols).coerceAtLeast(1)
         val childLines = super.render(innerW)
-        val out = mutableListOf<String>()
 
-        if (bordered) {
-            val top = "┌" + "─".repeat((width - 2).coerceAtLeast(0)) + "┐"
-            out += borderColorFn?.invoke(top) ?: top
+        val prevOut = cachedOut
+        val prevChildren = cachedChildLines
+        if (prevOut != null &&
+            prevChildren != null &&
+            cachedWidth == width &&
+            cachedBordered == curBordered &&
+            cachedBgFn === curBgFn &&
+            cachedBorderColorFn === curBorderColorFn &&
+            sameLineRefs(prevChildren, childLines)
+        ) {
+            return prevOut
         }
 
-        val leftPad = " ".repeat(paddingX.coerceAtLeast(0))
-        val rightPad = " ".repeat(paddingX.coerceAtLeast(0))
-        val vBar = if (bordered) (borderColorFn?.invoke("│") ?: "│") else ""
+        val out = ArrayList<String>(childLines.size + paddingY * 2 + borderCols)
+
+        if (curBordered) {
+            val top = "┌" + "─".repeat((width - 2).coerceAtLeast(0)) + "┐"
+            out += curBorderColorFn?.invoke(top) ?: top
+        }
+
+        val safePadX = paddingX.coerceAtLeast(0)
+        val leftPad = " ".repeat(safePadX)
+        val rightPad = leftPad
+        val vBar = if (curBordered) (curBorderColorFn?.invoke("│") ?: "│") else ""
         val blankInner = " ".repeat((width - borderCols).coerceAtLeast(0))
+        val exactWidth = !curBordered && (innerW + safePadX * 2 == width)
 
         repeat(paddingY) {
-            val row = bgFn?.invoke(blankInner) ?: blankInner
-            out += if (bordered) "$vBar$row$vBar" else row
+            val row = curBgFn?.invoke(blankInner) ?: blankInner
+            out += if (curBordered) "$vBar$row$vBar" else row
         }
 
         for (line in childLines) {
-            val innerFitted = padToWidth(truncateToWidth(line, innerW, ellipsis = ""), innerW)
-            val contentRow = leftPad + innerFitted + rightPad
-            val styled = bgFn?.invoke(contentRow) ?: contentRow
-            out += if (bordered) "$vBar$styled$vBar" else padToWidth(styled, width)
+            val innerFitted = truncateToWidth(line, innerW, ellipsis = "", pad = true)
+            val contentRow = if (safePadX == 0) innerFitted else leftPad + innerFitted + rightPad
+            val styled = curBgFn?.invoke(contentRow) ?: contentRow
+            out += when {
+                curBordered -> "$vBar$styled$vBar"
+                exactWidth -> styled
+                else -> padToWidth(styled, width)
+            }
         }
 
         repeat(paddingY) {
-            val row = bgFn?.invoke(blankInner) ?: blankInner
-            out += if (bordered) "$vBar$row$vBar" else row
+            val row = curBgFn?.invoke(blankInner) ?: blankInner
+            out += if (curBordered) "$vBar$row$vBar" else row
         }
 
-        if (bordered) {
+        if (curBordered) {
             val bottom = "└" + "─".repeat((width - 2).coerceAtLeast(0)) + "┘"
-            out += borderColorFn?.invoke(bottom) ?: bottom
+            out += curBorderColorFn?.invoke(bottom) ?: bottom
         }
+
+        cachedWidth = width
+        cachedBordered = curBordered
+        cachedBgFn = curBgFn
+        cachedBorderColorFn = curBorderColorFn
+        cachedChildLines = childLines
+        cachedOut = out
         return out
+    }
+
+    private fun sameLineRefs(a: List<String>, b: List<String>): Boolean {
+        if (a === b) return true
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            if (a[i] !== b[i]) return false
+        }
+        return true
     }
 }
 
@@ -231,15 +310,39 @@ public class HStack(
             if (widths[idx] > 0) e.component.render(widths[idx]) else emptyList()
         }
         val maxRows = colRenders.maxOfOrNull { it.size } ?: 0
-        val out = MutableList(maxRows) { " ".repeat(width) }
-        var curX = 0
-        for (i in entries.indices) {
-            val w = widths[i]
-            val colLines = colRenders[i]
-            for (r in colLines.indices) {
-                out[r] = compositeTuiLine(out[r], colLines[r], curX, w, width)
+        if (maxRows == 0) return emptyList()
+        val safeGap = gap.coerceAtLeast(0)
+        val gapStr = if (safeGap > 0) " ".repeat(safeGap) else ""
+        val out = ArrayList<String>(maxRows)
+        for (r in 0 until maxRows) {
+            val sb = StringBuilder(width + 24)
+            var writtenW = 0
+            var emittedCols = 0
+            for (i in entries.indices) {
+                val w = widths[i]
+                if (w <= 0) continue
+                if (emittedCols > 0 && safeGap > 0) {
+                    val gapTake = (width - writtenW).coerceIn(0, safeGap)
+                    if (gapTake > 0) {
+                        sb.append(gapStr, 0, gapTake)
+                        writtenW += gapTake
+                    }
+                }
+                val availW = (width - writtenW).coerceAtLeast(0)
+                if (availW <= 0) break
+                val targetW = w.coerceAtMost(availW)
+                val colLines = colRenders[i]
+                val rawCell = if (r < colLines.size) colLines[r] else ""
+                val fitted = truncateToWidth(rawCell, targetW, ellipsis = "", pad = true)
+                sb.append(fitted)
+                if ('\u001B' in fitted) sb.append(SEGMENT_RESET)
+                writtenW += targetW
+                emittedCols++
             }
-            curX += w + gap
+            if (writtenW < width) {
+                sb.append(" ".repeat(width - writtenW))
+            }
+            out += sb.toString()
         }
         return out
     }

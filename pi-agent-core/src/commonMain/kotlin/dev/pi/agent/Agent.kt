@@ -4,6 +4,7 @@ import dev.pi.ai.auth.AuthResult
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.BuiltInModels
 import dev.pi.ai.model.CacheRetention
+import dev.pi.ai.model.ClientIdentity
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Message
 import dev.pi.ai.model.Model
@@ -12,9 +13,13 @@ import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingBudgets
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.createInitialSystemMessage
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.getCurrentSystemMessage
 import dev.pi.ai.util.getCurrentSystemPrompt
@@ -64,6 +69,9 @@ public data class AgentOptions(
     val resolveAuth: (suspend (String) -> AuthResult?)? = null,
     val onPayload: (suspend (JsonObject, Model) -> JsonObject?)? = null,
     val onResponse: (suspend (ProviderResponse, Model) -> Unit)? = null,
+    val onProviderStreamEvent: (suspend (AssistantMessageEvent) -> Unit)? = null,
+    val identity: ClientIdentity? = null,
+    val missingToolError: ((ToolCall) -> String)? = null,
     val beforeToolCall: (suspend (BeforeToolCallContext) -> BeforeToolCallResult?)? = null,
     val afterToolCall: (suspend (AfterToolCallContext) -> AfterToolCallResult?)? = null,
     val finishTurn: (suspend (AgentTurnContext) -> AgentTurnDecision?)? = null,
@@ -80,42 +88,51 @@ public data class AgentOptions(
     val samplingParams: Map<String, JsonElement>? = null,
 )
 
-private class PendingMessageQueue(var mode: QueueMode) {
+private class PendingMessageQueue(initialMode: QueueMode, private val lock: PiLock) {
     private val items = ArrayDeque<AgentMessage>()
+    private var _mode: QueueMode = initialMode
 
-    fun enqueue(message: AgentMessage) {
+    var mode: QueueMode
+        get() = lock.withLock { _mode }
+        set(value) = lock.withLock { _mode = value }
+
+    fun enqueue(message: AgentMessage) = lock.withLock {
         items.addLast(message)
     }
 
-    fun hasItems(): Boolean = items.isNotEmpty()
+    fun hasItems(): Boolean = lock.withLock { items.isNotEmpty() }
 
-    fun size(): Int = items.size
+    fun size(): Int = lock.withLock { items.size }
 
-    fun peek(): List<AgentMessage> = when (mode) {
-        QueueMode.ALL -> items.toList()
-        QueueMode.ONE_AT_A_TIME -> items.firstOrNull()?.let(::listOf) ?: emptyList()
+    fun peek(): List<AgentMessage> = lock.withLock {
+        when (_mode) {
+            QueueMode.ALL -> items.toList()
+            QueueMode.ONE_AT_A_TIME -> items.firstOrNull()?.let(::listOf) ?: emptyList()
+        }
     }
 
-    fun drain(): List<AgentMessage> = when (mode) {
-        QueueMode.ALL -> {
-            if (items.isEmpty()) emptyList()
-            else {
-                val all = items.toList()
-                items.clear()
-                all
+    fun drain(): List<AgentMessage> = lock.withLock {
+        when (_mode) {
+            QueueMode.ALL -> {
+                if (items.isEmpty()) emptyList()
+                else {
+                    val all = items.toList()
+                    items.clear()
+                    all
+                }
+            }
+            QueueMode.ONE_AT_A_TIME -> {
+                val first = items.removeFirstOrNull()
+                if (first != null) listOf(first) else emptyList()
             }
         }
-        QueueMode.ONE_AT_A_TIME -> {
-            val first = items.removeFirstOrNull()
-            if (first != null) listOf(first) else emptyList()
-        }
     }
 
-    fun clear(): List<AgentMessage> {
-        if (items.isEmpty()) return emptyList()
+    fun clear(): List<AgentMessage> = lock.withLock {
+        if (items.isEmpty()) return@withLock emptyList()
         val copy = items.toList()
         items.clear()
-        return copy
+        copy
     }
 }
 
@@ -125,9 +142,12 @@ private class PendingMessageQueue(var mode: QueueMode) {
  * Mirrors TS `@earendil-works/pi-agent-core` `Agent`.
  */
 public class Agent(options: AgentOptions) {
+    private val stateLock: PiLock = createPiLock()
     private val listeners = LinkedHashSet<suspend (AgentEvent) -> Unit>()
-    private val steeringQueue = PendingMessageQueue(options.steeringMode)
-    private val followUpQueue = PendingMessageQueue(options.followUpMode)
+    @Volatile
+    private var listenersSnapshot: List<suspend (AgentEvent) -> Unit> = emptyList()
+    private val steeringQueue = PendingMessageQueue(options.steeringMode, stateLock)
+    private val followUpQueue = PendingMessageQueue(options.followUpMode, stateLock)
 
     public var convertToLlm: suspend (List<AgentMessage>) -> List<Message> = options.convertToLlm
     public var transformContext: (suspend (List<AgentMessage>) -> List<AgentMessage>)? = options.transformContext
@@ -136,6 +156,9 @@ public class Agent(options: AgentOptions) {
     public var resolveAuth: (suspend (String) -> AuthResult?)? = options.resolveAuth
     public var onPayload: (suspend (JsonObject, Model) -> JsonObject?)? = options.onPayload
     public var onResponse: (suspend (ProviderResponse, Model) -> Unit)? = options.onResponse
+    public var onProviderStreamEvent: (suspend (AssistantMessageEvent) -> Unit)? = options.onProviderStreamEvent
+    public var identity: ClientIdentity? = options.identity
+    public var missingToolError: ((ToolCall) -> String)? = options.missingToolError
     public var beforeToolCall: (suspend (BeforeToolCallContext) -> BeforeToolCallResult?)? = options.beforeToolCall
     public var afterToolCall: (suspend (AfterToolCallContext) -> AfterToolCallResult?)? = options.afterToolCall
     public var finishTurn: (suspend (AgentTurnContext) -> AgentTurnDecision?)? = options.finishTurn
@@ -228,8 +251,17 @@ public class Agent(options: AgentOptions) {
         }
 
     public fun subscribe(listener: suspend (AgentEvent) -> Unit): () -> Unit {
-        listeners.add(listener)
-        return { listeners.remove(listener) }
+        stateLock.withLock {
+            listeners.add(listener)
+            listenersSnapshot = listeners.toList()
+        }
+        return {
+            stateLock.withLock {
+                if (listeners.remove(listener)) {
+                    listenersSnapshot = listeners.toList()
+                }
+            }
+        }
     }
 
     public fun steer(message: AgentMessage) {
@@ -256,27 +288,32 @@ public class Agent(options: AgentOptions) {
     }
 
     public fun abort() {
-        abortRequested = true
-        activeJob?.cancel(CancellationException("Aborted"))
+        val jobToCancel = stateLock.withLock {
+            abortRequested = true
+            activeJob
+        }
+        jobToCancel?.cancel(CancellationException("Aborted"))
     }
 
     public suspend fun waitForIdle() {
-        idleSignal?.await()
+        stateLock.withLock { idleSignal }?.await()
     }
 
     public fun reset() {
-        check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before resetting." }
-        val baseline = getCurrentSystemMessage(_messages.mapNotNull { it.asLlmOrNull() })
-        _messages = if (baseline != null) mutableListOf(baseline.toAgentMessage()) else mutableListOf()
-        cachedMessages = _messages.toList()
-        cachedSystemPrompt = computeSystemPrompt(_messages)
-        _isStreaming = false
-        _streamingMessage = null
-        _pendingToolCalls.clear()
-        cachedPendingToolCalls = emptySet()
-        _errorMessage = null
-        clearAllQueues()
-        publishSnapshot()
+        stateLock.withLock {
+            check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before resetting." }
+            val baseline = getCurrentSystemMessage(_messages.mapNotNull { it.asLlmOrNull() })
+            _messages = if (baseline != null) mutableListOf(baseline.toAgentMessage()) else mutableListOf()
+            cachedMessages = _messages.toList()
+            cachedSystemPrompt = computeSystemPrompt(_messages)
+            _isStreaming = false
+            _streamingMessage = null
+            _pendingToolCalls.clear()
+            cachedPendingToolCalls = emptySet()
+            _errorMessage = null
+            clearAllQueues()
+            publishSnapshot()
+        }
     }
 
     public suspend fun prompt(input: String, images: List<ImageContent> = emptyList()) {
@@ -355,6 +392,9 @@ public class Agent(options: AgentOptions) {
             samplingParams = samplingParams,
             onPayload = onPayload,
             onResponse = onResponse,
+            onProviderStreamEvent = onProviderStreamEvent,
+            identity = identity,
+            missingToolError = missingToolError,
             beforeToolCall = beforeToolCall,
             afterToolCall = afterToolCall,
             finishTurn = finishTurn,
@@ -377,15 +417,17 @@ public class Agent(options: AgentOptions) {
     }
 
     private suspend fun runWithLifecycle(executor: suspend () -> Unit) {
-        check(!runActive && activeJob == null) { "Agent is already processing." }
-        runActive = true
-        abortRequested = false
         val done = CompletableDeferred<Unit>()
-        idleSignal = done
-        _isStreaming = true
-        _streamingMessage = null
-        _errorMessage = null
-        publishSnapshot()
+        stateLock.withLock {
+            check(!runActive && activeJob == null) { "Agent is already processing." }
+            runActive = true
+            abortRequested = false
+            idleSignal = done
+            _isStreaming = true
+            _streamingMessage = null
+            _errorMessage = null
+            publishSnapshot()
+        }
 
         try {
             coroutineScope {
@@ -402,23 +444,28 @@ public class Agent(options: AgentOptions) {
                         }
                     }
                 }
-                activeJob = job
-                if (abortRequested) {
+                val alreadyAborted = stateLock.withLock {
+                    activeJob = job
+                    abortRequested
+                }
+                if (alreadyAborted) {
                     job.cancel(CancellationException("Aborted"))
                 }
                 job.join()
             }
         } finally {
-            _isStreaming = false
-            _streamingMessage = null
-            _pendingToolCalls.clear()
-            cachedPendingToolCalls = emptySet()
-            activeJob = null
-            runActive = false
-            abortRequested = false
-            publishSnapshot()
+            stateLock.withLock {
+                _isStreaming = false
+                _streamingMessage = null
+                _pendingToolCalls.clear()
+                cachedPendingToolCalls = emptySet()
+                activeJob = null
+                runActive = false
+                abortRequested = false
+                publishSnapshot()
+                idleSignal = null
+            }
             done.complete(Unit)
-            idleSignal = null
         }
     }
 
@@ -442,11 +489,14 @@ public class Agent(options: AgentOptions) {
     private suspend fun processEvent(event: AgentEvent) {
         when (event) {
             is AgentEvent.MessageUpdate -> {
-                // O(1) hot path: reuse cached messages/tools/systemPrompt/pendingToolCalls references
-                _streamingMessage = event.message
-                _stateFlow.value = _stateFlow.value.copy(streamingMessage = event.message)
-                for (listener in listeners.toList()) {
-                    listener(event)
+                // O(1) hot path: skip StateFlow snapshot copy & structural equality when throttled reference is unchanged
+                if (_streamingMessage !== event.message) {
+                    _streamingMessage = event.message
+                    _stateFlow.value = _stateFlow.value.copy(streamingMessage = event.message)
+                }
+                val snap = listenersSnapshot
+                for (i in snap.indices) {
+                    snap[i](event)
                 }
                 return
             }
@@ -476,8 +526,9 @@ public class Agent(options: AgentOptions) {
         }
         publishSnapshot()
 
-        for (listener in listeners.toList()) {
-            listener(event)
+        val snap = listenersSnapshot
+        for (i in snap.indices) {
+            snap[i](event)
         }
     }
 

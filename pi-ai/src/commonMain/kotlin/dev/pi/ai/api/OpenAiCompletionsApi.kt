@@ -29,9 +29,11 @@ import dev.pi.ai.util.StreamingToolJsonAccumulator
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentTools
 import dev.pi.ai.util.getSystemMessageText
+import dev.pi.ai.util.normalizeSafeToolCallId
 import dev.pi.ai.util.renderSystemMessageUpdate
 import dev.pi.ai.util.resolveTranscript
 import dev.pi.ai.util.sanitizeSurrogates
+import dev.pi.ai.util.transformMessages
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.encodeToString
@@ -302,7 +304,10 @@ public class OpenAiCompletionsApi(
     ): JsonObject {
         val useDeveloperRole = model.compat?.supportsDeveloperRole == true
         val maxTokensField = model.compat?.maxTokensField ?: "max_tokens"
-        val messages = convertMessages(context.messages, useDeveloperRole)
+        val transformed = transformMessages(context.messages, model) { id, _, _ ->
+            normalizeSafeToolCallId(id)
+        }
+        val messages = convertMessages(transformed, useDeveloperRole)
         val tools = getCurrentTools(context.messages)
 
         return buildJsonObject {

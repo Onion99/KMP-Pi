@@ -21,6 +21,7 @@ public class NodeProcessTerminal(
 ) : Terminal {
     private var dataListener: ((dynamic) -> Unit)? = null
     private var resizeListener: (() -> Unit)? = null
+    private var escapeFlushTimer: dynamic = null
     private var rawMode = false
 
     override val columns: Int
@@ -55,9 +56,18 @@ public class NodeProcessTerminal(
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
         )
         val onDataFn: (dynamic) -> Unit = { chunk: dynamic ->
+            if (escapeFlushTimer != null) {
+                js("clearTimeout")(escapeFlushTimer)
+                escapeFlushTimer = null
+            }
             val str = chunk.toString()
             buf.process(str)
-            if (str == "\u001B") buf.flush()
+            if (buf.hasPendingInput && !buf.isInPaste) {
+                escapeFlushTimer = js("setTimeout")({
+                    escapeFlushTimer = null
+                    buf.flushIncompleteSequence()
+                }, 25)
+            }
         }
         val onResizeFn: () -> Unit = { onResize() }
         dataListener = onDataFn
@@ -67,6 +77,10 @@ public class NodeProcessTerminal(
     }
 
     override fun stop() {
+        if (escapeFlushTimer != null) {
+            js("clearTimeout")(escapeFlushTimer)
+            escapeFlushTimer = null
+        }
         val stdin: dynamic = js("process.stdin")
         val stdout: dynamic = js("process.stdout")
         dataListener?.let { stdin.off("data", it) }

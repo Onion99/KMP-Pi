@@ -20,6 +20,7 @@ import dev.pi.mcp.protocol.JsonRpcErrorCodes
 import dev.pi.mcp.protocol.JsonRpcErrorObject
 import dev.pi.mcp.protocol.JsonRpcErrorResponse
 import dev.pi.mcp.protocol.JsonRpcId
+import dev.pi.mcp.protocol.JsonRpcMessage
 import dev.pi.mcp.protocol.JsonRpcNotification
 import dev.pi.mcp.protocol.JsonRpcRequest
 import dev.pi.mcp.protocol.JsonRpcSuccessResponse
@@ -32,16 +33,20 @@ import dev.pi.mcp.protocol.McpRoot
 import dev.pi.mcp.protocol.McpTimeoutError
 import dev.pi.mcp.protocol.ProgressNotification
 import dev.pi.mcp.protocol.STATELESS_PROTOCOL_VERSION
+import dev.pi.mcp.protocol.ToolHeaderBinding
+import dev.pi.mcp.protocol.ToolHeaderBindingsResult
 import dev.pi.mcp.protocol.encodeHeaderValue
 import dev.pi.mcp.protocol.encodeJsonRpcMessageToString
 import dev.pi.mcp.protocol.limitMcpContent
 import dev.pi.mcp.protocol.parseJsonRpcMessage
+import dev.pi.mcp.protocol.readStatelessResult
 import dev.pi.mcp.protocol.toLlmContent
 import dev.pi.mcp.protocol.toMcpModelContent
 import dev.pi.mcp.protocol.toolHeaderBindings
 import dev.pi.mcp.protocol.toolParamHeaders
-import dev.pi.mcp.protocol.ToolHeaderBindingsResult
 import dev.pi.mcp.transport.JsonRpcLineReader
+import dev.pi.mcp.transport.McpSendOptions
+import dev.pi.mcp.transport.McpTransport
 import dev.pi.mcp.transport.createInMemoryTransportPair
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -368,16 +373,18 @@ class McpClientAndProtocolTest {
                                         buildJsonObject {
                                             put("resultType", "input_required")
                                             put("requestState", "tok-1")
-                                            put("inputRequests", buildJsonArray {
-                                                add(buildJsonObject { put("method", "roots/list") })
+                                            put("inputRequests", buildJsonObject {
+                                                put("roots-1", buildJsonObject { put("method", "roots/list") })
                                             })
                                         },
                                     ),
                                 )
                             } else {
                                 assertEquals("tok-1", msg.params?.get("requestState")?.jsonPrimitive?.contentOrNull)
-                                val inputRes = msg.params?.get("inputResponses") as? JsonArray
-                                assertTrue(inputRes != null && inputRes.size == 1)
+                                val inputRes = msg.params?.get("inputResponses") as? JsonObject
+                                assertTrue(inputRes != null && inputRes.containsKey("roots-1"))
+                                val rootsEntry = inputRes["roots-1"] as? JsonObject
+                                assertTrue(rootsEntry != null && rootsEntry["roots"] is JsonArray)
                                 serverTransport.send(
                                     JsonRpcSuccessResponse(
                                         msg.id,
@@ -581,5 +588,110 @@ class McpClientAndProtocolTest {
             expected.append(piece)
         }
         assertEquals(expected.toString().takeLast(32), reader.getStderrTail())
+    }
+
+    @Test
+    fun wave0SseKeepAliveSendDoesNotDeadlockAndNullHeadersAndLoopbackValidationWork() = runTest {
+        // 1) Transport whose send() delivers JSON-RPC response and then holds SSE stream open indefinitely
+        val keepAliveTransport = object : McpTransport {
+            private val msgHandlers = mutableListOf<(JsonRpcMessage) -> Unit>()
+            override suspend fun start() = Unit
+            override suspend fun send(message: JsonRpcMessage, options: McpSendOptions) {
+                if (message is JsonRpcRequest) {
+                    val result = when (message.method) {
+                        "initialize" -> buildJsonObject {
+                            put("protocolVersion", LATEST_PROTOCOL_VERSION)
+                            put("capabilities", buildJsonObject { put("tools", buildJsonObject {}) })
+                            put("serverInfo", buildJsonObject { put("name", "sse-keepalive"); put("version", "1.0") })
+                        }
+                        else -> buildJsonObject {
+                            put("content", buildJsonArray {
+                                add(buildJsonObject { put("type", "text"); put("text", "sse-ok") })
+                            })
+                        }
+                    }
+                    msgHandlers.forEach { it(JsonRpcSuccessResponse(message.id, result)) }
+                    // Simulate keep-alive SSE POST response stream that does not close after response
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            }
+            override suspend fun close() = Unit
+            override fun onMessage(listener: (JsonRpcMessage) -> Unit): () -> Unit {
+                msgHandlers += listener
+                return { msgHandlers.remove(listener) }
+            }
+            override fun onError(listener: (Throwable) -> Unit): () -> Unit = {}
+            override fun onClose(listener: () -> Unit): () -> Unit = {}
+        }
+
+        val client = McpClient(McpClientOptions(scope = this, requestTimeoutMs = 5_000L))
+        client.connect(keepAliveTransport)
+        val res = client.callTool("ping", JsonObject(emptyMap()))
+        assertEquals("sse-ok", (res.content.single() as McpContentBlock.Text).text)
+        client.close()
+
+        // 2) toolParamHeaders must omit JsonNull instead of serializing "null"
+        val bindings = listOf(
+            ToolHeaderBinding(path = listOf("a"), headerName = "Alpha"),
+            ToolHeaderBinding(path = listOf("b"), headerName = "Beta"),
+        )
+        val hdrs = toolParamHeaders(
+            bindings,
+            buildJsonObject {
+                put("a", kotlinx.serialization.json.JsonNull)
+                put("b", "real")
+            },
+        )
+        assertEquals(mapOf("Mcp-Param-Beta" to "real"), hdrs)
+
+        // 3) Loopback callbackUrl validation rejects lookalike hostnames & userinfo tricks
+        val evilUrls = listOf(
+            "http://localhost.evil.com/cb",
+            "http://localhost@evil.com/cb",
+            "http://127.0.0.1.evil.com/cb",
+            "http://localhost:99999/cb",
+            "http://[::1].evil.com/cb",
+        )
+        for (bad in evilUrls) {
+            val resCfg = validateMcpServerConfig(
+                "srv",
+                buildJsonObject {
+                    put("type", "http")
+                    put("url", "https://mcp.example.com")
+                    put("oauth", buildJsonObject { put("callbackUrl", bad) })
+                },
+            )
+            assertIs<McpValidatedConfig.Invalid>(resCfg, "Expected rejection for callbackUrl=$bad")
+        }
+        val goodUrls = listOf("http://localhost:8080/cb", "http://127.0.0.1/cb", "http://[::1]:1455/cb")
+        for (good in goodUrls) {
+            val resCfg = validateMcpServerConfig(
+                "srv",
+                buildJsonObject {
+                    put("type", "http")
+                    put("url", "https://mcp.example.com")
+                    put("oauth", buildJsonObject { put("callbackUrl", good) })
+                },
+            )
+            assertIs<McpValidatedConfig.Http>(resCfg, "Expected acceptance for callbackUrl=$good")
+        }
+
+        // 4) Stateless input_required rejects legacy array inputRequests & non-string requestState
+        assertFailsWith<McpError> {
+            readStatelessResult(
+                buildJsonObject {
+                    put("resultType", "input_required")
+                    put("inputRequests", buildJsonArray { add(buildJsonObject { put("method", "roots/list") }) })
+                },
+            )
+        }
+        assertFailsWith<McpError> {
+            readStatelessResult(
+                buildJsonObject {
+                    put("resultType", "input_required")
+                    put("requestState", 12345)
+                },
+            )
+        }
     }
 }

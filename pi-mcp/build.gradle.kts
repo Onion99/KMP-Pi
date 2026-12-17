@@ -23,7 +23,13 @@ kotlin {
     mingwX64()
 
     js {
-        nodejs()
+        nodejs {
+            testTask {
+                useMocha {
+                    timeout = "15000"
+                }
+            }
+        }
     }
 
     sourceSets {

@@ -82,6 +82,9 @@ public object McpConfigLoader {
         // 2. Apply project entries (full definitions or overrides)
         for ((name, raw) in projectRaw) {
             if (isMcpServerOverride(raw)) {
+                if (raw.containsKey("auth")) {
+                    diagnostics += "project mcp.json: 'auth' is disallowed in project MCP overrides for '$name' (ignored)"
+                }
                 val base = merged[name]
                 if (base == null) {
                     diagnostics += "project mcp.json: override for unknown global server '$name'"
@@ -91,7 +94,13 @@ public object McpConfigLoader {
             } else {
                 when (val res = validateMcpServerConfig(name, raw)) {
                     is McpValidatedConfig.Stdio -> merged[name] = resolveStdioConfig(res.config, cwd, fs, envLookup)
-                    is McpValidatedConfig.Http -> merged[name] = resolveHttpConfig(res.config, envLookup)
+                    is McpValidatedConfig.Http -> {
+                        if (res.config.auth != null) {
+                            diagnostics += "project mcp.json: server '$name' cannot reference global auth provider '${res.config.auth!!.provider}' (rejected for security)"
+                        } else {
+                            merged[name] = resolveHttpConfig(res.config, envLookup)
+                        }
+                    }
                     is McpValidatedConfig.Invalid -> diagnostics += "project mcp.json: ${res.error}"
                 }
             }
@@ -265,6 +274,10 @@ public class FileMcpOAuthStateStore(
 ) : McpOAuthStateStore {
     private val mutex = Mutex()
     private val mapSerializer = MapSerializer(String.serializer(), McpOAuthState.serializer())
+    private var cachedMap: Map<String, McpOAuthState>? = null
+    private var cachedExisted: Boolean = false
+    private var cachedModifiedMs: Long = Long.MIN_VALUE
+    private var cachedSize: Long = -1L
 
     override suspend fun load(key: String): McpOAuthState? = mutex.withLock { readAll()[key] }
 
@@ -284,13 +297,40 @@ public class FileMcpOAuthStateStore(
     }
 
     private fun readAll(): Map<String, McpOAuthState> {
-        if (!fs.exists(authFilePath) || !fs.isFile(authFilePath)) return emptyMap()
+        val exists = fs.exists(authFilePath) && fs.isFile(authFilePath)
+        if (!exists) {
+            cachedMap = emptyMap()
+            cachedExisted = false
+            cachedModifiedMs = Long.MIN_VALUE
+            cachedSize = -1L
+            return emptyMap()
+        }
+        val mod = runCatching { fs.lastModifiedMs(authFilePath) }.getOrDefault(-1L)
+        val size = runCatching { fs.fileSize(authFilePath) }.getOrDefault(-1L)
+        val existing = cachedMap
+        if (existing != null && cachedExisted && mod >= 0L && size >= 0L &&
+            mod == cachedModifiedMs && size == cachedSize
+        ) {
+            return existing
+        }
         val text = runCatching { fs.readText(authFilePath).removePrefix("\uFEFF").trim() }.getOrNull().orEmpty()
-        if (text.isEmpty()) return emptyMap()
-        return runCatching { PiAiJson.decodeFromString(mapSerializer, text) }.getOrDefault(emptyMap())
+        val parsed = if (text.isEmpty()) {
+            emptyMap()
+        } else {
+            runCatching { PiAiJson.decodeFromString(mapSerializer, text) }.getOrDefault(emptyMap())
+        }
+        cachedMap = parsed
+        cachedExisted = true
+        cachedModifiedMs = mod
+        cachedSize = size
+        return parsed
     }
 
     private fun writeAll(map: Map<String, McpOAuthState>) {
         fs.writePrivateText(authFilePath, PiAiJson.encodeToString(mapSerializer, map) + "\n")
+        cachedMap = map.toMap()
+        cachedExisted = true
+        cachedModifiedMs = runCatching { fs.lastModifiedMs(authFilePath) }.getOrDefault(-1L)
+        cachedSize = runCatching { fs.fileSize(authFilePath) }.getOrDefault(-1L)
     }
 }

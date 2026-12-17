@@ -48,8 +48,8 @@ public suspend fun runPrintMode(
             }
         }
 
-        if (!options.initialMessage.isNullOrEmpty()) {
-            session.prompt(options.initialMessage, PromptOptions(images = options.initialImages))
+        if (!options.initialMessage.isNullOrEmpty() || options.initialImages.isNotEmpty()) {
+            session.prompt(options.initialMessage.orEmpty(), PromptOptions(images = options.initialImages))
         }
         for (msg in options.messages) {
             session.prompt(msg)

@@ -20,8 +20,25 @@ private val MODIFY_OTHER_KEYS_REGEX = Regex("^\u001B\\[27;(\\d+);(\\d+)~$")
 private val CSI_MODIFIED_FUNC_REGEX = Regex("^\u001B\\[1;(\\d+)(?::(\\d+))?([ABCDHF])$")
 private val CSI_TILDE_REGEX = Regex("^\u001B\\[(\\d+)(?:;(\\d+)(?::(\\d+))?)?~$")
 
+private val SINGLE_ASCII_KEYS: Array<String?> = Array<String?>(128) { code ->
+    when (code) {
+        0x08, 0x7F -> "backspace"
+        0x09 -> "tab"
+        0x0A, 0x0D -> "enter"
+        0x1B -> "escape"
+        0x1F -> "ctrl+_"
+        0x20 -> "space"
+        in 1..26 -> "ctrl+${('a'.code + code - 1).toChar()}"
+        in 0x21..0x7E -> code.toChar().lowercaseChar().toString()
+        else -> null
+    }
+}
+
 public fun isBracketedPaste(data: String): Boolean =
-    data.startsWith(BRACKETED_PASTE_START) && data.endsWith(BRACKETED_PASTE_END)
+    data.length >= BRACKETED_PASTE_START.length + BRACKETED_PASTE_END.length &&
+        data[0] == '\u001B' &&
+        data.startsWith(BRACKETED_PASTE_START) &&
+        data.endsWith(BRACKETED_PASTE_END)
 
 public fun extractBracketedPaste(data: String): String? =
     if (isBracketedPaste(data)) {
@@ -31,19 +48,30 @@ public fun extractBracketedPaste(data: String): String? =
     }
 
 public fun isKeyRelease(data: String): Boolean {
+    val len = data.length
+    if (len < 4 || data[0] != '\u001B' || data[1] != '[') return false
     if (isBracketedPaste(data)) return false
-    KITTY_CSI_U_REGEX.matchEntire(data)?.let { return it.groupValues[5] == "3" }
-    CSI_MODIFIED_FUNC_REGEX.matchEntire(data)?.let { return it.groupValues[2] == "3" }
-    CSI_TILDE_REGEX.matchEntire(data)?.let { return it.groupValues[3] == "3" }
-    return false
+    return when (data[len - 1]) {
+        'u' -> KITTY_CSI_U_REGEX.matchEntire(data)?.groupValues?.get(5) == "3"
+        '~' -> CSI_TILDE_REGEX.matchEntire(data)?.groupValues?.get(3) == "3"
+        'A', 'B', 'C', 'D', 'H', 'F' -> CSI_MODIFIED_FUNC_REGEX.matchEntire(data)?.groupValues?.get(2) == "3"
+        else -> false
+    }
 }
 
 public fun matchesKey(data: String, keyId: String): Boolean {
     val parsed = parseKey(data) ?: return false
-    return normalizeKeyId(parsed) == normalizeKeyId(keyId)
+    return parsed == normalizeKeyId(keyId)
 }
 
 public fun normalizeKeyId(keyId: String): String {
+    if (keyId.isEmpty()) return ""
+    if ('+' !in keyId) {
+        for (i in 0 until keyId.length) {
+            if (keyId[i] in 'A'..'Z') return keyId.lowercase()
+        }
+        return keyId
+    }
     val parts = keyId.lowercase().split('+').filter { it.isNotEmpty() }
     if (parts.isEmpty()) return ""
     val key = parts.last()
@@ -62,96 +90,108 @@ public fun normalizeKeyId(keyId: String): String {
  * `"ctrl+c"`, `"alt+enter"`, `"up"`, `"escape"`).
  */
 public fun parseKey(data: String): String? {
-    if (data.isEmpty() || isBracketedPaste(data)) return null
-
-    // 1. Kitty CSI-u: ESC [ code[:shifted][:base][;mod[:event]] u
-    KITTY_CSI_U_REGEX.matchEntire(data)?.let { m ->
-        val code = m.groupValues[1].toIntOrNull() ?: return null
-        val modBits = (m.groupValues[4].toIntOrNull() ?: 1) - 1
-        val keyName = kittyCodeToKeyName(code) ?: return null
-        return formatModifiedKey(keyName, modBits)
+    val len = data.length
+    if (len == 0) return null
+    if (len == 1) {
+        val code = data[0].code
+        return if (code < 128) SINGLE_ASCII_KEYS[code] else null
     }
-
-    // 2. xterm modifyOtherKeys: ESC [ 27 ; mod ; code ~
-    MODIFY_OTHER_KEYS_REGEX.matchEntire(data)?.let { m ->
-        val modBits = (m.groupValues[1].toIntOrNull() ?: 1) - 1
-        val code = m.groupValues[2].toIntOrNull() ?: return null
-        val keyName = kittyCodeToKeyName(code) ?: return null
-        return formatModifiedKey(keyName, modBits)
-    }
-
-    // 3. Modified arrow/home/end: ESC [ 1 ; mod A/B/C/D/H/F
-    CSI_MODIFIED_FUNC_REGEX.matchEntire(data)?.let { m ->
-        val modBits = (m.groupValues[1].toIntOrNull() ?: 1) - 1
-        val keyName = when (m.groupValues[3]) {
-            "A" -> "up"
-            "B" -> "down"
-            "C" -> "right"
-            "D" -> "left"
-            "H" -> "home"
-            "F" -> "end"
-            else -> return null
-        }
-        return formatModifiedKey(keyName, modBits)
-    }
-
-    // 4. Tilde special keys: ESC [ num [;mod] ~
-    CSI_TILDE_REGEX.matchEntire(data)?.let { m ->
-        val num = m.groupValues[1].toIntOrNull() ?: return null
-        val modBits = (m.groupValues[2].toIntOrNull() ?: 1) - 1
-        val keyName = when (num) {
-            1, 7 -> "home"
-            2 -> "insert"
-            3 -> "delete"
-            4, 8 -> "end"
-            5 -> "pageup"
-            6 -> "pagedown"
-            else -> return null
-        }
-        return formatModifiedKey(keyName, modBits)
-    }
-
-    // 5. Common legacy sequences
-    return when (data) {
-        "\u001B" -> "escape"
-        "\r" -> "enter"
-        "\n" -> "enter"
-        "\t" -> "tab"
-        "\u001B[Z" -> "shift+tab"
-        "\u007F" -> "backspace"
-        "\b" -> "backspace"
-        " " -> "space"
-        "\u001B\r", "\u001B\n" -> "alt+enter"
-        "\u001B\u007F", "\u001B\b" -> "alt+backspace"
-        "\u001B[A", "\u001BOA" -> "up"
-        "\u001B[B", "\u001BOB" -> "down"
-        "\u001B[C", "\u001BOC" -> "right"
-        "\u001B[D", "\u001BOD" -> "left"
-        "\u001B[H", "\u001BOH" -> "home"
-        "\u001B[F", "\u001BOF" -> "end"
-        else -> parseSingleOrAltCtrlKey(data)
-    }
-}
-
-private fun parseSingleOrAltCtrlKey(data: String): String? {
-    if (data.length == 1) {
-        val c = data[0].code
-        if (c in 1..26) {
-            val ch = ('a'.code + c - 1).toChar()
-            return "ctrl+$ch"
-        }
-        if (c in 0x20..0x7E) {
-            return data[0].lowercaseChar().toString()
+    if (data[0] != '\u001B') return null
+    if (len == 2) {
+        val c1 = data[1]
+        return when (c1) {
+            '\r', '\n' -> "alt+enter"
+            '\u007F', '\b' -> "alt+backspace"
+            else -> {
+                val c = c1.code
+                when {
+                    c in 1..26 -> "ctrl+alt+${('a'.code + c - 1).toChar()}"
+                    c in 0x20..0x7E -> "alt+${c1.lowercaseChar()}"
+                    else -> null
+                }
+            }
         }
     }
-    if (data.length == 2 && data[0] == '\u001B') {
-        val c = data[1].code
-        if (c in 1..26) {
-            val ch = ('a'.code + c - 1).toChar()
-            return "ctrl+alt+$ch"
+    if (len == 3) {
+        val c1 = data[1]
+        if (c1 == '[') {
+            return when (data[2]) {
+                'Z' -> "shift+tab"
+                'A' -> "up"
+                'B' -> "down"
+                'C' -> "right"
+                'D' -> "left"
+                'H' -> "home"
+                'F' -> "end"
+                else -> null
+            }
         }
-        if (c in 0x20..0x7E) {
-            return "alt+${data[1].lowercaseChar()}"
+        if (c1 == 'O') {
+            return when (data[2]) {
+                'A' -> "up"
+                'B' -> "down"
+                'C' -> "right"
+                'D' -> "left"
+                'H' -> "home"
+                'F' -> "end"
+                else -> null
+            }
+        }
+        return null
+    }
+    if (data[1] != '[' || isBracketedPaste(data)) return null
+
+    when (data[len - 1]) {
+        'u' -> {
+            // 1. Kitty CSI-u: ESC [ code[:shifted][:base][;mod[:event]] u
+            KITTY_CSI_U_REGEX.matchEntire(data)?.let { m ->
+                val code = m.groupValues[1].toIntOrNull() ?: return null
+                val modBits = (m.groupValues[4].toIntOrNull() ?: 1) - 1
+                val keyName = kittyCodeToKeyName(code) ?: return null
+                return formatModifiedKey(keyName, modBits)
+            }
+        }
+        '~' -> {
+            // 2. xterm modifyOtherKeys: ESC [ 27 ; mod ; code ~
+            if (data.startsWith("\u001B[27;")) {
+                MODIFY_OTHER_KEYS_REGEX.matchEntire(data)?.let { m ->
+                    val modBits = (m.groupValues[1].toIntOrNull() ?: 1) - 1
+                    val code = m.groupValues[2].toIntOrNull() ?: return null
+                    val keyName = kittyCodeToKeyName(code) ?: return null
+                    return formatModifiedKey(keyName, modBits)
+                }
+            }
+            // 4. Tilde special keys: ESC [ num [;mod] ~
+            CSI_TILDE_REGEX.matchEntire(data)?.let { m ->
+                val num = m.groupValues[1].toIntOrNull() ?: return null
+                val modBits = (m.groupValues[2].toIntOrNull() ?: 1) - 1
+                val keyName = when (num) {
+                    1, 7 -> "home"
+                    2 -> "insert"
+                    3 -> "delete"
+                    4, 8 -> "end"
+                    5 -> "pageup"
+                    6 -> "pagedown"
+                    else -> return null
+                }
+                return formatModifiedKey(keyName, modBits)
+            }
+        }
+        'A', 'B', 'C', 'D', 'H', 'F' -> {
+            // 3. Modified arrow/home/end: ESC [ 1 ; mod A/B/C/D/H/F
+            CSI_MODIFIED_FUNC_REGEX.matchEntire(data)?.let { m ->
+                val modBits = (m.groupValues[1].toIntOrNull() ?: 1) - 1
+                val keyName = when (m.groupValues[3]) {
+                    "A" -> "up"
+                    "B" -> "down"
+                    "C" -> "right"
+                    "D" -> "left"
+                    "H" -> "home"
+                    "F" -> "end"
+                    else -> return null
+                }
+                return formatModifiedKey(keyName, modBits)
+            }
         }
     }
     return null
@@ -167,6 +207,7 @@ private fun kittyCodeToKeyName(code: Int): String? = when (code) {
 }
 
 private fun formatModifiedKey(keyName: String, modBits: Int): String {
+    if (modBits == 0) return keyName
     val shift = (modBits and 1) != 0
     val alt = (modBits and 2) != 0
     val ctrl = (modBits and 4) != 0
@@ -184,29 +225,42 @@ private fun formatModifiedKey(keyName: String, modBits: Int): String {
  * Decodes a printable character or text sequence (excluding control / escape / non-printable keys).
  */
 public fun decodePrintableKey(data: String): String? {
-    if (data.isEmpty() || isBracketedPaste(data)) return null
-    KITTY_CSI_U_REGEX.matchEntire(data)?.let { m ->
-        val code = m.groupValues[1].toIntOrNull() ?: return null
-        val shifted = m.groupValues[2].toIntOrNull()
-        val modBits = (m.groupValues[4].toIntOrNull() ?: 1) - 1
-        // Reject ctrl/alt/super
-        if ((modBits and (2 or 4 or 8)) != 0) return null
-        if (code in 57344..63743) return null // Kitty PUA functional keys
-        val outCode = if ((modBits and 1) != 0 && shifted != null) shifted else code
-        if (outCode < 0x20 || outCode == 0x7F) return null
-        return codePointToString(outCode)
+    val len = data.length
+    if (len == 0) return null
+    if (len == 1) {
+        val code = data[0].code
+        return if (code < 0x20 || code == 0x7F) null else data
     }
-    MODIFY_OTHER_KEYS_REGEX.matchEntire(data)?.let { m ->
-        val modBits = (m.groupValues[1].toIntOrNull() ?: 1) - 1
-        val code = m.groupValues[2].toIntOrNull() ?: return null
-        if ((modBits and (2 or 4 or 8)) != 0) return null
+    if (data[0] == '\u001B') {
+        if (len < 4 || data[1] != '[' || isBracketedPaste(data)) return null
+        when (data[len - 1]) {
+            'u' -> KITTY_CSI_U_REGEX.matchEntire(data)?.let { m ->
+                val code = m.groupValues[1].toIntOrNull() ?: return null
+                val shifted = m.groupValues[2].toIntOrNull()
+                val modBits = (m.groupValues[4].toIntOrNull() ?: 1) - 1
+                // Reject ctrl/alt/super
+                if ((modBits and (2 or 4 or 8)) != 0) return null
+                if (code in 57344..63743) return null // Kitty PUA functional keys
+                val outCode = if ((modBits and 1) != 0 && shifted != null) shifted else code
+                if (outCode < 0x20 || outCode == 0x7F) return null
+                return codePointToString(outCode)
+            }
+            '~' -> if (data.startsWith("\u001B[27;")) {
+                MODIFY_OTHER_KEYS_REGEX.matchEntire(data)?.let { m ->
+                    val modBits = (m.groupValues[1].toIntOrNull() ?: 1) - 1
+                    val code = m.groupValues[2].toIntOrNull() ?: return null
+                    if ((modBits and (2 or 4 or 8)) != 0) return null
+                    if (code < 0x20 || code == 0x7F) return null
+                    return codePointToString(code)
+                }
+            }
+        }
+        return null
+    }
+    for (i in 0 until len) {
+        val code = data[i].code
         if (code < 0x20 || code == 0x7F) return null
-        return codePointToString(code)
     }
-    if (data.startsWith("\u001B")) return null
-    // Reject single ASCII control characters
-    if (data.length == 1 && (data[0].code < 0x20 || data[0].code == 0x7F)) return null
-    if (data.any { it.code < 0x20 || it.code == 0x7F }) return null
     return data
 }
 

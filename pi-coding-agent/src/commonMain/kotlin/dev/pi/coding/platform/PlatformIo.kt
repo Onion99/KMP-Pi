@@ -43,6 +43,8 @@ public interface FileSystem {
     public fun lastModifiedMs(path: String): Long
     public fun resolve(base: String, child: String): String
     public fun normalize(path: String): String
+    /** Resolves symlinks and junctions when supported, falling back to [normalize] if unavailable. */
+    public fun realPath(path: String): String = normalize(path)
     public fun parent(path: String): String?
     public fun fileName(path: String): String
     public fun createTempFile(prefix: String, suffix: String): String
@@ -58,6 +60,12 @@ public data class ProcessResult(
     val totalLines: Int = -1,
     val fullOutputPath: String? = null,
 )
+
+public enum class ShellKind {
+    AUTO,
+    BASH,
+    POWERSHELL,
+}
 
 /**
  * Platform-independent shell command executor.
@@ -80,6 +88,7 @@ public interface ProcessExecutor {
         timeoutMs: Long? = null,
         maxTailBytes: Int = 50 * 1024,
         createSpillFile: (() -> String)? = null,
+        shell: ShellKind = ShellKind.AUTO,
         onOutputChunk: suspend (String) -> Unit = {},
     ): ProcessResult = execute(command, cwd, timeoutMs, onOutputChunk)
 }
@@ -100,6 +109,18 @@ public expect suspend fun runNativeSearchBinary(
     maxOutputBytes: Int = 2 * 1024 * 1024,
 ): NativeSearchResult?
 
+/**
+ * Optional streaming platform fast-path for native search binaries (`rg` / `fd`).
+ * Invokes [onLine] for each stdout line; returning `false` terminates the subprocess immediately.
+ * Returns the process exit code (or `0` when stopped early), or `null` when unavailable.
+ */
+public expect suspend fun streamNativeSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int?
+
 public expect fun defaultFileSystem(): FileSystem
 
 public expect fun defaultProcessExecutor(): ProcessExecutor
@@ -109,6 +130,17 @@ public expect fun currentWorkingDir(): String
 public expect fun userHomeDir(): String
 
 public expect fun isWindowsPlatform(): Boolean
+
+/**
+ * Best-effort copy of [text] to the host system clipboard. Returns true on success.
+ */
+public expect fun copyToClipboard(text: String): Boolean
+
+/**
+ * Launches the user's external `$VISUAL` / `$EDITOR` on a temporary file pre-filled with [initialText],
+ * returning the edited contents when the editor exits cleanly, or `null` if unavailable/cancelled.
+ */
+public expect suspend fun openExternalEditor(initialText: String, extension: String = ".md"): String?
 
 /**
  * Zero-split streaming line iterator over an in-memory [text], matching `BufferedReader.readLine()`

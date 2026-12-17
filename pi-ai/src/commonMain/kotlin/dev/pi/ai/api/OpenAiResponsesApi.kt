@@ -28,7 +28,9 @@ import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
+import dev.pi.ai.util.normalizeSafeToolCallId
 import dev.pi.ai.util.sanitizeSurrogates
+import dev.pi.ai.util.transformMessages
 import dev.pi.ai.util.withoutInitialSystemMessage
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
@@ -229,14 +231,44 @@ internal suspend fun consumeOpenAiResponsesSse(
             }
             "response.reasoning_summary_text.done", "response.reasoning_text.done" -> {
                 if (activeThinkingIdx in blocks.indices) {
+                    val prev = blocks[activeThinkingIdx] as ThinkingContent
                     val full = obj["text"]?.jsonPrimitive?.contentOrNull
                         ?: activeThinkingAcc?.fullText()
-                        ?: (blocks[activeThinkingIdx] as ThinkingContent).thinking
-                    blocks[activeThinkingIdx] = ThinkingContent(full)
+                        ?: prev.thinking
+                    blocks[activeThinkingIdx] = prev.copy(thinking = full)
                     output = output.copy(content = blocks.toList())
                     stream.push(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
                     activeThinkingIdx = -1
                     activeThinkingAcc = null
+                }
+            }
+            "response.output_item.done" -> {
+                val item = obj["item"] as? JsonObject ?: return@executeSsePost
+                if (item["type"]?.jsonPrimitive?.contentOrNull == "reasoning") {
+                    val serializedItem = PiAiJson.encodeToString(JsonObject.serializer(), item)
+                    val targetIdx = if (activeThinkingIdx in blocks.indices) {
+                        activeThinkingIdx
+                    } else {
+                        blocks.indexOfLast { it is ThinkingContent }
+                    }
+                    if (targetIdx in blocks.indices) {
+                        val prev = blocks[targetIdx] as ThinkingContent
+                        val full = if (targetIdx == activeThinkingIdx) {
+                            activeThinkingAcc?.fullText() ?: prev.thinking
+                        } else {
+                            prev.thinking
+                        }
+                        blocks[targetIdx] = prev.copy(thinking = full, thinkingSignature = serializedItem)
+                        output = output.copy(content = blocks.toList())
+                        if (targetIdx == activeThinkingIdx) {
+                            stream.push(AssistantMessageEvent.ThinkingEnd(targetIdx, full, output))
+                            activeThinkingIdx = -1
+                            activeThinkingAcc = null
+                        }
+                    } else {
+                        blocks.add(ThinkingContent(thinking = "", thinkingSignature = serializedItem))
+                        output = output.copy(content = blocks.toList())
+                    }
                 }
             }
             "response.function_call_arguments.delta" -> {
@@ -350,7 +382,10 @@ internal fun buildOpenAiResponsesPayload(
 ): JsonObject {
     val systemPrompt = getCurrentSystemPrompt(context.messages)
     val tools = getCurrentTools(context.messages)
-    val inputItems = convertResponsesInputItems(withoutInitialSystemMessage(context.messages))
+    val transformed = transformMessages(withoutInitialSystemMessage(context.messages), model) { id, _, _ ->
+        normalizeSafeToolCallId(id)
+    }
+    val inputItems = convertResponsesInputItems(transformed)
 
     val apiKey = resolveApiKey(model, options)
     val isChatGptSignIn = model.provider == dev.pi.ai.model.KnownProvider.OPENAI &&
@@ -399,7 +434,7 @@ internal fun buildOpenAiResponsesPayload(
                 ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> "low"
                 ThinkingLevel.MEDIUM -> "medium"
                 ThinkingLevel.HIGH -> "high"
-                ThinkingLevel.XHIGH, ThinkingLevel.MAX -> if (codexMode) "xhigh" else "high"
+                ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "xhigh"
                 ThinkingLevel.OFF -> null
             }
             if (effort != null) {
@@ -439,6 +474,16 @@ private fun convertResponsesInputItems(messages: List<Message>): List<JsonObject
                 }
             }
             is AssistantMessage -> {
+                for (block in msg.content) {
+                    if (block is ThinkingContent && !block.thinkingSignature.isNullOrBlank()) {
+                        val parsed = runCatching {
+                            PiAiJson.parseToJsonElement(block.thinkingSignature) as? JsonObject
+                        }.getOrNull()
+                        if (parsed != null && parsed["type"]?.jsonPrimitive?.contentOrNull == "reasoning") {
+                            items += parsed
+                        }
+                    }
+                }
                 val text = msg.textContent()
                 if (text.isNotEmpty()) {
                     items += buildJsonObject {

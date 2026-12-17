@@ -1,0 +1,217 @@
+@file:OptIn(ExperimentalForeignApi::class)
+
+package dev.pi.tui.core
+
+import dev.pi.tui.input.BRACKETED_PASTE_END
+import dev.pi.tui.input.BRACKETED_PASTE_START
+import dev.pi.tui.input.StdinBuffer
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
+import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import platform.windows.CONSOLE_SCREEN_BUFFER_INFO
+import platform.windows.CP_UTF8
+import platform.windows.DISABLE_NEWLINE_AUTO_RETURN
+import platform.windows.DWORDVar
+import platform.windows.ENABLE_ECHO_INPUT
+import platform.windows.ENABLE_LINE_INPUT
+import platform.windows.ENABLE_PROCESSED_INPUT
+import platform.windows.ENABLE_VIRTUAL_TERMINAL_INPUT
+import platform.windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
+import platform.windows.ENABLE_WINDOW_INPUT
+import platform.windows.GetConsoleMode
+import platform.windows.GetConsoleScreenBufferInfo
+import platform.windows.GetNumberOfConsoleInputEvents
+import platform.windows.GetStdHandle
+import platform.windows.HANDLE
+import platform.windows.INVALID_HANDLE_VALUE
+import platform.windows.ReadFile
+import platform.windows.STD_INPUT_HANDLE
+import platform.windows.STD_OUTPUT_HANDLE
+import platform.windows.SetConsoleCP
+import platform.windows.SetConsoleMode
+import platform.windows.SetConsoleOutputCP
+import platform.windows.WAIT_OBJECT_0
+import platform.windows.WaitForSingleObject
+import platform.windows.WriteFile
+import kotlin.concurrent.Volatile
+
+internal actual fun createNativeSystemTerminal(columns: Int, rows: Int): Terminal {
+    val hIn = GetStdHandle(STD_INPUT_HANDLE)
+    val hOut = GetStdHandle(STD_OUTPUT_HANDLE)
+    if (hIn == null || hOut == null || hIn == INVALID_HANDLE_VALUE || hOut == INVALID_HANDLE_VALUE) {
+        return VirtualTerminal(columns = columns, rows = rows, isTty = false)
+    }
+    val hasConsole = memScoped {
+        val inMode = alloc<DWORDVar>()
+        val outMode = alloc<DWORDVar>()
+        GetConsoleMode(hIn, inMode.ptr) != 0 && GetConsoleMode(hOut, outMode.ptr) != 0
+    }
+    return if (hasConsole) {
+        WindowsConsoleTerminal(hIn = hIn, hOut = hOut, defaultColumns = columns, defaultRows = rows)
+    } else {
+        VirtualTerminal(columns = columns, rows = rows, isTty = false)
+    }
+}
+
+/**
+ * Native Windows Console VT raw-mode [Terminal] using Win32 Console APIs (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`
+ * and `ENABLE_VIRTUAL_TERMINAL_INPUT`) with live window resize detection and clean mode restoration.
+ */
+public class WindowsConsoleTerminal(
+    private val hIn: HANDLE,
+    private val hOut: HANDLE,
+    private val defaultColumns: Int = 80,
+    private val defaultRows: Int = 24,
+) : Terminal {
+    private var savedInMode: UInt? = null
+    private var savedOutMode: UInt? = null
+    private var readerScope: CoroutineScope? = null
+    private var readerJob: Job? = null
+    @Volatile
+    private var running: Boolean = false
+
+    override val isTty: Boolean = true
+
+    override val columns: Int
+        get() = queryConsoleSize().first
+
+    override val rows: Int
+        get() = queryConsoleSize().second
+
+    private fun queryConsoleSize(): Pair<Int, Int> = memScoped {
+        val info = alloc<CONSOLE_SCREEN_BUFFER_INFO>()
+        if (GetConsoleScreenBufferInfo(hOut, info.ptr) != 0) {
+            val cols = (info.srWindow.Right - info.srWindow.Left + 1).coerceAtLeast(10)
+            val rows = (info.srWindow.Bottom - info.srWindow.Top + 1).coerceAtLeast(4)
+            cols to rows
+        } else {
+            defaultColumns to defaultRows
+        }
+    }
+
+    override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
+        if (running) return
+        running = true
+        memScoped {
+            val origIn = alloc<DWORDVar>()
+            val origOut = alloc<DWORDVar>()
+            if (GetConsoleMode(hIn, origIn.ptr) != 0) {
+                savedInMode = origIn.value
+                val rawIn = (origIn.value and (ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or ENABLE_PROCESSED_INPUT).inv().toUInt()) or
+                    ENABLE_VIRTUAL_TERMINAL_INPUT.toUInt() or
+                    ENABLE_WINDOW_INPUT.toUInt()
+                SetConsoleMode(hIn, rawIn)
+            }
+            if (GetConsoleMode(hOut, origOut.ptr) != 0) {
+                savedOutMode = origOut.value
+                val vtOut = origOut.value or
+                    ENABLE_VIRTUAL_TERMINAL_PROCESSING.toUInt() or
+                    DISABLE_NEWLINE_AUTO_RETURN.toUInt()
+                SetConsoleMode(hOut, vtOut)
+            }
+        }
+        SetConsoleCP(CP_UTF8.toUInt())
+        SetConsoleOutputCP(CP_UTF8.toUInt())
+        write("\u001B[?2004h")
+
+        val stdinBuf = StdinBuffer(
+            onData = { onInput(it) },
+            onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        readerScope = scope
+        readerJob = scope.launch {
+            var lastSize = queryConsoleSize()
+            var pendingIdleTicks = 0
+            val rawBuf = ByteArray(1024)
+            while (running && isActive) {
+                val curSize = queryConsoleSize()
+                if (curSize != lastSize) {
+                    lastSize = curSize
+                    onResize()
+                }
+                val waitRes = WaitForSingleObject(hIn, 25u)
+                if (waitRes == WAIT_OBJECT_0.convert<UInt>()) {
+                    val hasEvents = memScoped {
+                        val count = alloc<DWORDVar>()
+                        GetNumberOfConsoleInputEvents(hIn, count.ptr) != 0 && count.value > 0u
+                    }
+                    if (hasEvents) {
+                        val readCount = memScoped {
+                            val bytesRead = alloc<DWORDVar>()
+                            val ok = rawBuf.usePinned { pinned ->
+                                ReadFile(hIn, pinned.addressOf(0), rawBuf.size.toUInt(), bytesRead.ptr, null) != 0
+                            }
+                            if (ok) bytesRead.value.toInt() else 0
+                        }
+                        if (readCount > 0) {
+                            pendingIdleTicks = 0
+                            stdinBuf.process(rawBuf.decodeToString(0, readCount))
+                        } else {
+                            delay(5L)
+                        }
+                        continue
+                    }
+                }
+                if (stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
+                    pendingIdleTicks++
+                    if (pendingIdleTicks >= 1) {
+                        pendingIdleTicks = 0
+                        stdinBuf.flushIncompleteSequence()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun stop() {
+        if (!running) return
+        running = false
+        readerJob?.cancel()
+        readerJob = null
+        readerScope?.cancel()
+        readerScope = null
+        write("\u001B[?2004l")
+        showCursor()
+        savedInMode?.let { SetConsoleMode(hIn, it) }
+        savedOutMode?.let { SetConsoleMode(hOut, it) }
+        savedInMode = null
+        savedOutMode = null
+    }
+
+    override fun write(data: String) {
+        if (data.isEmpty()) return
+        val bytes = data.encodeToByteArray()
+        memScoped {
+            val writtenVar = alloc<DWORDVar>()
+            var offset = 0
+            bytes.usePinned { pinned ->
+                while (offset < bytes.size) {
+                    val ok = WriteFile(
+                        hOut,
+                        pinned.addressOf(offset),
+                        (bytes.size - offset).toUInt(),
+                        writtenVar.ptr,
+                        null,
+                    ) != 0
+                    val n = writtenVar.value.toInt()
+                    if (!ok || n <= 0) break
+                    offset += n
+                }
+            }
+        }
+    }
+}

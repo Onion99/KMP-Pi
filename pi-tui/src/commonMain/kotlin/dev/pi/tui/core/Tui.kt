@@ -1,8 +1,7 @@
 package dev.pi.tui.core
 
-import dev.pi.tui.input.Key
 import dev.pi.tui.input.isKeyRelease
-import dev.pi.tui.input.matchesKey
+import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.compositeTuiLine
@@ -70,8 +69,9 @@ public class TUI(
     public var showHardwareCursor: Boolean = false,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : Container() {
-    private val tuiJob = SupervisorJob(scope.coroutineContext[Job])
-    private val renderScope = CoroutineScope(scope.coroutineContext + tuiJob)
+    private val parentScope: CoroutineScope = scope
+    private var tuiJob = SupervisorJob(parentScope.coroutineContext[Job])
+    private var renderScope = CoroutineScope(parentScope.coroutineContext + tuiJob)
     private val renderLock: TuiLock = createTuiLock()
 
     @Volatile
@@ -79,6 +79,7 @@ public class TUI(
     private var focusedComponent: Component? = null
     private var layoutRoot: Component? = null
     private val inputListeners = mutableListOf<TuiInputListener>()
+    private var inputListenersSnapshot: List<TuiInputListener> = emptyList()
 
     private data class OverlayEntry(
         val component: Component,
@@ -129,8 +130,16 @@ public class TUI(
     }
 
     public fun addInputListener(listener: TuiInputListener): () -> Unit {
-        renderLock.withLock { inputListeners += listener }
-        return { renderLock.withLock { inputListeners.remove(listener) } }
+        renderLock.withLock {
+            inputListeners += listener
+            inputListenersSnapshot = inputListeners.toList()
+        }
+        return {
+            renderLock.withLock {
+                inputListeners.remove(listener)
+                inputListenersSnapshot = inputListeners.toList()
+            }
+        }
     }
 
     public fun hasOverlay(): Boolean = renderLock.withLock { overlays.any { !it.hidden } }
@@ -194,8 +203,16 @@ public class TUI(
     }
 
     public fun start() {
-        if (started) return
-        started = true
+        val shouldStart = renderLock.withLock {
+            if (started) return@withLock false
+            if (!tuiJob.isActive) {
+                tuiJob = SupervisorJob(parentScope.coroutineContext[Job])
+                renderScope = CoroutineScope(parentScope.coroutineContext + tuiJob)
+            }
+            started = true
+            true
+        }
+        if (!shouldStart) return
         if (mode == TuiMode.FULLSCREEN) {
             terminal.write("\u001B[?1049h\u001B[?7l")
         }
@@ -252,9 +269,9 @@ public class TUI(
         }
     }
 
-    private fun scheduleDebouncedRenderLocked() {
+    private fun scheduleDebouncedRenderLocked(delayMs: Long = 16L) {
         pendingRenderJob = renderScope.launch {
-            delay(16L)
+            delay(delayMs)
             val (shouldRun, forceFlag) = renderLock.withLock {
                 pendingRenderJob = null
                 val f = forceNextRender
@@ -263,6 +280,16 @@ public class TUI(
             }
             if (shouldRun) renderNow(force = forceFlag)
         }
+    }
+
+    private fun requestInputRenderLocked() {
+        if (!started) return
+        if (isRendering) {
+            dirtyDuringRender = true
+            return
+        }
+        if (pendingRenderJob?.isActive == true) return
+        scheduleDebouncedRenderLocked(delayMs = 4L)
     }
 
     public fun renderNow(force: Boolean = false) {
@@ -306,13 +333,14 @@ public class TUI(
     private fun handleTerminalInput(rawData: String) {
         renderLock.withLock {
             var data = rawData
-            for (listener in inputListeners.toList()) {
-                val res = listener(data) ?: continue
+            val listeners = inputListenersSnapshot
+            for (i in listeners.indices) {
+                val res = listeners[i](data) ?: continue
                 if (res.consume) return@withLock
                 if (res.data != null) data = res.data
             }
 
-            if (matchesKey(data, Key.ctrlShift("d"))) {
+            if (parseKey(data) == DEBUG_KEY_ID) {
                 onDebug?.invoke()
                 return@withLock
             }
@@ -321,7 +349,13 @@ public class TUI(
             if (target != null) {
                 if (isKeyRelease(data) && !target.wantsKeyRelease) return@withLock
                 target.handleInput(data)
-                if (started) renderNow()
+                if (started) {
+                    if (terminal is VirtualTerminal) {
+                        renderNow()
+                    } else {
+                        requestInputRenderLocked()
+                    }
+                }
             }
         }
     }
@@ -330,7 +364,8 @@ public class TUI(
         val active = overlays.filter { !it.hidden }
         if (active.isEmpty()) return baseLines
         val result = baseLines.toMutableList()
-        while (result.size < termH) result += ""
+        val viewportStart = if (mode == TuiMode.REGULAR) (result.size - termH).coerceAtLeast(0) else 0
+        while (result.size < viewportStart + termH) result += ""
 
         for (entry in active) {
             val margin = entry.options.margin.coerceAtLeast(0)
@@ -350,7 +385,7 @@ public class TUI(
             val row = computeOverlayRow(entry.options.anchor, termH, overlayH, margin, entry.options.offsetY)
 
             for (i in overlayLines.indices) {
-                val y = row + i
+                val y = viewportStart + row + i
                 if (y !in result.indices) continue
                 result[y] = compositeTuiLine(result[y], overlayLines[i], col, overlayW, termW)
             }
@@ -410,9 +445,7 @@ public class TUI(
                 line = line.replace(CURSOR_MARKER, "")
             }
             line = normalizeTerminalOutput(line)
-            if (visibleWidth(line) > width) {
-                line = truncateToWidth(line, width, ellipsis = "")
-            }
+            line = truncateToWidth(line, width, ellipsis = "")
             out += line + SEGMENT_RESET
         }
         return out to found
@@ -518,10 +551,25 @@ public class TUI(
         val sb = StringBuilder()
         sb.append("\u001B[?2026h")
         var curRow = hardwareCursorRow
-        val moveDelta = firstChanged - curRow
-        if (moveDelta > 0) sb.append("\u001B[${moveDelta}B")
-        else if (moveDelta < 0) sb.append("\u001B[${-moveDelta}A")
-        curRow = firstChanged
+        val maxExistingRow = (previousLines.size - 1).coerceAtLeast(0)
+        if (firstChanged > curRow) {
+            // CUD (\x1b[nB) clamps at the bottom of the terminal viewport and cannot scroll.
+            // Move with CUD only within already-rendered rows, then emit \r\n to genuinely scroll new rows.
+            val targetExisting = minOf(firstChanged, maxExistingRow)
+            val downExisting = targetExisting - curRow
+            if (downExisting > 0) {
+                sb.append("\u001B[${downExisting}B")
+                curRow = targetExisting
+            }
+            val scrollRows = firstChanged - curRow
+            if (scrollRows > 0) {
+                repeat(scrollRows) { sb.append("\r\n") }
+                curRow = firstChanged
+            }
+        } else if (firstChanged < curRow) {
+            sb.append("\u001B[${curRow - firstChanged}A")
+            curRow = firstChanged
+        }
 
         if (firstChanged >= newLines.size) {
             // Pure shrink at the bottom: clear deleted rows [firstChanged..previousLines.lastIndex] cleanly
@@ -590,5 +638,9 @@ public class TUI(
         } else {
             sb.append("\u001B[?25l")
         }
+    }
+
+    private companion object {
+        const val DEBUG_KEY_ID = "ctrl+shift+d"
     }
 }

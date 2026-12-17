@@ -73,13 +73,26 @@ private class JvmFileSystem : FileSystem {
     override fun writePrivateText(path: String, content: String) {
         val p = toPath(path)
         p.parent?.let { Files.createDirectories(it) }
-        val tmp = p.resolveSibling("${p.fileName}.${shortHexId(4)}.tmp")
+        val tmp = p.resolveSibling("${p.fileName}.${shortHexId(6)}.tmp")
         try {
-            Files.writeString(tmp, content, StandardCharsets.UTF_8)
-            runCatching {
-                Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"))
+            try {
+                val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+                Files.createFile(tmp, attrs)
+            } catch (_: UnsupportedOperationException) {
+                Files.createFile(tmp)
             }
-            Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING)
+            Files.writeString(
+                tmp,
+                content,
+                StandardCharsets.UTF_8,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+            )
+            try {
+                Files.move(tmp, p, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: Throwable) {
+                Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING)
+            }
         } finally {
             runCatching { Files.deleteIfExists(tmp) }
         }
@@ -134,6 +147,12 @@ private class JvmFileSystem : FileSystem {
 
     override fun normalize(path: String): String =
         Paths.get(expandTilde(path)).toAbsolutePath().normalize().toString()
+
+    override fun realPath(path: String): String {
+        val expanded = Paths.get(expandTilde(path))
+        return runCatching { expanded.toRealPath().toString() }
+            .getOrElse { expanded.toAbsolutePath().normalize().toString() }
+    }
 
     override fun parent(path: String): String? =
         Paths.get(path).toAbsolutePath().normalize().parent?.toString()
@@ -231,6 +250,7 @@ private class JvmProcessExecutor : ProcessExecutor {
         timeoutMs: Long?,
         maxTailBytes: Int,
         createSpillFile: (() -> String)?,
+        shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = runProcess(
         command = command,
@@ -238,6 +258,7 @@ private class JvmProcessExecutor : ProcessExecutor {
         timeoutMs = timeoutMs,
         maxTailBytes = maxTailBytes,
         createSpillFile = createSpillFile,
+        shell = shell,
         onOutputChunk = onOutputChunk,
     )
 
@@ -247,15 +268,12 @@ private class JvmProcessExecutor : ProcessExecutor {
         timeoutMs: Long?,
         maxTailBytes: Int?,
         createSpillFile: (() -> String)?,
+        shell: ShellKind = ShellKind.AUTO,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = withContext(Dispatchers.IO) {
         coroutineScope {
             ensureActive()
-            val cmdList = if (isWindowsPlatform()) {
-                listOf("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
-            } else {
-                listOf("/bin/sh", "-c", command)
-            }
+            val cmdList = resolveJvmShellCommand(command, shell)
 
             val builder = ProcessBuilder(cmdList)
                 .directory(File(cwd))
@@ -429,6 +447,147 @@ public actual fun userHomeDir(): String = System.getProperty("user.home") ?: "."
 public actual fun isWindowsPlatform(): Boolean =
     System.getProperty("os.name").orEmpty().lowercase().contains("win")
 
+private val cachedGitBashPath: String? by lazy { detectWindowsGitBash() }
+private val cachedPwshExecutable: String by lazy { detectPowerShellExecutable() }
+
+internal fun detectWindowsGitBash(): String? {
+    if (!isWindowsPlatform()) return null
+    val envShell = System.getenv("PI_SHELL")?.trim()?.takeIf { it.isNotEmpty() }
+    if (envShell != null && File(envShell).isFile) return envShell
+    val localAppData = System.getenv("LOCALAPPDATA").orEmpty()
+    val candidates = buildList {
+        add("C:\\Program Files\\Git\\bin\\bash.exe")
+        add("C:\\Program Files\\Git\\usr\\bin\\bash.exe")
+        add("C:\\Program Files (x86)\\Git\\bin\\bash.exe")
+        if (localAppData.isNotEmpty()) {
+            add("$localAppData\\Programs\\Git\\bin\\bash.exe")
+        }
+    }
+    for (cand in candidates) {
+        if (File(cand).isFile) return cand
+    }
+    return null
+}
+
+internal fun detectPowerShellExecutable(): String {
+    val pathDirs = System.getenv("PATH").orEmpty().split(File.pathSeparatorChar)
+    val pwshName = if (isWindowsPlatform()) "pwsh.exe" else "pwsh"
+    for (dir in pathDirs) {
+        if (dir.isBlank()) continue
+        val f = File(dir, pwshName)
+        if (f.isFile && f.canExecute()) return f.absolutePath
+    }
+    return if (isWindowsPlatform()) "powershell.exe" else "pwsh"
+}
+
+internal fun resolveJvmShellCommand(command: String, shell: ShellKind): List<String> {
+    return when (shell) {
+        ShellKind.POWERSHELL -> listOf(cachedPwshExecutable, "-NoProfile", "-NonInteractive", "-Command", command)
+        ShellKind.BASH -> {
+            if (isWindowsPlatform()) {
+                val bashExe = cachedGitBashPath
+                if (bashExe != null) {
+                    listOf(bashExe, "-c", command)
+                } else {
+                    listOf(cachedPwshExecutable, "-NoProfile", "-NonInteractive", "-Command", command)
+                }
+            } else {
+                val custom = System.getenv("PI_SHELL")?.trim()?.takeIf { it.isNotEmpty() && File(it).canExecute() }
+                listOf(custom ?: "/bin/sh", "-c", command)
+            }
+        }
+        ShellKind.AUTO -> {
+            if (isWindowsPlatform()) {
+                val custom = System.getenv("PI_SHELL")?.trim()?.takeIf { it.isNotEmpty() && File(it).isFile }
+                if (custom != null) listOf(custom, "-c", command)
+                else listOf("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+            } else {
+                listOf("/bin/sh", "-c", command)
+            }
+        }
+    }
+}
+
+public actual fun copyToClipboard(text: String): Boolean {
+    // Try AWT system clipboard first when not headless
+    val awtOk = runCatching {
+        if (!java.awt.GraphicsEnvironment.isHeadless()) {
+            val selection = java.awt.datatransfer.StringSelection(text)
+            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(selection, null)
+            true
+        } else {
+            false
+        }
+    }.getOrDefault(false)
+    if (awtOk) return true
+
+    val os = System.getProperty("os.name").orEmpty().lowercase()
+    val candidates: List<List<String>> = when {
+        "win" in os -> listOf(listOf("cmd.exe", "/c", "clip"))
+        "mac" in os -> listOf(listOf("pbcopy"))
+        else -> listOf(
+            listOf("wl-copy"),
+            listOf("xclip", "-selection", "clipboard"),
+            listOf("xsel", "--clipboard", "--input"),
+        )
+    }
+    for (cmd in candidates) {
+        val ok = runCatching {
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            proc.outputStream.use { out ->
+                out.write(text.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+            }
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+        if (ok) return true
+    }
+    return false
+}
+
+public actual suspend fun openExternalEditor(initialText: String, extension: String): String? =
+    withContext(Dispatchers.IO) {
+        val editorRaw = System.getenv("VISUAL")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: System.getenv("EDITOR")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (isWindowsPlatform()) "notepad.exe" else "vi"
+        val tmpPath = Files.createTempFile("pi-edit-", extension)
+        try {
+            Files.writeString(tmpPath, initialText, StandardCharsets.UTF_8)
+            val cmdParts = splitEditorCommand(editorRaw) + tmpPath.toAbsolutePath().toString()
+            val proc = ProcessBuilder(cmdParts)
+                .inheritIO()
+                .start()
+            val exitCode = proc.waitFor()
+            if (exitCode != 0) return@withContext null
+            Files.readString(tmpPath, StandardCharsets.UTF_8)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { Files.deleteIfExists(tmpPath) }
+        }
+    }
+
+private fun splitEditorCommand(raw: String): List<String> {
+    val parts = mutableListOf<String>()
+    val cur = StringBuilder()
+    var quote: Char? = null
+    for (ch in raw) {
+        when {
+            quote != null -> {
+                if (ch == quote) quote = null else cur.append(ch)
+            }
+            ch == '"' || ch == '\'' -> quote = ch
+            ch.isWhitespace() -> if (cur.isNotEmpty()) {
+                parts += cur.toString()
+                cur.clear()
+            }
+            else -> cur.append(ch)
+        }
+    }
+    if (cur.isNotEmpty()) parts += cur.toString()
+    return parts.ifEmpty { listOf(raw) }
+}
+
 private val binaryAvailabilityCache = ConcurrentHashMap<String, Boolean>()
 
 public actual suspend fun runNativeSearchBinary(
@@ -441,7 +600,7 @@ public actual suspend fun runNativeSearchBinary(
     val process = try {
         ProcessBuilder(listOf(binary) + args)
             .directory(File(cwd))
-            .redirectErrorStream(false)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
     } catch (_: IOException) {
         binaryAvailabilityCache[binary] = false
@@ -471,6 +630,50 @@ public actual suspend fun runNativeSearchBinary(
         }
         val code = process.waitFor()
         NativeSearchResult(stdout = sb.toString(), exitCode = code)
+    } catch (e: CancellationException) {
+        process.destroyForcibly()
+        throw e
+    } finally {
+        runCatching { process.inputStream.close() }
+        runCatching { process.errorStream.close() }
+        runCatching { process.outputStream.close() }
+    }
+}
+
+public actual suspend fun streamNativeSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int? = withContext(Dispatchers.IO) {
+    if (binaryAvailabilityCache[binary] == false) return@withContext null
+    val process = try {
+        ProcessBuilder(listOf(binary) + args)
+            .directory(File(cwd))
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+    } catch (_: IOException) {
+        binaryAvailabilityCache[binary] = false
+        return@withContext null
+    }
+    binaryAvailabilityCache[binary] = true
+    var stoppedEarly = false
+    try {
+        streamUtf8Lines(process.inputStream, bufferSize = 65536) { line ->
+            ensureActive()
+            val keepGoing = onLine(line)
+            if (!keepGoing) {
+                stoppedEarly = true
+                false
+            } else {
+                true
+            }
+        }
+        if (stoppedEarly) {
+            process.destroyForcibly()
+            return@withContext 0
+        }
+        process.waitFor()
     } catch (e: CancellationException) {
         process.destroyForcibly()
         throw e

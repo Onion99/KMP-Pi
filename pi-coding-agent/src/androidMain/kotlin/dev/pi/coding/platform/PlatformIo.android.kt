@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 public object AndroidCodingHooks {
     public var workingDirProvider: (() -> String)? = null
     public var homeDirProvider: (() -> String)? = null
+    public var clipboardWriter: ((String) -> Boolean)? = null
 }
 
 private class AndroidFileSystem : FileSystem {
@@ -69,19 +70,21 @@ private class AndroidFileSystem : FileSystem {
     override fun writePrivateText(path: String, content: String) {
         val f = toFile(path)
         f.parentFile?.mkdirs()
-        val tmp = File(f.parentFile, "${f.name}.${shortHexId(4)}.tmp")
+        val tmp = File(f.parentFile, "${f.name}.${shortHexId(6)}.tmp")
         try {
-            tmp.writeText(content, StandardCharsets.UTF_8)
+            tmp.createNewFile()
             tmp.setReadable(false, false)
-            tmp.setReadable(true, true)
             tmp.setWritable(false, false)
+            tmp.setReadable(true, true)
             tmp.setWritable(true, true)
+            tmp.writeText(content, StandardCharsets.UTF_8)
             if (!tmp.renameTo(f)) {
-                f.writeText(content, StandardCharsets.UTF_8)
+                f.createNewFile()
                 f.setReadable(false, false)
-                f.setReadable(true, true)
                 f.setWritable(false, false)
+                f.setReadable(true, true)
                 f.setWritable(true, true)
+                f.writeText(content, StandardCharsets.UTF_8)
             }
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
@@ -110,10 +113,13 @@ private class AndroidFileSystem : FileSystem {
         val f = toFile(path)
         if (!f.isDirectory) return emptyList()
         val children = f.listFiles() ?: return emptyList()
+        val basePath = f.absoluteFile.normalize().path.trimEnd('/', '\\')
+        val sep = File.separatorChar
         return children.map { child ->
+            val name = child.name
             DirEntry(
-                name = child.name,
-                path = child.canonicalOrNormalizedPath(),
+                name = name,
+                path = if (basePath.isEmpty()) "$sep$name" else "$basePath$sep$name",
                 isDirectory = child.isDirectory,
             )
         }
@@ -131,6 +137,8 @@ private class AndroidFileSystem : FileSystem {
     }
 
     override fun normalize(path: String): String = toFile(path).canonicalOrNormalizedPath()
+
+    override fun realPath(path: String): String = toFile(path).canonicalOrNormalizedPath()
 
     override fun parent(path: String): String? = toFile(path).absoluteFile.parentFile?.canonicalOrNormalizedPath()
 
@@ -226,6 +234,7 @@ private class AndroidProcessExecutor : ProcessExecutor {
         timeoutMs: Long?,
         maxTailBytes: Int,
         createSpillFile: (() -> String)?,
+        shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = runProcess(
         command = command,
@@ -420,9 +429,21 @@ public actual fun userHomeDir(): String =
 public actual fun isWindowsPlatform(): Boolean =
     System.getProperty("os.name").orEmpty().lowercase().contains("win")
 
+public actual fun copyToClipboard(text: String): Boolean =
+    AndroidCodingHooks.clipboardWriter?.invoke(text) ?: false
+
+public actual suspend fun openExternalEditor(initialText: String, extension: String): String? = null
+
 public actual suspend fun runNativeSearchBinary(
     binary: String,
     args: List<String>,
     cwd: String,
     maxOutputBytes: Int,
 ): NativeSearchResult? = null
+
+public actual suspend fun streamNativeSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int? = null

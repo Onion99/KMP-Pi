@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlin.concurrent.Volatile
 
 public const val DEFAULT_MAX_MESSAGE_BYTES: Int = 16 * 1024 * 1024
 public const val DEFAULT_MAX_STDERR_BYTES: Int = 64 * 1024
@@ -43,35 +44,59 @@ public abstract class TransportEvents : McpTransport {
     private val messageListeners = LinkedHashSet<(JsonRpcMessage) -> Unit>()
     private val errorListeners = LinkedHashSet<(Throwable) -> Unit>()
     private val closeListeners = LinkedHashSet<() -> Unit>()
+    @Volatile
+    private var messageListenersSnap: List<(JsonRpcMessage) -> Unit> = emptyList()
+    @Volatile
+    private var errorListenersSnap: List<(Throwable) -> Unit> = emptyList()
+    @Volatile
+    private var closeListenersSnap: List<() -> Unit> = emptyList()
     private var closedEmitted: Boolean = false
 
     override fun onMessage(listener: (JsonRpcMessage) -> Unit): () -> Unit {
         messageListeners.add(listener)
-        return { messageListeners.remove(listener) }
+        messageListenersSnap = messageListeners.toList()
+        return {
+            if (messageListeners.remove(listener)) {
+                messageListenersSnap = messageListeners.toList()
+            }
+        }
     }
 
     override fun onError(listener: (Throwable) -> Unit): () -> Unit {
         errorListeners.add(listener)
-        return { errorListeners.remove(listener) }
+        errorListenersSnap = errorListeners.toList()
+        return {
+            if (errorListeners.remove(listener)) {
+                errorListenersSnap = errorListeners.toList()
+            }
+        }
     }
 
     override fun onClose(listener: () -> Unit): () -> Unit {
         closeListeners.add(listener)
-        return { closeListeners.remove(listener) }
+        closeListenersSnap = closeListeners.toList()
+        return {
+            if (closeListeners.remove(listener)) {
+                closeListenersSnap = closeListeners.toList()
+            }
+        }
     }
 
     protected fun emitMessage(message: JsonRpcMessage) {
-        for (l in messageListeners.toList()) l(message)
+        val snap = messageListenersSnap
+        for (i in snap.indices) snap[i](message)
     }
 
     protected fun emitError(error: Throwable) {
-        for (l in errorListeners.toList()) l(error)
+        val snap = errorListenersSnap
+        for (i in snap.indices) snap[i](error)
     }
 
     protected fun emitClose() {
         if (closedEmitted) return
         closedEmitted = true
-        for (l in closeListeners.toList()) l()
+        val snap = closeListenersSnap
+        for (i in snap.indices) snap[i]()
     }
 }
 
@@ -85,30 +110,55 @@ public class JsonRpcLineReader(
     private val onMessage: (JsonRpcMessage) -> Unit,
     private val onError: (Throwable) -> Unit,
 ) {
-    private val stdoutBuffer = StringBuilder()
+    private var stdoutBuffer = StringBuilder()
+    private var stdoutBufferHighWater = 0
     private var stdoutBufferBytes = 0
     private var droppingOversizedLine = false
     private val stderrTail = StringBuilder()
 
+    private fun resetStdoutBuffer() {
+        stdoutBuffer.clear()
+        stdoutBufferBytes = 0
+        if (stdoutBufferHighWater > 65_536) {
+            // Release multi-megabyte backing array after a large MCP response
+            stdoutBuffer = StringBuilder()
+            stdoutBufferHighWater = 0
+        }
+    }
+
     public fun feedStdout(chunk: String) {
         var i = 0
-        while (i < chunk.length) {
+        val len = chunk.length
+        while (i < len) {
             val nl = chunk.indexOf('\n', i)
             if (nl < 0) {
-                appendPending(chunk.substring(i))
+                appendPendingRange(chunk, i, len)
                 break
             }
-            val piece = chunk.substring(i, nl)
             if (droppingOversizedLine) {
                 droppingOversizedLine = false
-                stdoutBuffer.clear()
-                stdoutBufferBytes = 0
+                resetStdoutBuffer()
+            } else if (stdoutBuffer.isEmpty()) {
+                // Zero-copy fast path for complete lines arriving within a single chunk
+                val end = if (nl > i && chunk[nl - 1] == '\r') nl - 1 else nl
+                val byteLen = utf8ByteLengthRange(chunk, i, end)
+                if (byteLen > maxMessageBytes) {
+                    onError(McpError(JsonRpcErrorCodes.INVALID_REQUEST, "MCP message exceeds max size of $maxMessageBytes bytes"))
+                } else if (end > i) {
+                    val line = chunk.substring(i, end)
+                    if (line.isNotBlank()) {
+                        try {
+                            onMessage(parseJsonRpcMessage(line))
+                        } catch (t: Throwable) {
+                            onError(t)
+                        }
+                    }
+                }
             } else {
-                appendPending(piece)
+                appendPendingRange(chunk, i, nl)
                 if (!droppingOversizedLine) {
                     val line = stdoutBuffer.toString().trimEnd('\r')
-                    stdoutBuffer.clear()
-                    stdoutBufferBytes = 0
+                    resetStdoutBuffer()
                     if (line.isNotBlank()) {
                         try {
                             onMessage(parseJsonRpcMessage(line))
@@ -118,8 +168,7 @@ public class JsonRpcLineReader(
                     }
                 } else {
                     droppingOversizedLine = false
-                    stdoutBuffer.clear()
-                    stdoutBufferBytes = 0
+                    resetStdoutBuffer()
                 }
             }
             i = nl + 1
@@ -142,8 +191,7 @@ public class JsonRpcLineReader(
 
     public fun end() {
         val trailing = stdoutBuffer.toString().trim()
-        stdoutBuffer.clear()
-        stdoutBufferBytes = 0
+        resetStdoutBuffer()
         if (trailing.isNotEmpty() && !droppingOversizedLine) {
             onError(McpError(JsonRpcErrorCodes.PARSE_ERROR, "Incomplete trailing JSON-RPC message on stdout"))
         }
@@ -157,18 +205,41 @@ public class JsonRpcLineReader(
             stderrTail.substring(stderrTail.length - maxStderrBytes)
         }
 
-    private fun appendPending(segment: String) {
-        if (droppingOversizedLine) return
-        val byteLen = utf8ByteLength(segment)
+    private fun appendPendingRange(chunk: String, start: Int, end: Int) {
+        if (droppingOversizedLine || start >= end) return
+        val byteLen = utf8ByteLengthRange(chunk, start, end)
         if (stdoutBufferBytes + byteLen > maxMessageBytes) {
             droppingOversizedLine = true
-            stdoutBuffer.clear()
-            stdoutBufferBytes = 0
+            resetStdoutBuffer()
             onError(McpError(JsonRpcErrorCodes.INVALID_REQUEST, "MCP message exceeds max size of $maxMessageBytes bytes"))
             return
         }
-        stdoutBuffer.append(segment)
+        stdoutBuffer.append(chunk, start, end)
+        if (stdoutBuffer.length > stdoutBufferHighWater) {
+            stdoutBufferHighWater = stdoutBuffer.length
+        }
         stdoutBufferBytes += byteLen
+    }
+
+    private fun utf8ByteLengthRange(text: String, start: Int, end: Int): Int {
+        var bytes = end - start
+        var idx = start
+        while (idx < end) {
+            val c = text[idx]
+            val code = c.code
+            if (code >= 0x80) {
+                if (code < 0x800) {
+                    bytes += 1
+                } else if (c.isHighSurrogate() && idx + 1 < end && text[idx + 1].isLowSurrogate()) {
+                    bytes += 2
+                    idx++
+                } else {
+                    bytes += 2
+                }
+            }
+            idx++
+        }
+        return bytes
     }
 }
 

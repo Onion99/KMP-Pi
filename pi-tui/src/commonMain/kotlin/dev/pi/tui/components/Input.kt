@@ -9,6 +9,7 @@ import dev.pi.tui.input.decodePrintableKey
 import dev.pi.tui.input.extractBracketedPaste
 import dev.pi.tui.input.findWordBackward
 import dev.pi.tui.input.findWordForward
+import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.renderFakeCursor
@@ -56,76 +57,83 @@ public class Input(
             return
         }
 
-        when {
-            keybindings.matches(data, "tui.editor.submit") -> onSubmit?.invoke(value)
-            keybindings.matches(data, "tui.editor.backspace") -> {
-                if (cursor > 0) {
+        val parsedKey = parseKey(data)
+        val actions = if (parsedKey != null) keybindings.actionsForParsedKey(parsedKey) else emptySet()
+        var handled = false
+        if (actions.isNotEmpty()) {
+            handled = true
+            when {
+                "tui.editor.submit" in actions -> onSubmit?.invoke(value)
+                "tui.editor.backspace" in actions -> {
+                    if (cursor > 0) {
+                        pushUndo()
+                        value = value.substring(0, cursor - 1) + value.substring(cursor)
+                        cursor--
+                        onChange?.invoke(value)
+                    }
+                }
+                "tui.editor.deleteForward" in actions -> {
+                    if (cursor < value.length) {
+                        pushUndo()
+                        value = value.substring(0, cursor) + value.substring(cursor + 1)
+                        onChange?.invoke(value)
+                    }
+                }
+                "tui.editor.deleteWordBackward" in actions -> {
+                    val start = findWordBackward(value, cursor)
+                    if (start < cursor) {
+                        pushUndo()
+                        killRing.push(value.substring(start, cursor), prepend = true)
+                        value = value.substring(0, start) + value.substring(cursor)
+                        cursor = start
+                        onChange?.invoke(value)
+                    }
+                }
+                "tui.editor.deleteToLineStart" in actions -> {
+                    if (cursor > 0) {
+                        pushUndo()
+                        killRing.push(value.substring(0, cursor), prepend = true)
+                        value = value.substring(cursor)
+                        cursor = 0
+                        onChange?.invoke(value)
+                    }
+                }
+                "tui.editor.deleteToLineEnd" in actions -> {
+                    if (cursor < value.length) {
+                        pushUndo()
+                        killRing.push(value.substring(cursor))
+                        value = value.substring(0, cursor)
+                        onChange?.invoke(value)
+                    }
+                }
+                "tui.editor.yank" in actions -> {
+                    val yanked = killRing.peek() ?: return
                     pushUndo()
-                    value = value.substring(0, cursor - 1) + value.substring(cursor)
-                    cursor--
+                    value = value.substring(0, cursor) + yanked + value.substring(cursor)
+                    cursor += yanked.length
                     onChange?.invoke(value)
                 }
-            }
-            keybindings.matches(data, "tui.editor.deleteForward") -> {
-                if (cursor < value.length) {
-                    pushUndo()
-                    value = value.substring(0, cursor) + value.substring(cursor + 1)
+                "tui.editor.undo" in actions -> {
+                    val snap = undoStack.pop() ?: return
+                    value = snap.text
+                    cursor = snap.cursor.coerceIn(0, value.length)
                     onChange?.invoke(value)
                 }
+                "tui.editor.cursorLeft" in actions -> cursor = (cursor - 1).coerceAtLeast(0)
+                "tui.editor.cursorRight" in actions -> cursor = (cursor + 1).coerceAtMost(value.length)
+                "tui.editor.wordLeft" in actions -> cursor = findWordBackward(value, cursor)
+                "tui.editor.wordRight" in actions -> cursor = findWordForward(value, cursor)
+                "tui.editor.lineStart" in actions -> cursor = 0
+                "tui.editor.lineEnd" in actions -> cursor = value.length
+                else -> handled = false
             }
-            keybindings.matches(data, "tui.editor.deleteWordBackward") -> {
-                val start = findWordBackward(value, cursor)
-                if (start < cursor) {
-                    pushUndo()
-                    killRing.push(value.substring(start, cursor), prepend = true)
-                    value = value.substring(0, start) + value.substring(cursor)
-                    cursor = start
-                    onChange?.invoke(value)
-                }
-            }
-            keybindings.matches(data, "tui.editor.deleteToLineStart") -> {
-                if (cursor > 0) {
-                    pushUndo()
-                    killRing.push(value.substring(0, cursor), prepend = true)
-                    value = value.substring(cursor)
-                    cursor = 0
-                    onChange?.invoke(value)
-                }
-            }
-            keybindings.matches(data, "tui.editor.deleteToLineEnd") -> {
-                if (cursor < value.length) {
-                    pushUndo()
-                    killRing.push(value.substring(cursor))
-                    value = value.substring(0, cursor)
-                    onChange?.invoke(value)
-                }
-            }
-            keybindings.matches(data, "tui.editor.yank") -> {
-                val yanked = killRing.peek() ?: return
-                pushUndo()
-                value = value.substring(0, cursor) + yanked + value.substring(cursor)
-                cursor += yanked.length
-                onChange?.invoke(value)
-            }
-            keybindings.matches(data, "tui.editor.undo") -> {
-                val snap = undoStack.pop() ?: return
-                value = snap.text
-                cursor = snap.cursor.coerceIn(0, value.length)
-                onChange?.invoke(value)
-            }
-            keybindings.matches(data, "tui.editor.cursorLeft") -> cursor = (cursor - 1).coerceAtLeast(0)
-            keybindings.matches(data, "tui.editor.cursorRight") -> cursor = (cursor + 1).coerceAtMost(value.length)
-            keybindings.matches(data, "tui.editor.wordLeft") -> cursor = findWordBackward(value, cursor)
-            keybindings.matches(data, "tui.editor.wordRight") -> cursor = findWordForward(value, cursor)
-            keybindings.matches(data, "tui.editor.lineStart") -> cursor = 0
-            keybindings.matches(data, "tui.editor.lineEnd") -> cursor = value.length
-            else -> {
-                val printable = decodePrintableKey(data) ?: return
-                pushUndo()
-                value = value.substring(0, cursor) + printable + value.substring(cursor)
-                cursor += printable.length
-                onChange?.invoke(value)
-            }
+        }
+        if (!handled) {
+            val printable = decodePrintableKey(data) ?: return
+            pushUndo()
+            value = value.substring(0, cursor) + printable + value.substring(cursor)
+            cursor += printable.length
+            onChange?.invoke(value)
         }
     }
 

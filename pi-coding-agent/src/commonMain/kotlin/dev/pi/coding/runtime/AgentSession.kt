@@ -26,7 +26,9 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.contentText
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.isContextOverflow
 import dev.pi.coding.compaction.CompactionResult
@@ -35,13 +37,19 @@ import dev.pi.coding.compaction.estimateContextTokens
 import dev.pi.coding.compaction.shouldCompact
 import dev.pi.coding.mcp.McpManager
 import dev.pi.coding.mcp.McpServerSnapshot
+import dev.pi.coding.mcp.formatMcpPromptResult
 import dev.pi.coding.messages.BashExecutionMessage
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
+import dev.pi.coding.resources.BuildSystemPromptOptions
 import dev.pi.coding.resources.LoadedResources
+import dev.pi.coding.resources.ModelsConfigLoader
+import dev.pi.coding.resources.ResourceLoader
 import dev.pi.coding.resources.SettingsManager
+import dev.pi.coding.resources.buildInitialSystemMessage
 import dev.pi.coding.resources.expandPromptTemplate
+import dev.pi.coding.resources.parseFrontmatter
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.truncateTail
 import kotlinx.coroutines.delay
@@ -52,6 +60,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -224,6 +233,14 @@ public data class PromptOptions(
     val expandTemplates: Boolean = true,
 )
 
+public data class ReloadResourcesResult(
+    val contextFileCount: Int,
+    val skillCount: Int,
+    val promptTemplateCount: Int,
+    val customModelCount: Int,
+    val diagnostics: List<String> = emptyList(),
+)
+
 /**
  * Core high-level coding agent runtime shared by Print, JSON, RPC modes and Kotlin SDK callers.
  * Coordinates [Agent], [SessionManager], [SettingsManager], [ModelRegistry], auto-compaction, and auto-retry.
@@ -234,22 +251,51 @@ public class AgentSession(
     public var sessionManager: SessionManager,
     public val settingsManager: SettingsManager,
     public val modelRegistry: ModelRegistry,
-    public val resources: LoadedResources,
+    resources: LoadedResources,
     public val fs: FileSystem,
     public val processExecutor: ProcessExecutor,
     private val streamFn: StreamFn,
     public val authManager: AuthManager? = null,
     public val mcpManager: McpManager? = null,
     private val baseTools: List<AgentTool> = agent.tools,
-    private val defaultSystemMessage: SystemMessage? = agent.messages.firstOrNull()?.asSystemOrNull(),
+    private var defaultSystemMessage: SystemMessage? = agent.messages.firstOrNull()?.asSystemOrNull(),
     public val projectTrustBlockedMcp: Boolean = false,
+    public val agentDir: String? = null,
+    private val modelsConfigPath: String? = null,
+    private val projectTrusted: Boolean = false,
+    private val includeContextFiles: Boolean = true,
+    private val includeSkills: Boolean = true,
+    private val includePromptTemplates: Boolean = true,
+    private val customSystemPrompt: String? = null,
+    private val appendSystemPrompt: List<String> = emptyList(),
     private val onDispose: () -> Unit = {},
 ) {
+    public var resources: LoadedResources = resources
+        private set
+    private val listenerLock: PiLock = createPiLock()
     private val listeners = LinkedHashSet<suspend (AgentSessionEvent) -> Unit>()
+    @Volatile
+    private var listenersSnapshot: List<suspend (AgentSessionEvent) -> Unit> = emptyList()
     private var unsubscribeAgent: (() -> Unit)? = null
     private var unsubscribeMcp: (() -> Unit)? = null
     private var _isCompacting: Boolean = false
     private var lastAssistantMessage: AssistantMessage? = null
+
+    // Incremental SessionStats accumulator so repeated footer renders and stats queries stay O(1) amortized
+    private var statsRef: List<AgentMessage>? = null
+    private var statsFirstMsg: AgentMessage? = null
+    private var statsLastMsg: AgentMessage? = null
+    private var statsPrefixLen: Int = 0
+    private var statsUserCount: Int = 0
+    private var statsAssistantCount: Int = 0
+    private var statsToolCallCount: Int = 0
+    private var statsToolResultCount: Int = 0
+    private var statsInTok: Long = 0L
+    private var statsOutTok: Long = 0L
+    private var statsCacheRead: Long = 0L
+    private var statsCacheWrite: Long = 0L
+    private var statsTotalCost: Double = 0.0
+    private var statsCachedResult: SessionStats? = null
 
     init {
         bindAgentPersistence()
@@ -274,13 +320,23 @@ public class AgentSession(
     public val pendingMessageCount: Int get() = agent.pendingQueueCount()
 
     public fun subscribe(listener: suspend (AgentSessionEvent) -> Unit): () -> Unit {
-        listeners.add(listener)
-        return { listeners.remove(listener) }
+        listenerLock.withLock {
+            listeners.add(listener)
+            listenersSnapshot = listeners.toList()
+        }
+        return {
+            listenerLock.withLock {
+                if (listeners.remove(listener)) {
+                    listenersSnapshot = listeners.toList()
+                }
+            }
+        }
     }
 
     private suspend fun emit(event: AgentSessionEvent) {
-        for (listener in listeners.toList()) {
-            listener(event)
+        val snap = listenersSnapshot
+        for (i in snap.indices) {
+            snap[i](event)
         }
     }
 
@@ -301,7 +357,7 @@ public class AgentSession(
      */
     public suspend fun prompt(text: String, options: PromptOptions = PromptOptions()): String {
         val expanded = if (options.expandTemplates) {
-            expandPromptTemplate(text, resources.promptTemplates)
+            expandUserInput(text)
         } else {
             text
         }
@@ -330,8 +386,98 @@ public class AgentSession(
     }
 
     public fun steer(text: String, images: List<ImageContent> = emptyList()) {
-        val expanded = expandPromptTemplate(text, resources.promptTemplates)
+        val expanded = expandPromptTemplate(expandSkillCommand(text), resources.promptTemplates)
         agent.steer(UserMessage(text = expanded, images = images, timestamp = currentTimeMillis()).toAgentMessage())
+    }
+
+    private suspend fun expandUserInput(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.startsWith("/mcp:")) {
+            val expandedMcp = expandMcpPromptCommand(trimmed)
+            if (expandedMcp != null) return expandedMcp
+        }
+        return expandPromptTemplate(expandSkillCommand(text), resources.promptTemplates)
+    }
+
+    private suspend fun expandMcpPromptCommand(text: String): String? {
+        val mgr = mcpManager ?: return null
+        val rest = text.removePrefix("/mcp:")
+        val spaceIdx = rest.indexOfFirst { it.isWhitespace() }
+        val target = if (spaceIdx < 0) rest else rest.substring(0, spaceIdx)
+        val rawArgs = if (spaceIdx < 0) "" else rest.substring(spaceIdx + 1).trim()
+        val colonIdx = target.indexOf(':')
+        if (colonIdx <= 0 || colonIdx >= target.lastIndex) return null
+        val serverName = target.substring(0, colonIdx)
+        val promptName = target.substring(colonIdx + 1)
+
+        val promptMeta = mgr.getAvailablePrompts()
+            .firstOrNull { (srv, p) -> srv == serverName && p.name == promptName }
+            ?.second
+        val parsedArgs = parseMcpPromptArguments(rawArgs, promptMeta?.arguments?.map { it.name }.orEmpty())
+        val result = mgr.getPrompt(serverName, promptName, parsedArgs.ifEmpty { null })
+        return formatMcpPromptResult(result)
+    }
+
+    private fun parseMcpPromptArguments(raw: String, declaredNames: List<String>): Map<String, String> {
+        if (raw.isBlank()) return emptyMap()
+        val tokens = mutableListOf<String>()
+        val cur = StringBuilder()
+        var quote: Char? = null
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            when {
+                quote != null -> {
+                    if (ch == '\\' && i + 1 < raw.length) {
+                        cur.append(raw[i + 1])
+                        i += 2
+                        continue
+                    }
+                    if (ch == quote) quote = null else cur.append(ch)
+                }
+                ch == '"' || ch == '\'' -> quote = ch
+                ch.isWhitespace() -> if (cur.isNotEmpty()) {
+                    tokens += cur.toString()
+                    cur.clear()
+                }
+                else -> cur.append(ch)
+            }
+            i++
+        }
+        if (cur.isNotEmpty()) tokens += cur.toString()
+
+        val named = LinkedHashMap<String, String>()
+        val positional = mutableListOf<String>()
+        for (tok in tokens) {
+            val eq = tok.indexOf('=')
+            if (eq > 0 && tok.substring(0, eq).all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+                named[tok.substring(0, eq)] = tok.substring(eq + 1)
+            } else {
+                positional += tok
+            }
+        }
+        val remainingNames = declaredNames.filterNot { it in named }
+        for (idx in positional.indices) {
+            val key = remainingNames.getOrNull(idx) ?: break
+            named[key] = positional[idx]
+        }
+        return named
+    }
+
+    private fun expandSkillCommand(text: String): String {
+        if (!text.startsWith("/skill:")) return text
+        val spaceIdx = text.indexOf(' ')
+        val skillName = if (spaceIdx < 0) text.substring(7) else text.substring(7, spaceIdx)
+        val args = if (spaceIdx < 0) "" else text.substring(spaceIdx + 1).trim()
+        val skill = resources.skills.firstOrNull { it.name.equals(skillName, ignoreCase = true) }
+            ?: return text
+        val content = runCatching { fs.readText(skill.filePath) }.getOrNull() ?: return text
+        val (_, body) = parseFrontmatter(content)
+        val trimmedBody = body.trim()
+        val block = "<skill name=\"${skill.name}\" location=\"${skill.filePath}\">\n" +
+            "References are relative to ${skill.baseDir}.\n\n" +
+            "$trimmedBody\n</skill>"
+        return if (args.isNotEmpty()) "$block\n\n$args" else block
     }
 
     public fun followUp(text: String, images: List<ImageContent> = emptyList()) {
@@ -460,8 +606,12 @@ public class AgentSession(
     /**
      * Run a shell command directly in session context (like `!cmd` in Pi).
      */
-    public suspend fun executeBash(command: String, excludeFromContext: Boolean = false): ProcessResult {
-        val res = processExecutor.execute(command, cwd)
+    public suspend fun executeBash(
+        command: String,
+        excludeFromContext: Boolean = false,
+        onOutputChunk: suspend (String) -> Unit = {},
+    ): ProcessResult {
+        val res = processExecutor.execute(command, cwd, onOutputChunk = onOutputChunk)
         val trunc = truncateTail(res.output)
         var fullOutputPath: String? = null
         if (trunc.truncated) {
@@ -481,6 +631,71 @@ public class AgentSession(
         agent.messages = agent.messages + bashMsg
         sessionManager.appendMessage(bashMsg)
         return res
+    }
+
+    /**
+     * Reloads settings, context files, skills, prompt templates, custom `models.json`,
+     * and updates the active system prompt.
+     */
+    public fun reloadResources(): ReloadResourcesResult {
+        settingsManager.reload()
+        val nextResources = ResourceLoader.load(
+            cwd = cwd,
+            agentDir = agentDir,
+            includeContextFiles = includeContextFiles,
+            includeSkills = includeSkills,
+            includePromptTemplates = includePromptTemplates,
+            fs = fs,
+        )
+        resources = nextResources
+
+        val loadedModels = ModelsConfigLoader.load(
+            cwd = cwd,
+            agentDir = agentDir,
+            explicitPath = modelsConfigPath,
+            includeProjectConfig = projectTrusted,
+            fs = fs,
+        )
+        ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
+
+        val mcpCustomSections = buildMap<String, String> {
+            mcpManager?.formatPromptSummary()?.let { put("mcp_servers", it) }
+        }
+        val rebuiltSystem = buildInitialSystemMessage(
+            options = BuildSystemPromptOptions(
+                cwd = cwd,
+                customPrompt = customSystemPrompt,
+                appendSystemPrompt = appendSystemPrompt,
+                selectedTools = agent.tools.map { it.name },
+                contextFiles = nextResources.contextFiles,
+                skills = nextResources.skills,
+                customSections = mcpCustomSections,
+            ),
+            tools = agent.tools.map { it.toToolDeclaration() },
+        )
+        defaultSystemMessage = rebuiltSystem
+        val curMsgs = agent.messages
+        if (curMsgs.isNotEmpty() && curMsgs[0].role == "system") {
+            agent.messages = listOf(rebuiltSystem.toAgentMessage()) + curMsgs.drop(1)
+        } else {
+            agent.messages = listOf(rebuiltSystem.toAgentMessage()) + curMsgs
+        }
+        return ReloadResourcesResult(
+            contextFileCount = nextResources.contextFiles.size,
+            skillCount = nextResources.skills.size,
+            promptTemplateCount = nextResources.promptTemplates.size,
+            customModelCount = loadedModels.models.size,
+            diagnostics = loadedModels.diagnostics,
+        )
+    }
+
+    /**
+     * Switches the active session tree branch to [entryId] and restores agent context.
+     */
+    public fun branchToEntry(entryId: String?) {
+        check(!isStreaming) { "Cannot switch branch while streaming" }
+        sessionManager.branch(entryId)
+        restoreFromSessionManager()
     }
 
     public fun newSession(parentSession: String? = null) {
@@ -514,51 +729,80 @@ public class AgentSession(
     }
 
     public fun getSessionStats(): SessionStats {
-        var userCount = 0
-        var assistantCount = 0
-        var toolCallCount = 0
-        var toolResultCount = 0
-        var inTok = 0L
-        var outTok = 0L
-        var cacheRead = 0L
-        var cacheWrite = 0L
-        var totalCost = 0.0
+        val msgs = agent.messages
+        val curFile = sessionFile
+        val curId = sessionId
+        val cached = statsCachedResult
+        if (cached != null && msgs === statsRef && cached.sessionFile == curFile && cached.sessionId == curId) {
+            return cached
+        }
 
-        for (msg in agent.messages) {
+        val canExtend = statsPrefixLen > 0 &&
+            msgs.size >= statsPrefixLen &&
+            msgs[0] === statsFirstMsg &&
+            msgs[statsPrefixLen - 1] === statsLastMsg
+
+        val startIdx = if (canExtend) {
+            statsPrefixLen
+        } else {
+            statsUserCount = 0
+            statsAssistantCount = 0
+            statsToolCallCount = 0
+            statsToolResultCount = 0
+            statsInTok = 0L
+            statsOutTok = 0L
+            statsCacheRead = 0L
+            statsCacheWrite = 0L
+            statsTotalCost = 0.0
+            0
+        }
+
+        for (i in startIdx until msgs.size) {
+            val msg = msgs[i]
             when (msg.role) {
-                "user" -> userCount++
+                "user" -> statsUserCount++
                 "assistant" -> {
-                    assistantCount++
+                    statsAssistantCount++
                     val asst = msg.asAssistantOrNull()
                     if (asst != null) {
-                        toolCallCount += asst.toolCalls().size
-                        inTok += asst.usage.input
-                        outTok += asst.usage.output
-                        cacheRead += asst.usage.cacheRead
-                        cacheWrite += asst.usage.cacheWrite
-                        totalCost += asst.usage.cost.total
+                        for (b in asst.content) {
+                            if (b is ToolCall) statsToolCallCount++
+                        }
+                        statsInTok += asst.usage.input
+                        statsOutTok += asst.usage.output
+                        statsCacheRead += asst.usage.cacheRead
+                        statsCacheWrite += asst.usage.cacheWrite
+                        statsTotalCost += asst.usage.cost.total
                     }
                 }
-                "toolResult" -> toolResultCount++
+                "toolResult" -> statsToolResultCount++
             }
         }
-        return SessionStats(
-            sessionFile = sessionFile,
-            sessionId = sessionId,
-            userMessages = userCount,
-            assistantMessages = assistantCount,
-            toolCalls = toolCallCount,
-            toolResults = toolResultCount,
-            totalMessages = agent.messages.size,
+
+        statsRef = msgs
+        statsPrefixLen = msgs.size
+        statsFirstMsg = msgs.firstOrNull()
+        statsLastMsg = msgs.lastOrNull()
+
+        val result = SessionStats(
+            sessionFile = curFile,
+            sessionId = curId,
+            userMessages = statsUserCount,
+            assistantMessages = statsAssistantCount,
+            toolCalls = statsToolCallCount,
+            toolResults = statsToolResultCount,
+            totalMessages = msgs.size,
             tokens = SessionTokenStats(
-                input = inTok,
-                output = outTok,
-                cacheRead = cacheRead,
-                cacheWrite = cacheWrite,
-                total = inTok + outTok + cacheRead + cacheWrite,
+                input = statsInTok,
+                output = statsOutTok,
+                cacheRead = statsCacheRead,
+                cacheWrite = statsCacheWrite,
+                total = statsInTok + statsOutTok + statsCacheRead + statsCacheWrite,
             ),
-            cost = totalCost,
+            cost = statsTotalCost,
         )
+        statsCachedResult = result
+        return result
     }
 
     /**
@@ -688,7 +932,24 @@ public class AgentSession(
     private fun isTransientRetryableError(errorMessage: String?): Boolean {
         if (errorMessage.isNullOrBlank()) return false
         val lower = errorMessage.lowercase()
-        return listOf("429", "rate limit", "overloaded", "500", "502", "503", "504", "timeout", "connection reset", "temporarily unavailable")
-            .any { it in lower }
+        for (i in TRANSIENT_ERROR_PATTERNS.indices) {
+            if (TRANSIENT_ERROR_PATTERNS[i] in lower) return true
+        }
+        return false
+    }
+
+    private companion object {
+        val TRANSIENT_ERROR_PATTERNS = listOf(
+            "429",
+            "rate limit",
+            "overloaded",
+            "500",
+            "502",
+            "503",
+            "504",
+            "timeout",
+            "connection reset",
+            "temporarily unavailable",
+        )
     }
 }

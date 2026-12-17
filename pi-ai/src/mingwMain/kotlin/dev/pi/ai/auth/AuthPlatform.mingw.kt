@@ -3,28 +3,62 @@
 package dev.pi.ai.auth
 
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.UByteVar
+import kotlinx.cinterop.UIntVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
+import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import platform.posix.AF_INET
+import platform.posix.INVALID_SOCKET
+import platform.posix.IPPROTO_TCP
+import platform.posix.SOCKET
+import platform.posix.SOCK_STREAM
+import platform.posix.WSADATA
+import platform.posix.WSAStartup
+import platform.posix.accept
+import platform.posix.bind
+import platform.posix.closesocket
+import platform.posix.fclose
+import platform.posix.fopen
+import platform.posix.fwrite
 import platform.posix.getenv
+import platform.posix.getsockname
+import platform.posix.listen
 import platform.posix.mkdir
+import platform.posix.recv
+import platform.posix.send
+import platform.posix.sockaddr
+import platform.posix.sockaddr_in
+import platform.posix.socket
+import platform.posix.stat
 import platform.windows.CRYPT_SILENT
 import platform.windows.CRYPT_VERIFYCONTEXT
 import platform.windows.CryptAcquireContextW
 import platform.windows.CryptGenRandom
 import platform.windows.CryptReleaseContext
+import platform.windows.FIONBIO
 import platform.windows.HCRYPTPROVVar
 import platform.windows.PROV_RSA_FULL
 import platform.windows.SW_SHOWNORMAL
 import platform.windows.ShellExecuteW
-import kotlin.random.Random
+import platform.windows.ioctlsocket
+import dev.pi.ai.util.currentTimeMillis
+import kotlin.concurrent.Volatile
 
 internal actual fun nativeSecureRandomBytes(size: Int): ByteArray {
     if (size <= 0) return ByteArray(0)
@@ -50,7 +84,10 @@ internal actual fun nativeSecureRandomBytes(size: Int): ByteArray {
             false
         }
     }
-    return if (ok) out else Random.Default.nextBytes(size)
+    if (!ok) {
+        throw IllegalStateException("Cryptographically secure random generator unavailable (CryptGenRandom failed)")
+    }
+    return out
 }
 
 internal actual fun nativeMkdir(path: String): Boolean = mkdir(path) == 0
@@ -70,4 +107,183 @@ internal actual fun nativeOpenBrowserUrl(url: String): Boolean {
 
 internal actual fun nativeRestrictFilePermissions(path: String) {
     // Windows ACLs govern user profile directories; POSIX mode bits do not apply.
+}
+
+internal actual fun nativeWriteSecretFile(path: String, bytes: ByteArray) {
+    val fp = fopen(path, "wb") ?: throw IllegalStateException("Cannot open secret file for writing: $path")
+    try {
+        if (bytes.isNotEmpty()) {
+            bytes.usePinned { pinned ->
+                val written = fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp).toInt()
+                if (written != bytes.size) {
+                    throw IllegalStateException("Incomplete write to secret file: $path")
+                }
+            }
+        }
+    } finally {
+        fclose(fp)
+    }
+}
+
+internal actual fun nativeFileStatStamp(path: String): Pair<Long, Long>? = memScoped {
+    val st = alloc<stat>()
+    if (stat(path, st.ptr) != 0) null
+    else st.st_mtime to st.st_size.toLong()
+}
+
+private class WinClosedFlag {
+    @Volatile
+    var value: Boolean = false
+}
+
+private fun swapUShort16(v: Int): UShort =
+    (((v and 0xFF) shl 8) or ((v ushr 8) and 0xFF)).toUShort()
+
+private const val NET_LOOPBACK_IPV4: UInt = 0x0100007Fu // 127.0.0.1 in network byte order
+
+@Volatile
+private var wsaInitialized: Boolean = false
+
+private fun ensureWinsockStarted() {
+    if (wsaInitialized) return
+    memScoped {
+        val data = alloc<WSADATA>()
+        if (WSAStartup(0x0202u, data.ptr) == 0) {
+            wsaInitialized = true
+        }
+    }
+}
+
+internal actual suspend fun startNativeOAuthCallbackServer(
+    providerName: String,
+    host: String,
+    port: Int,
+    path: String,
+    expectedState: String?,
+): OAuthCallbackHandle {
+    ensureWinsockStarted()
+    val normalizedPath = if (path.startsWith("/")) path else "/$path"
+    val listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    if (listenSock == INVALID_SOCKET) {
+        throw IllegalStateException("Failed to create Win32 OAuth callback socket")
+    }
+
+    val boundPort: Int = try {
+        memScoped {
+            val addr = alloc<sockaddr_in>().apply {
+                sin_family = AF_INET.convert()
+                sin_port = swapUShort16(port)
+                sin_addr.S_un.S_addr = NET_LOOPBACK_IPV4
+            }
+            if (bind(listenSock, addr.ptr.reinterpret<sockaddr>(), sizeOf<sockaddr_in>().convert()) != 0) {
+                throw IllegalStateException("Failed to bind Win32 OAuth callback socket on $host:$port")
+            }
+            if (listen(listenSock, 16) != 0) {
+                throw IllegalStateException("Failed to listen on Win32 OAuth callback socket")
+            }
+            val boundAddr = alloc<sockaddr_in>()
+            val addrLen = alloc<IntVar>().apply { value = sizeOf<sockaddr_in>().convert() }
+            if (getsockname(listenSock, boundAddr.ptr.reinterpret<sockaddr>(), addrLen.ptr) != 0) {
+                throw IllegalStateException("Failed to inspect bound Win32 OAuth callback port")
+            }
+            val nonBlocking = alloc<UIntVar>().apply { value = 1u }
+            ioctlsocket(listenSock, FIONBIO.convert(), nonBlocking.ptr)
+            swapUShort16(boundAddr.sin_port.toInt()).toInt()
+        }
+    } catch (t: Throwable) {
+        closesocket(listenSock)
+        throw t
+    }
+
+    val result = CompletableDeferred<Map<String, String>>()
+    val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val closed = WinClosedFlag()
+
+    serverScope.launch {
+        while (!closed.value && !result.isCompleted) {
+            val clientSock = accept(listenSock, null, null)
+            if (clientSock == INVALID_SOCKET) {
+                delay(15L)
+                continue
+            }
+            launch {
+                try {
+                    memScoped {
+                        val nonBlocking = alloc<UIntVar>().apply { value = 1u }
+                        ioctlsocket(clientSock, FIONBIO.convert(), nonBlocking.ptr)
+                    }
+                    val reqText = readWinSockHttpRequest(clientSock, closed)
+                    if (reqText.isNotBlank()) {
+                        val responseBytes = processNativeOAuthHttpRequest(
+                            rawRequest = reqText,
+                            providerName = providerName,
+                            normalizedPath = normalizedPath,
+                            expectedState = expectedState,
+                            onResult = { outcome ->
+                                outcome.onSuccess { result.complete(it) }
+                                    .onFailure { result.completeExceptionally(it) }
+                            },
+                        )
+                        writeAllWinSock(clientSock, responseBytes)
+                    }
+                } finally {
+                    closesocket(clientSock)
+                }
+            }
+        }
+    }
+
+    val uri = "http://$host:$boundPort$normalizedPath"
+    return object : OAuthCallbackHandle {
+        override val redirectUri: String = uri
+
+        override suspend fun awaitCallback(): Map<String, String> = result.await()
+
+        override fun close() {
+            if (closed.value) return
+            closed.value = true
+            result.cancel()
+            closesocket(listenSock)
+            serverScope.cancel()
+        }
+    }
+}
+
+private suspend fun readWinSockHttpRequest(sock: SOCKET, closed: WinClosedFlag): String {
+    val sb = StringBuilder()
+    val buf = ByteArray(4096)
+    val deadline = currentTimeMillis() + 5_000L
+    var total = 0
+    while (total < 16_384 && !closed.value && currentTimeMillis() < deadline) {
+        val n = buf.usePinned { pinned ->
+            recv(sock, pinned.addressOf(0), buf.size, 0)
+        }
+        if (n > 0) {
+            sb.append(buf.decodeToString(0, n))
+            total += n
+            if ("\r\n\r\n" in sb || "\n\n" in sb) break
+        } else if (n == 0) {
+            break
+        } else {
+            delay(10L)
+        }
+    }
+    return sb.toString()
+}
+
+private suspend fun writeAllWinSock(sock: SOCKET, data: ByteArray) {
+    var sent = 0
+    val deadline = currentTimeMillis() + 5_000L
+    while (sent < data.size && currentTimeMillis() < deadline) {
+        val n = data.usePinned { pinned ->
+            send(sock, pinned.addressOf(sent), data.size - sent, 0)
+        }
+        if (n > 0) {
+            sent += n
+        } else if (n == 0) {
+            break
+        } else {
+            delay(5L)
+        }
+    }
 }

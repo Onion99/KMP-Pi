@@ -22,13 +22,24 @@ private val defaultToolCompileOptions = CompileOptions(
     formats = StandardFormats.all,
 )
 
+private val identityToolValidators: IdentityCache<JsonObject, SchemaValidator> =
+    IdentityCache(MAX_CACHED_TOOL_VALIDATORS)
+
 @Volatile
 private var cachedToolValidators: LinkedHashMap<JsonObject, SchemaValidator> = LinkedHashMap()
 
 private fun getOrCompileToolValidator(schema: JsonObject): SchemaValidator {
+    // O(1) reference-identity fast path avoids recursive structural JsonObject hash/equals on every tool call
+    identityToolValidators.get(schema)?.let { return it }
+
     val current = cachedToolValidators
-    current[schema]?.let { return it }
+    current[schema]?.let { existing ->
+        identityToolValidators.put(schema, existing)
+        return existing
+    }
     val compiled = compileSchema(schema = schema, options = defaultToolCompileOptions)
+    identityToolValidators.put(schema, compiled)
+
     val next = LinkedHashMap<JsonObject, SchemaValidator>(minOf(current.size + 4, MAX_CACHED_TOOL_VALIDATORS + 4))
     if (current.size >= MAX_CACHED_TOOL_VALIDATORS) {
         var skip = EVICT_BATCH_SIZE

@@ -104,6 +104,26 @@ public data class CompactionSummaryMessage(
     )
 }
 
+public fun AgentMessage.asBashExecutionOrNull(): BashExecutionMessage? =
+    (this as? AgentMessage.Custom)?.takeIf { it.role == "bashExecution" }?.let {
+        runCatching { PiAiJson.decodeFromJsonElement(BashExecutionMessage.serializer(), it.payload) }.getOrNull()
+    }
+
+public fun AgentMessage.asBranchSummaryOrNull(): BranchSummaryMessage? =
+    (this as? AgentMessage.Custom)?.takeIf { it.role == "branchSummary" }?.let {
+        runCatching { PiAiJson.decodeFromJsonElement(BranchSummaryMessage.serializer(), it.payload) }.getOrNull()
+    }
+
+public fun AgentMessage.asCompactionSummaryOrNull(): CompactionSummaryMessage? =
+    (this as? AgentMessage.Custom)?.takeIf { it.role == "compactionSummary" }?.let {
+        runCatching { PiAiJson.decodeFromJsonElement(CompactionSummaryMessage.serializer(), it.payload) }.getOrNull()
+    }
+
+public fun AgentMessage.asCustomAppOrNull(): CustomAppMessage? =
+    (this as? AgentMessage.Custom)?.takeIf { it.role == "custom" }?.let {
+        runCatching { PiAiJson.decodeFromJsonElement(CustomAppMessage.serializer(), it.payload) }.getOrNull()
+    }
+
 /**
  * Converts coding-agent [AgentMessage]s (including `bashExecution`, `custom`, `branchSummary`, `compactionSummary`)
  * into LLM-compatible [Message]s. Mirrors TS `packages/coding-agent/src/core/messages.ts`.

@@ -44,26 +44,61 @@ public fun getEnvApiKey(provider: String): String? {
     return envVars.firstNotNullOfOrNull { name -> getEnv(name)?.takeIf { it.isNotBlank() } }
 }
 
+private val ALL_THINKING_LEVELS: List<ThinkingLevel> = listOf(
+    ThinkingLevel.OFF,
+    ThinkingLevel.MINIMAL,
+    ThinkingLevel.LOW,
+    ThinkingLevel.MEDIUM,
+    ThinkingLevel.HIGH,
+    ThinkingLevel.XHIGH,
+    ThinkingLevel.MAX,
+)
+
+private fun supportsXhighThinking(model: Model): Boolean {
+    if (!model.reasoning) return false
+    val id = model.id.lowercase()
+    return model.api == KnownApi.OPENAI_CODEX_RESPONSES ||
+        id.startsWith("gpt-5") ||
+        id.startsWith("gpt-6") ||
+        id.contains("codex")
+}
+
+private fun supportsMaxThinking(model: Model): Boolean {
+    if (!model.reasoning) return false
+    val id = model.id.lowercase()
+    return (model.api == KnownApi.ANTHROPIC_MESSAGES &&
+        (id.contains("opus-4") || id.contains("sonnet-4-6") || id.contains("opus-4-6"))) ||
+        id.startsWith("gpt-6")
+}
+
 /**
  * Returns supported thinking levels for a given model.
  */
 public fun availableThinkingLevels(model: Model): List<ThinkingLevel> {
     if (!model.reasoning) return listOf(ThinkingLevel.OFF)
-    return listOf(
-        ThinkingLevel.OFF,
-        ThinkingLevel.MINIMAL,
-        ThinkingLevel.LOW,
-        ThinkingLevel.MEDIUM,
-        ThinkingLevel.HIGH,
-    )
+    return buildList {
+        add(ThinkingLevel.OFF)
+        add(ThinkingLevel.MINIMAL)
+        add(ThinkingLevel.LOW)
+        add(ThinkingLevel.MEDIUM)
+        add(ThinkingLevel.HIGH)
+        if (supportsXhighThinking(model)) add(ThinkingLevel.XHIGH)
+        if (supportsMaxThinking(model)) add(ThinkingLevel.MAX)
+    }
 }
 
 public fun clampThinkingLevel(model: Model, level: ThinkingLevel): ThinkingLevel {
-    if (!model.reasoning) return ThinkingLevel.OFF
-    return when (level) {
-        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> ThinkingLevel.HIGH
-        else -> level
+    val available = availableThinkingLevels(model)
+    if (level in available) return level
+    val requestedIdx = ALL_THINKING_LEVELS.indexOf(level)
+    if (requestedIdx < 0) return available.firstOrNull() ?: ThinkingLevel.OFF
+    for (i in requestedIdx until ALL_THINKING_LEVELS.size) {
+        if (ALL_THINKING_LEVELS[i] in available) return ALL_THINKING_LEVELS[i]
     }
+    for (i in requestedIdx - 1 downTo 0) {
+        if (ALL_THINKING_LEVELS[i] in available) return ALL_THINKING_LEVELS[i]
+    }
+    return available.firstOrNull() ?: ThinkingLevel.OFF
 }
 
 /**

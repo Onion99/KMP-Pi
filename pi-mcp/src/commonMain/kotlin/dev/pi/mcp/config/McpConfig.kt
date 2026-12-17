@@ -240,11 +240,7 @@ private fun parseOAuthConfig(elem: kotlinx.serialization.json.JsonElement?, serv
     }
     val callbackUrl = obj["callbackUrl"]?.jsonPrimitive?.contentOrNull
     if (callbackUrl != null) {
-        val lower = callbackUrl.lowercase()
-        val isLoopback = lower.startsWith("http://localhost") ||
-            lower.startsWith("http://127.0.0.1") ||
-            lower.startsWith("http://[::1]")
-        if (!isLoopback || '?' in callbackUrl || '#' in callbackUrl) {
+        if (!isValidLoopbackCallbackUrl(callbackUrl)) {
             return Result.failure(
                 IllegalArgumentException("oauth.callbackUrl for '$serverName' must be loopback http without query/fragment"),
             )
@@ -266,4 +262,24 @@ private fun parseOAuthConfig(elem: kotlinx.serialization.json.JsonElement?, serv
             authServerMetadataUrl = obj["authServerMetadataUrl"]?.jsonPrimitive?.contentOrNull,
         ),
     )
+}
+
+internal fun isValidLoopbackCallbackUrl(url: String): Boolean {
+    if ('?' in url || '#' in url || url.any { it.isWhitespace() }) return false
+    val lower = url.lowercase()
+    if (!lower.startsWith("http://")) return false
+    val rest = lower.substring("http://".length)
+    val slashIdx = rest.indexOf('/')
+    val authority = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+    if ('@' in authority) return false
+    val portSuffix = when {
+        authority.startsWith("[::1]") -> authority.substring("[::1]".length)
+        authority.startsWith("localhost") -> authority.substring("localhost".length)
+        authority.startsWith("127.0.0.1") -> authority.substring("127.0.0.1".length)
+        else -> return false
+    }
+    if (portSuffix.isEmpty()) return true
+    if (!portSuffix.startsWith(':')) return false
+    val portNum = portSuffix.substring(1).toIntOrNull() ?: return false
+    return portNum in 1..65535
 }

@@ -30,6 +30,13 @@ public data class CliArgs(
     val session: String? = null,
     val noSession: Boolean = false,
     val continueRecent: Boolean = false,
+    val resume: Boolean = false,
+    val resumeQuery: String? = null,
+    val forkEntryId: String? = null,
+    val exportHtmlPath: String? = null,
+    val modelsPath: String? = null,
+    val agentDir: String? = null,
+    val theme: String? = null,
     val sessionDir: String? = null,
     val name: String? = null,
     val noSkills: Boolean = false,
@@ -43,7 +50,7 @@ public data class CliArgs(
     val errors: List<String> = emptyList(),
 )
 
-private val VALID_BUILTIN_TOOLS = setOf("read", "bash", "edit", "write", "grep", "find", "ls")
+private val VALID_BUILTIN_TOOLS = setOf("read", "bash", "powershell", "edit", "write", "grep", "find", "ls")
 
 public fun parseCliArgs(args: Array<String>): CliArgs = parseCliArgs(args.toList())
 
@@ -66,6 +73,13 @@ public fun parseCliArgs(args: List<String>): CliArgs {
     var session: String? = null
     var noSession = false
     var continueRecent = false
+    var resume = false
+    var resumeQuery: String? = null
+    var forkEntryId: String? = null
+    var exportHtmlPath: String? = null
+    var modelsPath: String? = null
+    var agentDir: String? = null
+    var theme: String? = null
     var sessionDir: String? = null
     var name: String? = null
     var noSkills = false
@@ -104,6 +118,17 @@ public fun parseCliArgs(args: List<String>): CliArgs {
             "--fullscreen" -> fullscreen = true
             "--demo" -> demo = true
             "-c", "--continue" -> continueRecent = true
+            "-r", "--resume" -> {
+                resume = true
+                if (i + 1 < args.size && !args[i + 1].startsWith("-") && !args[i + 1].startsWith("@")) {
+                    resumeQuery = args[++i]
+                }
+            }
+            "--fork" -> forkEntryId = requireNext(arg)
+            "--export" -> exportHtmlPath = requireNext(arg)
+            "--models" -> modelsPath = requireNext(arg)
+            "--agent-dir" -> agentDir = requireNext(arg)
+            "--theme" -> theme = requireNext(arg)
             "--no-session" -> noSession = true
             "-nt", "--no-tools" -> noTools = true
             "--no-mcp" -> noMcp = true
@@ -188,6 +213,13 @@ public fun parseCliArgs(args: List<String>): CliArgs {
         session = session,
         noSession = noSession,
         continueRecent = continueRecent,
+        resume = resume,
+        resumeQuery = resumeQuery,
+        forkEntryId = forkEntryId,
+        exportHtmlPath = exportHtmlPath,
+        modelsPath = modelsPath,
+        agentDir = agentDir,
+        theme = theme,
         sessionDir = sessionDir,
         name = name,
         noSkills = noSkills,
@@ -247,7 +279,13 @@ Options:
       --thinking <level>          off | minimal | low | medium | high | xhigh | max
       --system-prompt <text>      Replace default system prompt
       --append-system-prompt <t>  Append text to system prompt (repeatable)
-  -t, --tools <list>              Comma-separated built-in tools (read,bash,edit,write,grep,find,ls)
+  -t, --tools <list>              Comma-separated built-in tools (read,bash,powershell,edit,write,grep,find,ls)
+  -r, --resume [query|path]       Resume a recent session matching query or file path
+      --fork <entryId>            Fork the opened session from a specific entry ID
+      --export <file.html>        Export the opened session transcript to a self-contained HTML file
+      --models <path>             Load custom providers/models from a models.json file
+      --agent-dir <dir>           Override agent config directory (default: ~/.pi/agent)
+      --theme <name>              UI theme name (dark, light, minimal, or custom JSON theme)
   -nt, --no-tools                 Disable all built-in tools
       --no-mcp                    Disable MCP server loading and tools
       --trust-project             Trust project-local .pi/mcp.json for this run

@@ -16,3 +16,22 @@ public actual fun getEnv(name: String): String? {
 public actual fun createDefaultHttpClient(): HttpClient = HttpClient(Js)
 
 public actual fun formatIsoUtc(epochMillis: Long): String = formatIsoUtcCommon(epochMillis)
+
+public actual fun createPiLock(): PiLock = object : PiLock {
+    override fun <T> withLock(block: () -> T): T = block()
+}
+
+internal actual class IdentityCache<K : Any, V : Any> actual constructor(
+    maxEntries: Int,
+) {
+    private val weakMap: dynamic = js("new WeakMap()")
+
+    actual fun get(key: K): V? {
+        val v: dynamic = weakMap.get(key)
+        return if (v == null || v == undefined) null else v.unsafeCast<V>()
+    }
+
+    actual fun put(key: K, value: V) {
+        weakMap.set(key, value)
+    }
+}

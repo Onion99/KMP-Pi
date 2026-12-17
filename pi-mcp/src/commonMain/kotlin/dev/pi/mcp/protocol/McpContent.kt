@@ -204,7 +204,11 @@ public suspend fun limitMcpContent(
     val otherBlocks = content.filterNot { it is TextContent }
     if (textBlocks.isEmpty()) return content
 
-    val combined = textBlocks.joinToString("\n") { it.text }
+    val combined = if (textBlocks.size == 1) {
+        textBlocks[0].text
+    } else {
+        textBlocks.joinToString("\n") { it.text }
+    }
     val rawByteLen = utf8ByteLength(combined)
     if (rawByteLen <= maxBytes) {
         return content
@@ -212,8 +216,7 @@ public suspend fun limitMcpContent(
 
     val halfBudget = (maxBytes / 2).coerceAtLeast(1)
     val head = takeLeadingUtf8(combined, halfBudget)
-    val remainingForTail = combined.substring(head.length)
-    val tail = takeTrailingUtf8(remainingForTail, halfBudget)
+    val tail = takeTrailingUtf8(combined, halfBudget, minStartIndex = head.length)
     val truncatedChars = (combined.length - head.length - tail.length).coerceAtLeast(0)
     val originalTokens = ceil(rawByteLen / 4.0).toInt()
     val totalLines = combined.count { it == '\n' } + 1
@@ -264,17 +267,17 @@ private fun takeLeadingUtf8(text: String, maxBytes: Int): String {
     return text.substring(0, i)
 }
 
-private fun takeTrailingUtf8(text: String, maxBytes: Int): String {
+private fun takeTrailingUtf8(text: String, maxBytes: Int, minStartIndex: Int = 0): String {
     var bytes = 0
     var i = text.length
-    while (i > 0) {
-        val prevI = if (text[i - 1].isLowSurrogate() && i - 2 >= 0 && text[i - 2].isHighSurrogate()) i - 2 else i - 1
+    while (i > minStartIndex) {
+        val prevI = if (text[i - 1].isLowSurrogate() && i - 2 >= minStartIndex && text[i - 2].isHighSurrogate()) i - 2 else i - 1
         val charBytes = utf8Size(text, prevI, i)
         if (bytes + charBytes > maxBytes) break
         bytes += charBytes
         i = prevI
     }
-    return text.substring(i)
+    return if (i == 0) text else text.substring(i)
 }
 
 private fun utf8Size(text: String, start: Int, end: Int): Int {

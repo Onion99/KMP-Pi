@@ -3,7 +3,9 @@ package dev.pi.coding.modes.interactive
 import dev.pi.agent.AgentEvent
 import dev.pi.agent.AgentMessage
 import dev.pi.agent.AgentToolResult
+import dev.pi.agent.QueueMode
 import dev.pi.agent.asAssistantOrNull
+import dev.pi.agent.asUserOrNull
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Model
@@ -18,18 +20,27 @@ import dev.pi.coding.messages.BranchSummaryMessage
 import dev.pi.coding.messages.CompactionSummaryMessage
 import dev.pi.coding.messages.CustomAppMessage
 import dev.pi.coding.platform.ProcessResult
+import dev.pi.coding.platform.copyToClipboard
+import dev.pi.coding.platform.openExternalEditor
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
 import dev.pi.coding.runtime.PromptOptions
+import dev.pi.coding.session.SessionManager
+import dev.pi.coding.session.SessionMessageEntry
+import dev.pi.coding.session.SessionTreeNode
+import dev.pi.coding.session.exportSessionToHtml
 import dev.pi.tui.components.Box
 import dev.pi.tui.components.Editor
 import dev.pi.tui.components.ScrollFollow
 import dev.pi.tui.components.ScrollView
 import dev.pi.tui.components.SelectItem
 import dev.pi.tui.components.SelectList
+import dev.pi.tui.components.SettingsItem
+import dev.pi.tui.components.SettingsList
 import dev.pi.tui.components.Spacer
 import dev.pi.tui.components.Text
 import dev.pi.tui.components.VStack
+import dev.pi.tui.core.Component
 import dev.pi.tui.core.Container
 import dev.pi.tui.core.InputListenerResult
 import dev.pi.tui.core.OverlayAnchor
@@ -38,11 +49,13 @@ import dev.pi.tui.core.OverlayOptions
 import dev.pi.tui.core.TUI
 import dev.pi.tui.core.Terminal
 import dev.pi.tui.core.TuiMode
+import dev.pi.tui.core.VirtualTerminal
 import dev.pi.tui.input.AutocompleteItem
 import dev.pi.tui.input.CombinedAutocompleteProvider
-import dev.pi.tui.input.Key
+import dev.pi.tui.input.KeybindingsManager
 import dev.pi.tui.input.SlashCommand
-import dev.pi.tui.input.matchesKey
+import dev.pi.tui.input.parseKey
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,9 +68,12 @@ public data class InteractiveModeOptions(
     val tuiMode: TuiMode = TuiMode.REGULAR,
     val showThinking: Boolean = true,
     val expandTools: Boolean = false,
+    val theme: String? = null,
     val initialPrompt: String? = null,
     val initialImages: List<ImageContent> = emptyList(),
     val connectMcpOnStart: Boolean = true,
+    val clipboardCopy: (String) -> Boolean = ::copyToClipboard,
+    val externalEditor: suspend (String) -> String? = { current -> openExternalEditor(current) },
 )
 
 /**
@@ -90,20 +106,31 @@ public class InteractiveMode(
     private var expandTools: Boolean = options.expandTools
     private var activeOverlay: OverlayHandle? = null
     private var activePromptJob: Job? = null
+    private var activeBashJob: Job? = null
     private var pendingCtrlCConfirm: Boolean = false
     private var unsubSession: (() -> Unit)? = null
+    private var lastEditorBashMode: Boolean = false
+    private var lastEditorThinking: ThinkingLevel = session.thinkingLevel
     private val exitSignal = CompletableDeferred<Int>()
+    private var keybindings: KeybindingsManager = KeybindingsLoader.load(session.agentDir, session.fs)
 
     public val editor: Editor = Editor(
         tui = tui,
         theme = InteractiveTheme.editorTheme(session.thinkingLevel),
+        keybindings = keybindings,
         scope = scope,
         placeholder = "Ask Pi anything, /command, or !bash...",
         onSubmit = { text -> handleEditorSubmit(text) },
         onChange = { text -> updateEditorAppearance(text) },
+        onExternalEditor = { launchExternalEditor() },
     )
 
     init {
+        val initialThemeName = options.theme ?: session.settingsManager.getTheme()
+        if (!initialThemeName.isNullOrBlank()) {
+            InteractiveTheme.applyThemeByName(initialThemeName, session.agentDir, session.fs)
+            editor.theme = InteractiveTheme.editorTheme(session.thinkingLevel)
+        }
         headerContainer.addChild(HeaderComponent(session))
         footerContainer.addChild(FooterComponent(session))
         editor.setAutocompleteProvider(createAutocompleteProvider())
@@ -142,6 +169,14 @@ public class InteractiveMode(
 
         tui.setFocus(editor)
         installGlobalKeyHandlers()
+    }
+
+    private fun rebuildTranscriptFromSession() {
+        chatContainer.clear()
+        assistantComponents.clear()
+        toolComponents.clear()
+        activeAssistant = null
+        restoreTranscriptFromSession()
     }
 
     private fun restoreTranscriptFromSession() {
@@ -234,24 +269,29 @@ public class InteractiveMode(
         unsubSession = session.subscribe { ev -> handleSessionEvent(ev) }
         tui.start()
 
-        if (options.connectMcpOnStart && session.mcpManager != null) {
+        val mcpConnectJob: Job? = if (options.connectMcpOnStart && session.mcpManager != null) {
             tui.withRenderLock {
                 editor.setEmbeddedStatus(InteractiveTheme.dim("Connecting MCP servers..."))
-                tui.renderNow()
+                renderEventLocked()
             }
-            val snaps = runCatching { session.connectMcpServers() }.getOrDefault(emptyList())
-            tui.withRenderLock {
-                editor.setEmbeddedStatus(null)
-                if (snaps.isNotEmpty()) {
-                    val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
-                    val toolsCount = snaps.sumOf { it.tools.size }
-                    addNotice("MCP connected: $ok/${snaps.size} server(s), $toolsCount tool(s).")
+            scope.launch {
+                val snaps = runCatching { session.connectMcpServers() }.getOrDefault(emptyList())
+                tui.withRenderLock {
+                    if (!session.isStreaming) editor.setEmbeddedStatus(null)
+                    if (snaps.isNotEmpty()) {
+                        val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
+                        val toolsCount = snaps.sumOf { it.tools.size }
+                        addNotice("MCP connected: $ok/${snaps.size} server(s), $toolsCount tool(s).")
+                    }
+                    renderEventLocked()
                 }
-                tui.renderNow()
             }
+        } else {
+            null
         }
 
         if (!options.initialPrompt.isNullOrBlank() || options.initialImages.isNotEmpty()) {
+            mcpConnectJob?.join()
             tui.withRenderLock {
                 handleEditorSubmit(options.initialPrompt.orEmpty(), options.initialImages)
             }
@@ -269,6 +309,7 @@ public class InteractiveMode(
     }
 
     private fun shutdown() {
+        activeBashJob?.cancel()
         activePromptJob?.cancel()
         unsubSession?.invoke()
         unsubSession = null
@@ -276,16 +317,39 @@ public class InteractiveMode(
         modeJob.cancel()
     }
 
+    private fun launchExternalEditor() {
+        if (session.isStreaming) {
+            addNotice("Cannot launch external editor while streaming.", InteractiveTheme::warning)
+            tui.renderNow()
+            return
+        }
+        val current = editor.getExpandedText()
+        scope.launch {
+            tui.stop()
+            val edited = runCatching { options.externalEditor(current) }.getOrNull()
+            tui.start()
+            tui.withRenderLock {
+                if (edited != null) {
+                    editor.setText(edited.trimEnd('\r', '\n'))
+                } else {
+                    addNotice("External editor closed without saving changes.", InteractiveTheme::dim)
+                }
+                tui.renderNow()
+            }
+        }
+    }
+
     private fun installGlobalKeyHandlers() {
         tui.addInputListener { data ->
+            val key = parseKey(data)
             // Reset Ctrl+C confirmation on any non-Ctrl+C key
-            if (!matchesKey(data, Key.ctrl("c"))) {
+            if (key != "ctrl+c") {
                 pendingCtrlCConfirm = false
             }
 
-            when {
+            when (key) {
                 // Alt+Enter while streaming -> queue follow-up
-                matchesKey(data, Key.alt("enter")) && session.isStreaming -> {
+                "alt+enter" -> if (session.isStreaming) {
                     val text = editor.getExpandedText().trim()
                     if (text.isNotEmpty()) {
                         editor.clear()
@@ -294,30 +358,36 @@ public class InteractiveMode(
                         tui.renderNow()
                     }
                     InputListenerResult(consume = true)
+                } else {
+                    null
                 }
-                // Esc: close overlay -> close autocomplete -> abort streaming
-                matchesKey(data, "escape") -> {
-                    when {
-                        activeOverlay != null -> {
-                            closeOverlay()
-                            InputListenerResult(consume = true)
-                        }
-                        editor.isAutocompleteOpen() -> {
-                            editor.closeAutocomplete()
-                            tui.renderNow()
-                            InputListenerResult(consume = true)
-                        }
-                        session.isStreaming -> {
-                            scope.launch { session.abort() }
-                            editor.setEmbeddedStatus(InteractiveTheme.warning("Aborting..."))
-                            tui.renderNow()
-                            InputListenerResult(consume = true)
-                        }
-                        else -> null
+                // Esc: close overlay -> close autocomplete -> cancel !bash -> abort streaming
+                "escape" -> when {
+                    activeOverlay != null -> {
+                        closeOverlay()
+                        InputListenerResult(consume = true)
                     }
+                    editor.isAutocompleteOpen() -> {
+                        editor.closeAutocomplete()
+                        tui.renderNow()
+                        InputListenerResult(consume = true)
+                    }
+                    activeBashJob?.isActive == true -> {
+                        activeBashJob?.cancel(CancellationException("Cancelled by Esc"))
+                        editor.setEmbeddedStatus(InteractiveTheme.warning("Cancelling bash command..."))
+                        tui.renderNow()
+                        InputListenerResult(consume = true)
+                    }
+                    session.isStreaming -> {
+                        scope.launch { session.abort() }
+                        editor.setEmbeddedStatus(InteractiveTheme.warning("Aborting..."))
+                        tui.renderNow()
+                        InputListenerResult(consume = true)
+                    }
+                    else -> null
                 }
                 // Ctrl+C: clear editor or exit on second press / empty editor
-                matchesKey(data, Key.ctrl("c")) -> {
+                "ctrl+c" -> {
                     if (activeOverlay != null) {
                         closeOverlay()
                     } else if (editor.getText().isNotEmpty()) {
@@ -336,12 +406,14 @@ public class InteractiveMode(
                     InputListenerResult(consume = true)
                 }
                 // Ctrl+D on empty editor -> exit cleanly
-                matchesKey(data, Key.ctrl("d")) && editor.getText().isEmpty() && activeOverlay == null -> {
+                "ctrl+d" -> if (editor.getText().isEmpty() && activeOverlay == null) {
                     requestExit(0)
                     InputListenerResult(consume = true)
+                } else {
+                    null
                 }
                 // Ctrl+O -> toggle tool output expansion
-                matchesKey(data, Key.ctrl("o")) -> {
+                "ctrl+o" -> {
                     expandTools = !expandTools
                     toolComponents.values.forEach { it.setExpanded(expandTools) }
                     addNotice(if (expandTools) "Tool outputs expanded." else "Tool outputs collapsed.")
@@ -349,7 +421,7 @@ public class InteractiveMode(
                     InputListenerResult(consume = true)
                 }
                 // Ctrl+T -> toggle thinking visibility
-                matchesKey(data, Key.ctrl("t")) -> {
+                "ctrl+t" -> {
                     showThinking = !showThinking
                     assistantComponents.forEach { it.setShowThinking(showThinking) }
                     addNotice(if (showThinking) "Thinking blocks visible." else "Thinking blocks folded.")
@@ -357,7 +429,7 @@ public class InteractiveMode(
                     InputListenerResult(consume = true)
                 }
                 // Shift+Tab -> cycle thinking level
-                matchesKey(data, Key.shift("tab")) -> {
+                "shift+tab" -> {
                     val next = session.cycleThinkingLevel()
                     if (next != null) {
                         updateEditorAppearance(editor.getText())
@@ -369,24 +441,21 @@ public class InteractiveMode(
                     InputListenerResult(consume = true)
                 }
                 // Fullscreen viewport scroll navigation (when no overlay or autocomplete dropdown is active)
-                scrollView != null && activeOverlay == null && !editor.isAutocompleteOpen() && (
-                    matchesKey(data, "pageup") ||
-                        matchesKey(data, Key.shift("pageup")) ||
-                        matchesKey(data, "pagedown") ||
-                        matchesKey(data, Key.shift("pagedown")) ||
-                        matchesKey(data, Key.ctrl("home")) ||
-                        matchesKey(data, Key.ctrl("end"))
-                    ) -> {
-                    val sv = scrollView!!
-                    val pageStep = (terminal.rows - 6).coerceAtLeast(4)
-                    when {
-                        matchesKey(data, "pageup") || matchesKey(data, Key.shift("pageup")) -> sv.scrollBy(-pageStep)
-                        matchesKey(data, "pagedown") || matchesKey(data, Key.shift("pagedown")) -> sv.scrollBy(pageStep)
-                        matchesKey(data, Key.ctrl("home")) -> sv.scrollToStart()
-                        matchesKey(data, Key.ctrl("end")) -> sv.scrollToEnd()
+                "pageup", "shift+pageup", "pagedown", "shift+pagedown", "ctrl+home", "ctrl+end" -> {
+                    val sv = scrollView
+                    if (sv != null && activeOverlay == null && !editor.isAutocompleteOpen()) {
+                        val pageStep = (terminal.rows - 6).coerceAtLeast(4)
+                        when (key) {
+                            "pageup", "shift+pageup" -> sv.scrollBy(-pageStep)
+                            "pagedown", "shift+pagedown" -> sv.scrollBy(pageStep)
+                            "ctrl+home" -> sv.scrollToStart()
+                            "ctrl+end" -> sv.scrollToEnd()
+                        }
+                        tui.renderNow()
+                        InputListenerResult(consume = true)
+                    } else {
+                        null
                     }
-                    tui.renderNow()
-                    InputListenerResult(consume = true)
                 }
                 else -> null
             }
@@ -395,7 +464,19 @@ public class InteractiveMode(
 
     private fun updateEditorAppearance(text: String) {
         val isBash = text.startsWith("!")
-        editor.theme = InteractiveTheme.editorTheme(session.thinkingLevel, isBashMode = isBash)
+        val level = session.thinkingLevel
+        if (isBash == lastEditorBashMode && level == lastEditorThinking) return
+        lastEditorBashMode = isBash
+        lastEditorThinking = level
+        editor.theme = InteractiveTheme.editorTheme(level, isBashMode = isBash)
+    }
+
+    private fun renderEventLocked() {
+        if (terminal is VirtualTerminal) {
+            tui.renderNow()
+        } else {
+            tui.requestRender()
+        }
     }
 
     private fun handleEditorSubmit(rawInput: String, images: List<ImageContent> = emptyList()) {
@@ -407,18 +488,29 @@ public class InteractiveMode(
         editor.clear()
         updateEditorAppearance("")
 
-        // 1. Direct bash execution (!cmd or !!cmd)
+        // 1. Direct bash execution (!cmd or !!cmd) with live streaming & Esc cancellation
         if (images.isEmpty() && text.startsWith("!")) {
             val exclude = text.startsWith("!!")
             val cmd = text.removePrefix(if (exclude) "!!" else "!").trim()
             if (cmd.isEmpty()) return
             val comp = BashExecutionComponent(cmd, excludedFromContext = exclude)
             chatContainer.addChild(comp)
-            editor.setEmbeddedStatus(InteractiveTheme.bashBorder("Running bash: $cmd"))
+            editor.setEmbeddedStatus(InteractiveTheme.bashBorder("Running bash: $cmd (Esc to cancel)"))
             tui.renderNow()
-            scope.launch {
-                val res = runCatching { session.executeBash(cmd, excludeFromContext = exclude) }
-                    .getOrElse { e -> dev.pi.coding.platform.ProcessResult(e.message ?: e.toString(), 1) }
+            activeBashJob?.cancel()
+            activeBashJob = scope.launch {
+                val res = try {
+                    session.executeBash(cmd, excludeFromContext = exclude) { chunk ->
+                        tui.withRenderLock {
+                            comp.appendLiveChunk(chunk)
+                            renderEventLocked()
+                        }
+                    }
+                } catch (_: CancellationException) {
+                    ProcessResult(output = "", exitCode = null, cancelled = true)
+                } catch (e: Throwable) {
+                    ProcessResult(output = e.message ?: e.toString(), exitCode = 1)
+                }
                 tui.withRenderLock {
                     comp.setResult(res)
                     editor.setEmbeddedStatus(null)
@@ -475,7 +567,18 @@ public class InteractiveMode(
                     Slash commands:
                       /model [spec]        Switch model (or open interactive model picker)
                       /thinking [level]    Set thinking level (off|minimal|low|medium|high|xhigh|max)
+                      /tree                Browse & switch branches in the session tree
+                      /fork [entryId]      Fork session from an earlier user message
+                      /resume [query]      Resume a recent session (interactive picker or search)
+                      /settings            Interactive settings overlay (theme, compaction, retry, queues)
+                      /theme [name]        Switch UI theme (dark, light, minimal, or custom JSON)
+                      /export [file.html]  Export current session to a standalone HTML transcript
+                      /copy                Copy last assistant response to system clipboard
+                      /login [provider]    Check or start provider authentication
+                      /logout [provider]   Remove stored credentials for a provider
+                      /reload              Reload settings, context files, skills, templates, models.json
                       /mcp [list|reconnect] Inspect or reconnect MCP servers
+                      /mcp:<srv>:<prompt>  Expand and run an MCP server prompt template
                       /tools               List active built-in and MCP tools
                       /stats               Show session token & cost stats
                       /session             Show current session ID and file
@@ -483,7 +586,8 @@ public class InteractiveMode(
                       /compact [hint]      Compact conversation context
                       /new, /clear         Start a fresh session and clear transcript
                       /quit, /exit         Exit interactive mode
-                      !cmd / !!cmd         Run shell command (!! excludes output from LLM context)
+                      !cmd / !!cmd         Run shell command (Esc cancels; !! excludes from context)
+                      Ctrl+G               Edit prompt in external ${'$'}VISUAL/${'$'}EDITOR
                       PgUp/PgDn, Ctrl+Home/End  Scroll transcript in --fullscreen mode
                     """.trimIndent(),
                 )
@@ -554,6 +658,88 @@ public class InteractiveMode(
                     addNotice("Session renamed to \"$arg\".")
                 }
             }
+            "tree" -> {
+                if (session.isStreaming) {
+                    addNotice("Cannot switch branches while streaming; press Esc to abort first.", InteractiveTheme::warning)
+                } else {
+                    openTreeSelector()
+                }
+            }
+            "fork" -> {
+                if (session.isStreaming) {
+                    addNotice("Cannot fork session while streaming; press Esc to abort first.", InteractiveTheme::warning)
+                } else if (arg.isNotBlank()) {
+                    val outcome = runCatching { session.fork(arg) }
+                    outcome.onSuccess { forkedText ->
+                        rebuildTranscriptFromSession()
+                        if (!forkedText.isNullOrBlank()) editor.setText(forkedText)
+                        addNotice("Forked session from entry $arg -> new session ${session.sessionId}.")
+                    }.onFailure { e ->
+                        addNotice("Fork failed: ${e.message}", InteractiveTheme::error)
+                    }
+                } else {
+                    openForkSelector()
+                }
+            }
+            "resume" -> {
+                if (session.isStreaming) {
+                    addNotice("Cannot switch sessions while streaming; press Esc to abort first.", InteractiveTheme::warning)
+                } else {
+                    openResumeSelector(arg.ifBlank { null })
+                }
+            }
+            "settings" -> openSettingsModal()
+            "theme" -> {
+                if (arg.isBlank()) {
+                    openThemeSelector()
+                } else if (applyThemeAndPersist(arg)) {
+                    addNotice("Theme switched to '${InteractiveTheme.current.name}'.")
+                } else {
+                    val avail = ThemeLoader.listAvailableNames(session.agentDir, session.fs).joinToString(", ")
+                    addNotice("Unknown theme '$arg'. Available: $avail", InteractiveTheme::error)
+                }
+            }
+            "export" -> {
+                val defaultFile = "pi-session-${session.sessionId.take(8).ifEmpty { "export" }}.html"
+                val outPath = session.fs.resolve(session.cwd, arg.ifBlank { defaultFile })
+                val outcome = runCatching {
+                    val html = exportSessionToHtml(session.sessionManager)
+                    session.fs.writeText(outPath, html)
+                    outPath
+                }
+                outcome.onSuccess { path ->
+                    addNotice("Exported HTML transcript to $path", InteractiveTheme::success)
+                }.onFailure { e ->
+                    addNotice("Export failed: ${e.message}", InteractiveTheme::error)
+                }
+            }
+            "copy" -> {
+                val lastText = session.getLastAssistantText()
+                if (lastText.isNullOrBlank()) {
+                    addNotice("No assistant message available to copy.", InteractiveTheme::warning)
+                } else if (options.clipboardCopy(lastText)) {
+                    addNotice("Copied last assistant response (${lastText.length} chars) to clipboard.", InteractiveTheme::success)
+                } else {
+                    addNotice("Clipboard copy unavailable in this terminal environment.", InteractiveTheme::warning)
+                }
+            }
+            "login" -> handleLoginSlashCommand(arg)
+            "logout" -> handleLogoutSlashCommand(arg)
+            "reload" -> {
+                val res = session.reloadResources()
+                keybindings = KeybindingsLoader.load(session.agentDir, session.fs)
+                session.settingsManager.getTheme()?.let {
+                    InteractiveTheme.applyThemeByName(it, session.agentDir, session.fs)
+                }
+                editor.theme = InteractiveTheme.editorTheme(session.thinkingLevel, isBashMode = lastEditorBashMode)
+                editor.setAutocompleteProvider(createAutocompleteProvider())
+                val diagSuffix = if (res.diagnostics.isNotEmpty()) " (${res.diagnostics.size} diagnostic(s))" else ""
+                addNotice(
+                    "Reloaded resources: ${res.contextFileCount} context file(s), ${res.skillCount} skill(s), " +
+                        "${res.promptTemplateCount} template(s), ${res.customModelCount} custom model(s)$diagSuffix.",
+                    InteractiveTheme::success,
+                )
+            }
             "compact" -> {
                 editor.setEmbeddedStatus(InteractiveTheme.accent("Compacting context..."))
                 tui.renderNow()
@@ -569,9 +755,26 @@ public class InteractiveMode(
                 }
             }
             else -> {
-                // Allow unknown `/template` prompts to fall through to AgentSession prompt template expansion
+                // Allow `/template`, `/skill:<name>`, and `/mcp:<server>:<prompt>` to fall through to AgentSession expansion
                 if (session.resources.promptTemplates.any { it.name == cmd }) {
                     return false
+                }
+                if (cmd.startsWith("skill:")) {
+                    val skillName = cmd.removePrefix("skill:")
+                    if (session.resources.skills.any { it.name.equals(skillName, ignoreCase = true) }) {
+                        return false
+                    }
+                }
+                if (cmd.startsWith("mcp:")) {
+                    val mcpTarget = cmd.removePrefix("mcp:")
+                    val colon = mcpTarget.indexOf(':')
+                    if (colon > 0 && colon < mcpTarget.lastIndex) {
+                        val srv = mcpTarget.substring(0, colon)
+                        val pr = mcpTarget.substring(colon + 1)
+                        if (session.mcpManager?.getAvailablePrompts()?.any { it.first == srv && it.second.name == pr } == true) {
+                            return false
+                        }
+                    }
                 }
                 addNotice("Unknown command: /$cmd (type /help for available commands)", InteractiveTheme::warning)
             }
@@ -715,17 +918,395 @@ public class InteractiveMode(
         showModal("MCP Servers (Enter to reconnect, Esc to close)", list)
     }
 
+    private fun applyThemeAndPersist(name: String): Boolean {
+        if (!InteractiveTheme.applyThemeByName(name, session.agentDir, session.fs)) return false
+        session.settingsManager.setTheme(InteractiveTheme.current.name)
+        runCatching { session.settingsManager.saveGlobal() }
+        editor.theme = InteractiveTheme.editorTheme(session.thinkingLevel, isBashMode = lastEditorBashMode)
+        tui.requestRender(force = true)
+        return true
+    }
+
+    private fun openThemeSelector() {
+        val names = ThemeLoader.listAvailableNames(session.agentDir, session.fs)
+        val curName = InteractiveTheme.current.name
+        val list = SelectList(
+            items = names.map { n ->
+                val mark = if (n.equals(curName, ignoreCase = true)) " (current)" else ""
+                SelectItem(value = n, label = "$n$mark")
+            },
+            maxVisible = 8,
+            keybindings = keybindings,
+            onSelect = { item ->
+                closeOverlay()
+                applyThemeAndPersist(item.value)
+                addNotice("Theme switched to '${InteractiveTheme.current.name}'.")
+                tui.renderNow()
+            },
+            onCancel = {
+                closeOverlay()
+                tui.renderNow()
+            },
+        )
+        showModal("Select Theme", list)
+    }
+
+    private fun openSettingsModal() {
+        val themes = ThemeLoader.listAvailableNames(session.agentDir, session.fs)
+        val items = listOf(
+            SettingsItem(
+                id = "theme",
+                label = "Theme",
+                currentValue = InteractiveTheme.current.name,
+                values = themes,
+                description = "Active color theme (dark, light, minimal, or custom JSON)",
+            ),
+            SettingsItem(
+                id = "autoCompaction",
+                label = "Auto compaction",
+                currentValue = if (session.autoCompactionEnabled) "on" else "off",
+                values = listOf("on", "off"),
+                description = "Automatically compact context when approaching the model limit",
+            ),
+            SettingsItem(
+                id = "autoRetry",
+                label = "Auto retry",
+                currentValue = if (session.autoRetryEnabled) "on" else "off",
+                values = listOf("on", "off"),
+                description = "Retry transient 429/5xx provider errors with exponential backoff",
+            ),
+            SettingsItem(
+                id = "steeringMode",
+                label = "Steering queue mode",
+                currentValue = if (session.steeringMode == QueueMode.ALL) "all" else "one-at-a-time",
+                values = listOf("one-at-a-time", "all"),
+                description = "How mid-run steering messages are delivered",
+            ),
+            SettingsItem(
+                id = "followUpMode",
+                label = "Follow-up queue mode",
+                currentValue = if (session.followUpMode == QueueMode.ALL) "all" else "one-at-a-time",
+                values = listOf("one-at-a-time", "all"),
+                description = "How Alt+Enter follow-up messages are drained",
+            ),
+            SettingsItem(
+                id = "showThinking",
+                label = "Show thinking blocks",
+                currentValue = if (showThinking) "on" else "off",
+                values = listOf("on", "off"),
+                description = "Display reasoning/thinking blocks inline (Ctrl+T)",
+            ),
+            SettingsItem(
+                id = "expandTools",
+                label = "Expand tool outputs",
+                currentValue = if (expandTools) "on" else "off",
+                values = listOf("on", "off"),
+                description = "Show full tool outputs instead of collapsed previews (Ctrl+O)",
+            ),
+        )
+        val settingsList = SettingsList(
+            items = items,
+            maxVisible = 10,
+            keybindings = keybindings,
+            onChange = { id, newValue ->
+                when (id) {
+                    "theme" -> applyThemeAndPersist(newValue)
+                    "autoCompaction" -> {
+                        session.setAutoCompactionEnabled(newValue == "on")
+                        runCatching { session.settingsManager.saveGlobal() }
+                    }
+                    "autoRetry" -> {
+                        session.setAutoRetryEnabled(newValue == "on")
+                        runCatching { session.settingsManager.saveGlobal() }
+                    }
+                    "steeringMode" -> {
+                        session.setSteeringMode(if (newValue == "all") QueueMode.ALL else QueueMode.ONE_AT_A_TIME)
+                        runCatching { session.settingsManager.saveGlobal() }
+                    }
+                    "followUpMode" -> {
+                        session.setFollowUpMode(if (newValue == "all") QueueMode.ALL else QueueMode.ONE_AT_A_TIME)
+                        runCatching { session.settingsManager.saveGlobal() }
+                    }
+                    "showThinking" -> {
+                        showThinking = newValue == "on"
+                        assistantComponents.forEach { it.setShowThinking(showThinking) }
+                    }
+                    "expandTools" -> {
+                        expandTools = newValue == "on"
+                        toolComponents.values.forEach { it.setExpanded(expandTools) }
+                    }
+                }
+                tui.renderNow()
+            },
+            onCancel = {
+                closeOverlay()
+                tui.renderNow()
+            },
+        )
+        showModalComponent("Settings", settingsList)
+    }
+
+    private fun openTreeSelector() {
+        val tree = session.sessionManager.getTree()
+        if (tree.isEmpty()) {
+            addNotice("Session tree is empty.")
+            return
+        }
+        val currentLeaf = session.sessionManager.getLeafId()
+        val flatItems = mutableListOf<SelectItem>()
+
+        fun walk(nodes: List<SessionTreeNode>, prefix: String) {
+            nodes.forEachIndexed { idx, node ->
+                val isLast = idx == nodes.lastIndex
+                val branch = if (prefix.isEmpty()) "" else if (isLast) "└─ " else "├─ "
+                val e = node.entry
+                val marker = if (e.id == currentLeaf) " (current)" else ""
+                val lblTag = node.label?.let { " [$it]" }.orEmpty()
+                val summary = when (e) {
+                    is SessionMessageEntry -> {
+                        val role = e.message.role
+                        val preview = when (role) {
+                            "user" -> e.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
+                            "assistant" -> e.message.asAssistantOrNull()?.textContent().orEmpty()
+                            else -> role
+                        }.replace('\n', ' ').take(48)
+                        "$role: $preview"
+                    }
+                    else -> e::class.simpleName?.removeSuffix("Entry") ?: e.id
+                }
+                flatItems += SelectItem(
+                    value = e.id,
+                    label = "$prefix$branch${e.id} $summary$lblTag$marker",
+                    description = e.timestamp,
+                )
+                val nextPrefix = if (prefix.isEmpty()) "  " else prefix + if (isLast) "   " else "│  "
+                if (node.children.isNotEmpty()) {
+                    walk(node.children, nextPrefix)
+                }
+            }
+        }
+        walk(tree, "")
+
+        val list = SelectList(
+            items = flatItems,
+            maxVisible = 12,
+            keybindings = keybindings,
+            onSelect = { item ->
+                closeOverlay()
+                runCatching { session.branchToEntry(item.value) }
+                    .onSuccess {
+                        rebuildTranscriptFromSession()
+                        addNotice("Switched session branch to entry ${item.value}.")
+                    }
+                    .onFailure { e -> addNotice("Branch switch failed: ${e.message}", InteractiveTheme::error) }
+                tui.renderNow()
+            },
+            onCancel = {
+                closeOverlay()
+                tui.renderNow()
+            },
+        )
+        showModal("Session Tree (Enter to switch branch)", list)
+    }
+
+    private fun openForkSelector() {
+        val userEntries = session.sessionManager.getBranch()
+            .filterIsInstance<SessionMessageEntry>()
+            .filter { it.message.role == "user" }
+        if (userEntries.isEmpty()) {
+            addNotice("No user messages in current branch to fork from.", InteractiveTheme::warning)
+            return
+        }
+        val list = SelectList(
+            items = userEntries.reversed().map { e ->
+                val text = e.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
+                    .replace('\n', ' ')
+                    .take(64)
+                SelectItem(value = e.id, label = "${e.id}: $text", description = e.timestamp)
+            },
+            maxVisible = 10,
+            keybindings = keybindings,
+            onSelect = { item ->
+                closeOverlay()
+                runCatching { session.fork(item.value) }
+                    .onSuccess { forkedText ->
+                        rebuildTranscriptFromSession()
+                        if (!forkedText.isNullOrBlank()) editor.setText(forkedText)
+                        addNotice("Forked session from ${item.value} -> new session ${session.sessionId}.")
+                    }
+                    .onFailure { e -> addNotice("Fork failed: ${e.message}", InteractiveTheme::error) }
+                tui.renderNow()
+            },
+            onCancel = {
+                closeOverlay()
+                tui.renderNow()
+            },
+        )
+        showModal("Fork From User Message", list)
+    }
+
+    private fun openResumeSelector(query: String?) {
+        if (!query.isNullOrBlank()) {
+            val pathCand = session.fs.resolve(session.cwd, query)
+            if (session.fs.exists(pathCand) && session.fs.isFile(pathCand)) {
+                runCatching { session.switchSession(pathCand) }
+                    .onSuccess {
+                        rebuildTranscriptFromSession()
+                        addNotice("Resumed session ${session.sessionId} ($pathCand).")
+                    }
+                    .onFailure { e -> addNotice("Resume failed: ${e.message}", InteractiveTheme::error) }
+                return
+            }
+        }
+        val dir = session.sessionManager.getSessionDir().ifBlank {
+            SessionManager.defaultSessionDir(session.cwd, session.fs)
+        }
+        val all = SessionManager.list(dir, session.fs)
+        val filtered = if (query.isNullOrBlank()) {
+            all
+        } else {
+            val needle = query.lowercase()
+            all.filter { info ->
+                info.id.lowercase().contains(needle) ||
+                    info.name?.lowercase()?.contains(needle) == true ||
+                    info.firstMessage.lowercase().contains(needle)
+            }
+        }
+        if (filtered.isEmpty()) {
+            addNotice("No matching sessions found in $dir.", InteractiveTheme::warning)
+            return
+        }
+        val list = SelectList(
+            items = filtered.map { info ->
+                val title = info.name?.takeIf { it.isNotBlank() } ?: info.firstMessage.replace('\n', ' ').take(48).ifBlank { "(empty)" }
+                val active = if (info.id == session.sessionId) " (current)" else ""
+                SelectItem(
+                    value = info.path,
+                    label = "${info.id.take(8)} — $title$active",
+                    description = "${info.messageCount} msgs",
+                )
+            },
+            maxVisible = 10,
+            keybindings = keybindings,
+            onSelect = { item ->
+                closeOverlay()
+                runCatching { session.switchSession(item.value) }
+                    .onSuccess {
+                        rebuildTranscriptFromSession()
+                        addNotice("Resumed session ${session.sessionId}.")
+                    }
+                    .onFailure { e -> addNotice("Resume failed: ${e.message}", InteractiveTheme::error) }
+                tui.renderNow()
+            },
+            onCancel = {
+                closeOverlay()
+                tui.renderNow()
+            },
+        )
+        showModal("Resume Session", list)
+    }
+
+    private fun handleLoginSlashCommand(arg: String) {
+        val am = session.authManager
+        if (am == null) {
+            addNotice("AuthManager is not configured in this session.", InteractiveTheme::warning)
+            return
+        }
+        val providers = listOf("openai", "openai-codex", "anthropic", "google", "google-vertex", "deepseek", "groq", "openrouter", "xai")
+        if (arg.isNotBlank()) {
+            val resolved = am.resolveProviderId(arg) ?: arg
+            val configured = am.isProviderConfiguredSync(resolved)
+            val statusMsg = if (configured) {
+                "Provider '$resolved' already has valid credentials configured. To re-authenticate run `pi auth login $resolved`."
+            } else {
+                "Provider '$resolved' is not logged in yet. Run `pi auth login $resolved` in your terminal (or set its API key env var)."
+            }
+            addNotice(statusMsg, if (configured) InteractiveTheme::success else InteractiveTheme::warning)
+            return
+        }
+        val list = SelectList(
+            items = providers.map { p ->
+                val ready = am.isProviderConfiguredSync(p)
+                SelectItem(
+                    value = p,
+                    label = "$p ${if (ready) "[configured]" else "[not logged in]"}",
+                    description = if (ready) "Credentials present" else "Run `pi auth login $p`",
+                )
+            },
+            maxVisible = 10,
+            keybindings = keybindings,
+            onSelect = { item ->
+                closeOverlay()
+                handleLoginSlashCommand(item.value)
+                tui.renderNow()
+            },
+            onCancel = {
+                closeOverlay()
+                tui.renderNow()
+            },
+        )
+        showModal("Provider Auth Status / Login", list)
+    }
+
+    private fun handleLogoutSlashCommand(arg: String) {
+        val am = session.authManager
+        if (am == null) {
+            addNotice("AuthManager is not configured in this session.", InteractiveTheme::warning)
+            return
+        }
+        if (arg.isNotBlank()) {
+            val resolved = am.resolveProviderId(arg) ?: arg
+            scope.launch {
+                val removed = runCatching { am.logout(resolved) }.getOrDefault(false)
+                tui.withRenderLock {
+                    if (removed) {
+                        addNotice("Logged out of provider '$resolved'.", InteractiveTheme::success)
+                    } else {
+                        addNotice("No stored credentials found for provider '$resolved'.", InteractiveTheme::warning)
+                    }
+                    tui.renderNow()
+                }
+            }
+            return
+        }
+        val providers = listOf("openai", "openai-codex", "anthropic", "google", "google-vertex", "deepseek", "groq", "openrouter", "xai")
+            .filter { am.isProviderConfiguredSync(it) }
+        if (providers.isEmpty()) {
+            addNotice("No stored provider credentials to log out from.", InteractiveTheme::dim)
+            return
+        }
+        val list = SelectList(
+            items = providers.map { p -> SelectItem(value = p, label = p, description = "Remove stored credentials") },
+            maxVisible = 8,
+            keybindings = keybindings,
+            onSelect = { item ->
+                closeOverlay()
+                handleLogoutSlashCommand(item.value)
+                tui.renderNow()
+            },
+            onCancel = {
+                closeOverlay()
+                tui.renderNow()
+            },
+        )
+        showModal("Logout Provider", list)
+    }
+
     private fun showModal(title: String, selectList: SelectList) {
+        showModalComponent(title, selectList)
+    }
+
+    private fun showModalComponent(title: String, content: Component) {
         closeOverlay()
         val box = Box(paddingX = 1, paddingY = 0, bordered = true, borderColorFn = InteractiveTheme::accent).apply {
             addChild(Text(InteractiveTheme.accentBold(title)))
-            addChild(selectList)
+            addChild(content)
         }
-        // Wrap so input delegates directly to selectList
-        val modal = object : dev.pi.tui.core.Component {
+        // Wrap so input delegates directly to modal content
+        val modal = object : Component {
             override val capturesViewportInput: Boolean = true
             override fun render(width: Int): List<String> = box.render(width)
-            override fun handleInput(data: String) = selectList.handleInput(data)
+            override fun handleInput(data: String) = content.handleInput(data)
         }
         activeOverlay = tui.showOverlay(modal, OverlayOptions(widthPercent = 80, anchor = OverlayAnchor.CENTER))
         tui.renderNow()
@@ -747,7 +1328,7 @@ public class InteractiveMode(
                         activeAssistant = comp
                         assistantComponents += comp
                         chatContainer.addChild(comp)
-                        tui.renderNow()
+                        renderEventLocked()
                     }
                     is AgentEvent.MessageUpdate -> {
                         val asst = ev.message.asAssistantOrNull() ?: return@withRenderLock
@@ -764,7 +1345,7 @@ public class InteractiveMode(
                         if (asst != null) {
                             activeAssistant?.update(asst)
                             activeAssistant = null
-                            tui.renderNow()
+                            renderEventLocked()
                         }
                     }
                     is AgentEvent.ToolExecutionStart -> {
@@ -772,7 +1353,7 @@ public class InteractiveMode(
                         toolComponents[ev.toolCallId] = comp
                         chatContainer.addChild(comp)
                         editor.setEmbeddedStatus(InteractiveTheme.warning("Running tool: ${ev.toolName}..."))
-                        tui.renderNow()
+                        renderEventLocked()
                     }
                     is AgentEvent.ToolExecutionUpdate -> {
                         toolComponents[ev.toolCallId]?.updatePartial(ev.partialResult)
@@ -781,36 +1362,37 @@ public class InteractiveMode(
                     is AgentEvent.ToolExecutionEnd -> {
                         toolComponents[ev.toolCallId]?.complete(ev.result, ev.isError)
                         editor.setEmbeddedStatus(InteractiveTheme.accent("Working... (Esc to abort)"))
-                        tui.renderNow()
+                        renderEventLocked()
                     }
                     else -> Unit
                 }
                 is AgentSessionEvent.CompactionStart -> {
                     editor.setEmbeddedStatus(InteractiveTheme.accent("Compacting context (${event.reason})..."))
-                    tui.renderNow()
+                    renderEventLocked()
                 }
                 is AgentSessionEvent.CompactionEnd -> {
                     editor.setEmbeddedStatus(null)
                     if (event.result != null) {
+                        rebuildTranscriptFromSession()
                         addNotice("Context compacted (${event.reason}).")
                     }
-                    tui.renderNow()
+                    renderEventLocked()
                 }
                 is AgentSessionEvent.AutoRetryStart -> {
                     editor.setEmbeddedStatus(
                         InteractiveTheme.warning("Retrying (${event.attempt}/${event.maxAttempts}) in ${event.delayMs / 1000}s..."),
                     )
-                    tui.renderNow()
+                    renderEventLocked()
                 }
                 is AgentSessionEvent.AutoRetryEnd -> {
                     if (!event.success) {
                         addNotice("Retry exhausted: ${event.finalError}", InteractiveTheme::error)
                     }
-                    tui.renderNow()
+                    renderEventLocked()
                 }
                 AgentSessionEvent.AgentSettled -> {
                     editor.setEmbeddedStatus(null)
-                    tui.renderNow()
+                    renderEventLocked()
                 }
             }
         }
@@ -839,6 +1421,20 @@ public class InteractiveMode(
                     .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it) }
             },
+            SlashCommand("tree", "Browse and switch branches in the session tree"),
+            SlashCommand("fork", "Fork session from an earlier user message"),
+            SlashCommand("resume", "Resume a recent session"),
+            SlashCommand("settings", "Configure theme, compaction, retry, and queue modes"),
+            SlashCommand("theme", "Switch active color theme") { prefix ->
+                ThemeLoader.listAvailableNames(session.agentDir, session.fs)
+                    .filter { prefix.isBlank() || it.lowercase().startsWith(prefix.lowercase()) }
+                    .map { AutocompleteItem(it, it) }
+            },
+            SlashCommand("export", "Export current session to a standalone HTML file"),
+            SlashCommand("copy", "Copy last assistant response to clipboard"),
+            SlashCommand("login", "Check or manage provider authentication"),
+            SlashCommand("logout", "Remove stored credentials for a provider"),
+            SlashCommand("reload", "Reload settings, skills, templates, context, and models.json"),
             SlashCommand("tools", "List active built-in and MCP tools"),
             SlashCommand("stats", "Show token usage and cost"),
             SlashCommand("session", "Show session ID and file path"),
@@ -852,7 +1448,11 @@ public class InteractiveMode(
         return CombinedAutocompleteProvider(
             commandsProvider = {
                 val templates = session.resources.promptTemplates.map { SlashCommand(it.name, it.description) }
-                commands + templates
+                val skills = session.resources.skills.map { SlashCommand("skill:${it.name}", it.description) }
+                val mcpPrompts = session.mcpManager?.getAvailablePrompts().orEmpty().map { (srv, p) ->
+                    SlashCommand("mcp:$srv:${p.name}", p.description ?: "MCP prompt ($srv)")
+                }
+                commands + templates + skills + mcpPrompts
             },
             fileCandidatesProvider = { _ ->
                 runCatching {

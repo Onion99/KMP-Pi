@@ -43,10 +43,23 @@ public open class Container : Component {
     }
 
     override fun render(width: Int): List<String> {
-        if (_children.isEmpty()) return emptyList()
-        val lines = mutableListOf<String>()
-        for (child in _children) {
-            lines.addAll(child.render(width))
+        val count = _children.size
+        if (count == 0) return emptyList()
+        if (count == 1) return _children[0].render(width)
+        val chunks = ArrayList<List<String>>(count)
+        var total = 0
+        for (i in 0 until count) {
+            val rendered = _children[i].render(width)
+            if (rendered.isNotEmpty()) {
+                chunks.add(rendered)
+                total += rendered.size
+            }
+        }
+        if (total == 0) return emptyList()
+        if (chunks.size == 1) return chunks[0]
+        val lines = ArrayList<String>(total)
+        for (i in chunks.indices) {
+            lines.addAll(chunks[i])
         }
         return lines
     }

@@ -64,7 +64,7 @@ public class ProjectTrustStore(
     public fun isTrusted(cwd: String): Boolean = getStatus(cwd) == TrustStatus.TRUSTED
 
     public fun trust(cwd: String) {
-        val norm = fs.normalize(cwd)
+        val norm = fs.realPath(cwd)
         val key = canonicalKey(norm)
         val current = readFile()
         val nextTrusted = current.trusted.filterNot { canonicalKey(it) == key } + norm
@@ -73,7 +73,7 @@ public class ProjectTrustStore(
     }
 
     public fun untrust(cwd: String) {
-        val norm = fs.normalize(cwd)
+        val norm = fs.realPath(cwd)
         val key = canonicalKey(norm)
         val current = readFile()
         val nextTrusted = current.trusted.filterNot { canonicalKey(it) == key }
@@ -103,7 +103,7 @@ public class ProjectTrustStore(
     }
 
     private fun canonicalKey(rawPath: String): String {
-        val norm = fs.normalize(rawPath).replace('\\', '/')
+        val norm = fs.realPath(rawPath).replace('\\', '/')
         val trimmed = when {
             norm == "/" -> "/"
             norm.length == 3 && norm[1] == ':' && norm[2] == '/' -> norm

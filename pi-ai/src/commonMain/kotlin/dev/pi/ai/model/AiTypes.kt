@@ -389,6 +389,15 @@ public data class ProviderResponse(
     val headers: Map<String, String>,
 )
 
+/**
+ * Optional client identity metadata propagated to provider adapters (e.g. `User-Agent`, app attribution headers).
+ */
+public data class ClientIdentity(
+    val name: String,
+    val version: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+)
+
 public open class StreamOptions(
     public val apiKey: String? = null,
     public val providerEnv: Map<String, String>? = null,
@@ -403,6 +412,7 @@ public open class StreamOptions(
     public val onPayload: (suspend (JsonObject, Model) -> JsonObject?)? = null,
     public val onResponse: (suspend (ProviderResponse, Model) -> Unit)? = null,
     public val samplingParams: Map<String, JsonElement>? = null,
+    public val identity: ClientIdentity? = null,
 )
 
 public class SimpleStreamOptions(
@@ -419,6 +429,7 @@ public class SimpleStreamOptions(
     onPayload: (suspend (JsonObject, Model) -> JsonObject?)? = null,
     onResponse: (suspend (ProviderResponse, Model) -> Unit)? = null,
     samplingParams: Map<String, JsonElement>? = null,
+    identity: ClientIdentity? = null,
     public val toolChoice: ToolChoice? = null,
     public val reasoning: ThinkingLevel? = null,
     public val thinkingBudgets: ThinkingBudgets? = null,
@@ -436,4 +447,5 @@ public class SimpleStreamOptions(
     onPayload = onPayload,
     onResponse = onResponse,
     samplingParams = samplingParams,
+    identity = identity,
 )

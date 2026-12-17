@@ -1,5 +1,6 @@
 package dev.pi.coding.sdk
 
+import dev.pi.agent.AfterToolCallResult
 import dev.pi.agent.Agent
 import dev.pi.agent.AgentInitialState
 import dev.pi.agent.AgentOptions
@@ -22,12 +23,14 @@ import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
 import dev.pi.coding.resources.BuildSystemPromptOptions
+import dev.pi.coding.resources.ModelsConfigLoader
 import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.coding.resources.ResourceLoader
 import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.resources.buildInitialSystemMessage
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.session.SessionManager
+import dev.pi.coding.tools.OutputGuard
 import dev.pi.coding.tools.createAllBuiltInTools
 import dev.pi.mcp.config.McpServerConfig
 import dev.pi.mcp.oauth.McpAuthProvider
@@ -36,6 +39,7 @@ import dev.pi.mcp.transport.McpTransport
 public data class CreateAgentSessionOptions(
     val cwd: String = currentWorkingDir(),
     val agentDir: String? = null,
+    val modelsConfigPath: String? = null,
     val model: Model? = null,
     val modelSpec: String? = null,
     val provider: String? = null,
@@ -72,8 +76,23 @@ public data class CreateAgentSessionOptions(
 public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSessionOptions()): AgentSession {
     val fs = options.fs
     val cwd = fs.normalize(options.cwd)
-    val settingsManager = options.settingsManager ?: SettingsManager.load(cwd = cwd, agentDir = options.agentDir, fs = fs)
+    val projectTrusted = options.trustProjectConfig
+        ?: ProjectTrustStore(agentDir = options.agentDir, fs = fs).isTrusted(cwd)
+    val settingsManager = options.settingsManager ?: SettingsManager.load(
+        cwd = cwd,
+        agentDir = options.agentDir,
+        fs = fs,
+        includeProjectSettings = projectTrusted,
+    )
     val modelRegistry = options.modelRegistry ?: ModelRegistry()
+    val loadedModels = ModelsConfigLoader.load(
+        cwd = cwd,
+        agentDir = options.agentDir,
+        explicitPath = options.modelsConfigPath,
+        includeProjectConfig = projectTrusted,
+        fs = fs,
+    )
+    ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
     val authManager = options.authManager ?: AuthManager(credentialStore = defaultCredentialStore(options.agentDir))
     if (!modelRegistry.hasAuthAvailabilityChecker()) {
         modelRegistry.setAuthAvailabilityChecker(authManager::isProviderConfiguredSync)
@@ -148,8 +167,6 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     val builtInTools = selectedToolNames.mapNotNull { allBuiltIns[it] }
     val allTools = builtInTools + options.customTools
 
-    val projectTrusted = options.trustProjectConfig
-        ?: ProjectTrustStore(agentDir = options.agentDir, fs = fs).isTrusted(cwd)
     val projectTrustBlockedMcp = options.enableMcp &&
         options.mcpManager == null &&
         !projectTrusted &&
@@ -226,6 +243,14 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             steeringMode = settingsManager.getSteeringMode(),
             followUpMode = settingsManager.getFollowUpMode(),
             sessionId = sessionManager.getSessionId(),
+            afterToolCall = { ctx ->
+                val guarded = OutputGuard.guardResult(ctx.toolCall.name, ctx.result, fs)
+                if (guarded !== ctx.result) {
+                    AfterToolCallResult(content = guarded.content, details = guarded.details, isError = guarded.isError)
+                } else {
+                    null
+                }
+            },
         ),
     )
 
@@ -244,6 +269,14 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         baseTools = allTools,
         defaultSystemMessage = leadingSystem,
         projectTrustBlockedMcp = projectTrustBlockedMcp,
+        agentDir = options.agentDir,
+        modelsConfigPath = options.modelsConfigPath,
+        projectTrusted = projectTrusted,
+        includeContextFiles = options.includeContextFiles,
+        includeSkills = options.includeSkills,
+        includePromptTemplates = options.includePromptTemplates,
+        customSystemPrompt = options.systemPrompt,
+        appendSystemPrompt = options.appendSystemPrompt,
         onDispose = { ownedApiRegistry?.close() },
     )
 }

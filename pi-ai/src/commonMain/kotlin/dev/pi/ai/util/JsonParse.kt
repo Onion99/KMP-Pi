@@ -1,8 +1,11 @@
 package dev.pi.ai.util
 
 import dev.pi.ai.model.PiAiJson
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.TimeSource
 
 private val validJsonEscapes = setOf('"', '\\', '/', 'b', 'f', 'n', 'r', 't')
@@ -124,69 +127,461 @@ public fun parseToolCallArguments(json: String?): ParsedToolCallArguments {
  */
 public fun parseStreamingJson(partialJson: String?): JsonObject {
     if (partialJson.isNullOrBlank()) return JsonObject(emptyMap())
-    val trimmed = partialJson.trimEnd()
-    if (trimmed.isEmpty()) return JsonObject(emptyMap())
+    val parser = StreamingJsonParser()
+    parser.append(partialJson)
+    return parser.snapshotObject(force = true)
+}
 
-    // Fast path: only attempt direct parse (avoiding exception/stacktrace churn on every partial token)
-    // when the buffer looks structurally closed.
-    if (trimmed.endsWith("}")) {
-        try {
-            val parsed = parseJsonWithRepair(trimmed)
-            if (parsed is JsonObject) return parsed
-        } catch (_: Exception) {
-            // Fall through to partial completion
+/**
+ * Incremental O(N) tolerant JSON parser for streamed tool-call arguments.
+ * Reads every incoming character once and shares completed immutable containers across snapshots,
+ * using copy-credit budgeting so total snapshotting work stays O(N) even for multi-hundred-KB payloads.
+ * Mirrors TS `@earendil-works/pi-ai` `StreamingJsonParser`.
+ */
+public class StreamingJsonParser {
+    private companion object {
+        const val PHASE_KEY: Int = 0
+        const val PHASE_COLON: Int = 1
+        const val PHASE_VALUE: Int = 2
+        const val PHASE_COMMA: Int = 3
+        const val CREDIT_PER_APPEND: Long = 64L
+        const val CREDIT_PER_CHAR: Long = 4L
+        const val MAX_PENDING_SCALAR_LEN: Int = 64
+    }
+
+    private class Frame(
+        val isArray: Boolean,
+        val obj: LinkedHashMap<String, JsonElement>?,
+        val arr: ArrayList<JsonElement>?,
+        val targetKey: String?,
+        val validSlot: Boolean,
+    ) {
+        var key: String? = null
+        var phase: Int = if (isArray) PHASE_VALUE else PHASE_KEY
+        var size: Int = 0
+    }
+
+    private class OpenString(
+        val isKey: Boolean,
+        val validSlot: Boolean,
+        val targetKey: String?,
+    ) {
+        val text: StringBuilder = StringBuilder()
+        var inEscape: Boolean = false
+        var unicodeDigitsNeeded: Int = 0
+        var unicodeAccum: Int = 0
+        val unicodeRaw: StringBuilder = StringBuilder(6)
+    }
+
+    private var root: JsonElement? = null
+    private var done: Boolean = false
+    private val stack = ArrayList<Frame>(8)
+    private var openString: OpenString? = null
+    private val scalar = StringBuilder()
+    private var scalarValidSlot: Boolean = false
+    private var scalarTargetKey: String? = null
+    private var pathCost: Long = 0L
+    private var credit: Long = 0L
+    private var dirty: Boolean = false
+    private var cachedSnapshot: JsonElement? = null
+    private var cachedObjectSnapshot: JsonObject = JsonObject(emptyMap())
+
+    public fun append(text: String) {
+        if (text.isEmpty() || done) return
+        credit += CREDIT_PER_APPEND + CREDIT_PER_CHAR * text.length
+        var index = 0
+        val len = text.length
+        while (index < len && !done) {
+            val open = openString
+            if (open != null) {
+                index = readString(open, text, index)
+            } else if (scalar.isNotEmpty()) {
+                index = readScalar(text, index)
+            } else {
+                structural(text[index++])
+            }
         }
     }
 
-    val repaired = repairJson(trimmed)
-    val completed = completePartialJson(repaired)
-    return try {
-        (PiAiJson.parseToJsonElement(completed) as? JsonObject) ?: JsonObject(emptyMap())
-    } catch (_: Exception) {
-        JsonObject(emptyMap())
+    public fun snapshot(force: Boolean = false): JsonElement? {
+        if (!dirty && !force) return cachedSnapshot
+        if (!dirty && cachedSnapshot != null) return cachedSnapshot
+        val openStrCost = openString?.takeIf { !it.isKey && it.validSlot }?.text?.length?.toLong() ?: 0L
+        val pendingScalar = pendingScalarElement()
+        val cost = pathCost + openStrCost + (if (pendingScalar != null) 1L else 0L)
+        if (!force && cachedSnapshot != null && cost > credit) {
+            return cachedSnapshot
+        }
+        credit = (credit - cost).coerceAtLeast(0L)
+        dirty = false
+        val snap = buildSnapshot(pendingScalar)
+        cachedSnapshot = snap
+        if (snap is JsonObject) cachedObjectSnapshot = snap
+        return snap
+    }
+
+    public fun snapshotObject(force: Boolean = false): JsonObject {
+        val snap = snapshot(force)
+        return (snap as? JsonObject) ?: cachedObjectSnapshot
+    }
+
+    private fun readString(open: OpenString, text: String, start: Int): Int {
+        var runStart = start
+        val len = text.length
+        var i = start
+        while (i < len) {
+            val c = text[i]
+            if (open.inEscape) {
+                if (continueEscape(open, c)) {
+                    runStart = i + 1
+                    i++
+                    continue
+                }
+                // Not part of the escape: process `c` normally below
+                runStart = i
+            }
+            if (c == '"') {
+                if (i > runStart) appendStringSlice(open, text, runStart, i)
+                endString(open)
+                return i + 1
+            }
+            if (c == '\\') {
+                if (i > runStart) appendStringSlice(open, text, runStart, i)
+                open.inEscape = true
+                open.unicodeDigitsNeeded = 0
+                open.unicodeAccum = 0
+                open.unicodeRaw.clear()
+                runStart = i + 1
+            }
+            i++
+        }
+        if (len > runStart) appendStringSlice(open, text, runStart, len)
+        return len
+    }
+
+    private fun continueEscape(open: OpenString, c: Char): Boolean {
+        if (open.unicodeDigitsNeeded > 0) {
+            val digit = hexValue(c)
+            if (digit >= 0) {
+                open.unicodeAccum = (open.unicodeAccum shl 4) or digit
+                open.unicodeRaw.append(c)
+                open.unicodeDigitsNeeded--
+                if (open.unicodeDigitsNeeded == 0) {
+                    open.inEscape = false
+                    open.text.append(open.unicodeAccum.toChar())
+                    if (!open.isKey && open.validSlot) dirty = true
+                }
+                return true
+            }
+            // Invalid \u escape: emit literal `\` + `u` + collected digits and reprocess `c`
+            open.inEscape = false
+            open.unicodeDigitsNeeded = 0
+            open.text.append('\\').append('u').append(open.unicodeRaw)
+            open.unicodeRaw.clear()
+            if (!open.isKey && open.validSlot) dirty = true
+            return false
+        }
+        when (c) {
+            '"' -> { open.inEscape = false; open.text.append('"') }
+            '\\' -> { open.inEscape = false; open.text.append('\\') }
+            '/' -> { open.inEscape = false; open.text.append('/') }
+            'b' -> { open.inEscape = false; open.text.append('\b') }
+            'f' -> { open.inEscape = false; open.text.append('\u000C') }
+            'n' -> { open.inEscape = false; open.text.append('\n') }
+            'r' -> { open.inEscape = false; open.text.append('\r') }
+            't' -> { open.inEscape = false; open.text.append('\t') }
+            'u' -> {
+                open.unicodeDigitsNeeded = 4
+                open.unicodeAccum = 0
+                open.unicodeRaw.clear()
+                return true
+            }
+            else -> {
+                // Invalid escape (e.g. `\d`, `\path`): keep literal backslash and reprocess `c`
+                open.inEscape = false
+                open.text.append('\\')
+                if (!open.isKey && open.validSlot) dirty = true
+                return false
+            }
+        }
+        if (!open.isKey && open.validSlot) dirty = true
+        return true
+    }
+
+    private fun appendStringSlice(open: OpenString, src: String, start: Int, end: Int) {
+        open.text.append(src, start, end)
+        if (!open.isKey && open.validSlot) dirty = true
+    }
+
+    private fun endString(open: OpenString) {
+        if (open.inEscape) {
+            // Trailing incomplete escape right before closing quote
+            if (open.unicodeDigitsNeeded > 0) {
+                open.text.append('\\').append('u').append(open.unicodeRaw)
+            } else {
+                open.text.append('\\')
+            }
+        }
+        openString = null
+        val str = open.text.toString()
+        if (open.isKey) {
+            val frame = stack.lastOrNull()
+            if (frame != null && !frame.isArray) {
+                frame.key = str
+                frame.phase = PHASE_COLON
+            }
+        } else if (open.validSlot) {
+            commitValue(JsonPrimitive(str), open.targetKey)
+        }
+    }
+
+    private fun readScalar(text: String, start: Int): Int {
+        var end = start
+        val len = text.length
+        while (end < len && !isJsonDelimiter(text[end])) end++
+        if (end > start) {
+            if (scalar.length < MAX_PENDING_SCALAR_LEN + 2) {
+                val room = (MAX_PENDING_SCALAR_LEN + 2) - scalar.length
+                val take = minOf(end - start, room)
+                scalar.append(text, start, start + take)
+            }
+            if (scalarValidSlot) dirty = true
+        }
+        if (end < len) endScalar()
+        return end
+    }
+
+    private fun endScalar() {
+        val raw = scalar.toString()
+        val valid = scalarValidSlot
+        val tKey = scalarTargetKey
+        scalar.clear()
+        scalarValidSlot = false
+        scalarTargetKey = null
+        if (!valid) return
+        val elem = parseCompleteScalar(raw) ?: return
+        commitValue(elem, tKey)
+    }
+
+    private fun pendingScalarElement(): JsonElement? {
+        if (scalar.isEmpty() || !scalarValidSlot || scalar.length > MAX_PENDING_SCALAR_LEN) return null
+        val raw = scalar.toString()
+        parseCompleteScalar(raw)?.let { return it }
+        // Trim incomplete exponent suffix like `1e`, `1e+`, `1e-` or trailing `.`
+        val trimmed = when {
+            raw.endsWith('.') && raw.length > 1 -> raw.dropLast(1)
+            raw.length >= 2 && (raw.endsWith('e') || raw.endsWith('E')) -> raw.dropLast(1)
+            raw.length >= 3 && (raw.endsWith('+') || raw.endsWith('-')) &&
+                (raw[raw.length - 2] == 'e' || raw[raw.length - 2] == 'E') -> raw.dropLast(2)
+            else -> null
+        }
+        return trimmed?.let(::parseCompleteScalar)
+    }
+
+    private fun structural(c: Char) {
+        when (c) {
+            ' ', '\t', '\n', '\r' -> return
+            '"' -> startString()
+            '{' -> openContainer(isArray = false)
+            '[' -> openContainer(isArray = true)
+            '}', ']' -> closeContainer(isArray = c == ']')
+            ':' -> {
+                val frame = stack.lastOrNull()
+                if (frame != null && !frame.isArray && frame.phase == PHASE_COLON) {
+                    frame.phase = PHASE_VALUE
+                }
+            }
+            ',' -> {
+                val frame = stack.lastOrNull()
+                if (frame != null) {
+                    frame.phase = if (frame.isArray) PHASE_VALUE else PHASE_KEY
+                    frame.key = null
+                }
+            }
+            else -> {
+                val (valid, key) = resolveValueSlot()
+                scalar.clear()
+                scalar.append(c)
+                scalarValidSlot = valid
+                scalarTargetKey = key
+                if (valid) dirty = true
+            }
+        }
+    }
+
+    private fun startString() {
+        val frame = stack.lastOrNull()
+        if (frame != null && !frame.isArray && (frame.phase == PHASE_KEY || frame.phase == PHASE_COMMA)) {
+            openString = OpenString(isKey = true, validSlot = false, targetKey = null)
+            return
+        }
+        val (valid, key) = resolveValueSlot()
+        openString = OpenString(isKey = false, validSlot = valid, targetKey = key)
+        if (valid) dirty = true
+    }
+
+    private fun resolveValueSlot(): Pair<Boolean, String?> {
+        val frame = stack.lastOrNull() ?: return (root == null) to null
+        if (frame.isArray) return true to null
+        if ((frame.phase == PHASE_VALUE || frame.phase == PHASE_COLON) && frame.key != null) {
+            return true to frame.key
+        }
+        return false to null
+    }
+
+    private fun openContainer(isArray: Boolean) {
+        val (valid, key) = resolveValueSlot()
+        val frame = Frame(
+            isArray = isArray,
+            obj = if (isArray) null else LinkedHashMap(),
+            arr = if (isArray) ArrayList() else null,
+            targetKey = key,
+            validSlot = valid,
+        )
+        stack.add(frame)
+        pathCost += 1L
+        if (valid) dirty = true
+    }
+
+    private fun closeContainer(isArray: Boolean) {
+        val frame = stack.lastOrNull() ?: return
+        if (frame.isArray != isArray) return
+        stack.removeAt(stack.lastIndex)
+        pathCost -= (frame.size + 1).toLong()
+        if (!frame.validSlot) return
+        val frozen: JsonElement = if (frame.isArray) JsonArray(frame.arr!!) else JsonObject(frame.obj!!)
+        commitValue(frozen, frame.targetKey)
+    }
+
+    private fun commitValue(value: JsonElement, targetKey: String?) {
+        val parent = stack.lastOrNull()
+        if (parent == null) {
+            if (root == null) {
+                root = value
+                done = true
+                dirty = true
+            }
+            return
+        }
+        if (parent.isArray) {
+            parent.arr!!.add(value)
+            parent.size++
+            pathCost += 1L
+            parent.phase = PHASE_COMMA
+        } else if (targetKey != null) {
+            val prev = parent.obj!!.put(targetKey, value)
+            if (prev == null) {
+                parent.size++
+                pathCost += 1L
+            }
+            parent.key = null
+            parent.phase = PHASE_COMMA
+        }
+        dirty = true
+    }
+
+    private fun buildSnapshot(pendingScalar: JsonElement?): JsonElement? {
+        if (stack.isEmpty()) {
+            return root ?: pendingScalar
+        }
+        // Build innermost open container upwards, sharing all already-closed children
+        var childVal: JsonElement? = null
+        var childKey: String? = null
+        var hasChild = false
+
+        val open = openString
+        if (open != null && !open.isKey && open.validSlot) {
+            childVal = JsonPrimitive(open.text.toString())
+            childKey = open.targetKey
+            hasChild = true
+        } else if (pendingScalar != null && scalarValidSlot) {
+            childVal = pendingScalar
+            childKey = scalarTargetKey
+            hasChild = true
+        }
+
+        for (i in stack.lastIndex downTo 0) {
+            val frame = stack[i]
+            val snap: JsonElement = if (frame.isArray) {
+                val list = ArrayList<JsonElement>(frame.arr!!.size + if (hasChild) 1 else 0)
+                list.addAll(frame.arr)
+                if (hasChild) list.add(childVal!!)
+                JsonArray(list)
+            } else {
+                val map = LinkedHashMap<String, JsonElement>(frame.obj!!.size + if (hasChild) 2 else 0)
+                map.putAll(frame.obj)
+                if (hasChild && childKey != null) {
+                    map[childKey] = childVal!!
+                }
+                JsonObject(map)
+            }
+            if (frame.validSlot) {
+                childVal = snap
+                childKey = frame.targetKey
+                hasChild = true
+            } else {
+                hasChild = false
+                childVal = null
+                childKey = null
+            }
+        }
+        return if (hasChild) childVal else root
+    }
+
+    private fun hexValue(c: Char): Int = when (c) {
+        in '0'..'9' -> c - '0'
+        in 'a'..'f' -> c - 'a' + 10
+        in 'A'..'F' -> c - 'A' + 10
+        else -> -1
+    }
+
+    private fun isJsonDelimiter(c: Char): Boolean =
+        c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+            c == ',' || c == '}' || c == ']' || c == ':' || c == '"' || c == '{' || c == '['
+
+    private fun parseCompleteScalar(raw: String): JsonElement? = when (raw) {
+        "true" -> JsonPrimitive(true)
+        "false" -> JsonPrimitive(false)
+        "null" -> JsonNull
+        else -> {
+            if (raw.isEmpty()) null
+            else {
+                val first = raw[0]
+                if (first != '-' && first !in '0'..'9') null
+                else raw.toLongOrNull()?.let { JsonPrimitive(it) }
+                    ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { JsonPrimitive(it) }
+            }
+        }
     }
 }
 
 /**
- * Accumulates streamed tool-call JSON deltas in O(N) time while throttling partial JSON preview
- * parsing to avoid O(N^2) re-parsing across thousands of chunks.
+ * Accumulates streamed tool-call JSON deltas in strictly O(N) time and memory via [StreamingJsonParser]
+ * while preserving the raw JSON string for strict final validation.
  */
-internal class StreamingToolJsonAccumulator(
-    private val previewThrottleMs: Long = 120L,
-) {
-    private val buffer = StringBuilder()
-    private var lastPreviewArgs: JsonObject = JsonObject(emptyMap())
-    private var lastPreviewMark: TimeSource.Monotonic.ValueTimeMark? = null
-    private var hasParsedOnce: Boolean = false
+internal class StreamingToolJsonAccumulator {
+    private val rawBuffer = StringBuilder()
+    private val parser = StreamingJsonParser()
 
-    val isNotEmpty: Boolean get() = buffer.isNotEmpty()
+    val isNotEmpty: Boolean get() = rawBuffer.isNotEmpty()
 
     fun append(delta: String): JsonObject {
-        if (delta.isEmpty()) return lastPreviewArgs
-        buffer.append(delta)
-        val mark = lastPreviewMark
-        val shouldParse = !hasParsedOnce ||
-            mark == null ||
-            mark.elapsedNow().inWholeMilliseconds >= previewThrottleMs ||
-            (buffer.length <= 2048 && '}' in delta)
-        if (shouldParse) {
-            hasParsedOnce = true
-            lastPreviewMark = TimeSource.Monotonic.markNow()
-            lastPreviewArgs = parseStreamingJson(buffer.toString())
-        }
-        return lastPreviewArgs
+        if (delta.isEmpty()) return parser.snapshotObject()
+        rawBuffer.append(delta)
+        parser.append(delta)
+        return parser.snapshotObject()
     }
 
-    fun rawText(): String = buffer.toString()
+    fun rawText(): String = rawBuffer.toString()
 
     fun finalize(overrideRaw: String? = null): ParsedToolCallArguments {
-        val raw = if (!overrideRaw.isNullOrEmpty()) overrideRaw else buffer.toString()
+        val raw = if (!overrideRaw.isNullOrEmpty()) overrideRaw else rawBuffer.toString()
         return parseToolCallArguments(raw)
     }
 }
 
 /**
- * Accumulates streamed text/thinking deltas in O(N) via a [StringBuilder] while throttling
+ * Accumulates streamed text/thinking deltas in O(N) via a [StringBuilder] while bounding
  * immutable `String` snapshot materialization on large (>4 KiB) blocks to prevent O(N^2) copy churn.
  */
 internal class StreamingTextAccumulator(
@@ -198,23 +593,30 @@ internal class StreamingTextAccumulator(
     private var cachedSnapshot: String = initial
     private var lastSnapshotLen: Int = initial.length
     private var lastSnapshotMark: TimeSource.Monotonic.ValueTimeMark? = null
+    private var copyCredit: Long = 0L
 
     fun append(delta: String) {
-        if (delta.isNotEmpty()) buffer.append(delta)
+        if (delta.isNotEmpty()) {
+            buffer.append(delta)
+            copyCredit += delta.length.toLong() * 8L
+        }
     }
 
-    /** Returns an up-to-date snapshot (throttled once the block grows large) and whether it changed. */
+    /** Returns an up-to-date snapshot (bounded to O(N) copy work on huge blocks) and whether it changed. */
     fun previewSnapshot(): Pair<String, Boolean> {
         val len = buffer.length
         if (len == lastSnapshotLen) return cachedSnapshot to false
         val mark = lastSnapshotMark
+        val dynamicIntervalMs = if (len <= 32_768) snapshotIntervalMs else maxOf(snapshotIntervalMs, len.toLong() / 512L)
         val shouldMaterialize = len <= immediateThresholdChars ||
             mark == null ||
-            mark.elapsedNow().inWholeMilliseconds >= snapshotIntervalMs
+            copyCredit >= len.toLong() ||
+            mark.elapsedNow().inWholeMilliseconds >= dynamicIntervalMs
         if (shouldMaterialize) {
             cachedSnapshot = buffer.toString()
             lastSnapshotLen = len
             lastSnapshotMark = TimeSource.Monotonic.markNow()
+            copyCredit = 0L
             return cachedSnapshot to true
         }
         return cachedSnapshot to false
@@ -228,167 +630,4 @@ internal class StreamingTextAccumulator(
         }
         return cachedSnapshot
     }
-}
-
-/**
- * Closes unclosed strings, objects, and arrays in a partial JSON prefix for streaming previews.
- */
-private fun completePartialJson(input: String): String {
-    val trimmed = input.trimEnd()
-    if (trimmed.isEmpty()) return "{}"
-
-    val stack = mutableListOf<Char>()
-    val openPositions = mutableListOf<Int>()
-    var inString = false
-    var escaped = false
-    for (i in trimmed.indices) {
-        val c = trimmed[i]
-        if (inString) {
-            if (escaped) {
-                escaped = false
-            } else if (c == '\\') {
-                escaped = true
-            } else if (c == '"') {
-                inString = false
-            }
-        } else {
-            when (c) {
-                '"' -> inString = true
-                '{' -> {
-                    stack.add('}')
-                    openPositions.add(i)
-                }
-                '[' -> {
-                    stack.add(']')
-                    openPositions.add(i)
-                }
-                '}', ']' -> if (stack.isNotEmpty() && stack.last() == c) {
-                    stack.removeAt(stack.lastIndex)
-                    openPositions.removeAt(openPositions.lastIndex)
-                }
-            }
-        }
-    }
-
-    var work = trimmed
-    if (inString) {
-        if (escaped && work.endsWith("\\")) {
-            work = work.dropLast(1)
-        }
-        work += "\""
-    }
-
-    // Trim incomplete trailing syntax inside the innermost open container (e.g. `{"a": 1,`, `{"a":`, `{"a": 1, "b"`).
-    work = trimIncompleteTail(work, stack, openPositions)
-
-    val sb = StringBuilder(work.length + stack.size)
-    sb.append(work)
-    for (i in stack.lastIndex downTo 0) {
-        sb.append(stack[i])
-    }
-    return sb.toString()
-}
-
-private fun trimIncompleteTail(
-    initial: String,
-    stack: List<Char>,
-    openPositions: List<Int>,
-): String {
-    var work = initial.trimEnd()
-    val currentDepth = stack.size
-    val innermostOpen = openPositions.lastOrNull() ?: 0
-    val inObject = stack.lastOrNull() == '}'
-
-    while (work.isNotEmpty()) {
-        val last = work.last()
-        when {
-            last == ',' -> {
-                work = work.dropLast(1).trimEnd()
-            }
-            last == ':' -> {
-                val lastComma = findLastCommaAtDepth(work, currentDepth, innermostOpen)
-                work = if (lastComma >= 0) work.substring(0, lastComma).trimEnd()
-                else work.substring(0, innermostOpen + 1)
-            }
-            // Dangling key without `:` inside an object, e.g. `{"a": 1, "b"` or `{"b"`
-            inObject && last == '"' && isDanglingObjectKey(work, currentDepth, innermostOpen) -> {
-                val lastComma = findLastCommaAtDepth(work, currentDepth, innermostOpen)
-                work = if (lastComma >= 0) work.substring(0, lastComma).trimEnd()
-                else work.substring(0, innermostOpen + 1)
-            }
-            // Incomplete bare token after `:` or `,` (e.g. `{"a": tr`, `{"a": 1.`, `{"a": -`)
-            last != '"' && last != '}' && last != ']' && last != '{' && last != '[' &&
-                !hasCompleteTrailingScalar(work, innermostOpen) -> {
-                val lastComma = findLastCommaAtDepth(work, currentDepth, innermostOpen)
-                work = if (lastComma >= 0) work.substring(0, lastComma).trimEnd()
-                else work.substring(0, innermostOpen + 1)
-            }
-            else -> break
-        }
-    }
-    return work
-}
-
-private fun isDanglingObjectKey(s: String, targetDepth: Int, innermostOpen: Int): Boolean {
-    val startOfEntry = findLastCommaAtDepth(s, targetDepth, innermostOpen).let { if (it >= 0) it + 1 else innermostOpen + 1 }
-    var depth = targetDepth
-    var inStr = false
-    var esc = false
-    for (i in startOfEntry until s.length) {
-        val c = s[i]
-        if (inStr) {
-            if (esc) esc = false
-            else if (c == '\\') esc = true
-            else if (c == '"') inStr = false
-        } else {
-            when (c) {
-                '"' -> inStr = true
-                '{', '[' -> depth++
-                '}', ']' -> depth--
-                ':' -> if (depth == targetDepth) return false
-            }
-        }
-    }
-    return true
-}
-
-private fun hasCompleteTrailingScalar(s: String, innermostOpen: Int): Boolean {
-    var i = s.lastIndex
-    while (i > innermostOpen) {
-        val c = s[i]
-        if (c == ':' || c == ',' || c == '[' || c == '{' || c.isWhitespace()) break
-        i--
-    }
-    val token = s.substring(i + 1)
-    if (token.isEmpty()) return true
-    if (token == "true" || token == "false" || token == "null") return true
-    if (token.endsWith('.') || token.endsWith('e') || token.endsWith('E') || token.endsWith('-') || token.endsWith('+')) {
-        return false
-    }
-    return token.toDoubleOrNull()?.isFinite() == true
-}
-
-private fun findLastCommaAtDepth(s: String, targetDepth: Int, fromIndex: Int): Int {
-    var depth = targetDepth
-    var inStr = false
-    var esc = false
-    var lastComma = -1
-    var i = fromIndex + 1
-    while (i < s.length) {
-        val c = s[i]
-        if (inStr) {
-            if (esc) esc = false
-            else if (c == '\\') esc = true
-            else if (c == '"') inStr = false
-        } else {
-            when (c) {
-                '"' -> inStr = true
-                '{', '[' -> depth++
-                '}', ']' -> depth--
-                ',' -> if (depth == targetDepth) lastComma = i
-            }
-        }
-        i++
-    }
-    return lastComma
 }

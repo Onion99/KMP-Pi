@@ -37,6 +37,7 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.IdentityCache
 import dev.pi.ai.util.StreamingTextAccumulator
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
@@ -44,7 +45,10 @@ import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
 import dev.pi.ai.util.getEnv
+import dev.pi.ai.util.normalizeSafeToolCallId
+import dev.pi.ai.util.rewriteConstAsEnumForGemini
 import dev.pi.ai.util.sanitizeSurrogates
+import dev.pi.ai.util.transformMessages
 import dev.pi.ai.util.withoutInitialSystemMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -64,6 +68,7 @@ public class GoogleGenAiSdkApi(
     private val scope: CoroutineScope,
 ) : ApiStreamProvider {
     private val isVertex: Boolean = api == KnownApi.GOOGLE_VERTEX
+    private val googleToolSchemaCache: IdentityCache<JsonObject, Any> = IdentityCache(256)
     internal val clientPool: SdkClientPool<GoogleClientKey, Client> =
         SdkClientPool(maxEntries = 16) { it.close() }
 
@@ -76,10 +81,11 @@ public class GoogleGenAiSdkApi(
         context: TranscriptContext,
         options: SimpleStreamOptions,
     ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
-        val lease = acquireGoogleGenAiClient(model, options)
-        val client = lease.client
         val normalized = collapseSystemMessages(context)
-        val contents = convertContents(withoutInitialSystemMessage(normalized.messages), model)
+        val transformed = transformMessages(withoutInitialSystemMessage(normalized.messages), model) { id, _, _ ->
+            normalizeSafeToolCallId(id)
+        }
+        val contents = convertContents(transformed, model)
         val config = buildGenerateContentConfig(model, normalized, options)
 
         val blocks = mutableListOf<ContentBlock>()
@@ -116,9 +122,10 @@ public class GoogleGenAiSdkApi(
             activeAcc = null
         }
 
-        try {
-            withContext(Dispatchers.IO) {
-                withCloseOnCancel(client.models.generateContentStream(model.id, contents, config)) { responseStream ->
+        withContext(Dispatchers.IO) {
+            val lease = acquireGoogleGenAiClient(model, options)
+            try {
+                withCloseOnCancel(lease.client.models.generateContentStream(model.id, contents, config)) { responseStream ->
                     for (chunk in responseStream) {
                         ensureActive()
                         emitStartIfNeeded()
@@ -254,9 +261,9 @@ public class GoogleGenAiSdkApi(
                             }
                     }
                 }
+            } finally {
+                clientPool.release(lease)
             }
-        } finally {
-            clientPool.release(lease)
         }
 
         emitStartIfNeeded()
@@ -398,7 +405,10 @@ public class GoogleGenAiSdkApi(
         val tools = getCurrentTools(context.messages)
         if (tools.isNotEmpty()) {
             val declarations = tools.map { tool ->
-                val schemaMap = jsonElementToAny(tool.parameters)
+                val schemaMap = googleToolSchemaCache.get(tool.parameters)
+                    ?: (jsonElementToAny(rewriteConstAsEnumForGemini(tool.parameters)) ?: emptyMap<String, Any?>()).also {
+                        googleToolSchemaCache.put(tool.parameters, it)
+                    }
                 FunctionDeclaration.builder()
                     .name(tool.name)
                     .description(tool.description)
@@ -437,19 +447,23 @@ public class GoogleGenAiSdkApi(
 
         val reasoning = options.reasoning
         if (model.reasoning && reasoning != null) {
-            val budget = when (reasoning) {
-                ThinkingLevel.OFF -> 0
-                ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
-                ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
-                ThinkingLevel.MEDIUM -> options.thinkingBudgets?.medium ?: 8192
-                ThinkingLevel.HIGH, ThinkingLevel.XHIGH, ThinkingLevel.MAX -> options.thinkingBudgets?.high ?: 16384
+            val isGemini25Pro = model.id.contains("2.5-pro", ignoreCase = true)
+            if (reasoning != ThinkingLevel.OFF || !isGemini25Pro) {
+                val budget = when (reasoning) {
+                    ThinkingLevel.OFF -> 0
+                    ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
+                    ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
+                    ThinkingLevel.MEDIUM -> options.thinkingBudgets?.medium ?: 8192
+                    ThinkingLevel.HIGH -> options.thinkingBudgets?.high ?: 16384
+                    ThinkingLevel.XHIGH, ThinkingLevel.MAX -> options.thinkingBudgets?.high ?: 24576
+                }
+                builder.thinkingConfig(
+                    ThinkingConfig.builder()
+                        .includeThoughts(budget > 0)
+                        .thinkingBudget(budget)
+                        .build(),
+                )
             }
-            builder.thinkingConfig(
-                ThinkingConfig.builder()
-                    .includeThoughts(budget > 0)
-                    .thinkingBudget(budget)
-                    .build(),
-            )
         }
 
         return builder.build()

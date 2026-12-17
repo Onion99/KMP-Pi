@@ -1,9 +1,13 @@
 package dev.pi.mcp.oauth
 
+import dev.pi.ai.auth.constantTimeEquals
 import dev.pi.ai.auth.generateOAuthState
 import dev.pi.ai.auth.generatePkce
+import dev.pi.ai.auth.parseOAuthQueryParams
 import dev.pi.ai.auth.startOAuthCallbackServer
 import dev.pi.ai.model.PiAiJson
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import dev.pi.ai.util.createDefaultHttpClient
 import dev.pi.ai.util.currentTimeMillis
 import io.ktor.client.HttpClient
@@ -145,6 +149,8 @@ public data class AuthorizationServerMetadata(
     val scopesSupported: List<String>? = null,
     @SerialName("code_challenge_methods_supported")
     val codeChallengeMethodsSupported: List<String>? = null,
+    @SerialName("token_endpoint_auth_methods_supported")
+    val tokenEndpointAuthMethodsSupported: List<String>? = null,
 )
 
 @Serializable
@@ -322,6 +328,32 @@ public suspend fun discoverAuthorizationServerMetadata(
     throw IllegalStateException(lastError ?: "Failed to discover OAuth authorization server metadata for $authServerUrl")
 }
 
+/**
+ * Selects the RFC 9728 OAuth resource identifier by validating that the server's
+ * advertised [ProtectedResourceMetadata.resource] matches [serverUrl]'s origin and
+ * is a valid path prefix of [serverUrl]. Falls back to the canonical [serverUrl].
+ */
+public fun selectResource(
+    serverUrl: String,
+    protectedResource: ProtectedResourceMetadata?,
+): String {
+    val canonicalServer = serverUrl.substringBefore('?').substringBefore('#')
+    val candidate = protectedResource?.resource?.trim()?.takeIf { it.isNotBlank() }
+        ?: return canonicalServer
+    if (!isHttpsOrLoopback(candidate)) return canonicalServer
+    val canonicalCandidate = candidate.substringBefore('?').substringBefore('#')
+    val serverOrigin = runCatching { extractOrigin(canonicalServer).lowercase() }.getOrNull() ?: return canonicalServer
+    val candidateOrigin = runCatching { extractOrigin(canonicalCandidate).lowercase() }.getOrNull() ?: return canonicalServer
+    if (serverOrigin != candidateOrigin) return canonicalServer
+
+    val serverPath = extractPath(canonicalServer).trimEnd('/').ifEmpty { "/" }
+    val candidatePath = extractPath(canonicalCandidate).trimEnd('/').ifEmpty { "/" }
+    val isPrefix = candidatePath == "/" ||
+        serverPath == candidatePath ||
+        serverPath.startsWith("$candidatePath/")
+    return if (isPrefix) canonicalCandidate else canonicalServer
+}
+
 public suspend fun discoverMcpOAuthServerInfo(
     serverUrl: String,
     resourceMetadataUrl: String? = null,
@@ -331,7 +363,7 @@ public suspend fun discoverMcpOAuthServerInfo(
     val prm = discoverProtectedResourceMetadata(serverUrl, resourceMetadataUrl, httpClient)
     val authServerUrl = prm?.authorizationServers?.firstOrNull() ?: extractOrigin(serverUrl)
     val asMeta = discoverAuthorizationServerMetadata(authServerUrl, authServerMetadataUrl, httpClient)
-    val resource = prm?.resource ?: serverUrl.substringBefore('?').substringBefore('#')
+    val resource = selectResource(serverUrl, prm)
     return McpOAuthServerInfo(resource = resource, protectedResource = prm, authServer = asMeta)
 }
 
@@ -404,6 +436,24 @@ public fun buildAuthorizationUrl(
     return "${metadata.authorizationEndpoint}$sep$query"
 }
 
+private fun shouldUseClientSecretBasic(
+    metadata: AuthorizationServerMetadata,
+    clientInfo: OAuthClientInfo,
+): Boolean {
+    if (clientInfo.clientSecret.isNullOrBlank()) return false
+    val methods = metadata.tokenEndpointAuthMethodsSupported ?: return false
+    if ("client_secret_basic" !in methods) return false
+    val basicIdx = methods.indexOf("client_secret_basic")
+    val postIdx = methods.indexOf("client_secret_post")
+    return postIdx < 0 || basicIdx <= postIdx
+}
+
+@OptIn(ExperimentalEncodingApi::class)
+private fun encodeClientSecretBasicHeader(clientInfo: OAuthClientInfo): String {
+    val raw = "${clientInfo.clientId.encodeURLParameter()}:${(clientInfo.clientSecret ?: "").encodeURLParameter()}"
+    return "Basic ${Base64.encode(raw.encodeToByteArray())}"
+}
+
 public suspend fun exchangeOAuthCode(
     metadata: AuthorizationServerMetadata,
     clientInfo: OAuthClientInfo,
@@ -416,16 +466,22 @@ public suspend fun exchangeOAuthCode(
     require(isHttpsOrLoopback(metadata.tokenEndpoint)) {
         "Refusing insecure token endpoint: ${metadata.tokenEndpoint}"
     }
+    val useBasic = shouldUseClientSecretBasic(metadata, clientInfo)
     val fields = linkedMapOf(
         "grant_type" to "authorization_code",
-        "client_id" to clientInfo.clientId,
         "code" to code,
         "code_verifier" to codeVerifier,
         "redirect_uri" to redirectUri,
         "resource" to resource,
     )
-    clientInfo.clientSecret?.takeIf { it.isNotBlank() }?.let { fields["client_secret"] = it }
-    return postTokenForm(metadata.tokenEndpoint, fields, httpClient)
+    val authHeader = if (useBasic) {
+        encodeClientSecretBasicHeader(clientInfo)
+    } else {
+        fields["client_id"] = clientInfo.clientId
+        clientInfo.clientSecret?.takeIf { it.isNotBlank() }?.let { fields["client_secret"] = it }
+        null
+    }
+    return postTokenForm(metadata.tokenEndpoint, fields, httpClient, authorizationHeader = authHeader)
 }
 
 public suspend fun refreshOAuthTokens(
@@ -438,26 +494,38 @@ public suspend fun refreshOAuthTokens(
     require(isHttpsOrLoopback(metadata.tokenEndpoint)) {
         "Refusing insecure token endpoint: ${metadata.tokenEndpoint}"
     }
+    val useBasic = shouldUseClientSecretBasic(metadata, clientInfo)
     val fields = linkedMapOf(
         "grant_type" to "refresh_token",
-        "client_id" to clientInfo.clientId,
         "refresh_token" to refreshToken,
         "resource" to resource,
     )
-    clientInfo.clientSecret?.takeIf { it.isNotBlank() }?.let { fields["client_secret"] = it }
-    return postTokenForm(metadata.tokenEndpoint, fields, httpClient)
+    val authHeader = if (useBasic) {
+        encodeClientSecretBasicHeader(clientInfo)
+    } else {
+        fields["client_id"] = clientInfo.clientId
+        clientInfo.clientSecret?.takeIf { it.isNotBlank() }?.let { fields["client_secret"] = it }
+        null
+    }
+    return postTokenForm(metadata.tokenEndpoint, fields, httpClient, authorizationHeader = authHeader)
 }
 
 private suspend fun postTokenForm(
     tokenUrl: String,
     fields: Map<String, String>,
     httpClient: HttpClient,
+    authorizationHeader: String? = null,
 ): OAuthTokens {
     val body = fields.entries.joinToString("&") { (k, v) ->
         "${k.encodeURLParameter()}=${v.encodeURLParameter()}"
     }
     val resp = httpClient.post(tokenUrl) {
-        headers { append("Accept", "application/json") }
+        headers {
+            append("Accept", "application/json")
+            if (authorizationHeader != null) {
+                append("Authorization", authorizationHeader)
+            }
+        }
         contentType(ContentType.Application.FormUrlEncoded)
         setBody(body)
     }
@@ -489,8 +557,10 @@ public class StoredMcpOAuthProvider(
     private val store: McpOAuthStateStore,
     private val httpClientFactory: () -> HttpClient = ::createDefaultHttpClient,
     private val ownsHttpClient: Boolean = true,
+    private val sharedHttpClient: HttpClient? = null,
 ) : McpAuthProvider {
     private val refreshMutex = Mutex()
+    private var lazyOwnedClient: HttpClient? = null
 
     override suspend fun token(): String? {
         val state = store.load(stateKey) ?: return null
@@ -515,22 +585,28 @@ public class StoredMcpOAuthProvider(
         if (state == null) {
             throw McpOAuthAuthorizationRequiredError(serverUrl = serverUrl, requiredScope = challenge?.scope)
         }
-        val refreshed = tryRefresh(state)
+        val refreshed = tryRefresh(state, failedAccessToken = context.token)
         if (refreshed == null) {
             throw McpOAuthAuthorizationRequiredError(serverUrl = serverUrl, requiredScope = challenge?.scope)
         }
     }
 
     override suspend fun settled() {
-        refreshMutex.withLock { }
+        refreshMutex.withLock {
+            val owned = lazyOwnedClient
+            lazyOwnedClient = null
+            if (owned != null) runCatching { owned.close() }
+        }
     }
 
-    private suspend fun tryRefresh(initial: McpOAuthState): OAuthTokens? = refreshMutex.withLock {
+    private suspend fun tryRefresh(initial: McpOAuthState, failedAccessToken: String? = null): OAuthTokens? = refreshMutex.withLock {
         val current = store.load(stateKey) ?: initial
         val currentTokens = current.tokens
+        val staleToken = failedAccessToken ?: initial.tokens?.accessToken
         if (
             currentTokens != null &&
-            currentTokens.accessToken != initial.tokens?.accessToken &&
+            staleToken != null &&
+            currentTokens.accessToken != staleToken &&
             (current.tokensExpireAt == null || currentTimeMillis() + REFRESH_SKEW_MS < current.tokensExpireAt)
         ) {
             return@withLock currentTokens
@@ -539,7 +615,11 @@ public class StoredMcpOAuthProvider(
         val clientInfo = current.clientInfo ?: return@withLock null
         val meta = current.authServerMetadata ?: return@withLock null
         val resource = current.resource ?: serverUrl
-        val client = httpClientFactory()
+        val client = sharedHttpClient ?: if (ownsHttpClient) {
+            lazyOwnedClient ?: httpClientFactory().also { lazyOwnedClient = it }
+        } else {
+            httpClientFactory()
+        }
         try {
             val next = refreshOAuthTokens(meta, clientInfo, refreshTok, resource, client)
             val merged = next.copy(refreshToken = next.refreshToken ?: refreshTok)
@@ -550,14 +630,156 @@ public class StoredMcpOAuthProvider(
             throw e
         } catch (_: Throwable) {
             null
-        } finally {
-            if (ownsHttpClient) client.close()
         }
     }
 }
 
 /**
- * Interactive loopback browser OAuth 2.1 sign-in helper for MCP HTTP servers.
+ * Stage 1 output for split 2-stage MCP OAuth sign-in (headless / remote / mobile flows).
+ */
+public data class McpOAuthPendingSignIn(
+    val authorizationUrl: String,
+    val redirectUri: String,
+    val state: String,
+    val resource: String,
+)
+
+/**
+ * Starts stage 1 of a 2-stage MCP OAuth 2.1 sign-in, persisting PKCE + state in [store].
+ * Complete with [completeMcpOAuthSignIn] once the user pastes the callback redirect URL.
+ */
+public suspend fun beginMcpOAuthSignIn(
+    stateKey: String,
+    serverUrl: String,
+    store: McpOAuthStateStore,
+    redirectUri: String,
+    clientId: String? = null,
+    clientSecret: String? = null,
+    scope: String? = null,
+    authServerMetadataUrl: String? = null,
+    httpClient: HttpClient? = null,
+): McpOAuthPendingSignIn {
+    val ownsClient = httpClient == null
+    val client = httpClient ?: createDefaultHttpClient()
+    return try {
+        val info = discoverMcpOAuthServerInfo(
+            serverUrl = serverUrl,
+            authServerMetadataUrl = authServerMetadataUrl,
+            httpClient = client,
+        )
+        val pkce = generatePkce()
+        val state = generateOAuthState(24)
+        val resolvedClient = if (!clientId.isNullOrBlank()) {
+            OAuthClientInfo(clientId = clientId, clientSecret = clientSecret)
+        } else {
+            registerOAuthClient(info.authServer, redirectUri, httpClient = client)
+        }
+        val effectiveScope = scope ?: info.protectedResource?.scopesSupported?.joinToString(" ")
+        val authUrl = buildAuthorizationUrl(
+            metadata = info.authServer,
+            clientId = resolvedClient.clientId,
+            redirectUri = redirectUri,
+            codeChallenge = pkce.challenge,
+            state = state,
+            resource = info.resource,
+            scope = effectiveScope,
+        )
+        store.save(
+            stateKey,
+            McpOAuthState(
+                serverUrl = serverUrl,
+                clientInfo = resolvedClient,
+                codeVerifier = pkce.verifier,
+                oauthState = state,
+                resource = info.resource,
+                authServerMetadata = info.authServer,
+            ),
+        )
+        McpOAuthPendingSignIn(
+            authorizationUrl = authUrl,
+            redirectUri = redirectUri,
+            state = state,
+            resource = info.resource,
+        )
+    } finally {
+        if (ownsClient) client.close()
+    }
+}
+
+/**
+ * Completes stage 2 of a 2-stage MCP OAuth 2.1 sign-in using a pasted callback URL or raw query string.
+ */
+public suspend fun completeMcpOAuthSignIn(
+    stateKey: String,
+    redirectUri: String,
+    callbackInput: String,
+    store: McpOAuthStateStore,
+    httpClient: HttpClient? = null,
+): OAuthTokens {
+    val pending = store.load(stateKey)
+        ?: throw IllegalStateException("No pending MCP OAuth sign-in found for key '$stateKey'")
+    val expectedState = pending.oauthState?.takeIf { it.isNotBlank() }
+        ?: throw IllegalStateException("Pending MCP OAuth state is missing oauthState")
+    val codeVerifier = pending.codeVerifier?.takeIf { it.isNotBlank() }
+        ?: throw IllegalStateException("Pending MCP OAuth state is missing codeVerifier")
+    val clientInfo = pending.clientInfo
+        ?: throw IllegalStateException("Pending MCP OAuth state is missing clientInfo")
+    val authServer = pending.authServerMetadata
+        ?: throw IllegalStateException("Pending MCP OAuth state is missing authServerMetadata")
+    val resource = pending.resource ?: pending.serverUrl.substringBefore('?').substringBefore('#')
+
+    val params = parseManualOAuthCallback(callbackInput)
+    params["error"]?.takeIf { it.isNotBlank() }?.let { err ->
+        val desc = params["error_description"]?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+        throw IllegalStateException("OAuth authorization failed ($err$desc)")
+    }
+    require(constantTimeEquals(expectedState, params["state"])) { "OAuth state mismatch" }
+    val code = params["code"]?.takeIf { it.isNotBlank() }
+        ?: throw IllegalStateException("Missing OAuth authorization code in callback input")
+
+    val ownsClient = httpClient == null
+    val client = httpClient ?: createDefaultHttpClient()
+    return try {
+        val tokens = exchangeOAuthCode(
+            metadata = authServer,
+            clientInfo = clientInfo,
+            code = code,
+            codeVerifier = codeVerifier,
+            redirectUri = redirectUri,
+            resource = resource,
+            httpClient = client,
+        )
+        val expiresAt = tokens.expiresIn?.let { currentTimeMillis() + it * 1000L }
+        store.save(
+            stateKey,
+            McpOAuthState(
+                serverUrl = pending.serverUrl,
+                clientInfo = clientInfo,
+                tokens = tokens,
+                tokensExpireAt = expiresAt,
+                resource = resource,
+                authServerMetadata = authServer,
+            ),
+        )
+        tokens
+    } finally {
+        if (ownsClient) client.close()
+    }
+}
+
+internal fun parseManualOAuthCallback(input: String): Map<String, String> {
+    val trimmed = input.trim()
+    if (trimmed.isEmpty()) return emptyMap()
+    val query = if ('?' in trimmed) {
+        trimmed.substringAfter('?').substringBefore('#')
+    } else {
+        trimmed.substringBefore('#')
+    }
+    return parseOAuthQueryParams(query)
+}
+
+/**
+ * Interactive loopback browser or manual 2-stage OAuth 2.1 sign-in helper for MCP HTTP servers.
  */
 public suspend fun signInMcpOAuth(
     serverName: String,
@@ -568,9 +790,12 @@ public suspend fun signInMcpOAuth(
     clientSecret: String? = null,
     scope: String? = null,
     callbackPort: Int = 0,
+    callbackUrl: String? = null,
+    preferManualCallback: Boolean = false,
     authServerMetadataUrl: String? = null,
     httpClient: HttpClient? = null,
     onAuthorizationUrl: suspend (String) -> Unit,
+    onManualCallbackPrompt: (suspend (redirectUri: String) -> String?)? = null,
 ): OAuthTokens {
     val ownsClient = httpClient == null
     val client = httpClient ?: createDefaultHttpClient()
@@ -582,24 +807,43 @@ public suspend fun signInMcpOAuth(
         )
         val pkce = generatePkce()
         val state = generateOAuthState(24)
-        val callback = startOAuthCallbackServer(
-            providerName = "MCP ($serverName)",
-            host = "127.0.0.1",
-            port = callbackPort,
-            path = "/callback",
-            expectedState = state,
-        )
+
+        val callback = if (!preferManualCallback && callbackUrl == null) {
+            try {
+                startOAuthCallbackServer(
+                    providerName = "MCP ($serverName)",
+                    host = "127.0.0.1",
+                    port = callbackPort,
+                    path = "/callback",
+                    expectedState = state,
+                )
+            } catch (e: UnsupportedOperationException) {
+                if (onManualCallbackPrompt != null) null else throw e
+            }
+        } else if (!preferManualCallback && callbackUrl != null) {
+            tryStartLoopbackForCallbackUrl(serverName, callbackUrl, state)
+                ?: if (onManualCallbackPrompt != null) null else throw UnsupportedOperationException(
+                    "Unable to start local OAuth callback listener for $callbackUrl; supply onManualCallbackPrompt.",
+                )
+        } else {
+            null
+        }
+
+        val effectiveRedirectUri = callback?.redirectUri
+            ?: callbackUrl
+            ?: "http://127.0.0.1:${if (callbackPort > 0) callbackPort else 8765}/callback"
+
         try {
             val resolvedClient = if (!clientId.isNullOrBlank()) {
                 OAuthClientInfo(clientId = clientId, clientSecret = clientSecret)
             } else {
-                registerOAuthClient(info.authServer, callback.redirectUri, httpClient = client)
+                registerOAuthClient(info.authServer, effectiveRedirectUri, httpClient = client)
             }
             val effectiveScope = scope ?: info.protectedResource?.scopesSupported?.joinToString(" ")
             val authUrl = buildAuthorizationUrl(
                 metadata = info.authServer,
                 clientId = resolvedClient.clientId,
-                redirectUri = callback.redirectUri,
+                redirectUri = effectiveRedirectUri,
                 codeChallenge = pkce.challenge,
                 state = state,
                 resource = info.resource,
@@ -617,8 +861,20 @@ public suspend fun signInMcpOAuth(
                 ),
             )
             onAuthorizationUrl(authUrl)
-            val params = callback.awaitCallback()
-            require(params["state"] == state) { "OAuth state mismatch" }
+            val params = if (callback != null) {
+                callback.awaitCallback()
+            } else {
+                val prompt = onManualCallbackPrompt
+                    ?: throw IllegalStateException("Manual OAuth callback prompt is required when loopback server is unavailable")
+                val pasted = prompt(effectiveRedirectUri)?.trim()
+                    ?: throw IllegalStateException("OAuth sign-in cancelled by user")
+                parseManualOAuthCallback(pasted)
+            }
+            params["error"]?.takeIf { it.isNotBlank() }?.let { err ->
+                val desc = params["error_description"]?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+                throw IllegalStateException("OAuth authorization failed ($err$desc)")
+            }
+            require(constantTimeEquals(state, params["state"])) { "OAuth state mismatch" }
             val code = params["code"]?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Missing OAuth authorization code")
             val tokens = exchangeOAuthCode(
@@ -626,7 +882,7 @@ public suspend fun signInMcpOAuth(
                 clientInfo = resolvedClient,
                 code = code,
                 codeVerifier = pkce.verifier,
-                redirectUri = callback.redirectUri,
+                redirectUri = effectiveRedirectUri,
                 resource = info.resource,
                 httpClient = client,
             )
@@ -644,9 +900,45 @@ public suspend fun signInMcpOAuth(
             )
             tokens
         } finally {
-            callback.close()
+            callback?.close()
         }
     } finally {
         if (ownsClient) client.close()
     }
+}
+
+private suspend fun tryStartLoopbackForCallbackUrl(
+    serverName: String,
+    callbackUrl: String,
+    expectedState: String,
+): dev.pi.ai.auth.OAuthCallbackHandle? {
+    val lower = callbackUrl.lowercase()
+    if (!lower.startsWith("http://")) return null
+    val rest = callbackUrl.substring("http://".length)
+    val slashIdx = rest.indexOf('/')
+    val authority = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+    val path = if (slashIdx >= 0) rest.substring(slashIdx).substringBefore('?').substringBefore('#') else "/"
+    val (host, port) = if (authority.startsWith("[")) {
+        val close = authority.indexOf(']')
+        if (close < 0) return null
+        val h = authority.substring(1, close)
+        val p = authority.substring(close + 1).removePrefix(":").toIntOrNull() ?: 80
+        h to p
+    } else {
+        val colon = authority.lastIndexOf(':')
+        if (colon >= 0) {
+            authority.substring(0, colon) to (authority.substring(colon + 1).toIntOrNull() ?: return null)
+        } else {
+            authority to 80
+        }
+    }
+    return runCatching {
+        startOAuthCallbackServer(
+            providerName = "MCP ($serverName)",
+            host = host,
+            port = port,
+            path = path.ifEmpty { "/" },
+            expectedState = expectedState,
+        )
+    }.getOrNull()
 }

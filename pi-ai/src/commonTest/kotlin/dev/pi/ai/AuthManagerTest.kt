@@ -18,6 +18,8 @@ import dev.pi.ai.auth.constantTimeEquals
 import dev.pi.ai.auth.extractChatGptAccountIdFromJwt
 import dev.pi.ai.auth.generatePkce
 import dev.pi.ai.auth.isSafeBrowserUrl
+import dev.pi.ai.auth.parseChatGptManualCallback
+import dev.pi.ai.auth.parseCodexManualInput
 import dev.pi.ai.auth.renderOAuthCallbackHtml
 import dev.pi.ai.auth.requireLoopbackOAuthHost
 import dev.pi.ai.model.Context
@@ -477,5 +479,18 @@ class AuthManagerTest {
         assertTrue(isSafeBrowserUrl("http://127.0.0.1:1455/callback"))
         assertFalse(isSafeBrowserUrl("javascript:alert(1)"))
         assertFalse(isSafeBrowserUrl("file:///etc/passwd"))
+
+        // Spoofed redirect prefix (e.g. callback.evil.com) and state mismatch must be rejected
+        assertFailsWith<IllegalArgumentException> {
+            parseChatGptManualCallback("http://127.0.0.1:1455/auth/callback.evil.com?code=abc&state=st1", "st1")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            parseChatGptManualCallback("http://127.0.0.1:1455/auth/callback?code=abc&state=wrong", "st1")
+        }
+        val validCb = parseChatGptManualCallback("http://127.0.0.1:1455/auth/callback?code=abc&state=st1", "st1")
+        assertEquals("abc", validCb["code"])
+        assertFailsWith<IllegalStateException> {
+            parseCodexManualInput("http://localhost:1455/auth/callback?code=abc&state=wrong", "st1")
+        }
     }
 }

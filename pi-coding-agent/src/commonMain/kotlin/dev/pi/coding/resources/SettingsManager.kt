@@ -30,6 +30,7 @@ public data class PiSettings(
     val compaction: CompactionSettings = CompactionSettings(),
     val retry: RetrySettings = RetrySettings(),
     val enabledTools: List<String>? = null,
+    val theme: String? = null,
 )
 
 /**
@@ -39,6 +40,8 @@ public class SettingsManager private constructor(
     private var settings: PiSettings,
     private var globalSettings: PiSettings,
     private val globalPath: String?,
+    private val projectPath: String?,
+    private val includeProjectSettings: Boolean,
     private val fs: FileSystem,
 ) {
     public fun getSettings(): PiSettings = settings
@@ -49,6 +52,29 @@ public class SettingsManager private constructor(
     public fun getFollowUpMode(): QueueMode = settings.followUpMode
     public fun getCompactionSettings(): CompactionSettings = settings.compaction
     public fun getRetrySettings(): RetrySettings = settings.retry
+    public fun getTheme(): String? = settings.theme
+
+    public fun setTheme(theme: String?) {
+        val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
+        settings = settings.copy(theme = norm)
+        globalSettings = globalSettings.copy(theme = norm)
+    }
+
+    public fun reload() {
+        val gPath = globalPath ?: return
+        val globalJson = readSettingsJson(gPath, fs)
+        val projectJson = if (includeProjectSettings && projectPath != null) readSettingsJson(projectPath, fs) else null
+        val globalParsed = globalJson?.let(::decodeSettings) ?: PiSettings()
+        val mergedJson = when {
+            globalJson != null && projectJson != null -> deepMergeJson(globalJson, projectJson)
+            projectJson != null -> projectJson
+            globalJson != null -> globalJson
+            else -> null
+        }
+        val mergedParsed = mergedJson?.let(::decodeSettings) ?: globalParsed
+        globalSettings = globalParsed
+        settings = mergedParsed
+    }
 
     public fun setCompactionEnabled(enabled: Boolean) {
         settings = settings.copy(compaction = settings.compaction.copy(enabled = enabled))
@@ -72,23 +98,28 @@ public class SettingsManager private constructor(
 
     public fun saveGlobal() {
         val path = globalPath ?: return
-        fs.writeText(path, PiAiJson.encodeToString(globalSettings))
+        val existing = readSettingsJson(path, fs)
+        val encoded = PiAiJson.encodeToJsonElement(PiSettings.serializer(), globalSettings) as? JsonObject
+            ?: return
+        val merged = if (existing != null) deepMergeJson(existing, encoded) else encoded
+        fs.writeText(path, PiAiJson.encodeToString(JsonObject.serializer(), merged) + "\n")
     }
 
     public companion object {
         public fun inMemory(initial: PiSettings = PiSettings(), fs: FileSystem = defaultFileSystem()): SettingsManager =
-            SettingsManager(initial, initial, null, fs)
+            SettingsManager(initial, initial, null, null, false, fs)
 
         public fun load(
             cwd: String,
             agentDir: String? = null,
             fs: FileSystem = defaultFileSystem(),
+            includeProjectSettings: Boolean = true,
         ): SettingsManager {
             val resolvedAgentDir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
             val globalFile = fs.resolve(resolvedAgentDir, "settings.json")
             val projectFile = fs.resolve(cwd, ".pi/settings.json")
             val globalJson = readSettingsJson(globalFile, fs)
-            val projectJson = readSettingsJson(projectFile, fs)
+            val projectJson = if (includeProjectSettings) readSettingsJson(projectFile, fs) else null
             val globalParsed = globalJson?.let(::decodeSettings) ?: PiSettings()
             val mergedJson = when {
                 globalJson != null && projectJson != null -> deepMergeJson(globalJson, projectJson)
@@ -97,7 +128,7 @@ public class SettingsManager private constructor(
                 else -> null
             }
             val mergedParsed = mergedJson?.let(::decodeSettings) ?: globalParsed
-            return SettingsManager(mergedParsed, globalParsed, globalFile, fs)
+            return SettingsManager(mergedParsed, globalParsed, globalFile, projectFile, includeProjectSettings, fs)
         }
 
         private fun readSettingsJson(path: String, fs: FileSystem): JsonObject? {

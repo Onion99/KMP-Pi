@@ -2,26 +2,83 @@
 
 package dev.pi.coding.platform
 
+import dev.pi.ai.util.currentTimeMillis
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
+import kotlinx.cinterop.cstr
+import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
+import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import platform.posix.EAGAIN
+import platform.posix.EINTR
+import platform.posix.EWOULDBLOCK
+import platform.posix.FILE
+import platform.posix.F_GETFL
+import platform.posix.F_SETFL
+import platform.posix.O_CREAT
+import platform.posix.O_EXCL
+import platform.posix.O_NONBLOCK
+import platform.posix.O_RDONLY
+import platform.posix.O_WRONLY
+import platform.posix.POLLERR
+import platform.posix.POLLHUP
+import platform.posix.POLLIN
+import platform.posix.SIGKILL
+import platform.posix.STDERR_FILENO
+import platform.posix.STDIN_FILENO
+import platform.posix.STDOUT_FILENO
 import platform.posix.S_IFDIR
 import platform.posix.S_IFMT
 import platform.posix.S_IFREG
+import platform.posix.WNOHANG
+import platform.posix.X_OK
+import platform.posix._exit
+import platform.posix.access
+import platform.posix.chdir
 import platform.posix.chmod
-import platform.posix.fgets
+import platform.posix.close
+import platform.posix.closedir
+import platform.posix.dup2
+import platform.posix.errno
+import platform.posix.execvp
+import platform.posix.fcntl
+import platform.posix.fopen
+import platform.posix.fork
+import platform.posix.free
+import platform.posix.getcwd
 import platform.posix.getenv
+import platform.posix.kill
 import platform.posix.mkdir
-import platform.posix.pclose
-import platform.posix.popen
+import platform.posix.open
+import platform.posix.opendir
+import platform.posix.pipe
+import platform.posix.poll
+import platform.posix.pollfd
+import platform.posix.read
+import platform.posix.readdir
+import platform.posix.realpath
+import platform.posix.remove
+import platform.posix.rename
+import platform.posix.setsid
 import platform.posix.stat
+import platform.posix.waitpid
+import platform.posix.write
 
 internal actual fun nativePathInfo(path: String): NativePathInfo = memScoped {
     val st = alloc<stat>()
@@ -47,10 +104,80 @@ internal actual fun nativeTempDir(): String =
 internal actual fun nativeUserHomeDir(): String =
     getenv("HOME")?.toKString()?.takeIf { it.isNotBlank() } ?: "."
 
+internal actual fun nativeCurrentWorkingDir(): String = memScoped {
+    val buf = allocArray<ByteVar>(4096)
+    getcwd(buf, 4096.convert())?.toKString() ?: "."
+}
+
 internal actual fun nativeIsWindows(): Boolean = false
 
 internal actual fun nativeRestrictPrivateFile(path: String) {
     chmod(path, 0x180.convert())
+}
+
+internal actual fun nativeOpenFile(path: String, mode: String): CPointer<FILE>? = fopen(path, mode)
+
+internal actual fun nativeListDir(path: String): List<DirEntry> {
+    val dir = opendir(path) ?: return emptyList()
+    val base = path.trimEnd('/')
+    val sep = if (base.isEmpty()) "/" else "$base/"
+    val result = mutableListOf<DirEntry>()
+    try {
+        while (true) {
+            val entry = readdir(dir) ?: break
+            val name = entry.pointed.d_name.toKString()
+            if (name == "." || name == "..") continue
+            val childPath = "$sep$name"
+            val info = nativePathInfo(childPath)
+            result += DirEntry(name = name, path = childPath, isDirectory = info.isDirectory)
+        }
+    } finally {
+        closedir(dir)
+    }
+    return result
+}
+
+internal actual fun nativeRename(from: String, to: String): Boolean = rename(from, to) == 0
+
+internal actual fun nativeRemove(path: String): Boolean = remove(path) == 0
+
+internal actual fun nativeCopyToClipboard(text: String): Boolean = false
+
+internal actual fun nativeWritePrivateBytes(path: String, bytes: ByteArray) {
+    val fd = open(path, O_WRONLY or O_CREAT or O_EXCL, 0x180)
+    if (fd < 0) throw IllegalStateException("Cannot securely create private file: $path")
+    try {
+        if (bytes.isNotEmpty()) {
+            bytes.usePinned { pinned ->
+                var offset = 0
+                while (offset < bytes.size) {
+                    val written = write(fd, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
+                    if (written <= 0) throw IllegalStateException("Failed writing private file: $path")
+                    offset += written
+                }
+            }
+        }
+    } finally {
+        close(fd)
+    }
+}
+
+internal actual fun nativeRealPath(path: String): String? {
+    val resolved = realpath(path, null) ?: return null
+    return try {
+        resolved.toKString()
+    } finally {
+        free(resolved)
+    }
+}
+
+private fun resolveLinuxShellArgs(command: String, shell: ShellKind): List<String> = when (shell) {
+    ShellKind.POWERSHELL -> listOf("pwsh", "-NoProfile", "-NonInteractive", "-Command", command)
+    ShellKind.BASH -> {
+        val custom = getenv("PI_SHELL")?.toKString()?.trim()?.takeIf { it.isNotEmpty() && access(it, X_OK) == 0 }
+        listOf(custom ?: "/bin/sh", "-c", command)
+    }
+    ShellKind.AUTO -> listOf("/bin/sh", "-c", command)
 }
 
 internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : ProcessExecutor {
@@ -59,22 +186,202 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         cwd: String,
         timeoutMs: Long?,
         onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runLinuxProcess(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = null,
+        createSpillFile = null,
+        shell = ShellKind.AUTO,
+        onOutputChunk = onOutputChunk,
+    )
+
+    override suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runLinuxProcess(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        shell = shell,
+        onOutputChunk = onOutputChunk,
+    )
+
+    private suspend fun runLinuxProcess(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int?,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = withContext(Dispatchers.Default) {
-        val escapedCwd = cwd.replace("'", "'\\''")
-        val fullCmd = "cd '$escapedCwd' && ($command) 2>&1"
-        val pipe = popen(fullCmd, "r")
-            ?: return@withContext ProcessResult(output = "Failed to launch shell command", exitCode = 1)
-        val sb = StringBuilder()
         memScoped {
-            val buf = allocArray<ByteVar>(4096)
-            while (true) {
-                val line = fgets(buf, 4096, pipe)?.toKString() ?: break
-                sb.append(line)
-                onOutputChunk(line)
+            val outPipe = allocArray<IntVar>(2)
+            if (pipe(outPipe) != 0) {
+                return@withContext ProcessResult(output = "Failed to create output pipe", exitCode = 1)
+            }
+            val readFd = outPipe[0]
+            val writeFd = outPipe[1]
+
+            val shellArgs = resolveLinuxShellArgs(command, shell)
+            val cmd = shellArgs[0]
+            val argv = allocArray<CPointerVar<ByteVar>>(shellArgs.size + 1)
+            for (i in shellArgs.indices) argv[i] = shellArgs[i].cstr.ptr
+            argv[shellArgs.size] = null
+            val cwdStr = cwd.takeIf { it.isNotBlank() }
+
+            val pid = fork()
+            if (pid < 0) {
+                close(readFd)
+                close(writeFd)
+                return@withContext ProcessResult(output = "fork() failed", exitCode = 1)
+            }
+            if (pid == 0) {
+                setsid()
+                val devNull = open("/dev/null", O_RDONLY)
+                if (devNull >= 0) {
+                    dup2(devNull, STDIN_FILENO)
+                    if (devNull != STDIN_FILENO) close(devNull)
+                }
+                dup2(writeFd, STDOUT_FILENO)
+                dup2(writeFd, STDERR_FILENO)
+                close(readFd)
+                close(writeFd)
+                if (cwdStr != null && chdir(cwdStr) != 0) {
+                    _exit(126)
+                }
+                execvp(cmd, argv)
+                _exit(127)
+            }
+
+            close(writeFd)
+            val flags = fcntl(readFd, F_GETFL, 0)
+            if (flags >= 0) fcntl(readFd, F_SETFL, flags or O_NONBLOCK)
+
+            val spill = NativeOutputSpillBuffer(maxTailBytes, createSpillFile)
+            val decoder = NativeUtf8StreamDecoder()
+            val buf = ByteArray(8192)
+            val pfd = alloc<pollfd>()
+            val statusVar = alloc<IntVar>()
+            val deadline = timeoutMs?.takeIf { it > 0L }?.let { currentTimeMillis() + it }
+            var timedOut = false
+            var reaped = false
+
+            fun killProcessGroupAndReap() {
+                kill(-pid, SIGKILL)
+                kill(pid, SIGKILL)
+                if (!reaped) {
+                    waitpid(pid, statusVar.ptr, 0)
+                    reaped = true
+                }
+            }
+
+            try {
+                var eof = false
+                while (!eof) {
+                    try {
+                        coroutineContext.ensureActive()
+                    } catch (e: CancellationException) {
+                        killProcessGroupAndReap()
+                        throw e
+                    }
+
+                    if (deadline != null && currentTimeMillis() >= deadline) {
+                        timedOut = true
+                        killProcessGroupAndReap()
+                        break
+                    }
+
+                    pfd.fd = readFd
+                    pfd.events = POLLIN.toShort()
+                    pfd.revents = 0
+                    val pr = poll(pfd.ptr, 1u, 20)
+                    if (pr < 0) {
+                        if (errno == EINTR) continue
+                        break
+                    }
+                    if (pr == 0) {
+                        if (waitpid(pid, statusVar.ptr, WNOHANG) > 0) {
+                            reaped = true
+                            // Drain any remaining bytes in pipe buffer
+                            while (true) {
+                                val n = buf.usePinned { read(readFd, it.addressOf(0), buf.size.convert()).toInt() }
+                                if (n > 0) {
+                                    val chunk = decoder.decode(buf, n)
+                                    if (chunk.isNotEmpty()) {
+                                        spill.recordChunk(chunk)
+                                        onOutputChunk(chunk)
+                                    }
+                                } else {
+                                    break
+                                }
+                            }
+                            break
+                        }
+                        continue
+                    }
+
+                    val rev = pfd.revents.toInt()
+                    if ((rev and POLLIN) != 0) {
+                        while (true) {
+                            val n = buf.usePinned { read(readFd, it.addressOf(0), buf.size.convert()).toInt() }
+                            when {
+                                n > 0 -> {
+                                    val chunk = decoder.decode(buf, n)
+                                    if (chunk.isNotEmpty()) {
+                                        spill.recordChunk(chunk)
+                                        onOutputChunk(chunk)
+                                    }
+                                }
+                                n == 0 -> {
+                                    eof = true
+                                    break
+                                }
+                                else -> {
+                                    val err = errno
+                                    if (err == EINTR) continue
+                                    if (err == EAGAIN || err == EWOULDBLOCK) break
+                                    eof = true
+                                    break
+                                }
+                            }
+                        }
+                    } else if ((rev and (POLLHUP or POLLERR)) != 0) {
+                        eof = true
+                    }
+                }
+
+                val tail = decoder.flush()
+                if (tail.isNotEmpty()) {
+                    spill.recordChunk(tail)
+                    onOutputChunk(tail)
+                }
+
+                if (!reaped) {
+                    waitpid(pid, statusVar.ptr, 0)
+                    reaped = true
+                }
+
+                val exitCode = if (timedOut) {
+                    null
+                } else {
+                    val raw = statusVar.value
+                    val sig = raw and 0x7F
+                    if (sig == 0) (raw shr 8) and 0xFF else 128 + sig
+                }
+                spill.toProcessResult(exitCode = exitCode, timedOut = timedOut)
+            } finally {
+                spill.close()
+                close(readFd)
             }
         }
-        val status = pclose(pipe)
-        val exitCode = if (status >= 0) (status shr 8) and 0xFF else status
-        ProcessResult(output = sb.toString(), exitCode = exitCode)
     }
 }

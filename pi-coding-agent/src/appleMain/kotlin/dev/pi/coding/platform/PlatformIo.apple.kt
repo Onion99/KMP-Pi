@@ -2,19 +2,41 @@
 
 package dev.pi.coding.platform
 
+import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
+import kotlinx.cinterop.usePinned
+import platform.posix.FILE
+import platform.posix.O_CREAT
+import platform.posix.O_EXCL
+import platform.posix.O_WRONLY
 import platform.posix.S_IFDIR
 import platform.posix.S_IFMT
 import platform.posix.S_IFREG
 import platform.posix.chmod
+import platform.posix.close
+import platform.posix.closedir
+import platform.posix.fopen
+import platform.posix.free
+import platform.posix.getcwd
 import platform.posix.getenv
 import platform.posix.mkdir
+import platform.posix.open
+import platform.posix.opendir
+import platform.posix.readdir
+import platform.posix.realpath
+import platform.posix.remove
+import platform.posix.rename
 import platform.posix.stat
+import platform.posix.write
 
 internal actual fun nativePathInfo(path: String): NativePathInfo = memScoped {
     val st = alloc<stat>()
@@ -40,8 +62,67 @@ internal actual fun nativeTempDir(): String =
 internal actual fun nativeUserHomeDir(): String =
     getenv("HOME")?.toKString()?.takeIf { it.isNotBlank() } ?: "."
 
+internal actual fun nativeCurrentWorkingDir(): String = memScoped {
+    val buf = allocArray<ByteVar>(4096)
+    getcwd(buf, 4096.convert())?.toKString() ?: "."
+}
+
 internal actual fun nativeIsWindows(): Boolean = false
 
 internal actual fun nativeRestrictPrivateFile(path: String) {
     chmod(path, 0x180.convert())
+}
+
+internal actual fun nativeOpenFile(path: String, mode: String): CPointer<FILE>? = fopen(path, mode)
+
+internal actual fun nativeListDir(path: String): List<DirEntry> {
+    val dir = opendir(path) ?: return emptyList()
+    val base = path.trimEnd('/')
+    val sep = if (base.isEmpty()) "/" else "$base/"
+    val result = mutableListOf<DirEntry>()
+    try {
+        while (true) {
+            val entry = readdir(dir) ?: break
+            val name = entry.pointed.d_name.toKString()
+            if (name == "." || name == "..") continue
+            val childPath = "$sep$name"
+            val info = nativePathInfo(childPath)
+            result += DirEntry(name = name, path = childPath, isDirectory = info.isDirectory)
+        }
+    } finally {
+        closedir(dir)
+    }
+    return result
+}
+
+internal actual fun nativeRename(from: String, to: String): Boolean = rename(from, to) == 0
+
+internal actual fun nativeRemove(path: String): Boolean = remove(path) == 0
+
+internal actual fun nativeWritePrivateBytes(path: String, bytes: ByteArray) {
+    val fd = open(path, O_WRONLY or O_CREAT or O_EXCL, 0x180)
+    if (fd < 0) throw IllegalStateException("Cannot securely create private file: $path")
+    try {
+        if (bytes.isNotEmpty()) {
+            bytes.usePinned { pinned ->
+                var offset = 0
+                while (offset < bytes.size) {
+                    val written = write(fd, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
+                    if (written <= 0) throw IllegalStateException("Failed writing private file: $path")
+                    offset += written
+                }
+            }
+        }
+    } finally {
+        close(fd)
+    }
+}
+
+internal actual fun nativeRealPath(path: String): String? {
+    val resolved = realpath(path, null) ?: return null
+    return try {
+        resolved.toKString()
+    } finally {
+        free(resolved)
+    }
 }

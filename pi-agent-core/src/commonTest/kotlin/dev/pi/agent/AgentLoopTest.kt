@@ -503,4 +503,46 @@ class AgentLoopTest {
         }
         assertEquals("stream exploded", err.message)
     }
+
+    @Test
+    fun wave0ConcurrentPromptIsAtomicallyRejectedWhileQueuesStayThreadSafe() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val agent = Agent(
+            AgentOptions(
+                initialState = AgentInitialState(model = fauxModel),
+                streamFn = { model, _, _ ->
+                    val s = dev.pi.ai.stream.AssistantMessageEventStream()
+                    launch {
+                        started.complete(Unit)
+                        release.await()
+                        val msg = AssistantMessage(
+                            content = listOf(TextContent("first done")),
+                            api = model.api,
+                            provider = model.provider,
+                            model = model.id,
+                            stopReason = StopReason.STOP,
+                        )
+                        s.push(dev.pi.ai.stream.AssistantMessageEvent.Start(msg))
+                        s.push(dev.pi.ai.stream.AssistantMessageEvent.Done(StopReason.STOP, msg))
+                        s.end(msg)
+                    }
+                    s
+                },
+            ),
+        )
+
+        val job1 = launch { agent.prompt("run 1") }
+        started.await()
+        assertFailsWith<IllegalStateException> {
+            agent.prompt("run 2 overlapping")
+        }
+        agent.steer(UserMessage("steer msg").toAgentMessage())
+        agent.followUp(UserMessage("followup msg").toAgentMessage())
+        assertEquals(2, agent.pendingQueueCount())
+        release.complete(Unit)
+        job1.join()
+        assertFalse(agent.state.isStreaming)
+        assertEquals(0, agent.pendingQueueCount())
+    }
 }

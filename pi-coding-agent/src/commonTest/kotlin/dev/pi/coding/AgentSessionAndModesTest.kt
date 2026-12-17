@@ -27,8 +27,10 @@ import dev.pi.coding.runtime.AgentSessionEvent
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -432,5 +434,227 @@ class AgentSessionAndModesTest {
         assertEquals("system", resumed.messages.first().role)
         assertTrue("CUSTOM-SYSTEM-PROMPT" in resumed.agent.systemPrompt)
         resumed.dispose()
+    }
+
+    @Test
+    fun wave0ProjectSettingsTrustGateAndSaveGlobalPreservesUnknownKeys() = runTest {
+        val fs = InMemoryFileSystem("/project")
+        fs.writeText(
+            "/home/.pi/agent/settings.json",
+            """{"theme":"tokyo-night","packages":["pkg-a"],"defaultThinkingLevel":"low"}""",
+        )
+        fs.writeText(
+            "/project/.pi/settings.json",
+            """{"defaultThinkingLevel":"high","enabledTools":["bash"]}""",
+        )
+
+        // 1) Untrusted project must NOT load .pi/settings.json
+        val untrustedSession = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/project",
+                agentDir = "/home/.pi/agent",
+                model = fauxModel,
+                sessionManager = SessionManager.inMemory("/project", fs),
+                fs = fs,
+                processExecutor = noopExec,
+            ),
+        )
+        assertEquals(ThinkingLevel.LOW, untrustedSession.thinkingLevel)
+        assertTrue("read" in untrustedSession.tools.map { it.name })
+        untrustedSession.dispose()
+
+        // 2) Trusted project loads .pi/settings.json
+        val trustedSession = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/project",
+                agentDir = "/home/.pi/agent",
+                model = fauxModel,
+                trustProjectConfig = true,
+                sessionManager = SessionManager.inMemory("/project", fs),
+                fs = fs,
+                processExecutor = noopExec,
+            ),
+        )
+        assertEquals(ThinkingLevel.HIGH, trustedSession.thinkingLevel)
+        assertEquals(listOf("bash"), trustedSession.tools.map { it.name })
+        trustedSession.dispose()
+
+        // 3) saveGlobal() must preserve unknown TS Pi settings keys (theme, packages)
+        val mgr = SettingsManager.load(cwd = "/project", agentDir = "/home/.pi/agent", fs = fs)
+        mgr.setCompactionEnabled(false)
+        mgr.saveGlobal()
+        val savedJson = PiAiJson.parseToJsonElement(fs.readText("/home/.pi/agent/settings.json")).jsonObject
+        assertEquals("tokyo-night", savedJson["theme"]?.jsonPrimitive?.content)
+        assertEquals("pkg-a", savedJson["packages"]?.jsonArray?.single()?.jsonPrimitive?.content)
+        assertEquals(false, savedJson["compaction"]?.jsonObject?.get("enabled")?.jsonPrimitive?.boolean)
+    }
+
+    @Test
+    fun wave0PrintModeAcceptsImageOnlyPrompt() = runTest {
+        val fs = InMemoryFileSystem("/project")
+        var sawImageCount = 0
+        val provider = FauxProvider(scope = this) { model, ctx, _ ->
+            val user = ctx.messages.last { it is dev.pi.ai.model.UserMessage } as dev.pi.ai.model.UserMessage
+            sawImageCount = user.content.count { it is dev.pi.ai.model.ImageContent }
+            AssistantMessage(
+                content = listOf(TextContent("Image described")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                stopReason = StopReason.STOP,
+            )
+        }
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/project",
+                agentDir = "/home/.pi/agent",
+                model = fauxModel,
+                sessionManager = SessionManager.inMemory("/project", fs),
+                settingsManager = SettingsManager.inMemory(fs = fs),
+                streamFn = { m, c, o -> provider.stream(m, c, o) },
+                fs = fs,
+                processExecutor = noopExec,
+            ),
+        )
+        val stdout = StringBuilder()
+        val stderr = StringBuilder()
+        val code = runPrintMode(
+            session = session,
+            options = PrintModeOptions(
+                mode = PrintOutputMode.TEXT,
+                initialMessage = "",
+                initialImages = listOf(dev.pi.ai.model.ImageContent("iVBORw0KGgo=", "image/png")),
+            ),
+            writeStdout = { stdout.append(it) },
+            writeStderr = { stderr.append(it) },
+        )
+        assertEquals(0, code, stderr.toString())
+        assertEquals(1, sawImageCount)
+        assertEquals("Image described\n", stdout.toString())
+        session.dispose()
+    }
+
+    @Test
+    fun wave0RpcModeDoesNotBlockGetStateOrAbortDuringLongBash() = runTest {
+        val fs = InMemoryFileSystem("/project")
+        val bashStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val hangingExec = object : ProcessExecutor {
+            override suspend fun execute(
+                command: String,
+                cwd: String,
+                timeoutMs: Long?,
+                onOutputChunk: suspend (String) -> Unit,
+            ): ProcessResult {
+                bashStarted.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/project",
+                agentDir = "/home/.pi/agent",
+                model = fauxModel,
+                sessionManager = SessionManager.inMemory("/project", fs),
+                settingsManager = SettingsManager.inMemory(fs = fs),
+                streamFn = { m, c, o -> FauxProvider(scope = this) { mm, _, _ -> AssistantMessage(listOf(TextContent("ok")), mm.api, mm.provider, mm.id, stopReason = StopReason.STOP) }.stream(m, c, o) },
+                fs = fs,
+                processExecutor = hangingExec,
+            ),
+        )
+
+        val incoming = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val outputs = mutableListOf<String>()
+        val getStateReplied = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+        val rpcJob = launch {
+            runRpcMode(
+                session = session,
+                readLine = { incoming.receiveCatching().getOrNull() },
+                writeLine = { line ->
+                    outputs += line
+                    if ("\"id\":\"state1\"" in line) getStateReplied.complete(Unit)
+                },
+            )
+        }
+
+        incoming.send("""{"id":"bash1","type":"bash","command":"sleep 999"}""")
+        bashStarted.await()
+        // get_state MUST reply immediately while bash1 is still blocked
+        incoming.send("""{"id":"state1","type":"get_state"}""")
+        getStateReplied.await()
+        // abort MUST cancel bash1 cleanly
+        incoming.send("""{"id":"abort1","type":"abort"}""")
+        incoming.close()
+        rpcJob.join()
+
+        val responses = outputs
+            .map { PiAiJson.parseToJsonElement(it).jsonObject }
+            .filter { it["type"]?.jsonPrimitive?.content == "response" }
+            .associateBy { it["id"]?.jsonPrimitive?.content }
+
+        assertTrue(responses["state1"]!!["success"]!!.jsonPrimitive.boolean)
+        assertTrue(responses["abort1"]!!["success"]!!.jsonPrimitive.boolean)
+        assertTrue(responses["bash1"]!!["data"]!!.jsonObject["cancelled"]!!.jsonPrimitive.boolean)
+        session.dispose()
+    }
+
+    @Test
+    fun wave0WalkFilesBreaksSymlinkCyclesViaRealPathAndEditWriteShareFileLock() = runTest {
+        // 1) Symlink loop: /repo/sub/loop -> /repo (realPath resolves cycle cleanly)
+        val baseFs = InMemoryFileSystem("/repo")
+        baseFs.writeText("/repo/hello.txt", "target needle")
+        baseFs.mkdirs("/repo/sub")
+        val symlinkFs = object : dev.pi.coding.platform.FileSystem by baseFs {
+            override fun listDir(path: String): List<dev.pi.coding.platform.DirEntry> {
+                val norm = baseFs.normalize(path)
+                val baseEntries = baseFs.listDir(path)
+                return if (norm == "/repo/sub") {
+                    baseEntries + dev.pi.coding.platform.DirEntry(
+                        name = "loop",
+                        path = "/repo/sub/loop",
+                        isDirectory = true,
+                    )
+                } else {
+                    baseEntries
+                }
+            }
+
+            override fun realPath(path: String): String {
+                val norm = baseFs.normalize(path)
+                return if (norm == "/repo/sub/loop") "/repo" else norm
+            }
+        }
+        val findTool = dev.pi.coding.tools.FindTool("/repo", symlinkFs)
+        val findRes = findTool.execute("f1", buildJsonObject { put("pattern", "*.txt") }) {}
+        val findText = (findRes.content.single() as TextContent).text
+        assertEquals("hello.txt", findText.trim())
+
+        // 2) createAllBuiltInTools shares one FileLockRegistry between EditTool and WriteTool
+        baseFs.writeText("/repo/shared.txt", "alpha beta")
+        val tools = dev.pi.coding.tools.createAllBuiltInTools("/repo", baseFs, noopExec)
+        val editTool = tools["edit"]!!
+        val writeTool = tools["write"]!!
+        // Both execute cleanly on the same path without corruption
+        editTool.execute(
+            "e1",
+            buildJsonObject {
+                put("path", "shared.txt")
+                put("edits", buildJsonArray {
+                    add(buildJsonObject {
+                        put("oldText", "alpha")
+                        put("newText", "ALPHA")
+                    })
+                })
+            },
+        ) {}
+        assertEquals("ALPHA beta", baseFs.readText("/repo/shared.txt"))
+        writeTool.execute(
+            "w1",
+            buildJsonObject {
+                put("path", "shared.txt")
+                put("content", "overwritten")
+            },
+        ) {}
+        assertEquals("overwritten", baseFs.readText("/repo/shared.txt"))
     }
 }

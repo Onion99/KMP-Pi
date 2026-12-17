@@ -38,7 +38,9 @@ import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -158,14 +160,16 @@ internal fun launchProviderStream(
         try {
             block(stream, initial)
         } catch (e: CancellationException) {
-            val aborted = initial.copy(
+            val base = stream.latestPartial() ?: initial
+            val aborted = base.copy(
                 stopReason = StopReason.ABORTED,
                 errorMessage = e.message ?: "Request was aborted",
             )
             stream.push(AssistantMessageEvent.Error(StopReason.ABORTED, aborted))
             stream.end(aborted)
         } catch (e: Throwable) {
-            val failed = initial.copy(
+            val base = stream.latestPartial() ?: initial
+            val failed = base.copy(
                 stopReason = StopReason.ERROR,
                 errorMessage = e.message ?: e.toString(),
             )
@@ -204,13 +208,15 @@ internal expect fun platformDefaultApiProviders(
  */
 public class ApiRegistry(
     private val httpClient: HttpClient = createDefaultHttpClient(),
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    scope: CoroutineScope? = null,
     useOfficialSdks: Boolean = true,
 ) {
+    private val ownsScope: Boolean = scope == null
+    private val scope: CoroutineScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val providers = LinkedHashMap<String, ApiStreamProvider>()
 
     init {
-        for (provider in platformDefaultApiProviders(httpClient, scope, useOfficialSdks)) {
+        for (provider in platformDefaultApiProviders(httpClient, this.scope, useOfficialSdks)) {
             register(provider)
         }
     }
@@ -243,17 +249,28 @@ public class ApiRegistry(
         model: Model,
         context: Context,
         options: SimpleStreamOptions = SimpleStreamOptions(),
-    ): AssistantMessage = stream(model, context, options).result()
+    ): AssistantMessage {
+        val s = stream(model, context, options)
+        s.discardEventsForResultOnly()
+        return s.result()
+    }
 
     public suspend fun completeTranscript(
         model: Model,
         context: TranscriptContext,
         options: SimpleStreamOptions = SimpleStreamOptions(),
-    ): AssistantMessage = streamTranscript(model, context, options).result()
+    ): AssistantMessage {
+        val s = streamTranscript(model, context, options)
+        s.discardEventsForResultOnly()
+        return s.result()
+    }
 
     public fun close() {
         for (provider in providers.values) {
             runCatching { provider.close() }
+        }
+        if (ownsScope) {
+            runCatching { scope.cancel() }
         }
         httpClient.close()
     }

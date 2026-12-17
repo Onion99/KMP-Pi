@@ -9,17 +9,27 @@ public data class ServerSentEvent(
     val retryMs: Long? = null,
 )
 
+/** Thrown by [SseDecoder] when a single incoming SSE event exceeds `maxEventBytes`. */
+public class SseEventTooLargeException(
+    public val maxBytes: Int,
+    message: String = "SSE event exceeds maxEventBytes ($maxBytes)",
+) : IllegalStateException(message)
+
 /**
  * Incremental UTF-8 Server-Sent Events decoder supporting LF, CRLF, and CR line endings
  * across arbitrary chunk boundaries. Mirrors TS `@earendil-works/pi-ai` `SseDecoder`.
  */
 public class SseDecoder(
     private val captureRaw: Boolean = false,
+    private val maxEventBytes: Int = Int.MAX_VALUE,
 ) {
     private val pendingBytes = ByteArray(4)
     private var pendingByteCount = 0
+    private var combineScratch: ByteArray? = null
     private var seenAnyText = false
     private var pendingLine = StringBuilder()
+    private var pendingLineHighWater = 0
+    private var currentEventBytes = 0
     private var skipLeadingLf = false
     private var eventName: String? = null
     private var eventId: String? = null
@@ -34,7 +44,10 @@ public class SseDecoder(
         val combined = if (pendingByteCount == 0) {
             bytes
         } else {
-            val out = ByteArray(combinedLen)
+            val prev = combineScratch
+            val out = if (prev != null && prev.size >= combinedLen) prev else ByteArray(combinedLen).also {
+                if (combinedLen <= 65536) combineScratch = it
+            }
             pendingBytes.copyInto(out, destinationOffset = 0, startIndex = 0, endIndex = pendingByteCount)
             bytes.copyInto(out, destinationOffset = pendingByteCount, startIndex = 0, endIndex = length)
             pendingByteCount = 0
@@ -82,7 +95,7 @@ public class SseDecoder(
             rawText
         }
         if (text.isEmpty()) return emptyList()
-        val events = mutableListOf<ServerSentEvent>()
+        var events: ArrayList<ServerSentEvent>? = null
         var start = if (skipLeadingLf && text[0] == '\n') 1 else 0
         skipLeadingLf = false
         var i = start
@@ -96,11 +109,19 @@ public class SseDecoder(
                 text.substring(start, i)
             } else {
                 pendingLine.append(text, start, i)
+                if (pendingLine.length > pendingLineHighWater) pendingLineHighWater = pendingLine.length
                 val built = pendingLine.toString()
                 pendingLine.clear()
+                if (pendingLineHighWater > 65536) {
+                    pendingLine = StringBuilder()
+                    pendingLineHighWater = 0
+                }
                 built
             }
-            decodeLine(line)?.let { events += it }
+            decodeLine(line)?.let { ev ->
+                val list = events ?: ArrayList<ServerSentEvent>(4).also { events = it }
+                list.add(ev)
+            }
             if (ch == '\r') {
                 if (i + 1 == text.length) {
                     skipLeadingLf = true
@@ -112,9 +133,21 @@ public class SseDecoder(
             i = start
         }
         if (start < text.length) {
+            if (maxEventBytes < Int.MAX_VALUE) {
+                val segBytes = estimateUtf8Bytes(text, start, text.length)
+                if (currentEventBytes + pendingLine.length + segBytes > maxEventBytes + 64) {
+                    // Check exact byte length of pending line + incoming segment before buffering unbounded data
+                    val exactPending = estimateUtf8Bytes(pendingLine, 0, pendingLine.length)
+                    if (currentEventBytes + exactPending + segBytes > maxEventBytes + 64) {
+                        resetCurrentEvent()
+                        throw SseEventTooLargeException(maxEventBytes)
+                    }
+                }
+            }
             pendingLine.append(text, start, text.length)
+            if (pendingLine.length > pendingLineHighWater) pendingLineHighWater = pendingLine.length
         }
-        return events
+        return events ?: emptyList()
     }
 
     private fun decodeLine(line: String): ServerSentEvent? {
@@ -127,16 +160,41 @@ public class SseDecoder(
         if (value.startsWith(' ')) value = value.substring(1)
         when (field) {
             "event" -> eventName = value
-            "data" -> dataLines += value
+            "data" -> {
+                if (maxEventBytes < Int.MAX_VALUE) {
+                    val addBytes = estimateUtf8Bytes(value, 0, value.length) + if (dataLines.isEmpty()) 0 else 1
+                    currentEventBytes += addBytes
+                    if (currentEventBytes > maxEventBytes) {
+                        resetCurrentEvent()
+                        throw SseEventTooLargeException(maxEventBytes)
+                    }
+                }
+                dataLines += value
+            }
             "id" -> if ('\u0000' !in value) eventId = value
             "retry" -> value.trim().toLongOrNull()?.takeIf { it >= 0L }?.let { eventRetryMs = it }
         }
         return null
     }
 
+    private fun resetCurrentEvent() {
+        eventName = null
+        eventId = null
+        eventRetryMs = null
+        currentEventBytes = 0
+        dataLines.clear()
+        if (captureRaw) rawLines.clear()
+        if (pendingLine.length > 0) pendingLine.clear()
+        if (pendingLineHighWater > 65536) {
+            pendingLine = StringBuilder()
+            pendingLineHighWater = 0
+        }
+    }
+
     private fun flush(): ServerSentEvent? {
         if (eventName == null && dataLines.isEmpty() && eventId == null && eventRetryMs == null) {
             if (captureRaw) rawLines.clear()
+            currentEventBytes = 0
             return null
         }
         val data = when (dataLines.size) {
@@ -151,13 +209,30 @@ public class SseDecoder(
             id = eventId,
             retryMs = eventRetryMs,
         )
-        eventName = null
-        eventId = null
-        eventRetryMs = null
-        dataLines.clear()
-        if (captureRaw) rawLines.clear()
+        resetCurrentEvent()
         return ev
     }
+}
+
+private fun estimateUtf8Bytes(cs: CharSequence, start: Int, end: Int): Int {
+    var bytes = end - start
+    var i = start
+    while (i < end) {
+        val c = cs[i]
+        val code = c.code
+        if (code >= 0x80) {
+            if (code < 0x800) {
+                bytes += 1
+            } else if (c.isHighSurrogate() && i + 1 < end && cs[i + 1].isLowSurrogate()) {
+                bytes += 2
+                i++
+            } else {
+                bytes += 2
+            }
+        }
+        i++
+    }
+    return bytes
 }
 
 /**

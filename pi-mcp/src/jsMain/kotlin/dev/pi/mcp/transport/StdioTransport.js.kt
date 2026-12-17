@@ -8,6 +8,9 @@ private fun isNodeRuntime(): Boolean =
     js("typeof process !== 'undefined' && process != null && process.versions != null && process.versions.node != null")
         .unsafeCast<Boolean>()
 
+private fun isWindowsNode(): Boolean =
+    isNodeRuntime() && runCatching { js("process.platform").toString() == "win32" }.getOrDefault(false)
+
 private fun requireNode(moduleName: String): dynamic {
     val req: dynamic = js("(typeof require === 'function') ? require : null")
     return if (req != null) req(moduleName) else null
@@ -16,6 +19,10 @@ private fun requireNode(moduleName: String): dynamic {
 public actual fun createStdioTransport(options: StdioTransportOptions): McpTransport =
     JsStdioTransport(options)
 
+/**
+ * Node.js stdio MCP transport with streaming UTF-8 [StringDecoder] (prevents split multi-byte corruption),
+ * `EPIPE` stdin protection, Windows `.cmd`/`.bat` resolution, and process-tree cleanup on close.
+ */
 public class JsStdioTransport(
     private val options: StdioTransportOptions,
 ) : TransportEvents() {
@@ -27,6 +34,7 @@ public class JsStdioTransport(
     )
     private var child: dynamic = null
     private var closed = false
+    private var stdinBroken = false
 
     override suspend fun start() {
         if (closed) throw McpConnectionClosedError("StdioTransport already closed")
@@ -38,11 +46,25 @@ public class JsStdioTransport(
         if (child != null) return
         val cp = requireNode("child_process")
             ?: throw UnsupportedOperationException("Node child_process module unavailable")
+        val stringDecoderMod = requireNode("string_decoder")
+        val stdoutDecoder: dynamic = if (stringDecoderMod != null) {
+            val ctor: dynamic = stringDecoderMod.StringDecoder
+            js("new ctor('utf8')")
+        } else {
+            null
+        }
+        val stderrDecoder: dynamic = if (stringDecoderMod != null) {
+            val ctor: dynamic = stringDecoderMod.StringDecoder
+            js("new ctor('utf8')")
+        } else {
+            null
+        }
 
         val spawnOpts: dynamic = js("{}")
         if (!options.cwd.isNullOrBlank()) spawnOpts.cwd = options.cwd
         spawnOpts.stdio = arrayOf("pipe", "pipe", "pipe")
         spawnOpts.windowsHide = true
+
         val envObj: dynamic = js("{}")
         if (options.inheritEnv) {
             val procEnv: dynamic = js("process.env")
@@ -58,18 +80,50 @@ public class JsStdioTransport(
         }
         spawnOpts.env = envObj
 
-        val spawned = cp.spawn(options.command, options.args.toTypedArray(), spawnOpts)
+        val (resolvedCmd, resolvedArgs, needsShell) = resolveSpawnCommand(options.command, options.args)
+        if (needsShell) {
+            spawnOpts.shell = true
+        }
+
+        val spawned = cp.spawn(resolvedCmd, resolvedArgs.toTypedArray(), spawnOpts)
         child = spawned
+        stdinBroken = false
+
+        spawned.stdin?.on("error") { err: dynamic ->
+            stdinBroken = true
+            val code = err?.code?.toString()
+            if (!closed && code != "EPIPE" && code != "ERR_STREAM_DESTROYED") {
+                emitError(IllegalStateException("MCP stdio stdin error ($code): ${err?.message ?: err}"))
+            }
+        }
         spawned.stdout.on("data") { chunk: dynamic ->
-            lineReader.feedStdout(chunk.toString())
+            val decoded = if (stdoutDecoder != null) {
+                stdoutDecoder.write(chunk).toString()
+            } else {
+                chunk.toString("utf8").toString()
+            }
+            if (decoded.isNotEmpty()) lineReader.feedStdout(decoded)
         }
         spawned.stderr.on("data") { chunk: dynamic ->
-            lineReader.feedStderr(chunk.toString())
+            val decoded = if (stderrDecoder != null) {
+                stderrDecoder.write(chunk).toString()
+            } else {
+                chunk.toString("utf8").toString()
+            }
+            if (decoded.isNotEmpty()) lineReader.feedStderr(decoded)
         }
         spawned.on("error") { err: dynamic ->
             if (!closed) emitError(IllegalStateException(err?.message?.toString() ?: err.toString()))
         }
         spawned.on("close") { _: dynamic ->
+            if (stdoutDecoder != null) {
+                val tail = stdoutDecoder.end().toString()
+                if (tail.isNotEmpty()) lineReader.feedStdout(tail)
+            }
+            if (stderrDecoder != null) {
+                val tail = stderrDecoder.end().toString()
+                if (tail.isNotEmpty()) lineReader.feedStderr(tail)
+            }
             lineReader.end()
             closed = true
             emitClose()
@@ -77,10 +131,18 @@ public class JsStdioTransport(
     }
 
     override suspend fun send(message: JsonRpcMessage, options: McpSendOptions) {
-        if (closed) throw McpConnectionClosedError("StdioTransport is closed")
+        if (closed || stdinBroken) throw McpConnectionClosedError("StdioTransport is closed")
         val proc = child ?: throw McpConnectionClosedError("StdioTransport not started")
+        if (proc.stdin == null || proc.stdin.destroyed == true || proc.stdin.writableEnded == true) {
+            throw McpConnectionClosedError("StdioTransport stdin is closed")
+        }
         val line = encodeJsonRpcMessageToString(message) + "\n"
-        proc.stdin.write(line, "utf8")
+        try {
+            proc.stdin.write(line, "utf8")
+        } catch (t: Throwable) {
+            stdinBroken = true
+            throw McpConnectionClosedError("Failed writing to MCP stdio stdin: ${t.message}", t)
+        }
     }
 
     override suspend fun close() {
@@ -89,9 +151,91 @@ public class JsStdioTransport(
         val proc = child
         child = null
         if (proc != null) {
-            runCatching { proc.stdin.end() }
-            runCatching { proc.kill("SIGTERM") }
+            runCatching { proc.stdin?.end() }
+            terminateProcessTree(proc)
         }
         emitClose()
+    }
+
+    private fun resolveSpawnCommand(command: String, args: List<String>): Triple<String, List<String>, Boolean> {
+        if (!isWindowsNode()) {
+            return Triple(command, args, false)
+        }
+        val lower = command.lowercase()
+        if (lower == "node" || lower == "node.exe") {
+            val execPath = runCatching { js("process.execPath").toString() }.getOrNull()
+            if (!execPath.isNullOrBlank()) {
+                return Triple(execPath, args, false)
+            }
+        }
+        if (lower.endsWith(".exe") || lower.endsWith(".com")) {
+            return Triple(command, args, false)
+        }
+        if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+            val quoted = quoteWindowsCmdArgs(command, args)
+            return Triple("cmd.exe", listOf("/d", "/s", "/c", quoted), false)
+        }
+        // Probe PATH for .cmd/.bat shims (e.g. npx, npm, pnpm, uvx) vs native .exe binaries
+        val fs = requireNode("fs")
+        val pathMod = requireNode("path")
+        if (fs != null && pathMod != null && '/' !in command && '\\' !in command) {
+            val pathEnv = runCatching { js("process.env.PATH || process.env.Path || ''").toString() }.getOrDefault("")
+            for (dir in pathEnv.split(';')) {
+                val trimmed = dir.trim().trim('"')
+                if (trimmed.isEmpty()) continue
+                val exeCand = pathMod.join(trimmed, "$command.exe").toString()
+                if (runCatching { fs.existsSync(exeCand) == true }.getOrDefault(false)) {
+                    return Triple(exeCand, args, false)
+                }
+                val cmdCand = pathMod.join(trimmed, "$command.cmd").toString()
+                if (runCatching { fs.existsSync(cmdCand) == true }.getOrDefault(false)) {
+                    val quoted = quoteWindowsCmdArgs(cmdCand, args)
+                    return Triple("cmd.exe", listOf("/d", "/s", "/c", quoted), false)
+                }
+                val batCand = pathMod.join(trimmed, "$command.bat").toString()
+                if (runCatching { fs.existsSync(batCand) == true }.getOrDefault(false)) {
+                    val quoted = quoteWindowsCmdArgs(batCand, args)
+                    return Triple("cmd.exe", listOf("/d", "/s", "/c", quoted), false)
+                }
+            }
+        }
+        return Triple(command, args, false)
+    }
+
+    private fun quoteWindowsCmdArgs(cmd: String, args: List<String>): String {
+        val all = buildList(args.size + 1) {
+            add(cmd)
+            addAll(args)
+        }
+        return all.joinToString(" ") { arg ->
+            if (arg.isEmpty() || arg.any { it.isWhitespace() || it == '"' || it == '&' || it == '|' || it == '<' || it == '>' || it == '^' }) {
+                "\"${arg.replace("\"", "\\\"")}\""
+            } else {
+                arg
+            }
+        }
+    }
+
+    private fun terminateProcessTree(proc: dynamic) {
+        val pid = (proc.pid as? Number)?.toInt()
+        if (isWindowsNode() && pid != null && pid > 0) {
+            val cp = requireNode("child_process")
+            if (cp != null) {
+                runCatching {
+                    val killer = cp.spawn("taskkill", arrayOf("/PID", pid.toString(), "/T", "/F"), js("{ windowsHide: true, stdio: 'ignore' }"))
+                    runCatching { killer.unref() }
+                }
+            }
+            runCatching { proc.kill() }
+            return
+        }
+        runCatching { proc.kill("SIGTERM") }
+        // Escalate to SIGKILL after 1.5s if child ignores SIGTERM (unref'd so Node never hangs)
+        runCatching {
+            val timer: dynamic = js("setTimeout(function() { try { if (proc.exitCode === null && !proc.killed) proc.kill('SIGKILL'); } catch (e) {} }, 1500)")
+            if (js("timer && typeof timer.unref === 'function'").unsafeCast<Boolean>()) {
+                timer.unref()
+            }
+        }
     }
 }

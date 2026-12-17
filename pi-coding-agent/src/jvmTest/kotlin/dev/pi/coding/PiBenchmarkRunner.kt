@@ -1,0 +1,654 @@
+package dev.pi.coding
+
+import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.util.SseDecoder
+import dev.pi.ai.util.parseStreamingJson
+import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.session.SessionManager
+import dev.pi.coding.tools.AppliedEditsResult
+import dev.pi.coding.tools.GrepTool
+import dev.pi.coding.tools.ReadTool
+import dev.pi.coding.tools.TextEdit
+import dev.pi.coding.tools.truncateTail
+import dev.pi.mcp.protocol.JsonRpcMessage
+import dev.pi.mcp.transport.JsonRpcLineReader
+import dev.pi.schema.ParseResult
+import dev.pi.schema.compileSchema
+import dev.pi.tui.components.Markdown
+import dev.pi.tui.components.MarkdownTheme
+import dev.pi.tui.core.Component
+import dev.pi.tui.core.TUI
+import dev.pi.tui.core.TuiMode
+import dev.pi.tui.core.VirtualTerminal
+import dev.pi.tui.util.AnsiColors
+import dev.pi.tui.util.visibleWidth
+import dev.pi.tui.util.wrapTextWithAnsi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+import java.lang.management.ManagementFactory
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+
+/**
+ * Reproducible JVM benchmark runner binary-compatible with both baseline (`dc81a17`) and current HEAD.
+ *
+ * Usage:
+ *   --prepare <datasetDir>
+ *   --run <datasetDir> <label> <warmupIters> <measureIters>
+ */
+public fun main(args: Array<String>) {
+    require(args.size >= 2) { "Usage: --prepare <dir> | --run <dir> <label> [warmup] [measure]" }
+    when (args[0]) {
+        "--prepare" -> prepareDataset(File(args[1]))
+        "--run" -> {
+            val dir = File(args[1])
+            val label = args.getOrElse(2) { "run" }
+            val warmup = args.getOrElse(3) { "2" }.toInt()
+            val measure = args.getOrElse(4) { "5" }.toInt()
+            runAllBenchmarks(dir, label, warmup, measure)
+        }
+        else -> error("Unknown mode: ${args[0]}")
+    }
+}
+
+private fun prepareDataset(root: File) {
+    if (root.exists()) root.deleteRecursively()
+    root.mkdirs()
+
+    // 1. 100,000-line (~7.6 MB) real log/source file for ReadTool pagination benchmark
+    val bigFile = File(root, "huge_100k.kt")
+    bigFile.bufferedWriter(StandardCharsets.UTF_8).use { w ->
+        for (i in 1..100_000) {
+            w.write("val entry_$i = \"payload-record-$i-abcdefghij0123456789-benchmark-line\"\n")
+        }
+    }
+
+    // 2. 80 session JSONL files (~260 KB each ~= 21 MB total) for SessionManager.continueRecent
+    val sessDir = File(root, "sessions").apply { mkdirs() }
+    val targetCwd = File(root, "workspace").apply { mkdirs() }.absolutePath
+    val jsonEscapedCwd = targetCwd.replace("\\", "\\\\")
+    val filler = "x".repeat(220)
+    for (s in 1..80) {
+        val f = File(sessDir, "2026-12-17T08-00-${s.toString().padStart(2, '0')}_sess-$s.jsonl")
+        val cwdForFile = if (s == 80) jsonEscapedCwd else "C:\\\\other\\\\repo-$s"
+        f.bufferedWriter(StandardCharsets.UTF_8).use { w ->
+            w.write("""{"type":"session","version":3,"id":"sess-$s","timestamp":"2026-12-17T08:00:00Z","cwd":"$cwdForFile"}""")
+            w.write("\n")
+            val msgCount = if (s == 80) 40 else 800
+            var parentId: String? = null
+            for (m in 1..msgCount) {
+                val id = "m${s}_$m"
+                val parentJson = if (parentId == null) "null" else "\"$parentId\""
+                w.write(
+                    """{"type":"message","id":"$id","parentId":$parentJson,"timestamp":"2026-12-17T08:00:01Z","message":{"role":"user","content":[{"type":"text","text":"msg-$m-$filler"}],"timestamp":1765958401000}}""",
+                )
+                w.write("\n")
+                parentId = id
+            }
+        }
+        // Ensure sess-80 has the latest lastModified timestamp
+        f.setLastModified(1_765_958_400_000L + s * 1000L)
+    }
+
+    // 3. 300 source files + .gitignore for GrepTool end-to-end benchmark
+    val grepDir = File(root, "grep_repo").apply { mkdirs() }
+    File(grepDir, ".gitignore").writeText("*.ignored\nbuild/\n", StandardCharsets.UTF_8)
+    val srcDir = File(grepDir, "src/main/kotlin/demo").apply { mkdirs() }
+    val buildDir = File(grepDir, "build").apply { mkdirs() }
+    File(buildDir, "generated.kt").writeText("val TARGET_TOKEN_999 = true\n".repeat(500), StandardCharsets.UTF_8)
+    for (i in 1..300) {
+        val f = File(srcDir, "Module$i.kt")
+        val sb = StringBuilder(4096)
+        sb.append("package demo\n")
+        for (line in 1..80) {
+            if (i % 15 == 0 && line == 42) {
+                sb.append("fun handle$i() = \"TARGET_TOKEN_999_HIT_$i\"\n")
+            } else {
+                sb.append("fun helper_${i}_$line(x: Int): Int = x * $line + $i // filler comment abcdef\n")
+            }
+        }
+        f.writeText(sb.toString(), StandardCharsets.UTF_8)
+        if (i % 10 == 0) {
+            File(srcDir, "skip_$i.ignored").writeText("TARGET_TOKEN_999\n".repeat(50), StandardCharsets.UTF_8)
+        }
+    }
+
+    println("DATASET_READY|${root.absolutePath}|bigBytes=${bigFile.length()}|sessions=80|grepFiles=300")
+}
+
+private data class SampleMetrics(
+    val wallMs: Double,
+    val cpuMs: Double,
+    val allocMB: Double,
+    val gcCount: Long,
+    val gcMs: Long,
+    val workCount: Long,
+    val bytesProcessed: Long,
+    val errors: Long,
+    val checksum: Long,
+)
+
+private fun currentThreadAllocatedBytes(): Long {
+    val bean = ManagementFactory.getThreadMXBean()
+    val sunBean = bean as? com.sun.management.ThreadMXBean ?: return -1L
+    if (!sunBean.isThreadAllocatedMemorySupported) return -1L
+    if (!sunBean.isThreadAllocatedMemoryEnabled) {
+        runCatching { sunBean.isThreadAllocatedMemoryEnabled = true }
+    }
+    return sunBean.getThreadAllocatedBytes(Thread.currentThread().id)
+}
+
+private fun gcSnapshot(): Pair<Long, Long> {
+    var count = 0L
+    var timeMs = 0L
+    for (gc in ManagementFactory.getGarbageCollectorMXBeans()) {
+        if (gc.collectionCount >= 0) count += gc.collectionCount
+        if (gc.collectionTime >= 0) timeMs += gc.collectionTime
+    }
+    return count to timeMs
+}
+
+private inline fun measureBenchmark(
+    name: String,
+    label: String,
+    warmup: Int,
+    measure: Int,
+    crossinline block: () -> Triple<Long, Long, Pair<Long, Long>>, // (workCount, bytesProcessed, errors to checksum)
+) {
+    val threadBean = ManagementFactory.getThreadMXBean()
+    if (threadBean.isThreadCpuTimeSupported && !threadBean.isThreadCpuTimeEnabled) {
+        runCatching { threadBean.isThreadCpuTimeEnabled = true }
+    }
+
+    var blackhole = 0L
+    repeat(warmup) {
+        val r = block()
+        blackhole = blackhole xor r.third.second
+    }
+
+    val samples = ArrayList<SampleMetrics>(measure)
+    repeat(measure) {
+        val (gcCount0, gcMs0) = gcSnapshot()
+        val alloc0 = currentThreadAllocatedBytes()
+        val cpu0 = if (threadBean.isThreadCpuTimeEnabled) threadBean.currentThreadCpuTime else -1L
+        val t0 = System.nanoTime()
+
+        val (workCount, bytesProcessed, errCheck) = block()
+
+        val t1 = System.nanoTime()
+        val cpu1 = if (threadBean.isThreadCpuTimeEnabled) threadBean.currentThreadCpuTime else -1L
+        val alloc1 = currentThreadAllocatedBytes()
+        val (gcCount1, gcMs1) = gcSnapshot()
+
+        val wallMs = (t1 - t0) / 1_000_000.0
+        val cpuMs = if (cpu0 >= 0 && cpu1 >= 0) (cpu1 - cpu0) / 1_000_000.0 else -1.0
+        val allocMB = if (alloc0 >= 0 && alloc1 >= 0) (alloc1 - alloc0) / (1024.0 * 1024.0) else -1.0
+        blackhole = blackhole xor errCheck.second
+
+        samples += SampleMetrics(
+            wallMs = wallMs,
+            cpuMs = cpuMs,
+            allocMB = allocMB,
+            gcCount = gcCount1 - gcCount0,
+            gcMs = gcMs1 - gcMs0,
+            workCount = workCount,
+            bytesProcessed = bytesProcessed,
+            errors = errCheck.first,
+            checksum = errCheck.second,
+        )
+    }
+
+    val sortedWall = samples.map { it.wallMs }.sorted()
+    val medianWall = sortedWall[sortedWall.size / 2]
+    val minWall = sortedWall.first()
+    val maxWall = sortedWall.last()
+    val medianCpu = samples.map { it.cpuMs }.sorted()[samples.size / 2]
+    val medianAlloc = samples.map { it.allocMB }.sorted()[samples.size / 2]
+    val totalGcCount = samples.sumOf { it.gcCount }
+    val totalGcMs = samples.sumOf { it.gcMs }
+    val totalErrors = samples.sumOf { it.errors }
+    val workPerIter = samples.last().workCount
+    val bytesPerIter = samples.last().bytesProcessed
+    val wallList = samples.joinToString(",") { String.format(Locale.US, "%.3f", it.wallMs) }
+
+    println(
+        String.format(
+            Locale.US,
+            "BENCH_RESULT|{\"name\":\"%s\",\"label\":\"%s\",\"runs\":%d,\"medianMs\":%.3f,\"minMs\":%.3f,\"maxMs\":%.3f,\"cpuMs\":%.3f,\"allocMB\":%.2f,\"gcCount\":%d,\"gcMs\":%d,\"workCount\":%d,\"bytes\":%d,\"errors\":%d,\"checksum\":%d,\"samples\":[%s]}",
+            name,
+            label,
+            measure,
+            medianWall,
+            minWall,
+            maxWall,
+            medianCpu,
+            medianAlloc,
+            totalGcCount,
+            totalGcMs,
+            workPerIter,
+            bytesPerIter,
+            totalErrors,
+            blackhole,
+            wallList,
+        ),
+    )
+}
+
+private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: Int) = runBlocking {
+    val fs = defaultFileSystem()
+
+    // 1. ReadTool paginated read on 100k-line file (25 reads per iteration)
+    val readTool = ReadTool(root.absolutePath, fs)
+    val readParams = buildJsonObject {
+        put("path", "huge_100k.kt")
+        put("offset", 1)
+        put("limit", 50)
+    }
+    val hugeFileBytes = File(root, "huge_100k.kt").length()
+    measureBenchmark("read_tool_100k_page", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        runBlocking {
+            repeat(25) {
+                val res = readTool.execute("r-$it", readParams) {}
+                val text = (res.content.firstOrNull() as? TextContent)?.text.orEmpty()
+                if ("entry_1 =" !in text || "entry_50 =" !in text || "entry_51 =" in text) err++
+                chk = chk * 31L + text.length
+            }
+        }
+        Triple(25L, hugeFileBytes * 25L, err to chk)
+    }
+
+    // 2. SessionManager.continueRecent across 80 real JSONL session files (5 scans per iteration)
+    val sessDir = File(root, "sessions").absolutePath
+    val workspaceDir = File(root, "workspace").absolutePath
+    val totalSessBytes = File(root, "sessions").listFiles()?.sumOf { it.length() } ?: 0L
+    measureBenchmark("session_continue_recent_80", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        repeat(5) {
+            val sm = SessionManager.continueRecent(workspaceDir, sessDir, fs)
+            val msgs = sm.buildSessionContext().messages
+            if (msgs.size != 40) err++
+            chk = chk * 31L + msgs.size
+        }
+        Triple(5L * 80L, totalSessBytes * 5L, err to chk)
+    }
+
+    // 3. applyEditsToNormalizedContent on 5,000-line file with 2 localized edits (20 ops per iteration)
+    val base5k = (1..5_000).joinToString("\n") { "fun computedValue$it(input: Int): Int = input + $it // line-padding-0123456789" }
+    val edits5k = listOf(
+        TextEdit("fun computedValue25(input: Int): Int = input + 25 // line-padding-0123456789", "fun computedValue25(input: Int): Int = input * 25 // edited"),
+        TextEdit("fun computedValue4200(input: Int): Int = input + 4200 // line-padding-0123456789", "fun computedValue4200(input: Int): Int = input * 4200 // edited\nval addedLine = 4200"),
+    )
+    val editDiffClass = Class.forName("dev.pi.coding.tools.EditDiffKt")
+    val editMethod4 = runCatching {
+        editDiffClass.getMethod("applyEditsToNormalizedContent", String::class.java, List::class.java, String::class.java, Boolean::class.javaPrimitiveType)
+    }.getOrNull()
+    val editMethod3 = if (editMethod4 == null) {
+        editDiffClass.getMethod("applyEditsToNormalizedContent", String::class.java, List::class.java, String::class.java)
+    } else {
+        null
+    }
+    measureBenchmark("edit_diff_5k_lines", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        repeat(20) {
+            val applied = (if (editMethod4 != null) {
+                editMethod4.invoke(null, base5k, edits5k, "LargeFile.kt", true)
+            } else {
+                editMethod3!!.invoke(null, base5k, edits5k, "LargeFile.kt")
+            }) as AppliedEditsResult
+            if (applied.firstChangedLine != 25 || "addedLine" !in applied.diff) err++
+            chk = chk * 31L + applied.diff.length
+        }
+        Triple(20L, base5k.length.toLong() * 20L, err to chk)
+    }
+
+    // 4. truncateTail on 5 MB (~60,000-line) output string (10 ops per iteration)
+    val bigTail = buildString(5_200_000) {
+        for (i in 1..60_000) {
+            append("log-line-").append(i).append("-0123456789abcdefghijklmnopqrstuvwxyz-状态正常🚀-tail-bench\n")
+        }
+    }
+    val bigTailBytes = bigTail.encodeToByteArray().size.toLong()
+    measureBenchmark("truncate_tail_5mb", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        repeat(10) {
+            val tr = truncateTail(bigTail, 2000, 50_000)
+            if (tr.totalLines != 60_000 || tr.outputBytes > 50_000 || "log-line-60000-" !in tr.content) err++
+            chk = chk * 31L + tr.outputBytes + tr.outputLines
+        }
+        Triple(10L, bigTailBytes * 10L, err to chk)
+    }
+
+    // 5. GrepTool across 300 real files with .gitignore (5 searches per iteration)
+    val grepRepo = File(root, "grep_repo").absolutePath
+    val grepTool = GrepTool(grepRepo, fs)
+    val grepParams = buildJsonObject {
+        put("pattern", "TARGET_TOKEN_999")
+        put("literal", true)
+        put("context", 2)
+    }
+    val grepBytes = File(root, "grep_repo/src/main/kotlin/demo").listFiles()?.sumOf { it.length() } ?: 0L
+    measureBenchmark("grep_300_files", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        runBlocking {
+            repeat(5) {
+                val res = grepTool.execute("g-$it", grepParams) {}
+                val text = (res.content.firstOrNull() as? TextContent)?.text.orEmpty()
+                if ("TARGET_TOKEN_999_HIT_15" !in text || "skip_" in text || "generated.kt" in text) err++
+                chk = chk * 31L + text.length
+            }
+        }
+        Triple(5L * 300L, grepBytes * 5L, err to chk)
+    }
+
+    // 6. SchemaValidator validating 25,000 complex nested tool-call payloads
+    val schema = PiAiJson.parseToJsonElement(
+        """
+        {
+          "type": "object",
+          "required": ["path", "edits", "mode"],
+          "additionalProperties": false,
+          "properties": {
+            "path": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_./-]+$" },
+            "mode": { "type": "string", "enum": ["replace", "append", "patch"] },
+            "dryRun": { "type": "boolean" },
+            "maxLines": { "type": "integer", "minimum": 1, "maximum": 10000 },
+            "edits": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 10,
+              "items": {
+                "type": "object",
+                "required": ["oldText", "newText"],
+                "properties": {
+                  "oldText": { "type": "string", "minLength": 1 },
+                  "newText": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+        """.trimIndent(),
+    )
+    val validPayload = PiAiJson.parseToJsonElement(
+        """
+        {
+          "path": "src/main/kotlin/App.kt",
+          "mode": "replace",
+          "dryRun": false,
+          "maxLines": 500,
+          "edits": [
+            { "oldText": "val a = 1", "newText": "val a = 2" },
+            { "oldText": "val b = 3", "newText": "val b = 4" }
+          ]
+        }
+        """.trimIndent(),
+    )
+    val invalidPayload = PiAiJson.parseToJsonElement("""{"path":"","mode":"bad","edits":[]}""")
+    val compiledSchema = compileSchema(schema)
+    measureBenchmark("schema_validate_25k", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        repeat(25_000) { i ->
+            val r = compiledSchema.validate(if (i % 100 == 0) invalidPayload else validPayload)
+            val expectOk = i % 100 != 0
+            if ((r is ParseResult.Ok) != expectOk) err++
+            chk += if (r is ParseResult.Ok) 1L else 2L
+        }
+        Triple(25_000L, 25_000L * 180L, err to chk)
+    }
+
+    // 7. SseDecoder streaming ~10 MB of realistic SSE events in 256-byte chunks
+    val sseStreamBytes = buildString(10_500_000) {
+        for (i in 1..45_000) {
+            append("event: content_block_delta\n")
+            append("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"token_").append(i).append("_你好世界_streaming_payload_0123456789\"}}\n\n")
+        }
+    }.encodeToByteArray()
+    val sseCtor2 = runCatching {
+        SseDecoder::class.java.getConstructor(Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+    }.getOrNull()
+    val sseCtor1 = if (sseCtor2 == null) {
+        SseDecoder::class.java.getConstructor(Boolean::class.javaPrimitiveType)
+    } else {
+        null
+    }
+    measureBenchmark("sse_decode_10mb", label, warmup, measure) {
+        val decoder = if (sseCtor2 != null) sseCtor2.newInstance(false, Int.MAX_VALUE) else sseCtor1!!.newInstance(false)
+        var events = 0L
+        var chk = 0L
+        val chunkSize = 256
+        val buf = ByteArray(chunkSize)
+        var pos = 0
+        while (pos < sseStreamBytes.size) {
+            val len = minOf(chunkSize, sseStreamBytes.size - pos)
+            sseStreamBytes.copyInto(buf, 0, pos, pos + len)
+            val out = decoder.push(buf, len)
+            for (ev in out) {
+                events++
+                chk += ev.data.length
+            }
+            pos += len
+        }
+        for (ev in decoder.end()) {
+            events++
+            chk += ev.data.length
+        }
+        val err = if (events == 45_000L) 0L else 1L
+        Triple(events, sseStreamBytes.size.toLong(), err to chk)
+    }
+
+    // 8. parseStreamingJson progressive preview across 200 checkpoints of a 30 KB tool-call JSON
+    val bigToolJson = buildString(32_000) {
+        append("{\"path\":\"src/Service.kt\",\"content\":\"")
+        repeat(600) { append("line $it: val x = \\\"hello world $it\\\"\\n") }
+        append("\",\"mode\":\"overwrite\"}")
+    }
+    val prefixes = (1..200).map { step ->
+        val cut = ((bigToolJson.length.toLong() * step) / 200L).toInt().coerceAtLeast(1)
+        bigToolJson.substring(0, cut)
+    }
+    measureBenchmark("streaming_json_preview", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        for (p in prefixes) {
+            val obj = parseStreamingJson(p)
+            chk += obj.size
+            if (p.length == bigToolJson.length && obj["mode"]?.toString() != "\"overwrite\"") err++
+        }
+        Triple(prefixes.size.toLong(), prefixes.sumOf { it.length.toLong() }, err to chk)
+    }
+
+    // 9. JsonRpcLineReader feeding 25,000 JSON-RPC responses + 4 MB stderr bursts
+    val mcpChunks = List(250) { batch ->
+        buildString(16_384) {
+            for (j in 0 until 100) {
+                val id = batch * 100 + j + 1
+                append("""{"jsonrpc":"2.0","id":$id,"result":{"content":[{"type":"text","text":"mcp-payload-$id-你好-0123456789abcdef"}]}}""")
+                append('\n')
+            }
+        }
+    }
+    val stderrChunk = "stderr-warning-line-0123456789abcdef-abcdefghijklmnopqrstuvwxyz\n".repeat(256) // ~16 KB
+    val mcpTotalBytes = mcpChunks.sumOf { it.encodeToByteArray().size.toLong() } + stderrChunk.length.toLong() * 250L
+    measureBenchmark("mcp_line_reader_25k", label, warmup, measure) {
+        var msgCount = 0L
+        var err = 0L
+        var chk = 0L
+        val reader = JsonRpcLineReader(
+            maxMessageBytes = 16 * 1024 * 1024,
+            maxStderrBytes = 64 * 1024,
+            onMessage = { m: JsonRpcMessage ->
+                msgCount++
+                chk += m.hashCode()
+            },
+            onError = { err++ },
+        )
+        for (c in mcpChunks) {
+            reader.feedStdout(c)
+            reader.feedStderr(stderrChunk)
+        }
+        reader.end()
+        val tail = reader.getStderrTail()
+        if (msgCount != 25_000L || tail.length > 64 * 1024 || tail.isEmpty()) err++
+        Triple(msgCount, mcpTotalBytes, err to (chk xor tail.length.toLong()))
+    }
+
+    // 10. TUI 1,000-frame live differential render + ANSI width/wrap stress
+    val baseLines = List(38) { idx ->
+        "${AnsiColors.fg256(39)}[line-$idx]${AnsiColors.RESET} ${AnsiColors.bold("Status")}: processing 中文内容 & ANSI 🚀 padding $idx"
+    }
+    val wrapSample = "${AnsiColors.fg256(214)}Warning:${AnsiColors.RESET} This is a styled multi-word paragraph with 中文字符 and 🚀 emoji that wraps cleanly across 100 terminal columns without losing active ANSI colors."
+    measureBenchmark("tui_diff_render_1000f", label, warmup, measure) {
+        val termScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var err = 0L
+        var chk = 0L
+        try {
+            val vt = VirtualTerminal(120, 40, true)
+            val tui = TUI(vt, TuiMode.REGULAR, false, termScope)
+            var frame = 0
+            val comp = object : Component {
+                override fun render(width: Int): List<String> {
+                    val out = ArrayList<String>(40)
+                    out.addAll(baseLines)
+                    out.addAll(wrapTextWithAnsi("$wrapSample [frame=$frame]", width).take(2))
+                    return out
+                }
+            }
+            tui.addChild(comp)
+            tui.start()
+            repeat(1_000) { f ->
+                frame = f
+                tui.renderNow(false)
+                chk += visibleWidth(baseLines[f % baseLines.size])
+            }
+            val writtenLen = vt.writes.sumOf { it.length.toLong() }
+            if (writtenLen == 0L) err++
+            chk = chk xor writtenLen
+            tui.stop()
+            Triple(1_000L, writtenLen, err to chk)
+        } finally {
+            termScope.cancel()
+        }
+    }
+
+    // 11. Wave 1: Markdown live streaming 500 deltas + render(100) after every delta
+    val mdDeltas = buildList(500) {
+        for (i in 1..500) {
+            when {
+                i % 50 == 1 -> add("\n## Section $i — 架构与性能分析\n\n")
+                i % 25 == 0 -> add("\n```kotlin\nfun step$i(x: Int) = x * $i\n```\n\n")
+                i % 5 == 0 -> add("- Bullet item $i: streaming **Markdown** chunk with `inlineCode($i)` and 中文说明.\n")
+                else -> add("Token $i explains incremental block caching and ANSI wrapping behavior. ")
+            }
+        }
+    }
+    val mdTotalBytes = mdDeltas.sumOf { it.encodeToByteArray().size.toLong() }
+    val mdDefaultTheme = run {
+        val ctor = MarkdownTheme::class.java.declaredConstructors.first {
+            it.parameterTypes.lastOrNull()?.name == "kotlin.jvm.internal.DefaultConstructorMarker"
+        }
+        val params = Array<Any?>(ctor.parameterCount) { null }
+        params[ctor.parameterCount - 2] = -1
+        ctor.newInstance(*params) as MarkdownTheme
+    }
+    val mdAppendMethod = runCatching {
+        Markdown::class.java.getMethod("appendText", String::class.java)
+    }.getOrNull()
+    measureBenchmark("markdown_stream_500_deltas", label, warmup, measure) {
+        val md = Markdown("", 0, 0, mdDefaultTheme, null)
+        var err = 0L
+        var chk = 0L
+        var lastLineCount = 0
+        if (mdAppendMethod != null) {
+            for (d in mdDeltas) {
+                mdAppendMethod.invoke(md, d)
+                val rendered = md.render(100)
+                lastLineCount = rendered.size
+                chk += lastLineCount
+            }
+        } else {
+            val sb = StringBuilder(mdTotalBytes.toInt())
+            for (d in mdDeltas) {
+                sb.append(d)
+                md.setText(sb.toString())
+                val rendered = md.render(100)
+                lastLineCount = rendered.size
+                chk += lastLineCount
+            }
+        }
+        if (lastLineCount < 200) err++
+        Triple(mdDeltas.size.toLong(), mdTotalBytes, err to chk)
+    }
+
+    // 12. Wave 1: Incremental 100 KB tool-call JSON streaming preview across 500 chunks
+    val toolJson100k = buildString(105_000) {
+        append("{\"path\":\"src/LargeService.kt\",\"content\":\"")
+        repeat(2_000) { append("line $it: val v$it = \\\"payload-$it-0123456789\\\"\\n") }
+        append("\",\"mode\":\"overwrite\"}")
+    }
+    val jsonChunks500 = buildList(500) {
+        val step = (toolJson100k.length + 499) / 500
+        var pos = 0
+        while (pos < toolJson100k.length) {
+            val end = minOf(toolJson100k.length, pos + step)
+            add(toolJson100k.substring(pos, end))
+            pos = end
+        }
+    }
+    val streamingParserClass = runCatching { Class.forName("dev.pi.ai.util.StreamingJsonParser") }.getOrNull()
+    val parserAppend = streamingParserClass?.getMethod("append", String::class.java)
+    val parserSnap = streamingParserClass?.getMethod("snapshotObject", Boolean::class.javaPrimitiveType)
+    measureBenchmark("streaming_tool_json_100kb", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        var lastObj: JsonObject = JsonObject(emptyMap())
+        if (streamingParserClass != null && parserAppend != null && parserSnap != null) {
+            val parser = streamingParserClass.getDeclaredConstructor().newInstance()
+            for (chunk in jsonChunks500) {
+                parserAppend.invoke(parser, chunk)
+                lastObj = parserSnap.invoke(parser, false) as JsonObject
+                chk += lastObj.size
+            }
+            lastObj = parserSnap.invoke(parser, true) as JsonObject
+        } else {
+            val sb = StringBuilder(toolJson100k.length)
+            for (chunk in jsonChunks500) {
+                sb.append(chunk)
+                lastObj = parseStreamingJson(sb.toString())
+                chk += lastObj.size
+            }
+        }
+        if (lastObj["mode"]?.toString() != "\"overwrite\"") err++
+        Triple(jsonChunks500.size.toLong(), toolJson100k.length.toLong(), err to chk)
+    }
+
+    // 13. Wave 1: SessionManager.list() repeated metadata listing across 80 real JSONL files
+    measureBenchmark("session_list_80_cached", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        repeat(10) {
+            val list = SessionManager.list(sessDir, fs)
+            if (list.size != 80) err++
+            chk = chk * 31L + list.size
+        }
+        Triple(10L * 80L, totalSessBytes * 10L, err to chk)
+    }
+}

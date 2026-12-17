@@ -468,4 +468,139 @@ class TuiCoreAndComponentsTest {
         val topFrame = renderLayoutFrame(layout, width = 40, height = 10)
         assertEquals("row-0", stripAnsi(topFrame.lines.first()).trim())
     }
+
+    @Test
+    fun wave1MarkdownListAppendUnclosedBracketsBoxCacheAndEditorPastesWork() {
+        // 1. Streaming trailing tight list via appendText matches fresh render & reuses line refs
+        val md = Markdown(paddingX = 1)
+        val fullList = StringBuilder("# Plan\n\n")
+        md.appendText("# Plan\n\n")
+        md.render(72)
+        for (i in 1..120) {
+            val item = "- Item $i with **bold** and `code$i`\n"
+            fullList.append(item)
+            md.appendText(item.substring(0, 8))
+            md.render(72)
+            md.appendText(item.substring(8))
+            md.render(72)
+        }
+        val streamedList = md.render(72)
+        val freshList = Markdown(text = fullList.toString(), paddingX = 1).render(72)
+        assertEquals(freshList, streamedList)
+
+        // 2. Thousands of unclosed '[' and '[x](' stay linear and preserve literal text
+        val manyBrackets = "[ok](https://pi.dev) " + "[x](unclosed ".repeat(500) + "[".repeat(4000)
+        val bracketRendered = Markdown(manyBrackets).render(80).joinToString("") { stripAnsi(it) }
+        assertTrue("ok" in bracketRendered)
+        assertTrue("[x](unclosed" in bracketRendered)
+        assertTrue("[[[[" in bracketRendered)
+
+        // 3. Box caches rendered output when children are unchanged; HStack composites styled columns in single pass
+        val inner = Text("Cached box text")
+        val box = Box(bordered = true).apply { addChild(inner) }
+        val b1 = box.render(40)
+        val b2 = box.render(40)
+        assertSame(b1, b2, "Box should return cached lines when child references are unchanged")
+        inner.setText("Changed box text")
+        val b3 = box.render(40)
+        assertNotSame(b1, b3)
+
+        val hs = HStack(gap = 2).apply {
+            add(Text(AnsiColors.fgRgb(255, 128, 0) + "Alpha" + AnsiColors.RESET), basis = 10)
+            add(Text(AnsiColors.bold("Beta")), basis = 10)
+            add(Text("Gamma"), basis = 10)
+        }
+        val hsLines = hs.render(34)
+        assertEquals(1, hsLines.size)
+        assertEquals(34, visibleWidth(hsLines[0]))
+        val hsPlain = stripAnsi(hsLines[0])
+        assertTrue("Alpha" in hsPlain && "Beta" in hsPlain && "Gamma" in hsPlain)
+
+        // 4. Editor single-pass paste expansion does not re-expand paste markers inside pasted content
+        val editor = Editor().apply { focused = true }
+        val p1 = (1..12).joinToString("\n") { "p1-line-$it [paste #2 +12 lines]" }
+        val p2 = (1..12).joinToString("\n") { "p2-line-$it" }
+        editor.handleInput("$BRACKETED_PASTE_START$p1$BRACKETED_PASTE_END")
+        editor.handleInput(" ")
+        editor.handleInput("$BRACKETED_PASTE_START$p2$BRACKETED_PASTE_END")
+        assertEquals("$p1 $p2", editor.getExpandedText())
+
+        // 5. Key parsing fast paths match all legacy & modern sequences
+        assertEquals("a", parseKey("a"))
+        assertEquals("a", parseKey("A"))
+        assertEquals("space", parseKey(" "))
+        assertEquals("enter", parseKey("\r"))
+        assertEquals("backspace", parseKey("\u007F"))
+        assertEquals("escape", parseKey("\u001B"))
+        assertEquals("ctrl+a", parseKey("\u0001"))
+        assertEquals("alt+b", parseKey("\u001Bb"))
+        assertEquals("ctrl+alt+a", parseKey("\u001B\u0001"))
+        assertEquals("pageup", parseKey("\u001B[5~"))
+        assertEquals("ctrl+home", parseKey("\u001B[1;5H"))
+        assertEquals("shift+enter", parseKey("\u001B[27;2;13~"))
+        assertEquals("ctrl+_", parseKey("\u001F"))
+    }
+
+    @Test
+    fun wave0StdinAltUnwedgeRegularOverlayViewportBottomAppendRestartAndSettingsScroll() {
+        // 1) StdinBuffer Alt+]/Alt+P/Alt+_ flush cleanly without wedging input or breaking active paste
+        val received = mutableListOf<String>()
+        val pasted = mutableListOf<String>()
+        val sb = StdinBuffer(onData = { received += it }, onPaste = { pasted += it })
+        for (seq in listOf("\u001B]", "\u001BP", "\u001B_")) {
+            sb.process(seq)
+            assertTrue(sb.hasPendingInput)
+            sb.flushIncompleteSequence()
+            sb.process("x")
+        }
+        assertEquals(listOf("\u001B]", "x", "\u001BP", "x", "\u001B_", "x"), received)
+
+        // flushIncompleteSequence must NOT abort an active bracketed paste
+        sb.process("$BRACKETED_PASTE_START" + "hello ")
+        assertTrue(sb.isInPaste)
+        assertTrue(sb.flushIncompleteSequence().isEmpty())
+        sb.process("world$BRACKETED_PASTE_END")
+        assertEquals(listOf("hello world"), pasted)
+
+        // 2) TUI Regular mode overlay composites inside the visible bottom viewport (not scrollback row 0)
+        val term = VirtualTerminal(columns = 40, rows = 8)
+        val tui = TUI(term, mode = TuiMode.REGULAR)
+        val lines = (0 until 20).map { "row-$it" }.toMutableList()
+        tui.addChild(object : Component {
+            override fun render(width: Int): List<String> = lines.toList()
+        })
+        tui.start()
+        tui.showOverlay(Text("DIALOG-VISIBLE"), OverlayOptions(width = 20, anchor = OverlayAnchor.CENTER))
+        tui.renderNow()
+        val screenWithOverlay = term.plainScreenText()
+        assertTrue("DIALOG-VISIBLE" in screenWithOverlay, "Overlay must appear in visible bottom viewport:\n$screenWithOverlay")
+
+        // 3) TUI Regular mode pure bottom append uses \r\n (scrolls) instead of clamping CUD \x1b[nB
+        tui.hideOverlay()
+        tui.renderNow()
+        val beforeWrites = term.writes.size
+        lines += "row-20-appended"
+        tui.renderNow()
+        val appendWrite = term.writes.drop(beforeWrites).joinToString("")
+        assertTrue("\r\n" in appendWrite, "Bottom append must emit \\r\\n to scroll viewport: ${appendWrite.replace("\u001B", "<ESC>")}")
+        assertFalse("\u001B[1B" in appendWrite, "Bottom append must not use CUD below last rendered row")
+        assertTrue("row-20-appended" in term.plainScreenText())
+
+        // 4) TUI is restartable after stop()
+        tui.stop()
+        lines += "row-21-after-restart"
+        tui.start()
+        assertTrue("row-21-after-restart" in term.plainScreenText())
+        tui.stop()
+
+        // 5) SettingsList scrolls viewport when item count > maxVisible
+        val settingsItems = (1..12).map { i ->
+            SettingsItem(id = "s$i", label = "Setting $i", currentValue = "v$i", values = listOf("v$i", "alt$i"))
+        }
+        val settingsList = SettingsList(items = settingsItems, maxVisible = 4)
+        repeat(10) { settingsList.handleInput("\u001B[B") } // down 10 times -> index 10 ("Setting 11")
+        val renderedSettings = settingsList.render(60).joinToString("\n") { stripAnsi(it) }
+        assertTrue("Setting 11" in renderedSettings, "Scrolled settings item missing:\n$renderedSettings")
+        assertTrue("(11/12)" in renderedSettings, "Scroll indicator missing:\n$renderedSettings")
+    }
 }

@@ -11,7 +11,9 @@ import dev.pi.ai.model.SystemMessage
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.contentText
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.formatIsoUtc
 import dev.pi.ai.util.getCurrentSystemMessage
@@ -25,6 +27,10 @@ import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.userHomeDir
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Append-only tree-structured JSONL session manager compatible with TS Pi v3 session files.
@@ -37,27 +43,30 @@ public class SessionManager private constructor(
     private val persist: Boolean,
     private val fs: FileSystem,
 ) {
+    private val lock: PiLock = createPiLock()
     private var header: SessionHeader? = null
     private val entries = mutableListOf<SessionEntry>()
     private val byId = LinkedHashMap<String, SessionEntry>()
     private val labelsById = LinkedHashMap<String, Pair<String, String>>() // targetId -> (label, timestamp)
     private var leafId: String? = null
     private var flushedToDisk: Boolean = false
+    private var dirtyOnDisk: Boolean = false
+    private var hasAssistantEntry: Boolean = false
+    private var cachedSessionName: String? = null
 
     public fun getCwd(): String = cwd
     public fun getSessionDir(): String = sessionDir
-    public fun getSessionFile(): String? = sessionFile
-    public fun getHeader(): SessionHeader? = header
-    public fun getSessionId(): String = header?.id ?: ""
-    public fun getLeafId(): String? = leafId
-    public fun getEntries(): List<SessionEntry> = entries.toList()
-    public fun getEntry(id: String): SessionEntry? = byId[id]
-    public fun getLabel(id: String): String? = labelsById[id]?.first
+    public fun getSessionFile(): String? = lock.withLock { sessionFile }
+    public fun getHeader(): SessionHeader? = lock.withLock { header }
+    public fun getSessionId(): String = lock.withLock { header?.id ?: "" }
+    public fun getLeafId(): String? = lock.withLock { leafId }
+    public fun getEntries(): List<SessionEntry> = lock.withLock { entries.toList() }
+    public fun getEntry(id: String): SessionEntry? = lock.withLock { byId[id] }
+    public fun getLabel(id: String): String? = lock.withLock { labelsById[id]?.first }
 
-    public fun getSessionName(): String? =
-        entries.filterIsInstance<SessionInfoEntry>().lastOrNull()?.name
+    public fun getSessionName(): String? = lock.withLock { cachedSessionName }
 
-    public fun newSession(id: String = uuidv7(), parentSession: String? = null): String? {
+    public fun newSession(id: String = uuidv7(), parentSession: String? = null): String? = lock.withLock {
         val now = currentTimeMillis()
         val iso = formatIsoUtc(now)
         header = SessionHeader(
@@ -72,6 +81,9 @@ public class SessionManager private constructor(
         labelsById.clear()
         leafId = null
         flushedToDisk = false
+        dirtyOnDisk = false
+        hasAssistantEntry = false
+        cachedSessionName = null
 
         if (persist) {
             val safeTs = iso.replace(":", "-").replace(".", "-")
@@ -79,10 +91,10 @@ public class SessionManager private constructor(
         } else {
             sessionFile = null
         }
-        return sessionFile
+        sessionFile
     }
 
-    public fun appendMessage(message: AgentMessage): String {
+    public fun appendMessage(message: AgentMessage): String = lock.withLock {
         val entry = SessionMessageEntry(
             id = nextId(),
             parentId = leafId,
@@ -90,10 +102,10 @@ public class SessionManager private constructor(
             message = message,
         )
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
-    public fun appendModelChange(provider: String, modelId: String): String {
+    public fun appendModelChange(provider: String, modelId: String): String = lock.withLock {
         val entry = ModelChangeEntry(
             id = nextId(),
             parentId = leafId,
@@ -102,10 +114,10 @@ public class SessionManager private constructor(
             modelId = modelId,
         )
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
-    public fun appendThinkingLevelChange(thinkingLevel: String): String {
+    public fun appendThinkingLevelChange(thinkingLevel: String): String = lock.withLock {
         val entry = ThinkingLevelChangeEntry(
             id = nextId(),
             parentId = leafId,
@@ -113,10 +125,10 @@ public class SessionManager private constructor(
             thinkingLevel = thinkingLevel,
         )
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
-    public fun appendUsage(kind: String, provider: String, model: String, usage: Usage, note: String? = null): String {
+    public fun appendUsage(kind: String, provider: String, model: String, usage: Usage, note: String? = null): String = lock.withLock {
         val entry = UsageEntry(
             id = nextId(),
             parentId = leafId,
@@ -128,7 +140,7 @@ public class SessionManager private constructor(
             note = note,
         )
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
     public fun appendCompaction(
@@ -139,7 +151,7 @@ public class SessionManager private constructor(
         usage: Usage? = null,
         fromHook: Boolean? = null,
         systemMessage: SystemMessage? = null,
-    ): String {
+    ): String = lock.withLock {
         val entry = CompactionEntry(
             id = nextId(),
             parentId = leafId,
@@ -153,7 +165,7 @@ public class SessionManager private constructor(
             systemMessage = systemMessage,
         )
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
     public fun appendBranchSummary(
@@ -162,7 +174,7 @@ public class SessionManager private constructor(
         details: JsonElement? = null,
         usage: Usage? = null,
         fromHook: Boolean? = null,
-    ): String {
+    ): String = lock.withLock {
         val entry = BranchSummaryEntry(
             id = nextId(),
             parentId = leafId,
@@ -174,10 +186,10 @@ public class SessionManager private constructor(
             fromHook = fromHook,
         )
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
-    public fun appendCustomEntry(customType: String, data: JsonElement? = null): String {
+    public fun appendCustomEntry(customType: String, data: JsonElement? = null): String = lock.withLock {
         val entry = CustomEntry(
             id = nextId(),
             parentId = leafId,
@@ -186,7 +198,7 @@ public class SessionManager private constructor(
             data = data,
         )
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
     public fun appendCustomMessageEntry(
@@ -194,7 +206,7 @@ public class SessionManager private constructor(
         content: List<dev.pi.ai.model.ContentBlock>,
         display: Boolean = true,
         details: JsonElement? = null,
-    ): String {
+    ): String = lock.withLock {
         val entry = CustomMessageEntry(
             id = nextId(),
             parentId = leafId,
@@ -205,10 +217,10 @@ public class SessionManager private constructor(
             display = display,
         )
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
-    public fun appendLabel(targetId: String, label: String?): String {
+    public fun appendLabel(targetId: String, label: String?): String = lock.withLock {
         require(targetId in byId) { "Target entry $targetId not found" }
         val ts = formatIsoUtc(currentTimeMillis())
         val entry = LabelEntry(
@@ -220,22 +232,40 @@ public class SessionManager private constructor(
         )
         appendEntry(entry)
         if (label != null) labelsById[targetId] = label to ts else labelsById.remove(targetId)
-        return entry.id
+        entry.id
     }
 
-    public fun appendSessionInfo(name: String): String {
+    public fun appendContextEdit(
+        targetId: String,
+        replacement: ContextEditReplacement? = null,
+    ): String = lock.withLock {
+        require(targetId in byId) { "Target entry $targetId not found" }
+        val entry = ContextEditEntry(
+            id = nextId(),
+            parentId = leafId,
+            timestamp = formatIsoUtc(currentTimeMillis()),
+            targetId = targetId,
+            replacement = replacement,
+        )
+        appendEntry(entry)
+        entry.id
+    }
+
+    public fun appendSessionInfo(name: String): String = lock.withLock {
+        val trimmed = name.trim()
         val entry = SessionInfoEntry(
             id = nextId(),
             parentId = leafId,
             timestamp = formatIsoUtc(currentTimeMillis()),
-            name = name.trim(),
+            name = trimmed,
         )
+        cachedSessionName = trimmed
         appendEntry(entry)
-        return entry.id
+        entry.id
     }
 
     /** Move the active leaf pointer to [entryId] so subsequent appends branch from there. */
-    public fun branch(entryId: String?) {
+    public fun branch(entryId: String?) = lock.withLock {
         if (entryId != null) {
             require(entryId in byId) { "Entry $entryId not found" }
         }
@@ -243,7 +273,7 @@ public class SessionManager private constructor(
     }
 
     /** Create a new branched session file containing entries from root up to [leafEntryId]. */
-    public fun createBranchedSession(leafEntryId: String): SessionManager {
+    public fun createBranchedSession(leafEntryId: String): SessionManager = lock.withLock {
         val path = getBranch(leafEntryId)
         val child = SessionManager(cwd, sessionDir, null, persist, fs)
         child.newSession(parentSession = sessionFile)
@@ -253,17 +283,21 @@ public class SessionManager private constructor(
             if (entry is LabelEntry) {
                 if (entry.label != null) child.labelsById[entry.targetId] = entry.label to entry.timestamp
                 else child.labelsById.remove(entry.targetId)
+            } else if (entry is SessionInfoEntry) {
+                child.cachedSessionName = entry.name
+            } else if (entry is SessionMessageEntry && entry.message.role == "assistant") {
+                child.hasAssistantEntry = true
             }
             child.leafId = entry.id
         }
         if (persist && child.entries.isNotEmpty()) {
             child.rewriteFile()
         }
-        return child
+        child
     }
 
     /** Walk parent pointers from [fromId] (default: current leaf) back to root, returning root-to-leaf order. */
-    public fun getBranch(fromId: String? = leafId): List<SessionEntry> {
+    public fun getBranch(fromId: String? = leafId): List<SessionEntry> = lock.withLock {
         val result = ArrayDeque<SessionEntry>()
         var current = fromId?.let { byId[it] }
         val visited = HashSet<String>()
@@ -271,11 +305,11 @@ public class SessionManager private constructor(
             result.addFirst(current)
             current = current.parentId?.let { byId[it] }
         }
-        return result.toList()
+        result.toList()
     }
 
     /** Build a tree view of all entries in this session (iterative + cycle-safe). */
-    public fun getTree(): List<SessionTreeNode> {
+    public fun getTree(): List<SessionTreeNode> = lock.withLock {
         val childrenMap = LinkedHashMap<String?, MutableList<SessionEntry>>()
         for (entry in entries) {
             childrenMap.getOrPut(entry.parentId) { mutableListOf() }.add(entry)
@@ -315,16 +349,22 @@ public class SessionManager private constructor(
                 )
             }
         }
-        return roots.mapNotNull { built[it.id] }
+        roots.mapNotNull { built[it.id] }
     }
 
     /** Reconstruct model-visible [SessionContext] from root to [targetLeafId]. */
-    public fun buildSessionContext(targetLeafId: String? = leafId): SessionContext =
+    public fun buildSessionContext(targetLeafId: String? = leafId): SessionContext = lock.withLock {
         buildSessionContext(entries, targetLeafId, byId)
+    }
 
     private fun appendEntry(entry: SessionEntry) {
         entries += entry
         byId[entry.id] = entry
+        if (entry is SessionMessageEntry && entry.message.role == "assistant") {
+            hasAssistantEntry = true
+        } else if (entry is SessionInfoEntry) {
+            cachedSessionName = entry.name
+        }
         leafId = entry.id
         persistEntry(entry)
     }
@@ -333,19 +373,23 @@ public class SessionManager private constructor(
         if (!persist) return
         val file = sessionFile ?: return
         if (!flushedToDisk) {
-            val hasAssistant = entries.any { it is SessionMessageEntry && it.message.role == "assistant" }
-            // Defer creating file on disk until at least one assistant response or explicit message exists
-            if (!hasAssistant && entries.size < 2) return
+            // Defer creating file on disk until at least one assistant response or 2+ entries exist
+            if (!hasAssistantEntry && entries.size < 2) {
+                dirtyOnDisk = true
+                return
+            }
             rewriteFile()
         } else {
             val line = PiAiJson.encodeToString<FileEntry>(entry) + "\n"
             fs.appendText(file, line)
+            dirtyOnDisk = false
         }
     }
 
-    /** Force-flush header and all entries to disk immediately when persistence is enabled. */
-    public fun flush() {
-        if (!persist) return
+    /** Force-flush header and all entries to disk immediately when persistence is enabled and unflushed changes exist. */
+    public fun flush() = lock.withLock {
+        if (!persist) return@withLock
+        if (flushedToDisk && !dirtyOnDisk) return@withLock
         rewriteFile()
     }
 
@@ -359,6 +403,7 @@ public class SessionManager private constructor(
         }
         fs.writeText(file, sb.toString())
         flushedToDisk = true
+        dirtyOnDisk = false
     }
 
     private fun loadFromFile(path: String) {
@@ -367,19 +412,35 @@ public class SessionManager private constructor(
         labelsById.clear()
         leafId = null
         header = null
+        hasAssistantEntry = false
+        cachedSessionName = null
 
+        var needsVersionUpgrade = false
         fs.forEachLine(path) { line ->
             if (line.isBlank()) return@forEachLine true
             val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                ?: migrateLegacyEntryLine(line, defaultParentId = leafId) { nextId() }
+                    ?.also { needsVersionUpgrade = true }
                 ?: return@forEachLine true
             when (parsed) {
-                is SessionHeader -> header = parsed
+                is SessionHeader -> {
+                    if (parsed.version < CURRENT_SESSION_VERSION) {
+                        needsVersionUpgrade = true
+                        header = parsed.copy(version = CURRENT_SESSION_VERSION)
+                    } else {
+                        header = parsed
+                    }
+                }
                 is SessionEntry -> {
                     entries += parsed
                     byId[parsed.id] = parsed
                     if (parsed is LabelEntry) {
                         if (parsed.label != null) labelsById[parsed.targetId] = parsed.label to parsed.timestamp
                         else labelsById.remove(parsed.targetId)
+                    } else if (parsed is SessionInfoEntry) {
+                        cachedSessionName = parsed.name
+                    } else if (parsed is SessionMessageEntry && parsed.message.role == "assistant") {
+                        hasAssistantEntry = true
                     }
                     leafId = parsed.id
                 }
@@ -395,6 +456,52 @@ public class SessionManager private constructor(
             )
         }
         flushedToDisk = true
+        dirtyOnDisk = needsVersionUpgrade
+    }
+
+    /**
+     * Transparently upgrades v1/v2 session JSONL lines (missing `id`/`parentId`, legacy `hookMessage`
+     * entries, or `session` headers lacking `version`) into v3 [FileEntry] records.
+     */
+    private fun migrateLegacyEntryLine(
+        line: String,
+        defaultParentId: String?,
+        allocateId: () -> String,
+    ): FileEntry? {
+        val obj = runCatching { PiAiJson.parseToJsonElement(line) as? JsonObject }.getOrNull() ?: return null
+        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return null
+        val migratedMap = LinkedHashMap<String, JsonElement>(obj.size + 3)
+        for ((k, v) in obj) migratedMap[k] = v
+
+        if (type == "session") {
+            if ("version" !in migratedMap) migratedMap["version"] = JsonPrimitive(CURRENT_SESSION_VERSION)
+            if ("id" !in migratedMap) migratedMap["id"] = JsonPrimitive(uuidv7())
+            if ("timestamp" !in migratedMap) migratedMap["timestamp"] = JsonPrimitive(formatIsoUtc(currentTimeMillis()))
+            if ("cwd" !in migratedMap) migratedMap["cwd"] = JsonPrimitive(cwd)
+            return runCatching {
+                PiAiJson.decodeFromJsonElement(FileEntry.serializer(), JsonObject(migratedMap))
+            }.getOrNull()
+        }
+
+        // Legacy v1/v2 renames
+        if (type == "hookMessage" || type == "hook_message") {
+            migratedMap["type"] = JsonPrimitive("custom_message")
+            if ("customType" !in migratedMap) {
+                migratedMap["customType"] = migratedMap["hookType"] ?: JsonPrimitive("hook")
+            }
+        }
+        if ("id" !in migratedMap) {
+            migratedMap["id"] = JsonPrimitive(allocateId())
+        }
+        if ("parentId" !in migratedMap) {
+            migratedMap["parentId"] = if (defaultParentId != null) JsonPrimitive(defaultParentId) else kotlinx.serialization.json.JsonNull
+        }
+        if ("timestamp" !in migratedMap) {
+            migratedMap["timestamp"] = JsonPrimitive(formatIsoUtc(currentTimeMillis()))
+        }
+        return runCatching {
+            PiAiJson.decodeFromJsonElement(FileEntry.serializer(), JsonObject(migratedMap))
+        }.getOrNull()
     }
 
     private fun nextId(): String {
@@ -466,15 +573,37 @@ public class SessionManager private constructor(
             return create(cwd, dir, fs)
         }
 
+        private class CachedSessionInfo(
+            val modifiedMs: Long,
+            val fileSize: Long,
+            val info: SessionInfo?,
+        )
+
+        private val defaultFsSessionInfoCache = LinkedHashMap<String, CachedSessionInfo>()
+        private const val MAX_SESSION_INFO_CACHE = 512
+
         public fun list(sessionDir: String, fs: FileSystem = defaultFileSystem()): List<SessionInfo> {
             if (!fs.exists(sessionDir) || !fs.isDirectory(sessionDir)) return emptyList()
+            val useCache = fs === defaultFileSystem()
             return fs.listDir(sessionDir)
                 .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
-                .mapNotNull { entry -> readSessionInfo(entry.path, fs) }
+                .mapNotNull { entry -> readSessionInfo(entry.path, fs, useCache) }
                 .sortedByDescending { it.modifiedMs }
         }
 
-        private fun readSessionInfo(path: String, fs: FileSystem): SessionInfo? {
+        private fun readSessionInfo(path: String, fs: FileSystem, useCache: Boolean = false): SessionInfo? {
+            var statMod = -1L
+            var statSize = -1L
+            if (useCache) {
+                statMod = runCatching { fs.lastModifiedMs(path) }.getOrDefault(-1L)
+                statSize = runCatching { fs.fileSize(path) }.getOrDefault(-1L)
+                if (statMod >= 0L && statSize >= 0L) {
+                    val cached = defaultFsSessionInfoCache[path]
+                    if (cached != null && cached.modifiedMs == statMod && cached.fileSize == statSize) {
+                        return cached.info
+                    }
+                }
+            }
             var header: SessionHeader? = null
             var name: String? = null
             var msgCount = 0
@@ -516,20 +645,30 @@ public class SessionManager private constructor(
                     true
                 }
             }.isSuccess
-            if (!ok) return null
-            val hdr = header ?: return null
-            val mod = fs.lastModifiedMs(path)
-            return SessionInfo(
-                path = path,
-                id = hdr.id,
-                cwd = hdr.cwd,
-                name = name,
-                parentSessionPath = hdr.parentSession,
-                createdMs = mod,
-                modifiedMs = mod,
-                messageCount = msgCount,
-                firstMessage = firstMsg,
-            )
+            val hdr = if (ok) header else null
+            val result = if (hdr == null) {
+                null
+            } else {
+                val mod = if (statMod >= 0L) statMod else fs.lastModifiedMs(path)
+                SessionInfo(
+                    path = path,
+                    id = hdr.id,
+                    cwd = hdr.cwd,
+                    name = name,
+                    parentSessionPath = hdr.parentSession,
+                    createdMs = mod,
+                    modifiedMs = mod,
+                    messageCount = msgCount,
+                    firstMessage = firstMsg,
+                )
+            }
+            if (useCache && statMod >= 0L && statSize >= 0L) {
+                if (defaultFsSessionInfoCache.size >= MAX_SESSION_INFO_CACHE) {
+                    defaultFsSessionInfoCache.clear()
+                }
+                defaultFsSessionInfoCache[path] = CachedSessionInfo(statMod, statSize, result)
+            }
+            return result
         }
 
         /**

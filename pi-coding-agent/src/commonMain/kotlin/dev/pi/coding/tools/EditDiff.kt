@@ -23,7 +23,7 @@ public fun splitBom(raw: String): Pair<String, String> =
     if (raw.startsWith("\uFEFF")) "\uFEFF" to raw.substring(1) else "" to raw
 
 public fun normalizeToLF(text: String): String =
-    text.replace("\r\n", "\n").replace("\r", "\n")
+    if ('\r' !in text) text else text.replace("\r\n", "\n").replace("\r", "\n")
 
 public fun normalizeForFuzzyMatch(text: String): String =
     normalizeForFuzzyMatchWithMap(text).first
@@ -81,6 +81,7 @@ public fun applyEditsToNormalizedContent(
     normalizedContent: String,
     edits: List<TextEdit>,
     filePath: String,
+    buildNewContent: Boolean = true,
 ): AppliedEditsResult {
     require(edits.isNotEmpty()) { "edits must contain at least one replacement." }
 
@@ -91,12 +92,12 @@ public fun applyEditsToNormalizedContent(
         val normNew = normalizeToLF(edit.newText)
         require(normOld.isNotEmpty()) { "Edit #$idx oldText must not be empty." }
 
-        val exactMatches = findAllOccurrences(normalizedContent, normOld)
-        if (exactMatches.size == 1) {
-            TextReplacement(exactMatches[0], normOld.length, normNew)
-        } else if (exactMatches.size > 1) {
+        val exactIdx = findUniqueOccurrence(normalizedContent, normOld)
+        if (exactIdx >= 0) {
+            TextReplacement(exactIdx, normOld.length, normNew)
+        } else if (exactIdx == MULTIPLE_OCCURRENCES) {
             throw IllegalArgumentException(
-                "Found ${exactMatches.size} occurrences of oldText in $filePath. Provide more context to make the match unique.",
+                "Found multiple occurrences of oldText in $filePath. Provide more context to make the match unique.",
             )
         } else {
             val fuzzyOld = normalizeForFuzzyMatch(normOld)
@@ -106,18 +107,18 @@ public fun applyEditsToNormalizedContent(
                 )
             }
             val (fuzzyContent, fuzzyToOrig) = fuzzyWithMap
-            val fuzzyMatches = findAllOccurrences(fuzzyContent, fuzzyOld)
-            if (fuzzyMatches.isEmpty()) {
+            val fuzzyIdx = findUniqueOccurrence(fuzzyContent, fuzzyOld)
+            if (fuzzyIdx == NO_OCCURRENCE) {
                 throw IllegalArgumentException(
                     "Could not find exact or fuzzy match for oldText in $filePath. Verify exact lines and whitespace.",
                 )
             }
-            if (fuzzyMatches.size > 1) {
+            if (fuzzyIdx == MULTIPLE_OCCURRENCES) {
                 throw IllegalArgumentException(
-                    "Found ${fuzzyMatches.size} fuzzy occurrences of oldText in $filePath. Provide more context to make the match unique.",
+                    "Found multiple fuzzy occurrences of oldText in $filePath. Provide more context to make the match unique.",
                 )
             }
-            val fStart = fuzzyMatches[0]
+            val fStart = fuzzyIdx
             val fEnd = fStart + fuzzyOld.length
             val origStart = fuzzyToOrig[fStart]
             val origEnd = fuzzyToOrig[fEnd]
@@ -144,15 +145,19 @@ public fun applyEditsToNormalizedContent(
         throw IllegalArgumentException("No changes made to $filePath: replacement produced identical content.")
     }
 
-    val sb = StringBuilder(base.length + sorted.sumOf { it.newText.length - it.matchLength })
-    var pos = 0
-    for (rep in sorted) {
-        sb.append(base, pos, rep.matchIndex)
-        sb.append(rep.newText)
-        pos = rep.matchIndex + rep.matchLength
+    val newContent = if (buildNewContent) {
+        val sb = StringBuilder(base.length + sorted.sumOf { it.newText.length - it.matchLength })
+        var pos = 0
+        for (rep in sorted) {
+            sb.append(base, pos, rep.matchIndex)
+            sb.append(rep.newText)
+            pos = rep.matchIndex + rep.matchLength
+        }
+        sb.append(base, pos, base.length)
+        sb.toString()
+    } else {
+        ""
     }
-    sb.append(base, pos, base.length)
-    val newContent = sb.toString()
 
     val (diff, firstChangedLine) = generateUnifiedDiffFromReplacements(filePath, base, sorted)
 
@@ -203,16 +208,18 @@ public fun applyReplacementsToOriginal(
     return sb.toString()
 }
 
-private fun findAllOccurrences(haystack: String, needle: String): List<Int> {
-    val indices = mutableListOf<Int>()
-    var from = 0
-    while (from <= haystack.length) {
-        val idx = haystack.indexOf(needle, from)
-        if (idx < 0) break
-        indices += idx
-        from = idx + 1
-    }
-    return indices
+private const val NO_OCCURRENCE = -1
+private const val MULTIPLE_OCCURRENCES = -2
+
+/**
+ * Returns the unique start offset of [needle] in [haystack], [NO_OCCURRENCE] if absent,
+ * or [MULTIPLE_OCCURRENCES] immediately on the 2nd match (zero boxing, at most 2 `indexOf` scans).
+ */
+private fun findUniqueOccurrence(haystack: String, needle: String): Int {
+    val first = haystack.indexOf(needle)
+    if (first < 0) return NO_OCCURRENCE
+    val second = haystack.indexOf(needle, first + 1)
+    return if (second >= 0) MULTIPLE_OCCURRENCES else first
 }
 
 private fun generateUnifiedDiffFromReplacements(

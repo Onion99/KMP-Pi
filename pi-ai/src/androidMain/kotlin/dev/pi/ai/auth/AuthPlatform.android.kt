@@ -14,9 +14,11 @@ import java.io.File
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.Executors
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.thread
 
@@ -73,7 +75,13 @@ public class AndroidFileCredentialStore(
     public val authFile: File,
 ) : CredentialStore {
     private val fileMutex = Mutex()
+    private val providerLocksMutex = Mutex()
+    private val providerLocks = LinkedHashMap<String, Mutex>()
     private val rawMapSerializer = MapSerializer(String.serializer(), JsonElement.serializer())
+
+    private suspend fun providerMutex(providerId: String): Mutex = providerLocksMutex.withLock {
+        providerLocks.getOrPut(providerId) { Mutex() }
+    }
 
     private data class CachedAuthFile(
         val mtimeMs: Long,
@@ -111,15 +119,19 @@ public class AndroidFileCredentialStore(
     }
 
     override suspend fun modify(providerId: String, fn: suspend (Credential?) -> Credential?): Credential? =
-        fileMutex.withLock {
-            val raw = readRawMap().toMutableMap()
-            val current = raw[providerId]?.let {
-                runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
+        providerMutex(providerId).withLock {
+            val current = fileMutex.withLock {
+                readRawMap()[providerId]?.let {
+                    runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
+                }
             }
             val next = fn(current)
             if (next != null) {
-                raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
-                writeRawMap(raw)
+                fileMutex.withLock {
+                    val raw = readRawMap().toMutableMap()
+                    raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
+                    writeRawMap(raw)
+                }
                 next
             } else {
                 current
@@ -163,16 +175,28 @@ public class AndroidFileCredentialStore(
 
     private fun writeRawMap(map: Map<String, JsonElement>) {
         authFile.parentFile?.mkdirs()
-        val json = PiAiJson.encodeToString(rawMapSerializer, map)
-        val tmp = File(authFile.parentFile, "${authFile.name}.tmp")
-        tmp.writeText(json + "\n", StandardCharsets.UTF_8)
-        tmp.setReadable(false, false)
-        tmp.setReadable(true, true)
-        tmp.setWritable(false, false)
-        tmp.setWritable(true, true)
-        if (!tmp.renameTo(authFile)) {
-            authFile.writeText(json + "\n", StandardCharsets.UTF_8)
-            tmp.delete()
+        val json = PiAiJson.encodeToString(rawMapSerializer, map) + "\n"
+        val tmp = File(authFile.parentFile, "${authFile.name}.${uuidv7()}.tmp")
+        try {
+            // Create empty file and restrict permissions BEFORE writing credentials (avoid TOCTOU exposure).
+            tmp.createNewFile()
+            tmp.setReadable(false, false)
+            tmp.setWritable(false, false)
+            tmp.setReadable(true, true)
+            tmp.setWritable(true, true)
+            tmp.writeText(json, StandardCharsets.UTF_8)
+            if (!tmp.renameTo(authFile)) {
+                authFile.createNewFile()
+                authFile.setReadable(false, false)
+                authFile.setWritable(false, false)
+                authFile.setReadable(true, true)
+                authFile.setWritable(true, true)
+                authFile.writeText(json, StandardCharsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
         }
         val mtime = authFile.lastModified()
         val size = authFile.length()
@@ -180,7 +204,7 @@ public class AndroidFileCredentialStore(
     }
 }
 
-public actual fun startOAuthCallbackServer(
+public actual suspend fun startOAuthCallbackServer(
     providerName: String,
     host: String,
     port: Int,
@@ -190,66 +214,75 @@ public actual fun startOAuthCallbackServer(
     requireLoopbackOAuthHost(host)
     val result = CompletableDeferred<Map<String, String>>()
     val bindAddr = InetAddress.getByName(host)
-    val serverSocket = ServerSocket(port, 8, bindAddr)
+    val serverSocket = ServerSocket(port, 16, bindAddr)
+    serverSocket.soTimeout = 1_000
     val boundPort = serverSocket.localPort
     val normalizedPath = if (path.startsWith("/")) path else "/$path"
+    val workerPool = Executors.newCachedThreadPool { r ->
+        Thread(r, "pi-android-oauth-worker").apply { isDaemon = true }
+    }
 
     val acceptThread = thread(start = true, isDaemon = true, name = "pi-android-oauth-callback") {
         while (!serverSocket.isClosed && !result.isCompleted) {
             val socket = try {
                 serverSocket.accept()
+            } catch (_: SocketTimeoutException) {
+                continue
             } catch (_: Throwable) {
                 break
             }
-            socket.use { s ->
-                runCatching {
-                    val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
-                    val requestLine = reader.readLine() ?: return@runCatching
-                    // Drain HTTP headers
-                    while (true) {
-                        val headerLine = reader.readLine()
-                        if (headerLine.isNullOrEmpty()) break
-                    }
-                    val parts = requestLine.split(' ')
-                    val method = parts.getOrNull(0).orEmpty()
-                    val target = parts.getOrNull(1).orEmpty()
-                    val reqPath = target.substringBefore('?')
-                    val rawQuery = if ('?' in target) target.substringAfter('?') else null
+            workerPool.execute {
+                socket.use { s ->
+                    runCatching {
+                        s.soTimeout = 5_000
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
+                        val requestLine = reader.readLine() ?: return@runCatching
+                        // Drain HTTP headers
+                        while (true) {
+                            val headerLine = reader.readLine()
+                            if (headerLine.isNullOrEmpty()) break
+                        }
+                        val parts = requestLine.split(' ')
+                        val method = parts.getOrNull(0).orEmpty()
+                        val target = parts.getOrNull(1).orEmpty()
+                        val reqPath = target.substringBefore('?')
+                        val rawQuery = if ('?' in target) target.substringAfter('?') else null
 
-                    if (reqPath != normalizedPath) {
-                        writeHttpHtml(s, 404, "Not Found", renderOAuthCallbackHtml("Not found", "Unknown callback path."))
-                        return@runCatching
+                        if (reqPath != normalizedPath) {
+                            writeHttpHtml(s, 404, "Not Found", renderOAuthCallbackHtml("Not found", "Unknown callback path."))
+                            return@runCatching
+                        }
+                        if (!method.equals("GET", ignoreCase = true)) {
+                            writeHttpHtml(s, 405, "Method Not Allowed", renderOAuthCallbackHtml("Authentication failed", "Method not allowed."))
+                            return@runCatching
+                        }
+                        val query = parseOAuthQueryParams(rawQuery)
+                        val err = query["error"]
+                        if (!err.isNullOrBlank()) {
+                            val desc = query["error_description"] ?: err
+                            writeHttpHtml(s, 400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "$providerName authorization failed: $desc"))
+                            result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
+                            return@runCatching
+                        }
+                        if (expectedState != null && !constantTimeEquals(expectedState, query["state"])) {
+                            writeHttpHtml(s, 400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "OAuth state mismatch."))
+                            return@runCatching
+                        }
+                        if (query["code"].isNullOrBlank()) {
+                            writeHttpHtml(s, 400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "Missing authorization code."))
+                            return@runCatching
+                        }
+                        writeHttpHtml(
+                            s,
+                            200,
+                            "OK",
+                            renderOAuthCallbackHtml(
+                                "Authentication successful",
+                                "Signed in to $providerName. You may now close this window and return to Pi.",
+                            ),
+                        )
+                        result.complete(query)
                     }
-                    if (!method.equals("GET", ignoreCase = true)) {
-                        writeHttpHtml(s, 405, "Method Not Allowed", renderOAuthCallbackHtml("Authentication failed", "Method not allowed."))
-                        return@runCatching
-                    }
-                    val query = parseOAuthQueryParams(rawQuery)
-                    val err = query["error"]
-                    if (!err.isNullOrBlank()) {
-                        val desc = query["error_description"] ?: err
-                        writeHttpHtml(s, 400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "$providerName authorization failed: $desc"))
-                        result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
-                        return@runCatching
-                    }
-                    if (expectedState != null && !constantTimeEquals(expectedState, query["state"])) {
-                        writeHttpHtml(s, 400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "OAuth state mismatch."))
-                        return@runCatching
-                    }
-                    if (query["code"].isNullOrBlank()) {
-                        writeHttpHtml(s, 400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "Missing authorization code."))
-                        return@runCatching
-                    }
-                    writeHttpHtml(
-                        s,
-                        200,
-                        "OK",
-                        renderOAuthCallbackHtml(
-                            "Authentication successful",
-                            "Signed in to $providerName. You may now close this window and return to Pi.",
-                        ),
-                    )
-                    result.complete(query)
                 }
             }
         }
@@ -265,6 +298,7 @@ public actual fun startOAuthCallbackServer(
             result.cancel()
             runCatching { serverSocket.close() }
             runCatching { acceptThread.interrupt() }
+            runCatching { workerPool.shutdownNow() }
         }
     }
 }

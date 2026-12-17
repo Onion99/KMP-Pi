@@ -16,6 +16,8 @@ import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
 import dev.pi.ai.util.SseDecoder
+import dev.pi.ai.util.SseEventTooLargeException
+import dev.pi.ai.util.StreamingJsonParser
 import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
 import dev.pi.ai.util.getToolStateChanges
@@ -192,5 +194,49 @@ class AiUtilitiesTest {
         ) as UserMessage
         assertEquals("hello from ts", (decoded.content.first() as TextContent).text)
         assertNotNull(PiAiJson.encodeToString<dev.pi.ai.model.Message>(decoded))
+    }
+
+    @Test
+    fun incrementalStreamingJsonParserHandlesSplitEscapesAndLargePayloadsLinearly() {
+        val parser = StreamingJsonParser()
+        val payload = """{"path":"src/App.kt","content":"line1\n\u4F60\u597D\\path","count":42,"nested":{"ok":true,"arr":[1,2,3]}}"""
+        // Feed 3 characters at a time to split escapes, \uXXXX sequences, keys, and numbers
+        var idx = 0
+        while (idx < payload.length) {
+            val next = minOf(idx + 3, payload.length)
+            parser.append(payload.substring(idx, next))
+            parser.snapshotObject()
+            idx = next
+        }
+        val finalObj = parser.snapshotObject(force = true)
+        assertEquals("src/App.kt", finalObj["path"]?.jsonPrimitive?.content)
+        assertEquals("line1\n你好\\path", finalObj["content"]?.jsonPrimitive?.content)
+        assertEquals(42, finalObj["count"]?.jsonPrimitive?.int)
+        assertEquals("true", (finalObj["nested"] as JsonObject)["ok"]?.jsonPrimitive?.content)
+
+        // Large 200KB tool-call stream completes in linear time with copy-credit throttling
+        val bigParser = StreamingJsonParser()
+        bigParser.append("""{"path":"big.txt","content":"""")
+        val chunk = "abcdefghij".repeat(100) // 1000 chars per delta
+        repeat(200) {
+            bigParser.append(chunk)
+            bigParser.snapshotObject()
+        }
+        bigParser.append(""""}""")
+        val bigFinal = bigParser.snapshotObject(force = true)
+        assertEquals("big.txt", bigFinal["path"]?.jsonPrimitive?.content)
+        assertEquals(200_000, bigFinal["content"]?.jsonPrimitive?.content?.length)
+    }
+
+    @Test
+    fun sseDecoderEnforcesMaxEventBytesIncrementally() {
+        val decoder = SseDecoder(maxEventBytes = 64)
+        assertFailsWith<SseEventTooLargeException> {
+            decoder.pushText("data: " + "x".repeat(200) + "\n\n")
+        }
+        // Decoder resets cleanly and continues decoding valid events afterward
+        val ok = decoder.pushText("data: small\n\n")
+        assertEquals(1, ok.size)
+        assertEquals("small", ok[0].data)
     }
 }

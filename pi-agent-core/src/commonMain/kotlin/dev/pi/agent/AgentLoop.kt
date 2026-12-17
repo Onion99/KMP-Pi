@@ -11,6 +11,7 @@ import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.Usage
 import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.stream.AssistantMessageEventStream
 import dev.pi.ai.stream.EventStream
 import dev.pi.ai.util.ToolStateChanges
 import dev.pi.ai.util.currentTimeMillis
@@ -46,8 +47,12 @@ public suspend fun runAgentLoop(
 ): List<AgentMessage> {
     val initialMessages = declareToolChanges(context, prompts)
     val newMessages = initialMessages.toMutableList()
+    val combined = ArrayList<AgentMessage>(context.messages.size + initialMessages.size).apply {
+        addAll(context.messages)
+        addAll(initialMessages)
+    }
     val currentContext = AgentContext(
-        messages = (context.messages + initialMessages).toMutableList(),
+        messages = combined,
         tools = context.tools,
     )
 
@@ -58,7 +63,7 @@ public suspend fun runAgentLoop(
         emit(AgentEvent.MessageEnd(msg))
     }
 
-    runLoop(currentContext, newMessages, config, emit, streamFn)
+    runLoop(currentContext, newMessages, config, emit, streamFn, initialDeclaredTools = context.tools)
     return newMessages
 }
 
@@ -174,20 +179,36 @@ private suspend fun runLoop(
     initialConfig: AgentLoopConfig,
     emit: AgentEventSink,
     streamFn: StreamFn,
+    initialDeclaredTools: List<AgentTool>? = null,
 ) {
     var currentContext = initialContext
     var config = initialConfig
     var lastCompletedTurn: AgentTurnContext? = null
     var explicitContinuation = false
     var pendingMessages: List<AgentMessage> = config.getSteeringMessages?.invoke().orEmpty()
-    var lastDeclaredTools: List<AgentTool>? = null
+    var lastDeclaredTools: List<AgentTool>? = initialDeclaredTools
 
     while (true) {
         var hasMoreToolCalls = true
 
         while (hasMoreToolCalls || pendingMessages.isNotEmpty()) {
             if (!currentCoroutineContext().isActive) {
-                withContext(NonCancellable) { emit(AgentEvent.AgentEnd(newMessages.toList())) }
+                withContext(NonCancellable) {
+                    if (lastCompletedTurn == null) {
+                        val aborted = AssistantMessage(
+                            content = emptyList(),
+                            api = config.model.api,
+                            provider = config.model.provider,
+                            model = config.model.id,
+                            usage = Usage.empty(),
+                            stopReason = StopReason.ABORTED,
+                            errorMessage = "Operation aborted",
+                            timestamp = currentTimeMillis(),
+                        ).toAgentMessage()
+                        emit(AgentEvent.TurnEnd(aborted, emptyList()))
+                    }
+                    emit(AgentEvent.AgentEnd(newMessages.toList()))
+                }
                 return
             }
 
@@ -358,7 +379,13 @@ internal fun declareToolChanges(
         pendingMessages
     }
 
-    val combinedLlm = (context.messages + baseline).mapNotNull { it.asLlmOrNull() }
+    val combinedLlm = ArrayList<dev.pi.ai.model.Message>(context.messages.size + baseline.size)
+    for (msg in context.messages) {
+        msg.asLlmOrNull()?.let { combinedLlm.add(it) }
+    }
+    for (msg in baseline) {
+        msg.asLlmOrNull()?.let { combinedLlm.add(it) }
+    }
     val changes = getToolStateChanges(
         previous = getCurrentTools(combinedLlm),
         current = context.tools.map { it.toToolDeclaration() },
@@ -426,26 +453,32 @@ private suspend fun streamAssistantResponse(
         onPayload = config.onPayload,
         onResponse = config.onResponse,
         samplingParams = config.samplingParams,
+        identity = config.identity,
         toolChoice = config.toolChoice,
         reasoning = config.reasoning,
         thinkingBudgets = config.thinkingBudgets,
     )
 
-    val response = streamFn(config.model, llmContext, options)
     val requestedThinkingLevel = config.reasoning ?: ThinkingLevel.OFF
-
+    var response: AssistantMessageEventStream? = null
     var partialMessage: AssistantMessage? = null
+    var lastWrappedPartial: AgentMessage? = null
     var addedPartial = false
     var terminalMessage: AssistantMessage? = null
 
     try {
-        response.collect { event ->
+        val activeStream = streamFn(config.model, llmContext, options)
+        response = activeStream
+        activeStream.collect { event ->
+            config.onProviderStreamEvent?.invoke(event)
             when (event) {
                 is AssistantMessageEvent.Start -> {
                     partialMessage = event.partial
-                    context.messages.add(event.partial.toAgentMessage())
+                    val wrapped = event.partial.toAgentMessage()
+                    lastWrappedPartial = wrapped
+                    context.messages.add(wrapped)
                     addedPartial = true
-                    emit(AgentEvent.MessageStart(event.partial.toAgentMessage()))
+                    emit(AgentEvent.MessageStart(wrapped))
                 }
                 is AssistantMessageEvent.TextStart,
                 is AssistantMessageEvent.TextDelta,
@@ -458,20 +491,27 @@ private suspend fun streamAssistantResponse(
                 is AssistantMessageEvent.ToolCallEnd -> {
                     val partial = extractPartial(event)
                     if (partialMessage != null && partial != null) {
-                        partialMessage = partial
-                        context.messages[context.messages.lastIndex] = partial.toAgentMessage()
-                        emit(AgentEvent.MessageUpdate(partial.toAgentMessage(), event))
+                        val wrapped = if (partial === partialMessage && lastWrappedPartial != null) {
+                            lastWrappedPartial!!
+                        } else {
+                            partialMessage = partial
+                            partial.toAgentMessage().also {
+                                lastWrappedPartial = it
+                                context.messages[context.messages.lastIndex] = it
+                            }
+                        }
+                        emit(AgentEvent.MessageUpdate(wrapped, event))
                     }
                 }
                 is AssistantMessageEvent.Done,
                 is AssistantMessageEvent.Error -> {
-                    val resolved = response.result().copy(thinkingLevel = requestedThinkingLevel)
+                    val resolved = activeStream.result().copy(thinkingLevel = requestedThinkingLevel)
                     terminalMessage = resolved
                 }
             }
         }
     } catch (e: CancellationException) {
-        response.cancel()
+        response?.cancel()
         val aborted = (partialMessage ?: AssistantMessage(
             content = emptyList(),
             api = config.model.api,
@@ -496,10 +536,10 @@ private suspend fun streamAssistantResponse(
         }
         return aborted
     } finally {
-        response.cancel()
+        response?.cancel()
     }
 
-    val finalMsg = terminalMessage ?: response.result().copy(thinkingLevel = requestedThinkingLevel)
+    val finalMsg = terminalMessage ?: requireNotNull(response).result().copy(thinkingLevel = requestedThinkingLevel)
     if (addedPartial) {
         context.messages[context.messages.lastIndex] = finalMsg.toAgentMessage()
     } else {
@@ -648,7 +688,7 @@ private suspend fun executeToolCallsSequential(
             finalizedCalls += outcome
             continue
         }
-        val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, toolsByName)
+        val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, toolsByName, config.missingToolError)
         val finalized = when (prep) {
             is ToolCallPreparation.Immediate -> {
                 if (prep.cancelled) cancelled = true
@@ -704,7 +744,7 @@ private suspend fun executeToolCallsParallel(
     val entries = mutableListOf<ParallelToolEntry>()
     for (tc in toolCalls) {
         safeEmit(AgentEvent.ToolExecutionStart(tc.id, tc.name, tc.arguments))
-        val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, toolsByName)
+        val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, toolsByName, config.missingToolError)
         when (prep) {
             is ToolCallPreparation.Immediate -> {
                 if (prep.cancelled) cancelled = true
@@ -848,10 +888,10 @@ private suspend fun prepareToolCall(
     toolCall: ToolCall,
     beforeToolCall: (suspend (BeforeToolCallContext) -> BeforeToolCallResult?)?,
     tools: List<AgentTool>,
+    missingToolError: ((ToolCall) -> String)? = null,
 ): ToolCallPreparation {
-    val map = LinkedHashMap<String, AgentTool>(tools.size * 2)
-    for (t in tools) if (t.name !in map) map[t.name] = t
-    return prepareToolCall(currentContext, assistantMessage, toolCall, beforeToolCall, map)
+    val tool = tools.firstOrNull { it.name == toolCall.name }
+    return prepareToolCallWithResolvedTool(currentContext, assistantMessage, toolCall, beforeToolCall, tool, missingToolError)
 }
 
 private suspend fun prepareToolCall(
@@ -860,12 +900,25 @@ private suspend fun prepareToolCall(
     toolCall: ToolCall,
     beforeToolCall: (suspend (BeforeToolCallContext) -> BeforeToolCallResult?)?,
     toolsByName: Map<String, AgentTool>,
+    missingToolError: ((ToolCall) -> String)? = null,
+): ToolCallPreparation =
+    prepareToolCallWithResolvedTool(currentContext, assistantMessage, toolCall, beforeToolCall, toolsByName[toolCall.name], missingToolError)
+
+private suspend fun prepareToolCallWithResolvedTool(
+    currentContext: AgentContext,
+    assistantMessage: AssistantMessage,
+    toolCall: ToolCall,
+    beforeToolCall: (suspend (BeforeToolCallContext) -> BeforeToolCallResult?)?,
+    tool: AgentTool?,
+    missingToolError: ((ToolCall) -> String)? = null,
 ): ToolCallPreparation {
     if (!currentCoroutineContext().isActive) {
         return ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true, cancelled = true)
     }
-    val tool = toolsByName[toolCall.name]
-        ?: return ToolCallPreparation.Immediate(createErrorToolResult("Tool ${toolCall.name} not found"), isError = true)
+    if (tool == null) {
+        val msg = missingToolError?.invoke(toolCall) ?: "Tool ${toolCall.name} not found"
+        return ToolCallPreparation.Immediate(createErrorToolResult(msg), isError = true)
+    }
 
     return try {
         val preparedArgs = tool.prepareArguments(toolCall.arguments)
@@ -953,15 +1006,19 @@ private suspend fun finalizeExecutedToolCall(
             if (override != null) {
                 val structured = override.structuredContent
                     ?: if (override.content != null) null else result.structuredContent
+                val effectiveIsError = override.isError ?: isError
                 result = result.copy(
                     content = override.content ?: result.content,
                     details = override.details ?: result.details,
                     structuredContent = structured,
                     usage = override.usage ?: result.usage,
+                    isError = effectiveIsError,
                     terminate = override.terminate ?: result.terminate,
                 )
-                if (override.isError != null) isError = override.isError
+                isError = effectiveIsError
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             result = createErrorToolResult(e.message ?: e.toString())
             isError = true

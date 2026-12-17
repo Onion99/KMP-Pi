@@ -586,6 +586,7 @@ class ToolsAndSessionTest {
                 timeoutMs: Long?,
                 maxTailBytes: Int,
                 createSpillFile: (() -> String)?,
+                shell: dev.pi.coding.platform.ShellKind,
                 onOutputChunk: suspend (String) -> Unit,
             ): ProcessResult {
                 executeSpillCalled = true
@@ -627,5 +628,89 @@ class ToolsAndSessionTest {
         assertTrue("-val line1500 = 1500" in applied.diff)
         assertTrue("+val line1500 = 15000" in applied.diff)
         assertTrue("+val extra = true" in applied.diff)
+    }
+
+    @Test
+    fun wave1GrepJumpContextGitIgnoreNegationInMemoryFsAndAssistantUpdateCache() = runTest {
+        // 1. Grep jump-to-match with overlapping context=2, CRLF lines, and .gitignore negation blocks
+        val fs = InMemoryFileSystem("/repo")
+        fs.writeText("/repo/.gitignore", "*.log\n!keep.log\nignored_dir/\n")
+        fs.writeText("/repo/skip.log", "hit-ignored\r\n")
+        fs.writeText("/repo/keep.log", "line1\r\nline2\r\nhit-first\r\nline4\r\nhit-second\r\nline6\r\nline7\r\n")
+        fs.writeText("/repo/ignored_dir/nope.kt", "hit-dir\n")
+
+        val grep = GrepTool("/repo", fs)
+        val res = grep.execute(
+            "g-ctx",
+            buildJsonObject {
+                put("pattern", "hit-")
+                put("context", 2)
+                put("literal", true)
+            },
+        )
+        val out = (res.content.first() as TextContent).text
+        assertFalse("skip.log" in out)
+        assertFalse("ignored_dir" in out)
+        val expectedLines = listOf(
+            "keep.log-1- line1",
+            "keep.log-2- line2",
+            "keep.log:3: hit-first",
+            "keep.log-4- line4",
+            "keep.log:5: hit-second",
+            "keep.log-6- line6",
+            "keep.log-7- line7",
+        )
+        assertEquals(expectedLines.joinToString("\n"), out)
+
+        // 2. InMemoryFileSystem growable appendText + indexed listDir
+        repeat(400) { i ->
+            fs.appendText("/repo/sub/log.jsonl", "{\"i\":$i}\n")
+        }
+        val lines = mutableListOf<String>()
+        fs.forEachLine("/repo/sub/log.jsonl") { lines += it; true }
+        assertEquals(400, lines.size)
+        assertEquals("{\"i\":0}", lines.first())
+        assertEquals("{\"i\":399}", lines.last())
+        assertEquals(fs.readText("/repo/sub/log.jsonl").encodeToByteArray().size.toLong(), fs.fileSize("/repo/sub/log.jsonl"))
+        assertTrue(fs.listDir("/repo/sub").any { it.name == "log.jsonl" && !it.isDirectory })
+
+        // 3. SessionManager O(1) cached session name + flush() idempotency when already persisted
+        var writeCalls = 0
+        val countingFs = object : FileSystem by fs {
+            override fun writeText(path: String, content: String) {
+                writeCalls++
+                fs.writeText(path, content)
+            }
+        }
+        val sm = SessionManager.create("/repo", "/repo/.sessions", countingFs)
+        sm.appendMessage(UserMessage("hi").toAgentMessage())
+        sm.appendSessionInfo("Cached Title")
+        assertEquals("Cached Title", sm.getSessionName())
+        val writesBeforeFlush = writeCalls
+        sm.flush() // already flushedToDisk && !dirtyOnDisk -> should NOT rewrite whole file
+        assertEquals(writesBeforeFlush, writeCalls)
+
+        // 4. AssistantMessageComponent preserves cachedLines on zero-visible-change toolcall_delta updates
+        val sharedText = "Checking files..."
+        val msg1 = AssistantMessage(
+            content = listOf(TextContent(sharedText), ToolCall("tc1", "read", buildJsonObject { put("path", "a") })),
+            api = KnownApi.FAUX,
+            provider = KnownProvider.FAUX,
+            model = "faux-1",
+            stopReason = StopReason.TOOL_USE,
+        )
+        val msg2 = msg1.copy(
+            content = listOf(TextContent(sharedText), ToolCall("tc1", "read", buildJsonObject { put("path", "a.kt") })),
+        )
+        val comp = dev.pi.coding.modes.interactive.AssistantMessageComponent(msg1, showThinking = true)
+        val rendered1 = comp.render(80)
+        comp.update(msg2)
+        val rendered2 = comp.render(80)
+        assertTrue(rendered1 === rendered2, "ToolCall delta with unchanged text/thinking must preserve cachedLines")
+        val msg3 = msg2.copy(content = listOf(TextContent("$sharedText done!"), ToolCall("tc1", "read", buildJsonObject { put("path", "a.kt") })))
+        comp.update(msg3)
+        val rendered3 = comp.render(80)
+        assertFalse(rendered1 === rendered3)
+        assertTrue(rendered3.any { "done!" in it })
     }
 }

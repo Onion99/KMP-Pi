@@ -1,0 +1,233 @@
+package dev.pi.ai.util
+
+import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.ContentBlock
+import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.Message
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelInputModality
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.SystemMessage
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ToolCall
+import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.UserMessage
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+private const val NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)"
+private const val NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)"
+
+/**
+ * Normalizes a transcript before sending it to a target [model]:
+ * 1. Downgrades [ImageContent] blocks to text placeholders when [model] does not support image input.
+ * 2. Strips cross-model thinking blocks, signatures, and thought signatures when replaying history
+ *    across different providers/models.
+ * 3. Normalizes cross-model [ToolCall.id] values via [normalizeToolCallId] and remaps matching
+ *    [ToolResultMessage.toolCallId] entries consistently.
+ * 4. Drops incomplete errored/aborted [AssistantMessage] turns so providers never reject partial turns.
+ * 5. Inserts synthetic error [ToolResultMessage]s for orphaned [ToolCall]s interrupted by a new
+ *    user/assistant turn or end of transcript (preserving intermediate [SystemMessage] ordering).
+ *
+ * Mirrors TS `@earendil-works/pi-ai` `transform-messages.ts`.
+ */
+public fun transformMessages(
+    messages: List<Message>,
+    model: Model,
+    normalizeToolCallId: ((id: String, targetModel: Model, source: AssistantMessage) -> String)? = null,
+): List<Message> {
+    if (messages.isEmpty()) return emptyList()
+
+    val supportsImages = ModelInputModality.IMAGE in model.input
+    val toolCallIdMap = HashMap<String, String>()
+
+    // Pass 1: downgrade unsupported images, strip foreign thinking/signatures, remap tool call IDs
+    val transformed = ArrayList<Message>(messages.size)
+    for (rawMsg in messages) {
+        when (rawMsg) {
+            is SystemMessage -> transformed.add(rawMsg)
+            is UserMessage -> {
+                if (supportsImages || rawMsg.content.none { it is ImageContent }) {
+                    transformed.add(rawMsg)
+                } else {
+                    transformed.add(
+                        rawMsg.copy(
+                            content = replaceImagesWithPlaceholder(rawMsg.content, NON_VISION_USER_IMAGE_PLACEHOLDER),
+                        ),
+                    )
+                }
+            }
+            is ToolResultMessage -> {
+                val mappedId = toolCallIdMap[rawMsg.toolCallId] ?: rawMsg.toolCallId
+                val updatedContent = if (supportsImages || rawMsg.content.none { it is ImageContent }) {
+                    rawMsg.content
+                } else {
+                    replaceImagesWithPlaceholder(rawMsg.content, NON_VISION_TOOL_IMAGE_PLACEHOLDER)
+                }
+                if (mappedId != rawMsg.toolCallId || updatedContent !== rawMsg.content) {
+                    transformed.add(rawMsg.copy(toolCallId = mappedId, content = updatedContent))
+                } else {
+                    transformed.add(rawMsg)
+                }
+            }
+            is AssistantMessage -> {
+                val isSameModel = rawMsg.provider == model.provider &&
+                    rawMsg.api == model.api &&
+                    rawMsg.model == model.id
+                val newContent = ArrayList<ContentBlock>(rawMsg.content.size)
+                for (block in rawMsg.content) {
+                    when (block) {
+                        is ThinkingContent -> {
+                            if (!isSameModel) continue
+                            if (block.redacted == true || !block.thinkingSignature.isNullOrEmpty()) {
+                                newContent.add(block)
+                            } else if (block.thinking.isNotBlank()) {
+                                newContent.add(block)
+                            }
+                        }
+                        is TextContent -> {
+                            if (isSameModel || block.textSignature == null) {
+                                newContent.add(block)
+                            } else {
+                                newContent.add(TextContent(text = block.text))
+                            }
+                        }
+                        is ToolCall -> {
+                            var nextCall = if (!isSameModel && block.thoughtSignature != null) {
+                                block.copy(thoughtSignature = null)
+                            } else {
+                                block
+                            }
+                            if (!isSameModel && normalizeToolCallId != null) {
+                                val normalizedId = normalizeToolCallId(block.id, model, rawMsg)
+                                if (normalizedId != block.id) {
+                                    toolCallIdMap[block.id] = normalizedId
+                                    nextCall = nextCall.copy(id = normalizedId)
+                                }
+                            }
+                            newContent.add(nextCall)
+                        }
+                        else -> newContent.add(block)
+                    }
+                }
+                transformed.add(rawMsg.copy(content = newContent))
+            }
+        }
+    }
+
+    // Pass 2: drop errored/aborted assistant turns and synthesize missing results for orphaned tool calls
+    val result = ArrayList<Message>(transformed.size)
+    var pendingToolCalls: List<ToolCall> = emptyList()
+    val existingToolResultIds = HashSet<String>()
+    val heldSystemMessages = ArrayList<Message>()
+
+    fun closePendingToolCalls() {
+        if (pendingToolCalls.isNotEmpty()) {
+            for (tc in pendingToolCalls) {
+                if (tc.id !in existingToolResultIds) {
+                    result.add(
+                        ToolResultMessage(
+                            toolCallId = tc.id,
+                            toolName = tc.name,
+                            content = listOf(TextContent("No result provided")),
+                            isError = true,
+                            timestamp = currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+            pendingToolCalls = emptyList()
+            existingToolResultIds.clear()
+        }
+        if (heldSystemMessages.isNotEmpty()) {
+            result.addAll(heldSystemMessages)
+            heldSystemMessages.clear()
+        }
+    }
+
+    for (msg in transformed) {
+        when (msg) {
+            is AssistantMessage -> {
+                closePendingToolCalls()
+                if (msg.stopReason == StopReason.ERROR || msg.stopReason == StopReason.ABORTED) {
+                    continue
+                }
+                val calls = msg.toolCalls()
+                if (calls.isNotEmpty()) {
+                    pendingToolCalls = calls
+                    existingToolResultIds.clear()
+                }
+                result.add(msg)
+            }
+            is ToolResultMessage -> {
+                existingToolResultIds.add(msg.toolCallId)
+                result.add(msg)
+            }
+            is SystemMessage -> {
+                if (pendingToolCalls.isNotEmpty()) {
+                    heldSystemMessages.add(msg)
+                } else {
+                    result.add(msg)
+                }
+            }
+            is UserMessage -> {
+                closePendingToolCalls()
+                result.add(msg)
+            }
+        }
+    }
+    closePendingToolCalls()
+    return result
+}
+
+private fun replaceImagesWithPlaceholder(content: List<ContentBlock>, placeholder: String): List<ContentBlock> {
+    val result = ArrayList<ContentBlock>(content.size)
+    var prevWasPlaceholder = false
+    for (block in content) {
+        if (block is ImageContent) {
+            if (!prevWasPlaceholder) {
+                result.add(TextContent(placeholder))
+                prevWasPlaceholder = true
+            }
+        } else {
+            result.add(block)
+            prevWasPlaceholder = block is TextContent && block.text == placeholder
+        }
+    }
+    return result
+}
+
+private val SAFE_TOOL_ID_REGEX = Regex("[^A-Za-z0-9_-]")
+
+/** Normalizes a tool call ID to `^[A-Za-z0-9_-]{1,64}$` (Anthropic / Google safe). */
+public fun normalizeSafeToolCallId(id: String, maxLen: Int = 64): String {
+    val cleaned = SAFE_TOOL_ID_REGEX.replace(id, "_").trimEnd('_')
+    val base = cleaned.ifEmpty { "call_${shortHexId(4)}" }
+    return if (base.length <= maxLen) base else base.substring(0, maxLen)
+}
+
+/**
+ * Rewrites JSON Schema `const` keywords (strings/numbers/booleans) into single-value `enum` arrays
+ * for Gemini's `parametersJsonSchema`, which ignores `const` but honors `enum`.
+ */
+public fun rewriteConstAsEnumForGemini(element: JsonElement, isPropertyMap: Boolean = false): JsonElement = when (element) {
+    is JsonArray -> JsonArray(element.map { rewriteConstAsEnumForGemini(it, isPropertyMap = false) })
+    is JsonObject -> {
+        val out = LinkedHashMap<String, JsonElement>(element.size)
+        for ((k, v) in element) {
+            if (!isPropertyMap && k == "const" && v is JsonPrimitive) {
+                if ("enum" !in element) {
+                    out["enum"] = JsonArray(listOf(v))
+                }
+            } else {
+                val childIsPropMap = !isPropertyMap && (k == "properties" || k == "patternProperties" || k == "\$defs" || k == "definitions")
+                out[k] = rewriteConstAsEnumForGemini(v, isPropertyMap = childIsPropMap)
+            }
+        }
+        JsonObject(out)
+    }
+    else -> element
+}

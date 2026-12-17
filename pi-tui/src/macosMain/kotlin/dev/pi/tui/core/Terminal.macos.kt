@@ -1,0 +1,165 @@
+@file:OptIn(ExperimentalForeignApi::class)
+
+package dev.pi.tui.core
+
+import dev.pi.tui.input.BRACKETED_PASTE_END
+import dev.pi.tui.input.BRACKETED_PASTE_START
+import dev.pi.tui.input.StdinBuffer
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.free
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.nativeHeap
+import kotlinx.cinterop.ptr
+import kotlinx.cinterop.usePinned
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import platform.posix.POLLIN
+import platform.posix.STDIN_FILENO
+import platform.posix.STDOUT_FILENO
+import platform.posix.TCSAFLUSH
+import platform.posix.TIOCGWINSZ
+import platform.posix.cfmakeraw
+import platform.posix.ioctl
+import platform.posix.isatty
+import platform.posix.poll
+import platform.posix.pollfd
+import platform.posix.read
+import platform.posix.tcgetattr
+import platform.posix.tcsetattr
+import platform.posix.termios
+import platform.posix.winsize
+import platform.posix.write
+import kotlin.concurrent.Volatile
+
+internal actual fun createNativeSystemTerminal(columns: Int, rows: Int): Terminal {
+    return if (isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0) {
+        MacOsPosixTerminal(defaultColumns = columns, defaultRows = rows)
+    } else {
+        VirtualTerminal(columns = columns, rows = rows, isTty = false)
+    }
+}
+
+/**
+ * Native macOS POSIX `termios` raw-mode [Terminal] with `TIOCGWINSZ` live resize detection
+ * and clean `termios` state restoration on exit.
+ */
+public class MacOsPosixTerminal(
+    private val defaultColumns: Int = 80,
+    private val defaultRows: Int = 24,
+) : Terminal {
+    private var savedTermios: termios? = null
+    private var readerScope: CoroutineScope? = null
+    private var readerJob: Job? = null
+    @Volatile
+    private var running: Boolean = false
+
+    override val isTty: Boolean = true
+
+    override val columns: Int
+        get() = queryWindowSize().first
+
+    override val rows: Int
+        get() = queryWindowSize().second
+
+    private fun queryWindowSize(): Pair<Int, Int> = memScoped {
+        val ws = alloc<winsize>()
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ.convert(), ws.ptr) == 0 && ws.ws_col > 0u && ws.ws_row > 0u) {
+            ws.ws_col.toInt().coerceAtLeast(10) to ws.ws_row.toInt().coerceAtLeast(4)
+        } else {
+            defaultColumns to defaultRows
+        }
+    }
+
+    override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
+        if (running) return
+        running = true
+        val orig = nativeHeap.alloc<termios>()
+        if (tcgetattr(STDIN_FILENO, orig.ptr) == 0) {
+            savedTermios = orig
+            memScoped {
+                val raw = alloc<termios>()
+                if (tcgetattr(STDIN_FILENO, raw.ptr) == 0) {
+                    cfmakeraw(raw.ptr)
+                    tcsetattr(STDIN_FILENO, TCSAFLUSH, raw.ptr)
+                }
+            }
+        } else {
+            nativeHeap.free(orig)
+        }
+        write("\u001B[?2004h")
+
+        val stdinBuf = StdinBuffer(
+            onData = { onInput(it) },
+            onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        readerScope = scope
+        readerJob = scope.launch {
+            var lastSize = queryWindowSize()
+            val buf = ByteArray(1024)
+            while (running && isActive) {
+                val curSize = queryWindowSize()
+                if (curSize != lastSize) {
+                    lastSize = curSize
+                    onResize()
+                }
+                val ready = memScoped {
+                    val pfd = alloc<pollfd>().apply {
+                        fd = STDIN_FILENO
+                        events = POLLIN.convert()
+                    }
+                    poll(pfd.ptr, 1u, 25) > 0 && (pfd.revents.toInt() and POLLIN) != 0
+                }
+                if (ready) {
+                    val n = buf.usePinned { pinned ->
+                        read(STDIN_FILENO, pinned.addressOf(0), buf.size.convert()).toInt()
+                    }
+                    if (n > 0) {
+                        stdinBuf.process(buf.decodeToString(0, n))
+                    } else if (n == 0) {
+                        break
+                    }
+                } else if (stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
+                    stdinBuf.flushIncompleteSequence()
+                }
+            }
+        }
+    }
+
+    override fun stop() {
+        if (!running) return
+        running = false
+        readerJob?.cancel()
+        readerJob = null
+        readerScope?.cancel()
+        readerScope = null
+        write("\u001B[?2004l")
+        showCursor()
+        savedTermios?.let { orig ->
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, orig.ptr)
+            nativeHeap.free(orig)
+        }
+        savedTermios = null
+    }
+
+    override fun write(data: String) {
+        if (data.isEmpty()) return
+        val bytes = data.encodeToByteArray()
+        var offset = 0
+        bytes.usePinned { pinned ->
+            while (offset < bytes.size) {
+                val n = write(STDOUT_FILENO, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
+                if (n <= 0) break
+                offset += n
+            }
+        }
+    }
+}

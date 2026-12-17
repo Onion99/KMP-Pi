@@ -81,52 +81,61 @@ public data class FuzzyMatch(
     val score: Double,
 )
 
+private val FUZZY_SPLIT_REGEX = Regex("[\\s/]+")
+private val NO_FUZZY_MATCH = FuzzyMatch(false, Double.POSITIVE_INFINITY)
+
 /**
  * Fuzzy subsequence & substring matcher (lower [FuzzyMatch.score] = stronger match).
  * Mirrors TS `@earendil-works/pi-tui` `fuzzy.ts`.
  */
 public fun fuzzyMatch(query: String, text: String): FuzzyMatch {
-    val q = query.lowercase()
-    val t = text.lowercase()
-    if (q.isEmpty()) return FuzzyMatch(true, 0.0)
-    if (q.length > t.length) return FuzzyMatch(false, Double.POSITIVE_INFINITY)
-    if (q == t) return FuzzyMatch(true, -100.0)
+    val score = fuzzyScoreLower(query.lowercase(), text.lowercase())
+    return if (score.isNaN()) NO_FUZZY_MATCH else FuzzyMatch(true, score)
+}
 
-    var bestScore = Double.POSITIVE_INFINITY
+private fun fuzzyScoreLower(q: String, t: String): Double {
+    val qLen = q.length
+    val tLen = t.length
+    if (qLen == 0) return 0.0
+    if (qLen > tLen) return Double.NaN
+    if (qLen == tLen && q == t) return -100.0
 
-    // 1. Exact contiguous substring bonus
+    // 1. Greedy subsequence alignment first: a non-subsequence can never be a substring,
+    // allowing early rejection without scanning `indexOf` on the vast majority of misses.
+    var qi = 0
+    var prevMatch = -1
+    var subseqScore = 0.0
+    var ti = 0
+    while (ti < tLen && qi < qLen) {
+        if (t[ti] == q[qi]) {
+            if (prevMatch == ti - 1) {
+                subseqScore -= 5.0
+            } else if (prevMatch >= 0) {
+                subseqScore += (ti - prevMatch - 1) * 2.0
+            }
+            if (ti == 0 || isWordBoundary(t[ti - 1])) {
+                subseqScore -= 10.0
+            }
+            subseqScore += ti * 0.1
+            prevMatch = ti
+            qi++
+        }
+        ti++
+    }
+    if (qi < qLen) return Double.NaN
+
+    var bestScore = subseqScore
+
+    // 2. Exact contiguous substring bonus
     var subIdx = t.indexOf(q)
     while (subIdx >= 0) {
         val boundaryBonus = if (subIdx == 0 || isWordBoundary(t[subIdx - 1])) -10.0 else 0.0
-        val score = -5.0 * q.length + boundaryBonus + subIdx * 0.1
+        val score = -5.0 * qLen + boundaryBonus + subIdx * 0.1
         if (score < bestScore) bestScore = score
         subIdx = t.indexOf(q, subIdx + 1)
     }
 
-    // 2. Greedy subsequence alignment
-    var qi = 0
-    var prevMatch = -1
-    var score = 0.0
-    for (ti in t.indices) {
-        if (qi < q.length && t[ti] == q[qi]) {
-            if (prevMatch == ti - 1) {
-                score -= 5.0
-            } else if (prevMatch >= 0) {
-                score += (ti - prevMatch - 1) * 2.0
-            }
-            if (ti == 0 || isWordBoundary(t[ti - 1])) {
-                score -= 10.0
-            }
-            score += ti * 0.1
-            prevMatch = ti
-            qi++
-        }
-    }
-    if (qi == q.length && score < bestScore) {
-        bestScore = score
-    }
-
-    return if (bestScore.isFinite()) FuzzyMatch(true, bestScore) else FuzzyMatch(false, Double.POSITIVE_INFINITY)
+    return bestScore
 }
 
 public fun <T> fuzzyFilter(
@@ -134,24 +143,27 @@ public fun <T> fuzzyFilter(
     query: String,
     getText: (T) -> String,
 ): List<T> {
-    val tokens = query.trim().split(Regex("[\\s/]+")).filter { it.isNotEmpty() }
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) return items
+    val tokens = trimmed.lowercase().split(FUZZY_SPLIT_REGEX).filter { it.isNotEmpty() }
     if (tokens.isEmpty()) return items
-    val scored = mutableListOf<Pair<T, Double>>()
+    val scored = ArrayList<Pair<T, Double>>()
     for (item in items) {
-        val text = getText(item)
+        val lowerText = getText(item).lowercase()
         var total = 0.0
         var ok = true
-        for (tok in tokens) {
-            val m = fuzzyMatch(tok, text)
-            if (!m.matches) {
+        for (i in tokens.indices) {
+            val s = fuzzyScoreLower(tokens[i], lowerText)
+            if (s.isNaN()) {
                 ok = false
                 break
             }
-            total += m.score
+            total += s
         }
         if (ok) scored += item to total
     }
-    return scored.sortedBy { it.second }.map { it.first }
+    scored.sortBy { it.second }
+    return scored.map { it.first }
 }
 
 private fun isWordBoundary(prev: Char): Boolean =

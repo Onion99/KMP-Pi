@@ -2,8 +2,11 @@ package dev.pi.mcp.transport
 
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.util.SseDecoder
+import dev.pi.ai.util.SseEventTooLargeException
 import dev.pi.ai.util.createDefaultHttpClient
 import dev.pi.mcp.oauth.McpAuthProvider
+import dev.pi.mcp.oauth.McpOAuthStateStore
+import dev.pi.mcp.oauth.StoredMcpOAuthProvider
 import dev.pi.mcp.oauth.UnauthorizedContext
 import dev.pi.mcp.protocol.JsonRpcErrorCodes
 import dev.pi.mcp.protocol.JsonRpcErrorObject
@@ -32,6 +35,8 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -65,6 +70,44 @@ public data class StreamableHttpTransportOptions(
     val reconnect: StreamableHttpReconnectOptions = StreamableHttpReconnectOptions(),
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 )
+
+/**
+ * Reusable shared HTTP client handle for multiple [StreamableHttpTransport] and [StoredMcpOAuthProvider]
+ * instances without exposing Ktor types to higher-level modules.
+ */
+public class McpSharedHttpClient {
+    internal val client: HttpClient = createDefaultHttpClient()
+
+    public fun createTransport(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        authProvider: McpAuthProvider? = null,
+        scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    ): StreamableHttpTransport = StreamableHttpTransport(
+        StreamableHttpTransportOptions(
+            url = url,
+            headers = headers,
+            httpClient = client,
+            authProvider = authProvider,
+            scope = scope,
+        ),
+    )
+
+    public fun createOAuthProvider(
+        stateKey: String,
+        serverUrl: String,
+        store: McpOAuthStateStore,
+    ): StoredMcpOAuthProvider = StoredMcpOAuthProvider(
+        stateKey = stateKey,
+        serverUrl = serverUrl,
+        store = store,
+        sharedHttpClient = client,
+    )
+
+    public fun close() {
+        client.close()
+    }
+}
 
 /**
  * Pure KMP Streamable HTTP transport for MCP (`2025-11-25` stateful & `2026-07-28` stateless).
@@ -185,7 +228,7 @@ public class StreamableHttpTransport(
             }
 
             if (status !in 200..299) {
-                val errBody = response.bodyAsText().take(8192)
+                val errBody = readBoundedText(response.bodyAsChannel(), maxBytes = 8192, throwOnOverflow = false)
                 if (status in 400..499 && tryEmitJsonRpcErrorBody(errBody)) {
                     return@execute
                 }
@@ -197,7 +240,7 @@ public class StreamableHttpTransport(
             if (contentTypeHeader.contains("text/event-stream")) {
                 consumeSseResponse(response, expectedRequestId = (message as? JsonRpcRequest)?.id)
             } else {
-                val respText = response.bodyAsText()
+                val respText = readBoundedText(response.bodyAsChannel(), maxBytes = options.maxMessageBytes, throwOnOverflow = true)
                 if (respText.isNotBlank()) {
                     parseAndEmitJsonPayload(respText)
                 }
@@ -240,15 +283,73 @@ public class StreamableHttpTransport(
         }
     }
 
+    private suspend fun readBoundedText(
+        channel: ByteReadChannel,
+        maxBytes: Int,
+        throwOnOverflow: Boolean,
+    ): String {
+        val buf = ByteArray(minOf(8192, maxBytes.coerceAtLeast(1)))
+        val chunks = ArrayList<ByteArray>()
+        var total = 0
+        while (!channel.isClosedForRead) {
+            val n = channel.readAvailable(buf, 0, buf.size)
+            if (n < 0) break
+            if (n == 0) continue
+            if (total + n > maxBytes) {
+                if (throwOnOverflow) {
+                    runCatching { channel.cancel() }
+                    val err = McpHttpError(413, "MCP HTTP payload exceeds maxMessageBytes ($maxBytes)")
+                    emitError(err)
+                    throw err
+                }
+                val keep = (maxBytes - total).coerceAtLeast(0)
+                if (keep > 0) {
+                    chunks.add(buf.copyOf(keep))
+                    total += keep
+                }
+                runCatching { channel.cancel() }
+                break
+            }
+            chunks.add(buf.copyOf(n))
+            total += n
+        }
+        if (total == 0) return ""
+        if (chunks.size == 1) return chunks[0].decodeToString()
+        val combined = ByteArray(total)
+        var pos = 0
+        for (c in chunks) {
+            c.copyInto(combined, pos)
+            pos += c.size
+        }
+        return combined.decodeToString()
+    }
+
     private suspend fun consumeSseResponse(
         response: HttpResponse,
         expectedRequestId: dev.pi.mcp.protocol.JsonRpcId?,
     ): Int {
         val channel = response.bodyAsChannel()
-        val decoder = SseDecoder()
+        val decoder = SseDecoder(maxEventBytes = options.maxMessageBytes)
         val buf = ByteArray(8192)
         var gotExpectedResponse = expectedRequestId == null
         var receivedEvents = 0
+
+        fun emitOversizedSseError() {
+            val err = McpHttpError(413, "MCP SSE event exceeds maxMessageBytes (${options.maxMessageBytes})")
+            emitError(err)
+            if (expectedRequestId != null && !gotExpectedResponse) {
+                gotExpectedResponse = true
+                emitMessage(
+                    JsonRpcErrorResponse(
+                        id = expectedRequestId,
+                        error = JsonRpcErrorObject(
+                            code = JsonRpcErrorCodes.INVALID_REQUEST,
+                            message = err.message ?: "SSE payload too large",
+                        ),
+                    ),
+                )
+            }
+        }
 
         fun handleEvent(ev: dev.pi.ai.util.ServerSentEvent) {
             ev.id?.let { lastEventId = it }
@@ -256,20 +357,7 @@ public class StreamableHttpTransport(
             val data = ev.data.trim()
             if (data.isEmpty()) return
             if (utf8ByteLength(data) > options.maxMessageBytes) {
-                val err = McpHttpError(413, "MCP SSE event exceeds maxMessageBytes (${options.maxMessageBytes})")
-                emitError(err)
-                if (expectedRequestId != null && !gotExpectedResponse) {
-                    gotExpectedResponse = true
-                    emitMessage(
-                        JsonRpcErrorResponse(
-                            id = expectedRequestId,
-                            error = JsonRpcErrorObject(
-                                code = JsonRpcErrorCodes.INVALID_REQUEST,
-                                message = err.message ?: "SSE payload too large",
-                            ),
-                        ),
-                    )
-                }
+                emitOversizedSseError()
                 return
             }
             try {
@@ -288,14 +376,31 @@ public class StreamableHttpTransport(
             while (!channel.isClosedForRead && !closed) {
                 val n = channel.readAvailable(buf, 0, buf.size)
                 if (n > 0) {
-                    for (ev in decoder.push(buf, n)) {
+                    val events = try {
+                        decoder.push(buf, n)
+                    } catch (_: SseEventTooLargeException) {
+                        runCatching { channel.cancel() }
+                        emitOversizedSseError()
+                        return receivedEvents
+                    }
+                    for (ev in events) {
                         handleEvent(ev)
+                        if (expectedRequestId != null && gotExpectedResponse) {
+                            runCatching { channel.cancel() }
+                            return receivedEvents
+                        }
                     }
                 } else if (n < 0) {
                     break
                 }
             }
-            for (ev in decoder.end()) {
+            val trailing = try {
+                decoder.end()
+            } catch (_: SseEventTooLargeException) {
+                emitOversizedSseError()
+                return receivedEvents
+            }
+            for (ev in trailing) {
                 handleEvent(ev)
             }
             if (!gotExpectedResponse && expectedRequestId != null && !closed) {

@@ -3,6 +3,7 @@ package dev.pi.mcp.protocol
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -265,7 +266,7 @@ public data class InputRequest(
 public sealed interface StatelessResult {
     public data class Complete(val result: JsonElement) : StatelessResult
     public data class InputRequired(
-        val inputRequests: List<InputRequest>,
+        val inputRequests: Map<String, InputRequest>,
         val requestState: JsonElement?,
     ) : StatelessResult
     public data class Extension(
@@ -365,6 +366,7 @@ public fun toolParamHeaders(bindings: List<ToolHeaderBinding>, args: JsonObject?
             cur = (cur as? JsonObject)?.get(seg)
             if (cur == null) break
         }
+        if (cur is JsonNull) continue
         val prim = cur as? JsonPrimitive ?: continue
         val encoded = if (prim.isString) encodeHeaderValue(prim.content) else prim.content
         out["Mcp-Param-${binding.headerName}"] = encoded
@@ -378,21 +380,29 @@ public fun withStatelessMeta(
     clientInfo: McpImplementation,
     clientCapabilities: McpClientCapabilities,
     logLevel: McpLoggingLevel? = null,
+): JsonObject = withStatelessMetaPreEncoded(
+    params = params,
+    protocolVersion = protocolVersion,
+    clientInfoJson = dev.pi.ai.model.PiAiJson.encodeToJsonElement(McpImplementation.serializer(), clientInfo),
+    clientCapabilitiesJson = dev.pi.ai.model.PiAiJson.encodeToJsonElement(McpClientCapabilities.serializer(), clientCapabilities),
+    logLevelName = logLevel?.name?.lowercase(),
+)
+
+internal fun withStatelessMetaPreEncoded(
+    params: JsonObject?,
+    protocolVersion: String,
+    clientInfoJson: JsonElement,
+    clientCapabilitiesJson: JsonElement,
+    logLevelName: String? = null,
 ): JsonObject {
     val existingMeta = params?.get("_meta") as? JsonObject
     val mergedMeta = buildJsonObject {
         existingMeta?.forEach { (k, v) -> put(k, v) }
         put("io.modelcontextprotocol/protocolVersion", protocolVersion)
-        put(
-            "io.modelcontextprotocol/clientInfo",
-            dev.pi.ai.model.PiAiJson.encodeToJsonElement(McpImplementation.serializer(), clientInfo),
-        )
-        put(
-            "io.modelcontextprotocol/clientCapabilities",
-            dev.pi.ai.model.PiAiJson.encodeToJsonElement(McpClientCapabilities.serializer(), clientCapabilities),
-        )
-        if (logLevel != null) {
-            put("io.modelcontextprotocol/logLevel", logLevel.name.lowercase())
+        put("io.modelcontextprotocol/clientInfo", clientInfoJson)
+        put("io.modelcontextprotocol/clientCapabilities", clientCapabilitiesJson)
+        if (logLevelName != null) {
+            put("io.modelcontextprotocol/logLevel", logLevelName)
         }
     }
     return buildJsonObject {
@@ -410,12 +420,30 @@ public fun readStatelessResult(value: JsonElement): StatelessResult {
     return when (resultType) {
         "complete" -> StatelessResult.Complete(value)
         "input_required" -> {
-            val reqs = (obj["inputRequests"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { item ->
-                val o = item as? JsonObject ?: return@mapNotNull null
-                val m = o["method"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                InputRequest(method = m, params = o["params"] as? JsonObject)
-            }.orEmpty()
-            val state = obj["requestState"]
+            val rawReqs = obj["inputRequests"]
+            val reqs = if (rawReqs == null || rawReqs is JsonNull) {
+                emptyMap()
+            } else {
+                val reqObj = rawReqs as? JsonObject
+                    ?: throw McpError(JsonRpcErrorCodes.INVALID_REQUEST, "input_required inputRequests must be a JSON object")
+                val parsed = LinkedHashMap<String, InputRequest>(reqObj.size)
+                for ((key, item) in reqObj) {
+                    val o = item as? JsonObject
+                        ?: throw McpError(JsonRpcErrorCodes.INVALID_REQUEST, "Invalid input request entry '$key'")
+                    val m = (o["method"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        ?: throw McpError(JsonRpcErrorCodes.INVALID_REQUEST, "Input request '$key' missing string method")
+                    val rawParams = o["params"]
+                    if (rawParams != null && rawParams !is JsonNull && rawParams !is JsonObject) {
+                        throw McpError(JsonRpcErrorCodes.INVALID_REQUEST, "Input request '$key' params must be an object")
+                    }
+                    parsed[key] = InputRequest(method = m, params = rawParams as? JsonObject)
+                }
+                parsed
+            }
+            val state = obj["requestState"]?.takeUnless { it is JsonNull }
+            if (state != null && (state !is JsonPrimitive || !state.isString)) {
+                throw McpError(JsonRpcErrorCodes.INVALID_REQUEST, "input_required requestState must be a string")
+            }
             if (reqs.isEmpty() && state == null) {
                 throw McpError(JsonRpcErrorCodes.INVALID_REQUEST, "input_required missing inputRequests and requestState")
             }

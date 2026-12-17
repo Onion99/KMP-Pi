@@ -14,12 +14,12 @@ import dev.pi.tui.input.decodePrintableKey
 import dev.pi.tui.input.extractBracketedPaste
 import dev.pi.tui.input.findWordBackward
 import dev.pi.tui.input.findWordForward
-import dev.pi.tui.input.matchesKey
+import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.CURSOR_MARKER
-import dev.pi.tui.util.codePointAt
 import dev.pi.tui.util.codePointStep
-import dev.pi.tui.util.codePointWidth
+import dev.pi.tui.util.graphemeWidth
+import dev.pi.tui.util.nextGraphemeEnd
 import dev.pi.tui.util.renderFakeCursor
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
@@ -48,6 +48,7 @@ public open class Editor(
     public var placeholder: String = "",
     public var onSubmit: ((String) -> Unit)? = null,
     public var onChange: ((String) -> Unit)? = null,
+    public var onExternalEditor: (() -> Unit)? = null,
 ) : Component, Focusable {
     // Leaf lock guarding editor buffer, autocomplete, and status state (never acquire TUI lock inside).
     private val stateLock: TuiLock = createTuiLock()
@@ -79,8 +80,18 @@ public open class Editor(
     private var cursorCol = 0
     private val killRing = KillRing()
     private val undoStack = UndoStack<EditorSnapshot>()
+    private var lastEditWasWordChar = false
     private val pastes = LinkedHashMap<Int, String>()
     private var pasteCounter = 0
+
+    // Per-line wrap cache: unchanged lines reuse spans and String chunks across edits and cursor movement
+    private class CachedLineWrap(
+        val spans: IntArray,
+        val plainChunks: List<String>,
+    )
+    private var wrapCacheWidth: Int = -1
+    private var lastContentWidth: Int = 78
+    private val wrapCacheByLine = HashMap<String, CachedLineWrap>()
 
     // Prompt history
     private val history = ArrayDeque<String>()
@@ -155,29 +166,32 @@ public open class Editor(
     public fun getExpandedText(): String = stateLock.withLock { getExpandedTextLocked() }
 
     private fun getExpandedTextLocked(): String {
-        var text = lines.joinToString("\n")
-        if (pastes.isEmpty()) return text
-        for ((id, content) in pastes) {
-            val regex = Regex("\\[paste #$id [^\\]]+\\]")
-            text = text.replace(regex) { content }
+        val text = lines.joinToString("\n")
+        if (pastes.isEmpty() || "[paste #" !in text) return text
+        return PASTE_MARKER_REGEX.replace(text) { m ->
+            val id = m.groupValues[1].toIntOrNull()
+            if (id != null) pastes[id] ?: m.value else m.value
         }
-        return text
     }
+
+    private fun snapshotTextForChangeLocked(): String? =
+        if (onChange != null) lines.joinToString("\n") else null
 
     public fun setText(text: String) {
         val updated = stateLock.withLock {
-            val norm = text.replace("\r\n", "\n").replace('\r', '\n')
+            val norm = if ('\r' in text) text.replace("\r\n", "\n").replace('\r', '\n') else text
             lines = norm.split('\n').toMutableList().ifEmpty { mutableListOf("") }
             cursorLine = lines.lastIndex
             cursorCol = lines[cursorLine].length
             pastes.clear()
             historyIndex = -1
+            lastEditWasWordChar = false
             closeAutocompleteLocked()
             renderVersion++
             cachedLines = null
-            lines.joinToString("\n")
+            snapshotTextForChangeLocked()
         }
-        onChange?.invoke(updated)
+        updated?.let { onChange?.invoke(it) }
     }
 
     public fun clear() {
@@ -202,7 +216,7 @@ public open class Editor(
                 lines = lines.toList(),
                 cursorLine = cursorLine,
                 cursorCol = cursorCol,
-                pastes = LinkedHashMap(pastes),
+                pastes = if (pastes.isEmpty()) emptyMap() else LinkedHashMap(pastes),
                 pasteCounter = pasteCounter,
             ),
         )
@@ -212,120 +226,177 @@ public open class Editor(
         var pendingSubmit: String? = null
         var pendingChange: String? = null
         var pendingAutocompleteForce: Boolean? = null
+        var pendingExternalEditor = false
 
         stateLock.withLock {
             renderVersion++
             cachedLines = null
             // 1. Handle bracketed paste
             extractBracketedPaste(data)?.let { pasted ->
+                lastEditWasWordChar = false
                 handlePasteLocked(pasted)
-                pendingChange = lines.joinToString("\n")
+                pendingChange = snapshotTextForChangeLocked()
+                return@withLock
+            }
+
+            // Parse key sequence ONCE per input event and look up bound actions in O(1)
+            val parsedKey = parseKey(data)
+            val actions = if (parsedKey != null) keybindings.actionsForParsedKey(parsedKey) else emptySet()
+
+            if ((parsedKey == "ctrl+g" || "tui.editor.externalEditor" in actions) && onExternalEditor != null) {
+                lastEditWasWordChar = false
+                closeAutocompleteLocked()
+                pendingExternalEditor = true
                 return@withLock
             }
 
             // 2. Active autocomplete dropdown captures navigation / confirm / cancel
             val ac = autocompleteList
             if (ac != null) {
-                if (matchesKey(data, "escape")) {
+                if (parsedKey == "escape") {
+                    lastEditWasWordChar = false
                     closeAutocompleteLocked()
                     return@withLock
                 }
-                if (keybindings.matches(data, "tui.select.up") ||
-                    keybindings.matches(data, "tui.select.down") ||
-                    keybindings.matches(data, "tui.select.pageUp") ||
-                    keybindings.matches(data, "tui.select.pageDown")
-                ) {
-                    ac.handleInput(data)
-                    return@withLock
-                }
-                if (keybindings.matches(data, "tui.editor.tab") || keybindings.matches(data, "tui.select.confirm")) {
-                    val chosen = ac.getSelectedItem()
-                    if (chosen != null) {
-                        if (applyAutocompleteItemLocked(chosen)) {
-                            pendingChange = lines.joinToString("\n")
-                        }
+                if (actions.isNotEmpty()) {
+                    if ("tui.select.up" in actions ||
+                        "tui.select.down" in actions ||
+                        "tui.select.pageUp" in actions ||
+                        "tui.select.pageDown" in actions
+                    ) {
+                        ac.handleInput(data)
                         return@withLock
+                    }
+                    if ("tui.editor.tab" in actions || "tui.select.confirm" in actions) {
+                        val chosen = ac.getSelectedItem()
+                        if (chosen != null) {
+                            lastEditWasWordChar = false
+                            if (applyAutocompleteItemLocked(chosen)) {
+                                pendingChange = snapshotTextForChangeLocked()
+                            }
+                            return@withLock
+                        }
                     }
                 }
             }
 
-            // 3. Editor actions
-            when {
-                keybindings.matches(data, "tui.editor.tab") -> {
-                    pendingAutocompleteForce = true
-                }
-                keybindings.matches(data, "tui.editor.newline") -> {
-                    insertNewlineLocked()
-                    pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.submit") -> {
-                    // Backslash + Enter inserts a literal newline
-                    val cur = lines[cursorLine]
-                    if (cursorCol > 0 && cur[cursorCol - 1] == '\\') {
-                        pushUndo()
-                        lines[cursorLine] = cur.substring(0, cursorCol - 1) + cur.substring(cursorCol)
-                        cursorCol--
+            // 3. Editor actions (fast-skipped when parsed key has no bound actions)
+            var handledAction = false
+            if (actions.isNotEmpty()) {
+                handledAction = true
+                when {
+                    "tui.editor.tab" in actions -> {
+                        lastEditWasWordChar = false
+                        pendingAutocompleteForce = true
+                    }
+                    "tui.editor.newline" in actions -> {
+                        lastEditWasWordChar = false
                         insertNewlineLocked()
-                        pendingChange = lines.joinToString("\n")
-                    } else {
-                        pendingSubmit = getExpandedTextLocked()
-                        closeAutocompleteLocked()
+                        pendingChange = snapshotTextForChangeLocked()
                     }
+                    "tui.editor.submit" in actions -> {
+                        lastEditWasWordChar = false
+                        // Backslash + Enter inserts a literal newline
+                        val cur = lines[cursorLine]
+                        if (cursorCol > 0 && cur[cursorCol - 1] == '\\') {
+                            pushUndo()
+                            lines[cursorLine] = cur.substring(0, cursorCol - 1) + cur.substring(cursorCol)
+                            cursorCol--
+                            insertNewlineLocked()
+                            pendingChange = snapshotTextForChangeLocked()
+                        } else {
+                            pendingSubmit = getExpandedTextLocked()
+                            closeAutocompleteLocked()
+                        }
+                    }
+                    "tui.editor.backspace" in actions -> {
+                        lastEditWasWordChar = false
+                        val outcome = deleteBackwardLocked()
+                        if (outcome.changed) pendingChange = snapshotTextForChangeLocked()
+                        if (outcome.triggerAutocomplete) pendingAutocompleteForce = false
+                    }
+                    "tui.editor.deleteForward" in actions -> {
+                        lastEditWasWordChar = false
+                        if (deleteForwardLocked()) pendingChange = snapshotTextForChangeLocked()
+                    }
+                    "tui.editor.deleteWordBackward" in actions -> {
+                        lastEditWasWordChar = false
+                        if (deleteWordBackwardLocked()) pendingChange = snapshotTextForChangeLocked()
+                    }
+                    "tui.editor.deleteToLineStart" in actions -> {
+                        lastEditWasWordChar = false
+                        if (deleteToLineStartLocked()) pendingChange = snapshotTextForChangeLocked()
+                    }
+                    "tui.editor.deleteToLineEnd" in actions -> {
+                        lastEditWasWordChar = false
+                        if (deleteToLineEndLocked()) pendingChange = snapshotTextForChangeLocked()
+                    }
+                    "tui.editor.yank" in actions -> {
+                        lastEditWasWordChar = false
+                        if (yankLocked()) pendingChange = snapshotTextForChangeLocked()
+                    }
+                    "tui.editor.undo" in actions -> {
+                        lastEditWasWordChar = false
+                        if (undoLocked()) pendingChange = snapshotTextForChangeLocked()
+                    }
+                    "tui.editor.cursorLeft" in actions -> {
+                        lastEditWasWordChar = false
+                        moveLeft()
+                    }
+                    "tui.editor.cursorRight" in actions -> {
+                        lastEditWasWordChar = false
+                        moveRight()
+                    }
+                    "tui.editor.cursorUp" in actions -> {
+                        lastEditWasWordChar = false
+                        if (moveUpOrHistoryLocked()) pendingChange = snapshotTextForChangeLocked()
+                    }
+                    "tui.editor.cursorDown" in actions -> {
+                        lastEditWasWordChar = false
+                        if (moveDownOrHistoryLocked()) pendingChange = snapshotTextForChangeLocked()
+                    }
+                    "tui.editor.wordLeft" in actions -> {
+                        lastEditWasWordChar = false
+                        cursorCol = findWordBackward(lines[cursorLine], cursorCol)
+                    }
+                    "tui.editor.wordRight" in actions -> {
+                        lastEditWasWordChar = false
+                        cursorCol = findWordForward(lines[cursorLine], cursorCol)
+                    }
+                    "tui.editor.lineStart" in actions -> {
+                        lastEditWasWordChar = false
+                        cursorCol = 0
+                    }
+                    "tui.editor.lineEnd" in actions -> {
+                        lastEditWasWordChar = false
+                        cursorCol = lines[cursorLine].length
+                    }
+                    else -> handledAction = false
                 }
-                keybindings.matches(data, "tui.editor.backspace") -> {
-                    val outcome = deleteBackwardLocked()
-                    if (outcome.changed) pendingChange = lines.joinToString("\n")
-                    if (outcome.triggerAutocomplete) pendingAutocompleteForce = false
-                }
-                keybindings.matches(data, "tui.editor.deleteForward") -> {
-                    if (deleteForwardLocked()) pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.deleteWordBackward") -> {
-                    if (deleteWordBackwardLocked()) pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.deleteToLineStart") -> {
-                    if (deleteToLineStartLocked()) pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.deleteToLineEnd") -> {
-                    if (deleteToLineEndLocked()) pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.yank") -> {
-                    if (yankLocked()) pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.undo") -> {
-                    if (undoLocked()) pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.cursorLeft") -> moveLeft()
-                keybindings.matches(data, "tui.editor.cursorRight") -> moveRight()
-                keybindings.matches(data, "tui.editor.cursorUp") -> {
-                    if (moveUpOrHistoryLocked()) pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.cursorDown") -> {
-                    if (moveDownOrHistoryLocked()) pendingChange = lines.joinToString("\n")
-                }
-                keybindings.matches(data, "tui.editor.wordLeft") -> {
-                    cursorCol = findWordBackward(lines[cursorLine], cursorCol)
-                }
-                keybindings.matches(data, "tui.editor.wordRight") -> {
-                    cursorCol = findWordForward(lines[cursorLine], cursorCol)
-                }
-                keybindings.matches(data, "tui.editor.lineStart") -> cursorCol = 0
-                keybindings.matches(data, "tui.editor.lineEnd") -> cursorCol = lines[cursorLine].length
-                else -> {
-                    val printable = decodePrintableKey(data) ?: return@withLock
+            }
+
+            if (!handledAction) {
+                val printable = decodePrintableKey(data) ?: return@withLock
+                val isWordChar = printable.length == 1 && (printable[0].isLetterOrDigit() || printable[0] == '_')
+                if (!isWordChar || !lastEditWasWordChar) {
                     pushUndo()
-                    insertInline(printable)
-                    pendingChange = lines.joinToString("\n")
-                    if (shouldTriggerAutocompleteLocked()) {
-                        pendingAutocompleteForce = false
-                    } else {
-                        closeAutocompleteLocked()
-                    }
+                }
+                lastEditWasWordChar = isWordChar
+                insertInline(printable)
+                pendingChange = snapshotTextForChangeLocked()
+                if (shouldTriggerAutocompleteLocked()) {
+                    pendingAutocompleteForce = false
+                } else {
+                    closeAutocompleteLocked()
                 }
             }
         }
 
         // Invoke external callbacks and launch async autocomplete outside stateLock to preserve strict lock hierarchy
+        if (pendingExternalEditor) {
+            onExternalEditor?.invoke()
+            return
+        }
         pendingChange?.let { onChange?.invoke(it) }
         pendingAutocompleteForce?.let { force -> triggerAutocomplete(force = force) }
         pendingSubmit?.let { onSubmit?.invoke(it) }
@@ -384,13 +455,30 @@ public open class Editor(
         closeAutocompleteLocked()
     }
 
+    private fun findPasteMarkerSpan(line: String, index: Int, includeEndBoundary: Boolean = false): IntRange? {
+        if ("[paste #" !in line) return null
+        for (m in PASTE_MARKER_REGEX.findAll(line)) {
+            val range = m.range
+            if (index in range.first..range.last || (includeEndBoundary && index == range.last + 1)) {
+                return range
+            }
+        }
+        return null
+    }
+
     private fun deleteBackwardLocked(): DeleteOutcome {
         if (cursorCol > 0) {
             pushUndo()
             val cur = lines[cursorLine]
-            val prevCol = prevCodePointIndex(cur, cursorCol)
-            lines[cursorLine] = cur.substring(0, prevCol) + cur.substring(cursorCol)
-            cursorCol = prevCol
+            val markerSpan = findPasteMarkerSpan(cur, cursorCol, includeEndBoundary = true)
+            if (markerSpan != null && cursorCol > markerSpan.first) {
+                lines[cursorLine] = cur.substring(0, markerSpan.first) + cur.substring(markerSpan.last + 1)
+                cursorCol = markerSpan.first
+            } else {
+                val prevCol = prevCodePointIndex(cur, cursorCol)
+                lines[cursorLine] = cur.substring(0, prevCol) + cur.substring(cursorCol)
+                cursorCol = prevCol
+            }
             val shouldTrigger = shouldTriggerAutocompleteLocked()
             if (!shouldTrigger) closeAutocompleteLocked()
             return DeleteOutcome(changed = true, triggerAutocomplete = shouldTrigger)
@@ -409,8 +497,14 @@ public open class Editor(
         val cur = lines[cursorLine]
         if (cursorCol < cur.length) {
             pushUndo()
-            val nextCol = cursorCol + codePointStep(cur, cursorCol)
-            lines[cursorLine] = cur.substring(0, cursorCol) + cur.substring(nextCol)
+            val markerSpan = findPasteMarkerSpan(cur, cursorCol, includeEndBoundary = false)
+            if (markerSpan != null) {
+                lines[cursorLine] = cur.substring(0, markerSpan.first) + cur.substring(markerSpan.last + 1)
+                cursorCol = markerSpan.first
+            } else {
+                val nextCol = nextGraphemeEnd(cur, cursorCol)
+                lines[cursorLine] = cur.substring(0, cursorCol) + cur.substring(nextCol)
+            }
             return true
         } else if (cursorLine < lines.lastIndex) {
             pushUndo()
@@ -473,7 +567,13 @@ public open class Editor(
 
     private fun moveLeft() {
         if (cursorCol > 0) {
-            cursorCol = prevCodePointIndex(lines[cursorLine], cursorCol)
+            val cur = lines[cursorLine]
+            val markerSpan = findPasteMarkerSpan(cur, cursorCol, includeEndBoundary = true)
+            cursorCol = if (markerSpan != null && cursorCol > markerSpan.first) {
+                markerSpan.first
+            } else {
+                prevCodePointIndex(cur, cursorCol)
+            }
         } else if (cursorLine > 0) {
             cursorLine--
             cursorCol = lines[cursorLine].length
@@ -483,7 +583,12 @@ public open class Editor(
     private fun moveRight() {
         val cur = lines[cursorLine]
         if (cursorCol < cur.length) {
-            cursorCol += codePointStep(cur, cursorCol)
+            val markerSpan = findPasteMarkerSpan(cur, cursorCol, includeEndBoundary = false)
+            cursorCol = if (markerSpan != null) {
+                markerSpan.last + 1
+            } else {
+                nextGraphemeEnd(cur, cursorCol)
+            }
         } else if (cursorLine < lines.lastIndex) {
             cursorLine++
             cursorCol = 0
@@ -492,17 +597,57 @@ public open class Editor(
 
     private fun prevCodePointIndex(line: String, index: Int): Int {
         if (index <= 0) return 0
-        return if (index >= 2 && line[index - 1].isLowSurrogate() && line[index - 2].isHighSurrogate()) {
-            index - 2
-        } else {
-            index - 1
+        var prev = 0
+        var pos = 0
+        while (pos < index) {
+            prev = pos
+            pos = nextGraphemeEnd(line, pos)
         }
+        return prev
+    }
+
+    private fun currentVisualRowOffsetLocked(line: String, col: Int, width: Int): Pair<Int, Int> {
+        val wrapped = getOrComputeLineWrapLocked(line, width)
+        val spans = wrapped.spans
+        var s = 0
+        var rowIdx = 0
+        while (s < spans.size) {
+            val startPos = spans[s]
+            val endPos = spans[s + 1]
+            if (col in startPos until endPos || (col == line.length && endPos == line.length)) {
+                return rowIdx to (col - startPos)
+            }
+            s += 2
+            rowIdx++
+        }
+        return 0 to col.coerceAtMost(line.length)
     }
 
     private fun moveUpOrHistoryLocked(): Boolean {
+        val width = lastContentWidth.coerceAtLeast(4)
+        val curLineStr = lines[cursorLine]
+        if (curLineStr.isNotEmpty()) {
+            val wrapped = getOrComputeLineWrapLocked(curLineStr, width)
+            val (subRow, localOffset) = currentVisualRowOffsetLocked(curLineStr, cursorCol, width)
+            if (subRow > 0) {
+                val prevStart = wrapped.spans[(subRow - 1) * 2]
+                val prevEnd = wrapped.spans[(subRow - 1) * 2 + 1]
+                cursorCol = (prevStart + localOffset).coerceIn(prevStart, prevEnd)
+                return false
+            }
+        }
         if (cursorLine > 0) {
+            val (_, localOffset) = if (curLineStr.isEmpty()) 0 to 0 else currentVisualRowOffsetLocked(curLineStr, cursorCol, width)
             cursorLine--
-            cursorCol = cursorCol.coerceAtMost(lines[cursorLine].length)
+            val prevLineStr = lines[cursorLine]
+            if (prevLineStr.isEmpty()) {
+                cursorCol = 0
+            } else {
+                val prevWrap = getOrComputeLineWrapLocked(prevLineStr, width)
+                val lastSubStart = prevWrap.spans[prevWrap.spans.size - 2]
+                val lastSubEnd = prevWrap.spans[prevWrap.spans.size - 1]
+                cursorCol = (lastSubStart + localOffset).coerceIn(lastSubStart, lastSubEnd)
+            }
             return false
         }
         if (history.isEmpty()) return false
@@ -520,9 +665,30 @@ public open class Editor(
     }
 
     private fun moveDownOrHistoryLocked(): Boolean {
+        val width = lastContentWidth.coerceAtLeast(4)
+        val curLineStr = lines[cursorLine]
+        if (curLineStr.isNotEmpty()) {
+            val wrapped = getOrComputeLineWrapLocked(curLineStr, width)
+            val totalSubRows = wrapped.spans.size / 2
+            val (subRow, localOffset) = currentVisualRowOffsetLocked(curLineStr, cursorCol, width)
+            if (subRow + 1 < totalSubRows) {
+                val nextStart = wrapped.spans[(subRow + 1) * 2]
+                val nextEnd = wrapped.spans[(subRow + 1) * 2 + 1]
+                cursorCol = (nextStart + localOffset).coerceIn(nextStart, nextEnd)
+                return false
+            }
+        }
         if (cursorLine < lines.lastIndex) {
+            val (_, localOffset) = if (curLineStr.isEmpty()) 0 to 0 else currentVisualRowOffsetLocked(curLineStr, cursorCol, width)
             cursorLine++
-            cursorCol = cursorCol.coerceAtMost(lines[cursorLine].length)
+            val nextLineStr = lines[cursorLine]
+            if (nextLineStr.isEmpty()) {
+                cursorCol = 0
+            } else {
+                val nextWrap = getOrComputeLineWrapLocked(nextLineStr, width)
+                val firstEnd = nextWrap.spans[1]
+                cursorCol = localOffset.coerceIn(0, firstEnd)
+            }
             return false
         }
         if (historyIndex == -1) return false
@@ -540,9 +706,20 @@ public open class Editor(
     }
 
     private fun shouldTriggerAutocompleteLocked(): Boolean {
-        val cur = lines[cursorLine].substring(0, cursorCol)
-        return (cursorLine == 0 && cur.startsWith("/")) ||
-            cur.lastIndexOf('@').let { idx -> idx >= 0 && (idx == 0 || cur[idx - 1].isWhitespace()) }
+        val line = lines[cursorLine]
+        if (cursorCol <= 0) return false
+        if (cursorLine == 0 && line[0] == '/') return true
+        // Scan backward from cursor for an active `@token` with no intervening whitespace
+        var i = cursorCol - 1
+        while (i >= 0) {
+            val c = line[i]
+            if (c == '@') {
+                return i == 0 || line[i - 1].isWhitespace()
+            }
+            if (c.isWhitespace()) return false
+            i--
+        }
+        return false
     }
 
     private data class AutocompleteSnapshot(
@@ -573,6 +750,9 @@ public open class Editor(
             val applied = stateLock.withLock {
                 if (snap.requestId != autocompleteRequestSeq) return@withLock false
                 if (res == null || res.items.isEmpty()) {
+                    if (autocompleteList == null && autocompletePrefix.isEmpty()) {
+                        return@withLock false
+                    }
                     autocompleteList = null
                     autocompletePrefix = ""
                 } else {
@@ -635,6 +815,7 @@ public open class Editor(
         }
 
         val contentWidth = (width - 2).coerceAtLeast(4)
+        lastContentWidth = contentWidth
         val visualRows = buildVisualRows(contentWidth)
         val cursorVisualRow = visualRows.indexOfFirst { it.hasCursor }.coerceAtLeast(0)
         val scrollTop = (cursorVisualRow - maxVisibleRows + 1).coerceAtLeast(0)
@@ -689,8 +870,60 @@ public open class Editor(
 
     private data class VisualRow(val text: String, val hasCursor: Boolean)
 
+    private fun isPrintableAscii(line: String): Boolean {
+        for (i in 0 until line.length) {
+            if (line[i].code !in 0x20..0x7E) return false
+        }
+        return true
+    }
+
+    private fun getOrComputeLineWrapLocked(line: String, contentWidth: Int): CachedLineWrap {
+        if (wrapCacheWidth != contentWidth) {
+            wrapCacheWidth = contentWidth
+            wrapCacheByLine.clear()
+        } else if (wrapCacheByLine.size > lines.size * 2 + 64) {
+            wrapCacheByLine.clear()
+        }
+        wrapCacheByLine[line]?.let { return it }
+        if (line.length <= contentWidth && isPrintableAscii(line)) {
+            val entry = CachedLineWrap(intArrayOf(0, line.length), listOf(line))
+            wrapCacheByLine[line] = entry
+            return entry
+        }
+        val spanList = ArrayList<Int>(4)
+        val chunks = ArrayList<String>(2)
+        var pos = 0
+        while (pos < line.length) {
+            val startPos = pos
+            var w = 0
+            var lastSpaceBreak = -1
+            while (pos < line.length) {
+                val nextEnd = nextGraphemeEnd(line, pos)
+                val chW = if (nextEnd == pos + 1 && line[pos].code in 0x20..0x7E) 1 else graphemeWidth(line, pos, nextEnd)
+                if (w + chW > contentWidth && pos > startPos) {
+                    if (lastSpaceBreak > startPos) {
+                        pos = lastSpaceBreak
+                    }
+                    break
+                }
+                w += chW
+                if (nextEnd == pos + 1 && line[pos].isWhitespace()) {
+                    lastSpaceBreak = nextEnd
+                }
+                pos = nextEnd
+            }
+            val endPos = pos
+            spanList.add(startPos)
+            spanList.add(endPos)
+            chunks.add(if (startPos == 0 && endPos == line.length) line else line.substring(startPos, endPos))
+        }
+        val entry = CachedLineWrap(IntArray(spanList.size) { spanList[it] }, chunks)
+        wrapCacheByLine[line] = entry
+        return entry
+    }
+
     private fun buildVisualRows(contentWidth: Int): List<VisualRow> {
-        val rows = mutableListOf<VisualRow>()
+        val rows = ArrayList<VisualRow>(lines.size + 4)
         for (lineIdx in lines.indices) {
             val line = lines[lineIdx]
             val isCursorLine = lineIdx == cursorLine
@@ -699,26 +932,25 @@ public open class Editor(
                 rows += VisualRow(rendered, isCursorLine)
                 continue
             }
-            // Slice logical line into chunks fitting contentWidth without per-char String allocations
-            var pos = 0
-            while (pos < line.length) {
-                val startPos = pos
-                var w = 0
-                while (pos < line.length) {
-                    val step = codePointStep(line, pos)
-                    val chW = codePointWidth(codePointAt(line, pos))
-                    if (w + chW > contentWidth && pos > startPos) break
-                    w += chW
-                    pos += step
+            val cached = getOrComputeLineWrapLocked(line, contentWidth)
+            if (!isCursorLine) {
+                for (chunk in cached.plainChunks) {
+                    rows += VisualRow(chunk, false)
                 }
-                val endPos = pos
-                val cursorInChunk = isCursorLine && (
-                    cursorCol in startPos until endPos ||
-                        (cursorCol == line.length && endPos == line.length)
-                    )
+                continue
+            }
+            val spans = cached.spans
+            val plainChunks = cached.plainChunks
+            var s = 0
+            var chunkIdx = 0
+            while (s < spans.size) {
+                val startPos = spans[s]
+                val endPos = spans[s + 1]
+                val cursorInChunk = cursorCol in startPos until endPos ||
+                    (cursorCol == line.length && endPos == line.length)
                 val rendered = if (cursorInChunk && focused) {
                     val localCol = (cursorCol - startPos).coerceIn(0, endPos - startPos)
-                    val chunk = line.substring(startPos, endPos)
+                    val chunk = plainChunks[chunkIdx]
                     val before = chunk.substring(0, localCol)
                     val atStep = if (localCol < chunk.length) codePointStep(chunk, localCol) else 0
                     val at = if (atStep > 0) chunk.substring(localCol, localCol + atStep) else " "
@@ -726,11 +958,17 @@ public open class Editor(
                     val after = if (afterStart < chunk.length) chunk.substring(afterStart) else ""
                     before + CURSOR_MARKER + renderFakeCursor(at) + after
                 } else {
-                    line.substring(startPos, endPos)
+                    plainChunks[chunkIdx]
                 }
                 rows += VisualRow(rendered, cursorInChunk)
+                s += 2
+                chunkIdx++
             }
         }
         return rows.ifEmpty { listOf(VisualRow("", true)) }
+    }
+
+    private companion object {
+        val PASTE_MARKER_REGEX = Regex("\\[paste #(\\d+) [^\\]]+\\]")
     }
 }

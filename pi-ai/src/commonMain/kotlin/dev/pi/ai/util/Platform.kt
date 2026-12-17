@@ -13,3 +13,20 @@ public expect fun createDefaultHttpClient(): HttpClient
 
 /** Format an epoch millisecond timestamp as an ISO-8601 UTC string (e.g. `2026-12-16T03:00:00.000Z`). */
 public expect fun formatIsoUtc(epochMillis: Long): String
+
+/** Reentrant mutual-exclusion lock usable across JVM, Android, JS, and Native targets. */
+public interface PiLock {
+    public fun <T> withLock(block: () -> T): T
+}
+
+/** Creates a platform-native reentrant [PiLock]. */
+public expect fun createPiLock(): PiLock
+
+/**
+ * Bounded O(1) reference-identity cache (uses `System.identityHashCode` + `===` on JVM/Android,
+ * `kotlin.native.identityHashCode` + `===` on Native, and `WeakMap` on JS).
+ */
+internal expect class IdentityCache<K : Any, V : Any>(maxEntries: Int = 256) {
+    fun get(key: K): V?
+    fun put(key: K, value: V)
+}

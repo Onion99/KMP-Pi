@@ -8,11 +8,19 @@ import dev.pi.ai.util.currentTimeMillis
 public class InMemoryFileSystem(
     private val rootDir: String = "/workspace",
 ) : FileSystem {
-    private data class FileNode(var bytes: ByteArray, var modifiedMs: Long)
+    private class FileNode(var bytes: ByteArray, var length: Int, var modifiedMs: Long)
 
     private val files = LinkedHashMap<String, FileNode>()
-    private val dirs = LinkedHashSet<String>().apply { add(cleanPath(rootDir)); add("/") }
+    private val dirs = LinkedHashSet<String>()
+    // Direct child index: parentDir -> (childName -> isDirectory), turning listDir from O(N) into O(degree)
+    private val childrenByDir = HashMap<String, LinkedHashMap<String, Boolean>>()
     private var tempCounter = 0
+
+    init {
+        dirs.add("/")
+        childrenByDir["/"] = LinkedHashMap()
+        mkdirs(rootDir)
+    }
 
     override fun exists(path: String): Boolean {
         val p = cleanPath(path)
@@ -23,80 +31,110 @@ public class InMemoryFileSystem(
 
     override fun isFile(path: String): Boolean = cleanPath(path) in files
 
-    override fun readText(path: String): String = readBytes(path).decodeToString()
+    override fun readText(path: String): String {
+        val p = cleanPath(path)
+        val node = files[p] ?: throw IllegalStateException("File not found: $path")
+        return node.bytes.decodeToString(0, node.length)
+    }
 
     override fun forEachLine(path: String, action: (String) -> Boolean) {
         val p = cleanPath(path)
-        val bytes = files[p]?.bytes ?: throw IllegalStateException("File not found: $path")
-        val text = bytes.decodeToString()
+        val node = files[p] ?: throw IllegalStateException("File not found: $path")
+        val text = node.bytes.decodeToString(0, node.length)
         streamStringLines(text, action)
     }
 
     override fun readBytes(path: String): ByteArray {
         val p = cleanPath(path)
-        return files[p]?.bytes?.copyOf() ?: throw IllegalStateException("File not found: $path")
+        val node = files[p] ?: throw IllegalStateException("File not found: $path")
+        return node.bytes.copyOf(node.length)
     }
 
     override fun writeText(path: String, content: String) {
-        writeBytes(path, content.encodeToByteArray())
+        val p = cleanPath(path)
+        ensureParents(p)
+        val encoded = content.encodeToByteArray()
+        files[p] = FileNode(encoded, encoded.size, currentTimeMillis())
+        indexFile(p)
     }
 
     override fun writeBytes(path: String, bytes: ByteArray) {
         val p = cleanPath(path)
         ensureParents(p)
-        files[p] = FileNode(bytes.copyOf(), currentTimeMillis())
+        files[p] = FileNode(bytes.copyOf(), bytes.size, currentTimeMillis())
+        indexFile(p)
     }
 
     override fun appendText(path: String, content: String) {
         val p = cleanPath(path)
         ensureParents(p)
-        val existing = files[p]?.bytes ?: ByteArray(0)
         val extra = content.encodeToByteArray()
-        files[p] = FileNode(existing + extra, currentTimeMillis())
+        val now = currentTimeMillis()
+        val existing = files[p]
+        if (existing == null) {
+            val initialCap = maxOf(extra.size, 256)
+            val buf = ByteArray(initialCap)
+            extra.copyInto(buf, 0)
+            files[p] = FileNode(buf, extra.size, now)
+            indexFile(p)
+        } else {
+            val needed = existing.length + extra.size
+            if (needed > existing.bytes.size) {
+                var newCap = existing.bytes.size.coerceAtLeast(256)
+                while (newCap < needed) newCap *= 2
+                existing.bytes = existing.bytes.copyOf(newCap)
+            }
+            extra.copyInto(existing.bytes, existing.length)
+            existing.length = needed
+            existing.modifiedMs = now
+        }
     }
 
     override fun mkdirs(path: String) {
         val p = cleanPath(path)
+        if (p in dirs) return
+        var parentDir = "/"
         var cur = ""
-        for (part in p.split('/').filter { it.isNotEmpty() }) {
-            cur += "/$part"
-            dirs.add(cur)
+        for (part in p.split('/')) {
+            if (part.isEmpty()) continue
+            cur = if (cur.isEmpty()) "/$part" else "$cur/$part"
+            if (dirs.add(cur)) {
+                childrenByDir.getOrPut(parentDir) { LinkedHashMap() }[part] = true
+                childrenByDir.getOrPut(cur) { LinkedHashMap() }
+            }
+            parentDir = cur
         }
     }
 
     override fun listDir(path: String): List<DirEntry> {
         val p = cleanPath(path)
         if (p !in dirs) return emptyList()
+        val children = childrenByDir[p] ?: return emptyList()
+        if (children.isEmpty()) return emptyList()
         val prefix = if (p == "/") "/" else "$p/"
-        val seen = LinkedHashMap<String, DirEntry>()
-
-        for (d in dirs) {
-            if (d != p && d.startsWith(prefix)) {
-                val rest = d.removePrefix(prefix)
-                val first = rest.substringBefore('/')
-                if (first.isNotEmpty() && first !in seen) {
-                    seen[first] = DirEntry(first, "$prefix$first", isDirectory = true)
-                }
-            }
+        val out = ArrayList<DirEntry>(children.size)
+        for ((name, isDir) in children) {
+            out.add(DirEntry(name = name, path = "$prefix$name", isDirectory = isDir))
         }
-        for (f in files.keys) {
-            if (f.startsWith(prefix)) {
-                val rest = f.removePrefix(prefix)
-                if ('/' !in rest && rest.isNotEmpty()) {
-                    seen[rest] = DirEntry(rest, f, isDirectory = false)
-                }
-            }
-        }
-        return seen.values.toList()
+        return out
     }
 
     override fun fileSize(path: String): Long {
         val p = cleanPath(path)
-        return files[p]?.bytes?.size?.toLong() ?: throw IllegalStateException("File not found: $path")
+        return files[p]?.length?.toLong() ?: throw IllegalStateException("File not found: $path")
     }
 
     override fun lastModifiedMs(path: String): Long =
         files[cleanPath(path)]?.modifiedMs ?: 0L
+
+    private fun indexFile(cleanFilePath: String) {
+        val slash = cleanFilePath.lastIndexOf('/')
+        val parentDir = if (slash <= 0) "/" else cleanFilePath.substring(0, slash)
+        val name = cleanFilePath.substring(slash + 1)
+        if (name.isNotEmpty()) {
+            childrenByDir.getOrPut(parentDir) { LinkedHashMap() }[name] = false
+        }
+    }
 
     override fun resolve(base: String, child: String): String {
         val normChild = child.replace('\\', '/')

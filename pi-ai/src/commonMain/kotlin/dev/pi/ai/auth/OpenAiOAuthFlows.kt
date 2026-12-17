@@ -340,7 +340,7 @@ public class OpenAiCodexOAuthHandler(
                     ?: throw IllegalStateException("Missing authorization_code in device auth response")
                 val codeVerifier = json["code_verifier"]?.jsonPrimitive?.contentOrNull
                     ?: throw IllegalStateException("Missing code_verifier in device auth response")
-                return@withHttpClient exchangeCodexCode(authCode, codeVerifier, CODEX_DEVICE_REDIRECT_URI)
+                return@withHttpClient exchangeCodexCodeWithClient(client, authCode, codeVerifier, CODEX_DEVICE_REDIRECT_URI)
             }
             val status = pollResp.status.value
             if (status == 403 || status == 404) {
@@ -368,19 +368,28 @@ public class OpenAiCodexOAuthHandler(
 
     private suspend fun exchangeCodexCode(code: String, verifier: String, redirectUri: String): OAuthCredential =
         withHttpClient { client ->
-            val tokenObj = postForm(
-                client = client,
-                url = tokenUrl,
-                fields = linkedMapOf(
-                    "grant_type" to "authorization_code",
-                    "client_id" to CODEX_CLIENT_ID,
-                    "code" to code,
-                    "code_verifier" to verifier,
-                    "redirect_uri" to redirectUri,
-                ),
-            )
-            credentialFromCodexToken(tokenObj)
+            exchangeCodexCodeWithClient(client, code, verifier, redirectUri)
         }
+
+    private suspend fun exchangeCodexCodeWithClient(
+        client: HttpClient,
+        code: String,
+        verifier: String,
+        redirectUri: String,
+    ): OAuthCredential {
+        val tokenObj = postForm(
+            client = client,
+            url = tokenUrl,
+            fields = linkedMapOf(
+                "grant_type" to "authorization_code",
+                "client_id" to CODEX_CLIENT_ID,
+                "code" to code,
+                "code_verifier" to verifier,
+                "redirect_uri" to redirectUri,
+            ),
+        )
+        return credentialFromCodexToken(tokenObj)
+    }
 
     override suspend fun refresh(credential: OAuthCredential): OAuthCredential = withHttpClient { client ->
         val tokenObj = postForm(
@@ -557,20 +566,20 @@ public fun extractChatGptAccountIdFromJwt(jwt: String): String? {
         ?.takeIf { it.isNotBlank() }
 }
 
-private fun parseChatGptManualCallback(input: String, expectedState: String): Map<String, String> {
+internal fun parseChatGptManualCallback(input: String, expectedState: String): Map<String, String> {
     val trimmed = input.trim()
     val qIdx = trimmed.indexOf('?')
-    require(trimmed.startsWith(CHATGPT_REDIRECT_URI) && qIdx >= 0) {
+    require(trimmed.startsWith(CHATGPT_REDIRECT_URI) && qIdx == CHATGPT_REDIRECT_URI.length) {
         "Paste the full callback URL starting with $CHATGPT_REDIRECT_URI"
     }
     val params = parseRawQuery(trimmed.substring(qIdx + 1))
     params["error"]?.let { throw IllegalStateException("ChatGPT authorization failed: $it") }
     val state = params["state"]
-    require(state == expectedState) { "OAuth state mismatch" }
+    require(constantTimeEquals(expectedState, state)) { "OAuth state mismatch" }
     return params
 }
 
-private fun parseCodexManualInput(input: String, expectedState: String): Map<String, String> {
+internal fun parseCodexManualInput(input: String, expectedState: String): Map<String, String> {
     val trimmed = input.trim()
     require(trimmed.isNotEmpty()) { "Missing authorization code" }
     val params = when {
@@ -583,7 +592,7 @@ private fun parseCodexManualInput(input: String, expectedState: String): Map<Str
         else -> mapOf("code" to trimmed)
     }
     val state = params["state"]
-    if (state != null && state != expectedState) {
+    if (state != null && !constantTimeEquals(expectedState, state)) {
         throw IllegalStateException("OAuth state mismatch")
     }
     return params

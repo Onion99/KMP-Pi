@@ -2,9 +2,7 @@ package dev.pi.tui.core
 
 import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.compositeTuiLine
-import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
-import dev.pi.tui.util.visibleWidth
 import kotlin.math.floor
 
 public enum class StackAlign {
@@ -129,8 +127,10 @@ public fun renderLayoutFrame(
     width: Int,
     height: Int,
 ): LayoutFrame {
-    val canvas = MutableList(height.coerceAtLeast(1)) { " ".repeat(width.coerceAtLeast(1)) }
-    paintComponent(root, LayoutRect(0, 0, width.coerceAtLeast(1), height.coerceAtLeast(1)), canvas, width.coerceAtLeast(1))
+    val safeW = width.coerceAtLeast(1)
+    val safeH = height.coerceAtLeast(1)
+    val canvas = MutableList(safeH) { "" }
+    paintComponent(root, LayoutRect(0, 0, safeW, safeH), canvas, safeW)
     return LayoutFrame(width = width, height = height, lines = canvas)
 }
 
@@ -274,21 +274,19 @@ private fun paintLines(
     canvas: MutableList<String>,
     totalWidth: Int,
 ) {
-    val blankLine = if (rect.x == 0 && rect.width == totalWidth) " ".repeat(rect.width) else ""
+    val fullWidthRow = rect.x == 0 && rect.width == totalWidth
     for (row in 0 until rect.height) {
         val targetY = rect.y + row
         if (targetY !in canvas.indices) continue
         val srcIdx = lineOffset + row
         val line = if (srcIdx in lines.indices) lines[srcIdx] else ""
-        val fitted = when {
-            line.isEmpty() -> if (blankLine.isNotEmpty()) blankLine else " ".repeat(rect.width)
-            visibleWidth(line) == rect.width -> line // Preserve exact String reference for TUI diff fast-path
-            else -> padToWidth(truncateToWidth(line, rect.width, ellipsis = ""), rect.width)
-        }
-        canvas[targetY] = if (rect.x == 0 && rect.width == totalWidth) {
-            fitted
+        if (fullWidthRow) {
+            // Preserve exact String reference whenever line fits so TUI's `raw === prevSrc[i]` diff cache hits.
+            // Fullscreen diff emits `\x1b[2K` before writing each changed row, so trailing space padding is unnecessary.
+            canvas[targetY] = if (line.isEmpty()) "" else truncateToWidth(line, rect.width, ellipsis = "")
         } else {
-            compositeTuiLine(canvas[targetY], fitted, rect.x, rect.width, totalWidth)
+            val fitted = truncateToWidth(line, rect.width, ellipsis = "", pad = true)
+            canvas[targetY] = compositeTuiLine(canvas[targetY], fitted, rect.x, rect.width, totalWidth)
         }
     }
 }

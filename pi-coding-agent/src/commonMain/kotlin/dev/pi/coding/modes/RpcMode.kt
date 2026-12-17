@@ -13,12 +13,16 @@ import dev.pi.coding.runtime.SessionStats
 import dev.pi.coding.runtime.toJsonWireObject
 import dev.pi.coding.session.SessionEntry
 import dev.pi.coding.session.SessionTreeNode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
@@ -71,7 +75,8 @@ public suspend fun runRpcMode(
         emitJson(event.toJsonWireObject())
     }
 
-    val activePromptJobs = mutableListOf<Job>()
+    val activeAsyncJobs = mutableListOf<Job>()
+    val abortableCommandJobs = mutableListOf<Job>()
 
     try {
         while (true) {
@@ -100,14 +105,15 @@ public suspend fun runRpcMode(
                     id = id,
                     type = type,
                     cmd = cmdObj,
-                    activePromptJobs = activePromptJobs,
+                    activeAsyncJobs = activeAsyncJobs,
+                    abortableCommandJobs = abortableCommandJobs,
                     emit = ::emitJson,
                 )
             } catch (e: Throwable) {
                 emitJson(rpcError(id, type, e.message ?: e.toString()))
             }
         }
-        activePromptJobs.forEach { it.join() }
+        activeAsyncJobs.forEach { it.join() }
     } finally {
         unsub()
     }
@@ -135,7 +141,8 @@ private suspend fun handleRpcCommand(
     id: String?,
     type: String,
     cmd: JsonObject,
-    activePromptJobs: MutableList<Job>,
+    activeAsyncJobs: MutableList<Job>,
+    abortableCommandJobs: MutableList<Job>,
     emit: suspend (JsonObject) -> Unit,
 ) {
     when (type) {
@@ -150,10 +157,11 @@ private suspend fun handleRpcCommand(
                 emit(rpcSuccess(id, type, buildJsonObject { put("disposition", disposition) }))
             } else {
                 emit(rpcSuccess(id, type, buildJsonObject { put("disposition", "started") }))
-                val job = scope.launch {
+                activeAsyncJobs.removeAll { it.isCompleted }
+                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     runCatching { session.prompt(message, PromptOptions(images = images)) }
                 }
-                activePromptJobs += job
+                activeAsyncJobs += job
             }
         }
         "steer" -> {
@@ -170,6 +178,8 @@ private suspend fun handleRpcCommand(
         }
         "abort" -> {
             session.abort()
+            abortableCommandJobs.removeAll { it.isCompleted }
+            abortableCommandJobs.forEach { it.cancel(CancellationException("Aborted via RPC")) }
             emit(rpcSuccess(id, type))
         }
         "clear_queue" -> {
@@ -279,8 +289,22 @@ private suspend fun handleRpcCommand(
         }
         "compact" -> {
             val instructions = cmd["customInstructions"]?.jsonPrimitive?.contentOrNull
-            val result = session.compact(customInstructions = instructions)
-            emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(CompactionResult.serializer(), result)))
+            activeAsyncJobs.removeAll { it.isCompleted }
+            abortableCommandJobs.removeAll { it.isCompleted }
+            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    val result = session.compact(customInstructions = instructions)
+                    emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(CompactionResult.serializer(), result)))
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable) {
+                        emit(rpcError(id, type, e.message ?: "Compaction aborted"))
+                    }
+                } catch (e: Throwable) {
+                    emit(rpcError(id, type, e.message ?: e.toString()))
+                }
+            }
+            activeAsyncJobs += job
+            abortableCommandJobs += job
         }
         "set_auto_compaction" -> {
             val enabled = cmd["enabled"]?.jsonPrimitive?.booleanOrNull
@@ -298,19 +322,43 @@ private suspend fun handleRpcCommand(
             val command = cmd["command"]?.jsonPrimitive?.contentOrNull
                 ?: return emit(rpcError(id, type, "Missing 'command'"))
             val exclude = cmd["excludeFromContext"]?.jsonPrimitive?.booleanOrNull == true
-            val res = session.executeBash(command, excludeFromContext = exclude)
-            emit(
-                rpcSuccess(
-                    id,
-                    type,
-                    buildJsonObject {
-                        put("output", res.output)
-                        res.exitCode?.let { put("exitCode", it) }
-                        put("cancelled", res.cancelled)
-                        put("truncated", false)
-                    },
-                ),
-            )
+            activeAsyncJobs.removeAll { it.isCompleted }
+            abortableCommandJobs.removeAll { it.isCompleted }
+            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    val res = session.executeBash(command, excludeFromContext = exclude)
+                    emit(
+                        rpcSuccess(
+                            id,
+                            type,
+                            buildJsonObject {
+                                put("output", res.output)
+                                res.exitCode?.let { put("exitCode", it) }
+                                put("cancelled", res.cancelled)
+                                put("truncated", res.truncated)
+                            },
+                        ),
+                    )
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable) {
+                        emit(
+                            rpcSuccess(
+                                id,
+                                type,
+                                buildJsonObject {
+                                    put("output", "")
+                                    put("cancelled", true)
+                                    put("truncated", false)
+                                },
+                            ),
+                        )
+                    }
+                } catch (e: Throwable) {
+                    emit(rpcError(id, type, e.message ?: e.toString()))
+                }
+            }
+            activeAsyncJobs += job
+            abortableCommandJobs += job
         }
         "get_session_stats" -> {
             val stats = session.getSessionStats()
@@ -405,6 +453,13 @@ private suspend fun handleRpcCommand(
                         put("name", "skill:${skill.name}")
                         put("description", skill.description)
                         put("source", "skill")
+                    })
+                }
+                for ((serverName, prompt) in session.mcpManager?.getAvailablePrompts().orEmpty()) {
+                    add(buildJsonObject {
+                        put("name", "mcp:$serverName:${prompt.name}")
+                        put("description", prompt.description ?: "MCP prompt from $serverName")
+                        put("source", "mcp")
                     })
                 }
             }

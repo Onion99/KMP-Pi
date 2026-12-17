@@ -59,7 +59,14 @@ class ProvidersMockTest {
             )
         })
         val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
-        val model = Model("gpt-4.1", "GPT-4.1", KnownApi.OPENAI_COMPLETIONS, KnownProvider.OPENAI, "https://mock.local/v1")
+        val model = Model(
+            "gpt-4.1",
+            "GPT-4.1",
+            KnownApi.OPENAI_COMPLETIONS,
+            KnownProvider.OPENAI,
+            "https://mock.local/v1",
+            input = listOf(dev.pi.ai.model.ModelInputModality.TEXT, dev.pi.ai.model.ModelInputModality.IMAGE),
+        )
         val stream = registry.stream(
             model,
             Context(systemPrompt = "Be helpful", messages = listOf(UserMessage("Read README"))),
@@ -213,7 +220,14 @@ class ProvidersMockTest {
             )
         })
         val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
-        val model = Model("gpt-5", "GPT-5", KnownApi.OPENAI_RESPONSES, KnownProvider.OPENAI, "https://mock.local/v1")
+        val model = Model(
+            "gpt-5",
+            "GPT-5",
+            KnownApi.OPENAI_RESPONSES,
+            KnownProvider.OPENAI,
+            "https://mock.local/v1",
+            input = listOf(dev.pi.ai.model.ModelInputModality.TEXT, dev.pi.ai.model.ModelInputModality.IMAGE),
+        )
         val msg = registry.complete(
             model,
             Context(messages = listOf(UserMessage("Search"))),
@@ -329,7 +343,14 @@ class ProvidersMockTest {
             )
         })
         val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
-        val model = Model("gpt-4.1", "GPT-4.1", KnownApi.OPENAI_COMPLETIONS, KnownProvider.OPENAI, "https://mock.local/v1")
+        val model = Model(
+            "gpt-4.1",
+            "GPT-4.1",
+            KnownApi.OPENAI_COMPLETIONS,
+            KnownProvider.OPENAI,
+            "https://mock.local/v1",
+            input = listOf(dev.pi.ai.model.ModelInputModality.TEXT, dev.pi.ai.model.ModelInputModality.IMAGE),
+        )
 
         val assistantWithTwoCalls = AssistantMessage(
             content = listOf(
@@ -402,7 +423,14 @@ class ProvidersMockTest {
             )
         })
         val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
-        val model = Model("gpt-5", "GPT-5", KnownApi.OPENAI_RESPONSES, KnownProvider.OPENAI, "https://mock.local/v1")
+        val model = Model(
+            "gpt-5",
+            "GPT-5",
+            KnownApi.OPENAI_RESPONSES,
+            KnownProvider.OPENAI,
+            "https://mock.local/v1",
+            input = listOf(dev.pi.ai.model.ModelInputModality.TEXT, dev.pi.ai.model.ModelInputModality.IMAGE),
+        )
 
         val assistantMsg = AssistantMessage(
             content = listOf(
@@ -493,7 +521,14 @@ class ProvidersMockTest {
         val ctx = Context(messages = listOf(UserMessage("Inspect"), toolCallsMsg, imgTr, txtTr))
 
         // 1) Gemini 2.5 -> batches all functionResponses in one user turn, then emits trailing user image turn
-        val gemini25 = Model("gemini-2.5-pro", "Gemini 2.5", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "https://mock.local/v1beta")
+        val gemini25 = Model(
+            "gemini-2.5-pro",
+            "Gemini 2.5",
+            KnownApi.GOOGLE_GENERATIVE_AI,
+            KnownProvider.GOOGLE,
+            "https://mock.local/v1beta",
+            input = listOf(dev.pi.ai.model.ModelInputModality.TEXT, dev.pi.ai.model.ModelInputModality.IMAGE),
+        )
         registry.complete(gemini25, ctx, SimpleStreamOptions(apiKey = "goog-key"))
         val contents25 = PiAiJson.parseToJsonElement(capturedBodies[0]).jsonObject["contents"]!!.jsonArray
         assertEquals(4, contents25.size) // user, model, user(2 functionResponses), user(image)
@@ -505,7 +540,14 @@ class ProvidersMockTest {
         assertEquals("QkJC", imgTurn25[1].jsonObject["inlineData"]?.jsonObject?.get("data")?.jsonPrimitive?.content)
 
         // 2) Gemini 3 -> embeds inlineData inside functionResponse.parts with no extra user turn
-        val gemini3 = Model("gemini-3.0-pro", "Gemini 3", KnownApi.GOOGLE_GENERATIVE_AI, KnownProvider.GOOGLE, "https://mock.local/v1beta")
+        val gemini3 = Model(
+            "gemini-3.0-pro",
+            "Gemini 3",
+            KnownApi.GOOGLE_GENERATIVE_AI,
+            KnownProvider.GOOGLE,
+            "https://mock.local/v1beta",
+            input = listOf(dev.pi.ai.model.ModelInputModality.TEXT, dev.pi.ai.model.ModelInputModality.IMAGE),
+        )
         registry.complete(gemini3, ctx, SimpleStreamOptions(apiKey = "goog-key"))
         val contents3 = PiAiJson.parseToJsonElement(capturedBodies[1]).jsonObject["contents"]!!.jsonArray
         assertEquals(3, contents3.size) // user, model, user(2 functionResponses with embedded parts)
@@ -516,5 +558,176 @@ class ProvidersMockTest {
         assertEquals("QkJC", nestedParts[0].jsonObject["inlineData"]?.jsonObject?.get("data")?.jsonPrimitive?.content)
 
         client.close()
+    }
+
+    @Test
+    fun wave0MidStreamErrorPreservesPartialContentAndUsage() = runTest {
+        val sseBody = """
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_err","model":"claude-sonnet-4-5","usage":{"input_tokens":75,"output_tokens":2}}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial "}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"answer!"}}
+
+            event: error
+            data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+        """.trimIndent() + "\n\n"
+
+        val client = HttpClient(MockEngine {
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("claude-sonnet-4-5", "Claude", KnownApi.ANTHROPIC_MESSAGES, KnownProvider.ANTHROPIC, "https://mock.local")
+        val msg = registry.complete(
+            model,
+            Context(messages = listOf(UserMessage("Hi"))),
+            SimpleStreamOptions(apiKey = "ant-key"),
+        )
+        assertEquals(StopReason.ERROR, msg.stopReason)
+        assertEquals("Partial answer!", msg.textContent())
+        assertEquals(75L, msg.usage.input)
+        assertTrue(msg.errorMessage?.contains("Overloaded") == true)
+        client.close()
+    }
+
+    @Test
+    fun wave0AnthropicMergesConsecutiveUserTurnsAndStripsErrorToolImages() = runTest {
+        var capturedRequest = ""
+        val sseBody = """
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_2","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":1}}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"OK"}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":0}
+
+            event: message_delta
+            data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}
+        """.trimIndent() + "\n\n"
+
+        val client = HttpClient(MockEngine { req ->
+            capturedRequest = req.body.toByteArray().decodeToString()
+            respond(
+                content = sseBody,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        })
+        val registry = ApiRegistry(httpClient = client, scope = this, useOfficialSdks = false)
+        val model = Model("claude-sonnet-4-5", "Claude", KnownApi.ANTHROPIC_MESSAGES, KnownProvider.ANTHROPIC, "https://mock.local")
+        val asst = AssistantMessage(
+            content = listOf(ToolCall("tc_1", "read", buildJsonObject { put("path", "x.png") })),
+            api = model.api,
+            provider = model.provider,
+            model = model.id,
+            stopReason = StopReason.TOOL_USE,
+        )
+        val errResultWithImage = ToolResultMessage(
+            toolCallId = "tc_1",
+            toolName = "read",
+            content = listOf(TextContent("Failed"), ImageContent("AAAA", "image/png")),
+            isError = true,
+        )
+        val steeringUser = UserMessage("Try another approach")
+
+        registry.complete(
+            model,
+            Context(messages = listOf(UserMessage("Start"), asst, errResultWithImage, steeringUser)),
+            SimpleStreamOptions(apiKey = "ant-key"),
+        )
+
+        val msgs = PiAiJson.parseToJsonElement(capturedRequest).jsonObject["messages"]!!.jsonArray
+        assertEquals(listOf("user", "assistant", "user"), msgs.map { it.jsonObject["role"]!!.jsonPrimitive.content })
+        val mergedUserBlocks = msgs[2].jsonObject["content"]!!.jsonArray
+        assertEquals(2, mergedUserBlocks.size)
+        assertEquals("tool_result", mergedUserBlocks[0].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("text", mergedUserBlocks[1].jsonObject["type"]?.jsonPrimitive?.content)
+        val toolResContent = mergedUserBlocks[0].jsonObject["content"]!!.jsonArray
+        assertTrue(toolResContent.none { it.jsonObject["type"]?.jsonPrimitive?.content == "image" })
+        client.close()
+    }
+
+    @Test
+    fun wave0VertexUrlResolutionGemini25ProOffBudgetOpenAiReasoningAndThinkingLevels() = runTest {
+        val dummyClient = HttpClient(MockEngine { respond("", HttpStatusCode.OK) })
+
+        // 1) Vertex AI empty baseUrl resolution
+        val vertexApi = dev.pi.ai.api.GoogleGenerativeAiApi(dummyClient, this, KnownApi.GOOGLE_VERTEX)
+        val vertexModel = dev.pi.ai.model.BuiltInModels.all.first { it.api == KnownApi.GOOGLE_VERTEX && it.id == "gemini-2.5-pro" }
+        val regionalUrl = vertexApi.resolveEndpointUrl(vertexModel) { k ->
+            mapOf("GOOGLE_CLOUD_PROJECT" to "demo-proj", "GOOGLE_CLOUD_LOCATION" to "europe-west4")[k]
+        }
+        assertEquals(
+            "https://europe-west4-aiplatform.googleapis.com/v1/projects/demo-proj/locations/europe-west4/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            regionalUrl,
+        )
+        val globalUrl = vertexApi.resolveEndpointUrl(vertexModel) { k ->
+            mapOf("GOOGLE_CLOUD_PROJECT" to "demo-proj", "GOOGLE_CLOUD_LOCATION" to "global")[k]
+        }
+        assertTrue(globalUrl.startsWith("https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/publishers/google/models/"))
+
+        // 2) Gemini 2.5 Pro with ThinkingLevel.OFF omits thinkingConfig (no invalid budget=0)
+        val payloadOff = vertexApi.buildRequestPayload(
+            vertexModel,
+            dev.pi.ai.model.TranscriptContext(messages = listOf(UserMessage("hi"))),
+            SimpleStreamOptions(reasoning = ThinkingLevel.OFF),
+        )
+        assertNull((payloadOff["generationConfig"] as? kotlinx.serialization.json.JsonObject)?.get("thinkingConfig"))
+        dummyClient.close()
+
+        // 3) OpenAI Responses captures encrypted reasoning from output_item.done and replays it on turn 2
+        val capturedPayloads = mutableListOf<String>()
+        val sseResp = listOf(
+            """data: {"type":"response.created","response":{"id":"resp_enc","model":"gpt-6.2-sol"}}""",
+            """data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_1"}}""",
+            """data: {"type":"response.reasoning_summary_text.delta","delta":"Plan"}""",
+            """data: {"type":"response.reasoning_summary_text.done","text":"Plan"}""",
+            """data: {"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","encrypted_content":"enc_blob_xyz","summary":[{"type":"summary_text","text":"Plan"}]}}""",
+            """data: {"type":"response.output_item.added","item":{"type":"message","id":"msg_1"}}""",
+            """data: {"type":"response.output_text.delta","delta":"Done"}""",
+            """data: {"type":"response.output_text.done","text":"Done"}""",
+            """data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+        val respClient = HttpClient(MockEngine { req ->
+            capturedPayloads += req.body.toByteArray().decodeToString()
+            respond(sseResp, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+        })
+        val reg = ApiRegistry(httpClient = respClient, scope = this, useOfficialSdks = false)
+        val gpt6 = dev.pi.ai.model.BuiltInModels.all.first { it.id == "gpt-6.2-sol" && it.provider == KnownProvider.OPENAI }
+        val turn1 = reg.complete(gpt6, Context(messages = listOf(UserMessage("Step 1"))), SimpleStreamOptions(apiKey = "sk-test", reasoning = ThinkingLevel.XHIGH))
+        val thought = assertIs<ThinkingContent>(turn1.content.first())
+        assertTrue(thought.thinkingSignature?.contains("enc_blob_xyz") == true)
+
+        // Verify XHIGH was NOT clamped to HIGH on gpt-6.2-sol
+        val req1 = PiAiJson.parseToJsonElement(capturedPayloads[0]).jsonObject
+        assertEquals("xhigh", req1["reasoning"]?.jsonObject?.get("effort")?.jsonPrimitive?.content)
+
+        // Turn 2 replays encrypted reasoning item in input
+        reg.complete(gpt6, Context(messages = listOf(UserMessage("Step 1"), turn1, UserMessage("Step 2"))), SimpleStreamOptions(apiKey = "sk-test"))
+        val req2Input = PiAiJson.parseToJsonElement(capturedPayloads[1]).jsonObject["input"]!!.jsonArray
+        assertTrue(req2Input.any {
+            it.jsonObject["type"]?.jsonPrimitive?.content == "reasoning" &&
+                it.jsonObject["encrypted_content"]?.jsonPrimitive?.content == "enc_blob_xyz"
+        })
+        respClient.close()
+
+        // 4) Thinking level availability & clamping
+        assertTrue(ThinkingLevel.XHIGH in dev.pi.ai.model.availableThinkingLevels(gpt6))
+        assertTrue(ThinkingLevel.MAX in dev.pi.ai.model.availableThinkingLevels(gpt6))
+        assertEquals(ThinkingLevel.XHIGH, dev.pi.ai.model.clampThinkingLevel(gpt6, ThinkingLevel.XHIGH))
+        val nonReasoning = dev.pi.ai.model.BuiltInModels.all.first { !it.reasoning }
+        assertEquals(ThinkingLevel.OFF, dev.pi.ai.model.clampThinkingLevel(nonReasoning, ThinkingLevel.MAX))
     }
 }

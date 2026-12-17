@@ -152,10 +152,10 @@ private fun handleMcpAdd(
         McpConfigLoader.globalConfigPath(agentDir, fs)
     }
     McpConfigLoader.saveServerEntry(targetPath, name, McpConfigLoader.encodeServerConfigToJson(cfg), fs)
-    if (local) {
-        ProjectTrustStore(agentDir = agentDir, fs = fs).trust(cwd)
-    }
     terminal.stdout("Added MCP server '$name' to $targetPath\n")
+    if (local && !ProjectTrustStore(agentDir = agentDir, fs = fs).isTrusted(cwd)) {
+        terminal.stdout("Note: '$cwd' is not yet trusted. Pass --trust-project or trust this workspace before activating project MCP servers.\n")
+    }
     return 0
 }
 
@@ -266,15 +266,27 @@ private suspend fun handleMcpLogin(
     fs: FileSystem,
     terminal: AuthTerminal,
 ): Int {
+    val trustFlag = "--trust-project" in args
+    val manualFlag = "--manual" in args
     val name = args.firstOrNull { !it.startsWith("-") }
     if (name.isNullOrBlank()) {
-        terminal.stderr("Error: Usage: pi mcp login <server>\n")
+        terminal.stderr("Error: Usage: pi mcp login <server> [--manual] [--trust-project]\n")
         return 1
     }
-    val loaded = McpConfigLoader.load(cwd = cwd, agentDir = agentDir, fs = fs)
+    val includeProject = trustFlag || ProjectTrustStore(agentDir = agentDir, fs = fs).isTrusted(cwd)
+    val loaded = McpConfigLoader.load(
+        cwd = cwd,
+        agentDir = agentDir,
+        fs = fs,
+        includeProjectConfig = includeProject,
+    )
     val cfg = loaded.servers[name]
     if (cfg == null) {
-        terminal.stderr("MCP server '$name' not found in mcp.json\n")
+        if (!includeProject && ProjectTrustStore.hasProjectMcpConfig(cwd, fs)) {
+            terminal.stderr("MCP server '$name' not found in trusted config ('$cwd' has an untrusted .pi/mcp.json; pass --trust-project to include it)\n")
+        } else {
+            terminal.stderr("MCP server '$name' not found in mcp.json\n")
+        }
         return 1
     }
     if (cfg !is McpHttpServerConfig) {
@@ -293,10 +305,22 @@ private suspend fun handleMcpLogin(
             clientSecret = cfg.oauth?.clientSecret,
             scope = cfg.oauth?.scope,
             callbackPort = cfg.oauth?.callbackPort ?: 0,
+            callbackUrl = cfg.oauth?.callbackUrl,
+            preferManualCallback = manualFlag,
             authServerMetadataUrl = cfg.oauth?.authServerMetadataUrl,
             onAuthorizationUrl = { url ->
                 terminal.stdout("Opening browser for MCP OAuth sign-in:\n  $url\n")
-                terminal.openBrowser(url)
+                if (!manualFlag) {
+                    terminal.openBrowser(url)
+                }
+            },
+            onManualCallbackPrompt = if (terminal.isInteractive) {
+                { redirectUri ->
+                    terminal.stdout("After authorizing, your browser will redirect to $redirectUri?code=...&state=...\n")
+                    terminal.readLine("Paste the full redirect URL (or query string): ")
+                }
+            } else {
+                null
             },
         )
         terminal.stdout("Successfully signed in to MCP server '$name'.\n")
@@ -314,15 +338,26 @@ private suspend fun handleMcpLogout(
     fs: FileSystem,
     terminal: AuthTerminal,
 ): Int {
+    val trustFlag = "--trust-project" in args
     val name = args.firstOrNull { !it.startsWith("-") }
     if (name.isNullOrBlank()) {
-        terminal.stderr("Error: Usage: pi mcp logout <server>\n")
+        terminal.stderr("Error: Usage: pi mcp logout <server> [--trust-project]\n")
         return 1
     }
-    val loaded = McpConfigLoader.load(cwd = cwd, agentDir = agentDir, fs = fs)
+    val includeProject = trustFlag || ProjectTrustStore(agentDir = agentDir, fs = fs).isTrusted(cwd)
+    val loaded = McpConfigLoader.load(
+        cwd = cwd,
+        agentDir = agentDir,
+        fs = fs,
+        includeProjectConfig = includeProject,
+    )
     val cfg = loaded.servers[name] as? McpHttpServerConfig
     if (cfg == null) {
-        terminal.stderr("HTTP MCP server '$name' not found.\n")
+        if (!includeProject && ProjectTrustStore.hasProjectMcpConfig(cwd, fs)) {
+            terminal.stderr("HTTP MCP server '$name' not found in trusted config ('$cwd' has an untrusted .pi/mcp.json; pass --trust-project to include it).\n")
+        } else {
+            terminal.stderr("HTTP MCP server '$name' not found.\n")
+        }
         return 1
     }
     val store = McpManager.defaultOAuthStore(agentDir, fs)

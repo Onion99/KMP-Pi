@@ -28,7 +28,9 @@ import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
+import dev.pi.ai.util.normalizeSafeToolCallId
 import dev.pi.ai.util.sanitizeSurrogates
+import dev.pi.ai.util.transformMessages
 import dev.pi.ai.util.withoutInitialSystemMessage
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
@@ -59,10 +61,23 @@ public class AnthropicMessagesApi(
         options: SimpleStreamOptions,
     ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
         val apiKey = resolveApiKey(model, options)
+        val betaFlags = buildList {
+            if ((options.cacheRetention ?: CacheRetention.SHORT) != CacheRetention.NONE) {
+                add("prompt-caching-2024-07-31")
+            }
+            if (model.reasoning && options.reasoning != null && options.reasoning != ThinkingLevel.OFF) {
+                add("interleaved-thinking-2025-05-14")
+            }
+        }
         val headers = mergeRequestHeaders(
             defaults = buildMap {
                 put("anthropic-version", "2023-06-01")
+                if (betaFlags.isNotEmpty()) put("anthropic-beta", betaFlags.joinToString(","))
                 if (!apiKey.isNullOrBlank()) put("x-api-key", apiKey)
+                options.identity?.let { id ->
+                    put("User-Agent", if (id.version != null) "${id.name}/${id.version}" else id.name)
+                    putAll(id.headers)
+                }
             },
             modelHeaders = model.headers,
             optionHeaders = options.headers,
@@ -341,7 +356,8 @@ public class AnthropicMessagesApi(
                 ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
                 ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
                 ThinkingLevel.MEDIUM -> options.thinkingBudgets?.medium ?: 8192
-                ThinkingLevel.HIGH, ThinkingLevel.XHIGH, ThinkingLevel.MAX -> options.thinkingBudgets?.high ?: 16384
+                ThinkingLevel.HIGH -> options.thinkingBudgets?.high ?: 16384
+                ThinkingLevel.XHIGH, ThinkingLevel.MAX -> options.thinkingBudgets?.high ?: 32768
                 ThinkingLevel.OFF -> null
             }
         } else {
@@ -398,20 +414,39 @@ public class AnthropicMessagesApi(
                 }
             }
 
-            put("messages", JsonArray(convertMessages(withoutInitialSystemMessage(context.messages), cacheControl)))
+            val transformed = transformMessages(withoutInitialSystemMessage(context.messages), model) { id, _, _ ->
+                normalizeSafeToolCallId(id)
+            }
+            put("messages", JsonArray(convertMessages(transformed, cacheControl)))
         }
     }
 
     private fun convertMessages(messages: List<Message>, cacheControl: JsonObject?): List<JsonObject> {
         val out = mutableListOf<JsonObject>()
+        fun appendOrMerge(role: String, content: JsonArray) {
+            if (content.isEmpty()) return
+            val last = out.lastOrNull()
+            if (last != null && last["role"]?.jsonPrimitive?.contentOrNull == role) {
+                val prevContent = last["content"] as? JsonArray
+                if (prevContent != null) {
+                    out[out.lastIndex] = buildJsonObject {
+                        put("role", role)
+                        put("content", JsonArray(prevContent + content))
+                    }
+                    return
+                }
+            }
+            out += buildJsonObject {
+                put("role", role)
+                put("content", content)
+            }
+        }
+
         var i = 0
         while (i < messages.size) {
             when (val msg = messages[i]) {
                 is UserMessage -> {
-                    out += buildJsonObject {
-                        put("role", "user")
-                        put("content", convertUserBlocks(msg.content))
-                    }
+                    appendOrMerge("user", convertUserBlocks(msg.content))
                     i++
                 }
                 is AssistantMessage -> {
@@ -452,12 +487,7 @@ public class AnthropicMessagesApi(
                             }
                         }
                     }
-                    if (blocks.isNotEmpty()) {
-                        out += buildJsonObject {
-                            put("role", "assistant")
-                            put("content", blocks)
-                        }
-                    }
+                    appendOrMerge("assistant", blocks)
                     i++
                 }
                 is ToolResultMessage -> {
@@ -468,16 +498,13 @@ public class AnthropicMessagesApi(
                             add(buildJsonObject {
                                 put("type", "tool_result")
                                 put("tool_use_id", tr.toolCallId)
-                                put("content", convertUserBlocks(tr.content))
+                                put("content", convertUserBlocks(tr.content, allowImages = !tr.isError))
                                 if (tr.isError) put("is_error", true)
                             })
                             i++
                         }
                     }
-                    out += buildJsonObject {
-                        put("role", "user")
-                        put("content", toolBlocks)
-                    }
+                    appendOrMerge("user", toolBlocks)
                 }
                 else -> i++
             }
@@ -503,10 +530,10 @@ public class AnthropicMessagesApi(
         return out
     }
 
-    private fun convertUserBlocks(content: List<ContentBlock>): JsonArray = buildJsonArray {
+    private fun convertUserBlocks(content: List<ContentBlock>, allowImages: Boolean = true): JsonArray = buildJsonArray {
         val hasText = content.any { it is TextContent && it.text.isNotEmpty() }
         val hasImages = content.any { it is ImageContent }
-        if (!hasText && hasImages) {
+        if (!hasText && hasImages && allowImages) {
             add(buildJsonObject {
                 put("type", "text")
                 put("text", "(see attached image)")
@@ -518,14 +545,21 @@ public class AnthropicMessagesApi(
                     put("type", "text")
                     put("text", sanitizeSurrogates(block.text))
                 })
-                is ImageContent -> add(buildJsonObject {
-                    put("type", "image")
-                    put("source", buildJsonObject {
-                        put("type", "base64")
-                        put("media_type", block.mimeType)
-                        put("data", block.data)
+                is ImageContent -> if (allowImages) {
+                    add(buildJsonObject {
+                        put("type", "image")
+                        put("source", buildJsonObject {
+                            put("type", "base64")
+                            put("media_type", block.mimeType)
+                            put("data", block.data)
+                        })
                     })
-                })
+                } else {
+                    add(buildJsonObject {
+                        put("type", "text")
+                        put("text", "[image omitted in error tool result]")
+                    })
+                }
                 else -> Unit
             }
         }

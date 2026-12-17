@@ -1,6 +1,8 @@
 package dev.pi.ai.stream
 
 import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
 import dev.pi.ai.util.currentTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -29,8 +31,22 @@ public open class EventStream<T, R>(
     private var cancelRequested: Boolean = false
 
     @Volatile
+    private var discardNonTerminal: Boolean = false
+
+    @Volatile
     protected var done: Boolean = false
         private set
+
+    /**
+     * Marks this stream as result-only (used by `complete()`), dropping buffered non-terminal
+     * delta snapshots so long streams stay O(1) in live heap instead of retaining O(N^2) prefixes.
+     */
+    internal fun discardEventsForResultOnly() {
+        discardNonTerminal = true
+        while (channel.tryReceive().isSuccess) {
+            // Drain any deltas buffered before result-only mode was enabled
+        }
+    }
 
     public fun attachJob(job: Job) {
         producerJob = job
@@ -51,7 +67,9 @@ public open class EventStream<T, R>(
             done = true
             finalResult.complete(extractResult(event))
         }
-        channel.trySend(event)
+        if (!discardNonTerminal || completing) {
+            channel.trySend(event)
+        }
         if (completing) {
             channel.close()
         }
@@ -103,7 +121,71 @@ public class AssistantMessageEventStream : EventStream<AssistantMessageEvent, As
     private val startedAtWallMs: Long = currentTimeMillis()
     private val startedMark = TimeSource.Monotonic.markNow()
 
+    @Volatile
+    private var lastPartial: AssistantMessage? = null
+    private val pendingTextDeltas = LinkedHashMap<Int, StringBuilder>()
+    private val pendingThinkingDeltas = LinkedHashMap<Int, StringBuilder>()
+
+    internal fun latestPartial(): AssistantMessage? {
+        val base = lastPartial ?: return null
+        if (pendingTextDeltas.isEmpty() && pendingThinkingDeltas.isEmpty()) return base
+        val merged = base.content.toMutableList()
+        var changed = false
+        for ((idx, sb) in pendingTextDeltas) {
+            if (sb.isEmpty() || idx !in merged.indices) continue
+            val block = merged[idx] as? TextContent ?: continue
+            merged[idx] = block.copy(text = block.text + sb.toString())
+            changed = true
+        }
+        for ((idx, sb) in pendingThinkingDeltas) {
+            if (sb.isEmpty() || idx !in merged.indices) continue
+            val block = merged[idx] as? ThinkingContent ?: continue
+            merged[idx] = block.copy(thinking = block.thinking + sb.toString())
+            changed = true
+        }
+        return if (changed) base.copy(content = merged) else base
+    }
+
     override fun push(event: AssistantMessageEvent) {
+        when (event) {
+            is AssistantMessageEvent.Start -> lastPartial = event.partial
+            is AssistantMessageEvent.TextStart -> {
+                pendingTextDeltas.remove(event.contentIndex)
+                lastPartial = event.partial
+            }
+            is AssistantMessageEvent.TextDelta -> {
+                if (event.partial !== lastPartial) {
+                    pendingTextDeltas.remove(event.contentIndex)
+                    lastPartial = event.partial
+                } else if (event.delta.isNotEmpty()) {
+                    pendingTextDeltas.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
+                }
+            }
+            is AssistantMessageEvent.TextEnd -> {
+                pendingTextDeltas.remove(event.contentIndex)
+                lastPartial = event.partial
+            }
+            is AssistantMessageEvent.ThinkingStart -> {
+                pendingThinkingDeltas.remove(event.contentIndex)
+                lastPartial = event.partial
+            }
+            is AssistantMessageEvent.ThinkingDelta -> {
+                if (event.partial !== lastPartial) {
+                    pendingThinkingDeltas.remove(event.contentIndex)
+                    lastPartial = event.partial
+                } else if (event.delta.isNotEmpty()) {
+                    pendingThinkingDeltas.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
+                }
+            }
+            is AssistantMessageEvent.ThinkingEnd -> {
+                pendingThinkingDeltas.remove(event.contentIndex)
+                lastPartial = event.partial
+            }
+            is AssistantMessageEvent.ToolCallStart -> lastPartial = event.partial
+            is AssistantMessageEvent.ToolCallDelta -> lastPartial = event.partial
+            is AssistantMessageEvent.ToolCallEnd -> lastPartial = event.partial
+            is AssistantMessageEvent.Done, is AssistantMessageEvent.Error -> Unit
+        }
         val timed = when (event) {
             is AssistantMessageEvent.Done -> event.copy(message = withDuration(event.message))
             is AssistantMessageEvent.Error -> event.copy(error = withDuration(event.error))

@@ -3,25 +3,16 @@
 package dev.pi.coding.platform
 
 import dev.pi.ai.util.shortHexId
-import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
-import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
-import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.pointed
-import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
-import platform.posix.closedir
+import platform.posix.FILE
 import platform.posix.fclose
-import platform.posix.fopen
+import platform.posix.fflush
 import platform.posix.fread
 import platform.posix.fwrite
-import platform.posix.getcwd
-import platform.posix.opendir
-import platform.posix.readdir
-import platform.posix.remove
-import platform.posix.rename
 
 internal data class NativePathInfo(
     val exists: Boolean,
@@ -35,9 +26,167 @@ internal expect fun nativePathInfo(path: String): NativePathInfo
 internal expect fun nativeMakeDir(path: String): Boolean
 internal expect fun nativeTempDir(): String
 internal expect fun nativeUserHomeDir(): String
+internal expect fun nativeCurrentWorkingDir(): String
 internal expect fun nativeIsWindows(): Boolean
 internal expect fun nativeRestrictPrivateFile(path: String)
+internal expect fun nativeWritePrivateBytes(path: String, bytes: ByteArray)
+internal expect fun nativeRealPath(path: String): String?
+internal expect fun nativeOpenFile(path: String, mode: String): CPointer<FILE>?
+internal expect fun nativeListDir(path: String): List<DirEntry>
+internal expect fun nativeRename(from: String, to: String): Boolean
+internal expect fun nativeRemove(path: String): Boolean
+internal expect fun nativeCopyToClipboard(text: String): Boolean
 internal expect fun createNativeProcessExecutor(): ProcessExecutor
+
+/**
+ * Streaming UTF-8 decoder preserving incomplete trailing multi-byte sequences across pipe chunks.
+ */
+internal class NativeUtf8StreamDecoder {
+    private val carry = ByteArray(4)
+    private var carryLen = 0
+
+    fun decode(bytes: ByteArray, length: Int): String {
+        if (length <= 0) return ""
+        val combined: ByteArray
+        val totalLen: Int
+        if (carryLen == 0) {
+            combined = bytes
+            totalLen = length
+        } else {
+            totalLen = carryLen + length
+            combined = ByteArray(totalLen)
+            carry.copyInto(combined, destinationOffset = 0, startIndex = 0, endIndex = carryLen)
+            bytes.copyInto(combined, destinationOffset = carryLen, startIndex = 0, endIndex = length)
+            carryLen = 0
+        }
+
+        val incomplete = trailingIncompleteUtf8Bytes(combined, totalLen)
+        val validEnd = totalLen - incomplete
+        if (incomplete > 0) {
+            combined.copyInto(carry, destinationOffset = 0, startIndex = validEnd, endIndex = totalLen)
+            carryLen = incomplete
+        }
+        return if (validEnd > 0) combined.decodeToString(0, validEnd) else ""
+    }
+
+    fun flush(): String {
+        if (carryLen <= 0) return ""
+        val out = carry.decodeToString(0, carryLen)
+        carryLen = 0
+        return out
+    }
+
+    private fun trailingIncompleteUtf8Bytes(buf: ByteArray, len: Int): Int {
+        if (len <= 0) return 0
+        val last = buf[len - 1].toInt() and 0xFF
+        if (last < 0x80) return 0
+        val minIdx = (len - 4).coerceAtLeast(0)
+        var idx = len - 1
+        while (idx > minIdx && (buf[idx].toInt() and 0xC0) == 0x80) {
+            idx--
+        }
+        val lead = buf[idx].toInt() and 0xFF
+        val expected = when {
+            (lead and 0xE0) == 0xC0 -> 2
+            (lead and 0xF0) == 0xE0 -> 3
+            (lead and 0xF8) == 0xF0 -> 4
+            else -> return 0
+        }
+        val available = len - idx
+        return if (available < expected) available else 0
+    }
+}
+
+/**
+ * Bounded tail + spill-to-disk accumulator shared by Native Windows, Linux, and macOS executors,
+ * matching [JvmProcessExecutor] `executeWithSpill` semantics.
+ */
+internal class NativeOutputSpillBuffer(
+    private val maxTailBytes: Int?,
+    private val createSpillFile: (() -> String)?,
+) {
+    private val unboundedOutput = if (maxTailBytes == null) StringBuilder() else null
+    private val tailChunks = if (maxTailBytes != null) ArrayDeque<String>() else null
+    private val tailChunkBytes = if (maxTailBytes != null) ArrayDeque<Int>() else null
+    private var tailBytesCount = 0
+    private val tailLimit = (maxTailBytes ?: 0) + 8192
+    private var totalBytes = 0L
+    private var totalNewlines = 0
+    private var spillPath: String? = null
+    private var spillFp: CPointer<FILE>? = null
+
+    fun recordChunk(chunk: String) {
+        if (chunk.isEmpty()) return
+        for (c in chunk) {
+            if (c == '\n') totalNewlines++
+        }
+        if (unboundedOutput != null) {
+            unboundedOutput.append(chunk)
+            return
+        }
+        val bytes = chunk.encodeToByteArray()
+        totalBytes += bytes.size.toLong()
+        val fp = spillFp
+        if (fp != null) {
+            writeBytesToFp(fp, bytes)
+        } else if (maxTailBytes != null && totalBytes > maxTailBytes.toLong() && createSpillFile != null) {
+            val path = createSpillFile()
+            val opened = nativeOpenFile(path, "wb")
+            if (opened != null) {
+                spillPath = path
+                spillFp = opened
+                for (prev in tailChunks!!) {
+                    writeBytesToFp(opened, prev.encodeToByteArray())
+                }
+                writeBytesToFp(opened, bytes)
+            }
+        }
+        tailChunks!!.addLast(chunk)
+        tailChunkBytes!!.addLast(bytes.size)
+        tailBytesCount += bytes.size
+        while (tailBytesCount > tailLimit && tailChunks.size > 1) {
+            tailChunks.removeFirst()
+            tailBytesCount -= tailChunkBytes.removeFirst()
+        }
+    }
+
+    fun close() {
+        val fp = spillFp
+        spillFp = null
+        if (fp != null) {
+            fflush(fp)
+            fclose(fp)
+        }
+    }
+
+    fun toProcessResult(exitCode: Int?, timedOut: Boolean): ProcessResult {
+        close()
+        val outStr = if (unboundedOutput != null) {
+            unboundedOutput.toString()
+        } else {
+            val sb = StringBuilder(tailBytesCount)
+            for (c in tailChunks!!) sb.append(c)
+            sb.toString()
+        }
+        val linesCount = if (totalBytes == 0L && outStr.isEmpty()) 0 else totalNewlines + 1
+        return ProcessResult(
+            output = outStr,
+            exitCode = exitCode,
+            timedOut = timedOut,
+            truncated = spillPath != null,
+            totalBytes = if (maxTailBytes != null) totalBytes else -1L,
+            totalLines = if (maxTailBytes != null) linesCount else -1,
+            fullOutputPath = spillPath,
+        )
+    }
+
+    private fun writeBytesToFp(fp: CPointer<FILE>, bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        bytes.usePinned { pinned ->
+            fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp)
+        }
+    }
+}
 
 private class PosixFileSystem : FileSystem {
     private val sep: Char get() = if (nativeIsWindows()) '\\' else '/'
@@ -52,7 +201,7 @@ private class PosixFileSystem : FileSystem {
 
     override fun forEachLine(path: String, action: (String) -> Boolean) {
         val p = expandHome(path)
-        val fp = fopen(p, "rb") ?: throw IllegalStateException("File not found: $path")
+        val fp = nativeOpenFile(p, "rb") ?: throw IllegalStateException("File not found: $path")
         try {
             val chunk = ByteArray(16384)
             var lineBuf = ByteArray(1024)
@@ -119,7 +268,7 @@ private class PosixFileSystem : FileSystem {
     override fun readBytes(path: String): ByteArray {
         val p = expandHome(path)
         val info = nativePathInfo(p)
-        val fp = fopen(p, "rb") ?: throw IllegalStateException("File not found: $path")
+        val fp = nativeOpenFile(p, "rb") ?: throw IllegalStateException("File not found: $path")
         return try {
             if (info.isFile && info.size >= 0L && info.size <= Int.MAX_VALUE.toLong()) {
                 val expected = info.size.toInt()
@@ -166,24 +315,27 @@ private class PosixFileSystem : FileSystem {
     override fun writePrivateText(path: String, content: String) {
         val p = expandHome(path)
         parent(p)?.let { mkdirs(it) }
-        val tmp = "$p.${shortHexId(4)}.tmp"
+        val tmp = "$p.${shortHexId(6)}.tmp"
         val bytes = content.encodeToByteArray()
-        writeBytes(tmp, bytes)
-        nativeRestrictPrivateFile(tmp)
-        if (rename(tmp, p) != 0) {
-            remove(p)
-            if (rename(tmp, p) != 0) {
-                writeBytes(p, bytes)
-                nativeRestrictPrivateFile(p)
-                remove(tmp)
+        try {
+            nativeWritePrivateBytes(tmp, bytes)
+            if (!nativeRename(tmp, p)) {
+                nativeRemove(p)
+                if (!nativeRename(tmp, p)) {
+                    nativeWritePrivateBytes(p, bytes)
+                    nativeRemove(tmp)
+                }
             }
+        } catch (t: Throwable) {
+            nativeRemove(tmp)
+            throw t
         }
     }
 
     override fun writeBytes(path: String, bytes: ByteArray) {
         val p = expandHome(path)
         parent(p)?.let { mkdirs(it) }
-        val fp = fopen(p, "wb") ?: throw IllegalStateException("Cannot write file: $path")
+        val fp = nativeOpenFile(p, "wb") ?: throw IllegalStateException("Cannot write file: $path")
         try {
             if (bytes.isNotEmpty()) {
                 bytes.usePinned { pinned ->
@@ -199,7 +351,7 @@ private class PosixFileSystem : FileSystem {
         val p = expandHome(path)
         parent(p)?.let { mkdirs(it) }
         val bytes = content.encodeToByteArray()
-        val fp = fopen(p, "ab") ?: throw IllegalStateException("Cannot append file: $path")
+        val fp = nativeOpenFile(p, "ab") ?: throw IllegalStateException("Cannot append file: $path")
         try {
             if (bytes.isNotEmpty()) {
                 bytes.usePinned { pinned ->
@@ -232,21 +384,7 @@ private class PosixFileSystem : FileSystem {
 
     override fun listDir(path: String): List<DirEntry> {
         val norm = normalizePath(expandHome(path))
-        val dir = opendir(norm) ?: return emptyList()
-        val result = mutableListOf<DirEntry>()
-        try {
-            while (true) {
-                val entry = readdir(dir) ?: break
-                val name = entry.pointed.d_name.toKString()
-                if (name == "." || name == "..") continue
-                val childPath = resolve(norm, name)
-                val info = nativePathInfo(childPath)
-                result += DirEntry(name = name, path = childPath, isDirectory = info.isDirectory)
-            }
-        } finally {
-            closedir(dir)
-        }
-        return result
+        return nativeListDir(norm)
     }
 
     override fun fileSize(path: String): Long = nativePathInfo(expandHome(path)).size
@@ -272,6 +410,11 @@ private class PosixFileSystem : FileSystem {
             "${currentWorkingDir().trimEnd('/', '\\')}$sep$expanded"
         }
         return normalizePath(full)
+    }
+
+    override fun realPath(path: String): String {
+        val expanded = expandHome(path)
+        return nativeRealPath(expanded)?.let(::normalizePath) ?: normalize(expanded)
     }
 
     override fun parent(path: String): String? {
@@ -346,14 +489,15 @@ public actual fun defaultFileSystem(): FileSystem = posixFs
 
 public actual fun defaultProcessExecutor(): ProcessExecutor = nativeExec
 
-public actual fun currentWorkingDir(): String = memScoped {
-    val buf = allocArray<ByteVar>(4096)
-    getcwd(buf, 4096.convert())?.toKString() ?: "."
-}
+public actual fun currentWorkingDir(): String = nativeCurrentWorkingDir()
 
 public actual fun userHomeDir(): String = nativeUserHomeDir()
 
 public actual fun isWindowsPlatform(): Boolean = nativeIsWindows()
+
+public actual fun copyToClipboard(text: String): Boolean = nativeCopyToClipboard(text)
+
+public actual suspend fun openExternalEditor(initialText: String, extension: String): String? = null
 
 public actual suspend fun runNativeSearchBinary(
     binary: String,
@@ -361,3 +505,10 @@ public actual suspend fun runNativeSearchBinary(
     cwd: String,
     maxOutputBytes: Int,
 ): NativeSearchResult? = null
+
+public actual suspend fun streamNativeSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int? = null

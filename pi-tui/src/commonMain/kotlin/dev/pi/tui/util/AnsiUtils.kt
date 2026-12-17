@@ -182,6 +182,104 @@ private fun isZeroWidthCodePoint(cp: Int): Boolean =
         cp in 0xFE20..0xFE2F ||
         cp in 0xE0100..0xE01EF
 
+private fun isRegionalIndicator(cp: Int): Boolean = cp in 0x1F1E6..0x1F1FF
+
+private fun isSkinToneModifier(cp: Int): Boolean = cp in 0x1F3FB..0x1F3FF
+
+private fun isGraphemeExtend(cp: Int): Boolean =
+    isZeroWidthCodePoint(cp) ||
+        cp == 0x20E3 || // Combining enclosing keycap
+        isSkinToneModifier(cp) ||
+        cp in 0xE0020..0xE007F // Tag characters for subdivision flags
+
+/**
+ * Returns the exclusive UTF-16 end index of the extended grapheme cluster starting at [start].
+ * Handles Regional Indicator flag pairs, ZWJ emoji sequences, skin-tone modifiers, VS15/VS16,
+ * keycap sequences, and combining marks while keeping an O(1) fast path for plain ASCII.
+ */
+public fun nextGraphemeEnd(str: String, start: Int): Int {
+    val len = str.length
+    if (start >= len) return len
+    val c0 = str[start]
+    val firstStep = codePointStep(str, start)
+    var i = start + firstStep
+    if (i >= len) return len
+
+    // Fast path for plain printable ASCII followed by ASCII/ESC/newline
+    if (c0.code in 0x20..0x7E) {
+        val nextC = str[i]
+        val nextCode = nextC.code
+        if (nextCode in 0x20..0x7E || nextC == '\u001B' || nextC == '\n' || nextC == '\r') {
+            return i
+        }
+    }
+
+    val firstCp = if (firstStep == 1) c0.code else codePointAt(str, start)
+
+    // Regional Indicator flag pair (e.g. 🇺🇸 = U+1F1FA U+1F1F8)
+    if (isRegionalIndicator(firstCp)) {
+        val nextCp = codePointAt(str, i)
+        if (isRegionalIndicator(nextCp)) {
+            i += codePointStep(str, i)
+        }
+        return i
+    }
+
+    while (i < len) {
+        val ch = str[i]
+        if (ch == '\u001B' || ch == '\n' || ch == '\r') break
+        val step = codePointStep(str, i)
+        val cp = if (step == 1) ch.code else codePointAt(str, i)
+        if (cp == 0x200D) {
+            // ZWJ joins the following emoji/glyph into this single grapheme cluster
+            i += step
+            if (i < len && str[i] != '\u001B' && str[i] != '\n' && str[i] != '\r') {
+                i += codePointStep(str, i)
+            }
+            continue
+        }
+        if (isGraphemeExtend(cp)) {
+            i += step
+            continue
+        }
+        break
+    }
+    return i
+}
+
+/**
+ * Computes terminal display column width of a single grapheme cluster `str[start until end]`.
+ */
+public fun graphemeWidth(str: String, start: Int, end: Int): Int {
+    if (start >= end) return 0
+    if (end - start == 1) {
+        val code = str[start].code
+        return if (code in 0x20..0x7E) 1 else codePointWidth(code)
+    }
+    val firstStep = codePointStep(str, start)
+    val firstCp = if (firstStep == 1) str[start].code else codePointAt(str, start)
+    if (start + firstStep == end) return codePointWidth(firstCp)
+    if (isRegionalIndicator(firstCp)) return 2
+
+    var hasVs16 = false
+    var hasVs15 = false
+    var hasEmojiJoinerOrMod = false
+    var i = start + firstStep
+    while (i < end) {
+        val step = codePointStep(str, i)
+        val cp = if (step == 1) str[i].code else codePointAt(str, i)
+        when {
+            cp == 0xFE0F -> hasVs16 = true
+            cp == 0xFE0E -> hasVs15 = true
+            cp == 0x200D || cp == 0x20E3 || isSkinToneModifier(cp) -> hasEmojiJoinerOrMod = true
+        }
+        i += step
+    }
+    if (hasEmojiJoinerOrMod || hasVs16) return 2
+    if (hasVs15 && !isWideCodePoint(firstCp)) return 1
+    return codePointWidth(firstCp)
+}
+
 private fun isWideCodePoint(cp: Int): Boolean =
     cp >= 0x1100 && (
         cp <= 0x115F ||
@@ -238,8 +336,14 @@ public fun visibleWidth(str: String): Int {
         val c = str[i]
         val code = c.code
         if (code in 0x20..0x7E) {
-            width++
-            i++
+            if (i + 1 >= len || str[i + 1].code in 0x20..0x7E || str[i + 1] == '\u001B') {
+                width++
+                i++
+                continue
+            }
+            val nextEnd = nextGraphemeEnd(str, i)
+            width += graphemeWidth(str, i, nextEnd)
+            i = nextEnd
             continue
         }
         if (c == '\u001B') {
@@ -256,14 +360,9 @@ public fun visibleWidth(str: String): Int {
             i++
             continue
         }
-        if (c.isHighSurrogate() && i + 1 < len && str[i + 1].isLowSurrogate()) {
-            val cp = 0x10000 + ((code - 0xD800) shl 10) + (str[i + 1].code - 0xDC00)
-            width += codePointWidth(cp)
-            i += 2
-        } else {
-            width += codePointWidth(code)
-            i++
-        }
+        val nextEnd = nextGraphemeEnd(str, i)
+        width += graphemeWidth(str, i, nextEnd)
+        i = nextEnd
     }
     return width
 }
@@ -280,16 +379,41 @@ public class AnsiCodeTracker {
     private var inverse = false
     private var hidden = false
     private var strikethrough = false
-    private var fgColor: String? = null
-    private var bgColor: String? = null
+    // Color mode: 0 = none, 1 = basic SGR code, 2 = 256-color index, 3 = 24-bit RGB packed
+    private var fgMode = 0
+    private var fgVal = 0
+    private var bgMode = 0
+    private var bgVal = 0
     private var hyperlinkOpen: String? = null
+    private var parsePos = 0
 
     public val hasActiveStyles: Boolean
         get() = bold || dim || italic || underline || blink || inverse || hidden || strikethrough ||
-            fgColor != null || bgColor != null || hyperlinkOpen != null
+            fgMode != 0 || bgMode != 0 || hyperlinkOpen != null
 
     public fun process(code: String) {
         processSlice(code, 0, code.length)
+    }
+
+    private fun nextSgrParam(str: String, bodyEnd: Int): Int {
+        var pos = parsePos
+        if (pos >= bodyEnd) return -1
+        var value = 0
+        var hasDigit = false
+        while (pos < bodyEnd) {
+            val ch = str[pos]
+            if (ch == ';') {
+                pos++
+                break
+            }
+            if (ch in '0'..'9') {
+                value = value * 10 + (ch - '0')
+                hasDigit = true
+            }
+            pos++
+        }
+        parsePos = pos
+        return if (hasDigit) value else 0
     }
 
     internal fun processSlice(str: String, start: Int, end: Int) {
@@ -312,28 +436,9 @@ public class AnsiCodeTracker {
             return
         }
 
-        var pos = bodyStart
-        fun nextParam(): Int {
-            if (pos >= bodyEnd) return -1
-            var value = 0
-            var hasDigit = false
-            while (pos < bodyEnd) {
-                val ch = str[pos]
-                if (ch == ';') {
-                    pos++
-                    break
-                }
-                if (ch in '0'..'9') {
-                    value = value * 10 + (ch - '0')
-                    hasDigit = true
-                }
-                pos++
-            }
-            return if (hasDigit) value else 0
-        }
-
-        while (pos < bodyEnd) {
-            val p = nextParam()
+        parsePos = bodyStart
+        while (parsePos < bodyEnd) {
+            val p = nextSgrParam(str, bodyEnd)
             if (p < 0) break
             when (p) {
                 0 -> resetSgr()
@@ -352,32 +457,38 @@ public class AnsiCodeTracker {
                 27 -> inverse = false
                 28 -> hidden = false
                 29 -> strikethrough = false
-                in 30..37, in 90..97 -> fgColor = "\u001B[${p}m"
-                39 -> fgColor = null
-                in 40..47, in 100..107 -> bgColor = "\u001B[${p}m"
-                49 -> bgColor = null
+                in 30..37, in 90..97 -> { fgMode = 1; fgVal = p }
+                39 -> { fgMode = 0; fgVal = 0 }
+                in 40..47, in 100..107 -> { bgMode = 1; bgVal = p }
+                49 -> { bgMode = 0; bgVal = 0 }
                 38 -> {
-                    val mode = nextParam()
+                    val mode = nextSgrParam(str, bodyEnd)
                     if (mode == 5) {
-                        val idxColor = nextParam()
-                        if (idxColor >= 0) fgColor = "\u001B[38;5;${idxColor}m"
+                        val idxColor = nextSgrParam(str, bodyEnd)
+                        if (idxColor >= 0) { fgMode = 2; fgVal = idxColor }
                     } else if (mode == 2) {
-                        val r = nextParam()
-                        val g = nextParam()
-                        val b = nextParam()
-                        if (r >= 0 && g >= 0 && b >= 0) fgColor = "\u001B[38;2;$r;$g;${b}m"
+                        val r = nextSgrParam(str, bodyEnd)
+                        val g = nextSgrParam(str, bodyEnd)
+                        val b = nextSgrParam(str, bodyEnd)
+                        if (r >= 0 && g >= 0 && b >= 0) {
+                            fgMode = 3
+                            fgVal = ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+                        }
                     }
                 }
                 48 -> {
-                    val mode = nextParam()
+                    val mode = nextSgrParam(str, bodyEnd)
                     if (mode == 5) {
-                        val idxColor = nextParam()
-                        if (idxColor >= 0) bgColor = "\u001B[48;5;${idxColor}m"
+                        val idxColor = nextSgrParam(str, bodyEnd)
+                        if (idxColor >= 0) { bgMode = 2; bgVal = idxColor }
                     } else if (mode == 2) {
-                        val r = nextParam()
-                        val g = nextParam()
-                        val b = nextParam()
-                        if (r >= 0 && g >= 0 && b >= 0) bgColor = "\u001B[48;2;$r;$g;${b}m"
+                        val r = nextSgrParam(str, bodyEnd)
+                        val g = nextSgrParam(str, bodyEnd)
+                        val b = nextSgrParam(str, bodyEnd)
+                        if (r >= 0 && g >= 0 && b >= 0) {
+                            bgMode = 3
+                            bgVal = ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+                        }
                     }
                 }
             }
@@ -395,8 +506,22 @@ public class AnsiCodeTracker {
             if (inverse) append("\u001B[7m")
             if (hidden) append("\u001B[8m")
             if (strikethrough) append("\u001B[9m")
-            fgColor?.let(::append)
-            bgColor?.let(::append)
+            when (fgMode) {
+                1 -> append("\u001B[").append(fgVal).append('m')
+                2 -> append("\u001B[38;5;").append(fgVal).append('m')
+                3 -> append("\u001B[38;2;")
+                    .append((fgVal ushr 16) and 0xFF).append(';')
+                    .append((fgVal ushr 8) and 0xFF).append(';')
+                    .append(fgVal and 0xFF).append('m')
+            }
+            when (bgMode) {
+                1 -> append("\u001B[").append(bgVal).append('m')
+                2 -> append("\u001B[48;5;").append(bgVal).append('m')
+                3 -> append("\u001B[48;2;")
+                    .append((bgVal ushr 16) and 0xFF).append(';')
+                    .append((bgVal ushr 8) and 0xFF).append(';')
+                    .append(bgVal and 0xFF).append('m')
+            }
             hyperlinkOpen?.let(::append)
         }
     }
@@ -424,17 +549,12 @@ public class AnsiCodeTracker {
         inverse = false
         hidden = false
         strikethrough = false
-        fgColor = null
-        bgColor = null
+        fgMode = 0
+        fgVal = 0
+        bgMode = 0
+        bgVal = 0
     }
 }
-
-private class WrapToken(
-    val text: String,
-    val width: Int,
-    val isBlank: Boolean,
-    val hasAnsi: Boolean,
-)
 
 /**
  * Word-wraps [text] to fit within [width] display columns while preserving active ANSI codes
@@ -442,12 +562,22 @@ private class WrapToken(
  */
 public fun wrapTextWithAnsi(text: String, width: Int): List<String> {
     if (width <= 0) return listOf("")
-    if ('\r' !in text && '\n' !in text && '\u001B' !in text && visibleWidth(text) <= width) {
-        return listOf(text)
+    if ('\r' !in text && '\n' !in text) {
+        if (visibleWidth(text) <= width) {
+            if ('\u001B' !in text) return listOf(text)
+            val tracker = AnsiCodeTracker()
+            updateTrackerSlice(text, 0, text.length, tracker)
+            val endReset = tracker.getLineEndReset()
+            return listOf(if (endReset.isEmpty()) text else text + endReset)
+        }
+        val tracker = AnsiCodeTracker()
+        val result = ArrayList<String>(4)
+        wrapSingleLineInto(text, width, tracker, result)
+        return result
     }
     val normalized = if ('\r' in text) text.replace("\r\n", "\n").replace("\r", "\n") else text
     val tracker = AnsiCodeTracker()
-    val result = mutableListOf<String>()
+    val result = ArrayList<String>(8)
 
     var lineStart = 0
     while (lineStart <= normalized.length) {
@@ -455,10 +585,18 @@ public fun wrapTextWithAnsi(text: String, width: Int): List<String> {
         val rawLine = if (nl < 0) normalized.substring(lineStart) else normalized.substring(lineStart, nl)
         if (rawLine.isEmpty()) {
             result += tracker.getActiveCodes()
-        } else if (!tracker.hasActiveStyles && '\u001B' !in rawLine && visibleWidth(rawLine) <= width) {
-            result += rawLine
+        } else if (visibleWidth(rawLine) <= width) {
+            val active = tracker.getActiveCodes()
+            if ('\u001B' in rawLine) updateTrackerSlice(rawLine, 0, rawLine.length, tracker)
+            val endReset = tracker.getLineEndReset()
+            result += when {
+                active.isEmpty() && endReset.isEmpty() -> rawLine
+                active.isEmpty() -> rawLine + endReset
+                endReset.isEmpty() -> active + rawLine
+                else -> active + rawLine + endReset
+            }
         } else {
-            result.addAll(wrapSingleLine(rawLine, width, tracker))
+            wrapSingleLineInto(rawLine, width, tracker, result)
         }
         if (nl < 0) break
         lineStart = nl + 1
@@ -466,77 +604,10 @@ public fun wrapTextWithAnsi(text: String, width: Int): List<String> {
     return result
 }
 
-private fun wrapSingleLine(line: String, width: Int, tracker: AnsiCodeTracker): List<String> {
-    // Tokenize into words, spaces, and individual CJK wide chars while computing width/blank/ansi flags in one pass
-    val tokens = mutableListOf<WrapToken>()
-    val curToken = StringBuilder()
-    var curWidth = 0
-    var curHasNonSpace = false
-    var curHasAnsi = false
-    var curIsSpace: Boolean? = null
-
-    fun flushToken() {
-        if (curToken.isNotEmpty()) {
-            tokens += WrapToken(
-                text = curToken.toString(),
-                width = curWidth,
-                isBlank = !curHasNonSpace,
-                hasAnsi = curHasAnsi,
-            )
-            curToken.clear()
-            curWidth = 0
-            curHasNonSpace = false
-            curHasAnsi = false
-        }
-        curIsSpace = null
-    }
-
-    var i = 0
-    val len = line.length
-    while (i < len) {
-        if (line[i] == '\u001B') {
-            val ansiLen = ansiCodeLength(line, i)
-            if (ansiLen > 0) {
-                curToken.append(line, i, i + ansiLen)
-                curHasAnsi = true
-                i += ansiLen
-                continue
-            }
-        }
-        val step = codePointStep(line, i)
-        val cp = codePointAt(line, i)
-        val cw = codePointWidth(cp)
-        val isSpace = cp == ' '.code
-        val isWide = cw == 2
-
-        when {
-            isWide -> {
-                if (curIsSpace != null) flushToken()
-                curToken.append(line, i, i + step)
-                curWidth += cw
-                curHasNonSpace = true
-                flushToken()
-            }
-            isSpace -> {
-                if (curIsSpace == false) flushToken()
-                curToken.append(' ')
-                curWidth += cw
-                curIsSpace = true
-            }
-            else -> {
-                if (curIsSpace == true) flushToken()
-                curToken.append(line, i, i + step)
-                curWidth += cw
-                if (cp != '\t'.code) curHasNonSpace = true
-                curIsSpace = false
-            }
-        }
-        i += step
-    }
-    flushToken()
-
-    val out = mutableListOf<String>()
-    val curLine = StringBuilder(tracker.getActiveCodes())
+private fun wrapSingleLineInto(line: String, width: Int, tracker: AnsiCodeTracker, out: MutableList<String>) {
+    val curLine = StringBuilder(line.length + 16)
+    val initialActive = tracker.getActiveCodes()
+    if (initialActive.isNotEmpty()) curLine.append(initialActive)
     var lineWidth = 0
 
     fun finishLine() {
@@ -549,39 +620,82 @@ private fun wrapSingleLine(line: String, width: Int, tracker: AnsiCodeTracker): 
         lineWidth = 0
     }
 
-    for (token in tokens) {
-        val tokWidth = token.width
+    var i = 0
+    val len = line.length
+    while (i < len) {
+        // Stream one token slice [tokStart, tokEnd) directly from `line` without allocating WrapToken/String per word or CJK char
+        val tokStart = i
+        var tokWidth = 0
+        var tokHasNonSpace = false
+        var tokHasAnsi = false
+        // kind: 0 = undecided, 1 = spaces, 2 = word
+        var tokKind = 0
+
+        while (i < len) {
+            val c = line[i]
+            if (c == '\u001B') {
+                val ansiLen = ansiCodeLength(line, i)
+                if (ansiLen > 0) {
+                    tokHasAnsi = true
+                    i += ansiLen
+                    continue
+                }
+            }
+            val nextEnd = nextGraphemeEnd(line, i)
+            val cw = if (nextEnd == i + 1 && c.code in 0x20..0x7E) 1 else graphemeWidth(line, i, nextEnd)
+
+            if (cw == 2) {
+                if (tokKind != 0) break
+                tokWidth += cw
+                tokHasNonSpace = true
+                i = nextEnd
+                break
+            } else if (c == ' ' && nextEnd == i + 1) {
+                if (tokKind == 2) break
+                tokKind = 1
+                tokWidth += cw
+                i = nextEnd
+            } else {
+                if (tokKind == 1) break
+                tokKind = 2
+                tokWidth += cw
+                if (c != '\t') tokHasNonSpace = true
+                i = nextEnd
+            }
+        }
+        val tokEnd = i
+        if (tokEnd == tokStart) continue
+
         if (tokWidth > width) {
             if (lineWidth > 0) finishLine()
-            val tokText = token.text
-            var ti = 0
-            while (ti < tokText.length) {
-                if (tokText[ti] == '\u001B') {
-                    val ansiLen = ansiCodeLength(tokText, ti)
-                    if (ansiLen > 0) {
-                        tracker.processSlice(tokText, ti, ti + ansiLen)
-                        curLine.append(tokText, ti, ti + ansiLen)
+            var ti = tokStart
+            while (ti < tokEnd) {
+                if (line[ti] == '\u001B') {
+                    val ansiLen = ansiCodeLength(line, ti)
+                    if (ansiLen > 0 && ti + ansiLen <= tokEnd) {
+                        tracker.processSlice(line, ti, ti + ansiLen)
+                        curLine.append(line, ti, ti + ansiLen)
                         ti += ansiLen
                         continue
                     }
                 }
-                val step = codePointStep(tokText, ti)
-                val cw = codePointWidth(codePointAt(tokText, ti))
+                val nextEnd = nextGraphemeEnd(line, ti).coerceAtMost(tokEnd)
+                val cw = if (nextEnd == ti + 1 && line[ti].code in 0x20..0x7E) 1 else graphemeWidth(line, ti, nextEnd)
                 if (lineWidth + cw > width && lineWidth > 0) {
                     finishLine()
                 }
-                curLine.append(tokText, ti, ti + step)
+                curLine.append(line, ti, nextEnd)
                 lineWidth += cw
-                ti += step
+                ti = nextEnd
             }
             continue
         }
 
         if (lineWidth + tokWidth > width && lineWidth > 0) {
             finishLine()
-            if (token.isBlank) {
-                if (token.hasAnsi) {
-                    updateTracker(token.text, tracker)
+            if (!tokHasNonSpace) {
+                if (tokHasAnsi) {
+                    updateTrackerSlice(line, tokStart, tokEnd, tracker)
                     curLine.clear()
                     val active = tracker.getActiveCodes()
                     if (active.isNotEmpty()) curLine.append(active)
@@ -589,24 +703,22 @@ private fun wrapSingleLine(line: String, width: Int, tracker: AnsiCodeTracker): 
                 continue
             }
         }
-        if (token.hasAnsi) updateTracker(token.text, tracker)
-        curLine.append(token.text)
+        if (tokHasAnsi) updateTrackerSlice(line, tokStart, tokEnd, tracker)
+        curLine.append(line, tokStart, tokEnd)
         lineWidth += tokWidth
     }
 
     val endReset = tracker.getLineEndReset()
     if (endReset.isNotEmpty()) curLine.append(endReset)
     out += curLine.toString()
-    return out
 }
 
-private fun updateTracker(str: String, tracker: AnsiCodeTracker) {
-    var i = 0
-    val len = str.length
-    while (i < len) {
+private fun updateTrackerSlice(str: String, start: Int, end: Int, tracker: AnsiCodeTracker) {
+    var i = start
+    while (i < end) {
         if (str[i] == '\u001B') {
             val ansiLen = ansiCodeLength(str, i)
-            if (ansiLen > 0) {
+            if (ansiLen > 0 && i + ansiLen <= end) {
                 tracker.processSlice(str, i, i + ansiLen)
                 i += ansiLen
                 continue
@@ -649,8 +761,8 @@ public fun truncateToWidth(
                 continue
             }
         }
-        val step = codePointStep(text, i)
-        val cw = if (c.code in 0x20..0x7E) 1 else codePointWidth(codePointAt(text, i))
+        val nextEnd = nextGraphemeEnd(text, i)
+        val cw = if (nextEnd == i + 1 && c.code in 0x20..0x7E) 1 else graphemeWidth(text, i, nextEnd)
         if (cutIdx < 0 && totalWidth + cw > budget) {
             cutIdx = i
             widthAtCut = totalWidth
@@ -673,7 +785,7 @@ public fun truncateToWidth(
             }
             return sb.toString()
         }
-        i += step
+        i = nextEnd
     }
     return if (pad && totalWidth < maxWidth) text + " ".repeat(maxWidth - totalWidth) else text
 }
@@ -711,8 +823,8 @@ public fun sliceByColumn(
                 continue
             }
         }
-        val step = codePointStep(line, i)
-        val cw = if (line[i].code in 0x20..0x7E) 1 else codePointWidth(codePointAt(line, i))
+        val nextEnd = nextGraphemeEnd(line, i)
+        val cw = if (nextEnd == i + 1 && line[i].code in 0x20..0x7E) 1 else graphemeWidth(line, i, nextEnd)
         if (col >= endCol) break
         if (col + cw > startCol) {
             if (!started) {
@@ -726,11 +838,11 @@ public fun sliceByColumn(
             if (col < startCol && cw == 2) {
                 out.append(' ')
             } else {
-                out.append(line, i, i + step)
+                out.append(line, i, nextEnd)
             }
         }
         col += cw
-        i += step
+        i = nextEnd
     }
     return out.toString()
 }
@@ -784,8 +896,8 @@ public fun extractSegments(
             }
         }
         if (col >= stopCol) break
-        val step = codePointStep(line, i)
-        val cw = if (line[i].code in 0x20..0x7E) 1 else codePointWidth(codePointAt(line, i))
+        val nextEnd = nextGraphemeEnd(line, i)
+        val cw = if (nextEnd == i + 1 && line[i].code in 0x20..0x7E) 1 else graphemeWidth(line, i, nextEnd)
 
         if (beforeSb != null && col < beforeEnd && col + cw <= beforeEnd) {
             if (!beforeStarted) {
@@ -793,7 +905,7 @@ public fun extractSegments(
                 val active = tracker.getActiveCodes()
                 if (active.isNotEmpty()) beforeSb.append(active)
             }
-            beforeSb.append(line, i, i + step)
+            beforeSb.append(line, i, nextEnd)
         }
         if (afterSb != null && col < afterEnd && col + cw > afterStart) {
             if (!afterStarted) {
@@ -805,12 +917,12 @@ public fun extractSegments(
                 if (col < afterStart && cw == 2) {
                     afterSb.append(' ')
                 } else {
-                    afterSb.append(line, i, i + step)
+                    afterSb.append(line, i, nextEnd)
                 }
             }
         }
         col += cw
-        i += step
+        i = nextEnd
     }
 
     return LineSegments(

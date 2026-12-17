@@ -2,57 +2,340 @@
 
 package dev.pi.coding.platform
 
-import kotlinx.cinterop.ByteVar
+import dev.pi.ai.util.currentTimeMillis
+import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.UShortVar
+import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
+import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
+import kotlinx.cinterop.wcstr
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import platform.posix.S_IFDIR
-import platform.posix.S_IFMT
-import platform.posix.S_IFREG
-import platform.posix._pclose
-import platform.posix._popen
-import platform.posix.fgets
-import platform.posix.getenv
-import platform.posix.mkdir
-import platform.posix.stat
+import platform.posix.FILE
+import platform.posix._wfopen
+import platform.posix.fclose
+import platform.posix.fwrite
+import platform.posix.memcpy
+import platform.windows.CF_UNICODETEXT
+import platform.windows.CREATE_NO_WINDOW
+import platform.windows.CloseClipboard
+import platform.windows.CloseHandle
+import platform.windows.CreateDirectoryW
+import platform.windows.CreateFileW
+import platform.windows.CreatePipe
+import platform.windows.CreateProcessW
+import platform.windows.DWORDVar
+import platform.windows.DeleteFileW
+import platform.windows.EmptyClipboard
+import platform.windows.FILE_ATTRIBUTE_DIRECTORY
+import platform.windows.FILE_FLAG_BACKUP_SEMANTICS
+import platform.windows.FILE_SHARE_DELETE
+import platform.windows.FILE_SHARE_READ
+import platform.windows.FILE_SHARE_WRITE
+import platform.windows.FindClose
+import platform.windows.FindFirstFileW
+import platform.windows.FindNextFileW
+import platform.windows.GMEM_MOVEABLE
+import platform.windows.GetCurrentDirectoryW
+import platform.windows.GetEnvironmentVariableW
+import platform.windows.GetExitCodeProcess
+import platform.windows.GET_FILEEX_INFO_LEVELS
+import platform.windows.GetFileAttributesExW
+import platform.windows.GetFileAttributesW
+import platform.windows.GetFinalPathNameByHandleW
+import platform.windows.GlobalAlloc
+import platform.windows.GlobalFree
+import platform.windows.GlobalLock
+import platform.windows.GlobalUnlock
+import platform.windows.HANDLEVar
+import platform.windows.HANDLE_FLAG_INHERIT
+import platform.windows.INVALID_FILE_ATTRIBUTES
+import platform.windows.INVALID_HANDLE_VALUE
+import platform.windows.MOVEFILE_REPLACE_EXISTING
+import platform.windows.MOVEFILE_WRITE_THROUGH
+import platform.windows.MoveFileExW
+import platform.windows.OPEN_EXISTING
+import platform.windows.OpenClipboard
+import platform.windows.PROCESS_INFORMATION
+import platform.windows.PeekNamedPipe
+import platform.windows.ReadFile
+import platform.windows.SECURITY_ATTRIBUTES
+import platform.windows.STARTF_USESTDHANDLES
+import platform.windows.STARTUPINFOW
+import platform.windows.SetClipboardData
+import platform.windows.SetHandleInformation
+import platform.windows.TerminateProcess
+import platform.windows.WAIT_OBJECT_0
+import platform.windows.WIN32_FILE_ATTRIBUTE_DATA
+import platform.windows.WIN32_FIND_DATAW
+import platform.windows.WaitForSingleObject
 
+private const val WINDOWS_EPOCH_DIFF_100NS: ULong = 116_444_736_000_000_000UL
+
+private fun getWin32Env(name: String): String? = memScoped {
+    val cap = 32768
+    val buf = allocArray<UShortVar>(cap)
+    val len = GetEnvironmentVariableW(name, buf, cap.convert()).toInt()
+    if (len in 1 until cap) buf.toKString() else null
+}
+
+/**
+ * Full 64-bit size (>2GB safe), 64-bit timestamp, and UTF-16 Unicode path metadata via Win32 `GetFileAttributesExW`.
+ */
 internal actual fun nativePathInfo(path: String): NativePathInfo = memScoped {
-    val cleaned = path.trimEnd('\\', '/').let { if (it.length == 2 && it[1] == ':') "$it\\" else it.ifEmpty { "\\" } }
-    val st = alloc<stat>()
-    if (stat(cleaned, st.ptr) != 0) {
+    val cleaned = path.trimEnd('\\', '/').let {
+        if (it.length == 2 && it[1] == ':') "$it\\" else it.ifEmpty { "\\" }
+    }
+    val data = alloc<WIN32_FILE_ATTRIBUTE_DATA>()
+    if (GetFileAttributesExW(cleaned, GET_FILEEX_INFO_LEVELS.GetFileExInfoStandard, data.ptr) == 0) {
         return NativePathInfo(exists = false, isDirectory = false, isFile = false, size = 0L, modifiedMs = 0L)
     }
-    val mode = st.st_mode.toInt() and S_IFMT
+    val isDir = (data.dwFileAttributes and FILE_ATTRIBUTE_DIRECTORY.convert()) != 0u
+    val size64 = ((data.nFileSizeHigh.toULong() shl 32) or data.nFileSizeLow.toULong()).toLong()
+    val ftTicks = (data.ftLastWriteTime.dwHighDateTime.toULong() shl 32) or data.ftLastWriteTime.dwLowDateTime.toULong()
+    val modifiedMs = if (ftTicks > WINDOWS_EPOCH_DIFF_100NS) {
+        ((ftTicks - WINDOWS_EPOCH_DIFF_100NS) / 10_000UL).toLong()
+    } else {
+        0L
+    }
     NativePathInfo(
         exists = true,
-        isDirectory = mode == S_IFDIR,
-        isFile = mode == S_IFREG,
-        size = st.st_size.toLong(),
-        modifiedMs = st.st_mtime * 1000L,
+        isDirectory = isDir,
+        isFile = !isDir,
+        size = if (isDir) 0L else size64,
+        modifiedMs = modifiedMs,
     )
 }
 
-internal actual fun nativeMakeDir(path: String): Boolean = mkdir(path) == 0
+internal actual fun nativeMakeDir(path: String): Boolean = CreateDirectoryW(path, null) != 0
 
 internal actual fun nativeTempDir(): String =
-    getenv("TEMP")?.toKString()?.takeIf { it.isNotBlank() }
-        ?: getenv("TMP")?.toKString()?.takeIf { it.isNotBlank() }
+    getWin32Env("TEMP")?.takeIf { it.isNotBlank() }
+        ?: getWin32Env("TMP")?.takeIf { it.isNotBlank() }
         ?: "."
 
 internal actual fun nativeUserHomeDir(): String =
-    getenv("USERPROFILE")?.toKString()?.takeIf { it.isNotBlank() }
-        ?: getenv("HOME")?.toKString()?.takeIf { it.isNotBlank() }
+    getWin32Env("USERPROFILE")?.takeIf { it.isNotBlank() }
+        ?: getWin32Env("HOME")?.takeIf { it.isNotBlank() }
         ?: "."
+
+internal actual fun nativeCurrentWorkingDir(): String = memScoped {
+    val cap = 4096
+    val buf = allocArray<UShortVar>(cap)
+    val len = GetCurrentDirectoryW(cap.convert(), buf).toInt()
+    if (len in 1 until cap) buf.toKString() else "."
+}
 
 internal actual fun nativeIsWindows(): Boolean = true
 
 internal actual fun nativeRestrictPrivateFile(path: String) {
     // Windows ACLs govern user profile directories; POSIX mode bits do not apply.
+}
+
+internal actual fun nativeOpenFile(path: String, mode: String): CPointer<FILE>? = memScoped {
+    _wfopen(path.wcstr.ptr, mode.wcstr.ptr)
+}
+
+internal actual fun nativeListDir(path: String): List<DirEntry> = memScoped {
+    val cleanBase = path.trimEnd('\\', '/').let {
+        if (it.length == 2 && it[1] == ':') "$it\\" else it
+    }
+    val sep = if (cleanBase.endsWith('\\')) "" else "\\"
+    val pattern = "$cleanBase$sep*"
+    val findData = alloc<WIN32_FIND_DATAW>()
+    val handle = FindFirstFileW(pattern, findData.ptr)
+    if (handle == INVALID_HANDLE_VALUE || handle == null) return emptyList()
+    val result = mutableListOf<DirEntry>()
+    try {
+        while (true) {
+            val name = findData.cFileName.toKString()
+            if (name != "." && name != "..") {
+                val isDir = (findData.dwFileAttributes and FILE_ATTRIBUTE_DIRECTORY.convert()) != 0u
+                result += DirEntry(
+                    name = name,
+                    path = "$cleanBase$sep$name",
+                    isDirectory = isDir,
+                )
+            }
+            if (FindNextFileW(handle, findData.ptr) == 0) break
+        }
+    } finally {
+        FindClose(handle)
+    }
+    result
+}
+
+internal actual fun nativeRename(from: String, to: String): Boolean =
+    MoveFileExW(from, to, (MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH).convert()) != 0
+
+internal actual fun nativeRemove(path: String): Boolean = DeleteFileW(path) != 0
+
+internal actual fun nativeWritePrivateBytes(path: String, bytes: ByteArray) {
+    val fp = nativeOpenFile(path, "wb") ?: throw IllegalStateException("Cannot write private file: $path")
+    try {
+        if (bytes.isNotEmpty()) {
+            bytes.usePinned { pinned ->
+                val written = fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp).toInt()
+                if (written != bytes.size) {
+                    throw IllegalStateException("Incomplete write to private file: $path")
+                }
+            }
+        }
+    } finally {
+        fclose(fp)
+    }
+}
+
+internal actual fun nativeRealPath(path: String): String? = memScoped {
+    val handle = CreateFileW(
+        lpFileName = path,
+        dwDesiredAccess = 0u,
+        dwShareMode = (FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE).convert(),
+        lpSecurityAttributes = null,
+        dwCreationDisposition = OPEN_EXISTING.convert(),
+        dwFlagsAndAttributes = FILE_FLAG_BACKUP_SEMANTICS.convert(),
+        hTemplateFile = null,
+    )
+    if (handle == INVALID_HANDLE_VALUE || handle == null) return null
+    try {
+        val cap = 4096
+        val buf = allocArray<UShortVar>(cap)
+        val len = GetFinalPathNameByHandleW(handle, buf, cap.convert(), 0u).toInt()
+        if (len <= 0 || len >= cap) return null
+        val raw = buf.toKString()
+        when {
+            raw.startsWith("\\\\?\\UNC\\", ignoreCase = true) -> "\\\\" + raw.substring(8)
+            raw.startsWith("\\\\?\\") -> raw.substring(4)
+            else -> raw
+        }
+    } finally {
+        CloseHandle(handle)
+    }
+}
+
+internal actual fun nativeCopyToClipboard(text: String): Boolean {
+    if (OpenClipboard(null) == 0) return false
+    return try {
+        EmptyClipboard()
+        val utf16 = UShortArray(text.length + 1)
+        for (i in text.indices) utf16[i] = text[i].code.toUShort()
+        utf16[text.length] = 0u
+        val byteLen = (utf16.size * 2).toULong()
+        val hMem = GlobalAlloc(GMEM_MOVEABLE.convert(), byteLen.convert()) ?: return false
+        val locked = GlobalLock(hMem)
+        if (locked == null) {
+            GlobalFree(hMem)
+            return false
+        }
+        utf16.usePinned { pinned ->
+            memcpy(locked, pinned.addressOf(0), byteLen.convert())
+        }
+        GlobalUnlock(hMem)
+        if (SetClipboardData(CF_UNICODETEXT.convert(), hMem) == null) {
+            GlobalFree(hMem)
+            return false
+        }
+        true
+    } finally {
+        CloseClipboard()
+    }
+}
+
+private val cachedWinGitBash: String? by lazy { detectWin32GitBash() }
+private val cachedWinPwsh: String by lazy { detectWin32PowerShell() }
+
+private fun winFileExists(path: String): Boolean {
+    val attrs = GetFileAttributesW(path)
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs and FILE_ATTRIBUTE_DIRECTORY.convert()) == 0u
+}
+
+private fun detectWin32GitBash(): String? {
+    val envShell = getWin32Env("PI_SHELL")?.trim()?.takeIf { it.isNotEmpty() }
+    if (envShell != null && winFileExists(envShell)) return envShell
+    val localAppData = getWin32Env("LOCALAPPDATA").orEmpty()
+    val candidates = buildList {
+        add("C:\\Program Files\\Git\\bin\\bash.exe")
+        add("C:\\Program Files\\Git\\usr\\bin\\bash.exe")
+        add("C:\\Program Files (x86)\\Git\\bin\\bash.exe")
+        if (localAppData.isNotEmpty()) {
+            add("$localAppData\\Programs\\Git\\bin\\bash.exe")
+        }
+    }
+    return candidates.firstOrNull(::winFileExists)
+}
+
+private fun detectWin32PowerShell(): String {
+    val pathEnv = getWin32Env("PATH").orEmpty()
+    for (dir in pathEnv.split(';')) {
+        val trimmed = dir.trim().trim('"')
+        if (trimmed.isEmpty()) continue
+        val sep = if (trimmed.endsWith('\\') || trimmed.endsWith('/')) "" else "\\"
+        val cand = "$trimmed${sep}pwsh.exe"
+        if (winFileExists(cand)) return cand
+    }
+    return "powershell.exe"
+}
+
+private fun quoteWin32Arg(arg: String): String {
+    if (arg.isNotEmpty() && arg.none { it == ' ' || it == '\t' || it == '\n' || it == '\r' || it == '"' }) {
+        return arg
+    }
+    val sb = StringBuilder(arg.length + 4)
+    sb.append('"')
+    var backslashes = 0
+    for (ch in arg) {
+        when (ch) {
+            '\\' -> backslashes++
+            '"' -> {
+                repeat(backslashes * 2 + 1) { sb.append('\\') }
+                sb.append('"')
+                backslashes = 0
+            }
+            else -> {
+                if (backslashes > 0) {
+                    repeat(backslashes) { sb.append('\\') }
+                    backslashes = 0
+                }
+                sb.append(ch)
+            }
+        }
+    }
+    if (backslashes > 0) repeat(backslashes * 2) { sb.append('\\') }
+    sb.append('"')
+    return sb.toString()
+}
+
+private fun resolveWin32ShellCommandLine(command: String, shell: ShellKind): String {
+    val argv = when (shell) {
+        ShellKind.POWERSHELL -> listOf(cachedWinPwsh, "-NoProfile", "-NonInteractive", "-Command", command)
+        ShellKind.BASH -> {
+            val bashExe = cachedWinGitBash
+            if (bashExe != null) {
+                listOf(bashExe, "-c", command)
+            } else {
+                listOf(cachedWinPwsh, "-NoProfile", "-NonInteractive", "-Command", command)
+            }
+        }
+        ShellKind.AUTO -> {
+            val custom = getWin32Env("PI_SHELL")?.trim()?.takeIf { it.isNotEmpty() && winFileExists(it) }
+            if (custom != null) {
+                listOf(custom, "-c", command)
+            } else {
+                listOf(cachedWinPwsh, "-NoProfile", "-NonInteractive", "-Command", command)
+            }
+        }
+    }
+    return argv.joinToString(" ") { quoteWin32Arg(it) }
 }
 
 internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : ProcessExecutor {
@@ -61,21 +344,173 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         cwd: String,
         timeoutMs: Long?,
         onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runWin32Process(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = null,
+        createSpillFile = null,
+        shell = ShellKind.AUTO,
+        onOutputChunk = onOutputChunk,
+    )
+
+    override suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runWin32Process(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        shell = shell,
+        onOutputChunk = onOutputChunk,
+    )
+
+    private suspend fun runWin32Process(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int?,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = withContext(Dispatchers.Default) {
-        val escapedCwd = cwd.replace("\"", "\"\"")
-        val fullCmd = "cd /d \"$escapedCwd\" && ($command) 2>&1"
-        val pipe = _popen(fullCmd, "r")
-            ?: return@withContext ProcessResult(output = "Failed to launch shell command", exitCode = 1)
-        val sb = StringBuilder()
         memScoped {
-            val buf = allocArray<ByteVar>(4096)
-            while (true) {
-                val line = fgets(buf, 4096, pipe)?.toKString() ?: break
-                sb.append(line)
-                onOutputChunk(line)
+            val sa = alloc<SECURITY_ATTRIBUTES>().apply {
+                nLength = sizeOf<SECURITY_ATTRIBUTES>().convert()
+                bInheritHandle = 1
+                lpSecurityDescriptor = null
+            }
+            val readPipe = alloc<HANDLEVar>()
+            val writePipe = alloc<HANDLEVar>()
+            if (CreatePipe(readPipe.ptr, writePipe.ptr, sa.ptr, 0u) == 0) {
+                return@withContext ProcessResult(output = "Failed to create output pipe", exitCode = 1)
+            }
+            SetHandleInformation(readPipe.value, HANDLE_FLAG_INHERIT.convert(), 0u)
+
+            val si = alloc<STARTUPINFOW>().apply {
+                cb = sizeOf<STARTUPINFOW>().convert()
+                dwFlags = STARTF_USESTDHANDLES.convert()
+                hStdOutput = writePipe.value
+                hStdError = writePipe.value
+                hStdInput = INVALID_HANDLE_VALUE
+            }
+            val pi = alloc<PROCESS_INFORMATION>()
+
+            val cmdLine = resolveWin32ShellCommandLine(command, shell)
+            val cmdBuf = cmdLine.wcstr.getPointer(this)
+            val launched = CreateProcessW(
+                lpApplicationName = null,
+                lpCommandLine = cmdBuf,
+                lpProcessAttributes = null,
+                lpThreadAttributes = null,
+                bInheritHandles = 1,
+                dwCreationFlags = CREATE_NO_WINDOW.convert(),
+                lpEnvironment = null,
+                lpCurrentDirectory = cwd,
+                lpStartupInfo = si.ptr,
+                lpProcessInformation = pi.ptr,
+            ) != 0
+
+            // Parent does not write to the pipe; close immediately so EOF triggers when child closes stdout/stderr.
+            CloseHandle(writePipe.value)
+
+            if (!launched) {
+                CloseHandle(readPipe.value)
+                return@withContext ProcessResult(output = "Failed to launch shell command", exitCode = 1)
+            }
+
+            val spill = NativeOutputSpillBuffer(maxTailBytes, createSpillFile)
+            val decoder = NativeUtf8StreamDecoder()
+            val buf = ByteArray(8192)
+            val avail = alloc<DWORDVar>()
+            val bytesRead = alloc<DWORDVar>()
+            val deadline = timeoutMs?.takeIf { it > 0L }?.let { currentTimeMillis() + it }
+            var timedOut = false
+
+            try {
+                while (true) {
+                    try {
+                        coroutineContext.ensureActive()
+                    } catch (e: CancellationException) {
+                        TerminateProcess(pi.hProcess, 1u)
+                        throw e
+                    }
+
+                    if (deadline != null && currentTimeMillis() >= deadline) {
+                        timedOut = true
+                        TerminateProcess(pi.hProcess, 1u)
+                        break
+                    }
+
+                    avail.value = 0u
+                    val peekOk = PeekNamedPipe(readPipe.value, null, 0u, null, avail.ptr, null) != 0
+                    if (peekOk && avail.value > 0u) {
+                        val toRead = minOf(buf.size.toUInt(), avail.value)
+                        val readOk = buf.usePinned { pinned ->
+                            ReadFile(readPipe.value, pinned.addressOf(0), toRead, bytesRead.ptr, null) != 0
+                        }
+                        val n = bytesRead.value.toInt()
+                        if (readOk && n > 0) {
+                            val chunk = decoder.decode(buf, n)
+                            if (chunk.isNotEmpty()) {
+                                spill.recordChunk(chunk)
+                                onOutputChunk(chunk)
+                            }
+                        }
+                        continue
+                    }
+
+                    val waitRes = WaitForSingleObject(pi.hProcess, 15u)
+                    if (waitRes == WAIT_OBJECT_0.convert<UInt>() || !peekOk) {
+                        while (true) {
+                            avail.value = 0u
+                            if (PeekNamedPipe(readPipe.value, null, 0u, null, avail.ptr, null) == 0 || avail.value == 0u) {
+                                break
+                            }
+                            val toRead = minOf(buf.size.toUInt(), avail.value)
+                            val readOk = buf.usePinned { pinned ->
+                                ReadFile(readPipe.value, pinned.addressOf(0), toRead, bytesRead.ptr, null) != 0
+                            }
+                            val n = bytesRead.value.toInt()
+                            if (!readOk || n <= 0) break
+                            val chunk = decoder.decode(buf, n)
+                            if (chunk.isNotEmpty()) {
+                                spill.recordChunk(chunk)
+                                onOutputChunk(chunk)
+                            }
+                        }
+                        break
+                    }
+                }
+
+                val tail = decoder.flush()
+                if (tail.isNotEmpty()) {
+                    spill.recordChunk(tail)
+                    onOutputChunk(tail)
+                }
+
+                val exitCodeVar = alloc<DWORDVar>()
+                val exitCode = if (timedOut) {
+                    null
+                } else if (GetExitCodeProcess(pi.hProcess, exitCodeVar.ptr) != 0) {
+                    exitCodeVar.value.toInt()
+                } else {
+                    1
+                }
+                spill.toProcessResult(exitCode = exitCode, timedOut = timedOut)
+            } finally {
+                spill.close()
+                CloseHandle(pi.hProcess)
+                CloseHandle(pi.hThread)
+                CloseHandle(readPipe.value)
             }
         }
-        val code = _pclose(pipe)
-        ProcessResult(output = sb.toString(), exitCode = code)
     }
 }
