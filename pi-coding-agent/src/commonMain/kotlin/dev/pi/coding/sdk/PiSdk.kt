@@ -14,6 +14,8 @@ import dev.pi.ai.model.BuiltInModels
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.coding.extensions.ExtensionRegistry
+import dev.pi.coding.extensions.PiExtension
 import dev.pi.coding.mcp.McpConfigLoader
 import dev.pi.coding.mcp.McpManager
 import dev.pi.coding.messages.convertCodingMessagesToLlm
@@ -51,6 +53,7 @@ public data class CreateAgentSessionOptions(
     val toolNames: List<String>? = null,
     val noTools: Boolean = false,
     val customTools: List<AgentTool> = emptyList(),
+    val extensions: List<PiExtension> = emptyList(),
     val sessionManager: SessionManager? = null,
     val settingsManager: SettingsManager? = null,
     val modelRegistry: ModelRegistry? = null,
@@ -158,6 +161,8 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         fs = fs,
     )
 
+    val extensionRegistry = ExtensionRegistry.fromExtensions(options.extensions)
+
     val selectedToolNames = if (options.noTools) {
         emptyList()
     } else {
@@ -165,7 +170,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     }
     val allBuiltIns = createAllBuiltInTools(cwd, fs, options.processExecutor)
     val builtInTools = selectedToolNames.mapNotNull { allBuiltIns[it] }
-    val allTools = builtInTools + options.customTools
+    val allTools = builtInTools + options.customTools + extensionRegistry.tools
 
     val projectTrustBlockedMcp = options.enableMcp &&
         options.mcpManager == null &&
@@ -243,10 +248,44 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             steeringMode = settingsManager.getSteeringMode(),
             followUpMode = settingsManager.getFollowUpMode(),
             sessionId = sessionManager.getSessionId(),
+            transformContext = if (extensionRegistry.hasTransformContext) {
+                { msgs -> extensionRegistry.runTransformContext(msgs) }
+            } else {
+                null
+            },
+            beforeToolCall = if (extensionRegistry.hasBeforeToolCall) {
+                { ctx -> extensionRegistry.runBeforeToolCall(ctx) }
+            } else {
+                null
+            },
             afterToolCall = { ctx ->
-                val guarded = OutputGuard.guardResult(ctx.toolCall.name, ctx.result, fs)
-                if (guarded !== ctx.result) {
-                    AfterToolCallResult(content = guarded.content, details = guarded.details, isError = guarded.isError)
+                val extOverride = if (extensionRegistry.hasAfterToolCall) {
+                    extensionRegistry.runAfterToolCall(ctx)
+                } else {
+                    null
+                }
+                val effectiveResult = if (extOverride != null) {
+                    ctx.result.copy(
+                        content = extOverride.content ?: ctx.result.content,
+                        details = extOverride.details ?: ctx.result.details,
+                        structuredContent = extOverride.structuredContent ?: ctx.result.structuredContent,
+                        isError = extOverride.isError ?: ctx.result.isError,
+                        usage = extOverride.usage ?: ctx.result.usage,
+                        terminate = extOverride.terminate ?: ctx.result.terminate,
+                    )
+                } else {
+                    ctx.result
+                }
+                val guarded = OutputGuard.guardResult(ctx.toolCall.name, effectiveResult, fs)
+                if (guarded !== ctx.result || extOverride != null) {
+                    AfterToolCallResult(
+                        content = guarded.content,
+                        details = guarded.details,
+                        structuredContent = extOverride?.structuredContent ?: guarded.structuredContent,
+                        isError = extOverride?.isError ?: guarded.isError,
+                        usage = extOverride?.usage ?: guarded.usage,
+                        terminate = extOverride?.terminate ?: guarded.terminate,
+                    )
                 } else {
                     null
                 }
@@ -277,6 +316,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         includePromptTemplates = options.includePromptTemplates,
         customSystemPrompt = options.systemPrompt,
         appendSystemPrompt = options.appendSystemPrompt,
+        extensionRegistry = extensionRegistry,
         onDispose = { ownedApiRegistry?.close() },
     )
 }

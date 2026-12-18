@@ -108,28 +108,26 @@ public object ToolRenderers {
         expanded: Boolean,
     ): String? {
         val detailsObj = details as? JsonObject
-        val cleanOut = if ('\r' in outputText) outputText.replace("\r\n", "\n") else outputText
-        if (cleanOut.isBlank() && toolName != "write") return null
+        if (outputText.isBlank() && toolName != "write") return null
 
         return when (toolName) {
-            "read" -> renderReadBody(args, cleanOut, expanded)
-            "edit" -> renderEditBody(cleanOut, detailsObj, expanded)
-            "write" -> renderWriteBody(args, cleanOut, expanded)
-            "bash", "powershell" -> renderShellBody(cleanOut, detailsObj, expanded)
-            "grep" -> renderGrepBody(cleanOut, expanded)
-            "find" -> renderFindBody(cleanOut, expanded)
-            "ls" -> renderLsBody(cleanOut, expanded)
-            else -> renderDefaultBody(cleanOut, expanded)
+            "read" -> renderReadBody(args, outputText, expanded)
+            "edit" -> renderEditBody(outputText, detailsObj, expanded)
+            "write" -> renderWriteBody(args, outputText, expanded)
+            "bash", "powershell" -> renderShellBody(outputText, detailsObj, expanded)
+            "grep" -> renderGrepBody(outputText, expanded)
+            "find" -> renderFindBody(outputText, expanded)
+            "ls" -> renderLsBody(outputText, expanded)
+            else -> renderDefaultBody(outputText, expanded)
         }
     }
 
     private fun renderReadBody(args: JsonObject, outputText: String, expanded: Boolean): String {
         val lang = SyntaxHighlight.detectLanguageFromPath(args.str("path"))
         val startOffset = (args.int("offset") ?: 1).coerceAtLeast(1)
-        val lines = outputText.split('\n')
-        val maxShow = if (expanded) lines.size else minOf(lines.size, 10)
+        val (lines, totalLines) = collectHeadLines(outputText, if (expanded) null else 10)
         val sb = StringBuilder()
-        for (i in 0 until maxShow) {
+        for (i in lines.indices) {
             if (i > 0) sb.append('\n')
             val line = lines[i]
             if (line.startsWith("[Showing lines ") || line.startsWith("[More lines remain")) {
@@ -144,8 +142,8 @@ public object ToolRenderers {
                 sb.append(num).append(highlighted)
             }
         }
-        if (lines.size > maxShow) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${lines.size - maxShow} more lines; press Ctrl+O to expand)"))
+        if (totalLines > lines.size) {
+            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)"))
         }
         return sb.toString()
     }
@@ -158,12 +156,11 @@ public object ToolRenderers {
 
     private fun renderWriteBody(args: JsonObject, outputText: String, expanded: Boolean): String {
         val content = args.str("content")
-        if (content.isNullOrEmpty()) return InteractiveTheme.dim(outputText)
+        if (content.isNullOrEmpty()) return InteractiveTheme.dim(stripCr(outputText))
         val lang = SyntaxHighlight.detectLanguageFromPath(args.str("path"))
-        val lines = content.replace("\r\n", "\n").split('\n')
-        val maxShow = if (expanded) lines.size else minOf(lines.size, 8)
+        val (lines, totalLines) = collectHeadLines(content, if (expanded) null else 8)
         val sb = StringBuilder()
-        for (i in 0 until maxShow) {
+        for (i in lines.indices) {
             if (i > 0) sb.append('\n')
             val highlighted = if (lang != null) {
                 SyntaxHighlight.highlightLine(lines[i], lang, InteractiveTheme.current.syntax)
@@ -172,20 +169,26 @@ public object ToolRenderers {
             }
             sb.append(InteractiveTheme.dim((i + 1).toString().padStart(4) + " │ ")).append(highlighted)
         }
-        if (lines.size > maxShow) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${lines.size - maxShow} more lines; press Ctrl+O to expand)"))
+        if (totalLines > lines.size) {
+            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)"))
         }
         return sb.toString()
     }
 
     private fun renderShellBody(outputText: String, details: JsonObject?, expanded: Boolean): String {
-        val lines = outputText.trimEnd().split('\n')
-        val body = if (expanded || lines.size <= 12) {
-            lines.joinToString("\n")
+        var end = outputText.length
+        while (end > 0 && outputText[end - 1].isWhitespace()) end--
+        val body = if (expanded) {
+            stripCr(outputText.substring(0, end))
         } else {
-            val omitted = lines.size - 12
-            InteractiveTheme.dim("… ($omitted earlier lines; press Ctrl+O to expand)\n") +
-                lines.takeLast(12).joinToString("\n")
+            val (tailLines, totalLines) = collectTailLines(outputText, end, maxShow = 12)
+            if (totalLines <= 12) {
+                tailLines.joinToString("\n")
+            } else {
+                val omitted = totalLines - tailLines.size
+                InteractiveTheme.dim("… ($omitted earlier lines; press Ctrl+O to expand)\n") +
+                    tailLines.joinToString("\n")
+            }
         }
         val spill = details?.str("fullOutputPath")
         return if (spill != null && spill !in body) {
@@ -196,10 +199,9 @@ public object ToolRenderers {
     }
 
     private fun renderGrepBody(outputText: String, expanded: Boolean): String {
-        val lines = outputText.split('\n')
-        val maxShow = if (expanded) lines.size else minOf(lines.size, 12)
+        val (lines, totalLines) = collectHeadLines(outputText, if (expanded) null else 12)
         val sb = StringBuilder()
-        for (i in 0 until maxShow) {
+        for (i in lines.indices) {
             if (i > 0) sb.append('\n')
             val line = lines[i]
             val firstColon = line.indexOf(':')
@@ -212,113 +214,184 @@ public object ToolRenderers {
                 sb.append(InteractiveTheme.dim(line))
             }
         }
-        if (lines.size > maxShow) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${lines.size - maxShow} more lines; press Ctrl+O to expand)"))
+        if (totalLines > lines.size) {
+            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)"))
         }
         return sb.toString()
     }
 
     private fun renderFindBody(outputText: String, expanded: Boolean): String {
-        val lines = outputText.split('\n')
-        val maxShow = if (expanded) lines.size else minOf(lines.size, 12)
+        val (lines, totalLines) = collectHeadLines(outputText, if (expanded) null else 12)
         val sb = StringBuilder()
-        for (i in 0 until maxShow) {
+        for (i in lines.indices) {
             if (i > 0) sb.append('\n')
             val line = lines[i]
             if (line.endsWith("/")) sb.append(InteractiveTheme.dirEntry(line))
             else sb.append(line)
         }
-        if (lines.size > maxShow) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${lines.size - maxShow} more files; press Ctrl+O to expand)"))
+        if (totalLines > lines.size) {
+            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more files; press Ctrl+O to expand)"))
         }
         return sb.toString()
     }
 
     private fun renderLsBody(outputText: String, expanded: Boolean): String {
-        val lines = outputText.split('\n')
-        val maxShow = if (expanded) lines.size else minOf(lines.size, 15)
+        val (lines, totalLines) = collectHeadLines(outputText, if (expanded) null else 15)
         val sb = StringBuilder()
-        for (i in 0 until maxShow) {
+        for (i in lines.indices) {
             if (i > 0) sb.append('\n')
             val line = lines[i]
             if (line.endsWith("/")) sb.append(InteractiveTheme.dirEntry(line))
             else sb.append(line)
         }
-        if (lines.size > maxShow) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${lines.size - maxShow} more entries; press Ctrl+O to expand)"))
+        if (totalLines > lines.size) {
+            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more entries; press Ctrl+O to expand)"))
         }
         return sb.toString()
     }
 
     private fun renderDefaultBody(outputText: String, expanded: Boolean): String {
-        val lines = outputText.split('\n')
-        if (expanded || lines.size <= 8) return InteractiveTheme.dim(outputText)
-        val head = lines.take(8).joinToString("\n")
-        return InteractiveTheme.dim("$head\n… (+${lines.size - 8} more lines; press Ctrl+O to expand)")
+        if (expanded) return InteractiveTheme.dim(stripCr(outputText))
+        val (lines, totalLines) = collectHeadLines(outputText, maxShow = 8)
+        if (totalLines <= 8) return InteractiveTheme.dim(lines.joinToString("\n"))
+        return InteractiveTheme.dim("${lines.joinToString("\n")}\n… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)")
     }
 
     /**
      * Renders a unified diff with colored `-`/`+` lines and **word/token-level inline highlights**
-     * on paired removed/added lines.
+     * on paired removed/added lines. When [maxLines] is set, stops computing inline LCS diffs
+     * immediately once the visible window is filled while still counting remaining lines in O(1)
+     * per line without splitting or allocating hidden lines.
      */
     public fun renderInlineColoredDiff(diffText: String, maxLines: Int? = null): String {
-        val rawLines = diffText.replace("\r\n", "\n").split('\n')
-        val rendered = ArrayList<String>(rawLines.size)
-        var i = 0
-        while (i < rawLines.size) {
-            val line = rawLines[i]
+        val len = diffText.length
+        var pos = 0
+        var finished = false
+
+        fun peekLineRange(): Long {
+            val nl = diffText.indexOf('\n', pos)
+            val rawEnd = if (nl < 0) len else nl
+            val trimEnd = if (rawEnd > pos && diffText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+            return (pos.toLong() shl 32) or (trimEnd.toLong() and 0xFFFFFFFFL)
+        }
+
+        fun advanceLine() {
+            val nl = diffText.indexOf('\n', pos)
+            if (nl < 0) {
+                pos = len
+                finished = true
+            } else {
+                pos = nl + 1
+            }
+        }
+
+        fun countRemainingLines(): Int {
+            if (finished) return 0
+            var count = 1
+            var p = pos
+            while (p < len) {
+                if (diffText[p] == '\n') count++
+                p++
+            }
+            pos = len
+            finished = true
+            return count
+        }
+
+        fun lineStartsWith(start: Int, end: Int, prefix: String): Boolean {
+            if (end - start < prefix.length) return false
+            return diffText.regionMatches(start, prefix, 0, prefix.length)
+        }
+
+        val rendered = ArrayList<String>(maxLines ?: 32)
+        var totalLines = 0
+
+        while (!finished) {
+            if (maxLines != null && rendered.size >= maxLines) {
+                totalLines += countRemainingLines()
+                break
+            }
+            val range = peekLineRange()
+            val start = (range ushr 32).toInt()
+            val end = range.toInt()
             when {
-                line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@") -> {
-                    rendered += InteractiveTheme.accent(line)
-                    i++
+                lineStartsWith(start, end, "+++") || lineStartsWith(start, end, "---") || lineStartsWith(start, end, "@@") -> {
+                    rendered += InteractiveTheme.accent(diffText.substring(start, end))
+                    totalLines++
+                    advanceLine()
                 }
-                line.startsWith("-") -> {
-                    val minusBlock = mutableListOf<String>()
-                    while (i < rawLines.size && rawLines[i].startsWith("-") && !rawLines[i].startsWith("---")) {
-                        minusBlock += rawLines[i].substring(1)
-                        i++
+                end > start && diffText[start] == '-' -> {
+                    val room = if (maxLines != null) (maxLines - rendered.size).coerceAtLeast(0) else Int.MAX_VALUE
+                    val minusHead = ArrayList<String>(minOf(room, 32))
+                    var minusCount = 0
+                    while (!finished) {
+                        val r = peekLineRange()
+                        val s = (r ushr 32).toInt()
+                        val e = r.toInt()
+                        if (e <= s || diffText[s] != '-' || lineStartsWith(s, e, "---")) break
+                        if (minusHead.size < room) {
+                            minusHead += diffText.substring(s + 1, e)
+                        }
+                        minusCount++
+                        advanceLine()
                     }
-                    val plusBlock = mutableListOf<String>()
-                    while (i < rawLines.size && rawLines[i].startsWith("+") && !rawLines[i].startsWith("+++")) {
-                        plusBlock += rawLines[i].substring(1)
-                        i++
+                    val plusHead = ArrayList<String>(minOf(room, 32))
+                    var plusCount = 0
+                    while (!finished) {
+                        val r = peekLineRange()
+                        val s = (r ushr 32).toInt()
+                        val e = r.toInt()
+                        if (e <= s || diffText[s] != '+' || lineStartsWith(s, e, "+++")) break
+                        if (plusHead.size < room) {
+                            plusHead += diffText.substring(s + 1, e)
+                        }
+                        plusCount++
+                        advanceLine()
                     }
-                    if (minusBlock.size == plusBlock.size && minusBlock.isNotEmpty()) {
-                        val pairedMinus = ArrayList<String>(minusBlock.size)
-                        val pairedPlus = ArrayList<String>(plusBlock.size)
-                        for (k in minusBlock.indices) {
-                            val (mLine, pLine) = highlightWordDiffPair(minusBlock[k], plusBlock[k])
-                            pairedMinus += mLine
-                            pairedPlus += pLine
+                    totalLines += minusCount + plusCount
+                    if (minusCount == plusCount && minusCount > 0) {
+                        val needMinus = minOf(minusCount, room)
+                        val needPlus = (room - needMinus).coerceAtLeast(0).coerceAtMost(plusCount)
+                        val pairCount = maxOf(needMinus, needPlus).coerceAtMost(minOf(minusHead.size, plusHead.size))
+                        val pairedMinus = ArrayList<String>(needMinus)
+                        val pairedPlus = ArrayList<String>(needPlus)
+                        for (k in 0 until pairCount) {
+                            val (mLine, pLine) = highlightWordDiffPair(minusHead[k], plusHead[k])
+                            if (k < needMinus) pairedMinus += mLine
+                            if (k < needPlus) pairedPlus += pLine
                         }
                         rendered.addAll(pairedMinus)
                         rendered.addAll(pairedPlus)
                     } else {
-                        for (m in minusBlock) rendered += InteractiveTheme.diffRemove("-$m")
-                        for (p in plusBlock) rendered += InteractiveTheme.diffAdd("+$p")
+                        val takeMinus = minOf(minusHead.size, room)
+                        for (k in 0 until takeMinus) rendered += InteractiveTheme.diffRemove("-${minusHead[k]}")
+                        val takePlus = minOf(plusHead.size, (room - takeMinus).coerceAtLeast(0))
+                        for (k in 0 until takePlus) rendered += InteractiveTheme.diffAdd("+${plusHead[k]}")
                     }
                 }
-                line.startsWith("+") -> {
-                    rendered += InteractiveTheme.diffAdd(line)
-                    i++
+                end > start && diffText[start] == '+' -> {
+                    rendered += InteractiveTheme.diffAdd(diffText.substring(start, end))
+                    totalLines++
+                    advanceLine()
                 }
                 else -> {
-                    rendered += InteractiveTheme.dim(line)
-                    i++
+                    rendered += InteractiveTheme.dim(diffText.substring(start, end))
+                    totalLines++
+                    advanceLine()
                 }
             }
         }
-        return if (maxLines != null && rendered.size > maxLines) {
-            rendered.take(maxLines).joinToString("\n") + "\n" +
-                InteractiveTheme.dim("… (+${rendered.size - maxLines} more diff lines; press Ctrl+O to expand)")
+        return if (maxLines != null && totalLines > maxLines) {
+            rendered.joinToString("\n") + "\n" +
+                InteractiveTheme.dim("… (+${totalLines - maxLines} more diff lines; press Ctrl+O to expand)")
         } else {
             rendered.joinToString("\n")
         }
     }
 
     /**
-     * Computes a token-level LCS diff between an old line and a new line, highlighting only the
-     * changed words/tokens with background emphasis.
+     * Computes a token-level LCS diff between an old line and a new line, stripping identical
+     * prefix/suffix tokens first and using a single flat 1D DP buffer.
      */
     internal fun highlightWordDiffPair(oldLine: String, newLine: String): Pair<String, String> {
         val oldTokens = tokenizeDiffWords(oldLine)
@@ -329,42 +402,65 @@ public object ToolRenderers {
 
         val m = oldTokens.size
         val n = newTokens.size
-        val dp = Array(m + 1) { IntArray(n + 1) }
-        for (a in m - 1 downTo 0) {
-            for (b in n - 1 downTo 0) {
-                dp[a][b] = if (oldTokens[a] == newTokens[b]) {
-                    dp[a + 1][b + 1] + 1
+        val oldKeep = BooleanArray(m)
+        val newKeep = BooleanArray(n)
+
+        var prefix = 0
+        while (prefix < m && prefix < n && oldTokens[prefix] == newTokens[prefix]) {
+            oldKeep[prefix] = true
+            newKeep[prefix] = true
+            prefix++
+        }
+        var suffix = 0
+        while (suffix < m - prefix && suffix < n - prefix &&
+            oldTokens[m - 1 - suffix] == newTokens[n - 1 - suffix]
+        ) {
+            oldKeep[m - 1 - suffix] = true
+            newKeep[n - 1 - suffix] = true
+            suffix++
+        }
+
+        val mMid = m - prefix - suffix
+        val nMid = n - prefix - suffix
+        if (mMid > 0 && nMid > 0) {
+            val cols = nMid + 1
+            val dp = IntArray((mMid + 1) * cols)
+            for (a in mMid - 1 downTo 0) {
+                val oldTok = oldTokens[prefix + a]
+                val rowOff = a * cols
+                val nextRowOff = (a + 1) * cols
+                for (b in nMid - 1 downTo 0) {
+                    dp[rowOff + b] = if (oldTok == newTokens[prefix + b]) {
+                        dp[nextRowOff + b + 1] + 1
+                    } else {
+                        maxOf(dp[nextRowOff + b], dp[rowOff + b + 1])
+                    }
+                }
+            }
+            var a = 0
+            var b = 0
+            while (a < mMid && b < nMid) {
+                if (oldTokens[prefix + a] == newTokens[prefix + b]) {
+                    oldKeep[prefix + a] = true
+                    newKeep[prefix + b] = true
+                    a++
+                    b++
+                } else if (dp[(a + 1) * cols + b] >= dp[a * cols + b + 1]) {
+                    a++
                 } else {
-                    maxOf(dp[a + 1][b], dp[a][b + 1])
+                    b++
                 }
             }
         }
 
-        val oldKeep = BooleanArray(m)
-        val newKeep = BooleanArray(n)
-        var a = 0
-        var b = 0
-        while (a < m && b < n) {
-            if (oldTokens[a] == newTokens[b]) {
-                oldKeep[a] = true
-                newKeep[b] = true
-                a++
-                b++
-            } else if (dp[a + 1][b] >= dp[a][b + 1]) {
-                a++
-            } else {
-                b++
-            }
-        }
-
-        val minusSb = StringBuilder().append(InteractiveTheme.diffRemove("-"))
+        val minusSb = StringBuilder(oldLine.length + 32).append(InteractiveTheme.diffRemove("-"))
         for (idx in oldTokens.indices) {
             minusSb.append(
                 if (oldKeep[idx]) InteractiveTheme.diffRemove(oldTokens[idx])
                 else InteractiveTheme.diffRemoveInline(oldTokens[idx]),
             )
         }
-        val plusSb = StringBuilder().append(InteractiveTheme.diffAdd("+"))
+        val plusSb = StringBuilder(newLine.length + 32).append(InteractiveTheme.diffAdd("+"))
         for (idx in newTokens.indices) {
             plusSb.append(
                 if (newKeep[idx]) InteractiveTheme.diffAdd(newTokens[idx])
@@ -403,8 +499,149 @@ public object ToolRenderers {
 
     private fun compactArgs(args: JsonObject): String {
         if (args.isEmpty()) return ""
-        val raw = PiAiJson.encodeToString(JsonObject.serializer(), args)
-        return if (raw.length > 72) raw.take(69) + "..." else raw
+        val maxOut = 72
+        val sb = StringBuilder(80)
+        sb.append('{')
+        var first = true
+        for ((k, v) in args) {
+            if (!first) sb.append(',')
+            first = false
+            appendBoundedJsonString(sb, k, maxOut + 4)
+            sb.append(':')
+            appendBoundedJsonValue(sb, v, maxOut + 4)
+            if (sb.length > maxOut) {
+                return sb.substring(0, maxOut - 3) + "..."
+            }
+        }
+        sb.append('}')
+        return if (sb.length > maxOut) sb.substring(0, maxOut - 3) + "..." else sb.toString()
+    }
+
+    private fun appendBoundedJsonString(sb: StringBuilder, text: String, cap: Int) {
+        sb.append('"')
+        for (i in text.indices) {
+            if (sb.length >= cap) return
+            when (val c = text[i]) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(c)
+            }
+        }
+        if (sb.length < cap) sb.append('"')
+    }
+
+    private fun appendBoundedJsonValue(sb: StringBuilder, elem: JsonElement, cap: Int) {
+        if (sb.length >= cap) return
+        when (elem) {
+            is JsonPrimitive -> {
+                if (elem.isString) appendBoundedJsonString(sb, elem.content, cap)
+                else sb.append(elem.content)
+            }
+            is JsonArray -> {
+                sb.append('[')
+                for (idx in elem.indices) {
+                    if (sb.length >= cap) return
+                    if (idx > 0) sb.append(',')
+                    appendBoundedJsonValue(sb, elem[idx], cap)
+                }
+                if (sb.length < cap) sb.append(']')
+            }
+            is JsonObject -> {
+                sb.append('{')
+                var first = true
+                for ((k, v) in elem) {
+                    if (sb.length >= cap) return
+                    if (!first) sb.append(',')
+                    first = false
+                    appendBoundedJsonString(sb, k, cap)
+                    sb.append(':')
+                    appendBoundedJsonValue(sb, v, cap)
+                }
+                if (sb.length < cap) sb.append('}')
+            }
+        }
+    }
+
+    private fun stripCr(text: String): String =
+        if ('\r' in text) text.replace("\r\n", "\n") else text
+
+    private fun collectHeadLines(text: String, maxShow: Int?): Pair<List<String>, Int> {
+        val len = text.length
+        val out = ArrayList<String>(maxShow ?: 32)
+        var pos = 0
+        var total = 0
+        while (true) {
+            val nl = text.indexOf('\n', pos)
+            val rawEnd = if (nl < 0) len else nl
+            val trimEnd = if (rawEnd > pos && text[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+            total++
+            if (maxShow == null || out.size < maxShow) {
+                out.add(text.substring(pos, trimEnd))
+            } else {
+                // Count remaining newlines in O(1) space with zero String allocations
+                var p = if (nl < 0) len else nl + 1
+                if (nl >= 0) {
+                    total++
+                    while (p < len) {
+                        if (text[p] == '\n') total++
+                        p++
+                    }
+                }
+                break
+            }
+            if (nl < 0) break
+            pos = nl + 1
+        }
+        return out to total
+    }
+
+    private fun collectTailLines(text: String, endExclusive: Int, maxShow: Int): Pair<List<String>, Int> {
+        if (endExclusive <= 0) return listOf("") to 1
+        var linesFound = 0
+        var sliceStart = endExclusive
+        var searchPos = endExclusive - 1
+        while (searchPos >= 0) {
+            val nl = text.lastIndexOf('\n', searchPos)
+            linesFound++
+            if (nl < 0) {
+                sliceStart = 0
+                break
+            }
+            if (linesFound >= maxShow) {
+                sliceStart = nl + 1
+                break
+            }
+            searchPos = nl - 1
+            if (searchPos < 0) {
+                // Leading '\n' at index 0 produces an empty first line
+                linesFound++
+                sliceStart = 0
+                break
+            }
+        }
+        var totalLines = linesFound
+        if (sliceStart > 0) {
+            var p = 0
+            while (p < sliceStart - 1) {
+                if (text[p] == '\n') totalLines++
+                p++
+            }
+            totalLines++ // line ending at sliceStart - 1
+        }
+        val tail = ArrayList<String>(maxShow)
+        var pos = sliceStart
+        while (true) {
+            val nl = text.indexOf('\n', pos)
+            val rawEnd = if (nl < 0 || nl >= endExclusive) endExclusive else nl
+            val trimEnd = if (rawEnd > pos && text[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+            tail.add(text.substring(pos, trimEnd))
+            if (nl < 0 || nl >= endExclusive) break
+            pos = nl + 1
+        }
+        return tail to totalLines
     }
 
     private fun JsonObject.str(key: String): String? =

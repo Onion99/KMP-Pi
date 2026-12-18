@@ -9,6 +9,8 @@ import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.PromptOptions
 import dev.pi.coding.runtime.toJsonWireObject
 import dev.pi.coding.session.FileEntry
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 
 public enum class PrintOutputMode {
@@ -33,9 +35,14 @@ public suspend fun runPrintMode(
     writeStdout: suspend (String) -> Unit,
     writeStderr: suspend (String) -> Unit,
 ): Int {
+    val stdoutMutex = Mutex()
+    suspend fun safeWriteStdout(text: String) {
+        stdoutMutex.withLock { writeStdout(text) }
+    }
+
     val unsub = if (options.mode == PrintOutputMode.JSON) {
         session.subscribe { event ->
-            writeStdout(PiAiJson.encodeToString(event.toJsonWireObject()) + "\n")
+            safeWriteStdout(PiAiJson.encodeToString(event.toJsonWireObject()) + "\n")
         }
     } else {
         null
@@ -44,7 +51,7 @@ public suspend fun runPrintMode(
     return try {
         if (options.mode == PrintOutputMode.JSON) {
             session.sessionManager.getHeader()?.let { header ->
-                writeStdout(PiAiJson.encodeToString<FileEntry>(header) + "\n")
+                safeWriteStdout(PiAiJson.encodeToString<FileEntry>(header) + "\n")
             }
         }
 
@@ -56,24 +63,28 @@ public suspend fun runPrintMode(
         }
 
         var exitCode = 0
-        if (options.mode == PrintOutputMode.TEXT) {
-            val lastAsst = session.messages.lastOrNull()?.asAssistantOrNull()
-            if (lastAsst != null) {
-                when (lastAsst.stopReason) {
-                    StopReason.ERROR, StopReason.ABORTED -> {
+        val lastAsst = session.messages.lastOrNull()?.asAssistantOrNull()
+        if (lastAsst != null) {
+            when (lastAsst.stopReason) {
+                StopReason.ERROR, StopReason.ABORTED -> {
+                    if (options.mode == PrintOutputMode.TEXT) {
                         writeStderr((lastAsst.errorMessage ?: "Request ${lastAsst.stopReason.name.lowercase()}") + "\n")
-                        exitCode = 1
                     }
-                    else -> {
+                    exitCode = 1
+                }
+                else -> {
+                    if (options.mode == PrintOutputMode.TEXT) {
                         for (block in lastAsst.content) {
                             if (block is TextContent) {
-                                writeStdout(block.text + "\n")
+                                safeWriteStdout(block.text + "\n")
                             }
                         }
-                        if (lastAsst.stopReason == StopReason.LENGTH) {
+                    }
+                    if (lastAsst.stopReason == StopReason.LENGTH) {
+                        if (options.mode == PrintOutputMode.TEXT) {
                             writeStderr("Response was truncated: the model reached its output token limit.\n")
-                            exitCode = 1
                         }
+                        exitCode = 1
                     }
                 }
             }

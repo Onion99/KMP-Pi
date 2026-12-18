@@ -1,5 +1,7 @@
 package dev.pi.mcp.transport
 
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.mcp.protocol.JsonRpcMessage
 import dev.pi.mcp.protocol.McpConnectionClosedError
 import dev.pi.mcp.protocol.McpError
@@ -114,6 +116,7 @@ public class JsonRpcLineReader(
     private var stdoutBufferHighWater = 0
     private var stdoutBufferBytes = 0
     private var droppingOversizedLine = false
+    private val stderrLock: PiLock = createPiLock()
     private val stderrTail = StringBuilder()
 
     private fun resetStdoutBuffer() {
@@ -177,15 +180,17 @@ public class JsonRpcLineReader(
 
     public fun feedStderr(chunk: String) {
         if (chunk.isEmpty() || maxStderrBytes <= 0) return
-        if (chunk.length >= maxStderrBytes) {
-            stderrTail.clear()
-            stderrTail.append(chunk, chunk.length - maxStderrBytes, chunk.length)
-            return
-        }
-        stderrTail.append(chunk)
-        val compactThreshold = maxStderrBytes.coerceAtMost(Int.MAX_VALUE / 2) * 2
-        if (stderrTail.length >= compactThreshold) {
-            stderrTail.deleteRange(0, stderrTail.length - maxStderrBytes)
+        stderrLock.withLock {
+            if (chunk.length >= maxStderrBytes) {
+                stderrTail.clear()
+                stderrTail.append(chunk, chunk.length - maxStderrBytes, chunk.length)
+                return@withLock
+            }
+            stderrTail.append(chunk)
+            val compactThreshold = maxStderrBytes.coerceAtMost(Int.MAX_VALUE / 2) * 2
+            if (stderrTail.length >= compactThreshold) {
+                stderrTail.deleteRange(0, stderrTail.length - maxStderrBytes)
+            }
         }
     }
 
@@ -198,12 +203,13 @@ public class JsonRpcLineReader(
         droppingOversizedLine = false
     }
 
-    public fun getStderrTail(): String =
+    public fun getStderrTail(): String = stderrLock.withLock {
         if (stderrTail.length <= maxStderrBytes) {
             stderrTail.toString()
         } else {
             stderrTail.substring(stderrTail.length - maxStderrBytes)
         }
+    }
 
     private fun appendPendingRange(chunk: String, start: Int, end: Int) {
         if (droppingOversizedLine || start >= end) return

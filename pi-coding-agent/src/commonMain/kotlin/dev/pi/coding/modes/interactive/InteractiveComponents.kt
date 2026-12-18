@@ -126,30 +126,128 @@ public class AssistantMessageComponent(
 ) : Component {
     private var lastRawSingleText: Any? = singleTextRefOrNull(message)
     private var extractedText: String = extractText(message)
+    private var hasNonBlankText: Boolean = extractedText.isNotEmpty()
+    private var textStreamedDirect: Boolean = false
     private var lastRawSingleThinking: Any? = singleThinkingRefOrNull(message)
     private var lastThinkingText: String = extractThinking(message)
+    private var thinkingStreamedDirect: Boolean = false
+    private var thinkingBlockStartedCount: Int = message.content.count { it is ThinkingContent }
+    private val thinkingPreviewLines = ArrayList<StringBuilder>(MAX_THINKING_PREVIEW_LINES)
+    private var thinkingExtraLines: Int = 0
+    private var thinkingCharCount: Int = 0
     private var lastModel: String = message.model
     private var lastStopReason: StopReason = message.stopReason
     private var lastErrorMessage: String? = message.errorMessage
     private val markdown = Markdown(text = extractedText, paddingX = 2, theme = InteractiveTheme.markdownTheme)
     private var cachedWidth: Int = -1
+    private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
+    private var cachedHeaderLine: String? = null
+    private var cachedHeaderModel: String? = null
+    private var cachedHeaderThemeVersion: Long = -1L
+    private var cachedThinkingLines: List<String>? = null
+    private var cachedThinkingWidth: Int = -1
+    private var cachedThinkingThemeVersion: Long = -1L
+    private var cachedThinkingShow: Boolean = showThinking
+
+    init {
+        resetThinkingPreviewFrom(lastThinkingText)
+    }
+
+    /**
+     * O(delta) streaming text fast path: appends directly to [Markdown] without trimming,
+     * scanning, or comparing the full accumulated response string on every token.
+     */
+    public fun appendTextDelta(delta: String) {
+        if (delta.isEmpty()) return
+        val toAppend = if (!hasNonBlankText) {
+            val trimmedStart = delta.trimStart()
+            if (trimmedStart.isEmpty()) return
+            hasNonBlankText = true
+            trimmedStart
+        } else {
+            delta
+        }
+        markdown.appendText(toAppend)
+        textStreamedDirect = true
+        cachedLines = null
+    }
+
+    public fun startNextThinkingBlock() {
+        if (thinkingBlockStartedCount > 0 && thinkingCharCount > 0) {
+            appendThinkingDelta("\n\n")
+        }
+        thinkingBlockStartedCount++
+    }
+
+    /**
+     * O(delta) streaming thinking fast path: maintains only the first 20 preview lines and exact
+     * remaining line/char counters so long thinking streams never rescan previous lines.
+     */
+    public fun appendThinkingDelta(delta: String) {
+        if (delta.isEmpty()) return
+        var startIdx = 0
+        if (thinkingCharCount == 0) {
+            while (startIdx < delta.length && delta[startIdx].isWhitespace()) startIdx++
+            if (startIdx >= delta.length) return
+        }
+        thinkingStreamedDirect = true
+        var visibleChanged = !showThinking
+        var i = startIdx
+        val len = delta.length
+        while (i < len) {
+            val ch = delta[i]
+            thinkingCharCount++
+            if (ch == '\r') {
+                i++
+                continue
+            }
+            if (ch == '\n') {
+                if (thinkingPreviewLines.isEmpty()) {
+                    thinkingPreviewLines.add(StringBuilder())
+                }
+                if (thinkingPreviewLines.size < MAX_THINKING_PREVIEW_LINES) {
+                    thinkingPreviewLines.add(StringBuilder())
+                    visibleChanged = true
+                } else {
+                    thinkingExtraLines++
+                    visibleChanged = true
+                }
+            } else {
+                if (thinkingPreviewLines.isEmpty()) {
+                    thinkingPreviewLines.add(StringBuilder())
+                }
+                if (thinkingExtraLines == 0 && thinkingPreviewLines.size <= MAX_THINKING_PREVIEW_LINES) {
+                    val cur = thinkingPreviewLines.last()
+                    if (cur.length < MAX_THINKING_PREVIEW_LINE_CHARS) {
+                        cur.append(ch)
+                        visibleChanged = true
+                    }
+                }
+            }
+            i++
+        }
+        if (visibleChanged) {
+            cachedThinkingLines = null
+            cachedLines = null
+        }
+    }
 
     public fun update(next: AssistantMessage) {
-        if (message === next) return
+        if (message === next && !textStreamedDirect && !thinkingStreamedDirect) return
         val nextSingleText = singleTextRefOrNull(next)
-        val textUnchanged = nextSingleText != null && nextSingleText === lastRawSingleText
+        val textUnchanged = !textStreamedDirect && nextSingleText != null && nextSingleText === lastRawSingleText
         val nextText = if (textUnchanged) extractedText else extractText(next)
 
         val nextSingleThinking = singleThinkingRefOrNull(next)
-        val thinkingUnchanged = nextSingleThinking != null && nextSingleThinking === lastRawSingleThinking
+        val thinkingUnchanged = !thinkingStreamedDirect && nextSingleThinking != null && nextSingleThinking === lastRawSingleThinking
         val nextThinking = if (thinkingUnchanged) lastThinkingText else extractThinking(next)
 
         val metaChanged = next.model != lastModel ||
             next.stopReason != lastStopReason ||
             next.errorMessage != lastErrorMessage
-        val textChanged = !textUnchanged && nextText != extractedText
-        val thinkingChanged = !thinkingUnchanged && nextThinking != lastThinkingText
+        val textChanged = !textUnchanged && (textStreamedDirect || nextText != extractedText)
+        val thinkingChanged = !thinkingUnchanged && (thinkingStreamedDirect || nextThinking != lastThinkingText)
 
         message = next
         if (!metaChanged && !textChanged && !thinkingChanged) {
@@ -162,10 +260,21 @@ public class AssistantMessageComponent(
         lastModel = next.model
         lastStopReason = next.stopReason
         lastErrorMessage = next.errorMessage
-        lastThinkingText = nextThinking
+
+        if (thinkingChanged) {
+            lastThinkingText = nextThinking
+            thinkingStreamedDirect = false
+            resetThinkingPreviewFrom(nextThinking)
+            cachedThinkingLines = null
+        }
 
         if (textChanged) {
-            if (extractedText.isNotEmpty() &&
+            if (textStreamedDirect) {
+                textStreamedDirect = false
+                if (markdown.text.trim() != nextText) {
+                    markdown.setText(nextText)
+                }
+            } else if (extractedText.isNotEmpty() &&
                 nextText.length > extractedText.length &&
                 nextText.startsWith(extractedText)
             ) {
@@ -174,13 +283,45 @@ public class AssistantMessageComponent(
                 markdown.setText(nextText)
             }
             extractedText = nextText
+            hasNonBlankText = nextText.isNotEmpty()
         }
         cachedLines = null
+    }
+
+    private fun resetThinkingPreviewFrom(thinkingText: String) {
+        thinkingPreviewLines.clear()
+        thinkingExtraLines = 0
+        thinkingCharCount = thinkingText.length
+        if (thinkingText.isEmpty()) return
+        var pos = 0
+        val len = thinkingText.length
+        while (pos <= len && thinkingPreviewLines.size < MAX_THINKING_PREVIEW_LINES) {
+            val nl = thinkingText.indexOf('\n', pos)
+            val end = if (nl < 0) len else nl
+            val trimEnd = if (end > pos && thinkingText[end - 1] == '\r') end - 1 else end
+            val capEnd = minOf(trimEnd, pos + MAX_THINKING_PREVIEW_LINE_CHARS)
+            thinkingPreviewLines.add(StringBuilder(capEnd - pos).append(thinkingText, pos, capEnd))
+            if (nl < 0) {
+                pos = len + 1
+                break
+            }
+            pos = nl + 1
+        }
+        if (pos <= len) {
+            var extra = 1
+            var scan = pos
+            while (scan < len) {
+                if (thinkingText[scan] == '\n') extra++
+                scan++
+            }
+            thinkingExtraLines = extra
+        }
     }
 
     public fun setShowThinking(show: Boolean) {
         if (showThinking != show) {
             showThinking = show
+            cachedThinkingLines = null
             cachedLines = null
         }
     }
@@ -188,54 +329,66 @@ public class AssistantMessageComponent(
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
+        cachedHeaderLine = null
+        cachedThinkingLines = null
         markdown.invalidate()
     }
 
     override fun render(width: Int): List<String> {
-        if (cachedWidth == width && cachedLines != null) {
+        val themeVer = InteractiveTheme.version
+        if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
-        val out = ArrayList<String>(16)
-        out += ""
-        out += InteractiveTheme.accentBold("◆ Assistant") + " " + InteractiveTheme.dim("(${message.model})")
-
-        val thinkingText = lastThinkingText
-        if (thinkingText.isNotEmpty()) {
-            if (showThinking) {
-                val innerW = (width - 4).coerceAtLeast(8)
-                val maxPreview = 20
-                var emitted = 0
-                var pos = 0
-                val len = thinkingText.length
-                while (pos <= len && emitted < maxPreview) {
-                    val nl = thinkingText.indexOf('\n', pos)
-                    val end = if (nl < 0) len else nl
-                    val trimEnd = if (end > pos && thinkingText[end - 1] == '\r') end - 1 else end
-                    val line = thinkingText.substring(pos, trimEnd)
-                    out += "  " + InteractiveTheme.thinking("│ " + truncateToWidth(line, innerW))
-                    emitted++
-                    if (nl < 0) {
-                        pos = len + 1
-                        break
-                    }
-                    pos = nl + 1
-                }
-                if (pos <= len) {
-                    var extraLines = 1
-                    var scan = pos
-                    while (scan < len) {
-                        if (thinkingText[scan] == '\n') extraLines++
-                        scan++
-                    }
-                    out += "  " + InteractiveTheme.dim("│ … ($extraLines more thinking lines; Ctrl+T to fold)")
-                }
-            } else {
-                out += "  " + InteractiveTheme.dim("▸ Thinking… (${thinkingText.length} chars; press Ctrl+T to expand)")
+        val headerLine = if (cachedHeaderLine != null && cachedHeaderModel == message.model && cachedHeaderThemeVersion == themeVer) {
+            cachedHeaderLine!!
+        } else {
+            (InteractiveTheme.accentBold("◆ Assistant") + " " + InteractiveTheme.dim("(${message.model})")).also {
+                cachedHeaderLine = it
+                cachedHeaderModel = message.model
+                cachedHeaderThemeVersion = themeVer
             }
         }
+        val mdLines = if (hasNonBlankText) markdown.render(width) else emptyList()
+        val thinkingRendered = if (thinkingCharCount > 0) {
+            val existingThinking = cachedThinkingLines
+            if (existingThinking != null &&
+                cachedThinkingWidth == width &&
+                cachedThinkingThemeVersion == themeVer &&
+                cachedThinkingShow == showThinking
+            ) {
+                existingThinking
+            } else {
+                val built = ArrayList<String>(if (showThinking) thinkingPreviewLines.size + 1 else 1)
+                if (showThinking) {
+                    val innerW = (width - 4).coerceAtLeast(8)
+                    for (i in thinkingPreviewLines.indices) {
+                        val line = thinkingPreviewLines[i].toString()
+                        built += "  " + InteractiveTheme.thinking("│ " + truncateToWidth(line, innerW))
+                    }
+                    if (thinkingExtraLines > 0) {
+                        built += "  " + InteractiveTheme.dim("│ … ($thinkingExtraLines more thinking lines; Ctrl+T to fold)")
+                    }
+                } else {
+                    built += "  " + InteractiveTheme.dim("▸ Thinking… ($thinkingCharCount chars; press Ctrl+T to expand)")
+                }
+                cachedThinkingLines = built
+                cachedThinkingWidth = width
+                cachedThinkingThemeVersion = themeVer
+                cachedThinkingShow = showThinking
+                built
+            }
+        } else {
+            emptyList()
+        }
 
-        if (extractedText.isNotEmpty()) {
-            out.addAll(markdown.render(width))
+        val out = ArrayList<String>(2 + thinkingRendered.size + mdLines.size + 1)
+        out += ""
+        out += headerLine
+        if (thinkingRendered.isNotEmpty()) {
+            out.addAll(thinkingRendered)
+        }
+        if (mdLines.isNotEmpty()) {
+            out.addAll(mdLines)
         }
 
         when (message.stopReason) {
@@ -245,6 +398,7 @@ public class AssistantMessageComponent(
             else -> Unit
         }
         cachedWidth = width
+        cachedThemeVersion = themeVer
         cachedLines = out
         return out
     }
@@ -307,6 +461,8 @@ public class AssistantMessageComponent(
 
     private companion object {
         val NO_BLOCK_SENTINEL: Any = Any()
+        const val MAX_THINKING_PREVIEW_LINES: Int = 20
+        const val MAX_THINKING_PREVIEW_LINE_CHARS: Int = 512
     }
 }
 
@@ -328,34 +484,47 @@ public class ToolExecutionComponent(
     private var state: ToolBoxState = ToolBoxState.PENDING
     private var outputText: String = ""
     private var details: JsonElement? = null
+    private var cachedContentThemeVersion: Long = -1L
+    private var cachedHeader: String? = null
+    private var cachedBody: String? = null
+    private var cachedBodyComputed: Boolean = false
     private var cachedWidth: Int = -1
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
+    private fun invalidateContent() {
+        cachedHeader = null
+        cachedBody = null
+        cachedBodyComputed = false
+        cachedLines = null
+    }
+
     public fun setExpanded(value: Boolean) {
         if (expanded != value) {
             expanded = value
+            cachedBody = null
+            cachedBodyComputed = false
             cachedLines = null
         }
     }
 
     public fun updatePartial(result: AgentToolResult) {
-        val next = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+        val next = extractToolOutputText(result)
         if (outputText != next || details != result.details) {
             outputText = next
             details = result.details
-            cachedLines = null
+            invalidateContent()
         }
     }
 
     public fun complete(result: AgentToolResult, isError: Boolean) {
         val nextState = if (isError || result.isError) ToolBoxState.ERROR else ToolBoxState.SUCCESS
-        val nextOutput = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+        val nextOutput = extractToolOutputText(result)
         if (state != nextState || outputText != nextOutput || details != result.details) {
             state = nextState
             outputText = nextOutput
             details = result.details
-            cachedLines = null
+            invalidateContent()
         }
     }
 
@@ -369,16 +538,21 @@ public class ToolExecutionComponent(
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
+        if (cachedContentThemeVersion != themeVer || cachedHeader == null || !cachedBodyComputed) {
+            cachedHeader = ToolRenderers.renderHeader(toolName, args, state, details)
+            cachedBody = ToolRenderers.renderBody(toolName, args, outputText, details, expanded)
+            cachedBodyComputed = true
+            cachedContentThemeVersion = themeVer
+        }
         val borderColor = when (state) {
             ToolBoxState.PENDING -> InteractiveTheme::warning
             ToolBoxState.SUCCESS -> InteractiveTheme::success
             ToolBoxState.ERROR -> InteractiveTheme::error
         }
         val box = Box(paddingX = 1, paddingY = 0, bordered = true, borderColorFn = borderColor)
-        val header = ToolRenderers.renderHeader(toolName, args, state, details)
-        box.addChild(Text(header))
+        box.addChild(Text(cachedHeader!!))
 
-        val body = ToolRenderers.renderBody(toolName, args, outputText, details, expanded)
+        val body = cachedBody
         if (!body.isNullOrBlank()) {
             box.addChild(Text(body))
         }
@@ -387,6 +561,24 @@ public class ToolExecutionComponent(
         cachedThemeVersion = themeVer
         cachedLines = rendered
         return rendered
+    }
+
+    private fun extractToolOutputText(result: AgentToolResult): String {
+        val blocks = result.content
+        if (blocks.isEmpty()) return ""
+        if (blocks.size == 1) {
+            return (blocks[0] as? TextContent)?.text.orEmpty()
+        }
+        val sb = StringBuilder()
+        var first = true
+        for (block in blocks) {
+            if (block is TextContent) {
+                if (!first) sb.append('\n')
+                first = false
+                sb.append(block.text)
+            }
+        }
+        return sb.toString()
     }
 }
 

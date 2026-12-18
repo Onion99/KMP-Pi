@@ -19,6 +19,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.TimeSource
 
 class SchemaValidatorTest {
     private val json = Json
@@ -325,5 +326,91 @@ class SchemaValidatorTest {
         val errs = hugeEnum.errors(JsonPrimitive("nope"))
         assertEquals(1, errs.size)
         assertTrue("10 more" in errs[0].message, "Expected truncated enum error, got: ${errs[0].message}")
+    }
+
+    @Test
+    fun refBackedAllOfAndTypelessTaggedUnionsAndLargeEnumsDispatchInLinearTime() {
+        // 1. 80-variant oneOf with $ref + allOf composition (real-world OpenAPI/JSON Schema pattern)
+        val defs = (0 until 80).joinToString(",") { i ->
+            """"V$i":{"allOf":[{"${'$'}ref":"#/${'$'}defs/Base"},{"properties":{"kind":{"const":"k$i"},"n":{"type":"integer"}},"required":["kind","n"]}]}"""
+        }
+        val refBranches = (0 until 80).joinToString(",") { i -> """{"${'$'}ref":"#/${'$'}defs/V$i"}""" }
+        val refUnionSchema = json.parseToJsonElement(
+            """{"${'$'}defs":{"Base":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},$defs},"oneOf":[$refBranches]}""",
+        )
+        val refValidator = compileSchema(refUnionSchema, CompileOptions(coerce = true))
+        assertTrue(refValidator.check(json.parseToJsonElement("""{"id":"ok","kind":"k79","n":5}""")))
+        assertFalse(refValidator.check(json.parseToJsonElement("""{"id":"ok","kind":"unknown","n":5}""")))
+        assertFalse(refValidator.check(JsonPrimitive("not-an-object")))
+
+        val coercedRef = assertIs<ParseResult.Ok<JsonElement>>(
+            refValidator.parse(json.parseToJsonElement("""{"id":123,"kind":"k42","n":"99"}""")),
+        )
+        assertEquals("123", coercedRef.value.jsonObject["id"]?.jsonPrimitive?.content)
+        assertEquals(99, coercedRef.value.jsonObject["n"]?.jsonPrimitive?.int)
+
+        val unknownTagErrs = refValidator.errors(json.parseToJsonElement("""{"id":"ok","kind":"nope","n":1}"""))
+        assertEquals(1, unknownTagErrs.size)
+        assertEquals("oneOf", unknownTagErrs[0].keyword)
+
+        // 2. Typeless object tagged union soundness: non-objects STILL match because required/properties only apply to objects
+        val typelessUnion = json.parseToJsonElement(
+            """{"anyOf":[{"required":["kind"],"properties":{"kind":{"const":"a"}}},{"required":["kind"],"properties":{"kind":{"const":"b"}}}]}""",
+        )
+        val typelessValidator = compileSchema(typelessUnion)
+        assertTrue(typelessValidator.check(json.parseToJsonElement("""{"kind":"a"}""")))
+        assertFalse(typelessValidator.check(json.parseToJsonElement("""{"kind":"c"}""")))
+        assertTrue(typelessValidator.check(JsonPrimitive("non-object-must-pass")))
+        assertTrue(typelessValidator.errors(JsonPrimitive("non-object-must-pass")).isEmpty())
+
+        // 3. Large string & mixed canonical enum coercion executes in O(1) per lookup
+        val strEnumValues = (0 until 1_000).map { JsonPrimitive(it.toString()) }
+        val strEnumValidator = compileSchema(
+            JsonObject(mapOf("enum" to JsonArray(strEnumValues))),
+            CompileOptions(coerce = true),
+        )
+        val mixedEnumValues = buildList<JsonElement>(1_000) {
+            for (i in 0 until 500) add(JsonPrimitive(i))
+            for (i in 500 until 1_000) add(JsonPrimitive("s$i"))
+        }
+        val mixedEnumValidator = compileSchema(
+            JsonObject(mapOf("enum" to JsonArray(mixedEnumValues))),
+            CompileOptions(coerce = true),
+        )
+        val t0 = TimeSource.Monotonic.markNow()
+        repeat(500) { idx ->
+            val okStr = assertIs<ParseResult.Ok<JsonElement>>(strEnumValidator.parse(JsonPrimitive(idx)))
+            assertEquals(idx.toString(), okStr.value.jsonPrimitive.content)
+            assertIs<ParseResult.Err>(strEnumValidator.parse(JsonPrimitive(999_999)))
+
+            val okMix = assertIs<ParseResult.Ok<JsonElement>>(mixedEnumValidator.parse(JsonPrimitive(idx.toString())))
+            assertEquals(idx, okMix.value.jsonPrimitive.int)
+            assertIs<ParseResult.Err>(mixedEnumValidator.parse(JsonPrimitive("not-in-enum")))
+        }
+        val elapsedMs = t0.elapsedNow().inWholeMilliseconds
+        assertTrue(elapsedMs < 2_000L, "1,000-member enum coercions must stay O(1) per check, took ${elapsedMs}ms")
+
+        // 4. Recursive union coercion over >40 distinct nodes stays fast with ring-buffer memoization
+        val recSchema = json.parseToJsonElement(
+            """
+            {
+              "${'$'}defs": {
+                "Node": {
+                  "anyOf": [
+                    {"type": "integer"},
+                    {"type": "object", "properties": {"v": {"type": "integer"}, "next": {"${'$'}ref": "#/${'$'}defs/Node"}}, "required": ["v"]}
+                  ]
+                }
+              },
+              "type": "array",
+              "items": {"${'$'}ref": "#/${'$'}defs/Node"}
+            }
+            """.trimIndent(),
+        )
+        val recValidator = compileSchema(recSchema, CompileOptions(coerce = true))
+        val items = (1..60).joinToString(",") { i -> """{"v":"$i","next":{"v":"${i + 1}","next":"${i + 2}"}}""" }
+        val recRes = assertIs<ParseResult.Ok<JsonElement>>(recValidator.parse(json.parseToJsonElement("[$items]")))
+        assertEquals(60, recRes.value.jsonArray.size)
+        assertEquals(1, recRes.value.jsonArray[0].jsonObject["v"]?.jsonPrimitive?.int)
     }
 }

@@ -19,6 +19,7 @@ import kotlinx.cinterop.value
 import kotlinx.cinterop.wcstr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import platform.posix.FILE
@@ -380,7 +381,7 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         createSpillFile: (() -> String)?,
         shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
-    ): ProcessResult = withContext(Dispatchers.Default) {
+    ): ProcessResult = withContext(Dispatchers.IO) {
         memScoped {
             val sa = alloc<SECURITY_ATTRIBUTES>().apply {
                 nLength = sizeOf<SECURITY_ATTRIBUTES>().convert()
@@ -494,6 +495,25 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
                 if (tail.isNotEmpty()) {
                     spill.recordChunk(tail)
                     onOutputChunk(tail)
+                }
+
+                // If stdout/stderr closed before the child process exited, wait for actual exit
+                // (respecting timeout and cancellation) so GetExitCodeProcess never returns STILL_ACTIVE (259).
+                while (!timedOut) {
+                    try {
+                        coroutineContext.ensureActive()
+                    } catch (e: CancellationException) {
+                        TerminateProcess(pi.hProcess, 1u)
+                        throw e
+                    }
+                    val waitExit = WaitForSingleObject(pi.hProcess, 15u)
+                    if (waitExit == WAIT_OBJECT_0.convert<UInt>()) break
+                    if (deadline != null && currentTimeMillis() >= deadline) {
+                        timedOut = true
+                        TerminateProcess(pi.hProcess, 1u)
+                        WaitForSingleObject(pi.hProcess, 500u)
+                        break
+                    }
                 }
 
                 val exitCodeVar = alloc<DWORDVar>()

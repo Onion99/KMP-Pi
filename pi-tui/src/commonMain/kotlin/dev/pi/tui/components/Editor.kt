@@ -405,20 +405,24 @@ public open class Editor(
     private data class DeleteOutcome(val changed: Boolean, val triggerAutocomplete: Boolean)
 
     private fun handlePasteLocked(rawPasted: String) {
-        val norm = rawPasted.replace("\r\n", "\n").replace('\r', '\n')
-        val pasteLines = norm.split('\n')
-        if (pasteLines.size > 10 || norm.length > 1000) {
+        val norm = if ('\r' in rawPasted) rawPasted.replace("\r\n", "\n").replace('\r', '\n') else rawPasted
+        var lineCount = 1
+        for (i in 0 until norm.length) {
+            if (norm[i] == '\n') lineCount++
+        }
+        if (lineCount > 10 || norm.length > 1000) {
             pushUndo()
             val id = ++pasteCounter
             pastes[id] = norm
-            val marker = if (pasteLines.size > 1) {
-                "[paste #$id +${pasteLines.size} lines]"
+            val marker = if (lineCount > 1) {
+                "[paste #$id +$lineCount lines]"
             } else {
                 "[paste #$id ${norm.length} chars]"
             }
             insertInline(marker)
             return
         }
+        val pasteLines = norm.split('\n')
         pushUndo()
         val cur = lines[cursorLine]
         val before = cur.substring(0, cursorCol)
@@ -597,8 +601,24 @@ public open class Editor(
 
     private fun prevCodePointIndex(line: String, index: Int): Int {
         if (index <= 0) return 0
-        var prev = 0
-        var pos = 0
+        // O(1) ASCII fast path (avoids scanning from column 0 on every Backspace / Left Arrow)
+        val prevCh = line[index - 1].code
+        if (prevCh in 0x20..0x7E) {
+            if (index == 1) return 0
+            val beforePrev = line[index - 2].code
+            if (beforePrev in 0x20..0x7E) return index - 1
+        }
+        // Step back to nearest safe ASCII boundary (or 0) so grapheme scanning stays O(cluster_len)
+        var scanStart = index - 1
+        while (scanStart > 0) {
+            val c = line[scanStart].code
+            if (c in 0x20..0x7E && line[scanStart - 1].code in 0x20..0x7E) {
+                break
+            }
+            scanStart--
+        }
+        var prev = scanStart
+        var pos = scanStart
         while (pos < index) {
             prev = pos
             pos = nextGraphemeEnd(line, pos)
@@ -816,21 +836,17 @@ public open class Editor(
 
         val contentWidth = (width - 2).coerceAtLeast(4)
         lastContentWidth = contentWidth
-        val visualRows = buildVisualRows(contentWidth)
-        val cursorVisualRow = visualRows.indexOfFirst { it.hasCursor }.coerceAtLeast(0)
-        val scrollTop = (cursorVisualRow - maxVisibleRows + 1).coerceAtLeast(0)
-            .coerceAtMost((visualRows.size - maxVisibleRows).coerceAtLeast(0))
-        val slice = visualRows.drop(scrollTop).take(maxVisibleRows)
+        val (slice, scrollTop, totalVisualRows) = buildVisibleVisualRowsLocked(contentWidth, maxVisibleRows)
         val aboveCount = scrollTop
-        val belowCount = (visualRows.size - (scrollTop + slice.size)).coerceAtLeast(0)
+        val belowCount = (totalVisualRows - (scrollTop + slice.size)).coerceAtLeast(0)
 
-        val out = mutableListOf<String>()
+        val out = ArrayList<String>(slice.size + 4)
         out += renderTopBorder(width, aboveCount)
         if (lines.size == 1 && lines[0].isEmpty() && curPlaceholder.isNotEmpty() && !focused) {
             out += " " + AnsiColors.dim(truncateToWidth(curPlaceholder, contentWidth))
         } else {
-            for (row in slice) {
-                out += " " + row.text
+            for (rowText in slice) {
+                out += " " + rowText
             }
         }
         out += renderBottomBorder(width, belowCount)
@@ -868,8 +884,6 @@ public open class Editor(
         return theme.borderColor("──") + AnsiColors.dim(tag) + theme.borderColor("─".repeat(rightFill))
     }
 
-    private data class VisualRow(val text: String, val hasCursor: Boolean)
-
     private fun isPrintableAscii(line: String): Boolean {
         for (i in 0 until line.length) {
             if (line[i].code !in 0x20..0x7E) return false
@@ -881,8 +895,17 @@ public open class Editor(
         if (wrapCacheWidth != contentWidth) {
             wrapCacheWidth = contentWidth
             wrapCacheByLine.clear()
-        } else if (wrapCacheByLine.size > lines.size * 2 + 64) {
-            wrapCacheByLine.clear()
+        } else {
+            val maxEntries = maxOf(lines.size * 2, 256)
+            if (wrapCacheByLine.size > maxEntries) {
+                val iter = wrapCacheByLine.entries.iterator()
+                var evict = (wrapCacheByLine.size - maxEntries + 32).coerceAtLeast(1)
+                while (evict > 0 && iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                    evict--
+                }
+            }
         }
         wrapCacheByLine[line]?.let { return it }
         if (line.length <= contentWidth && isPrintableAscii(line)) {
@@ -922,50 +945,113 @@ public open class Editor(
         return entry
     }
 
-    private fun buildVisualRows(contentWidth: Int): List<VisualRow> {
-        val rows = ArrayList<VisualRow>(lines.size + 4)
-        for (lineIdx in lines.indices) {
+    private data class VisibleRowsWindow(
+        val rows: List<String>,
+        val scrollTop: Int,
+        val totalRows: Int,
+    )
+
+    /**
+     * Windowed visual-row builder: counts cached per-line wrapped row heights without allocating
+     * `VisualRow` objects for offscreen lines, then materializes only the `[scrollTop, scrollTop + maxVisible)`
+     * window and highlights the cursor grapheme safely.
+     */
+    private fun buildVisibleVisualRowsLocked(contentWidth: Int, maxVisible: Int): VisibleRowsWindow {
+        if (lines.isEmpty()) return VisibleRowsWindow(listOf(""), 0, 1)
+
+        val lineCount = lines.size
+        val lineHeights = IntArray(lineCount)
+        var totalRows = 0
+        var cursorVisualRow = 0
+
+        for (lineIdx in 0 until lineCount) {
             val line = lines[lineIdx]
-            val isCursorLine = lineIdx == cursorLine
             if (line.isEmpty()) {
-                val rendered = if (isCursorLine && focused) CURSOR_MARKER + renderFakeCursor(" ") else ""
-                rows += VisualRow(rendered, isCursorLine)
+                if (lineIdx == cursorLine) cursorVisualRow = totalRows
+                lineHeights[lineIdx] = 1
+                totalRows++
                 continue
             }
             val cached = getOrComputeLineWrapLocked(line, contentWidth)
-            if (!isCursorLine) {
-                for (chunk in cached.plainChunks) {
-                    rows += VisualRow(chunk, false)
+            val rowsForLine = cached.plainChunks.size.coerceAtLeast(1)
+            if (lineIdx == cursorLine) {
+                val spans = cached.spans
+                var subRow = 0
+                var s = 0
+                while (s < spans.size) {
+                    val startPos = spans[s]
+                    val endPos = spans[s + 1]
+                    if (cursorCol in startPos until endPos || (cursorCol == line.length && endPos == line.length)) {
+                        cursorVisualRow = totalRows + subRow
+                        break
+                    }
+                    s += 2
+                    subRow++
                 }
+            }
+            lineHeights[lineIdx] = rowsForLine
+            totalRows += rowsForLine
+        }
+
+        val scrollTop = (cursorVisualRow - maxVisible + 1).coerceAtLeast(0)
+            .coerceAtMost((totalRows - maxVisible).coerceAtLeast(0))
+        val windowEnd = minOf(scrollTop + maxVisible, totalRows)
+        val out = ArrayList<String>((windowEnd - scrollTop).coerceAtLeast(1))
+
+        var rowOffset = 0
+        for (lineIdx in 0 until lineCount) {
+            val h = lineHeights[lineIdx]
+            val lineEndRow = rowOffset + h
+            if (lineEndRow <= scrollTop) {
+                rowOffset = lineEndRow
                 continue
             }
-            val spans = cached.spans
-            val plainChunks = cached.plainChunks
-            var s = 0
-            var chunkIdx = 0
-            while (s < spans.size) {
-                val startPos = spans[s]
-                val endPos = spans[s + 1]
-                val cursorInChunk = cursorCol in startPos until endPos ||
-                    (cursorCol == line.length && endPos == line.length)
-                val rendered = if (cursorInChunk && focused) {
-                    val localCol = (cursorCol - startPos).coerceIn(0, endPos - startPos)
-                    val chunk = plainChunks[chunkIdx]
-                    val before = chunk.substring(0, localCol)
-                    val atStep = if (localCol < chunk.length) codePointStep(chunk, localCol) else 0
-                    val at = if (atStep > 0) chunk.substring(localCol, localCol + atStep) else " "
-                    val afterStart = (localCol + atStep).coerceAtMost(chunk.length)
-                    val after = if (afterStart < chunk.length) chunk.substring(afterStart) else ""
-                    before + CURSOR_MARKER + renderFakeCursor(at) + after
-                } else {
-                    plainChunks[chunkIdx]
-                }
-                rows += VisualRow(rendered, cursorInChunk)
-                s += 2
-                chunkIdx++
+            if (rowOffset >= windowEnd) break
+
+            val line = lines[lineIdx]
+            val isCursorLine = lineIdx == cursorLine
+            if (line.isEmpty()) {
+                out.add(if (isCursorLine && focused) CURSOR_MARKER + renderFakeCursor(" ") else "")
+                rowOffset = lineEndRow
+                continue
             }
+
+            val cached = getOrComputeLineWrapLocked(line, contentWidth)
+            val plainChunks = cached.plainChunks
+            val fromSub = (scrollTop - rowOffset).coerceAtLeast(0)
+            val toSub = (windowEnd - rowOffset).coerceAtMost(plainChunks.size)
+            if (!isCursorLine || !focused) {
+                for (sub in fromSub until toSub) {
+                    out.add(plainChunks[sub])
+                }
+            } else {
+                val spans = cached.spans
+                for (sub in fromSub until toSub) {
+                    val startPos = spans[sub * 2]
+                    val endPos = spans[sub * 2 + 1]
+                    val cursorInChunk = cursorCol in startPos until endPos ||
+                        (cursorCol == line.length && endPos == line.length)
+                    if (cursorInChunk) {
+                        val localCol = (cursorCol - startPos).coerceIn(0, endPos - startPos)
+                        val chunk = plainChunks[sub]
+                        val before = chunk.substring(0, localCol)
+                        val atEnd = if (localCol < chunk.length) nextGraphemeEnd(chunk, localCol) else localCol
+                        val at = if (atEnd > localCol) chunk.substring(localCol, atEnd) else " "
+                        val after = if (atEnd < chunk.length) chunk.substring(atEnd) else ""
+                        out.add(before + CURSOR_MARKER + renderFakeCursor(at) + after)
+                    } else {
+                        out.add(plainChunks[sub])
+                    }
+                }
+            }
+            rowOffset = lineEndRow
         }
-        return rows.ifEmpty { listOf(VisualRow("", true)) }
+
+        return VisibleRowsWindow(
+            rows = if (out.isEmpty()) listOf("") else out,
+            scrollTop = scrollTop,
+            totalRows = totalRows.coerceAtLeast(1),
+        )
     }
 
     private companion object {

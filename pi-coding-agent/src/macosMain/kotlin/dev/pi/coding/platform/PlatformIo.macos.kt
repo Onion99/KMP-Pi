@@ -21,6 +21,7 @@ import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import platform.posix.EAGAIN
@@ -128,7 +129,7 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         createSpillFile: (() -> String)?,
         shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
-    ): ProcessResult = withContext(Dispatchers.Default) {
+    ): ProcessResult = withContext(Dispatchers.IO) {
         memScoped {
             val outPipe = allocArray<IntVar>(2)
             if (pipe(outPipe) != 0) {

@@ -8,10 +8,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.Volatile
@@ -33,7 +32,7 @@ public class JvmStdioTransport(
     @Volatile
     private var process: Process? = null
     @Volatile
-    private var stdinWriter: BufferedWriter? = null
+    private var stdinStream: OutputStream? = null
     @Volatile
     private var closed = false
 
@@ -43,7 +42,7 @@ public class JvmStdioTransport(
         if (closed) throw McpConnectionClosedError("StdioTransport already closed")
         if (process != null) return
         withContext(Dispatchers.IO) {
-            val pb = ProcessBuilder(listOf(options.command) + options.args)
+            val pb = ProcessBuilder()
             if (!options.cwd.isNullOrBlank()) {
                 pb.directory(File(options.cwd))
             }
@@ -51,14 +50,17 @@ public class JvmStdioTransport(
             if (!options.inheritEnv) env.clear()
             env.putAll(options.env)
 
+            val resolvedCommand = resolveJvmStdioCommand(options.command, options.cwd, env)
+            pb.command(listOf(resolvedCommand) + options.args)
+
             val proc = pb.start()
             process = proc
-            stdinWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, StandardCharsets.UTF_8))
+            stdinStream = proc.outputStream
 
             thread(start = true, isDaemon = true, name = "pi-mcp-stdout") {
                 try {
                     val reader = InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)
-                    val buf = CharArray(4096)
+                    val buf = CharArray(8192)
                     while (true) {
                         val n = reader.read(buf)
                         if (n < 0) break
@@ -89,12 +91,13 @@ public class JvmStdioTransport(
 
     override suspend fun send(message: JsonRpcMessage, options: McpSendOptions) {
         if (closed) throw McpConnectionClosedError("StdioTransport is closed")
-        val writer = stdinWriter ?: throw McpConnectionClosedError("StdioTransport not started")
-        val line = encodeJsonRpcMessageToString(message) + "\n"
+        val bytes = (encodeJsonRpcMessageToString(message) + "\n").toByteArray(StandardCharsets.UTF_8)
         writeMutex.withLock {
+            if (closed) throw McpConnectionClosedError("StdioTransport is closed")
+            val out = stdinStream ?: throw McpConnectionClosedError("StdioTransport not started")
             withContext(Dispatchers.IO) {
-                writer.write(line)
-                writer.flush()
+                out.write(bytes)
+                out.flush()
             }
         }
     }
@@ -104,9 +107,11 @@ public class JvmStdioTransport(
         closed = true
         val proc = process
         process = null
+        val out = stdinStream
+        stdinStream = null
         withContext(NonCancellable + Dispatchers.IO) {
-            runCatching { stdinWriter?.close() }
-            stdinWriter = null
+            // Closing the raw OutputStream directly unblocks any stuck write() without deadlocking on writeMutex.
+            runCatching { out?.close() }
             if (proc != null && proc.isAlive) {
                 val grace = minOf(500L, options.closeTimeoutMs)
                 if (!proc.waitFor(grace, TimeUnit.MILLISECONDS)) {
@@ -121,4 +126,51 @@ public class JvmStdioTransport(
         }
         emitClose()
     }
+}
+
+internal fun resolveJvmStdioCommand(
+    command: String,
+    cwd: String?,
+    env: Map<String, String>,
+): String {
+    val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+    if (!isWin || command.isBlank()) return command
+
+    val pathExtRaw = env.entries.firstOrNull { it.key.equals("PATHEXT", ignoreCase = true) }?.value
+        ?: System.getenv("PATHEXT")
+        ?: ".EXE;.CMD;.BAT;.COM"
+    val exts = pathExtRaw.split(';')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .map { if (it.startsWith('.')) it else ".$it" }
+        .ifEmpty { listOf(".exe", ".cmd", ".bat", ".com") }
+
+    val hasDirSep = '/' in command || '\\' in command
+    val hasExt = command.substringAfterLast('/').substringAfterLast('\\').contains('.')
+
+    fun probeBase(base: File): String? {
+        if (hasExt && base.isFile) return base.absolutePath
+        for (ext in exts) {
+            val cand = File(base.path + ext)
+            if (cand.isFile) return cand.absolutePath
+        }
+        if (!hasExt && base.isFile) return base.absolutePath
+        return null
+    }
+
+    if (hasDirSep) {
+        val f = File(command).let { if (it.isAbsolute || cwd.isNullOrBlank()) it else File(cwd, command) }
+        return probeBase(f) ?: command
+    }
+
+    val pathVal = env.entries.firstOrNull { it.key.equals("PATH", ignoreCase = true) }?.value
+        ?: System.getenv("PATH")
+        ?: return command
+    for (rawDir in pathVal.split(File.pathSeparatorChar)) {
+        val dir = rawDir.trim().trim('"')
+        if (dir.isEmpty()) continue
+        val hit = probeBase(File(dir, command))
+        if (hit != null) return hit
+    }
+    return command
 }

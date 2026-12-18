@@ -8,6 +8,8 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.coding.compaction.CompactionResult
 import dev.pi.coding.runtime.AgentSession
+import dev.pi.coding.runtime.NavigateTreeOptions
+import dev.pi.coding.runtime.NavigateTreeResult
 import dev.pi.coding.runtime.PromptOptions
 import dev.pi.coding.runtime.SessionStats
 import dev.pi.coding.runtime.toJsonWireObject
@@ -159,7 +161,19 @@ private suspend fun handleRpcCommand(
                 emit(rpcSuccess(id, type, buildJsonObject { put("disposition", "started") }))
                 activeAsyncJobs.removeAll { it.isCompleted }
                 val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    runCatching { session.prompt(message, PromptOptions(images = images)) }
+                    try {
+                        session.prompt(message, PromptOptions(images = images))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        emit(
+                            buildJsonObject {
+                                id?.let { put("id", it) }
+                                put("type", "prompt_error")
+                                put("error", e.message ?: e.toString())
+                            },
+                        )
+                    }
                 }
                 activeAsyncJobs += job
             }
@@ -462,8 +476,52 @@ private suspend fun handleRpcCommand(
                         put("source", "mcp")
                     })
                 }
+                for (extCmd in session.extensionCommands) {
+                    add(buildJsonObject {
+                        put("name", extCmd.name)
+                        put("description", extCmd.description)
+                        put("source", "extension")
+                    })
+                }
             }
             emit(rpcSuccess(id, type, buildJsonObject { put("commands", commands) }))
+        }
+        "navigate_tree" -> {
+            val targetId = cmd["targetId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val summarize = cmd["summarize"]?.jsonPrimitive?.booleanOrNull ?: false
+            val customInstructions = cmd["customInstructions"]?.jsonPrimitive?.contentOrNull
+            val replaceInstructions = cmd["replaceInstructions"]?.jsonPrimitive?.booleanOrNull ?: false
+            val label = cmd["label"]?.jsonPrimitive?.contentOrNull
+            val res = session.navigateTree(
+                targetId = targetId,
+                options = NavigateTreeOptions(
+                    summarize = summarize,
+                    customInstructions = customInstructions,
+                    replaceInstructions = replaceInstructions,
+                    label = label,
+                ),
+            )
+            emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(NavigateTreeResult.serializer(), res).jsonObject))
+        }
+        "set_label" -> {
+            val targetId = cmd["targetId"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'targetId'"))
+            val label = cmd["label"]?.jsonPrimitive?.contentOrNull
+            val entryId = session.setEntryLabel(targetId, label)
+            emit(rpcSuccess(id, type, buildJsonObject { put("entryId", entryId) }))
+        }
+        "run_extension_command" -> {
+            val name = cmd["name"]?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'name'"))
+            val args = cmd["args"]?.jsonPrimitive?.contentOrNull ?: ""
+            val output = session.executeExtensionCommand(name, args)
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject { put("output", output?.let(::JsonPrimitive) ?: JsonNull) },
+                ),
+            )
         }
         else -> emit(rpcError(id, type, "Unknown command: $type"))
     }

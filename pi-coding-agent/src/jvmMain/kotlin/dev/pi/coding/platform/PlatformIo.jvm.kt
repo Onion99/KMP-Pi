@@ -24,6 +24,7 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
@@ -43,14 +44,25 @@ private class JvmFileSystem : FileSystem {
 
     override fun forEachLine(path: String, action: (String) -> Boolean) {
         Files.newInputStream(toPath(path)).use { input ->
-            streamUtf8Lines(input, bufferSize = 65536, action = action)
+            streamUtf8LinesBounded(input, bufferSize = 65536, skipLines = 0, maxLineBytes = Int.MAX_VALUE) { line, _ ->
+                action(line)
+            }
         }
+    }
+
+    override fun forEachLineBounded(
+        path: String,
+        skipLines: Int,
+        maxLineBytes: Int,
+        action: (line: String, exceededLimit: Boolean) -> Boolean,
+    ): Int = Files.newInputStream(toPath(path)).use { input ->
+        streamUtf8LinesBounded(input, bufferSize = 65536, skipLines = skipLines, maxLineBytes = maxLineBytes, action = action)
     }
 
     override fun readFirstLine(path: String, skipBlank: Boolean): String? {
         var result: String? = null
         Files.newInputStream(toPath(path)).use { input ->
-            streamUtf8Lines(input, bufferSize = 4096) { line ->
+            streamUtf8LinesBounded(input, bufferSize = 4096, skipLines = 0, maxLineBytes = Int.MAX_VALUE) { line, _ ->
                 if (!skipBlank || line.isNotBlank()) {
                     result = line
                     false
@@ -171,18 +183,46 @@ private class JvmFileSystem : FileSystem {
 }
 
 /**
- * Streams UTF-8 lines directly from raw bytes without intermediate `InputStreamReader` UTF-16 `char[]`
- * transcoding or `BufferedReader` per-line synchronization, letting Java 17+ construct compact Latin-1
- * strings straight from the read buffer while preserving `BufferedReader.readLine()` semantics (`\n`, `\r\n`, `\r`).
+ * Streams UTF-8 lines directly from raw bytes without `InputStreamReader` transcoding or
+ * `ByteArrayOutputStream` monitor synchronization. Skips lines before [skipLines] purely in raw
+ * bytes (zero UTF-8 decoding / String allocations) and caps single-line buffering at [maxLineBytes]
+ * so huge single-line minified/binary files never OOM.
  */
-private fun streamUtf8Lines(
+private fun streamUtf8LinesBounded(
     input: InputStream,
     bufferSize: Int,
-    action: (String) -> Boolean,
-) {
+    skipLines: Int,
+    maxLineBytes: Int,
+    action: (line: String, exceededLimit: Boolean) -> Boolean,
+): Int {
+    val skip = skipLines.coerceAtLeast(0)
+    val limit = maxLineBytes.coerceAtLeast(1)
     val buf = ByteArray(bufferSize)
-    var carry: ByteArrayOutputStream? = null
+    var carry: ByteArray? = null
+    var carryLen = 0
     var skipNextLf = false
+    var lineDiscarded = false
+    var hasPendingLineContent = false
+    var lineIdx = 0
+
+    fun appendCarry(src: ByteArray, from: Int, len: Int) {
+        if (len <= 0) return
+        val needed = carryLen + len
+        var dst = carry
+        if (dst == null || needed > dst.size) {
+            var cap = dst?.size ?: 1024
+            while (cap < needed) {
+                val doubled = cap * 2
+                cap = if (doubled <= 0) needed else doubled
+            }
+            if (limit < Int.MAX_VALUE && cap > limit) cap = limit
+            dst = if (dst == null) ByteArray(cap) else dst.copyOf(cap)
+            carry = dst
+        }
+        System.arraycopy(src, from, dst, carryLen, len)
+        carryLen = needed
+    }
+
     while (true) {
         val n = input.read(buf)
         if (n < 0) break
@@ -196,20 +236,41 @@ private fun streamUtf8Lines(
         while (i < n) {
             val b = buf[i]
             if (b == 10.toByte() || b == 13.toByte()) {
-                val line = if (carry != null && carry.size() > 0) {
-                    if (i > lineStart) carry.write(buf, lineStart, i - lineStart)
-                    val s = carry.toString(StandardCharsets.UTF_8)
-                    carry.reset()
-                    s
-                } else {
-                    String(buf, lineStart, i - lineStart, StandardCharsets.UTF_8)
-                }
-                if (!action(line)) return
+                val lineEnd = i
                 if (b == 13.toByte()) {
                     if (i + 1 < n) {
                         if (buf[i + 1] == 10.toByte()) i++
                     } else {
                         skipNextLf = true
+                    }
+                }
+                if (lineIdx < skip) {
+                    lineIdx++
+                    hasPendingLineContent = false
+                } else if (lineDiscarded) {
+                    lineDiscarded = false
+                    carryLen = 0
+                    hasPendingLineContent = false
+                } else {
+                    val segLen = lineEnd - lineStart
+                    val totalLen = carryLen.toLong() + segLen.toLong()
+                    lineIdx++
+                    hasPendingLineContent = false
+                    if (totalLen > limit.toLong()) {
+                        carryLen = 0
+                        if (!action("", true)) return lineIdx
+                    } else {
+                        val line = if (carryLen > 0) {
+                            appendCarry(buf, lineStart, segLen)
+                            val s = String(carry!!, 0, carryLen, StandardCharsets.UTF_8)
+                            carryLen = 0
+                            s
+                        } else if (segLen == 0) {
+                            ""
+                        } else {
+                            String(buf, lineStart, segLen, StandardCharsets.UTF_8)
+                        }
+                        if (!action(line, false)) return lineIdx
                     }
                 }
                 i++
@@ -219,14 +280,30 @@ private fun streamUtf8Lines(
             }
         }
         if (lineStart < n) {
-            val c = carry ?: ByteArrayOutputStream((n - lineStart).coerceAtLeast(1024)).also { carry = it }
-            c.write(buf, lineStart, n - lineStart)
+            val rem = n - lineStart
+            hasPendingLineContent = true
+            if (lineIdx >= skip && !lineDiscarded) {
+                if (carryLen.toLong() + rem.toLong() > limit.toLong()) {
+                    carryLen = 0
+                    lineIdx++
+                    if (!action("", true)) return lineIdx
+                    lineDiscarded = true
+                } else {
+                    appendCarry(buf, lineStart, rem)
+                }
+            }
         }
     }
-    val remaining = carry
-    if (remaining != null && remaining.size() > 0) {
-        action(remaining.toString(StandardCharsets.UTF_8))
+    if (hasPendingLineContent && !lineDiscarded) {
+        if (lineIdx < skip) {
+            lineIdx++
+        } else {
+            lineIdx++
+            val line = if (carryLen > 0) String(carry!!, 0, carryLen, StandardCharsets.UTF_8) else ""
+            action(line, false)
+        }
     }
+    return lineIdx
 }
 
 private class JvmProcessExecutor : ProcessExecutor {
@@ -597,13 +674,14 @@ public actual suspend fun runNativeSearchBinary(
     maxOutputBytes: Int,
 ): NativeSearchResult? = withContext(Dispatchers.IO) {
     if (binaryAvailabilityCache[binary] == false) return@withContext null
+    val dir = File(cwd)
     val process = try {
         ProcessBuilder(listOf(binary) + args)
-            .directory(File(cwd))
+            .directory(dir)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
     } catch (_: IOException) {
-        binaryAvailabilityCache[binary] = false
+        if (dir.isDirectory) binaryAvailabilityCache[binary] = false
         return@withContext null
     }
     binaryAvailabilityCache[binary] = true
@@ -626,12 +704,14 @@ public actual suspend fun runNativeSearchBinary(
         }
         if (capped) {
             process.destroyForcibly()
+            runCatching { process.waitFor(200, TimeUnit.MILLISECONDS) }
             return@withContext NativeSearchResult(stdout = sb.toString(), exitCode = 0)
         }
         val code = process.waitFor()
         NativeSearchResult(stdout = sb.toString(), exitCode = code)
     } catch (e: CancellationException) {
         process.destroyForcibly()
+        runCatching { process.waitFor(200, TimeUnit.MILLISECONDS) }
         throw e
     } finally {
         runCatching { process.inputStream.close() }
@@ -647,19 +727,25 @@ public actual suspend fun streamNativeSearchBinary(
     onLine: (String) -> Boolean,
 ): Int? = withContext(Dispatchers.IO) {
     if (binaryAvailabilityCache[binary] == false) return@withContext null
+    val dir = File(cwd)
     val process = try {
         ProcessBuilder(listOf(binary) + args)
-            .directory(File(cwd))
+            .directory(dir)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
     } catch (_: IOException) {
-        binaryAvailabilityCache[binary] = false
+        if (dir.isDirectory) binaryAvailabilityCache[binary] = false
         return@withContext null
     }
     binaryAvailabilityCache[binary] = true
     var stoppedEarly = false
     try {
-        streamUtf8Lines(process.inputStream, bufferSize = 65536) { line ->
+        streamUtf8LinesBounded(
+            input = process.inputStream,
+            bufferSize = 65536,
+            skipLines = 0,
+            maxLineBytes = Int.MAX_VALUE,
+        ) { line, _ ->
             ensureActive()
             val keepGoing = onLine(line)
             if (!keepGoing) {
@@ -671,11 +757,13 @@ public actual suspend fun streamNativeSearchBinary(
         }
         if (stoppedEarly) {
             process.destroyForcibly()
+            runCatching { process.waitFor(200, TimeUnit.MILLISECONDS) }
             return@withContext 0
         }
         process.waitFor()
     } catch (e: CancellationException) {
         process.destroyForcibly()
+        runCatching { process.waitFor(200, TimeUnit.MILLISECONDS) }
         throw e
     } finally {
         runCatching { process.inputStream.close() }

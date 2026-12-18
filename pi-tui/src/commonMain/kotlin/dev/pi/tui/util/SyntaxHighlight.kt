@@ -71,24 +71,62 @@ public object SyntaxHighlight {
         return normalizeLanguage(ext)
     }
 
+    private const val MAX_HIGHLIGHT_LINE_LENGTH: Int = 4096
+
     public fun isSupported(language: String?): Boolean = resolveFamily(language) != null
 
     public fun highlightCode(
         code: String,
         language: String?,
-        theme: SyntaxTheme = SyntaxTheme(),
+        theme: SyntaxTheme = DEFAULT_THEME,
     ): List<String> {
-        val norm = if ('\r' in code) code.replace("\r\n", "\n").replace('\r', '\n') else code
-        return norm.split('\n').map { highlightLine(it, language, theme) }
+        val family = resolveFamily(language)
+        val len = code.length
+        val out = ArrayList<String>(16)
+        var pos = 0
+        while (true) {
+            val nl = code.indexOf('\n', pos)
+            val rawEnd = if (nl < 0) len else nl
+            val trimEnd = if (rawEnd > pos && code[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+            val line = code.substring(pos, trimEnd)
+            out.add(highlightLineWithFamily(line, family, theme))
+            if (nl < 0) break
+            pos = nl + 1
+        }
+        return out
     }
 
     public fun highlightLine(
         line: String,
         language: String?,
-        theme: SyntaxTheme = SyntaxTheme(),
+        theme: SyntaxTheme = DEFAULT_THEME,
     ): String {
         if (line.isEmpty()) return ""
-        val family = resolveFamily(language) ?: return theme.default(line)
+        val family = resolveFamily(language)
+        return highlightLineWithFamily(line, family, theme)
+    }
+
+    /**
+     * Highlights [line] when [language] is supported, or returns `null` when unsupported,
+     * resolving the language family in a single lookup.
+     */
+    public fun highlightLineIfSupported(
+        line: String,
+        language: String?,
+        theme: SyntaxTheme = DEFAULT_THEME,
+    ): String? {
+        val family = resolveFamily(language) ?: return null
+        if (line.isEmpty()) return ""
+        return highlightLineWithFamily(line, family, theme)
+    }
+
+    private fun highlightLineWithFamily(
+        line: String,
+        family: LangFamily?,
+        theme: SyntaxTheme,
+    ): String {
+        if (line.isEmpty()) return ""
+        if (family == null || line.length > MAX_HIGHLIGHT_LINE_LENGTH) return theme.default(line)
         return when (family) {
             LangFamily.DIFF -> highlightDiffLine(line, theme)
             LangFamily.JSON -> highlightJsonLine(line, theme)
@@ -97,6 +135,8 @@ public object SyntaxHighlight {
             else -> highlightCodeTokens(line, family, theme)
         }
     }
+
+    private val DEFAULT_THEME: SyntaxTheme = SyntaxTheme()
 
     private fun resolveFamily(language: String?): LangFamily? = when (normalizeLanguage(language)) {
         "kotlin" -> LangFamily.KOTLIN

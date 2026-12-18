@@ -5,6 +5,7 @@ import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
 import dev.pi.coding.platform.isWindowsPlatform
+import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.FindTool
 import dev.pi.coding.tools.GrepTool
 import dev.pi.coding.tools.ReadTool
@@ -126,6 +127,70 @@ class JvmProcessExecutorTest {
             val findTxt = (findRes.content.first() as TextContent).text
             assertTrue("hello.kt" in findTxt, "Unexpected find output:\n$findTxt")
         } finally {
+            tmpDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun readToolBoundedSingleLine20MbFileAndDeepOffsetPerformFastOnDisk() = runBlocking {
+        val tmpDir = Files.createTempDirectory("pi-batch1-read-test")
+        try {
+            val fs = defaultFileSystem()
+            val minified = tmpDir.resolve("huge_minified.js")
+            val chunk = ByteArray(1024 * 1024) { 'a'.code.toByte() }
+            Files.newOutputStream(minified).use { out ->
+                repeat(20) { out.write(chunk) } // 20 MB single line (zero newlines)
+            }
+            val read = ReadTool(tmpDir.toString(), fs)
+            val t0 = TimeSource.Monotonic.markNow()
+            val res = read.execute("r-min", buildJsonObject { put("path", "huge_minified.js") })
+            val elapsedMs = t0.elapsedNow().inWholeMilliseconds
+            val txt = (res.content.first() as TextContent).text
+            assertTrue("exceeds" in txt, "Expected single-line limit message, got: $txt")
+            assertTrue(elapsedMs < 200L, "Bounded single-line read should stop at 64KB, took ${elapsedMs}ms")
+
+            val deepFile = tmpDir.resolve("deep_100k.log")
+            Files.newBufferedWriter(deepFile).use { w ->
+                for (i in 1..100_000) {
+                    w.write("row-$i-payload-0123456789\n")
+                }
+            }
+            val deepRes = read.execute(
+                "r-deep",
+                buildJsonObject {
+                    put("path", "deep_100k.log")
+                    put("offset", 99_995)
+                    put("limit", 10)
+                },
+            )
+            val deepTxt = (deepRes.content.first() as TextContent).text
+            assertTrue("row-99995-" in deepTxt && "row-100000-" in deepTxt, "Unexpected deep read output:\n$deepTxt")
+        } finally {
+            tmpDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sessionManagerLruCacheDoesNotWipeAllEntriesPast512Sessions() {
+        val tmpDir = Files.createTempDirectory("pi-batch1-lru-test")
+        try {
+            SessionManager.clearSessionInfoCacheForTesting()
+            for (i in 1..520) {
+                val f = tmpDir.resolve("sess-$i.jsonl")
+                Files.writeString(
+                    f,
+                    """{"type":"session","version":3,"id":"s-$i","timestamp":"2026-12-17T00:00:00Z","cwd":"/repo"}""" + "\n",
+                )
+            }
+            val list = SessionManager.list(tmpDir.toString())
+            assertEquals(520, list.size)
+            assertEquals(
+                512,
+                SessionManager.sessionInfoCacheSizeForTesting(),
+                "LRU cache must evict oldest entries one-by-one and stay at capacity 512 instead of clearing all entries",
+            )
+        } finally {
+            SessionManager.clearSessionInfoCacheForTesting()
             tmpDir.toFile().deleteRecursively()
         }
     }

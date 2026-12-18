@@ -18,7 +18,7 @@ public data class MarkdownTheme(
     val codeInline: (String) -> String = { AnsiColors.fg256(215) + it + AnsiColors.RESET },
     val codeBlock: (String) -> String = { AnsiColors.fg256(250) + it + AnsiColors.RESET },
     val highlightCodeLine: ((line: String, language: String?) -> String?)? = { line, lang ->
-        if (SyntaxHighlight.isSupported(lang)) SyntaxHighlight.highlightLine(line, lang) else null
+        SyntaxHighlight.highlightLineIfSupported(line, lang)
     },
     val codeBlockBorder: (String) -> String = { AnsiColors.dim(it) },
     val quote: (String) -> String = { AnsiColors.italic(AnsiColors.fg256(245) + it + AnsiColors.RESET) },
@@ -46,32 +46,36 @@ public class Markdown(
     public val theme: MarkdownTheme = MarkdownTheme(),
     public var bgFn: ((String) -> String)? = null,
 ) : Component {
-    private var textBacking: String = text
+    private val rawBuffer = StringBuilder(text)
+    private var materializedText: String? = text
     private val pendingAppend = StringBuilder()
     private var pendingAppendHasCr: Boolean = false
-    private var confirmedAppendFromCached: Boolean = false
+    private var fullRebuildNeeded: Boolean = true
 
     public val text: String
         get() = lock.withLock {
-            flushPendingAppendLocked()
-            textBacking
+            materializedText ?: rawBuffer.toString().also { materializedText = it }
         }
 
-    private var cachedText: String? = null
     private var cachedWidth: Int = -1
     private var cachedBgFn: ((String) -> String)? = null
     private var cachedLines: List<String>? = null
 
     private val lock: TuiLock = createTuiLock()
 
-    // Incremental block-level cache: unchanged prefix blocks reuse rendered lines during streaming
-    private var cachedNormalized: String = ""
+    // Incremental block-level cache: finalized top-level blocks stay immutable while only the active
+    // trailing block's StringBuilder grows on appendText(), eliminating O(F * N) full-doc copies.
     private var cachedBlockWidth: Int = -1
     private var cachedBlockBgFn: ((String) -> String)? = null
     private var cachedEmptyLine: String? = null
-    private var cachedBlockRaw: List<String> = emptyList()
-    private var cachedBlockStarts: IntArray = IntArray(0)
-    private var cachedBlockRendered: List<List<String>> = emptyList()
+    private val normalizedTail = StringBuilder()
+    private var tailEndedWithCr: Boolean = false
+    private var cachedBlockRaw: ArrayList<String> = ArrayList()
+    private var cachedBlockRendered: ArrayList<List<String>> = ArrayList()
+    private var completedChunks: ArrayList<List<String>> = ArrayList()
+    private var completedLineCount: Int = 0
+    private var completedPrefixSnapshot: ChunkedPrefixList? = null
+    private var hasCompletedBlocks: Boolean = false
 
     // Line-level incremental cache for a streaming trailing fenced code block (turns O(N^2) into O(N))
     private var trailFenceWidth: Int = -1
@@ -90,35 +94,32 @@ public class Markdown(
     private var trailListSourceBlock: String = ""
     private var trailListCommittedRendered: ArrayList<String> = ArrayList()
 
-    private fun flushPendingAppendLocked() {
-        if (pendingAppend.isNotEmpty()) {
-            textBacking += pendingAppend.toString()
-            pendingAppend.clear()
-            pendingAppendHasCr = false
-            confirmedAppendFromCached = false
-        }
-    }
-
     public fun setText(newText: String) {
         lock.withLock {
-            if (pendingAppend.isEmpty() && (textBacking === newText || textBacking == newText)) return@withLock
+            val cur = materializedText
+            if (cur != null && (cur === newText || cur == newText) && pendingAppend.isEmpty()) return@withLock
+            if (cur == null && rawBuffer.length == newText.length && rawBuffer.contentEquals(newText)) {
+                materializedText = newText
+                return@withLock
+            }
+            rawBuffer.clear()
+            rawBuffer.append(newText)
+            materializedText = newText
             pendingAppend.clear()
             pendingAppendHasCr = false
-            confirmedAppendFromCached = false
-            textBacking = newText
+            fullRebuildNeeded = true
             cachedLines = null
         }
     }
 
     /**
-     * Appends streaming [delta] in O(delta) without rescanning or copying the full document per token.
+     * Appends streaming [delta] in strictly O(delta) without rescanning or copying the full document.
      */
     public fun appendText(delta: String) {
         if (delta.isEmpty()) return
         lock.withLock {
-            if (pendingAppend.isEmpty() && cachedText != null && textBacking === cachedText) {
-                confirmedAppendFromCached = true
-            }
+            rawBuffer.append(delta)
+            materializedText = null
             if ('\r' in delta) pendingAppendHasCr = true
             pendingAppend.append(delta)
             cachedLines = null
@@ -127,15 +128,21 @@ public class Markdown(
 
     override fun invalidate() {
         lock.withLock {
-            flushPendingAppendLocked()
+            pendingAppend.clear()
+            pendingAppendHasCr = false
+            fullRebuildNeeded = true
             cachedWidth = -1
             cachedLines = null
-            cachedNormalized = ""
             cachedBlockWidth = -1
             cachedEmptyLine = null
-            cachedBlockRaw = emptyList()
-            cachedBlockStarts = IntArray(0)
-            cachedBlockRendered = emptyList()
+            normalizedTail.clear()
+            tailEndedWithCr = false
+            cachedBlockRaw = ArrayList()
+            cachedBlockRendered = ArrayList()
+            completedChunks = ArrayList()
+            completedLineCount = 0
+            completedPrefixSnapshot = null
+            hasCompletedBlocks = false
             clearTrailFenceCache()
             clearTrailListCache()
         }
@@ -163,146 +170,222 @@ public class Markdown(
     override fun render(width: Int): List<String> = lock.withLock {
         val currentBgFn = bgFn
         val hasPending = pendingAppend.isNotEmpty()
-        if (!hasPending && cachedWidth == width && cachedBgFn === currentBgFn &&
-            (cachedText === textBacking || cachedText == textBacking) && cachedLines != null
-        ) {
+        if (!fullRebuildNeeded && !hasPending && cachedWidth == width && cachedBgFn === currentBgFn && cachedLines != null) {
             return@withLock cachedLines!!
         }
+
         val innerW = (width - paddingX * 2).coerceAtLeast(8)
         val pad = " ".repeat(paddingX.coerceAtLeast(0))
-        val canReusePrefix = cachedBlockWidth == width && cachedBlockBgFn === currentBgFn && cachedBlockRaw.isNotEmpty()
-        val emptyLine = if (cachedBlockWidth == width && cachedBlockBgFn === currentBgFn && cachedEmptyLine != null) {
+        val sameLayout = cachedBlockWidth == width && cachedBlockBgFn === currentBgFn
+        val emptyLine = if (sameLayout && cachedEmptyLine != null) {
             cachedEmptyLine!!
         } else {
             padToWidth("", width).let { currentBgFn?.invoke(it) ?: it }
         }
 
-        val currentText: String
-        val normalized: String
-        val isPureAppend: Boolean
-        if (hasPending) {
+        // Fast incremental append path: never concatenates or copies the full document!
+        if (!fullRebuildNeeded && sameLayout && hasPending) {
             val deltaStr = pendingAppend.toString()
             val deltaHasCr = pendingAppendHasCr
-            val wasConfirmed = confirmedAppendFromCached
             pendingAppend.clear()
             pendingAppendHasCr = false
-            confirmedAppendFromCached = false
-            val splitCrLf = textBacking.endsWith('\r') && deltaStr.startsWith('\n')
-            textBacking += deltaStr
-            currentText = textBacking
-            if (wasConfirmed && canReusePrefix && cachedNormalized.isNotEmpty() &&
-                cachedBlockStarts.size == cachedBlockRaw.size && !splitCrLf
-            ) {
-                val deltaNorm = if (deltaHasCr) deltaStr.replace("\r\n", "\n").replace('\r', '\n') else deltaStr
-                normalized = cachedNormalized + deltaNorm
-                isPureAppend = true
+
+            appendNormalizedDelta(normalizedTail, deltaStr, deltaHasCr)
+
+            val tailText = normalizedTail.toString()
+            val (tailBlocks, tailStarts) = splitTopLevelBlocksFrom(tailText, 0)
+
+            val trailingRendered: List<String> = if (tailBlocks.isEmpty()) {
+                emptyList()
             } else {
-                normalized = if ('\r' in currentText) currentText.replace("\r\n", "\n").replace('\r', '\n') else currentText
-                isPureAppend = canReusePrefix &&
-                    cachedNormalized.isNotEmpty() &&
-                    cachedBlockStarts.size == cachedBlockRaw.size &&
-                    normalized.length >= cachedNormalized.length &&
-                    normalized.startsWith(cachedNormalized)
-            }
-        } else {
-            currentText = textBacking
-            normalized = if ('\r' in currentText) currentText.replace("\r\n", "\n").replace('\r', '\n') else currentText
-            isPureAppend = canReusePrefix &&
-                cachedNormalized.isNotEmpty() &&
-                cachedBlockStarts.size == cachedBlockRaw.size &&
-                normalized.length >= cachedNormalized.length &&
-                normalized.startsWith(cachedNormalized)
-        }
-
-        val blocks: List<String>
-        val blockStarts: IntArray
-        var reusablePrefix = 0
-
-        if (isPureAppend) {
-            val keepCount = cachedBlockRaw.size - 1
-            val resumeOffset = cachedBlockStarts[keepCount]
-            val (tailBlocks, tailStarts) = splitTopLevelBlocksFrom(normalized, resumeOffset)
-            val totalBlocks = keepCount + tailBlocks.size
-            val combinedBlocks = ArrayList<String>(totalBlocks)
-            val combinedStarts = IntArray(totalBlocks)
-            for (i in 0 until keepCount) {
-                combinedBlocks += cachedBlockRaw[i]
-                combinedStarts[i] = cachedBlockStarts[i]
-            }
-            for (i in tailBlocks.indices) {
-                combinedBlocks += tailBlocks[i]
-                combinedStarts[keepCount + i] = tailStarts[i]
-            }
-            blocks = combinedBlocks
-            blockStarts = combinedStarts
-            reusablePrefix = keepCount
-            if (reusablePrefix < blocks.size &&
-                reusablePrefix < cachedBlockRaw.size &&
-                blocks[reusablePrefix] == cachedBlockRaw[reusablePrefix]
-            ) {
-                reusablePrefix++
-            }
-        } else {
-            val (allBlocks, allStarts) = splitTopLevelBlocksFrom(normalized, 0)
-            blocks = allBlocks
-            blockStarts = allStarts
-            if (canReusePrefix) {
-                val maxShared = minOf(blocks.size, cachedBlockRaw.size)
-                while (reusablePrefix < maxShared && blocks[reusablePrefix] == cachedBlockRaw[reusablePrefix]) {
-                    reusablePrefix++
+                if (tailBlocks.size > 1) {
+                    // Commit finalized blocks 0 until lastIndex into immutable prefix chunks
+                    val sepChunk = listOf(emptyLine)
+                    for (i in 0 until tailBlocks.lastIndex) {
+                        val blk = tailBlocks[i]
+                        val renderedBlk = if (i == 0 && cachedBlockRaw.isNotEmpty() && blk == cachedBlockRaw.last()) {
+                            cachedBlockRendered.last()
+                        } else {
+                            renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
+                        }
+                        if (i == 0 && cachedBlockRaw.isNotEmpty()) {
+                            cachedBlockRaw[cachedBlockRaw.lastIndex] = blk
+                            cachedBlockRendered[cachedBlockRendered.lastIndex] = renderedBlk
+                        } else {
+                            cachedBlockRaw.add(blk)
+                            cachedBlockRendered.add(renderedBlk)
+                        }
+                        if (renderedBlk.isNotEmpty()) {
+                            if (hasCompletedBlocks) {
+                                completedChunks.add(sepChunk)
+                                completedLineCount += 1
+                            }
+                            completedChunks.add(renderedBlk)
+                            completedLineCount += renderedBlk.size
+                            hasCompletedBlocks = true
+                        }
+                    }
+                    completedPrefixSnapshot = ChunkedPrefixList.from(completedChunks, completedLineCount)
+                    // Keep only the active trailing block (+ any trailing newlines) in normalizedTail
+                    normalizedTail.deleteRange(0, tailStarts.last())
+                    clearTrailFenceCache()
+                    clearTrailListCache()
+                    val activeRaw = tailBlocks.last()
+                    val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false)
+                        ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false)
+                        ?: renderAndPadBlock(activeRaw, innerW, width, pad, currentBgFn)
+                    cachedBlockRaw.add(activeRaw)
+                    cachedBlockRendered.add(activeRendered)
+                    activeRendered
+                } else {
+                    val activeRaw = tailBlocks[0]
+                    if (cachedBlockRaw.isNotEmpty() && activeRaw == cachedBlockRaw.last()) {
+                        cachedBlockRendered.last()
+                    } else {
+                        val prefixVerified = cachedBlockRaw.isNotEmpty()
+                        val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified)
+                            ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified)
+                            ?: renderAndPadBlock(activeRaw, innerW, width, pad, currentBgFn)
+                        if (cachedBlockRaw.isEmpty()) {
+                            cachedBlockRaw.add(activeRaw)
+                            cachedBlockRendered.add(activeRendered)
+                        } else {
+                            cachedBlockRaw[cachedBlockRaw.lastIndex] = activeRaw
+                            cachedBlockRendered[cachedBlockRendered.lastIndex] = activeRendered
+                        }
+                        activeRendered
+                    }
                 }
             }
+
+            val prefixView = completedPrefixSnapshot ?: ChunkedPrefixList.from(completedChunks, completedLineCount).also {
+                completedPrefixSnapshot = it
+            }
+            val out: List<String> = CompositeMarkdownLines(
+                prefix = prefixView,
+                hasSeparator = hasCompletedBlocks && trailingRendered.isNotEmpty(),
+                separator = emptyLine,
+                tail = trailingRendered,
+                bottomPad = paddingY,
+            )
+            cachedWidth = width
+            cachedBgFn = currentBgFn
+            cachedLines = out
+            return@withLock out
         }
 
-        val nextBlockRendered = ArrayList<List<String>>(blocks.size)
+        // Full (re)build path: initial render, setText(), width change, bgFn change, or invalidate().
+        pendingAppend.clear()
+        pendingAppendHasCr = false
+        fullRebuildNeeded = false
+
+        val fullRaw = materializedText ?: rawBuffer.toString().also { materializedText = it }
+        val normalized = if ('\r' in fullRaw) fullRaw.replace("\r\n", "\n").replace('\r', '\n') else fullRaw
+        tailEndedWithCr = fullRaw.endsWith('\r')
+
+        val (allBlocks, allStarts) = splitTopLevelBlocksFrom(normalized, 0)
+        val canReusePrefix = sameLayout && cachedBlockRaw.isNotEmpty()
+        var reusablePrefix = 0
+        if (canReusePrefix) {
+            val maxShared = minOf(allBlocks.size, cachedBlockRaw.size)
+            while (reusablePrefix < maxShared && allBlocks[reusablePrefix] == cachedBlockRaw[reusablePrefix]) {
+                reusablePrefix++
+            }
+        }
+
+        val nextBlockRaw = ArrayList<String>(allBlocks.size)
+        val nextBlockRendered = ArrayList<List<String>>(allBlocks.size)
         for (idx in 0 until reusablePrefix) {
-            nextBlockRendered += cachedBlockRendered[idx]
+            nextBlockRaw.add(allBlocks[idx])
+            nextBlockRendered.add(cachedBlockRendered[idx])
         }
-        for (idx in reusablePrefix until blocks.size) {
-            val isTrailing = idx == blocks.lastIndex
+        for (idx in reusablePrefix until allBlocks.size) {
+            val isTrailing = idx == allBlocks.lastIndex
             val paddedBlock = if (isTrailing) {
-                val prefixVerified = isPureAppend && idx == cachedBlockRaw.lastIndex
-                tryRenderTrailingFencedBlock(blocks[idx], innerW, width, pad, currentBgFn, prefixVerified)
-                    ?: tryRenderTrailingListBlock(blocks[idx], innerW, width, pad, currentBgFn, prefixVerified)
-                    ?: renderAndPadBlock(blocks[idx], innerW, width, pad, currentBgFn)
+                val prefixVerified = canReusePrefix && idx == cachedBlockRaw.lastIndex && allBlocks[idx].startsWith(cachedBlockRaw[idx])
+                tryRenderTrailingFencedBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified)
+                    ?: tryRenderTrailingListBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified)
+                    ?: renderAndPadBlock(allBlocks[idx], innerW, width, pad, currentBgFn)
             } else {
-                renderAndPadBlock(blocks[idx], innerW, width, pad, currentBgFn)
+                renderAndPadBlock(allBlocks[idx], innerW, width, pad, currentBgFn)
             }
-            nextBlockRendered += paddedBlock
+            nextBlockRaw.add(allBlocks[idx])
+            nextBlockRendered.add(paddedBlock)
         }
 
-        var totalLines = paddingY * 2
-        for (idx in nextBlockRendered.indices) {
-            val blockLines = nextBlockRendered[idx]
-            if (blockLines.isNotEmpty()) {
-                if (totalLines > paddingY * 2) totalLines++ // separator blank line between blocks
-                totalLines += blockLines.size
+        // Populate immutable prefix chunks for blocks 0 until lastIndex (+ top paddingY)
+        completedChunks = ArrayList(allBlocks.size * 2 + 2)
+        completedLineCount = 0
+        if (paddingY > 0) {
+            val topPad = List(paddingY) { emptyLine }
+            completedChunks.add(topPad)
+            completedLineCount += paddingY
+        }
+        hasCompletedBlocks = false
+        val sepChunk = listOf(emptyLine)
+        for (idx in 0 until (nextBlockRendered.size - 1).coerceAtLeast(0)) {
+            val blkLines = nextBlockRendered[idx]
+            if (blkLines.isEmpty()) continue
+            if (hasCompletedBlocks) {
+                completedChunks.add(sepChunk)
+                completedLineCount += 1
             }
+            completedChunks.add(blkLines)
+            completedLineCount += blkLines.size
+            hasCompletedBlocks = true
+        }
+        completedPrefixSnapshot = ChunkedPrefixList.from(completedChunks, completedLineCount)
+
+        normalizedTail.clear()
+        if (allStarts.isNotEmpty()) {
+            normalizedTail.append(normalized, allStarts.last(), normalized.length)
+        } else {
+            normalizedTail.append(normalized)
         }
 
-        val out = ArrayList<String>(totalLines.coerceAtLeast(0))
-        repeat(paddingY) { out += emptyLine }
-        var emittedAnyBlock = false
-        for (blockLines in nextBlockRendered) {
-            if (blockLines.isEmpty()) continue
-            if (emittedAnyBlock) out += emptyLine
-            out.addAll(blockLines)
-            emittedAnyBlock = true
-        }
-        repeat(paddingY) { out += emptyLine }
+        val trailingRendered = nextBlockRendered.lastOrNull() ?: emptyList()
+        val out: List<String> = CompositeMarkdownLines(
+            prefix = completedPrefixSnapshot!!,
+            hasSeparator = hasCompletedBlocks && trailingRendered.isNotEmpty(),
+            separator = emptyLine,
+            tail = trailingRendered,
+            bottomPad = paddingY,
+        )
 
-        cachedText = currentText
-        cachedNormalized = normalized
         cachedWidth = width
         cachedBgFn = currentBgFn
         cachedLines = out
         cachedBlockWidth = width
         cachedBlockBgFn = currentBgFn
         cachedEmptyLine = emptyLine
-        cachedBlockRaw = blocks
-        cachedBlockStarts = blockStarts
+        cachedBlockRaw = nextBlockRaw
         cachedBlockRendered = nextBlockRendered
         out
+    }
+
+    private fun appendNormalizedDelta(dst: StringBuilder, delta: String, hasCr: Boolean) {
+        if (delta.isEmpty()) return
+        var start = 0
+        if (tailEndedWithCr && delta[0] == '\n') {
+            start = 1
+        }
+        tailEndedWithCr = delta[delta.lastIndex] == '\r'
+        if (!hasCr) {
+            if (start < delta.length) dst.append(delta, start, delta.length)
+            return
+        }
+        var i = start
+        val len = delta.length
+        while (i < len) {
+            val c = delta[i]
+            if (c == '\r') {
+                dst.append('\n')
+                if (i + 1 < len && delta[i + 1] == '\n') i++
+            } else {
+                dst.append(c)
+            }
+            i++
+        }
     }
 
     private fun padStyledLine(line: String, width: Int, pad: String, bgFn: ((String) -> String)?): String {
@@ -493,8 +576,8 @@ public class Markdown(
             val nl = block.indexOf('\n', pos)
             val lineEnd = if (nl < 0) len else nl
             val rawLine = block.substring(pos, lineEnd)
-            // Pipe character could participate in a pipe table; fall back to full block parser
-            if ('|' in rawLine) {
+            // Only bail to full block parser if a table separator row actually appears (not on code/pipe inside a list item)
+            if ('|' in rawLine && isTableSeparator(rawLine)) {
                 clearTrailListCache()
                 return null
             }
@@ -839,8 +922,8 @@ public class Markdown(
 
         val sb = StringBuilder(input.length)
         var noMoreBacktick = false
-        var noMoreCloseBracket = false
-        var noMoreCloseParen = false
+        var cachedCloseBracket = -2
+        var cachedCloseParen = -2
         var noMoreBold = false
         var noMoreStrike = false
         var noMoreItalic = false
@@ -859,17 +942,23 @@ public class Markdown(
                         i++
                     }
                 }
-                // Link [text](url)
+                // Link [text](url) — strictly O(N) via monotonic cached bracket/paren lookahead
                 input[i] == '[' -> {
-                    if (!noMoreCloseBracket) {
-                        val closeBracket = input.indexOf(']', i + 1)
-                        if (closeBracket < 0) {
-                            noMoreCloseBracket = true
-                        } else if (closeBracket + 1 < input.length && input[closeBracket + 1] == '(' && !noMoreCloseParen) {
-                            val closeParen = input.indexOf(')', closeBracket + 2)
-                            if (closeParen < 0) {
-                                noMoreCloseParen = true
-                            } else if (closeParen > closeBracket + 1) {
+                    if (cachedCloseBracket != -1) {
+                        if (cachedCloseBracket <= i) {
+                            cachedCloseBracket = input.indexOf(']', i + 1)
+                        }
+                        val closeBracket = cachedCloseBracket
+                        if (closeBracket > i &&
+                            closeBracket + 1 < input.length &&
+                            input[closeBracket + 1] == '(' &&
+                            cachedCloseParen != -1
+                        ) {
+                            if (cachedCloseParen <= closeBracket + 1) {
+                                cachedCloseParen = input.indexOf(')', closeBracket + 2)
+                            }
+                            val closeParen = cachedCloseParen
+                            if (closeParen > closeBracket + 1) {
                                 val label = input.substring(i + 1, closeBracket)
                                 val url = input.substring(closeBracket + 2, closeParen)
                                 sb.append(theme.link(label, url))
@@ -934,5 +1023,89 @@ public class Markdown(
         val PARA_UL_REGEX = Regex("^[-*+]\\s+.*")
         val PARA_OL_REGEX = Regex("^\\d+\\.\\s+.*")
         val TABLE_SEP_REGEX = Regex("^:?-{3,}:?$")
+    }
+}
+
+/**
+ * Immutable chunked list over finalized Markdown block line slices, offering O(1) sequential access
+ * without flattening or copying thousands of historical lines on every streaming render frame.
+ */
+private class ChunkedPrefixList private constructor(
+    private val chunks: Array<List<String>>,
+    private val offsets: IntArray,
+    override val size: Int,
+) : AbstractList<String>() {
+    private var hintIdx: Int = 0
+
+    override fun get(index: Int): String {
+        if (index < 0 || index >= size) throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
+        val cCount = chunks.size
+        var idx = hintIdx
+        if (idx in 0 until cCount) {
+            val start = offsets[idx]
+            val local = index - start
+            if (local >= 0 && local < chunks[idx].size) return chunks[idx][local]
+            if (idx + 1 < cCount) {
+                val nextLocal = index - offsets[idx + 1]
+                if (nextLocal >= 0 && nextLocal < chunks[idx + 1].size) {
+                    hintIdx = idx + 1
+                    return chunks[idx + 1][nextLocal]
+                }
+            }
+        }
+        var lo = 0
+        var hi = cCount - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val start = offsets[mid]
+            if (index < start) {
+                hi = mid - 1
+            } else if (index >= start + chunks[mid].size) {
+                lo = mid + 1
+            } else {
+                hintIdx = mid
+                return chunks[mid][index - start]
+            }
+        }
+        throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
+    }
+
+    companion object {
+        val EMPTY = ChunkedPrefixList(emptyArray(), IntArray(0), 0)
+
+        fun from(source: List<List<String>>, totalLines: Int): ChunkedPrefixList {
+            if (totalLines == 0 || source.isEmpty()) return EMPTY
+            val arr = Array(source.size) { source[it] }
+            val offs = IntArray(source.size)
+            var acc = 0
+            for (i in arr.indices) {
+                offs[i] = acc
+                acc += arr[i].size
+            }
+            return ChunkedPrefixList(arr, offs, acc)
+        }
+    }
+}
+
+private class CompositeMarkdownLines(
+    private val prefix: List<String>,
+    private val hasSeparator: Boolean,
+    private val separator: String,
+    private val tail: List<String>,
+    private val bottomPad: Int,
+) : AbstractList<String>() {
+    private val sepOffset: Int = prefix.size
+    private val tailOffset: Int = sepOffset + if (hasSeparator) 1 else 0
+    private val bottomOffset: Int = tailOffset + tail.size
+    override val size: Int = bottomOffset + bottomPad
+
+    override fun get(index: Int): String {
+        if (index < 0 || index >= size) throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
+        return when {
+            index < sepOffset -> prefix[index]
+            hasSeparator && index == sepOffset -> separator
+            index < bottomOffset -> tail[index - tailOffset]
+            else -> separator
+        }
     }
 }

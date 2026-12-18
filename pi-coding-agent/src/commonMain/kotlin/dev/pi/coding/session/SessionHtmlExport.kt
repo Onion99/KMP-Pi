@@ -177,8 +177,8 @@ private fun renderMessageEntryHtml(sb: StringBuilder, entry: SessionMessageEntry
         sb.appendLine("    <section class=\"card tool-result$errClass\">")
         sb.appendLine(
             "      <div class=\"card-header\">Tool Result: <code>${escapeHtml(tr.toolName)}</code> " +
-                if (tr.isError) "<span class=\"badge-err\">ERROR</span>" else "<span class=\"badge-ok\">OK</span>" +
-                    "</div>",
+                (if (tr.isError) "<span class=\"badge-err\">ERROR</span>" else "<span class=\"badge-ok\">OK</span>") +
+                "</div>",
         )
         renderBlocksHtml(sb, tr.content)
         sb.appendLine("    </section>")

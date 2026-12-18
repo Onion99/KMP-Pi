@@ -379,6 +379,9 @@ public class SessionManager private constructor(
                 return
             }
             rewriteFile()
+        } else if (dirtyOnDisk) {
+            // Full rewrite required (e.g. after v1/v2 legacy migration allocated v3 entry IDs)
+            rewriteFile()
         } else {
             val line = PiAiJson.encodeToString<FileEntry>(entry) + "\n"
             fs.appendText(file, line)
@@ -579,8 +582,16 @@ public class SessionManager private constructor(
             val info: SessionInfo?,
         )
 
+        private val sessionInfoCacheLock: PiLock = createPiLock()
         private val defaultFsSessionInfoCache = LinkedHashMap<String, CachedSessionInfo>()
         private const val MAX_SESSION_INFO_CACHE = 512
+
+        internal fun clearSessionInfoCacheForTesting() {
+            sessionInfoCacheLock.withLock { defaultFsSessionInfoCache.clear() }
+        }
+
+        internal fun sessionInfoCacheSizeForTesting(): Int =
+            sessionInfoCacheLock.withLock { defaultFsSessionInfoCache.size }
 
         public fun list(sessionDir: String, fs: FileSystem = defaultFileSystem()): List<SessionInfo> {
             if (!fs.exists(sessionDir) || !fs.isDirectory(sessionDir)) return emptyList()
@@ -598,10 +609,18 @@ public class SessionManager private constructor(
                 statMod = runCatching { fs.lastModifiedMs(path) }.getOrDefault(-1L)
                 statSize = runCatching { fs.fileSize(path) }.getOrDefault(-1L)
                 if (statMod >= 0L && statSize >= 0L) {
-                    val cached = defaultFsSessionInfoCache[path]
-                    if (cached != null && cached.modifiedMs == statMod && cached.fileSize == statSize) {
-                        return cached.info
+                    val hit = sessionInfoCacheLock.withLock {
+                        val cached = defaultFsSessionInfoCache[path]
+                        if (cached != null && cached.modifiedMs == statMod && cached.fileSize == statSize) {
+                            // Promote to MRU tail without reallocating the map
+                            defaultFsSessionInfoCache.remove(path)
+                            defaultFsSessionInfoCache[path] = cached
+                            cached
+                        } else {
+                            null
+                        }
                     }
+                    if (hit != null) return hit.info
                 }
             }
             var header: SessionHeader? = null
@@ -663,10 +682,16 @@ public class SessionManager private constructor(
                 )
             }
             if (useCache && statMod >= 0L && statSize >= 0L) {
-                if (defaultFsSessionInfoCache.size >= MAX_SESSION_INFO_CACHE) {
-                    defaultFsSessionInfoCache.clear()
+                sessionInfoCacheLock.withLock {
+                    defaultFsSessionInfoCache.remove(path)
+                    while (defaultFsSessionInfoCache.size >= MAX_SESSION_INFO_CACHE) {
+                        val iter = defaultFsSessionInfoCache.entries.iterator()
+                        if (!iter.hasNext()) break
+                        iter.next()
+                        iter.remove()
+                    }
+                    defaultFsSessionInfoCache[path] = CachedSessionInfo(statMod, statSize, result)
                 }
-                defaultFsSessionInfoCache[path] = CachedSessionInfo(statMod, statSize, result)
             }
             return result
         }

@@ -3,10 +3,12 @@ package dev.pi.tui.core
 import dev.pi.tui.input.isKeyRelease
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.CURSOR_MARKER
+import dev.pi.tui.util.FAKE_CURSOR_START
 import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.compositeTuiLine
 import dev.pi.tui.util.normalizeTerminalOutput
 import dev.pi.tui.util.resolveFakeCursors
+import dev.pi.tui.util.resolveFakeCursorsInLine
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
 import kotlinx.coroutines.CoroutineScope
@@ -92,7 +94,11 @@ public class TUI(
 
     // Differential renderer state (guarded by renderLock)
     private var previousLines: List<String> = emptyList()
+    private var previousRegularLines: ArrayList<String> = ArrayList()
     private var previousSourceLines: List<String> = emptyList()
+    private var previousChildSegments: List<List<String>> = emptyList()
+    private var previousSegmentHasMarker: BooleanArray = BooleanArray(0)
+    private var previousShowHardwareCursor: Boolean = false
     private var previousFinalizedWidth: Int = -1
     private var previousWidth: Int = 0
     private var previousHeight: Int = 0
@@ -244,7 +250,10 @@ public class TUI(
                 terminal.write("\r\n")
             }
             previousLines = emptyList()
+            previousRegularLines.clear()
             previousSourceLines = emptyList()
+            previousChildSegments = emptyList()
+            previousSegmentHasMarker = BooleanArray(0)
             previousFinalizedWidth = -1
             previousWidth = 0
             previousHeight = 0
@@ -299,27 +308,39 @@ public class TUI(
             try {
                 val width = terminal.columns.coerceAtLeast(10)
                 val height = terminal.rows.coerceAtLeast(4)
+                val hasActiveOverlay = overlays.any { !it.hidden }
 
-                val rawLines: List<String> = if (mode == TuiMode.FULLSCREEN) {
-                    val root = layoutRoot ?: this
-                    renderLayoutFrame(root, width, height).lines
+                if (mode == TuiMode.REGULAR && !hasActiveOverlay) {
+                    renderRegularDirect(width, height, force)
                 } else {
-                    render(width)
+                    previousChildSegments = emptyList()
+                    previousSegmentHasMarker = BooleanArray(0)
+                    val rawLines: List<String> = if (mode == TuiMode.FULLSCREEN) {
+                        val root = layoutRoot ?: this
+                        renderLayoutFrame(root, width, height).lines
+                    } else {
+                        render(width)
+                    }
+
+                    // Composite overlays BEFORE resolving fake cursors so focused overlay editors/inputs
+                    // convert FAKE_CURSOR_START/END into reverse-video instead of leaking raw APC markers.
+                    val withOverlays = compositeOverlays(rawLines, width, height)
+                    val withCursors = resolveFakeCursors(withOverlays, showHardwareCursor)
+                    val (cleanLines, cursorPos) = extractCursorPositionAndFinalize(withCursors, width, height)
+
+                    (terminal as? VirtualTerminal)?.recordRenderedLines(cleanLines)
+
+                    if (mode == TuiMode.FULLSCREEN) {
+                        renderFullscreenDiff(cleanLines, width, height, cursorPos, force)
+                    } else {
+                        renderRegularDiff(cleanLines, width, height, cursorPos, force, startCheckIdx = 0)
+                        previousRegularLines = ArrayList(cleanLines)
+                        previousLines = previousRegularLines
+                    }
+                    previousSourceLines = withCursors
+                    previousFinalizedWidth = width
+                    previousShowHardwareCursor = showHardwareCursor
                 }
-
-                val withCursors = resolveFakeCursors(rawLines, showHardwareCursor)
-                val withOverlays = compositeOverlays(withCursors, width, height)
-                val (cleanLines, cursorPos) = extractCursorPositionAndFinalize(withOverlays, width, height)
-
-                (terminal as? VirtualTerminal)?.recordRenderedLines(cleanLines)
-
-                if (mode == TuiMode.FULLSCREEN) {
-                    renderFullscreenDiff(cleanLines, width, height, cursorPos, force)
-                } else {
-                    renderRegularDiff(cleanLines, width, height, cursorPos, force)
-                }
-                previousSourceLines = withOverlays
-                previousFinalizedWidth = width
             } finally {
                 isRendering = false
                 if (dirtyDuringRender && started && pendingRenderJob?.isActive != true) {
@@ -488,12 +509,159 @@ public class TUI(
         hardwareCursorRow = cursorPos?.row ?: 0
     }
 
+    private fun collectRegularLeafSegments(
+        container: Container,
+        width: Int,
+        out: MutableList<List<String>>,
+    ) {
+        for (child in container.children) {
+            if (child::class == Container::class) {
+                collectRegularLeafSegments(child as Container, width, out)
+            } else {
+                out.add(child.render(width))
+            }
+        }
+    }
+
+    /**
+     * O(segments + changedTail) fast path for [TuiMode.REGULAR] when no overlay is open:
+     * skips finalizing, cursor-scanning, copying, and diffing all leading historical child segments
+     * whose cached `List<String>` reference is unchanged and marker-free.
+     */
+    private fun renderRegularDirect(width: Int, height: Int, force: Boolean) {
+        val segments = ArrayList<List<String>>(32)
+        collectRegularLeafSegments(this, width, segments)
+
+        val canReusePrefix = !force &&
+            previousRegularLines.isNotEmpty() &&
+            width == previousWidth &&
+            height == previousHeight &&
+            showHardwareCursor == previousShowHardwareCursor &&
+            previousChildSegments.isNotEmpty()
+
+        var firstChangedSeg = 0
+        var unchangedLines = 0
+        var segLineStartOffset = 0
+        if (canReusePrefix) {
+            val maxShared = minOf(segments.size, previousChildSegments.size)
+            while (firstChangedSeg < maxShared &&
+                segments[firstChangedSeg] === previousChildSegments[firstChangedSeg] &&
+                !previousSegmentHasMarker[firstChangedSeg]
+            ) {
+                unchangedLines += segments[firstChangedSeg].size
+                firstChangedSeg++
+            }
+            if (unchangedLines > previousRegularLines.size) {
+                firstChangedSeg = 0
+                unchangedLines = 0
+            } else if (firstChangedSeg < maxShared && !previousSegmentHasMarker[firstChangedSeg]) {
+                // Even inside a streaming segment (e.g., long Markdown/AssistantMessageComponent whose
+                // outer list changed), skip finalizing/diffing all leading lines with identical String refs.
+                val curSeg = segments[firstChangedSeg]
+                val prevSeg = previousChildSegments[firstChangedSeg]
+                val maxCommon = minOf(curSeg.size, prevSeg.size, previousRegularLines.size - unchangedLines)
+                var prefixLen = 0
+                while (prefixLen < maxCommon && curSeg[prefixLen] === prevSeg[prefixLen]) {
+                    prefixLen++
+                }
+                if (prefixLen > 0) {
+                    segLineStartOffset = prefixLen
+                    unchangedLines += prefixLen
+                }
+            }
+        }
+
+        var tailLinesCount = 0
+        for (k in firstChangedSeg until segments.size) {
+            tailLinesCount += segments[k].size
+        }
+        tailLinesCount -= segLineStartOffset
+        val totalLines = unchangedLines + tailLinesCount
+        val scanStart = (totalLines - height).coerceAtLeast(0)
+
+        val nextMarkers = BooleanArray(segments.size)
+        for (k in 0 until firstChangedSeg) {
+            nextMarkers[k] = previousSegmentHasMarker[k]
+        }
+
+        val finalizedTail = ArrayList<String>(tailLinesCount.coerceAtLeast(0))
+        var foundCursor: CursorPos? = null
+        var globalRow = unchangedLines
+        for (k in firstChangedSeg until segments.size) {
+            val seg = segments[k]
+            val startIdx = if (k == firstChangedSeg) segLineStartOffset else 0
+            var segHasMarker = false
+            for (idx in startIdx until seg.size) {
+                var line = seg[idx]
+                if (FAKE_CURSOR_START in line) {
+                    segHasMarker = true
+                    line = resolveFakeCursorsInLine(line, showHardwareCursor)
+                }
+                val markerIdx = line.indexOf(CURSOR_MARKER)
+                if (markerIdx >= 0) {
+                    segHasMarker = true
+                    if (globalRow >= scanStart) {
+                        val col = visibleWidth(line.substring(0, markerIdx)).coerceIn(0, width - 1)
+                        foundCursor = CursorPos(row = globalRow, col = col)
+                    }
+                    line = line.replace(CURSOR_MARKER, "")
+                }
+                line = normalizeTerminalOutput(line)
+                line = truncateToWidth(line, width, ellipsis = "")
+                finalizedTail.add(line + SEGMENT_RESET)
+                globalRow++
+            }
+            nextMarkers[k] = segHasMarker
+        }
+
+        // Compose view over unchanged prefix + newly finalized tail without allocating a full O(L) copy
+        val newLinesView: List<String> = if (unchangedLines == 0) {
+            finalizedTail
+        } else {
+            PrefixPlusTailList(previousRegularLines, unchangedLines, finalizedTail)
+        }
+
+        (terminal as? VirtualTerminal)?.recordRenderedLines(
+            if (unchangedLines == 0) finalizedTail else ArrayList<String>(totalLines).apply {
+                for (i in 0 until unchangedLines) add(previousRegularLines[i])
+                addAll(finalizedTail)
+            },
+        )
+
+        renderRegularDiff(newLinesView, width, height, foundCursor, force, startCheckIdx = unchangedLines)
+
+        // Commit finalized tail into previousRegularLines in place (O(tail) instead of O(L))
+        if (unchangedLines == 0) {
+            previousRegularLines = finalizedTail
+        } else {
+            val prevSize = previousRegularLines.size
+            val overlap = minOf(prevSize - unchangedLines, finalizedTail.size)
+            for (i in 0 until overlap) {
+                previousRegularLines[unchangedLines + i] = finalizedTail[i]
+            }
+            if (finalizedTail.size > overlap) {
+                for (i in overlap until finalizedTail.size) {
+                    previousRegularLines.add(finalizedTail[i])
+                }
+            } else if (prevSize > totalLines) {
+                previousRegularLines.subList(totalLines, prevSize).clear()
+            }
+        }
+        previousLines = previousRegularLines
+        previousChildSegments = segments
+        previousSegmentHasMarker = nextMarkers
+        previousShowHardwareCursor = showHardwareCursor
+        previousSourceLines = emptyList()
+        previousFinalizedWidth = width
+    }
+
     private fun renderRegularDiff(
         newLines: List<String>,
         width: Int,
         height: Int,
         cursorPos: CursorPos?,
         force: Boolean,
+        startCheckIdx: Int = 0,
     ) {
         val firstRender = previousLines.isEmpty()
         val sizeChanged = width != previousWidth || height != previousHeight
@@ -521,11 +689,11 @@ public class TUI(
             return
         }
 
-        // Compute changed range [firstChanged..lastChanged]
+        // Compute changed range [firstChanged..lastChanged] starting at startCheckIdx (skipping unchanged prefix!)
         val maxLen = maxOf(previousLines.size, newLines.size)
         var firstChanged = -1
         var lastChanged = -1
-        for (i in 0 until maxLen) {
+        for (i in startCheckIdx until maxLen) {
             if (previousLines.getOrNull(i) != newLines.getOrNull(i)) {
                 if (firstChanged < 0) firstChanged = i
                 lastChanged = i
@@ -544,7 +712,7 @@ public class TUI(
         // If changed row scrolled above current viewport, trigger clean full redraw
         val viewportTop = (previousLines.size - height).coerceAtLeast(0)
         if (firstChanged < viewportTop) {
-            renderRegularDiff(newLines, width, height, cursorPos, force = true)
+            renderRegularDiff(newLines, width, height, cursorPos, force = true, startCheckIdx = 0)
             return
         }
 
@@ -642,5 +810,18 @@ public class TUI(
 
     private companion object {
         const val DEBUG_KEY_ID = "ctrl+shift+d"
+    }
+}
+
+private class PrefixPlusTailList(
+    private val prefix: List<String>,
+    private val prefixLen: Int,
+    private val tail: List<String>,
+) : AbstractList<String>() {
+    override val size: Int = prefixLen + tail.size
+
+    override fun get(index: Int): String {
+        if (index < 0 || index >= size) throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
+        return if (index < prefixLen) prefix[index] else tail[index - prefixLen]
     }
 }

@@ -13,6 +13,7 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.util.contentText
 import dev.pi.coding.mcp.McpConnectionStatus
 import dev.pi.coding.messages.BashExecutionMessage
@@ -24,6 +25,7 @@ import dev.pi.coding.platform.copyToClipboard
 import dev.pi.coding.platform.openExternalEditor
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
+import dev.pi.coding.runtime.NavigateTreeOptions
 import dev.pi.coding.runtime.PromptOptions
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.SessionMessageEntry
@@ -567,7 +569,8 @@ public class InteractiveMode(
                     Slash commands:
                       /model [spec]        Switch model (or open interactive model picker)
                       /thinking [level]    Set thinking level (off|minimal|low|medium|high|xhigh|max)
-                      /tree                Browse & switch branches in the session tree
+                      /tree [--summarize]  Browse & switch branches (optional branch summary)
+                      /label [id] <text>   Bookmark current leaf or entry ID (use `clear` to remove)
                       /fork [entryId]      Fork session from an earlier user message
                       /resume [query]      Resume a recent session (interactive picker or search)
                       /settings            Interactive settings overlay (theme, compaction, retry, queues)
@@ -662,7 +665,34 @@ public class InteractiveMode(
                 if (session.isStreaming) {
                     addNotice("Cannot switch branches while streaming; press Esc to abort first.", InteractiveTheme::warning)
                 } else {
-                    openTreeSelector()
+                    val summarize = arg.equals("--summarize", ignoreCase = true) ||
+                        arg.equals("summarize", ignoreCase = true) ||
+                        arg.equals("-s", ignoreCase = true)
+                    openTreeSelector(summarizeOnSwitch = summarize)
+                }
+            }
+            "label" -> {
+                if (arg.isBlank()) {
+                    addNotice("Usage: /label <text> | /label <entryId> <text> | /label clear", InteractiveTheme::warning)
+                } else {
+                    val labelParts = arg.split(WHITESPACE_REGEX, limit = 2)
+                    val firstExists = session.sessionManager.getEntry(labelParts[0]) != null
+                    val targetId = if (firstExists) labelParts[0] else session.sessionManager.getLeafId()
+                    val rawLabel = if (firstExists) labelParts.getOrNull(1)?.trim().orEmpty() else arg.trim()
+                    if (targetId == null) {
+                        addNotice("No session entry available to label yet.", InteractiveTheme::warning)
+                    } else {
+                        val nextLabel = if (rawLabel.isEmpty() || rawLabel.equals("clear", ignoreCase = true)) null else rawLabel
+                        runCatching { session.setEntryLabel(targetId, nextLabel) }
+                            .onSuccess {
+                                if (nextLabel == null) {
+                                    addNotice("Cleared label on entry $targetId.")
+                                } else {
+                                    addNotice("Labeled entry $targetId as \"$nextLabel\".")
+                                }
+                            }
+                            .onFailure { e -> addNotice("Label failed: ${e.message}", InteractiveTheme::error) }
+                    }
                 }
             }
             "fork" -> {
@@ -755,6 +785,24 @@ public class InteractiveMode(
                 }
             }
             else -> {
+                val extCmd = session.extensionRegistry.getCommand(cmd)
+                if (extCmd != null) {
+                    scope.launch {
+                        val outcome = runCatching { session.executeExtensionCommand(cmd, arg) }
+                        tui.withRenderLock {
+                            outcome
+                                .onSuccess { msg ->
+                                    if (!msg.isNullOrBlank()) addNotice(msg)
+                                }
+                                .onFailure { e ->
+                                    addNotice("Extension command /$cmd failed: ${e.message}", InteractiveTheme::error)
+                                }
+                            tui.renderNow()
+                        }
+                    }
+                    tui.renderNow()
+                    return true
+                }
                 // Allow `/template`, `/skill:<name>`, and `/mcp:<server>:<prompt>` to fall through to AgentSession expansion
                 if (session.resources.promptTemplates.any { it.name == cmd }) {
                     return false
@@ -1046,7 +1094,7 @@ public class InteractiveMode(
         showModalComponent("Settings", settingsList)
     }
 
-    private fun openTreeSelector() {
+    private fun openTreeSelector(summarizeOnSwitch: Boolean = false) {
         val tree = session.sessionManager.getTree()
         if (tree.isEmpty()) {
             addNotice("Session tree is empty.")
@@ -1093,20 +1141,59 @@ public class InteractiveMode(
             keybindings = keybindings,
             onSelect = { item ->
                 closeOverlay()
-                runCatching { session.branchToEntry(item.value) }
-                    .onSuccess {
-                        rebuildTranscriptFromSession()
-                        addNotice("Switched session branch to entry ${item.value}.")
+                if (summarizeOnSwitch) {
+                    editor.setEmbeddedStatus(InteractiveTheme.accent("Summarizing abandoned branch..."))
+                    tui.renderNow()
+                    scope.launch {
+                        val outcome = runCatching {
+                            session.navigateTree(item.value, NavigateTreeOptions(summarize = true))
+                        }
+                        tui.withRenderLock {
+                            editor.setEmbeddedStatus(null)
+                            outcome
+                                .onSuccess { res ->
+                                    if (res.cancelled) {
+                                        addNotice("Tree navigation cancelled by extension.", InteractiveTheme::warning)
+                                    } else {
+                                        rebuildTranscriptFromSession()
+                                        val suffix = if (res.summaryText != null) " (branch summarized)" else ""
+                                        addNotice("Switched session branch to entry ${item.value}$suffix.")
+                                    }
+                                }
+                                .onFailure { e -> addNotice("Branch switch failed: ${e.message}", InteractiveTheme::error) }
+                            tui.renderNow()
+                        }
                     }
-                    .onFailure { e -> addNotice("Branch switch failed: ${e.message}", InteractiveTheme::error) }
-                tui.renderNow()
+                } else {
+                    scope.launch {
+                        val outcome = runCatching { session.navigateTree(item.value) }
+                        tui.withRenderLock {
+                            outcome
+                                .onSuccess { res ->
+                                    if (res.cancelled) {
+                                        addNotice("Tree navigation cancelled by extension.", InteractiveTheme::warning)
+                                    } else {
+                                        rebuildTranscriptFromSession()
+                                        addNotice("Switched session branch to entry ${item.value}.")
+                                    }
+                                }
+                                .onFailure { e -> addNotice("Branch switch failed: ${e.message}", InteractiveTheme::error) }
+                            tui.renderNow()
+                        }
+                    }
+                }
             },
             onCancel = {
                 closeOverlay()
                 tui.renderNow()
             },
         )
-        showModal("Session Tree (Enter to switch branch)", list)
+        val title = if (summarizeOnSwitch) {
+            "Session Tree (Enter to switch & summarize abandoned branch)"
+        } else {
+            "Session Tree (Enter to switch branch)"
+        }
+        showModal(title, list)
     }
 
     private fun openForkSelector() {
@@ -1332,12 +1419,25 @@ public class InteractiveMode(
                     }
                     is AgentEvent.MessageUpdate -> {
                         val asst = ev.message.asAssistantOrNull() ?: return@withRenderLock
-                        val comp = activeAssistant ?: AssistantMessageComponent(asst, showThinking = showThinking).also {
-                            activeAssistant = it
-                            assistantComponents += it
-                            chatContainer.addChild(it)
+                        val existing = activeAssistant
+                        if (existing == null) {
+                            val created = AssistantMessageComponent(asst, showThinking = showThinking)
+                            activeAssistant = created
+                            assistantComponents += created
+                            chatContainer.addChild(created)
+                        } else {
+                            when (val ae = ev.assistantMessageEvent) {
+                                is AssistantMessageEvent.TextDelta -> existing.appendTextDelta(ae.delta)
+                                is AssistantMessageEvent.ThinkingDelta -> existing.appendThinkingDelta(ae.delta)
+                                is AssistantMessageEvent.ThinkingStart -> existing.startNextThinkingBlock()
+                                is AssistantMessageEvent.TextStart,
+                                is AssistantMessageEvent.ToolCallStart,
+                                is AssistantMessageEvent.ToolCallDelta,
+                                is AssistantMessageEvent.ToolCallEnd,
+                                -> Unit
+                                else -> existing.update(asst)
+                            }
                         }
-                        comp.update(asst)
                         tui.requestRender()
                     }
                     is AgentEvent.MessageEnd -> {
@@ -1390,6 +1490,9 @@ public class InteractiveMode(
                     }
                     renderEventLocked()
                 }
+                is AgentSessionEvent.TreeNavigated -> {
+                    renderEventLocked()
+                }
                 AgentSessionEvent.AgentSettled -> {
                     editor.setEmbeddedStatus(null)
                     renderEventLocked()
@@ -1421,7 +1524,12 @@ public class InteractiveMode(
                     .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it) }
             },
-            SlashCommand("tree", "Browse and switch branches in the session tree"),
+            SlashCommand("tree", "Browse and switch branches in the session tree") { prefix ->
+                listOf("--summarize")
+                    .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
+                    .map { AutocompleteItem(it, it, "Summarize abandoned branch on switch") }
+            },
+            SlashCommand("label", "Bookmark current leaf or entry ID with a label"),
             SlashCommand("fork", "Fork session from an earlier user message"),
             SlashCommand("resume", "Resume a recent session"),
             SlashCommand("settings", "Configure theme, compaction, retry, and queue modes"),
@@ -1452,7 +1560,10 @@ public class InteractiveMode(
                 val mcpPrompts = session.mcpManager?.getAvailablePrompts().orEmpty().map { (srv, p) ->
                     SlashCommand("mcp:$srv:${p.name}", p.description ?: "MCP prompt ($srv)")
                 }
-                commands + templates + skills + mcpPrompts
+                val extCommands = session.extensionCommands.map { c ->
+                    SlashCommand(c.name, c.description.ifBlank { "Extension command" })
+                }
+                commands + extCommands + templates + skills + mcpPrompts
             },
             fileCandidatesProvider = { _ ->
                 runCatching {

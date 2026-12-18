@@ -38,10 +38,49 @@ public class InMemoryFileSystem(
     }
 
     override fun forEachLine(path: String, action: (String) -> Boolean) {
+        forEachLineBounded(path) { line, _ -> action(line) }
+    }
+
+    override fun forEachLineBounded(
+        path: String,
+        skipLines: Int,
+        maxLineBytes: Int,
+        action: (line: String, exceededLimit: Boolean) -> Boolean,
+    ): Int {
         val p = cleanPath(path)
         val node = files[p] ?: throw IllegalStateException("File not found: $path")
-        val text = node.bytes.decodeToString(0, node.length)
-        streamStringLines(text, action)
+        val bytes = node.bytes
+        val totalLen = node.length
+        val skip = skipLines.coerceAtLeast(0)
+        val limit = maxLineBytes.coerceAtLeast(1)
+        var lineIdx = 0
+        var pos = 0
+        while (pos < totalLen) {
+            var i = pos
+            while (i < totalLen) {
+                val b = bytes[i]
+                if (b == 10.toByte() || b == 13.toByte()) break
+                i++
+            }
+            val lineEnd = i
+            val currentIdx = lineIdx++
+            if (currentIdx >= skip) {
+                val byteLen = lineEnd - pos
+                if (byteLen > limit) {
+                    if (!action("", true)) return lineIdx
+                } else {
+                    val line = if (byteLen == 0) "" else bytes.decodeToString(pos, lineEnd)
+                    if (!action(line, false)) return lineIdx
+                }
+            }
+            if (i >= totalLen) break
+            if (bytes[i] == 13.toByte() && i + 1 < totalLen && bytes[i + 1] == 10.toByte()) {
+                pos = i + 2
+            } else {
+                pos = i + 1
+            }
+        }
+        return lineIdx
     }
 
     override fun readBytes(path: String): ByteArray {

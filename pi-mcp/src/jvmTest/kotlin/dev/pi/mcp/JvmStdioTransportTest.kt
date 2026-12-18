@@ -10,6 +10,7 @@ import dev.pi.mcp.protocol.encodeJsonRpcMessageToString
 import dev.pi.mcp.protocol.parseJsonRpcMessage
 import dev.pi.mcp.transport.StdioTransportOptions
 import dev.pi.mcp.transport.createStdioTransport
+import dev.pi.mcp.transport.resolveJvmStdioCommand
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -20,8 +21,10 @@ import kotlinx.serialization.json.put
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /**
  * Tiny child-process stdio MCP server invoked by [JvmStdioTransportTest] to verify real OS pipe framing.
@@ -105,6 +108,43 @@ class JvmStdioTransportTest {
             assertEquals("stdio-echo:hello-pipe", (res.content.first() as McpContentBlock.Text).text)
         } finally {
             client.close()
+        }
+    }
+
+    @Test
+    fun resolvesAndLaunchesWindowsCmdWrapperOnPath() = runBlocking {
+        val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        if (!isWin) return@runBlocking
+
+        val tmpDir = Files.createTempDirectory("pi-mcp-cmd-test-").toFile()
+        try {
+            val javaBin = File(System.getProperty("java.home"), "bin" + File.separator + "java.exe").absolutePath
+            val classpath = System.getProperty("java.class.path")
+            val cmdFile = File(tmpDir, "mock-mcp-srv.cmd")
+            cmdFile.writeText("@echo off\r\n\"$javaBin\" -cp \"$classpath\" ${MockStdioMcpServer::class.java.name}\r\n")
+
+            val pathEnv = tmpDir.absolutePath + File.pathSeparator + System.getenv("PATH").orEmpty()
+            val resolved = resolveJvmStdioCommand("mock-mcp-srv", null, mapOf("PATH" to pathEnv))
+            assertTrue(resolved.equals(cmdFile.absolutePath, ignoreCase = true), "Expected .cmd resolution on PATH, got: $resolved")
+
+            val transport = createStdioTransport(
+                StdioTransportOptions(
+                    command = "mock-mcp-srv",
+                    args = emptyList(),
+                    env = mapOf("PATH" to pathEnv),
+                ),
+            )
+            val client = McpClient(McpClientOptions(requestTimeoutMs = 15_000L))
+            try {
+                client.connect(transport)
+                assertEquals("jvm-stdio-mock", client.serverInfo?.name)
+                val res = client.callTool("echo", buildJsonObject { put("msg", "via-cmd") })
+                assertEquals("stdio-echo:via-cmd", (res.content.first() as McpContentBlock.Text).text)
+            } finally {
+                client.close()
+            }
+        } finally {
+            tmpDir.deleteRecursively()
         }
     }
 }

@@ -21,6 +21,7 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.IdentityCache
 import dev.pi.ai.util.StreamingTextAccumulator
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
@@ -57,6 +58,8 @@ public class GoogleGenerativeAiApi(
     override val api: String = KnownApi.GOOGLE_GENERATIVE_AI,
 ) : ApiStreamProvider {
 
+    private val rewrittenToolSchemaCache: IdentityCache<JsonObject, JsonObject> = IdentityCache(256)
+
     override fun stream(
         model: Model,
         context: TranscriptContext,
@@ -87,6 +90,8 @@ public class GoogleGenerativeAiApi(
         var activeBlockIndex = -1
         var activeAcc: StreamingTextAccumulator? = null
         var callCounter = 0
+        var latestUsage: Usage? = null
+        val seenToolCallIds = HashSet<String>()
 
         fun emitStartIfNeeded() {
             if (!started) {
@@ -100,13 +105,13 @@ public class GoogleGenerativeAiApi(
                 val prev = blocks[activeBlockIndex] as TextContent
                 val txt = activeAcc?.fullText() ?: prev.text
                 blocks[activeBlockIndex] = prev.copy(text = txt)
-                output = output.copy(content = blocks.toList())
+                output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
                 stream.push(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
             } else if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
                 val prev = blocks[activeBlockIndex] as ThinkingContent
                 val th = activeAcc?.fullText() ?: prev.thinking
                 blocks[activeBlockIndex] = prev.copy(thinking = th)
-                output = output.copy(content = blocks.toList())
+                output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
                 stream.push(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
             }
             activeBlockType = null
@@ -173,7 +178,7 @@ public class GoogleGenerativeAiApi(
                                     thinking = snap,
                                     thinkingSignature = nextSig,
                                 )
-                                output = output.copy(content = blocks.toList())
+                                output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
                             }
                             stream.push(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, text, output))
                         } else {
@@ -184,7 +189,7 @@ public class GoogleGenerativeAiApi(
                                     text = snap,
                                     textSignature = nextSig,
                                 )
-                                output = output.copy(content = blocks.toList())
+                                output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
                             }
                             stream.push(AssistantMessageEvent.TextDelta(activeBlockIndex, text, output))
                         }
@@ -195,17 +200,18 @@ public class GoogleGenerativeAiApi(
                         closeActiveBlock()
                         val name = fnCall["name"]?.jsonPrimitive?.contentOrNull ?: ""
                         val providedId = fnCall["id"]?.jsonPrimitive?.contentOrNull
-                        val duplicate = providedId != null && blocks.any { it is ToolCall && it.id == providedId }
+                        val duplicate = providedId != null && providedId in seenToolCallIds
                         val id = if (providedId.isNullOrEmpty() || duplicate) {
                             "${name}_${currentTimeMillis()}_${++callCounter}"
                         } else {
                             providedId
                         }
+                        seenToolCallIds.add(id)
                         val args = (fnCall["args"] as? JsonObject) ?: JsonObject(emptyMap())
                         val tc = ToolCall(id = id, name = name, arguments = args, thoughtSignature = thoughtSig)
                         blocks.add(tc)
                         val idx = blocks.lastIndex
-                        output = output.copy(content = blocks.toList())
+                        output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
                         stream.push(AssistantMessageEvent.ToolCallStart(idx, output))
                         stream.push(AssistantMessageEvent.ToolCallDelta(idx, PiAiJson.encodeToString(args), output))
                         stream.push(AssistantMessageEvent.ToolCallEnd(idx, tc, output))
@@ -218,7 +224,7 @@ public class GoogleGenerativeAiApi(
                 if (mapped == StopReason.STOP && blocks.any { it is ToolCall }) {
                     mapped = StopReason.TOOL_USE
                 }
-                output = output.copy(rawStopReason = fr, stopReason = mapped)
+                output = output.copy(rawStopReason = fr, stopReason = mapped, usage = latestUsage ?: output.usage)
             }
 
             (chunk["usageMetadata"] as? JsonObject)?.let { um ->
@@ -236,7 +242,9 @@ public class GoogleGenerativeAiApi(
                     reasoning = thoughtTokens.takeIf { it > 0L },
                     totalTokens = totalTokens,
                 )
-                output = output.copy(usage = raw.copy(cost = calculateCost(model, raw)))
+                // Defer attaching usage until output is rebuilt (materialized snapshot / block end / Done)
+                // so per-chunk usageMetadata does not defeat O(1) partial reference throttling.
+                latestUsage = raw.copy(cost = calculateCost(model, raw))
             }
         }
 
@@ -248,7 +256,11 @@ public class GoogleGenerativeAiApi(
             blocks.any { it is ToolCall } -> StopReason.TOOL_USE
             else -> StopReason.STOP
         }
-        val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
+        val finalMsg = output.copy(
+            content = blocks.toList(),
+            usage = latestUsage ?: output.usage,
+            stopReason = finalReason,
+        )
         stream.push(AssistantMessageEvent.Done(finalReason, finalMsg))
         stream.end(finalMsg)
     }
@@ -310,7 +322,11 @@ public class GoogleGenerativeAiApi(
                                 add(buildJsonObject {
                                     put("name", tool.name)
                                     put("description", tool.description)
-                                    put("parametersJsonSchema", rewriteConstAsEnumForGemini(tool.parameters))
+                                    val rewrittenParams = rewrittenToolSchemaCache.get(tool.parameters)
+                                        ?: (rewriteConstAsEnumForGemini(tool.parameters) as JsonObject).also {
+                                            rewrittenToolSchemaCache.put(tool.parameters, it)
+                                        }
+                                    put("parametersJsonSchema", rewrittenParams)
                                 })
                             }
                         })

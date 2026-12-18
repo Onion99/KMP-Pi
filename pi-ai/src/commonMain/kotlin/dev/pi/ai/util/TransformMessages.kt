@@ -212,22 +212,58 @@ public fun normalizeSafeToolCallId(id: String, maxLen: Int = 64): String {
 /**
  * Rewrites JSON Schema `const` keywords (strings/numbers/booleans) into single-value `enum` arrays
  * for Gemini's `parametersJsonSchema`, which ignores `const` but honors `enum`.
+ * Copy-on-write: returns the original [element] instance unchanged when no nested `const` is rewritten.
  */
 public fun rewriteConstAsEnumForGemini(element: JsonElement, isPropertyMap: Boolean = false): JsonElement = when (element) {
-    is JsonArray -> JsonArray(element.map { rewriteConstAsEnumForGemini(it, isPropertyMap = false) })
+    is JsonArray -> {
+        var out: ArrayList<JsonElement>? = null
+        for (i in element.indices) {
+            val child = element[i]
+            val rewritten = rewriteConstAsEnumForGemini(child, isPropertyMap = false)
+            if (out != null) {
+                out.add(rewritten)
+            } else if (rewritten !== child) {
+                out = ArrayList<JsonElement>(element.size)
+                for (j in 0 until i) out.add(element[j])
+                out.add(rewritten)
+            }
+        }
+        if (out != null) JsonArray(out) else element
+    }
     is JsonObject -> {
-        val out = LinkedHashMap<String, JsonElement>(element.size)
+        var out: LinkedHashMap<String, JsonElement>? = null
+        var idx = 0
         for ((k, v) in element) {
             if (!isPropertyMap && k == "const" && v is JsonPrimitive) {
+                if (out == null) {
+                    out = LinkedHashMap(element.size)
+                    var copyIdx = 0
+                    for ((pk, pv) in element) {
+                        if (copyIdx++ >= idx) break
+                        out[pk] = pv
+                    }
+                }
                 if ("enum" !in element) {
                     out["enum"] = JsonArray(listOf(v))
                 }
             } else {
                 val childIsPropMap = !isPropertyMap && (k == "properties" || k == "patternProperties" || k == "\$defs" || k == "definitions")
-                out[k] = rewriteConstAsEnumForGemini(v, isPropertyMap = childIsPropMap)
+                val rewritten = rewriteConstAsEnumForGemini(v, isPropertyMap = childIsPropMap)
+                if (out != null) {
+                    out[k] = rewritten
+                } else if (rewritten !== v) {
+                    out = LinkedHashMap(element.size)
+                    var copyIdx = 0
+                    for ((pk, pv) in element) {
+                        if (copyIdx++ >= idx) break
+                        out[pk] = pv
+                    }
+                    out[k] = rewritten
+                }
             }
+            idx++
         }
-        JsonObject(out)
+        if (out != null) JsonObject(out) else element
     }
     else -> element
 }

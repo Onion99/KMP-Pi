@@ -35,6 +35,7 @@ import dev.pi.ai.util.withoutInitialSystemMessage
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -422,24 +423,17 @@ public class AnthropicMessagesApi(
     }
 
     private fun convertMessages(messages: List<Message>, cacheControl: JsonObject?): List<JsonObject> {
-        val out = mutableListOf<JsonObject>()
+        val grouped = ArrayList<Pair<String, ArrayList<JsonElement>>>(messages.size)
         fun appendOrMerge(role: String, content: JsonArray) {
             if (content.isEmpty()) return
-            val last = out.lastOrNull()
-            if (last != null && last["role"]?.jsonPrimitive?.contentOrNull == role) {
-                val prevContent = last["content"] as? JsonArray
-                if (prevContent != null) {
-                    out[out.lastIndex] = buildJsonObject {
-                        put("role", role)
-                        put("content", JsonArray(prevContent + content))
-                    }
-                    return
-                }
+            val last = grouped.lastOrNull()
+            if (last != null && last.first == role) {
+                last.second.addAll(content)
+                return
             }
-            out += buildJsonObject {
-                put("role", role)
-                put("content", content)
-            }
+            val list = ArrayList<JsonElement>(content.size)
+            list.addAll(content)
+            grouped.add(role to list)
         }
 
         var i = 0
@@ -510,22 +504,26 @@ public class AnthropicMessagesApi(
             }
         }
         // Apply cache breakpoint on the last user message if enabled
-        if (cacheControl != null && out.isNotEmpty()) {
-            val lastIdx = out.indexOfLast { it["role"]?.jsonPrimitive?.contentOrNull == "user" }
+        if (cacheControl != null && grouped.isNotEmpty()) {
+            val lastIdx = grouped.indexOfLast { it.first == "user" }
             if (lastIdx >= 0) {
-                val userMsg = out[lastIdx]
-                val contentArr = userMsg["content"] as? JsonArray
-                if (contentArr != null && contentArr.isNotEmpty()) {
-                    val updated = contentArr.mapIndexed { idx, elem ->
-                        if (idx == contentArr.lastIndex && elem is JsonObject) {
-                            JsonObject(elem + ("cache_control" to cacheControl))
-                        } else {
-                            elem
-                        }
+                val blocks = grouped[lastIdx].second
+                if (blocks.isNotEmpty()) {
+                    val lastBlock = blocks[blocks.lastIndex]
+                    if (lastBlock is JsonObject) {
+                        blocks[blocks.lastIndex] = JsonObject(lastBlock + ("cache_control" to cacheControl))
                     }
-                    out[lastIdx] = JsonObject(userMsg + ("content" to JsonArray(updated)))
                 }
             }
+        }
+        val out = ArrayList<JsonObject>(grouped.size)
+        for ((role, blocks) in grouped) {
+            out.add(
+                buildJsonObject {
+                    put("role", role)
+                    put("content", JsonArray(blocks))
+                },
+            )
         }
         return out
     }

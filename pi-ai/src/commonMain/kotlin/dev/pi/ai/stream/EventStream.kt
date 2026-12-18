@@ -154,12 +154,14 @@ public class AssistantMessageEventStream : EventStream<AssistantMessageEvent, As
                 lastPartial = event.partial
             }
             is AssistantMessageEvent.TextDelta -> {
-                if (event.partial !== lastPartial) {
+                val prevTextRef = (lastPartial?.content?.getOrNull(event.contentIndex) as? TextContent)?.text
+                val nextTextRef = (event.partial.content.getOrNull(event.contentIndex) as? TextContent)?.text
+                if (nextTextRef !== prevTextRef) {
                     pendingTextDeltas.remove(event.contentIndex)
-                    lastPartial = event.partial
                 } else if (event.delta.isNotEmpty()) {
                     pendingTextDeltas.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
                 }
+                lastPartial = event.partial
             }
             is AssistantMessageEvent.TextEnd -> {
                 pendingTextDeltas.remove(event.contentIndex)
@@ -170,12 +172,14 @@ public class AssistantMessageEventStream : EventStream<AssistantMessageEvent, As
                 lastPartial = event.partial
             }
             is AssistantMessageEvent.ThinkingDelta -> {
-                if (event.partial !== lastPartial) {
+                val prevThinkRef = (lastPartial?.content?.getOrNull(event.contentIndex) as? ThinkingContent)?.thinking
+                val nextThinkRef = (event.partial.content.getOrNull(event.contentIndex) as? ThinkingContent)?.thinking
+                if (nextThinkRef !== prevThinkRef) {
                     pendingThinkingDeltas.remove(event.contentIndex)
-                    lastPartial = event.partial
                 } else if (event.delta.isNotEmpty()) {
                     pendingThinkingDeltas.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
                 }
+                lastPartial = event.partial
             }
             is AssistantMessageEvent.ThinkingEnd -> {
                 pendingThinkingDeltas.remove(event.contentIndex)

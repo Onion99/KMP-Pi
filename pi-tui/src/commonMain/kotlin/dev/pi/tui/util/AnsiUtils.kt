@@ -12,9 +12,11 @@ public data class RgbColor(val r: Int, val g: Int, val b: Int)
  */
 public object AnsiColors {
     public const val RESET: String = "\u001B[0m"
+    private val FG_256_CACHE: Array<String> = Array(256) { "\u001B[38;5;${it}m" }
+    private val BG_256_CACHE: Array<String> = Array(256) { "\u001B[48;5;${it}m" }
 
-    public fun fg256(index: Int): String = "\u001B[38;5;${index.coerceIn(0, 255)}m"
-    public fun bg256(index: Int): String = "\u001B[48;5;${index.coerceIn(0, 255)}m"
+    public fun fg256(index: Int): String = FG_256_CACHE[index.coerceIn(0, 255)]
+    public fun bg256(index: Int): String = BG_256_CACHE[index.coerceIn(0, 255)]
     public fun fgRgb(r: Int, g: Int, b: Int): String =
         "\u001B[38;2;${r.coerceIn(0, 255)};${g.coerceIn(0, 255)};${b.coerceIn(0, 255)}m"
     public fun bgRgb(r: Int, g: Int, b: Int): String =
@@ -85,29 +87,48 @@ public object AnsiColors {
         "\u001B]8;;$url\u0007$text\u001B]8;;\u0007"
 }
 
+private const val MAX_CSI_SEQUENCE_LEN: Int = 256
+private const val MAX_OSC_APC_SEQUENCE_LEN: Int = 8192
+
 /**
  * Returns the length of an ANSI CSI, OSC, or APC escape sequence starting at [pos], or `0` if none.
+ * Strictly validates ECMA-48 CSI parameter/intermediate bytes, rejects nested unexpected ESC inside
+ * OSC/APC, and bounds scan lengths so malformed/unterminated escape bursts never degrade to O(N^2).
  */
 public fun ansiCodeLength(str: String, pos: Int): Int {
-    if (pos >= str.length || str[pos] != '\u001B') return 0
-    if (pos + 1 >= str.length) return 0
-    return when (val next = str[pos + 1]) {
+    val len = str.length
+    if (pos >= len || str[pos] != '\u001B') return 0
+    if (pos + 1 >= len) return 0
+    return when (str[pos + 1]) {
         '[' -> {
-            // CSI: ESC [ params final(0x40..0x7E)
+            // CSI: ESC [ params(0x30..0x3F)* intermediates(0x20..0x2F)* final(0x40..0x7E)
+            val limit = minOf(len, pos + MAX_CSI_SEQUENCE_LEN)
             var i = pos + 2
-            while (i < str.length) {
+            var inIntermediates = false
+            while (i < limit) {
                 val c = str[i].code
                 if (c in 0x40..0x7E) return (i - pos) + 1
-                i++
+                if (!inIntermediates && c in 0x30..0x3F) {
+                    i++
+                } else if (c in 0x20..0x2F) {
+                    inIntermediates = true
+                    i++
+                } else {
+                    return 0
+                }
             }
             0
         }
         ']', '_' -> {
             // OSC (ESC ]) or APC (ESC _): terminated by BEL (\x07) or ST (ESC \)
+            val limit = minOf(len, pos + MAX_OSC_APC_SEQUENCE_LEN)
             var i = pos + 2
-            while (i < str.length) {
-                if (str[i] == '\u0007') return (i - pos) + 1
-                if (str[i] == '\u001B' && i + 1 < str.length && str[i + 1] == '\\') return (i - pos) + 2
+            while (i < limit) {
+                val ch = str[i]
+                if (ch == '\u0007') return (i - pos) + 1
+                if (ch == '\u001B') {
+                    return if (i + 1 < len && str[i + 1] == '\\') (i - pos) + 2 else 0
+                }
                 i++
             }
             0
@@ -960,6 +981,36 @@ public fun compositeTuiLine(
 
 public fun renderFakeCursor(text: String): String = "$FAKE_CURSOR_START$text$FAKE_CURSOR_END"
 
+internal fun resolveFakeCursorsInLine(line: String, showHardwareCursor: Boolean): String {
+    val startPos = line.indexOf(FAKE_CURSOR_START)
+    if (startPos < 0) return line
+    val sb = StringBuilder(line.length)
+    if (startPos > 0) sb.append(line, 0, startPos)
+    var i = startPos
+    while (i < line.length) {
+        if (line.startsWith(FAKE_CURSOR_START, i)) {
+            val endIdx = line.indexOf(FAKE_CURSOR_END, i + FAKE_CURSOR_START.length)
+            if (endIdx < 0) {
+                sb.append(line, i + FAKE_CURSOR_START.length, line.length)
+                break
+            }
+            val innerStart = i + FAKE_CURSOR_START.length
+            val immediatelyAfterCursorMarker =
+                i >= CURSOR_MARKER.length && line.startsWith(CURSOR_MARKER, i - CURSOR_MARKER.length)
+            if (showHardwareCursor && immediatelyAfterCursorMarker) {
+                sb.append(line, innerStart, endIdx)
+            } else {
+                sb.append("\u001B[7m").append(line, innerStart, endIdx).append("\u001B[27m")
+            }
+            i = endIdx + FAKE_CURSOR_END.length
+        } else {
+            sb.append(line[i])
+            i++
+        }
+    }
+    return sb.toString()
+}
+
 /**
  * Resolves [FAKE_CURSOR_START]..[FAKE_CURSOR_END] markers to reverse video (or strips the focused
  * fake cursor immediately following [CURSOR_MARKER] when [showHardwareCursor] is enabled).
@@ -968,8 +1019,8 @@ public fun resolveFakeCursors(lines: List<String>, showHardwareCursor: Boolean):
     var result: ArrayList<String>? = null
     for (idx in lines.indices) {
         val line = lines[idx]
-        val startPos = line.indexOf(FAKE_CURSOR_START)
-        if (startPos < 0) {
+        val resolved = resolveFakeCursorsInLine(line, showHardwareCursor)
+        if (resolved === line) {
             result?.add(line)
             continue
         }
@@ -977,31 +1028,7 @@ public fun resolveFakeCursors(lines: List<String>, showHardwareCursor: Boolean):
             result = ArrayList<String>(lines.size)
             if (idx > 0) result.addAll(lines.subList(0, idx))
         }
-        val sb = StringBuilder(line.length)
-        if (startPos > 0) sb.append(line, 0, startPos)
-        var i = startPos
-        while (i < line.length) {
-            if (line.startsWith(FAKE_CURSOR_START, i)) {
-                val endIdx = line.indexOf(FAKE_CURSOR_END, i + FAKE_CURSOR_START.length)
-                if (endIdx < 0) {
-                    sb.append(line, i + FAKE_CURSOR_START.length, line.length)
-                    break
-                }
-                val innerStart = i + FAKE_CURSOR_START.length
-                val immediatelyAfterCursorMarker =
-                    i >= CURSOR_MARKER.length && line.startsWith(CURSOR_MARKER, i - CURSOR_MARKER.length)
-                if (showHardwareCursor && immediatelyAfterCursorMarker) {
-                    sb.append(line, innerStart, endIdx)
-                } else {
-                    sb.append("\u001B[7m").append(line, innerStart, endIdx).append("\u001B[27m")
-                }
-                i = endIdx + FAKE_CURSOR_END.length
-            } else {
-                sb.append(line[i])
-                i++
-            }
-        }
-        result.add(sb.toString())
+        result.add(resolved)
     }
     return result ?: lines
 }

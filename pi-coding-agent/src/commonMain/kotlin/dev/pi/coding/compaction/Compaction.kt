@@ -19,13 +19,19 @@ import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.util.contentText
+import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.getCurrentSystemMessage
 import dev.pi.ai.util.normalizeContext
+import dev.pi.coding.messages.BranchSummaryMessage
+import dev.pi.coding.messages.CompactionSummaryMessage
+import dev.pi.coding.messages.CustomAppMessage
 import dev.pi.coding.messages.convertCodingMessagesToLlm
 import dev.pi.coding.session.BranchSummaryEntry
 import dev.pi.coding.session.CompactionEntry
+import dev.pi.coding.session.ContextEditEntry
 import dev.pi.coding.session.CustomMessageEntry
 import dev.pi.coding.session.SessionEntry
+import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.SessionMessageEntry
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -401,4 +407,275 @@ public suspend fun compactBranch(
         details = PiAiJson.encodeToJsonElement(CompactionDetails.serializer(), fileOps),
     )
     return result to boundarySys
+}
+
+// =============================================================================
+// Branch Summarization for Tree Navigation (mirrors TS branch-summarization.ts)
+// =============================================================================
+
+@Serializable
+public data class BranchSummaryDetails(
+    val readFiles: List<String> = emptyList(),
+    val modifiedFiles: List<String> = emptyList(),
+)
+
+@Serializable
+public data class BranchSummaryResult(
+    val summary: String,
+    val usage: Usage? = null,
+    val readFiles: List<String> = emptyList(),
+    val modifiedFiles: List<String> = emptyList(),
+    val details: JsonElement? = null,
+)
+
+public data class CollectBranchEntriesResult(
+    val entries: List<SessionEntry>,
+    val commonAncestorId: String?,
+)
+
+public data class BranchPreparation(
+    val messages: List<AgentMessage>,
+    val fileOps: CompactionDetails,
+    val totalTokens: Long,
+)
+
+private const val BRANCH_SUMMARY_PROMPT: String =
+    "You are leaving a conversation branch and returning to an earlier point in the session tree. " +
+        "Summarize the abandoned branch concisely using these sections:\n" +
+        "## Goal\n## Findings & Decisions\n## Progress & Changes\n## Open Questions / Next Steps\n" +
+        "Preserve exact file paths, symbol names, errors, and conclusions so work on the new branch does not repeat dead ends."
+
+/**
+ * Collects session entries on the branch being left ([oldLeafId] back to the lowest common ancestor
+ * with [newLeafId]) in chronological order. Passing `newLeafId = null` targets the tree root.
+ */
+public fun collectEntriesForBranchSummary(
+    sessionManager: SessionManager,
+    oldLeafId: String?,
+    newLeafId: String?,
+): CollectBranchEntriesResult {
+    if (oldLeafId == null) {
+        return CollectBranchEntriesResult(entries = emptyList(), commonAncestorId = null)
+    }
+    val oldBranch = sessionManager.getBranch(oldLeafId)
+    val oldPathIds = HashSet<String>(oldBranch.size * 2)
+    for (e in oldBranch) oldPathIds.add(e.id)
+
+    val newBranch = if (newLeafId == null) emptyList() else sessionManager.getBranch(newLeafId)
+    var commonAncestorId: String? = null
+    for (i in newBranch.lastIndex downTo 0) {
+        val id = newBranch[i].id
+        if (id in oldPathIds) {
+            commonAncestorId = id
+            break
+        }
+    }
+
+    val collected = ArrayList<SessionEntry>()
+    var cursor: String? = oldLeafId
+    val visited = HashSet<String>()
+    while (cursor != null && cursor != commonAncestorId && visited.add(cursor)) {
+        val entry = sessionManager.getEntry(cursor) ?: break
+        collected.add(entry)
+        cursor = entry.parentId
+    }
+    collected.reverse()
+    return CollectBranchEntriesResult(entries = collected, commonAncestorId = commonAncestorId)
+}
+
+/**
+ * Prepares abandoned-branch [entries] for summarization within [tokenBudget] (0 = unlimited),
+ * keeping the newest messages while accumulating cumulative file operations across nested summaries.
+ */
+public fun prepareBranchEntries(
+    entries: List<SessionEntry>,
+    tokenBudget: Long = 0L,
+): BranchPreparation {
+    val read = LinkedHashSet<String>()
+    val modified = LinkedHashSet<String>()
+    val edits = HashMap<String, ContextEditEntry>()
+
+    for (entry in entries) {
+        when (entry) {
+            is BranchSummaryEntry -> if (entry.fromHook != true && entry.details != null) {
+                val parsed = runCatching {
+                    PiAiJson.decodeFromJsonElement(BranchSummaryDetails.serializer(), entry.details)
+                }.getOrNull()
+                if (parsed != null) {
+                    read.addAll(parsed.readFiles)
+                    modified.addAll(parsed.modifiedFiles)
+                }
+            }
+            is CompactionEntry -> if (entry.fromHook != true && entry.details != null) {
+                val parsed = runCatching {
+                    PiAiJson.decodeFromJsonElement(CompactionDetails.serializer(), entry.details)
+                }.getOrNull()
+                if (parsed != null) {
+                    read.addAll(parsed.readFiles)
+                    modified.addAll(parsed.modifiedFiles)
+                }
+            }
+            is ContextEditEntry -> edits[entry.targetId] = entry
+            else -> Unit
+        }
+    }
+
+    val reversedMessages = ArrayList<AgentMessage>(entries.size)
+    var totalTokens = 0L
+    for (i in entries.lastIndex downTo 0) {
+        val entry = entries[i]
+        val edit = edits[entry.id]
+        if (edit != null && edit.replacement == null) continue
+
+        val message: AgentMessage? = when (entry) {
+            is SessionMessageEntry -> {
+                if (entry.message.role == "toolResult" || entry.message.role == "system") {
+                    null
+                } else if (edit?.replacement != null) {
+                    when (val llm = entry.message.asLlmOrNull()) {
+                        is UserMessage -> AgentMessage.Llm(llm.copy(content = edit.replacement.content))
+                        is AssistantMessage -> AgentMessage.Llm(llm.copy(content = edit.replacement.content))
+                        else -> entry.message
+                    }
+                } else {
+                    entry.message
+                }
+            }
+            is CustomMessageEntry -> {
+                val content = edit?.replacement?.content ?: entry.content
+                CustomAppMessage(
+                    customType = entry.customType,
+                    content = content,
+                    display = entry.display,
+                    details = entry.details,
+                    timestamp = currentTimeMillis(),
+                ).toAgentMessage()
+            }
+            is BranchSummaryEntry -> BranchSummaryMessage(
+                summary = entry.summary,
+                fromId = entry.fromId,
+                timestamp = currentTimeMillis(),
+            ).toAgentMessage()
+            is CompactionEntry -> CompactionSummaryMessage(
+                summary = entry.summary,
+                tokensBefore = entry.tokensBefore,
+                timestamp = currentTimeMillis(),
+            ).toAgentMessage()
+            else -> null
+        }
+        if (message == null) continue
+
+        val ops = extractFileOps(listOf(message))
+        read.addAll(ops.readFiles)
+        modified.addAll(ops.modifiedFiles)
+
+        val tokens = estimateMessageTokens(message)
+        if (tokenBudget > 0L && totalTokens + tokens > tokenBudget) {
+            if ((entry is CompactionEntry || entry is BranchSummaryEntry) && totalTokens < (tokenBudget * 9L) / 10L) {
+                reversedMessages.add(message)
+                totalTokens += tokens
+            }
+            break
+        }
+        reversedMessages.add(message)
+        totalTokens += tokens
+    }
+    reversedMessages.reverse()
+
+    val readOnly = read.filterNot { it in modified }.sorted()
+    return BranchPreparation(
+        messages = reversedMessages,
+        fileOps = CompactionDetails(readFiles = readOnly, modifiedFiles = modified.sorted()),
+        totalTokens = totalTokens,
+    )
+}
+
+/**
+ * Generates a structured summary for an abandoned session branch using [model] and [streamFn].
+ */
+public suspend fun generateBranchSummary(
+    entries: List<SessionEntry>,
+    model: Model,
+    streamFn: StreamFn,
+    apiKey: String? = null,
+    headers: Map<String, String?>? = null,
+    providerEnv: Map<String, String>? = null,
+    reserveTokens: Int = 16_384,
+    customInstructions: String? = null,
+    replaceInstructions: Boolean = false,
+): BranchSummaryResult {
+    val budget = if (model.contextWindow > reserveTokens) (model.contextWindow - reserveTokens).toLong() else 0L
+    val prep = prepareBranchEntries(entries, tokenBudget = budget)
+    if (prep.messages.isEmpty()) {
+        return BranchSummaryResult(
+            summary = "No conversation messages on abandoned branch.",
+            readFiles = prep.fileOps.readFiles,
+            modifiedFiles = prep.fileOps.modifiedFiles,
+            details = PiAiJson.encodeToJsonElement(
+                BranchSummaryDetails.serializer(),
+                BranchSummaryDetails(prep.fileOps.readFiles, prep.fileOps.modifiedFiles),
+            ),
+        )
+    }
+
+    val conversationText = serializeConversationForSummary(prep.messages)
+    val userPrompt = buildString {
+        appendLine("<abandoned_branch>")
+        appendLine(conversationText.ifEmpty { "(no text turns)" })
+        appendLine("</abandoned_branch>\n")
+        if (replaceInstructions && !customInstructions.isNullOrBlank()) {
+            appendLine(customInstructions)
+        } else {
+            appendLine(BRANCH_SUMMARY_PROMPT)
+            if (!customInstructions.isNullOrBlank()) {
+                appendLine("\nAdditional focus instructions: $customInstructions")
+            }
+        }
+    }
+
+    val ctx = normalizeContext(
+        Context(
+            systemPrompt = SUMMARIZATION_SYSTEM_PROMPT,
+            messages = listOf(UserMessage(userPrompt)),
+        ),
+    )
+    val response = streamFn(
+        model,
+        ctx,
+        SimpleStreamOptions(
+            apiKey = apiKey,
+            headers = headers,
+            providerEnv = providerEnv,
+            maxTokens = (reserveTokens * 4 / 5).coerceAtLeast(1024),
+        ),
+    ).result()
+
+    if (response.stopReason == StopReason.ERROR || response.stopReason == StopReason.ABORTED) {
+        throw IllegalStateException("Branch summarization failed: ${response.errorMessage ?: response.stopReason}")
+    }
+
+    val summaryBody = buildString {
+        append(response.textContent().trim())
+        if (prep.fileOps.readFiles.isNotEmpty() || prep.fileOps.modifiedFiles.isNotEmpty()) {
+            append("\n\n<file_tracking>")
+            if (prep.fileOps.readFiles.isNotEmpty()) {
+                append("\nRead files: ").append(prep.fileOps.readFiles.joinToString(", "))
+            }
+            if (prep.fileOps.modifiedFiles.isNotEmpty()) {
+                append("\nModified files: ").append(prep.fileOps.modifiedFiles.joinToString(", "))
+            }
+            append("\n</file_tracking>")
+        }
+    }
+    val details = BranchSummaryDetails(
+        readFiles = prep.fileOps.readFiles,
+        modifiedFiles = prep.fileOps.modifiedFiles,
+    )
+    return BranchSummaryResult(
+        summary = summaryBody,
+        usage = response.usage,
+        readFiles = details.readFiles,
+        modifiedFiles = details.modifiedFiles,
+        details = PiAiJson.encodeToJsonElement(BranchSummaryDetails.serializer(), details),
+    )
 }

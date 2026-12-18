@@ -13,6 +13,7 @@ import dev.pi.agent.asUserOrNull
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.auth.AuthManager
 import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.ContentBlock
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
@@ -32,16 +33,29 @@ import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.isContextOverflow
 import dev.pi.coding.compaction.CompactionResult
+import dev.pi.coding.compaction.collectEntriesForBranchSummary
 import dev.pi.coding.compaction.compactBranch
 import dev.pi.coding.compaction.estimateContextTokens
+import dev.pi.coding.compaction.findCutPointIndex
+import dev.pi.coding.compaction.generateBranchSummary
 import dev.pi.coding.compaction.shouldCompact
+import dev.pi.coding.extensions.BeforeCompactContext
+import dev.pi.coding.extensions.BeforeTreeNavigateContext
+import dev.pi.coding.extensions.ExtensionCommand
+import dev.pi.coding.extensions.ExtensionContext
+import dev.pi.coding.extensions.ExtensionRegistry
+import dev.pi.coding.extensions.InputHookAction
+import dev.pi.coding.extensions.InputHookContext
+import dev.pi.coding.extensions.LoadedExtensionInfo
 import dev.pi.coding.mcp.McpManager
 import dev.pi.coding.mcp.McpServerSnapshot
 import dev.pi.coding.mcp.formatMcpPromptResult
 import dev.pi.coding.messages.BashExecutionMessage
+import dev.pi.coding.messages.CustomAppMessage
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
+import dev.pi.coding.platform.ShellKind
 import dev.pi.coding.resources.BuildSystemPromptOptions
 import dev.pi.coding.resources.LoadedResources
 import dev.pi.coding.resources.ModelsConfigLoader
@@ -51,6 +65,7 @@ import dev.pi.coding.resources.buildInitialSystemMessage
 import dev.pi.coding.resources.expandPromptTemplate
 import dev.pi.coding.resources.parseFrontmatter
 import dev.pi.coding.session.SessionManager
+import dev.pi.coding.tools.DEFAULT_MAX_BYTES
 import dev.pi.coding.tools.truncateTail
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -86,6 +101,12 @@ public sealed interface AgentSessionEvent {
         val success: Boolean,
         val attempt: Int,
         val finalError: String? = null,
+    ) : AgentSessionEvent
+    public data class TreeNavigated(
+        val oldLeafId: String?,
+        val newLeafId: String?,
+        val summarized: Boolean = false,
+        val fromHook: Boolean = false,
     ) : AgentSessionEvent
     public data object AgentSettled : AgentSessionEvent
 }
@@ -133,6 +154,13 @@ public fun AgentSessionEvent.toJsonWireObject(): JsonObject = when (this) {
         put("success", success)
         put("attempt", attempt)
         finalError?.let { put("finalError", it) }
+    }
+    is AgentSessionEvent.TreeNavigated -> buildJsonObject {
+        put("type", "tree_navigated")
+        oldLeafId?.let { put("oldLeafId", it) }
+        newLeafId?.let { put("newLeafId", it) }
+        put("summarized", summarized)
+        put("fromHook", fromHook)
     }
     AgentSessionEvent.AgentSettled -> buildJsonObject {
         put("type", "agent_settled")
@@ -241,6 +269,22 @@ public data class ReloadResourcesResult(
     val diagnostics: List<String> = emptyList(),
 )
 
+public data class NavigateTreeOptions(
+    val summarize: Boolean = false,
+    val customInstructions: String? = null,
+    val replaceInstructions: Boolean = false,
+    val label: String? = null,
+)
+
+@Serializable
+public data class NavigateTreeResult(
+    val cancelled: Boolean = false,
+    val newLeafId: String? = null,
+    val summaryText: String? = null,
+    val editorText: String? = null,
+    val fromHook: Boolean = false,
+)
+
 /**
  * Core high-level coding agent runtime shared by Print, JSON, RPC modes and Kotlin SDK callers.
  * Coordinates [Agent], [SessionManager], [SettingsManager], [ModelRegistry], auto-compaction, and auto-retry.
@@ -268,6 +312,7 @@ public class AgentSession(
     private val includePromptTemplates: Boolean = true,
     private val customSystemPrompt: String? = null,
     private val appendSystemPrompt: List<String> = emptyList(),
+    public val extensionRegistry: ExtensionRegistry = ExtensionRegistry.EMPTY,
     private val onDispose: () -> Unit = {},
 ) {
     public var resources: LoadedResources = resources
@@ -280,6 +325,7 @@ public class AgentSession(
     private var unsubscribeMcp: (() -> Unit)? = null
     private var _isCompacting: Boolean = false
     private var lastAssistantMessage: AssistantMessage? = null
+    private var overflowRecoveryAttempted: Boolean = false
 
     // Incremental SessionStats accumulator so repeated footer renders and stats queries stay O(1) amortized
     private var statsRef: List<AgentMessage>? = null
@@ -300,7 +346,13 @@ public class AgentSession(
     init {
         bindAgentPersistence()
         unsubscribeMcp = mcpManager?.onToolsChanged { refreshMcpTools() }
+        for (handler in extensionRegistry.sessionEventHandlers) {
+            subscribe(handler)
+        }
     }
+
+    public val loadedExtensions: List<LoadedExtensionInfo> get() = extensionRegistry.loadedExtensions
+    public val extensionCommands: List<ExtensionCommand> get() = extensionRegistry.commands
 
     public val stateFlow: StateFlow<AgentStateSnapshot> get() = agent.stateFlow
     public val state: AgentStateSnapshot get() = agent.state
@@ -356,20 +408,35 @@ public class AgentSession(
      * automatic context-overflow compaction and transient-error retries.
      */
     public suspend fun prompt(text: String, options: PromptOptions = PromptOptions()): String {
+        var effectiveText = text
+        var effectiveImages = options.images
+        if (extensionRegistry.hasInputHooks) {
+            val hookRes = extensionRegistry.runInputHooks(
+                InputHookContext(text = effectiveText, images = effectiveImages, source = "prompt"),
+            )
+            when (hookRes.action) {
+                InputHookAction.HANDLED -> return "handled"
+                InputHookAction.TRANSFORM -> {
+                    if (hookRes.text != null) effectiveText = hookRes.text
+                    if (hookRes.images != null) effectiveImages = hookRes.images
+                }
+                InputHookAction.CONTINUE -> Unit
+            }
+        }
         val expanded = if (options.expandTemplates) {
-            expandUserInput(text)
+            expandUserInput(effectiveText)
         } else {
-            text
+            effectiveText
         }
 
         if (isStreaming) {
             return when (options.streamingBehavior) {
                 "steer" -> {
-                    steer(expanded, options.images)
+                    steer(expanded, effectiveImages)
                     "steered"
                 }
                 "followUp" -> {
-                    followUp(expanded, options.images)
+                    followUp(expanded, effectiveImages)
                     "followed_up"
                 }
                 else -> throw IllegalStateException(
@@ -379,7 +446,8 @@ public class AgentSession(
         }
 
         lastAssistantMessage = null
-        agent.prompt(expanded, options.images)
+        overflowRecoveryAttempted = false
+        agent.prompt(expanded, effectiveImages)
         handlePostRunRecovery()
         emit(AgentSessionEvent.AgentSettled)
         return "started"
@@ -570,25 +638,73 @@ public class AgentSession(
         _isCompacting = true
         emit(AgentSessionEvent.CompactionStart(reason))
         try {
-            val explicitKey = modelRegistry.getApiKeyOverride(model.provider)
-            val authRes = if (explicitKey == null) authManager?.resolveAuth(model.provider) else null
-            val apiKey = explicitKey ?: authRes?.auth?.apiKey ?: modelRegistry.resolveApiKey(model.provider)
-            val (result, boundarySys) = compactBranch(
-                branchEntries = sessionManager.getBranch(),
-                model = model,
-                streamFn = streamFn,
-                apiKey = apiKey,
-                headers = authRes?.auth?.headers,
-                providerEnv = authRes?.env,
-                settings = settingsManager.getCompactionSettings(),
-                customInstructions = customInstructions,
-            )
+            val branchEntries = sessionManager.getBranch()
+            var effectiveInstructions = customInstructions
+            val hookRes = if (extensionRegistry.hasBeforeCompactHooks) {
+                extensionRegistry.runBeforeCompact(
+                    BeforeCompactContext(
+                        branchEntries = branchEntries,
+                        customInstructions = customInstructions,
+                        reason = reason,
+                    ),
+                )
+            } else {
+                null
+            }
+            if (hookRes?.cancel == true) {
+                emit(
+                    AgentSessionEvent.CompactionEnd(
+                        reason = reason,
+                        result = null,
+                        aborted = true,
+                        errorMessage = "Compaction cancelled by extension",
+                    ),
+                )
+                throw IllegalStateException("Compaction cancelled by extension")
+            }
+            if (hookRes?.customInstructions != null) {
+                effectiveInstructions = hookRes.customInstructions
+            }
+
+            val customSummary = hookRes?.customSummary
+            val (result, boundarySys, fromHook) = if (customSummary != null) {
+                val settings = settingsManager.getCompactionSettings()
+                val cutIdx = findCutPointIndex(branchEntries, 0, settings.keepRecentTokens)
+                val firstKeptId = branchEntries.getOrNull(cutIdx)?.id
+                    ?: branchEntries.lastOrNull()?.id
+                    ?: ""
+                val tokensBefore = estimateContextTokens(agent.messages)
+                val customRes = CompactionResult(
+                    summary = customSummary,
+                    firstKeptEntryId = firstKeptId,
+                    tokensBefore = tokensBefore,
+                    details = hookRes.details,
+                )
+                Triple(customRes, defaultSystemMessage, true)
+            } else {
+                val explicitKey = modelRegistry.getApiKeyOverride(model.provider)
+                val authRes = if (explicitKey == null) authManager?.resolveAuth(model.provider) else null
+                val apiKey = explicitKey ?: authRes?.auth?.apiKey ?: modelRegistry.resolveApiKey(model.provider)
+                val (compacted, sys) = compactBranch(
+                    branchEntries = branchEntries,
+                    model = model,
+                    streamFn = streamFn,
+                    apiKey = apiKey,
+                    headers = authRes?.auth?.headers,
+                    providerEnv = authRes?.env,
+                    settings = settingsManager.getCompactionSettings(),
+                    customInstructions = effectiveInstructions,
+                )
+                Triple(compacted, sys, false)
+            }
+
             sessionManager.appendCompaction(
                 summary = result.summary,
                 firstKeptEntryId = result.firstKeptEntryId,
                 tokensBefore = result.tokensBefore,
                 details = result.details,
                 usage = result.usage,
+                fromHook = if (fromHook) true else null,
                 systemMessage = boundarySys,
             )
             val rebuilt = sessionManager.buildSessionContext()
@@ -596,7 +712,9 @@ public class AgentSession(
             emit(AgentSessionEvent.CompactionEnd(reason = reason, result = result))
             return result
         } catch (e: Throwable) {
-            emit(AgentSessionEvent.CompactionEnd(reason = reason, result = null, errorMessage = e.message))
+            if (e.message != "Compaction cancelled by extension") {
+                emit(AgentSessionEvent.CompactionEnd(reason = reason, result = null, errorMessage = e.message))
+            }
             throw e
         } finally {
             _isCompacting = false
@@ -611,10 +729,18 @@ public class AgentSession(
         excludeFromContext: Boolean = false,
         onOutputChunk: suspend (String) -> Unit = {},
     ): ProcessResult {
-        val res = processExecutor.execute(command, cwd, onOutputChunk = onOutputChunk)
+        val res = processExecutor.executeWithSpill(
+            command = command,
+            cwd = cwd,
+            maxTailBytes = DEFAULT_MAX_BYTES,
+            createSpillFile = { fs.createTempFile("pi-bash-", ".log") },
+            shell = ShellKind.AUTO,
+            onOutputChunk = onOutputChunk,
+        )
         val trunc = truncateTail(res.output)
-        var fullOutputPath: String? = null
-        if (trunc.truncated) {
+        var fullOutputPath: String? = res.fullOutputPath
+        val wasTruncated = trunc.truncated || fullOutputPath != null
+        if (trunc.truncated && fullOutputPath == null) {
             fullOutputPath = fs.createTempFile("pi-bash-", ".log")
             fs.writeText(fullOutputPath, res.output)
         }
@@ -623,14 +749,17 @@ public class AgentSession(
             output = trunc.content,
             exitCode = res.exitCode,
             cancelled = res.cancelled,
-            truncated = trunc.truncated,
+            truncated = wasTruncated,
             fullOutputPath = fullOutputPath,
             excludeFromContext = excludeFromContext,
             timestamp = currentTimeMillis(),
         ).toAgentMessage()
         agent.messages = agent.messages + bashMsg
         sessionManager.appendMessage(bashMsg)
-        return res
+        return res.copy(
+            truncated = wasTruncated,
+            fullOutputPath = fullOutputPath,
+        )
     }
 
     /**
@@ -696,6 +825,157 @@ public class AgentSession(
         check(!isStreaming) { "Cannot switch branch while streaming" }
         sessionManager.branch(entryId)
         restoreFromSessionManager()
+    }
+
+    /**
+     * Navigates the session tree to [targetId] (or `null` for tree root), optionally generating and
+     * attaching a branch summary of the abandoned branch (matching TS `AgentSession.navigateTree`).
+     * Summarization runs before mutating the leaf pointer so failures leave the session untouched.
+     */
+    public suspend fun navigateTree(
+        targetId: String?,
+        options: NavigateTreeOptions = NavigateTreeOptions(),
+    ): NavigateTreeResult {
+        check(!isStreaming) { "Cannot navigate session tree while streaming" }
+        val oldLeafId = sessionManager.getLeafId()
+        if (targetId != null && sessionManager.getEntry(targetId) == null) {
+            throw IllegalArgumentException("Entry not found: $targetId")
+        }
+
+        val hookRes = if (extensionRegistry.hasBeforeTreeNavigateHooks) {
+            extensionRegistry.runBeforeTreeNavigate(
+                BeforeTreeNavigateContext(
+                    oldLeafId = oldLeafId,
+                    targetId = targetId,
+                    summarize = options.summarize,
+                    customInstructions = options.customInstructions,
+                ),
+            )
+        } else {
+            null
+        }
+        if (hookRes?.cancel == true) {
+            return NavigateTreeResult(cancelled = true, newLeafId = oldLeafId)
+        }
+
+        val effectiveSummarize = hookRes?.summarize ?: options.summarize
+        val effectiveInstructions = hookRes?.customInstructions ?: options.customInstructions
+        val hookSummary = hookRes?.customSummary
+
+        val collected = collectEntriesForBranchSummary(sessionManager, oldLeafId, targetId)
+
+        var summaryText: String? = null
+        var summaryDetails: JsonElement? = null
+        var summaryUsage: Usage? = null
+        var fromHook = false
+
+        if (hookSummary != null) {
+            summaryText = hookSummary
+            summaryDetails = hookRes.details
+            fromHook = true
+        } else if (effectiveSummarize && collected.entries.isNotEmpty()) {
+            val explicitKey = modelRegistry.getApiKeyOverride(model.provider)
+            val authRes = if (explicitKey == null) authManager?.resolveAuth(model.provider) else null
+            val apiKey = explicitKey ?: authRes?.auth?.apiKey ?: modelRegistry.resolveApiKey(model.provider)
+            val generated = generateBranchSummary(
+                entries = collected.entries,
+                model = model,
+                streamFn = streamFn,
+                apiKey = apiKey,
+                headers = authRes?.auth?.headers,
+                providerEnv = authRes?.env,
+                reserveTokens = settingsManager.getCompactionSettings().reserveTokens,
+                customInstructions = effectiveInstructions,
+                replaceInstructions = options.replaceInstructions,
+            )
+            summaryText = generated.summary
+            summaryDetails = generated.details
+            summaryUsage = generated.usage
+        }
+
+        val targetEntry = targetId?.let { sessionManager.getEntry(it) }
+        val editorText = (targetEntry as? dev.pi.coding.session.SessionMessageEntry)
+            ?.message?.asUserOrNull()?.let { contentText(it.content) }
+
+        sessionManager.branch(targetId)
+        if (summaryText != null) {
+            sessionManager.appendBranchSummary(
+                fromId = oldLeafId ?: "",
+                summary = summaryText,
+                details = summaryDetails,
+                usage = summaryUsage,
+                fromHook = if (fromHook) true else null,
+            )
+        }
+        if (options.label != null && targetId != null) {
+            sessionManager.appendLabel(targetId, options.label)
+        }
+        restoreFromSessionManager()
+
+        val newLeafId = sessionManager.getLeafId()
+        emit(
+            AgentSessionEvent.TreeNavigated(
+                oldLeafId = oldLeafId,
+                newLeafId = newLeafId,
+                summarized = summaryText != null,
+                fromHook = fromHook,
+            ),
+        )
+        return NavigateTreeResult(
+            cancelled = false,
+            newLeafId = newLeafId,
+            summaryText = summaryText,
+            editorText = editorText,
+            fromHook = fromHook,
+        )
+    }
+
+    /**
+     * Attaches or clears (`label = null`) a bookmark label on session entry [targetId].
+     */
+    public fun setEntryLabel(targetId: String, label: String?): String =
+        sessionManager.appendLabel(targetId, label)
+
+    /**
+     * Appends an opaque extension state entry to the session log.
+     */
+    public fun appendCustomEntry(customType: String, data: JsonElement? = null): String =
+        sessionManager.appendCustomEntry(customType, data)
+
+    /**
+     * Appends a custom message entry to both the session log and active agent transcript.
+     */
+    public fun sendCustomMessage(
+        customType: String,
+        content: List<ContentBlock>,
+        display: Boolean = true,
+        details: JsonElement? = null,
+    ): String {
+        val entryId = sessionManager.appendCustomMessageEntry(
+            customType = customType,
+            content = content,
+            display = display,
+            details = details,
+        )
+        val msg = CustomAppMessage(
+            customType = customType,
+            content = content,
+            display = display,
+            details = details,
+            timestamp = currentTimeMillis(),
+        ).toAgentMessage()
+        agent.messages = agent.messages + msg
+        return entryId
+    }
+
+    /**
+     * Executes a registered extension slash command by [name] with raw [args].
+     * Returns the optional notice string from the command, or throws if no such command exists.
+     */
+    public suspend fun executeExtensionCommand(name: String, args: String = ""): String? {
+        val cmd = extensionRegistry.getCommand(name)
+            ?: throw IllegalArgumentException("Unknown extension command: $name")
+        return cmd.handler(args, ExtensionContext(this, cwd))
     }
 
     public fun newSession(parentSession: String? = null) {
@@ -879,12 +1159,22 @@ public class AgentSession(
 
         // 1. Overflow auto-compaction + retry
         if (autoCompactionEnabled && isContextOverflow(last, model.contextWindow)) {
-            if (last.stopReason == StopReason.ERROR) {
-                rewindTrailingErrorEntry(last)
+            // Silent overflow on a completed response (StopReason.STOP): compact context for the next turn,
+            // but do NOT call agent.continueRun() (cannot continue from a completed assistant response).
+            if (last.stopReason == StopReason.STOP) {
+                compact(reason = "overflow")
+                lastAssistantMessage = null
+                return
             }
-            compact(reason = "overflow")
-            lastAssistantMessage = null
-            agent.continueRun()
+            // Recoverable overflow (StopReason.ERROR or zero-output StopReason.LENGTH):
+            // rewind trailing failed/truncated assistant message, compact once, and retry.
+            if (!overflowRecoveryAttempted) {
+                overflowRecoveryAttempted = true
+                rewindTrailingErrorEntry(last)
+                compact(reason = "overflow")
+                lastAssistantMessage = null
+                agent.continueRun()
+            }
             return
         }
 

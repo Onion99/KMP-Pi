@@ -90,6 +90,7 @@ public class JvmProcessTerminal(
             val stdinBuffer = StdinBuffer(
                 onData = { seq -> onInput(seq) },
                 onPaste = { pasted -> onInput("$BRACKETED_PASTE_START$pasted$BRACKETED_PASTE_END") },
+                coalescePrintable = true,
             )
 
             // Periodic size check only on Windows Terminal / conhost where SIGWINCH may not fire;

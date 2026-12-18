@@ -9,6 +9,7 @@ import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ShellKind
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.isWindowsPlatform
 import dev.pi.coding.platform.runNativeSearchBinary
 import dev.pi.coding.platform.streamNativeSearchBinary
 import dev.pi.schema.schemaArray
@@ -119,10 +120,9 @@ public class ReadTool(
         val effectiveMaxLines = minOf(requestedLimit ?: DEFAULT_MAX_LINES, DEFAULT_MAX_LINES)
         val fileBytes = runCatching { fs.fileSize(absPath) }.getOrDefault(-1L)
 
-        // Stream line-by-line and stop immediately once limit or DEFAULT_MAX_BYTES is reached,
-        // avoiding loading multi-hundred-MB files into memory.
+        // Stream line-by-line with raw-byte offset skipping & single-line byte cap so huge
+        // minified/single-line files or deep offsets never allocate unnecessary Strings or OOM.
         val collected = ArrayList<String>(minOf(effectiveMaxLines, 256))
-        var lineIdx = 0
         var outBytes = 0
         var firstLineExceedsLimit = false
         var hitByteLimit = false
@@ -130,40 +130,49 @@ public class ReadTool(
         var hasMoreLines = false
         var stoppedEarly = false
 
-        fs.forEachLine(absPath) { line ->
-            if (lineIdx < startIdx) {
-                lineIdx++
-                return@forEachLine true
-            }
+        val linesEncountered = fs.forEachLineBounded(
+            path = absPath,
+            skipLines = startIdx,
+            maxLineBytes = DEFAULT_MAX_BYTES,
+        ) { line, exceededLimit ->
             if (collected.size >= effectiveMaxLines) {
                 hasMoreLines = true
                 if (requestedLimit == null || requestedLimit > DEFAULT_MAX_LINES) {
                     hitDefaultLineLimit = true
                 }
                 stoppedEarly = true
-                return@forEachLine false
+                return@forEachLineBounded false
+            }
+            if (exceededLimit) {
+                if (collected.isEmpty()) {
+                    firstLineExceedsLimit = true
+                } else {
+                    hitByteLimit = true
+                    hasMoreLines = true
+                }
+                stoppedEarly = true
+                return@forEachLineBounded false
             }
             val lineByteLen = utf8ByteLength(line)
             val addBytes = if (collected.isEmpty()) lineByteLen else lineByteLen + 1
             if (collected.isEmpty() && lineByteLen > DEFAULT_MAX_BYTES) {
                 firstLineExceedsLimit = true
                 stoppedEarly = true
-                return@forEachLine false
+                return@forEachLineBounded false
             }
             if (outBytes + addBytes > DEFAULT_MAX_BYTES) {
                 hitByteLimit = true
                 hasMoreLines = true
                 stoppedEarly = true
-                return@forEachLine false
+                return@forEachLineBounded false
             }
             collected.add(line)
             outBytes += addBytes
-            lineIdx++
             true
         }
 
-        val totalKnownLines = if (stoppedEarly) lineIdx else lineIdx.coerceAtLeast(1)
-        if (!stoppedEarly && startIdx >= totalKnownLines && !(startIdx == 0 && lineIdx == 0)) {
+        val totalKnownLines = if (stoppedEarly) linesEncountered else linesEncountered.coerceAtLeast(1)
+        if (!stoppedEarly && startIdx >= totalKnownLines && !(startIdx == 0 && linesEncountered == 0)) {
             throw IllegalArgumentException("Offset ${offset ?: 1} is beyond end of file ($totalKnownLines lines total)")
         }
         if (stoppedEarly && !firstLineExceedsLimit && collected.isEmpty()) {
@@ -181,7 +190,7 @@ public class ReadTool(
             content = contentStr,
             truncated = truncated,
             truncatedBy = truncatedBy,
-            totalLines = if (stoppedEarly) collected.size else lineIdx.coerceAtLeast(1),
+            totalLines = if (stoppedEarly) collected.size else linesEncountered.coerceAtLeast(1),
             totalBytes = if (fileBytes in 0L..Int.MAX_VALUE.toLong()) fileBytes.toInt() else Int.MAX_VALUE,
             outputLines = collected.size,
             outputBytes = outBytes,
@@ -715,12 +724,19 @@ public class GrepTool(
                     }
                 } else {
                     var keptMatches = 0
+                    val pendingBefore = ArrayList<String>(context)
                     for (e in res.entries) {
                         if (e.isMatch) {
                             if (keptMatches >= room) break
+                            for (b in pendingBefore) outputLines += b
+                            pendingBefore.clear()
+                            outputLines += e.line
                             keptMatches++
+                        } else if (e.isAfterContext) {
+                            if (keptMatches <= room) outputLines += e.line
+                        } else {
+                            if (keptMatches < room) pendingBefore += e.line
                         }
-                        outputLines += e.line
                     }
                     matchCount = limit
                     hitLimit = true
@@ -752,7 +768,7 @@ public class GrepTool(
     }
 
     private data class CandidateFile(val absPath: String, val relPath: String, val size: Long)
-    private data class GrepEntry(val isMatch: Boolean, val line: String)
+    private data class GrepEntry(val isMatch: Boolean, val line: String, val isAfterContext: Boolean = false)
     private data class FileScanResult(val entries: List<GrepEntry>, val matches: Int)
 
     private suspend fun tryRipgrep(
@@ -770,7 +786,7 @@ public class GrepTool(
         val args = buildList {
             add("--json")
             add("--max-filesize")
-            add("${MAX_GREP_FILE_BYTES}b")
+            add(MAX_GREP_FILE_BYTES.toString())
             if (ignoreCase) add("-i")
             if (literal) add("-F")
             if (context > 0) {
@@ -860,12 +876,18 @@ public class GrepTool(
         if (fileSize > GREP_STREAM_THRESHOLD_BYTES) {
             return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit)
         }
-        val content = try {
+        val rawContent = try {
             fs.readText(absFile)
         } catch (_: Throwable) {
             return FileScanResult(emptyList(), 0)
         }
-        if (hasBinaryNulPrefix(content)) return FileScanResult(emptyList(), 0)
+        if (hasBinaryNulPrefix(rawContent)) return FileScanResult(emptyList(), 0)
+        // Normalize CRLF for regex prefilter so `$` matches end-of-line on Windows files.
+        val content = if (!literal && '\r' in rawContent) {
+            rawContent.replace("\r\n", "\n").replace('\r', '\n')
+        } else {
+            rawContent
+        }
 
         val len = content.length
         fun findNextMatchPos(from: Int): Int {
@@ -916,7 +938,7 @@ public class GrepTool(
                 val end = if (nl < 0) len else nl
                 val trimEnd = if (end > off && content[end - 1] == '\r') end - 1 else end
                 if (curLine > lastEmittedLine) {
-                    out += GrepEntry(false, "$relFile-$curLine- ${clipGrepLine(content.substring(off, trimEnd))}")
+                    out += GrepEntry(false, "$relFile-$curLine- ${clipGrepLine(content.substring(off, trimEnd))}", isAfterContext = true)
                     lastEmittedLine = curLine
                 }
                 if (nl < 0) {
@@ -1049,7 +1071,7 @@ public class GrepTool(
                     if (matches >= remainingLimit && afterRemaining == 0) return@forEachLine false
                 } else if (afterRemaining > 0) {
                     if (lineNumber > lastEmittedLine) {
-                        out += GrepEntry(false, "$relFile-$lineNumber- ${clipGrepLine(line)}")
+                        out += GrepEntry(false, "$relFile-$lineNumber- ${clipGrepLine(line)}", isAfterContext = true)
                         lastEmittedLine = lineNumber
                     }
                     afterRemaining--
@@ -1152,41 +1174,68 @@ public class FindTool(
     }
 
     private suspend fun tryFd(targetPath: String, pattern: String, limit: Int): AgentToolResult? {
+        val normPattern = pattern.replace('\\', '/').removePrefix("./")
+        val isPathPattern = '/' in normPattern
+        val clientSideMatcher = if (isWindowsPlatform() && isPathPattern) globToRegex(normPattern) else null
         val args = buildList {
             add("--type")
             add("f")
-            add("--glob")
             add("--color=never")
-            if ('/' in pattern || '\\' in pattern) {
-                add("--full-path")
+            if (clientSideMatcher != null) {
+                // fd < 10.5.1 on Windows has a known bug with --glob --full-path (sharkdp/fd#2067);
+                // stream all files from fd and match path globs client-side.
+                add("--")
+                add("")
+            } else {
+                add("--glob")
+                if (isPathPattern) {
+                    add("--full-path")
+                }
+                add("--max-results")
+                add((limit + 1).toString())
+                add("--")
+                add(normPattern)
             }
-            add("--max-results")
-            add(limit.toString())
-            add("--")
-            add(pattern.replace('\\', '/'))
-            add(".")
         }
-        val matched = ArrayList<String>(minOf(limit, 256))
-        val streamExit = streamNativeSearchBinary("fd", args, targetPath) { raw ->
-            val clean = raw.trim().replace('\\', '/').removePrefix("./")
-            if (clean.isNotEmpty()) {
-                matched.add(clean)
-                if (matched.size >= limit) return@streamNativeSearchBinary false
+        for (binary in FD_BINARIES) {
+            val matched = ArrayList<String>(minOf(limit, 256))
+            var hitLimit = false
+            val streamExit = streamNativeSearchBinary(binary, args, targetPath) { raw ->
+                val clean = raw.trim().replace('\\', '/').removePrefix("./")
+                if (clean.isNotEmpty() && (clientSideMatcher == null || clientSideMatcher.matches(clean))) {
+                    if (matched.size >= limit) {
+                        hitLimit = true
+                        return@streamNativeSearchBinary false
+                    }
+                    matched.add(clean)
+                }
+                true
             }
-            true
+            if (streamExit != null) {
+                if (streamExit != 0) return null
+                return buildFindResult(matched, pattern, hitLimit = hitLimit, limit = limit)
+            }
+            val nativeRes = runNativeSearchBinary(binary, args, targetPath)
+            if (nativeRes != null) {
+                if (nativeRes.exitCode != 0) return null
+                for (raw in nativeRes.stdout.lineSequence()) {
+                    val clean = raw.trim().replace('\\', '/').removePrefix("./")
+                    if (clean.isNotEmpty() && (clientSideMatcher == null || clientSideMatcher.matches(clean))) {
+                        if (matched.size >= limit) {
+                            hitLimit = true
+                            break
+                        }
+                        matched.add(clean)
+                    }
+                }
+                return buildFindResult(matched, pattern, hitLimit = hitLimit, limit = limit)
+            }
         }
-        if (streamExit != null) {
-            if (streamExit != 0) return null
-            return buildFindResult(matched, pattern, hitLimit = matched.size >= limit, limit = limit)
-        }
-        val nativeRes = runNativeSearchBinary("fd", args, targetPath) ?: return null
-        if (nativeRes.exitCode != 0) return null
-        val fallbackMatched = nativeRes.stdout.lineSequence()
-            .map { it.trim().replace('\\', '/').removePrefix("./") }
-            .filter { it.isNotEmpty() }
-            .take(limit)
-            .toList()
-        return buildFindResult(fallbackMatched, pattern, hitLimit = fallbackMatched.size >= limit, limit = limit)
+        return null
+    }
+
+    private companion object {
+        val FD_BINARIES = listOf("fd", "fdfind")
     }
 
     private fun buildFindResult(
@@ -1544,6 +1593,45 @@ private fun globToRegexPattern(glob: String): String {
             c == '?' -> {
                 sb.append("[^/]")
                 i++
+            }
+            c == '[' -> {
+                val close = norm.indexOf(']', i + 1)
+                if (close > i + 1) {
+                    val inner = norm.substring(i + 1, close)
+                    sb.append('[')
+                    var k = 0
+                    if (inner.startsWith('!') || inner.startsWith('^')) {
+                        sb.append('^')
+                        k = 1
+                    }
+                    while (k < inner.length) {
+                        val ch = inner[k]
+                        if (ch == '\\' || ch == '[') sb.append('\\')
+                        sb.append(ch)
+                        k++
+                    }
+                    sb.append(']')
+                    i = close + 1
+                } else {
+                    sb.append("\\[")
+                    i++
+                }
+            }
+            c == '{' -> {
+                val close = norm.indexOf('}', i + 1)
+                if (close > i + 1 && ',' in norm.substring(i + 1, close)) {
+                    val alts = norm.substring(i + 1, close).split(',')
+                    sb.append("(?:")
+                    alts.forEachIndexed { idx, alt ->
+                        if (idx > 0) sb.append('|')
+                        sb.append(globToRegexPattern(alt))
+                    }
+                    sb.append(')')
+                    i = close + 1
+                } else {
+                    sb.append("\\{")
+                    i++
+                }
             }
             c in ".^$+{}[]()|\\" -> {
                 sb.append('\\').append(c)

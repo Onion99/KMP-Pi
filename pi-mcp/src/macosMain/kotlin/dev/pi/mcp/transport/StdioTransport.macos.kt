@@ -22,6 +22,7 @@ import kotlinx.cinterop.set
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -111,7 +112,7 @@ public class MacOsStdioTransport(
 
         signal(SIGPIPE, SIG_IGN)
 
-        withContext(Dispatchers.Default) {
+        withContext(Dispatchers.IO) {
             memScoped {
                 val stdinPipe = allocArray<IntVar>(2)
                 val stdoutPipe = allocArray<IntVar>(2)
@@ -198,7 +199,7 @@ public class MacOsStdioTransport(
                 stdoutReadFd = outRead
                 stderrReadFd = errRead
 
-                val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
                 scope = readerScope
                 readerJob = readerScope.launch {
                     runReadLoop(pid = pid, outFd = outRead, errFd = errRead)
@@ -234,6 +235,7 @@ public class MacOsStdioTransport(
                     }
                     if (pr == 0) {
                         if (waitpid(pid, statusVar.ptr, WNOHANG) > 0) {
+                            if (childPid == pid) childPid = -1
                             drainFd(outFd, buf, stdoutDecoder, isStdout = true)
                             drainFd(errFd, buf, stderrDecoder, isStdout = false)
                             break
@@ -243,27 +245,29 @@ public class MacOsStdioTransport(
 
                     if (outOpen && fds[0].revents.toInt() != 0) {
                         val rev = fds[0].revents.toInt()
-                        if ((rev and POLLIN) != 0) {
+                        if ((rev and (POLLIN or POLLHUP)) != 0) {
                             if (!drainFd(outFd, buf, stdoutDecoder, isStdout = true)) {
                                 outOpen = false
                             }
-                        } else if ((rev and (POLLHUP or POLLERR)) != 0) {
+                        } else if ((rev and POLLERR) != 0) {
                             outOpen = false
                         }
                     }
 
                     if (errOpen && fds[1].revents.toInt() != 0) {
                         val rev = fds[1].revents.toInt()
-                        if ((rev and POLLIN) != 0) {
+                        if ((rev and (POLLIN or POLLHUP)) != 0) {
                             if (!drainFd(errFd, buf, stderrDecoder, isStdout = false)) {
                                 errOpen = false
                             }
-                        } else if ((rev and (POLLHUP or POLLERR)) != 0) {
+                        } else if ((rev and POLLERR) != 0) {
                             errOpen = false
                         }
                     }
                 }
-                waitpid(pid, statusVar.ptr, WNOHANG)
+                if (waitpid(pid, statusVar.ptr, WNOHANG) > 0 && childPid == pid) {
+                    childPid = -1
+                }
             }
 
             val outTail = stdoutDecoder.flush()
@@ -314,7 +318,7 @@ public class MacOsStdioTransport(
             if (closed) throw McpConnectionClosedError("StdioTransport is closed")
             val fd = stdinWriteFd
             if (fd < 0) throw McpConnectionClosedError("StdioTransport not started")
-            withContext(Dispatchers.Default) {
+            withContext(Dispatchers.IO) {
                 var offset = 0
                 payload.usePinned { pinned ->
                     while (offset < payload.size) {
@@ -335,12 +339,10 @@ public class MacOsStdioTransport(
     override suspend fun close() {
         if (closed && childPid <= 0) return
         closed = true
-        withContext(NonCancellable + Dispatchers.Default) {
-            writeMutex.withLock {
-                val fd = stdinWriteFd
-                stdinWriteFd = -1
-                if (fd >= 0) close(fd)
-            }
+        withContext(NonCancellable + Dispatchers.IO) {
+            val fd = stdinWriteFd
+            stdinWriteFd = -1
+            if (fd >= 0) close(fd)
 
             val pid = childPid
             if (pid > 0) {

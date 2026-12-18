@@ -40,14 +40,25 @@ private class AndroidFileSystem : FileSystem {
 
     override fun forEachLine(path: String, action: (String) -> Boolean) {
         FileInputStream(toFile(path)).use { input ->
-            streamUtf8LinesAndroid(input, bufferSize = 65536, action = action)
+            streamUtf8LinesAndroidBounded(input, bufferSize = 65536, skipLines = 0, maxLineBytes = Int.MAX_VALUE) { line, _ ->
+                action(line)
+            }
         }
+    }
+
+    override fun forEachLineBounded(
+        path: String,
+        skipLines: Int,
+        maxLineBytes: Int,
+        action: (line: String, exceededLimit: Boolean) -> Boolean,
+    ): Int = FileInputStream(toFile(path)).use { input ->
+        streamUtf8LinesAndroidBounded(input, bufferSize = 65536, skipLines = skipLines, maxLineBytes = maxLineBytes, action = action)
     }
 
     override fun readFirstLine(path: String, skipBlank: Boolean): String? {
         var result: String? = null
         FileInputStream(toFile(path)).use { input ->
-            streamUtf8LinesAndroid(input, bufferSize = 4096) { line ->
+            streamUtf8LinesAndroidBounded(input, bufferSize = 4096, skipLines = 0, maxLineBytes = Int.MAX_VALUE) { line, _ ->
                 if (!skipBlank || line.isNotBlank()) {
                     result = line
                     false
@@ -159,14 +170,41 @@ private class AndroidFileSystem : FileSystem {
     }
 }
 
-private fun streamUtf8LinesAndroid(
+private fun streamUtf8LinesAndroidBounded(
     input: java.io.InputStream,
     bufferSize: Int,
-    action: (String) -> Boolean,
-) {
+    skipLines: Int,
+    maxLineBytes: Int,
+    action: (line: String, exceededLimit: Boolean) -> Boolean,
+): Int {
+    val skip = skipLines.coerceAtLeast(0)
+    val limit = maxLineBytes.coerceAtLeast(1)
     val buf = ByteArray(bufferSize)
-    var carry: java.io.ByteArrayOutputStream? = null
+    var carry: ByteArray? = null
+    var carryLen = 0
     var skipNextLf = false
+    var lineDiscarded = false
+    var hasPendingLineContent = false
+    var lineIdx = 0
+
+    fun appendCarry(src: ByteArray, from: Int, len: Int) {
+        if (len <= 0) return
+        val needed = carryLen + len
+        var dst = carry
+        if (dst == null || needed > dst.size) {
+            var cap = dst?.size ?: 1024
+            while (cap < needed) {
+                val doubled = cap * 2
+                cap = if (doubled <= 0) needed else doubled
+            }
+            if (limit < Int.MAX_VALUE && cap > limit) cap = limit
+            dst = if (dst == null) ByteArray(cap) else dst.copyOf(cap)
+            carry = dst
+        }
+        System.arraycopy(src, from, dst, carryLen, len)
+        carryLen = needed
+    }
+
     while (true) {
         val n = input.read(buf)
         if (n < 0) break
@@ -180,20 +218,41 @@ private fun streamUtf8LinesAndroid(
         while (i < n) {
             val b = buf[i]
             if (b == 10.toByte() || b == 13.toByte()) {
-                val line = if (carry != null && carry.size() > 0) {
-                    if (i > lineStart) carry.write(buf, lineStart, i - lineStart)
-                    val s = carry.toString("UTF-8")
-                    carry.reset()
-                    s
-                } else {
-                    String(buf, lineStart, i - lineStart, StandardCharsets.UTF_8)
-                }
-                if (!action(line)) return
+                val lineEnd = i
                 if (b == 13.toByte()) {
                     if (i + 1 < n) {
                         if (buf[i + 1] == 10.toByte()) i++
                     } else {
                         skipNextLf = true
+                    }
+                }
+                if (lineIdx < skip) {
+                    lineIdx++
+                    hasPendingLineContent = false
+                } else if (lineDiscarded) {
+                    lineDiscarded = false
+                    carryLen = 0
+                    hasPendingLineContent = false
+                } else {
+                    val segLen = lineEnd - lineStart
+                    val totalLen = carryLen.toLong() + segLen.toLong()
+                    lineIdx++
+                    hasPendingLineContent = false
+                    if (totalLen > limit.toLong()) {
+                        carryLen = 0
+                        if (!action("", true)) return lineIdx
+                    } else {
+                        val line = if (carryLen > 0) {
+                            appendCarry(buf, lineStart, segLen)
+                            val s = String(carry!!, 0, carryLen, StandardCharsets.UTF_8)
+                            carryLen = 0
+                            s
+                        } else if (segLen == 0) {
+                            ""
+                        } else {
+                            String(buf, lineStart, segLen, StandardCharsets.UTF_8)
+                        }
+                        if (!action(line, false)) return lineIdx
                     }
                 }
                 i++
@@ -203,14 +262,30 @@ private fun streamUtf8LinesAndroid(
             }
         }
         if (lineStart < n) {
-            val c = carry ?: java.io.ByteArrayOutputStream((n - lineStart).coerceAtLeast(1024)).also { carry = it }
-            c.write(buf, lineStart, n - lineStart)
+            val rem = n - lineStart
+            hasPendingLineContent = true
+            if (lineIdx >= skip && !lineDiscarded) {
+                if (carryLen.toLong() + rem.toLong() > limit.toLong()) {
+                    carryLen = 0
+                    lineIdx++
+                    if (!action("", true)) return lineIdx
+                    lineDiscarded = true
+                } else {
+                    appendCarry(buf, lineStart, rem)
+                }
+            }
         }
     }
-    val remaining = carry
-    if (remaining != null && remaining.size() > 0) {
-        action(remaining.toString("UTF-8"))
+    if (hasPendingLineContent && !lineDiscarded) {
+        if (lineIdx < skip) {
+            lineIdx++
+        } else {
+            lineIdx++
+            val line = if (carryLen > 0) String(carry!!, 0, carryLen, StandardCharsets.UTF_8) else ""
+            action(line, false)
+        }
     }
+    return lineIdx
 }
 
 private class AndroidProcessExecutor : ProcessExecutor {

@@ -130,6 +130,7 @@ public class WindowsConsoleTerminal(
         val stdinBuf = StdinBuffer(
             onData = { onInput(it) },
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
+            coalescePrintable = true,
         )
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         readerScope = scope

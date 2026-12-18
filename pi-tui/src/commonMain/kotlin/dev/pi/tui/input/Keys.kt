@@ -235,6 +235,8 @@ public fun decodePrintableKey(data: String): String? {
         if (len < 4 || data[1] != '[' || isBracketedPaste(data)) return null
         when (data[len - 1]) {
             'u' -> KITTY_CSI_U_REGEX.matchEntire(data)?.let { m ->
+                val eventType = m.groupValues[5].toIntOrNull() ?: 1
+                if (eventType == 3) return null // Kitty key-release event is not printable input
                 val code = m.groupValues[1].toIntOrNull() ?: return null
                 val shifted = m.groupValues[2].toIntOrNull()
                 val modBits = (m.groupValues[4].toIntOrNull() ?: 1) - 1
@@ -242,7 +244,7 @@ public fun decodePrintableKey(data: String): String? {
                 if ((modBits and (2 or 4 or 8)) != 0) return null
                 if (code in 57344..63743) return null // Kitty PUA functional keys
                 val outCode = if ((modBits and 1) != 0 && shifted != null) shifted else code
-                if (outCode < 0x20 || outCode == 0x7F) return null
+                if (outCode < 0x20 || outCode == 0x7F || outCode in 0x80..0x9F || outCode > 0x10FFFF) return null
                 return codePointToString(outCode)
             }
             '~' -> if (data.startsWith("\u001B[27;")) {

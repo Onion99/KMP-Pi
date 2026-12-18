@@ -54,6 +54,7 @@ public class NodeProcessTerminal(
         val buf = StdinBuffer(
             onData = { onInput(it) },
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
+            coalescePrintable = true,
         )
         val onDataFn: (dynamic) -> Unit = { chunk: dynamic ->
             if (escapeFlushTimer != null) {

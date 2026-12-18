@@ -1,7 +1,9 @@
 package dev.pi.ai
 
 import dev.pi.ai.api.AnthropicMessagesApi
+import dev.pi.ai.api.GoogleGenerativeAiApi
 import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.CacheRetention
 import dev.pi.ai.model.ClientIdentity
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownApi
@@ -14,13 +16,19 @@ import dev.pi.ai.model.SystemMessage
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.Tool
 import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.TranscriptContext
+import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.StreamingTextAccumulator
 import dev.pi.ai.util.normalizeSafeToolCallId
 import dev.pi.ai.util.rewriteConstAsEnumForGemini
 import dev.pi.ai.util.transformMessages
+import dev.pi.ai.util.validateToolArguments
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -33,12 +41,16 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class Wave2AiTest {
@@ -248,6 +260,140 @@ class Wave2AiTest {
             assertTrue("interleaved-thinking-2025-05-14" in capturedBeta!!)
             assertEquals("pi-kmp-test/1.2.3", capturedUserAgent)
             assertEquals("wave2", capturedCustomHeader)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun streamingTextAccumulatorCopyBudgetAndEventStreamLatestPartialIntegrity() {
+        // 1. Copy-credit budgeting keeps snapshot materializations strictly O(log N) after initial threshold
+        val acc = StreamingTextAccumulator()
+        var materializations = 0
+        val expected = StringBuilder()
+        repeat(2_000) { i ->
+            val chunk = "tok-${i.toString().padStart(4, '0')}-abcdefg"
+            expected.append(chunk)
+            acc.append(chunk)
+            val (_, changed) = acc.previewSnapshot()
+            if (changed) materializations++
+        }
+        assertEquals(expected.toString(), acc.fullText())
+        assertTrue(
+            materializations < 64,
+            "StreamingTextAccumulator must bound materializations by copy-credit budget, got $materializations",
+        )
+
+        // 2. EventStream.latestPartial() must NOT drop pending deltas if metadata (e.g. usage) mutates partial
+        val stream = AssistantMessageEventStream()
+        val initialText = TextContent("init")
+        val baseMsg = AssistantMessage(
+            content = listOf(initialText),
+            api = KnownApi.GOOGLE_GENERATIVE_AI,
+            provider = KnownProvider.GOOGLE,
+            model = "gemini-2.5-pro",
+        )
+        stream.push(AssistantMessageEvent.Start(baseMsg))
+        stream.push(AssistantMessageEvent.TextStart(0, baseMsg))
+
+        val appended = StringBuilder("init")
+        repeat(50) { i ->
+            val d = "[$i]"
+            appended.append(d)
+            // Alternate between reusing baseMsg and copying usage WITHOUT changing TextContent.text reference
+            val partial = if (i % 5 == 0) {
+                baseMsg.copy(usage = Usage(input = 10, output = i.toLong(), totalTokens = 10L + i))
+            } else {
+                baseMsg
+            }
+            stream.push(AssistantMessageEvent.TextDelta(0, d, partial))
+        }
+        val latest = stream.latestPartial()
+        assertNotNull(latest)
+        assertEquals(appended.toString(), latest.textContent())
+    }
+
+    @Test
+    fun geminiDeferredUsageCopyOnWriteSchemaAnthropicMergeAndToolValidatorCache() = runTest {
+        // 1. Gemini SSE with per-chunk usageMetadata preserves exact final text & usage
+        val sse = buildString {
+            repeat(30) { i ->
+                val finish = if (i == 29) ""","finishReason":"STOP"""" else ""
+                append(
+                    """data: {"candidates":[{"content":{"parts":[{"text":"p$i "}]} $finish}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":${i + 1},"thoughtsTokenCount":2,"cachedContentTokenCount":10,"totalTokenCount":${102 + i}}}""",
+                )
+                append("\n\n")
+            }
+        }
+        val client = HttpClient(MockEngine {
+            respond(
+                content = sse,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString()),
+            )
+        })
+        try {
+            val geminiModel = Model(
+                id = "gemini-2.5-pro",
+                name = "Gemini 2.5 Pro",
+                api = KnownApi.GOOGLE_GENERATIVE_AI,
+                provider = KnownProvider.GOOGLE,
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            )
+            val geminiApi = GoogleGenerativeAiApi(client, scope = this)
+            val stream = geminiApi.stream(
+                model = geminiModel,
+                context = TranscriptContext(messages = listOf(UserMessage(text = "hi"))),
+                options = SimpleStreamOptions(apiKey = "test-key"),
+            )
+            val result = stream.result()
+            assertEquals((0 until 30).joinToString("") { "p$it " }, result.textContent())
+            assertEquals(90L, result.usage.input)
+            assertEquals(10L, result.usage.cacheRead)
+            assertEquals(32L, result.usage.output)
+
+            // 2. rewriteConstAsEnumForGemini is copy-on-write (preserves exact identity when no const present)
+            val plainSchema = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("path", buildJsonObject { put("type", "string") })
+                })
+            }
+            assertSame(plainSchema, rewriteConstAsEnumForGemini(plainSchema))
+
+            // 3. Anthropic convertMessages merges consecutive user/tool_result blocks cleanly in O(K)
+            val anthropicApi = AnthropicMessagesApi(client, scope = this)
+            val msgs = buildList {
+                repeat(20) { i ->
+                    add(UserMessage(text = "u$i"))
+                }
+            }
+            val payload = anthropicApi.buildRequestPayload(
+                model = visionTargetModel,
+                context = TranscriptContext(messages = msgs),
+                options = SimpleStreamOptions(apiKey = "sk-ant-test", cacheRetention = CacheRetention.SHORT),
+            )
+            val renderedMsgs = payload["messages"]!!.jsonArray
+            assertEquals(1, renderedMsgs.size, "Consecutive user messages must merge into one")
+            val contentBlocks = renderedMsgs[0].jsonObject["content"]!!.jsonArray
+            assertEquals(20, contentBlocks.size)
+            assertEquals("u0", contentBlocks[0].jsonObject["text"]?.jsonPrimitive?.content)
+            assertEquals("u19", contentBlocks[19].jsonObject["text"]?.jsonPrimitive?.content)
+            assertNotNull(contentBlocks[19].jsonObject["cache_control"])
+            assertNull(contentBlocks[0].jsonObject["cache_control"])
+
+            // 4. Tool validator cache handles >256 schemas (LRU eviction) and structural hits cleanly
+            repeat(280) { i ->
+                val schema = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("f$i", buildJsonObject { put("type", "integer") })
+                    })
+                }
+                val tool = Tool("t$i", "desc", schema)
+                val out = validateToolArguments(tool, ToolCall("c$i", "t$i", buildJsonObject { put("f$i", "42") }))
+                assertEquals(42, out["f$i"]?.jsonPrimitive?.content?.toInt())
+            }
         } finally {
             client.close()
         }

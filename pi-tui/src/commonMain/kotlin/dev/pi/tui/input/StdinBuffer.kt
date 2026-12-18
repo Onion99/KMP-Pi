@@ -8,6 +8,7 @@ package dev.pi.tui.input
 public class StdinBuffer(
     private val onData: (String) -> Unit = {},
     private val onPaste: (String) -> Unit = {},
+    private val coalescePrintable: Boolean = false,
 ) {
     private val buffer = StringBuilder()
     private var readPos = 0
@@ -114,6 +115,22 @@ public class StdinBuffer(
 
             val c0 = buffer[readPos]
             if (c0 != '\u001B') {
+                if (coalescePrintable && isCoalescablePrintable(c0)) {
+                    var end = readPos + 1
+                    val limit = minOf(buffer.length, readPos + MAX_COALESCED_RUN_LENGTH)
+                    while (end < limit && isCoalescablePrintable(buffer[end])) {
+                        end++
+                    }
+                    // Keep trailing unpaired high surrogate in buffer if at end of chunk
+                    if (end == buffer.length && end > readPos + 1 && buffer[end - 1].isHighSurrogate()) {
+                        end--
+                    }
+                    val count = end - readPos
+                    val token = buffer.substring(readPos, end)
+                    consume(count)
+                    onData(token)
+                    continue
+                }
                 val step = if (c0.isHighSurrogate() && remaining() >= 2 && buffer[readPos + 1].isLowSurrogate()) 2 else 1
                 val token = buffer.substring(readPos, readPos + step)
                 consume(step)
@@ -192,19 +209,28 @@ public class StdinBuffer(
         return -1
     }
 
+    private fun isCoalescablePrintable(c: Char): Boolean {
+        val code = c.code
+        return code >= 0x20 && code != 0x7F && code !in 0x80..0x9F
+    }
+
     private fun findCsiEnd(sb: StringBuilder, start: Int): Int {
         var i = start + 2
-        while (i < sb.length) {
+        val limit = minOf(sb.length, start + MAX_CSI_SEQUENCE_LENGTH)
+        while (i < limit) {
             val c = sb[i].code
             if (c in 0x40..0x7E) return (i - start) + 1
             i++
         }
+        // Safety valve: release malformed/unterminated CSI prefix so input never wedges or scans O(N^2)
+        if (sb.length - start >= MAX_CSI_SEQUENCE_LENGTH) return 2
         return -1
     }
 
     private fun findStringTerminatorEnd(sb: StringBuilder, start: Int): Int {
         var i = start + 2
-        while (i < sb.length) {
+        val limit = minOf(sb.length, start + MAX_STRING_SEQUENCE_LENGTH)
+        while (i < limit) {
             if (sb[i] == '\u0007') return (i - start) + 1
             if (sb[i] == '\u001B' && i + 1 < sb.length && sb[i + 1] == '\\') return (i - start) + 2
             i++
@@ -216,6 +242,8 @@ public class StdinBuffer(
     }
 
     private companion object {
+        private const val MAX_CSI_SEQUENCE_LENGTH: Int = 256
         private const val MAX_STRING_SEQUENCE_LENGTH: Int = 4096
+        private const val MAX_COALESCED_RUN_LENGTH: Int = 4096
     }
 }

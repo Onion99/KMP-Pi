@@ -3,6 +3,7 @@ package dev.pi.ai
 import com.sun.net.httpserver.HttpServer
 import dev.pi.ai.api.ApiRegistry
 import dev.pi.ai.api.GoogleGenAiSdkApi
+import dev.pi.ai.api.GoogleGenerativeAiApi
 import dev.pi.ai.api.OpenAiSdkCompletionsApi
 import dev.pi.ai.api.OpenAiSdkResponsesApi
 import dev.pi.ai.api.SdkClientPool
@@ -842,6 +843,17 @@ data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_mm
             } finally {
                 registry.close()
             }
+        }
+    }
+
+    @Test
+    fun kmpFallbackRegistryOnJvmIncludesGoogleVertex() {
+        val registry = ApiRegistry(useOfficialSdks = false)
+        try {
+            assertIs<GoogleGenerativeAiApi>(registry.get(KnownApi.GOOGLE_GENERATIVE_AI))
+            assertIs<GoogleGenerativeAiApi>(registry.get(KnownApi.GOOGLE_VERTEX))
+        } finally {
+            registry.close()
         }
     }
 }

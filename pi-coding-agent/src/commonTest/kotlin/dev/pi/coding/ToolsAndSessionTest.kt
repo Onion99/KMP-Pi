@@ -507,6 +507,16 @@ class ToolsAndSessionTest {
                     action(line)
                 }
             }
+
+            override fun forEachLineBounded(
+                path: String,
+                skipLines: Int,
+                maxLineBytes: Int,
+                action: (line: String, exceededLimit: Boolean) -> Boolean,
+            ): Int = delegate.forEachLineBounded(path, skipLines, maxLineBytes) { line, exceeded ->
+                streamedLinesVisited++
+                action(line, exceeded)
+            }
         }
 
         // 1. ReadTool streams and stops immediately after offset+limit without calling readText

@@ -39,11 +39,26 @@ private class NodeFileSystem : FileSystem {
         fs.readFileSync(expandHome(path), "utf8").toString()
 
     override fun forEachLine(path: String, action: (String) -> Boolean) {
+        forEachLineBounded(path) { line, _ -> action(line) }
+    }
+
+    override fun forEachLineBounded(
+        path: String,
+        skipLines: Int,
+        maxLineBytes: Int,
+        action: (line: String, exceededLimit: Boolean) -> Boolean,
+    ): Int {
         val p = expandHome(path)
         val fd: dynamic = fs.openSync(p, "r")
+        val skip = skipLines.coerceAtLeast(0)
+        val limit = maxLineBytes.coerceAtLeast(1)
         val chunkSize = 65536
         val buf: dynamic = js("Buffer.allocUnsafe(chunkSize)")
         var pendingParts: dynamic = null
+        var pendingBytes = 0
+        var lineDiscarded = false
+        var hasPendingLineContent = false
+        var lineIdx = 0
         var stop = false
         try {
             while (!stop) {
@@ -53,46 +68,113 @@ private class NodeFileSystem : FileSystem {
                 while (start < n) {
                     val nl = (buf.indexOf(10, start) as Number).toInt()
                     if (nl < 0 || nl >= n) break
-                    val line: String = if (pendingParts == null) {
-                        val end = if (nl > start && (buf[nl - 1] as Int) == 13) nl - 1 else nl
-                        buf.toString("utf8", start, end).toString()
-                    } else {
-                        if (nl > start) {
-                            val tail: dynamic = buf.subarray(start, nl)
-                            pendingParts.push(tail)
-                        }
-                        val combined: dynamic = js("Buffer.concat(pendingParts)")
+                    val segLen = nl - start
+                    if (lineIdx < skip) {
+                        lineIdx++
+                        hasPendingLineContent = false
+                    } else if (lineDiscarded) {
+                        lineDiscarded = false
                         pendingParts = null
-                        val cLen = (combined.length as Number).toInt()
-                        val end = if (cLen > 0 && (combined[cLen - 1] as Int) == 13) cLen - 1 else cLen
-                        combined.toString("utf8", 0, end).toString()
-                    }
-                    if (!action(line)) {
-                        stop = true
-                        break
+                        pendingBytes = 0
+                        hasPendingLineContent = false
+                    } else {
+                        val totalRawBytes = pendingBytes + segLen
+                        lineIdx++
+                        hasPendingLineContent = false
+                        if (totalRawBytes > limit + 1) {
+                            // Even after optional trailing '\r', line exceeds limit
+                            pendingParts = null
+                            pendingBytes = 0
+                            if (!action("", true)) {
+                                stop = true
+                                break
+                            }
+                        } else if (pendingParts == null) {
+                            val end = if (nl > start && (buf[nl - 1] as Int) == 13) nl - 1 else nl
+                            if (end - start > limit) {
+                                if (!action("", true)) {
+                                    stop = true
+                                    break
+                                }
+                            } else {
+                                val line: String = buf.toString("utf8", start, end).toString()
+                                if (!action(line, false)) {
+                                    stop = true
+                                    break
+                                }
+                            }
+                        } else {
+                            if (nl > start) {
+                                val tail: dynamic = buf.subarray(start, nl)
+                                pendingParts.push(tail)
+                            }
+                            val combined: dynamic = js("Buffer.concat(pendingParts)")
+                            pendingParts = null
+                            pendingBytes = 0
+                            val cLen = (combined.length as Number).toInt()
+                            val end = if (cLen > 0 && (combined[cLen - 1] as Int) == 13) cLen - 1 else cLen
+                            if (end > limit) {
+                                if (!action("", true)) {
+                                    stop = true
+                                    break
+                                }
+                            } else {
+                                val line: String = combined.toString("utf8", 0, end).toString()
+                                if (!action(line, false)) {
+                                    stop = true
+                                    break
+                                }
+                            }
+                        }
                     }
                     start = nl + 1
                 }
                 if (!stop && start < n) {
-                    val rem: dynamic = js("Buffer.from(buf.subarray(start, n))")
-                    if (pendingParts == null) {
-                        pendingParts = js("[rem]")
-                    } else {
-                        pendingParts.push(rem)
+                    val remLen = n - start
+                    hasPendingLineContent = true
+                    if (lineIdx >= skip && !lineDiscarded) {
+                        if (pendingBytes.toLong() + remLen.toLong() > limit.toLong()) {
+                            pendingParts = null
+                            pendingBytes = 0
+                            lineIdx++
+                            if (!action("", true)) {
+                                stop = true
+                            } else {
+                                lineDiscarded = true
+                            }
+                        } else {
+                            val rem: dynamic = js("Buffer.from(buf.subarray(start, n))")
+                            if (pendingParts == null) {
+                                pendingParts = js("[rem]")
+                            } else {
+                                pendingParts.push(rem)
+                            }
+                            pendingBytes += remLen
+                        }
                     }
                 }
             }
-            if (!stop && pendingParts != null) {
-                val combined: dynamic = js("Buffer.concat(pendingParts)")
-                val cLen = (combined.length as Number).toInt()
-                if (cLen > 0) {
-                    val end = if ((combined[cLen - 1] as Int) == 13) cLen - 1 else cLen
-                    action(combined.toString("utf8", 0, end).toString())
+            if (!stop && hasPendingLineContent && !lineDiscarded) {
+                if (lineIdx < skip) {
+                    lineIdx++
+                } else if (pendingParts != null) {
+                    lineIdx++
+                    val combined: dynamic = js("Buffer.concat(pendingParts)")
+                    val cLen = (combined.length as Number).toInt()
+                    if (cLen > 0) {
+                        val end = if ((combined[cLen - 1] as Int) == 13) cLen - 1 else cLen
+                        if (end > limit) {
+                            action("", true)
+                        } else {
+                            action(combined.toString("utf8", 0, end).toString(), false)
+                        }
+                    }
                 }
             }
         } finally {
             runCatching { fs.closeSync(fd) }
         }
+        return lineIdx
     }
 
     override fun readBytes(path: String): ByteArray {
@@ -266,6 +348,9 @@ private class NodeProcessExecutor : ProcessExecutor {
         opts.windowsHide = true
 
         val child = cp.spawn(shell, args, opts)
+        val sdMod: dynamic = requireNode("string_decoder")
+        val stdoutDecoder: dynamic = if (sdMod != null) js("new sdMod.StringDecoder('utf8')") else null
+        val stderrDecoder: dynamic = if (sdMod != null) js("new sdMod.StringDecoder('utf8')") else null
         val unboundedOutput = if (maxTailBytes == null) StringBuilder() else null
         val tailChunks = if (maxTailBytes != null) ArrayDeque<String>() else null
         val tailChunkBytes = if (maxTailBytes != null) ArrayDeque<Int>() else null
@@ -276,9 +361,13 @@ private class NodeProcessExecutor : ProcessExecutor {
         var spillPath: String? = null
         var spillFd: dynamic = null
         val chunkChannel = Channel<String>(Channel.UNLIMITED)
+        var pendingPreviewBytes = 0
+        var streamPaused = false
+        val maxPreviewBufferBytes = 256 * 1024
         val done = CompletableDeferred<Int?>()
 
-        fun recordChunk(text: String) {
+        fun recordChunk(text: String, rawByteLen: Int = -1) {
+            if (text.isEmpty()) return
             for (c in text) {
                 if (c == '\n') totalNewlines++
             }
@@ -286,7 +375,7 @@ private class NodeProcessExecutor : ProcessExecutor {
                 unboundedOutput.append(text)
                 return
             }
-            val byteLen = text.encodeToByteArray().size
+            val byteLen = if (rawByteLen >= 0) rawByteLen else text.encodeToByteArray().size
             totalBytes += byteLen.toLong()
             if (spillFd != null) {
                 runCatching { fs.writeSync(spillFd, text) }
@@ -317,20 +406,44 @@ private class NodeProcessExecutor : ProcessExecutor {
             return sb.toString()
         }
 
-        fun handleData(data: dynamic) {
-            val text = data.toString()
-            recordChunk(text)
-            chunkChannel.trySend(text)
-        }
-
-        val consumerJob = launch {
-            for (c in chunkChannel) {
-                onOutputChunk(c)
+        fun handleStreamData(data: dynamic, decoder: dynamic) {
+            val rawLen = (data?.length as? Number)?.toInt() ?: -1
+            val text: String = if (decoder != null) decoder.write(data).toString() else data.toString()
+            if (text.isEmpty()) return
+            recordChunk(text, rawLen)
+            val sendRes = chunkChannel.trySend(text)
+            if (sendRes.isSuccess) {
+                pendingPreviewBytes += if (rawLen > 0) rawLen else text.length
+                if (!streamPaused && pendingPreviewBytes >= maxPreviewBufferBytes) {
+                    streamPaused = true
+                    runCatching { child.stdout?.pause() }
+                    runCatching { child.stderr?.pause() }
+                }
             }
         }
 
-        child.stdout.on("data", ::handleData)
-        child.stderr.on("data", ::handleData)
+        val consumerJob = launch {
+            try {
+                for (c in chunkChannel) {
+                    onOutputChunk(c)
+                    pendingPreviewBytes = (pendingPreviewBytes - c.length).coerceAtLeast(0)
+                    if (streamPaused && pendingPreviewBytes <= maxPreviewBufferBytes / 4) {
+                        streamPaused = false
+                        runCatching { child.stdout?.resume() }
+                        runCatching { child.stderr?.resume() }
+                    }
+                }
+            } finally {
+                if (streamPaused) {
+                    streamPaused = false
+                    runCatching { child.stdout?.resume() }
+                    runCatching { child.stderr?.resume() }
+                }
+            }
+        }
+
+        child.stdout.on("data") { data: dynamic -> handleStreamData(data, stdoutDecoder) }
+        child.stderr.on("data") { data: dynamic -> handleStreamData(data, stderrDecoder) }
         child.on("error") { err: dynamic ->
             val msg = err?.message?.toString() ?: err.toString()
             recordChunk(msg)
@@ -339,6 +452,20 @@ private class NodeProcessExecutor : ProcessExecutor {
             done.complete(1)
         }
         child.on("close") { code: dynamic ->
+            if (stdoutDecoder != null) {
+                val tail = stdoutDecoder.end().toString()
+                if (tail.isNotEmpty()) {
+                    recordChunk(tail)
+                    chunkChannel.trySend(tail)
+                }
+            }
+            if (stderrDecoder != null) {
+                val tail = stderrDecoder.end().toString()
+                if (tail.isNotEmpty()) {
+                    recordChunk(tail)
+                    chunkChannel.trySend(tail)
+                }
+            }
             chunkChannel.close()
             done.complete(if (code == null || code == undefined) null else (code as Number).toInt())
         }

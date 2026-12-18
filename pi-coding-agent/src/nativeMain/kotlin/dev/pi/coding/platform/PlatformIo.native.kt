@@ -200,20 +200,28 @@ private class PosixFileSystem : FileSystem {
     override fun readText(path: String): String = readBytes(path).decodeToString()
 
     override fun forEachLine(path: String, action: (String) -> Boolean) {
+        forEachLineBounded(path) { line, _ -> action(line) }
+    }
+
+    override fun forEachLineBounded(
+        path: String,
+        skipLines: Int,
+        maxLineBytes: Int,
+        action: (line: String, exceededLimit: Boolean) -> Boolean,
+    ): Int {
         val p = expandHome(path)
         val fp = nativeOpenFile(p, "rb") ?: throw IllegalStateException("File not found: $path")
+        val skip = skipLines.coerceAtLeast(0)
+        val limit = maxLineBytes.coerceAtLeast(1)
+        var lineIdx = 0
         try {
-            val chunk = ByteArray(16384)
+            val chunk = ByteArray(65536)
             var lineBuf = ByteArray(1024)
             var lineLen = 0
+            var skipNextLf = false
+            var lineDiscarded = false
+            var hasPendingLineContent = false
             var stop = false
-
-            fun emitLine(): Boolean {
-                val end = if (lineLen > 0 && lineBuf[lineLen - 1] == '\r'.code.toByte()) lineLen - 1 else lineLen
-                val str = if (end == 0) "" else lineBuf.decodeToString(0, end)
-                lineLen = 0
-                return action(str)
-            }
 
             fun appendSlice(src: ByteArray, from: Int, to: Int) {
                 val count = to - from
@@ -221,7 +229,11 @@ private class PosixFileSystem : FileSystem {
                 val needed = lineLen + count
                 if (needed > lineBuf.size) {
                     var newSize = lineBuf.size * 2
-                    while (newSize < needed) newSize *= 2
+                    while (newSize < needed) {
+                        val doubled = newSize * 2
+                        newSize = if (doubled <= 0) needed else doubled
+                    }
+                    if (limit < Int.MAX_VALUE && newSize > limit) newSize = limit
                     lineBuf = lineBuf.copyOf(newSize)
                 }
                 src.copyInto(lineBuf, destinationOffset = lineLen, startIndex = from, endIndex = to)
@@ -232,37 +244,96 @@ private class PosixFileSystem : FileSystem {
                 while (!stop) {
                     val n = fread(pinned.addressOf(0), 1u, chunk.size.convert(), fp).toInt()
                     if (n <= 0) break
-                    var segStart = 0
-                    for (i in 0 until n) {
-                        if (chunk[i] == '\n'.code.toByte()) {
-                            if (lineLen == 0) {
-                                val end = if (i > segStart && chunk[i - 1] == '\r'.code.toByte()) i - 1 else i
-                                val str = if (end == segStart) "" else chunk.decodeToString(segStart, end)
-                                if (!action(str)) {
-                                    stop = true
-                                    break
-                                }
-                            } else {
-                                appendSlice(chunk, segStart, i)
-                                if (!emitLine()) {
-                                    stop = true
-                                    break
+                    var pos = 0
+                    if (skipNextLf && pos < n) {
+                        if (chunk[pos] == 10.toByte()) pos++
+                        skipNextLf = false
+                    }
+                    var segStart = pos
+                    var i = pos
+                    while (i < n) {
+                        val b = chunk[i]
+                        if (b == 10.toByte() || b == 13.toByte()) {
+                            val lineEnd = i
+                            if (b == 13.toByte()) {
+                                if (i + 1 < n) {
+                                    if (chunk[i + 1] == 10.toByte()) i++
+                                } else {
+                                    skipNextLf = true
                                 }
                             }
-                            segStart = i + 1
+                            if (lineIdx < skip) {
+                                lineIdx++
+                                hasPendingLineContent = false
+                            } else if (lineDiscarded) {
+                                lineDiscarded = false
+                                lineLen = 0
+                                hasPendingLineContent = false
+                            } else {
+                                val segLen = lineEnd - segStart
+                                val totalLen = lineLen.toLong() + segLen.toLong()
+                                lineIdx++
+                                hasPendingLineContent = false
+                                if (totalLen > limit.toLong()) {
+                                    lineLen = 0
+                                    if (!action("", true)) {
+                                        stop = true
+                                        break
+                                    }
+                                } else if (lineLen == 0) {
+                                    val str = if (segLen == 0) "" else chunk.decodeToString(segStart, lineEnd)
+                                    if (!action(str, false)) {
+                                        stop = true
+                                        break
+                                    }
+                                } else {
+                                    appendSlice(chunk, segStart, lineEnd)
+                                    val str = if (lineLen == 0) "" else lineBuf.decodeToString(0, lineLen)
+                                    lineLen = 0
+                                    if (!action(str, false)) {
+                                        stop = true
+                                        break
+                                    }
+                                }
+                            }
+                            i++
+                            segStart = i
+                        } else {
+                            i++
                         }
                     }
                     if (!stop && segStart < n) {
-                        appendSlice(chunk, segStart, n)
+                        val rem = n - segStart
+                        hasPendingLineContent = true
+                        if (lineIdx >= skip && !lineDiscarded) {
+                            if (lineLen.toLong() + rem.toLong() > limit.toLong()) {
+                                lineLen = 0
+                                lineIdx++
+                                if (!action("", true)) {
+                                    stop = true
+                                } else {
+                                    lineDiscarded = true
+                                }
+                            } else {
+                                appendSlice(chunk, segStart, n)
+                            }
+                        }
                     }
                 }
             }
-            if (!stop && lineLen > 0) {
-                emitLine()
+            if (!stop && hasPendingLineContent && !lineDiscarded) {
+                if (lineIdx < skip) {
+                    lineIdx++
+                } else {
+                    lineIdx++
+                    val str = if (lineLen == 0) "" else lineBuf.decodeToString(0, lineLen)
+                    action(str, false)
+                }
             }
         } finally {
             fclose(fp)
         }
+        return lineIdx
     }
 
     override fun readBytes(path: String): ByteArray {

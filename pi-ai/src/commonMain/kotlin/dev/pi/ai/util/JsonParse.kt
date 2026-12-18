@@ -6,7 +6,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlin.time.TimeSource
 
 private val validJsonEscapes = setOf('"', '\\', '/', 'b', 'f', 'n', 'r', 't')
 
@@ -581,41 +580,37 @@ internal class StreamingToolJsonAccumulator {
 }
 
 /**
- * Accumulates streamed text/thinking deltas in O(N) via a [StringBuilder] while bounding
- * immutable `String` snapshot materialization on large (>4 KiB) blocks to prevent O(N^2) copy churn.
+ * Accumulates streamed text/thinking deltas in O(N) via a [StringBuilder] while strictly bounding
+ * immutable `String` snapshot materialization by copy-credit budgeting (`<= ~4x` total char copies
+ * regardless of network pacing or message size), eliminating O(N^2) copy amplification.
  */
 internal class StreamingTextAccumulator(
     initial: String = "",
-    private val immediateThresholdChars: Int = 4096,
-    private val snapshotIntervalMs: Long = 32L,
+    private val immediateThresholdChars: Int = 256,
+    private val creditPerChar: Long = 4L,
 ) {
     private val buffer = StringBuilder(initial)
     private var cachedSnapshot: String = initial
     private var lastSnapshotLen: Int = initial.length
-    private var lastSnapshotMark: TimeSource.Monotonic.ValueTimeMark? = null
     private var copyCredit: Long = 0L
 
     fun append(delta: String) {
         if (delta.isNotEmpty()) {
             buffer.append(delta)
-            copyCredit += delta.length.toLong() * 8L
+            copyCredit += delta.length.toLong() * creditPerChar
         }
     }
 
-    /** Returns an up-to-date snapshot (bounded to O(N) copy work on huge blocks) and whether it changed. */
+    /** Returns an up-to-date snapshot (strictly O(N) amortized total copy work) and whether it changed. */
     fun previewSnapshot(): Pair<String, Boolean> {
         val len = buffer.length
         if (len == lastSnapshotLen) return cachedSnapshot to false
-        val mark = lastSnapshotMark
-        val dynamicIntervalMs = if (len <= 32_768) snapshotIntervalMs else maxOf(snapshotIntervalMs, len.toLong() / 512L)
-        val shouldMaterialize = len <= immediateThresholdChars ||
-            mark == null ||
-            copyCredit >= len.toLong() ||
-            mark.elapsedNow().inWholeMilliseconds >= dynamicIntervalMs
+        val shouldMaterialize = lastSnapshotLen == 0 ||
+            len <= immediateThresholdChars ||
+            copyCredit >= len.toLong()
         if (shouldMaterialize) {
             cachedSnapshot = buffer.toString()
             lastSnapshotLen = len
-            lastSnapshotMark = TimeSource.Monotonic.markNow()
             copyCredit = 0L
             return cachedSnapshot to true
         }
@@ -627,6 +622,7 @@ internal class StreamingTextAccumulator(
         if (buffer.length != lastSnapshotLen) {
             cachedSnapshot = buffer.toString()
             lastSnapshotLen = buffer.length
+            copyCredit = 0L
         }
         return cachedSnapshot
     }

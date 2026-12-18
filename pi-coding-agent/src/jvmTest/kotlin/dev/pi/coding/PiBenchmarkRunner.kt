@@ -4,6 +4,7 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.util.SseDecoder
 import dev.pi.ai.util.parseStreamingJson
+import dev.pi.coding.modes.interactive.ToolRenderers
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.AppliedEditsResult
@@ -13,10 +14,13 @@ import dev.pi.coding.tools.TextEdit
 import dev.pi.coding.tools.truncateTail
 import dev.pi.mcp.protocol.JsonRpcMessage
 import dev.pi.mcp.transport.JsonRpcLineReader
+import dev.pi.schema.CompileOptions
 import dev.pi.schema.ParseResult
 import dev.pi.schema.compileSchema
+import dev.pi.tui.components.Editor
 import dev.pi.tui.components.Markdown
 import dev.pi.tui.components.MarkdownTheme
+import dev.pi.tui.components.Text
 import dev.pi.tui.core.Component
 import dev.pi.tui.core.TUI
 import dev.pi.tui.core.TuiMode
@@ -650,5 +654,187 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
             chk = chk * 31L + list.size
         }
         Triple(10L * 80L, totalSessBytes * 10L, err to chk)
+    }
+
+    // 14. Batch 1: Adversarial unterminated ANSI CSI/OSC burst (15,000 repeats each)
+    val oscBurst15k = "\u001B]".repeat(15_000)
+    val csiBurst15k = "\u001B[".repeat(15_000)
+    val ansiBurstBytes = (oscBurst15k.length + csiBurst15k.length).toLong()
+    measureBenchmark("ansi_unterminated_burst_15k", label, warmup, measure) {
+        val w1 = visibleWidth(oscBurst15k)
+        val w2 = visibleWidth(csiBurst15k)
+        val err = if (w1 <= 0 || w2 <= 0) 1L else 0L
+        Triple(30_000L, ansiBurstBytes, err to (w1.toLong() * 31L + w2.toLong()))
+    }
+
+    // 15. Batch 1: Adversarial unmatched '[' Markdown inline bracket bomb (10,000 repeats)
+    val bracketBomb10k = "[".repeat(10_000) + "]"
+    measureBenchmark("markdown_unmatched_brackets_10k", label, warmup, measure) {
+        val lines = Markdown(bracketBomb10k, 0, 0, mdDefaultTheme, null).render(100)
+        val err = if (lines.isEmpty()) 1L else 0L
+        Triple(10_000L, bracketBomb10k.length.toLong(), err to lines.size.toLong())
+    }
+
+    // 16. Batch 2: Streaming 400-delta Markdown bullet list containing '|' (pipe list cliff)
+    val pipeListDeltas = List(400) { i -> "- step ${i + 1}: run `cmd | grep ${i + 1}` or check alpha | beta\n" }
+    val pipeListBytes = pipeListDeltas.sumOf { it.length.toLong() }
+    measureBenchmark("markdown_stream_pipes_list_400", label, warmup, measure) {
+        val md = Markdown("", 1, 0, mdDefaultTheme, null)
+        var chk = 0L
+        var lastCount = 0
+        if (mdAppendMethod != null) {
+            for (d in pipeListDeltas) {
+                mdAppendMethod.invoke(md, d)
+                val r = md.render(100)
+                lastCount = r.size
+                chk += lastCount
+            }
+        } else {
+            val sb = StringBuilder(pipeListBytes.toInt())
+            for (d in pipeListDeltas) {
+                sb.append(d)
+                md.setText(sb.toString())
+                val r = md.render(100)
+                lastCount = r.size
+                chk += lastCount
+            }
+        }
+        val err = if (lastCount < 400) 1L else 0L
+        Triple(400L, pipeListBytes, err to chk)
+    }
+
+    // 17. Batch 2: TUI REGULAR 150-frame live stream beneath 200 historical children (~4,000 lines)
+    val histTexts = List(200) { idx ->
+        (1..20).joinToString("\n") { j -> "history-msg-$idx-line-$j: payload 0123456789abcdef" }
+    }
+    val histBytes = histTexts.sumOf { it.length.toLong() }
+    measureBenchmark("tui_regular_4k_history_stream_150f", label, warmup, measure) {
+        val termScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var err = 0L
+        var chk = 0L
+        try {
+            val vt = VirtualTerminal(100, 30, true)
+            val tui = TUI(vt, TuiMode.REGULAR, false, termScope)
+            for (h in histTexts) tui.addChild(Text(h))
+            val live = Markdown("", 1, 0, mdDefaultTheme, null)
+            tui.addChild(live)
+            tui.start()
+            tui.renderNow(false)
+            val liveBuf = StringBuilder()
+            repeat(150) { f ->
+                val d = "- streaming token frame $f: incremental regular diff\n"
+                if (mdAppendMethod != null) {
+                    mdAppendMethod.invoke(live, d)
+                } else {
+                    liveBuf.append(d)
+                    live.setText(liveBuf.toString())
+                }
+                tui.renderNow(false)
+                chk += vt.getRenderedLines().size
+            }
+            if (vt.getRenderedLines().size < 4_000) err++
+            tui.stop()
+            Triple(150L, histBytes, err to chk)
+        } finally {
+            termScope.cancel()
+        }
+    }
+
+    // 18. Batch 2: Editor 30k-char ASCII nav/backspace + 30k-line bracketed paste + 2k-line windowed render
+    val editorLongLine = "a".repeat(30_000)
+    val editorHugePaste = "\u001B[200~" + (1..30_000).joinToString("\n") { "line-$it" } + "\u001B[201~"
+    val editor2kDoc = (1..2_000).joinToString("\n") { "row-$it: sample editor content" }
+    val editorBytes = (editorLongLine.length + editorHugePaste.length + editor2kDoc.length).toLong()
+    measureBenchmark("editor_30k_line_nav_and_paste", label, warmup, measure) {
+        val editor = Editor().apply { focused = true }
+        var err = 0L
+        var chk = 0L
+        editor.setText(editorLongLine)
+        repeat(200) {
+            editor.handleInput("\u001B[D")
+            editor.handleInput("\u007F")
+        }
+        if (editor.getText().length != 29_800) err++
+        chk += editor.getText().length
+        editor.clear()
+        editor.handleInput(editorHugePaste)
+        if (!editor.getText().startsWith("[paste #1 +30000 lines]")) err++
+        chk += editor.getText().length
+        editor.setText(editor2kDoc)
+        repeat(25) {
+            editor.handleInput("\u001B[A")
+            chk += editor.render(80).size
+        }
+        Triple(226L, editorBytes, err to chk)
+    }
+
+    // 19. Batch 2: SchemaValidator 10k parse(coerce=true) + errors() on 80-variant $ref+allOf tagged oneOf
+    val refDefs = (0 until 80).joinToString(",") { i ->
+        """"V$i":{"allOf":[{"${'$'}ref":"#/${'$'}defs/Base"},{"properties":{"kind":{"const":"k$i"},"n":{"type":"integer"}},"required":["kind","n"]}]}"""
+    }
+    val refBranches = (0 until 80).joinToString(",") { i -> """{"${'$'}ref":"#/${'$'}defs/V$i"}""" }
+    val refUnionSchema = PiAiJson.parseToJsonElement(
+        """{"${'$'}defs":{"Base":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},$refDefs},"oneOf":[$refBranches]}""",
+    )
+    val refUnionValidator = compileSchema(refUnionSchema, CompileOptions(coerce = true))
+    val refUnionPayloads = List(80) { i ->
+        PiAiJson.parseToJsonElement("""{"id":"req-$i","kind":"k$i","n":"$i"}""")
+    }
+    val refUnionBadPayload = PiAiJson.parseToJsonElement("""{"id":"req-x","kind":"unknown","n":1}""")
+    measureBenchmark("schema_ref_allof_tagged_union_10k", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        repeat(10_000) { i ->
+            if (i % 10 == 0) {
+                val errs = refUnionValidator.errors(refUnionBadPayload)
+                if (errs.isEmpty()) err++
+                chk += errs.size
+            } else {
+                val res = refUnionValidator.parse(refUnionPayloads[i % 80])
+                if (res !is ParseResult.Ok) err++
+                chk += 1L
+            }
+        }
+        Triple(10_000L, 10_000L * 40L, err to chk)
+    }
+
+    // 20. Batch 2: SchemaValidator 10k parse(coerce=true) on 1,000-member enum
+    val enum1kSchema = JsonObject(mapOf("enum" to JsonArray((0 until 1_000).map { JsonPrimitive(it.toString()) })))
+    val enum1kValidator = compileSchema(enum1kSchema, CompileOptions(coerce = true))
+    val enumHitInputs = List(1_000) { JsonPrimitive(it) }
+    val enumMissInput = JsonPrimitive(999_999)
+    measureBenchmark("schema_large_enum_coerce_10k", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        repeat(10_000) { i ->
+            val r = if (i % 2 == 0) {
+                enum1kValidator.parse(enumHitInputs[i % 1_000])
+            } else {
+                enum1kValidator.parse(enumMissInput)
+            }
+            val expectOk = i % 2 == 0
+            if ((r is ParseResult.Ok) != expectOk) err++
+            chk += if (r is ParseResult.Ok) 1L else 2L
+        }
+        Triple(10_000L, 10_000L * 8L, err to chk)
+    }
+
+    // 21. Batch 1: Collapsed 10,000-line diff rendering (50 ops per iteration)
+    val hugeDiff10k = buildString(650_000) {
+        append("@@ -1,5000 +1,5000 @@\n")
+        for (i in 1..5_000) {
+            append("-val oldItem_$i = computeLegacyValue($i, \"alpha_beta_gamma\")\n")
+            append("+val newItem_$i = computeOptimizedValue($i, \"alpha_delta_gamma\")\n")
+        }
+    }
+    measureBenchmark("tool_diff_collapsed_10k_lines", label, warmup, measure) {
+        var err = 0L
+        var chk = 0L
+        repeat(50) {
+            val out = ToolRenderers.renderInlineColoredDiff(hugeDiff10k, maxLines = 12)
+            if (out.isEmpty() || "more diff lines" !in out) err++
+            chk = chk * 31L + out.length
+        }
+        Triple(50L, hugeDiff10k.length.toLong() * 50L, err to chk)
     }
 }

@@ -18,11 +18,5 @@ internal actual fun platformDefaultApiProviders(
         GoogleGenAiSdkApi(KnownApi.GOOGLE_VERTEX, scope),
     )
 } else {
-    listOf(
-        OpenAiCompletionsApi(httpClient, scope),
-        OpenAiResponsesApi(httpClient, scope),
-        OpenAiCodexResponsesApi(httpClient, scope),
-        AnthropicMessagesApi(httpClient, scope),
-        GoogleGenerativeAiApi(httpClient, scope),
-    )
+    kmpDefaultApiProviders(httpClient, scope)
 }

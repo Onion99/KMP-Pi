@@ -22,6 +22,7 @@ import kotlinx.cinterop.value
 import kotlinx.cinterop.wcstr
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import platform.posix.getenv
 import platform.windows.CREATE_NO_WINDOW
 import platform.windows.CREATE_UNICODE_ENVIRONMENT
@@ -93,6 +95,7 @@ public class MingwStdioTransport(
 
     private var scope: CoroutineScope? = null
     private var readerJob: Job? = null
+    private var stderrJob: Job? = null
 
     public fun getStderrTail(): String = lineReader.getStderrTail()
 
@@ -100,7 +103,7 @@ public class MingwStdioTransport(
         if (closed) throw McpConnectionClosedError("StdioTransport already closed")
         if (hProcess != null) return
 
-        withContext(Dispatchers.Default) {
+        withContext(Dispatchers.IO) {
             memScoped {
                 val sa = alloc<SECURITY_ATTRIBUTES>().apply {
                     nLength = sizeOf<SECURITY_ATTRIBUTES>().convert()
@@ -208,101 +211,57 @@ public class MingwStdioTransport(
                 hStdoutRead = stdoutRead.value
                 hStderrRead = stderrRead.value
 
-                val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
                 scope = readerScope
+                val errJob = readerScope.launch {
+                    runBlockingPipeReadLoop(handle = stderrRead.value!!, isStdout = false)
+                }
+                stderrJob = errJob
                 readerJob = readerScope.launch {
-                    runReadLoop(
-                        procHandle = pi.hProcess!!,
-                        outHandle = stdoutRead.value!!,
-                        errHandle = stderrRead.value!!,
-                    )
+                    try {
+                        runBlockingPipeReadLoop(handle = stdoutRead.value!!, isStdout = true)
+                        withTimeoutOrNull(200L) { errJob.join() }
+                        lineReader.end()
+                    } catch (t: Throwable) {
+                        if (!closed) emitError(t)
+                    } finally {
+                        closed = true
+                        emitClose()
+                    }
                 }
             }
         }
     }
 
-    private fun runReadLoop(
-        procHandle: HANDLE,
-        outHandle: HANDLE,
-        errHandle: HANDLE,
+    /**
+     * Dedicated blocking Win32 `ReadFile` loop on `Dispatchers.IO`: wakes instantaneously when
+     * pipe data arrives (0ms polling latency, 0 idle CPU wakeups) and returns cleanly on EOF /
+     * `ERROR_BROKEN_PIPE` when the child closes the pipe or exits.
+     */
+    private fun runBlockingPipeReadLoop(
+        handle: HANDLE,
+        isStdout: Boolean,
     ) {
-        val stdoutDecoder = NativeUtf8StreamDecoder()
-        val stderrDecoder = NativeUtf8StreamDecoder()
+        val decoder = NativeUtf8StreamDecoder()
         val buf = ByteArray(8192)
-        try {
-            memScoped {
-                val avail = alloc<DWORDVar>()
-                val bytesRead = alloc<DWORDVar>()
-
-                fun drainPipe(handle: HANDLE, isStdout: Boolean): Boolean {
-                    avail.value = 0u
-                    val ok = PeekNamedPipe(handle, null, 0u, null, avail.ptr, null) != 0
-                    if (!ok) return false
-                    if (avail.value == 0u) return true
-                    val toRead = minOf(buf.size.toUInt(), avail.value)
-                    val readOk = buf.usePinned { pinned ->
-                        ReadFile(handle, pinned.addressOf(0), toRead, bytesRead.ptr, null) != 0
-                    }
-                    val n = bytesRead.value.toInt()
-                    if (readOk && n > 0) {
-                        if (isStdout) {
-                            val text = stdoutDecoder.decode(buf, n)
-                            if (text.isNotEmpty()) lineReader.feedStdout(text)
-                        } else {
-                            val text = stderrDecoder.decode(buf, n)
-                            if (text.isNotEmpty()) lineReader.feedStderr(text)
-                        }
-                    }
-                    return readOk
+        memScoped {
+            val bytesRead = alloc<DWORDVar>()
+            while (!closed && scope?.isActive == true) {
+                bytesRead.value = 0u
+                val ok = buf.usePinned { pinned ->
+                    ReadFile(handle, pinned.addressOf(0), buf.size.toUInt(), bytesRead.ptr, null) != 0
                 }
-
-                while (!closed && scope?.isActive == true) {
-                    var didWork = false
-
-                    avail.value = 0u
-                    val outOk = PeekNamedPipe(outHandle, null, 0u, null, avail.ptr, null) != 0
-                    if (outOk && avail.value > 0u) {
-                        drainPipe(outHandle, isStdout = true)
-                        didWork = true
-                    }
-
-                    avail.value = 0u
-                    val errOk = PeekNamedPipe(errHandle, null, 0u, null, avail.ptr, null) != 0
-                    if (errOk && avail.value > 0u) {
-                        drainPipe(errHandle, isStdout = false)
-                        didWork = true
-                    }
-
-                    if (didWork) continue
-
-                    val waitRes = WaitForSingleObject(procHandle, 10u)
-                    if (waitRes == WAIT_OBJECT_0.convert<UInt>() || !outOk) {
-                        // Drain all remaining buffered bytes after child exits.
-                        while (true) {
-                            avail.value = 0u
-                            if (PeekNamedPipe(outHandle, null, 0u, null, avail.ptr, null) == 0 || avail.value == 0u) break
-                            if (!drainPipe(outHandle, isStdout = true)) break
-                        }
-                        while (true) {
-                            avail.value = 0u
-                            if (PeekNamedPipe(errHandle, null, 0u, null, avail.ptr, null) == 0 || avail.value == 0u) break
-                            if (!drainPipe(errHandle, isStdout = false)) break
-                        }
-                        break
-                    }
+                val n = bytesRead.value.toInt()
+                if (!ok || n <= 0) break
+                val text = decoder.decode(buf, n)
+                if (text.isNotEmpty()) {
+                    if (isStdout) lineReader.feedStdout(text) else lineReader.feedStderr(text)
                 }
             }
-
-            val outTail = stdoutDecoder.flush()
-            if (outTail.isNotEmpty()) lineReader.feedStdout(outTail)
-            val errTail = stderrDecoder.flush()
-            if (errTail.isNotEmpty()) lineReader.feedStderr(errTail)
-            lineReader.end()
-        } catch (t: Throwable) {
-            if (!closed) emitError(t)
-        } finally {
-            closed = true
-            emitClose()
+        }
+        val tail = decoder.flush()
+        if (tail.isNotEmpty()) {
+            if (isStdout) lineReader.feedStdout(tail) else lineReader.feedStderr(tail)
         }
     }
 
@@ -312,7 +271,7 @@ public class MingwStdioTransport(
         writeMutex.withLock {
             if (closed) throw McpConnectionClosedError("StdioTransport is closed")
             val handle = hStdinWrite ?: throw McpConnectionClosedError("StdioTransport not started")
-            withContext(Dispatchers.Default) {
+            withContext(Dispatchers.IO) {
                 memScoped {
                     val written = alloc<DWORDVar>()
                     var offset = 0
@@ -341,13 +300,12 @@ public class MingwStdioTransport(
     override suspend fun close() {
         if (closed && hProcess == null) return
         closed = true
-        withContext(NonCancellable + Dispatchers.Default) {
-            writeMutex.withLock {
-                val stdinH = hStdinWrite
-                hStdinWrite = null
-                if (stdinH != null) {
-                    CloseHandle(stdinH)
-                }
+        withContext(NonCancellable + Dispatchers.IO) {
+            // Close stdin handle directly so any blocked WriteFile unblocks without deadlocking on writeMutex.
+            val stdinH = hStdinWrite
+            hStdinWrite = null
+            if (stdinH != null) {
+                CloseHandle(stdinH)
             }
 
             val procH = hProcess
@@ -362,8 +320,14 @@ public class MingwStdioTransport(
 
             val rj = readerJob
             readerJob = null
+            val ej = stderrJob
+            stderrJob = null
             rj?.cancel()
-            runCatching { rj?.join() }
+            ej?.cancel()
+            withTimeoutOrNull(1_000L) {
+                runCatching { rj?.join() }
+                runCatching { ej?.join() }
+            }
             scope?.cancel()
             scope = null
 

@@ -18,6 +18,33 @@ public interface FileSystem {
     public fun forEachLine(path: String, action: (String) -> Boolean) {
         streamStringLines(readText(path), action)
     }
+
+    /**
+     * Streams lines starting at 0-indexed [skipLines] while capping any single line's UTF-8 byte
+     * buffer at [maxLineBytes]. Lines exceeding [maxLineBytes] invoke [action] with `exceededLimit = true`
+     * without buffering the rest of the line into memory. Returns the total number of lines encountered
+     * before stopping early or reaching EOF.
+     */
+    public fun forEachLineBounded(
+        path: String,
+        skipLines: Int = 0,
+        maxLineBytes: Int = Int.MAX_VALUE,
+        action: (line: String, exceededLimit: Boolean) -> Boolean,
+    ): Int {
+        val skip = skipLines.coerceAtLeast(0)
+        val limit = maxLineBytes.coerceAtLeast(1)
+        var lineIdx = 0
+        forEachLine(path) { line ->
+            val currentIdx = lineIdx++
+            if (currentIdx < skip) {
+                true
+            } else {
+                val exceeded = limit < Int.MAX_VALUE && line.encodeToByteArray().size > limit
+                action(if (exceeded) "" else line, exceeded)
+            }
+        }
+        return lineIdx
+    }
     public fun readFirstLine(path: String, skipBlank: Boolean = true): String? {
         var found: String? = null
         forEachLine(path) { line ->
