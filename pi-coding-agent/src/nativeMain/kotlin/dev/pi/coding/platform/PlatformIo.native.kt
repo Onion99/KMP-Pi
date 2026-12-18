@@ -188,7 +188,33 @@ internal class NativeOutputSpillBuffer(
     }
 }
 
-private class PosixFileSystem : FileSystem {
+private class PosixFileSystem : FileSystem, PositionedFiles {
+    override fun stamp(path: String): FileStamp {
+        val stat = nativePathInfo(expandHome(path))
+        return FileStamp(stat.size, stat.modifiedMs)
+    }
+
+    override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
+        val fp = nativeOpenFile(expandHome(path), "rb") ?: error("Cannot read: $path")
+        try {
+            var remaining = offset
+            while (remaining > 0L) {
+                val step = minOf(remaining, Int.MAX_VALUE.toLong())
+                check(platform.posix.fseek(fp, step.convert(), platform.posix.SEEK_CUR) == 0) { "Cannot seek: $path" }
+                remaining -= step
+            }
+            buffer.usePinned { pinned ->
+                while (true) {
+                    val n = fread(pinned.addressOf(0), 1u, buffer.size.convert(), fp).toInt()
+                    check(platform.posix.ferror(fp) == 0) { "Cannot read: $path" }
+                    if (n <= 0 || !consume(n)) break
+                }
+            }
+        } finally {
+            fclose(fp)
+        }
+    }
+
     private val sep: Char get() = if (nativeIsWindows()) '\\' else '/'
 
     override fun exists(path: String): Boolean = nativePathInfo(expandHome(path)).exists
@@ -390,13 +416,7 @@ private class PosixFileSystem : FileSystem {
         val bytes = content.encodeToByteArray()
         try {
             nativeWritePrivateBytes(tmp, bytes)
-            if (!nativeRename(tmp, p)) {
-                nativeRemove(p)
-                if (!nativeRename(tmp, p)) {
-                    nativeWritePrivateBytes(p, bytes)
-                    nativeRemove(tmp)
-                }
-            }
+            check(nativeRename(tmp, p)) { "Cannot replace file: $path" }
         } catch (t: Throwable) {
             nativeRemove(tmp)
             throw t
@@ -410,11 +430,13 @@ private class PosixFileSystem : FileSystem {
         try {
             if (bytes.isNotEmpty()) {
                 bytes.usePinned { pinned ->
-                    fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp)
+                    check(fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp).toInt() == bytes.size) {
+                        "Short write: $path"
+                    }
                 }
             }
         } finally {
-            fclose(fp)
+            check(fclose(fp) == 0) { "Failed to flush file: $path" }
         }
     }
 
@@ -426,11 +448,13 @@ private class PosixFileSystem : FileSystem {
         try {
             if (bytes.isNotEmpty()) {
                 bytes.usePinned { pinned ->
-                    fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp)
+                    check(fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp).toInt() == bytes.size) {
+                        "Short write: $path"
+                    }
                 }
             }
         } finally {
-            fclose(fp)
+            check(fclose(fp) == 0) { "Failed to flush file: $path" }
         }
     }
 

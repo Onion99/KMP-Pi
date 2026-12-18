@@ -46,7 +46,7 @@ public suspend fun runAgentLoop(
     streamFn: StreamFn,
 ): List<AgentMessage> {
     val initialMessages = declareToolChanges(context, prompts)
-    val newMessages = initialMessages.toMutableList()
+    val newMessages = MessageHistory(initialMessages)
     val combined = ArrayList<AgentMessage>(context.messages.size + initialMessages.size).apply {
         addAll(context.messages)
         addAll(initialMessages)
@@ -64,7 +64,7 @@ public suspend fun runAgentLoop(
     }
 
     runLoop(currentContext, newMessages, config, emit, streamFn, initialDeclaredTools = context.tools)
-    return newMessages
+    return newMessages.snapshot
 }
 
 /**
@@ -79,7 +79,7 @@ public suspend fun runAgentLoopContinue(
     require(context.messages.isNotEmpty()) { "Cannot continue: no messages in context" }
     require(context.messages.last().role != "assistant") { "Cannot continue from message role: assistant" }
 
-    val newMessages = mutableListOf<AgentMessage>()
+    val newMessages = MessageHistory()
     val currentContext = AgentContext(
         messages = context.messages.toMutableList(),
         tools = context.tools,
@@ -89,7 +89,7 @@ public suspend fun runAgentLoopContinue(
     emit(AgentEvent.TurnStart)
 
     runLoop(currentContext, newMessages, config, emit, streamFn)
-    return newMessages
+    return newMessages.snapshot
 }
 
 /**
@@ -107,7 +107,7 @@ public fun CoroutineScope.agentLoop(
     )
     val job = launch {
         try {
-            val result = runAgentLoop(prompts, context, config, { stream.push(it) }, streamFn)
+            val result = runAgentLoop(prompts, context, config, { stream.send(it) }, streamFn)
             stream.end(result)
         } catch (e: CancellationException) {
             stream.end(null)
@@ -137,7 +137,7 @@ public fun CoroutineScope.agentLoopContinue(
     )
     val job = launch {
         try {
-            val result = runAgentLoopContinue(context, config, { stream.push(it) }, streamFn)
+            val result = runAgentLoopContinue(context, config, { stream.send(it) }, streamFn)
             stream.end(result)
         } catch (e: CancellationException) {
             stream.end(null)
@@ -175,7 +175,7 @@ public suspend fun runToolCall(
 
 private suspend fun runLoop(
     initialContext: AgentContext,
-    newMessages: MutableList<AgentMessage>,
+    newMessages: MessageHistory,
     initialConfig: AgentLoopConfig,
     emit: AgentEventSink,
     streamFn: StreamFn,
@@ -207,7 +207,7 @@ private suspend fun runLoop(
                         ).toAgentMessage()
                         emit(AgentEvent.TurnEnd(aborted, emptyList()))
                     }
-                    emit(AgentEvent.AgentEnd(newMessages.toList()))
+                    emit(AgentEvent.AgentEnd(newMessages.snapshot))
                 }
                 return
             }
@@ -284,13 +284,13 @@ private suspend fun runLoop(
                     message = assistantMsg,
                     toolResults = emptyList(),
                     context = currentContext,
-                    newMessages = newMessages.toList(),
+                    newMessages = newMessages.snapshot,
                 )
                 lastCompletedTurn = turnCtx
                 withContext(NonCancellable) {
                     config.finishTurn?.invoke(turnCtx)
                     emit(AgentEvent.TurnEnd(assistantAgentMsg, emptyList()))
-                    emit(AgentEvent.AgentEnd(newMessages.toList()))
+                    emit(AgentEvent.AgentEnd(newMessages.snapshot))
                 }
                 return
             }
@@ -319,14 +319,14 @@ private suspend fun runLoop(
                 message = assistantMsg,
                 toolResults = toolResults.toList(),
                 context = currentContext,
-                newMessages = newMessages.toList(),
+                newMessages = newMessages.snapshot,
             )
             lastCompletedTurn = turnCtx
             if (cancelledDuringTools || !currentCoroutineContext().isActive) {
                 withContext(NonCancellable) {
                     config.finishTurn?.invoke(turnCtx)
                     emit(AgentEvent.TurnEnd(assistantAgentMsg, toolResults.toList()))
-                    emit(AgentEvent.AgentEnd(newMessages.toList()))
+                    emit(AgentEvent.AgentEnd(newMessages.snapshot))
                 }
                 return
             }
@@ -335,7 +335,7 @@ private suspend fun runLoop(
             emit(AgentEvent.TurnEnd(assistantAgentMsg, toolResults.toList()))
 
             if (decision == AgentTurnDecision.END) {
-                emit(AgentEvent.AgentEnd(newMessages.toList()))
+                emit(AgentEvent.AgentEnd(newMessages.snapshot))
                 return
             }
 
@@ -361,7 +361,7 @@ private suspend fun runLoop(
         break
     }
 
-    emit(AgentEvent.AgentEnd(newMessages.toList()))
+    emit(AgentEvent.AgentEnd(newMessages.snapshot))
 }
 
 internal fun declareToolChanges(

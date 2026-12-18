@@ -114,6 +114,20 @@ Configure MCP servers globally (`~/.pi/agent/mcp.json`) or per project (`<cwd>/.
 .\gradlew.bat :pi-coding-agent:jvmRun --args="--mode rpc --no-session"
 ```
 
+Use `/tree` to browse the session. The arrow marks the selection and `*` marks the active entry.
+Left moves to the parent, Right to the first child, and Home and End jump to the first and last entries.
+Press Enter to switch or Esc to close. Use `/tree --summarize` to summarize the branch you leave.
+
+## Streaming providers
+
+Custom providers should call `stream.send(event)` from a producer coroutine and attach its job
+with `stream.attachJob(job)`. The producer suspends when 64 intermediate events are queued.
+Synchronous `push` throws `IllegalStateException` if the queue is full.
+
+To receive all events, start a single `collect` or `asFlow()` collector before awaiting
+`result()`. If the queue fills while only `result()` is waiting, the stream releases intermediate
+events and keeps the terminal event. Use `ApiRegistry.complete` when you only need the final message.
+
 ## Build & Verify
 
 ```powershell

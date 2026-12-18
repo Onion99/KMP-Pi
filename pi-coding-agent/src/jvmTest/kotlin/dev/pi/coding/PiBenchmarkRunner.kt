@@ -5,13 +5,17 @@ import dev.pi.ai.model.TextContent
 import dev.pi.ai.util.SseDecoder
 import dev.pi.ai.util.parseStreamingJson
 import dev.pi.coding.modes.interactive.ToolRenderers
+import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.AppliedEditsResult
 import dev.pi.coding.tools.GrepTool
 import dev.pi.coding.tools.ReadTool
 import dev.pi.coding.tools.TextEdit
 import dev.pi.coding.tools.truncateTail
+import dev.pi.coding.tools.utf8ByteLength
 import dev.pi.mcp.protocol.JsonRpcMessage
 import dev.pi.mcp.transport.JsonRpcLineReader
 import dev.pi.schema.CompileOptions
@@ -169,8 +173,10 @@ private inline fun measureBenchmark(
     label: String,
     warmup: Int,
     measure: Int,
+    byteMetric: String = "workload",
     crossinline block: () -> Triple<Long, Long, Pair<Long, Long>>, // (workCount, bytesProcessed, errors to checksum)
 ) {
+    require(warmup >= 0 && measure > 0)
     val threadBean = ManagementFactory.getThreadMXBean()
     if (threadBean.isThreadCpuTimeSupported && !threadBean.isThreadCpuTimeEnabled) {
         runCatching { threadBean.isThreadCpuTimeEnabled = true }
@@ -179,7 +185,7 @@ private inline fun measureBenchmark(
     var blackhole = 0L
     repeat(warmup) {
         val r = block()
-        blackhole = blackhole xor r.third.second
+        blackhole = blackhole * 31 + r.third.second
     }
 
     val samples = ArrayList<SampleMetrics>(measure)
@@ -199,7 +205,7 @@ private inline fun measureBenchmark(
         val wallMs = (t1 - t0) / 1_000_000.0
         val cpuMs = if (cpu0 >= 0 && cpu1 >= 0) (cpu1 - cpu0) / 1_000_000.0 else -1.0
         val allocMB = if (alloc0 >= 0 && alloc1 >= 0) (alloc1 - alloc0) / (1024.0 * 1024.0) else -1.0
-        blackhole = blackhole xor errCheck.second
+        blackhole = blackhole * 31 + errCheck.second
 
         samples += SampleMetrics(
             wallMs = wallMs,
@@ -230,7 +236,7 @@ private inline fun measureBenchmark(
     println(
         String.format(
             Locale.US,
-            "BENCH_RESULT|{\"name\":\"%s\",\"label\":\"%s\",\"runs\":%d,\"medianMs\":%.3f,\"minMs\":%.3f,\"maxMs\":%.3f,\"cpuMs\":%.3f,\"allocMB\":%.2f,\"gcCount\":%d,\"gcMs\":%d,\"workCount\":%d,\"bytes\":%d,\"errors\":%d,\"checksum\":%d,\"samples\":[%s]}",
+            "BENCH_RESULT|{\"name\":\"%s\",\"label\":\"%s\",\"runs\":%d,\"medianMs\":%.3f,\"minMs\":%.3f,\"maxMs\":%.3f,\"cpuMs\":%.3f,\"allocMB\":%.2f,\"gcCount\":%d,\"gcMs\":%d,\"workCount\":%d,\"bytes\":%d,\"byteMetric\":\"%s\",\"errors\":%d,\"checksum\":%d,\"samples\":[%s]}",
             name,
             label,
             measure,
@@ -243,6 +249,7 @@ private inline fun measureBenchmark(
             totalGcMs,
             workPerIter,
             bytesPerIter,
+            byteMetric,
             totalErrors,
             blackhole,
             wallList,
@@ -254,14 +261,24 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
     val fs = defaultFileSystem()
 
     // 1. ReadTool paginated read on 100k-line file (25 reads per iteration)
-    val readTool = ReadTool(root.absolutePath, fs)
+    val positioned = requireNotNull(fs.positionedFiles())
+    val measuredFs = object : FileSystem by fs, PositionedFiles by positioned {
+        var bytes = 0L
+        override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
+            positioned.readChunks(path, offset, buffer) { count ->
+                bytes += count
+                consume(count)
+            }
+        }
+    }
+    val readTool = ReadTool(root.absolutePath, measuredFs)
     val readParams = buildJsonObject {
         put("path", "huge_100k.kt")
         put("offset", 1)
         put("limit", 50)
     }
-    val hugeFileBytes = File(root, "huge_100k.kt").length()
-    measureBenchmark("read_tool_100k_page", label, warmup, measure) {
+    measureBenchmark("read_tool_100k_page", label, warmup, measure, "positionedReadBytes") {
+        measuredFs.bytes = 0L
         var err = 0L
         var chk = 0L
         runBlocking {
@@ -272,23 +289,25 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
                 chk = chk * 31L + text.length
             }
         }
-        Triple(25L, hugeFileBytes * 25L, err to chk)
+        Triple(25L, measuredFs.bytes, err to chk)
     }
 
     // 2. SessionManager.continueRecent across 80 real JSONL session files (5 scans per iteration)
     val sessDir = File(root, "sessions").absolutePath
     val workspaceDir = File(root, "workspace").absolutePath
-    val totalSessBytes = File(root, "sessions").listFiles()?.sumOf { it.length() } ?: 0L
-    measureBenchmark("session_continue_recent_80", label, warmup, measure) {
+    val sessionSizes = File(sessDir).listFiles().orEmpty().associate { it.absolutePath to it.length() }
+    measureBenchmark("session_continue_recent_80", label, warmup, measure, "openedJsonlBytes") {
+        var openedBytes = 0L
         var err = 0L
         var chk = 0L
         repeat(5) {
             val sm = SessionManager.continueRecent(workspaceDir, sessDir, fs)
             val msgs = sm.buildSessionContext().messages
-            if (msgs.size != 40) err++
+            if (msgs.size != 40 || sm.getSessionId() != "sess-80") err++
+            openedBytes += sessionSizes.getValue(requireNotNull(sm.getSessionFile()))
             chk = chk * 31L + msgs.size
         }
-        Triple(5L * 80L, totalSessBytes * 5L, err to chk)
+        Triple(5L, openedBytes, err to chk)
     }
 
     // 3. applyEditsToNormalizedContent on 5,000-line file with 2 localized edits (20 ops per iteration)
@@ -348,7 +367,7 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
         put("context", 2)
     }
     val grepBytes = File(root, "grep_repo/src/main/kotlin/demo").listFiles()?.sumOf { it.length() } ?: 0L
-    measureBenchmark("grep_300_files", label, warmup, measure) {
+    measureBenchmark("grep_300_files", label, warmup, measure, "sourceDatasetBytes") {
         var err = 0L
         var chk = 0L
         runBlocking {
@@ -407,7 +426,8 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
     )
     val invalidPayload = PiAiJson.parseToJsonElement("""{"path":"","mode":"bad","edits":[]}""")
     val compiledSchema = compileSchema(schema)
-    measureBenchmark("schema_validate_25k", label, warmup, measure) {
+    val payloadBytes = 24750L * validPayload.toString().length + 250L * invalidPayload.toString().length
+    measureBenchmark("schema_validate_25k", label, warmup, measure, "compactJsonBytes") {
         var err = 0L
         var chk = 0L
         repeat(25_000) { i ->
@@ -416,7 +436,7 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
             if ((r is ParseResult.Ok) != expectOk) err++
             chk += if (r is ParseResult.Ok) 1L else 2L
         }
-        Triple(25_000L, 25_000L * 180L, err to chk)
+        Triple(25_000L, payloadBytes, err to chk)
     }
 
     // 7. SseDecoder streaming ~10 MB of realistic SSE events in 256-byte chunks
@@ -520,7 +540,7 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
         "${AnsiColors.fg256(39)}[line-$idx]${AnsiColors.RESET} ${AnsiColors.bold("Status")}: processing 中文内容 & ANSI 🚀 padding $idx"
     }
     val wrapSample = "${AnsiColors.fg256(214)}Warning:${AnsiColors.RESET} This is a styled multi-word paragraph with 中文字符 and 🚀 emoji that wraps cleanly across 100 terminal columns without losing active ANSI colors."
-    measureBenchmark("tui_diff_render_1000f", label, warmup, measure) {
+    measureBenchmark("tui_diff_render_1000f", label, warmup, measure, "terminalUtf8Bytes") {
         val termScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         var err = 0L
         var chk = 0L
@@ -543,7 +563,7 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
                 tui.renderNow(false)
                 chk += visibleWidth(baseLines[f % baseLines.size])
             }
-            val writtenLen = vt.writes.sumOf { it.length.toLong() }
+            val writtenLen = vt.writes.sumOf { utf8ByteLength(it).toLong() }
             if (writtenLen == 0L) err++
             chk = chk xor writtenLen
             tui.stop()
@@ -645,15 +665,18 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
     }
 
     // 13. Wave 1: SessionManager.list() repeated metadata listing across 80 real JSONL files
-    measureBenchmark("session_list_80_cached", label, warmup, measure) {
+    val primed = SessionManager.list(sessDir, fs).associateBy { it.path }
+    measureBenchmark("session_list_80_cached", label, warmup, measure, "reparsedJsonlBytes") {
+        var reparsed = 0L
         var err = 0L
         var chk = 0L
         repeat(10) {
             val list = SessionManager.list(sessDir, fs)
             if (list.size != 80) err++
+            for (info in list) if (info !== primed[info.path]) reparsed += sessionSizes.getValue(info.path)
             chk = chk * 31L + list.size
         }
-        Triple(10L * 80L, totalSessBytes * 10L, err to chk)
+        Triple(10L, reparsed, err to chk)
     }
 
     // 14. Batch 1: Adversarial unterminated ANSI CSI/OSC burst (15,000 repeats each)
@@ -708,7 +731,7 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
         (1..20).joinToString("\n") { j -> "history-msg-$idx-line-$j: payload 0123456789abcdef" }
     }
     val histBytes = histTexts.sumOf { it.length.toLong() }
-    measureBenchmark("tui_regular_4k_history_stream_150f", label, warmup, measure) {
+    measureBenchmark("tui_regular_4k_history_stream_150f", label, warmup, measure, "initialHistoryBytes") {
         val termScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         var err = 0L
         var chk = 0L
@@ -781,7 +804,10 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
         PiAiJson.parseToJsonElement("""{"id":"req-$i","kind":"k$i","n":"$i"}""")
     }
     val refUnionBadPayload = PiAiJson.parseToJsonElement("""{"id":"req-x","kind":"unknown","n":1}""")
-    measureBenchmark("schema_ref_allof_tagged_union_10k", label, warmup, measure) {
+    val unionBytes = (0 until 80).sumOf { i ->
+        (if (i % 10 == 0) refUnionBadPayload else refUnionPayloads[i]).toString().length.toLong()
+    } * 125
+    measureBenchmark("schema_ref_allof_tagged_union_10k", label, warmup, measure, "compactJsonBytes") {
         var err = 0L
         var chk = 0L
         repeat(10_000) { i ->
@@ -795,7 +821,7 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
                 chk += 1L
             }
         }
-        Triple(10_000L, 10_000L * 40L, err to chk)
+        Triple(10_000L, unionBytes, err to chk)
     }
 
     // 20. Batch 2: SchemaValidator 10k parse(coerce=true) on 1,000-member enum
@@ -803,7 +829,10 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
     val enum1kValidator = compileSchema(enum1kSchema, CompileOptions(coerce = true))
     val enumHitInputs = List(1_000) { JsonPrimitive(it) }
     val enumMissInput = JsonPrimitive(999_999)
-    measureBenchmark("schema_large_enum_coerce_10k", label, warmup, measure) {
+    val enumBytes = enumHitInputs.indices.sumOf { i ->
+        (if (i % 2 == 0) enumHitInputs[i] else enumMissInput).toString().length.toLong()
+    } * 10
+    measureBenchmark("schema_large_enum_coerce_10k", label, warmup, measure, "compactJsonBytes") {
         var err = 0L
         var chk = 0L
         repeat(10_000) { i ->
@@ -816,7 +845,7 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
             if ((r is ParseResult.Ok) != expectOk) err++
             chk += if (r is ParseResult.Ok) 1L else 2L
         }
-        Triple(10_000L, 10_000L * 8L, err to chk)
+        Triple(10_000L, enumBytes, err to chk)
     }
 
     // 21. Batch 1: Collapsed 10,000-line diff rendering (50 ops per iteration)

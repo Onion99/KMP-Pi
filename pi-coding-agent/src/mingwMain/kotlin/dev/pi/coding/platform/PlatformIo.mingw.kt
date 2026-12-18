@@ -193,7 +193,7 @@ internal actual fun nativeWritePrivateBytes(path: String, bytes: ByteArray) {
             }
         }
     } finally {
-        fclose(fp)
+        check(fclose(fp) == 0) { "Failed to flush file: $path" }
     }
 }
 

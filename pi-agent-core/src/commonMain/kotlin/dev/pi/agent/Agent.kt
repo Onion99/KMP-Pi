@@ -175,7 +175,8 @@ public class Agent(options: AgentOptions) {
     private var _model: Model = options.initialState.model
     private var _thinkingLevel: ThinkingLevel = options.initialState.thinkingLevel
     private var _tools: MutableList<AgentTool> = options.initialState.tools.toMutableList()
-    private var _messages: MutableList<AgentMessage> = buildInitialMessages(options.initialState)
+    @Volatile
+    private var history = MessageHistory(buildInitialMessages(options.initialState))
     private var _isStreaming: Boolean = false
     private var _streamingMessage: AgentMessage? = null
     private var _pendingToolCalls: MutableSet<String> = LinkedHashSet()
@@ -183,8 +184,7 @@ public class Agent(options: AgentOptions) {
 
     // Cached immutable snapshot components so streaming MessageUpdate stays O(1) with reference equality
     private var cachedTools: List<AgentTool> = _tools.toList()
-    private var cachedMessages: List<AgentMessage> = _messages.toList()
-    private var cachedSystemPrompt: String = computeSystemPrompt(_messages)
+    private var cachedSystemPrompt: String = computeSystemPrompt(history.snapshot)
     private var cachedPendingToolCalls: Set<String> = emptySet()
 
     @Volatile
@@ -230,13 +230,23 @@ public class Agent(options: AgentOptions) {
         }
 
     public var messages: List<AgentMessage>
-        get() = cachedMessages
-        set(value) {
-            _messages = value.toMutableList()
-            cachedMessages = _messages.toList()
-            cachedSystemPrompt = computeSystemPrompt(_messages)
+        get() = history.snapshot
+        set(value) = stateLock.withLock {
+            history = MessageHistory(value)
+            cachedSystemPrompt = computeSystemPrompt(history.snapshot)
             publishSnapshot()
         }
+
+    /** Append a locally produced message without replacing the history shared by existing snapshots. */
+    public fun appendMessage(message: AgentMessage) = stateLock.withLock {
+        recordMessage(message)
+        publishSnapshot()
+    }
+
+    private fun recordMessage(message: AgentMessage) {
+        history.add(message)
+        if (message.role == "system") cachedSystemPrompt = computeSystemPrompt(history.snapshot)
+    }
 
     public var steeringMode: QueueMode
         get() = steeringQueue.mode
@@ -302,10 +312,9 @@ public class Agent(options: AgentOptions) {
     public fun reset() {
         stateLock.withLock {
             check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before resetting." }
-            val baseline = getCurrentSystemMessage(_messages.mapNotNull { it.asLlmOrNull() })
-            _messages = if (baseline != null) mutableListOf(baseline.toAgentMessage()) else mutableListOf()
-            cachedMessages = _messages.toList()
-            cachedSystemPrompt = computeSystemPrompt(_messages)
+            val baseline = getCurrentSystemMessage(history.snapshot.mapNotNull { it.asLlmOrNull() })
+            history = MessageHistory(listOfNotNull(baseline?.toAgentMessage()))
+            cachedSystemPrompt = computeSystemPrompt(history.snapshot)
             _isStreaming = false
             _streamingMessage = null
             _pendingToolCalls.clear()
@@ -334,8 +343,8 @@ public class Agent(options: AgentOptions) {
 
     public suspend fun continueRun() {
         check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before continuing." }
-        val last = _messages.lastOrNull()
-        require(last != null && _messages.any { it.role != "system" }) { "No messages to continue from" }
+        val last = history.snapshot.lastOrNull()
+        require(last != null && history.snapshot.any { it.role != "system" }) { "No messages to continue from" }
 
         if (last.role == "assistant") {
             val queuedSteering = steeringQueue.drain()
@@ -374,7 +383,7 @@ public class Agent(options: AgentOptions) {
     }
 
     private fun createContextSnapshot(): AgentContext = AgentContext(
-        messages = _messages.toMutableList(),
+        messages = history.snapshot.toMutableList(),
         tools = _tools.toList(),
     )
 
@@ -501,13 +510,9 @@ public class Agent(options: AgentOptions) {
                 return
             }
             is AgentEvent.MessageStart -> _streamingMessage = event.message
-            is AgentEvent.MessageEnd -> {
+            is AgentEvent.MessageEnd -> stateLock.withLock {
                 _streamingMessage = null
-                _messages.add(event.message)
-                cachedMessages = _messages.toList()
-                if (event.message.role == "system") {
-                    cachedSystemPrompt = computeSystemPrompt(_messages)
-                }
+                recordMessage(event.message)
             }
             is AgentEvent.ToolExecutionStart -> {
                 _pendingToolCalls.add(event.toolCallId)
@@ -537,7 +542,7 @@ public class Agent(options: AgentOptions) {
         model = _model,
         thinkingLevel = _thinkingLevel,
         tools = cachedTools,
-        messages = cachedMessages,
+        messages = history.snapshot,
         isStreaming = _isStreaming,
         streamingMessage = _streamingMessage,
         pendingToolCalls = cachedPendingToolCalls,

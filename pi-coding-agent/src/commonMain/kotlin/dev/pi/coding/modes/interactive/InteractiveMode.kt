@@ -29,7 +29,6 @@ import dev.pi.coding.runtime.NavigateTreeOptions
 import dev.pi.coding.runtime.PromptOptions
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.SessionMessageEntry
-import dev.pi.coding.session.SessionTreeNode
 import dev.pi.coding.session.exportSessionToHtml
 import dev.pi.tui.components.Box
 import dev.pi.tui.components.Editor
@@ -48,6 +47,7 @@ import dev.pi.tui.core.InputListenerResult
 import dev.pi.tui.core.OverlayAnchor
 import dev.pi.tui.core.OverlayHandle
 import dev.pi.tui.core.OverlayOptions
+import dev.pi.tui.core.ScrollHistory
 import dev.pi.tui.core.TUI
 import dev.pi.tui.core.Terminal
 import dev.pi.tui.core.TuiMode
@@ -96,6 +96,7 @@ public class InteractiveMode(
 
     private val headerContainer = Container()
     private val chatContainer = Container()
+    private val scrollHistory = if (options.tuiMode == TuiMode.FULLSCREEN) ScrollHistory { InteractiveTheme.version } else null
     private val footerContainer = Container()
     internal var scrollView: ScrollView? = null
         private set
@@ -137,10 +138,10 @@ public class InteractiveMode(
         footerContainer.addChild(FooterComponent(session))
         editor.setAutocompleteProvider(createAutocompleteProvider())
 
-        if (options.tuiMode == TuiMode.FULLSCREEN) {
+        if (scrollHistory != null) {
             val doc = Container().apply {
                 addChild(headerContainer)
-                addChild(chatContainer)
+                addChild(scrollHistory)
             }
             val scroll = ScrollView(doc, follow = ScrollFollow.END)
             scrollView = scroll
@@ -173,11 +174,20 @@ public class InteractiveMode(
         installGlobalKeyHandlers()
     }
 
-    private fun rebuildTranscriptFromSession() {
+    private fun addChat(component: Component) {
+        if (scrollHistory != null) scrollHistory.addChild(component) else chatContainer.addChild(component)
+    }
+
+    private fun clearTranscript() {
+        scrollHistory?.clear()
         chatContainer.clear()
         assistantComponents.clear()
         toolComponents.clear()
         activeAssistant = null
+    }
+
+    private fun rebuildTranscriptFromSession() {
+        clearTranscript()
         restoreTranscriptFromSession()
     }
 
@@ -191,17 +201,17 @@ public class InteractiveMode(
                         val text = contentText(llm.content)
                         val imageCount = llm.content.count { it is ImageContent }
                         if (text.isNotBlank() || imageCount > 0) {
-                            chatContainer.addChild(UserMessageComponent(text, imageCount = imageCount))
+                            addChat(UserMessageComponent(text, imageCount = imageCount))
                         }
                     }
                     is AssistantMessage -> {
                         val comp = AssistantMessageComponent(llm, showThinking = showThinking)
                         assistantComponents += comp
-                        chatContainer.addChild(comp)
+                        addChat(comp)
                         for (tc in llm.toolCalls()) {
                             val toolComp = ToolExecutionComponent(tc.id, tc.name, tc.arguments, expanded = expandTools)
                             toolComponents[tc.id] = toolComp
-                            chatContainer.addChild(toolComp)
+                            addChat(toolComp)
                         }
                     }
                     is ToolResultMessage -> {
@@ -212,7 +222,7 @@ public class InteractiveMode(
                             expanded = expandTools,
                         ).also {
                             toolComponents[llm.toolCallId] = it
-                            chatContainer.addChild(it)
+                            addChat(it)
                         }
                         toolComp.complete(
                             AgentToolResult(content = llm.content, details = llm.details),
@@ -234,7 +244,7 @@ public class InteractiveMode(
                                 cancelled = parsed.cancelled,
                             ),
                         )
-                        chatContainer.addChild(comp)
+                        addChat(comp)
                     }
                     "compactionSummary" -> {
                         val parsed = runCatching {
@@ -417,7 +427,7 @@ public class InteractiveMode(
                 // Ctrl+O -> toggle tool output expansion
                 "ctrl+o" -> {
                     expandTools = !expandTools
-                    toolComponents.values.forEach { it.setExpanded(expandTools) }
+                    toolComponents.values.forEach { tool -> updateChat(tool) { setExpanded(expandTools) } }
                     addNotice(if (expandTools) "Tool outputs expanded." else "Tool outputs collapsed.")
                     tui.renderNow()
                     InputListenerResult(consume = true)
@@ -425,7 +435,7 @@ public class InteractiveMode(
                 // Ctrl+T -> toggle thinking visibility
                 "ctrl+t" -> {
                     showThinking = !showThinking
-                    assistantComponents.forEach { it.setShowThinking(showThinking) }
+                    assistantComponents.forEach { assistant -> updateChat(assistant) { setShowThinking(showThinking) } }
                     addNotice(if (showThinking) "Thinking blocks visible." else "Thinking blocks folded.")
                     tui.renderNow()
                     InputListenerResult(consume = true)
@@ -496,7 +506,7 @@ public class InteractiveMode(
             val cmd = text.removePrefix(if (exclude) "!!" else "!").trim()
             if (cmd.isEmpty()) return
             val comp = BashExecutionComponent(cmd, excludedFromContext = exclude)
-            chatContainer.addChild(comp)
+            addChat(comp)
             editor.setEmbeddedStatus(InteractiveTheme.bashBorder("Running bash: $cmd (Esc to cancel)"))
             tui.renderNow()
             activeBashJob?.cancel()
@@ -504,7 +514,7 @@ public class InteractiveMode(
                 val res = try {
                     session.executeBash(cmd, excludeFromContext = exclude) { chunk ->
                         tui.withRenderLock {
-                            comp.appendLiveChunk(chunk)
+                            updateChat(comp) { appendLiveChunk(chunk) }
                             renderEventLocked()
                         }
                     }
@@ -514,7 +524,7 @@ public class InteractiveMode(
                     ProcessResult(output = e.message ?: e.toString(), exitCode = 1)
                 }
                 tui.withRenderLock {
-                    comp.setResult(res)
+                    updateChat(comp) { setResult(res) }
                     editor.setEmbeddedStatus(null)
                     tui.renderNow()
                 }
@@ -536,7 +546,7 @@ public class InteractiveMode(
         }
 
         // 4. Normal user prompt
-        chatContainer.addChild(UserMessageComponent(text, imageCount = images.size))
+        addChat(UserMessageComponent(text, imageCount = images.size))
         editor.setEmbeddedStatus(InteractiveTheme.accent("Working... (Esc to abort)"))
         tui.renderNow()
 
@@ -602,11 +612,13 @@ public class InteractiveMode(
                 if (session.isStreaming) {
                     addNotice("Cannot start a new session while streaming; press Esc to abort first.", InteractiveTheme::warning)
                 } else {
-                    session.newSession()
-                    chatContainer.clear()
-                    assistantComponents.clear()
-                    toolComponents.clear()
-                    activeAssistant = null
+                    try {
+                        session.newSession()
+                    } catch (e: Exception) {
+                        addNotice("Cannot start a session: ${e.message}", InteractiveTheme::error)
+                        return true
+                    }
+                    clearTranscript()
                     addNotice("Started new session (${session.sessionId}).")
                 }
             }
@@ -1077,11 +1089,11 @@ public class InteractiveMode(
                     }
                     "showThinking" -> {
                         showThinking = newValue == "on"
-                        assistantComponents.forEach { it.setShowThinking(showThinking) }
+                        assistantComponents.forEach { assistant -> updateChat(assistant) { setShowThinking(showThinking) } }
                     }
                     "expandTools" -> {
                         expandTools = newValue == "on"
-                        toolComponents.values.forEach { it.setExpanded(expandTools) }
+                        toolComponents.values.forEach { tool -> updateChat(tool) { setExpanded(expandTools) } }
                     }
                 }
                 tui.renderNow()
@@ -1100,53 +1112,19 @@ public class InteractiveMode(
             addNotice("Session tree is empty.")
             return
         }
-        val currentLeaf = session.sessionManager.getLeafId()
-        val flatItems = mutableListOf<SelectItem>()
-
-        fun walk(nodes: List<SessionTreeNode>, prefix: String) {
-            nodes.forEachIndexed { idx, node ->
-                val isLast = idx == nodes.lastIndex
-                val branch = if (prefix.isEmpty()) "" else if (isLast) "└─ " else "├─ "
-                val e = node.entry
-                val marker = if (e.id == currentLeaf) " (current)" else ""
-                val lblTag = node.label?.let { " [$it]" }.orEmpty()
-                val summary = when (e) {
-                    is SessionMessageEntry -> {
-                        val role = e.message.role
-                        val preview = when (role) {
-                            "user" -> e.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
-                            "assistant" -> e.message.asAssistantOrNull()?.textContent().orEmpty()
-                            else -> role
-                        }.replace('\n', ' ').take(48)
-                        "$role: $preview"
-                    }
-                    else -> e::class.simpleName?.removeSuffix("Entry") ?: e.id
-                }
-                flatItems += SelectItem(
-                    value = e.id,
-                    label = "$prefix$branch${e.id} $summary$lblTag$marker",
-                    description = e.timestamp,
-                )
-                val nextPrefix = if (prefix.isEmpty()) "  " else prefix + if (isLast) "   " else "│  "
-                if (node.children.isNotEmpty()) {
-                    walk(node.children, nextPrefix)
-                }
-            }
-        }
-        walk(tree, "")
-
-        val list = SelectList(
-            items = flatItems,
-            maxVisible = 12,
+        val list = SessionTreePicker(
+            roots = tree,
+            currentLeaf = session.sessionManager.getLeafId(),
+            terminalRows = { terminal.rows },
             keybindings = keybindings,
-            onSelect = { item ->
+            onSelect = { id ->
                 closeOverlay()
                 if (summarizeOnSwitch) {
                     editor.setEmbeddedStatus(InteractiveTheme.accent("Summarizing abandoned branch..."))
                     tui.renderNow()
                     scope.launch {
                         val outcome = runCatching {
-                            session.navigateTree(item.value, NavigateTreeOptions(summarize = true))
+                            session.navigateTree(id, NavigateTreeOptions(summarize = true))
                         }
                         tui.withRenderLock {
                             editor.setEmbeddedStatus(null)
@@ -1157,7 +1135,7 @@ public class InteractiveMode(
                                     } else {
                                         rebuildTranscriptFromSession()
                                         val suffix = if (res.summaryText != null) " (branch summarized)" else ""
-                                        addNotice("Switched session branch to entry ${item.value}$suffix.")
+                                        addNotice("Switched session branch to entry $id$suffix.")
                                     }
                                 }
                                 .onFailure { e -> addNotice("Branch switch failed: ${e.message}", InteractiveTheme::error) }
@@ -1166,7 +1144,7 @@ public class InteractiveMode(
                     }
                 } else {
                     scope.launch {
-                        val outcome = runCatching { session.navigateTree(item.value) }
+                        val outcome = runCatching { session.navigateTree(id) }
                         tui.withRenderLock {
                             outcome
                                 .onSuccess { res ->
@@ -1174,7 +1152,7 @@ public class InteractiveMode(
                                         addNotice("Tree navigation cancelled by extension.", InteractiveTheme::warning)
                                     } else {
                                         rebuildTranscriptFromSession()
-                                        addNotice("Switched session branch to entry ${item.value}.")
+                                        addNotice("Switched session branch to entry $id.")
                                     }
                                 }
                                 .onFailure { e -> addNotice("Branch switch failed: ${e.message}", InteractiveTheme::error) }
@@ -1189,11 +1167,11 @@ public class InteractiveMode(
             },
         )
         val title = if (summarizeOnSwitch) {
-            "Session Tree (Enter to switch & summarize abandoned branch)"
+            "Session Tree · Enter to switch & summarize"
         } else {
-            "Session Tree (Enter to switch branch)"
+            "Session Tree · Enter to switch"
         }
-        showModal(title, list)
+        showModalComponent(title, list)
     }
 
     private fun openForkSelector() {
@@ -1405,6 +1383,11 @@ public class InteractiveMode(
         tui.setFocus(editor)
     }
 
+    private inline fun <T : Component> updateChat(component: T, change: T.() -> Unit) {
+        component.change()
+        scrollHistory?.changed(component)
+    }
+
     private fun handleSessionEvent(event: AgentSessionEvent) {
         tui.withRenderLock {
             when (event) {
@@ -1414,7 +1397,7 @@ public class InteractiveMode(
                         val comp = AssistantMessageComponent(asst, showThinking = showThinking)
                         activeAssistant = comp
                         assistantComponents += comp
-                        chatContainer.addChild(comp)
+                        addChat(comp)
                         renderEventLocked()
                     }
                     is AgentEvent.MessageUpdate -> {
@@ -1424,7 +1407,7 @@ public class InteractiveMode(
                             val created = AssistantMessageComponent(asst, showThinking = showThinking)
                             activeAssistant = created
                             assistantComponents += created
-                            chatContainer.addChild(created)
+                            addChat(created)
                         } else {
                             when (val ae = ev.assistantMessageEvent) {
                                 is AssistantMessageEvent.TextDelta -> existing.appendTextDelta(ae.delta)
@@ -1437,13 +1420,14 @@ public class InteractiveMode(
                                 -> Unit
                                 else -> existing.update(asst)
                             }
+                            scrollHistory?.changed(existing)
                         }
                         tui.requestRender()
                     }
                     is AgentEvent.MessageEnd -> {
                         val asst = ev.message.asAssistantOrNull()
                         if (asst != null) {
-                            activeAssistant?.update(asst)
+                            activeAssistant?.let { updateChat(it) { update(asst) } }
                             activeAssistant = null
                             renderEventLocked()
                         }
@@ -1451,16 +1435,16 @@ public class InteractiveMode(
                     is AgentEvent.ToolExecutionStart -> {
                         val comp = ToolExecutionComponent(ev.toolCallId, ev.toolName, ev.args, expanded = expandTools)
                         toolComponents[ev.toolCallId] = comp
-                        chatContainer.addChild(comp)
+                        addChat(comp)
                         editor.setEmbeddedStatus(InteractiveTheme.warning("Running tool: ${ev.toolName}..."))
                         renderEventLocked()
                     }
                     is AgentEvent.ToolExecutionUpdate -> {
-                        toolComponents[ev.toolCallId]?.updatePartial(ev.partialResult)
+                        toolComponents[ev.toolCallId]?.let { updateChat(it) { updatePartial(ev.partialResult) } }
                         tui.requestRender()
                     }
                     is AgentEvent.ToolExecutionEnd -> {
-                        toolComponents[ev.toolCallId]?.complete(ev.result, ev.isError)
+                        toolComponents[ev.toolCallId]?.let { updateChat(it) { complete(ev.result, ev.isError) } }
                         editor.setEmbeddedStatus(InteractiveTheme.accent("Working... (Esc to abort)"))
                         renderEventLocked()
                     }
@@ -1502,7 +1486,7 @@ public class InteractiveMode(
     }
 
     private fun addNotice(text: String, style: (String) -> String = InteractiveTheme::dim) {
-        chatContainer.addChild(SystemNoticeComponent(text, style))
+        addChat(SystemNoticeComponent(text, style))
     }
 
     private fun createAutocompleteProvider(): CombinedAutocompleteProvider {

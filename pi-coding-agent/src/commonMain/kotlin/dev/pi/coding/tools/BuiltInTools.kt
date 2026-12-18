@@ -68,6 +68,7 @@ public class ReadTool(
     private val cwd: String,
     private val fs: FileSystem,
 ) : AgentTool {
+    private val lines = IndexedLineReader(fs)
     override val name: String = "read"
     override val label: String = "read"
     override val description: String =
@@ -130,7 +131,7 @@ public class ReadTool(
         var hasMoreLines = false
         var stoppedEarly = false
 
-        val linesEncountered = fs.forEachLineBounded(
+        val linesEncountered = lines.readPage(
             path = absPath,
             skipLines = startIdx,
             maxLineBytes = DEFAULT_MAX_BYTES,
@@ -141,7 +142,7 @@ public class ReadTool(
                     hitDefaultLineLimit = true
                 }
                 stoppedEarly = true
-                return@forEachLineBounded false
+                return@readPage false
             }
             if (exceededLimit) {
                 if (collected.isEmpty()) {
@@ -151,20 +152,20 @@ public class ReadTool(
                     hasMoreLines = true
                 }
                 stoppedEarly = true
-                return@forEachLineBounded false
+                return@readPage false
             }
             val lineByteLen = utf8ByteLength(line)
             val addBytes = if (collected.isEmpty()) lineByteLen else lineByteLen + 1
             if (collected.isEmpty() && lineByteLen > DEFAULT_MAX_BYTES) {
                 firstLineExceedsLimit = true
                 stoppedEarly = true
-                return@forEachLineBounded false
+                return@readPage false
             }
             if (outBytes + addBytes > DEFAULT_MAX_BYTES) {
                 hitByteLimit = true
                 hasMoreLines = true
                 stoppedEarly = true
-                return@forEachLineBounded false
+                return@readPage false
             }
             collected.add(line)
             outBytes += addBytes

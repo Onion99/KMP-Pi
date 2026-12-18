@@ -68,10 +68,8 @@ public suspend fun runRpcMode(
     writeLine: suspend (String) -> Unit,
 ): Unit = coroutineScope {
     val writeMutex = Mutex()
-    suspend fun emitJson(obj: JsonObject) {
-        val line = PiAiJson.encodeToString(obj)
-        writeMutex.withLock { writeLine(line) }
-    }
+    suspend fun emitLine(line: String) = writeMutex.withLock { writeLine(line) }
+    suspend fun emitJson(obj: JsonObject) = emitLine(PiAiJson.encodeToString(obj))
 
     val unsub = session.subscribe { event ->
         emitJson(event.toJsonWireObject())
@@ -93,14 +91,23 @@ public suspend fun runRpcMode(
                 continue
             }
 
-            val id = cmdObj["id"]?.jsonPrimitive?.contentOrNull
-            val type = cmdObj["type"]?.jsonPrimitive?.contentOrNull
+            val rawId = cmdObj["id"]
+            if (rawId != null && rawId !is JsonPrimitive) {
+                emitJson(rpcError(null, "parse", "Invalid command id"))
+                continue
+            }
+            val id = rawId?.contentOrNull
+            val type = (cmdObj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
             if (type.isNullOrEmpty()) {
                 emitJson(rpcError(id, "unknown", "Missing required 'type' field"))
                 continue
             }
 
             try {
+                if (type == "get_tree") {
+                    emitLine(encodeTreeResponse(id, session.sessionManager.getTree(), session.sessionManager.getLeafId()))
+                    continue
+                }
                 handleRpcCommand(
                     scope = this,
                     session = session,
@@ -111,6 +118,8 @@ public suspend fun runRpcMode(
                     abortableCommandJobs = abortableCommandJobs,
                     emit = ::emitJson,
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 emitJson(rpcError(id, type, e.message ?: e.toString()))
             }
@@ -119,6 +128,34 @@ public suspend fun runRpcMode(
     } finally {
         unsub()
     }
+}
+
+// Build the nested wire shape directly. Even a stack-safe JsonElement builder would still
+// overflow in the recursive JSON encoder for long linear histories.
+private fun encodeTreeResponse(id: String?, roots: List<SessionTreeNode>, leafId: String?): String = buildString {
+    append(PiAiJson.encodeToString(rpcSuccess(id, "get_tree")).dropLast(1))
+    append(",\"data\":{\"tree\":[")
+    val stack = ArrayDeque<Iterator<SessionTreeNode>>()
+    stack.addLast(roots.iterator())
+    while (stack.isNotEmpty()) {
+        val siblings = stack.last()
+        if (siblings.hasNext()) {
+            val node = siblings.next()
+            append("{\"entry\":").append(PiAiJson.encodeToString(SessionEntry.serializer(), node.entry))
+            node.label?.let { append(",\"label\":").append(PiAiJson.encodeToString(it)) }
+            node.labelTimestamp?.let { append(",\"labelTimestamp\":").append(PiAiJson.encodeToString(it)) }
+            append(",\"children\":[")
+            stack.addLast(node.children.iterator())
+        } else {
+            stack.removeLast()
+            append(']')
+            if (stack.isNotEmpty()) {
+                append('}')
+                if (stack.last().hasNext()) append(',')
+            }
+        }
+    }
+    append(",\"leafId\":").append(PiAiJson.encodeToString(leafId)).append("}}")
 }
 
 private fun rpcSuccess(id: String?, command: String, data: JsonElement? = null): JsonObject = buildJsonObject {
@@ -407,19 +444,6 @@ private suspend fun handleRpcCommand(
                     type,
                     buildJsonObject {
                         put("entries", PiAiJson.encodeToJsonElement(ListSerializer(SessionEntry.serializer()), entries))
-                        put("leafId", session.sessionManager.getLeafId()?.let(::JsonPrimitive) ?: JsonNull)
-                    },
-                ),
-            )
-        }
-        "get_tree" -> {
-            val tree = session.sessionManager.getTree()
-            emit(
-                rpcSuccess(
-                    id,
-                    type,
-                    buildJsonObject {
-                        put("tree", PiAiJson.encodeToJsonElement(ListSerializer(SessionTreeNode.serializer()), tree))
                         put("leafId", session.sessionManager.getLeafId()?.let(::JsonPrimitive) ?: JsonNull)
                     },
                 ),

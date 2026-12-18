@@ -8,6 +8,7 @@ import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
 import dev.pi.coding.platform.nativeRemove
 import dev.pi.coding.platform.nativeTempDir
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.tui.core.createSystemTerminal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
@@ -46,6 +47,14 @@ class Wave2CMingwPlatformIoTest {
             }
             assertEquals(listOf("第一行你好世界", "第二行Wave2C🚀"), lines)
 
+            val source = assertNotNull(fs.positionedFiles())
+            val buffer = ByteArray(64)
+            var secondLine = ""
+            source.readChunks(unicodeFile, "第一行你好世界\n".encodeToByteArray().size.toLong(), buffer) { n ->
+                secondLine = buffer.decodeToString(0, n)
+                false
+            }
+            assertEquals(content.substringAfter('\n'), secondLine)
             val entries = fs.listDir(tempRoot)
             val found = entries.firstOrNull { it.name == "中文数据🚀.txt" }
             assertNotNull(found, "FindFirstFileW must enumerate Unicode filename")

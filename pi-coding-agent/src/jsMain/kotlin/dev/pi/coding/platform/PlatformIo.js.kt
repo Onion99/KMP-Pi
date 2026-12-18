@@ -18,7 +18,27 @@ private fun requireNode(moduleName: String): dynamic {
     return if (req != null) req(moduleName) else null
 }
 
-private class NodeFileSystem : FileSystem {
+private class NodeFileSystem : FileSystem, PositionedFiles {
+    override fun stamp(path: String): FileStamp {
+        val stat: dynamic = fs.statSync(expandHome(path))
+        return FileStamp((stat.size as Number).toLong(), (stat.mtimeMs as Number).toLong(),
+            "${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}")
+    }
+
+    override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
+        val fd: dynamic = fs.openSync(expandHome(path), "r")
+        try {
+            var pos = offset.toDouble()
+            while (true) {
+                val n = (fs.readSync(fd, buffer, 0, buffer.size, pos) as Number).toInt()
+                if (n <= 0 || !consume(n)) break
+                pos += n
+            }
+        } finally {
+            fs.closeSync(fd)
+        }
+    }
+
     private val fs = requireNode("fs")
     private val pathMod = requireNode("path")
     private val osMod = requireNode("os")
@@ -78,10 +98,10 @@ private class NodeFileSystem : FileSystem {
                         pendingBytes = 0
                         hasPendingLineContent = false
                     } else {
-                        val totalRawBytes = pendingBytes + segLen
+                        val totalRawBytes = pendingBytes.toLong() + segLen
                         lineIdx++
                         hasPendingLineContent = false
-                        if (totalRawBytes > limit + 1) {
+                        if (totalRawBytes > limit.toLong() + 1L) {
                             // Even after optional trailing '\r', line exceeds limit
                             pendingParts = null
                             pendingBytes = 0

@@ -10,6 +10,7 @@ import dev.pi.agent.StreamFn
 import dev.pi.agent.asAssistantOrNull
 import dev.pi.agent.asSystemOrNull
 import dev.pi.agent.asUserOrNull
+import dev.pi.agent.isMessageHistoryExtension
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.auth.AuthManager
 import dev.pi.ai.model.AssistantMessage
@@ -292,7 +293,7 @@ public data class NavigateTreeResult(
 public class AgentSession(
     public val cwd: String,
     public val agent: Agent,
-    public var sessionManager: SessionManager,
+    sessionManager: SessionManager,
     public val settingsManager: SettingsManager,
     public val modelRegistry: ModelRegistry,
     resources: LoadedResources,
@@ -323,15 +324,42 @@ public class AgentSession(
     private var listenersSnapshot: List<suspend (AgentSessionEvent) -> Unit> = emptyList()
     private var unsubscribeAgent: (() -> Unit)? = null
     private var unsubscribeMcp: (() -> Unit)? = null
-    private var _isCompacting: Boolean = false
+    // Never hold the lock across a suspension. A manager can be reused by newSession,
+    // and a branch can be revisited, so identity or leaf ID alone is insufficient.
+    private val sessionLock = createPiLock()
+    private var revision = 0L
+    private var activePrompts = 0
+    private var compacting: Operation? = null
+    private data class Operation(val manager: SessionManager, val id: String, val revision: Long)
+
+    @Volatile
+    public var sessionManager: SessionManager = sessionManager
+        set(value) = sessionLock.withLock {
+            requireIdle()
+            if (field !== value) {
+                field.flushPending()
+                field = value
+                revision++
+            }
+        }
+
+    private fun requireIdle() {
+        check(!isStreaming && activePrompts == 0) { "Cannot switch session during a prompt or retry" }
+    }
+
+    private fun operation() = Operation(sessionManager, sessionId, revision)
+    private fun isCurrent(op: Operation) =
+        op.revision == revision && op.manager === sessionManager && op.id == sessionId
+
+    private fun checkCurrent(op: Operation) {
+        check(isCurrent(op)) { "Session or branch changed during operation" }
+    }
+
     private var lastAssistantMessage: AssistantMessage? = null
     private var overflowRecoveryAttempted: Boolean = false
 
     // Incremental SessionStats accumulator so repeated footer renders and stats queries stay O(1) amortized
     private var statsRef: List<AgentMessage>? = null
-    private var statsFirstMsg: AgentMessage? = null
-    private var statsLastMsg: AgentMessage? = null
-    private var statsPrefixLen: Int = 0
     private var statsUserCount: Int = 0
     private var statsAssistantCount: Int = 0
     private var statsToolCallCount: Int = 0
@@ -359,7 +387,7 @@ public class AgentSession(
     public val model: Model get() = agent.model
     public val thinkingLevel: ThinkingLevel get() = agent.thinkingLevel
     public val isStreaming: Boolean get() = agent.state.isStreaming
-    public val isCompacting: Boolean get() = _isCompacting
+    public val isCompacting: Boolean get() = sessionLock.withLock { compacting?.let(::isCurrent) == true }
     public val messages: List<AgentMessage> get() = agent.messages
     public val tools: List<AgentTool> get() = agent.tools
     public val sessionFile: String? get() = sessionManager.getSessionFile()
@@ -408,6 +436,15 @@ public class AgentSession(
      * automatic context-overflow compaction and transient-error retries.
      */
     public suspend fun prompt(text: String, options: PromptOptions = PromptOptions()): String {
+        sessionLock.withLock { activePrompts++ }
+        try {
+            return runPrompt(text, options)
+        } finally {
+            sessionLock.withLock { activePrompts-- }
+        }
+    }
+
+    private suspend fun runPrompt(text: String, options: PromptOptions): String {
         var effectiveText = text
         var effectiveImages = options.images
         if (extensionRegistry.hasInputHooks) {
@@ -635,10 +672,17 @@ public class AgentSession(
      * Manually compact the current session branch and reload compacted context into [agent].
      */
     public suspend fun compact(customInstructions: String? = null, reason: String = "manual"): CompactionResult {
-        _isCompacting = true
-        emit(AgentSessionEvent.CompactionStart(reason))
+        val op = sessionLock.withLock {
+            check(compacting?.let(::isCurrent) != true) { "Already compacting this session" }
+            check(!isStreaming) { "Cannot compact while streaming" }
+            operation().also { compacting = it }
+        }
         try {
-            val branchEntries = sessionManager.getBranch()
+            emit(AgentSessionEvent.CompactionStart(reason))
+            val branchEntries = sessionLock.withLock {
+                checkCurrent(op)
+                op.manager.getBranch()
+            }
             var effectiveInstructions = customInstructions
             val hookRes = if (extensionRegistry.hasBeforeCompactHooks) {
                 extensionRegistry.runBeforeCompact(
@@ -666,6 +710,7 @@ public class AgentSession(
                 effectiveInstructions = hookRes.customInstructions
             }
 
+            sessionLock.withLock { checkCurrent(op) }
             val customSummary = hookRes?.customSummary
             val (result, boundarySys, fromHook) = if (customSummary != null) {
                 val settings = settingsManager.getCompactionSettings()
@@ -698,17 +743,23 @@ public class AgentSession(
                 Triple(compacted, sys, false)
             }
 
-            sessionManager.appendCompaction(
-                summary = result.summary,
-                firstKeptEntryId = result.firstKeptEntryId,
-                tokensBefore = result.tokensBefore,
-                details = result.details,
-                usage = result.usage,
-                fromHook = if (fromHook) true else null,
-                systemMessage = boundarySys,
-            )
-            val rebuilt = sessionManager.buildSessionContext()
-            agent.messages = ensureSystemMessage(rebuilt.messages)
+            sessionLock.withLock {
+                checkCurrent(op)
+                check(!isStreaming && sessionManager.getLeafId() == branchEntries.lastOrNull()?.id) {
+                    "Session changed during compaction"
+                }
+                sessionManager.appendCompaction(
+                    summary = result.summary,
+                    firstKeptEntryId = result.firstKeptEntryId,
+                    tokensBefore = result.tokensBefore,
+                    details = result.details,
+                    usage = result.usage,
+                    fromHook = if (fromHook) true else null,
+                    systemMessage = boundarySys,
+                )
+                val rebuilt = sessionManager.buildSessionContext()
+                agent.messages = ensureSystemMessage(rebuilt.messages)
+            }
             emit(AgentSessionEvent.CompactionEnd(reason = reason, result = result))
             return result
         } catch (e: Throwable) {
@@ -717,7 +768,7 @@ public class AgentSession(
             }
             throw e
         } finally {
-            _isCompacting = false
+            sessionLock.withLock { if (compacting === op) compacting = null }
         }
     }
 
@@ -729,6 +780,7 @@ public class AgentSession(
         excludeFromContext: Boolean = false,
         onOutputChunk: suspend (String) -> Unit = {},
     ): ProcessResult {
+        val op = sessionLock.withLock { operation() }
         val res = processExecutor.executeWithSpill(
             command = command,
             cwd = cwd,
@@ -754,8 +806,12 @@ public class AgentSession(
             excludeFromContext = excludeFromContext,
             timestamp = currentTimeMillis(),
         ).toAgentMessage()
-        agent.messages = agent.messages + bashMsg
-        sessionManager.appendMessage(bashMsg)
+        sessionLock.withLock {
+            if (isCurrent(op)) {
+                sessionManager.appendMessage(bashMsg)
+                agent.appendMessage(bashMsg)
+            }
+        }
         return res.copy(
             truncated = wasTruncated,
             fullOutputPath = fullOutputPath,
@@ -821,9 +877,10 @@ public class AgentSession(
     /**
      * Switches the active session tree branch to [entryId] and restores agent context.
      */
-    public fun branchToEntry(entryId: String?) {
-        check(!isStreaming) { "Cannot switch branch while streaming" }
+    public fun branchToEntry(entryId: String?) = sessionLock.withLock {
+        requireIdle()
         sessionManager.branch(entryId)
+        revision++
         restoreFromSessionManager()
     }
 
@@ -836,10 +893,10 @@ public class AgentSession(
         targetId: String?,
         options: NavigateTreeOptions = NavigateTreeOptions(),
     ): NavigateTreeResult {
-        check(!isStreaming) { "Cannot navigate session tree while streaming" }
-        val oldLeafId = sessionManager.getLeafId()
-        if (targetId != null && sessionManager.getEntry(targetId) == null) {
-            throw IllegalArgumentException("Entry not found: $targetId")
+        val (op, oldLeafId) = sessionLock.withLock {
+            requireIdle()
+            require(targetId == null || sessionManager.getEntry(targetId) != null) { "Entry not found: $targetId" }
+            operation() to sessionManager.getLeafId()
         }
 
         val hookRes = if (extensionRegistry.hasBeforeTreeNavigateHooks) {
@@ -862,7 +919,10 @@ public class AgentSession(
         val effectiveInstructions = hookRes?.customInstructions ?: options.customInstructions
         val hookSummary = hookRes?.customSummary
 
-        val collected = collectEntriesForBranchSummary(sessionManager, oldLeafId, targetId)
+        val collected = sessionLock.withLock {
+            checkCurrent(op)
+            collectEntriesForBranchSummary(op.manager, oldLeafId, targetId)
+        }
 
         var summaryText: String? = null
         var summaryDetails: JsonElement? = null
@@ -893,26 +953,28 @@ public class AgentSession(
             summaryUsage = generated.usage
         }
 
-        val targetEntry = targetId?.let { sessionManager.getEntry(it) }
-        val editorText = (targetEntry as? dev.pi.coding.session.SessionMessageEntry)
-            ?.message?.asUserOrNull()?.let { contentText(it.content) }
-
-        sessionManager.branch(targetId)
-        if (summaryText != null) {
-            sessionManager.appendBranchSummary(
-                fromId = oldLeafId ?: "",
-                summary = summaryText,
-                details = summaryDetails,
-                usage = summaryUsage,
-                fromHook = if (fromHook) true else null,
-            )
+        val (editorText, newLeafId) = sessionLock.withLock {
+            checkCurrent(op)
+            requireIdle()
+            check(sessionManager.getLeafId() == oldLeafId) { "Branch changed during navigation" }
+            val targetEntry = targetId?.let { sessionManager.getEntry(it) }
+            val text = (targetEntry as? dev.pi.coding.session.SessionMessageEntry)
+                ?.message?.asUserOrNull()?.let { contentText(it.content) }
+            sessionManager.branch(targetId)
+            revision++
+            if (summaryText != null) {
+                sessionManager.appendBranchSummary(
+                    fromId = oldLeafId ?: "",
+                    summary = summaryText,
+                    details = summaryDetails,
+                    usage = summaryUsage,
+                    fromHook = if (fromHook) true else null,
+                )
+            }
+            if (options.label != null && targetId != null) sessionManager.appendLabel(targetId, options.label)
+            restoreFromSessionManager()
+            text to sessionManager.getLeafId()
         }
-        if (options.label != null && targetId != null) {
-            sessionManager.appendLabel(targetId, options.label)
-        }
-        restoreFromSessionManager()
-
-        val newLeafId = sessionManager.getLeafId()
         emit(
             AgentSessionEvent.TreeNavigated(
                 oldLeafId = oldLeafId,
@@ -950,7 +1012,7 @@ public class AgentSession(
         content: List<ContentBlock>,
         display: Boolean = true,
         details: JsonElement? = null,
-    ): String {
+    ): String = sessionLock.withLock {
         val entryId = sessionManager.appendCustomMessageEntry(
             customType = customType,
             content = content,
@@ -964,8 +1026,8 @@ public class AgentSession(
             details = details,
             timestamp = currentTimeMillis(),
         ).toAgentMessage()
-        agent.messages = agent.messages + msg
-        return entryId
+        agent.appendMessage(msg)
+        entryId
     }
 
     /**
@@ -978,22 +1040,24 @@ public class AgentSession(
         return cmd.handler(args, ExtensionContext(this, cwd))
     }
 
-    public fun newSession(parentSession: String? = null) {
-        check(!isStreaming) { "Cannot start new session while streaming" }
+    public fun newSession(parentSession: String? = null) = sessionLock.withLock {
+        requireIdle()
         sessionManager.newSession(parentSession = parentSession)
+        revision++
         agent.reset()
         agent.messages = ensureSystemMessage(agent.messages)
         agent.sessionId = sessionManager.getSessionId()
     }
 
-    public fun switchSession(sessionPath: String) {
-        check(!isStreaming) { "Cannot switch session while streaming" }
+    public fun switchSession(sessionPath: String) = sessionLock.withLock {
+        requireIdle()
+        sessionManager.flushPending()
         sessionManager = SessionManager.open(sessionPath, cwd, fs = fs)
         restoreFromSessionManager()
     }
 
-    public fun fork(entryId: String): String? {
-        check(!isStreaming) { "Cannot fork session while streaming" }
+    public fun fork(entryId: String): String? = sessionLock.withLock {
+        requireIdle()
         val target = sessionManager.getEntry(entryId)
             ?: throw IllegalArgumentException("Entry not found: $entryId")
         val parentId = target.parentId
@@ -1004,26 +1068,22 @@ public class AgentSession(
         }
         sessionManager = branched
         restoreFromSessionManager()
-        return (target as? dev.pi.coding.session.SessionMessageEntry)
+        (target as? dev.pi.coding.session.SessionMessageEntry)
             ?.message?.asUserOrNull()?.let { contentText(it.content) }
     }
 
-    public fun getSessionStats(): SessionStats {
+    public fun getSessionStats(): SessionStats = sessionLock.withLock {
         val msgs = agent.messages
         val curFile = sessionFile
         val curId = sessionId
         val cached = statsCachedResult
         if (cached != null && msgs === statsRef && cached.sessionFile == curFile && cached.sessionId == curId) {
-            return cached
+            return@withLock cached
         }
 
-        val canExtend = statsPrefixLen > 0 &&
-            msgs.size >= statsPrefixLen &&
-            msgs[0] === statsFirstMsg &&
-            msgs[statsPrefixLen - 1] === statsLastMsg
-
-        val startIdx = if (canExtend) {
-            statsPrefixLen
+        val previous = statsRef
+        val startIdx = if (previous != null && isMessageHistoryExtension(previous, msgs)) {
+            previous.size
         } else {
             statsUserCount = 0
             statsAssistantCount = 0
@@ -1060,9 +1120,6 @@ public class AgentSession(
         }
 
         statsRef = msgs
-        statsPrefixLen = msgs.size
-        statsFirstMsg = msgs.firstOrNull()
-        statsLastMsg = msgs.lastOrNull()
 
         val result = SessionStats(
             sessionFile = curFile,
@@ -1082,7 +1139,7 @@ public class AgentSession(
             cost = statsTotalCost,
         )
         statsCachedResult = result
-        return result
+        result
     }
 
     /**
@@ -1114,6 +1171,7 @@ public class AgentSession(
     }
 
     public fun dispose() {
+        sessionLock.withLock { revision++ }
         unsubscribeMcp?.invoke()
         unsubscribeMcp = null
         unsubscribeAgent?.invoke()

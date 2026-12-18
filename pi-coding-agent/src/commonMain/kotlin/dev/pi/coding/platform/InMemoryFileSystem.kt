@@ -8,9 +8,26 @@ import dev.pi.ai.util.currentTimeMillis
 public class InMemoryFileSystem(
     private val rootDir: String = "/workspace",
 ) : FileSystem {
-    private class FileNode(var bytes: ByteArray, var length: Int, var modifiedMs: Long)
+    private class FileNode(var bytes: ByteArray, var length: Int, var modifiedMs: Long, val identity: Any = Any())
 
     private val files = LinkedHashMap<String, FileNode>()
+    internal val positioned = object : PositionedFiles {
+        override fun stamp(path: String): FileStamp {
+            val node = files.getValue(cleanPath(path))
+            return FileStamp(node.length.toLong(), node.modifiedMs, node.identity)
+        }
+
+        override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
+            val node = files.getValue(cleanPath(path))
+            var pos = offset.coerceAtMost(node.length.toLong()).toInt()
+            while (pos < node.length) {
+                val n = minOf(buffer.size, node.length - pos)
+                node.bytes.copyInto(buffer, 0, pos, pos + n)
+                if (!consume(n)) break
+                pos += n
+            }
+        }
+    }
     private val dirs = LinkedHashSet<String>()
     // Direct child index: parentDir -> (childName -> isDirectory), turning listDir from O(N) into O(degree)
     private val childrenByDir = HashMap<String, LinkedHashMap<String, Boolean>>()

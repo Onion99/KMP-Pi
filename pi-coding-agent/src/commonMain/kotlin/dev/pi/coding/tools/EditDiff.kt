@@ -87,12 +87,21 @@ public fun applyEditsToNormalizedContent(
 
     val fuzzyWithMap by lazy { normalizeForFuzzyMatchWithMap(normalizedContent) }
 
+    val patterns = edits.map { normalizeToLF(it.oldText) }
+    val exact = findOccurrences(normalizedContent, patterns)
+    val fuzzyPatterns by lazy {
+        patterns.mapIndexed { i, pattern ->
+            if (exact[i] == NO_OCCURRENCE) normalizeForFuzzyMatch(pattern) else ""
+        }
+    }
+    val fuzzy by lazy { findOccurrences(fuzzyWithMap.first, fuzzyPatterns) }
+
     val matched = edits.mapIndexed { idx, edit ->
-        val normOld = normalizeToLF(edit.oldText)
+        val normOld = patterns[idx]
         val normNew = normalizeToLF(edit.newText)
         require(normOld.isNotEmpty()) { "Edit #$idx oldText must not be empty." }
 
-        val exactIdx = findUniqueOccurrence(normalizedContent, normOld)
+        val exactIdx = exact[idx]
         if (exactIdx >= 0) {
             TextReplacement(exactIdx, normOld.length, normNew)
         } else if (exactIdx == MULTIPLE_OCCURRENCES) {
@@ -100,14 +109,14 @@ public fun applyEditsToNormalizedContent(
                 "Found multiple occurrences of oldText in $filePath. Provide more context to make the match unique.",
             )
         } else {
-            val fuzzyOld = normalizeForFuzzyMatch(normOld)
+            val fuzzyOld = fuzzyPatterns[idx]
             if (fuzzyOld.isEmpty()) {
                 throw IllegalArgumentException(
                     "Could not find exact or fuzzy match for oldText in $filePath. Verify exact lines and whitespace.",
                 )
             }
-            val (fuzzyContent, fuzzyToOrig) = fuzzyWithMap
-            val fuzzyIdx = findUniqueOccurrence(fuzzyContent, fuzzyOld)
+            val fuzzyToOrig = fuzzyWithMap.second
+            val fuzzyIdx = fuzzy[idx]
             if (fuzzyIdx == NO_OCCURRENCE) {
                 throw IllegalArgumentException(
                     "Could not find exact or fuzzy match for oldText in $filePath. Verify exact lines and whitespace.",
@@ -188,11 +197,19 @@ public fun applyReplacementsToOriginal(
         return offset + crlfBefore
     }
 
+    var ending = "\n"
+    var endingThrough = -1
     fun lineEndingAt(offset: Int): String {
+        if (offset <= endingThrough) return ending
         var lf = originalContent.indexOf('\n', offset)
-        if (lf == -1) lf = originalContent.lastIndexOf('\n', offset)
-        if (lf == -1) return if ('\r' in originalContent) "\r" else "\n"
-        return if (lf > 0 && originalContent[lf - 1] == '\r') "\r\n" else "\n"
+        endingThrough = if (lf < 0) originalContent.length else lf
+        if (lf < 0) lf = originalContent.lastIndexOf('\n', offset)
+        ending = when {
+            lf < 0 && '\r' in originalContent -> "\r"
+            lf > 0 && originalContent[lf - 1] == '\r' -> "\r\n"
+            else -> "\n"
+        }
+        return ending
     }
 
     val sb = StringBuilder(originalContent.length)
@@ -220,6 +237,96 @@ private fun findUniqueOccurrence(haystack: String, needle: String): Int {
     if (first < 0) return NO_OCCURRENCE
     val second = haystack.indexOf(needle, first + 1)
     return if (second >= 0) MULTIPLE_OCCURRENCES else first
+}
+
+private class MatchNode {
+    val edges = HashMap<Char, MatchNode>()
+    var suffix: MatchNode? = null
+    var end = NO_OCCURRENCE
+
+    fun record(offset: Int) {
+        end = if (end == NO_OCCURRENCE) offset else MULTIPLE_OCCURRENCES
+    }
+
+    fun advance(c: Char, root: MatchNode): MatchNode {
+        var node = this
+        while (true) {
+            node.edges[c]?.let { return it }
+            node = node.suffix ?: return root
+        }
+    }
+}
+
+/**
+ * Aho-Corasick for large batches. Aggregate end positions up the failure links once, so
+ * repeated/overlapping suffixes do not require enumerating every match. Empty slots are
+ * skipped in the fuzzy pass. Bound trie memory and retain indexOf for small requests.
+ */
+internal fun findOccurrences(text: String, patterns: List<String>): IntArray {
+    val offsets = IntArray(patterns.size) { NO_OCCURRENCE }
+    var start = 0
+    while (start < patterns.size) {
+        var end = start
+        var remaining = 65_536
+        var count = 0
+        do {
+            val length = patterns[end++].length
+            remaining -= length
+            if (length > 0) count++
+        } while (end < patterns.size && patterns[end].length <= remaining)
+
+        if (count < 16 || text.length < 4096) {
+            for (i in start until end) {
+                if (patterns[i].isNotEmpty()) offsets[i] = findUniqueOccurrence(text, patterns[i])
+            }
+        } else {
+            matchBatch(text, patterns.subList(start, end), offsets, start)
+        }
+        start = end
+    }
+    return offsets
+}
+
+private fun matchBatch(text: String, patterns: List<String>, offsets: IntArray, start: Int) {
+    val root = MatchNode()
+    val terminals = patterns.map { pattern ->
+        var node = root
+        for (c in pattern) node = node.edges.getOrPut(c) { MatchNode() }
+        node
+    }
+    val order = ArrayList<MatchNode>()
+    order.add(root)
+    var head = 0
+    while (head < order.size) {
+        val parent = order[head++]
+        for ((c, child) in parent.edges) {
+            child.suffix = parent.suffix?.advance(c, root) ?: root
+            order.add(child)
+        }
+    }
+    val initial = root.edges.keys.singleOrNull()
+    var node = root
+    var pos = 0
+    while (pos < text.length) {
+        if (node === root && initial != null) {
+            pos = text.indexOf(initial, pos)
+            if (pos < 0) break
+        }
+        node = node.advance(text[pos++], root)
+        if (node !== root) node.record(pos)
+    }
+    for (i in order.lastIndex downTo 1) {
+        val matched = order[i]
+        if (matched.end != NO_OCCURRENCE) matched.suffix?.record(matched.end)
+    }
+    for (i in patterns.indices) {
+        val end = terminals[i].end
+        offsets[start + i] = when {
+            terminals[i] === root -> NO_OCCURRENCE
+            end < 0 -> end
+            else -> end - patterns[i].length
+        }
+    }
 }
 
 private fun generateUnifiedDiffFromReplacements(
@@ -258,6 +365,7 @@ private fun generateUnifiedDiffFromReplacements(
         scanPos = clamped
     }
 
+    var lineEnd = -1
     for (rep in sortedReplacements) {
         advanceTo(rep.matchIndex)
         val startLine = scanLine
@@ -265,9 +373,11 @@ private fun generateUnifiedDiffFromReplacements(
         val endOffset = (rep.matchIndex + rep.matchLength).coerceAtMost(base.length)
         advanceTo(endOffset)
         val endLine = scanLine
-        val nextNl = base.indexOf('\n', scanPos)
-        val endLineEndOffset = if (nextNl < 0) base.length else nextNl
-        ranges += RepRange(rep, startLine, endLine, startLineOffset, endLineEndOffset)
+        if (lineEnd < scanPos) {
+            val nextNl = base.indexOf('\n', scanPos)
+            lineEnd = if (nextNl < 0) base.length else nextNl
+        }
+        ranges += RepRange(rep, startLine, endLine, startLineOffset, lineEnd)
     }
 
     // Group replacements whose context windows touch or overlap into hunks

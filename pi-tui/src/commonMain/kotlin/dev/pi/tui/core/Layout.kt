@@ -157,7 +157,7 @@ private fun paintComponent(
             if (preRenderedLines == null && node.child::class == Container::class) {
                 paintScrollContainer(node.child as Container, node.onLayoutUpdate, rect, canvas, totalWidth)
             } else {
-                val contentLines = preRenderedLines ?: node.child.render(rect.width)
+                val contentLines = preRenderedLines ?: node.child.scrollRows(rect.width)
                 val scrollTop = node.onLayoutUpdate(contentLines.size, rect.height)
                 paintLines(contentLines, scrollTop, rect, canvas, totalWidth)
             }
@@ -216,6 +216,9 @@ private fun paintComponent(
     }
 }
 
+private fun Component.scrollRows(width: Int): List<String> =
+    if (this is ScrollHistory) scrollLines(width) else render(width)
+
 /**
  * Viewport-only painting for plain [Container] trees inside a [LayoutNode.Scroll]:
  * avoids flattening 20,000+ historical lines into a fresh ArrayList every frame, instead
@@ -236,7 +239,7 @@ private fun paintScrollContainer(
             if (child::class == Container::class) {
                 collectSegments(child as Container)
             } else {
-                val rendered = child.render(rect.width)
+                val rendered = child.scrollRows(rect.width)
                 if (rendered.isNotEmpty()) {
                     segments += rendered
                     totalHeight += rendered.size

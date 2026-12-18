@@ -22,7 +22,10 @@ import dev.pi.ai.util.uuidv7
 import dev.pi.coding.messages.BranchSummaryMessage
 import dev.pi.coding.messages.CompactionSummaryMessage
 import dev.pi.coding.messages.CustomAppMessage
+import dev.pi.coding.platform.FileStamp
 import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.needsLineSeparator
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.userHomeDir
 import kotlinx.serialization.encodeToString
@@ -30,7 +33,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Append-only tree-structured JSONL session manager compatible with TS Pi v3 session files.
@@ -51,6 +53,8 @@ public class SessionManager private constructor(
     private var leafId: String? = null
     private var flushedToDisk: Boolean = false
     private var dirtyOnDisk: Boolean = false
+    private var separateFirstAppend = false
+    private val opaqueLines = mutableMapOf<Int, MutableList<String>>()
     private var hasAssistantEntry: Boolean = false
     private var cachedSessionName: String? = null
 
@@ -67,6 +71,9 @@ public class SessionManager private constructor(
     public fun getSessionName(): String? = lock.withLock { cachedSessionName }
 
     public fun newSession(id: String = uuidv7(), parentSession: String? = null): String? = lock.withLock {
+        if (dirtyOnDisk) rewriteFile()
+        opaqueLines.clear()
+        separateFirstAppend = false
         val now = currentTimeMillis()
         val iso = formatIsoUtc(now)
         header = SessionHeader(
@@ -230,8 +237,8 @@ public class SessionManager private constructor(
             targetId = targetId,
             label = label,
         )
-        appendEntry(entry)
         if (label != null) labelsById[targetId] = label to ts else labelsById.remove(targetId)
+        appendEntry(entry)
         entry.id
     }
 
@@ -383,8 +390,11 @@ public class SessionManager private constructor(
             // Full rewrite required (e.g. after v1/v2 legacy migration allocated v3 entry IDs)
             rewriteFile()
         } else {
-            val line = PiAiJson.encodeToString<FileEntry>(entry) + "\n"
-            fs.appendText(file, line)
+            // An append can fail after writing a prefix. Retry by replacing the complete log.
+            dirtyOnDisk = true
+            val separator = if (separateFirstAppend) "\n" else ""
+            fs.appendText(file, separator + PiAiJson.encodeToString<FileEntry>(entry) + "\n")
+            separateFirstAppend = false
             dirtyOnDisk = false
         }
     }
@@ -396,15 +406,21 @@ public class SessionManager private constructor(
         rewriteFile()
     }
 
+    internal fun flushPending() = lock.withLock {
+        if (persist && (dirtyOnDisk || !flushedToDisk && entries.isNotEmpty())) rewriteFile()
+    }
+
     private fun rewriteFile() {
         val file = sessionFile ?: return
         val hdr = header ?: return
         val sb = StringBuilder()
         sb.appendLine(PiAiJson.encodeToString<FileEntry>(hdr))
-        for (e in entries) {
-            sb.appendLine(PiAiJson.encodeToString<FileEntry>(e))
+        for (index in 0..entries.size) {
+            opaqueLines[index]?.forEach { sb.appendLine(it) }
+            if (index < entries.size) sb.appendLine(PiAiJson.encodeToString<FileEntry>(entries[index]))
         }
-        fs.writeText(file, sb.toString())
+        fs.writePrivateText(file, sb.toString())
+        separateFirstAppend = false
         flushedToDisk = true
         dirtyOnDisk = false
     }
@@ -419,21 +435,31 @@ public class SessionManager private constructor(
         cachedSessionName = null
 
         var needsVersionUpgrade = false
-        fs.forEachLine(path) { line ->
+        fs.forEachLine(path) { raw ->
+            val line = if (header == null) raw.removePrefix("\uFEFF") else raw
             if (line.isBlank()) return@forEachLine true
+            if (header == null) {
+                val first = requireNotNull(decodeHeader(line)) { "Invalid or unsupported session header: $path" }
+                needsVersionUpgrade = first.version < CURRENT_SESSION_VERSION
+                header = first.copy(version = CURRENT_SESSION_VERSION)
+                return@forEachLine true
+            }
             val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
                 ?: migrateLegacyEntryLine(line, defaultParentId = leafId) { nextId() }
                     ?.also { needsVersionUpgrade = true }
-                ?: return@forEachLine true
             when (parsed) {
-                is SessionHeader -> {
-                    if (parsed.version < CURRENT_SESSION_VERSION) {
-                        needsVersionUpgrade = true
-                        header = parsed.copy(version = CURRENT_SESSION_VERSION)
+                null -> {
+                    // Keep unknown JSON verbatim. A torn write is isolated as a valid JSON
+                    // record so independent JSONL readers can still read subsequent entries.
+                    val preserved = if (runCatching { PiAiJson.parseToJsonElement(line) }.isSuccess) {
+                        line
                     } else {
-                        header = parsed
+                        needsVersionUpgrade = true
+                        JsonObject(mapOf("type" to JsonPrimitive("unparsed"), "raw" to JsonPrimitive(line))).toString()
                     }
+                    opaqueLines.getOrPut(entries.size) { mutableListOf() }.add(preserved)
                 }
+                is SessionHeader -> throw IllegalArgumentException("Duplicate session header: $path")
                 is SessionEntry -> {
                     entries += parsed
                     byId[parsed.id] = parsed
@@ -450,21 +476,15 @@ public class SessionManager private constructor(
             }
             true
         }
-        if (header == null) {
-            header = SessionHeader(
-                version = CURRENT_SESSION_VERSION,
-                id = uuidv7(),
-                timestamp = formatIsoUtc(currentTimeMillis()),
-                cwd = cwd,
-            )
-        }
+        requireNotNull(header) { "Missing session header: $path" }
+        separateFirstAppend = fs.needsLineSeparator(path)
         flushedToDisk = true
         dirtyOnDisk = needsVersionUpgrade
     }
 
     /**
      * Transparently upgrades v1/v2 session JSONL lines (missing `id`/`parentId`, legacy `hookMessage`
-     * entries, or `session` headers lacking `version`) into v3 [FileEntry] records.
+     * entries) into v3 [FileEntry] records.
      */
     private fun migrateLegacyEntryLine(
         line: String,
@@ -472,19 +492,11 @@ public class SessionManager private constructor(
         allocateId: () -> String,
     ): FileEntry? {
         val obj = runCatching { PiAiJson.parseToJsonElement(line) as? JsonObject }.getOrNull() ?: return null
-        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return null
+        val type = (obj["type"] as? JsonPrimitive)?.contentOrNull ?: return null
         val migratedMap = LinkedHashMap<String, JsonElement>(obj.size + 3)
         for ((k, v) in obj) migratedMap[k] = v
 
-        if (type == "session") {
-            if ("version" !in migratedMap) migratedMap["version"] = JsonPrimitive(CURRENT_SESSION_VERSION)
-            if ("id" !in migratedMap) migratedMap["id"] = JsonPrimitive(uuidv7())
-            if ("timestamp" !in migratedMap) migratedMap["timestamp"] = JsonPrimitive(formatIsoUtc(currentTimeMillis()))
-            if ("cwd" !in migratedMap) migratedMap["cwd"] = JsonPrimitive(cwd)
-            return runCatching {
-                PiAiJson.decodeFromJsonElement(FileEntry.serializer(), JsonObject(migratedMap))
-            }.getOrNull()
-        }
+        if (type == "session") return null
 
         // Legacy v1/v2 renames
         if (type == "hookMessage" || type == "hook_message") {
@@ -551,6 +563,12 @@ public class SessionManager private constructor(
             return mgr
         }
 
+        private fun decodeHeader(line: String): SessionHeader? = runCatching {
+            PiAiJson.decodeFromString(FileEntry.serializer(), line.removePrefix("\uFEFF")) as? SessionHeader
+        }.getOrNull()?.takeIf {
+            it.id.isNotBlank() && it.timestamp.isNotBlank() && it.version in 1..CURRENT_SESSION_VERSION
+        }
+
         public fun continueRecent(
             cwd: String,
             sessionDir: String? = null,
@@ -560,34 +578,42 @@ public class SessionManager private constructor(
             if (fs.exists(dir) && fs.isDirectory(dir)) {
                 val candidates = fs.listDir(dir)
                     .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
-                    .sortedByDescending { runCatching { fs.lastModifiedMs(it.path) }.getOrDefault(0L) }
-                for (cand in candidates) {
+                    .map { it to runCatching { fs.lastModifiedMs(it.path) }.getOrDefault(0L) }
+                    .sortedByDescending { it.second }
+                for ((cand, _) in candidates) {
                     val firstLine = runCatching {
                         fs.readFirstLine(cand.path, skipBlank = true)
                     }.getOrNull() ?: continue
-                    val isHeader = runCatching {
-                        PiAiJson.decodeFromString(FileEntry.serializer(), firstLine) is SessionHeader
-                    }.getOrDefault(false)
-                    if (isHeader) {
+                    if (decodeHeader(firstLine) == null) continue
+                    try {
                         return open(cand.path, cwd, dir, fs)
+                    } catch (_: IllegalArgumentException) {
+                        // A malformed log must not prevent resuming the next valid candidate.
                     }
                 }
             }
             return create(cwd, dir, fs)
         }
 
-        private class CachedSessionInfo(
-            val modifiedMs: Long,
-            val fileSize: Long,
-            val info: SessionInfo?,
-        )
+        private class CachedSessionInfo(val stamp: FileStamp, val info: SessionInfo) {
+            val characters: Int get() = info.path.length + info.id.length + info.cwd.length +
+                info.firstMessage.length + (info.name?.length ?: 0) + (info.parentSessionPath?.length ?: 0)
+        }
 
         private val sessionInfoCacheLock: PiLock = createPiLock()
         private val defaultFsSessionInfoCache = LinkedHashMap<String, CachedSessionInfo>()
         private const val MAX_SESSION_INFO_CACHE = 512
+        // A stable snapshot of one large directory prevents sequential scans from evicting
+        // the very next lookup. Bound both the entry count and retained preview text.
+        private var lastDirectoryIndex: Map<String, CachedSessionInfo> = emptyMap()
+        private const val MAX_INDEX_ENTRIES = 8192
+        private const val MAX_INDEX_CHARS = 4 * 1024 * 1024
 
         internal fun clearSessionInfoCacheForTesting() {
-            sessionInfoCacheLock.withLock { defaultFsSessionInfoCache.clear() }
+            sessionInfoCacheLock.withLock {
+                defaultFsSessionInfoCache.clear()
+                lastDirectoryIndex = emptyMap()
+            }
         }
 
         internal fun sessionInfoCacheSizeForTesting(): Int =
@@ -595,34 +621,53 @@ public class SessionManager private constructor(
 
         public fun list(sessionDir: String, fs: FileSystem = defaultFileSystem()): List<SessionInfo> {
             if (!fs.exists(sessionDir) || !fs.isDirectory(sessionDir)) return emptyList()
-            val useCache = fs === defaultFileSystem()
-            return fs.listDir(sessionDir)
-                .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
-                .mapNotNull { entry -> readSessionInfo(entry.path, fs, useCache) }
-                .sortedByDescending { it.modifiedMs }
-        }
+            val files = fs.listDir(sessionDir).filter { !it.isDirectory && it.name.endsWith(".jsonl") }
+            val source = if (fs === defaultFileSystem()) fs.positionedFiles() else null
+            if (source == null) {
+                return files.mapNotNull { readSessionInfo(it.path, fs) }.sortedByDescending { it.modifiedMs }
+            }
 
-        private fun readSessionInfo(path: String, fs: FileSystem, useCache: Boolean = false): SessionInfo? {
-            var statMod = -1L
-            var statSize = -1L
-            if (useCache) {
-                statMod = runCatching { fs.lastModifiedMs(path) }.getOrDefault(-1L)
-                statSize = runCatching { fs.fileSize(path) }.getOrDefault(-1L)
-                if (statMod >= 0L && statSize >= 0L) {
-                    val hit = sessionInfoCacheLock.withLock {
-                        val cached = defaultFsSessionInfoCache[path]
-                        if (cached != null && cached.modifiedMs == statMod && cached.fileSize == statSize) {
-                            // Promote to MRU tail without reallocating the map
-                            defaultFsSessionInfoCache.remove(path)
-                            defaultFsSessionInfoCache[path] = cached
-                            cached
-                        } else {
-                            null
-                        }
+            val previous = sessionInfoCacheLock.withLock { lastDirectoryIndex }
+            val next = if (files.size > MAX_SESSION_INFO_CACHE) HashMap<String, CachedSessionInfo>() else null
+            var budget = MAX_INDEX_CHARS
+            val results = ArrayList<SessionInfo>(files.size)
+            for (entry in files) {
+                val path = entry.path
+                val stamp = runCatching { source.stamp(path) }.getOrNull()
+                if (stamp == null || stamp.size < 0 || stamp.modifiedMs < 0) {
+                    readSessionInfo(path, fs)?.let(results::add)
+                    continue
+                }
+                val cached = previous[path]?.takeIf { it.stamp == stamp } ?: sessionInfoCacheLock.withLock {
+                    defaultFsSessionInfoCache.remove(path)?.takeIf { it.stamp == stamp }?.also {
+                        defaultFsSessionInfoCache[path] = it
                     }
-                    if (hit != null) return hit.info
+                }
+                val record = if (cached != null) cached else {
+                    val info = readSessionInfo(path, fs, stamp.modifiedMs) ?: continue
+                    CachedSessionInfo(stamp, info)
+                }
+                results.add(record.info)
+                val cost = record.characters
+                if (cached == null && cost <= MAX_INDEX_CHARS / MAX_SESSION_INFO_CACHE) {
+                    sessionInfoCacheLock.withLock {
+                        defaultFsSessionInfoCache.remove(path)
+                        if (defaultFsSessionInfoCache.size >= MAX_SESSION_INFO_CACHE) {
+                            defaultFsSessionInfoCache.remove(defaultFsSessionInfoCache.keys.first())
+                        }
+                        defaultFsSessionInfoCache[path] = record
+                    }
+                }
+                if (next != null && next.size < MAX_INDEX_ENTRIES && cost <= budget) {
+                    next[path] = record
+                    budget -= cost
                 }
             }
+            if (next != null) sessionInfoCacheLock.withLock { lastDirectoryIndex = next }
+            return results.sortedByDescending { it.modifiedMs }
+        }
+
+        private fun readSessionInfo(path: String, fs: FileSystem, statMod: Long = -1L): SessionInfo? {
             var header: SessionHeader? = null
             var name: String? = null
             var msgCount = 0
@@ -631,13 +676,16 @@ public class SessionManager private constructor(
             val ok = runCatching {
                 fs.forEachLine(path) { line ->
                     if (line.isBlank()) return@forEachLine true
-                    val isFirstLine = !sawNonBlank
-                    sawNonBlank = true
+                    if (!sawNonBlank) {
+                        sawNonBlank = true
+                        header = decodeHeader(line)
+                        return@forEachLine header != null
+                    }
                     val typeTag = extractJsonStringField(line, "type")
                     when (typeTag) {
                         "session" -> {
-                            val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
-                            if (parsed is SessionHeader) header = parsed
+                            header = null
+                            return@forEachLine false
                         }
                         "session_info" -> {
                             val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
@@ -652,15 +700,7 @@ public class SessionManager private constructor(
                                 }
                             }
                         }
-                        null -> {
-                            if (header == null) {
-                                val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
-                                if (parsed is SessionHeader) header = parsed
-                            }
-                        }
                     }
-                    // Valid Pi session JSONL always begins with SessionHeader; bail immediately on non-session files.
-                    if (isFirstLine && header == null) return@forEachLine false
                     true
                 }
             }.isSuccess
@@ -680,18 +720,6 @@ public class SessionManager private constructor(
                     messageCount = msgCount,
                     firstMessage = firstMsg,
                 )
-            }
-            if (useCache && statMod >= 0L && statSize >= 0L) {
-                sessionInfoCacheLock.withLock {
-                    defaultFsSessionInfoCache.remove(path)
-                    while (defaultFsSessionInfoCache.size >= MAX_SESSION_INFO_CACHE) {
-                        val iter = defaultFsSessionInfoCache.entries.iterator()
-                        if (!iter.hasNext()) break
-                        iter.next()
-                        iter.remove()
-                    }
-                    defaultFsSessionInfoCache[path] = CachedSessionInfo(statMod, statSize, result)
-                }
             }
             return result
         }

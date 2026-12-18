@@ -27,7 +27,23 @@ public object AndroidCodingHooks {
     public var clipboardWriter: ((String) -> Boolean)? = null
 }
 
-private class AndroidFileSystem : FileSystem {
+private class AndroidFileSystem : FileSystem, PositionedFiles {
+    override fun stamp(path: String): FileStamp {
+        val file = toFile(path)
+        val stat = android.system.Os.stat(file.absolutePath)
+        return FileStamp(stat.st_size, file.lastModified(), stat.st_dev to stat.st_ino)
+    }
+
+    override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
+        FileInputStream(toFile(path)).use { input ->
+            input.channel.position(offset)
+            while (true) {
+                val n = input.read(buffer)
+                if (n <= 0 || !consume(n)) break
+            }
+        }
+    }
+
     private fun toFile(path: String): File = File(expandTilde(path))
 
     override fun exists(path: String): Boolean = toFile(path).exists()
@@ -89,14 +105,7 @@ private class AndroidFileSystem : FileSystem {
             tmp.setReadable(true, true)
             tmp.setWritable(true, true)
             tmp.writeText(content, StandardCharsets.UTF_8)
-            if (!tmp.renameTo(f)) {
-                f.createNewFile()
-                f.setReadable(false, false)
-                f.setWritable(false, false)
-                f.setReadable(true, true)
-                f.setWritable(true, true)
-                f.writeText(content, StandardCharsets.UTF_8)
-            }
+            check(tmp.renameTo(f)) { "Cannot replace file: $path" }
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
         }

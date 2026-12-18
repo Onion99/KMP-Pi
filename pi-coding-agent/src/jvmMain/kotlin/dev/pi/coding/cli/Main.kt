@@ -122,12 +122,17 @@ public suspend fun runCli(args: List<String>): Int {
         return 0
     }
 
-    val sessionManager = when {
-        parsed.noSession || parsed.demo -> SessionManager.inMemory(cwd, fs)
-        parsed.session != null -> SessionManager.open(parsed.session, cwd, parsed.sessionDir, fs)
-        parsed.resume -> resolveResumedSession(cwd, parsed.resumeQuery, parsed.sessionDir, fs)
-        parsed.continueRecent -> SessionManager.continueRecent(cwd, parsed.sessionDir, fs)
-        else -> SessionManager.create(cwd, parsed.sessionDir, fs)
+    val sessionManager = try {
+        when {
+            parsed.noSession || parsed.demo -> SessionManager.inMemory(cwd, fs)
+            parsed.session != null -> SessionManager.open(parsed.session, cwd, parsed.sessionDir, fs)
+            parsed.resume -> resolveResumedSession(cwd, parsed.resumeQuery, parsed.sessionDir, fs)
+            parsed.continueRecent -> SessionManager.continueRecent(cwd, parsed.sessionDir, fs)
+            else -> SessionManager.create(cwd, parsed.sessionDir, fs)
+        }
+    } catch (e: Exception) {
+        System.err.println("Cannot open session: ${e.message}")
+        return 1
     }
 
     if (!parsed.exportHtmlPath.isNullOrBlank()) {

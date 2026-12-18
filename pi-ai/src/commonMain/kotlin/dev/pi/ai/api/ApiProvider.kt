@@ -165,7 +165,7 @@ internal fun launchProviderStream(
                 stopReason = StopReason.ABORTED,
                 errorMessage = e.message ?: "Request was aborted",
             )
-            stream.push(AssistantMessageEvent.Error(StopReason.ABORTED, aborted))
+            stream.send(AssistantMessageEvent.Error(StopReason.ABORTED, aborted))
             stream.end(aborted)
         } catch (e: Throwable) {
             val base = stream.latestPartial() ?: initial
@@ -173,7 +173,7 @@ internal fun launchProviderStream(
                 stopReason = StopReason.ERROR,
                 errorMessage = e.message ?: e.toString(),
             )
-            stream.push(AssistantMessageEvent.Error(StopReason.ERROR, failed))
+            stream.send(AssistantMessageEvent.Error(StopReason.ERROR, failed))
             stream.end(failed)
         }
     }
@@ -293,14 +293,14 @@ public class FauxProvider(
     ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
         val finalMsg = responder(model, context, options)
         if (finalMsg.stopReason == StopReason.ERROR || finalMsg.stopReason == StopReason.ABORTED) {
-            stream.push(AssistantMessageEvent.Error(finalMsg.stopReason, finalMsg))
+            stream.send(AssistantMessageEvent.Error(finalMsg.stopReason, finalMsg))
             stream.end(finalMsg)
             return@launchProviderStream
         }
 
         val blocks = mutableListOf<ContentBlock>()
         var partial = initial.copy(content = emptyList())
-        stream.push(AssistantMessageEvent.Start(partial))
+        stream.send(AssistantMessageEvent.Start(partial))
 
         for (block in finalMsg.content) {
             val idx = blocks.size
@@ -308,27 +308,27 @@ public class FauxProvider(
                 is TextContent -> {
                     blocks.add(TextContent(""))
                     partial = partial.copy(content = blocks.toList())
-                    stream.push(AssistantMessageEvent.TextStart(idx, partial))
+                    stream.send(AssistantMessageEvent.TextStart(idx, partial))
                     blocks[idx] = block
                     partial = partial.copy(content = blocks.toList())
-                    stream.push(AssistantMessageEvent.TextDelta(idx, block.text, partial))
-                    stream.push(AssistantMessageEvent.TextEnd(idx, block.text, partial))
+                    stream.send(AssistantMessageEvent.TextDelta(idx, block.text, partial))
+                    stream.send(AssistantMessageEvent.TextEnd(idx, block.text, partial))
                 }
                 is ThinkingContent -> {
                     blocks.add(ThinkingContent(""))
                     partial = partial.copy(content = blocks.toList())
-                    stream.push(AssistantMessageEvent.ThinkingStart(idx, partial))
+                    stream.send(AssistantMessageEvent.ThinkingStart(idx, partial))
                     blocks[idx] = block
                     partial = partial.copy(content = blocks.toList())
-                    stream.push(AssistantMessageEvent.ThinkingDelta(idx, block.thinking, partial))
-                    stream.push(AssistantMessageEvent.ThinkingEnd(idx, block.thinking, partial))
+                    stream.send(AssistantMessageEvent.ThinkingDelta(idx, block.thinking, partial))
+                    stream.send(AssistantMessageEvent.ThinkingEnd(idx, block.thinking, partial))
                 }
                 is ToolCall -> {
                     blocks.add(block)
                     partial = partial.copy(content = blocks.toList())
-                    stream.push(AssistantMessageEvent.ToolCallStart(idx, partial))
-                    stream.push(AssistantMessageEvent.ToolCallDelta(idx, PiAiJson.encodeToString(block.arguments), partial))
-                    stream.push(AssistantMessageEvent.ToolCallEnd(idx, block, partial))
+                    stream.send(AssistantMessageEvent.ToolCallStart(idx, partial))
+                    stream.send(AssistantMessageEvent.ToolCallDelta(idx, PiAiJson.encodeToString(block.arguments), partial))
+                    stream.send(AssistantMessageEvent.ToolCallEnd(idx, block, partial))
                 }
                 else -> {
                     blocks.add(block)
@@ -341,7 +341,7 @@ public class FauxProvider(
             provider = finalMsg.provider.ifEmpty { model.provider },
             model = finalMsg.model.ifEmpty { model.id },
         )
-        stream.push(AssistantMessageEvent.Done(doneMsg.stopReason, doneMsg))
+        stream.send(AssistantMessageEvent.Done(doneMsg.stopReason, doneMsg))
         stream.end(doneMsg)
     }
 }

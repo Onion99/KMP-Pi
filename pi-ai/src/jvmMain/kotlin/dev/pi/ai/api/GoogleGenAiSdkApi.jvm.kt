@@ -98,26 +98,26 @@ public class GoogleGenAiSdkApi(
         var latestUsage: Usage? = null
         val seenToolCallIds = HashSet<String>()
 
-        fun emitStartIfNeeded() {
+        suspend fun emitStartIfNeeded() {
             if (!started) {
                 started = true
-                stream.push(AssistantMessageEvent.Start(output))
+                stream.send(AssistantMessageEvent.Start(output))
             }
         }
 
-        fun closeActiveBlock() {
+        suspend fun closeActiveBlock() {
             if (activeBlockType == "text" && activeBlockIndex in blocks.indices) {
                 val prev = blocks[activeBlockIndex] as TextContent
                 val txt = activeAcc?.fullText() ?: prev.text
                 blocks[activeBlockIndex] = prev.copy(text = txt)
                 output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
-                stream.push(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
+                stream.send(AssistantMessageEvent.TextEnd(activeBlockIndex, txt, output))
             } else if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
                 val prev = blocks[activeBlockIndex] as ThinkingContent
                 val th = activeAcc?.fullText() ?: prev.thinking
                 blocks[activeBlockIndex] = prev.copy(thinking = th)
                 output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
-                stream.push(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
+                stream.send(AssistantMessageEvent.ThinkingEnd(activeBlockIndex, th, output))
             }
             activeBlockType = null
             activeBlockIndex = -1
@@ -169,14 +169,14 @@ public class GoogleGenAiSdkApi(
                                                 activeBlockType = "thinking"
                                                 activeAcc = StreamingTextAccumulator()
                                                 output = output.copy(content = blocks.toList())
-                                                stream.push(AssistantMessageEvent.ThinkingStart(activeBlockIndex, output))
+                                                stream.send(AssistantMessageEvent.ThinkingStart(activeBlockIndex, output))
                                             } else {
                                                 blocks.add(TextContent("", textSignature = thoughtSig))
                                                 activeBlockIndex = blocks.lastIndex
                                                 activeBlockType = "text"
                                                 activeAcc = StreamingTextAccumulator()
                                                 output = output.copy(content = blocks.toList())
-                                                stream.push(AssistantMessageEvent.TextStart(activeBlockIndex, output))
+                                                stream.send(AssistantMessageEvent.TextStart(activeBlockIndex, output))
                                             }
                                         }
                                         val acc = activeAcc!!
@@ -192,7 +192,7 @@ public class GoogleGenAiSdkApi(
                                                 )
                                                 output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
                                             }
-                                            stream.push(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, text, output))
+                                            stream.send(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, text, output))
                                         } else {
                                             val prev = blocks[activeBlockIndex] as TextContent
                                             val nextSig = thoughtSig ?: prev.textSignature
@@ -203,7 +203,7 @@ public class GoogleGenAiSdkApi(
                                                 )
                                                 output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
                                             }
-                                            stream.push(AssistantMessageEvent.TextDelta(activeBlockIndex, text, output))
+                                            stream.send(AssistantMessageEvent.TextDelta(activeBlockIndex, text, output))
                                         }
                                     }
 
@@ -230,9 +230,9 @@ public class GoogleGenAiSdkApi(
                                         blocks.add(tc)
                                         val idx = blocks.lastIndex
                                         output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
-                                        stream.push(AssistantMessageEvent.ToolCallStart(idx, output))
-                                        stream.push(AssistantMessageEvent.ToolCallDelta(idx, PiAiJson.encodeToString(argsJson), output))
-                                        stream.push(AssistantMessageEvent.ToolCallEnd(idx, tc, output))
+                                        stream.send(AssistantMessageEvent.ToolCallStart(idx, output))
+                                        stream.send(AssistantMessageEvent.ToolCallDelta(idx, PiAiJson.encodeToString(argsJson), output))
+                                        stream.send(AssistantMessageEvent.ToolCallEnd(idx, tc, output))
                                     }
                                 }
                             }
@@ -282,7 +282,7 @@ public class GoogleGenAiSdkApi(
             usage = latestUsage ?: output.usage,
             stopReason = finalReason,
         )
-        stream.push(AssistantMessageEvent.Done(finalReason, finalMsg))
+        stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
         stream.end(finalMsg)
     }
 

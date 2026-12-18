@@ -147,13 +147,13 @@ public class AnthropicMessagesApi(
                     }
                     if (!started) {
                         started = true
-                        stream.push(AssistantMessageEvent.Start(output))
+                        stream.send(AssistantMessageEvent.Start(output))
                     }
                 }
                 "content_block_start" -> {
                     if (!started) {
                         started = true
-                        stream.push(AssistantMessageEvent.Start(output))
+                        stream.send(AssistantMessageEvent.Start(output))
                     }
                     val anthropicIdx = obj["index"]?.jsonPrimitive?.intOrNull ?: blocks.size
                     val cb = obj["content_block"] as? JsonObject ?: return@executeSsePost
@@ -165,7 +165,7 @@ public class AnthropicMessagesApi(
                             blockIndexMap[anthropicIdx] = localIdx
                             textAccumulators[anthropicIdx] = StreamingTextAccumulator(initialText)
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.TextStart(localIdx, output))
+                            stream.send(AssistantMessageEvent.TextStart(localIdx, output))
                         }
                         "thinking" -> {
                             val initialThinking = cb["thinking"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -174,7 +174,7 @@ public class AnthropicMessagesApi(
                             blockIndexMap[anthropicIdx] = localIdx
                             textAccumulators[anthropicIdx] = StreamingTextAccumulator(initialThinking)
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.ThinkingStart(localIdx, output))
+                            stream.send(AssistantMessageEvent.ThinkingStart(localIdx, output))
                         }
                         "redacted_thinking" -> {
                             val sig = cb["data"]?.jsonPrimitive?.contentOrNull
@@ -182,7 +182,7 @@ public class AnthropicMessagesApi(
                             val localIdx = blocks.lastIndex
                             blockIndexMap[anthropicIdx] = localIdx
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.ThinkingStart(localIdx, output))
+                            stream.send(AssistantMessageEvent.ThinkingStart(localIdx, output))
                         }
                         "tool_use" -> {
                             val id = cb["id"]?.jsonPrimitive?.contentOrNull ?: "toolu_$anthropicIdx"
@@ -193,7 +193,7 @@ public class AnthropicMessagesApi(
                             blockIndexMap[anthropicIdx] = localIdx
                             toolJsonBuffers[anthropicIdx] = StreamingToolJsonAccumulator()
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.ToolCallStart(localIdx, output))
+                            stream.send(AssistantMessageEvent.ToolCallStart(localIdx, output))
                         }
                     }
                 }
@@ -212,7 +212,7 @@ public class AnthropicMessagesApi(
                                 blocks[localIdx] = prev.copy(text = snap)
                                 output = output.copy(content = blocks.toList())
                             }
-                            stream.push(AssistantMessageEvent.TextDelta(localIdx, txt, output))
+                            stream.send(AssistantMessageEvent.TextDelta(localIdx, txt, output))
                         }
                         "thinking_delta" -> {
                             val th = delta["thinking"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -224,7 +224,7 @@ public class AnthropicMessagesApi(
                                 blocks[localIdx] = prev.copy(thinking = snap)
                                 output = output.copy(content = blocks.toList())
                             }
-                            stream.push(AssistantMessageEvent.ThinkingDelta(localIdx, th, output))
+                            stream.send(AssistantMessageEvent.ThinkingDelta(localIdx, th, output))
                         }
                         "signature_delta" -> {
                             val sig = delta["signature"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -241,7 +241,7 @@ public class AnthropicMessagesApi(
                                 blocks[localIdx] = prev.copy(arguments = previewArgs)
                                 output = output.copy(content = blocks.toList())
                             }
-                            stream.push(AssistantMessageEvent.ToolCallDelta(localIdx, partial, output))
+                            stream.send(AssistantMessageEvent.ToolCallDelta(localIdx, partial, output))
                         }
                     }
                 }
@@ -253,14 +253,14 @@ public class AnthropicMessagesApi(
                             val full = textAccumulators[anthropicIdx]?.fullText() ?: b.text
                             blocks[localIdx] = b.copy(text = full)
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.TextEnd(localIdx, full, output))
+                            stream.send(AssistantMessageEvent.TextEnd(localIdx, full, output))
                         }
                         is ThinkingContent -> {
                             val full = textAccumulators[anthropicIdx]?.fullText() ?: b.thinking
                             val sig = signatureBuffers[anthropicIdx]?.toString() ?: b.thinkingSignature
                             blocks[localIdx] = b.copy(thinking = full, thinkingSignature = sig)
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.ThinkingEnd(localIdx, full, output))
+                            stream.send(AssistantMessageEvent.ThinkingEnd(localIdx, full, output))
                         }
                         is ToolCall -> {
                             val acc = toolJsonBuffers[anthropicIdx]
@@ -273,7 +273,7 @@ public class AnthropicMessagesApi(
                             finalizedTools.add(anthropicIdx)
                             blocks[localIdx] = finalized
                             output = output.copy(content = blocks.toList())
-                            stream.push(AssistantMessageEvent.ToolCallEnd(localIdx, finalized, output))
+                            stream.send(AssistantMessageEvent.ToolCallEnd(localIdx, finalized, output))
                         }
                         else -> Unit
                     }
@@ -323,7 +323,7 @@ public class AnthropicMessagesApi(
         }
 
         if (!started) {
-            stream.push(AssistantMessageEvent.Start(output))
+            stream.send(AssistantMessageEvent.Start(output))
         }
         val finalReason = when {
             output.stopReason != StopReason.PENDING -> output.stopReason
@@ -331,7 +331,7 @@ public class AnthropicMessagesApi(
             else -> StopReason.STOP
         }
         val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
-        stream.push(AssistantMessageEvent.Done(finalReason, finalMsg))
+        stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
         stream.end(finalMsg)
     }
 

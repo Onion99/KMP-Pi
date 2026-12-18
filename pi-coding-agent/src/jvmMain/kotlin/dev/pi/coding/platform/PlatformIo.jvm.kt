@@ -31,7 +31,24 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
 
-private class JvmFileSystem : FileSystem {
+private class JvmFileSystem : FileSystem, PositionedFiles {
+    override fun stamp(path: String): FileStamp {
+        val attrs = Files.readAttributes(toPath(path), java.nio.file.attribute.BasicFileAttributes::class.java)
+        return FileStamp(attrs.size(), attrs.lastModifiedTime().toMillis(), (attrs.fileKey() ?: attrs.creationTime()) to attrs.lastModifiedTime())
+    }
+
+    override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
+        Files.newByteChannel(toPath(path)).use { input ->
+            input.position(offset)
+            val dst = java.nio.ByteBuffer.wrap(buffer)
+            while (true) {
+                dst.clear()
+                val n = input.read(dst)
+                if (n <= 0 || !consume(n)) break
+            }
+        }
+    }
+
     private fun toPath(path: String): Path = Paths.get(path)
 
     override fun exists(path: String): Boolean = toPath(path).exists()
@@ -102,7 +119,7 @@ private class JvmFileSystem : FileSystem {
             )
             try {
                 Files.move(tmp, p, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: Throwable) {
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
                 Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING)
             }
         } finally {
