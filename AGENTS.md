@@ -9,7 +9,7 @@
 
 1. **判断是否需要。** 优先考虑用户明确要求的技能，识别自然语言、`$name` 和 `/name`。询问用法或研究技能内容时只查阅。简单任务直接做，避免凭关键词启用整套流程。
 2. **筛选候选。** 从下表找最贴近当前目标的入口。拿不准或遇到新增技能时，先看通用技能目录（`~/.agents/skills/`）下的目录名，再读候选 `SKILL.md` 顶部的 YAML，核对 `name`、`description`、适用路径和调用条件。无需预读全库。
-3. **读取正文。** 通常先读一份匹配的 `~/.agents/skills/<name>/SKILL.md`。按阶段补充确实需要的技能。查阅技能文档与宿主自动调用是两件事。保留 `` 等限制，不强行注册或触发技能。
+3. **读取正文。** 通常先读一份匹配的 `~/.agents/skills/<name>/SKILL.md`。按阶段补充确实需要的技能。查阅技能文档与宿主自动调用是两件事。保留 `disable-model-invocation: true` 等限制，不强行注册或触发技能。
 4. **按步骤深入。** 相对链接从所在文件解析。只打开会影响当前决定的 `playbooks/`、`references/` 或具体脚本。按路径去重，避免循环引用。运行前确认依赖、写入范围和副作用，不批量读测试语料、日志或生成物。
 5. **重新判断。** 出现新证据或任务换阶段时重新选择。保留目标、约束、结论和证据位置。技能或工具缺失时采用能验证同一结果的现有办法，说明仍未验证的部分。
 
@@ -20,6 +20,8 @@
 | 理解现有行为、追溯决策、系统学习 | `how` 跟调用链，`why` 查历史和设计依据，`teach` 按读者水平串讲 |
 | 复述目标、通俗转述、改写需求 | `in-your-own-words` 对齐目标，`bro` 简化上一条，`sharpen` 深化提示词，`reframe` 澄清领域术语 |
 | 设计或排错 | `architect` 处理类型和模块边界，`principle-model-the-domain` 处理状态，`principle-fix-root-causes` 追根因。用户要求测试先行、补回归测试，或缺陷有低成本测试入口时读 `tdd` |
+| 优化、提效、减负或寻找改进空间 | `be-delusional` 适用于性能、资源、架构减法、交互延迟/摩擦优化及开放式优化体检；先兜底列出 P0 安全/崩溃缺陷，再按独立轴给出 50x–100x 目标、硬不变量、Honest floor 与验证方案并停等确认，获批后按 `benchmark-checklist` 验收 |
+| 视觉、触觉打磨或 UI 体验体检 | `be-delusional-ui` 诊断视觉层级、动效、操作手感与振动反馈，给出 2–3 个方向、硬约束和渲染或真机验收方案。确认后再做原型或实施，含 UI 的综合体检与 `be-delusional` 一起使用 |
 | 评审、验证、度量 | `blast-radius` 查改动外的影响，`interrogate` 尝试证伪，`benchmark-checklist` 核实性能数字，`principle-prove-it-works` 核实实际产物 |
 | 编写或精简文本、审查注释 | `technical-writing` 写技术文档，`unslop` 润色，`no-comments` 审查代码注释，`no-prose` 审计 Agent 指令。后两者只在相应范围内使用 |
 | 恢复上下文或汇报进展 | `recall` 重建先前工作，`ketchup` 总结本轮，`ketchup-video` 制作视频简报，`show-me-your-work` 记录决策 |
@@ -30,6 +32,8 @@
 | 了解或配置工作模式 | 询问技能用法读 `poteto-help`，指定 poteto 工作模式读 `poteto-mode`，配置角色才读 `setup-pstack` |
 
 工程原则按遇到的具体问题选取。可从 `~/.agents/skills/poteto-mode/SKILL.md` 的 `#principles` 定位单个 `principle-*`，从 `#playbooks` 定位对应步骤。查索引不启用整套模式。
+
+涉及优化、重构体检或体验/视觉打磨的请求按意图包容触发 `be-delusional` 与 `be-delusional-ui`：不以表述宽泛、尚未锁定单一维度、仅处分析阶段或同时使用了其他规范/审计技能为由跳过；两者可与安全/规范检查及彼此叠加使用（含 UI 的综合体检两者同载）。因两者的 Phase 1 本身只分析不改码，拿不准时优先加载并停在 Phase 1 交由用户决策。
 
 ## 通用 Agent 执行方式
 
