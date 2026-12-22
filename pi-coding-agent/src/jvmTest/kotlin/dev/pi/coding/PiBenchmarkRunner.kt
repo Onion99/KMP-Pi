@@ -1,14 +1,25 @@
 package dev.pi.coding
 
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.util.SseDecoder
 import dev.pi.ai.util.parseStreamingJson
+import dev.pi.coding.modes.interactive.InteractiveMode
+import dev.pi.coding.modes.interactive.InteractiveModeOptions
+import dev.pi.coding.modes.interactive.ModelSelectorItem
+import dev.pi.coding.modes.interactive.ModelSelectorModal
 import dev.pi.coding.modes.interactive.ToolRenderers
 import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.positionedFiles
+import dev.pi.coding.resources.SettingsManager
+import dev.pi.coding.sdk.CreateAgentSessionOptions
+import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.AppliedEditsResult
 import dev.pi.coding.tools.GrepTool
@@ -33,8 +44,10 @@ import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.visibleWidth
 import dev.pi.tui.util.wrapTextWithAnsi
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
@@ -865,5 +878,140 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
             chk = chk * 31L + out.length
         }
         Triple(50L, hugeDiff10k.length.toLong() * 50L, err to chk)
+    }
+
+    // 22. ModelSelectorModal 500-model fuzzy search + Effort slider sweep + 200 rendered frames
+    val selectorItems500 = List(500) { i ->
+        val (prov, id, api, reasoning) = when (i % 4) {
+            0 -> listOf("openai", "gpt-6.2-sol-$i", KnownApi.OPENAI_RESPONSES, true)
+            1 -> listOf("anthropic", "claude-opus-4-6-$i", KnownApi.ANTHROPIC_MESSAGES, true)
+            2 -> listOf("google", "gemini-2.5-pro-$i", KnownApi.GOOGLE_GENERATIVE_AI, true)
+            else -> listOf("openai", "gpt-4.1-std-$i", KnownApi.OPENAI_RESPONSES, false)
+        }
+        ModelSelectorItem(
+            model = Model(
+                id = id as String,
+                name = "Model $id",
+                api = api as String,
+                provider = prov as String,
+                baseUrl = "https://bench.local",
+                reasoning = reasoning as Boolean,
+                contextWindow = 200_000,
+                maxTokens = 64_000,
+            ),
+            isCurrent = i == 0,
+            isDefault = i == 1,
+            isAvailable = i % 2 == 0,
+        )
+    }
+    measureBenchmark("model_selector_500_effort_200f", label, warmup, measure, "renderedUtf8Bytes") {
+        var err = 0L
+        var chk = 0L
+        var renderedBytes = 0L
+        val modal = ModelSelectorModal(
+            items = selectorItems500,
+            initialEffort = ThinkingLevel.MEDIUM,
+            maxVisibleProvider = { 8 },
+            onApply = { _, _ -> },
+            onSaveDefault = { _, _ -> },
+            onCancel = {},
+        )
+        val benchWidths = intArrayOf(44, 60, 80, 100)
+        repeat(200) { f ->
+            when (f % 10) {
+                0 -> modal.handleInput("o")
+                1 -> modal.handleInput("p")
+                2 -> modal.handleInput("u")
+                3 -> modal.handleInput("s")
+                4 -> modal.handleInput("\u001B[C") // Effort right
+                5 -> modal.handleInput("\u001B[D") // Effort left
+                6 -> modal.handleInput("\u001B[B") // Down
+                7 -> modal.handleInput("\t") // Scope toggle
+                8 -> modal.handleInput("\u001B[Z") // Shift+Tab effort cycle
+                else -> {
+                    modal.handleInput("\u0015") // Ctrl+U clear
+                    if (modal.getScope().name != "ALL") modal.handleInput("\t")
+                }
+            }
+            val w = benchWidths[f % benchWidths.size]
+            val lines = modal.render(w)
+            if (lines.size < 6) err++
+            for (ln in lines) {
+                renderedBytes += utf8ByteLength(ln)
+                chk = chk * 31L + ln.length
+            }
+        }
+        Triple(200L, renderedBytes, err to chk)
+    }
+
+    // 23. End-to-end InteractiveMode /model open -> filter -> Effort sweep -> Enter/Ctrl+S (25 full cycles on 126x32 split workspace)
+    measureBenchmark("interactive_model_selector_e2e_25", label, warmup, measure, "terminalUtf8Bytes") {
+        var err = 0L
+        var chk = 0L
+        var writtenBytes = 0L
+        val benchScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val memFs = InMemoryFileSystem("/bench")
+            val settings = SettingsManager.load("/bench", "/agent", memFs)
+            val baseModel = Model(
+                id = "gpt-6.2-sol",
+                name = "GPT-6.2 Sol",
+                api = KnownApi.OPENAI_RESPONSES,
+                provider = "openai",
+                baseUrl = "https://bench.local",
+                reasoning = true,
+                contextWindow = 272_000,
+                maxTokens = 128_000,
+            )
+            val session = createAgentSession(
+                CreateAgentSessionOptions(
+                    cwd = "/bench",
+                    agentDir = "/agent",
+                    model = baseModel,
+                    thinkingLevel = ThinkingLevel.MEDIUM,
+                    noTools = true,
+                    enableMcp = false,
+                    sessionManager = SessionManager.inMemory("/bench", memFs),
+                    settingsManager = settings,
+                    fs = memFs,
+                    streamFn = { _, _, _ -> error("unexpected") },
+                ),
+            )
+            val vt = VirtualTerminal(columns = 126, rows = 32, isTty = true)
+            val mode = InteractiveMode(
+                session = session,
+                terminal = vt,
+                options = InteractiveModeOptions(tuiMode = TuiMode.FULLSCREEN, connectMcpOnStart = false),
+                parentScope = benchScope,
+            )
+            val job = benchScope.async(start = CoroutineStart.UNDISPATCHED) { mode.run() }
+            try {
+                repeat(25) { cycle ->
+                    mode.editor.setText("/model")
+                    vt.sendInput("\r")
+                    if (cycle % 2 == 0) {
+                        vt.sendText("opus-4-6")
+                        vt.sendInput("\u001B[C") // Effort right
+                        vt.sendInput("\r") // Apply
+                        if (session.model.id != "claude-opus-4-6") err++
+                    } else {
+                        vt.sendText("gpt-6.2-sol")
+                        vt.sendInput("\u001B[D") // Effort left
+                        vt.sendInput("\u0013") // Ctrl+S save default
+                        if (session.model.id != "gpt-6.2-sol" || settings.getDefaultModel() != "gpt-6.2-sol") err++
+                    }
+                    chk = chk * 31L + session.thinkingLevel.ordinal + vt.getRenderedLines().size
+                }
+            } finally {
+                mode.requestExit()
+                runBlocking { job.await() }
+                session.dispose()
+            }
+            writtenBytes = vt.writes.sumOf { utf8ByteLength(it).toLong() }
+            if (writtenBytes == 0L) err++
+        } finally {
+            benchScope.cancel()
+        }
+        Triple(25L, writtenBytes, err to chk)
     }
 }

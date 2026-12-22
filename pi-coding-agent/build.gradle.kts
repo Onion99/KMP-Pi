@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
     alias(libs.plugins.kotlin.serialization)
@@ -118,28 +120,55 @@ tasks.register("installPi") {
 
     doLast {
         val home = File(userHomeProp.get())
-        val piCliLib = File(home, ".pi/cli/lib")
+        val piCliRoot = File(home, ".pi/cli")
+        val releasesRoot = File(piCliRoot, "releases")
         val piBin = File(home, ".pi/bin")
-        piCliLib.mkdirs()
+        releasesRoot.mkdirs()
         piBin.mkdirs()
 
-        // Sync JARs cleanly into ~/.pi/cli/lib
-        val srcFiles = srcLibDir.get().asFile.listFiles()?.filter { it.isFile }.orEmpty()
-        val expectedNames = srcFiles.map { it.name }.toSet()
-        piCliLib.listFiles()?.filter { it.isFile && it.name !in expectedNames }?.forEach { it.delete() }
+        val srcFiles = srcLibDir.get().asFile.listFiles()
+            ?.filter { it.isFile }
+            ?.sortedBy { it.name }
+            .orEmpty()
+
+        // Compute deterministic content hash across all JARs so installs write into an immutable
+        // versioned release dir (avoids Windows file-lock failures when an older `pi` JVM is open).
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
         for (src in srcFiles) {
-            val dst = File(piCliLib, src.name)
-            if (!dst.exists() || dst.length() != src.length() || dst.lastModified() < src.lastModified()) {
+            digest.update(src.name.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+            src.inputStream().use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                }
+            }
+            digest.update(0)
+        }
+        val releaseId = digest.digest().take(6).joinToString("") { "%02x".format(it) }
+        val releaseDir = File(releasesRoot, releaseId)
+        val releaseLib = File(releaseDir, "lib")
+        releaseLib.mkdirs()
+
+        val expectedNames = srcFiles.map { it.name }.toSet()
+        releaseLib.listFiles()?.filter { it.isFile && it.name !in expectedNames }?.forEach {
+            runCatching { it.delete() }
+        }
+        for (src in srcFiles) {
+            val dst = File(releaseLib, src.name)
+            if (!dst.exists() || dst.length() != src.length()) {
                 src.copyTo(dst, overwrite = true)
             }
         }
 
-        // Write global ~/.pi/bin/pi.cmd and ~/.pi/bin/pi
+        // Write global ~/.pi/bin/pi.cmd and ~/.pi/bin/pi pointing atomically at this release's lib
         File(piBin, "pi.cmd").writeText(
             """
             @echo off
             setlocal
-            set "PI_LIB=%~dp0..\cli\lib"
+            set "PI_LIB=%~dp0..\cli\releases\$releaseId\lib"
             set "JAVA_EXE=java"
             if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JAVA_EXE=%JAVA_HOME%\bin\java.exe"
             chcp 65001 >nul 2>nul
@@ -155,7 +184,7 @@ tasks.register("installPi") {
             #!/usr/bin/env sh
             set -e
             SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-            PI_LIB="$(CDPATH= cd -- "${'$'}SCRIPT_DIR/../cli/lib" && pwd)"
+            PI_LIB="$(CDPATH= cd -- "${'$'}SCRIPT_DIR/../cli/releases/$releaseId/lib" && pwd)"
             if [ -n "${'$'}JAVA_HOME" ] && [ -x "${'$'}JAVA_HOME/bin/java" ]; then
               JAVA_EXE="${'$'}JAVA_HOME/bin/java"
             else
@@ -177,6 +206,15 @@ tasks.register("installPi") {
             Charsets.UTF_8,
         )
 
-        println("Installed 'pi' and 'pitest' to ${piBin.absolutePath}")
+        // Best-effort cleanup of old unlocked releases and legacy ~/.pi/cli/lib
+        releasesRoot.listFiles()?.filter { it.isDirectory && it.name != releaseId }?.forEach { old ->
+            runCatching { old.deleteRecursively() }
+        }
+        val legacyLib = File(piCliRoot, "lib")
+        if (legacyLib.exists()) {
+            runCatching { legacyLib.deleteRecursively() }
+        }
+
+        println("Installed 'pi' (release $releaseId) and 'pitest' to ${piBin.absolutePath}")
     }
 }

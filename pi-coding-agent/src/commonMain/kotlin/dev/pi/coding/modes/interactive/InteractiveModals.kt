@@ -1,5 +1,9 @@
 package dev.pi.coding.modes.interactive
 
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.availableThinkingLevels
+import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.tui.components.SelectItem
 import dev.pi.tui.components.SelectList
 import dev.pi.tui.core.Component
@@ -300,5 +304,487 @@ public class CommandPaletteComponent(
             truncateToWidth("↑↓ navigate · Enter run · Tab filter ($catLabel) · Esc close", width),
         )
         return out
+    }
+}
+
+public data class ModelSelectorItem(
+    val model: Model,
+    val isCurrent: Boolean = false,
+    val isDefault: Boolean = false,
+    val isAvailable: Boolean = false,
+)
+
+public enum class ModelSelectorScope(public val label: String) {
+    ALL("All"),
+    READY("Ready"),
+}
+
+/**
+ * Unified `/model` modal combining fuzzy model search, availability badges (`●`/`○`),
+ * `Tab` scope switching (`All`/`Ready`), and a live bottom Effort slider (`←`/`→` or `Shift+Tab`)
+ * that adapts to the highlighted model's [availableThinkingLevels] while preserving [desiredEffort].
+ */
+public class ModelSelectorModal(
+    items: List<ModelSelectorItem>,
+    initialEffort: ThinkingLevel,
+    private val maxVisibleProvider: () -> Int = { 8 },
+    private val keybindings: KeybindingsManager = KeybindingsManager(),
+    private val onApply: (model: Model, effort: ThinkingLevel) -> Unit,
+    private val onSaveDefault: ((model: Model, effort: ThinkingLevel) -> Unit)? = null,
+    private val onCancel: () -> Unit,
+) : Component {
+    override val capturesViewportInput: Boolean = true
+
+    private val sortedItems: List<ModelSelectorItem> = items.sortedWith(
+        compareByDescending<ModelSelectorItem> { it.isCurrent }
+            .thenByDescending { it.isDefault }
+            .thenByDescending { it.isAvailable },
+    )
+    private val readyItems: List<ModelSelectorItem> = sortedItems.filter { it.isAvailable }
+    private val readyCount: Int = readyItems.size
+    private val searchTextByItem: Map<ModelSelectorItem, String> = sortedItems.associateWith { item ->
+        val readyTag = if (item.isAvailable) "ready" else ""
+        val defaultTag = if (item.isDefault) "default" else ""
+        val currentTag = if (item.isCurrent) "current" else ""
+        val reasoningTag = if (item.model.reasoning) "reasoning thinking" else "standard"
+        "${item.model.provider}/${item.model.id} ${item.model.name} $readyTag $defaultTag $currentTag $reasoningTag"
+    }
+
+    private var query: String = ""
+    private var scope: ModelSelectorScope = ModelSelectorScope.ALL
+    private var filtered: List<ModelSelectorItem> = sortedItems
+    private var selectedIndex: Int = sortedItems.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: 0
+    private var desiredEffort: ThinkingLevel = initialEffort
+
+    public fun getQuery(): String = query
+    public fun getScope(): ModelSelectorScope = scope
+    public fun getFilteredCount(): Int = filtered.size
+    public fun getSelectedItem(): ModelSelectorItem? = filtered.getOrNull(selectedIndex)
+    public fun getDesiredEffort(): ThinkingLevel = desiredEffort
+
+    public fun getEffectiveEffort(): ThinkingLevel {
+        val model = getSelectedItem()?.model ?: return desiredEffort
+        return clampThinkingLevel(model, desiredEffort)
+    }
+
+    private fun baseItemsForScope(): List<ModelSelectorItem> = when (scope) {
+        ModelSelectorScope.ALL -> sortedItems
+        ModelSelectorScope.READY -> readyItems
+    }
+
+    private fun refilter(keepSelected: Boolean) {
+        val prevSelected = if (keepSelected) getSelectedItem()?.model else null
+        val base = baseItemsForScope()
+        filtered = if (query.isBlank()) {
+            base
+        } else {
+            fuzzyFilter(base, query) { item -> searchTextByItem[item].orEmpty() }
+        }
+        selectedIndex = when {
+            filtered.isEmpty() -> 0
+            prevSelected != null -> {
+                val kept = filtered.indexOfFirst {
+                    it.model.provider == prevSelected.provider && it.model.id == prevSelected.id
+                }
+                if (kept >= 0) kept
+                else filtered.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: 0
+            }
+            query.isBlank() -> filtered.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: 0
+            else -> 0
+        }
+    }
+
+    private fun stepEffort(delta: Int) {
+        val model = getSelectedItem()?.model ?: return
+        val levels = availableThinkingLevels(model)
+        if (levels.size <= 1) return
+        val effective = clampThinkingLevel(model, desiredEffort)
+        val curIdx = levels.indexOf(effective).coerceAtLeast(0)
+        val nextIdx = (curIdx + delta).coerceIn(0, levels.lastIndex)
+        desiredEffort = levels[nextIdx]
+    }
+
+    private fun cycleEffort() {
+        val model = getSelectedItem()?.model ?: return
+        val levels = availableThinkingLevels(model)
+        if (levels.size <= 1) return
+        val effective = clampThinkingLevel(model, desiredEffort)
+        val curIdx = levels.indexOf(effective).coerceAtLeast(0)
+        desiredEffort = levels[(curIdx + 1) % levels.size]
+    }
+
+    override fun handleInput(data: String) {
+        val parsed = parseKey(data)
+        val actions = if (parsed != null) keybindings.actionsForParsedKey(parsed) else emptySet()
+
+        if (parsed == "ctrl+c") {
+            onCancel()
+            return
+        }
+        if ("tui.select.cancel" in actions) {
+            if (query.isNotEmpty()) {
+                query = ""
+                refilter(keepSelected = true)
+            } else {
+                onCancel()
+            }
+            return
+        }
+        when {
+            parsed == "left" -> stepEffort(-1)
+            parsed == "right" -> stepEffort(+1)
+            parsed == "shift+tab" -> cycleEffort()
+            parsed == "tab" || "tui.editor.tab" in actions -> {
+                scope = if (scope == ModelSelectorScope.ALL) ModelSelectorScope.READY else ModelSelectorScope.ALL
+                refilter(keepSelected = true)
+            }
+            parsed == "ctrl+s" && onSaveDefault != null -> {
+                val chosen = getSelectedItem() ?: return
+                onSaveDefault.invoke(chosen.model, clampThinkingLevel(chosen.model, desiredEffort))
+            }
+            "tui.select.up" in actions -> {
+                if (filtered.isNotEmpty()) {
+                    selectedIndex = if (selectedIndex <= 0) filtered.lastIndex else selectedIndex - 1
+                }
+            }
+            "tui.select.down" in actions -> {
+                if (filtered.isNotEmpty()) {
+                    selectedIndex = if (selectedIndex >= filtered.lastIndex) 0 else selectedIndex + 1
+                }
+            }
+            "tui.select.pageUp" in actions -> {
+                if (filtered.isNotEmpty()) {
+                    val step = maxVisibleProvider().coerceAtLeast(1)
+                    selectedIndex = (selectedIndex - step).coerceAtLeast(0)
+                }
+            }
+            "tui.select.pageDown" in actions -> {
+                if (filtered.isNotEmpty()) {
+                    val step = maxVisibleProvider().coerceAtLeast(1)
+                    selectedIndex = (selectedIndex + step).coerceAtMost(filtered.lastIndex)
+                }
+            }
+            "tui.select.confirm" in actions -> {
+                val chosen = getSelectedItem() ?: return
+                onApply(chosen.model, clampThinkingLevel(chosen.model, desiredEffort))
+            }
+            parsed == "backspace" || "tui.editor.backspace" in actions -> {
+                if (query.isNotEmpty()) {
+                    query = query.dropLast(1)
+                    refilter(keepSelected = false)
+                }
+            }
+            parsed == "ctrl+u" || "tui.editor.deleteToLineStart" in actions -> {
+                if (query.isNotEmpty()) {
+                    query = ""
+                    refilter(keepSelected = true)
+                }
+            }
+            else -> {
+                val printable = decodePrintableKey(data) ?: return
+                query += printable
+                refilter(keepSelected = false)
+            }
+        }
+    }
+
+    override fun render(width: Int): List<String> {
+        val baseTotal = baseItemsForScope().size
+        val scopeBadge = if (width >= 48) {
+            val allLabel = if (scope == ModelSelectorScope.ALL) {
+                InteractiveTheme.accentBold("All")
+            } else {
+                InteractiveTheme.muted("All")
+            }
+            val readyLabel = if (scope == ModelSelectorScope.READY) {
+                InteractiveTheme.accentBold("Ready:$readyCount")
+            } else {
+                InteractiveTheme.muted("Ready:$readyCount")
+            }
+            InteractiveTheme.muted("[") + allLabel + InteractiveTheme.muted("|") + readyLabel +
+                InteractiveTheme.muted("] (${filtered.size}/$baseTotal)")
+        } else {
+            InteractiveTheme.muted("(${filtered.size}/$baseTotal)")
+        }
+
+        val queryDisplay = if (query.isEmpty()) {
+            val placeholder = if (width >= 48) "Filter models (e.g. gpt, claude, gemini)..." else "Filter..."
+            CURSOR_MARKER + renderFakeCursor(" ") + InteractiveTheme.muted(placeholder)
+        } else {
+            InteractiveTheme.primary(query) + CURSOR_MARKER + renderFakeCursor(" ")
+        }
+        val searchRow = spreadLeftRight(InteractiveTheme.accent("⌕ ") + queryDisplay, scopeBadge, width)
+        val divider = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4)))
+
+        val maxVis = maxVisibleProvider().coerceAtLeast(1)
+        val out = ArrayList<String>(maxVis + 8)
+        out += truncateToWidth(searchRow, width)
+        out += divider
+
+        if (filtered.isEmpty()) {
+            val emptyMsg = if (scope == ModelSelectorScope.READY && readyCount == 0) {
+                "  No authenticated models (press Tab for All or run /login)"
+            } else {
+                "  (no matching models)"
+            }
+            out += truncateToWidth(InteractiveTheme.muted(emptyMsg), width)
+        } else {
+            val visibleCount = maxVis.coerceAtMost(filtered.size)
+            val start = (selectedIndex - visibleCount / 2).coerceIn(0, (filtered.size - visibleCount).coerceAtLeast(0))
+            val end = (start + visibleCount).coerceAtMost(filtered.size)
+            val showMeta = width >= 54
+            for (i in start until end) {
+                val item = filtered[i]
+                val selected = i == selectedIndex
+                val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
+                val authDot = if (item.isAvailable) InteractiveTheme.success("●") else InteractiveTheme.muted("○")
+                val idPlain = "${item.model.provider}/${item.model.id}"
+                val idStyled = if (selected) {
+                    AnsiColors.bold(InteractiveTheme.primary(idPlain))
+                } else {
+                    InteractiveTheme.primary(idPlain)
+                }
+                val tags = buildString {
+                    if (item.isCurrent) append(" ").append(InteractiveTheme.accent("(current)"))
+                    if (item.isDefault) append(" ").append(InteractiveTheme.muted("· default"))
+                }
+                val left = "$arrow$authDot $idStyled$tags"
+                val right = if (showMeta) {
+                    val ctxText = if (item.model.contextWindow >= 1000) "${item.model.contextWindow / 1000}k" else ""
+                    val kindText = if (item.model.reasoning) "reasoning" else "standard"
+                    val meta = if (ctxText.isNotEmpty()) "$ctxText · $kindText" else kindText
+                    InteractiveTheme.muted(meta)
+                } else {
+                    ""
+                }
+                val row = if (right.isNotEmpty()) spreadLeftRight(left, right, width) else truncateToWidth(left, width)
+                out += if (selected) {
+                    InteractiveTheme.fillSurface(row, width, InteractiveTheme.current.bgSelected)
+                } else {
+                    truncateToWidth(row, width)
+                }
+            }
+            if (filtered.size > visibleCount) {
+                out += truncateToWidth(InteractiveTheme.muted("  (${selectedIndex + 1}/${filtered.size})"), width)
+            }
+        }
+
+        out += divider
+        val selectedModel = getSelectedItem()?.model
+        val effectiveEffort = getEffectiveEffort()
+        out.addAll(renderEffortSlider(width, selectedModel, effectiveEffort))
+        out += divider
+
+        val hintText = when {
+            width < 44 -> "↑↓ model · ←→ effort · Enter · Esc"
+            onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Ctrl+S default · Esc"
+            else -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Esc close"
+        }
+        out += InteractiveTheme.muted(truncateToWidth(hintText, width))
+        return out
+    }
+
+    private data class EffortTrackLayout(
+        val labels: List<String>,
+        val positions: IntArray,
+        val totalWidth: Int,
+    )
+
+    private fun renderEffortSlider(width: Int, model: Model?, effectiveLevel: ThinkingLevel): List<String> {
+        if (model == null) {
+            return listOf(
+                truncateToWidth(InteractiveTheme.muted("Effort  No model selected"), width),
+                "",
+            )
+        }
+        val levels = availableThinkingLevels(model)
+        if (levels.size <= 1) {
+            return listOf(
+                truncateToWidth(
+                    InteractiveTheme.muted("Effort") + "  " + InteractiveTheme.muted("Not supported by this model (off)"),
+                    width,
+                ),
+                truncateToWidth(
+                    InteractiveTheme.muted("        Select a reasoning model to adjust effort"),
+                    width,
+                ),
+            )
+        }
+
+        val activeIdx = levels.indexOf(effectiveLevel).coerceAtLeast(0)
+        val activeColor = InteractiveTheme.effortColor(effectiveLevel)
+        val leftArrow = if (activeIdx > 0) InteractiveTheme.accent("◂") else InteractiveTheme.muted("◂")
+        val rightArrow = if (activeIdx < levels.lastIndex) InteractiveTheme.accent("▸") else InteractiveTheme.muted("▸")
+
+        val fullLabels = levels.map(::effortFullLabel)
+        val shortLabels = levels.map(::effortShortLabel)
+
+        val prefixPlain = "Effort  ◂ "
+        val prefixStyled = InteractiveTheme.secondary("Effort") + "  $leftArrow "
+        val suffixPlain = " ▸"
+        val suffixStyled = " $rightArrow"
+
+        val budgetHint = effortBudgetHint(effectiveLevel)
+        val detailPlain = if (budgetHint.isNotEmpty()) "  $budgetHint" else ""
+        val detailStyled = if (budgetHint.isNotEmpty()) "  " + InteractiveTheme.muted(budgetHint) else ""
+
+        val availWithDetail = width - prefixPlain.length - suffixPlain.length - detailPlain.length
+        val availWithoutDetail = width - prefixPlain.length - suffixPlain.length
+
+        val resolved: Pair<EffortTrackLayout, Boolean>? =
+            computeEffortTrackLayout(fullLabels, availWithDetail)?.let { it to detailPlain.isNotEmpty() }
+                ?: computeEffortTrackLayout(fullLabels, availWithoutDetail)?.let { it to false }
+                ?: computeEffortTrackLayout(shortLabels, availWithDetail)?.let { it to detailPlain.isNotEmpty() }
+                ?: computeEffortTrackLayout(shortLabels, availWithoutDetail)?.let { it to false }
+
+        if (resolved == null) {
+            // Ultra-narrow fallback (< ~40 inner cols, e.g. 44x14 terminal): compact dot bar + active label
+            val compactDots = buildString {
+                for (i in levels.indices) {
+                    if (i > 0) {
+                        append(if (i <= activeIdx) activeColor("━") else InteractiveTheme.trackMuted("─"))
+                    }
+                    append(
+                        when {
+                            i == activeIdx -> AnsiColors.bold(activeColor("◎"))
+                            i < activeIdx -> activeColor("●")
+                            else -> InteractiveTheme.trackMuted("○")
+                        },
+                    )
+                }
+            }
+            val line1 = InteractiveTheme.secondary("Effort") + " $leftArrow $compactDots $rightArrow"
+            val suffixInfo = if (budgetHint.isNotEmpty()) "$budgetHint · ${activeIdx + 1}/${levels.size}" else "${activeIdx + 1}/${levels.size}"
+            val line2 = "       " + AnsiColors.bold(activeColor(effectiveLevel.name.lowercase())) +
+                InteractiveTheme.muted(" ($suffixInfo)")
+            return listOf(truncateToWidth(line1, width), truncateToWidth(line2, width))
+        }
+
+        val (trackLayout, showDetail) = resolved
+        val positions = trackLayout.positions
+        val labels = trackLayout.labels
+
+        val trackBuf = StringBuilder()
+        var col = 0
+        for (i in levels.indices) {
+            val targetCol = positions[i]
+            if (i == 0) {
+                if (targetCol > 0) {
+                    trackBuf.append(" ".repeat(targetCol))
+                    col = targetCol
+                }
+            } else {
+                val segLen = (targetCol - col).coerceAtLeast(0)
+                if (segLen > 0) {
+                    val seg = if (i <= activeIdx) {
+                        activeColor("━".repeat(segLen))
+                    } else {
+                        InteractiveTheme.trackMuted("─".repeat(segLen))
+                    }
+                    trackBuf.append(seg)
+                    col += segLen
+                }
+            }
+            trackBuf.append(
+                when {
+                    i == activeIdx -> AnsiColors.bold(activeColor("◎"))
+                    i < activeIdx -> activeColor("●")
+                    else -> InteractiveTheme.trackMuted("○")
+                },
+            )
+            col += 1
+        }
+        val trailing = (trackLayout.totalWidth - col).coerceAtLeast(0)
+        if (trailing > 0) trackBuf.append(" ".repeat(trailing))
+
+        val line1 = prefixStyled + trackBuf.toString() + suffixStyled + if (showDetail) detailStyled else ""
+
+        val labelBuf = StringBuilder()
+        labelBuf.append(" ".repeat(prefixPlain.length))
+        var labelCol = 0
+        for (i in labels.indices) {
+            val lbl = labels[i]
+            val startCol = (positions[i] - lbl.length / 2).coerceAtLeast(labelCol)
+            if (startCol > labelCol) {
+                labelBuf.append(" ".repeat(startCol - labelCol))
+                labelCol = startCol
+            }
+            val styledLbl = if (i == activeIdx) {
+                AnsiColors.bold(activeColor(lbl))
+            } else {
+                InteractiveTheme.muted(lbl)
+            }
+            labelBuf.append(styledLbl)
+            labelCol += lbl.length
+        }
+
+        val out1 = truncateToWidth(line1, width)
+        val out2 = truncateToWidth(labelBuf.toString(), width)
+        return listOf(out1, out2)
+    }
+
+    private fun computeEffortTrackLayout(labels: List<String>, maxWidth: Int): EffortTrackLayout? {
+        val n = labels.size
+        if (n < 2 || maxWidth <= 0) return null
+        val leftMargin = labels[0].length / 2
+        val rightMargin = labels[n - 1].length - 1 - (labels[n - 1].length / 2)
+        val minSteps = IntArray(n - 1) { i ->
+            val rHalf = labels[i].length - 1 - (labels[i].length / 2)
+            val lHalf = labels[i + 1].length / 2
+            rHalf + lHalf + 2
+        }
+        val minSpan = minSteps.sum()
+        val minTotal = leftMargin + minSpan + rightMargin + 1
+        if (minTotal > maxWidth) return null
+
+        val targetTotal = minOf(maxWidth, minTotal + (n - 1) * 5)
+        val usableSpan = targetTotal - leftMargin - rightMargin - 1
+        val uniformStep = usableSpan / (n - 1)
+        val maxRequiredStep = minSteps.max()
+
+        val positions = IntArray(n)
+        if (uniformStep >= maxRequiredStep) {
+            val extraRem = usableSpan - uniformStep * (n - 1)
+            var x = leftMargin
+            positions[0] = x
+            for (i in 0 until n - 1) {
+                x += uniformStep + if (i < extraRem) 1 else 0
+                positions[i + 1] = x
+            }
+        } else {
+            val slack = usableSpan - minSpan
+            val baseAdd = slack / (n - 1)
+            val rem = slack % (n - 1)
+            var x = leftMargin
+            positions[0] = x
+            for (i in 0 until n - 1) {
+                x += minSteps[i] + baseAdd + if (i < rem) 1 else 0
+                positions[i + 1] = x
+            }
+        }
+        val actualTotal = positions[n - 1] + rightMargin + 1
+        return EffortTrackLayout(labels = labels, positions = positions, totalWidth = actualTotal)
+    }
+
+    private fun effortFullLabel(level: ThinkingLevel): String = level.name.lowercase()
+
+    private fun effortShortLabel(level: ThinkingLevel): String = when (level) {
+        ThinkingLevel.OFF -> "off"
+        ThinkingLevel.MINIMAL -> "min"
+        ThinkingLevel.LOW -> "low"
+        ThinkingLevel.MEDIUM -> "med"
+        ThinkingLevel.HIGH -> "high"
+        ThinkingLevel.XHIGH -> "xhi"
+        ThinkingLevel.MAX -> "max"
+    }
+
+    private fun effortBudgetHint(level: ThinkingLevel): String = when (level) {
+        ThinkingLevel.OFF -> ""
+        ThinkingLevel.MINIMAL -> "~1k"
+        ThinkingLevel.LOW -> "~2k"
+        ThinkingLevel.MEDIUM -> "~8k"
+        ThinkingLevel.HIGH -> "~16k"
+        ThinkingLevel.XHIGH -> "~32k"
+        ThinkingLevel.MAX -> "max"
     }
 }

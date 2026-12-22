@@ -733,8 +733,8 @@ public class InteractiveMode(
                     tui.renderNow()
                     InputListenerResult(consume = true)
                 }
-                // Shift+Tab -> cycle thinking level
-                "shift+tab" -> {
+                // Shift+Tab -> cycle thinking level (only when no modal overlay is active)
+                "shift+tab" -> if (activeOverlay == null) {
                     val next = session.cycleThinkingLevel()
                     if (next != null) {
                         updateEditorAppearance(editor.getText())
@@ -744,6 +744,8 @@ public class InteractiveMode(
                     }
                     tui.renderNow()
                     InputListenerResult(consume = true)
+                } else {
+                    null
                 }
                 // Fullscreen viewport scroll navigation (when no overlay or autocomplete dropdown is active)
                 "pageup", "shift+pageup", "pagedown", "shift+pagedown", "ctrl+home", "ctrl+end" -> {
@@ -892,7 +894,7 @@ public class InteractiveMode(
                       Ctrl+K / /palette    Unified Command Palette (fuzzy search models, actions, themes, sessions)
                       Ctrl+B / /inspector  Toggle wide-screen Inspector side rail (fullscreen >= $SPLIT_MIN_WIDTH cols)
                       /settings            Configure theme, TUI mode (fullscreen/regular), inspector, compaction, retry, queues
-                      /model [spec]        Switch model (searchable fuzzy picker)
+                      /model [spec]        Switch model & reasoning effort (fuzzy picker + Effort slider)
                       /thinking [level]    Set thinking level (off|minimal|low|medium|high|xhigh|max)
                       /tree [--summarize]  Browse & switch branches (optional branch summary)
                       /label [id] <text>   Bookmark current leaf or entry ID (use `clear` to remove)
@@ -1420,30 +1422,71 @@ public class InteractiveMode(
     }
 
     private fun openModelSelector() {
-        val models = session.modelRegistry.getAll()
+        val registered = session.modelRegistry.getAll()
+        val activeModel = session.model
+        val models = buildList {
+            if (activeModel.id != "unknown" &&
+                registered.none { it.provider == activeModel.provider && it.id == activeModel.id }
+            ) {
+                add(activeModel)
+            }
+            addAll(registered)
+        }
         if (models.isEmpty()) {
             addNotice("No models registered.")
             return
         }
-        val modal = FilterableSelectModal(
-            items = models.map { m ->
-                val marker = if (m.provider == session.model.provider && m.id == session.model.id) " (current)" else ""
-                SelectItem(
-                    value = "${m.provider}/${m.id}",
-                    label = "${m.provider}/${m.id}$marker",
-                    description = "${m.api} · ${m.contextWindow / 1000}k ctx",
+        val defaultProvider = session.settingsManager.getDefaultProvider()
+        val defaultModelSpec = session.settingsManager.getDefaultModel()
+        val availabilityByProvider = HashMap<String, Boolean>()
+        val items = models.map { m ->
+            val available = availabilityByProvider.getOrPut(m.provider.lowercase()) {
+                session.modelRegistry.isProviderAvailable(m.provider)
+            }
+            val isDefault = !defaultModelSpec.isNullOrBlank() && (
+                (defaultProvider != null &&
+                    m.provider.equals(defaultProvider, ignoreCase = true) &&
+                    m.id.equals(defaultModelSpec, ignoreCase = true)) ||
+                    defaultModelSpec.equals("${m.provider}/${m.id}", ignoreCase = true) ||
+                    (defaultProvider == null && m.id.equals(defaultModelSpec, ignoreCase = true))
                 )
-            },
-            maxVisible = 10,
+            ModelSelectorItem(
+                model = m,
+                isCurrent = m.provider == activeModel.provider && m.id == activeModel.id,
+                isDefault = isDefault,
+                isAvailable = available,
+            )
+        }
+        val modal = ModelSelectorModal(
+            items = items,
+            initialEffort = session.thinkingLevel,
+            maxVisibleProvider = { (terminal.rows - 12).coerceIn(3, 8) },
             keybindings = keybindings,
-            placeholder = "Filter models (e.g. gpt, claude, gemini)...",
-            onSelect = { item ->
+            onApply = { chosenModel, chosenEffort ->
                 closeOverlay()
-                session.modelRegistry.resolve(item.value)?.let { m ->
-                    session.setModel(m)
-                    updateEditorAppearance(editor.getText())
-                    showToast("✓ Switched model to ${m.provider}/${m.id}", InteractiveTheme::success)
+                session.setModelAndThinkingLevel(chosenModel, chosenEffort)
+                updateEditorAppearance(editor.getText())
+                val toast = if (chosenModel.reasoning) {
+                    "✓ ${chosenModel.provider}/${chosenModel.id} · effort: ${session.thinkingLevel.name.lowercase()}"
+                } else {
+                    "✓ Switched model to ${chosenModel.provider}/${chosenModel.id}"
                 }
+                showToast(toast, InteractiveTheme::success)
+                tui.renderNow()
+            },
+            onSaveDefault = { chosenModel, chosenEffort ->
+                closeOverlay()
+                session.setModelAndThinkingLevel(chosenModel, chosenEffort)
+                session.settingsManager.setDefaultModel(chosenModel.provider, chosenModel.id)
+                session.settingsManager.setDefaultThinkingLevel(session.thinkingLevel)
+                runCatching { session.settingsManager.saveGlobal() }
+                updateEditorAppearance(editor.getText())
+                val toast = if (chosenModel.reasoning) {
+                    "✓ Saved default: ${chosenModel.provider}/${chosenModel.id} · effort: ${session.thinkingLevel.name.lowercase()}"
+                } else {
+                    "✓ Saved default model: ${chosenModel.provider}/${chosenModel.id}"
+                }
+                showToast(toast, InteractiveTheme::success)
                 tui.renderNow()
             },
             onCancel = {
@@ -1451,7 +1494,15 @@ public class InteractiveMode(
                 tui.renderNow()
             },
         )
-        showModalComponent("Select Model", modal, titleRight = InteractiveTheme.muted("current: ${session.model.id}"))
+        val rightTitle = InteractiveTheme.muted(
+            "current: ${activeModel.id} · ${session.thinkingLevel.name.lowercase()}",
+        )
+        showModalComponent(
+            title = "Select Model",
+            content = modal,
+            titleRight = rightTitle,
+            widthPercent = if (terminal.columns >= 110) 74 else 86,
+        )
     }
 
     private fun openThinkingSelector() {
@@ -2098,7 +2149,7 @@ public class InteractiveMode(
             SlashCommand("inspector", "Toggle wide-screen Inspector side rail (Ctrl+B)"),
             SlashCommand("help", "Show available commands and shortcuts"),
             SlashCommand("hotkeys", "Show keyboard shortcuts"),
-            SlashCommand("model", "Switch active LLM model") { prefix ->
+            SlashCommand("model", "Switch active LLM model and reasoning effort") { prefix ->
                 session.modelRegistry.getAll()
                     .map { m: Model -> AutocompleteItem("${m.provider}/${m.id}", "${m.provider}/${m.id}", m.api) }
                     .filter { prefix.isBlank() || prefix.lowercase() in it.label.lowercase() }

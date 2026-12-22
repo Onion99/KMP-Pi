@@ -4,6 +4,13 @@ set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "GRADLEW=%ROOT%\gradlew.bat"
 
+if defined JAVA_HOME if not exist "%JAVA_HOME%\bin\java.exe" (
+  set "JAVA_HOME="
+  for %%D in ("%USERPROFILE%\.jdks\ms-21*" "%USERPROFILE%\.jdks\jbr-21*" "%USERPROFILE%\.jdks\corretto-17*" "%USERPROFILE%\.jdks\*") do (
+    if not defined JAVA_HOME if exist "%%~fD\bin\java.exe" set "JAVA_HOME=%%~fD"
+  )
+)
+
 if "%~1"=="" goto :fast_jvm
 if /i "%~1"=="help" goto :help
 if /i "%~1"=="-h" goto :help

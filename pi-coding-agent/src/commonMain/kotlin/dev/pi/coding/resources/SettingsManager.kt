@@ -75,6 +75,18 @@ public class SettingsManager private constructor(
         globalSettings = globalSettings.copy(showInspector = enabled)
     }
 
+    public fun setDefaultModel(provider: String?, modelId: String?) {
+        val normProvider = provider?.trim()?.takeIf { it.isNotEmpty() }
+        val normModel = modelId?.trim()?.takeIf { it.isNotEmpty() }
+        settings = settings.copy(defaultProvider = normProvider, defaultModel = normModel)
+        globalSettings = globalSettings.copy(defaultProvider = normProvider, defaultModel = normModel)
+    }
+
+    public fun setDefaultThinkingLevel(level: ThinkingLevel) {
+        settings = settings.copy(defaultThinkingLevel = level)
+        globalSettings = globalSettings.copy(defaultThinkingLevel = level)
+    }
+
     private fun normalizeTuiMode(raw: String?): String =
         if (raw.equals("regular", ignoreCase = true) || raw.equals("inline", ignoreCase = true)) {
             "regular"

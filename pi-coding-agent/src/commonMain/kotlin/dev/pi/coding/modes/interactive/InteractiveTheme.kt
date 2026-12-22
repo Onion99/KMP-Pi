@@ -458,6 +458,16 @@ public object InteractiveTheme {
         return fillFg + "━".repeat(filled) + current.trackMutedFg + "─".repeat(safeW - filled) + "\u001B[39m"
     }
 
+    public fun trackMuted(text: String): String = fgWrap(current.trackMutedFg, text)
+
+    public fun effortColor(level: ThinkingLevel): (String) -> String = when (level) {
+        ThinkingLevel.OFF -> ::secondary
+        ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> { s -> fgWrap(current.thinkingLowFg, s) }
+        ThinkingLevel.MEDIUM -> { s -> fgWrap(current.thinkingMediumFg, s) }
+        ThinkingLevel.HIGH -> { s -> fgWrap(current.thinkingHighFg, s) }
+        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> { s -> fgWrap(current.thinkingMaxFg, s) }
+    }
+
     public fun thinkingBorder(level: ThinkingLevel): (String) -> String = when (level) {
         ThinkingLevel.OFF -> { s -> fgWrap(current.borderDimFg, s) }
         ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> { s -> fgWrap(current.thinkingLowFg, s) }

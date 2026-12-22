@@ -1,3 +1,6 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
+
 plugins {
     base
     alias(libs.plugins.kotlin.multiplatform) apply false
@@ -57,6 +60,14 @@ tasks.register("installPi") {
 }
 
 subprojects {
+    tasks.withType<KotlinJvmCompile>().configureEach {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
+    tasks.withType<JavaCompile>().configureEach {
+        options.release.set(17)
+    }
     tasks.withType<Test>().configureEach {
         filter {
             isFailOnNoMatchingTests = false

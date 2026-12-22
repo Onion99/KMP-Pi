@@ -8,14 +8,19 @@ import dev.pi.ai.model.Model
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.coding.modes.interactive.AssistantMessageComponent
 import dev.pi.coding.modes.interactive.CommandPaletteComponent
 import dev.pi.coding.modes.interactive.FilterableSelectModal
 import dev.pi.coding.modes.interactive.InteractiveMode
 import dev.pi.coding.modes.interactive.InteractiveModeOptions
 import dev.pi.coding.modes.interactive.InteractiveTheme
+import dev.pi.coding.modes.interactive.ModelSelectorItem
+import dev.pi.coding.modes.interactive.ModelSelectorModal
+import dev.pi.coding.modes.interactive.ModelSelectorScope
 import dev.pi.coding.modes.interactive.PaletteCategory
 import dev.pi.coding.modes.interactive.PaletteEntry
 import dev.pi.coding.modes.interactive.PiThemePalettes
@@ -29,6 +34,8 @@ import dev.pi.tui.components.SelectItem
 import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.VirtualTerminal
 import dev.pi.tui.util.CURSOR_MARKER
+import dev.pi.tui.util.FAKE_CURSOR_START
+import dev.pi.tui.util.stripAnsi
 import dev.pi.tui.util.visibleWidth
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -436,6 +443,238 @@ class TuiRedesignStressTest {
                 // Also verify post-message_end reconciliation parity
                 streaming.update(finalMsg)
                 assertEquals(fresh.render(96), streaming.render(96))
+            }
+        } finally {
+            InteractiveTheme.applyTheme(prevTheme)
+        }
+    }
+
+    @Test
+    fun modelSelector500ModelsEffortSliderResizeAndThemeStorm() {
+        val prevTheme = InteractiveTheme.current
+        try {
+            val items = List(500) { i ->
+                val (provider, id, api, reasoning) = when (i % 4) {
+                    0 -> listOf("openai", "gpt-6.2-sol-$i", KnownApi.OPENAI_RESPONSES, true) // 7 stops
+                    1 -> listOf("anthropic", "claude-opus-4-6-$i", KnownApi.ANTHROPIC_MESSAGES, true) // 6 stops
+                    2 -> listOf("google", "gemini-2.5-pro-$i", KnownApi.GOOGLE_GENERATIVE_AI, true) // 5 stops
+                    else -> listOf("openai", "gpt-4.1-std-$i", KnownApi.OPENAI_RESPONSES, false) // 1 stop (non-reasoning)
+                }
+                val model = Model(
+                    id = id as String,
+                    name = "Model $id",
+                    api = api as String,
+                    provider = provider as String,
+                    baseUrl = "https://mock.local",
+                    reasoning = reasoning as Boolean,
+                    contextWindow = 200_000,
+                    maxTokens = 64_000,
+                )
+                ModelSelectorItem(
+                    model = model,
+                    isCurrent = i == 40,
+                    isDefault = i == 81,
+                    isAvailable = i % 2 == 0,
+                )
+            }
+
+            var applied: Pair<Model, ThinkingLevel>? = null
+            var savedDefault: Pair<Model, ThinkingLevel>? = null
+            var cancelled = 0
+            val modal = ModelSelectorModal(
+                items = items,
+                initialEffort = ThinkingLevel.XHIGH,
+                maxVisibleProvider = { 8 },
+                onApply = { m, e -> applied = m to e },
+                onSaveDefault = { m, e -> savedDefault = m to e },
+                onCancel = { cancelled++ },
+            )
+
+            assertEquals("gpt-6.2-sol-40", modal.getSelectedItem()?.model?.id)
+            assertEquals(ThinkingLevel.XHIGH, modal.getEffectiveEffort())
+
+            val widths = intArrayOf(31, 44, 54, 60, 76, 96, 128, 160)
+            val themes = listOf(PiThemePalettes.DARK, PiThemePalettes.LIGHT, PiThemePalettes.MINIMAL)
+            val queries = listOf("opus", "gpt-4.1", "gpt-6.2", "gemini", "zzz-missing", "sol-40")
+
+            // 1. Storm 240 navigation + effort sweep + scope + resize + theme cycles
+            repeat(240) { step ->
+                if (step % 9 == 0) InteractiveTheme.applyTheme(themes[(step / 9) % themes.size])
+                when (step % 10) {
+                    0 -> modal.handleInput("\u001B[B") // Down
+                    1 -> modal.handleInput("\u001B[A") // Up
+                    2 -> modal.handleInput("\u001B[C") // Right
+                    3 -> modal.handleInput("\u001B[D") // Left
+                    4 -> modal.handleInput("\u001B[Z") // Shift+Tab cycle effort
+                    5 -> modal.handleInput("\t") // Scope All <-> Ready
+                    6 -> modal.handleInput("\u001B[6~") // PageDown
+                    7 -> modal.handleInput("\u001B[5~") // PageUp
+                    8 -> {
+                        val q = queries[(step / 10) % queries.size]
+                        for (ch in q) modal.handleInput(ch.toString())
+                    }
+                    else -> modal.handleInput("\u001B") // Clear filter (or noop if empty)
+                }
+                if (cancelled > 0) {
+                    // Only happens if query was already empty; reset counter for stress tracking
+                    cancelled = 0
+                }
+                val w = widths[step % widths.size]
+                val lines = modal.render(w)
+                for ((rowIdx, ln) in lines.withIndex()) {
+                    val vis = visibleWidth(ln)
+                    assertTrue(vis <= w, "Step $step width=$w row $rowIdx overflowed: visibleWidth=$vis > $w")
+                    assertTrue(ln.isNotEmpty() || rowIdx > 0)
+                }
+                val plainAll = stripAnsi(lines.joinToString("\n"))
+                assertTrue("Effort" in plainAll, "Step $step width=$w missing Effort footer:\n$plainAll")
+                val sel = modal.getSelectedItem()?.model
+                if (sel != null) {
+                    val avail = availableThinkingLevels(sel)
+                    assertTrue(
+                        modal.getEffectiveEffort() in avail,
+                        "Step $step effective effort ${modal.getEffectiveEffort()} not in $avail for ${sel.id}",
+                    )
+                }
+            }
+
+            // 2. Deterministic reset -> sweep onto gpt-4.1 (non-reasoning) -> back to gpt-6.2-sol -> apply & saveDefault
+            InteractiveTheme.applyTheme(PiThemePalettes.DARK)
+            if (modal.getQuery().isNotEmpty()) modal.handleInput("\u0015") // Ctrl+U
+            if (modal.getScope() != ModelSelectorScope.ALL) modal.handleInput("\t")
+            "gpt-6.2-sol-40".forEach { modal.handleInput(it.toString()) }
+            repeat(7) { modal.handleInput("\u001B[C") } // clamp to MAX
+            assertEquals(ThinkingLevel.MAX, modal.getDesiredEffort())
+            modal.handleInput("\u0015")
+            "gpt-4.1-std-3".forEach { modal.handleInput(it.toString()) }
+            assertEquals(ThinkingLevel.OFF, modal.getEffectiveEffort())
+            assertEquals(ThinkingLevel.MAX, modal.getDesiredEffort(), "Passing non-reasoning model must preserve desiredEffort")
+            modal.handleInput("\u0015")
+            "claude-opus-4-6-81".forEach { modal.handleInput(it.toString()) }
+            assertEquals("claude-opus-4-6-81", modal.getSelectedItem()?.model?.id)
+            assertEquals(ThinkingLevel.MAX, modal.getEffectiveEffort())
+            modal.handleInput("\u001B[D") // MAX -> HIGH
+            modal.handleInput("\u0013") // Ctrl+S
+            assertEquals("claude-opus-4-6-81", savedDefault?.first?.id)
+            assertEquals(ThinkingLevel.HIGH, savedDefault?.second)
+            modal.handleInput("\r") // Enter
+            assertEquals("claude-opus-4-6-81", applied?.first?.id)
+            assertEquals(ThinkingLevel.HIGH, applied?.second)
+        } finally {
+            InteractiveTheme.applyTheme(prevTheme)
+        }
+    }
+
+    @Test
+    fun concurrentInteractiveModelSelectorEffortAndPersistenceStorm() = runBlocking {
+        val prevTheme = InteractiveTheme.current
+        try {
+            InteractiveTheme.applyTheme(PiThemePalettes.DARK)
+            val fs = InMemoryFileSystem("/workspace")
+            fs.writeText("/agent/settings.json", """{"customKeep":"still-here"}""")
+            val settingsMgr = SettingsManager.load("/workspace", "/agent", fs)
+            val session = createAgentSession(
+                CreateAgentSessionOptions(
+                    cwd = "/workspace",
+                    agentDir = "/agent",
+                    model = testModel("gpt-6.2-sol", "openai"),
+                    thinkingLevel = ThinkingLevel.MEDIUM,
+                    noTools = true,
+                    enableMcp = false,
+                    sessionManager = SessionManager.inMemory("/workspace", fs),
+                    settingsManager = settingsMgr,
+                    fs = fs,
+                    streamFn = { _, _, _ -> error("unexpected provider call") },
+                ),
+            )
+            session.modelRegistry.setApiKey("openai", "sk-test")
+            session.modelRegistry.setApiKey("anthropic", "sk-test")
+
+            val terminal = VirtualTerminal(columns = 126, rows = 30)
+            val mode = InteractiveMode(
+                session = session,
+                terminal = terminal,
+                options = InteractiveModeOptions(tuiMode = TuiMode.FULLSCREEN, connectMcpOnStart = false),
+                parentScope = this,
+            )
+            val job = async(start = CoroutineStart.UNDISPATCHED) { mode.run() }
+
+            val threads = 5
+            val opsPerThread = 80
+            val pool = Executors.newFixedThreadPool(threads)
+            val latch = CountDownLatch(threads)
+            val failure = AtomicReference<Throwable?>(null)
+            val completed = AtomicInteger(0)
+            val themes = listOf(PiThemePalettes.DARK, PiThemePalettes.LIGHT, PiThemePalettes.MINIMAL)
+            val sizes = listOf(44 to 14, 80 to 24, 110 to 28, 126 to 32)
+
+            try {
+                for (tid in 0 until threads) {
+                    pool.submit {
+                        try {
+                            for (op in 0 until opsPerThread) {
+                                when (tid) {
+                                    0 -> {
+                                        terminal.sendText("/model\r")
+                                        terminal.sendInput("\u001B[B") // Down
+                                        terminal.sendInput("\u001B[C") // Effort right
+                                        terminal.sendInput("\u001B[Z") // Shift+Tab inside modal
+                                        if (op % 3 == 0) {
+                                            terminal.sendInput("\u0013") // Ctrl+S save default
+                                        } else if (op % 3 == 1) {
+                                            terminal.sendInput("\r") // Enter apply
+                                        } else {
+                                            terminal.sendInput("\u001B") // Esc cancel
+                                        }
+                                    }
+                                    1 -> {
+                                        val (c, r) = sizes[op % sizes.size]
+                                        terminal.resize(c, r)
+                                        mode.tui.renderNow()
+                                        val lines = terminal.getRenderedLines()
+                                        for (ln in lines) {
+                                            assertFalse(CURSOR_MARKER in ln, "Leaked CURSOR_MARKER during model modal storm")
+                                            assertFalse(FAKE_CURSOR_START in ln, "Leaked FAKE_CURSOR_START during model modal storm")
+                                        }
+                                    }
+                                    2 -> {
+                                        InteractiveTheme.applyTheme(themes[op % themes.size])
+                                        mode.tui.requestRender()
+                                    }
+                                    3 -> {
+                                        terminal.sendInput("\t")
+                                        terminal.sendInput("\u001B[D")
+                                        mode.tui.renderNow()
+                                    }
+                                    else -> {
+                                        // Background reader verifying session & settings snapshots remain coherent
+                                        val snap = session.state
+                                        assertTrue(snap.model.id.isNotBlank())
+                                        settingsMgr.getDefaultThinkingLevel()
+                                    }
+                                }
+                                completed.incrementAndGet()
+                            }
+                        } catch (t: Throwable) {
+                            failure.compareAndSet(null, t)
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                }
+                assertTrue(latch.await(25, TimeUnit.SECONDS), "Concurrent model modal storm timed out")
+                assertNull(failure.get(), "Concurrent model modal storm failed:\n${failure.get()?.stackTraceToString()}")
+                assertEquals(threads * opsPerThread, completed.get())
+
+                // Verify settings.json remained valid JSON with preserved user keys
+                val reloaded = SettingsManager.load("/workspace", "/agent", fs)
+                assertTrue(reloaded.getDefaultModel() != null || fs.readText("/agent/settings.json").contains("still-here"))
+                assertTrue("still-here" in fs.readText("/agent/settings.json"))
+            } finally {
+                pool.shutdownNow()
+                mode.requestExit()
+                job.await()
+                session.dispose()
             }
         } finally {
             InteractiveTheme.applyTheme(prevTheme)

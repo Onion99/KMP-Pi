@@ -615,6 +615,23 @@ public class AgentSession(
         sessionManager.appendModelChange(newModel.provider, newModel.id)
     }
 
+    /**
+     * Atomically updates both active model and thinking level without writing a spurious
+     * intermediate thinking-level clamp entry when switching between models with different caps.
+     */
+    public fun setModelAndThinkingLevel(newModel: Model, level: ThinkingLevel) {
+        val modelChanged = agent.model.provider != newModel.provider || agent.model.id != newModel.id
+        agent.model = newModel
+        if (modelChanged) {
+            sessionManager.appendModelChange(newModel.provider, newModel.id)
+        }
+        val clamped = clampThinkingLevel(newModel, level)
+        if (clamped != agent.thinkingLevel) {
+            agent.thinkingLevel = clamped
+            sessionManager.appendThinkingLevelChange(clamped.name.lowercase())
+        }
+    }
+
     public fun cycleModel(): Model? {
         val available = modelRegistry.getAvailable()
         if (available.isEmpty()) return null
