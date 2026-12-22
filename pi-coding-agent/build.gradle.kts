@@ -78,11 +78,8 @@ val installPiCli = tasks.register<Sync>("installPiCli") {
             @echo off
             setlocal
             set "PI_HOME=%~dp0.."
-            if defined JAVA_HOME (
-              set "JAVA_EXE=%JAVA_HOME%\bin\java.exe"
-            ) else (
-              set "JAVA_EXE=java"
-            )
+            set "JAVA_EXE=java"
+            if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JAVA_EXE=%JAVA_HOME%\bin\java.exe"
             chcp 65001 >nul 2>nul
             "%JAVA_EXE%" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "%PI_HOME%\lib\*" dev.pi.coding.cli.MainKt %*
             exit /b %ERRORLEVEL%
@@ -97,8 +94,11 @@ val installPiCli = tasks.register<Sync>("installPiCli") {
             set -e
             SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
             PI_HOME="$(CDPATH= cd -- "${'$'}SCRIPT_DIR/.." && pwd)"
-            JAVA_EXE="${'$'}{JAVA_HOME:+${'$'}JAVA_HOME/bin/java}"
-            JAVA_EXE="${'$'}{JAVA_EXE:-java}"
+            if [ -n "${'$'}JAVA_HOME" ] && [ -x "${'$'}JAVA_HOME/bin/java" ]; then
+              JAVA_EXE="${'$'}JAVA_HOME/bin/java"
+            else
+              JAVA_EXE="java"
+            fi
             exec "${'$'}JAVA_EXE" -Dfile.encoding=UTF-8 -cp "${'$'}PI_HOME/lib/*" dev.pi.coding.cli.MainKt "$@"
             """.trimIndent() + "\n",
             Charsets.UTF_8,
@@ -140,11 +140,8 @@ tasks.register("installPi") {
             @echo off
             setlocal
             set "PI_LIB=%~dp0..\cli\lib"
-            if defined JAVA_HOME (
-              set "JAVA_EXE=%JAVA_HOME%\bin\java.exe"
-            ) else (
-              set "JAVA_EXE=java"
-            )
+            set "JAVA_EXE=java"
+            if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JAVA_EXE=%JAVA_HOME%\bin\java.exe"
             chcp 65001 >nul 2>nul
             "%JAVA_EXE%" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "%PI_LIB%\*" dev.pi.coding.cli.MainKt %*
             exit /b %ERRORLEVEL%
@@ -159,8 +156,11 @@ tasks.register("installPi") {
             set -e
             SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
             PI_LIB="$(CDPATH= cd -- "${'$'}SCRIPT_DIR/../cli/lib" && pwd)"
-            JAVA_EXE="${'$'}{JAVA_HOME:+${'$'}JAVA_HOME/bin/java}"
-            JAVA_EXE="${'$'}{JAVA_EXE:-java}"
+            if [ -n "${'$'}JAVA_HOME" ] && [ -x "${'$'}JAVA_HOME/bin/java" ]; then
+              JAVA_EXE="${'$'}JAVA_HOME/bin/java"
+            else
+              JAVA_EXE="java"
+            fi
             exec "${'$'}JAVA_EXE" -Dfile.encoding=UTF-8 -cp "${'$'}PI_LIB/*" dev.pi.coding.cli.MainKt "$@"
             """.trimIndent() + "\n",
             Charsets.UTF_8,

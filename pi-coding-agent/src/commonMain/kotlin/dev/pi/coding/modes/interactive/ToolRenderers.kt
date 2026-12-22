@@ -17,14 +17,81 @@ import kotlinx.serialization.json.jsonPrimitive
  */
 public object ToolRenderers {
 
+    public fun compactTarget(toolName: String, args: JsonObject): String = when (toolName) {
+        "read", "edit", "write" -> {
+            val raw = args.str("path") ?: "?"
+            raw.substringAfterLast('/').substringAfterLast('\\').ifBlank { raw }
+        }
+        "bash", "powershell" -> {
+            val cmd = args.str("command")?.replace('\n', ' ')?.trim().orEmpty()
+            if (cmd.length > 24) cmd.take(21) + "..." else cmd
+        }
+        "grep" -> "/${args.str("pattern").orEmpty()}/"
+        "find" -> args.str("pattern") ?: "*"
+        "ls" -> args.str("path") ?: "."
+        else -> toolName.removePrefix("mcp__").replace("__", "/")
+    }
+
+    public fun shouldShowBodyWhenCollapsed(toolName: String, state: ToolBoxState): Boolean =
+        state == ToolBoxState.ERROR || toolName == "edit" || toolName == "bash" || toolName == "powershell"
+
+    public fun renderTimelineMeta(
+        toolName: String,
+        args: JsonObject,
+        outputText: String,
+        state: ToolBoxState,
+        details: JsonElement?,
+        elapsedText: String? = null,
+    ): String {
+        val detailsObj = details as? JsonObject
+        if (state == ToolBoxState.PENDING) {
+            return elapsedText?.let { InteractiveTheme.warning(it) } ?: InteractiveTheme.warning("running")
+        }
+        val elapsedSuffix = elapsedText?.let { " · $it" }.orEmpty()
+        return when (toolName) {
+            "read" -> {
+                val lines = if (outputText.isBlank()) 0 else outputText.count { it == '\n' } + 1
+                InteractiveTheme.muted("$lines lines$elapsedSuffix")
+            }
+            "write" -> {
+                val content = args.str("content").orEmpty()
+                val lines = if (content.isEmpty()) 0 else content.count { it == '\n' } + 1
+                InteractiveTheme.muted("$lines lines$elapsedSuffix")
+            }
+            "edit" -> {
+                val diff = detailsObj?.str("diff").orEmpty()
+                var adds = 0
+                var dels = 0
+                if (diff.isNotEmpty()) {
+                    for (line in diff.lineSequence()) {
+                        if (line.startsWith("+") && !line.startsWith("+++")) adds++
+                        else if (line.startsWith("-") && !line.startsWith("---")) dels++
+                    }
+                }
+                val counts = if (adds > 0 || dels > 0) {
+                    "${InteractiveTheme.success("+$adds")} ${InteractiveTheme.error("-$dels")}${InteractiveTheme.muted(elapsedSuffix)}"
+                } else {
+                    elapsedText?.let { InteractiveTheme.muted(it) }.orEmpty()
+                }
+                counts
+            }
+            "bash", "powershell" -> elapsedText?.let { InteractiveTheme.muted(it) }.orEmpty()
+            "grep" -> detailsObj?.int("matchCount")?.let { InteractiveTheme.muted("$it match(es)$elapsedSuffix") }.orEmpty()
+            "find" -> detailsObj?.int("count")?.let { InteractiveTheme.muted("$it file(s)$elapsedSuffix") }.orEmpty()
+            "ls" -> detailsObj?.int("count")?.let { InteractiveTheme.muted("$it entries$elapsedSuffix") }.orEmpty()
+            else -> elapsedText?.let { InteractiveTheme.muted(it) }.orEmpty()
+        }
+    }
+
     public fun renderHeader(
         toolName: String,
         args: JsonObject,
         state: ToolBoxState,
         details: JsonElement?,
+        spinnerGlyph: String = "⋯",
     ): String {
         val icon = when (state) {
-            ToolBoxState.PENDING -> InteractiveTheme.warning("⋯")
+            ToolBoxState.PENDING -> InteractiveTheme.warning(spinnerGlyph)
             ToolBoxState.SUCCESS -> InteractiveTheme.success("✓")
             ToolBoxState.ERROR -> InteractiveTheme.error("✗")
         }
@@ -59,12 +126,12 @@ public object ToolRenderers {
             "bash" -> {
                 val cmd = args.str("command")?.replace('\n', ' ')?.let { if (it.length > 72) it.take(69) + "..." else it } ?: ""
                 val exitBadge = formatExitBadge(detailsObj)
-                "$icon ${AnsiColors.bold("$")} ${InteractiveTheme.accent(cmd)}$exitBadge"
+                "$icon ${AnsiColors.bold(InteractiveTheme.primary("$"))} ${InteractiveTheme.accent(cmd)}$exitBadge"
             }
             "powershell" -> {
                 val cmd = args.str("command")?.replace('\n', ' ')?.let { if (it.length > 72) it.take(69) + "..." else it } ?: ""
                 val exitBadge = formatExitBadge(detailsObj)
-                "$icon ${AnsiColors.bold("PS>")} ${InteractiveTheme.accent(cmd)}$exitBadge"
+                "$icon ${AnsiColors.bold(InteractiveTheme.primary("PS>"))} ${InteractiveTheme.accent(cmd)}$exitBadge"
             }
             "grep" -> {
                 val pat = args.str("pattern") ?: ""

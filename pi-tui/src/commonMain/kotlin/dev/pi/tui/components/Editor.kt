@@ -20,6 +20,7 @@ import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.codePointStep
 import dev.pi.tui.util.graphemeWidth
 import dev.pi.tui.util.nextGraphemeEnd
+import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.renderFakeCursor
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
@@ -32,6 +33,12 @@ import kotlinx.coroutines.launch
 public data class EditorTheme(
     val borderColor: (String) -> String = { AnsiColors.fg256(240) + it + AnsiColors.RESET },
     val selectList: SelectListTheme = SelectListTheme(),
+    val borderStyle: BorderStyle = BorderStyle.NONE,
+    val surfaceBg: ((String) -> String)? = null,
+    val promptPrefix: String = "",
+    val placeholderStyle: (String) -> String = { AnsiColors.dim(it) },
+    val autocompleteAbove: Boolean = false,
+    val autocompleteBg: ((String) -> String)? = null,
 )
 
 /**
@@ -43,7 +50,7 @@ public data class EditorTheme(
 public open class Editor(
     private val tui: TUI? = null,
     public var theme: EditorTheme = EditorTheme(),
-    private val keybindings: KeybindingsManager = KeybindingsManager(),
+    private var keybindings: KeybindingsManager = KeybindingsManager(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     public var placeholder: String = "",
     public var onSubmit: ((String) -> Unit)? = null,
@@ -107,6 +114,8 @@ public open class Editor(
 
     // Embedded top-border status text
     private var embeddedStatus: String? = null
+    private var embeddedStatusRight: String? = null
+    public var idleStatusRightProvider: ((width: Int) -> String?)? = null
 
     // Versioned render cache: avoids re-wrapping and re-allocating editor lines while assistant streams
     private var renderVersion: Long = 0L
@@ -123,10 +132,17 @@ public open class Editor(
         }
     }
 
-    public fun setEmbeddedStatus(status: String?) {
+    public fun setKeybindings(next: KeybindingsManager) {
         stateLock.withLock {
-            if (embeddedStatus != status) {
+            keybindings = next
+        }
+    }
+
+    public fun setEmbeddedStatus(status: String?, rightHint: String? = null) {
+        stateLock.withLock {
+            if (embeddedStatus != status || embeddedStatusRight != rightHint) {
                 embeddedStatus = status
+                embeddedStatusRight = rightHint
                 renderVersion++
                 cachedLines = null
             }
@@ -834,25 +850,63 @@ public open class Editor(
             return@withLock existing
         }
 
-        val contentWidth = (width - 2).coerceAtLeast(4)
+        val isBoxed = curTheme.borderStyle != BorderStyle.NONE
+        val promptPrefix = curTheme.promptPrefix
+        val promptW = if (promptPrefix.isEmpty()) 0 else visibleWidth(promptPrefix)
+        val contentWidth = if (isBoxed) {
+            (width - 4 - promptW).coerceAtLeast(4)
+        } else {
+            (width - 2 - promptW).coerceAtLeast(4)
+        }
         lastContentWidth = contentWidth
         val (slice, scrollTop, totalVisualRows) = buildVisibleVisualRowsLocked(contentWidth, maxVisibleRows)
         val aboveCount = scrollTop
         val belowCount = (totalVisualRows - (scrollTop + slice.size)).coerceAtLeast(0)
 
-        val out = ArrayList<String>(slice.size + 4)
+        val acLines = autocompleteList?.let { ac ->
+            val rawAc = ac.render(if (isBoxed) (width - 2).coerceAtLeast(4) else width)
+            if (curTheme.autocompleteBg != null) {
+                rawAc.map { ln -> curTheme.autocompleteBg.invoke(padToWidth(ln, width)) }
+            } else {
+                rawAc
+            }
+        }
+
+        val out = ArrayList<String>(slice.size + 4 + (acLines?.size ?: 0))
+        if (acLines != null && curTheme.autocompleteAbove) {
+            out.addAll(acLines)
+        }
         out += renderTopBorder(width, aboveCount)
-        if (lines.size == 1 && lines[0].isEmpty() && curPlaceholder.isNotEmpty() && !focused) {
-            out += " " + AnsiColors.dim(truncateToWidth(curPlaceholder, contentWidth))
+
+        val innerBudget = (width - 4).coerceAtLeast(4)
+        val vBar = if (isBoxed) curTheme.borderColor("│") else ""
+        val continuationPad = if (promptW > 0) " ".repeat(promptW) else ""
+        fun formatEditorRow(rowContent: String): String {
+            if (!isBoxed) return " " + rowContent
+            val innerText = " " + truncateToWidth(rowContent, innerBudget, ellipsis = "", pad = true) + " "
+            val styledInner = curTheme.surfaceBg?.invoke(innerText) ?: innerText
+            return "$vBar$styledInner$vBar"
+        }
+
+        val isEmpty = lines.size == 1 && lines[0].isEmpty()
+        if (isEmpty && curPlaceholder.isNotEmpty()) {
+            val rowContent = if (focused) {
+                val hint = curTheme.placeholderStyle(truncateToWidth(curPlaceholder, (contentWidth - 1).coerceAtLeast(1)))
+                promptPrefix + CURSOR_MARKER + renderFakeCursor(" ") + hint
+            } else {
+                promptPrefix + curTheme.placeholderStyle(truncateToWidth(curPlaceholder, contentWidth))
+            }
+            out += formatEditorRow(rowContent)
         } else {
-            for (rowText in slice) {
-                out += " " + rowText
+            for (idx in slice.indices) {
+                val lead = if (idx == 0 && scrollTop == 0) promptPrefix else continuationPad
+                out += formatEditorRow(lead + slice[idx])
             }
         }
         out += renderBottomBorder(width, belowCount)
 
-        autocompleteList?.let { ac ->
-            out.addAll(ac.render(width))
+        if (acLines != null && !curTheme.autocompleteAbove) {
+            out.addAll(acLines)
         }
 
         cachedWidth = width
@@ -865,23 +919,71 @@ public open class Editor(
     }
 
     protected open fun renderTopBorder(width: Int, aboveCount: Int): String {
+        val curTheme = theme
         val status = embeddedStatus?.takeIf { it.isNotBlank() }
-        val overflow = if (aboveCount > 0) " ↑ $aboveCount more " else ""
-        val label = buildString {
-            if (status != null) append(" $status ")
-            if (overflow.isNotEmpty()) append(overflow)
+        val rightStatus = (embeddedStatusRight ?: if (status == null) idleStatusRightProvider?.invoke(width) else null)
+            ?.takeIf { it.isNotBlank() }
+        val overflow = if (aboveCount > 0) "↑ $aboveCount more" else ""
+        val leftLabel = buildString {
+            if (status != null) append(status)
+            if (overflow.isNotEmpty()) {
+                if (isNotEmpty()) append(" · ")
+                append(overflow)
+            }
         }
-        if (label.isEmpty()) return theme.borderColor("─".repeat(width))
-        val labelW = visibleWidth(label)
-        val rightFill = (width - labelW - 2).coerceAtLeast(0)
-        return theme.borderColor("──") + label + theme.borderColor("─".repeat(rightFill))
+        if (curTheme.borderStyle == BorderStyle.NONE) {
+            val label = if (leftLabel.isEmpty()) "" else " $leftLabel "
+            if (label.isEmpty() && rightStatus == null) return curTheme.borderColor("─".repeat(width))
+            val rLabel = if (rightStatus != null) " $rightStatus " else ""
+            val lW = visibleWidth(label)
+            val rW = visibleWidth(rLabel)
+            if (rLabel.isNotEmpty() && lW + rW + 4 <= width) {
+                val mid = (width - 4 - lW - rW).coerceAtLeast(0)
+                return curTheme.borderColor("──") + label + curTheme.borderColor("─".repeat(mid)) + rLabel + curTheme.borderColor("──")
+            }
+            val rightFill = (width - lW - 2).coerceAtLeast(0)
+            return curTheme.borderColor("──") + label + curTheme.borderColor("─".repeat(rightFill))
+        }
+
+        val tl = if (curTheme.borderStyle == BorderStyle.ROUNDED) "╭" else "┌"
+        val tr = if (curTheme.borderStyle == BorderStyle.ROUNDED) "╮" else "┐"
+        val innerCols = (width - 2).coerceAtLeast(0)
+        val lPart = if (leftLabel.isNotEmpty()) " $leftLabel " else ""
+        val rPart = if (rightStatus != null) " $rightStatus " else ""
+        val lW = visibleWidth(lPart)
+        val rW = visibleWidth(rPart)
+        return when {
+            lPart.isEmpty() && rPart.isEmpty() -> curTheme.borderColor(tl + "─".repeat(innerCols) + tr)
+            lW + rW + 2 <= innerCols -> {
+                val mid = (innerCols - 2 - lW - rW).coerceAtLeast(0)
+                curTheme.borderColor("${tl}─") + lPart + curTheme.borderColor("─".repeat(mid)) + rPart + curTheme.borderColor("─$tr")
+            }
+            lPart.isNotEmpty() && innerCols >= 4 -> {
+                val clipped = truncateToWidth(lPart, (innerCols - 2).coerceAtLeast(1))
+                val rem = (innerCols - 1 - visibleWidth(clipped)).coerceAtLeast(0)
+                curTheme.borderColor("${tl}─") + clipped + curTheme.borderColor("─".repeat(rem) + tr)
+            }
+            else -> curTheme.borderColor(tl + "─".repeat(innerCols) + tr)
+        }
     }
 
     protected open fun renderBottomBorder(width: Int, belowCount: Int): String {
-        if (belowCount <= 0) return theme.borderColor("─".repeat(width))
+        val curTheme = theme
+        if (curTheme.borderStyle == BorderStyle.NONE) {
+            if (belowCount <= 0) return curTheme.borderColor("─".repeat(width))
+            val tag = " ↓ $belowCount more "
+            val rightFill = (width - visibleWidth(tag) - 2).coerceAtLeast(0)
+            return curTheme.borderColor("──") + AnsiColors.dim(tag) + curTheme.borderColor("─".repeat(rightFill))
+        }
+        val bl = if (curTheme.borderStyle == BorderStyle.ROUNDED) "╰" else "└"
+        val br = if (curTheme.borderStyle == BorderStyle.ROUNDED) "╯" else "┘"
+        val innerCols = (width - 2).coerceAtLeast(0)
+        if (belowCount <= 0) return curTheme.borderColor(bl + "─".repeat(innerCols) + br)
         val tag = " ↓ $belowCount more "
-        val rightFill = (width - visibleWidth(tag) - 2).coerceAtLeast(0)
-        return theme.borderColor("──") + AnsiColors.dim(tag) + theme.borderColor("─".repeat(rightFill))
+        val tagW = visibleWidth(tag)
+        if (tagW + 2 > innerCols) return curTheme.borderColor(bl + "─".repeat(innerCols) + br)
+        val rem = (innerCols - 1 - tagW).coerceAtLeast(0)
+        return curTheme.borderColor("${bl}─") + curTheme.placeholderStyle(tag) + curTheme.borderColor("─".repeat(rem) + br)
     }
 
     private fun isPrintableAscii(line: String): Boolean {

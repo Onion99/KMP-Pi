@@ -18,6 +18,8 @@ public data class SelectItem(
 public data class SelectListTheme(
     val selectedPrefix: (String) -> String = { AnsiColors.bold(AnsiColors.fg256(39) + it + AnsiColors.RESET) },
     val selectedText: (String) -> String = { AnsiColors.bold(AnsiColors.fg256(39) + it + AnsiColors.RESET) },
+    val selectedBg: ((String) -> String)? = null,
+    val normalText: (String) -> String = { it },
     val description: (String) -> String = { AnsiColors.dim(it) },
     val scrollInfo: (String) -> String = { AnsiColors.dim(it) },
     val noMatch: (String) -> String = { AnsiColors.dim(it) },
@@ -108,7 +110,7 @@ public class SelectList(
             val selected = i == selectedIndex
             val prefix = if (selected) theme.selectedPrefix("→ ") else "  "
             val labelRaw = truncateToWidth(item.label, labelColWidth)
-            val labelStyled = if (selected) theme.selectedText(labelRaw) else labelRaw
+            val labelStyled = if (selected) theme.selectedText(labelRaw) else theme.normalText(labelRaw)
 
             val line = if (twoCol && !item.description.isNullOrBlank()) {
                 val paddedLabel = padToWidth(labelStyled, labelColWidth)
@@ -118,7 +120,8 @@ public class SelectList(
             } else {
                 "$prefix$labelStyled"
             }
-            out += truncateToWidth(line, width)
+            val fitted = truncateToWidth(line, width, pad = selected && theme.selectedBg != null)
+            out += if (selected && theme.selectedBg != null) theme.selectedBg.invoke(fitted) else fitted
         }
 
         if (filteredItems.size > visibleCount) {
@@ -136,6 +139,17 @@ public data class SettingsItem(
     val description: String? = null,
 )
 
+public data class SettingsListTheme(
+    val selectedPrefix: (String) -> String = { AnsiColors.fg256(39) + it + AnsiColors.RESET },
+    val selectedText: (String) -> String = { AnsiColors.bold(it) },
+    val selectedBg: ((String) -> String)? = null,
+    val normalText: (String) -> String = { it },
+    val valueSelected: (String) -> String = { AnsiColors.bold(it) },
+    val valueNormal: (String) -> String = { AnsiColors.dim(it) },
+    val description: (String) -> String = { AnsiColors.dim(it) },
+    val hint: (String) -> String = { AnsiColors.dim(it) },
+)
+
 /**
  * Interactive settings key/value picker supporting value cycling and search filtering.
  */
@@ -143,6 +157,7 @@ public class SettingsList(
     items: List<SettingsItem>,
     public val maxVisible: Int = 10,
     private val keybindings: KeybindingsManager = KeybindingsManager(),
+    private val themeProvider: () -> SettingsListTheme = { SettingsListTheme() },
     public var onChange: ((id: String, newValue: String) -> Unit)? = null,
     public var onCancel: (() -> Unit)? = null,
 ) : Component {
@@ -179,6 +194,7 @@ public class SettingsList(
     }
 
     override fun render(width: Int): List<String> {
+        val theme = themeProvider()
         val out = mutableListOf<String>()
         if (itemsState.isNotEmpty()) {
             val visibleCount = maxVisible.coerceAtLeast(1).coerceAtMost(itemsState.size)
@@ -188,21 +204,23 @@ public class SettingsList(
             for (i in start until end) {
                 val item = itemsState[i]
                 val selected = i == selectedIndex
-                val prefix = if (selected) AnsiColors.fg256(39) + "→ " + AnsiColors.RESET else "  "
+                val prefix = if (selected) theme.selectedPrefix("→ ") else "  "
                 val labelW = (width / 2).coerceIn(12, 32)
-                val label = padToWidth(truncateToWidth(item.label, labelW), labelW)
-                val valStyled = if (selected) AnsiColors.bold(item.currentValue) else AnsiColors.dim(item.currentValue)
-                out += truncateToWidth("$prefix$label  $valStyled", width)
+                val labelPlain = truncateToWidth(item.label, labelW)
+                val labelStyled = padToWidth(if (selected) theme.selectedText(labelPlain) else theme.normalText(labelPlain), labelW)
+                val valStyled = if (selected) theme.valueSelected(item.currentValue) else theme.valueNormal(item.currentValue)
+                val row = truncateToWidth("$prefix$labelStyled  $valStyled", width, pad = selected && theme.selectedBg != null)
+                out += if (selected && theme.selectedBg != null) theme.selectedBg.invoke(row) else row
             }
             if (itemsState.size > visibleCount) {
-                out += AnsiColors.dim(truncateToWidth("  (${selectedIndex + 1}/${itemsState.size})", width))
+                out += theme.hint(truncateToWidth("  (${selectedIndex + 1}/${itemsState.size})", width))
             }
         }
         itemsState.getOrNull(selectedIndex)?.description?.let { desc ->
             out += ""
-            out += AnsiColors.dim(truncateToWidth("  $desc", width))
+            out += theme.description(truncateToWidth("  $desc", width))
         }
-        out += AnsiColors.dim(truncateToWidth("  ↑↓ navigate • Enter/Space toggle • Esc close", width))
+        out += theme.hint(truncateToWidth("  ↑↓ navigate · Enter/Space toggle · Esc close", width))
         return out
     }
 }

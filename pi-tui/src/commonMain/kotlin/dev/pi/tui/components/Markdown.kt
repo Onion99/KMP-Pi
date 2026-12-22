@@ -21,6 +21,10 @@ public data class MarkdownTheme(
         SyntaxHighlight.highlightLineIfSupported(line, lang)
     },
     val codeBlockBorder: (String) -> String = { AnsiColors.dim(it) },
+    val codeBlockHeader: ((lang: String, innerWidth: Int) -> String)? = null,
+    val codeBlockFooter: ((innerWidth: Int) -> String)? = null,
+    val codeBlockLinePrefix: (() -> String)? = null,
+    val codeBlockLineBg: ((line: String, innerWidth: Int) -> String)? = null,
     val quote: (String) -> String = { AnsiColors.italic(AnsiColors.fg256(245) + it + AnsiColors.RESET) },
     val quoteBorder: (String) -> String = { AnsiColors.fg256(240) + it + AnsiColors.RESET },
     val listBullet: (String) -> String = { AnsiColors.fg256(39) + it + AnsiColors.RESET },
@@ -409,6 +413,23 @@ public class Markdown(
         }
     }
 
+    private fun renderCodeBlockHeader(lang: String, innerW: Int): String {
+        theme.codeBlockHeader?.let { return it(lang, innerW) }
+        val header = if (lang.isNotEmpty()) "```$lang" else "```"
+        return theme.codeBlockBorder(header)
+    }
+
+    private fun renderCodeBlockFooter(innerW: Int): String {
+        theme.codeBlockFooter?.let { return it(innerW) }
+        return theme.codeBlockBorder("```")
+    }
+
+    private fun formatCodeBlockLine(styledCode: String, innerW: Int): String {
+        val prefix = theme.codeBlockLinePrefix?.invoke() ?: "  "
+        val body = theme.codeBlockLineBg?.invoke(styledCode, (innerW - visibleWidth(prefix)).coerceAtLeast(4)) ?: styledCode
+        return prefix + body
+    }
+
     /**
      * Incremental line-cached renderer for a trailing fenced code block.
      * Reuses padded output for all already-terminated code lines so streaming a 1000-line
@@ -431,7 +452,8 @@ public class Markdown(
         }
         val fence = trimmedOpen.substring(0, 3)
         val lang = trimmedOpen.substring(3).trim()
-        val codeWrapW = (innerW - 2).coerceAtLeast(4)
+        val prefixW = theme.codeBlockLinePrefix?.let { visibleWidth(it()) } ?: 2
+        val codeWrapW = (innerW - prefixW - if (theme.codeBlockLineBg != null) 2 else 0).coerceAtLeast(4)
 
         val canExtend = trailFenceWidth == width &&
             trailFenceBgFn === bgFn &&
@@ -441,15 +463,13 @@ public class Markdown(
             (prefixVerified || block.regionMatches(0, trailFenceSourceBlock, 0, trailFenceCommittedLen))
 
         if (!canExtend) {
-            val lang = trimmedOpen.substring(3).trim()
-            val header = if (lang.isNotEmpty()) "```$lang" else "```"
             trailFenceWidth = width
             trailFenceBgFn = bgFn
             trailFenceOpenLine = openLine
-            trailFenceClosingLine = padStyledLine(theme.codeBlockBorder("```"), width, pad, bgFn)
-            trailFenceBlankCodeLine = padStyledLine("  " + theme.codeBlock(""), width, pad, bgFn)
+            trailFenceClosingLine = padStyledLine(renderCodeBlockFooter(innerW), width, pad, bgFn)
+            trailFenceBlankCodeLine = padStyledLine(formatCodeBlockLine(theme.codeBlock(""), innerW), width, pad, bgFn)
             trailFenceCommittedRendered = ArrayList<String>(32).apply {
-                add(padStyledLine(theme.codeBlockBorder(header), width, pad, bgFn))
+                add(padStyledLine(renderCodeBlockHeader(lang, innerW), width, pad, bgFn))
             }
             if (firstNl < 0) {
                 // Only the opening fence line has arrived so far (no newline yet)
@@ -489,7 +509,7 @@ public class Markdown(
                 // Complete code line terminated by '\n' -> permanently commit into incremental cache
                 for (wl in wrapped) {
                     val styled = if (highlighted != null) wl else theme.codeBlock(wl)
-                    trailFenceCommittedRendered.add(padStyledLine("  " + styled, width, pad, bgFn))
+                    trailFenceCommittedRendered.add(padStyledLine(formatCodeBlockLine(styled, innerW), width, pad, bgFn))
                 }
                 newCommittedEnd = nl + 1
                 pos = nl + 1
@@ -498,7 +518,7 @@ public class Markdown(
                 val active = ArrayList<String>(wrapped.size)
                 for (wl in wrapped) {
                     val styled = if (highlighted != null) wl else theme.codeBlock(wl)
-                    active.add(padStyledLine("  " + styled, width, pad, bgFn))
+                    active.add(padStyledLine(formatCodeBlockLine(styled, innerW), width, pad, bgFn))
                 }
                 trailingActiveLines = active
                 break
@@ -724,8 +744,9 @@ public class Markdown(
             if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
                 val fence = trimmed.substring(0, 3)
                 val lang = trimmed.substring(3).trim()
-                val header = if (lang.isNotEmpty()) "```$lang" else "```"
-                out += theme.codeBlockBorder(header)
+                val prefixW = theme.codeBlockLinePrefix?.let { visibleWidth(it()) } ?: 2
+                val codeWrapW = (width - prefixW - if (theme.codeBlockLineBg != null) 2 else 0).coerceAtLeast(4)
+                out += renderCodeBlockHeader(lang, width)
                 i++
                 while (i < rawLines.size) {
                     val codeLine = rawLines[i]
@@ -734,14 +755,14 @@ public class Markdown(
                         break
                     }
                     val highlighted = theme.highlightCodeLine?.invoke(codeLine, lang)
-                    val wrapped = wrapTextWithAnsi(highlighted ?: codeLine, (width - 2).coerceAtLeast(4))
+                    val wrapped = wrapTextWithAnsi(highlighted ?: codeLine, codeWrapW)
                     for (wl in wrapped) {
                         val styled = if (highlighted != null) wl else theme.codeBlock(wl)
-                        out += "  " + styled
+                        out += formatCodeBlockLine(styled, width)
                     }
                     i++
                 }
-                out += theme.codeBlockBorder("```")
+                out += renderCodeBlockFooter(width)
                 continue
             }
 

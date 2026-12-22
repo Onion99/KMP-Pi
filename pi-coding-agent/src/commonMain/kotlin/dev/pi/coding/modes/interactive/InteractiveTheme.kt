@@ -5,14 +5,18 @@ import dev.pi.ai.model.ThinkingLevel
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.userHomeDir
+import dev.pi.tui.components.BorderStyle
 import dev.pi.tui.components.EditorTheme
 import dev.pi.tui.components.MarkdownTheme
 import dev.pi.tui.components.SelectListTheme
+import dev.pi.tui.components.SettingsListTheme
 import dev.pi.tui.input.KeybindingsManager
 import dev.pi.tui.input.TUI_DEFAULT_KEYBINDINGS
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.SyntaxHighlight
 import dev.pi.tui.util.SyntaxTheme
+import dev.pi.tui.util.truncateToWidth
+import dev.pi.tui.util.visibleWidth
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -36,65 +40,129 @@ public data class PiThemePalette(
     val toolBadgeFg: String,
     val dirFg: String,
     val syntax: SyntaxTheme = SyntaxTheme(),
+    val fgPrimary: String = "",
+    val fgSecondary: String = AnsiColors.fg256(248),
+    val fgMuted: String = AnsiColors.fg256(243),
+    val bgSurface1: String = "",
+    val bgSurface2: String = "",
+    val bgSelected: String = AnsiColors.bg256(24),
+    val bgBadge: String = AnsiColors.bg256(236),
+    val borderFocusFg: String = accentFg,
+    val diffAddBg: String = "",
+    val diffRemoveBg: String = "",
+    val codeInlineFg: String = AnsiColors.fg256(215),
+    val codeBlockDefaultFg: String = fgPrimary,
+    val thinkingLowFg: String = accentFg,
+    val thinkingMediumFg: String = accentFg,
+    val thinkingHighFg: String = toolBadgeFg,
+    val thinkingMaxFg: String = warningFg,
+    val trackMutedFg: String = borderDimFg,
 )
 
 public object PiThemePalettes {
     public val DARK: PiThemePalette = PiThemePalette(
         name = "dark",
-        accentFg = AnsiColors.fg256(39),
-        successFg = AnsiColors.fg256(78),
-        warningFg = AnsiColors.fg256(214),
-        errorFg = AnsiColors.fg256(203),
-        userLabelFg = AnsiColors.fg256(117),
-        thinkingFg = AnsiColors.fg256(245),
-        bashBorderFg = AnsiColors.fg256(214),
-        borderDimFg = AnsiColors.fg256(240),
-        diffAddFg = AnsiColors.fg256(114),
-        diffRemoveFg = AnsiColors.fg256(203),
-        diffAddHighlightBg = AnsiColors.bg256(22),
-        diffRemoveHighlightBg = AnsiColors.bg256(52),
-        toolBadgeFg = AnsiColors.fg256(141),
-        dirFg = AnsiColors.fg256(75),
-        syntax = SyntaxTheme(),
+        accentFg = AnsiColors.fgHex("#58A6FF"),
+        successFg = AnsiColors.fgHex("#3FB950"),
+        warningFg = AnsiColors.fgHex("#D29922"),
+        errorFg = AnsiColors.fgHex("#F85149"),
+        userLabelFg = AnsiColors.fgHex("#79C0FF"),
+        thinkingFg = AnsiColors.fgHex("#8B949E"),
+        bashBorderFg = AnsiColors.fgHex("#D29922"),
+        borderDimFg = AnsiColors.fgHex("#303848"),
+        diffAddFg = AnsiColors.fgHex("#7EE787"),
+        diffRemoveFg = AnsiColors.fgHex("#FFA198"),
+        diffAddHighlightBg = AnsiColors.bgHex("#1F5236"),
+        diffRemoveHighlightBg = AnsiColors.bgHex("#61232B"),
+        toolBadgeFg = AnsiColors.fgHex("#BC8CFF"),
+        dirFg = AnsiColors.fgHex("#79C0FF"),
+        syntax = SyntaxTheme(
+            keyword = { AnsiColors.fgHex("#FF7B72") + it + "\u001B[39m" },
+            type = { AnsiColors.fgHex("#79C0FF") + it + "\u001B[39m" },
+            string = { AnsiColors.fgHex("#A5D6FF") + it + "\u001B[39m" },
+            number = { AnsiColors.fgHex("#79C0FF") + it + "\u001B[39m" },
+            comment = { AnsiColors.fgHex("#8B949E") + it + "\u001B[39m" },
+            function = { AnsiColors.fgHex("#D2A8FF") + it + "\u001B[39m" },
+            property = { AnsiColors.fgHex("#79C0FF") + it + "\u001B[39m" },
+            annotation = { AnsiColors.fgHex("#E3B341") + it + "\u001B[39m" },
+            diffAdd = { AnsiColors.fgHex("#7EE787") + it + "\u001B[39m" },
+            diffRemove = { AnsiColors.fgHex("#FFA198") + it + "\u001B[39m" },
+            diffHeader = { AnsiColors.fgHex("#58A6FF") + it + "\u001B[39m" },
+            default = { AnsiColors.fgHex("#E6EDF3") + it + "\u001B[39m" },
+        ),
+        fgPrimary = AnsiColors.fgHex("#E6EDF3"),
+        fgSecondary = AnsiColors.fgHex("#9DA7B3"),
+        fgMuted = AnsiColors.fgHex("#6B7482"),
+        bgSurface1 = AnsiColors.bgHex("#181E29"),
+        bgSurface2 = AnsiColors.bgHex("#141923"),
+        bgSelected = AnsiColors.bgHex("#1E334D"),
+        bgBadge = AnsiColors.bgHex("#232B3A"),
+        borderFocusFg = AnsiColors.fgHex("#58A6FF"),
+        diffAddBg = AnsiColors.bgHex("#12261E"),
+        diffRemoveBg = AnsiColors.bgHex("#2B1619"),
+        codeInlineFg = AnsiColors.fgHex("#FFA657"),
+        codeBlockDefaultFg = AnsiColors.fgHex("#E6EDF3"),
+        thinkingLowFg = AnsiColors.fgHex("#58A6FF"),
+        thinkingMediumFg = AnsiColors.fgHex("#79C0FF"),
+        thinkingHighFg = AnsiColors.fgHex("#BC8CFF"),
+        thinkingMaxFg = AnsiColors.fgHex("#E3B341"),
+        trackMutedFg = AnsiColors.fgHex("#444D5E"),
     )
 
     public val LIGHT: PiThemePalette = PiThemePalette(
         name = "light",
-        accentFg = AnsiColors.fg256(25),
-        successFg = AnsiColors.fg256(28),
-        warningFg = AnsiColors.fg256(130),
-        errorFg = AnsiColors.fg256(160),
-        userLabelFg = AnsiColors.fg256(24),
-        thinkingFg = AnsiColors.fg256(242),
-        bashBorderFg = AnsiColors.fg256(130),
-        borderDimFg = AnsiColors.fg256(248),
-        diffAddFg = AnsiColors.fg256(28),
-        diffRemoveFg = AnsiColors.fg256(160),
-        diffAddHighlightBg = AnsiColors.bg256(194),
-        diffRemoveHighlightBg = AnsiColors.bg256(224),
-        toolBadgeFg = AnsiColors.fg256(91),
-        dirFg = AnsiColors.fg256(25),
+        accentFg = AnsiColors.fgHex("#0969DA"),
+        successFg = AnsiColors.fgHex("#1A7F37"),
+        warningFg = AnsiColors.fgHex("#9A6700"),
+        errorFg = AnsiColors.fgHex("#CF222E"),
+        userLabelFg = AnsiColors.fgHex("#0550AE"),
+        thinkingFg = AnsiColors.fgHex("#57606A"),
+        bashBorderFg = AnsiColors.fgHex("#9A6700"),
+        borderDimFg = AnsiColors.fgHex("#C8D1DA"),
+        diffAddFg = AnsiColors.fgHex("#116329"),
+        diffRemoveFg = AnsiColors.fgHex("#82071E"),
+        diffAddHighlightBg = AnsiColors.bgHex("#ABF2BC"),
+        diffRemoveHighlightBg = AnsiColors.bgHex("#FFCECB"),
+        toolBadgeFg = AnsiColors.fgHex("#8250DF"),
+        dirFg = AnsiColors.fgHex("#0550AE"),
         syntax = SyntaxTheme(
-            keyword = { AnsiColors.fg256(127) + it + AnsiColors.RESET },
-            type = { AnsiColors.fg256(24) + it + AnsiColors.RESET },
-            string = { AnsiColors.fg256(28) + it + AnsiColors.RESET },
-            number = { AnsiColors.fg256(130) + it + AnsiColors.RESET },
-            comment = { AnsiColors.fg256(244) + it + AnsiColors.RESET },
-            function = { AnsiColors.fg256(25) + it + AnsiColors.RESET },
-            property = { AnsiColors.fg256(30) + it + AnsiColors.RESET },
-            annotation = { AnsiColors.fg256(136) + it + AnsiColors.RESET },
-            diffAdd = { AnsiColors.fg256(28) + it + AnsiColors.RESET },
-            diffRemove = { AnsiColors.fg256(160) + it + AnsiColors.RESET },
-            diffHeader = { AnsiColors.fg256(25) + it + AnsiColors.RESET },
-            default = { AnsiColors.fg256(235) + it + AnsiColors.RESET },
+            keyword = { AnsiColors.fgHex("#CF222E") + it + "\u001B[39m" },
+            type = { AnsiColors.fgHex("#0550AE") + it + "\u001B[39m" },
+            string = { AnsiColors.fgHex("#0A3069") + it + "\u001B[39m" },
+            number = { AnsiColors.fgHex("#0550AE") + it + "\u001B[39m" },
+            comment = { AnsiColors.fgHex("#6E7781") + it + "\u001B[39m" },
+            function = { AnsiColors.fgHex("#8250DF") + it + "\u001B[39m" },
+            property = { AnsiColors.fgHex("#0550AE") + it + "\u001B[39m" },
+            annotation = { AnsiColors.fgHex("#953800") + it + "\u001B[39m" },
+            diffAdd = { AnsiColors.fgHex("#116329") + it + "\u001B[39m" },
+            diffRemove = { AnsiColors.fgHex("#82071E") + it + "\u001B[39m" },
+            diffHeader = { AnsiColors.fgHex("#0969DA") + it + "\u001B[39m" },
+            default = { AnsiColors.fgHex("#1F2328") + it + "\u001B[39m" },
         ),
+        fgPrimary = AnsiColors.fgHex("#1F2328"),
+        fgSecondary = AnsiColors.fgHex("#57606A"),
+        fgMuted = AnsiColors.fgHex("#6E7781"),
+        bgSurface1 = AnsiColors.bgHex("#EEF2F7"),
+        bgSurface2 = AnsiColors.bgHex("#F1F4F8"),
+        bgSelected = AnsiColors.bgHex("#D8EAFE"),
+        bgBadge = AnsiColors.bgHex("#E4E9F0"),
+        borderFocusFg = AnsiColors.fgHex("#0969DA"),
+        diffAddBg = AnsiColors.bgHex("#E6FFEC"),
+        diffRemoveBg = AnsiColors.bgHex("#FFEBE9"),
+        codeInlineFg = AnsiColors.fgHex("#953800"),
+        codeBlockDefaultFg = AnsiColors.fgHex("#1F2328"),
+        thinkingLowFg = AnsiColors.fgHex("#0969DA"),
+        thinkingMediumFg = AnsiColors.fgHex("#1B7C83"),
+        thinkingHighFg = AnsiColors.fgHex("#8250DF"),
+        thinkingMaxFg = AnsiColors.fgHex("#9A6700"),
+        trackMutedFg = AnsiColors.fgHex("#B8C2CC"),
     )
 
     public val MINIMAL: PiThemePalette = PiThemePalette(
         name = "minimal",
         accentFg = AnsiColors.fg256(252),
-        successFg = AnsiColors.fg256(250),
-        warningFg = AnsiColors.fg256(248),
+        successFg = AnsiColors.fg256(108),
+        warningFg = AnsiColors.fg256(215),
         errorFg = AnsiColors.fg256(203),
         userLabelFg = AnsiColors.fg256(255),
         thinkingFg = AnsiColors.fg256(244),
@@ -109,17 +177,34 @@ public object PiThemePalettes {
         syntax = SyntaxTheme(
             keyword = { AnsiColors.bold(it) },
             type = { it },
-            string = { AnsiColors.fg256(248) + it + AnsiColors.RESET },
-            number = { AnsiColors.fg256(250) + it + AnsiColors.RESET },
+            string = { AnsiColors.fg256(248) + it + "\u001B[39m" },
+            number = { AnsiColors.fg256(250) + it + "\u001B[39m" },
             comment = { AnsiColors.dim(it) },
             function = { it },
             property = { it },
             annotation = { AnsiColors.dim(it) },
-            diffAdd = { AnsiColors.fg256(108) + it + AnsiColors.RESET },
-            diffRemove = { AnsiColors.fg256(174) + it + AnsiColors.RESET },
+            diffAdd = { AnsiColors.fg256(108) + it + "\u001B[39m" },
+            diffRemove = { AnsiColors.fg256(174) + it + "\u001B[39m" },
             diffHeader = { AnsiColors.bold(it) },
             default = { it },
         ),
+        fgPrimary = "",
+        fgSecondary = AnsiColors.fg256(246),
+        fgMuted = AnsiColors.fg256(242),
+        bgSurface1 = "",
+        bgSurface2 = "",
+        bgSelected = AnsiColors.bg256(238),
+        bgBadge = AnsiColors.bg256(236),
+        borderFocusFg = AnsiColors.fg256(252),
+        diffAddBg = "",
+        diffRemoveBg = "",
+        codeInlineFg = AnsiColors.fg256(252),
+        codeBlockDefaultFg = "",
+        thinkingLowFg = AnsiColors.fg256(248),
+        thinkingMediumFg = AnsiColors.fg256(250),
+        thinkingHighFg = AnsiColors.fg256(253),
+        thinkingMaxFg = AnsiColors.fg256(255),
+        trackMutedFg = AnsiColors.fg256(240),
     )
 
     public val BUILT_IN: Map<String, PiThemePalette> = linkedMapOf(
@@ -180,9 +265,10 @@ public object ThemeLoader {
         fun bg(key: String, fallback: String): String =
             parseColorToken((colors[key] as? JsonPrimitive)?.contentOrNull, isBg = true) ?: fallback
 
+        val accent = fg("accent", base.accentFg)
         return base.copy(
             name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: name,
-            accentFg = fg("accent", base.accentFg),
+            accentFg = accent,
             successFg = fg("success", base.successFg),
             warningFg = fg("warning", base.warningFg),
             errorFg = fg("error", base.errorFg),
@@ -196,6 +282,23 @@ public object ThemeLoader {
             diffRemoveHighlightBg = bg("diffRemoveHighlightBg", base.diffRemoveHighlightBg),
             toolBadgeFg = fg("toolBadge", base.toolBadgeFg),
             dirFg = fg("dir", base.dirFg),
+            fgPrimary = fg("fgPrimary", base.fgPrimary),
+            fgSecondary = fg("fgSecondary", base.fgSecondary),
+            fgMuted = fg("fgMuted", base.fgMuted),
+            bgSurface1 = bg("surface1", base.bgSurface1),
+            bgSurface2 = bg("surface2", base.bgSurface2),
+            bgSelected = bg("selectedBg", base.bgSelected),
+            bgBadge = bg("badgeBg", base.bgBadge),
+            borderFocusFg = fg("borderFocus", accent),
+            diffAddBg = bg("diffAddBg", base.diffAddBg),
+            diffRemoveBg = bg("diffRemoveBg", base.diffRemoveBg),
+            codeInlineFg = fg("codeInline", base.codeInlineFg),
+            codeBlockDefaultFg = fg("codeBlock", base.codeBlockDefaultFg),
+            thinkingLowFg = fg("thinkingLow", accent),
+            thinkingMediumFg = fg("thinkingMedium", base.thinkingMediumFg),
+            thinkingHighFg = fg("thinkingHigh", base.thinkingHighFg),
+            thinkingMaxFg = fg("thinkingMax", base.thinkingMaxFg),
+            trackMutedFg = fg("trackMuted", base.trackMutedFg),
         )
     }
 
@@ -292,9 +395,18 @@ public object InteractiveTheme {
         return true
     }
 
+    private fun fgWrap(code: String, text: String): String =
+        if (code.isEmpty()) text else "$code$text\u001B[39m"
+
+    public fun primary(text: String): String = fgWrap(current.fgPrimary, text)
+    public fun secondary(text: String): String = fgWrap(current.fgSecondary, text)
+    public fun muted(text: String): String = fgWrap(current.fgMuted, text)
+    public fun borderSubtle(text: String): String = fgWrap(current.borderDimFg, text)
+    public fun borderFocus(text: String): String = fgWrap(current.borderFocusFg, text)
+
     public fun accent(text: String): String = current.accentFg + text + AnsiColors.RESET
     public fun accentBold(text: String): String = AnsiColors.bold(current.accentFg + text + AnsiColors.RESET)
-    public fun dim(text: String): String = AnsiColors.dim(text)
+    public fun dim(text: String): String = if (current.fgMuted.isNotEmpty()) fgWrap(current.fgMuted, text) else AnsiColors.dim(text)
     public fun success(text: String): String = current.successFg + text + AnsiColors.RESET
     public fun warning(text: String): String = current.warningFg + text + AnsiColors.RESET
     public fun error(text: String): String = current.errorFg + text + AnsiColors.RESET
@@ -310,26 +422,94 @@ public object InteractiveTheme {
     public fun diffRemoveInline(text: String): String =
         current.diffRemoveHighlightBg + current.diffRemoveFg + AnsiColors.bold(text) + AnsiColors.RESET
 
-    public fun thinkingBorder(level: ThinkingLevel): (String) -> String = when (level) {
-        ThinkingLevel.OFF -> { s -> current.borderDimFg + s + AnsiColors.RESET }
-        ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> { s -> current.accentFg + s + AnsiColors.RESET }
-        ThinkingLevel.MEDIUM -> { s -> AnsiColors.fg256(75) + s + AnsiColors.RESET }
-        ThinkingLevel.HIGH -> { s -> AnsiColors.fg256(141) + s + AnsiColors.RESET }
-        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> { s -> AnsiColors.fg256(220) + s + AnsiColors.RESET }
+    public fun fillSurface(line: String, width: Int, bgCode: String): String {
+        val fitted = truncateToWidth(line, width, ellipsis = "", pad = true)
+        if (bgCode.isEmpty()) return fitted
+        val preserved = if (AnsiColors.RESET in fitted) {
+            fitted.replace(AnsiColors.RESET, AnsiColors.RESET + bgCode)
+        } else {
+            fitted
+        }
+        return bgCode + preserved + AnsiColors.RESET
     }
 
-    public fun editorTheme(level: ThinkingLevel, isBashMode: Boolean = false): EditorTheme = EditorTheme(
+    public fun applyBg(text: String, bgCode: String): String {
+        if (bgCode.isEmpty()) return text
+        val preserved = if (AnsiColors.RESET in text) {
+            text.replace(AnsiColors.RESET, AnsiColors.RESET + bgCode)
+        } else {
+            text
+        }
+        return bgCode + preserved + AnsiColors.RESET
+    }
+
+    public fun surface1Bg(text: String): String = applyBg(text, current.bgSurface1)
+    public fun surface2Bg(text: String): String = applyBg(text, current.bgSurface2)
+    public fun selectedBg(text: String): String = applyBg(text, current.bgSelected)
+
+    public fun progressBar(pct: Int, barWidth: Int): String {
+        val safeW = barWidth.coerceAtLeast(4)
+        val filled = ((pct.coerceIn(0, 100) / 100.0) * safeW).toInt().coerceIn(0, safeW)
+        val fillFg = when {
+            pct >= 90 -> current.errorFg
+            pct >= 70 -> current.warningFg
+            else -> current.accentFg
+        }
+        return fillFg + "━".repeat(filled) + current.trackMutedFg + "─".repeat(safeW - filled) + "\u001B[39m"
+    }
+
+    public fun thinkingBorder(level: ThinkingLevel): (String) -> String = when (level) {
+        ThinkingLevel.OFF -> { s -> fgWrap(current.borderDimFg, s) }
+        ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> { s -> fgWrap(current.thinkingLowFg, s) }
+        ThinkingLevel.MEDIUM -> { s -> fgWrap(current.thinkingMediumFg, s) }
+        ThinkingLevel.HIGH -> { s -> fgWrap(current.thinkingHighFg, s) }
+        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> { s -> fgWrap(current.thinkingMaxFg, s) }
+    }
+
+    public fun selectListTheme(): SelectListTheme = SelectListTheme(
+        selectedPrefix = { AnsiColors.bold(fgWrap(current.accentFg, it)) },
+        selectedText = { AnsiColors.bold(fgWrap(current.fgPrimary.ifEmpty { current.accentFg }, it)) },
+        selectedBg = { row -> applyBg(row, current.bgSelected) },
+        normalText = { primary(it) },
+        description = { secondary(it) },
+        scrollInfo = { muted(it) },
+        noMatch = { muted(it) },
+    )
+
+    public fun settingsListTheme(): SettingsListTheme = SettingsListTheme(
+        selectedPrefix = { AnsiColors.bold(fgWrap(current.accentFg, it)) },
+        selectedText = { AnsiColors.bold(primary(it)) },
+        selectedBg = { row -> applyBg(row, current.bgSelected) },
+        normalText = { primary(it) },
+        valueSelected = { AnsiColors.bold(fgWrap(current.accentFg, it)) },
+        valueNormal = { secondary(it) },
+        description = { secondary(it) },
+        hint = { muted(it) },
+    )
+
+    public fun editorTheme(
+        level: ThinkingLevel,
+        isBashMode: Boolean = false,
+        autocompleteAbove: Boolean = false,
+    ): EditorTheme = EditorTheme(
         borderColor = if (isBashMode) ::bashBorder else thinkingBorder(level),
-        selectList = SelectListTheme(
-            selectedPrefix = { current.accentFg + it + AnsiColors.RESET },
-            selectedText = { AnsiColors.bold(current.accentFg + it + AnsiColors.RESET) },
-        ),
+        selectList = selectListTheme(),
+        borderStyle = BorderStyle.ROUNDED,
+        surfaceBg = { row -> applyBg(row, current.bgSurface1) },
+        promptPrefix = if (isBashMode) AnsiColors.bold(fgWrap(current.bashBorderFg, "!")) + " " else AnsiColors.bold(fgWrap(current.accentFg, "›")) + " ",
+        placeholderStyle = { muted(it) },
+        autocompleteAbove = autocompleteAbove,
+        autocompleteBg = { row -> applyBg(row, current.bgSurface2) },
     )
 
     public val markdownTheme: MarkdownTheme
         get() = MarkdownTheme(
-            heading = { _, txt -> AnsiColors.bold(current.accentFg + txt + AnsiColors.RESET) },
-            codeBlockBorder = { AnsiColors.dim(it) },
+            heading = { level, txt ->
+                val col = if (level <= 2) current.accentFg else current.userLabelFg
+                AnsiColors.bold(fgWrap(col, txt))
+            },
+            codeInline = { fgWrap(current.codeInlineFg, it) },
+            codeBlock = { fgWrap(current.codeBlockDefaultFg, it) },
             highlightCodeLine = { line, lang ->
                 if (SyntaxHighlight.isSupported(lang)) {
                     SyntaxHighlight.highlightLine(line, lang, current.syntax)
@@ -337,5 +517,30 @@ public object InteractiveTheme {
                     null
                 }
             },
+            codeBlockBorder = { borderSubtle(it) },
+            codeBlockHeader = { lang, innerW ->
+                val boxW = innerW.coerceAtLeast(8)
+                val langTag = if (lang.isNotEmpty()) " ${fgWrap(current.accentFg, lang)} " else ""
+                val dashes = (boxW - 2 - visibleWidth(langTag)).coerceAtLeast(0)
+                borderSubtle("╭─") + langTag + borderSubtle("─".repeat(dashes))
+            },
+            codeBlockFooter = { innerW ->
+                val boxW = innerW.coerceAtLeast(8)
+                borderSubtle("╰" + "─".repeat((boxW - 1).coerceAtLeast(1)))
+            },
+            codeBlockLinePrefix = { borderSubtle("│") },
+            codeBlockLineBg = { styledCode, codeW ->
+                val targetW = (codeW - 2).coerceAtLeast(4)
+                val inner = " " + truncateToWidth(styledCode, targetW, ellipsis = "", pad = true) + " "
+                applyBg(inner, current.bgSurface2)
+            },
+            quote = { AnsiColors.italic(secondary(it)) },
+            quoteBorder = { borderSubtle(it) },
+            listBullet = { fgWrap(current.accentFg, it) },
+            link = { text, url -> AnsiColors.underline(fgWrap(current.accentFg, AnsiColors.hyperlink(text, url))) },
+            hr = { borderSubtle(it) },
+            tableBorder = { borderSubtle(it) },
+            tableHeader = { AnsiColors.bold(primary(it)) },
+            defaultText = { primary(it) },
         )
 }

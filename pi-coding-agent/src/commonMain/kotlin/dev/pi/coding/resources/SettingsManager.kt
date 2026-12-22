@@ -31,6 +31,8 @@ public data class PiSettings(
     val retry: RetrySettings = RetrySettings(),
     val enabledTools: List<String>? = null,
     val theme: String? = null,
+    val tuiMode: String = "fullscreen",
+    val showInspector: Boolean = true,
 )
 
 /**
@@ -53,12 +55,32 @@ public class SettingsManager private constructor(
     public fun getCompactionSettings(): CompactionSettings = settings.compaction
     public fun getRetrySettings(): RetrySettings = settings.retry
     public fun getTheme(): String? = settings.theme
+    public fun getTuiMode(): String = normalizeTuiMode(settings.tuiMode)
+    public fun getShowInspector(): Boolean = settings.showInspector
 
     public fun setTheme(theme: String?) {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
         settings = settings.copy(theme = norm)
         globalSettings = globalSettings.copy(theme = norm)
     }
+
+    public fun setTuiMode(mode: String) {
+        val norm = normalizeTuiMode(mode)
+        settings = settings.copy(tuiMode = norm)
+        globalSettings = globalSettings.copy(tuiMode = norm)
+    }
+
+    public fun setShowInspector(enabled: Boolean) {
+        settings = settings.copy(showInspector = enabled)
+        globalSettings = globalSettings.copy(showInspector = enabled)
+    }
+
+    private fun normalizeTuiMode(raw: String?): String =
+        if (raw.equals("regular", ignoreCase = true) || raw.equals("inline", ignoreCase = true)) {
+            "regular"
+        } else {
+            "fullscreen"
+        }
 
     public fun reload() {
         val gPath = globalPath ?: return

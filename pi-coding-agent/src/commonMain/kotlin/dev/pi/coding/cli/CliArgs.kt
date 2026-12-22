@@ -247,6 +247,18 @@ public fun resolveEffectiveCliMode(
     }
 }
 
+public fun resolveEffectiveTuiModeName(
+    parsed: CliArgs,
+    settingsTuiMode: String = "fullscreen",
+): String {
+    if (parsed.fullscreen) return "fullscreen"
+    return if (settingsTuiMode.equals("regular", ignoreCase = true) || settingsTuiMode.equals("inline", ignoreCase = true)) {
+        "regular"
+    } else {
+        "fullscreen"
+    }
+}
+
 public fun formatCliHelp(): String = """
 pi (KMP $PI_KMP_VERSION) - Coding agent harness
 
@@ -270,7 +282,7 @@ MCP Commands:
 Options:
   -p, --print                     Run in print mode (non-interactive text output)
       --mode <tui|text|json|rpc>  Output/interaction mode (default: tui when interactive, text with prompt)
-      --fullscreen                Use alternate-screen fullscreen viewport in TUI mode
+      --fullscreen                Force alternate-screen fullscreen TUI (default; switch via /settings or Ctrl+K)
       --demo                      Run with offline mock streaming model (no API key required)
       --provider <name>           Provider name or alias (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, anthropic, ...)
   -m, --model <id>                Model ID or provider/modelId

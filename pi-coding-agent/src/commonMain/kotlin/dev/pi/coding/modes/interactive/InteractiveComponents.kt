@@ -4,38 +4,91 @@ import dev.pi.agent.AgentMessage
 import dev.pi.agent.AgentToolResult
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.Model
-import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.coding.cli.PI_KMP_VERSION
 import dev.pi.coding.compaction.estimateContextTokens
+import dev.pi.coding.mcp.McpConnectionStatus
 import dev.pi.coding.platform.ProcessResult
+import dev.pi.coding.platform.userHomeDir
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.SessionStats
+import dev.pi.tui.components.BorderStyle
 import dev.pi.tui.components.Box
 import dev.pi.tui.components.Markdown
 import dev.pi.tui.components.Text
 import dev.pi.tui.core.Component
+import dev.pi.tui.core.SizedComponent
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.padToWidth
+import dev.pi.tui.util.stripAnsi
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
+import dev.pi.tui.util.wrapTextWithAnsi
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlin.concurrent.Volatile
 import kotlin.math.roundToInt
 
+internal fun compactWorkspacePath(cwd: String): String {
+    val normCwd = cwd.replace('\\', '/')
+    val home = runCatching { userHomeDir().replace('\\', '/').trimEnd('/') }.getOrNull().orEmpty()
+    if (home.isNotEmpty() && normCwd.startsWith(home, ignoreCase = true)) {
+        val rest = normCwd.removePrefix(normCwd.substring(0, home.length))
+        if (rest.isEmpty() || rest.startsWith('/')) {
+            return "~$rest"
+        }
+    }
+    return normCwd
+}
+
+internal fun spreadLeftRight(left: String, right: String, width: Int): String {
+    val lw = visibleWidth(left)
+    val rw = visibleWidth(right)
+    return if (lw + rw + 1 <= width) {
+        left + " ".repeat(width - lw - rw) + right
+    } else if (rw > 0 && width >= rw + 6) {
+        val leftBudget = (width - rw - 1).coerceAtLeast(4)
+        padToWidth(truncateToWidth(left, leftBudget), width - rw) + right
+    } else {
+        truncateToWidth(left, width, pad = true)
+    }
+}
+
+internal fun formatTokenCount(n: Long): String = when {
+    n >= 1_000_000L -> "${(n / 100_000L) / 10.0}M"
+    n >= 1_000L -> "${(n / 100L) / 10.0}k"
+    else -> n.toString()
+}
+
+internal fun formatCostUsd(cost: Double): String {
+    val cents = (cost * 10_000.0).roundToInt()
+    val whole = cents / 10_000
+    val frac = (cents % 10_000).toString().padStart(4, '0')
+    return "$$whole.$frac"
+}
+
 /**
- * Top banner showing Pi KMP version, active model, workspace, MCP status, and quick shortcuts.
+ * Slim adaptive top header bar: shows product badge + active model/MCP in single-column mode,
+ * or conversation/scroll status when the wide-screen Inspector panel owns model telemetry.
  */
 public class HeaderComponent(
     private val session: AgentSession,
+    private val isSplitActive: () -> Boolean = { false },
+    private val toolCountProvider: () -> Int = { 0 },
+    private val scrollInfoProvider: () -> Pair<Boolean, Int> = { true to 0 },
 ) : Component {
     private var cachedWidth: Int = -1
     private var cachedModel: Model? = null
+    private var cachedThinking: ThinkingLevel? = null
     private var cachedMcpConnected: Int = -1
     private var cachedMcpTotal: Int = -1
+    private var cachedSplit: Boolean = false
+    private var cachedToolCount: Int = -1
+    private var cachedFollowing: Boolean = true
+    private var cachedLinesBelow: Int = 0
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
@@ -47,33 +100,69 @@ public class HeaderComponent(
     override fun render(width: Int): List<String> {
         val (mcpConnected, mcpTotal) = session.mcpManager?.getStatusCounts() ?: (0 to 0)
         val model = session.model
+        val thinking = session.thinkingLevel
+        val split = isSplitActive()
+        val toolCount = toolCountProvider()
+        val (following, linesBelow) = scrollInfoProvider()
         val themeVer = InteractiveTheme.version
+
         if (
             cachedLines != null &&
             cachedWidth == width &&
             cachedModel == model &&
+            cachedThinking == thinking &&
             cachedMcpConnected == mcpConnected &&
             cachedMcpTotal == mcpTotal &&
+            cachedSplit == split &&
+            cachedToolCount == toolCount &&
+            cachedFollowing == following &&
+            cachedLinesBelow == linesBelow &&
             cachedThemeVersion == themeVer
         ) {
             return cachedLines!!
         }
 
-        val mcpInfo = if (mcpTotal == 0) "" else " • MCP $mcpConnected/$mcpTotal"
-        val title = InteractiveTheme.accentBold("π pi-kmp") + " " + InteractiveTheme.dim("v$PI_KMP_VERSION") +
-            "  " + InteractiveTheme.dim("${model.provider}/${model.id}$mcpInfo")
-        val hints = InteractiveTheme.dim(
-            "/help commands • !cmd bash • Shift+Tab thinking • Ctrl+O tools • Ctrl+T thinking • Ctrl+G editor • Esc abort",
-        )
+        val left = if (split) {
+            " " + InteractiveTheme.accentBold("π pi-kmp") + InteractiveTheme.muted(" · Conversation")
+        } else {
+            " " + InteractiveTheme.accentBold("π pi-kmp") + " " + InteractiveTheme.muted("v$PI_KMP_VERSION")
+        }
+        val right = if (split) {
+            val scrollPart = if (!following && linesBelow > 0) {
+                InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End")
+            } else {
+                InteractiveTheme.muted(if (toolCount > 0) "$toolCount tool(s) · bottom" else "bottom")
+            }
+            "$scrollPart "
+        } else {
+            val mcpPart = if (mcpTotal == 0) {
+                ""
+            } else {
+                val dot = if (mcpConnected > 0) InteractiveTheme.success("●") else InteractiveTheme.warning("○")
+                InteractiveTheme.muted(" · ") + "$dot " + InteractiveTheme.secondary("MCP $mcpConnected/$mcpTotal")
+            }
+            val scrollPart = if (!following && linesBelow > 0) {
+                InteractiveTheme.warning("↓ $linesBelow new") + InteractiveTheme.muted(" · ")
+            } else {
+                ""
+            }
+            scrollPart + InteractiveTheme.secondary("${model.provider}/${model.id}") +
+                InteractiveTheme.muted(" · ${thinking.name.lowercase()}") + mcpPart + " "
+        }
+
         val lines = listOf(
-            truncateToWidth(title, width),
-            truncateToWidth(hints, width),
-            InteractiveTheme.dim("─".repeat(width.coerceAtLeast(10))),
+            truncateToWidth(spreadLeftRight(left, right, width), width),
+            InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(10))),
         )
         cachedWidth = width
         cachedModel = model
+        cachedThinking = thinking
         cachedMcpConnected = mcpConnected
         cachedMcpTotal = mcpTotal
+        cachedSplit = split
+        cachedToolCount = toolCount
+        cachedFollowing = following
+        cachedLinesBelow = linesBelow
         cachedThemeVersion = themeVer
         cachedLines = lines
         return lines
@@ -81,44 +170,225 @@ public class HeaderComponent(
 }
 
 /**
- * Styled user message block in the chat transcript.
+ * Calm empty-state onboarding block shown until the first turn or notice enters the transcript.
+ */
+public class WelcomeBannerComponent(
+    private val session: AgentSession,
+    private val isSplitActive: () -> Boolean = { false },
+) : Component {
+    private var visible: Boolean = true
+    private var cachedWidth: Int = -1
+    private var cachedModel: Model? = null
+    private var cachedThinking: ThinkingLevel? = null
+    private var cachedSplit: Boolean = false
+    private var cachedThemeVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    public fun setVisible(show: Boolean) {
+        if (visible != show) {
+            visible = show
+            cachedLines = null
+        }
+    }
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
+    }
+
+    override fun render(width: Int): List<String> {
+        if (!visible) return emptyList()
+        val model = session.model
+        val thinking = session.thinkingLevel
+        val split = isSplitActive()
+        val themeVer = InteractiveTheme.version
+        if (
+            cachedLines != null &&
+            cachedWidth == width &&
+            cachedModel == model &&
+            cachedThinking == thinking &&
+            cachedSplit == split &&
+            cachedThemeVersion == themeVer
+        ) {
+            return cachedLines!!
+        }
+
+        val shortCwd = compactWorkspacePath(session.cwd)
+        val rendered = if (split || width < 52) {
+            listOf(
+                "",
+                "  " + InteractiveTheme.accentBold("Ready to work in $shortCwd"),
+                "  " + InteractiveTheme.secondary(
+                    truncateToWidth(
+                        "Press Ctrl+K for command palette, or type a prompt below.",
+                        (width - 4).coerceAtLeast(12),
+                    ),
+                ),
+                "",
+                "  " + truncateToWidth(
+                    InteractiveTheme.accent("/model") + InteractiveTheme.muted(" model  ") +
+                        InteractiveTheme.accent("/tree") + InteractiveTheme.muted(" branches  ") +
+                        InteractiveTheme.accent("!cmd") + InteractiveTheme.muted(" shell  ") +
+                        InteractiveTheme.accent("Ctrl+B") + InteractiveTheme.muted(" inspector"),
+                    (width - 4).coerceAtLeast(12),
+                ),
+            )
+        } else {
+            val cardW = minOf(width - 4, 68).coerceAtLeast(44)
+            val card = Box(
+                paddingX = 1,
+                paddingY = 0,
+                bordered = true,
+                borderStyle = BorderStyle.ROUNDED,
+                borderColorFn = InteractiveTheme::borderSubtle,
+                bgFn = InteractiveTheme::surface2Bg,
+                title = InteractiveTheme.accentBold("π Ready"),
+                titleRight = InteractiveTheme.muted(shortCwd),
+            ).apply {
+                addChild(
+                    Text(
+                        InteractiveTheme.primary("Start coding with ") +
+                            InteractiveTheme.accentBold("${model.provider}/${model.id}") +
+                            InteractiveTheme.muted(" (${thinking.name.lowercase()})"),
+                    ),
+                )
+                addChild(Text(" "))
+                addChild(
+                    Text(
+                        InteractiveTheme.accent("Ctrl+K  ") + InteractiveTheme.secondary("Command palette       ") +
+                            InteractiveTheme.accent("!cmd   ") + InteractiveTheme.secondary("Run local shell"),
+                    ),
+                )
+                addChild(
+                    Text(
+                        InteractiveTheme.accent("/model  ") + InteractiveTheme.secondary("Switch model (fuzzy)  ") +
+                            InteractiveTheme.accent("@file  ") + InteractiveTheme.secondary("Attach workspace file"),
+                    ),
+                )
+                addChild(
+                    Text(
+                        InteractiveTheme.accent("Ctrl+O  ") + InteractiveTheme.secondary("Expand tool outputs   ") +
+                            InteractiveTheme.accent("Ctrl+T ") + InteractiveTheme.secondary("Fold thinking"),
+                    ),
+                )
+            }
+            val leftPad = " ".repeat(((width - cardW) / 2).coerceAtLeast(0))
+            buildList {
+                add("")
+                for (ln in card.render(cardW)) add(leftPad + ln)
+            }
+        }
+
+        cachedWidth = width
+        cachedModel = model
+        cachedThinking = thinking
+        cachedSplit = split
+        cachedThemeVersion = themeVer
+        cachedLines = rendered
+        return rendered
+    }
+}
+
+/**
+ * Styled Editorial Rail user message block in the chat transcript with live theme-version invalidation.
  */
 public class UserMessageComponent(
     private val text: String,
     private val imageCount: Int = 0,
 ) : Component {
-    private val md = Markdown(text = text, paddingX = 2, theme = InteractiveTheme.markdownTheme)
+    private val trimmedText: String = text.trim()
+    private val useMarkdown: Boolean = trimmedText.isNotEmpty() && mayContainMarkdown(trimmedText)
+    private val isSimpleAscii: Boolean = !useMarkdown && trimmedText.all { it.code in 0x20..0x7E }
+    private var md: Markdown? = null
     private var cachedWidth: Int = -1
+    private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
-        md.invalidate()
+        md?.invalidate()
     }
 
     override fun render(width: Int): List<String> {
-        if (cachedWidth == width && cachedLines != null) {
+        val themeVer = InteractiveTheme.version
+        if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
-        val mdLines = if (text.isBlank()) emptyList() else md.render(width)
-        val out = ArrayList<String>(mdLines.size + 2)
-        out += ""
-        val attachmentBadge = when {
-            imageCount == 1 -> " " + InteractiveTheme.dim("[+1 image]")
-            imageCount > 1 -> " " + InteractiveTheme.dim("[+$imageCount images]")
-            else -> ""
+        val innerW = (width - 3).coerceAtLeast(8)
+        val bodyLines: List<String> = when {
+            trimmedText.isEmpty() -> emptyList()
+            useMarkdown -> {
+                val m = md ?: Markdown(text = text, paddingX = 0, theme = InteractiveTheme.markdownTheme).also { md = it }
+                if (cachedThemeVersion != themeVer) m.invalidate()
+                m.render(innerW)
+            }
+            isSimpleAscii && trimmedText.length <= innerW -> listOf(InteractiveTheme.primary(trimmedText))
+            else -> wrapTextWithAnsi(InteractiveTheme.primary(trimmedText), innerW)
         }
-        out += InteractiveTheme.userLabel("▸ You") + attachmentBadge
-        out.addAll(mdLines)
+
+        val out = ArrayList<String>(bodyLines.size + 2)
+        out += ""
+        val rail = InteractiveTheme.accent("▎")
+        val surfaceBg = InteractiveTheme.current.bgSurface1
+        if (imageCount == 0) {
+            val cached = sharedYouHeader
+            val headerRow = if (cached != null && cached.width == width && cached.themeVer == themeVer) {
+                cached.line
+            } else {
+                InteractiveTheme.fillSurface("$rail ${InteractiveTheme.userLabel("You")}", width, surfaceBg).also {
+                    sharedYouHeader = CachedHeader(width, themeVer, it)
+                }
+            }
+            out += headerRow
+        } else {
+            val attachmentBadge = if (imageCount == 1) {
+                " " + InteractiveTheme.muted("[+1 image]")
+            } else {
+                " " + InteractiveTheme.muted("[+$imageCount images]")
+            }
+            out += InteractiveTheme.fillSurface("$rail ${InteractiveTheme.userLabel("You")}$attachmentBadge", width, surfaceBg)
+        }
+
+        if (isSimpleAscii && surfaceBg.isNotEmpty() && bodyLines.size == 1 && trimmedText.length <= innerW) {
+            val padCount = (width - 2 - trimmedText.length).coerceAtLeast(0)
+            val sb = StringBuilder(surfaceBg.length * 2 + rail.length + 1 + bodyLines[0].length + padCount + AnsiColors.RESET.length)
+            sb.append(surfaceBg).append(rail).append(surfaceBg).append(' ').append(bodyLines[0])
+            repeat(padCount) { sb.append(' ') }
+            sb.append(AnsiColors.RESET)
+            out += sb.toString()
+        } else {
+            for (line in bodyLines) {
+                out += InteractiveTheme.fillSurface("$rail $line", width, surfaceBg)
+            }
+        }
         cachedWidth = width
+        cachedThemeVersion = themeVer
         cachedLines = out
         return out
+    }
+
+    private class CachedHeader(val width: Int, val themeVer: Long, val line: String)
+
+    private companion object {
+        @Volatile
+        var sharedYouHeader: CachedHeader? = null
+
+        fun mayContainMarkdown(s: String): Boolean {
+            for (i in s.indices) {
+                when (s[i]) {
+                    '\n', '\r', '`', '*', '_', '[', ']', '#', '>', '~', '|', '\\', '<' -> return true
+                    '-', '+', '.' -> if (i <= 4) return true
+                }
+            }
+            return false
+        }
     }
 }
 
 /**
  * Live streaming assistant turn rendering Markdown text + collapsible Thinking blocks + stop reason notices.
+ * Re-invalidates its internal [Markdown] cache automatically whenever [InteractiveTheme.version] changes.
  */
 public class AssistantMessageComponent(
     private var message: AssistantMessage,
@@ -141,6 +411,7 @@ public class AssistantMessageComponent(
     private val markdown = Markdown(text = extractedText, paddingX = 2, theme = InteractiveTheme.markdownTheme)
     private var cachedWidth: Int = -1
     private var cachedThemeVersion: Long = -1L
+    private var cachedMarkdownThemeVersion: Long = InteractiveTheme.version
     private var cachedLines: List<String>? = null
     private var cachedHeaderLine: String? = null
     private var cachedHeaderModel: String? = null
@@ -339,10 +610,14 @@ public class AssistantMessageComponent(
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
+        if (cachedMarkdownThemeVersion != themeVer) {
+            markdown.invalidate()
+            cachedMarkdownThemeVersion = themeVer
+        }
         val headerLine = if (cachedHeaderLine != null && cachedHeaderModel == message.model && cachedHeaderThemeVersion == themeVer) {
             cachedHeaderLine!!
         } else {
-            (InteractiveTheme.accentBold("◆ Assistant") + " " + InteractiveTheme.dim("(${message.model})")).also {
+            (" " + InteractiveTheme.accentBold("◆ Assistant") + " " + InteractiveTheme.muted("· ${message.model}")).also {
                 cachedHeaderLine = it
                 cachedHeaderModel = message.model
                 cachedHeaderThemeVersion = themeVer
@@ -360,16 +635,18 @@ public class AssistantMessageComponent(
             } else {
                 val built = ArrayList<String>(if (showThinking) thinkingPreviewLines.size + 1 else 1)
                 if (showThinking) {
-                    val innerW = (width - 4).coerceAtLeast(8)
+                    val innerW = (width - 6).coerceAtLeast(8)
+                    val rail = "   " + InteractiveTheme.borderSubtle("┆ ")
                     for (i in thinkingPreviewLines.indices) {
                         val line = thinkingPreviewLines[i].toString()
-                        built += "  " + InteractiveTheme.thinking("│ " + truncateToWidth(line, innerW))
+                        built += rail + InteractiveTheme.thinking(truncateToWidth(line, innerW))
                     }
                     if (thinkingExtraLines > 0) {
-                        built += "  " + InteractiveTheme.dim("│ … ($thinkingExtraLines more thinking lines; Ctrl+T to fold)")
+                        built += rail + InteractiveTheme.muted("… ($thinkingExtraLines more thinking lines; Ctrl+T to fold)")
                     }
                 } else {
-                    built += "  " + InteractiveTheme.dim("▸ Thinking… ($thinkingCharCount chars; press Ctrl+T to expand)")
+                    built += "   " + InteractiveTheme.borderSubtle("┆ ") +
+                        InteractiveTheme.muted("Thinking… ($thinkingCharCount chars; press Ctrl+T to expand)")
                 }
                 cachedThinkingLines = built
                 cachedThinkingWidth = width
@@ -473,7 +750,8 @@ public enum class ToolBoxState {
 }
 
 /**
- * Tool execution status box showing tool name, compact args, live partial output, and expand/collapse preview.
+ * Editorial Rail tool execution row: compact left-accent timeline with live spinner/elapsed status,
+ * inline word-diffs for edits, live tails for shell commands, and Ctrl+O full expansion.
  */
 public class ToolExecutionComponent(
     public val toolCallId: String,
@@ -481,11 +759,17 @@ public class ToolExecutionComponent(
     private val args: JsonObject,
     private var expanded: Boolean = false,
 ) : Component {
-    private var state: ToolBoxState = ToolBoxState.PENDING
+    public var state: ToolBoxState = ToolBoxState.PENDING
+        private set
+    public val targetSummary: String = ToolRenderers.compactTarget(toolName, args)
     private var outputText: String = ""
     private var details: JsonElement? = null
+    private var spinnerGlyph: String = "⠹"
+    private var elapsedLabel: String? = null
+
     private var cachedContentThemeVersion: Long = -1L
     private var cachedHeader: String? = null
+    private var cachedMeta: String? = null
     private var cachedBody: String? = null
     private var cachedBodyComputed: Boolean = false
     private var cachedWidth: Int = -1
@@ -494,6 +778,7 @@ public class ToolExecutionComponent(
 
     private fun invalidateContent() {
         cachedHeader = null
+        cachedMeta = null
         cachedBody = null
         cachedBodyComputed = false
         cachedLines = null
@@ -508,6 +793,17 @@ public class ToolExecutionComponent(
         }
     }
 
+    public fun setSpinner(glyph: String, elapsedText: String?) {
+        if (state != ToolBoxState.PENDING) return
+        if (spinnerGlyph != glyph || elapsedLabel != elapsedText) {
+            spinnerGlyph = glyph
+            elapsedLabel = elapsedText
+            cachedHeader = null
+            cachedMeta = null
+            cachedLines = null
+        }
+    }
+
     public fun updatePartial(result: AgentToolResult) {
         val next = extractToolOutputText(result)
         if (outputText != next || details != result.details) {
@@ -517,13 +813,14 @@ public class ToolExecutionComponent(
         }
     }
 
-    public fun complete(result: AgentToolResult, isError: Boolean) {
+    public fun complete(result: AgentToolResult, isError: Boolean, elapsedText: String? = null) {
         val nextState = if (isError || result.isError) ToolBoxState.ERROR else ToolBoxState.SUCCESS
         val nextOutput = extractToolOutputText(result)
-        if (state != nextState || outputText != nextOutput || details != result.details) {
+        if (state != nextState || outputText != nextOutput || details != result.details || elapsedLabel != elapsedText) {
             state = nextState
             outputText = nextOutput
             details = result.details
+            elapsedLabel = elapsedText
             invalidateContent()
         }
     }
@@ -538,29 +835,58 @@ public class ToolExecutionComponent(
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
+        val showBody = expanded || ToolRenderers.shouldShowBodyWhenCollapsed(toolName, state)
         if (cachedContentThemeVersion != themeVer || cachedHeader == null || !cachedBodyComputed) {
-            cachedHeader = ToolRenderers.renderHeader(toolName, args, state, details)
-            cachedBody = ToolRenderers.renderBody(toolName, args, outputText, details, expanded)
+            cachedHeader = ToolRenderers.renderHeader(toolName, args, state, details, spinnerGlyph = spinnerGlyph)
+            cachedMeta = ToolRenderers.renderTimelineMeta(toolName, args, outputText, state, details, elapsedLabel)
+            cachedBody = if (showBody) ToolRenderers.renderBody(toolName, args, outputText, details, expanded) else null
             cachedBodyComputed = true
             cachedContentThemeVersion = themeVer
         }
-        val borderColor = when (state) {
-            ToolBoxState.PENDING -> InteractiveTheme::warning
-            ToolBoxState.SUCCESS -> InteractiveTheme::success
-            ToolBoxState.ERROR -> InteractiveTheme::error
+
+        val railChar = when (state) {
+            ToolBoxState.PENDING -> InteractiveTheme.warning("│")
+            ToolBoxState.SUCCESS -> InteractiveTheme.borderSubtle("│")
+            ToolBoxState.ERROR -> InteractiveTheme.error("│")
         }
-        val box = Box(paddingX = 1, paddingY = 0, bordered = true, borderColorFn = borderColor)
-        box.addChild(Text(cachedHeader!!))
+        val headPrefix = "   $railChar "
+        val bodyPrefix = "   $railChar   "
+        val bodyW = (width - 7).coerceAtLeast(10)
+
+        val out = ArrayList<String>(16)
+        val rightMeta = cachedMeta?.takeIf { it.isNotBlank() }?.let { "$it " }.orEmpty()
+        out += truncateToWidth(spreadLeftRight(headPrefix + cachedHeader!!, rightMeta, width), width)
 
         val body = cachedBody
         if (!body.isNullOrBlank()) {
-            box.addChild(Text(body))
+            val isDiff = toolName == "edit"
+            val addBg = InteractiveTheme.current.diffAddBg
+            val remBg = InteractiveTheme.current.diffRemoveBg
+            for (rawLine in body.lineSequence()) {
+                val plain = stripAnsi(rawLine)
+                val rowBg = when {
+                    !isDiff -> ""
+                    plain.startsWith("+") && !plain.startsWith("+++") -> addBg
+                    plain.startsWith("-") && !plain.startsWith("---") -> remBg
+                    else -> ""
+                }
+                if (rowBg.isNotEmpty()) {
+                    val wrapped = wrapTextWithAnsi(rawLine, bodyW)
+                    for (wl in wrapped) {
+                        out += bodyPrefix + InteractiveTheme.fillSurface(wl, bodyW, rowBg)
+                    }
+                } else {
+                    val wrapped = wrapTextWithAnsi(rawLine, bodyW)
+                    for (wl in wrapped) {
+                        out += truncateToWidth(bodyPrefix + wl, width)
+                    }
+                }
+            }
         }
-        val rendered = box.render(width)
         cachedWidth = width
         cachedThemeVersion = themeVer
-        cachedLines = rendered
-        return rendered
+        cachedLines = out
+        return out
     }
 
     private fun extractToolOutputText(result: AgentToolResult): String {
@@ -583,7 +909,7 @@ public class ToolExecutionComponent(
 }
 
 /**
- * Renders direct `!bash` / `!!bash` command output in the transcript with live streaming chunks.
+ * Renders direct `!bash` / `!!bash` command output in the Editorial Rail timeline with live streaming chunks.
  */
 public class BashExecutionComponent(
     private val command: String,
@@ -591,9 +917,20 @@ public class BashExecutionComponent(
     private var result: ProcessResult? = null,
 ) : Component {
     private val liveOutput = StringBuilder()
+    private var spinnerGlyph: String = "⠹"
+    private var elapsedLabel: String? = null
     private var cachedWidth: Int = -1
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
+
+    public fun setSpinner(glyph: String, elapsedText: String?) {
+        if (result != null) return
+        if (spinnerGlyph != glyph || elapsedLabel != elapsedText) {
+            spinnerGlyph = glyph
+            elapsedLabel = elapsedText
+            cachedLines = null
+        }
+    }
 
     public fun appendLiveChunk(chunk: String) {
         if (chunk.isEmpty()) return
@@ -620,57 +957,319 @@ public class BashExecutionComponent(
             return cachedLines!!
         }
         val res = result
-        val borderFn: (String) -> String = when {
-            excludedFromContext -> InteractiveTheme::dim
-            res == null -> InteractiveTheme::bashBorder
-            res.cancelled -> InteractiveTheme::warning
-            res.exitCode == 0 && !res.timedOut -> InteractiveTheme::success
-            else -> InteractiveTheme::error
+        val rail = when {
+            excludedFromContext -> InteractiveTheme.muted("│")
+            res == null -> InteractiveTheme.bashBorder("│")
+            res.cancelled -> InteractiveTheme.warning("│")
+            res.exitCode == 0 && !res.timedOut -> InteractiveTheme.success("│")
+            else -> InteractiveTheme.error("│")
         }
-        val box = Box(paddingX = 1, bordered = true, borderColorFn = borderFn)
+        val icon = when {
+            res == null -> InteractiveTheme.warning(spinnerGlyph)
+            res.cancelled -> InteractiveTheme.warning("◼")
+            res.timedOut -> InteractiveTheme.error("✗")
+            res.exitCode == 0 -> InteractiveTheme.success("✓")
+            else -> InteractiveTheme.error("✗")
+        }
         val prefix = if (excludedFromContext) "!! " else "! "
         val status = when {
-            res == null -> InteractiveTheme.warning("(running… Esc to cancel)")
+            res == null -> {
+                val timePart = elapsedLabel?.let { " $it" }.orEmpty()
+                InteractiveTheme.warning("(running…$timePart Esc to cancel)")
+            }
             res.cancelled -> InteractiveTheme.warning("(cancelled)")
             res.timedOut -> InteractiveTheme.error("(timed out)")
-            else -> InteractiveTheme.dim("(exit ${res.exitCode ?: "?"})")
+            else -> InteractiveTheme.muted("(exit ${res.exitCode ?: "?"})")
         }
-        box.addChild(Text("${AnsiColors.bold(prefix + command)} $status"))
+        val out = ArrayList<String>(20)
+        out += ""
+        val headLeft = "   $rail $icon ${AnsiColors.bold(InteractiveTheme.primary(prefix + command))}"
+        out += truncateToWidth(spreadLeftRight(headLeft, "$status ", width), width)
+
         val outputToShow = res?.output?.takeIf { it.isNotBlank() } ?: liveOutput.toString()
         if (outputToShow.isNotBlank()) {
-            val shown = formatCollapsedTailPreview(outputToShow, maxTailLines = 16)
-            box.addChild(Text(shown))
+            val bodyPrefix = "   $rail   "
+            val bodyW = (width - 7).coerceAtLeast(10)
+            val shown = formatCollapsedTailPreview(outputToShow, maxTailLines = 14)
+            for (line in shown.lineSequence()) {
+                for (wl in wrapTextWithAnsi(InteractiveTheme.secondary(line), bodyW)) {
+                    out += truncateToWidth(bodyPrefix + wl, width)
+                }
+            }
         }
-        val rendered = box.render(width)
         cachedWidth = width
         cachedThemeVersion = themeVer
-        cachedLines = rendered
-        return rendered
+        cachedLines = out
+        return out
     }
 }
 
 /**
- * Simple informational / notice line inside the transcript.
+ * Informational / notice line inside the transcript, dynamically re-styled on live theme switches.
  */
 public class SystemNoticeComponent(
     private val text: String,
     private val style: (String) -> String = InteractiveTheme::dim,
 ) : Component {
-    private val textComponent = Text(style(text), paddingX = 1)
+    private var cachedWidth: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedLines: List<String>? = null
 
     override fun invalidate() {
-        textComponent.invalidate()
+        cachedWidth = -1
+        cachedLines = null
     }
 
-    override fun render(width: Int): List<String> = textComponent.render(width)
+    override fun render(width: Int): List<String> {
+        val themeVer = InteractiveTheme.version
+        if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
+            return cachedLines!!
+        }
+        val innerW = (width - 4).coerceAtLeast(8)
+        val styled = style(text)
+        val wrapped = wrapTextWithAnsi(styled, innerW)
+        val out = ArrayList<String>(wrapped.size)
+        val lead = "  " + InteractiveTheme.borderSubtle("· ")
+        for (idx in wrapped.indices) {
+            val prefix = if (idx == 0) lead else "    "
+            out += truncateToWidth(prefix + wrapped[idx], width)
+        }
+        cachedWidth = width
+        cachedThemeVersion = themeVer
+        cachedLines = out
+        return out
+    }
 }
 
 /**
- * Two-line bottom status bar displaying workspace, session name, cumulative tokens/cost,
- * context window usage percentage, active model, thinking level, and connected MCP servers.
+ * Snapshot of a tool execution shown in the Direction C right-hand Inspector panel.
+ */
+public data class InspectorToolEntry(
+    val toolName: String,
+    val target: String,
+    val state: ToolBoxState,
+    val spinnerGlyph: String = "⠹",
+    val elapsedText: String? = null,
+)
+
+/**
+ * Collapsible wide-screen Inspector side rail (Direction C) displaying live session metadata,
+ * active model & toggles, context usage meter, recent tool checklist, MCP status, and quick keys.
+ */
+public class InspectorPanelComponent(
+    private val session: AgentSession,
+    private val showThinkingProvider: () -> Boolean,
+    private val expandToolsProvider: () -> Boolean,
+    private val recentToolsProvider: () -> List<InspectorToolEntry>,
+) : SizedComponent {
+    private var cachedMessagesRef: List<AgentMessage>? = null
+    private var cachedStats: SessionStats? = null
+    private var cachedEstTokens: Long = 0L
+
+    private var cachedWidth: Int = -1
+    private var cachedHeight: Int = -1
+    private var cachedModel: Model? = null
+    private var cachedThinking: ThinkingLevel? = null
+    private var cachedSessionName: String? = null
+    private var cachedShowThinking: Boolean = true
+    private var cachedExpandTools: Boolean = false
+    private var cachedTools: List<InspectorToolEntry> = emptyList()
+    private var cachedMcpKey: String = ""
+    private var cachedThemeVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedHeight = -1
+        cachedLines = null
+    }
+
+    override fun render(width: Int): List<String> = render(width, 26)
+
+    override fun render(width: Int, height: Int): List<String> {
+        val msgs = session.messages
+        val messagesChanged = msgs !== cachedMessagesRef
+        val stats: SessionStats
+        val estTokens: Long
+        if (messagesChanged || cachedStats == null) {
+            stats = session.getSessionStats()
+            estTokens = estimateContextTokens(msgs)
+            cachedMessagesRef = msgs
+            cachedStats = stats
+            cachedEstTokens = estTokens
+        } else {
+            stats = cachedStats!!
+            estTokens = cachedEstTokens
+        }
+
+        val model = session.model
+        val thinking = session.thinkingLevel
+        val sessionName = session.sessionName
+        val showThinking = showThinkingProvider()
+        val expandTools = expandToolsProvider()
+        val tools = recentToolsProvider()
+        val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
+        val mcpKey = mcpSnaps.joinToString("|") { "${it.name}:${it.status}:${it.tools.size}" }
+        val themeVer = InteractiveTheme.version
+
+        if (
+            !messagesChanged &&
+            cachedLines != null &&
+            cachedWidth == width &&
+            cachedHeight == height &&
+            cachedModel == model &&
+            cachedThinking == thinking &&
+            cachedSessionName == sessionName &&
+            cachedShowThinking == showThinking &&
+            cachedExpandTools == expandTools &&
+            cachedTools == tools &&
+            cachedMcpKey == mcpKey &&
+            cachedThemeVersion == themeVer
+        ) {
+            return cachedLines!!
+        }
+
+        val panelW = (width - 1).coerceAtLeast(10)
+        val innerW = (panelW - 2).coerceAtLeast(8)
+        val compact = height <= 22
+        val rows = ArrayList<String>(height)
+
+        fun section(title: String) {
+            if (rows.isNotEmpty() && !compact) rows += ""
+            rows += InteractiveTheme.muted(AnsiColors.bold(title))
+        }
+
+        // SESSION
+        section("SESSION")
+        val shortCwd = compactWorkspacePath(session.cwd)
+        val sessLine = if (!sessionName.isNullOrBlank()) {
+            InteractiveTheme.primary(sessionName) + InteractiveTheme.muted(" · $shortCwd")
+        } else {
+            InteractiveTheme.secondary(shortCwd)
+        }
+        rows += truncateToWidth(sessLine, innerW)
+
+        // MODEL
+        section("MODEL")
+        rows += truncateToWidth(InteractiveTheme.accentBold("${model.provider}/${model.id}"), innerW)
+        val toggleSummary = "T:${if (showThinking) "on" else "off"} O:${if (expandTools) "full" else "brief"}"
+        rows += truncateToWidth(
+            InteractiveTheme.secondary("thinking: ") + InteractiveTheme.accent(thinking.name.lowercase()) +
+                InteractiveTheme.muted(" · $toggleSummary"),
+            innerW,
+        )
+
+        // CONTEXT
+        section("CONTEXT")
+        val ctxWindow = model.contextWindow.coerceAtLeast(1)
+        val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
+        val barW = (innerW - 6).coerceIn(6, 18)
+        val pctStyled = when {
+            pct >= 90 -> InteractiveTheme.error("$pct%")
+            pct >= 70 -> InteractiveTheme.warning("$pct%")
+            else -> InteractiveTheme.secondary("$pct%")
+        }
+        rows += InteractiveTheme.progressBar(pct, barW) + " " + pctStyled
+        rows += truncateToWidth(
+            InteractiveTheme.muted("${formatTokenCount(estTokens)} / ${ctxWindow / 1000}k · ${formatCostUsd(stats.cost)}"),
+            innerW,
+        )
+        if (!compact && (stats.tokens.input > 0 || stats.tokens.output > 0)) {
+            rows += truncateToWidth(
+                InteractiveTheme.muted("↑${formatTokenCount(stats.tokens.input)} ↓${formatTokenCount(stats.tokens.output)}"),
+                innerW,
+            )
+        }
+
+        // TOOLS
+        section(if (tools.isEmpty()) "TOOLS" else "TOOLS (${tools.size})")
+        if (tools.isEmpty()) {
+            rows += InteractiveTheme.muted("No tools run yet")
+        } else {
+            val maxTools = if (compact) 3 else 5
+            for (t in tools.takeLast(maxTools)) {
+                val icon = when (t.state) {
+                    ToolBoxState.PENDING -> InteractiveTheme.warning(t.spinnerGlyph)
+                    ToolBoxState.SUCCESS -> InteractiveTheme.success("✓")
+                    ToolBoxState.ERROR -> InteractiveTheme.error("✗")
+                }
+                val suffix = if (t.state == ToolBoxState.PENDING && !t.elapsedText.isNullOrBlank()) {
+                    " " + InteractiveTheme.warning(t.elapsedText)
+                } else {
+                    " " + InteractiveTheme.muted(t.target)
+                }
+                rows += truncateToWidth("$icon ${InteractiveTheme.primary(t.toolName)}$suffix", innerW)
+            }
+        }
+
+        // MCP
+        section("MCP")
+        if (mcpSnaps.isEmpty()) {
+            rows += InteractiveTheme.muted("none configured")
+        } else {
+            for (snap in mcpSnaps.take(if (compact) 2 else 4)) {
+                val dot = when (snap.status) {
+                    McpConnectionStatus.CONNECTED -> InteractiveTheme.success("●")
+                    McpConnectionStatus.CONNECTING -> InteractiveTheme.warning("◌")
+                    else -> InteractiveTheme.error("○")
+                }
+                rows += truncateToWidth(
+                    "$dot ${InteractiveTheme.primary(snap.name)} " + InteractiveTheme.muted("(${snap.tools.size} tools)"),
+                    innerW,
+                )
+            }
+        }
+
+        // QUICK KEYS (shown when vertical space allows)
+        if (!compact && rows.size + 6 < height - 2) {
+            section("QUICK KEYS")
+            rows += InteractiveTheme.accent("Ctrl+K ") + InteractiveTheme.muted("Command palette")
+            rows += InteractiveTheme.accent("Ctrl+B ") + InteractiveTheme.muted("Toggle inspector")
+            rows += InteractiveTheme.accent("Ctrl+O ") + InteractiveTheme.muted("Expand tools")
+            rows += InteractiveTheme.accent("Ctrl+T ") + InteractiveTheme.muted("Fold thinking")
+        }
+
+        val bg1 = InteractiveTheme.current.bgSurface1
+        val bg2 = InteractiveTheme.current.bgSurface2
+        val vBar = InteractiveTheme.borderSubtle("│")
+        val titleRow = spreadLeftRight(" " + InteractiveTheme.accentBold("Inspector"), InteractiveTheme.muted("Ctrl+B "), panelW)
+
+        val out = ArrayList<String>(height.coerceAtLeast(2))
+        out += vBar + InteractiveTheme.fillSurface(titleRow, panelW, bg1)
+        if (height >= 2) {
+            out += InteractiveTheme.borderSubtle("┼" + "─".repeat(panelW))
+        }
+        val bodyRows = (height - 2).coerceAtLeast(0)
+        for (r in 0 until bodyRows) {
+            val content = if (r < rows.size) " " + truncateToWidth(rows[r], innerW) else ""
+            out += vBar + InteractiveTheme.fillSurface(content, panelW, bg2)
+        }
+
+        cachedWidth = width
+        cachedHeight = height
+        cachedModel = model
+        cachedThinking = thinking
+        cachedSessionName = sessionName
+        cachedShowThinking = showThinking
+        cachedExpandTools = expandTools
+        cachedTools = tools
+        cachedMcpKey = mcpKey
+        cachedThemeVersion = themeVer
+        cachedLines = out
+        return out
+    }
+}
+
+/**
+ * Compact single-line adaptive status bar displaying workspace/session, visual context meter,
+ * active model & thinking level, toggle states, transient toast alerts, and scroll-detached indicator.
  */
 public class FooterComponent(
     private val session: AgentSession,
+    private val showThinkingProvider: () -> Boolean = { true },
+    private val expandToolsProvider: () -> Boolean = { false },
+    private val toastProvider: () -> String? = { null },
+    private val scrollInfoProvider: () -> Pair<Boolean, Int> = { true to 0 },
 ) : Component {
     private var cachedMessagesRef: List<AgentMessage>? = null
     private var cachedStats: SessionStats? = null
@@ -682,6 +1281,11 @@ public class FooterComponent(
     private var cachedSessionName: String? = null
     private var cachedMcpConnected: Int = -1
     private var cachedMcpTotal: Int = -1
+    private var cachedShowThinking: Boolean = true
+    private var cachedExpandTools: Boolean = false
+    private var cachedToast: String? = null
+    private var cachedFollowing: Boolean = true
+    private var cachedLinesBelow: Int = 0
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
@@ -710,6 +1314,10 @@ public class FooterComponent(
         val thinking = session.thinkingLevel
         val sessionName = session.sessionName
         val (mcpConnected, mcpTotal) = session.mcpManager?.getStatusCounts() ?: (0 to 0)
+        val showThinking = showThinkingProvider()
+        val expandTools = expandToolsProvider()
+        val toast = toastProvider()
+        val (following, linesBelow) = scrollInfoProvider()
         val themeVer = InteractiveTheme.version
 
         if (
@@ -721,6 +1329,11 @@ public class FooterComponent(
             cachedSessionName == sessionName &&
             cachedMcpConnected == mcpConnected &&
             cachedMcpTotal == mcpTotal &&
+            cachedShowThinking == showThinking &&
+            cachedExpandTools == expandTools &&
+            cachedToast == toast &&
+            cachedFollowing == following &&
+            cachedLinesBelow == linesBelow &&
             cachedThemeVersion == themeVer
         ) {
             return cachedLines!!
@@ -732,83 +1345,60 @@ public class FooterComponent(
         val pctStyled = when {
             pct >= 90 -> InteractiveTheme.error(pctLabel)
             pct >= 70 -> InteractiveTheme.warning(pctLabel)
-            else -> InteractiveTheme.dim(pctLabel)
+            else -> InteractiveTheme.secondary(pctLabel)
         }
+        val shortCwd = compactWorkspacePath(session.cwd)
 
-        val sessionTag = sessionName?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
-        val line1 = InteractiveTheme.dim(truncateToWidth("${session.cwd}$sessionTag", width))
-
-        val costStr = formatUsd(stats.cost)
-        val left = InteractiveTheme.dim(
-            "↑${formatCount(stats.tokens.input)} ↓${formatCount(stats.tokens.output)} $costStr ",
-        ) + pctStyled
-
-        val mcpBadge = if (mcpTotal == 0) "" else " • mcp:$mcpConnected/$mcpTotal"
-        val right = InteractiveTheme.dim(
-            "(${model.provider}) ${model.id} • ${thinking.name.lowercase()}$mcpBadge",
-        )
-
-        val leftW = visibleWidth(left)
-        val rightW = visibleWidth(right)
-        val line2 = if (leftW + rightW + 2 <= width) {
-            left + " ".repeat(width - leftW - rightW) + right
+        val line = if (width < 64) {
+            val left = when {
+                !toast.isNullOrBlank() -> " " + truncateToWidth(toast, (width - 14).coerceAtLeast(8))
+                !following && linesBelow > 0 -> " " + InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End")
+                else -> " " + InteractiveTheme.secondary(truncateToWidth(shortCwd, 16)) + " " +
+                    InteractiveTheme.progressBar(pct, 6) + " " + InteractiveTheme.muted("$pct%")
+            }
+            val right = InteractiveTheme.accent(model.id) + " "
+            spreadLeftRight(left, right, width)
         } else {
-            truncateToWidth("$left  $right", width)
+            val left = when {
+                !toast.isNullOrBlank() -> " $toast"
+                !following && linesBelow > 0 ->
+                    " " + InteractiveTheme.warning("↓ $linesBelow lines below") +
+                        InteractiveTheme.muted(" (press Ctrl+End to jump to bottom)")
+                else -> {
+                    val sessionTag = if (width >= 94 && !sessionName.isNullOrBlank()) " · $sessionName" else ""
+                    val bar = InteractiveTheme.progressBar(pct, 8)
+                    " " + InteractiveTheme.secondary(truncateToWidth(shortCwd, 22)) +
+                        InteractiveTheme.muted("$sessionTag  ") +
+                        "$bar $pctStyled" +
+                        InteractiveTheme.muted(" · ${formatCostUsd(stats.cost)}")
+                }
+            }
+            val toggles = InteractiveTheme.muted(
+                " [T:${if (showThinking) "on" else "off"}][O:${if (expandTools) "full" else "brief"}]",
+            )
+            val mcpBadge = if (mcpTotal == 0 || width < 104) "" else InteractiveTheme.muted(" · mcp:$mcpConnected/$mcpTotal")
+            val right = InteractiveTheme.secondary(model.id) +
+                InteractiveTheme.muted(" · ") + InteractiveTheme.accent(thinking.name.lowercase()) +
+                toggles + mcpBadge + " "
+            spreadLeftRight(left, right, width)
         }
-        val rendered = listOf(padToWidth(line1, width), padToWidth(line2, width))
+
+        val rendered = listOf(padToWidth(truncateToWidth(line, width, ellipsis = ""), width))
         cachedWidth = width
         cachedModel = model
         cachedThinkingLevel = thinking
         cachedSessionName = sessionName
         cachedMcpConnected = mcpConnected
         cachedMcpTotal = mcpTotal
+        cachedShowThinking = showThinking
+        cachedExpandTools = expandTools
+        cachedToast = toast
+        cachedFollowing = following
+        cachedLinesBelow = linesBelow
         cachedThemeVersion = themeVer
         cachedLines = rendered
         return rendered
     }
-
-    private fun formatCount(n: Long): String = when {
-        n >= 1_000_000L -> "${(n / 100_000L) / 10.0}M"
-        n >= 1_000L -> "${(n / 100L) / 10.0}k"
-        else -> n.toString()
-    }
-
-    private fun formatUsd(cost: Double): String {
-        val cents = (cost * 10_000.0).roundToInt()
-        val whole = cents / 10_000
-        val frac = (cents % 10_000).toString().padStart(4, '0')
-        return "$$whole.$frac"
-    }
-}
-
-/**
- * Extracts at most [maxPreview] leading lines from [text] without splitting the entire payload,
- * counting remaining newlines in a single zero-allocation scan.
- */
-private fun formatCollapsedHeadPreview(text: String, maxPreview: Int): String {
-    val len = text.length
-    val sb = StringBuilder(minOf(len, 1024))
-    var pos = 0
-    var lines = 0
-    while (pos <= len && lines < maxPreview) {
-        val nl = text.indexOf('\n', pos)
-        val end = if (nl < 0) len else nl
-        val trimEnd = if (end > pos && text[end - 1] == '\r') end - 1 else end
-        if (lines > 0) sb.append('\n')
-        sb.append(text, pos, trimEnd)
-        lines++
-        if (nl < 0) return sb.toString()
-        pos = nl + 1
-    }
-    var remaining = 1
-    var scan = pos
-    while (scan < len) {
-        if (text[scan] == '\n') remaining++
-        scan++
-    }
-    sb.append('\n')
-    sb.append(InteractiveTheme.dim("… ($remaining more lines; press Ctrl+O to toggle)"))
-    return sb.toString()
 }
 
 /**
@@ -850,7 +1440,7 @@ private fun formatCollapsedTailPreview(raw: String, maxTailLines: Int): String {
     val tailSlice = raw.substring(sliceStart, end)
     val cleanTail = if ('\r' in tailSlice) tailSlice.replace("\r\n", "\n") else tailSlice
     return if (earlierLines > 0) {
-        InteractiveTheme.dim("… ($earlierLines earlier lines)\n") + cleanTail
+        InteractiveTheme.muted("… ($earlierLines earlier lines)\n") + cleanTail
     } else {
         cleanTail
     }

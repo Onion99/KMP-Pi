@@ -236,14 +236,22 @@ public suspend fun runCli(args: List<String>): Int {
                         append(parsed.messages.joinToString("\n"))
                     }
                 }.ifBlank { null }
+                val effectiveTuiMode = if (
+                    resolveEffectiveTuiModeName(parsed, session.settingsManager.getTuiMode()) == "regular"
+                ) {
+                    TuiMode.REGULAR
+                } else {
+                    TuiMode.FULLSCREEN
+                }
                 val interactive = InteractiveMode(
                     session = session,
                     terminal = createSystemTerminal(),
                     options = InteractiveModeOptions(
-                        tuiMode = if (parsed.fullscreen) TuiMode.FULLSCREEN else TuiMode.REGULAR,
+                        tuiMode = effectiveTuiMode,
                         theme = parsed.theme,
                         initialPrompt = initial,
                         initialImages = fileImages,
+                        showInspector = session.settingsManager.getShowInspector(),
                     ),
                 )
                 interactive.run()

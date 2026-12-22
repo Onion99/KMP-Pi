@@ -67,10 +67,13 @@ public typealias TuiInputListener = (String) -> InputListenerResult?
  */
 public class TUI(
     public val terminal: Terminal,
-    public val mode: TuiMode = TuiMode.REGULAR,
+    mode: TuiMode = TuiMode.REGULAR,
     public var showHardwareCursor: Boolean = false,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : Container() {
+    @Volatile
+    public var mode: TuiMode = mode
+        private set
     private val parentScope: CoroutineScope = scope
     private var tuiJob = SupervisorJob(parentScope.coroutineContext[Job])
     private var renderScope = CoroutineScope(parentScope.coroutineContext + tuiJob)
@@ -117,11 +120,64 @@ public class TUI(
      */
     public fun <T> withRenderLock(block: () -> T): T = renderLock.withLock(block)
 
+    override fun addChild(component: Component) {
+        renderLock.withLock { super.addChild(component) }
+    }
+
+    override fun removeChild(component: Component) {
+        renderLock.withLock { super.removeChild(component) }
+    }
+
+    override fun clear() {
+        renderLock.withLock { super.clear() }
+    }
+
+    override fun invalidate() {
+        renderLock.withLock {
+            super.invalidate()
+            layoutRoot?.invalidate()
+            for (entry in overlays) entry.component.invalidate()
+        }
+    }
+
     public fun setLayoutRoot(root: Component?) {
         renderLock.withLock {
             layoutRoot = root
         }
         requestRender(force = true)
+    }
+
+    /**
+     * Switches live between [TuiMode.FULLSCREEN] (alternate screen) and [TuiMode.REGULAR]
+     * (main screen scrollback), resetting differential caches and redrawing cleanly.
+     */
+    public fun setMode(nextMode: TuiMode) {
+        val shouldRender = renderLock.withLock {
+            if (mode == nextMode) return@withLock false
+            val wasStarted = started
+            if (wasStarted) {
+                if (mode == TuiMode.FULLSCREEN && nextMode == TuiMode.REGULAR) {
+                    terminal.write("\u001B[?7h\u001B[?1049l")
+                } else if (mode == TuiMode.REGULAR && nextMode == TuiMode.FULLSCREEN) {
+                    terminal.write("\u001B[?1049h\u001B[?7l")
+                }
+            }
+            mode = nextMode
+            previousLines = emptyList()
+            previousRegularLines.clear()
+            previousSourceLines = emptyList()
+            previousChildSegments = emptyList()
+            previousSegmentHasMarker = BooleanArray(0)
+            previousFinalizedWidth = -1
+            previousWidth = 0
+            previousHeight = 0
+            hardwareCursorRow = 0
+            maxLinesRendered = 0
+            wasStarted
+        }
+        if (shouldRender) {
+            renderNow(force = true)
+        }
     }
 
     public fun getFocusedComponent(): Component? = renderLock.withLock { focusedComponent }
@@ -226,8 +282,9 @@ public class TUI(
         terminal.start(
             onInput = { handleTerminalInput(it) },
             onResize = {
-                invalidate()
-                renderNow(force = true)
+                renderLock.withLock {
+                    renderNow(force = true)
+                }
             },
         )
         renderNow(force = true)
@@ -304,6 +361,8 @@ public class TUI(
     public fun renderNow(force: Boolean = false) {
         renderLock.withLock {
             if (!started) return@withLock
+            val effectiveForce = force || forceNextRender
+            forceNextRender = false
             isRendering = true
             try {
                 val width = terminal.columns.coerceAtLeast(10)
@@ -311,7 +370,7 @@ public class TUI(
                 val hasActiveOverlay = overlays.any { !it.hidden }
 
                 if (mode == TuiMode.REGULAR && !hasActiveOverlay) {
-                    renderRegularDirect(width, height, force)
+                    renderRegularDirect(width, height, effectiveForce)
                 } else {
                     previousChildSegments = emptyList()
                     previousSegmentHasMarker = BooleanArray(0)
@@ -331,9 +390,9 @@ public class TUI(
                     (terminal as? VirtualTerminal)?.recordRenderedLines(cleanLines)
 
                     if (mode == TuiMode.FULLSCREEN) {
-                        renderFullscreenDiff(cleanLines, width, height, cursorPos, force)
+                        renderFullscreenDiff(cleanLines, width, height, cursorPos, effectiveForce)
                     } else {
-                        renderRegularDiff(cleanLines, width, height, cursorPos, force, startCheckIdx = 0)
+                        renderRegularDiff(cleanLines, width, height, cursorPos, effectiveForce, startCheckIdx = 0)
                         previousRegularLines = ArrayList(cleanLines)
                         previousLines = previousRegularLines
                     }
@@ -450,7 +509,7 @@ public class TUI(
 
         for (i in lines.indices) {
             val raw = lines[i]
-            if (canReuse && i < prevSrc.size && raw === prevSrc[i]) {
+            if (canReuse && i < prevSrc.size && (raw === prevSrc[i] || raw == prevSrc[i])) {
                 if (i < scanStart || CURSOR_MARKER !in raw) {
                     out += prevClean[i]
                     continue
@@ -622,7 +681,7 @@ public class TUI(
         }
 
         (terminal as? VirtualTerminal)?.recordRenderedLines(
-            if (unchangedLines == 0) finalizedTail else ArrayList<String>(totalLines).apply {
+            if (unchangedLines == 0) finalizedTail.toList() else ArrayList<String>(totalLines).apply {
                 for (i in 0 until unchangedLines) add(previousRegularLines[i])
                 addAll(finalizedTail)
             },

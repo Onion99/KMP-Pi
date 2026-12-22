@@ -74,7 +74,13 @@ internal class SessionTreePicker(
                 val id = clean(row.node.entry.id, 64)
                 val text = "$marker$active $id $branch$label" + preview(row.node, width)
                 val line = truncateToWidth(text, width)
-                add(if (i == selected) InteractiveTheme.accentBold(line) else line)
+                add(
+                    if (i == selected) {
+                        InteractiveTheme.fillSurface(InteractiveTheme.accentBold(line), width, InteractiveTheme.current.bgSelected)
+                    } else {
+                        InteractiveTheme.primary(line)
+                    },
+                )
             }
             val row = rows[selected]
             val current = if (row.node.entry.id == currentLeaf) " (current)" else ""

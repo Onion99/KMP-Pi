@@ -1,6 +1,7 @@
 package dev.pi.tui.core
 
 import dev.pi.tui.util.CURSOR_MARKER
+import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.compositeTuiLine
 import dev.pi.tui.util.truncateToWidth
 import kotlin.math.floor
@@ -130,7 +131,8 @@ public fun renderLayoutFrame(
     val safeW = width.coerceAtLeast(1)
     val safeH = height.coerceAtLeast(1)
     val canvas = MutableList(safeH) { "" }
-    paintComponent(root, LayoutRect(0, 0, safeW, safeH), canvas, safeW)
+    val rowFilledWidth = IntArray(safeH)
+    paintComponent(root, LayoutRect(0, 0, safeW, safeH), canvas, rowFilledWidth, safeW)
     return LayoutFrame(width = width, height = height, lines = canvas)
 }
 
@@ -138,28 +140,30 @@ private fun paintComponent(
     component: Component,
     rect: LayoutRect,
     canvas: MutableList<String>,
+    rowFilledWidth: IntArray,
     totalWidth: Int,
     preRenderedLines: List<String>? = null,
 ) {
     if (rect.width <= 0 || rect.height <= 0) return
     val node = (component as? LayoutProvider)?.layoutNode()
     if (node == null) {
-        val rendered = preRenderedLines ?: component.render(rect.width)
+        val rendered = preRenderedLines
+            ?: if (component is SizedComponent) component.render(rect.width, rect.height) else component.render(rect.width)
         // Auto-scroll leaf if CURSOR_MARKER lies below rect.height
         val cursorIdx = rendered.indexOfLast { CURSOR_MARKER in it }
         val offset = if (cursorIdx >= rect.height) (cursorIdx - rect.height + 1).coerceAtLeast(0) else 0
-        paintLines(rendered, offset, rect, canvas, totalWidth)
+        paintLines(rendered, offset, rect, canvas, rowFilledWidth, totalWidth)
         return
     }
 
     when (node) {
         is LayoutNode.Scroll -> {
             if (preRenderedLines == null && node.child::class == Container::class) {
-                paintScrollContainer(node.child as Container, node.onLayoutUpdate, rect, canvas, totalWidth)
+                paintScrollContainer(node.child as Container, node.onLayoutUpdate, rect, canvas, rowFilledWidth, totalWidth)
             } else {
                 val contentLines = preRenderedLines ?: node.child.scrollRows(rect.width)
                 val scrollTop = node.onLayoutUpdate(contentLines.size, rect.height)
-                paintLines(contentLines, scrollTop, rect, canvas, totalWidth)
+                paintLines(contentLines, scrollTop, rect, canvas, rowFilledWidth, totalWidth)
             }
         }
         is LayoutNode.Stack -> {
@@ -189,6 +193,7 @@ private fun paintComponent(
                             visible[i].component,
                             LayoutRect(rect.x, curY, rect.width, h),
                             canvas,
+                            rowFilledWidth,
                             totalWidth,
                             preRenderedLines = preRendered[i],
                         )
@@ -206,6 +211,7 @@ private fun paintComponent(
                             visible[i].component,
                             LayoutRect(curX, rect.y, w, rect.height),
                             canvas,
+                            rowFilledWidth,
                             totalWidth,
                         )
                     }
@@ -229,6 +235,7 @@ private fun paintScrollContainer(
     onLayoutUpdate: (contentHeight: Int, viewportHeight: Int) -> Int,
     rect: LayoutRect,
     canvas: MutableList<String>,
+    rowFilledWidth: IntArray,
     totalWidth: Int,
 ) {
     val segments = ArrayList<List<String>>(32)
@@ -267,7 +274,7 @@ private fun paintScrollContainer(
         if (offset >= viewportEnd) break
     }
 
-    paintLines(visibleSlice, 0, rect, canvas, totalWidth)
+    paintLines(visibleSlice, 0, rect, canvas, rowFilledWidth, totalWidth)
 }
 
 private fun paintLines(
@@ -275,6 +282,7 @@ private fun paintLines(
     lineOffset: Int,
     rect: LayoutRect,
     canvas: MutableList<String>,
+    rowFilledWidth: IntArray,
     totalWidth: Int,
 ) {
     val fullWidthRow = rect.x == 0 && rect.width == totalWidth
@@ -287,9 +295,30 @@ private fun paintLines(
             // Preserve exact String reference whenever line fits so TUI's `raw === prevSrc[i]` diff cache hits.
             // Fullscreen diff emits `\x1b[2K` before writing each changed row, so trailing space padding is unnecessary.
             canvas[targetY] = if (line.isEmpty()) "" else truncateToWidth(line, rect.width, ellipsis = "")
+            rowFilledWidth[targetY] = totalWidth
         } else {
-            val fitted = truncateToWidth(line, rect.width, ellipsis = "", pad = true)
-            canvas[targetY] = compositeTuiLine(canvas[targetY], fitted, rect.x, rect.width, totalWidth)
+            val filled = rowFilledWidth[targetY]
+            if (rect.x >= filled) {
+                // Fast O(width) left-to-right pane append for non-overlapping HStack regions (avoids ANSI re-slicing).
+                val fitted = truncateToWidth(line, rect.width, ellipsis = "", pad = true)
+                if (filled == 0 && rect.x == 0) {
+                    canvas[targetY] = fitted
+                } else {
+                    val prev = canvas[targetY]
+                    val gap = rect.x - filled
+                    val sb = StringBuilder(prev.length + SEGMENT_RESET.length + gap + fitted.length)
+                    sb.append(prev)
+                    if (filled > 0) sb.append(SEGMENT_RESET)
+                    repeat(gap) { sb.append(' ') }
+                    sb.append(fitted)
+                    canvas[targetY] = sb.toString()
+                }
+                rowFilledWidth[targetY] = (rect.x + rect.width).coerceAtMost(totalWidth)
+            } else {
+                val fitted = truncateToWidth(line, rect.width, ellipsis = "", pad = true)
+                canvas[targetY] = compositeTuiLine(canvas[targetY], fitted, rect.x, rect.width, totalWidth)
+                rowFilledWidth[targetY] = maxOf(filled, (rect.x + rect.width).coerceAtMost(totalWidth))
+            }
         }
     }
 }

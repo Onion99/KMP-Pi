@@ -11,7 +11,14 @@ import dev.pi.tui.core.allocateStackSizes
 import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
+import dev.pi.tui.util.visibleWidth
 import dev.pi.tui.util.wrapTextWithAnsi
+
+public enum class BorderStyle {
+    NONE,
+    SQUARE,
+    ROUNDED,
+}
 
 /**
  * Multi-line ANSI-aware word-wrapped text component with padding and optional background styling.
@@ -137,7 +144,7 @@ public class Spacer(
 }
 
 /**
- * Padded container with optional background styling or border.
+ * Padded container with optional background styling or square/rounded border with embedded title.
  */
 public class Box(
     public val paddingX: Int = 1,
@@ -145,9 +152,15 @@ public class Box(
     public var bgFn: ((String) -> String)? = null,
     public var borderColorFn: ((String) -> String)? = null,
     public var bordered: Boolean = false,
+    public var borderStyle: BorderStyle = BorderStyle.SQUARE,
+    public var title: String? = null,
+    public var titleRight: String? = null,
 ) : Container() {
     private var cachedWidth: Int = -1
     private var cachedBordered: Boolean = false
+    private var cachedBorderStyle: BorderStyle = BorderStyle.SQUARE
+    private var cachedTitle: String? = null
+    private var cachedTitleRight: String? = null
     private var cachedBgFn: ((String) -> String)? = null
     private var cachedBorderColorFn: ((String) -> String)? = null
     private var cachedChildLines: List<String>? = null
@@ -161,7 +174,10 @@ public class Box(
     }
 
     override fun render(width: Int): List<String> {
-        val curBordered = bordered
+        val curBordered = bordered && borderStyle != BorderStyle.NONE
+        val curStyle = borderStyle
+        val curTitle = title
+        val curTitleRight = titleRight
         val curBgFn = bgFn
         val curBorderColorFn = borderColorFn
         val borderCols = if (curBordered) 2 else 0
@@ -174,6 +190,9 @@ public class Box(
             prevChildren != null &&
             cachedWidth == width &&
             cachedBordered == curBordered &&
+            cachedBorderStyle == curStyle &&
+            cachedTitle == curTitle &&
+            cachedTitleRight == curTitleRight &&
             cachedBgFn === curBgFn &&
             cachedBorderColorFn === curBorderColorFn &&
             sameLineRefs(prevChildren, childLines)
@@ -182,10 +201,22 @@ public class Box(
         }
 
         val out = ArrayList<String>(childLines.size + paddingY * 2 + borderCols)
+        val tl = if (curStyle == BorderStyle.ROUNDED) "╭" else "┌"
+        val tr = if (curStyle == BorderStyle.ROUNDED) "╮" else "┐"
+        val bl = if (curStyle == BorderStyle.ROUNDED) "╰" else "└"
+        val br = if (curStyle == BorderStyle.ROUNDED) "╯" else "┘"
 
         if (curBordered) {
-            val top = "┌" + "─".repeat((width - 2).coerceAtLeast(0)) + "┐"
-            out += curBorderColorFn?.invoke(top) ?: top
+            val topInner = (width - 2).coerceAtLeast(0)
+            val top = formatBoxTopBorder(
+                tl = tl,
+                tr = tr,
+                innerCols = topInner,
+                titleLeft = curTitle,
+                titleRight = curTitleRight,
+                borderColorFn = curBorderColorFn,
+            )
+            out += truncateToWidth(top, width, ellipsis = "")
         }
 
         val safePadX = paddingX.coerceAtLeast(0)
@@ -217,17 +248,48 @@ public class Box(
         }
 
         if (curBordered) {
-            val bottom = "└" + "─".repeat((width - 2).coerceAtLeast(0)) + "┘"
+            val bottom = bl + "─".repeat((width - 2).coerceAtLeast(0)) + br
             out += curBorderColorFn?.invoke(bottom) ?: bottom
         }
 
         cachedWidth = width
         cachedBordered = curBordered
+        cachedBorderStyle = curStyle
+        cachedTitle = curTitle
+        cachedTitleRight = curTitleRight
         cachedBgFn = curBgFn
         cachedBorderColorFn = curBorderColorFn
         cachedChildLines = childLines
         cachedOut = out
         return out
+    }
+
+    private fun formatBoxTopBorder(
+        tl: String,
+        tr: String,
+        innerCols: Int,
+        titleLeft: String?,
+        titleRight: String?,
+        borderColorFn: ((String) -> String)?,
+    ): String {
+        fun style(s: String): String = borderColorFn?.invoke(s) ?: s
+        if (titleLeft.isNullOrBlank() && titleRight.isNullOrBlank()) {
+            return style(tl + "─".repeat(innerCols) + tr)
+        }
+        val lPart = if (!titleLeft.isNullOrBlank()) " $titleLeft " else ""
+        val rPart = if (!titleRight.isNullOrBlank()) " $titleRight " else ""
+        val lW = visibleWidth(lPart)
+        val rW = visibleWidth(rPart)
+        if (lW + rW + 2 <= innerCols) {
+            val mid = (innerCols - 2 - lW - rW).coerceAtLeast(0)
+            return style("${tl}─") + lPart + style("─".repeat(mid)) + rPart + style("─$tr")
+        }
+        if (lPart.isNotEmpty() && innerCols >= 4) {
+            val clipped = truncateToWidth(lPart, (innerCols - 2).coerceAtLeast(1))
+            val rem = (innerCols - 1 - visibleWidth(clipped)).coerceAtLeast(0)
+            return style("${tl}─") + clipped + style("─".repeat(rem) + tr)
+        }
+        return style(tl + "─".repeat(innerCols) + tr)
     }
 
     private fun sameLineRefs(a: List<String>, b: List<String>): Boolean {
@@ -255,8 +317,9 @@ public class VStack(
         shrink: Double = 1.0,
         minSize: Int = 0,
         maxSize: Int = Int.MAX_VALUE,
+        visible: ((width: Int, height: Int) -> Boolean)? = null,
     ) {
-        entries += StackEntry(component, basis, grow, shrink, minSize, maxSize)
+        entries += StackEntry(component, basis, grow, shrink, minSize, maxSize, visible)
     }
 
     override fun layoutNode(): LayoutNode =
@@ -291,8 +354,9 @@ public class HStack(
         shrink: Double = 1.0,
         minSize: Int = 0,
         maxSize: Int = Int.MAX_VALUE,
+        visible: ((width: Int, height: Int) -> Boolean)? = null,
     ) {
-        entries += StackEntry(component, basis, grow, shrink, minSize, maxSize)
+        entries += StackEntry(component, basis, grow, shrink, minSize, maxSize, visible)
     }
 
     override fun layoutNode(): LayoutNode =
@@ -366,6 +430,14 @@ public class ScrollView(
     private var followingEnd: Boolean = (follow == ScrollFollow.END)
 
     public fun getScrollTop(): Int = scrollTop
+
+    public fun isFollowingEnd(): Boolean = followingEnd
+
+    public fun getContentHeight(): Int = lastContentHeight
+
+    public fun getViewportHeight(): Int = lastViewportHeight
+
+    public fun getLinesBelowViewport(): Int = (lastContentHeight - (scrollTop + lastViewportHeight)).coerceAtLeast(0)
 
     public fun scrollTo(top: Int) {
         val maxTop = (lastContentHeight - lastViewportHeight).coerceAtLeast(0)

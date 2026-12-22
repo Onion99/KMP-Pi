@@ -20,21 +20,29 @@ public interface Focusable {
 }
 
 /**
+ * Optional layout-aware [Component] that receives its exact allocated viewport height
+ * when painted inside a [LayoutProvider] tree (such as fullscreen split panes).
+ */
+public interface SizedComponent : Component {
+    public fun render(width: Int, height: Int): List<String>
+}
+
+/**
  * Vertical container composing child [Component]s sequentially.
  */
 public open class Container : Component {
     private val _children = mutableListOf<Component>()
     public val children: List<Component> get() = _children
 
-    public fun addChild(component: Component) {
+    public open fun addChild(component: Component) {
         _children += component
     }
 
-    public fun removeChild(component: Component) {
+    public open fun removeChild(component: Component) {
         _children.remove(component)
     }
 
-    public fun clear() {
+    public open fun clear() {
         _children.clear()
     }
 
