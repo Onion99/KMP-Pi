@@ -142,6 +142,31 @@ public class StdinBuffer(
                 return
             }
             when (buffer[readPos + 1]) {
+                '\u001B' -> {
+                    // Double-ESC / Alt+Arrow (e.g. `\x1b\x1b[A` or `\x1b\x1bOA` in macOS Terminal/screen/rxvt).
+                    if (remaining() == 2) return
+                    when (buffer[readPos + 2]) {
+                        '[' -> {
+                            val innerLen = findCsiEnd(buffer, readPos + 1)
+                            if (innerLen < 0) return
+                            val totalLen = 1 + innerLen
+                            val token = buffer.substring(readPos, readPos + totalLen)
+                            consume(totalLen)
+                            onData(token)
+                        }
+                        'O' -> {
+                            if (remaining() < 4) return
+                            val token = buffer.substring(readPos, readPos + 4)
+                            consume(4)
+                            onData(token)
+                        }
+                        else -> {
+                            // Standalone ESC followed by another ESC sequence -> emit first ESC only
+                            consume(1)
+                            onData("\u001B")
+                        }
+                    }
+                }
                 '[' -> {
                     val seqLen = findCsiEnd(buffer, readPos)
                     if (seqLen < 0) return
@@ -215,6 +240,10 @@ public class StdinBuffer(
     }
 
     private fun findCsiEnd(sb: StringBuilder, start: Int): Int {
+        // X10 mouse event is always 6 bytes: ESC [ M cb cx cy
+        if (start + 2 < sb.length && sb[start + 2] == 'M') {
+            return if (sb.length - start >= 6) 6 else -1
+        }
         var i = start + 2
         val limit = minOf(sb.length, start + MAX_CSI_SEQUENCE_LENGTH)
         while (i < limit) {

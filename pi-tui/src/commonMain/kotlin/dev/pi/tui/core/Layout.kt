@@ -1,5 +1,6 @@
 package dev.pi.tui.core
 
+import dev.pi.tui.components.ScrollView
 import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.compositeTuiLine
@@ -40,6 +41,7 @@ public sealed interface LayoutNode {
         val child: Component,
         val scrollOffsetProvider: () -> Int,
         val onLayoutUpdate: (contentHeight: Int, viewportHeight: Int) -> Int,
+        val scrollView: ScrollView? = null,
     ) : LayoutNode
 }
 
@@ -136,18 +138,76 @@ public fun renderLayoutFrame(
     return LayoutFrame(width = width, height = height, lines = canvas)
 }
 
+private class PreMeasured(
+    val height: Int,
+    val lines: List<String>? = null,
+    val visibleEntries: List<StackEntry>? = null,
+    val childMeasures: Array<PreMeasured?>? = null,
+)
+
+/**
+ * Measures intrinsic height of a component inside a vertical stack while honoring child
+ * `visible(width, height)` predicates and caching pre-rendered leaf lines so nested `VStack`
+ * containers (e.g., editor + conditional footer dock) never double-render or reserve hidden rows.
+ */
+private fun measureVerticalIntrinsic(
+    entry: StackEntry,
+    width: Int,
+    availableHeight: Int,
+): PreMeasured {
+    if (entry.basis != null) {
+        return PreMeasured(height = entry.basis)
+    }
+    val comp = entry.component
+    val node = (comp as? LayoutProvider)?.layoutNode()
+    if (node == null) {
+        val rendered = comp.render(width)
+        return PreMeasured(height = rendered.size, lines = rendered)
+    }
+    return when (node) {
+        is LayoutNode.Scroll -> {
+            if (entry.grow > 0.0) {
+                PreMeasured(height = entry.minSize)
+            } else {
+                val rendered = comp.render(width)
+                PreMeasured(height = rendered.size, lines = rendered)
+            }
+        }
+        is LayoutNode.Stack -> {
+            if (node.direction == StackDirection.VERTICAL) {
+                val visible = node.entries.filter { it.visible?.invoke(width, availableHeight) ?: true }
+                if (visible.isEmpty()) {
+                    PreMeasured(height = 0, visibleEntries = visible, childMeasures = emptyArray())
+                } else {
+                    val children = arrayOfNulls<PreMeasured>(visible.size)
+                    var sum = node.gap * (visible.size - 1).coerceAtLeast(0)
+                    for (i in visible.indices) {
+                        val childM = measureVerticalIntrinsic(visible[i], width, availableHeight)
+                        children[i] = childM
+                        sum += childM.height.coerceIn(visible[i].minSize, visible[i].maxSize)
+                    }
+                    PreMeasured(height = sum, visibleEntries = visible, childMeasures = children)
+                }
+            } else {
+                val rendered = comp.render(width)
+                PreMeasured(height = rendered.size, lines = rendered)
+            }
+        }
+    }
+}
+
 private fun paintComponent(
     component: Component,
     rect: LayoutRect,
     canvas: MutableList<String>,
     rowFilledWidth: IntArray,
     totalWidth: Int,
-    preRenderedLines: List<String>? = null,
+    preMeasured: PreMeasured? = null,
 ) {
     if (rect.width <= 0 || rect.height <= 0) return
     val node = (component as? LayoutProvider)?.layoutNode()
     if (node == null) {
-        val rendered = preRenderedLines
+        val rendered = preMeasured?.lines
             ?: if (component is SizedComponent) component.render(rect.width, rect.height) else component.render(rect.width)
         // Auto-scroll leaf if CURSOR_MARKER lies below rect.height
         val cursorIdx = rendered.indexOfLast { CURSOR_MARKER in it }
@@ -158,32 +218,17 @@ private fun paintComponent(
 
     when (node) {
         is LayoutNode.Scroll -> {
-            if (preRenderedLines == null && node.child::class == Container::class) {
-                paintScrollContainer(node.child as Container, node.onLayoutUpdate, rect, canvas, rowFilledWidth, totalWidth)
-            } else {
-                val contentLines = preRenderedLines ?: node.child.scrollRows(rect.width)
-                val scrollTop = node.onLayoutUpdate(contentLines.size, rect.height)
-                paintLines(contentLines, scrollTop, rect, canvas, rowFilledWidth, totalWidth)
-            }
+            paintScrollNode(node, rect, canvas, rowFilledWidth, totalWidth, preMeasured?.lines)
         }
         is LayoutNode.Stack -> {
-            val visible = node.entries.filter { it.visible?.invoke(rect.width, rect.height) ?: true }
+            val visible = preMeasured?.visibleEntries
+                ?: node.entries.filter { it.visible?.invoke(rect.width, rect.height) ?: true }
             if (visible.isEmpty()) return
             if (node.direction == StackDirection.VERTICAL) {
-                val preRendered = arrayOfNulls<List<String>>(visible.size)
-                val intrinsics = List(visible.size) { i ->
-                    val e = visible[i]
-                    if (e.basis != null) {
-                        e.basis
-                    } else if (e.grow > 0.0 && e.component is LayoutProvider && e.component.layoutNode() is LayoutNode.Scroll) {
-                        // Flexible scroll viewport fills remaining space; avoid flattening 10k+ history lines just to measure intrinsic size.
-                        e.minSize
-                    } else {
-                        val rendered = e.component.render(rect.width)
-                        preRendered[i] = rendered
-                        rendered.size
-                    }
+                val childMeasures = preMeasured?.childMeasures ?: Array(visible.size) { i ->
+                    measureVerticalIntrinsic(visible[i], rect.width, rect.height)
                 }
+                val intrinsics = List(visible.size) { i -> childMeasures[i]?.height ?: 0 }
                 val heights = allocateStackSizes(visible, intrinsics, rect.height, node.gap)
                 var curY = rect.y
                 for (i in visible.indices) {
@@ -195,7 +240,7 @@ private fun paintComponent(
                             canvas,
                             rowFilledWidth,
                             totalWidth,
-                            preRenderedLines = preRendered[i],
+                            preMeasured = childMeasures[i],
                         )
                     }
                     curY += h + node.gap
@@ -225,19 +270,160 @@ private fun paintComponent(
 private fun Component.scrollRows(width: Int): List<String> =
     if (this is ScrollHistory) scrollLines(width) else render(width)
 
-/**
- * Viewport-only painting for plain [Container] trees inside a [LayoutNode.Scroll]:
- * avoids flattening 20,000+ historical lines into a fresh ArrayList every frame, instead
- * summing cached per-child heights and slicing only the rows intersecting `[scrollTop, scrollTop + rect.height)`.
- */
-private fun paintScrollContainer(
-    root: Container,
-    onLayoutUpdate: (contentHeight: Int, viewportHeight: Int) -> Int,
+private fun paintScrollNode(
+    node: LayoutNode.Scroll,
     rect: LayoutRect,
     canvas: MutableList<String>,
     rowFilledWidth: IntArray,
     totalWidth: Int,
+    preRenderedLines: List<String>?,
 ) {
+    val sv = node.scrollView
+    val canShowScrollbar = sv != null && sv.showScrollbar && rect.width >= 20 && preRenderedLines == null
+    // Predict scrollbar presence from prior contentHeight (or ScrollHistory entryCount on cold frame 1)
+    // so steady-state and cold large-history frames render in a single pass.
+    val initialReserveBar = canShowScrollbar && predictMayOverflow(node, sv, rect.height)
+    var contentW = if (initialReserveBar) rect.width - 1 else rect.width
+
+    var result = computeScrollViewport(node, contentW, rect.height, preRenderedLines)
+    if (canShowScrollbar && !initialReserveBar && result.contentHeight > rect.height) {
+        // Content just transitioned past viewport height: re-slice at width - 1 so scrollbar never overlaps text.
+        contentW = rect.width - 1
+        result = computeScrollViewport(node, contentW, rect.height, preRenderedLines = null)
+    } else if (canShowScrollbar && initialReserveBar && result.contentHeight <= rect.height) {
+        // Content shrank back to fit viewport: reclaim full width cleanly without scrollbar.
+        contentW = rect.width
+        result = computeScrollViewport(node, contentW, rect.height, preRenderedLines = null)
+    }
+
+    val drawBar = canShowScrollbar && result.contentHeight > rect.height && contentW < rect.width
+    val contentRect = if (drawBar) rect.copy(width = contentW) else rect
+    paintLines(result.lines, result.lineOffset, contentRect, canvas, rowFilledWidth, totalWidth)
+
+    if (drawBar) {
+        paintScrollbar(
+            sv = sv,
+            contentHeight = result.contentHeight,
+            scrollTop = result.scrollTop,
+            rect = LayoutRect(rect.x + contentW, rect.y, 1, rect.height),
+            canvas = canvas,
+            rowFilledWidth = rowFilledWidth,
+            totalWidth = totalWidth,
+        )
+    }
+}
+
+private fun predictMayOverflow(node: LayoutNode.Scroll, sv: ScrollView, viewportHeight: Int): Boolean {
+    val prevContentH = sv.getContentHeight()
+    if (prevContentH > 0) return prevContentH > viewportHeight
+    val direct = node.child as? ScrollHistory
+    if (direct != null) return direct.entryCount > viewportHeight
+    if (node.child::class == Container::class) {
+        for (child in (node.child as Container).children) {
+            if (child is ScrollHistory && child.entryCount > viewportHeight) return true
+        }
+    }
+    return false
+}
+
+private class ScrollViewportResult(
+    val lines: List<String>,
+    val lineOffset: Int,
+    val contentHeight: Int,
+    val scrollTop: Int,
+)
+
+private fun computeScrollViewport(
+    node: LayoutNode.Scroll,
+    contentWidth: Int,
+    viewportHeight: Int,
+    preRenderedLines: List<String>?,
+): ScrollViewportResult {
+    if (preRenderedLines != null) {
+        val scrollTop = node.onLayoutUpdate(preRenderedLines.size, viewportHeight)
+        return ScrollViewportResult(preRenderedLines, scrollTop, preRenderedLines.size, scrollTop)
+    }
+
+    // Fast O(viewport) lazy windowing when backed by ScrollHistory (directly or as the active child of a Container).
+    val sv = node.scrollView
+    val directHistory = node.child as? ScrollHistory
+    if (directHistory != null && sv != null) {
+        val lazy = tryLazyHistoryViewport(directHistory, sv, contentWidth, viewportHeight)
+        if (lazy != null) return lazy
+    }
+
+    if (node.child::class == Container::class) {
+        val root = node.child as Container
+        if (sv != null) {
+            val lazyContainer = tryLazyContainerHistoryViewport(root, sv, contentWidth, viewportHeight)
+            if (lazyContainer != null) return lazyContainer
+        }
+        return computeScrollContainerExact(root, node.onLayoutUpdate, contentWidth, viewportHeight)
+    }
+
+    val contentLines = node.child.scrollRows(contentWidth)
+    val scrollTop = node.onLayoutUpdate(contentLines.size, viewportHeight)
+    return ScrollViewportResult(contentLines, scrollTop, contentLines.size, scrollTop)
+}
+
+private fun tryLazyHistoryViewport(
+    history: ScrollHistory,
+    sv: ScrollView,
+    width: Int,
+    viewportHeight: Int,
+): ScrollViewportResult? {
+    val slice = when (sv.anchorMode) {
+        ScrollView.ScrollAnchorMode.END -> history.tailViewport(width, 0, viewportHeight)
+        ScrollView.ScrollAnchorMode.FROM_BOTTOM -> history.tailViewport(width, sv.anchorLinesFromBottom, viewportHeight)
+        ScrollView.ScrollAnchorMode.TOP -> history.headViewport(width, 0, viewportHeight)
+        ScrollView.ScrollAnchorMode.ABSOLUTE -> return null
+    }
+    sv.applyWindowMetrics(slice.contentHeight, viewportHeight, slice.scrollTop, slice.linesFromBottom)
+    return ScrollViewportResult(
+        lines = slice.lines,
+        lineOffset = 0,
+        contentHeight = slice.contentHeight,
+        scrollTop = slice.scrollTop,
+    )
+}
+
+/**
+ * Handles the common InteractiveMode layout `Container(welcomeBanner, scrollHistory)` without
+ * forcing an O(N) full-history render when non-history siblings render empty.
+ */
+private fun tryLazyContainerHistoryViewport(
+    root: Container,
+    sv: ScrollView,
+    width: Int,
+    viewportHeight: Int,
+): ScrollViewportResult? {
+    if (sv.anchorMode == ScrollView.ScrollAnchorMode.ABSOLUTE) return null
+    var history: ScrollHistory? = null
+    for (child in root.children) {
+        if (child is ScrollHistory) {
+            if (history != null) return null // multiple ScrollHistories -> fall back to exact container
+            history = child
+        } else if (child::class == Container::class) {
+            return null
+        } else {
+            if (child.render(width).isNotEmpty()) return null
+        }
+    }
+    val h = history ?: return null
+    return tryLazyHistoryViewport(h, sv, width, viewportHeight)
+}
+
+/**
+ * Viewport-only painting for plain [Container] trees inside a [LayoutNode.Scroll]:
+ * avoids flattening 20,000+ historical lines into a fresh ArrayList every frame, instead
+ * summing cached per-child heights and slicing only the rows intersecting `[scrollTop, scrollTop + viewportHeight)`.
+ */
+private fun computeScrollContainerExact(
+    root: Container,
+    onLayoutUpdate: (contentHeight: Int, viewportHeight: Int) -> Int,
+    width: Int,
+    viewportHeight: Int,
+): ScrollViewportResult {
     val segments = ArrayList<List<String>>(32)
     var totalHeight = 0
 
@@ -246,7 +432,7 @@ private fun paintScrollContainer(
             if (child::class == Container::class) {
                 collectSegments(child as Container)
             } else {
-                val rendered = child.scrollRows(rect.width)
+                val rendered = child.scrollRows(width)
                 if (rendered.isNotEmpty()) {
                     segments += rendered
                     totalHeight += rendered.size
@@ -256,9 +442,9 @@ private fun paintScrollContainer(
     }
 
     collectSegments(root)
-    val scrollTop = onLayoutUpdate(totalHeight, rect.height)
-    val viewportEnd = scrollTop + rect.height
-    val visibleSlice = ArrayList<String>(rect.height)
+    val scrollTop = onLayoutUpdate(totalHeight, viewportHeight)
+    val viewportEnd = scrollTop + viewportHeight
+    val visibleSlice = ArrayList<String>(viewportHeight)
     var offset = 0
 
     for (seg in segments) {
@@ -274,7 +460,30 @@ private fun paintScrollContainer(
         if (offset >= viewportEnd) break
     }
 
-    paintLines(visibleSlice, 0, rect, canvas, rowFilledWidth, totalWidth)
+    return ScrollViewportResult(visibleSlice, 0, totalHeight, scrollTop)
+}
+
+private fun paintScrollbar(
+    sv: ScrollView,
+    contentHeight: Int,
+    scrollTop: Int,
+    rect: LayoutRect,
+    canvas: MutableList<String>,
+    rowFilledWidth: IntArray,
+    totalWidth: Int,
+) {
+    val vp = rect.height.coerceAtLeast(1)
+    val total = contentHeight.coerceAtLeast(vp + 1)
+    val thumbSize = ((vp.toLong() * vp) / total).toInt().coerceIn(1, vp)
+    val maxScroll = (total - vp).coerceAtLeast(1)
+    val maxThumbTop = (vp - thumbSize).coerceAtLeast(0)
+    val thumbTop = ((scrollTop.toLong() * maxThumbTop + maxScroll / 2) / maxScroll).toInt().coerceIn(0, maxThumbTop)
+    val thumbEnd = thumbTop + thumbSize
+
+    val trackCell = sv.scrollbarTrackStyle("│")
+    val thumbCell = sv.scrollbarThumbStyle("┃")
+    val barLines = List(vp) { row -> if (row in thumbTop until thumbEnd) thumbCell else trackCell }
+    paintLines(barLines, 0, rect, canvas, rowFilledWidth, totalWidth)
 }
 
 private fun paintLines(

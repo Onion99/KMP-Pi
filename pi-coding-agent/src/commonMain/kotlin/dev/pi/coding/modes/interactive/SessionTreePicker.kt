@@ -20,10 +20,20 @@ internal class SessionTreePicker(
     private val onSelect: (String) -> Unit,
     private val onCancel: () -> Unit,
 ) : Component {
+    override val capturesViewportInput: Boolean = true
     private class Row(val node: SessionTreeNode, val parent: Int, val depth: Int, val last: Boolean)
     private val rows = ArrayList<Row>()
     private var selected = 0
+    private var cachedWidth: Int = -1
+    private var cachedPageSize: Int = -1
+    private var cachedSelected: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedLines: List<String>? = null
     private val pageSize get() = (terminalRows() - 6).coerceIn(1, 12)
+
+    override fun invalidate() {
+        cachedLines = null
+    }
 
     init {
         val pending = ArrayDeque<Row>()
@@ -58,9 +68,21 @@ internal class SessionTreePicker(
 
     override fun render(width: Int): List<String> {
         if (rows.isEmpty()) return emptyList()
-        val count = minOf(pageSize, rows.size)
+        val page = pageSize
+        val themeVer = InteractiveTheme.version
+        val existing = cachedLines
+        if (
+            existing != null &&
+            cachedWidth == width &&
+            cachedPageSize == page &&
+            cachedSelected == selected &&
+            cachedThemeVersion == themeVer
+        ) {
+            return existing
+        }
+        val count = minOf(page, rows.size)
         val start = (selected - count / 2).coerceIn(0, rows.size - count)
-        return buildList {
+        val out = buildList {
             for (i in start until start + count) {
                 val row = rows[i]
                 val marker = if (i == selected) "→" else " "
@@ -90,6 +112,12 @@ internal class SessionTreePicker(
             val hint = if (width >= 70) "  ← parent  → child  Esc close" else ""
             add(InteractiveTheme.dim(truncateToWidth("$position  $date$hint", width)))
         }
+        cachedWidth = width
+        cachedPageSize = page
+        cachedSelected = selected
+        cachedThemeVersion = themeVer
+        cachedLines = out
+        return out
     }
 
     private fun indent(row: Row): String {

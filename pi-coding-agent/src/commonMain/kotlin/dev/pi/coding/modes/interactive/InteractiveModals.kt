@@ -13,6 +13,7 @@ import dev.pi.tui.input.fuzzyFilter
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.CURSOR_MARKER
+import dev.pi.tui.util.prevGraphemeStart
 import dev.pi.tui.util.renderFakeCursor
 import dev.pi.tui.util.truncateToWidth
 
@@ -27,12 +28,21 @@ public class FilterableSelectModal(
     private val placeholder: String = "Type to filter...",
     private val onSelect: (SelectItem) -> Unit,
     private val onCancel: () -> Unit,
+    private val maxVisibleProvider: (() -> Int)? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
     private var query: String = ""
     private var lastThemeVersion: Long = InteractiveTheme.version
+    private var renderVersion: Long = 0L
+    private var cachedWidth: Int = -1
+    private var cachedMaxVisible: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedRenderVersion: Long = -1L
+    private var cachedLines: List<String>? = null
     private var list: SelectList = buildList()
+
+    private fun effectiveMaxVisible(): Int = (maxVisibleProvider?.invoke() ?: maxVisible).coerceAtLeast(1)
 
     private fun buildList(): SelectList = SelectList(
         items = items,
@@ -41,7 +51,14 @@ public class FilterableSelectModal(
         keybindings = keybindings,
         onSelect = onSelect,
         onCancel = onCancel,
+        maxVisibleProvider = maxVisibleProvider,
     )
+
+    override fun invalidate() {
+        renderVersion++
+        cachedLines = null
+        list.invalidate()
+    }
 
     public fun getQuery(): String = query
     public fun getFilteredCount(): Int = list.getFilteredItems().size
@@ -58,6 +75,7 @@ public class FilterableSelectModal(
             if (query.isNotEmpty()) {
                 query = ""
                 list.setFilter("")
+                invalidate()
             } else {
                 onCancel()
             }
@@ -70,31 +88,46 @@ public class FilterableSelectModal(
             "tui.select.confirm" in actions
         ) {
             list.handleInput(data)
+            invalidate()
             return
         }
         when {
             parsed == "backspace" || "tui.editor.backspace" in actions -> {
                 if (query.isNotEmpty()) {
-                    query = query.dropLast(1)
+                    query = query.substring(0, prevGraphemeStart(query, query.length))
                     list.setFilter(query)
+                    invalidate()
                 }
             }
             parsed == "ctrl+u" || "tui.editor.deleteToLineStart" in actions -> {
                 if (query.isNotEmpty()) {
                     query = ""
                     list.setFilter("")
+                    invalidate()
                 }
             }
             else -> {
                 val printable = decodePrintableKey(data) ?: return
                 query += printable
                 list.setFilter(query)
+                invalidate()
             }
         }
     }
 
     override fun render(width: Int): List<String> {
         val themeVer = InteractiveTheme.version
+        val maxVis = effectiveMaxVisible()
+        val existing = cachedLines
+        if (
+            existing != null &&
+            cachedWidth == width &&
+            cachedMaxVisible == maxVis &&
+            cachedThemeVersion == themeVer &&
+            cachedRenderVersion == renderVersion
+        ) {
+            return existing
+        }
         if (lastThemeVersion != themeVer) {
             val prevIdx = list.getSelectedIndex()
             list = buildList()
@@ -129,6 +162,11 @@ public class FilterableSelectModal(
         out.addAll(listLines)
         out += divider
         out += hint
+        cachedWidth = width
+        cachedMaxVisible = maxVis
+        cachedThemeVersion = themeVer
+        cachedRenderVersion = renderVersion
+        cachedLines = out
         return out
     }
 }
@@ -158,6 +196,7 @@ public class CommandPaletteComponent(
     private val maxVisible: Int = 10,
     private val keybindings: KeybindingsManager = KeybindingsManager(),
     private val onClose: () -> Unit,
+    private val maxVisibleProvider: (() -> Int)? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
@@ -165,6 +204,19 @@ public class CommandPaletteComponent(
     private var categoryFilter: PaletteCategory? = null
     private var filtered: List<PaletteEntry> = entries
     private var selectedIndex: Int = 0
+    private var renderVersion: Long = 0L
+    private var cachedWidth: Int = -1
+    private var cachedMaxVisible: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedRenderVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    private fun effectiveMaxVisible(): Int = (maxVisibleProvider?.invoke() ?: maxVisible).coerceAtLeast(1)
+
+    override fun invalidate() {
+        renderVersion++
+        cachedLines = null
+    }
 
     public fun getQuery(): String = query
     public fun getActiveCategory(): PaletteCategory? = categoryFilter
@@ -178,6 +230,7 @@ public class CommandPaletteComponent(
             fuzzyFilter(base, query) { "${it.category.label} ${it.label} ${it.meta} ${it.keywords}" }
         }
         selectedIndex = 0
+        invalidate()
     }
 
     override fun handleInput(data: String) {
@@ -197,6 +250,7 @@ public class CommandPaletteComponent(
             }
             return
         }
+        val pageStep = effectiveMaxVisible()
         when {
             parsed == "tab" || "tui.editor.tab" in actions -> {
                 val cats = PaletteCategory.entries
@@ -210,21 +264,25 @@ public class CommandPaletteComponent(
             "tui.select.up" in actions -> {
                 if (filtered.isNotEmpty()) {
                     selectedIndex = if (selectedIndex <= 0) filtered.lastIndex else selectedIndex - 1
+                    invalidate()
                 }
             }
             "tui.select.down" in actions -> {
                 if (filtered.isNotEmpty()) {
                     selectedIndex = if (selectedIndex >= filtered.lastIndex) 0 else selectedIndex + 1
+                    invalidate()
                 }
             }
             "tui.select.pageUp" in actions -> {
                 if (filtered.isNotEmpty()) {
-                    selectedIndex = (selectedIndex - maxVisible).coerceAtLeast(0)
+                    selectedIndex = (selectedIndex - pageStep).coerceAtLeast(0)
+                    invalidate()
                 }
             }
             "tui.select.pageDown" in actions -> {
                 if (filtered.isNotEmpty()) {
-                    selectedIndex = (selectedIndex + maxVisible).coerceAtMost(filtered.lastIndex)
+                    selectedIndex = (selectedIndex + pageStep).coerceAtMost(filtered.lastIndex)
+                    invalidate()
                 }
             }
             "tui.select.confirm" in actions -> {
@@ -234,7 +292,7 @@ public class CommandPaletteComponent(
             }
             parsed == "backspace" || "tui.editor.backspace" in actions -> {
                 if (query.isNotEmpty()) {
-                    query = query.dropLast(1)
+                    query = query.substring(0, prevGraphemeStart(query, query.length))
                     refilter()
                 }
             }
@@ -253,6 +311,19 @@ public class CommandPaletteComponent(
     }
 
     override fun render(width: Int): List<String> {
+        val maxVis = effectiveMaxVisible()
+        val themeVer = InteractiveTheme.version
+        val existing = cachedLines
+        if (
+            existing != null &&
+            cachedWidth == width &&
+            cachedMaxVisible == maxVis &&
+            cachedThemeVersion == themeVer &&
+            cachedRenderVersion == renderVersion
+        ) {
+            return existing
+        }
+
         val catLabel = categoryFilter?.label ?: "ALL"
         val queryDisplay = if (query.isEmpty()) {
             CURSOR_MARKER + renderFakeCursor(" ") + InteractiveTheme.muted("Search models, actions, themes, sessions...")
@@ -263,14 +334,14 @@ public class CommandPaletteComponent(
         val searchRow = spreadLeftRight(InteractiveTheme.accent("⌘ ") + queryDisplay, badge, width)
         val divider = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4)))
 
-        val out = ArrayList<String>(maxVisible + 5)
+        val out = ArrayList<String>(maxVis + 5)
         out += truncateToWidth(searchRow, width)
         out += divider
 
         if (filtered.isEmpty()) {
             out += InteractiveTheme.muted("  (no matching commands or models)")
         } else {
-            val visibleCount = maxVisible.coerceAtLeast(1).coerceAtMost(filtered.size)
+            val visibleCount = maxVis.coerceAtMost(filtered.size)
             val start = (selectedIndex - visibleCount / 2).coerceIn(0, (filtered.size - visibleCount).coerceAtLeast(0))
             val end = (start + visibleCount).coerceAtMost(filtered.size)
             for (i in start until end) {
@@ -303,6 +374,11 @@ public class CommandPaletteComponent(
         out += InteractiveTheme.muted(
             truncateToWidth("↑↓ navigate · Enter run · Tab filter ($catLabel) · Esc close", width),
         )
+        cachedWidth = width
+        cachedMaxVisible = maxVis
+        cachedThemeVersion = themeVer
+        cachedRenderVersion = renderVersion
+        cachedLines = out
         return out
     }
 }
@@ -355,6 +431,17 @@ public class ModelSelectorModal(
     private var filtered: List<ModelSelectorItem> = sortedItems
     private var selectedIndex: Int = sortedItems.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: 0
     private var desiredEffort: ThinkingLevel = initialEffort
+    private var renderVersion: Long = 0L
+    private var cachedWidth: Int = -1
+    private var cachedMaxVisible: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedRenderVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    override fun invalidate() {
+        renderVersion++
+        cachedLines = null
+    }
 
     public fun getQuery(): String = query
     public fun getScope(): ModelSelectorScope = scope
@@ -392,6 +479,7 @@ public class ModelSelectorModal(
             query.isBlank() -> filtered.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: 0
             else -> 0
         }
+        invalidate()
     }
 
     private fun stepEffort(delta: Int) {
@@ -402,6 +490,7 @@ public class ModelSelectorModal(
         val curIdx = levels.indexOf(effective).coerceAtLeast(0)
         val nextIdx = (curIdx + delta).coerceIn(0, levels.lastIndex)
         desiredEffort = levels[nextIdx]
+        invalidate()
     }
 
     private fun cycleEffort() {
@@ -411,6 +500,7 @@ public class ModelSelectorModal(
         val effective = clampThinkingLevel(model, desiredEffort)
         val curIdx = levels.indexOf(effective).coerceAtLeast(0)
         desiredEffort = levels[(curIdx + 1) % levels.size]
+        invalidate()
     }
 
     override fun handleInput(data: String) {
@@ -470,7 +560,7 @@ public class ModelSelectorModal(
             }
             parsed == "backspace" || "tui.editor.backspace" in actions -> {
                 if (query.isNotEmpty()) {
-                    query = query.dropLast(1)
+                    query = query.substring(0, prevGraphemeStart(query, query.length))
                     refilter(keepSelected = false)
                 }
             }
@@ -486,9 +576,23 @@ public class ModelSelectorModal(
                 refilter(keepSelected = false)
             }
         }
+        invalidate()
     }
 
     override fun render(width: Int): List<String> {
+        val maxVis = maxVisibleProvider().coerceAtLeast(1)
+        val themeVer = InteractiveTheme.version
+        val existing = cachedLines
+        if (
+            existing != null &&
+            cachedWidth == width &&
+            cachedMaxVisible == maxVis &&
+            cachedThemeVersion == themeVer &&
+            cachedRenderVersion == renderVersion
+        ) {
+            return existing
+        }
+
         val baseTotal = baseItemsForScope().size
         val scopeBadge = if (width >= 48) {
             val allLabel = if (scope == ModelSelectorScope.ALL) {
@@ -516,7 +620,6 @@ public class ModelSelectorModal(
         val searchRow = spreadLeftRight(InteractiveTheme.accent("⌕ ") + queryDisplay, scopeBadge, width)
         val divider = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4)))
 
-        val maxVis = maxVisibleProvider().coerceAtLeast(1)
         val out = ArrayList<String>(maxVis + 8)
         out += truncateToWidth(searchRow, width)
         out += divider
@@ -581,6 +684,11 @@ public class ModelSelectorModal(
             else -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Esc close"
         }
         out += InteractiveTheme.muted(truncateToWidth(hintText, width))
+        cachedWidth = width
+        cachedMaxVisible = maxVis
+        cachedThemeVersion = themeVer
+        cachedRenderVersion = renderVersion
+        cachedLines = out
         return out
     }
 

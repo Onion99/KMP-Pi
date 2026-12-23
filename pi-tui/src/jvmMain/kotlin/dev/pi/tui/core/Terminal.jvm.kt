@@ -143,11 +143,17 @@ public class JvmProcessTerminal(
                                     }
                                     stdinBuffer.process(batchBuf.toString())
                                     if (!reader.ready()) {
-                                        // Wait briefly for remaining bytes of multi-byte CSI/OSC/paste sequences
-                                        next = reader.read(10L)
-                                        if (next == NonBlockingReader.READ_EXPIRED) {
-                                            stdinBuffer.flushIncompleteSequence()
+                                        if (!stdinBuffer.hasPendingInput && !stdinBuffer.isInPaste) {
                                             break
+                                        }
+                                        // Wait briefly only when an escape/paste sequence is still incomplete
+                                        next = reader.read(if (stdinBuffer.isInPaste) 25L else 10L)
+                                        if (next == NonBlockingReader.READ_EXPIRED) {
+                                            if (!stdinBuffer.isInPaste) {
+                                                stdinBuffer.flushIncompleteSequence()
+                                                break
+                                            }
+                                            next = reader.read()
                                         }
                                     } else {
                                         next = reader.read()

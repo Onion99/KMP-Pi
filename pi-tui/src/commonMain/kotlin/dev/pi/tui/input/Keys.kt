@@ -19,6 +19,74 @@ private val KITTY_CSI_U_REGEX = Regex("^\u001B\\[(\\d+)(?::(\\d*))?(?::(\\d*))?(
 private val MODIFY_OTHER_KEYS_REGEX = Regex("^\u001B\\[27;(\\d+);(\\d+)~$")
 private val CSI_MODIFIED_FUNC_REGEX = Regex("^\u001B\\[1;(\\d+)(?::(\\d+))?([ABCDHF])$")
 private val CSI_TILDE_REGEX = Regex("^\u001B\\[(\\d+)(?:;(\\d+)(?::(\\d+))?)?~$")
+private val SGR_MOUSE_REGEX = Regex("^\u001B\\[<(\\d+);(\\d+);(\\d+)([Mm])$")
+
+public enum class MouseEventKind {
+    WHEEL_UP,
+    WHEEL_DOWN,
+    PRESS,
+    RELEASE,
+    MOVE,
+}
+
+public data class MouseEvent(
+    val kind: MouseEventKind,
+    val col: Int,
+    val row: Int,
+    val button: Int,
+    val shift: Boolean = false,
+    val alt: Boolean = false,
+    val ctrl: Boolean = false,
+)
+
+/**
+ * Parses SGR (`\x1b[<btn;col;rowM`/`m`) and X10 (`\x1b[M<cb><cx><cy>`) terminal mouse reports.
+ */
+public fun parseMouseEvent(data: String): MouseEvent? {
+    val len = data.length
+    if (len < 6 || data[0] != '\u001B' || data[1] != '[') return null
+    if (data[2] == '<') {
+        val m = SGR_MOUSE_REGEX.matchEntire(data) ?: return null
+        val cb = m.groupValues[1].toIntOrNull() ?: return null
+        val col = m.groupValues[2].toIntOrNull() ?: return null
+        val row = m.groupValues[3].toIntOrNull() ?: return null
+        val isRelease = m.groupValues[4] == "m"
+        val shift = (cb and 4) != 0
+        val alt = (cb and 8) != 0
+        val ctrl = (cb and 16) != 0
+        val isMotion = (cb and 32) != 0
+        val isWheel = (cb and 64) != 0
+        val btn = cb and 3
+        val kind = when {
+            isWheel && btn == 0 -> MouseEventKind.WHEEL_UP
+            isWheel && btn == 1 -> MouseEventKind.WHEEL_DOWN
+            isMotion -> MouseEventKind.MOVE
+            isRelease -> MouseEventKind.RELEASE
+            else -> MouseEventKind.PRESS
+        }
+        return MouseEvent(kind = kind, col = col, row = row, button = btn, shift = shift, alt = alt, ctrl = ctrl)
+    }
+    if (data[2] == 'M' && len == 6) {
+        val cb = (data[3].code - 32).coerceAtLeast(0)
+        val col = (data[4].code - 32).coerceAtLeast(1)
+        val row = (data[5].code - 32).coerceAtLeast(1)
+        val shift = (cb and 4) != 0
+        val alt = (cb and 8) != 0
+        val ctrl = (cb and 16) != 0
+        val isMotion = (cb and 32) != 0
+        val isWheel = (cb and 64) != 0
+        val btn = cb and 3
+        val kind = when {
+            isWheel && btn == 0 -> MouseEventKind.WHEEL_UP
+            isWheel && btn == 1 -> MouseEventKind.WHEEL_DOWN
+            isMotion -> MouseEventKind.MOVE
+            btn == 3 -> MouseEventKind.RELEASE
+            else -> MouseEventKind.PRESS
+        }
+        return MouseEvent(kind = kind, col = col, row = row, button = btn, shift = shift, alt = alt, ctrl = ctrl)
+    }
+    return null
+}
 
 private val SINGLE_ASCII_KEYS: Array<String?> = Array<String?>(128) { code ->
     when (code) {
@@ -138,6 +206,11 @@ public fun parseKey(data: String): String? {
             }
         }
         return null
+    }
+    if (len >= 4 && data[1] == '\u001B' && (data[2] == '[' || data[2] == 'O')) {
+        // Double-ESC Alt-prefixed CSI/SS3 sequences (e.g. `\x1b\x1b[A`, `\x1b\x1bOA`, `\x1b\x1b[5~`)
+        val inner = parseKey(data.substring(1)) ?: return null
+        return if ("alt+" in inner) inner else normalizeKeyId("alt+$inner")
     }
     if (data[1] != '[' || isBracketedPaste(data)) return null
 

@@ -304,7 +304,23 @@ public fun graphemeWidth(str: String, start: Int, end: Int): Int {
 private fun isWideCodePoint(cp: Int): Boolean =
     cp >= 0x1100 && (
         cp <= 0x115F ||
+            cp == 0x231A || cp == 0x231B ||
             cp == 0x2329 || cp == 0x232A ||
+            cp in 0x23E9..0x23EC || cp == 0x23F0 || cp == 0x23F3 ||
+            cp == 0x25FD || cp == 0x25FE ||
+            cp == 0x2614 || cp == 0x2615 ||
+            cp in 0x2648..0x2653 ||
+            cp == 0x267F || cp == 0x2693 || cp == 0x26A1 ||
+            cp == 0x26AA || cp == 0x26AB ||
+            cp == 0x26BD || cp == 0x26BE ||
+            cp == 0x26C4 || cp == 0x26C5 ||
+            cp == 0x26CE || cp == 0x26D4 || cp == 0x26EA ||
+            cp == 0x26F2 || cp == 0x26F3 || cp == 0x26F5 || cp == 0x26FA || cp == 0x26FD ||
+            cp == 0x2705 || cp == 0x270A || cp == 0x270B || cp == 0x2728 ||
+            cp == 0x274C || cp == 0x274E ||
+            cp in 0x2753..0x2755 || cp == 0x2757 ||
+            cp in 0x2795..0x2797 || cp == 0x27B0 || cp == 0x27BF ||
+            cp == 0x2B1B || cp == 0x2B1C || cp == 0x2B50 || cp == 0x2B55 ||
             cp in 0x2E80..0x303E ||
             cp in 0x3040..0xA4CF ||
             cp in 0xAC00..0xD7A3 ||
@@ -313,10 +329,39 @@ private fun isWideCodePoint(cp: Int): Boolean =
             cp in 0xFE30..0xFE6F ||
             cp in 0xFF00..0xFF60 ||
             cp in 0xFFE0..0xFFE6 ||
+            cp == 0x1F004 || cp == 0x1F0CF || cp == 0x1F18E ||
+            cp in 0x1F191..0x1F19A ||
+            cp in 0x1F201..0x1F251 ||
             cp in 0x1F300..0x1F9FF ||
             cp in 0x1FA70..0x1FAFF ||
             cp in 0x20000..0x3FFFD
         )
+
+/**
+ * Returns the UTF-16 start offset of the grapheme cluster immediately preceding [offset] in [str].
+ * Fast-paths ASCII in O(1) without scanning from index 0.
+ */
+public fun prevGraphemeStart(str: String, offset: Int): Int {
+    val clamped = offset.coerceIn(0, str.length)
+    if (clamped <= 0) return 0
+    val prevChar = str[clamped - 1]
+    if (prevChar.code in 0x00..0x7F && (clamped < 2 || str[clamped - 2].code in 0x00..0x7F)) {
+        return clamped - 1
+    }
+    var pos = (clamped - 64).coerceAtLeast(0)
+    // Back up past any low surrogate so we start on a valid code point boundary
+    if (pos > 0 && str[pos].isLowSurrogate()) pos--
+    // If still inside a ZWJ/combining cluster, scan from 0 to guarantee exact boundary
+    if (pos > 0 && str[pos].code >= 0x80) pos = 0
+    var lastStart = pos
+    while (pos < clamped) {
+        lastStart = pos
+        val next = nextGraphemeEnd(str, pos)
+        if (next <= pos) break
+        pos = next
+    }
+    return lastStart
+}
 
 internal fun readCodePoint(str: String, index: Int): Pair<Int, Int> {
     val c1 = str[index]
@@ -585,7 +630,7 @@ public fun wrapTextWithAnsi(text: String, width: Int): List<String> {
     if (width <= 0) return listOf("")
     if ('\r' !in text && '\n' !in text) {
         if (visibleWidth(text) <= width) {
-            if ('\u001B' !in text) return listOf(text)
+            if ('\u001B' !in text || !mayNeedLineEndReset(text)) return listOf(text)
             val tracker = AnsiCodeTracker()
             updateTrackerSlice(text, 0, text.length, tracker)
             val endReset = tracker.getLineEndReset()
@@ -623,6 +668,58 @@ public fun wrapTextWithAnsi(text: String, width: Int): List<String> {
         lineStart = nl + 1
     }
     return result
+}
+
+/**
+ * Fast O(N) scan checking whether [text] can possibly leave underline (`4m`), strikethrough (`9m`),
+ * or an OSC 8 hyperlink (`\x1b]8;`) open at line end. Avoids allocating an [AnsiCodeTracker] on
+ * common color-only SGR lines (such as syntax-highlighted code).
+ */
+private fun mayNeedLineEndReset(text: String): Boolean {
+    val len = text.length
+    var i = text.indexOf('\u001B')
+    while (i >= 0 && i + 1 < len) {
+        val next = text[i + 1]
+        if (next == ']') {
+            if (i + 3 < len && text[i + 2] == '8' && text[i + 3] == ';') return true
+        } else if (next == '[') {
+            // Look for SGR parameter '4' or '9' inside ESC [ ... m (not part of 38/48/39/49/24/29/256 color params)
+            var j = i + 2
+            var param = 0
+            var hasDigits = false
+            var skipColorArgs = 0
+            while (j < len) {
+                val c = text[j]
+                if (c in '0'..'9') {
+                    param = param * 10 + (c.code - '0'.code)
+                    hasDigits = true
+                    j++
+                    continue
+                }
+                if (c == ';' || c == 'm') {
+                    if (hasDigits) {
+                        if (skipColorArgs > 0) {
+                            skipColorArgs--
+                        } else if (param == 38 || param == 48) {
+                            // 38;5;n (2 args) or 38;2;r;g;b (4 args): peek next param
+                            skipColorArgs = if (c == ';' && j + 1 < len && text[j + 1] == '2') 4 else 2
+                        } else if (param == 4 || param == 9) {
+                            return true
+                        }
+                    }
+                    param = 0
+                    hasDigits = false
+                    if (c == 'm') break
+                    j++
+                    continue
+                }
+                if (c.code in 0x40..0x7E) break
+                j++
+            }
+        }
+        i = text.indexOf('\u001B', i + 1)
+    }
+    return false
 }
 
 private fun wrapSingleLineInto(line: String, width: Int, tracker: AnsiCodeTracker, out: MutableList<String>) {

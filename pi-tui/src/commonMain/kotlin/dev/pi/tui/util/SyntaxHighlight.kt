@@ -352,13 +352,27 @@ public object SyntaxHighlight {
                     sb.append(theme.comment(line.substring(i)))
                     break
                 }
+                c == '\'' && family == LangFamily.RUST -> {
+                    val charEnd = scanRustCharLiteral(line, i)
+                    if (charEnd > i) {
+                        sb.append(theme.string(line.substring(i, charEnd)))
+                        i = charEnd
+                    } else if (i + 1 < len && (line[i + 1].isLetter() || line[i + 1] == '_')) {
+                        val end = scanWord(line, i + 1, allowHyphen = false)
+                        sb.append(theme.annotation(line.substring(i, end)))
+                        i = end
+                    } else {
+                        sb.append(c)
+                        i++
+                    }
+                }
                 c == '"' || c == '\'' || (c == '`' && (family == LangFamily.JS_TS || family == LangFamily.GO || family == LangFamily.SHELL)) -> {
                     val end = scanQuoted(line, i, c)
                     sb.append(theme.string(line.substring(i, end)))
                     i = end
                 }
                 (c == '@' || (c == '#' && family == LangFamily.RUST)) && i + 1 < len && line[i + 1].isLetter() -> {
-                    val end = scanWord(line, i + 1)
+                    val end = scanWord(line, i + 1, allowHyphen = false)
                     sb.append(theme.annotation(line.substring(i, end)))
                     i = end
                 }
@@ -368,7 +382,7 @@ public object SyntaxHighlight {
                         val close = line.indexOf('}', i + 2)
                         if (close >= 0) close + 1 else len
                     } else {
-                        scanWord(line, i + 1)
+                        scanWord(line, i + 1, allowHyphen = false)
                     }
                     sb.append(theme.property(line.substring(i, end)))
                     i = end
@@ -379,7 +393,8 @@ public object SyntaxHighlight {
                     i = end
                 }
                 c.isLetter() || c == '_' -> {
-                    val end = scanWord(line, i)
+                    val allowHyphen = family == LangFamily.CSS || family == LangFamily.SHELL || family == LangFamily.POWERSHELL
+                    val end = scanWord(line, i, allowHyphen = allowHyphen)
                     val word = line.substring(i, end)
                     val lookup = if (caseInsensitiveKw) word.lowercase() else word
                     when {
@@ -432,10 +447,26 @@ public object SyntaxHighlight {
         return i
     }
 
-    private fun scanWord(str: String, start: Int): Int {
+    private fun scanRustCharLiteral(str: String, start: Int): Int {
+        val len = str.length
+        if (start + 2 >= len) return -1
+        if (str[start + 1] == '\\') {
+            // Escaped char: '\n', '\x7F', '\u{1F600}'
+            val close = str.indexOf('\'', start + 2)
+            return if (close in (start + 3)..(start + 12)) close + 1 else -1
+        }
+        val nextCp = if (str[start + 1].isHighSurrogate() && start + 2 < len && str[start + 2].isLowSurrogate()) {
+            start + 3
+        } else {
+            start + 2
+        }
+        return if (nextCp < len && str[nextCp] == '\'') nextCp + 1 else -1
+    }
+
+    private fun scanWord(str: String, start: Int, allowHyphen: Boolean = false): Int {
         var i = start
-        while (i < str.length && (str[i].isLetterOrDigit() || str[i] == '_' || str[i] == '-')) {
-            if (str[i] == '-' && (i + 1 >= str.length || !str[i + 1].isLetter())) break
+        while (i < str.length && (str[i].isLetterOrDigit() || str[i] == '_' || (allowHyphen && str[i] == '-'))) {
+            if (allowHyphen && str[i] == '-' && (i + 1 >= str.length || !str[i + 1].isLetter())) break
             i++
         }
         return i

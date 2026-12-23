@@ -633,20 +633,32 @@ public class AssistantMessageComponent(
             ) {
                 existingThinking
             } else {
-                val built = ArrayList<String>(if (showThinking) thinkingPreviewLines.size + 1 else 1)
+                val built = ArrayList<String>(if (showThinking) thinkingPreviewLines.size + 4 else 1)
                 if (showThinking) {
                     val innerW = (width - 6).coerceAtLeast(8)
                     val rail = "   " + InteractiveTheme.borderSubtle("┆ ")
                     for (i in thinkingPreviewLines.indices) {
                         val line = thinkingPreviewLines[i].toString()
-                        built += rail + InteractiveTheme.thinking(truncateToWidth(line, innerW))
+                        if (line.length <= innerW && isSimplePrintableAscii(line)) {
+                            built += rail + InteractiveTheme.thinking(line)
+                        } else {
+                            val wrapped = wrapTextWithAnsi(InteractiveTheme.thinking(line), innerW)
+                            for (wl in wrapped) {
+                                built += rail + wl
+                            }
+                        }
                     }
                     if (thinkingExtraLines > 0) {
-                        built += rail + InteractiveTheme.muted("… ($thinkingExtraLines more thinking lines; Ctrl+T to fold)")
+                        built += rail + InteractiveTheme.muted(
+                            truncateToWidth("… ($thinkingExtraLines more thinking lines; Ctrl+T to fold)", innerW),
+                        )
                     }
                 } else {
+                    val collapsedW = (width - 6).coerceAtLeast(8)
                     built += "   " + InteractiveTheme.borderSubtle("┆ ") +
-                        InteractiveTheme.muted("Thinking… ($thinkingCharCount chars; press Ctrl+T to expand)")
+                        InteractiveTheme.muted(
+                            truncateToWidth("Thinking… ($thinkingCharCount chars; press Ctrl+T to expand)", collapsedW),
+                        )
                 }
                 cachedThinkingLines = built
                 cachedThinkingWidth = width
@@ -658,26 +670,32 @@ public class AssistantMessageComponent(
             emptyList()
         }
 
-        val out = ArrayList<String>(2 + thinkingRendered.size + mdLines.size + 1)
-        out += ""
-        out += headerLine
-        if (thinkingRendered.isNotEmpty()) {
-            out.addAll(thinkingRendered)
-        }
-        if (mdLines.isNotEmpty()) {
-            out.addAll(mdLines)
+        val stopLine: String? = when (message.stopReason) {
+            StopReason.ERROR -> "  " + InteractiveTheme.error("✖ Error: ${message.errorMessage ?: "Request failed"}")
+            StopReason.ABORTED -> "  " + InteractiveTheme.warning("◼ Aborted")
+            StopReason.LENGTH -> "  " + InteractiveTheme.warning("⚠ Output truncated (max token limit reached)")
+            else -> null
         }
 
-        when (message.stopReason) {
-            StopReason.ERROR -> out += "  " + InteractiveTheme.error("✖ Error: ${message.errorMessage ?: "Request failed"}")
-            StopReason.ABORTED -> out += "  " + InteractiveTheme.warning("◼ Aborted")
-            StopReason.LENGTH -> out += "  " + InteractiveTheme.warning("⚠ Output truncated (max token limit reached)")
-            else -> Unit
-        }
+        // Zero-copy composite view over [blank, header, thinking, mdLines, stopLine]:
+        // avoids copying O(L) Markdown lines into a new ArrayList on every streaming delta.
+        val out: List<String> = CompositeAssistantLines(
+            headerLine = headerLine,
+            thinking = thinkingRendered,
+            body = mdLines,
+            stopLine = stopLine,
+        )
         cachedWidth = width
         cachedThemeVersion = themeVer
         cachedLines = out
         return out
+    }
+
+    private fun isSimplePrintableAscii(s: String): Boolean {
+        for (i in 0 until s.length) {
+            if (s[i].code !in 0x20..0x7E) return false
+        }
+        return true
     }
 
     private fun singleTextRefOrNull(msg: AssistantMessage): Any? {
@@ -739,7 +757,27 @@ public class AssistantMessageComponent(
     private companion object {
         val NO_BLOCK_SENTINEL: Any = Any()
         const val MAX_THINKING_PREVIEW_LINES: Int = 20
-        const val MAX_THINKING_PREVIEW_LINE_CHARS: Int = 512
+        const val MAX_THINKING_PREVIEW_LINE_CHARS: Int = 4096
+    }
+}
+
+private class CompositeAssistantLines(
+    private val headerLine: String,
+    private val thinking: List<String>,
+    private val body: List<String>,
+    private val stopLine: String?,
+) : AbstractList<String>() {
+    private val thinkingEnd: Int = 2 + thinking.size
+    private val bodyEnd: Int = thinkingEnd + body.size
+    override val size: Int = bodyEnd + if (stopLine != null) 1 else 0
+
+    override fun get(index: Int): String = when {
+        index == 0 -> ""
+        index == 1 -> headerLine
+        index < thinkingEnd -> thinking[index - 2]
+        index < bodyEnd -> body[index - thinkingEnd]
+        index == bodyEnd && stopLine != null -> stopLine
+        else -> throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
     }
 }
 
@@ -772,6 +810,11 @@ public class ToolExecutionComponent(
     private var cachedMeta: String? = null
     private var cachedBody: String? = null
     private var cachedBodyComputed: Boolean = false
+    private var cachedBodyThemeVersion: Long = -1L
+    private var cachedWrappedBodyLines: List<String>? = null
+    private var cachedWrappedBodyWidth: Int = -1
+    private var cachedWrappedBodyThemeVersion: Long = -1L
+    private var cachedWrappedBodyState: ToolBoxState? = null
     private var cachedWidth: Int = -1
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
@@ -781,6 +824,7 @@ public class ToolExecutionComponent(
         cachedMeta = null
         cachedBody = null
         cachedBodyComputed = false
+        cachedWrappedBodyLines = null
         cachedLines = null
     }
 
@@ -789,6 +833,7 @@ public class ToolExecutionComponent(
             expanded = value
             cachedBody = null
             cachedBodyComputed = false
+            cachedWrappedBodyLines = null
             cachedLines = null
         }
     }
@@ -798,6 +843,7 @@ public class ToolExecutionComponent(
         if (spinnerGlyph != glyph || elapsedLabel != elapsedText) {
             spinnerGlyph = glyph
             elapsedLabel = elapsedText
+            // Decouple spinner/elapsed header updates from cached body & wrapped lines (O(1) per 10Hz tick!)
             cachedHeader = null
             cachedMeta = null
             cachedLines = null
@@ -827,6 +873,7 @@ public class ToolExecutionComponent(
 
     override fun invalidate() {
         cachedWidth = -1
+        cachedWrappedBodyLines = null
         cachedLines = null
     }
 
@@ -836,12 +883,16 @@ public class ToolExecutionComponent(
             return cachedLines!!
         }
         val showBody = expanded || ToolRenderers.shouldShowBodyWhenCollapsed(toolName, state)
-        if (cachedContentThemeVersion != themeVer || cachedHeader == null || !cachedBodyComputed) {
+        if (cachedContentThemeVersion != themeVer || cachedHeader == null || cachedMeta == null) {
             cachedHeader = ToolRenderers.renderHeader(toolName, args, state, details, spinnerGlyph = spinnerGlyph)
             cachedMeta = ToolRenderers.renderTimelineMeta(toolName, args, outputText, state, details, elapsedLabel)
+            cachedContentThemeVersion = themeVer
+        }
+        if (cachedBodyThemeVersion != themeVer || !cachedBodyComputed) {
             cachedBody = if (showBody) ToolRenderers.renderBody(toolName, args, outputText, details, expanded) else null
             cachedBodyComputed = true
-            cachedContentThemeVersion = themeVer
+            cachedBodyThemeVersion = themeVer
+            cachedWrappedBodyLines = null
         }
 
         val railChar = when (state) {
@@ -850,43 +901,103 @@ public class ToolExecutionComponent(
             ToolBoxState.ERROR -> InteractiveTheme.error("│")
         }
         val headPrefix = "   $railChar "
-        val bodyPrefix = "   $railChar   "
-        val bodyW = (width - 7).coerceAtLeast(10)
-
-        val out = ArrayList<String>(16)
         val rightMeta = cachedMeta?.takeIf { it.isNotBlank() }?.let { "$it " }.orEmpty()
-        out += truncateToWidth(spreadLeftRight(headPrefix + cachedHeader!!, rightMeta, width), width)
+        val headerRow = truncateToWidth(spreadLeftRight(headPrefix + cachedHeader!!, rightMeta, width), width)
 
-        val body = cachedBody
-        if (!body.isNullOrBlank()) {
-            val isDiff = toolName == "edit"
-            val addBg = InteractiveTheme.current.diffAddBg
-            val remBg = InteractiveTheme.current.diffRemoveBg
-            for (rawLine in body.lineSequence()) {
-                val plain = stripAnsi(rawLine)
-                val rowBg = when {
-                    !isDiff -> ""
-                    plain.startsWith("+") && !plain.startsWith("+++") -> addBg
-                    plain.startsWith("-") && !plain.startsWith("---") -> remBg
-                    else -> ""
-                }
-                if (rowBg.isNotEmpty()) {
-                    val wrapped = wrapTextWithAnsi(rawLine, bodyW)
-                    for (wl in wrapped) {
-                        out += bodyPrefix + InteractiveTheme.fillSurface(wl, bodyW, rowBg)
+        val wrappedBody: List<String> = if (
+            cachedWrappedBodyLines != null &&
+            cachedWrappedBodyWidth == width &&
+            cachedWrappedBodyThemeVersion == themeVer &&
+            cachedWrappedBodyState == state
+        ) {
+            cachedWrappedBodyLines!!
+        } else {
+            val body = cachedBody
+            val built: List<String> = if (body.isNullOrBlank()) {
+                emptyList()
+            } else {
+                val bodyPrefix = "   $railChar   "
+                val bodyW = (width - 7).coerceAtLeast(10)
+                val isDiff = toolName == "edit"
+                val addBg = InteractiveTheme.current.diffAddBg
+                val remBg = InteractiveTheme.current.diffRemoveBg
+                val checkDiffBg = isDiff && (addBg.isNotEmpty() || remBg.isNotEmpty())
+                val linesOut = ArrayList<String>(16)
+                for (rawLine in body.lineSequence()) {
+                    val rowBg = if (checkDiffBg) {
+                        when (classifyDiffPrefix(rawLine)) {
+                            '+' -> addBg
+                            '-' -> remBg
+                            else -> ""
+                        }
+                    } else {
+                        ""
                     }
-                } else {
-                    val wrapped = wrapTextWithAnsi(rawLine, bodyW)
-                    for (wl in wrapped) {
-                        out += truncateToWidth(bodyPrefix + wl, width)
+                    if (rowBg.isNotEmpty()) {
+                        val wrapped = wrapTextWithAnsi(rawLine, bodyW)
+                        for (wl in wrapped) {
+                            linesOut += bodyPrefix + InteractiveTheme.fillSurface(wl, bodyW, rowBg)
+                        }
+                    } else {
+                        val wrapped = wrapTextWithAnsi(rawLine, bodyW)
+                        for (wl in wrapped) {
+                            linesOut += truncateToWidth(bodyPrefix + wl, width)
+                        }
                     }
                 }
+                linesOut
             }
+            cachedWrappedBodyLines = built
+            cachedWrappedBodyWidth = width
+            cachedWrappedBodyThemeVersion = themeVer
+            cachedWrappedBodyState = state
+            built
+        }
+
+        val out: List<String> = if (wrappedBody.isEmpty()) {
+            listOf(headerRow)
+        } else {
+            HeaderPlusBodyLines(headerRow, wrappedBody)
         }
         cachedWidth = width
         cachedThemeVersion = themeVer
         cachedLines = out
         return out
+    }
+
+    /**
+     * Inspects the first visible non-ANSI characters of a diff line without allocating a `stripAnsi` String.
+     * Returns `'+'` for added lines (excluding `"+++"`), `'-'` for removed lines (excluding `"---"`), or `'\u0000'`.
+     */
+    private fun classifyDiffPrefix(line: String): Char {
+        val len = line.length
+        var i = 0
+        var first = '\u0000'
+        var repeatCount = 0
+        while (i < len) {
+            val c = line[i]
+            if (c == '\u001B') {
+                val next = i + 1
+                if (next < len && line[next] == '[') {
+                    var j = next + 1
+                    while (j < len && line[j].code !in 0x40..0x7E) j++
+                    i = if (j < len) j + 1 else len
+                    continue
+                }
+            }
+            if (first == '\u0000') {
+                if (c != '+' && c != '-') return '\u0000'
+                first = c
+                repeatCount = 1
+            } else if (c == first) {
+                repeatCount++
+                if (repeatCount >= 3) return '\u0000' // +++ or --- header
+            } else {
+                return first
+            }
+            i++
+        }
+        return first
     }
 
     private fun extractToolOutputText(result: AgentToolResult): String {
@@ -919,6 +1030,10 @@ public class BashExecutionComponent(
     private val liveOutput = StringBuilder()
     private var spinnerGlyph: String = "⠹"
     private var elapsedLabel: String? = null
+    private var bodyDirty: Boolean = true
+    private var cachedBodyWidth: Int = -1
+    private var cachedBodyThemeVersion: Long = -1L
+    private var cachedBodyLines: List<String> = emptyList()
     private var cachedWidth: Int = -1
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
@@ -938,16 +1053,19 @@ public class BashExecutionComponent(
         if (liveOutput.length > 64 * 1024) {
             liveOutput.deleteRange(0, liveOutput.length - 48 * 1024)
         }
+        bodyDirty = true
         cachedLines = null
     }
 
     public fun setResult(res: ProcessResult) {
         result = res
+        bodyDirty = true
         cachedLines = null
     }
 
     override fun invalidate() {
         cachedWidth = -1
+        bodyDirty = true
         cachedLines = null
     }
 
@@ -981,26 +1099,64 @@ public class BashExecutionComponent(
             res.timedOut -> InteractiveTheme.error("(timed out)")
             else -> InteractiveTheme.muted("(exit ${res.exitCode ?: "?"})")
         }
-        val out = ArrayList<String>(20)
-        out += ""
         val headLeft = "   $rail $icon ${AnsiColors.bold(InteractiveTheme.primary(prefix + command))}"
-        out += truncateToWidth(spreadLeftRight(headLeft, "$status ", width), width)
+        val headerRow = truncateToWidth(spreadLeftRight(headLeft, "$status ", width), width)
 
-        val outputToShow = res?.output?.takeIf { it.isNotBlank() } ?: liveOutput.toString()
-        if (outputToShow.isNotBlank()) {
-            val bodyPrefix = "   $rail   "
-            val bodyW = (width - 7).coerceAtLeast(10)
-            val shown = formatCollapsedTailPreview(outputToShow, maxTailLines = 14)
-            for (line in shown.lineSequence()) {
-                for (wl in wrapTextWithAnsi(InteractiveTheme.secondary(line), bodyW)) {
-                    out += truncateToWidth(bodyPrefix + wl, width)
+        val bodyLines = if (!bodyDirty && cachedBodyWidth == width && cachedBodyThemeVersion == themeVer) {
+            cachedBodyLines
+        } else {
+            val outputToShow = res?.output?.takeIf { it.isNotBlank() } ?: liveOutput.toString()
+            val built = if (outputToShow.isNotBlank()) {
+                val bodyPrefix = "   $rail   "
+                val bodyW = (width - 7).coerceAtLeast(10)
+                val shown = formatCollapsedTailPreview(outputToShow, maxTailLines = 14)
+                val acc = ArrayList<String>(16)
+                for (line in shown.lineSequence()) {
+                    for (wl in wrapTextWithAnsi(InteractiveTheme.secondary(line), bodyW)) {
+                        acc += truncateToWidth(bodyPrefix + wl, width)
+                    }
                 }
+                acc
+            } else {
+                emptyList()
             }
+            cachedBodyLines = built
+            cachedBodyWidth = width
+            cachedBodyThemeVersion = themeVer
+            bodyDirty = false
+            built
         }
+
+        val out: List<String> = BlankHeaderPlusBodyLines(headerRow, bodyLines)
         cachedWidth = width
         cachedThemeVersion = themeVer
         cachedLines = out
         return out
+    }
+}
+
+private class HeaderPlusBodyLines(
+    private val header: String,
+    private val body: List<String>,
+) : AbstractList<String>() {
+    override val size: Int = 1 + body.size
+    override fun get(index: Int): String = when {
+        index == 0 -> header
+        index in 1..body.size -> body[index - 1]
+        else -> throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
+    }
+}
+
+private class BlankHeaderPlusBodyLines(
+    private val header: String,
+    private val body: List<String>,
+) : AbstractList<String>() {
+    override val size: Int = 2 + body.size
+    override fun get(index: Int): String = when {
+        index == 0 -> ""
+        index == 1 -> header
+        index in 2 until size -> body[index - 2]
+        else -> throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
     }
 }
 
@@ -1109,7 +1265,11 @@ public class InspectorPanelComponent(
         val expandTools = expandToolsProvider()
         val tools = recentToolsProvider()
         val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
-        val mcpKey = mcpSnaps.joinToString("|") { "${it.name}:${it.status}:${it.tools.size}" }
+        val mcpKey = if (mcpSnaps.isEmpty()) {
+            ""
+        } else {
+            mcpSnaps.joinToString("|") { "${it.name}:${it.status}:${it.tools.size}" }
+        }
         val themeVer = InteractiveTheme.version
 
         if (

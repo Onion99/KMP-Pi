@@ -520,21 +520,56 @@ public object ToolRenderers {
             }
         }
 
-        val minusSb = StringBuilder(oldLine.length + 32).append(InteractiveTheme.diffRemove("-"))
-        for (idx in oldTokens.indices) {
-            minusSb.append(
-                if (oldKeep[idx]) InteractiveTheme.diffRemove(oldTokens[idx])
-                else InteractiveTheme.diffRemoveInline(oldTokens[idx]),
-            )
-        }
-        val plusSb = StringBuilder(newLine.length + 32).append(InteractiveTheme.diffAdd("+"))
-        for (idx in newTokens.indices) {
-            plusSb.append(
-                if (newKeep[idx]) InteractiveTheme.diffAdd(newTokens[idx])
-                else InteractiveTheme.diffAddInline(newTokens[idx]),
-            )
-        }
+        val minusSb = StringBuilder(oldLine.length + 32)
+        appendCoalescedDiffRuns(
+            sb = minusSb,
+            prefix = "-",
+            tokens = oldTokens,
+            keep = oldKeep,
+            baseStyle = InteractiveTheme::diffRemove,
+            inlineStyle = InteractiveTheme::diffRemoveInline,
+        )
+        val plusSb = StringBuilder(newLine.length + 32)
+        appendCoalescedDiffRuns(
+            sb = plusSb,
+            prefix = "+",
+            tokens = newTokens,
+            keep = newKeep,
+            baseStyle = InteractiveTheme::diffAdd,
+            inlineStyle = InteractiveTheme::diffAddInline,
+        )
         return minusSb.toString() to plusSb.toString()
+    }
+
+    private fun appendCoalescedDiffRuns(
+        sb: StringBuilder,
+        prefix: String,
+        tokens: List<String>,
+        keep: BooleanArray,
+        baseStyle: (String) -> String,
+        inlineStyle: (String) -> String,
+    ) {
+        if (tokens.isEmpty()) {
+            sb.append(baseStyle(prefix))
+            return
+        }
+        val runBuf = StringBuilder(64)
+        var i = 0
+        if (keep[0]) {
+            runBuf.append(prefix)
+        } else {
+            sb.append(baseStyle(prefix))
+        }
+        while (i < tokens.size) {
+            val isKept = keep[i]
+            while (i < tokens.size && keep[i] == isKept) {
+                runBuf.append(tokens[i])
+                i++
+            }
+            val seg = runBuf.toString()
+            runBuf.clear()
+            sb.append(if (isKept) baseStyle(seg) else inlineStyle(seg))
+        }
     }
 
     private fun tokenizeDiffWords(line: String): List<String> {

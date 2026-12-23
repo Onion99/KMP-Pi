@@ -60,6 +60,48 @@ public data class PiThemePalette(
 )
 
 public object PiThemePalettes {
+    private fun precomputedSyntaxTheme(
+        keywordHex: String,
+        typeHex: String,
+        stringHex: String,
+        numberHex: String,
+        commentHex: String,
+        functionHex: String,
+        propertyHex: String,
+        annotationHex: String,
+        diffAddHex: String,
+        diffRemoveHex: String,
+        diffHeaderHex: String,
+        defaultHex: String,
+    ): SyntaxTheme {
+        val kw = AnsiColors.fgHex(keywordHex)
+        val ty = AnsiColors.fgHex(typeHex)
+        val st = AnsiColors.fgHex(stringHex)
+        val nu = AnsiColors.fgHex(numberHex)
+        val co = AnsiColors.fgHex(commentHex)
+        val fn = AnsiColors.fgHex(functionHex)
+        val pr = AnsiColors.fgHex(propertyHex)
+        val an = AnsiColors.fgHex(annotationHex)
+        val da = AnsiColors.fgHex(diffAddHex)
+        val dr = AnsiColors.fgHex(diffRemoveHex)
+        val dh = AnsiColors.fgHex(diffHeaderHex)
+        val df = AnsiColors.fgHex(defaultHex)
+        return SyntaxTheme(
+            keyword = { "$kw$it\u001B[39m" },
+            type = { "$ty$it\u001B[39m" },
+            string = { "$st$it\u001B[39m" },
+            number = { "$nu$it\u001B[39m" },
+            comment = { "$co$it\u001B[39m" },
+            function = { "$fn$it\u001B[39m" },
+            property = { "$pr$it\u001B[39m" },
+            annotation = { "$an$it\u001B[39m" },
+            diffAdd = { "$da$it\u001B[39m" },
+            diffRemove = { "$dr$it\u001B[39m" },
+            diffHeader = { "$dh$it\u001B[39m" },
+            default = { "$df$it\u001B[39m" },
+        )
+    }
+
     public val DARK: PiThemePalette = PiThemePalette(
         name = "dark",
         accentFg = AnsiColors.fgHex("#58A6FF"),
@@ -76,19 +118,19 @@ public object PiThemePalettes {
         diffRemoveHighlightBg = AnsiColors.bgHex("#61232B"),
         toolBadgeFg = AnsiColors.fgHex("#BC8CFF"),
         dirFg = AnsiColors.fgHex("#79C0FF"),
-        syntax = SyntaxTheme(
-            keyword = { AnsiColors.fgHex("#FF7B72") + it + "\u001B[39m" },
-            type = { AnsiColors.fgHex("#79C0FF") + it + "\u001B[39m" },
-            string = { AnsiColors.fgHex("#A5D6FF") + it + "\u001B[39m" },
-            number = { AnsiColors.fgHex("#79C0FF") + it + "\u001B[39m" },
-            comment = { AnsiColors.fgHex("#8B949E") + it + "\u001B[39m" },
-            function = { AnsiColors.fgHex("#D2A8FF") + it + "\u001B[39m" },
-            property = { AnsiColors.fgHex("#79C0FF") + it + "\u001B[39m" },
-            annotation = { AnsiColors.fgHex("#E3B341") + it + "\u001B[39m" },
-            diffAdd = { AnsiColors.fgHex("#7EE787") + it + "\u001B[39m" },
-            diffRemove = { AnsiColors.fgHex("#FFA198") + it + "\u001B[39m" },
-            diffHeader = { AnsiColors.fgHex("#58A6FF") + it + "\u001B[39m" },
-            default = { AnsiColors.fgHex("#E6EDF3") + it + "\u001B[39m" },
+        syntax = precomputedSyntaxTheme(
+            keywordHex = "#FF7B72",
+            typeHex = "#79C0FF",
+            stringHex = "#A5D6FF",
+            numberHex = "#79C0FF",
+            commentHex = "#8B949E",
+            functionHex = "#D2A8FF",
+            propertyHex = "#79C0FF",
+            annotationHex = "#E3B341",
+            diffAddHex = "#7EE787",
+            diffRemoveHex = "#FFA198",
+            diffHeaderHex = "#58A6FF",
+            defaultHex = "#E6EDF3",
         ),
         fgPrimary = AnsiColors.fgHex("#E6EDF3"),
         fgSecondary = AnsiColors.fgHex("#9DA7B3"),
@@ -125,19 +167,19 @@ public object PiThemePalettes {
         diffRemoveHighlightBg = AnsiColors.bgHex("#FFCECB"),
         toolBadgeFg = AnsiColors.fgHex("#8250DF"),
         dirFg = AnsiColors.fgHex("#0550AE"),
-        syntax = SyntaxTheme(
-            keyword = { AnsiColors.fgHex("#CF222E") + it + "\u001B[39m" },
-            type = { AnsiColors.fgHex("#0550AE") + it + "\u001B[39m" },
-            string = { AnsiColors.fgHex("#0A3069") + it + "\u001B[39m" },
-            number = { AnsiColors.fgHex("#0550AE") + it + "\u001B[39m" },
-            comment = { AnsiColors.fgHex("#6E7781") + it + "\u001B[39m" },
-            function = { AnsiColors.fgHex("#8250DF") + it + "\u001B[39m" },
-            property = { AnsiColors.fgHex("#0550AE") + it + "\u001B[39m" },
-            annotation = { AnsiColors.fgHex("#953800") + it + "\u001B[39m" },
-            diffAdd = { AnsiColors.fgHex("#116329") + it + "\u001B[39m" },
-            diffRemove = { AnsiColors.fgHex("#82071E") + it + "\u001B[39m" },
-            diffHeader = { AnsiColors.fgHex("#0969DA") + it + "\u001B[39m" },
-            default = { AnsiColors.fgHex("#1F2328") + it + "\u001B[39m" },
+        syntax = precomputedSyntaxTheme(
+            keywordHex = "#CF222E",
+            typeHex = "#0550AE",
+            stringHex = "#0A3069",
+            numberHex = "#0550AE",
+            commentHex = "#6E7781",
+            functionHex = "#8250DF",
+            propertyHex = "#0550AE",
+            annotationHex = "#953800",
+            diffAddHex = "#116329",
+            diffRemoveHex = "#82071E",
+            diffHeaderHex = "#0969DA",
+            defaultHex = "#1F2328",
         ),
         fgPrimary = AnsiColors.fgHex("#1F2328"),
         fgSecondary = AnsiColors.fgHex("#57606A"),
@@ -521,11 +563,7 @@ public object InteractiveTheme {
             codeInline = { fgWrap(current.codeInlineFg, it) },
             codeBlock = { fgWrap(current.codeBlockDefaultFg, it) },
             highlightCodeLine = { line, lang ->
-                if (SyntaxHighlight.isSupported(lang)) {
-                    SyntaxHighlight.highlightLine(line, lang, current.syntax)
-                } else {
-                    null
-                }
+                SyntaxHighlight.highlightLineIfSupported(line, lang, current.syntax)
             },
             codeBlockBorder = { borderSubtle(it) },
             codeBlockHeader = { lang, innerW ->

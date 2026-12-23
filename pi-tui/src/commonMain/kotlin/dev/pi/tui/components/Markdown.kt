@@ -85,7 +85,12 @@ public class Markdown(
     private var trailFenceWidth: Int = -1
     private var trailFenceBgFn: ((String) -> String)? = null
     private var trailFenceOpenLine: String = ""
+    private var trailFenceDelimiter: String = ""
+    private var trailFenceLang: String = ""
+    private var trailFenceCodeWrapW: Int = 8
     private var trailFenceCommittedLen: Int = 0
+    private var trailFenceOpen: Boolean = false
+    private var trailFenceTailAligned: Boolean = false
     private var trailFenceSourceBlock: String = ""
     private var trailFenceCommittedRendered: ArrayList<String> = ArrayList()
     private var trailFenceClosingLine: String = ""
@@ -95,6 +100,8 @@ public class Markdown(
     private var trailListWidth: Int = -1
     private var trailListBgFn: ((String) -> String)? = null
     private var trailListCommittedLen: Int = 0
+    private var trailListOpen: Boolean = false
+    private var trailListTailAligned: Boolean = false
     private var trailListSourceBlock: String = ""
     private var trailListCommittedRendered: ArrayList<String> = ArrayList()
 
@@ -156,7 +163,12 @@ public class Markdown(
         trailFenceWidth = -1
         trailFenceBgFn = null
         trailFenceOpenLine = ""
+        trailFenceDelimiter = ""
+        trailFenceLang = ""
+        trailFenceCodeWrapW = 8
         trailFenceCommittedLen = 0
+        trailFenceOpen = false
+        trailFenceTailAligned = false
         trailFenceSourceBlock = ""
         trailFenceCommittedRendered = ArrayList()
         trailFenceClosingLine = ""
@@ -167,6 +179,8 @@ public class Markdown(
         trailListWidth = -1
         trailListBgFn = null
         trailListCommittedLen = 0
+        trailListOpen = false
+        trailListTailAligned = false
         trailListSourceBlock = ""
         trailListCommittedRendered = ArrayList()
     }
@@ -196,10 +210,46 @@ public class Markdown(
 
             appendNormalizedDelta(normalizedTail, deltaStr, deltaHasCr)
 
+            // Ultra-fast O(delta) zero-copy path for streaming open fenced code blocks or tight lists:
+            // scans only characters appended since `committedLen` directly inside `normalizedTail` without
+            // allocating `normalizedTail.toString()` or rescanning from index 0.
+            val fastStreamingTail: List<String>? = when {
+                trailFenceOpen && trailFenceWidth == width && trailFenceBgFn === currentBgFn ->
+                    tryAdvanceOpenFenceInTail(innerW, width, pad, currentBgFn)
+                trailListOpen && trailListWidth == width && trailListBgFn === currentBgFn ->
+                    tryAdvanceOpenListInTail(innerW, width, pad, currentBgFn)
+                else -> null
+            }
+            if (fastStreamingTail != null) {
+                if (cachedBlockRaw.isEmpty()) {
+                    cachedBlockRaw.add("")
+                    cachedBlockRendered.add(fastStreamingTail)
+                } else {
+                    cachedBlockRaw[cachedBlockRaw.lastIndex] = ""
+                    cachedBlockRendered[cachedBlockRendered.lastIndex] = fastStreamingTail
+                }
+                val prefixView = completedPrefixSnapshot ?: ChunkedPrefixList.from(completedChunks, completedLineCount).also {
+                    completedPrefixSnapshot = it
+                }
+                val out: List<String> = CompositeMarkdownLines(
+                    prefix = prefixView,
+                    hasSeparator = hasCompletedBlocks && fastStreamingTail.isNotEmpty(),
+                    separator = emptyLine,
+                    tail = fastStreamingTail,
+                    bottomPad = paddingY,
+                )
+                cachedWidth = width
+                cachedBgFn = currentBgFn
+                cachedLines = out
+                return@withLock out
+            }
+
             val tailText = normalizedTail.toString()
             val (tailBlocks, tailStarts) = splitTopLevelBlocksFrom(tailText, 0)
 
             val trailingRendered: List<String> = if (tailBlocks.isEmpty()) {
+                clearTrailFenceCache()
+                clearTrailListCache()
                 emptyList()
             } else {
                 if (tailBlocks.size > 1) {
@@ -207,8 +257,14 @@ public class Markdown(
                     val sepChunk = listOf(emptyLine)
                     for (i in 0 until tailBlocks.lastIndex) {
                         val blk = tailBlocks[i]
-                        val renderedBlk = if (i == 0 && cachedBlockRaw.isNotEmpty() && blk == cachedBlockRaw.last()) {
+                        val renderedBlk = if (i == 0 && cachedBlockRaw.isNotEmpty() && cachedBlockRaw.last().isNotEmpty() && blk == cachedBlockRaw.last()) {
                             cachedBlockRendered.last()
+                        } else if (i == 0 && trailFenceTailAligned) {
+                            tryRenderTrailingFencedBlock(blk, innerW, width, pad, currentBgFn, prefixVerified = true)
+                                ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
+                        } else if (i == 0 && trailListTailAligned) {
+                            tryRenderTrailingListBlock(blk, innerW, width, pad, currentBgFn, prefixVerified = true)
+                                ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
                         } else {
                             renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
                         }
@@ -235,20 +291,27 @@ public class Markdown(
                     clearTrailFenceCache()
                     clearTrailListCache()
                     val activeRaw = tailBlocks.last()
-                    val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false)
-                        ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false)
+                    val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
+                        ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
                         ?: renderAndPadBlock(activeRaw, innerW, width, pad, currentBgFn)
                     cachedBlockRaw.add(activeRaw)
                     cachedBlockRendered.add(activeRendered)
                     activeRendered
                 } else {
                     val activeRaw = tailBlocks[0]
-                    if (cachedBlockRaw.isNotEmpty() && activeRaw == cachedBlockRaw.last()) {
+                    val startOfActive = tailStarts[0]
+                    if (startOfActive > 0) {
+                        normalizedTail.deleteRange(0, startOfActive)
+                        clearTrailFenceCache()
+                        clearTrailListCache()
+                    }
+                    if (cachedBlockRaw.isNotEmpty() && cachedBlockRaw.last().isNotEmpty() && activeRaw == cachedBlockRaw.last()) {
                         cachedBlockRendered.last()
                     } else {
-                        val prefixVerified = cachedBlockRaw.isNotEmpty()
-                        val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified)
-                            ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified)
+                        val prefixVerified = (cachedBlockRaw.isNotEmpty() && startOfActive == 0) &&
+                            (trailFenceTailAligned || trailListTailAligned || cachedBlockRaw.last().isNotEmpty())
+                        val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
+                            ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                             ?: renderAndPadBlock(activeRaw, innerW, width, pad, currentBgFn)
                         if (cachedBlockRaw.isEmpty()) {
                             cachedBlockRaw.add(activeRaw)
@@ -297,6 +360,13 @@ public class Markdown(
             }
         }
 
+        if (allBlocks.isEmpty()) {
+            clearTrailFenceCache()
+            clearTrailListCache()
+        } else if (!sameLayout) {
+            clearTrailFenceCache()
+            clearTrailListCache()
+        }
         val nextBlockRaw = ArrayList<String>(allBlocks.size)
         val nextBlockRendered = ArrayList<List<String>>(allBlocks.size)
         for (idx in 0 until reusablePrefix) {
@@ -306,9 +376,12 @@ public class Markdown(
         for (idx in reusablePrefix until allBlocks.size) {
             val isTrailing = idx == allBlocks.lastIndex
             val paddedBlock = if (isTrailing) {
-                val prefixVerified = canReusePrefix && idx == cachedBlockRaw.lastIndex && allBlocks[idx].startsWith(cachedBlockRaw[idx])
-                tryRenderTrailingFencedBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified)
-                    ?: tryRenderTrailingListBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified)
+                val prefixVerified = canReusePrefix &&
+                    idx == cachedBlockRaw.lastIndex &&
+                    cachedBlockRaw[idx].isNotEmpty() &&
+                    allBlocks[idx].startsWith(cachedBlockRaw[idx])
+                tryRenderTrailingFencedBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
+                    ?: tryRenderTrailingListBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                     ?: renderAndPadBlock(allBlocks[idx], innerW, width, pad, currentBgFn)
             } else {
                 renderAndPadBlock(allBlocks[idx], innerW, width, pad, currentBgFn)
@@ -430,6 +503,187 @@ public class Markdown(
         return prefix + body
     }
 
+    private fun isPrintableAscii(s: String): Boolean {
+        for (i in 0 until s.length) {
+            if (s[i].code !in 0x20..0x7E) return false
+        }
+        return true
+    }
+
+    private fun wrapCodeLineFast(codeLine: String, highlighted: String?, codeWrapW: Int): List<String> {
+        val text = highlighted ?: codeLine
+        if (codeLine.length <= codeWrapW && isPrintableAscii(codeLine)) {
+            return listOf(text)
+        }
+        return wrapTextWithAnsi(text, codeWrapW)
+    }
+
+    private fun padCodeBlockLine(formatted: String, width: Int, pad: String, bgFn: ((String) -> String)?): String {
+        // When custom codeBlockLineBg is installed and there is no outer padding/bgFn, formatCodeBlockLine
+        // already padded the row to exact `width` columns; skip redundant O(W) visibleWidth rescan.
+        if (theme.codeBlockLineBg != null && paddingX == 0 && bgFn == null) {
+            return formatted
+        }
+        return padStyledLine(formatted, width, pad, bgFn)
+    }
+
+    private fun indexOfChar(sb: StringBuilder, ch: Char, start: Int): Int {
+        var i = start
+        val len = sb.length
+        while (i < len) {
+            if (sb[i] == ch) return i
+            i++
+        }
+        return -1
+    }
+
+    private fun trimmedStartsWith(sb: StringBuilder, lineStart: Int, lineEnd: Int, prefix: String): Boolean {
+        var s = lineStart
+        while (s < lineEnd && sb[s].isWhitespace()) s++
+        if (lineEnd - s < prefix.length) return false
+        for (k in prefix.indices) {
+            if (sb[s + k] != prefix[k]) return false
+        }
+        return true
+    }
+
+    /**
+     * Strictly O(delta) zero-copy advance for an already-open trailing fenced code block inside [normalizedTail].
+     * Returns `null` if a closing fence appeared so the caller falls through cleanly once.
+     */
+    private fun tryAdvanceOpenFenceInTail(
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ): List<String>? {
+        val len = normalizedTail.length
+        if (trailFenceCommittedLen <= 0 || trailFenceCommittedLen > len) {
+            trailFenceOpen = false
+            return null
+        }
+        var scanPos = trailFenceCommittedLen
+        while (scanPos < len) {
+            val nl = indexOfChar(normalizedTail, '\n', scanPos)
+            val lineEnd = if (nl < 0) len else nl
+            if (trimmedStartsWith(normalizedTail, scanPos, lineEnd, trailFenceDelimiter)) {
+                trailFenceOpen = false
+                return null
+            }
+            if (nl < 0) break
+            scanPos = nl + 1
+        }
+
+        var pos = trailFenceCommittedLen
+        var newCommittedEnd = trailFenceCommittedLen
+        var trailingActiveLines: List<String>? = null
+        val lang = trailFenceLang
+        val codeWrapW = trailFenceCodeWrapW
+
+        while (pos < len) {
+            val nl = indexOfChar(normalizedTail, '\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            val codeLine = normalizedTail.substring(pos, lineEnd)
+            val highlighted = theme.highlightCodeLine?.invoke(codeLine, lang)
+            val wrapped = wrapCodeLineFast(codeLine, highlighted, codeWrapW)
+            if (nl >= 0) {
+                for (wl in wrapped) {
+                    val styled = if (highlighted != null) wl else theme.codeBlock(wl)
+                    trailFenceCommittedRendered.add(padCodeBlockLine(formatCodeBlockLine(styled, innerW), width, pad, bgFn))
+                }
+                newCommittedEnd = nl + 1
+                pos = nl + 1
+            } else {
+                val active = ArrayList<String>(wrapped.size)
+                for (wl in wrapped) {
+                    val styled = if (highlighted != null) wl else theme.codeBlock(wl)
+                    active.add(padCodeBlockLine(formatCodeBlockLine(styled, innerW), width, pad, bgFn))
+                }
+                trailingActiveLines = active
+                break
+            }
+        }
+
+        trailFenceCommittedLen = newCommittedEnd
+        val hasTrailingBlank = trailingActiveLines == null && len > 0 && normalizedTail[len - 1] == '\n'
+        return TrailingFenceLinesView(
+            committed = trailFenceCommittedRendered,
+            committedSize = trailFenceCommittedRendered.size,
+            active = trailingActiveLines,
+            hasTrailingBlank = hasTrailingBlank,
+            blankCodeLine = trailFenceBlankCodeLine,
+            closingLine = trailFenceClosingLine,
+        )
+    }
+
+    /**
+     * Strictly O(delta) zero-copy advance for an active trailing tight bullet/ordered list inside [normalizedTail].
+     * Returns `null` if a blank line, non-list line, or table separator arrived.
+     */
+    private fun tryAdvanceOpenListInTail(
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ): List<String>? {
+        val len = normalizedTail.length
+        if (trailListCommittedLen <= 0 || trailListCommittedLen > len) {
+            trailListOpen = false
+            return null
+        }
+
+        var pos = trailListCommittedLen
+        var newCommittedEnd = trailListCommittedLen
+        var trailingActiveLines: List<String>? = null
+
+        while (pos < len) {
+            val nl = indexOfChar(normalizedTail, '\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            var nonWs = pos
+            while (nonWs < lineEnd && normalizedTail[nonWs].isWhitespace()) nonWs++
+            if (nonWs == lineEnd) {
+                if (nl < 0) {
+                    trailListCommittedLen = newCommittedEnd
+                    return TrailingListLinesView(trailListCommittedRendered, trailListCommittedRendered.size, null)
+                }
+                trailListCommittedLen = newCommittedEnd
+                trailListOpen = false
+                return null
+            }
+            val rawLine = normalizedTail.substring(pos, lineEnd)
+            if ('|' in rawLine && isTableSeparator(rawLine)) {
+                clearTrailListCache()
+                return null
+            }
+            val renderedItem = renderSingleListItemLine(rawLine, innerW)
+            if (renderedItem == null) {
+                clearTrailListCache()
+                return null
+            }
+            if (nl >= 0) {
+                for (rl in renderedItem) {
+                    trailListCommittedRendered.add(padStyledLine(rl, width, pad, bgFn))
+                }
+                newCommittedEnd = nl + 1
+                pos = nl + 1
+            } else {
+                val active = ArrayList<String>(renderedItem.size)
+                for (rl in renderedItem) {
+                    active.add(padStyledLine(rl, width, pad, bgFn))
+                }
+                trailingActiveLines = active
+                break
+            }
+        }
+
+        trailListCommittedLen = newCommittedEnd
+        return TrailingListLinesView(
+            committed = trailListCommittedRendered,
+            committedSize = trailListCommittedRendered.size,
+            active = trailingActiveLines,
+        )
+    }
+
     /**
      * Incremental line-cached renderer for a trailing fenced code block.
      * Reuses padded output for all already-terminated code lines so streaming a 1000-line
@@ -442,6 +696,7 @@ public class Markdown(
         pad: String,
         bgFn: ((String) -> String)?,
         prefixVerified: Boolean,
+        tailAligned: Boolean = false,
     ): List<String>? {
         val firstNl = block.indexOf('\n')
         val openLine = if (firstNl < 0) block else block.substring(0, firstNl)
@@ -449,6 +704,9 @@ public class Markdown(
         if (!trimmedOpen.startsWith("```") && !trimmedOpen.startsWith("~~~")) {
             clearTrailFenceCache()
             return null
+        }
+        if (trailListCommittedLen > 0 || trailListOpen || trailListTailAligned) {
+            clearTrailListCache()
         }
         val fence = trimmedOpen.substring(0, 3)
         val lang = trimmedOpen.substring(3).trim()
@@ -460,12 +718,15 @@ public class Markdown(
             trailFenceOpenLine == openLine &&
             trailFenceCommittedLen > 0 &&
             block.length >= trailFenceCommittedLen &&
-            (prefixVerified || block.regionMatches(0, trailFenceSourceBlock, 0, trailFenceCommittedLen))
+            (prefixVerified || (trailFenceSourceBlock.length >= trailFenceCommittedLen && block.regionMatches(0, trailFenceSourceBlock, 0, trailFenceCommittedLen)))
 
         if (!canExtend) {
             trailFenceWidth = width
             trailFenceBgFn = bgFn
             trailFenceOpenLine = openLine
+            trailFenceDelimiter = fence
+            trailFenceLang = lang
+            trailFenceCodeWrapW = codeWrapW
             trailFenceClosingLine = padStyledLine(renderCodeBlockFooter(innerW), width, pad, bgFn)
             trailFenceBlankCodeLine = padStyledLine(formatCodeBlockLine(theme.codeBlock(""), innerW), width, pad, bgFn)
             trailFenceCommittedRendered = ArrayList<String>(32).apply {
@@ -474,6 +735,8 @@ public class Markdown(
             if (firstNl < 0) {
                 // Only the opening fence line has arrived so far (no newline yet)
                 trailFenceCommittedLen = 0
+                trailFenceOpen = false
+                trailFenceTailAligned = false
                 trailFenceSourceBlock = ""
                 return listOf(trailFenceCommittedRendered[0], trailFenceClosingLine)
             }
@@ -504,12 +767,12 @@ public class Markdown(
             }
 
             val highlighted = theme.highlightCodeLine?.invoke(codeLine, lang)
-            val wrapped = wrapTextWithAnsi(highlighted ?: codeLine, codeWrapW)
+            val wrapped = wrapCodeLineFast(codeLine, highlighted, codeWrapW)
             if (nl >= 0) {
                 // Complete code line terminated by '\n' -> permanently commit into incremental cache
                 for (wl in wrapped) {
                     val styled = if (highlighted != null) wl else theme.codeBlock(wl)
-                    trailFenceCommittedRendered.add(padStyledLine(formatCodeBlockLine(styled, innerW), width, pad, bgFn))
+                    trailFenceCommittedRendered.add(padCodeBlockLine(formatCodeBlockLine(styled, innerW), width, pad, bgFn))
                 }
                 newCommittedEnd = nl + 1
                 pos = nl + 1
@@ -518,7 +781,7 @@ public class Markdown(
                 val active = ArrayList<String>(wrapped.size)
                 for (wl in wrapped) {
                     val styled = if (highlighted != null) wl else theme.codeBlock(wl)
-                    active.add(padStyledLine(formatCodeBlockLine(styled, innerW), width, pad, bgFn))
+                    active.add(padCodeBlockLine(formatCodeBlockLine(styled, innerW), width, pad, bgFn))
                 }
                 trailingActiveLines = active
                 break
@@ -529,19 +792,19 @@ public class Markdown(
             trailFenceCommittedLen = newCommittedEnd
             trailFenceSourceBlock = block
         }
+        trailFenceOpen = tailAligned && !closed && trailFenceCommittedLen > 0
+        trailFenceTailAligned = tailAligned && trailFenceCommittedLen > 0
 
         // Match renderMarkdownBlocks (`block.split('\n')`) when an open fence ends with a trailing '\n'
         val hasTrailingBlank = !closed && trailingActiveLines == null && len > 0 && block[len - 1] == '\n'
-        val activeCount = (trailingActiveLines?.size ?: 0) + (if (hasTrailingBlank) 1 else 0)
-        val result = ArrayList<String>(trailFenceCommittedRendered.size + activeCount + 1)
-        result.addAll(trailFenceCommittedRendered)
-        if (trailingActiveLines != null) {
-            result.addAll(trailingActiveLines)
-        } else if (hasTrailingBlank) {
-            result.add(trailFenceBlankCodeLine)
-        }
-        result.add(trailFenceClosingLine)
-        return result
+        return TrailingFenceLinesView(
+            committed = trailFenceCommittedRendered,
+            committedSize = trailFenceCommittedRendered.size,
+            active = trailingActiveLines,
+            hasTrailingBlank = hasTrailingBlank,
+            blankCodeLine = trailFenceBlankCodeLine,
+            closingLine = trailFenceClosingLine,
+        )
     }
 
     /**
@@ -556,6 +819,7 @@ public class Markdown(
         pad: String,
         bgFn: ((String) -> String)?,
         prefixVerified: Boolean,
+        tailAligned: Boolean = false,
     ): List<String>? {
         val len = block.length
         if (len == 0) {
@@ -574,16 +838,42 @@ public class Markdown(
             return null
         }
 
+        if (trailFenceCommittedLen > 0 || trailFenceOpen || trailFenceTailAligned) {
+            clearTrailFenceCache()
+        }
+
+        // Exact finalized-list hit when splitTopLevelBlocksFrom trimmed the single trailing '\n'
+        // immediately before a blank line that closed the list.
+        if (
+            prefixVerified &&
+            trailListTailAligned &&
+            trailListWidth == width &&
+            trailListBgFn === bgFn &&
+            trailListCommittedLen > 0 &&
+            len == trailListCommittedLen - 1 &&
+            trailListCommittedLen <= normalizedTail.length &&
+            normalizedTail[trailListCommittedLen - 1] == '\n'
+        ) {
+            trailListOpen = false
+            return TrailingListLinesView(
+                committed = trailListCommittedRendered,
+                committedSize = trailListCommittedRendered.size,
+                active = null,
+            )
+        }
+
         val canExtend = trailListWidth == width &&
             trailListBgFn === bgFn &&
             trailListCommittedLen > 0 &&
             len >= trailListCommittedLen &&
-            (prefixVerified || block.regionMatches(0, trailListSourceBlock, 0, trailListCommittedLen))
+            (prefixVerified || (trailListSourceBlock.length >= trailListCommittedLen && block.regionMatches(0, trailListSourceBlock, 0, trailListCommittedLen)))
 
         if (!canExtend) {
             trailListWidth = width
             trailListBgFn = bgFn
             trailListCommittedLen = 0
+            trailListOpen = false
+            trailListTailAligned = false
             trailListSourceBlock = ""
             trailListCommittedRendered = ArrayList(32)
         }
@@ -626,12 +916,14 @@ public class Markdown(
             trailListCommittedLen = newCommittedEnd
             trailListSourceBlock = block
         }
+        trailListOpen = tailAligned && trailListCommittedLen > 0
+        trailListTailAligned = tailAligned && trailListCommittedLen > 0
 
-        val activeCount = trailingActiveLines?.size ?: 0
-        val result = ArrayList<String>(trailListCommittedRendered.size + activeCount)
-        result.addAll(trailListCommittedRendered)
-        if (trailingActiveLines != null) result.addAll(trailingActiveLines)
-        return result
+        return TrailingListLinesView(
+            committed = trailListCommittedRendered,
+            committedSize = trailListCommittedRendered.size,
+            active = trailingActiveLines,
+        )
     }
 
     private fun renderSingleListItemLine(line: String, width: Int): List<String>? {
@@ -1015,9 +1307,12 @@ public class Markdown(
                         i += 2
                     }
                 }
-                // Italic *...*
-                input[i] == '*' && (i == 0 || input[i - 1] != '*') -> {
-                    val close = if (noMoreItalic) -1 else input.indexOf('*', i + 1)
+                // Italic *...* (must not open/close on whitespace, and must skip nested **bold** pairs)
+                input[i] == '*' &&
+                    (i == 0 || input[i - 1] != '*') &&
+                    i + 1 < input.length &&
+                    !input[i + 1].isWhitespace() -> {
+                    val close = if (noMoreItalic) -1 else findClosingSingleStar(input, i + 1)
                     if (close > i + 1) {
                         sb.append(AnsiColors.italic(renderInline(input.substring(i + 1, close))))
                         i = close + 1
@@ -1036,6 +1331,24 @@ public class Markdown(
         return sb.toString()
     }
 
+    private fun findClosingSingleStar(input: String, from: Int): Int {
+        var j = from
+        val len = input.length
+        while (j < len) {
+            if (input[j] == '*') {
+                if (j + 1 < len && input[j + 1] == '*') {
+                    j += 2
+                    continue
+                }
+                if (!input[j - 1].isWhitespace()) {
+                    return j
+                }
+            }
+            j++
+        }
+        return -1
+    }
+
     private companion object {
         val HR_REGEX = Regex("^(-{3,}|\\*{3,}|_{3,})$")
         val HEADING_REGEX = Regex("^(#{1,6})\\s+(.+)$")
@@ -1044,6 +1357,44 @@ public class Markdown(
         val PARA_UL_REGEX = Regex("^[-*+]\\s+.*")
         val PARA_OL_REGEX = Regex("^\\d+\\.\\s+.*")
         val TABLE_SEP_REGEX = Regex("^:?-{3,}:?$")
+    }
+}
+
+private class TrailingFenceLinesView(
+    private val committed: ArrayList<String>,
+    private val committedSize: Int,
+    private val active: List<String>?,
+    private val hasTrailingBlank: Boolean,
+    private val blankCodeLine: String,
+    private val closingLine: String,
+) : AbstractList<String>() {
+    private val activeSize: Int = active?.size ?: if (hasTrailingBlank) 1 else 0
+    override val size: Int = committedSize + activeSize + 1
+
+    override fun get(index: Int): String {
+        if (index < 0 || index >= size) throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
+        return when {
+            index < committedSize -> committed[index]
+            index < committedSize + activeSize -> {
+                val act = active
+                if (act != null) act[index - committedSize] else blankCodeLine
+            }
+            else -> closingLine
+        }
+    }
+}
+
+private class TrailingListLinesView(
+    private val committed: ArrayList<String>,
+    private val committedSize: Int,
+    private val active: List<String>?,
+) : AbstractList<String>() {
+    private val activeSize: Int = active?.size ?: 0
+    override val size: Int = committedSize + activeSize
+
+    override fun get(index: Int): String {
+        if (index < 0 || index >= size) throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
+        return if (index < committedSize) committed[index] else active!![index - committedSize]
     }
 }
 

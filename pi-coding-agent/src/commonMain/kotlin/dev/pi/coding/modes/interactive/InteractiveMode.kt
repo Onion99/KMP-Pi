@@ -57,8 +57,10 @@ import dev.pi.tui.core.VirtualTerminal
 import dev.pi.tui.input.AutocompleteItem
 import dev.pi.tui.input.CombinedAutocompleteProvider
 import dev.pi.tui.input.KeybindingsManager
+import dev.pi.tui.input.MouseEventKind
 import dev.pi.tui.input.SlashCommand
 import dev.pi.tui.input.parseKey
+import dev.pi.tui.input.parseMouseEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -131,11 +133,16 @@ public class InteractiveMode(
     private val exitSignal = CompletableDeferred<Int>()
     private var keybindings: KeybindingsManager = KeybindingsLoader.load(session.agentDir, session.fs)
 
-    // Live activity spinner + elapsed timer state
+    // Live activity spinner + elapsed timer state (supports parallel tool execution cleanly)
+    private data class ActiveToolRun(
+        val component: ToolExecutionComponent,
+        val startedAtMs: Long,
+    )
+
     private var activityLabel: String? = null
     private var activityIsWarning: Boolean = false
     private var activityStartedAtMs: Long = 0L
-    private var activityTool: ToolExecutionComponent? = null
+    private val activeTools = LinkedHashMap<String, ActiveToolRun>()
     private var activityBash: BashExecutionComponent? = null
     private var spinnerFrameIdx: Int = 2 // deterministic '⠹' for VirtualTerminal / non-TTY
     private var spinnerJob: Job? = null
@@ -163,7 +170,7 @@ public class InteractiveMode(
         scope = scope,
         placeholder = "Ask Pi anything, /command, or !bash...",
         onSubmit = { text -> handleEditorSubmit(text) },
-        onChange = { text -> updateEditorAppearance(text) },
+        onFirstLineChange = { firstLine -> updateEditorAppearance(firstLine) },
         onExternalEditor = { launchExternalEditor() },
     )
 
@@ -257,7 +264,19 @@ public class InteractiveMode(
                 addChild(welcomeBanner)
                 addChild(history)
             }
-            val scroll = ScrollView(doc, follow = ScrollFollow.END)
+            val scroll = ScrollView(
+                child = doc,
+                follow = ScrollFollow.END,
+                showScrollbar = true,
+                scrollbarTrackStyle = InteractiveTheme::borderSubtle,
+                scrollbarThumbStyle = { cell ->
+                    if (scrollView?.isFollowingEnd() == false) {
+                        InteractiveTheme.accent(cell)
+                    } else {
+                        InteractiveTheme.secondary(cell)
+                    }
+                },
+            )
             scrollView = scroll
             val leftPane = VStack().apply {
                 add(headerContainer, grow = 0.0, shrink = 0.0)
@@ -327,15 +346,16 @@ public class InteractiveMode(
     private fun snapshotInspectorTools(): List<InspectorToolEntry> {
         if (toolOrder.isEmpty()) return emptyList()
         val glyph = currentSpinnerGlyph()
-        val elapsed = formatElapsedIfRunning()
         val recent = toolOrder.takeLast(5)
         return recent.map { comp ->
+            val run = activeTools[comp.toolCallId]
+            val elapsed = if (run != null && comp.state == ToolBoxState.PENDING) formatElapsedSince(run.startedAtMs) else null
             InspectorToolEntry(
                 toolName = comp.toolName,
                 target = comp.targetSummary,
                 state = comp.state,
                 spinnerGlyph = glyph,
-                elapsedText = if (comp === activityTool && comp.state == ToolBoxState.PENDING) elapsed else null,
+                elapsedText = elapsed,
             )
         }
     }
@@ -354,8 +374,10 @@ public class InteractiveMode(
         assistantComponents.clear()
         toolComponents.clear()
         toolOrder.clear()
+        activeTools.clear()
         activeAssistant = null
         welcomeBanner.setVisible(true)
+        scrollView?.scrollToEnd()
     }
 
     private fun rebuildTranscriptFromSession() {
@@ -451,14 +473,16 @@ public class InteractiveMode(
     private fun currentSpinnerGlyph(): String =
         BRAILLE_SPINNER_FRAMES[spinnerFrameIdx % BRAILLE_SPINNER_FRAMES.size]
 
-    private fun formatElapsedIfRunning(): String? {
-        if (activityStartedAtMs <= 0L) return null
+    private fun formatElapsedSince(startedAtMs: Long): String? {
+        if (startedAtMs <= 0L) return null
         if (terminal is VirtualTerminal) return null
-        val elapsedMs = (currentTimeMillis() - activityStartedAtMs).coerceAtLeast(0L)
+        val elapsedMs = (currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
         if (elapsedMs < 200L) return null
         val tenths = (elapsedMs / 100L)
         return "${tenths / 10}.${tenths % 10}s"
     }
+
+    private fun formatElapsedIfRunning(): String? = formatElapsedSince(activityStartedAtMs)
 
     private fun refreshActivityDisplayLocked() {
         val label = activityLabel
@@ -471,8 +495,9 @@ public class InteractiveMode(
         val styledGlyph = if (activityIsWarning) InteractiveTheme.warning(glyph) else InteractiveTheme.accent(glyph)
         val elapsedPart = elapsed?.let { InteractiveTheme.muted(" · $it") }.orEmpty()
         editor.setEmbeddedStatus("$styledGlyph ${InteractiveTheme.primary(label)}$elapsedPart", activeComposerRightHint())
-        activityTool?.let { tool ->
-            updateChat(tool) { setSpinner(glyph, elapsed) }
+        for (run in activeTools.values) {
+            val toolElapsed = formatElapsedSince(run.startedAtMs)
+            updateChat(run.component) { setSpinner(glyph, toolElapsed) }
         }
         activityBash?.let { bash ->
             updateChat(bash) { setSpinner(glyph, elapsed) }
@@ -482,13 +507,13 @@ public class InteractiveMode(
     private fun startActivityLocked(
         label: String,
         isWarning: Boolean = false,
-        tool: ToolExecutionComponent? = null,
         bash: BashExecutionComponent? = null,
     ) {
         activityLabel = label
         activityIsWarning = isWarning
-        activityTool = tool
-        activityBash = bash
+        if (bash != null) {
+            activityBash = bash
+        }
         if (activityStartedAtMs == 0L) {
             activityStartedAtMs = currentTimeMillis()
         }
@@ -519,7 +544,7 @@ public class InteractiveMode(
         activityLabel = null
         activityIsWarning = false
         activityStartedAtMs = 0L
-        activityTool = null
+        activeTools.clear()
         activityBash = null
         spinnerJob?.cancel()
         spinnerJob = null
@@ -626,15 +651,39 @@ public class InteractiveMode(
 
     private fun installGlobalKeyHandlers() {
         tui.addInputListener { data ->
+            // SGR / X10 mouse handling: smooth wheel scrolling in fullscreen & modals, consume clicks cleanly
+            parseMouseEvent(data)?.let { mouse ->
+                when (mouse.kind) {
+                    MouseEventKind.WHEEL_UP, MouseEventKind.WHEEL_DOWN -> {
+                        val up = mouse.kind == MouseEventKind.WHEEL_UP
+                        if (activeOverlay != null) {
+                            tui.getFocusedComponent()?.handleInput(if (up) "\u001B[A" else "\u001B[B")
+                            tui.renderNow()
+                        } else {
+                            val sv = scrollView
+                            if (sv != null && !editor.isAutocompleteOpen()) {
+                                sv.scrollBy(if (up) -MOUSE_WHEEL_LINES else MOUSE_WHEEL_LINES)
+                                tui.renderNow()
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+                return@addInputListener InputListenerResult(consume = true)
+            }
+
             val key = parseKey(data)
-            // Reset Ctrl+C confirmation on any non-Ctrl+C key
-            if (key != "ctrl+c") {
+            // Reset Ctrl+C confirmation and clear its border banner on any non-Ctrl+C key
+            if (key != "ctrl+c" && pendingCtrlCConfirm) {
                 pendingCtrlCConfirm = false
+                if (activityLabel == null) {
+                    editor.setEmbeddedStatus(null)
+                }
             }
 
             when (key) {
                 // Ctrl+K on empty editor (or Alt+K anytime) -> Unified Command Palette (Direction C)
-                "ctrl+k" -> if (activeOverlay == null && editor.getText().isEmpty()) {
+                "ctrl+k" -> if (activeOverlay == null && editor.isEmpty()) {
                     openCommandPalette()
                     InputListenerResult(consume = true)
                 } else {
@@ -647,14 +696,14 @@ public class InteractiveMode(
                     null
                 }
                 // Ctrl+B on empty editor in fullscreen -> Toggle Inspector side rail (Direction C)
-                "ctrl+b" -> if (activeOverlay == null && tui.mode == TuiMode.FULLSCREEN && editor.getText().isEmpty()) {
+                "ctrl+b" -> if (activeOverlay == null && tui.mode == TuiMode.FULLSCREEN && editor.isEmpty()) {
                     toggleInspector()
                     InputListenerResult(consume = true)
                 } else {
                     null
                 }
-                // Alt+Enter while streaming -> queue follow-up
-                "alt+enter" -> if (session.isStreaming) {
+                // Alt+Enter while streaming -> queue follow-up (only when no overlay is open)
+                "alt+enter" -> if (activeOverlay == null && session.isStreaming) {
                     val text = editor.getExpandedText().trim()
                     if (text.isNotEmpty()) {
                         editor.clear()
@@ -691,11 +740,12 @@ public class InteractiveMode(
                     }
                     else -> null
                 }
-                // Ctrl+C: clear editor or exit on second press / empty editor
+                // Ctrl+C: close overlay -> clear editor -> abort streaming -> double-press exit confirmation
                 "ctrl+c" -> {
                     if (activeOverlay != null) {
                         closeOverlay()
-                    } else if (editor.getText().isNotEmpty()) {
+                        tui.renderNow()
+                    } else if (!editor.isEmpty()) {
                         editor.clear()
                         pendingCtrlCConfirm = true
                         editor.setEmbeddedStatus(InteractiveTheme.muted("Press Ctrl+C again to exit"), idleComposerRightHint())
@@ -705,39 +755,48 @@ public class InteractiveMode(
                         pendingCtrlCConfirm = true
                         editor.setEmbeddedStatus(InteractiveTheme.warning("Aborted · Press Ctrl+C again to exit"), idleComposerRightHint())
                         tui.renderNow()
+                    } else if (!pendingCtrlCConfirm) {
+                        pendingCtrlCConfirm = true
+                        editor.setEmbeddedStatus(InteractiveTheme.muted("Press Ctrl+C again to exit"), idleComposerRightHint())
+                        tui.renderNow()
                     } else {
+                        pendingCtrlCConfirm = false
                         requestExit(0)
                     }
                     InputListenerResult(consume = true)
                 }
                 // Ctrl+D on empty editor -> exit cleanly
-                "ctrl+d" -> if (editor.getText().isEmpty() && activeOverlay == null) {
+                "ctrl+d" -> if (editor.isEmpty() && activeOverlay == null) {
                     requestExit(0)
                     InputListenerResult(consume = true)
                 } else {
                     null
                 }
-                // Ctrl+O -> toggle tool output expansion (toast feedback, zero transcript clutter)
-                "ctrl+o" -> {
+                // Ctrl+O -> toggle tool output expansion (only when no modal overlay is active)
+                "ctrl+o" -> if (activeOverlay == null) {
                     expandTools = !expandTools
                     toolComponents.values.forEach { tool -> updateChat(tool) { setExpanded(expandTools) } }
                     showToast(if (expandTools) "✓ Tool outputs expanded (Ctrl+O)" else "✓ Tool outputs collapsed (Ctrl+O)", InteractiveTheme::accent)
                     tui.renderNow()
                     InputListenerResult(consume = true)
+                } else {
+                    null
                 }
-                // Ctrl+T -> toggle thinking visibility (toast feedback, zero transcript clutter)
-                "ctrl+t" -> {
+                // Ctrl+T -> toggle thinking visibility (only when no modal overlay is active)
+                "ctrl+t" -> if (activeOverlay == null) {
                     showThinking = !showThinking
                     assistantComponents.forEach { assistant -> updateChat(assistant) { setShowThinking(showThinking) } }
                     showToast(if (showThinking) "✓ Thinking blocks visible (Ctrl+T)" else "✓ Thinking blocks folded (Ctrl+T)", InteractiveTheme::accent)
                     tui.renderNow()
                     InputListenerResult(consume = true)
+                } else {
+                    null
                 }
                 // Shift+Tab -> cycle thinking level (only when no modal overlay is active)
                 "shift+tab" -> if (activeOverlay == null) {
                     val next = session.cycleThinkingLevel()
                     if (next != null) {
-                        updateEditorAppearance(editor.getText())
+                        updateEditorAppearance(editor.firstLine())
                         showToast("✓ Thinking level: ${next.name.lowercase()}", InteractiveTheme::accent)
                     } else {
                         showToast("Current model does not support thinking levels.", InteractiveTheme::warning)
@@ -751,7 +810,7 @@ public class InteractiveMode(
                 "pageup", "shift+pageup", "pagedown", "shift+pagedown", "ctrl+home", "ctrl+end" -> {
                     val sv = scrollView
                     if (sv != null && activeOverlay == null && !editor.isAutocompleteOpen()) {
-                        val pageStep = (terminal.rows - 6).coerceAtLeast(4)
+                        val pageStep = (sv.getViewportHeight() - 1).coerceAtLeast(3)
                         when (key) {
                             "pageup", "shift+pageup" -> sv.scrollBy(-pageStep)
                             "pagedown", "shift+pagedown" -> sv.scrollBy(pageStep)
@@ -839,7 +898,15 @@ public class InteractiveMode(
                 }
                 tui.withRenderLock {
                     updateChat(comp) { setResult(res) }
-                    stopActivityLocked()
+                    if (activityBash === comp) {
+                        activeBashJob = null
+                        activityBash = null
+                        if (!session.isStreaming && activeTools.isEmpty()) {
+                            stopActivityLocked()
+                        } else if (session.isStreaming) {
+                            refreshActivityDisplayLocked()
+                        }
+                    }
                     tui.renderNow()
                 }
             }
@@ -1110,16 +1177,20 @@ public class InteractiveMode(
                 )
             }
             "compact" -> {
-                startActivityLocked("Compacting context...")
-                tui.renderNow()
-                scope.launch {
-                    val outcome = runCatching { session.compact(customInstructions = arg.ifBlank { null }) }
-                    tui.withRenderLock {
-                        outcome
-                            .onSuccess { res -> addNotice("Compacted session (tokens before: ${res.tokensBefore}).") }
-                            .onFailure { e -> addNotice("Compaction failed: ${e.message}", InteractiveTheme::error) }
-                        stopActivityLocked()
-                        tui.renderNow()
+                if (session.isStreaming) {
+                    showToast("Cannot compact context while streaming.", InteractiveTheme::warning)
+                } else {
+                    startActivityLocked("Compacting context...")
+                    tui.renderNow()
+                    scope.launch {
+                        val outcome = runCatching { session.compact(customInstructions = arg.ifBlank { null }) }
+                        tui.withRenderLock {
+                            outcome
+                                .onSuccess { res -> addNotice("Compacted session (tokens before: ${res.tokensBefore}).") }
+                                .onFailure { e -> addNotice("Compaction failed: ${e.message}", InteractiveTheme::error) }
+                            if (!session.isStreaming) stopActivityLocked()
+                            tui.renderNow()
+                        }
                     }
                 }
             }
@@ -1193,6 +1264,10 @@ public class InteractiveMode(
                 }
             }
             "reconnect" -> {
+                if (session.isStreaming) {
+                    showToast("Cannot reconnect MCP servers while streaming.", InteractiveTheme::warning)
+                    return
+                }
                 val target = parts.getOrNull(1)
                 startActivityLocked("Reconnecting MCP...")
                 tui.renderNow()
@@ -1206,7 +1281,7 @@ public class InteractiveMode(
                                     addNotice("MCP '$target': ${snap.status.name.lowercase()} (${snap.tools.size} tools)")
                                 }
                                 .onFailure { e -> addNotice("MCP reconnect failed: ${e.message}", InteractiveTheme::error) }
-                            stopActivityLocked()
+                            if (!session.isStreaming) stopActivityLocked()
                             tui.renderNow()
                         }
                     } else {
@@ -1214,7 +1289,7 @@ public class InteractiveMode(
                         tui.withRenderLock {
                             val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
                             addNotice("Reconnected MCP: $ok/${snaps.size} connected.")
-                            stopActivityLocked()
+                            if (!session.isStreaming) stopActivityLocked()
                             tui.renderNow()
                         }
                     }
@@ -1412,6 +1487,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 12) },
         )
         showModalComponent(
             title = "Command Palette",
@@ -1465,7 +1541,7 @@ public class InteractiveMode(
             onApply = { chosenModel, chosenEffort ->
                 closeOverlay()
                 session.setModelAndThinkingLevel(chosenModel, chosenEffort)
-                updateEditorAppearance(editor.getText())
+                updateEditorAppearance(editor.firstLine())
                 val toast = if (chosenModel.reasoning) {
                     "✓ ${chosenModel.provider}/${chosenModel.id} · effort: ${session.thinkingLevel.name.lowercase()}"
                 } else {
@@ -1480,7 +1556,7 @@ public class InteractiveMode(
                 session.settingsManager.setDefaultModel(chosenModel.provider, chosenModel.id)
                 session.settingsManager.setDefaultThinkingLevel(session.thinkingLevel)
                 runCatching { session.settingsManager.saveGlobal() }
-                updateEditorAppearance(editor.getText())
+                updateEditorAppearance(editor.firstLine())
                 val toast = if (chosenModel.reasoning) {
                     "✓ Saved default: ${chosenModel.provider}/${chosenModel.id} · effort: ${session.thinkingLevel.name.lowercase()}"
                 } else {
@@ -1519,7 +1595,7 @@ public class InteractiveMode(
                 closeOverlay()
                 ThinkingLevel.entries.firstOrNull { it.name.equals(item.value, ignoreCase = true) }?.let { lvl ->
                     session.setThinkingLevel(lvl)
-                    updateEditorAppearance(editor.getText())
+                    updateEditorAppearance(editor.firstLine())
                     showToast("✓ Thinking level: ${session.thinkingLevel.name.lowercase()}", InteractiveTheme::accent)
                 }
                 tui.renderNow()
@@ -1528,6 +1604,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 10) },
         )
         showModalComponent("Select Thinking Level", modal)
     }
@@ -1553,6 +1630,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 10) },
         )
         showModalComponent("MCP Servers", modal, titleRight = InteractiveTheme.muted("Enter reconnect"))
     }
@@ -1592,6 +1670,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 10) },
         )
         showModalComponent("Select Theme", modal, titleRight = InteractiveTheme.muted("current: $curName"))
     }
@@ -1697,6 +1776,7 @@ public class InteractiveMode(
                         inspectorVisible = newValue == "on"
                         session.settingsManager.setShowInspector(inspectorVisible)
                         runCatching { session.settingsManager.saveGlobal() }
+                        if (activityLabel == null) editor.invalidate()
                     }
                     "autoCompaction" -> {
                         session.setAutoCompactionEnabled(newValue == "on")
@@ -1729,6 +1809,8 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 12) },
+            themeVersionProvider = { InteractiveTheme.version },
         )
         showModalComponent("Settings", settingsList)
     }
@@ -1834,6 +1916,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 10) },
         )
         showModalComponent("Fork From User Message", modal)
     }
@@ -1896,6 +1979,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 10) },
         )
         showModalComponent("Resume Session", modal)
     }
@@ -1939,6 +2023,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 10) },
         )
         showModalComponent("Provider Auth Status / Login", modal)
     }
@@ -1984,6 +2069,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 10) },
         )
         showModalComponent("Logout Provider", modal)
     }
@@ -1997,21 +2083,35 @@ public class InteractiveMode(
         closeOverlay()
         val modal = object : Component {
             override val capturesViewportInput: Boolean = true
+            private var cachedThemeVersion: Long = -1L
+            private val box = Box(
+                paddingX = 1,
+                paddingY = 0,
+                bordered = true,
+                borderStyle = BorderStyle.ROUNDED,
+                borderColorFn = InteractiveTheme::borderFocus,
+                bgFn = InteractiveTheme::surface2Bg,
+                title = InteractiveTheme.accentBold(title),
+                titleRight = titleRight,
+            ).apply {
+                addChild(content)
+            }
+
+            override fun invalidate() {
+                cachedThemeVersion = -1L
+                box.invalidate()
+            }
+
             override fun render(width: Int): List<String> {
-                val box = Box(
-                    paddingX = 1,
-                    paddingY = 0,
-                    bordered = true,
-                    borderStyle = BorderStyle.ROUNDED,
-                    borderColorFn = InteractiveTheme::borderFocus,
-                    bgFn = InteractiveTheme::surface2Bg,
-                    title = InteractiveTheme.accentBold(title),
-                    titleRight = titleRight,
-                ).apply {
-                    addChild(content)
+                val themeVer = InteractiveTheme.version
+                if (cachedThemeVersion != themeVer) {
+                    box.title = InteractiveTheme.accentBold(title)
+                    box.invalidate()
+                    cachedThemeVersion = themeVer
                 }
                 return box.render(width)
             }
+
             override fun handleInput(data: String) = content.handleInput(data)
         }
         activeOverlay = tui.showOverlay(modal, OverlayOptions(widthPercent = widthPercent, anchor = OverlayAnchor.CENTER))
@@ -2087,8 +2187,14 @@ public class InteractiveMode(
                         val comp = ToolExecutionComponent(ev.toolCallId, ev.toolName, ev.args, expanded = expandTools)
                         toolComponents[ev.toolCallId] = comp
                         toolOrder += comp
+                        activeTools[ev.toolCallId] = ActiveToolRun(comp, currentTimeMillis())
                         addChat(comp)
-                        startActivityLocked("Running ${ev.toolName}", isWarning = true, tool = comp)
+                        val label = if (activeTools.size > 1) {
+                            "Running ${ev.toolName} (+${activeTools.size - 1} active)"
+                        } else {
+                            "Running ${ev.toolName}"
+                        }
+                        startActivityLocked(label, isWarning = true)
                         renderEventLocked()
                     }
                     is AgentEvent.ToolExecutionUpdate -> {
@@ -2096,9 +2202,20 @@ public class InteractiveMode(
                         tui.requestRender()
                     }
                     is AgentEvent.ToolExecutionEnd -> {
-                        val elapsed = if (activityTool?.toolCallId == ev.toolCallId) formatElapsedIfRunning() else null
+                        val run = activeTools.remove(ev.toolCallId)
+                        val elapsed = run?.let { formatElapsedSince(it.startedAtMs) }
                         toolComponents[ev.toolCallId]?.let { updateChat(it) { complete(ev.result, ev.isError, elapsed) } }
-                        startActivityLocked("Working...")
+                        val remaining = activeTools.values.lastOrNull()
+                        if (remaining != null) {
+                            val label = if (activeTools.size > 1) {
+                                "Running ${remaining.component.toolName} (+${activeTools.size - 1} active)"
+                            } else {
+                                "Running ${remaining.component.toolName}"
+                            }
+                            startActivityLocked(label, isWarning = true)
+                        } else {
+                            startActivityLocked("Working...")
+                        }
                         renderEventLocked()
                     }
                     else -> Unit
@@ -2217,6 +2334,7 @@ public class InteractiveMode(
 
     public companion object {
         public const val SPLIT_MIN_WIDTH: Int = 110
+        private const val MOUSE_WHEEL_LINES: Int = 3
         private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

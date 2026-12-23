@@ -8,6 +8,7 @@ import dev.pi.tui.core.StackAlign
 import dev.pi.tui.core.StackDirection
 import dev.pi.tui.core.StackEntry
 import dev.pi.tui.core.allocateStackSizes
+import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
@@ -330,10 +331,11 @@ public class VStack(
     }
 
     override fun render(width: Int): List<String> {
+        val visible = entries.filter { it.visible?.invoke(width, Int.MAX_VALUE) ?: true }
         val out = mutableListOf<String>()
-        for (i in entries.indices) {
+        for (i in visible.indices) {
             if (i > 0 && gap > 0) repeat(gap) { out += "" }
-            out.addAll(entries[i].component.render(width))
+            out.addAll(visible[i].component.render(width))
         }
         return out
     }
@@ -423,11 +425,26 @@ public enum class ScrollFollow {
 public class ScrollView(
     public val child: Component,
     public var follow: ScrollFollow = ScrollFollow.END,
+    public var showScrollbar: Boolean = false,
+    public var scrollbarTrackStyle: (String) -> String = { AnsiColors.dim(it) },
+    public var scrollbarThumbStyle: (String) -> String = { it },
 ) : LayoutProvider {
+    internal enum class ScrollAnchorMode {
+        END,
+        FROM_BOTTOM,
+        TOP,
+        ABSOLUTE,
+    }
+
     private var scrollTop: Int = 0
     private var lastContentHeight: Int = 0
     private var lastViewportHeight: Int = 1
     private var followingEnd: Boolean = (follow == ScrollFollow.END)
+    internal var anchorMode: ScrollAnchorMode = if (follow == ScrollFollow.END) ScrollAnchorMode.END else ScrollAnchorMode.TOP
+        private set
+    internal var anchorLinesFromBottom: Int = 0
+        private set
+    private var pendingAbsoluteTop: Int? = null
 
     public fun getScrollTop(): Int = scrollTop
 
@@ -440,25 +457,82 @@ public class ScrollView(
     public fun getLinesBelowViewport(): Int = (lastContentHeight - (scrollTop + lastViewportHeight)).coerceAtLeast(0)
 
     public fun scrollTo(top: Int) {
+        if (top <= 0) {
+            scrollToStart()
+            return
+        }
         val maxTop = (lastContentHeight - lastViewportHeight).coerceAtLeast(0)
-        scrollTop = top.coerceIn(0, maxTop)
-        followingEnd = follow == ScrollFollow.END && scrollTop >= maxTop
+        val clamped = top.coerceIn(0, maxTop)
+        val atEnd = follow == ScrollFollow.END && clamped >= maxTop && lastContentHeight > 0
+        anchorMode = if (atEnd) ScrollAnchorMode.END else ScrollAnchorMode.ABSOLUTE
+        pendingAbsoluteTop = if (atEnd) null else top
+        scrollTop = clamped
+        anchorLinesFromBottom = if (atEnd) 0 else (maxTop - clamped).coerceAtLeast(0)
+        followingEnd = atEnd
     }
 
     public fun scrollBy(delta: Int): Int {
         val before = scrollTop
-        scrollTo(scrollTop + delta)
+        val maxTop = (lastContentHeight - lastViewportHeight).coerceAtLeast(0)
+        if (anchorMode == ScrollAnchorMode.END || anchorMode == ScrollAnchorMode.FROM_BOTTOM) {
+            val nextFromBottom = (anchorLinesFromBottom - delta).coerceIn(0, maxTop)
+            if (nextFromBottom == 0 && follow == ScrollFollow.END) {
+                scrollToEnd()
+            } else {
+                anchorMode = ScrollAnchorMode.FROM_BOTTOM
+                anchorLinesFromBottom = nextFromBottom
+                pendingAbsoluteTop = null
+                scrollTop = (maxTop - nextFromBottom).coerceAtLeast(0)
+                followingEnd = false
+            }
+        } else {
+            val nextTop = (scrollTop + delta).coerceIn(0, maxTop)
+            if (follow == ScrollFollow.END && nextTop >= maxTop && delta > 0) {
+                scrollToEnd()
+            } else if (nextTop == 0) {
+                scrollToStart()
+            } else {
+                anchorMode = ScrollAnchorMode.ABSOLUTE
+                pendingAbsoluteTop = nextTop
+                scrollTop = nextTop
+                anchorLinesFromBottom = (maxTop - nextTop).coerceAtLeast(0)
+                followingEnd = false
+            }
+        }
         return delta - (scrollTop - before)
     }
 
     public fun scrollToStart() {
-        scrollTo(0)
+        val maxTop = (lastContentHeight - lastViewportHeight).coerceAtLeast(0)
+        anchorMode = ScrollAnchorMode.TOP
+        pendingAbsoluteTop = null
+        scrollTop = 0
+        anchorLinesFromBottom = maxTop
+        followingEnd = follow == ScrollFollow.END && maxTop == 0 && lastContentHeight > 0
     }
 
     public fun scrollToEnd() {
         val maxTop = (lastContentHeight - lastViewportHeight).coerceAtLeast(0)
+        anchorMode = ScrollAnchorMode.END
+        anchorLinesFromBottom = 0
+        pendingAbsoluteTop = null
         scrollTop = maxTop
         followingEnd = (follow == ScrollFollow.END)
+    }
+
+    internal fun applyWindowMetrics(
+        contentH: Int,
+        viewH: Int,
+        resolvedScrollTop: Int,
+        resolvedFromBottom: Int,
+    ) {
+        lastContentHeight = contentH
+        lastViewportHeight = viewH.coerceAtLeast(1)
+        scrollTop = resolvedScrollTop.coerceAtLeast(0)
+        anchorLinesFromBottom = resolvedFromBottom.coerceAtLeast(0)
+        pendingAbsoluteTop = null
+        followingEnd = follow == ScrollFollow.END &&
+            (anchorMode == ScrollAnchorMode.END || (anchorMode == ScrollAnchorMode.FROM_BOTTOM && anchorLinesFromBottom == 0))
     }
 
     override fun layoutNode(): LayoutNode = LayoutNode.Scroll(
@@ -468,13 +542,32 @@ public class ScrollView(
             lastContentHeight = contentH
             lastViewportHeight = viewH.coerceAtLeast(1)
             val maxTop = (contentH - lastViewportHeight).coerceAtLeast(0)
-            if (followingEnd && follow == ScrollFollow.END) {
-                scrollTop = maxTop
-            } else {
-                scrollTop = scrollTop.coerceIn(0, maxTop)
+            val pending = pendingAbsoluteTop
+            pendingAbsoluteTop = null
+            when {
+                followingEnd && follow == ScrollFollow.END -> {
+                    scrollTop = maxTop
+                    anchorLinesFromBottom = 0
+                    anchorMode = ScrollAnchorMode.END
+                }
+                anchorMode == ScrollAnchorMode.FROM_BOTTOM -> {
+                    anchorLinesFromBottom = anchorLinesFromBottom.coerceIn(0, maxTop)
+                    scrollTop = (maxTop - anchorLinesFromBottom).coerceAtLeast(0)
+                }
+                pending != null -> {
+                    scrollTop = pending.coerceIn(0, maxTop)
+                    anchorLinesFromBottom = (maxTop - scrollTop).coerceAtLeast(0)
+                    followingEnd = follow == ScrollFollow.END && scrollTop >= maxTop
+                    if (followingEnd) anchorMode = ScrollAnchorMode.END
+                }
+                else -> {
+                    scrollTop = scrollTop.coerceIn(0, maxTop)
+                    anchorLinesFromBottom = (maxTop - scrollTop).coerceAtLeast(0)
+                }
             }
             scrollTop
         },
+        scrollView = this,
     )
 
     override fun invalidate() {

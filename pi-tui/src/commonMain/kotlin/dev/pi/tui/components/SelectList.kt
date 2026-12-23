@@ -26,7 +26,8 @@ public data class SelectListTheme(
 )
 
 /**
- * Scrollable single- or two-column picker list with wrap-around keyboard navigation and `(i/N)` scroll indicator.
+ * Scrollable single- or two-column picker list with wrap-around keyboard navigation,
+ * render caching, optional dynamic max-visible sizing, and `(i/N)` scroll indicator.
  * Mirrors TS `@earendil-works/pi-tui` `select-list.ts`.
  */
 public class SelectList(
@@ -37,22 +38,37 @@ public class SelectList(
     public var onSelect: ((SelectItem) -> Unit)? = null,
     public var onCancel: (() -> Unit)? = null,
     public var onSelectionChange: ((SelectItem) -> Unit)? = null,
+    private val maxVisibleProvider: (() -> Int)? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
     private var allItems: List<SelectItem> = items
     private var filteredItems: List<SelectItem> = items
     private var selectedIndex: Int = 0
+    private var renderVersion: Long = 0L
+    private var cachedWidth: Int = -1
+    private var cachedMaxVisible: Int = -1
+    private var cachedVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    private fun effectiveMaxVisible(): Int = (maxVisibleProvider?.invoke() ?: maxVisible).coerceAtLeast(1)
+
+    override fun invalidate() {
+        renderVersion++
+        cachedLines = null
+    }
 
     public fun setItems(newItems: List<SelectItem>) {
         allItems = newItems
         filteredItems = newItems
         selectedIndex = selectedIndex.coerceIn(0, (filteredItems.size - 1).coerceAtLeast(0))
+        invalidate()
     }
 
     public fun setFilter(query: String) {
         filteredItems = if (query.isBlank()) allItems else fuzzyFilter(allItems, query) { "${it.label} ${it.description.orEmpty()}" }
         selectedIndex = 0
+        invalidate()
         getSelectedItem()?.let { onSelectionChange?.invoke(it) }
     }
 
@@ -69,21 +85,26 @@ public class SelectList(
             return
         }
         if (filteredItems.isEmpty()) return
+        val pageStep = effectiveMaxVisible()
         when {
             "tui.select.up" in actions -> {
                 selectedIndex = if (selectedIndex <= 0) filteredItems.lastIndex else selectedIndex - 1
+                invalidate()
                 getSelectedItem()?.let { onSelectionChange?.invoke(it) }
             }
             "tui.select.down" in actions -> {
                 selectedIndex = if (selectedIndex >= filteredItems.lastIndex) 0 else selectedIndex + 1
+                invalidate()
                 getSelectedItem()?.let { onSelectionChange?.invoke(it) }
             }
             "tui.select.pageUp" in actions -> {
-                selectedIndex = (selectedIndex - maxVisible).coerceAtLeast(0)
+                selectedIndex = (selectedIndex - pageStep).coerceAtLeast(0)
+                invalidate()
                 getSelectedItem()?.let { onSelectionChange?.invoke(it) }
             }
             "tui.select.pageDown" in actions -> {
-                selectedIndex = (selectedIndex + maxVisible).coerceAtMost(filteredItems.lastIndex)
+                selectedIndex = (selectedIndex + pageStep).coerceAtMost(filteredItems.lastIndex)
+                invalidate()
                 getSelectedItem()?.let { onSelectionChange?.invoke(it) }
             }
             "tui.select.confirm" in actions -> {
@@ -93,15 +114,25 @@ public class SelectList(
     }
 
     override fun render(width: Int): List<String> {
-        if (filteredItems.isEmpty()) {
-            return listOf(theme.noMatch("  (no matches)"))
+        val maxVis = effectiveMaxVisible()
+        val existing = cachedLines
+        if (existing != null && cachedWidth == width && cachedMaxVisible == maxVis && cachedVersion == renderVersion) {
+            return existing
         }
-        val visibleCount = maxVisible.coerceAtLeast(1).coerceAtMost(filteredItems.size)
+        if (filteredItems.isEmpty()) {
+            val emptyOut = listOf(theme.noMatch("  (no matches)"))
+            cachedWidth = width
+            cachedMaxVisible = maxVis
+            cachedVersion = renderVersion
+            cachedLines = emptyOut
+            return emptyOut
+        }
+        val visibleCount = maxVis.coerceAtMost(filteredItems.size)
         val half = visibleCount / 2
         val start = (selectedIndex - half).coerceIn(0, (filteredItems.size - visibleCount).coerceAtLeast(0))
         val end = (start + visibleCount).coerceAtMost(filteredItems.size)
 
-        val out = mutableListOf<String>()
+        val out = ArrayList<String>(visibleCount + 1)
         val twoCol = width > 40
         val labelColWidth = if (twoCol) (width * 42 / 100).coerceIn(14, 34) else width - 4
 
@@ -127,6 +158,10 @@ public class SelectList(
         if (filteredItems.size > visibleCount) {
             out += theme.scrollInfo("  (${selectedIndex + 1}/${filteredItems.size})")
         }
+        cachedWidth = width
+        cachedMaxVisible = maxVis
+        cachedVersion = renderVersion
+        cachedLines = out
         return out
     }
 }
@@ -151,7 +186,8 @@ public data class SettingsListTheme(
 )
 
 /**
- * Interactive settings key/value picker supporting value cycling and search filtering.
+ * Interactive settings key/value picker supporting forward/backward value cycling (`←`/`→`/Enter/Space),
+ * PageUp/PageDown, dynamic small-terminal sizing, and cached rendering.
  */
 public class SettingsList(
     items: List<SettingsItem>,
@@ -160,11 +196,39 @@ public class SettingsList(
     private val themeProvider: () -> SettingsListTheme = { SettingsListTheme() },
     public var onChange: ((id: String, newValue: String) -> Unit)? = null,
     public var onCancel: (() -> Unit)? = null,
+    private val maxVisibleProvider: (() -> Int)? = null,
+    private val themeVersionProvider: (() -> Long)? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
     private val itemsState = items.toMutableList()
     private var selectedIndex = 0
+    private var renderVersion: Long = 0L
+    private var cachedWidth: Int = -1
+    private var cachedMaxVisible: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    private fun effectiveMaxVisible(): Int = (maxVisibleProvider?.invoke() ?: maxVisible).coerceAtLeast(1)
+
+    override fun invalidate() {
+        renderVersion++
+        cachedLines = null
+    }
+
+    private fun cycleSelected(step: Int) {
+        val item = itemsState.getOrNull(selectedIndex) ?: return
+        if (item.values.isEmpty()) return
+        val idx = item.values.indexOf(item.currentValue).coerceAtLeast(0)
+        val nextIdx = ((idx + step) % item.values.size + item.values.size) % item.values.size
+        val next = item.values[nextIdx]
+        if (next != item.currentValue) {
+            itemsState[selectedIndex] = item.copy(currentValue = next)
+            invalidate()
+            onChange?.invoke(item.id, next)
+        }
+    }
 
     override fun handleInput(data: String) {
         val parsed = parseKey(data)
@@ -174,30 +238,48 @@ public class SettingsList(
             return
         }
         if (itemsState.isEmpty()) return
+        val pageStep = effectiveMaxVisible()
         when {
             "tui.select.up" in actions -> {
                 selectedIndex = if (selectedIndex <= 0) itemsState.lastIndex else selectedIndex - 1
+                invalidate()
             }
             "tui.select.down" in actions -> {
                 selectedIndex = if (selectedIndex >= itemsState.lastIndex) 0 else selectedIndex + 1
+                invalidate()
             }
-            "tui.select.confirm" in actions || data == " " -> {
-                val item = itemsState[selectedIndex]
-                if (item.values.isNotEmpty()) {
-                    val idx = item.values.indexOf(item.currentValue)
-                    val next = item.values[(idx + 1) % item.values.size]
-                    itemsState[selectedIndex] = item.copy(currentValue = next)
-                    onChange?.invoke(item.id, next)
-                }
+            "tui.select.pageUp" in actions -> {
+                selectedIndex = (selectedIndex - pageStep).coerceAtLeast(0)
+                invalidate()
             }
+            "tui.select.pageDown" in actions -> {
+                selectedIndex = (selectedIndex + pageStep).coerceAtMost(itemsState.lastIndex)
+                invalidate()
+            }
+            parsed == "left" -> cycleSelected(-1)
+            parsed == "right" || "tui.select.confirm" in actions || data == " " -> cycleSelected(+1)
         }
     }
 
     override fun render(width: Int): List<String> {
+        val maxVis = effectiveMaxVisible()
+        val themeVer = themeVersionProvider?.invoke() ?: -1L
+        val existing = cachedLines
+        if (
+            existing != null &&
+            themeVersionProvider != null &&
+            cachedWidth == width &&
+            cachedMaxVisible == maxVis &&
+            cachedThemeVersion == themeVer &&
+            cachedVersion == renderVersion
+        ) {
+            return existing
+        }
+
         val theme = themeProvider()
-        val out = mutableListOf<String>()
+        val out = ArrayList<String>(maxVis + 5)
         if (itemsState.isNotEmpty()) {
-            val visibleCount = maxVisible.coerceAtLeast(1).coerceAtMost(itemsState.size)
+            val visibleCount = maxVis.coerceAtMost(itemsState.size)
             val half = visibleCount / 2
             val start = (selectedIndex - half).coerceIn(0, (itemsState.size - visibleCount).coerceAtLeast(0))
             val end = (start + visibleCount).coerceAtMost(itemsState.size)
@@ -220,7 +302,12 @@ public class SettingsList(
             out += ""
             out += theme.description(truncateToWidth("  $desc", width))
         }
-        out += theme.hint(truncateToWidth("  ↑↓ navigate · Enter/Space toggle · Esc close", width))
+        out += theme.hint(truncateToWidth("  ↑↓ navigate · ←→/Enter/Space toggle · Esc close", width))
+        cachedWidth = width
+        cachedMaxVisible = maxVis
+        cachedThemeVersion = themeVer
+        cachedVersion = renderVersion
+        cachedLines = out
         return out
     }
 }
