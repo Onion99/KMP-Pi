@@ -50,6 +50,7 @@ import dev.pi.schema.schemaString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -57,6 +58,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -114,6 +116,7 @@ public class McpManager(
     private val stateLock: PiLock = createPiLock()
     private val configs = LinkedHashMap(initialServers)
     private val connections = LinkedHashMap<String, ManagedConnection>()
+    private var closeEpoch: Long = 0L
     private val activatedDeferredTools = HashSet<String>()
     private val changeListeners = LinkedHashSet<() -> Unit>()
     @Volatile
@@ -147,6 +150,8 @@ public class McpManager(
         val exposureMatcher: CompiledToolExposure,
         var status: McpConnectionStatus = McpConnectionStatus.DISCONNECTED,
         var client: McpClient? = null,
+        var connectingClient: McpClient? = null,
+        var connectingTransport: McpTransport? = null,
         var authProvider: McpAuthProvider? = null,
         var tools: List<McpTool> = emptyList(),
         var prompts: List<McpPrompt> = emptyList(),
@@ -230,9 +235,25 @@ public class McpManager(
         val cfg = stateLock.withLock { configs[name] }
             ?: throw IllegalArgumentException("Unknown MCP server: $name")
         val compiledExposure = compileToolExposure(cfg)
-        val (conn, oldClient) = mutex.withLock {
+        var startEpoch = 0L
+        var prevClient: McpClient? = null
+        var prevConnectingClient: McpClient? = null
+        var prevConnectingTransport: McpTransport? = null
+        var prevAuth: McpAuthProvider? = null
+        val conn = mutex.withLock {
             stateLock.withLock {
-                val prev = connections[name]?.client
+                startEpoch = closeEpoch
+                val prev = connections[name]
+                if (prev != null) {
+                    prevClient = prev.client
+                    prevConnectingClient = prev.connectingClient
+                    prevConnectingTransport = prev.connectingTransport
+                    prevAuth = prev.authProvider
+                    prev.client = null
+                    prev.connectingClient = null
+                    prev.connectingTransport = null
+                    prev.status = McpConnectionStatus.CLOSED
+                }
                 val nextConn = ManagedConnection(
                     name = name,
                     config = cfg,
@@ -241,14 +262,29 @@ public class McpManager(
                 )
                 connections[name] = nextConn
                 refreshSnapshotsCache()
-                nextConn to prev
+                nextConn
             }
         }
-        oldClient?.let { runCatching { it.close() } }
+        prevClient?.let { runCatching { it.close() } }
+        if (prevConnectingClient != null && prevConnectingClient !== prevClient) {
+            runCatching { prevConnectingClient!!.close() }
+        }
+        prevConnectingTransport?.let { runCatching { it.close() } }
+        prevAuth?.let { runCatching { it.settled() } }
 
-        val authProvider = buildAuthProvider(name, cfg)
-        conn.authProvider = authProvider
-        val transport = createTransport(name, cfg, authProvider)
+        if (stateLock.withLock { closeEpoch != startEpoch || connections[name] !== conn }) {
+            return lockedSnapshotOf(conn)
+        }
+
+        val authProvider = buildAuthProvider(name, cfg, startEpoch)
+        val transport = createTransport(name, cfg, authProvider, startEpoch)
+        if (transport == null) {
+            stateLock.withLock { conn.status = McpConnectionStatus.CLOSED }
+            withContext(NonCancellable) {
+                runCatching { authProvider?.settled() }
+            }
+            return lockedSnapshotOf(conn)
+        }
         val timeoutMs = (cfg.timeoutSeconds * 1000.0).toLong().coerceAtLeast(1_000L)
         val rootUri = "file:///${cwd.replace('\\', '/').trimStart('/')}"
         val client = McpClient(
@@ -263,6 +299,26 @@ public class McpManager(
             ),
         )
 
+        val stillActiveBeforeConnect = stateLock.withLock {
+            if (closeEpoch != startEpoch || connections[name] !== conn) {
+                conn.status = McpConnectionStatus.CLOSED
+                false
+            } else {
+                conn.authProvider = authProvider
+                conn.connectingClient = client
+                conn.connectingTransport = transport
+                true
+            }
+        }
+        if (!stillActiveBeforeConnect) {
+            withContext(NonCancellable) {
+                runCatching { client.close() }
+                runCatching { transport.close() }
+                runCatching { authProvider?.settled() }
+            }
+            return lockedSnapshotOf(conn)
+        }
+
         return try {
             client.connect(transport)
             val tools = runCatching { client.listTools() }.getOrDefault(emptyList())
@@ -271,22 +327,49 @@ public class McpManager(
             } else {
                 emptyList()
             }
-            conn.client = client
-            conn.tools = tools
-            conn.prompts = prompts
-            conn.hasResources = client.serverCapabilities.resources != null
-            conn.instructions = client.instructions
-            conn.status = McpConnectionStatus.CONNECTED
-            conn.errorMessage = null
-            mutex.withLock { refreshSnapshotsCache() }
+            val committed = stateLock.withLock {
+                conn.connectingClient = null
+                conn.connectingTransport = null
+                if (closeEpoch != startEpoch || connections[name] !== conn) {
+                    conn.status = McpConnectionStatus.CLOSED
+                    false
+                } else {
+                    conn.client = client
+                    conn.tools = tools
+                    conn.prompts = prompts
+                    conn.hasResources = client.serverCapabilities.resources != null
+                    conn.instructions = client.instructions
+                    conn.status = McpConnectionStatus.CONNECTED
+                    conn.errorMessage = null
+                    refreshSnapshotsCache()
+                    true
+                }
+            }
+            if (!committed) {
+                // Manager was closed or connection superseded while connect/listTools was in-flight:
+                // immediately close client & transport so no stdio subprocess leaks.
+                withContext(NonCancellable) {
+                    runCatching { client.close() }
+                    runCatching { transport.close() }
+                    runCatching { authProvider?.settled() }
+                }
+                return lockedSnapshotOf(conn)
+            }
 
             client.onNotification("notifications/tools/list_changed") {
                 scope.launch {
                     runCatching {
                         val updated = client.listTools()
-                        conn.tools = updated
-                        mutex.withLock { refreshSnapshotsCache() }
-                        notifyChanged()
+                        val changed = stateLock.withLock {
+                            if (conn.client === client && connections[name] === conn) {
+                                conn.tools = updated
+                                refreshSnapshotsCache()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (changed) notifyChanged()
                     }
                 }
             }
@@ -294,9 +377,16 @@ public class McpManager(
                 scope.launch {
                     runCatching {
                         val updated = client.listPrompts()
-                        conn.prompts = updated
-                        mutex.withLock { refreshSnapshotsCache() }
-                        notifyChanged()
+                        val changed = stateLock.withLock {
+                            if (conn.client === client && connections[name] === conn) {
+                                conn.prompts = updated
+                                refreshSnapshotsCache()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (changed) notifyChanged()
                     }
                 }
             }
@@ -312,28 +402,68 @@ public class McpManager(
                 }
             }
             if (notify) notifyChanged()
-            snapshotOf(conn)
+            lockedSnapshotOf(conn)
         } catch (e: McpOAuthAuthorizationRequiredError) {
-            conn.status = McpConnectionStatus.NEEDS_AUTH
-            conn.errorMessage = e.message
-            mutex.withLock { refreshSnapshotsCache() }
-            runCatching { client.close() }
-            snapshotOf(conn)
+            stateLock.withLock {
+                conn.connectingClient = null
+                conn.connectingTransport = null
+                if (closeEpoch == startEpoch && connections[name] === conn) {
+                    conn.status = McpConnectionStatus.NEEDS_AUTH
+                    conn.errorMessage = e.message
+                    refreshSnapshotsCache()
+                }
+            }
+            withContext(NonCancellable) {
+                runCatching { client.close() }
+                runCatching { transport.close() }
+            }
+            lockedSnapshotOf(conn)
         } catch (e: McpAuthRequiredError) {
-            conn.status = McpConnectionStatus.NEEDS_AUTH
-            conn.errorMessage = e.message
-            mutex.withLock { refreshSnapshotsCache() }
-            runCatching { client.close() }
-            snapshotOf(conn)
+            stateLock.withLock {
+                conn.connectingClient = null
+                conn.connectingTransport = null
+                if (closeEpoch == startEpoch && connections[name] === conn) {
+                    conn.status = McpConnectionStatus.NEEDS_AUTH
+                    conn.errorMessage = e.message
+                    refreshSnapshotsCache()
+                }
+            }
+            withContext(NonCancellable) {
+                runCatching { client.close() }
+                runCatching { transport.close() }
+            }
+            lockedSnapshotOf(conn)
         } catch (e: CancellationException) {
-            runCatching { client.close() }
+            stateLock.withLock {
+                conn.connectingClient = null
+                conn.connectingTransport = null
+                if (closeEpoch == startEpoch && connections[name] === conn) {
+                    conn.status = McpConnectionStatus.DISCONNECTED
+                    refreshSnapshotsCache()
+                }
+            }
+            withContext(NonCancellable) {
+                runCatching { client.close() }
+                runCatching { transport.close() }
+                runCatching { authProvider?.settled() }
+            }
             throw e
         } catch (e: Throwable) {
-            conn.status = McpConnectionStatus.FAILED
-            conn.errorMessage = e.message ?: e.toString()
-            mutex.withLock { refreshSnapshotsCache() }
-            runCatching { client.close() }
-            snapshotOf(conn)
+            stateLock.withLock {
+                conn.connectingClient = null
+                conn.connectingTransport = null
+                if (closeEpoch == startEpoch && connections[name] === conn) {
+                    conn.status = McpConnectionStatus.FAILED
+                    conn.errorMessage = e.message ?: e.toString()
+                    refreshSnapshotsCache()
+                }
+            }
+            withContext(NonCancellable) {
+                runCatching { client.close() }
+                runCatching { transport.close() }
+                runCatching { authProvider?.settled() }
+            }
+            lockedSnapshotOf(conn)
         }
     }
 
@@ -560,6 +690,7 @@ public class McpManager(
     public suspend fun closeAll() {
         val (all, httpToClose) = mutex.withLock {
             val copy = stateLock.withLock {
+                closeEpoch++
                 val list = connections.values.toList()
                 connections.clear()
                 refreshSnapshotsCache()
@@ -569,31 +700,45 @@ public class McpManager(
             sharedHttpClient = null
             copy to hc
         }
-        if (all.size <= 1) {
-            for (conn in all) {
+        suspend fun closeConn(conn: ManagedConnection) {
+            val (c1, c2, t, auth) = stateLock.withLock {
                 conn.status = McpConnectionStatus.CLOSED
-                runCatching { conn.client?.close() }
-                runCatching { conn.authProvider?.settled() }
+                val client = conn.client
+                val inflightClient = conn.connectingClient
+                val inflightTransport = conn.connectingTransport
+                val provider = conn.authProvider
+                conn.client = null
+                conn.connectingClient = null
+                conn.connectingTransport = null
+                listOf(client, inflightClient, inflightTransport, provider)
             }
+            val client = c1 as? McpClient
+            val inflightClient = c2 as? McpClient
+            val inflightTransport = t as? McpTransport
+            val provider = auth as? McpAuthProvider
+            runCatching { client?.close() }
+            if (inflightClient != null && inflightClient !== client) {
+                runCatching { inflightClient.close() }
+            }
+            runCatching { inflightTransport?.close() }
+            runCatching { provider?.settled() }
+        }
+        if (all.size <= 1) {
+            for (conn in all) closeConn(conn)
         } else {
             coroutineScope {
-                all.map { conn ->
-                    async {
-                        conn.status = McpConnectionStatus.CLOSED
-                        runCatching { conn.client?.close() }
-                        runCatching { conn.authProvider?.settled() }
-                    }
-                }.awaitAll()
+                all.map { conn -> async { closeConn(conn) } }.awaitAll()
             }
         }
         runCatching { httpToClose?.close() }
     }
 
-    private suspend fun getOrCreateSharedHttpClient(): McpSharedHttpClient = mutex.withLock {
+    private suspend fun getOrCreateSharedHttpClient(expectedEpoch: Long): McpSharedHttpClient? = mutex.withLock {
+        if (stateLock.withLock { closeEpoch != expectedEpoch }) return@withLock null
         sharedHttpClient ?: McpSharedHttpClient().also { sharedHttpClient = it }
     }
 
-    private suspend fun buildAuthProvider(name: String, cfg: McpServerConfig): McpAuthProvider? {
+    private suspend fun buildAuthProvider(name: String, cfg: McpServerConfig, expectedEpoch: Long): McpAuthProvider? {
         if (cfg !is McpHttpServerConfig) return null
         cfg.auth?.provider?.let { providerRef ->
             val am = authManager ?: return null
@@ -603,7 +748,7 @@ public class McpManager(
             val store = oauthStateStore ?: return null
             val key = "${mcpNamespace(name)}|${cfg.url}"
             return if (transportFactory == null) {
-                getOrCreateSharedHttpClient().createOAuthProvider(stateKey = key, serverUrl = cfg.url, store = store)
+                getOrCreateSharedHttpClient(expectedEpoch)?.createOAuthProvider(stateKey = key, serverUrl = cfg.url, store = store)
             } else {
                 StoredMcpOAuthProvider(stateKey = key, serverUrl = cfg.url, store = store)
             }
@@ -615,7 +760,8 @@ public class McpManager(
         name: String,
         cfg: McpServerConfig,
         authProvider: McpAuthProvider?,
-    ): McpTransport {
+        expectedEpoch: Long,
+    ): McpTransport? {
         transportFactory?.let { return it(name, cfg, authProvider) }
         return when (cfg) {
             is McpStdioServerConfig -> createStdioTransport(
@@ -626,7 +772,7 @@ public class McpManager(
                     cwd = cfg.cwd ?: cwd,
                 ),
             )
-            is McpHttpServerConfig -> getOrCreateSharedHttpClient().createTransport(
+            is McpHttpServerConfig -> getOrCreateSharedHttpClient(expectedEpoch)?.createTransport(
                 url = cfg.url,
                 headers = cfg.headers,
                 authProvider = authProvider,
@@ -648,6 +794,9 @@ public class McpManager(
         }
         return CompiledToolExposure(exact = exact, globs = globs, fallback = cfg.exposure)
     }
+
+    private fun lockedSnapshotOf(conn: ManagedConnection): McpServerSnapshot =
+        stateLock.withLock { snapshotOf(conn) }
 
     private fun snapshotOf(conn: ManagedConnection): McpServerSnapshot = McpServerSnapshot(
         name = conn.name,
@@ -710,7 +859,7 @@ private class McpAgentToolAdapter(
             content = modelContent,
             saveOutput = { text, ext ->
                 val p = fs.createTempFile("pi-mcp-", ext)
-                fs.writeText(p, text)
+                fs.writePrivateText(p, text)
                 p
             },
         )
@@ -1005,7 +1154,7 @@ private class ReadMcpResourceTool(
             maxBytes = MCP_OUTPUT_MAX_BYTES,
             saveOutput = { text, ext ->
                 val p = fs.createTempFile("pi-mcp-res-", ext)
-                fs.writeText(p, text)
+                fs.writePrivateText(p, text)
                 p
             },
         )

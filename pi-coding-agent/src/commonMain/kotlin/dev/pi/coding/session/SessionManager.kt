@@ -22,12 +22,16 @@ import dev.pi.ai.util.uuidv7
 import dev.pi.coding.messages.BranchSummaryMessage
 import dev.pi.coding.messages.CompactionSummaryMessage
 import dev.pi.coding.messages.CustomAppMessage
+import dev.pi.coding.platform.DirectoryScanner
 import dev.pi.coding.platform.FileStamp
 import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.PositionedFiles
+import dev.pi.coding.platform.directoryScanner
 import dev.pi.coding.platform.needsLineSeparator
 import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.userHomeDir
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -576,17 +580,32 @@ public class SessionManager private constructor(
         ): SessionManager {
             val dir = sessionDir ?: defaultSessionDir(cwd, fs)
             if (fs.exists(dir) && fs.isDirectory(dir)) {
-                val candidates = fs.listDir(dir)
-                    .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
-                    .map { it to runCatching { fs.lastModifiedMs(it.path) }.getOrDefault(0L) }
-                    .sortedByDescending { it.second }
-                for ((cand, _) in candidates) {
+                val scanner = fs.directoryScanner()
+                val candidates: List<Pair<String, Long>> = if (scanner != null) {
+                    scanner.listDirWithMetadata(dir)
+                        .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
+                        .map { entry ->
+                            val mod = if (entry.modifiedMs >= 0L) {
+                                entry.modifiedMs
+                            } else {
+                                runCatching { fs.lastModifiedMs(entry.path) }.getOrDefault(0L)
+                            }
+                            entry.path to mod
+                        }
+                        .sortedByDescending { it.second }
+                } else {
+                    fs.listDir(dir)
+                        .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
+                        .map { it.path to runCatching { fs.lastModifiedMs(it.path) }.getOrDefault(0L) }
+                        .sortedByDescending { it.second }
+                }
+                for ((candPath, _) in candidates) {
                     val firstLine = runCatching {
-                        fs.readFirstLine(cand.path, skipBlank = true)
+                        fs.readFirstLine(candPath, skipBlank = true)
                     }.getOrNull() ?: continue
                     if (decodeHeader(firstLine) == null) continue
                     try {
-                        return open(cand.path, cwd, dir, fs)
+                        return open(candPath, cwd, dir, fs)
                     } catch (_: IllegalArgumentException) {
                         // A malformed log must not prevent resuming the next valid candidate.
                     }
@@ -608,6 +627,11 @@ public class SessionManager private constructor(
         private var lastDirectoryIndex: Map<String, CachedSessionInfo> = emptyMap()
         private const val MAX_INDEX_ENTRIES = 8192
         private const val MAX_INDEX_CHARS = 4 * 1024 * 1024
+        private const val SESSION_INDEX_FILENAME = ".pi-sessions-index.v1.json"
+        private const val SESSION_INDEX_VERSION = 1
+        private const val SESSION_INDEX_MIN_FILES = 4
+        private const val SESSION_INDEX_MIN_BYTES = 64L * 1024L
+        private const val SESSION_INDEX_MAX_FIRST_MSG_CHARS = 8192
 
         internal fun clearSessionInfoCacheForTesting() {
             sessionInfoCacheLock.withLock {
@@ -620,34 +644,128 @@ public class SessionManager private constructor(
             sessionInfoCacheLock.withLock { defaultFsSessionInfoCache.size }
 
         public fun list(sessionDir: String, fs: FileSystem = defaultFileSystem()): List<SessionInfo> {
-            if (!fs.exists(sessionDir) || !fs.isDirectory(sessionDir)) return emptyList()
-            val files = fs.listDir(sessionDir).filter { !it.isDirectory && it.name.endsWith(".jsonl") }
-            val source = if (fs === defaultFileSystem()) fs.positionedFiles() else null
-            if (source == null) {
-                return files.mapNotNull { readSessionInfo(it.path, fs) }.sortedByDescending { it.modifiedMs }
+            val scanner = fs.directoryScanner()
+            val metaFiles = if (scanner != null) {
+                scanner.listDirWithMetadata(sessionDir)
+                    .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
+            } else {
+                if (!fs.exists(sessionDir) || !fs.isDirectory(sessionDir)) return emptyList()
+                null
+            }
+            if (metaFiles != null && metaFiles.isEmpty()) return emptyList()
+
+            val isDefaultFs = fs === defaultFileSystem()
+            val positioned = fs.positionedFiles()
+            if (!isDefaultFs || positioned == null) {
+                val rawBuf = if (positioned != null) ByteArray(65536) else null
+                return if (metaFiles != null) {
+                    metaFiles.mapNotNull { m ->
+                        val mod = if (m.modifiedMs >= 0L) m.modifiedMs else -1L
+                        readSessionInfo(m.path, fs, mod, positioned, rawBuf)
+                    }.sortedByDescending { it.modifiedMs }
+                } else {
+                    fs.listDir(sessionDir)
+                        .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
+                        .mapNotNull { readSessionInfo(it.path, fs, -1L, positioned, rawBuf) }
+                        .sortedByDescending { it.modifiedMs }
+                }
             }
 
+            val entriesList: List<Pair<String, dev.pi.coding.platform.DirEntryMeta?>> = if (metaFiles != null) {
+                metaFiles.map { it.name to it }
+            } else {
+                fs.listDir(sessionDir)
+                    .filter { !it.isDirectory && it.name.endsWith(".jsonl") }
+                    .map { it.name to null }
+            }
+            if (entriesList.isEmpty()) return emptyList()
+
             val previous = sessionInfoCacheLock.withLock { lastDirectoryIndex }
-            val next = if (files.size > MAX_SESSION_INFO_CACHE) HashMap<String, CachedSessionInfo>() else null
+            val next = if (entriesList.size > MAX_SESSION_INFO_CACHE) HashMap<String, CachedSessionInfo>() else null
             var budget = MAX_INDEX_CHARS
-            val results = ArrayList<SessionInfo>(files.size)
-            for (entry in files) {
-                val path = entry.path
-                val stamp = runCatching { source.stamp(path) }.getOrNull()
+            val results = ArrayList<SessionInfo>(entriesList.size)
+            val resultFileNames = ArrayList<String>(entriesList.size)
+            val resultStamps = ArrayList<FileStamp?>(entriesList.size)
+            val indexPath = fs.resolve(sessionDir, SESSION_INDEX_FILENAME)
+            var diskIndexLoaded = false
+            var diskIndexByName: Map<String, PersistedSessionIndexEntry> = emptyMap()
+            var diskIndexDirty = false
+            var diskMisses = 0
+            var inMemoryHits = 0
+            var totalScannedBytes = 0L
+            var sharedScanBuf: ByteArray? = null
+
+            fun ensureDiskIndexLoaded() {
+                if (diskIndexLoaded) return
+                diskIndexLoaded = true
+                val loaded = loadPersistedSessionIndex(indexPath, fs)
+                if (loaded != null) {
+                    val map = HashMap<String, PersistedSessionIndexEntry>(loaded.entries.size * 2)
+                    for (item in loaded.entries) map[item.fileName] = item
+                    diskIndexByName = map
+                }
+            }
+
+            for ((fileName, meta) in entriesList) {
+                val path = meta?.path ?: fs.resolve(sessionDir, fileName)
+                val stamp = meta?.stamp ?: runCatching { positioned.stamp(path) }.getOrNull()
                 if (stamp == null || stamp.size < 0 || stamp.modifiedMs < 0) {
-                    readSessionInfo(path, fs)?.let(results::add)
+                    val buf = sharedScanBuf ?: ByteArray(65536).also { sharedScanBuf = it }
+                    readSessionInfo(path, fs, -1L, positioned, buf)?.let { info ->
+                        results.add(info)
+                        resultFileNames.add(fileName)
+                        resultStamps.add(null)
+                    }
                     continue
                 }
-                val cached = previous[path]?.takeIf { it.stamp == stamp } ?: sessionInfoCacheLock.withLock {
-                    defaultFsSessionInfoCache.remove(path)?.takeIf { it.stamp == stamp }?.also {
+                val prevDirRecord = previous[path]
+                var hadStaleInMemory = prevDirRecord != null
+                val cached = prevDirRecord?.takeIf { it.stamp == stamp } ?: sessionInfoCacheLock.withLock {
+                    val existing = defaultFsSessionInfoCache.remove(path)
+                    if (existing != null) hadStaleInMemory = true
+                    existing?.takeIf { it.stamp == stamp }?.also {
                         defaultFsSessionInfoCache[path] = it
                     }
                 }
-                val record = if (cached != null) cached else {
-                    val info = readSessionInfo(path, fs, stamp.modifiedMs) ?: continue
+                val record = if (cached != null) {
+                    inMemoryHits++
+                    cached
+                } else {
+                    val indexed = if (!hadStaleInMemory) {
+                        ensureDiskIndexLoaded()
+                        val stampIdStr = stamp.identity?.toString()
+                        diskIndexByName[fileName]?.takeIf {
+                            it.size == stamp.size &&
+                                it.modifiedMs == stamp.modifiedMs &&
+                                it.stampIdentity == stampIdStr
+                        }
+                    } else {
+                        null
+                    }
+                    val info = if (indexed != null) {
+                        SessionInfo(
+                            path = path,
+                            id = indexed.id,
+                            cwd = indexed.cwd,
+                            name = indexed.name,
+                            parentSessionPath = indexed.parentSessionPath,
+                            createdMs = indexed.createdMs,
+                            modifiedMs = stamp.modifiedMs,
+                            messageCount = indexed.messageCount,
+                            firstMessage = indexed.firstMessage,
+                        )
+                    } else {
+                        diskIndexDirty = true
+                        diskMisses++
+                        totalScannedBytes += stamp.size
+                        val buf = sharedScanBuf ?: ByteArray(65536).also { sharedScanBuf = it }
+                        readSessionInfo(path, fs, stamp.modifiedMs, positioned, buf) ?: continue
+                    }
                     CachedSessionInfo(stamp, info)
                 }
                 results.add(record.info)
+                resultFileNames.add(fileName)
+                resultStamps.add(stamp)
                 val cost = record.characters
                 if (cached == null && cost <= MAX_INDEX_CHARS / MAX_SESSION_INFO_CACHE) {
                     sessionInfoCacheLock.withLock {
@@ -664,10 +782,84 @@ public class SessionManager private constructor(
                 }
             }
             if (next != null) sessionInfoCacheLock.withLock { lastDirectoryIndex = next }
+            if (diskIndexLoaded && results.size <= MAX_INDEX_ENTRIES) {
+                val indexExisted = diskIndexByName.isNotEmpty()
+                val hasRemovals = indexExisted && diskIndexByName.size != results.size
+                val worthPersisting = if (!indexExisted) {
+                    entriesList.size >= SESSION_INDEX_MIN_FILES || totalScannedBytes >= SESSION_INDEX_MIN_BYTES
+                } else {
+                    inMemoryHits == 0 || totalScannedBytes >= SESSION_INDEX_MIN_BYTES || diskMisses >= 2 || hasRemovals
+                }
+                if ((diskIndexDirty || hasRemovals) && worthPersisting) {
+                    val toPersist = ArrayList<PersistedSessionIndexEntry>(results.size)
+                    for (idx in results.indices) {
+                        val st = resultStamps[idx] ?: continue
+                        val info = results[idx]
+                        if (info.firstMessage.length > SESSION_INDEX_MAX_FIRST_MSG_CHARS) continue
+                        toPersist.add(
+                            PersistedSessionIndexEntry(
+                                fileName = resultFileNames[idx],
+                                size = st.size,
+                                modifiedMs = st.modifiedMs,
+                                stampIdentity = st.identity?.toString(),
+                                id = info.id,
+                                cwd = info.cwd,
+                                name = info.name,
+                                parentSessionPath = info.parentSessionPath,
+                                createdMs = info.createdMs,
+                                messageCount = info.messageCount,
+                                firstMessage = info.firstMessage,
+                            ),
+                        )
+                    }
+                    val indexChanged = toPersist.size != diskIndexByName.size ||
+                        toPersist.any { diskIndexByName[it.fileName] != it }
+                    if (indexChanged) {
+                        savePersistedSessionIndex(indexPath, toPersist, fs)
+                    }
+                }
+            }
             return results.sortedByDescending { it.modifiedMs }
         }
 
-        private fun readSessionInfo(path: String, fs: FileSystem, statMod: Long = -1L): SessionInfo? {
+        private fun loadPersistedSessionIndex(indexPath: String, fs: FileSystem): PersistedSessionIndex? {
+            if (!fs.exists(indexPath) || !fs.isFile(indexPath)) return null
+            val text = runCatching { fs.readText(indexPath) }.getOrNull() ?: return null
+            val parsed = runCatching { PiAiJson.decodeFromString(PersistedSessionIndex.serializer(), text) }.getOrNull()
+                ?: return null
+            return parsed.takeIf { it.version == SESSION_INDEX_VERSION }
+        }
+
+        private fun savePersistedSessionIndex(
+            indexPath: String,
+            entries: List<PersistedSessionIndexEntry>,
+            fs: FileSystem,
+        ) {
+            runCatching {
+                val encoded = PiAiJson.encodeToString(
+                    PersistedSessionIndex.serializer(),
+                    PersistedSessionIndex(version = SESSION_INDEX_VERSION, entries = entries),
+                )
+                fs.writePrivateText(indexPath, encoded)
+            }
+        }
+
+        private fun readSessionInfo(
+            path: String,
+            fs: FileSystem,
+            statMod: Long = -1L,
+            positioned: PositionedFiles? = fs.positionedFiles(),
+            sharedBuf: ByteArray? = null,
+        ): SessionInfo? {
+            if (positioned != null) {
+                return readSessionInfoFromBytes(
+                    path = path,
+                    fs = fs,
+                    source = positioned,
+                    statMod = statMod,
+                    buf = sharedBuf ?: ByteArray(65536),
+                )
+            }
             var header: SessionHeader? = null
             var name: String? = null
             var msgCount = 0
@@ -681,19 +873,37 @@ public class SessionManager private constructor(
                         header = decodeHeader(line)
                         return@forEachLine header != null
                     }
-                    val typeTag = extractJsonStringField(line, "type")
-                    when (typeTag) {
-                        "session" -> {
+                    val meta = scanJsonLineMetadata(line)
+                    if (meta.needsFullDecode) {
+                        val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                        when (parsed) {
+                            is SessionHeader -> {
+                                header = null
+                                return@forEachLine false
+                            }
+                            is SessionInfoEntry -> name = parsed.name
+                            is SessionMessageEntry -> {
+                                msgCount++
+                                if (firstMsg.isEmpty() && parsed.message.role == "user") {
+                                    firstMsg = parsed.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
+                                }
+                            }
+                            else -> Unit
+                        }
+                        return@forEachLine true
+                    }
+                    when (meta.topType) {
+                        TYPE_SESSION -> {
                             header = null
                             return@forEachLine false
                         }
-                        "session_info" -> {
+                        TYPE_SESSION_INFO -> {
                             val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
                             if (parsed is SessionInfoEntry) name = parsed.name
                         }
-                        "message" -> {
+                        TYPE_MESSAGE -> {
                             msgCount++
-                            if (firstMsg.isEmpty() && extractJsonStringField(line, "role") == "user") {
+                            if (firstMsg.isEmpty() && meta.messageRoleIsUser == ROLE_USER) {
                                 val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
                                 if (parsed is SessionMessageEntry && parsed.message.role == "user") {
                                     firstMsg = parsed.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
@@ -705,7 +915,7 @@ public class SessionManager private constructor(
                 }
             }.isSuccess
             val hdr = if (ok) header else null
-            val result = if (hdr == null) {
+            return if (hdr == null) {
                 null
             } else {
                 val mod = if (statMod >= 0L) statMod else fs.lastModifiedMs(path)
@@ -721,44 +931,740 @@ public class SessionManager private constructor(
                     firstMessage = firstMsg,
                 )
             }
-            return result
+        }
+
+        private const val TYPE_UNKNOWN = 0
+        private const val TYPE_MESSAGE = 1
+        private const val TYPE_SESSION_INFO = 2
+        private const val TYPE_SESSION = 3
+        private const val TYPE_OTHER = 4
+
+        private const val ROLE_UNKNOWN = 0
+        private const val ROLE_USER = 1
+        private const val ROLE_OTHER = 2
+
+        private const val S_EXPECT_KEY = 0
+        private const val S_AFTER_KEY = 1
+        private const val S_EXPECT_VAL = 2
+        private const val S_SKIP_VAL = 3
+
+        private const val K1_NONE = 0
+        private const val K1_TYPE = 1
+        private const val K1_MESSAGE = 2
+
+        private const val STR_SKIP = 0
+        private const val STR_KEY1 = 1
+        private const val STR_VAL1_TYPE = 2
+        private const val STR_KEY2 = 3
+        private const val STR_VAL2_ROLE = 4
+
+        private data class ScannedLineMeta(
+            val topType: Int,
+            val messageRoleIsUser: Int,
+            val needsFullDecode: Boolean,
+        )
+
+        private fun matchAscii(buf: ByteArray, len: Int, expected: String): Boolean {
+            if (len != expected.length) return false
+            for (k in 0 until len) {
+                if (buf[k].toInt() != expected[k].code) return false
+            }
+            return true
+        }
+
+        private fun classifyTypeToken(buf: ByteArray, len: Int, overflow: Boolean): Int {
+            if (overflow) return TYPE_OTHER
+            return when {
+                matchAscii(buf, len, "message") -> TYPE_MESSAGE
+                matchAscii(buf, len, "session_info") -> TYPE_SESSION_INFO
+                matchAscii(buf, len, "session") -> TYPE_SESSION
+                else -> TYPE_OTHER
+            }
+        }
+
+        private fun readExactLineString(
+            path: String,
+            source: PositionedFiles,
+            buf: ByteArray,
+            lineStartFileOffset: Long,
+            lineEndFileOffset: Long,
+            lineStartInBuf: Int,
+            lineEndInBuf: Int,
+        ): String {
+            if (lineStartInBuf >= 0 && lineEndInBuf >= lineStartInBuf) {
+                val trimmedEnd = if (lineEndInBuf > lineStartInBuf && buf[lineEndInBuf - 1] == 13.toByte()) {
+                    lineEndInBuf - 1
+                } else {
+                    lineEndInBuf
+                }
+                return if (trimmedEnd <= lineStartInBuf) "" else buf.decodeToString(lineStartInBuf, trimmedEnd)
+            }
+            val rawLen = (lineEndFileOffset - lineStartFileOffset).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            if (rawLen == 0) return ""
+            val out = ByteArray(rawLen)
+            var filled = 0
+            val tmp = ByteArray(minOf(rawLen, 16384))
+            source.readChunks(path, lineStartFileOffset, tmp) { n ->
+                val take = minOf(n, rawLen - filled)
+                if (take > 0) {
+                    tmp.copyInto(out, destinationOffset = filled, startIndex = 0, endIndex = take)
+                    filled += take
+                }
+                filled < rawLen
+            }
+            val trimmedEnd = if (filled > 0 && out[filled - 1] == 13.toByte()) filled - 1 else filled
+            return if (trimmedEnd <= 0) "" else out.decodeToString(0, trimmedEnd)
         }
 
         /**
-         * Fast allocation-light scanner for simple top-level/shallow string fields like `"type":"message"`
-         * in JSONL session lines, avoiding full deserialization of megabyte tool-result/image payloads.
+         * Allocation-light streaming raw-byte JSONL scanner for [SessionInfo].
+         * Parses only JSON depth-1 `"type"` and depth-2 `"message"."role"` fields in raw UTF-8 bytes
+         * (immune to nested `"type"`/`"role"` keys and arbitrary key orderings), skips multi-megabyte
+         * tool-result/image payloads at memory bandwidth, and decodes only Line 1, `session_info` lines,
+         * and the single first user message line.
          */
-        private fun extractJsonStringField(line: String, key: String): String? {
-            val needle = "\"$key\""
-            var searchFrom = 0
-            while (searchFrom < line.length) {
-                val idx = line.indexOf(needle, searchFrom)
-                if (idx < 0) return null
-                var i = idx + needle.length
-                while (i < line.length && line[i].isWhitespace()) i++
-                if (i < line.length && line[i] == ':') {
-                    i++
-                    while (i < line.length && line[i].isWhitespace()) i++
-                    if (i < line.length && line[i] == '"') {
-                        val start = i + 1
-                        var end = start
-                        while (end < line.length) {
-                            val ch = line[end]
-                            if (ch == '\\') {
-                                end += 2
-                                continue
-                            }
-                            if (ch == '"') {
-                                return line.substring(start, end)
-                            }
-                            end++
+        private fun readSessionInfoFromBytes(
+            path: String,
+            fs: FileSystem,
+            source: PositionedFiles,
+            statMod: Long,
+            buf: ByteArray,
+        ): SessionInfo? {
+            var header: SessionHeader? = null
+            var name: String? = null
+            var msgCount = 0
+            var firstMsg = ""
+            var sawHeader = false
+            var abortInvalid = false
+
+            var headerBytes = ByteArray(512)
+            var headerLen = 0
+            var headerHasNonWs = false
+
+            var filePos = 0L
+            var lineStartOffset = 0L
+            var lineStartInBuf = 0
+            var lineHasContent = false
+            var skipToNewline = false
+            var lineNeedsFullDecode = false
+
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var strMode = STR_SKIP
+            var state1 = S_EXPECT_KEY
+            var key1Kind = K1_NONE
+            var inMessageObj = false
+            var state2 = S_EXPECT_KEY
+            var key2IsRole = false
+            var topType = TYPE_UNKNOWN
+            var msgRoleIsUser = ROLE_UNKNOWN
+            val tokBuf = ByteArray(16)
+            var tokLen = 0
+            var tokOverflow = false
+
+            fun resetLineState(nextOffset: Long, nextInBuf: Int) {
+                lineStartOffset = nextOffset
+                lineStartInBuf = nextInBuf
+                lineHasContent = false
+                skipToNewline = false
+                lineNeedsFullDecode = false
+                depth = 0
+                inString = false
+                escaped = false
+                strMode = STR_SKIP
+                state1 = S_EXPECT_KEY
+                key1Kind = K1_NONE
+                inMessageObj = false
+                state2 = S_EXPECT_KEY
+                key2IsRole = false
+                topType = TYPE_UNKNOWN
+                msgRoleIsUser = ROLE_UNKNOWN
+                tokLen = 0
+                tokOverflow = false
+            }
+
+            fun finalizeHeaderLine(): Boolean {
+                if (!headerHasNonWs) {
+                    headerLen = 0
+                    return true
+                }
+                sawHeader = true
+                val end = if (headerLen > 0 && headerBytes[headerLen - 1] == 13.toByte()) headerLen - 1 else headerLen
+                val line = headerBytes.decodeToString(0, end)
+                header = decodeHeader(line)
+                headerLen = 0
+                headerHasNonWs = false
+                if (header == null) {
+                    abortInvalid = true
+                    return false
+                }
+                return true
+            }
+
+            fun finalizeBodyLine(lineEndOffset: Long, lineEndInBuf: Int): Boolean {
+                if (!lineHasContent) return true
+                if (lineNeedsFullDecode) {
+                    val line = readExactLineString(path, source, buf, lineStartOffset, lineEndOffset, lineStartInBuf, lineEndInBuf)
+                    val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                    when (parsed) {
+                        is SessionHeader -> {
+                            abortInvalid = true
+                            return false
                         }
-                        return null
+                        is SessionInfoEntry -> name = parsed.name
+                        is SessionMessageEntry -> {
+                            msgCount++
+                            if (firstMsg.isEmpty() && parsed.message.role == "user") {
+                                firstMsg = parsed.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
+                            }
+                        }
+                        else -> Unit
+                    }
+                    return true
+                }
+                when (topType) {
+                    TYPE_SESSION -> {
+                        abortInvalid = true
+                        return false
+                    }
+                    TYPE_SESSION_INFO -> {
+                        val line = readExactLineString(path, source, buf, lineStartOffset, lineEndOffset, lineStartInBuf, lineEndInBuf)
+                        val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                        if (parsed is SessionInfoEntry) name = parsed.name
+                    }
+                    TYPE_MESSAGE -> {
+                        msgCount++
+                        if (firstMsg.isEmpty() && msgRoleIsUser == ROLE_USER) {
+                            val line = readExactLineString(path, source, buf, lineStartOffset, lineEndOffset, lineStartInBuf, lineEndInBuf)
+                            val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
+                            if (parsed is SessionMessageEntry && parsed.message.role == "user") {
+                                firstMsg = parsed.message.asUserOrNull()?.let { contentText(it.content) }.orEmpty()
+                            }
+                        }
                     }
                 }
-                searchFrom = idx + needle.length
+                return true
             }
-            return null
+
+            val ok = runCatching {
+                source.readChunks(path, 0L, buf) { n ->
+                    var i = 0
+                    lineStartInBuf = if (lineStartOffset < filePos) {
+                        -1
+                    } else {
+                        (lineStartOffset - filePos).toInt()
+                    }
+                    while (i < n) {
+                        if (!sawHeader) {
+                            val nlStart = i
+                            while (i < n && buf[i] != 10.toByte()) {
+                                val b = buf[i]
+                                if (!headerHasNonWs && b != 32.toByte() && b != 9.toByte() && b != 13.toByte()) {
+                                    // Skip UTF-8 BOM bytes when checking blankness; decodeHeader strips \uFEFF too
+                                    headerHasNonWs = true
+                                }
+                                i++
+                            }
+                            val chunkLen = i - nlStart
+                            if (chunkLen > 0) {
+                                val needed = headerLen + chunkLen
+                                if (needed > headerBytes.size) {
+                                    var cap = headerBytes.size * 2
+                                    while (cap < needed) cap *= 2
+                                    headerBytes = headerBytes.copyOf(cap)
+                                }
+                                buf.copyInto(headerBytes, destinationOffset = headerLen, startIndex = nlStart, endIndex = i)
+                                headerLen = needed
+                            }
+                            if (i < n) {
+                                // Hit '\n'
+                                if (!finalizeHeaderLine()) return@readChunks false
+                                i++
+                                resetLineState(filePos + i, i)
+                            }
+                            continue
+                        }
+
+                        if (skipToNewline) {
+                            while (i < n && buf[i] != 10.toByte()) i++
+                            if (i < n) {
+                                if (!finalizeBodyLine(filePos + i, i)) return@readChunks false
+                                i++
+                                resetLineState(filePos + i, i)
+                            }
+                            continue
+                        }
+
+                        val b = buf[i]
+                        if (b == 10.toByte()) {
+                            if (!finalizeBodyLine(filePos + i, i)) return@readChunks false
+                            i++
+                            resetLineState(filePos + i, i)
+                            continue
+                        }
+
+                        if (inString) {
+                            if (escaped) {
+                                escaped = false
+                                if (strMode != STR_SKIP) {
+                                    lineNeedsFullDecode = true
+                                    skipToNewline = true
+                                }
+                            } else if (b == 92.toByte()) { // '\\'
+                                escaped = true
+                                if (strMode != STR_SKIP) {
+                                    lineNeedsFullDecode = true
+                                    skipToNewline = true
+                                }
+                            } else if (b == 34.toByte()) { // '"'
+                                inString = false
+                                when (strMode) {
+                                    STR_KEY1 -> {
+                                        key1Kind = when {
+                                            tokOverflow -> K1_NONE
+                                            matchAscii(tokBuf, tokLen, "type") -> K1_TYPE
+                                            matchAscii(tokBuf, tokLen, "message") -> K1_MESSAGE
+                                            else -> K1_NONE
+                                        }
+                                        state1 = S_AFTER_KEY
+                                    }
+                                    STR_VAL1_TYPE -> {
+                                        topType = classifyTypeToken(tokBuf, tokLen, tokOverflow)
+                                        state1 = S_SKIP_VAL
+                                        when (topType) {
+                                            TYPE_SESSION -> {
+                                                abortInvalid = true
+                                                return@readChunks false
+                                            }
+                                            TYPE_OTHER, TYPE_SESSION_INFO -> skipToNewline = true
+                                            TYPE_MESSAGE -> {
+                                                if (firstMsg.isNotEmpty() || msgRoleIsUser != ROLE_UNKNOWN) {
+                                                    skipToNewline = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    STR_KEY2 -> {
+                                        key2IsRole = !tokOverflow && matchAscii(tokBuf, tokLen, "role")
+                                        state2 = S_AFTER_KEY
+                                    }
+                                    STR_VAL2_ROLE -> {
+                                        msgRoleIsUser = if (!tokOverflow && matchAscii(tokBuf, tokLen, "user")) ROLE_USER else ROLE_OTHER
+                                        state2 = S_SKIP_VAL
+                                        if (topType == TYPE_MESSAGE) {
+                                            skipToNewline = true
+                                        }
+                                    }
+                                }
+                                strMode = STR_SKIP
+                            } else if (strMode != STR_SKIP) {
+                                if (tokLen < tokBuf.size) tokBuf[tokLen++] = b else tokOverflow = true
+                            }
+                            i++
+                            continue
+                        }
+
+                        // Outside string
+                        if (b == 32.toByte() || b == 9.toByte() || b == 13.toByte()) {
+                            i++
+                            continue
+                        }
+                        if (!lineHasContent) {
+                            lineHasContent = true
+                            if (b != 123.toByte()) { // '{'
+                                skipToNewline = true
+                                i++
+                                continue
+                            }
+                            depth = 1
+                            state1 = S_EXPECT_KEY
+                            i++
+                            continue
+                        }
+
+                        when {
+                            depth == 1 -> when (state1) {
+                                S_EXPECT_KEY -> when (b) {
+                                    34.toByte() -> { // '"'
+                                        inString = true
+                                        strMode = STR_KEY1
+                                        tokLen = 0
+                                        tokOverflow = false
+                                    }
+                                    125.toByte() -> { // '}'
+                                        depth = 0
+                                        skipToNewline = true
+                                    }
+                                }
+                                S_AFTER_KEY -> if (b == 58.toByte()) { // ':'
+                                    state1 = S_EXPECT_VAL
+                                }
+                                S_EXPECT_VAL -> when (b) {
+                                    34.toByte() -> { // '"'
+                                        inString = true
+                                        if (key1Kind == K1_TYPE && topType == TYPE_UNKNOWN) {
+                                            strMode = STR_VAL1_TYPE
+                                            tokLen = 0
+                                            tokOverflow = false
+                                        } else {
+                                            strMode = STR_SKIP
+                                            state1 = S_SKIP_VAL
+                                        }
+                                    }
+                                    123.toByte() -> { // '{'
+                                        depth = 2
+                                        if (key1Kind == K1_MESSAGE && firstMsg.isEmpty() && msgRoleIsUser == ROLE_UNKNOWN) {
+                                            inMessageObj = true
+                                            state2 = S_EXPECT_KEY
+                                            key2IsRole = false
+                                        } else {
+                                            inMessageObj = false
+                                            state1 = S_SKIP_VAL
+                                        }
+                                    }
+                                    91.toByte() -> { // '['
+                                        depth = 2
+                                        inMessageObj = false
+                                        state1 = S_SKIP_VAL
+                                    }
+                                    44.toByte() -> state1 = S_EXPECT_KEY // ','
+                                    125.toByte() -> { // '}'
+                                        depth = 0
+                                        skipToNewline = true
+                                    }
+                                    else -> state1 = S_SKIP_VAL
+                                }
+                                S_SKIP_VAL -> when (b) {
+                                    44.toByte() -> state1 = S_EXPECT_KEY // ','
+                                    125.toByte() -> { // '}'
+                                        depth = 0
+                                        skipToNewline = true
+                                    }
+                                    34.toByte() -> {
+                                        inString = true
+                                        strMode = STR_SKIP
+                                    }
+                                    123.toByte(), 91.toByte() -> {
+                                        depth = 2
+                                        inMessageObj = false
+                                    }
+                                }
+                            }
+                            depth == 2 && inMessageObj -> when (state2) {
+                                S_EXPECT_KEY -> when (b) {
+                                    34.toByte() -> {
+                                        inString = true
+                                        strMode = STR_KEY2
+                                        tokLen = 0
+                                        tokOverflow = false
+                                    }
+                                    125.toByte() -> {
+                                        depth = 1
+                                        inMessageObj = false
+                                        state1 = S_SKIP_VAL
+                                    }
+                                }
+                                S_AFTER_KEY -> if (b == 58.toByte()) {
+                                    state2 = S_EXPECT_VAL
+                                }
+                                S_EXPECT_VAL -> when (b) {
+                                    34.toByte() -> {
+                                        inString = true
+                                        if (key2IsRole && msgRoleIsUser == ROLE_UNKNOWN) {
+                                            strMode = STR_VAL2_ROLE
+                                            tokLen = 0
+                                            tokOverflow = false
+                                        } else {
+                                            strMode = STR_SKIP
+                                            state2 = S_SKIP_VAL
+                                        }
+                                    }
+                                    123.toByte(), 91.toByte() -> {
+                                        depth = 3
+                                        state2 = S_SKIP_VAL
+                                    }
+                                    44.toByte() -> state2 = S_EXPECT_KEY
+                                    125.toByte() -> {
+                                        depth = 1
+                                        inMessageObj = false
+                                        state1 = S_SKIP_VAL
+                                    }
+                                    else -> state2 = S_SKIP_VAL
+                                }
+                                S_SKIP_VAL -> when (b) {
+                                    44.toByte() -> state2 = S_EXPECT_KEY
+                                    125.toByte() -> {
+                                        depth = 1
+                                        inMessageObj = false
+                                        state1 = S_SKIP_VAL
+                                    }
+                                    34.toByte() -> {
+                                        inString = true
+                                        strMode = STR_SKIP
+                                    }
+                                    123.toByte(), 91.toByte() -> depth = 3
+                                }
+                            }
+                            else -> when (b) {
+                                34.toByte() -> {
+                                    inString = true
+                                    strMode = STR_SKIP
+                                }
+                                123.toByte(), 91.toByte() -> depth++
+                                125.toByte(), 93.toByte() -> {
+                                    depth--
+                                    if (depth == 1) {
+                                        inMessageObj = false
+                                        state1 = S_SKIP_VAL
+                                    } else if (depth == 2 && inMessageObj) {
+                                        state2 = S_SKIP_VAL
+                                    }
+                                }
+                            }
+                        }
+                        i++
+                    }
+                    filePos += n.toLong()
+                    true
+                }
+                if (!abortInvalid) {
+                    if (!sawHeader && headerLen > 0) {
+                        finalizeHeaderLine()
+                    } else if (sawHeader && lineHasContent) {
+                        finalizeBodyLine(filePos, -1)
+                    }
+                }
+            }.isSuccess
+
+            val hdr = if (ok && !abortInvalid) header else null
+            return if (hdr == null) {
+                null
+            } else {
+                val mod = if (statMod >= 0L) statMod else fs.lastModifiedMs(path)
+                SessionInfo(
+                    path = path,
+                    id = hdr.id,
+                    cwd = hdr.cwd,
+                    name = name,
+                    parentSessionPath = hdr.parentSession,
+                    createdMs = mod,
+                    modifiedMs = mod,
+                    messageCount = msgCount,
+                    firstMessage = firstMsg,
+                )
+            }
+        }
+
+        /**
+         * JSON-depth-aware String fallback scanner for non-[PositionedFiles] filesystems,
+         * extracting strictly depth-1 `"type"` and depth-2 `"message"."role"` without raw substring bugs.
+         */
+        private fun scanJsonLineMetadata(line: String): ScannedLineMeta {
+            val len = line.length
+            var i = 0
+            while (i < len && line[i].isWhitespace()) i++
+            if (i >= len || line[i] != '{') return ScannedLineMeta(TYPE_UNKNOWN, ROLE_UNKNOWN, needsFullDecode = false)
+            i++
+
+            var depth = 1
+            var inString = false
+            var escaped = false
+            var strMode = STR_SKIP
+            var state1 = S_EXPECT_KEY
+            var key1Kind = K1_NONE
+            var inMessageObj = false
+            var state2 = S_EXPECT_KEY
+            var key2IsRole = false
+            var topType = TYPE_UNKNOWN
+            var msgRoleIsUser = ROLE_UNKNOWN
+            var strStart = 0
+
+            while (i < len) {
+                val c = line[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                        if (strMode != STR_SKIP) return ScannedLineMeta(TYPE_UNKNOWN, ROLE_UNKNOWN, needsFullDecode = true)
+                    } else if (c == '\\') {
+                        escaped = true
+                        if (strMode != STR_SKIP) return ScannedLineMeta(TYPE_UNKNOWN, ROLE_UNKNOWN, needsFullDecode = true)
+                    } else if (c == '"') {
+                        inString = false
+                        when (strMode) {
+                            STR_KEY1 -> {
+                                key1Kind = when {
+                                    i - strStart == 4 && line.regionMatches(strStart, "type", 0, 4) -> K1_TYPE
+                                    i - strStart == 7 && line.regionMatches(strStart, "message", 0, 7) -> K1_MESSAGE
+                                    else -> K1_NONE
+                                }
+                                state1 = S_AFTER_KEY
+                            }
+                            STR_VAL1_TYPE -> {
+                                val vLen = i - strStart
+                                topType = when {
+                                    vLen == 7 && line.regionMatches(strStart, "message", 0, 7) -> TYPE_MESSAGE
+                                    vLen == 12 && line.regionMatches(strStart, "session_info", 0, 12) -> TYPE_SESSION_INFO
+                                    vLen == 7 && line.regionMatches(strStart, "session", 0, 7) -> TYPE_SESSION
+                                    else -> TYPE_OTHER
+                                }
+                                state1 = S_SKIP_VAL
+                                if (topType == TYPE_SESSION || topType == TYPE_OTHER || topType == TYPE_SESSION_INFO) {
+                                    return ScannedLineMeta(topType, msgRoleIsUser, needsFullDecode = false)
+                                }
+                                if (topType == TYPE_MESSAGE && msgRoleIsUser != ROLE_UNKNOWN) {
+                                    return ScannedLineMeta(topType, msgRoleIsUser, needsFullDecode = false)
+                                }
+                            }
+                            STR_KEY2 -> {
+                                key2IsRole = i - strStart == 4 && line.regionMatches(strStart, "role", 0, 4)
+                                state2 = S_AFTER_KEY
+                            }
+                            STR_VAL2_ROLE -> {
+                                msgRoleIsUser = if (i - strStart == 4 && line.regionMatches(strStart, "user", 0, 4)) ROLE_USER else ROLE_OTHER
+                                state2 = S_SKIP_VAL
+                                if (topType == TYPE_MESSAGE) {
+                                    return ScannedLineMeta(topType, msgRoleIsUser, needsFullDecode = false)
+                                }
+                            }
+                        }
+                        strMode = STR_SKIP
+                    }
+                    i++
+                    continue
+                }
+
+                if (c.isWhitespace()) {
+                    i++
+                    continue
+                }
+
+                when {
+                    depth == 1 -> when (state1) {
+                        S_EXPECT_KEY -> when (c) {
+                            '"' -> {
+                                inString = true
+                                strMode = STR_KEY1
+                                strStart = i + 1
+                            }
+                            '}' -> return ScannedLineMeta(topType, msgRoleIsUser, needsFullDecode = false)
+                        }
+                        S_AFTER_KEY -> if (c == ':') state1 = S_EXPECT_VAL
+                        S_EXPECT_VAL -> when (c) {
+                            '"' -> {
+                                inString = true
+                                if (key1Kind == K1_TYPE && topType == TYPE_UNKNOWN) {
+                                    strMode = STR_VAL1_TYPE
+                                    strStart = i + 1
+                                } else {
+                                    strMode = STR_SKIP
+                                    state1 = S_SKIP_VAL
+                                }
+                            }
+                            '{' -> {
+                                depth = 2
+                                if (key1Kind == K1_MESSAGE && msgRoleIsUser == ROLE_UNKNOWN) {
+                                    inMessageObj = true
+                                    state2 = S_EXPECT_KEY
+                                    key2IsRole = false
+                                } else {
+                                    inMessageObj = false
+                                    state1 = S_SKIP_VAL
+                                }
+                            }
+                            '[' -> {
+                                depth = 2
+                                inMessageObj = false
+                                state1 = S_SKIP_VAL
+                            }
+                            ',' -> state1 = S_EXPECT_KEY
+                            '}' -> return ScannedLineMeta(topType, msgRoleIsUser, needsFullDecode = false)
+                            else -> state1 = S_SKIP_VAL
+                        }
+                        S_SKIP_VAL -> when (c) {
+                            ',' -> state1 = S_EXPECT_KEY
+                            '}' -> return ScannedLineMeta(topType, msgRoleIsUser, needsFullDecode = false)
+                            '"' -> {
+                                inString = true
+                                strMode = STR_SKIP
+                            }
+                            '{', '[' -> {
+                                depth = 2
+                                inMessageObj = false
+                            }
+                        }
+                    }
+                    depth == 2 && inMessageObj -> when (state2) {
+                        S_EXPECT_KEY -> when (c) {
+                            '"' -> {
+                                inString = true
+                                strMode = STR_KEY2
+                                strStart = i + 1
+                            }
+                            '}' -> {
+                                depth = 1
+                                inMessageObj = false
+                                state1 = S_SKIP_VAL
+                            }
+                        }
+                        S_AFTER_KEY -> if (c == ':') state2 = S_EXPECT_VAL
+                        S_EXPECT_VAL -> when (c) {
+                            '"' -> {
+                                inString = true
+                                if (key2IsRole && msgRoleIsUser == ROLE_UNKNOWN) {
+                                    strMode = STR_VAL2_ROLE
+                                    strStart = i + 1
+                                } else {
+                                    strMode = STR_SKIP
+                                    state2 = S_SKIP_VAL
+                                }
+                            }
+                            '{', '[' -> {
+                                depth = 3
+                                state2 = S_SKIP_VAL
+                            }
+                            ',' -> state2 = S_EXPECT_KEY
+                            '}' -> {
+                                depth = 1
+                                inMessageObj = false
+                                state1 = S_SKIP_VAL
+                            }
+                            else -> state2 = S_SKIP_VAL
+                        }
+                        S_SKIP_VAL -> when (c) {
+                            ',' -> state2 = S_EXPECT_KEY
+                            '}' -> {
+                                depth = 1
+                                inMessageObj = false
+                                state1 = S_SKIP_VAL
+                            }
+                            '"' -> {
+                                inString = true
+                                strMode = STR_SKIP
+                            }
+                            '{', '[' -> depth = 3
+                        }
+                    }
+                    else -> when (c) {
+                        '"' -> {
+                            inString = true
+                            strMode = STR_SKIP
+                        }
+                        '{', '[' -> depth++
+                        '}', ']' -> {
+                            depth--
+                            if (depth == 1) {
+                                inMessageObj = false
+                                state1 = S_SKIP_VAL
+                            } else if (depth == 2 && inMessageObj) {
+                                state2 = S_SKIP_VAL
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+            return ScannedLineMeta(topType, msgRoleIsUser, needsFullDecode = false)
         }
 
         /**
@@ -893,3 +1799,24 @@ public class SessionManager private constructor(
         }
     }
 }
+
+@Serializable
+private data class PersistedSessionIndex(
+    val version: Int = 1,
+    val entries: List<PersistedSessionIndexEntry> = emptyList(),
+)
+
+@Serializable
+private data class PersistedSessionIndexEntry(
+    val fileName: String,
+    val size: Long,
+    val modifiedMs: Long,
+    val stampIdentity: String? = null,
+    val id: String,
+    val cwd: String,
+    val name: String? = null,
+    val parentSessionPath: String? = null,
+    val createdMs: Long,
+    val messageCount: Int,
+    val firstMessage: String,
+)

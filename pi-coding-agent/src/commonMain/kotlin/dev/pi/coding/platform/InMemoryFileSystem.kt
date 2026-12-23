@@ -28,6 +28,39 @@ public class InMemoryFileSystem(
             }
         }
     }
+    internal val scanner = object : DirectoryScanner {
+        override fun listDirWithMetadata(path: String): List<DirEntryMeta> {
+            val p = cleanPath(path)
+            if (p !in dirs) return emptyList()
+            val children = childrenByDir[p] ?: return emptyList()
+            if (children.isEmpty()) return emptyList()
+            val prefix = if (p == "/") "/" else "$p/"
+            val out = ArrayList<DirEntryMeta>(children.size)
+            for ((name, isDir) in children) {
+                val full = "$prefix$name"
+                if (isDir) {
+                    out.add(DirEntryMeta(name = name, path = full, isDirectory = true, isSymbolicLink = false, size = 0L))
+                } else {
+                    val node = files[full]
+                    val size = node?.length?.toLong() ?: -1L
+                    val mod = node?.modifiedMs ?: -1L
+                    val stamp = node?.let { FileStamp(it.length.toLong(), it.modifiedMs, it.identity) }
+                    out.add(
+                        DirEntryMeta(
+                            name = name,
+                            path = full,
+                            isDirectory = false,
+                            isSymbolicLink = false,
+                            size = size,
+                            modifiedMs = mod,
+                            stamp = stamp,
+                        ),
+                    )
+                }
+            }
+            return out
+        }
+    }
     private val dirs = LinkedHashSet<String>()
     // Direct child index: parentDir -> (childName -> isDirectory), turning listDir from O(N) into O(degree)
     private val childrenByDir = HashMap<String, LinkedHashMap<String, Boolean>>()
@@ -211,7 +244,9 @@ public class InMemoryFileSystem(
     override fun fileName(path: String): String = cleanPath(path).substringAfterLast('/')
 
     override fun createTempFile(prefix: String, suffix: String): String {
-        val p = cleanPath("/tmp/$prefix${++tempCounter}$suffix")
+        val safePrefix = sanitizeTempFileComponent(prefix, "pi-")
+        val safeSuffix = sanitizeTempFileComponent(suffix, ".tmp", allowLeadingDot = true)
+        val p = cleanPath("/tmp/$safePrefix${++tempCounter}$safeSuffix")
         writeText(p, "")
         return p
     }

@@ -14,6 +14,10 @@ import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
+import platform.posix.DT_DIR
+import platform.posix.DT_LNK
+import platform.posix.DT_REG
+import platform.posix.EINTR
 import platform.posix.FILE
 import platform.posix.O_CREAT
 import platform.posix.O_EXCL
@@ -24,6 +28,7 @@ import platform.posix.S_IFREG
 import platform.posix.chmod
 import platform.posix.close
 import platform.posix.closedir
+import platform.posix.errno
 import platform.posix.fopen
 import platform.posix.free
 import platform.posix.getcwd
@@ -75,25 +80,53 @@ internal actual fun nativeRestrictPrivateFile(path: String) {
 
 internal actual fun nativeOpenFile(path: String, mode: String): CPointer<FILE>? = fopen(path, mode)
 
-internal actual fun nativeListDir(path: String): List<DirEntry> {
+internal actual fun nativeListDirWithMetadata(path: String): List<DirEntryMeta> {
     val dir = opendir(path) ?: return emptyList()
     val base = path.trimEnd('/')
     val sep = if (base.isEmpty()) "/" else "$base/"
-    val result = mutableListOf<DirEntry>()
+    val result = mutableListOf<DirEntryMeta>()
     try {
         while (true) {
             val entry = readdir(dir) ?: break
             val name = entry.pointed.d_name.toKString()
             if (name == "." || name == "..") continue
             val childPath = "$sep$name"
-            val info = nativePathInfo(childPath)
-            result += DirEntry(name = name, path = childPath, isDirectory = info.isDirectory)
+            val dType = entry.pointed.d_type.toInt() and 0xFF
+            when (dType) {
+                DT_DIR -> result += DirEntryMeta(
+                    name = name,
+                    path = childPath,
+                    isDirectory = true,
+                    isSymbolicLink = false,
+                    size = 0L,
+                )
+                DT_REG -> result += DirEntryMeta(
+                    name = name,
+                    path = childPath,
+                    isDirectory = false,
+                    isSymbolicLink = false,
+                )
+                else -> {
+                    val info = nativePathInfo(childPath)
+                    result += DirEntryMeta(
+                        name = name,
+                        path = childPath,
+                        isDirectory = info.isDirectory,
+                        isSymbolicLink = true,
+                        size = if (info.exists) info.size else -1L,
+                        modifiedMs = if (info.exists) info.modifiedMs else -1L,
+                    )
+                }
+            }
         }
     } finally {
         closedir(dir)
     }
     return result
 }
+
+internal actual fun nativeListDir(path: String): List<DirEntry> =
+    nativeListDirWithMetadata(path).map { DirEntry(name = it.name, path = it.path, isDirectory = it.isDirectory) }
 
 internal actual fun nativeRename(from: String, to: String): Boolean = rename(from, to) == 0
 
@@ -108,7 +141,11 @@ internal actual fun nativeWritePrivateBytes(path: String, bytes: ByteArray) {
                 var offset = 0
                 while (offset < bytes.size) {
                     val written = write(fd, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
-                    if (written <= 0) throw IllegalStateException("Failed writing private file: $path")
+                    if (written < 0) {
+                        if (errno == EINTR) continue
+                        throw IllegalStateException("Failed writing private file: $path")
+                    }
+                    if (written == 0) throw IllegalStateException("Failed writing private file: $path")
                     offset += written
                 }
             }

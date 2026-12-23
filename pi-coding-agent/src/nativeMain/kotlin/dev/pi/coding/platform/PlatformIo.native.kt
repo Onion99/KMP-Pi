@@ -33,6 +33,7 @@ internal expect fun nativeWritePrivateBytes(path: String, bytes: ByteArray)
 internal expect fun nativeRealPath(path: String): String?
 internal expect fun nativeOpenFile(path: String, mode: String): CPointer<FILE>?
 internal expect fun nativeListDir(path: String): List<DirEntry>
+internal expect fun nativeListDirWithMetadata(path: String): List<DirEntryMeta>
 internal expect fun nativeRename(from: String, to: String): Boolean
 internal expect fun nativeRemove(path: String): Boolean
 internal expect fun nativeCopyToClipboard(text: String): Boolean
@@ -188,7 +189,7 @@ internal class NativeOutputSpillBuffer(
     }
 }
 
-private class PosixFileSystem : FileSystem, PositionedFiles {
+private class PosixFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
     override fun stamp(path: String): FileStamp {
         val stat = nativePathInfo(expandHome(path))
         return FileStamp(stat.size, stat.modifiedMs)
@@ -477,6 +478,11 @@ private class PosixFileSystem : FileSystem, PositionedFiles {
         }
     }
 
+    override fun listDirWithMetadata(path: String): List<DirEntryMeta> {
+        val norm = normalizePath(expandHome(path))
+        return nativeListDirWithMetadata(norm)
+    }
+
     override fun listDir(path: String): List<DirEntry> {
         val norm = normalizePath(expandHome(path))
         return nativeListDir(norm)
@@ -532,9 +538,19 @@ private class PosixFileSystem : FileSystem, PositionedFiles {
 
     override fun createTempFile(prefix: String, suffix: String): String {
         val dir = nativeTempDir().trimEnd('/', '\\')
-        val candidate = normalizePath("$dir$sep$prefix${shortHexId(6)}$suffix")
-        writeText(candidate, "")
-        return candidate
+        val safePrefix = sanitizeTempFileComponent(prefix, "pi-")
+        val safeSuffix = sanitizeTempFileComponent(suffix, ".tmp", allowLeadingDot = true)
+        var lastErr: Throwable? = null
+        repeat(8) {
+            val candidate = normalizePath("$dir$sep$safePrefix${shortHexId(6)}$safeSuffix")
+            try {
+                nativeWritePrivateBytes(candidate, ByteArray(0))
+                return candidate
+            } catch (t: Throwable) {
+                lastErr = t
+            }
+        }
+        throw IllegalStateException("Cannot securely create private temp file", lastErr)
     }
 
     private fun expandHome(path: String): String = when {

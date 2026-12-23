@@ -169,6 +169,26 @@ public expect fun copyToClipboard(text: String): Boolean
  */
 public expect suspend fun openExternalEditor(initialText: String, extension: String = ".md"): String?
 
+internal fun sanitizeTempFileComponent(raw: String, fallback: String, allowLeadingDot: Boolean = false): String {
+    if (raw.isEmpty()) return fallback
+    val sb = StringBuilder(minOf(raw.length, 48))
+    for (i in raw.indices) {
+        if (sb.length >= 48) break
+        val ch = raw[i]
+        val ok = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '-' || ch == '_' ||
+            (ch == '.' && (allowLeadingDot || sb.isNotEmpty()))
+        if (ok) {
+            // Collapse ".." to prevent any parent-directory traversal component
+            if (ch == '.' && sb.isNotEmpty() && sb[sb.length - 1] == '.') continue
+            sb.append(ch)
+        } else if (sb.isEmpty() || sb[sb.length - 1] != '_') {
+            sb.append('_')
+        }
+    }
+    val cleaned = sb.toString().trim('_')
+    return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") fallback else cleaned
+}
+
 /**
  * Zero-split streaming line iterator over an in-memory [text], matching `BufferedReader.readLine()`
  * semantics (strips trailing `\r`/`\n`, empty string yields 0 lines, trailing `\n` does not yield a phantom empty line).

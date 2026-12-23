@@ -203,7 +203,9 @@ class Wave2CodingAgentTest {
         val session = createAgentSession(
             CreateAgentSessionOptions(
                 cwd = "/repo",
+                agentDir = "/agent",
                 model = testModel,
+                authManager = AuthManager(credentialStore = InMemoryCredentialStore()),
                 noTools = true,
                 enableMcp = true,
                 mcpServers = mapOf(

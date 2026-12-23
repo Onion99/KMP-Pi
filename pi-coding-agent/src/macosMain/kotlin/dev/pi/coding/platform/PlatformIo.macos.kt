@@ -27,7 +27,10 @@ import kotlinx.coroutines.withContext
 import platform.posix.EAGAIN
 import platform.posix.EINTR
 import platform.posix.EWOULDBLOCK
+import platform.posix.FD_CLOEXEC
+import platform.posix.F_GETFD
 import platform.posix.F_GETFL
+import platform.posix.F_SETFD
 import platform.posix.F_SETFL
 import platform.posix.O_NONBLOCK
 import platform.posix.O_RDONLY
@@ -137,6 +140,11 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
             }
             val readFd = outPipe[0]
             val writeFd = outPipe[1]
+            // Prevent pipe descriptor leaks across concurrent forks; dup2() clears CLOEXEC on child stdio.
+            val readFdFlags = fcntl(readFd, F_GETFD, 0)
+            if (readFdFlags >= 0) fcntl(readFd, F_SETFD, readFdFlags or FD_CLOEXEC)
+            val writeFdFlags = fcntl(writeFd, F_GETFD, 0)
+            if (writeFdFlags >= 0) fcntl(writeFd, F_SETFD, writeFdFlags or FD_CLOEXEC)
 
             val shellArgs = resolveMacOsShellArgs(command, shell)
             val cmd = shellArgs[0]
@@ -178,15 +186,24 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
             val buf = ByteArray(8192)
             val pfd = alloc<pollfd>()
             val statusVar = alloc<IntVar>()
+            statusVar.value = 0
             val deadline = timeoutMs?.takeIf { it > 0L }?.let { currentTimeMillis() + it }
             var timedOut = false
             var reaped = false
+
+            fun waitpidNoIntr(flags: Int): Int {
+                while (true) {
+                    val r = waitpid(pid, statusVar.ptr, flags)
+                    if (r < 0 && errno == EINTR) continue
+                    return r
+                }
+            }
 
             fun killProcessGroupAndReap() {
                 kill(-pid, SIGKILL)
                 kill(pid, SIGKILL)
                 if (!reaped) {
-                    waitpid(pid, statusVar.ptr, 0)
+                    waitpidNoIntr(0)
                     reaped = true
                 }
             }
@@ -216,7 +233,7 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
                         break
                     }
                     if (pr == 0) {
-                        if (waitpid(pid, statusVar.ptr, WNOHANG) > 0) {
+                        if (waitpidNoIntr(WNOHANG) > 0) {
                             reaped = true
                             while (true) {
                                 val n = buf.usePinned { read(readFd, it.addressOf(0), buf.size.convert()).toInt() }
@@ -271,9 +288,24 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
                     onOutputChunk(tail)
                 }
 
-                if (!reaped) {
-                    waitpid(pid, statusVar.ptr, 0)
-                    reaped = true
+                while (!reaped) {
+                    try {
+                        coroutineContext.ensureActive()
+                    } catch (e: CancellationException) {
+                        killProcessGroupAndReap()
+                        throw e
+                    }
+                    val w = waitpidNoIntr(WNOHANG)
+                    if (w > 0 || w < 0) {
+                        reaped = true
+                        break
+                    }
+                    if (deadline != null && currentTimeMillis() >= deadline) {
+                        timedOut = true
+                        killProcessGroupAndReap()
+                        break
+                    }
+                    poll(null, 0u, 15)
                 }
 
                 val exitCode = if (timedOut) {

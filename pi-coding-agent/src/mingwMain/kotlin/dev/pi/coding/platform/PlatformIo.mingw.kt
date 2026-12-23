@@ -27,12 +27,15 @@ import platform.posix._wfopen
 import platform.posix.fclose
 import platform.posix.fwrite
 import platform.posix.memcpy
+import platform.windows.AssignProcessToJobObject
 import platform.windows.CF_UNICODETEXT
 import platform.windows.CREATE_NO_WINDOW
+import platform.windows.CREATE_SUSPENDED
 import platform.windows.CloseClipboard
 import platform.windows.CloseHandle
 import platform.windows.CreateDirectoryW
 import platform.windows.CreateFileW
+import platform.windows.CreateJobObjectW
 import platform.windows.CreatePipe
 import platform.windows.CreateProcessW
 import platform.windows.DWORDVar
@@ -62,6 +65,9 @@ import platform.windows.HANDLEVar
 import platform.windows.HANDLE_FLAG_INHERIT
 import platform.windows.INVALID_FILE_ATTRIBUTES
 import platform.windows.INVALID_HANDLE_VALUE
+import platform.windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+import platform.windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+import platform.windows.JobObjectExtendedLimitInformation
 import platform.windows.MOVEFILE_REPLACE_EXISTING
 import platform.windows.MOVEFILE_WRITE_THROUGH
 import platform.windows.MoveFileExW
@@ -70,11 +76,14 @@ import platform.windows.OpenClipboard
 import platform.windows.PROCESS_INFORMATION
 import platform.windows.PeekNamedPipe
 import platform.windows.ReadFile
+import platform.windows.ResumeThread
 import platform.windows.SECURITY_ATTRIBUTES
 import platform.windows.STARTF_USESTDHANDLES
 import platform.windows.STARTUPINFOW
 import platform.windows.SetClipboardData
 import platform.windows.SetHandleInformation
+import platform.windows.SetInformationJobObject
+import platform.windows.TerminateJobObject
 import platform.windows.TerminateProcess
 import platform.windows.WAIT_OBJECT_0
 import platform.windows.WIN32_FILE_ATTRIBUTE_DATA
@@ -147,7 +156,7 @@ internal actual fun nativeOpenFile(path: String, mode: String): CPointer<FILE>? 
     _wfopen(path.wcstr.ptr, mode.wcstr.ptr)
 }
 
-internal actual fun nativeListDir(path: String): List<DirEntry> = memScoped {
+internal actual fun nativeListDirWithMetadata(path: String): List<DirEntryMeta> = memScoped {
     val cleanBase = path.trimEnd('\\', '/').let {
         if (it.length == 2 && it[1] == ':') "$it\\" else it
     }
@@ -156,17 +165,58 @@ internal actual fun nativeListDir(path: String): List<DirEntry> = memScoped {
     val findData = alloc<WIN32_FIND_DATAW>()
     val handle = FindFirstFileW(pattern, findData.ptr)
     if (handle == INVALID_HANDLE_VALUE || handle == null) return emptyList()
-    val result = mutableListOf<DirEntry>()
+    val result = mutableListOf<DirEntryMeta>()
     try {
         while (true) {
             val name = findData.cFileName.toKString()
             if (name != "." && name != "..") {
-                val isDir = (findData.dwFileAttributes and FILE_ATTRIBUTE_DIRECTORY.convert()) != 0u
-                result += DirEntry(
-                    name = name,
-                    path = "$cleanBase$sep$name",
-                    isDirectory = isDir,
-                )
+                val attrs = findData.dwFileAttributes
+                val isLink = (attrs and 0x400u) != 0u // FILE_ATTRIBUTE_REPARSE_POINT
+                val childPath = "$cleanBase$sep$name"
+                if (isLink) {
+                    val resolved = nativeRealPath(childPath)
+                    if (resolved != null) {
+                        val target = nativePathInfo(resolved)
+                        result += DirEntryMeta(
+                            name = name,
+                            path = childPath,
+                            isDirectory = target.isDirectory,
+                            isSymbolicLink = true,
+                            size = if (!target.exists) -1L else if (target.isDirectory) 0L else target.size,
+                            modifiedMs = if (!target.exists) -1L else target.modifiedMs,
+                            stamp = null,
+                        )
+                    } else {
+                        result += DirEntryMeta(
+                            name = name,
+                            path = childPath,
+                            isDirectory = false,
+                            isSymbolicLink = true,
+                            size = -1L,
+                            modifiedMs = -1L,
+                            stamp = null,
+                        )
+                    }
+                } else {
+                    val isDir = (attrs and FILE_ATTRIBUTE_DIRECTORY.convert()) != 0u
+                    val size64 = if (isDir) 0L else ((findData.nFileSizeHigh.toULong() shl 32) or findData.nFileSizeLow.toULong()).toLong()
+                    val ftTicks = (findData.ftLastWriteTime.dwHighDateTime.toULong() shl 32) or findData.ftLastWriteTime.dwLowDateTime.toULong()
+                    val modifiedMs = if (ftTicks > WINDOWS_EPOCH_DIFF_100NS) {
+                        ((ftTicks - WINDOWS_EPOCH_DIFF_100NS) / 10_000UL).toLong()
+                    } else {
+                        0L
+                    }
+                    val stamp = if (!isDir) FileStamp(size64, modifiedMs) else null
+                    result += DirEntryMeta(
+                        name = name,
+                        path = childPath,
+                        isDirectory = isDir,
+                        isSymbolicLink = false,
+                        size = size64,
+                        modifiedMs = modifiedMs,
+                        stamp = stamp,
+                    )
+                }
             }
             if (FindNextFileW(handle, findData.ptr) == 0) break
         }
@@ -175,6 +225,9 @@ internal actual fun nativeListDir(path: String): List<DirEntry> = memScoped {
     }
     result
 }
+
+internal actual fun nativeListDir(path: String): List<DirEntry> =
+    nativeListDirWithMetadata(path).map { DirEntry(name = it.name, path = it.path, isDirectory = it.isDirectory) }
 
 internal actual fun nativeRename(from: String, to: String): Boolean =
     MoveFileExW(from, to, (MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH).convert()) != 0
@@ -395,12 +448,23 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
             }
             SetHandleInformation(readPipe.value, HANDLE_FLAG_INHERIT.convert(), 0u)
 
+            val nulInput = CreateFileW(
+                lpFileName = "NUL",
+                dwDesiredAccess = 0x80000000u, // GENERIC_READ
+                dwShareMode = (FILE_SHARE_READ or FILE_SHARE_WRITE).convert(),
+                lpSecurityAttributes = sa.ptr,
+                dwCreationDisposition = OPEN_EXISTING.convert(),
+                dwFlagsAndAttributes = 0x80u, // FILE_ATTRIBUTE_NORMAL
+                hTemplateFile = null,
+            )
+            val hasNulInput = nulInput != null && nulInput != INVALID_HANDLE_VALUE
+
             val si = alloc<STARTUPINFOW>().apply {
                 cb = sizeOf<STARTUPINFOW>().convert()
                 dwFlags = STARTF_USESTDHANDLES.convert()
                 hStdOutput = writePipe.value
                 hStdError = writePipe.value
-                hStdInput = INVALID_HANDLE_VALUE
+                hStdInput = if (hasNulInput) nulInput else INVALID_HANDLE_VALUE
             }
             val pi = alloc<PROCESS_INFORMATION>()
 
@@ -412,19 +476,40 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
                 lpProcessAttributes = null,
                 lpThreadAttributes = null,
                 bInheritHandles = 1,
-                dwCreationFlags = CREATE_NO_WINDOW.convert(),
+                dwCreationFlags = (CREATE_NO_WINDOW or CREATE_SUSPENDED).convert(),
                 lpEnvironment = null,
                 lpCurrentDirectory = cwd,
                 lpStartupInfo = si.ptr,
                 lpProcessInformation = pi.ptr,
             ) != 0
 
-            // Parent does not write to the pipe; close immediately so EOF triggers when child closes stdout/stderr.
+            // Parent does not write to the pipe or read from NUL; close immediately so EOF triggers cleanly.
             CloseHandle(writePipe.value)
+            if (hasNulInput) CloseHandle(nulInput)
 
             if (!launched) {
                 CloseHandle(readPipe.value)
                 return@withContext ProcessResult(output = "Failed to launch shell command", exitCode = 1)
+            }
+
+            // Assign child to Job Object while still suspended so no grandchild can escape before assignment.
+            val jobHandle = CreateJobObjectW(null, null)
+            if (jobHandle != null) {
+                val jeli = alloc<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()
+                jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.convert()
+                SetInformationJobObject(
+                    jobHandle,
+                    JobObjectExtendedLimitInformation,
+                    jeli.ptr,
+                    sizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>().convert(),
+                )
+                AssignProcessToJobObject(jobHandle, pi.hProcess)
+            }
+            ResumeThread(pi.hThread)
+
+            fun terminateProcessTree() {
+                if (jobHandle != null) TerminateJobObject(jobHandle, 1u)
+                TerminateProcess(pi.hProcess, 1u)
             }
 
             val spill = NativeOutputSpillBuffer(maxTailBytes, createSpillFile)
@@ -440,13 +525,13 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
                     try {
                         coroutineContext.ensureActive()
                     } catch (e: CancellationException) {
-                        TerminateProcess(pi.hProcess, 1u)
+                        terminateProcessTree()
                         throw e
                     }
 
                     if (deadline != null && currentTimeMillis() >= deadline) {
                         timedOut = true
-                        TerminateProcess(pi.hProcess, 1u)
+                        terminateProcessTree()
                         break
                     }
 
@@ -503,14 +588,14 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
                     try {
                         coroutineContext.ensureActive()
                     } catch (e: CancellationException) {
-                        TerminateProcess(pi.hProcess, 1u)
+                        terminateProcessTree()
                         throw e
                     }
                     val waitExit = WaitForSingleObject(pi.hProcess, 15u)
                     if (waitExit == WAIT_OBJECT_0.convert<UInt>()) break
                     if (deadline != null && currentTimeMillis() >= deadline) {
                         timedOut = true
-                        TerminateProcess(pi.hProcess, 1u)
+                        terminateProcessTree()
                         WaitForSingleObject(pi.hProcess, 500u)
                         break
                     }
@@ -527,6 +612,7 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
                 spill.toProcessResult(exitCode = exitCode, timedOut = timedOut)
             } finally {
                 spill.close()
+                if (jobHandle != null) CloseHandle(jobHandle)
                 CloseHandle(pi.hProcess)
                 CloseHandle(pi.hThread)
                 CloseHandle(readPipe.value)

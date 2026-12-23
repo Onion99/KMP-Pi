@@ -9,6 +9,7 @@ import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ShellKind
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.directoryScanner
 import dev.pi.coding.platform.isWindowsPlatform
 import dev.pi.coding.platform.runNativeSearchBinary
 import dev.pi.coding.platform.streamNativeSearchBinary
@@ -485,7 +486,7 @@ public class BashTool(
         val wasTruncated = trunc.truncated || fullOutputPath != null
         if (trunc.truncated && fullOutputPath == null) {
             fullOutputPath = fs.createTempFile("pi-bash-", ".log")
-            fs.writeText(fullOutputPath, res.output)
+            fs.writePrivateText(fullOutputPath, res.output)
         }
         val reportedTotalLines = if (res.totalLines >= 0) res.totalLines else trunc.totalLines
         val reportedTotalBytes = if (res.totalBytes >= 0L) res.totalBytes else trunc.totalBytes.toLong()
@@ -578,7 +579,7 @@ public class PowerShellTool(
         val wasTruncated = trunc.truncated || fullOutputPath != null
         if (trunc.truncated && fullOutputPath == null) {
             fullOutputPath = fs.createTempFile("pi-pwsh-", ".log")
-            fs.writeText(fullOutputPath, res.output)
+            fs.writePrivateText(fullOutputPath, res.output)
         }
         val reportedTotalLines = if (res.totalLines >= 0) res.totalLines else trunc.totalLines
         val reportedTotalBytes = if (res.totalBytes >= 0L) res.totalBytes else trunc.totalBytes.toLong()
@@ -747,11 +748,11 @@ public class GrepTool(
         }
 
         // Stream candidates in small parallel batches and terminate directory walk immediately when limit is hit
-        walkFiles(fs, targetPath) { absFile, relFile ->
+        walkFiles(fs, targetPath) { absFile, relFile, knownSize ->
             if (globRegex != null && !globRegex.matches(relFile) && !globRegex.matches(fs.fileName(absFile))) {
                 return@walkFiles true
             }
-            val size = runCatching { fs.fileSize(absFile) }.getOrDefault(0L)
+            val size = if (knownSize >= 0L) knownSize else runCatching { fs.fileSize(absFile) }.getOrDefault(0L)
             if (size <= MAX_GREP_FILE_BYTES) {
                 batch.add(CandidateFile(absFile, relFile, size))
                 if (batch.size >= GREP_PARALLEL_BATCH_SIZE) {
@@ -808,14 +809,20 @@ public class GrepTool(
         val outputLines = mutableListOf<String>()
         var matchCount = 0
         var hitLimit = false
+        var sawSummary = false
         var lastMatchFile: String? = null
         var lastEmittedFile: String? = null
         var lastEmittedLine = -1
 
         fun processRgLine(rawLine: String): Boolean {
-            if (rawLine.isBlank()) return true
-            val isMatch = "\"type\":\"match\"" in rawLine
-            val isContext = !isMatch && "\"type\":\"context\"" in rawLine
+            val trimmedStart = rawLine.indexOfFirst { !it.isWhitespace() }
+            if (trimmedStart < 0) return true
+            if (rawLine.startsWith("{\"type\":\"summary\"", trimmedStart)) {
+                sawSummary = true
+                return true
+            }
+            val isMatch = rawLine.startsWith("{\"type\":\"match\"", trimmedStart)
+            val isContext = !isMatch && rawLine.startsWith("{\"type\":\"context\"", trimmedStart)
             if (!isMatch && !isContext) return true
 
             val obj = runCatching { PiAiJson.parseToJsonElement(rawLine).jsonObject }.getOrNull() ?: return true
@@ -850,15 +857,15 @@ public class GrepTool(
 
         val streamExit = streamNativeSearchBinary("rg", args, runDir, ::processRgLine)
         if (streamExit != null) {
-            if (streamExit != 0 && streamExit != 1) return null
+            if (!isAcceptableRgExitCode(streamExit, matchCount, sawSummary)) return null
             return buildGrepResult(outputLines, matchCount, hitLimit, limit)
         }
 
         val nativeRes = runNativeSearchBinary("rg", args, runDir) ?: return null
-        if (nativeRes.exitCode != 0 && nativeRes.exitCode != 1) return null
         for (rawLine in nativeRes.stdout.lineSequence()) {
             if (!processRgLine(rawLine)) break
         }
+        if (!isAcceptableRgExitCode(nativeRes.exitCode, matchCount, sawSummary)) return null
         return buildGrepResult(outputLines, matchCount, hitLimit, limit)
     }
 
@@ -883,9 +890,11 @@ public class GrepTool(
             return FileScanResult(emptyList(), 0)
         }
         if (hasBinaryNulPrefix(rawContent)) return FileScanResult(emptyList(), 0)
-        // Normalize CRLF for regex prefilter so `$` matches end-of-line on Windows files.
-        val content = if (!literal && '\r' in rawContent) {
-            rawContent.replace("\r\n", "\n").replace('\r', '\n')
+        // Normalize CRLF only when the regex pattern can observe line-end anchors or CR escapes,
+        // avoiding two full-file copies on every Windows CRLF file for ordinary regex searches.
+        val needsCrlfNorm = !literal && ('$' in pattern || "\\r" in pattern || "\\z" in pattern || "\\Z" in pattern)
+        val content = if (needsCrlfNorm && '\r' in rawContent) {
+            normalizeToLF(rawContent)
         } else {
             rawContent
         }
@@ -1160,7 +1169,7 @@ public class FindTool(
         val regex = globToRegex(pattern)
         val matched = mutableListOf<String>()
         var hitLimit = false
-        walkFiles(fs, targetPath) { abs, rel ->
+        walkFiles(fs, targetPath) { abs, rel, _ ->
             if (regex.matches(rel) || regex.matches(fs.fileName(abs))) {
                 matched += rel
                 if (matched.size >= limit) {
@@ -1213,12 +1222,11 @@ public class FindTool(
                 true
             }
             if (streamExit != null) {
-                if (streamExit != 0) return null
+                if (streamExit != 0 && !(streamExit == 1 && matched.isNotEmpty())) return null
                 return buildFindResult(matched, pattern, hitLimit = hitLimit, limit = limit)
             }
             val nativeRes = runNativeSearchBinary(binary, args, targetPath)
             if (nativeRes != null) {
-                if (nativeRes.exitCode != 0) return null
                 for (raw in nativeRes.stdout.lineSequence()) {
                     val clean = raw.trim().replace('\\', '/').removePrefix("./")
                     if (clean.isNotEmpty() && (clientSideMatcher == null || clientSideMatcher.matches(clean))) {
@@ -1229,6 +1237,7 @@ public class FindTool(
                         matched.add(clean)
                     }
                 }
+                if (nativeRes.exitCode != 0 && !(nativeRes.exitCode == 1 && matched.isNotEmpty())) return null
                 return buildFindResult(matched, pattern, hitLimit = hitLimit, limit = limit)
             }
         }
@@ -1523,22 +1532,77 @@ private fun loadRootGitIgnore(fs: FileSystem, rootDir: String): CompiledGitIgnor
 }
 
 /**
+ * Ripgrep exit codes:
+ * - 0: matches found
+ * - 1: no matches found
+ * - 2: either a fatal CLI/regex syntax error (no matches and no `summary` JSON event emitted) OR
+ *      a completed search that encountered a partial I/O / permission / broken-symlink error
+ *      (`matchCount > 0 || sawSummary`). Only the former should fall back to Kotlin search.
+ */
+internal fun isAcceptableRgExitCode(exitCode: Int, matchCount: Int, sawSummary: Boolean): Boolean =
+    exitCode == 0 || exitCode == 1 || (exitCode == 2 && (matchCount > 0 || sawSummary))
+
+private fun joinCanonicalChild(parentCanonical: String, sep: Char, childName: String): String = when {
+    parentCanonical.isEmpty() -> childName
+    parentCanonical.endsWith(sep) -> "$parentCanonical$childName"
+    else -> "$parentCanonical$sep$childName"
+}
+
+/**
  * Lazy iterative DFS traversal with early-stop callback, symlink cycle guard, default ignored directories,
- * and compiled root `.gitignore` filtering. Marked `inline` so suspending callers (e.g. batched parallel grep)
- * can suspend and halt traversal immediately once a match limit is reached.
+ * and compiled root `.gitignore` filtering. Uses [DirectoryScanner] when available to avoid per-directory
+ * `realPath()` syscalls on regular directories and per-file `fileSize()` stats in [GrepTool].
+ * Marked `inline` so suspending callers (e.g. batched parallel grep) can suspend and halt traversal immediately.
  */
 private inline fun walkFiles(
     fs: FileSystem,
     root: String,
-    onFile: (absPath: String, relPath: String) -> Boolean,
+    onFile: (absPath: String, relPath: String, fileSize: Long) -> Boolean,
 ) {
     if (fs.isFile(root)) {
-        onFile(root, fs.fileName(root))
+        onFile(root, fs.fileName(root), -1L)
         return
     }
     val gitIgnore = loadRootGitIgnore(fs, root)
+    val rootCanonical = fs.realPath(root)
     val visitedDirs = HashSet<String>()
-    visitedDirs.add(fs.realPath(root))
+    visitedDirs.add(rootCanonical)
+    val scanner = fs.directoryScanner()
+
+    if (scanner != null) {
+        val canonicalSep = if ('\\' in rootCanonical) '\\' else '/'
+        val dirStack = ArrayDeque<Triple<String, String, String>>()
+        dirStack.addLast(Triple(root, "", rootCanonical))
+
+        while (dirStack.isNotEmpty()) {
+            val (dirPath, relPrefix, canonicalParent) = dirStack.removeLast()
+            val entries = runCatching { scanner.listDirWithMetadata(dirPath) }.getOrDefault(emptyList())
+                .sortedWith { a, b -> a.name.compareTo(b.name, ignoreCase = true) }
+
+            val subFrames = ArrayList<Triple<String, String, String>>(entries.size)
+            for (entry in entries) {
+                val rel = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
+                if (entry.isDirectory) {
+                    if (entry.name in DEFAULT_IGNORED_DIRS) continue
+                    if (gitIgnore.isIgnored(entry.name, rel, isDir = true)) continue
+                    val canonical = if (entry.isSymbolicLink) {
+                        fs.realPath(entry.path)
+                    } else {
+                        joinCanonicalChild(canonicalParent, canonicalSep, entry.name)
+                    }
+                    if (!visitedDirs.add(canonical)) continue
+                    subFrames.add(Triple(entry.path, rel, canonical))
+                } else {
+                    if (gitIgnore.isIgnored(entry.name, rel, isDir = false)) continue
+                    if (!onFile(entry.path, rel, entry.size)) return
+                }
+            }
+            for (i in subFrames.lastIndex downTo 0) {
+                dirStack.addLast(subFrames[i])
+            }
+        }
+        return
+    }
 
     val dirStack = ArrayDeque<Pair<String, String>>()
     dirStack.addLast(root to "")
@@ -1559,7 +1623,7 @@ private inline fun walkFiles(
                 subFrames.add(entry to rel)
             } else {
                 if (gitIgnore.isIgnored(entry.name, rel, isDir = false)) continue
-                if (!onFile(entry.path, rel)) return
+                if (!onFile(entry.path, rel, -1L)) return
             }
         }
         for (i in subFrames.lastIndex downTo 0) {

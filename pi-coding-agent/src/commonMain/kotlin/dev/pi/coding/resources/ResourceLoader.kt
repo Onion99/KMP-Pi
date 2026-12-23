@@ -1,8 +1,11 @@
 package dev.pi.coding.resources
 
 import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.userHomeDir
+import dev.pi.coding.tools.normalizeToLF
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -39,27 +42,235 @@ public data class LoadedResources(
  * Simple YAML frontmatter parser (`--- ... ---`) returning key-value metadata and markdown body.
  */
 public fun parseFrontmatter(markdown: String): Pair<Map<String, String>, String> {
-    val normalized = markdown.replace("\r\n", "\n")
-    if (!normalized.startsWith("---\n")) return emptyMap<String, String>() to normalized
-    val endIdx = normalized.indexOf("\n---", startIndex = 4)
-    if (endIdx < 0) return emptyMap<String, String>() to normalized
-
-    val headerBlock = normalized.substring(4, endIdx)
-    val body = normalized.substring(endIdx + 4).trimStart('\n', '\r')
-    val meta = LinkedHashMap<String, String>()
-    for (line in headerBlock.lines()) {
-        val trimmed = line.trim()
-        if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-        val colon = trimmed.indexOf(':')
-        if (colon <= 0) continue
-        val key = trimmed.substring(0, colon).trim()
-        var value = trimmed.substring(colon + 1).trim()
-        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith('\'') && value.endsWith('\''))) {
-            if (value.length >= 2) value = value.substring(1, value.length - 1)
-        }
-        meta[key] = value
+    val clean = markdown.removePrefix("\uFEFF")
+    val normalized = if ('\r' in clean) normalizeToLF(clean) else clean
+    val firstNl = normalized.indexOf('\n')
+    if (firstNl < 0 || normalized.substring(0, firstNl).trimEnd() != "---") {
+        return emptyMap<String, String>() to normalized
     }
-    return meta to body
+    var pos = firstNl + 1
+    var endStart = -1
+    var endAfter = -1
+    while (pos <= normalized.length) {
+        val nl = normalized.indexOf('\n', pos)
+        val lineEnd = if (nl < 0) normalized.length else nl
+        if (isFrontmatterDelimiterLine(normalized, pos, lineEnd)) {
+            endStart = pos
+            endAfter = if (nl < 0) normalized.length else nl + 1
+            break
+        }
+        if (nl < 0) break
+        pos = nl + 1
+    }
+    if (endStart < 0) return emptyMap<String, String>() to normalized
+
+    val headerBlock = normalized.substring(firstNl + 1, endStart)
+    val body = normalized.substring(endAfter).trimStart('\n', '\r')
+    return parseFrontmatterBlock(headerBlock) to body
+}
+
+private fun isFrontmatterDelimiterLine(text: String, start: Int, end: Int): Boolean {
+    var trimEnd = end
+    while (trimEnd > start && (text[trimEnd - 1] == ' ' || text[trimEnd - 1] == '\t' || text[trimEnd - 1] == '\r')) {
+        trimEnd--
+    }
+    return trimEnd - start == 3 &&
+        text[start] == '-' &&
+        text[start + 1] == '-' &&
+        text[start + 2] == '-'
+}
+
+private fun parseFrontmatterLine(line: String, out: LinkedHashMap<String, String>) {
+    val trimmed = line.trim()
+    if (trimmed.isEmpty() || trimmed.startsWith("#")) return
+    val colon = trimmed.indexOf(':')
+    if (colon <= 0) return
+    val key = trimmed.substring(0, colon).trim()
+    var value = trimmed.substring(colon + 1).trim()
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith('\'') && value.endsWith('\''))) {
+        if (value.length >= 2) value = value.substring(1, value.length - 1)
+    }
+    out[key] = value
+}
+
+private fun parseFrontmatterBlock(headerBlock: String): Map<String, String> {
+    val meta = LinkedHashMap<String, String>()
+    var pos = 0
+    val len = headerBlock.length
+    while (pos < len) {
+        val nl = headerBlock.indexOf('\n', pos)
+        val end = if (nl < 0) len else nl
+        parseFrontmatterLine(headerBlock.substring(pos, end), meta)
+        if (nl < 0) break
+        pos = nl + 1
+    }
+    return meta
+}
+
+private const val MAX_SKILL_FRONTMATTER_BYTES: Int = 64 * 1024
+
+/**
+ * Streams ONLY the leading `--- ... ---` YAML frontmatter of a file, stopping immediately
+ * after line 1 if no frontmatter is present or after the closing `---` delimiter.
+ * Avoids reading and allocating multi-kilobyte markdown bodies when only skill metadata is needed.
+ */
+internal fun readFrontmatterOnly(
+    path: String,
+    fs: FileSystem,
+    positioned: PositionedFiles? = fs.positionedFiles(),
+    sharedBuf: ByteArray? = null,
+): Map<String, String>? {
+    if (positioned != null) {
+        return readFrontmatterOnlyFromBytes(path, positioned, sharedBuf ?: ByteArray(4096))
+    }
+    if (!fs.exists(path) || !fs.isFile(path)) return null
+    val meta = LinkedHashMap<String, String>()
+    var lineNum = 0
+    var closed = false
+    var totalChars = 0
+    val ok = runCatching {
+        fs.forEachLine(path) { rawLine ->
+            val line = if (lineNum == 0) rawLine.removePrefix("\uFEFF") else rawLine
+            lineNum++
+            if (lineNum == 1) {
+                if (line.trimEnd() != "---") return@forEachLine false
+                return@forEachLine true
+            }
+            if (line.trimEnd() == "---") {
+                closed = true
+                return@forEachLine false
+            }
+            totalChars += line.length + 1
+            if (totalChars > MAX_SKILL_FRONTMATTER_BYTES) return@forEachLine false
+            parseFrontmatterLine(line, meta)
+            true
+        }
+    }.isSuccess
+    if (!ok) return null
+    return if (closed) meta else emptyMap()
+}
+
+private fun readFrontmatterOnlyFromBytes(
+    path: String,
+    source: PositionedFiles,
+    buf: ByteArray,
+): Map<String, String>? {
+    val meta = LinkedHashMap<String, String>()
+    var lineNum = 0
+    var closed = false
+    var aborted = false
+    var totalBytes = 0
+    var carry: ByteArray? = null
+    var carryLen = 0
+    var skipNextLf = false
+
+    fun appendCarry(src: ByteArray, from: Int, count: Int) {
+        if (count <= 0) return
+        val needed = carryLen + count
+        var dst = carry
+        if (dst == null || needed > dst.size) {
+            var cap = dst?.size ?: 256
+            while (cap < needed) cap *= 2
+            dst = if (dst == null) ByteArray(cap) else dst.copyOf(cap)
+            carry = dst
+        }
+        src.copyInto(dst, destinationOffset = carryLen, startIndex = from, endIndex = from + count)
+        carryLen = needed
+    }
+
+    fun processLine(src: ByteArray, from: Int, to: Int): Boolean {
+        var start = from
+        var end = to
+        if (lineNum == 0 && end - start >= 3 &&
+            src[start] == 0xEF.toByte() &&
+            src[start + 1] == 0xBB.toByte() &&
+            src[start + 2] == 0xBF.toByte()
+        ) {
+            start += 3
+        }
+        while (end > start && (src[end - 1] == 13.toByte() || src[end - 1] == 32.toByte() || src[end - 1] == 9.toByte())) {
+            end--
+        }
+        lineNum++
+        val isDelim = end - start == 3 &&
+            src[start] == 45.toByte() &&
+            src[start + 1] == 45.toByte() &&
+            src[start + 2] == 45.toByte()
+        if (lineNum == 1) {
+            if (!isDelim) {
+                aborted = true
+                return false
+            }
+            return true
+        }
+        if (isDelim) {
+            closed = true
+            return false
+        }
+        if (end > start) {
+            parseFrontmatterLine(src.decodeToString(start, end), meta)
+        }
+        return true
+    }
+
+    val ok = runCatching {
+        source.readChunks(path, 0L, buf) { n ->
+            var pos = 0
+            if (skipNextLf && pos < n) {
+                if (buf[pos] == 10.toByte()) pos++
+                skipNextLf = false
+            }
+            var segStart = pos
+            var i = pos
+            while (i < n) {
+                val b = buf[i]
+                if (b == 10.toByte() || b == 13.toByte()) {
+                    val lineEnd = i
+                    if (b == 13.toByte()) {
+                        if (i + 1 < n) {
+                            if (buf[i + 1] == 10.toByte()) i++
+                        } else {
+                            skipNextLf = true
+                        }
+                    }
+                    val segLen = lineEnd - segStart
+                    totalBytes += carryLen + segLen + 1
+                    if (totalBytes > MAX_SKILL_FRONTMATTER_BYTES) {
+                        aborted = true
+                        return@readChunks false
+                    }
+                    val keepGoing = if (carryLen > 0) {
+                        appendCarry(buf, segStart, segLen)
+                        val res = processLine(carry!!, 0, carryLen)
+                        carryLen = 0
+                        res
+                    } else {
+                        processLine(buf, segStart, lineEnd)
+                    }
+                    if (!keepGoing) return@readChunks false
+                    i++
+                    segStart = i
+                } else {
+                    i++
+                }
+            }
+            if (segStart < n) {
+                val rem = n - segStart
+                if (totalBytes + carryLen + rem > MAX_SKILL_FRONTMATTER_BYTES) {
+                    aborted = true
+                    return@readChunks false
+                }
+                appendCarry(buf, segStart, rem)
+            }
+            true
+        }
+        if (!closed && !aborted && carryLen > 0) {
+            processLine(carry!!, 0, carryLen)
+        }
+    }.isSuccess
+
+    if (!ok) return null
+    return if (closed) meta else emptyMap()
 }
 
 /**
@@ -124,13 +335,16 @@ public object ResourceLoader {
             fs.resolve(cwd, ".agents/skills"),
         )
         val byName = LinkedHashMap<String, Skill>()
+        val positioned = fs.positionedFiles()
+        val sharedBuf = if (positioned != null) ByteArray(4096) else null
         for (root in dirs) {
-            if (!fs.exists(root) || !fs.isDirectory(root)) continue
-            for (entry in fs.listDir(root).sortedBy { it.name }) {
+            val entries = runCatching {
+                if (fs.exists(root) && fs.isDirectory(root)) fs.listDir(root) else emptyList()
+            }.getOrDefault(emptyList())
+            if (entries.isEmpty()) continue
+            for (entry in entries.sortedBy { it.name }) {
                 val skillFile = if (entry.isDirectory) fs.resolve(entry.path, "SKILL.md") else continue
-                if (!fs.exists(skillFile) || !fs.isFile(skillFile)) continue
-                val text = runCatching { fs.readText(skillFile) }.getOrNull() ?: continue
-                val (meta, _) = parseFrontmatter(text)
+                val meta = readFrontmatterOnly(skillFile, fs, positioned, sharedBuf) ?: continue
                 val name = meta["name"]?.takeIf { it.isNotBlank() } ?: entry.name
                 val description = meta["description"]?.takeIf { it.isNotBlank() } ?: continue
                 val disabled = meta["disable-model-invocation"]?.equals("true", ignoreCase = true) == true

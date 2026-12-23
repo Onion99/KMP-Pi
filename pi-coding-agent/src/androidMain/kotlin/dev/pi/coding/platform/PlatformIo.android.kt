@@ -27,7 +27,7 @@ public object AndroidCodingHooks {
     public var clipboardWriter: ((String) -> Boolean)? = null
 }
 
-private class AndroidFileSystem : FileSystem, PositionedFiles {
+private class AndroidFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
     override fun stamp(path: String): FileStamp {
         val file = toFile(path)
         val stat = android.system.Os.stat(file.absolutePath)
@@ -129,6 +129,26 @@ private class AndroidFileSystem : FileSystem, PositionedFiles {
         toFile(path).mkdirs()
     }
 
+    override fun listDirWithMetadata(path: String): List<DirEntryMeta> {
+        val f = toFile(path)
+        if (!f.isDirectory) return emptyList()
+        val children = f.listFiles() ?: return emptyList()
+        val basePath = f.absoluteFile.normalize().path.trimEnd('/', '\\')
+        val sep = File.separatorChar
+        return children.map { child ->
+            val name = child.name
+            val isDir = child.isDirectory
+            DirEntryMeta(
+                name = name,
+                path = if (basePath.isEmpty()) "$sep$name" else "$basePath$sep$name",
+                isDirectory = isDir,
+                isSymbolicLink = true, // java.io.File on API 24 cannot distinguish symlinks without canonicalPath
+                size = if (isDir) 0L else child.length(),
+                modifiedMs = child.lastModified(),
+            )
+        }
+    }
+
     override fun listDir(path: String): List<DirEntry> {
         val f = toFile(path)
         if (!f.isDirectory) return emptyList()
@@ -165,8 +185,17 @@ private class AndroidFileSystem : FileSystem, PositionedFiles {
     override fun fileName(path: String): String = toFile(path).name.ifEmpty { path }
 
     override fun createTempFile(prefix: String, suffix: String): String {
-        val safePrefix = if (prefix.length < 3) prefix.padEnd(3, '_') else prefix
-        return File.createTempFile(safePrefix, suffix).absolutePath
+        val cleaned = sanitizeTempFileComponent(prefix, "pi-")
+        val safePrefix = if (cleaned.length < 3) cleaned.padEnd(3, '_') else cleaned
+        val safeSuffix = sanitizeTempFileComponent(suffix, ".tmp", allowLeadingDot = true)
+        val f = File.createTempFile(safePrefix, safeSuffix)
+        runCatching {
+            f.setReadable(false, false)
+            f.setWritable(false, false)
+            f.setReadable(true, true)
+            f.setWritable(true, true)
+        }
+        return f.absolutePath
     }
 
     private fun File.canonicalOrNormalizedPath(): String =
@@ -348,6 +377,7 @@ private class AndroidProcessExecutor : ProcessExecutor {
                 .directory(File(cwd))
                 .redirectErrorStream(true)
                 .start()
+            runCatching { process.outputStream.close() }
             val unboundedOutput = if (maxTailBytes == null) StringBuilder() else null
             val tailChunks = if (maxTailBytes != null) ArrayDeque<String>() else null
             val tailChunkBytes = if (maxTailBytes != null) ArrayDeque<Int>() else null
@@ -363,7 +393,7 @@ private class AndroidProcessExecutor : ProcessExecutor {
             val cancelled = AtomicBoolean(false)
 
             fun terminateNow() {
-                runCatching { process.destroy() }
+                runCatching { process.destroyForcibly() }.onFailure { runCatching { process.destroy() } }
                 runCatching { process.inputStream.close() }
                 runCatching { process.outputStream.close() }
             }

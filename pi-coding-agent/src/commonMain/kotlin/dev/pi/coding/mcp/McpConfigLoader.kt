@@ -138,7 +138,7 @@ public object McpConfigLoader {
         val servers = (root["mcpServers"] as? JsonObject)?.toMutableMap() ?: linkedMapOf()
         servers[name] = entry
         root["mcpServers"] = JsonObject(servers)
-        fs.writeText(configPath, PiAiJson.encodeToString(JsonObject.serializer(), JsonObject(root)) + "\n")
+        fs.writePrivateText(configPath, PiAiJson.encodeToString(JsonObject.serializer(), JsonObject(root)) + "\n")
     }
 
     public fun removeServerEntry(
@@ -150,7 +150,7 @@ public object McpConfigLoader {
         val servers = (root["mcpServers"] as? JsonObject)?.toMutableMap() ?: return false
         if (servers.remove(name) == null) return false
         root["mcpServers"] = JsonObject(servers)
-        fs.writeText(configPath, PiAiJson.encodeToString(JsonObject.serializer(), JsonObject(root)) + "\n")
+        fs.writePrivateText(configPath, PiAiJson.encodeToString(JsonObject.serializer(), JsonObject(root)) + "\n")
         return true
     }
 

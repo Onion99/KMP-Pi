@@ -22,8 +22,21 @@ public data class AppliedEditsResult(
 public fun splitBom(raw: String): Pair<String, String> =
     if (raw.startsWith("\uFEFF")) "\uFEFF" to raw.substring(1) else "" to raw
 
-public fun normalizeToLF(text: String): String =
-    if ('\r' !in text) text else text.replace("\r\n", "\n").replace("\r", "\n")
+public fun normalizeToLF(text: String): String {
+    var cr = text.indexOf('\r')
+    if (cr < 0) return text
+    val len = text.length
+    val sb = StringBuilder(len)
+    var pos = 0
+    while (cr >= 0) {
+        sb.append(text, pos, cr)
+        sb.append('\n')
+        pos = if (cr + 1 < len && text[cr + 1] == '\n') cr + 2 else cr + 1
+        cr = text.indexOf('\r', pos)
+    }
+    if (pos < len) sb.append(text, pos, len)
+    return sb.toString()
+}
 
 public fun normalizeForFuzzyMatch(text: String): String =
     normalizeForFuzzyMatchWithMap(text).first

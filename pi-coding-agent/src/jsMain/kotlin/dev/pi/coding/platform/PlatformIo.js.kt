@@ -18,7 +18,7 @@ private fun requireNode(moduleName: String): dynamic {
     return if (req != null) req(moduleName) else null
 }
 
-private class NodeFileSystem : FileSystem, PositionedFiles {
+private class NodeFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
     override fun stamp(path: String): FileStamp {
         val stat: dynamic = fs.statSync(expandHome(path))
         return FileStamp((stat.size as Number).toLong(), (stat.mtimeMs as Number).toLong(),
@@ -246,20 +246,30 @@ private class NodeFileSystem : FileSystem, PositionedFiles {
         fs.mkdirSync(expandHome(path), js("{ recursive: true }"))
     }
 
-    override fun listDir(path: String): List<DirEntry> {
+    override fun listDirWithMetadata(path: String): List<DirEntryMeta> {
         val p = expandHome(path)
         if (!isDirectory(p)) return emptyList()
         val entries: dynamic = fs.readdirSync(p, js("{ withFileTypes: true }"))
         val len = entries.length as Int
-        val out = ArrayList<DirEntry>(len)
+        val out = ArrayList<DirEntryMeta>(len)
         for (i in 0 until len) {
             val e = entries[i]
             val name = e.name.toString()
             val full = pathMod.resolve(p, name).toString()
-            out += DirEntry(name = name, path = full, isDirectory = e.isDirectory() == true)
+            val isLink = e.isSymbolicLink() == true
+            val isDir = if (isLink) isDirectory(full) else e.isDirectory() == true
+            out += DirEntryMeta(
+                name = name,
+                path = full,
+                isDirectory = isDir,
+                isSymbolicLink = isLink,
+            )
         }
         return out
     }
+
+    override fun listDir(path: String): List<DirEntry> =
+        listDirWithMetadata(path).map { DirEntry(name = it.name, path = it.path, isDirectory = it.isDirectory) }
 
     override fun fileSize(path: String): Long =
         (fs.statSync(expandHome(path)).size as Number).toLong()
@@ -290,9 +300,19 @@ private class NodeFileSystem : FileSystem, PositionedFiles {
 
     override fun createTempFile(prefix: String, suffix: String): String {
         val tmp = osMod.tmpdir().toString()
-        val p = pathMod.join(tmp, "$prefix${shortHexId(6)}$suffix").toString()
-        fs.writeFileSync(p, "", "utf8")
-        return p
+        val safePrefix = sanitizeTempFileComponent(prefix, "pi-")
+        val safeSuffix = sanitizeTempFileComponent(suffix, ".tmp", allowLeadingDot = true)
+        var lastErr: Throwable? = null
+        repeat(8) {
+            val p = pathMod.join(tmp, "$safePrefix${shortHexId(6)}$safeSuffix").toString()
+            try {
+                fs.writeFileSync(p, "", js("{ encoding: 'utf8', mode: 0o600, flag: 'wx' }"))
+                return p
+            } catch (t: Throwable) {
+                lastErr = t
+            }
+        }
+        throw IllegalStateException("Cannot create private temp file", lastErr)
     }
 
     private fun expandHome(path: String): String {

@@ -136,7 +136,7 @@ public class SettingsManager private constructor(
         val encoded = PiAiJson.encodeToJsonElement(PiSettings.serializer(), globalSettings) as? JsonObject
             ?: return
         val merged = if (existing != null) deepMergeJson(existing, encoded) else encoded
-        fs.writeText(path, PiAiJson.encodeToString(JsonObject.serializer(), merged) + "\n")
+        fs.writePrivateText(path, PiAiJson.encodeToString(JsonObject.serializer(), merged) + "\n")
     }
 
     public companion object {

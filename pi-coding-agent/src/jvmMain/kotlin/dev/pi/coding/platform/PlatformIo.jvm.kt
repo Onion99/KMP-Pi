@@ -17,11 +17,15 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -31,9 +35,9 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
 
-private class JvmFileSystem : FileSystem, PositionedFiles {
+private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
     override fun stamp(path: String): FileStamp {
-        val attrs = Files.readAttributes(toPath(path), java.nio.file.attribute.BasicFileAttributes::class.java)
+        val attrs = Files.readAttributes(toPath(path), BasicFileAttributes::class.java)
         return FileStamp(attrs.size(), attrs.lastModifiedTime().toMillis(), (attrs.fileKey() ?: attrs.creationTime()) to attrs.lastModifiedTime())
     }
 
@@ -149,19 +153,88 @@ private class JvmFileSystem : FileSystem, PositionedFiles {
         Files.createDirectories(toPath(path))
     }
 
-    override fun listDir(path: String): List<DirEntry> {
-        val p = toPath(path)
-        if (!p.isDirectory()) return emptyList()
-        return Files.list(p).use { stream ->
-            stream.map { child ->
-                DirEntry(
-                    name = child.name,
-                    path = child.toAbsolutePath().normalize().toString(),
-                    isDirectory = child.isDirectory(),
-                )
-            }.toList()
+    override fun listDirWithMetadata(path: String): List<DirEntryMeta> {
+        val base = toPath(path).toAbsolutePath().normalize()
+        val rootAttrs = runCatching {
+            Files.readAttributes(base, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        }.getOrNull() ?: return emptyList()
+        val walkRoot = if (rootAttrs.isSymbolicLink || rootAttrs.isOther) {
+            val resolved = runCatching { base.toRealPath() }.getOrNull() ?: return emptyList()
+            if (!Files.isDirectory(resolved)) return emptyList()
+            resolved
+        } else {
+            if (!rootAttrs.isDirectory) return emptyList()
+            base
         }
+        val out = ArrayList<DirEntryMeta>()
+        runCatching {
+            Files.walkFileTree(
+                walkRoot,
+                emptySet(),
+                1,
+                object : SimpleFileVisitor<Path>() {
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (file == walkRoot) return FileVisitResult.CONTINUE
+                        val name = file.fileName?.toString() ?: return FileVisitResult.CONTINUE
+                        val childPath = if (walkRoot === base) file.toString() else base.resolve(name).toString()
+                        val isLink = attrs.isSymbolicLink || attrs.isOther
+                        if (isLink) {
+                            val targetAttrs = runCatching {
+                                Files.readAttributes(file, BasicFileAttributes::class.java)
+                            }.getOrNull()
+                            if (targetAttrs != null) {
+                                val isDir = targetAttrs.isDirectory
+                                val modMs = targetAttrs.lastModifiedTime().toMillis()
+                                val size = if (isDir) 0L else targetAttrs.size()
+                                val stamp = if (isDir) {
+                                    null
+                                } else {
+                                    FileStamp(
+                                        size,
+                                        modMs,
+                                        (targetAttrs.fileKey() ?: targetAttrs.creationTime()) to targetAttrs.lastModifiedTime(),
+                                    )
+                                }
+                                out.add(DirEntryMeta(name, childPath, isDir, isSymbolicLink = true, size = size, modifiedMs = modMs, stamp = stamp))
+                            } else {
+                                out.add(DirEntryMeta(name, childPath, isDirectory = false, isSymbolicLink = true))
+                            }
+                        } else {
+                            val isDir = attrs.isDirectory
+                            val modMs = attrs.lastModifiedTime().toMillis()
+                            val size = if (isDir) 0L else attrs.size()
+                            val stamp = if (isDir) {
+                                null
+                            } else {
+                                FileStamp(
+                                    size,
+                                    modMs,
+                                    (attrs.fileKey() ?: attrs.creationTime()) to attrs.lastModifiedTime(),
+                                )
+                            }
+                            out.add(DirEntryMeta(name, childPath, isDir, isSymbolicLink = false, size = size, modifiedMs = modMs, stamp = stamp))
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                        if (file != walkRoot) {
+                            val name = file.fileName?.toString()
+                            if (name != null) {
+                                val childPath = if (walkRoot === base) file.toString() else base.resolve(name).toString()
+                                out.add(DirEntryMeta(name, childPath, isDirectory = false, isSymbolicLink = true))
+                            }
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+                },
+            )
+        }
+        return out
     }
+
+    override fun listDir(path: String): List<DirEntry> =
+        listDirWithMetadata(path).map { DirEntry(name = it.name, path = it.path, isDirectory = it.isDirectory) }
 
     override fun fileSize(path: String): Long = Files.size(toPath(path))
 
@@ -189,8 +262,18 @@ private class JvmFileSystem : FileSystem, PositionedFiles {
     override fun fileName(path: String): String =
         Paths.get(path).fileName?.toString() ?: path
 
-    override fun createTempFile(prefix: String, suffix: String): String =
-        Files.createTempFile(prefix, suffix).toAbsolutePath().toString()
+    override fun createTempFile(prefix: String, suffix: String): String {
+        val rawPrefix = sanitizeTempFileComponent(prefix, "pi-")
+        val safePrefix = if (rawPrefix.length < 3) rawPrefix.padEnd(3, '_') else rawPrefix
+        val safeSuffix = sanitizeTempFileComponent(suffix, ".tmp", allowLeadingDot = true)
+        val tmp = try {
+            val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+            Files.createTempFile(safePrefix, safeSuffix, attrs)
+        } catch (_: UnsupportedOperationException) {
+            Files.createTempFile(safePrefix, safeSuffix)
+        }
+        return tmp.toAbsolutePath().toString()
+    }
 
     private fun expandTilde(path: String): String = when {
         path == "~" -> userHomeDir()
@@ -374,6 +457,8 @@ private class JvmProcessExecutor : ProcessExecutor {
                 .redirectErrorStream(true)
 
             val process = builder.start()
+            // Close child stdin immediately so commands reading stdin receive EOF instead of hanging until timeout.
+            runCatching { process.outputStream.close() }
             val unboundedOutput = if (maxTailBytes == null) StringBuilder() else null
             val tailChunks = if (maxTailBytes != null) ArrayDeque<String>() else null
             val tailChunkBytes = if (maxTailBytes != null) ArrayDeque<Int>() else null
@@ -701,6 +786,7 @@ public actual suspend fun runNativeSearchBinary(
         if (dir.isDirectory) binaryAvailabilityCache[binary] = false
         return@withContext null
     }
+    runCatching { process.outputStream.close() }
     binaryAvailabilityCache[binary] = true
     try {
         val sb = StringBuilder()
@@ -754,6 +840,7 @@ public actual suspend fun streamNativeSearchBinary(
         if (dir.isDirectory) binaryAvailabilityCache[binary] = false
         return@withContext null
     }
+    runCatching { process.outputStream.close() }
     binaryAvailabilityCache[binary] = true
     var stoppedEarly = false
     try {

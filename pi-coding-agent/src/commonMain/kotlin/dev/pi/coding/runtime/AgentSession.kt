@@ -8,6 +8,7 @@ import dev.pi.agent.AgentTool
 import dev.pi.agent.QueueMode
 import dev.pi.agent.StreamFn
 import dev.pi.agent.asAssistantOrNull
+import dev.pi.agent.asLlmOrNull
 import dev.pi.agent.asSystemOrNull
 import dev.pi.agent.asUserOrNull
 import dev.pi.agent.isMessageHistoryExtension
@@ -32,11 +33,13 @@ import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.ai.util.getCurrentSystemMessage
 import dev.pi.ai.util.isContextOverflow
 import dev.pi.coding.compaction.CompactionResult
 import dev.pi.coding.compaction.collectEntriesForBranchSummary
 import dev.pi.coding.compaction.compactBranch
 import dev.pi.coding.compaction.estimateContextTokens
+import dev.pi.coding.compaction.findActiveCompactionStartIndex
 import dev.pi.coding.compaction.findCutPointIndex
 import dev.pi.coding.compaction.generateBranchSummary
 import dev.pi.coding.compaction.shouldCompact
@@ -571,7 +574,7 @@ public class AgentSession(
 
     private fun expandSkillCommand(text: String): String {
         if (!text.startsWith("/skill:")) return text
-        val spaceIdx = text.indexOf(' ')
+        val spaceIdx = text.indexOfFirst { it.isWhitespace() }
         val skillName = if (spaceIdx < 0) text.substring(7) else text.substring(7, spaceIdx)
         val args = if (spaceIdx < 0) "" else text.substring(spaceIdx + 1).trim()
         val skill = resources.skills.firstOrNull { it.name.equals(skillName, ignoreCase = true) }
@@ -586,7 +589,7 @@ public class AgentSession(
     }
 
     public fun followUp(text: String, images: List<ImageContent> = emptyList()) {
-        val expanded = expandPromptTemplate(text, resources.promptTemplates)
+        val expanded = expandPromptTemplate(expandSkillCommand(text), resources.promptTemplates)
         agent.followUp(UserMessage(text = expanded, images = images, timestamp = currentTimeMillis()).toAgentMessage())
     }
 
@@ -731,7 +734,8 @@ public class AgentSession(
             val customSummary = hookRes?.customSummary
             val (result, boundarySys, fromHook) = if (customSummary != null) {
                 val settings = settingsManager.getCompactionSettings()
-                val cutIdx = findCutPointIndex(branchEntries, 0, settings.keepRecentTokens)
+                val startIdx = findActiveCompactionStartIndex(branchEntries)
+                val cutIdx = findCutPointIndex(branchEntries, startIdx, settings.keepRecentTokens)
                 val firstKeptId = branchEntries.getOrNull(cutIdx)?.id
                     ?: branchEntries.lastOrNull()?.id
                     ?: ""
@@ -742,7 +746,11 @@ public class AgentSession(
                     tokensBefore = tokensBefore,
                     details = hookRes.details,
                 )
-                Triple(customRes, defaultSystemMessage, true)
+                val currentSys = getCurrentSystemMessage(
+                    branchEntries.filterIsInstance<dev.pi.coding.session.SessionMessageEntry>()
+                        .mapNotNull { it.message.asLlmOrNull() },
+                ) ?: defaultSystemMessage
+                Triple(customRes, currentSys, true)
             } else {
                 val explicitKey = modelRegistry.getApiKeyOverride(model.provider)
                 val authRes = if (explicitKey == null) authManager?.resolveAuth(model.provider) else null
@@ -811,7 +819,7 @@ public class AgentSession(
         val wasTruncated = trunc.truncated || fullOutputPath != null
         if (trunc.truncated && fullOutputPath == null) {
             fullOutputPath = fs.createTempFile("pi-bash-", ".log")
-            fs.writeText(fullOutputPath, res.output)
+            fs.writePrivateText(fullOutputPath, res.output)
         }
         val bashMsg = BashExecutionMessage(
             command = command,

@@ -4,6 +4,7 @@ import dev.pi.agent.AgentToolResult
 import dev.pi.ai.model.ContentBlock
 import dev.pi.ai.model.TextContent
 import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.sanitizeTempFileComponent
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -38,9 +39,10 @@ public object OutputGuard {
             else otherBlocks += block
         }
         val combined = textParts.joinToString("\n")
+        val safeToolName = sanitizeTempFileComponent(toolName, "tool")
         val spillPath = runCatching {
-            val path = fs.createTempFile("pi-tool-$toolName-", ".log")
-            fs.writeText(path, combined)
+            val path = fs.createTempFile("pi-tool-$safeToolName-", ".log")
+            fs.writePrivateText(path, combined)
             path
         }.getOrNull()
 

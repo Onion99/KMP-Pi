@@ -177,8 +177,65 @@ public fun shouldCompact(
 }
 
 /**
+ * Computes the start index of the currently active history window in [branchEntries].
+ * On 2nd+ compaction, active history starts at `prevCompaction.firstKeptEntryId` (when still
+ * preceding `lastCompactionIdx`) so previously-kept turns are folded into the new summary rather
+ * than silently dropped or re-including pre-compaction entries.
+ */
+public fun findActiveCompactionStartIndex(branchEntries: List<SessionEntry>): Int {
+    val lastCompactionIdx = branchEntries.indexOfLast { it is CompactionEntry }
+    if (lastCompactionIdx < 0) return 0
+    val prevCompaction = branchEntries[lastCompactionIdx] as CompactionEntry
+    return branchEntries.indexOfFirst { it.id == prevCompaction.firstKeptEntryId }
+        .takeIf { it in 0 until lastCompactionIdx }
+        ?: (lastCompactionIdx + 1)
+}
+
+private fun buildContextEditMap(branchEntries: List<SessionEntry>): Map<String, ContextEditEntry> {
+    val edits = HashMap<String, ContextEditEntry>()
+    for (entry in branchEntries) {
+        if (entry is ContextEditEntry) edits[entry.targetId] = entry
+    }
+    return edits
+}
+
+private fun resolveEffectiveMessage(
+    entry: SessionEntry,
+    contextEdits: Map<String, ContextEditEntry>,
+): AgentMessage? {
+    val edit = contextEdits[entry.id]
+    if (edit != null && edit.replacement == null) return null
+    return when (entry) {
+        is SessionMessageEntry -> {
+            val replacement = edit?.replacement
+            if (replacement != null) {
+                when (val llm = entry.message.asLlmOrNull()) {
+                    is UserMessage -> AgentMessage.Llm(llm.copy(content = replacement.content))
+                    is AssistantMessage -> AgentMessage.Llm(llm.copy(content = replacement.content))
+                    is ToolResultMessage -> AgentMessage.Llm(llm.copy(content = replacement.content))
+                    else -> entry.message
+                }
+            } else {
+                entry.message
+            }
+        }
+        is BranchSummaryEntry -> BranchSummaryMessage(
+            summary = entry.summary,
+            fromId = entry.fromId,
+        ).toAgentMessage()
+        is CustomMessageEntry -> CustomAppMessage(
+            customType = entry.customType,
+            content = edit?.replacement?.content ?: entry.content,
+            display = entry.display,
+            details = entry.details,
+        ).toAgentMessage()
+        else -> null
+    }
+}
+
+/**
  * Finds the entry index where kept recent history should start so we keep roughly [keepRecentTokens]
- * without ever starting on a `toolResult`, `system`, `compaction`, or metadata entry
+ * without ever starting on a `toolResult`, `system`, `compaction`, `context_edit`-omitted, or metadata entry
  * (which could orphan a toolResult from its matching toolCall).
  */
 public fun findCutPointIndex(
@@ -186,9 +243,12 @@ public fun findCutPointIndex(
     startIndex: Int,
     keepRecentTokens: Int,
 ): Int {
+    val contextEdits = buildContextEditMap(branchEntries)
     val validCutIndices = mutableListOf<Int>()
     for (i in startIndex until branchEntries.size) {
         val entry = branchEntries[i]
+        val edit = contextEdits[entry.id]
+        if (edit != null && edit.replacement == null) continue
         val isValidCutPoint = when (entry) {
             is SessionMessageEntry -> entry.message.role != "toolResult" && entry.message.role != "system"
             is BranchSummaryEntry, is CustomMessageEntry -> true
@@ -203,10 +263,9 @@ public fun findCutPointIndex(
     var accumulated = 0L
     var cutIdx = validCutIndices.first()
     for (i in branchEntries.lastIndex downTo startIndex) {
-        val entry = branchEntries[i]
-        if (entry is SessionMessageEntry) {
-            accumulated += estimateMessageTokens(entry.message)
-        }
+        val msg = resolveEffectiveMessage(branchEntries[i], contextEdits) ?: continue
+        if (msg.role == "system") continue
+        accumulated += estimateMessageTokens(msg)
         if (accumulated >= keepRecentTokens) {
             cutIdx = validCutIndices.firstOrNull { it >= i } ?: validCutIndices.last()
             break
@@ -240,30 +299,50 @@ public fun serializeConversationForSummary(
 ): String {
     val llmMessages = convertCodingMessagesToLlm(messages)
     val sb = StringBuilder()
+    var budgetExhausted = false
+    fun appendClipped(prefix: String, text: String, suffix: String = "\n"): Boolean {
+        val remaining = maxChars - sb.length - prefix.length - suffix.length
+        if (remaining <= 0) {
+            budgetExhausted = true
+            return false
+        }
+        sb.append(prefix)
+        if (text.length > remaining) {
+            sb.append(text, 0, remaining).append("...[truncated]")
+            sb.append(suffix)
+            budgetExhausted = true
+            return false
+        }
+        sb.append(text)
+        sb.append(suffix)
+        return true
+    }
+
     for (m in llmMessages) {
-        if (sb.length >= maxChars) {
+        if (budgetExhausted || sb.length >= maxChars) {
             sb.appendLine("\n...[earlier transcript truncated to fit summarization budget]")
             break
         }
         when (m) {
             is UserMessage -> {
                 val txt = contentText(m.content)
-                if (txt.isNotBlank()) sb.appendLine("[User]: $txt\n")
+                if (txt.isNotBlank()) appendClipped("[User]: ", txt, "\n\n")
             }
             is AssistantMessage -> {
                 val txt = m.textContent()
-                if (txt.isNotBlank()) sb.appendLine("[Assistant]: $txt")
+                if (txt.isNotBlank() && !appendClipped("[Assistant]: ", txt, "\n")) continue
                 for (tc in m.toolCalls()) {
+                    if (budgetExhausted || sb.length >= maxChars) break
                     val argsStr = PiAiJson.encodeToString(tc.arguments)
                     val clippedArgs = if (argsStr.length > 2000) argsStr.substring(0, 2000) + "...[truncated]" else argsStr
-                    sb.appendLine("[Assistant tool call]: ${tc.name}($clippedArgs)")
+                    if (!appendClipped("[Assistant tool call]: ${tc.name}(", clippedArgs, ")\n")) break
                 }
-                sb.appendLine()
+                if (!budgetExhausted && sb.length < maxChars) sb.appendLine()
             }
             is ToolResultMessage -> {
                 val txt = contentText(m.content)
                 val clipped = if (txt.length > 2000) txt.substring(0, 2000) + "...[truncated]" else txt
-                sb.appendLine("[Tool result (${m.toolName}${if (m.isError) ", error" else ""})]: $clipped\n")
+                appendClipped("[Tool result (${m.toolName}${if (m.isError) ", error" else ""})]: ", clipped, "\n\n")
             }
             is SystemMessage -> Unit
         }
@@ -287,19 +366,11 @@ public suspend fun compactBranch(
 ): Pair<CompactionResult, SystemMessage?> {
     val lastCompactionIdx = branchEntries.indexOfLast { it is CompactionEntry }
     val prevCompaction = if (lastCompactionIdx >= 0) branchEntries[lastCompactionIdx] as CompactionEntry else null
-    // On 2nd+ compaction, active history starts at prevCompaction.firstKeptEntryId so previously-kept
-    // turns are folded into the new summary rather than silently dropped.
-    val startIdx = if (prevCompaction != null) {
-        branchEntries.indexOfFirst { it.id == prevCompaction.firstKeptEntryId }
-            .takeIf { it in 0 until lastCompactionIdx }
-            ?: (lastCompactionIdx + 1)
-    } else {
-        0
-    }
+    val startIdx = findActiveCompactionStartIndex(branchEntries)
+    val contextEdits = buildContextEditMap(branchEntries)
 
     val activeMessages = branchEntries.subList(startIdx, branchEntries.size)
-        .filterIsInstance<SessionMessageEntry>()
-        .map { it.message }
+        .mapNotNull { resolveEffectiveMessage(it, contextEdits) }
     val hasActiveUsage = activeMessages.any { msg ->
         val asst = msg.asAssistantOrNull()
         asst != null && asst.stopReason != StopReason.ERROR && asst.stopReason != StopReason.ABORTED &&
@@ -309,13 +380,42 @@ public suspend fun compactBranch(
     val tokensBefore = estimateContextTokens(activeMessages) + prevSummaryTokens
 
     val cutIdx = findCutPointIndex(branchEntries, startIdx, settings.keepRecentTokens)
-    val toSummarizeEntries = branchEntries.subList(startIdx, cutIdx.coerceAtLeast(startIdx))
-    val toSummarizeMsgs = toSummarizeEntries
-        .filterIsInstance<SessionMessageEntry>()
-        .map { it.message }
-        .filter { it.role != "system" }
+    val safeCutIdx = cutIdx.coerceIn(startIdx, branchEntries.size)
 
-    val firstKeptEntryId = branchEntries.getOrNull(cutIdx)?.id
+    // Detect split turn: when cutIdx lands on an AssistantMessage mid-turn, find the user message
+    // that opened this turn so the summarizer preserves the in-progress turn's goal separately.
+    val cutEntryMsg = branchEntries.getOrNull(safeCutIdx)?.let { resolveEffectiveMessage(it, contextEdits) }
+    var splitTurnStartIdx = -1
+    if (cutEntryMsg != null && cutEntryMsg.role == "assistant") {
+        for (i in (safeCutIdx - 1) downTo startIdx) {
+            val e = branchEntries[i]
+            if (e is CompactionEntry || e is BranchSummaryEntry) break
+            val m = resolveEffectiveMessage(e, contextEdits) ?: continue
+            if (m.role == "user") {
+                splitTurnStartIdx = i
+                break
+            }
+        }
+    }
+
+    val historyMsgs: List<AgentMessage>
+    val turnPrefixMsgs: List<AgentMessage>
+    if (splitTurnStartIdx >= startIdx) {
+        historyMsgs = branchEntries.subList(startIdx, splitTurnStartIdx)
+            .mapNotNull { resolveEffectiveMessage(it, contextEdits) }
+            .filter { it.role != "system" }
+        turnPrefixMsgs = branchEntries.subList(splitTurnStartIdx, safeCutIdx)
+            .mapNotNull { resolveEffectiveMessage(it, contextEdits) }
+            .filter { it.role != "system" }
+    } else {
+        historyMsgs = branchEntries.subList(startIdx, safeCutIdx)
+            .mapNotNull { resolveEffectiveMessage(it, contextEdits) }
+            .filter { it.role != "system" }
+        turnPrefixMsgs = emptyList()
+    }
+    val toSummarizeMsgs = if (turnPrefixMsgs.isEmpty()) historyMsgs else historyMsgs + turnPrefixMsgs
+
+    val firstKeptEntryId = branchEntries.getOrNull(safeCutIdx)?.id
         ?: branchEntries.lastOrNull()?.id
         ?: ""
 
@@ -338,7 +438,8 @@ public suspend fun compactBranch(
     )
 
     val prevSummary = prevCompaction?.summary
-    val conversationText = serializeConversationForSummary(toSummarizeMsgs)
+    val conversationText = serializeConversationForSummary(historyMsgs)
+    val turnPrefixText = if (turnPrefixMsgs.isNotEmpty()) serializeConversationForSummary(turnPrefixMsgs) else ""
 
     val userPrompt = buildString {
         if (!prevSummary.isNullOrBlank()) {
@@ -349,7 +450,18 @@ public suspend fun compactBranch(
         appendLine("<conversation>")
         appendLine(conversationText.ifEmpty { "(no earlier turns)" })
         appendLine("</conversation>\n")
+        if (turnPrefixText.isNotEmpty()) {
+            appendLine("<current_turn_prefix>")
+            appendLine(turnPrefixText)
+            appendLine("</current_turn_prefix>\n")
+        }
         appendLine(SUMMARIZATION_PROMPT)
+        if (turnPrefixText.isNotEmpty()) {
+            appendLine(
+                "\nAlso include a `## Current Turn Context` section capturing the user request and partial tool progress " +
+                    "from `<current_turn_prefix>`, because the kept recent messages resume mid-turn immediately after it.",
+            )
+        }
         if (!customInstructions.isNullOrBlank()) {
             appendLine("\nAdditional focus instructions: $customInstructions")
         }
@@ -393,9 +505,10 @@ public suspend fun compactBranch(
     val boundarySys = getCurrentSystemMessage(
         branchEntries.filterIsInstance<SessionMessageEntry>().mapNotNull { it.message.asLlmOrNull() },
     )
-    val keptTokens = branchEntries.subList(cutIdx, branchEntries.size)
-        .filterIsInstance<SessionMessageEntry>()
-        .sumOf { estimateMessageTokens(it.message) }
+    val keptTokens = branchEntries.subList(safeCutIdx, branchEntries.size)
+        .mapNotNull { resolveEffectiveMessage(it, contextEdits) }
+        .filter { it.role != "system" }
+        .sumOf(::estimateMessageTokens)
     val estimatedAfter = keptTokens + (summaryBody.length / 4)
 
     val result = CompactionResult(

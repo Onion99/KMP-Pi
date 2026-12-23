@@ -107,10 +107,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     val restored = sessionManager.buildSessionContext()
 
     val normalizedProvider = options.provider?.let { authManager.resolveProviderId(it) ?: it }
-    val explicitProvider = normalizedProvider ?: options.model?.provider ?: settingsManager.getDefaultProvider()
-    if (!options.apiKey.isNullOrBlank() && !explicitProvider.isNullOrBlank()) {
-        modelRegistry.setApiKey(explicitProvider, options.apiKey)
-    }
+    val cliApiKey = options.apiKey?.trim()?.takeIf { it.isNotEmpty() }
 
     val normalizedModelSpec = options.modelSpec?.let { spec ->
         val slash = spec.indexOf('/')
@@ -123,7 +120,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     }
 
     // Resolve model priority: explicit Model > CLI modelSpec > CLI provider > restored session model > settings > available model > fallback
-    val resolvedModel = options.model
+    val preAvailableModel = options.model
         ?: normalizedModelSpec?.let { spec ->
             modelRegistry.resolve(spec, providerHint = normalizedProvider, baseUrlOverride = options.baseUrl)
         }
@@ -136,11 +133,29 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         ?: settingsManager.getDefaultModel()?.let { spec ->
             modelRegistry.resolve(spec, providerHint = settingsManager.getDefaultProvider(), baseUrlOverride = options.baseUrl)
         }
+
+    // When no explicit model/provider/restored/settings-model was selected, honor settings.defaultProvider
+    // when --api-key is supplied so an unrelated env-configured provider earlier in BuiltInModels
+    // cannot hijack the session and receive the wrong provider's API key.
+    val settingsDefaultProvider = settingsManager.getDefaultProvider()?.let { authManager.resolveProviderId(it) ?: it }
+    val defaultProviderFallbackModel = if (preAvailableModel == null && cliApiKey != null && !settingsDefaultProvider.isNullOrBlank()) {
+        modelRegistry.getAll(settingsDefaultProvider).firstOrNull()?.let { m ->
+            if (options.baseUrl != null) m.copy(baseUrl = options.baseUrl) else m
+        }
+    } else {
+        null
+    }
+
+    val resolvedModel = preAvailableModel
+        ?: defaultProviderFallbackModel
         ?: modelRegistry.getAvailable().firstOrNull()
         ?: BuiltInModels.all.first()
 
-    if (!options.apiKey.isNullOrBlank()) {
-        modelRegistry.setApiKey(resolvedModel.provider, options.apiKey)
+    // Scope --api-key strictly to the single intended target provider so switching models later
+    // in the session never leaks one provider's API key to another provider's endpoint.
+    if (cliApiKey != null) {
+        val apiKeyTargetProvider = normalizedProvider ?: resolvedModel.provider
+        modelRegistry.setApiKey(apiKeyTargetProvider, cliApiKey)
     }
 
     val hasStoredThinking = sessionManager.getBranch().any { it is dev.pi.coding.session.ThinkingLevelChangeEntry }
@@ -238,11 +253,10 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             streamFn = effectiveStreamFn,
             convertToLlm = ::convertCodingMessagesToLlm,
             getApiKey = { providerId ->
-                options.apiKey?.takeIf { it.isNotBlank() }
-                    ?: modelRegistry.getApiKeyOverride(providerId)
+                modelRegistry.getApiKeyOverride(providerId)
             },
             resolveAuth = { providerId ->
-                if (!options.apiKey.isNullOrBlank() || modelRegistry.getApiKeyOverride(providerId) != null) null
+                if (modelRegistry.getApiKeyOverride(providerId) != null) null
                 else authManager.resolveAuth(providerId)
             },
             steeringMode = settingsManager.getSteeringMode(),
