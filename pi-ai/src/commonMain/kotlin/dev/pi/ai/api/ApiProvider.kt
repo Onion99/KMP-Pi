@@ -24,24 +24,31 @@ import dev.pi.ai.util.SseDecoder
 import dev.pi.ai.util.createDefaultHttpClient
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.normalizeContext
-import dev.pi.ai.util.parseRetryAfterMs
+import dev.pi.ai.util.parseRetryAfterHeaders
+import dev.pi.ai.util.parseShouldRetryHeader
 import dev.pi.ai.util.withProviderRetry
 import io.ktor.client.HttpClient
 import io.ktor.client.request.headers
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
-import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 
@@ -60,6 +67,40 @@ public interface ApiStreamProvider {
     public fun close() {}
 }
 
+private const val DEFAULT_PROVIDER_MAX_SSE_EVENT_BYTES: Int = 64 * 1024 * 1024
+private const val MAX_PROVIDER_ERROR_BODY_BYTES: Int = 64 * 1024
+
+private suspend fun readBoundedProviderErrorBody(channel: ByteReadChannel, maxBytes: Int = MAX_PROVIDER_ERROR_BODY_BYTES): String {
+    val buf = ByteArray(minOf(8192, maxBytes.coerceAtLeast(1)))
+    val chunks = ArrayList<ByteArray>()
+    var total = 0
+    while (!channel.isClosedForRead) {
+        val n = channel.readAvailable(buf, 0, buf.size)
+        if (n < 0) break
+        if (n == 0) continue
+        if (total + n > maxBytes) {
+            val keep = (maxBytes - total).coerceAtLeast(0)
+            if (keep > 0) {
+                chunks.add(buf.copyOf(keep))
+                total += keep
+            }
+            runCatching { channel.cancel() }
+            break
+        }
+        chunks.add(buf.copyOf(n))
+        total += n
+    }
+    if (total == 0) return ""
+    if (chunks.size == 1) return chunks[0].decodeToString()
+    val combined = ByteArray(total)
+    var pos = 0
+    for (c in chunks) {
+        c.copyInto(combined, pos)
+        pos += c.size
+    }
+    return combined.decodeToString()
+}
+
 /**
  * Shared Ktor SSE POST helper used by HTTP-based provider adapters.
  */
@@ -74,49 +115,66 @@ internal suspend fun executeSsePost(
 ) {
     val finalPayload = options.onPayload?.invoke(payload, model) ?: payload
     val bodyText = PiAiJson.encodeToString(finalPayload)
+    val timeoutMs = options.timeoutMs?.takeIf { it > 0L }
 
     withProviderRetry(
         maxRetries = options.maxRetries ?: 2,
         maxRetryDelayMs = options.maxRetryDelayMs ?: 60_000L,
     ) {
-        httpClient.preparePost(url) {
-            contentType(ContentType.Application.Json)
-            headers {
-                requestHeaders.forEach { (k, v) -> append(k, v) }
-            }
-            setBody(bodyText)
-        }.execute { response ->
-            val statusCode = response.status.value
-            val respHeaders = response.headers.entries().associate { (k, v) -> k.lowercase() to v.joinToString(", ") }
-            options.onResponse?.invoke(ProviderResponse(statusCode, respHeaders), model)
+        suspend fun runAttempt() {
+            httpClient.preparePost(url) {
+                contentType(ContentType.Application.Json)
+                headers {
+                    requestHeaders.forEach { (k, v) -> append(k, v) }
+                }
+                setBody(bodyText)
+            }.execute { response ->
+                val statusCode = response.status.value
+                val respHeaders = response.headers.entries().associate { (k, v) -> k.lowercase() to v.joinToString(", ") }
+                options.onResponse?.invoke(ProviderResponse(statusCode, respHeaders), model)
 
-            if (statusCode !in 200..299) {
-                val errBody = response.bodyAsText()
-                val retryAfter = parseRetryAfterMs(respHeaders["retry-after"])
-                throw ProviderHttpException(
-                    statusCode = statusCode,
-                    responseBody = errBody,
-                    retryAfterMs = retryAfter,
-                    message = "${model.provider} API error ($statusCode): $errBody",
-                )
-            }
+                if (statusCode !in 200..299) {
+                    val errBody = readBoundedProviderErrorBody(response.bodyAsChannel())
+                    val retryAfter = parseRetryAfterHeaders(respHeaders)
+                    val shouldRetry = parseShouldRetryHeader(respHeaders)
+                    throw ProviderHttpException(
+                        statusCode = statusCode,
+                        responseBody = errBody,
+                        retryAfterMs = retryAfter,
+                        message = "${model.provider} API error ($statusCode): $errBody",
+                        shouldRetryOverride = shouldRetry,
+                    )
+                }
 
-            val channel = response.bodyAsChannel()
-            val decoder = SseDecoder()
-            val buffer = ByteArray(8192)
-            while (!channel.isClosedForRead) {
-                val read = channel.readAvailable(buffer, 0, buffer.size)
-                if (read > 0) {
-                    for (ev in decoder.push(buffer, read)) {
-                        onEvent(ev)
+                val channel = response.bodyAsChannel()
+                val decoder = SseDecoder(maxEventBytes = DEFAULT_PROVIDER_MAX_SSE_EVENT_BYTES)
+                val buffer = ByteArray(8192)
+                while (!channel.isClosedForRead) {
+                    val read = channel.readAvailable(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        for (ev in decoder.push(buffer, read)) {
+                            onEvent(ev)
+                        }
+                    } else if (read < 0) {
+                        break
                     }
-                } else if (read < 0) {
-                    break
+                }
+                for (ev in decoder.end()) {
+                    onEvent(ev)
                 }
             }
-            for (ev in decoder.end()) {
-                onEvent(ev)
+        }
+        if (timeoutMs != null) {
+            try {
+                withContext(Dispatchers.Default) {
+                    withTimeout(timeoutMs) { runAttempt() }
+                }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                throw IllegalStateException("Request timed out after ${timeoutMs}ms", e)
             }
+        } else {
+            runAttempt()
         }
     }
 }

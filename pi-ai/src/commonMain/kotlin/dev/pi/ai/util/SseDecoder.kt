@@ -15,164 +15,578 @@ public class SseEventTooLargeException(
     message: String = "SSE event exceeds maxEventBytes ($maxBytes)",
 ) : IllegalStateException(message)
 
+private const val CR_BYTE: Byte = '\r'.code.toByte()
+private const val LF_BYTE: Byte = '\n'.code.toByte()
+private const val COLON_BYTE: Byte = ':'.code.toByte()
+private const val SPACE_BYTE: Byte = ' '.code.toByte()
+private const val BOM_0: Byte = 0xEF.toByte()
+private const val BOM_1: Byte = 0xBB.toByte()
+private const val BOM_2: Byte = 0xBF.toByte()
+private const val SHRINK_LINE_THRESHOLD: Int = 65_536
+private const val LINE_PREFIX_OVERHEAD_BYTES: Long = 64L
+private const val META_EVENT_OVERHEAD_BYTES: Long = 4096L
+
 /**
  * Incremental UTF-8 Server-Sent Events decoder supporting LF, CRLF, and CR line endings
- * across arbitrary chunk boundaries. Mirrors TS `@earendil-works/pi-ai` `SseDecoder`.
+ * across arbitrary chunk boundaries.
+ *
+ * Parses complete lines directly from raw UTF-8 byte chunks (avoiding per-chunk/per-line/per-field
+ * intermediate String copies) while enforcing strict [maxEventBytes] bounds across data, metadata,
+ * comments, and incomplete lines using overflow-safe 64-bit byte accounting.
  */
 public class SseDecoder(
     private val captureRaw: Boolean = false,
     private val maxEventBytes: Int = Int.MAX_VALUE,
 ) {
-    private val pendingBytes = ByteArray(4)
-    private var pendingByteCount = 0
-    private var combineScratch: ByteArray? = null
-    private var seenAnyText = false
-    private var pendingLine = StringBuilder()
-    private var pendingLineHighWater = 0
-    private var currentEventBytes = 0
-    private var skipLeadingLf = false
+    private val hasLimit: Boolean = maxEventBytes < Int.MAX_VALUE
+    private val maxDataBytesLong: Long = maxEventBytes.coerceAtLeast(0).toLong()
+    private val maxLineBytesLong: Long = maxDataBytesLong + LINE_PREFIX_OVERHEAD_BYTES
+    private val maxTotalEventBytesLong: Long = maxDataBytesLong * 2L + META_EVENT_OVERHEAD_BYTES
+
+    // 0 = stream start, 1 = saw 0xEF, 2 = saw 0xEF 0xBB, 3 = past BOM check
+    private var bomState: Int = 0
+    private var seenAnyText: Boolean = false
+    private var skipLeadingLf: Boolean = false
+
+    // Direct UTF-8 byte buffer for lines split across push() chunk boundaries
+    private var pendingLineBytes: ByteArray = ByteArray(256)
+    private var pendingLineLen: Int = 0
+
+    // Char buffer used only by pushText() when a text chunk ends mid-line
+    private var pendingTextLine: StringBuilder = StringBuilder()
+    private var pendingTextHighWater: Int = 0
+    private var pendingTextUtf8Bytes: Long = 0L
+
+    // 1-slot event-name cache eliminates redundant String decoding for repeated SSE event names
+    private var cachedEventNameBytes: ByteArray? = null
+    private var cachedEventNameLen: Int = 0
+    private var cachedEventNameStr: String? = null
+
+    private var currentEventBytes: Long = 0L
+    private var currentEventTotalBytes: Long = 0L
     private var eventName: String? = null
     private var eventId: String? = null
     private var eventRetryMs: Long? = null
-    private val dataLines = mutableListOf<String>()
-    private val rawLines = mutableListOf<String>()
+    private val dataLines = ArrayList<String>(2)
+    private val rawLines = ArrayList<String>(0)
 
     /** Feed next chunk of UTF-8 bytes and return any completed SSE events. */
     public fun push(bytes: ByteArray, length: Int = bytes.size): List<ServerSentEvent> {
-        if (length <= 0) return emptyList()
-        val combinedLen = pendingByteCount + length
-        val combined = if (pendingByteCount == 0) {
-            bytes
-        } else {
-            val prev = combineScratch
-            val out = if (prev != null && prev.size >= combinedLen) prev else ByteArray(combinedLen).also {
-                if (combinedLen <= 65536) combineScratch = it
+        val safeLen = minOf(length, bytes.size)
+        if (safeLen <= 0) return emptyList()
+
+        // If pushText() left an incomplete text line, migrate it into pendingLineBytes seamlessly.
+        if (pendingTextLine.isNotEmpty()) {
+            val migrated = pendingTextLine.toString().encodeToByteArray()
+            pendingTextLine.clear()
+            pendingTextUtf8Bytes = 0L
+            if (pendingTextHighWater > SHRINK_LINE_THRESHOLD) {
+                pendingTextLine = StringBuilder()
+                pendingTextHighWater = 0
             }
-            pendingBytes.copyInto(out, destinationOffset = 0, startIndex = 0, endIndex = pendingByteCount)
-            bytes.copyInto(out, destinationOffset = pendingByteCount, startIndex = 0, endIndex = length)
-            pendingByteCount = 0
-            out
+            appendPendingBytes(migrated, 0, migrated.size)
         }
 
-        val validLen = completeUtf8PrefixLength(combined, combinedLen)
-        if (validLen < combinedLen) {
-            val rem = combinedLen - validLen
-            if (rem <= pendingBytes.size) {
-                combined.copyInto(pendingBytes, destinationOffset = 0, startIndex = validLen, endIndex = combinedLen)
-                pendingByteCount = rem
+        var pos = 0
+        // Handle optional UTF-8 BOM (0xEF 0xBB 0xBF) even when split across 1-byte chunks
+        while (bomState < 3 && pos < safeLen) {
+            val b = bytes[pos]
+            when (bomState) {
+                0 -> {
+                    if (b == BOM_0) {
+                        bomState = 1
+                        pos++
+                    } else {
+                        bomState = 3
+                    }
+                }
+                1 -> {
+                    if (b == BOM_1) {
+                        bomState = 2
+                        pos++
+                    } else {
+                        bomState = 3
+                        appendSinglePendingByte(BOM_0)
+                    }
+                }
+                2 -> {
+                    if (b == BOM_2) {
+                        bomState = 3
+                        pos++
+                    } else {
+                        bomState = 3
+                        appendSinglePendingByte(BOM_0)
+                        appendSinglePendingByte(BOM_1)
+                    }
+                }
             }
         }
-        if (validLen == 0) return emptyList()
-        return decodeText(combined.decodeToString(0, validLen))
+        seenAnyText = true
+        if (pos >= safeLen) return emptyList()
+
+        if (skipLeadingLf) {
+            skipLeadingLf = false
+            if (bytes[pos] == LF_BYTE) {
+                pos++
+                if (pos >= safeLen) return emptyList()
+            }
+        }
+
+        var firstEvent: ServerSentEvent? = null
+        var eventsList: ArrayList<ServerSentEvent>? = null
+        var lineStart = pos
+        var i = pos
+        while (i < safeLen) {
+            val b = bytes[i]
+            if (b != LF_BYTE && b != CR_BYTE) {
+                i++
+                continue
+            }
+            val ev = if (pendingLineLen == 0) {
+                decodeLineBytes(bytes, lineStart, i)
+            } else {
+                if (i > lineStart) appendPendingBytes(bytes, lineStart, i)
+                val lineLen = pendingLineLen
+                pendingLineLen = 0
+                try {
+                    decodeLineBytes(pendingLineBytes, 0, lineLen)
+                } finally {
+                    maybeShrinkPendingBytes()
+                }
+            }
+            if (ev != null) {
+                if (firstEvent == null) {
+                    firstEvent = ev
+                } else {
+                    val list = eventsList ?: ArrayList<ServerSentEvent>(4).also {
+                        it.add(firstEvent)
+                        eventsList = it
+                    }
+                    list.add(ev)
+                }
+            }
+            if (b == CR_BYTE) {
+                if (i + 1 == safeLen) {
+                    skipLeadingLf = true
+                } else if (bytes[i + 1] == LF_BYTE) {
+                    i++
+                }
+            }
+            lineStart = i + 1
+            i = lineStart
+        }
+
+        if (lineStart < safeLen) {
+            appendPendingBytes(bytes, lineStart, safeLen)
+        }
+
+        return when {
+            eventsList != null -> eventsList
+            firstEvent != null -> listOf(firstEvent)
+            else -> emptyList()
+        }
     }
 
     /** Push a decoded UTF-8 text chunk directly. */
-    public fun pushText(text: String): List<ServerSentEvent> = decodeText(text)
+    public fun pushText(text: String): List<ServerSentEvent> {
+        if (text.isEmpty()) return emptyList()
+        // If byte path holds an unfinished line or partial BOM, stay on the byte path for consistency.
+        if (pendingLineLen > 0 || bomState == 1 || bomState == 2) {
+            val utf8 = text.encodeToByteArray()
+            return push(utf8, utf8.size)
+        }
+        bomState = 3
+        return decodeTextDirect(text)
+    }
 
     /** Flush any remaining buffered bytes, incomplete line, and pending event. */
     public fun end(): List<ServerSentEvent> {
-        val events = mutableListOf<ServerSentEvent>()
-        if (pendingByteCount > 0) {
-            val len = pendingByteCount
-            pendingByteCount = 0
-            events += decodeText(pendingBytes.decodeToString(0, len))
+        var firstEvent: ServerSentEvent? = null
+        var eventsList: ArrayList<ServerSentEvent>? = null
+
+        fun addEvent(ev: ServerSentEvent?) {
+            if (ev == null) return
+            if (firstEvent == null) {
+                firstEvent = ev
+            } else {
+                val list = eventsList ?: ArrayList<ServerSentEvent>(2).also {
+                    it.add(firstEvent)
+                    eventsList = it
+                }
+                list.add(ev)
+            }
         }
-        if (pendingLine.isNotEmpty()) {
-            decodeLine(pendingLine.toString())?.let { events += it }
-            pendingLine.clear()
+
+        if (bomState == 1) {
+            bomState = 3
+            appendSinglePendingByte(BOM_0)
+        } else if (bomState == 2) {
+            bomState = 3
+            appendSinglePendingByte(BOM_0)
+            appendSinglePendingByte(BOM_1)
+        }
+
+        if (pendingLineLen > 0) {
+            val len = pendingLineLen
+            pendingLineLen = 0
+            try {
+                addEvent(decodeLineBytes(pendingLineBytes, 0, len))
+            } finally {
+                maybeShrinkPendingBytes()
+            }
+        }
+        if (pendingTextLine.isNotEmpty()) {
+            val len = pendingTextLine.length
+            try {
+                addEvent(decodeLineChars(pendingTextLine, 0, len))
+            } finally {
+                pendingTextLine.clear()
+                pendingTextUtf8Bytes = 0L
+                if (pendingTextHighWater > SHRINK_LINE_THRESHOLD) {
+                    pendingTextLine = StringBuilder()
+                    pendingTextHighWater = 0
+                }
+            }
         }
         skipLeadingLf = false
-        flush()?.let { events += it }
-        return events
+        addEvent(flush())
+
+        return when {
+            eventsList != null -> eventsList
+            firstEvent != null -> listOf(firstEvent)
+            else -> emptyList()
+        }
     }
 
-    private fun decodeText(rawText: String): List<ServerSentEvent> {
-        if (rawText.isEmpty()) return emptyList()
-        val text = if (!seenAnyText) {
+    private fun decodeTextDirect(rawText: String): List<ServerSentEvent> {
+        var start = 0
+        if (!seenAnyText) {
             seenAnyText = true
-            if (rawText[0] == '\uFEFF') rawText.substring(1) else rawText
-        } else {
-            rawText
+            if (rawText[0] == '\uFEFF') start = 1
         }
-        if (text.isEmpty()) return emptyList()
-        var events: ArrayList<ServerSentEvent>? = null
-        var start = if (skipLeadingLf && text[0] == '\n') 1 else 0
-        skipLeadingLf = false
+        val len = rawText.length
+        if (start >= len) return emptyList()
+        if (skipLeadingLf) {
+            skipLeadingLf = false
+            if (rawText[start] == '\n') {
+                start++
+                if (start >= len) return emptyList()
+            }
+        }
+
+        var firstEvent: ServerSentEvent? = null
+        var eventsList: ArrayList<ServerSentEvent>? = null
         var i = start
-        while (i < text.length) {
-            val ch = text[i]
+        while (i < len) {
+            val ch = rawText[i]
             if (ch != '\r' && ch != '\n') {
                 i++
                 continue
             }
-            val line = if (pendingLine.isEmpty()) {
-                text.substring(start, i)
+            val ev = if (pendingTextLine.isEmpty()) {
+                decodeLineChars(rawText, start, i)
             } else {
-                pendingLine.append(text, start, i)
-                if (pendingLine.length > pendingLineHighWater) pendingLineHighWater = pendingLine.length
-                val built = pendingLine.toString()
-                pendingLine.clear()
-                if (pendingLineHighWater > 65536) {
-                    pendingLine = StringBuilder()
-                    pendingLineHighWater = 0
+                if (hasLimit) {
+                    val segBytes = estimateUtf8Bytes(rawText, start, i)
+                    val nextLineBytes = pendingTextUtf8Bytes + segBytes
+                    if (nextLineBytes > maxLineBytesLong ||
+                        currentEventTotalBytes + nextLineBytes > maxTotalEventBytesLong
+                    ) {
+                        resetCurrentEvent()
+                        throw SseEventTooLargeException(maxEventBytes)
+                    }
                 }
-                built
+                pendingTextLine.append(rawText, start, i)
+                if (pendingTextLine.length > pendingTextHighWater) pendingTextHighWater = pendingTextLine.length
+                val builtLen = pendingTextLine.length
+                try {
+                    decodeLineChars(pendingTextLine, 0, builtLen)
+                } finally {
+                    pendingTextLine.clear()
+                    pendingTextUtf8Bytes = 0L
+                    if (pendingTextHighWater > SHRINK_LINE_THRESHOLD) {
+                        pendingTextLine = StringBuilder()
+                        pendingTextHighWater = 0
+                    }
+                }
             }
-            decodeLine(line)?.let { ev ->
-                val list = events ?: ArrayList<ServerSentEvent>(4).also { events = it }
-                list.add(ev)
+            if (ev != null) {
+                if (firstEvent == null) {
+                    firstEvent = ev
+                } else {
+                    val list = eventsList ?: ArrayList<ServerSentEvent>(4).also {
+                        it.add(firstEvent)
+                        eventsList = it
+                    }
+                    list.add(ev)
+                }
             }
             if (ch == '\r') {
-                if (i + 1 == text.length) {
+                if (i + 1 == len) {
                     skipLeadingLf = true
-                } else if (text[i + 1] == '\n') {
+                } else if (rawText[i + 1] == '\n') {
                     i++
                 }
             }
             start = i + 1
             i = start
         }
-        if (start < text.length) {
-            if (maxEventBytes < Int.MAX_VALUE) {
-                val segBytes = estimateUtf8Bytes(text, start, text.length)
-                if (currentEventBytes + pendingLine.length + segBytes > maxEventBytes + 64) {
-                    // Check exact byte length of pending line + incoming segment before buffering unbounded data
-                    val exactPending = estimateUtf8Bytes(pendingLine, 0, pendingLine.length)
-                    if (currentEventBytes + exactPending + segBytes > maxEventBytes + 64) {
-                        resetCurrentEvent()
-                        throw SseEventTooLargeException(maxEventBytes)
-                    }
+
+        if (start < len) {
+            if (hasLimit) {
+                val segBytes = estimateUtf8Bytes(rawText, start, len)
+                val nextLineBytes = pendingTextUtf8Bytes + segBytes
+                if (nextLineBytes > maxLineBytesLong ||
+                    currentEventTotalBytes + nextLineBytes > maxTotalEventBytesLong
+                ) {
+                    resetCurrentEvent()
+                    throw SseEventTooLargeException(maxEventBytes)
                 }
+                pendingTextUtf8Bytes = nextLineBytes
             }
-            pendingLine.append(text, start, text.length)
-            if (pendingLine.length > pendingLineHighWater) pendingLineHighWater = pendingLine.length
+            pendingTextLine.append(rawText, start, len)
+            if (pendingTextLine.length > pendingTextHighWater) pendingTextHighWater = pendingTextLine.length
         }
-        return events ?: emptyList()
+
+        return when {
+            eventsList != null -> eventsList
+            firstEvent != null -> listOf(firstEvent)
+            else -> emptyList()
+        }
     }
 
-    private fun decodeLine(line: String): ServerSentEvent? {
-        if (line.isEmpty()) return flush()
-        if (captureRaw) rawLines += line
-        if (line.startsWith(':')) return null
-        val colon = line.indexOf(':')
-        val field = if (colon == -1) line else line.substring(0, colon)
-        var value = if (colon == -1) "" else line.substring(colon + 1)
-        if (value.startsWith(' ')) value = value.substring(1)
-        when (field) {
-            "event" -> eventName = value
-            "data" -> {
-                if (maxEventBytes < Int.MAX_VALUE) {
-                    val addBytes = estimateUtf8Bytes(value, 0, value.length) + if (dataLines.isEmpty()) 0 else 1
+    private fun appendSinglePendingByte(b: Byte) {
+        if (hasLimit && pendingLineLen.toLong() + 1L > maxLineBytesLong) {
+            resetCurrentEvent()
+            throw SseEventTooLargeException(maxEventBytes)
+        }
+        ensurePendingByteCapacity(pendingLineLen + 1)
+        pendingLineBytes[pendingLineLen++] = b
+    }
+
+    private fun appendPendingBytes(src: ByteArray, start: Int, end: Int) {
+        val addLen = end - start
+        if (addLen <= 0) return
+        if (hasLimit) {
+            val nextLen = pendingLineLen.toLong() + addLen.toLong()
+            if (nextLen > maxLineBytesLong ||
+                currentEventTotalBytes + nextLen > maxTotalEventBytesLong
+            ) {
+                resetCurrentEvent()
+                throw SseEventTooLargeException(maxEventBytes)
+            }
+        }
+        val required = pendingLineLen + addLen
+        ensurePendingByteCapacity(required)
+        src.copyInto(pendingLineBytes, destinationOffset = pendingLineLen, startIndex = start, endIndex = end)
+        pendingLineLen = required
+    }
+
+    private fun ensurePendingByteCapacity(required: Int) {
+        if (required <= pendingLineBytes.size) return
+        var nextCap = pendingLineBytes.size
+        while (nextCap < required) {
+            val doubled = nextCap.toLong() * 2L
+            nextCap = if (doubled >= Int.MAX_VALUE.toLong()) required else doubled.toInt()
+        }
+        pendingLineBytes = pendingLineBytes.copyOf(nextCap)
+    }
+
+    private fun maybeShrinkPendingBytes() {
+        if (pendingLineLen == 0 && pendingLineBytes.size > SHRINK_LINE_THRESHOLD) {
+            pendingLineBytes = ByteArray(256)
+        }
+    }
+
+    private fun decodeLineBytes(buf: ByteArray, start: Int, end: Int): ServerSentEvent? {
+        val lineLen = end - start
+        if (lineLen == 0) return flush()
+
+        if (hasLimit) {
+            if (lineLen.toLong() > maxLineBytesLong) {
+                resetCurrentEvent()
+                throw SseEventTooLargeException(maxEventBytes)
+            }
+            currentEventTotalBytes += lineLen.toLong() + 1L
+            if (currentEventTotalBytes > maxTotalEventBytesLong) {
+                resetCurrentEvent()
+                throw SseEventTooLargeException(maxEventBytes)
+            }
+        }
+
+        if (captureRaw) {
+            rawLines.add(buf.decodeToString(start, end))
+        }
+        if (buf[start] == COLON_BYTE) return null
+
+        var colon = -1
+        var idx = start
+        while (idx < end) {
+            if (buf[idx] == COLON_BYTE) {
+                colon = idx
+                break
+            }
+            idx++
+        }
+        val fieldEnd = if (colon < 0) end else colon
+        val fieldLen = fieldEnd - start
+        var valStart = if (colon < 0) end else colon + 1
+        if (valStart < end && buf[valStart] == SPACE_BYTE) valStart++
+
+        when (fieldLen) {
+            4 -> if (
+                buf[start] == 'd'.code.toByte() &&
+                buf[start + 1] == 'a'.code.toByte() &&
+                buf[start + 2] == 't'.code.toByte() &&
+                buf[start + 3] == 'a'.code.toByte()
+            ) {
+                if (hasLimit) {
+                    val addBytes = (end - valStart).toLong() + if (dataLines.isEmpty()) 0L else 1L
                     currentEventBytes += addBytes
-                    if (currentEventBytes > maxEventBytes) {
+                    if (currentEventBytes > maxDataBytesLong) {
                         resetCurrentEvent()
                         throw SseEventTooLargeException(maxEventBytes)
                     }
                 }
-                dataLines += value
+                dataLines.add(if (valStart == end) "" else buf.decodeToString(valStart, end))
             }
-            "id" -> if ('\u0000' !in value) eventId = value
-            "retry" -> value.trim().toLongOrNull()?.takeIf { it >= 0L }?.let { eventRetryMs = it }
+            5 -> if (
+                buf[start] == 'e'.code.toByte() &&
+                buf[start + 1] == 'v'.code.toByte() &&
+                buf[start + 2] == 'e'.code.toByte() &&
+                buf[start + 3] == 'n'.code.toByte() &&
+                buf[start + 4] == 't'.code.toByte()
+            ) {
+                eventName = decodeCachedEventName(buf, valStart, end)
+            } else if (
+                buf[start] == 'r'.code.toByte() &&
+                buf[start + 1] == 'e'.code.toByte() &&
+                buf[start + 2] == 't'.code.toByte() &&
+                buf[start + 3] == 'r'.code.toByte() &&
+                buf[start + 4] == 'y'.code.toByte()
+            ) {
+                parseNonNegativeLongBytes(buf, valStart, end)?.let { eventRetryMs = it }
+            }
+            2 -> if (
+                buf[start] == 'i'.code.toByte() &&
+                buf[start + 1] == 'd'.code.toByte()
+            ) {
+                var hasNul = false
+                var j = valStart
+                while (j < end) {
+                    if (buf[j] == 0.toByte()) {
+                        hasNul = true
+                        break
+                    }
+                    j++
+                }
+                if (!hasNul) {
+                    eventId = if (valStart == end) "" else buf.decodeToString(valStart, end)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun decodeCachedEventName(buf: ByteArray, start: Int, end: Int): String {
+        val len = end - start
+        if (len == 0) return ""
+        val cachedBytes = cachedEventNameBytes
+        val cachedStr = cachedEventNameStr
+        if (cachedBytes != null && cachedStr != null && len == cachedEventNameLen) {
+            var match = true
+            var i = 0
+            while (i < len) {
+                if (cachedBytes[i] != buf[start + i]) {
+                    match = false
+                    break
+                }
+                i++
+            }
+            if (match) return cachedStr
+        }
+        val decoded = buf.decodeToString(start, end)
+        if (len <= 128) {
+            cachedEventNameBytes = buf.copyOfRange(start, end)
+            cachedEventNameLen = len
+            cachedEventNameStr = decoded
+        }
+        return decoded
+    }
+
+    private fun decodeLineChars(cs: CharSequence, start: Int, end: Int): ServerSentEvent? {
+        val lineLen = end - start
+        if (lineLen == 0) return flush()
+
+        if (hasLimit) {
+            val lineBytes = estimateUtf8Bytes(cs, start, end)
+            if (lineBytes > maxLineBytesLong) {
+                resetCurrentEvent()
+                throw SseEventTooLargeException(maxEventBytes)
+            }
+            currentEventTotalBytes += lineBytes + 1L
+            if (currentEventTotalBytes > maxTotalEventBytesLong) {
+                resetCurrentEvent()
+                throw SseEventTooLargeException(maxEventBytes)
+            }
+        }
+
+        if (captureRaw) {
+            rawLines.add(cs.substring(start, end))
+        }
+        if (cs[start] == ':') return null
+
+        var colon = -1
+        var idx = start
+        while (idx < end) {
+            if (cs[idx] == ':') {
+                colon = idx
+                break
+            }
+            idx++
+        }
+        val fieldEnd = if (colon < 0) end else colon
+        val fieldLen = fieldEnd - start
+        var valStart = if (colon < 0) end else colon + 1
+        if (valStart < end && cs[valStart] == ' ') valStart++
+
+        when (fieldLen) {
+            4 -> if (
+                cs[start] == 'd' && cs[start + 1] == 'a' && cs[start + 2] == 't' && cs[start + 3] == 'a'
+            ) {
+                if (hasLimit) {
+                    val addBytes = estimateUtf8Bytes(cs, valStart, end) + if (dataLines.isEmpty()) 0L else 1L
+                    currentEventBytes += addBytes
+                    if (currentEventBytes > maxDataBytesLong) {
+                        resetCurrentEvent()
+                        throw SseEventTooLargeException(maxEventBytes)
+                    }
+                }
+                dataLines.add(if (valStart == end) "" else cs.substring(valStart, end))
+            }
+            5 -> if (
+                cs[start] == 'e' && cs[start + 1] == 'v' && cs[start + 2] == 'e' && cs[start + 3] == 'n' && cs[start + 4] == 't'
+            ) {
+                eventName = if (valStart == end) "" else cs.substring(valStart, end)
+            } else if (
+                cs[start] == 'r' && cs[start + 1] == 'e' && cs[start + 2] == 't' && cs[start + 3] == 'r' && cs[start + 4] == 'y'
+            ) {
+                parseNonNegativeLongChars(cs, valStart, end)?.let { eventRetryMs = it }
+            }
+            2 -> if (cs[start] == 'i' && cs[start + 1] == 'd') {
+                var hasNul = false
+                var j = valStart
+                while (j < end) {
+                    if (cs[j] == '\u0000') {
+                        hasNul = true
+                        break
+                    }
+                    j++
+                }
+                if (!hasNul) {
+                    eventId = if (valStart == end) "" else cs.substring(valStart, end)
+                }
+            }
         }
         return null
     }
@@ -181,20 +595,25 @@ public class SseDecoder(
         eventName = null
         eventId = null
         eventRetryMs = null
-        currentEventBytes = 0
+        currentEventBytes = 0L
+        currentEventTotalBytes = 0L
         dataLines.clear()
         if (captureRaw) rawLines.clear()
-        if (pendingLine.length > 0) pendingLine.clear()
-        if (pendingLineHighWater > 65536) {
-            pendingLine = StringBuilder()
-            pendingLineHighWater = 0
+        pendingLineLen = 0
+        maybeShrinkPendingBytes()
+        if (pendingTextLine.isNotEmpty()) pendingTextLine.clear()
+        pendingTextUtf8Bytes = 0L
+        if (pendingTextHighWater > SHRINK_LINE_THRESHOLD) {
+            pendingTextLine = StringBuilder()
+            pendingTextHighWater = 0
         }
     }
 
     private fun flush(): ServerSentEvent? {
         if (eventName == null && dataLines.isEmpty() && eventId == null && eventRetryMs == null) {
             if (captureRaw) rawLines.clear()
-            currentEventBytes = 0
+            currentEventBytes = 0L
+            currentEventTotalBytes = 0L
             return null
         }
         val data = when (dataLines.size) {
@@ -214,49 +633,59 @@ public class SseDecoder(
     }
 }
 
-private fun estimateUtf8Bytes(cs: CharSequence, start: Int, end: Int): Int {
-    var bytes = end - start
+private fun parseNonNegativeLongBytes(buf: ByteArray, start: Int, end: Int): Long? {
+    var s = start
+    var e = end
+    while (s < e && (buf[s] == SPACE_BYTE || buf[s] == '\t'.code.toByte())) s++
+    while (e > s && (buf[e - 1] == SPACE_BYTE || buf[e - 1] == '\t'.code.toByte())) e--
+    if (s >= e) return null
+    var acc = 0L
+    var i = s
+    while (i < e) {
+        val d = (buf[i].toInt() and 0xFF) - '0'.code
+        if (d !in 0..9) return null
+        if (acc > (Long.MAX_VALUE - d) / 10L) return null
+        acc = acc * 10L + d
+        i++
+    }
+    return acc
+}
+
+private fun parseNonNegativeLongChars(cs: CharSequence, start: Int, end: Int): Long? {
+    var s = start
+    var e = end
+    while (s < e && cs[s].isWhitespace()) s++
+    while (e > s && cs[e - 1].isWhitespace()) e--
+    if (s >= e) return null
+    var acc = 0L
+    var i = s
+    while (i < e) {
+        val d = cs[i].code - '0'.code
+        if (d !in 0..9) return null
+        if (acc > (Long.MAX_VALUE - d) / 10L) return null
+        acc = acc * 10L + d
+        i++
+    }
+    return acc
+}
+
+private fun estimateUtf8Bytes(cs: CharSequence, start: Int, end: Int): Long {
+    var bytes = (end - start).toLong()
     var i = start
     while (i < end) {
         val c = cs[i]
         val code = c.code
         if (code >= 0x80) {
             if (code < 0x800) {
-                bytes += 1
+                bytes += 1L
             } else if (c.isHighSurrogate() && i + 1 < end && cs[i + 1].isLowSurrogate()) {
-                bytes += 2
+                bytes += 2L
                 i++
             } else {
-                bytes += 2
+                bytes += 2L
             }
         }
         i++
     }
     return bytes
-}
-
-/**
- * Finds the longest prefix of `bytes[0 until len]` ending on a complete UTF-8 codepoint boundary,
- * so multi-byte sequences split across network chunks never produce U+FFFD corruption.
- */
-private fun completeUtf8PrefixLength(bytes: ByteArray, len: Int): Int {
-    if (len <= 0) return 0
-    var i = len - 1
-    // Scan back up to 3 continuation bytes (10xxxxxx)
-    var continuations = 0
-    while (i >= 0 && (bytes[i].toInt() and 0xC0) == 0x80 && continuations < 3) {
-        continuations++
-        i--
-    }
-    if (i < 0) return len // malformed anyway, let decoder handle
-    val lead = bytes[i].toInt() and 0xFF
-    val expectedLen = when {
-        lead < 0x80 -> 1
-        (lead and 0xE0) == 0xC0 -> 2
-        (lead and 0xF0) == 0xE0 -> 3
-        (lead and 0xF8) == 0xF0 -> 4
-        else -> 1
-    }
-    val available = len - i
-    return if (available < expectedLen) i else len
 }

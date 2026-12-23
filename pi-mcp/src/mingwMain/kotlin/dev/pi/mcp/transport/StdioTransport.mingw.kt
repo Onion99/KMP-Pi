@@ -34,9 +34,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import platform.posix.getenv
+import platform.windows.AssignProcessToJobObject
 import platform.windows.CREATE_NO_WINDOW
+import platform.windows.CREATE_SUSPENDED
 import platform.windows.CREATE_UNICODE_ENVIRONMENT
 import platform.windows.CloseHandle
+import platform.windows.CreateJobObjectW
 import platform.windows.CreatePipe
 import platform.windows.CreateProcessW
 import platform.windows.DWORDVar
@@ -48,13 +51,19 @@ import platform.windows.HANDLE
 import platform.windows.HANDLEVar
 import platform.windows.HANDLE_FLAG_INHERIT
 import platform.windows.INVALID_FILE_ATTRIBUTES
+import platform.windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+import platform.windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+import platform.windows.JobObjectExtendedLimitInformation
 import platform.windows.PROCESS_INFORMATION
 import platform.windows.PeekNamedPipe
 import platform.windows.ReadFile
+import platform.windows.ResumeThread
 import platform.windows.SECURITY_ATTRIBUTES
 import platform.windows.STARTF_USESTDHANDLES
 import platform.windows.STARTUPINFOW
 import platform.windows.SetHandleInformation
+import platform.windows.SetInformationJobObject
+import platform.windows.TerminateJobObject
 import platform.windows.TerminateProcess
 import platform.windows.WAIT_OBJECT_0
 import platform.windows.WaitForSingleObject
@@ -84,6 +93,8 @@ public class MingwStdioTransport(
     private var hProcess: HANDLE? = null
     @Volatile
     private var hThread: HANDLE? = null
+    @Volatile
+    private var hJob: HANDLE? = null
     @Volatile
     private var hStdinWrite: HANDLE? = null
     @Volatile
@@ -158,9 +169,9 @@ public class MingwStdioTransport(
                     null
                 }
                 val creationFlags = if (customEnvBlock != null) {
-                    (CREATE_NO_WINDOW or CREATE_UNICODE_ENVIRONMENT).convert<UInt>()
+                    (CREATE_NO_WINDOW or CREATE_SUSPENDED or CREATE_UNICODE_ENVIRONMENT).convert<UInt>()
                 } else {
-                    CREATE_NO_WINDOW.convert<UInt>()
+                    (CREATE_NO_WINDOW or CREATE_SUSPENDED).convert<UInt>()
                 }
 
                 val launched = if (customEnvBlock != null) {
@@ -205,8 +216,25 @@ public class MingwStdioTransport(
                     throw IllegalStateException("Failed to start MCP stdio process '${options.command}'")
                 }
 
+                // Attach child to a Job Object while suspended so grandchildren (e.g. cmd.exe -> node)
+                // are guaranteed terminated on close() or host exit.
+                val jobHandle = CreateJobObjectW(null, null)
+                if (jobHandle != null) {
+                    val jeli = alloc<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()
+                    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.convert()
+                    SetInformationJobObject(
+                        jobHandle,
+                        JobObjectExtendedLimitInformation,
+                        jeli.ptr,
+                        sizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>().convert(),
+                    )
+                    AssignProcessToJobObject(jobHandle, pi.hProcess)
+                }
+                ResumeThread(pi.hThread)
+
                 hProcess = pi.hProcess
                 hThread = pi.hThread
+                hJob = jobHandle
                 hStdinWrite = stdinWrite.value
                 hStdoutRead = stdoutRead.value
                 hStderrRead = stderrRead.value
@@ -309,13 +337,21 @@ public class MingwStdioTransport(
             }
 
             val procH = hProcess
+            val jobH = hJob
+            hJob = null
             if (procH != null) {
                 val graceMs = minOf(500L, options.closeTimeoutMs).coerceAtLeast(0L)
                 val res = WaitForSingleObject(procH, graceMs.toUInt())
                 if (res != WAIT_OBJECT_0.convert<UInt>()) {
+                    if (jobH != null) TerminateJobObject(jobH, 1u)
                     TerminateProcess(procH, 1u)
                     WaitForSingleObject(procH, 1_000u)
                 }
+            }
+            // Close the KILL_ON_JOB_CLOSE job object before joining pipe readers so any orphaned
+            // grandchild still holding stdout/stderr handles is terminated immediately.
+            if (jobH != null) {
+                CloseHandle(jobH)
             }
 
             val rj = readerJob

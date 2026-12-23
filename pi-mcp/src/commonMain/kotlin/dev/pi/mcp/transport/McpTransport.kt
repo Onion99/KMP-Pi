@@ -43,6 +43,7 @@ public interface McpTransport {
  * Reusable listener registry base class for [McpTransport] implementations.
  */
 public abstract class TransportEvents : McpTransport {
+    private val listenersLock: PiLock = createPiLock()
     private val messageListeners = LinkedHashSet<(JsonRpcMessage) -> Unit>()
     private val errorListeners = LinkedHashSet<(Throwable) -> Unit>()
     private val closeListeners = LinkedHashSet<() -> Unit>()
@@ -55,31 +56,43 @@ public abstract class TransportEvents : McpTransport {
     private var closedEmitted: Boolean = false
 
     override fun onMessage(listener: (JsonRpcMessage) -> Unit): () -> Unit {
-        messageListeners.add(listener)
-        messageListenersSnap = messageListeners.toList()
+        listenersLock.withLock {
+            messageListeners.add(listener)
+            messageListenersSnap = messageListeners.toList()
+        }
         return {
-            if (messageListeners.remove(listener)) {
-                messageListenersSnap = messageListeners.toList()
+            listenersLock.withLock {
+                if (messageListeners.remove(listener)) {
+                    messageListenersSnap = messageListeners.toList()
+                }
             }
         }
     }
 
     override fun onError(listener: (Throwable) -> Unit): () -> Unit {
-        errorListeners.add(listener)
-        errorListenersSnap = errorListeners.toList()
+        listenersLock.withLock {
+            errorListeners.add(listener)
+            errorListenersSnap = errorListeners.toList()
+        }
         return {
-            if (errorListeners.remove(listener)) {
-                errorListenersSnap = errorListeners.toList()
+            listenersLock.withLock {
+                if (errorListeners.remove(listener)) {
+                    errorListenersSnap = errorListeners.toList()
+                }
             }
         }
     }
 
     override fun onClose(listener: () -> Unit): () -> Unit {
-        closeListeners.add(listener)
-        closeListenersSnap = closeListeners.toList()
+        listenersLock.withLock {
+            closeListeners.add(listener)
+            closeListenersSnap = closeListeners.toList()
+        }
         return {
-            if (closeListeners.remove(listener)) {
-                closeListenersSnap = closeListeners.toList()
+            listenersLock.withLock {
+                if (closeListeners.remove(listener)) {
+                    closeListenersSnap = closeListeners.toList()
+                }
             }
         }
     }
@@ -95,9 +108,14 @@ public abstract class TransportEvents : McpTransport {
     }
 
     protected fun emitClose() {
-        if (closedEmitted) return
-        closedEmitted = true
-        val snap = closeListenersSnap
+        val snap = listenersLock.withLock {
+            if (closedEmitted) {
+                null
+            } else {
+                closedEmitted = true
+                closeListenersSnap
+            }
+        } ?: return
         for (i in snap.indices) snap[i]()
     }
 }

@@ -11,17 +11,26 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import dev.pi.ai.util.createDefaultHttpClient
 import dev.pi.ai.util.currentTimeMillis
 import io.ktor.client.HttpClient
-import io.ktor.client.request.get
+import io.ktor.client.plugins.HttpRedirect
+import io.ktor.client.plugins.pluginOrNull
 import io.ktor.client.request.headers
-import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.encodeURLParameter
 import io.ktor.http.isSuccess
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.cancel
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -164,7 +173,10 @@ public data class OAuthTokens(
     @SerialName("expires_in")
     val expiresIn: Long? = null,
     val scope: String? = null,
-)
+) {
+    override fun toString(): String =
+        "OAuthTokens(tokenType=$tokenType, accessToken=***, hasRefreshToken=${!refreshToken.isNullOrBlank()}, expiresIn=$expiresIn, scope=$scope)"
+}
 
 @Serializable
 public data class OAuthClientInfo(
@@ -172,7 +184,10 @@ public data class OAuthClientInfo(
     val clientId: String,
     @SerialName("client_secret")
     val clientSecret: String? = null,
-)
+) {
+    override fun toString(): String =
+        "OAuthClientInfo(clientId=$clientId, hasClientSecret=${!clientSecret.isNullOrBlank()})"
+}
 
 @Serializable
 public data class McpOAuthState(
@@ -182,9 +197,13 @@ public data class McpOAuthState(
     val tokensExpireAt: Long? = null,
     val codeVerifier: String? = null,
     val oauthState: String? = null,
+    val redirectUri: String? = null,
     val resource: String? = null,
     val authServerMetadata: AuthorizationServerMetadata? = null,
-)
+) {
+    override fun toString(): String =
+        "McpOAuthState(serverUrl=$serverUrl, clientId=${clientInfo?.clientId}, hasTokens=${tokens != null}, tokensExpireAt=$tokensExpireAt, hasPendingPkce=${codeVerifier != null}, resource=$resource)"
+}
 
 public interface McpOAuthStateStore {
     public suspend fun load(key: String): McpOAuthState?
@@ -213,22 +232,190 @@ public data class McpOAuthServerInfo(
     val authServer: AuthorizationServerMetadata,
 )
 
-public fun isHttpsOrLoopback(url: String): Boolean {
+public const val DEFAULT_OAUTH_HTTP_TIMEOUT_MS: Long = 15_000L
+public const val MAX_OAUTH_HTTP_TIMEOUT_MS: Long = 120_000L
+public const val DEFAULT_OAUTH_CALLBACK_TIMEOUT_MS: Long = 300_000L
+public const val MAX_OAUTH_RESPONSE_BYTES: Int = 256 * 1024
+private const val MAX_TOKEN_EXPIRES_IN_SECONDS: Long = 365L * 86_400L
+
+private fun normalizeOAuthTimeoutMs(timeoutMs: Long): Long {
+    require(timeoutMs > 0L) { "OAuth timeoutMs must be > 0 (got $timeoutMs)" }
+    return timeoutMs.coerceIn(1_000L, MAX_OAUTH_HTTP_TIMEOUT_MS)
+}
+
+private suspend fun <T> withRealTimeout(timeoutMs: Long, block: suspend () -> T): T =
+    withContext(Dispatchers.Default) { withTimeout(timeoutMs) { block() } }
+
+private data class ParsedUrlHost(
+    val scheme: String,
+    val host: String,
+    val port: Int?,
+)
+
+private fun parseAndValidateUrlHost(url: String): ParsedUrlHost? {
     val trimmed = url.trim()
-    val lower = trimmed.lowercase()
-    if (lower.startsWith("https://")) {
-        val authority = lower.removePrefix("https://").substringBefore('/').substringBefore('?').substringBefore('#')
-        return authority.isNotEmpty() && '@' !in authority
-    }
-    if (!lower.startsWith("http://")) return false
-    val authority = lower.removePrefix("http://").substringBefore('/').substringBefore('?').substringBefore('#')
-    if (authority.isEmpty() || '@' in authority) return false
-    val host = if (authority.startsWith("[")) {
-        authority.substringBefore(']') + "]"
+    if (trimmed.isEmpty() || trimmed.any { it.code <= 0x20 || it.code == 0x7F }) return null
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return null
+    val scheme = trimmed.substring(0, schemeEnd).lowercase()
+    if (scheme != "https" && scheme != "http") return null
+    val rest = trimmed.substring(schemeEnd + 3)
+    val authority = rest.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (authority.isEmpty() || '@' in authority || '\\' in authority) return null
+    val host: String
+    val portStr: String?
+    if (authority.startsWith("[")) {
+        val close = authority.indexOf(']')
+        if (close <= 1) return null
+        host = authority.substring(0, close + 1).lowercase()
+        val after = authority.substring(close + 1)
+        portStr = when {
+            after.isEmpty() -> null
+            after.startsWith(':') -> after.substring(1)
+            else -> return null
+        }
     } else {
-        authority.substringBefore(':')
+        val colon = authority.indexOf(':')
+        if (colon >= 0) {
+            if (authority.indexOf(':', colon + 1) >= 0) return null
+            host = authority.substring(0, colon).lowercase()
+            portStr = authority.substring(colon + 1)
+        } else {
+            host = authority.lowercase()
+            portStr = null
+        }
     }
-    return host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+    if (host.isEmpty() || host.all { it == '.' }) return null
+    val port = if (portStr != null) {
+        if (portStr.isEmpty() || !portStr.all { it in '0'..'9' }) return null
+        val p = portStr.toIntOrNull() ?: return null
+        if (p !in 1..65535) return null
+        p
+    } else {
+        null
+    }
+    return ParsedUrlHost(scheme = scheme, host = host, port = port)
+}
+
+private fun isLoopbackHost(host: String): Boolean {
+    val normalized = host.trimEnd('.')
+    if (normalized == "localhost" || normalized.endsWith(".localhost")) return true
+    if (normalized == "127.0.0.1" || normalized == "[::1]" || normalized == "[0:0:0:0:0:0:0:1]") return true
+    if (normalized.startsWith("127.") && normalized.count { it == '.' } == 3) return true
+    if (normalized.startsWith("[::ffff:127.") || normalized.startsWith("[::ffff:7f")) return true
+    return false
+}
+
+private fun isBlockedMetadataOrUnspecifiedHost(host: String): Boolean {
+    val normalized = host.trimEnd('.')
+    if (normalized == "0.0.0.0" || normalized == "[::]" || normalized == "[0:0:0:0:0:0:0:0]" ||
+        normalized == "[::ffff:0.0.0.0]" || normalized == "[::ffff:0:0]" || normalized == "[::ffff:0000:0000]"
+    ) return true
+    if (normalized == "metadata.google.internal" || normalized == "metadata.goog" ||
+        normalized == "100.100.100.200" || normalized == "[fd00:ec2::254]"
+    ) return true
+    if (normalized.startsWith("169.254.") || normalized.startsWith("[::ffff:169.254.") ||
+        normalized.startsWith("[::ffff:a9fe:")
+    ) return true
+    if (normalized.startsWith("[fe80:") || normalized.startsWith("[fe8") || normalized.startsWith("[fe9") ||
+        normalized.startsWith("[fea") || normalized.startsWith("[feb")
+    ) return true
+    return false
+}
+
+public fun isLoopbackUrl(url: String): Boolean {
+    val parsed = parseAndValidateUrlHost(url) ?: return false
+    return isLoopbackHost(parsed.host)
+}
+
+public fun isHttpsOrLoopback(url: String): Boolean {
+    val parsed = parseAndValidateUrlHost(url) ?: return false
+    if (isBlockedMetadataOrUnspecifiedHost(parsed.host)) return false
+    return when (parsed.scheme) {
+        "https" -> true
+        "http" -> parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "[::1]"
+        else -> false
+    }
+}
+
+/**
+ * Validates that an OAuth discovery/authorization/token/registration endpoint is safe against SSRF:
+ * rejects non-HTTPS remote URLs, cloud metadata/link-local hosts, userinfo spoofing, and blocks
+ * remote HTTPS servers from pivoting OAuth requests onto localhost/loopback services.
+ */
+public fun isAllowedOAuthEndpoint(url: String, allowLoopback: Boolean): Boolean {
+    val parsed = parseAndValidateUrlHost(url) ?: return false
+    if (isBlockedMetadataOrUnspecifiedHost(parsed.host)) return false
+    val loopback = isLoopbackHost(parsed.host)
+    if (loopback && !allowLoopback) return false
+    return when (parsed.scheme) {
+        "https" -> true
+        "http" -> allowLoopback && (parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "[::1]")
+        else -> false
+    }
+}
+
+public fun isValidOAuthRedirectUri(url: String): Boolean {
+    val trimmed = url.trim()
+    if ('?' in trimmed || '#' in trimmed) return false
+    return isHttpsOrLoopback(trimmed)
+}
+
+private suspend fun readBoundedOAuthBody(
+    channel: ByteReadChannel,
+    maxBytes: Int = MAX_OAUTH_RESPONSE_BYTES,
+): String {
+    val buf = ByteArray(minOf(8192, maxBytes.coerceAtLeast(1)))
+    val chunks = ArrayList<ByteArray>()
+    var total = 0
+    while (!channel.isClosedForRead) {
+        val n = channel.readAvailable(buf, 0, buf.size)
+        if (n < 0) break
+        if (n == 0) continue
+        if (total + n > maxBytes) {
+            runCatching { channel.cancel() }
+            throw IllegalStateException("OAuth response exceeds maximum allowed size ($maxBytes bytes)")
+        }
+        chunks.add(buf.copyOf(n))
+        total += n
+    }
+    if (total == 0) return ""
+    if (chunks.size == 1) return chunks[0].decodeToString()
+    val combined = ByteArray(total)
+    var pos = 0
+    for (c in chunks) {
+        c.copyInto(combined, pos)
+        pos += c.size
+    }
+    return combined.decodeToString()
+}
+
+private suspend fun <T> withNoRedirectClient(
+    client: HttpClient,
+    block: suspend (HttpClient) -> T,
+): T {
+    if (client.pluginOrNull(HttpRedirect) == null) return block(client)
+    val noRedirect = HttpClient(client.engine) { followRedirects = false }
+    return try {
+        block(noRedirect)
+    } finally {
+        runCatching { noRedirect.close() }
+    }
+}
+
+private suspend fun <T> withOAuthHttpClient(
+    provided: HttpClient?,
+    block: suspend (HttpClient) -> T,
+): T {
+    if (provided != null) return withNoRedirectClient(provided, block)
+    val base = createDefaultHttpClient()
+    val noRedirect = HttpClient(base.engine) { followRedirects = false }
+    return try {
+        block(noRedirect)
+    } finally {
+        runCatching { noRedirect.close() }
+        runCatching { base.close() }
+    }
 }
 
 public fun extractOrigin(url: String): String {
@@ -247,18 +434,23 @@ public fun extractPath(url: String): String {
 }
 
 /**
- * RFC 9728 Protected Resource Metadata discovery with root fallback.
+ * RFC 9728 Protected Resource Metadata discovery with root fallback and SSRF/redirect guards.
  */
 public suspend fun discoverProtectedResourceMetadata(
     serverUrl: String,
     resourceMetadataUrl: String? = null,
     httpClient: HttpClient,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): ProtectedResourceMetadata? {
+    val effectiveTimeout = normalizeOAuthTimeoutMs(timeoutMs)
+    val allowLoopback = isLoopbackUrl(serverUrl)
     val origin = extractOrigin(serverUrl)
     val path = extractPath(serverUrl).trimEnd('/')
     val candidates = buildList {
-        if (!resourceMetadataUrl.isNullOrBlank()) {
-            add(resourceMetadataUrl)
+        val trimmedMeta = resourceMetadataUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val metaOrigin = trimmedMeta?.let { runCatching { extractOrigin(it).lowercase() }.getOrNull() }
+        if (trimmedMeta != null && isAllowedOAuthEndpoint(trimmedMeta, allowLoopback) && metaOrigin == origin.lowercase()) {
+            add(trimmedMeta)
         } else {
             if (path.isNotEmpty() && path != "/") {
                 add("$origin/.well-known/oauth-protected-resource$path")
@@ -266,32 +458,51 @@ public suspend fun discoverProtectedResourceMetadata(
             add("$origin/.well-known/oauth-protected-resource")
         }
     }
-    for (url in candidates) {
-        if (!isHttpsOrLoopback(url)) continue
-        val resp = runCatching {
-            httpClient.get(url) { headers { append("Accept", "application/json") } }
-        }.getOrNull() ?: continue
-        if (resp.status.isSuccess()) {
-            val parsed = runCatching {
-                PiAiJson.decodeFromString(ProtectedResourceMetadata.serializer(), resp.bodyAsText())
-            }.getOrNull()
-            if (parsed != null) return parsed
+    return withNoRedirectClient(httpClient) { safeClient ->
+        for (url in candidates) {
+            if (!isAllowedOAuthEndpoint(url, allowLoopback)) continue
+            val parsed = try {
+                withRealTimeout(effectiveTimeout) {
+                    safeClient.prepareGet(url) {
+                        headers { append("Accept", "application/json") }
+                    }.execute { resp ->
+                        val status = resp.status.value
+                        if (status in 300..399 || !resp.status.isSuccess()) {
+                            null
+                        } else {
+                            val body = readBoundedOAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
+                            runCatching {
+                                PiAiJson.decodeFromString(ProtectedResourceMetadata.serializer(), body)
+                            }.getOrNull()
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (parsed != null) return@withNoRedirectClient parsed
         }
+        null
     }
-    return null
 }
 
 /**
- * RFC 8414 & OpenID Connect Authorization Server Metadata discovery with issuer validation.
+ * RFC 8414 & OpenID Connect Authorization Server Metadata discovery with issuer, endpoint, PKCE S256,
+ * and redirect validation.
  */
 public suspend fun discoverAuthorizationServerMetadata(
     authServerUrl: String,
     explicitMetadataUrl: String? = null,
     httpClient: HttpClient,
+    allowLoopback: Boolean = isLoopbackUrl(authServerUrl),
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): AuthorizationServerMetadata {
+    val effectiveTimeout = normalizeOAuthTimeoutMs(timeoutMs)
     val candidates = buildList {
         if (!explicitMetadataUrl.isNullOrBlank()) {
-            add(explicitMetadataUrl to false)
+            add(explicitMetadataUrl.trim() to false)
         } else {
             val origin = extractOrigin(authServerUrl)
             val path = extractPath(authServerUrl).trimEnd('/')
@@ -306,26 +517,62 @@ public suspend fun discoverAuthorizationServerMetadata(
         }
     }
 
-    var lastError: String? = null
-    for ((url, checkIssuer) in candidates) {
-        if (!isHttpsOrLoopback(url)) {
-            lastError = "Refusing insecure OAuth metadata endpoint: $url"
-            continue
+    return withNoRedirectClient(httpClient) { safeClient ->
+        var lastError: String? = null
+        for ((url, checkIssuer) in candidates) {
+            if (!isAllowedOAuthEndpoint(url, allowLoopback)) {
+                lastError = "Refusing insecure or disallowed OAuth metadata endpoint: $url"
+                continue
+            }
+            val outcome = try {
+                withRealTimeout(effectiveTimeout) {
+                    safeClient.prepareGet(url) {
+                        headers { append("Accept", "application/json") }
+                    }.execute { resp ->
+                        val status = resp.status.value
+                        if (status in 300..399) {
+                            lastError = "Refusing HTTP redirect ($status) on OAuth metadata endpoint: $url"
+                            return@execute null
+                        }
+                        if (!resp.status.isSuccess()) return@execute null
+                        val body = readBoundedOAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
+                        runCatching {
+                            PiAiJson.decodeFromString(AuthorizationServerMetadata.serializer(), body)
+                        }.getOrNull()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                lastError = e.message
+                null
+            }
+            val meta = outcome ?: continue
+            if (checkIssuer && meta.issuer.trimEnd('/') != authServerUrl.trimEnd('/')) {
+                lastError = "OAuth issuer mismatch: expected $authServerUrl, got ${meta.issuer}"
+                continue
+            }
+            if (!isAllowedOAuthEndpoint(meta.authorizationEndpoint, allowLoopback)) {
+                lastError = "Refusing insecure or disallowed authorization_endpoint: ${meta.authorizationEndpoint}"
+                continue
+            }
+            if (!isAllowedOAuthEndpoint(meta.tokenEndpoint, allowLoopback)) {
+                lastError = "Refusing insecure or disallowed token_endpoint: ${meta.tokenEndpoint}"
+                continue
+            }
+            if (meta.registrationEndpoint != null && !isAllowedOAuthEndpoint(meta.registrationEndpoint, allowLoopback)) {
+                lastError = "Refusing insecure or disallowed registration_endpoint: ${meta.registrationEndpoint}"
+                continue
+            }
+            val challengeMethods = meta.codeChallengeMethodsSupported
+            if (challengeMethods != null && "S256" !in challengeMethods) {
+                lastError = "Authorization server does not support required PKCE S256 (advertised: $challengeMethods)"
+                continue
+            }
+            return@withNoRedirectClient meta
         }
-        val resp = runCatching {
-            httpClient.get(url) { headers { append("Accept", "application/json") } }
-        }.getOrNull() ?: continue
-        if (!resp.status.isSuccess()) continue
-        val meta = runCatching {
-            PiAiJson.decodeFromString(AuthorizationServerMetadata.serializer(), resp.bodyAsText())
-        }.getOrNull() ?: continue
-        if (checkIssuer && meta.issuer.trimEnd('/') != authServerUrl.trimEnd('/')) {
-            lastError = "OAuth issuer mismatch: expected $authServerUrl, got ${meta.issuer}"
-            continue
-        }
-        return meta
+        throw IllegalStateException(lastError ?: "Failed to discover OAuth authorization server metadata for $authServerUrl")
     }
-    throw IllegalStateException(lastError ?: "Failed to discover OAuth authorization server metadata for $authServerUrl")
 }
 
 /**
@@ -359,10 +606,26 @@ public suspend fun discoverMcpOAuthServerInfo(
     resourceMetadataUrl: String? = null,
     authServerMetadataUrl: String? = null,
     httpClient: HttpClient,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): McpOAuthServerInfo {
-    val prm = discoverProtectedResourceMetadata(serverUrl, resourceMetadataUrl, httpClient)
-    val authServerUrl = prm?.authorizationServers?.firstOrNull() ?: extractOrigin(serverUrl)
-    val asMeta = discoverAuthorizationServerMetadata(authServerUrl, authServerMetadataUrl, httpClient)
+    require(isHttpsOrLoopback(serverUrl)) { "Refusing insecure MCP server URL for OAuth: $serverUrl" }
+    val allowLoopback = isLoopbackUrl(serverUrl)
+    val prm = discoverProtectedResourceMetadata(serverUrl, resourceMetadataUrl, httpClient, timeoutMs = timeoutMs)
+    val authServerUrl = if (prm != null && prm.authorizationServers.isNotEmpty()) {
+        prm.authorizationServers.firstOrNull { isAllowedOAuthEndpoint(it, allowLoopback) }
+            ?: throw IllegalArgumentException(
+                "Protected resource advertised only disallowed authorization server(s): ${prm.authorizationServers}",
+            )
+    } else {
+        extractOrigin(serverUrl)
+    }
+    val asMeta = discoverAuthorizationServerMetadata(
+        authServerUrl = authServerUrl,
+        explicitMetadataUrl = authServerMetadataUrl,
+        httpClient = httpClient,
+        allowLoopback = allowLoopback,
+        timeoutMs = timeoutMs,
+    )
     val resource = selectResource(serverUrl, prm)
     return McpOAuthServerInfo(resource = resource, protectedResource = prm, authServer = asMeta)
 }
@@ -375,10 +638,13 @@ public suspend fun registerOAuthClient(
     redirectUri: String,
     clientName: String = "Pi KMP",
     httpClient: HttpClient,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): OAuthClientInfo {
+    val effectiveTimeout = normalizeOAuthTimeoutMs(timeoutMs)
     val regUrl = metadata.registrationEndpoint
         ?: throw IllegalStateException("Authorization server does not support dynamic client registration")
     require(isHttpsOrLoopback(regUrl)) { "Refusing insecure registration endpoint: $regUrl" }
+    require(isValidOAuthRedirectUri(redirectUri)) { "Invalid OAuth redirect_uri: $redirectUri" }
 
     val payload = buildJsonObject {
         put("client_name", clientName)
@@ -391,15 +657,24 @@ public suspend fun registerOAuthClient(
         put("token_endpoint_auth_method", "none")
         put("application_type", "native")
     }
-    val resp = httpClient.post(regUrl) {
-        contentType(ContentType.Application.Json)
-        setBody(PiAiJson.encodeToString(JsonObject.serializer(), payload))
+    return withNoRedirectClient(httpClient) { safeClient ->
+        withRealTimeout(effectiveTimeout) {
+            safeClient.preparePost(regUrl) {
+                contentType(ContentType.Application.Json)
+                setBody(PiAiJson.encodeToString(JsonObject.serializer(), payload))
+            }.execute { resp ->
+                val status = resp.status.value
+                if (status in 300..399) {
+                    throw IllegalStateException("Refusing HTTP redirect ($status) on OAuth dynamic client registration endpoint")
+                }
+                val text = readBoundedOAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
+                if (!resp.status.isSuccess()) {
+                    throw IllegalStateException("OAuth dynamic client registration failed ($status): $text")
+                }
+                PiAiJson.decodeFromString(OAuthClientInfo.serializer(), text)
+            }
+        }
     }
-    val text = resp.bodyAsText()
-    if (!resp.status.isSuccess()) {
-        throw IllegalStateException("OAuth dynamic client registration failed (${resp.status.value}): $text")
-    }
-    return PiAiJson.decodeFromString(OAuthClientInfo.serializer(), text)
 }
 
 public fun buildAuthorizationUrl(
@@ -413,6 +688,12 @@ public fun buildAuthorizationUrl(
 ): String {
     require(isHttpsOrLoopback(metadata.authorizationEndpoint)) {
         "Refusing insecure authorization endpoint: ${metadata.authorizationEndpoint}"
+    }
+    require(isValidOAuthRedirectUri(redirectUri)) {
+        "Invalid OAuth redirect_uri: $redirectUri"
+    }
+    require(metadata.codeChallengeMethodsSupported == null || "S256" in metadata.codeChallengeMethodsSupported) {
+        "Authorization server does not support required PKCE S256"
     }
     val params = linkedMapOf(
         "response_type" to "code",
@@ -462,9 +743,13 @@ public suspend fun exchangeOAuthCode(
     redirectUri: String,
     resource: String,
     httpClient: HttpClient,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): OAuthTokens {
     require(isHttpsOrLoopback(metadata.tokenEndpoint)) {
         "Refusing insecure token endpoint: ${metadata.tokenEndpoint}"
+    }
+    require(isValidOAuthRedirectUri(redirectUri)) {
+        "Invalid OAuth redirect_uri: $redirectUri"
     }
     val useBasic = shouldUseClientSecretBasic(metadata, clientInfo)
     val fields = linkedMapOf(
@@ -481,7 +766,7 @@ public suspend fun exchangeOAuthCode(
         clientInfo.clientSecret?.takeIf { it.isNotBlank() }?.let { fields["client_secret"] = it }
         null
     }
-    return postTokenForm(metadata.tokenEndpoint, fields, httpClient, authorizationHeader = authHeader)
+    return postTokenForm(metadata.tokenEndpoint, fields, httpClient, authorizationHeader = authHeader, timeoutMs = timeoutMs)
 }
 
 public suspend fun refreshOAuthTokens(
@@ -490,6 +775,7 @@ public suspend fun refreshOAuthTokens(
     refreshToken: String,
     resource: String,
     httpClient: HttpClient,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): OAuthTokens {
     require(isHttpsOrLoopback(metadata.tokenEndpoint)) {
         "Refusing insecure token endpoint: ${metadata.tokenEndpoint}"
@@ -507,7 +793,7 @@ public suspend fun refreshOAuthTokens(
         clientInfo.clientSecret?.takeIf { it.isNotBlank() }?.let { fields["client_secret"] = it }
         null
     }
-    return postTokenForm(metadata.tokenEndpoint, fields, httpClient, authorizationHeader = authHeader)
+    return postTokenForm(metadata.tokenEndpoint, fields, httpClient, authorizationHeader = authHeader, timeoutMs = timeoutMs)
 }
 
 private suspend fun postTokenForm(
@@ -515,28 +801,45 @@ private suspend fun postTokenForm(
     fields: Map<String, String>,
     httpClient: HttpClient,
     authorizationHeader: String? = null,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): OAuthTokens {
+    val effectiveTimeout = normalizeOAuthTimeoutMs(timeoutMs)
     val body = fields.entries.joinToString("&") { (k, v) ->
         "${k.encodeURLParameter()}=${v.encodeURLParameter()}"
     }
-    val resp = httpClient.post(tokenUrl) {
-        headers {
-            append("Accept", "application/json")
-            if (authorizationHeader != null) {
-                append("Authorization", authorizationHeader)
+    val text = withNoRedirectClient(httpClient) { safeClient ->
+        withRealTimeout(effectiveTimeout) {
+            safeClient.preparePost(tokenUrl) {
+                headers {
+                    append("Accept", "application/json")
+                    if (authorizationHeader != null) {
+                        append("Authorization", authorizationHeader)
+                    }
+                }
+                contentType(ContentType.Application.FormUrlEncoded)
+                setBody(body)
+            }.execute { resp ->
+                val status = resp.status.value
+                if (status in 300..399) {
+                    throw IllegalStateException("Refusing HTTP redirect ($status) on MCP OAuth token endpoint")
+                }
+                val respBody = readBoundedOAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
+                if (!resp.status.isSuccess()) {
+                    throw IllegalStateException("MCP OAuth token request failed ($status): $respBody")
+                }
+                respBody
             }
         }
-        contentType(ContentType.Application.FormUrlEncoded)
-        setBody(body)
-    }
-    val text = resp.bodyAsText()
-    if (!resp.status.isSuccess()) {
-        throw IllegalStateException("MCP OAuth token request failed (${resp.status.value}): $text")
     }
     val obj = PiAiJson.parseToJsonElement(text).jsonObject
     val access = obj["access_token"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         ?: throw IllegalStateException("OAuth token response missing access_token")
-    val expiresIn = obj["expires_in"]?.jsonPrimitive?.doubleOrNull?.toLong()
+    val rawExpires = obj["expires_in"]?.jsonPrimitive?.doubleOrNull
+    val expiresIn = if (rawExpires != null && rawExpires.isFinite() && rawExpires > 0.0) {
+        rawExpires.toLong().coerceIn(1L, MAX_TOKEN_EXPIRES_IN_SECONDS)
+    } else {
+        null
+    }
     return OAuthTokens(
         accessToken = access,
         tokenType = obj["token_type"]?.jsonPrimitive?.contentOrNull ?: "Bearer",
@@ -558,8 +861,10 @@ public class StoredMcpOAuthProvider(
     private val httpClientFactory: () -> HttpClient = ::createDefaultHttpClient,
     private val ownsHttpClient: Boolean = true,
     private val sharedHttpClient: HttpClient? = null,
+    private val timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ) : McpAuthProvider {
     private val refreshMutex = Mutex()
+    private var lazyOwnedBaseClient: HttpClient? = null
     private var lazyOwnedClient: HttpClient? = null
 
     override suspend fun token(): String? {
@@ -594,8 +899,11 @@ public class StoredMcpOAuthProvider(
     override suspend fun settled() {
         refreshMutex.withLock {
             val owned = lazyOwnedClient
+            val ownedBase = lazyOwnedBaseClient
             lazyOwnedClient = null
+            lazyOwnedBaseClient = null
             if (owned != null) runCatching { owned.close() }
+            if (ownedBase != null && ownedBase !== owned) runCatching { ownedBase.close() }
         }
     }
 
@@ -614,19 +922,28 @@ public class StoredMcpOAuthProvider(
         val refreshTok = currentTokens?.refreshToken?.takeIf { it.isNotBlank() } ?: return@withLock null
         val clientInfo = current.clientInfo ?: return@withLock null
         val meta = current.authServerMetadata ?: return@withLock null
+        if (!isAllowedOAuthEndpoint(meta.tokenEndpoint, allowLoopback = isLoopbackUrl(serverUrl))) {
+            return@withLock null
+        }
         val resource = current.resource ?: serverUrl
         val client = sharedHttpClient ?: if (ownsHttpClient) {
-            lazyOwnedClient ?: httpClientFactory().also { lazyOwnedClient = it }
+            lazyOwnedClient ?: run {
+                val base = httpClientFactory()
+                val noRedirect = HttpClient(base.engine) { followRedirects = false }
+                lazyOwnedBaseClient = base
+                lazyOwnedClient = noRedirect
+                noRedirect
+            }
         } else {
             httpClientFactory()
         }
         try {
-            val next = refreshOAuthTokens(meta, clientInfo, refreshTok, resource, client)
+            val next = refreshOAuthTokens(meta, clientInfo, refreshTok, resource, client, timeoutMs = timeoutMs)
             val merged = next.copy(refreshToken = next.refreshToken ?: refreshTok)
             val expiresAt = merged.expiresIn?.let { currentTimeMillis() + it * 1000L }
             store.save(stateKey, current.copy(tokens = merged, tokensExpireAt = expiresAt))
             merged
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
             null
@@ -658,21 +975,22 @@ public suspend fun beginMcpOAuthSignIn(
     scope: String? = null,
     authServerMetadataUrl: String? = null,
     httpClient: HttpClient? = null,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): McpOAuthPendingSignIn {
-    val ownsClient = httpClient == null
-    val client = httpClient ?: createDefaultHttpClient()
-    return try {
+    require(isValidOAuthRedirectUri(redirectUri)) { "Invalid OAuth redirect_uri: $redirectUri" }
+    return withOAuthHttpClient(httpClient) { client ->
         val info = discoverMcpOAuthServerInfo(
             serverUrl = serverUrl,
             authServerMetadataUrl = authServerMetadataUrl,
             httpClient = client,
+            timeoutMs = timeoutMs,
         )
         val pkce = generatePkce()
         val state = generateOAuthState(24)
         val resolvedClient = if (!clientId.isNullOrBlank()) {
             OAuthClientInfo(clientId = clientId, clientSecret = clientSecret)
         } else {
-            registerOAuthClient(info.authServer, redirectUri, httpClient = client)
+            registerOAuthClient(info.authServer, redirectUri, httpClient = client, timeoutMs = timeoutMs)
         }
         val effectiveScope = scope ?: info.protectedResource?.scopesSupported?.joinToString(" ")
         val authUrl = buildAuthorizationUrl(
@@ -691,6 +1009,7 @@ public suspend fun beginMcpOAuthSignIn(
                 clientInfo = resolvedClient,
                 codeVerifier = pkce.verifier,
                 oauthState = state,
+                redirectUri = redirectUri,
                 resource = info.resource,
                 authServerMetadata = info.authServer,
             ),
@@ -701,8 +1020,6 @@ public suspend fun beginMcpOAuthSignIn(
             state = state,
             resource = info.resource,
         )
-    } finally {
-        if (ownsClient) client.close()
     }
 }
 
@@ -715,7 +1032,9 @@ public suspend fun completeMcpOAuthSignIn(
     callbackInput: String,
     store: McpOAuthStateStore,
     httpClient: HttpClient? = null,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): OAuthTokens {
+    require(isValidOAuthRedirectUri(redirectUri)) { "Invalid OAuth redirect_uri: $redirectUri" }
     val pending = store.load(stateKey)
         ?: throw IllegalStateException("No pending MCP OAuth sign-in found for key '$stateKey'")
     val expectedState = pending.oauthState?.takeIf { it.isNotBlank() }
@@ -726,20 +1045,27 @@ public suspend fun completeMcpOAuthSignIn(
         ?: throw IllegalStateException("Pending MCP OAuth state is missing clientInfo")
     val authServer = pending.authServerMetadata
         ?: throw IllegalStateException("Pending MCP OAuth state is missing authServerMetadata")
+    if (pending.redirectUri != null) {
+        require(pending.redirectUri == redirectUri) {
+            "OAuth redirect_uri mismatch: expected '${pending.redirectUri}', got '$redirectUri'"
+        }
+    }
     val resource = pending.resource ?: pending.serverUrl.substringBefore('?').substringBefore('#')
 
     val params = parseManualOAuthCallback(callbackInput)
+    val callbackState = params["state"]
+    if (callbackState != null) {
+        require(constantTimeEquals(expectedState, callbackState)) { "OAuth state mismatch" }
+    }
     params["error"]?.takeIf { it.isNotBlank() }?.let { err ->
         val desc = params["error_description"]?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
         throw IllegalStateException("OAuth authorization failed ($err$desc)")
     }
-    require(constantTimeEquals(expectedState, params["state"])) { "OAuth state mismatch" }
+    require(constantTimeEquals(expectedState, callbackState)) { "OAuth state mismatch" }
     val code = params["code"]?.takeIf { it.isNotBlank() }
         ?: throw IllegalStateException("Missing OAuth authorization code in callback input")
 
-    val ownsClient = httpClient == null
-    val client = httpClient ?: createDefaultHttpClient()
-    return try {
+    return withOAuthHttpClient(httpClient) { client ->
         val tokens = exchangeOAuthCode(
             metadata = authServer,
             clientInfo = clientInfo,
@@ -748,6 +1074,7 @@ public suspend fun completeMcpOAuthSignIn(
             redirectUri = redirectUri,
             resource = resource,
             httpClient = client,
+            timeoutMs = timeoutMs,
         )
         val expiresAt = tokens.expiresIn?.let { currentTimeMillis() + it * 1000L }
         store.save(
@@ -762,8 +1089,6 @@ public suspend fun completeMcpOAuthSignIn(
             ),
         )
         tokens
-    } finally {
-        if (ownsClient) client.close()
     }
 }
 
@@ -796,14 +1121,21 @@ public suspend fun signInMcpOAuth(
     httpClient: HttpClient? = null,
     onAuthorizationUrl: suspend (String) -> Unit,
     onManualCallbackPrompt: (suspend (redirectUri: String) -> String?)? = null,
+    timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
+    callbackTimeoutMs: Long = DEFAULT_OAUTH_CALLBACK_TIMEOUT_MS,
 ): OAuthTokens {
-    val ownsClient = httpClient == null
-    val client = httpClient ?: createDefaultHttpClient()
-    return try {
+    require(callbackPort in 0..65535) { "Invalid OAuth callbackPort: $callbackPort" }
+    require(callbackTimeoutMs > 0L) { "OAuth callbackTimeoutMs must be > 0 (got $callbackTimeoutMs)" }
+    if (callbackUrl != null) {
+        require(isValidOAuthRedirectUri(callbackUrl)) { "Invalid OAuth callbackUrl: $callbackUrl" }
+    }
+    val effectiveCallbackTimeout = callbackTimeoutMs.coerceIn(1_000L, 600_000L)
+    return withOAuthHttpClient(httpClient) { client ->
         val info = discoverMcpOAuthServerInfo(
             serverUrl = serverUrl,
             authServerMetadataUrl = authServerMetadataUrl,
             httpClient = client,
+            timeoutMs = timeoutMs,
         )
         val pkce = generatePkce()
         val state = generateOAuthState(24)
@@ -837,7 +1169,7 @@ public suspend fun signInMcpOAuth(
             val resolvedClient = if (!clientId.isNullOrBlank()) {
                 OAuthClientInfo(clientId = clientId, clientSecret = clientSecret)
             } else {
-                registerOAuthClient(info.authServer, effectiveRedirectUri, httpClient = client)
+                registerOAuthClient(info.authServer, effectiveRedirectUri, httpClient = client, timeoutMs = timeoutMs)
             }
             val effectiveScope = scope ?: info.protectedResource?.scopesSupported?.joinToString(" ")
             val authUrl = buildAuthorizationUrl(
@@ -856,13 +1188,14 @@ public suspend fun signInMcpOAuth(
                     clientInfo = resolvedClient,
                     codeVerifier = pkce.verifier,
                     oauthState = state,
+                    redirectUri = effectiveRedirectUri,
                     resource = info.resource,
                     authServerMetadata = info.authServer,
                 ),
             )
             onAuthorizationUrl(authUrl)
             val params = if (callback != null) {
-                callback.awaitCallback()
+                withRealTimeout(effectiveCallbackTimeout) { callback.awaitCallback() }
             } else {
                 val prompt = onManualCallbackPrompt
                     ?: throw IllegalStateException("Manual OAuth callback prompt is required when loopback server is unavailable")
@@ -870,11 +1203,15 @@ public suspend fun signInMcpOAuth(
                     ?: throw IllegalStateException("OAuth sign-in cancelled by user")
                 parseManualOAuthCallback(pasted)
             }
+            val callbackState = params["state"]
+            if (callbackState != null) {
+                require(constantTimeEquals(state, callbackState)) { "OAuth state mismatch" }
+            }
             params["error"]?.takeIf { it.isNotBlank() }?.let { err ->
                 val desc = params["error_description"]?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
                 throw IllegalStateException("OAuth authorization failed ($err$desc)")
             }
-            require(constantTimeEquals(state, params["state"])) { "OAuth state mismatch" }
+            require(constantTimeEquals(state, callbackState)) { "OAuth state mismatch" }
             val code = params["code"]?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Missing OAuth authorization code")
             val tokens = exchangeOAuthCode(
@@ -885,6 +1222,7 @@ public suspend fun signInMcpOAuth(
                 redirectUri = effectiveRedirectUri,
                 resource = info.resource,
                 httpClient = client,
+                timeoutMs = timeoutMs,
             )
             val expiresAt = tokens.expiresIn?.let { currentTimeMillis() + it * 1000L }
             store.save(
@@ -902,8 +1240,6 @@ public suspend fun signInMcpOAuth(
         } finally {
             callback?.close()
         }
-    } finally {
-        if (ownsClient) client.close()
     }
 }
 
@@ -912,32 +1248,18 @@ private suspend fun tryStartLoopbackForCallbackUrl(
     callbackUrl: String,
     expectedState: String,
 ): dev.pi.ai.auth.OAuthCallbackHandle? {
-    val lower = callbackUrl.lowercase()
-    if (!lower.startsWith("http://")) return null
-    val rest = callbackUrl.substring("http://".length)
-    val slashIdx = rest.indexOf('/')
-    val authority = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
-    val path = if (slashIdx >= 0) rest.substring(slashIdx).substringBefore('?').substringBefore('#') else "/"
-    val (host, port) = if (authority.startsWith("[")) {
-        val close = authority.indexOf(']')
-        if (close < 0) return null
-        val h = authority.substring(1, close)
-        val p = authority.substring(close + 1).removePrefix(":").toIntOrNull() ?: 80
-        h to p
-    } else {
-        val colon = authority.lastIndexOf(':')
-        if (colon >= 0) {
-            authority.substring(0, colon) to (authority.substring(colon + 1).toIntOrNull() ?: return null)
-        } else {
-            authority to 80
-        }
-    }
+    val parsed = parseAndValidateUrlHost(callbackUrl) ?: return null
+    if (parsed.scheme != "http" || !isLoopbackHost(parsed.host)) return null
+    if ('?' in callbackUrl || '#' in callbackUrl) return null
+    val host = parsed.host.removePrefix("[").removeSuffix("]")
+    val port = parsed.port ?: 80
+    val path = extractPath(callbackUrl).ifEmpty { "/" }
     return runCatching {
         startOAuthCallbackServer(
             providerName = "MCP ($serverName)",
             host = host,
             port = port,
-            path = path.ifEmpty { "/" },
+            path = path,
             expectedState = expectedState,
         )
     }.getOrNull()

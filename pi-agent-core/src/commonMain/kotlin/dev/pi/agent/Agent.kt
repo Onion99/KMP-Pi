@@ -312,7 +312,8 @@ public class Agent(options: AgentOptions) {
     public fun reset() {
         stateLock.withLock {
             check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before resetting." }
-            val baseline = getCurrentSystemMessage(history.snapshot.mapNotNull { it.asLlmOrNull() })
+            val sysOnly = collectSystemMessages(history.snapshot)
+            val baseline = if (sysOnly.isEmpty()) null else getCurrentSystemMessage(sysOnly)
             history = MessageHistory(listOfNotNull(baseline?.toAgentMessage()))
             cachedSystemPrompt = computeSystemPrompt(history.snapshot)
             _isStreaming = false
@@ -554,8 +555,20 @@ public class Agent(options: AgentOptions) {
     }
 
     private companion object {
-        fun computeSystemPrompt(messages: List<AgentMessage>): String =
-            getCurrentSystemPrompt(messages.mapNotNull { it.asLlmOrNull() })
+        fun collectSystemMessages(messages: List<AgentMessage>): List<Message> {
+            var out: ArrayList<Message>? = null
+            for (msg in messages) {
+                val sys = msg.asSystemOrNull() ?: continue
+                if (out == null) out = ArrayList(2)
+                out.add(sys)
+            }
+            return out ?: emptyList()
+        }
+
+        fun computeSystemPrompt(messages: List<AgentMessage>): String {
+            val sysOnly = collectSystemMessages(messages)
+            return if (sysOnly.isEmpty()) "" else getCurrentSystemPrompt(sysOnly)
+        }
 
         fun buildInitialMessages(init: AgentInitialState): MutableList<AgentMessage> {
             val msgs = init.messages.toMutableList()

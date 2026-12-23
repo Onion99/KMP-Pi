@@ -195,7 +195,7 @@ private suspend fun runLoop(
             if (!currentCoroutineContext().isActive) {
                 withContext(NonCancellable) {
                     if (lastCompletedTurn == null) {
-                        val aborted = AssistantMessage(
+                        val abortedMsg = AssistantMessage(
                             content = emptyList(),
                             api = config.model.api,
                             provider = config.model.provider,
@@ -203,8 +203,21 @@ private suspend fun runLoop(
                             usage = Usage.empty(),
                             stopReason = StopReason.ABORTED,
                             errorMessage = "Operation aborted",
+                            thinkingLevel = config.reasoning ?: ThinkingLevel.OFF,
                             timestamp = currentTimeMillis(),
-                        ).toAgentMessage()
+                        )
+                        val aborted = abortedMsg.toAgentMessage()
+                        currentContext.messages.add(aborted)
+                        newMessages.add(aborted)
+                        emit(AgentEvent.MessageStart(aborted))
+                        emit(AgentEvent.MessageEnd(aborted))
+                        val turnCtx = AgentTurnContext(
+                            message = abortedMsg,
+                            toolResults = emptyList(),
+                            context = currentContext,
+                            newMessages = newMessages.snapshot,
+                        )
+                        config.finishTurn?.invoke(turnCtx)
                         emit(AgentEvent.TurnEnd(aborted, emptyList()))
                     }
                     emit(AgentEvent.AgentEnd(newMessages.snapshot))
@@ -212,67 +225,102 @@ private suspend fun runLoop(
                 return
             }
 
-            var preparedMessages: List<AgentMessage> = emptyList()
-            if (lastCompletedTurn != null) {
-                val nextUpdate = config.prepareNextTurn?.invoke(lastCompletedTurn)
-                if (nextUpdate != null) {
-                    if (nextUpdate.context != null) {
-                        currentContext = nextUpdate.context
+            var turnStarted = lastCompletedTurn == null
+            try {
+                var preparedMessages: List<AgentMessage> = emptyList()
+                if (lastCompletedTurn != null) {
+                    val nextUpdate = config.prepareNextTurn?.invoke(lastCompletedTurn)
+                    if (nextUpdate != null) {
+                        if (nextUpdate.context != null) {
+                            currentContext = nextUpdate.context
+                            lastDeclaredTools = null
+                        }
+                        preparedMessages = nextUpdate.messages.orEmpty()
+                        config = config.copy(
+                            model = nextUpdate.model ?: config.model,
+                            reasoning = when (nextUpdate.thinkingLevel) {
+                                null -> config.reasoning
+                                ThinkingLevel.OFF -> null
+                                else -> nextUpdate.thinkingLevel
+                            },
+                        )
+                    }
+                    if (pendingMessages.isEmpty()) {
+                        pendingMessages = config.getSteeringMessages?.invoke().orEmpty()
+                    }
+                    emit(AgentEvent.TurnStart)
+                    turnStarted = true
+                }
+
+                val incomingMessages = if (preparedMessages.isEmpty()) pendingMessages else preparedMessages + pendingMessages
+                val needsToolDiff = lastDeclaredTools !== currentContext.tools ||
+                    incomingMessages.any { it.role == "system" }
+                val toInject = if (needsToolDiff) {
+                    lastDeclaredTools = currentContext.tools
+                    declareToolChanges(currentContext, incomingMessages)
+                } else {
+                    incomingMessages
+                }
+                for (msg in toInject) {
+                    emit(AgentEvent.MessageStart(msg))
+                    emit(AgentEvent.MessageEnd(msg))
+                    currentContext.messages.add(msg)
+                    newMessages.add(msg)
+                }
+                pendingMessages = emptyList()
+
+                val requestUpdate = config.prepareRequest?.invoke(
+                    PrepareRequestContext(
+                        context = currentContext,
+                        model = config.model,
+                        thinkingLevel = config.reasoning ?: ThinkingLevel.OFF,
+                    ),
+                )
+                if (requestUpdate != null) {
+                    if (requestUpdate.context != null) {
+                        currentContext = requestUpdate.context
                         lastDeclaredTools = null
                     }
-                    preparedMessages = nextUpdate.messages.orEmpty()
                     config = config.copy(
-                        model = nextUpdate.model ?: config.model,
-                        reasoning = when (nextUpdate.thinkingLevel) {
+                        model = requestUpdate.model ?: config.model,
+                        reasoning = when (requestUpdate.thinkingLevel) {
                             null -> config.reasoning
                             ThinkingLevel.OFF -> null
-                            else -> nextUpdate.thinkingLevel
+                            else -> requestUpdate.thinkingLevel
                         },
                     )
                 }
-                if (pendingMessages.isEmpty()) {
-                    pendingMessages = config.getSteeringMessages?.invoke().orEmpty()
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    if (turnStarted) {
+                        val abortedMsg = AssistantMessage(
+                            content = emptyList(),
+                            api = config.model.api,
+                            provider = config.model.provider,
+                            model = config.model.id,
+                            usage = Usage.empty(),
+                            stopReason = StopReason.ABORTED,
+                            errorMessage = e.message ?: "Operation aborted",
+                            thinkingLevel = config.reasoning ?: ThinkingLevel.OFF,
+                            timestamp = currentTimeMillis(),
+                        )
+                        val aborted = abortedMsg.toAgentMessage()
+                        currentContext.messages.add(aborted)
+                        newMessages.add(aborted)
+                        emit(AgentEvent.MessageStart(aborted))
+                        emit(AgentEvent.MessageEnd(aborted))
+                        val turnCtx = AgentTurnContext(
+                            message = abortedMsg,
+                            toolResults = emptyList(),
+                            context = currentContext,
+                            newMessages = newMessages.snapshot,
+                        )
+                        config.finishTurn?.invoke(turnCtx)
+                        emit(AgentEvent.TurnEnd(aborted, emptyList()))
+                    }
+                    emit(AgentEvent.AgentEnd(newMessages.snapshot))
                 }
-                emit(AgentEvent.TurnStart)
-            }
-
-            val incomingMessages = if (preparedMessages.isEmpty()) pendingMessages else preparedMessages + pendingMessages
-            val needsToolDiff = lastDeclaredTools !== currentContext.tools ||
-                incomingMessages.any { it.role == "system" }
-            val toInject = if (needsToolDiff) {
-                lastDeclaredTools = currentContext.tools
-                declareToolChanges(currentContext, incomingMessages)
-            } else {
-                incomingMessages
-            }
-            for (msg in toInject) {
-                emit(AgentEvent.MessageStart(msg))
-                emit(AgentEvent.MessageEnd(msg))
-                currentContext.messages.add(msg)
-                newMessages.add(msg)
-            }
-            pendingMessages = emptyList()
-
-            val requestUpdate = config.prepareRequest?.invoke(
-                PrepareRequestContext(
-                    context = currentContext,
-                    model = config.model,
-                    thinkingLevel = config.reasoning ?: ThinkingLevel.OFF,
-                ),
-            )
-            if (requestUpdate != null) {
-                if (requestUpdate.context != null) {
-                    currentContext = requestUpdate.context
-                    lastDeclaredTools = null
-                }
-                config = config.copy(
-                    model = requestUpdate.model ?: config.model,
-                    reasoning = when (requestUpdate.thinkingLevel) {
-                        null -> config.reasoning
-                        ThinkingLevel.OFF -> null
-                        else -> requestUpdate.thinkingLevel
-                    },
-                )
+                return
             }
 
             val assistantMsg = streamAssistantResponse(currentContext, config, emit, streamFn)
@@ -331,7 +379,15 @@ private suspend fun runLoop(
                 return
             }
 
-            val decision = config.finishTurn?.invoke(turnCtx)
+            val decision = try {
+                config.finishTurn?.invoke(turnCtx)
+            } catch (_: CancellationException) {
+                withContext(NonCancellable) {
+                    emit(AgentEvent.TurnEnd(assistantAgentMsg, toolResults.toList()))
+                    emit(AgentEvent.AgentEnd(newMessages.snapshot))
+                }
+                return
+            }
             emit(AgentEvent.TurnEnd(assistantAgentMsg, toolResults.toList()))
 
             if (decision == AgentTurnDecision.END) {
@@ -340,13 +396,27 @@ private suspend fun runLoop(
             }
 
             explicitContinuation = decision == AgentTurnDecision.CONTINUE
-            pendingMessages = config.getSteeringMessages?.invoke().orEmpty()
+            pendingMessages = try {
+                config.getSteeringMessages?.invoke().orEmpty()
+            } catch (_: CancellationException) {
+                withContext(NonCancellable) {
+                    emit(AgentEvent.AgentEnd(newMessages.snapshot))
+                }
+                return
+            }
             if (hasMoreToolCalls || pendingMessages.isNotEmpty()) {
                 explicitContinuation = false
             }
         }
 
-        val followUps = config.getFollowUpMessages?.invoke().orEmpty()
+        val followUps = try {
+            config.getFollowUpMessages?.invoke().orEmpty()
+        } catch (_: CancellationException) {
+            withContext(NonCancellable) {
+                emit(AgentEvent.AgentEnd(newMessages.snapshot))
+            }
+            return
+        }
         if (followUps.isNotEmpty()) {
             explicitContinuation = false
             pendingMessages = followUps
@@ -418,47 +488,6 @@ private suspend fun streamAssistantResponse(
     emit: AgentEventSink,
     streamFn: StreamFn,
 ): AssistantMessage {
-    val transformed = if (config.transformContext != null) {
-        config.transformContext.invoke(context.messages.toList())
-    } else {
-        context.messages.toList()
-    }
-    val llmMessages = config.convertToLlm(transformed)
-    val llmContext = normalizeContext(Context(messages = llmMessages))
-    val resolvedAuth = config.resolveAuth?.invoke(config.model.provider)
-    val resolvedApiKey = config.getApiKey?.invoke(config.model.provider)
-        ?: resolvedAuth?.auth?.apiKey
-        ?: config.apiKey
-    val authHeaders = resolvedAuth?.auth?.headers
-    val mergedHeaders: Map<String, String?>? = when {
-        authHeaders == null -> config.headers
-        config.headers == null -> authHeaders
-        else -> LinkedHashMap<String, String?>().apply {
-            putAll(authHeaders)
-            putAll(config.headers)
-        }
-    }
-
-    val options = SimpleStreamOptions(
-        apiKey = resolvedApiKey,
-        temperature = config.temperature,
-        maxTokens = config.maxTokens,
-        headers = mergedHeaders,
-        providerEnv = resolvedAuth?.env,
-        cacheRetention = config.cacheRetention,
-        sessionId = config.sessionId,
-        timeoutMs = config.timeoutMs,
-        maxRetries = config.maxRetries,
-        maxRetryDelayMs = config.maxRetryDelayMs,
-        onPayload = config.onPayload,
-        onResponse = config.onResponse,
-        samplingParams = config.samplingParams,
-        identity = config.identity,
-        toolChoice = config.toolChoice,
-        reasoning = config.reasoning,
-        thinkingBudgets = config.thinkingBudgets,
-    )
-
     val requestedThinkingLevel = config.reasoning ?: ThinkingLevel.OFF
     var response: AssistantMessageEventStream? = null
     var partialMessage: AssistantMessage? = null
@@ -467,6 +496,47 @@ private suspend fun streamAssistantResponse(
     var terminalMessage: AssistantMessage? = null
 
     try {
+        val transformed = if (config.transformContext != null) {
+            config.transformContext.invoke(context.messages.toList())
+        } else {
+            context.messages.toList()
+        }
+        val llmMessages = config.convertToLlm(transformed)
+        val llmContext = normalizeContext(Context(messages = llmMessages))
+        val resolvedAuth = config.resolveAuth?.invoke(config.model.provider)
+        val resolvedApiKey = config.getApiKey?.invoke(config.model.provider)
+            ?: resolvedAuth?.auth?.apiKey
+            ?: config.apiKey
+        val authHeaders = resolvedAuth?.auth?.headers
+        val mergedHeaders: Map<String, String?>? = when {
+            authHeaders == null -> config.headers
+            config.headers == null -> authHeaders
+            else -> LinkedHashMap<String, String?>().apply {
+                putAll(authHeaders)
+                putAll(config.headers)
+            }
+        }
+
+        val options = SimpleStreamOptions(
+            apiKey = resolvedApiKey,
+            temperature = config.temperature,
+            maxTokens = config.maxTokens,
+            headers = mergedHeaders,
+            providerEnv = resolvedAuth?.env,
+            cacheRetention = config.cacheRetention,
+            sessionId = config.sessionId,
+            timeoutMs = config.timeoutMs,
+            maxRetries = config.maxRetries,
+            maxRetryDelayMs = config.maxRetryDelayMs,
+            onPayload = config.onPayload,
+            onResponse = config.onResponse,
+            samplingParams = config.samplingParams,
+            identity = config.identity,
+            toolChoice = config.toolChoice,
+            reasoning = config.reasoning,
+            thinkingBudgets = config.thinkingBudgets,
+        )
+
         val activeStream = streamFn(config.model, llmContext, options)
         response = activeStream
         activeStream.collect { event ->
@@ -512,7 +582,23 @@ private suspend fun streamAssistantResponse(
         }
     } catch (e: CancellationException) {
         response?.cancel()
-        val aborted = (partialMessage ?: AssistantMessage(
+        val alreadyDone = terminalMessage
+        if (alreadyDone != null) {
+            val doneWrapped = alreadyDone.toAgentMessage()
+            withContext(NonCancellable) {
+                if (addedPartial) {
+                    context.messages[context.messages.lastIndex] = doneWrapped
+                } else {
+                    context.messages.add(doneWrapped)
+                    emit(AgentEvent.MessageStart(doneWrapped))
+                }
+                emit(AgentEvent.MessageEnd(doneWrapped))
+            }
+            return alreadyDone
+        }
+        // Pull latestPartial() from the stream so throttled text/thinking deltas are never dropped on abort.
+        val latest = response?.latestPartial() ?: partialMessage
+        val aborted = (latest ?: AssistantMessage(
             content = emptyList(),
             api = config.model.api,
             provider = config.model.provider,
@@ -525,14 +611,15 @@ private suspend fun streamAssistantResponse(
             errorMessage = e.message ?: "Operation aborted",
             thinkingLevel = requestedThinkingLevel,
         )
+        val abortedWrapped = aborted.toAgentMessage()
         withContext(NonCancellable) {
             if (addedPartial) {
-                context.messages[context.messages.lastIndex] = aborted.toAgentMessage()
+                context.messages[context.messages.lastIndex] = abortedWrapped
             } else {
-                context.messages.add(aborted.toAgentMessage())
-                emit(AgentEvent.MessageStart(aborted.toAgentMessage()))
+                context.messages.add(abortedWrapped)
+                emit(AgentEvent.MessageStart(abortedWrapped))
             }
-            emit(AgentEvent.MessageEnd(aborted.toAgentMessage()))
+            emit(AgentEvent.MessageEnd(abortedWrapped))
         }
         return aborted
     } finally {
@@ -540,13 +627,14 @@ private suspend fun streamAssistantResponse(
     }
 
     val finalMsg = terminalMessage ?: requireNotNull(response).result().copy(thinkingLevel = requestedThinkingLevel)
+    val finalWrapped = finalMsg.toAgentMessage()
     if (addedPartial) {
-        context.messages[context.messages.lastIndex] = finalMsg.toAgentMessage()
+        context.messages[context.messages.lastIndex] = finalWrapped
     } else {
-        context.messages.add(finalMsg.toAgentMessage())
-        emit(AgentEvent.MessageStart(finalMsg.toAgentMessage()))
+        context.messages.add(finalWrapped)
+        emit(AgentEvent.MessageStart(finalWrapped))
     }
-    emit(AgentEvent.MessageEnd(finalMsg.toAgentMessage()))
+    emit(AgentEvent.MessageEnd(finalWrapped))
     return finalMsg
 }
 
@@ -760,7 +848,7 @@ private suspend fun executeToolCallsParallel(
 
     val outcomesByIndex = arrayOfNulls<AgentToolCallOutcome>(entries.size)
     val endedByIndex = BooleanArray(entries.size)
-    var anyChildCancelled = false
+    val cancelledByIndex = BooleanArray(entries.size)
     for (idx in entries.indices) {
         val entry = entries[idx]
         if (entry is ParallelToolEntry.Done) {
@@ -783,7 +871,7 @@ private suspend fun executeToolCallsParallel(
                             )
                             outcomesByIndex[idx] = outcome
                             endedByIndex[idx] = true
-                            anyChildCancelled = true
+                            cancelledByIndex[idx] = true
                             emitToolExecutionEnd(outcome, ::safeEmit)
                             return@async
                         }
@@ -798,7 +886,7 @@ private suspend fun executeToolCallsParallel(
                             )
                         }
                         val finalized = if (executed.cancelled) {
-                            anyChildCancelled = true
+                            cancelledByIndex[idx] = true
                             AgentToolCallOutcome(
                                 toolCall = entry.prep.toolCall,
                                 result = executed.result,
@@ -825,7 +913,12 @@ private suspend fun executeToolCallsParallel(
         }
     }
 
-    if (anyChildCancelled) cancelled = true
+    for (idx in cancelledByIndex.indices) {
+        if (cancelledByIndex[idx]) {
+            cancelled = true
+            break
+        }
+    }
 
     val outcomes = ArrayList<AgentToolCallOutcome>(entries.size)
     val messages = ArrayList<ToolResultMessage>(entries.size)

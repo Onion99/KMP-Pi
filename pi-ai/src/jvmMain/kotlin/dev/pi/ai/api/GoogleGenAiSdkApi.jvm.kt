@@ -294,16 +294,10 @@ public class GoogleGenAiSdkApi(
         val project: String?,
         val location: String?,
         val credsPath: String?,
-        val headers: Map<String, String>,
     )
 
     private fun acquireGoogleGenAiClient(model: Model, options: SimpleStreamOptions): SdkClientPool.Lease<Client> {
         val apiKey = resolveApiKey(model, options)
-        val mergedHeaders = mergeRequestHeaders(
-            defaults = emptyMap(),
-            modelHeaders = model.headers,
-            optionHeaders = options.headers,
-        )
         val (rootBase, version) = if (model.baseUrl.isNotBlank()) {
             splitBaseUrlAndVersion(model.baseUrl)
         } else {
@@ -352,23 +346,13 @@ public class GoogleGenAiSdkApi(
             project = project,
             location = location,
             credsPath = credsPath,
-            headers = LinkedHashMap(mergedHeaders),
         )
 
         return clientPool.acquire(key) {
             val builder = Client.builder()
-            val httpOptionsBuilder = HttpOptions.builder()
-            var hasHttpOptions = false
             if (rootBase != null) {
-                httpOptionsBuilder.baseUrl(rootBase)
+                val httpOptionsBuilder = HttpOptions.builder().baseUrl(rootBase)
                 if (version != null) httpOptionsBuilder.apiVersion(version)
-                hasHttpOptions = true
-            }
-            if (mergedHeaders.isNotEmpty()) {
-                httpOptionsBuilder.headers(mergedHeaders)
-                hasHttpOptions = true
-            }
-            if (hasHttpOptions) {
                 builder.httpOptions(httpOptionsBuilder.build())
             }
             if (isVertex) {
@@ -471,6 +455,21 @@ public class GoogleGenAiSdkApi(
                         .build(),
                 )
             }
+        }
+
+        // Apply per-request headers and timeout on GenerateContentConfig so varying headers/timeouts
+        // never thrash the pooled SDK Client or its OkHttp connection pool.
+        val mergedHeaders = mergeRequestHeaders(
+            defaults = emptyMap(),
+            modelHeaders = model.headers,
+            optionHeaders = options.headers,
+        )
+        val timeoutMs = options.timeoutMs?.takeIf { it > 0L }?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt()
+        if (mergedHeaders.isNotEmpty() || timeoutMs != null) {
+            val reqHttp = HttpOptions.builder()
+            if (mergedHeaders.isNotEmpty()) reqHttp.headers(mergedHeaders)
+            if (timeoutMs != null) reqHttp.timeout(timeoutMs)
+            builder.httpOptions(reqHttp.build())
         }
 
         return builder.build()

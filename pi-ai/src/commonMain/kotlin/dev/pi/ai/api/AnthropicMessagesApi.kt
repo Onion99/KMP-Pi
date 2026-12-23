@@ -109,6 +109,8 @@ public class AnthropicMessagesApi(
         var usageOutput = 0L
         var usageCacheRead = 0L
         var usageCacheWrite = 0L
+        var usageCacheWrite1h: Long? = null
+        var usageReasoning: Long? = null
 
         fun updateUsage() {
             val raw = Usage(
@@ -116,6 +118,8 @@ public class AnthropicMessagesApi(
                 output = usageOutput,
                 cacheRead = usageCacheRead,
                 cacheWrite = usageCacheWrite,
+                cacheWrite1h = usageCacheWrite1h?.takeIf { it > 0L },
+                reasoning = usageReasoning?.takeIf { it > 0L },
                 totalTokens = usageInput + usageOutput + usageCacheRead + usageCacheWrite,
             )
             output = output.copy(usage = raw.copy(cost = calculateCost(model, raw)))
@@ -143,6 +147,12 @@ public class AnthropicMessagesApi(
                         usageOutput = u["output_tokens"]?.jsonPrimitive?.longOrNull ?: usageOutput
                         usageCacheRead = u["cache_read_input_tokens"]?.jsonPrimitive?.longOrNull ?: usageCacheRead
                         usageCacheWrite = u["cache_creation_input_tokens"]?.jsonPrimitive?.longOrNull ?: usageCacheWrite
+                        (u["cache_creation"] as? JsonObject)
+                            ?.get("ephemeral_1h_input_tokens")?.jsonPrimitive?.longOrNull
+                            ?.let { usageCacheWrite1h = it }
+                        (u["output_tokens_details"] as? JsonObject)
+                            ?.get("thinking_tokens")?.jsonPrimitive?.longOrNull
+                            ?.let { usageReasoning = it }
                         updateUsage()
                     }
                     if (!started) {
@@ -288,6 +298,12 @@ public class AnthropicMessagesApi(
                         u["output_tokens"]?.jsonPrimitive?.longOrNull?.let { usageOutput = it }
                         u["cache_read_input_tokens"]?.jsonPrimitive?.longOrNull?.let { usageCacheRead = it }
                         u["cache_creation_input_tokens"]?.jsonPrimitive?.longOrNull?.let { usageCacheWrite = it }
+                        (u["cache_creation"] as? JsonObject)
+                            ?.get("ephemeral_1h_input_tokens")?.jsonPrimitive?.longOrNull
+                            ?.let { usageCacheWrite1h = it }
+                        (u["output_tokens_details"] as? JsonObject)
+                            ?.get("thinking_tokens")?.jsonPrimitive?.longOrNull
+                            ?.let { usageReasoning = it }
                         updateUsage()
                     }
                 }

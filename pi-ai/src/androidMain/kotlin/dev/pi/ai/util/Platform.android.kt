@@ -2,8 +2,10 @@ package dev.pi.ai.util
 
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.ProxyBuilder
-import io.ktor.client.engine.cio.CIO
+import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.http.Url
+import okhttp3.ConnectionPool
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
 public actual fun createPiLock(): PiLock = object : PiLock {
@@ -22,9 +24,16 @@ public actual fun currentTimeMillis(): Long = System.currentTimeMillis()
 
 public actual fun getEnv(name: String): String? = System.getenv(name)
 
-public actual fun createDefaultHttpClient(): HttpClient = HttpClient(CIO) {
+public actual fun createDefaultHttpClient(): HttpClient = HttpClient(OkHttp) {
     engine {
-        requestTimeout = 0L // Allow long-lived SSE streams; callers control timeout via coroutines
+        config {
+            // Allow long-lived SSE streams; callers enforce deadlines via coroutines.
+            readTimeout(0L, TimeUnit.MILLISECONDS)
+            callTimeout(0L, TimeUnit.MILLISECONDS)
+            writeTimeout(0L, TimeUnit.MILLISECONDS)
+            // Isolate each HttpClient's keep-alive pool so closing one does not evict others.
+            connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        }
         resolveEnvHttpProxyUrl()?.let { proxyUrl ->
             runCatching { proxy = ProxyBuilder.http(Url(proxyUrl)) }
         }

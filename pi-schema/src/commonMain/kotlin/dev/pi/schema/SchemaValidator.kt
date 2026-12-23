@@ -58,29 +58,50 @@ private class MemoRing {
 }
 
 private class CoercionState {
-    private val activeConvert = HashMap<CompiledNode, ArrayList<JsonElement>>()
-    private val activeCoerce = HashMap<CompiledNode, ArrayList<JsonElement>>()
-    private val activeDrop = HashMap<CompiledNode, ArrayList<JsonElement>>()
-    private val convertUnionMemo = HashMap<CompiledNode, MemoRing>()
-    private val coerceUnionMemo = HashMap<CompiledNode, MemoRing>()
+    private var activeConvert: HashMap<CompiledNode, ArrayList<JsonElement>>? = null
+    private var activeCoerce: HashMap<CompiledNode, ArrayList<JsonElement>>? = null
+    private var activeDrop: HashMap<CompiledNode, ArrayList<JsonElement>>? = null
+    private var convertUnionMemo: HashMap<CompiledNode, MemoRing>? = null
+    private var coerceUnionMemo: HashMap<CompiledNode, MemoRing>? = null
 
-    fun enterDrop(node: CompiledNode, value: JsonElement): Boolean = enter(activeDrop, node, value)
-    fun leaveDrop(node: CompiledNode) = leave(activeDrop, node)
-
-    fun enterConvert(node: CompiledNode, value: JsonElement): Boolean = enter(activeConvert, node, value)
-    fun leaveConvert(node: CompiledNode) = leave(activeConvert, node)
-
-    fun enterCoerce(node: CompiledNode, value: JsonElement): Boolean = enter(activeCoerce, node, value)
-    fun leaveCoerce(node: CompiledNode) = leave(activeCoerce, node)
-
-    fun lookupConvertUnion(node: CompiledNode, value: JsonElement): JsonElement? = convertUnionMemo[node]?.lookup(value)
-    fun storeConvertUnion(node: CompiledNode, value: JsonElement, result: JsonElement) {
-        convertUnionMemo.getOrPut(node) { MemoRing() }.store(value, result)
+    fun enterDrop(node: CompiledNode, value: JsonElement): Boolean {
+        val map = activeDrop ?: HashMap<CompiledNode, ArrayList<JsonElement>>(4).also { activeDrop = it }
+        return enter(map, node, value)
+    }
+    fun leaveDrop(node: CompiledNode) {
+        activeDrop?.let { leave(it, node) }
     }
 
-    fun lookupCoerceUnion(node: CompiledNode, value: JsonElement): JsonElement? = coerceUnionMemo[node]?.lookup(value)
+    fun enterConvert(node: CompiledNode, value: JsonElement): Boolean {
+        val map = activeConvert ?: HashMap<CompiledNode, ArrayList<JsonElement>>(4).also { activeConvert = it }
+        return enter(map, node, value)
+    }
+    fun leaveConvert(node: CompiledNode) {
+        activeConvert?.let { leave(it, node) }
+    }
+
+    fun enterCoerce(node: CompiledNode, value: JsonElement): Boolean {
+        val map = activeCoerce ?: HashMap<CompiledNode, ArrayList<JsonElement>>(4).also { activeCoerce = it }
+        return enter(map, node, value)
+    }
+    fun leaveCoerce(node: CompiledNode) {
+        activeCoerce?.let { leave(it, node) }
+    }
+
+    fun lookupConvertUnion(node: CompiledNode, value: JsonElement): JsonElement? =
+        convertUnionMemo?.get(node)?.lookup(value)
+
+    fun storeConvertUnion(node: CompiledNode, value: JsonElement, result: JsonElement) {
+        val map = convertUnionMemo ?: HashMap<CompiledNode, MemoRing>(4).also { convertUnionMemo = it }
+        map.getOrPut(node) { MemoRing() }.store(value, result)
+    }
+
+    fun lookupCoerceUnion(node: CompiledNode, value: JsonElement): JsonElement? =
+        coerceUnionMemo?.get(node)?.lookup(value)
+
     fun storeCoerceUnion(node: CompiledNode, value: JsonElement, result: JsonElement) {
-        coerceUnionMemo.getOrPut(node) { MemoRing() }.store(value, result)
+        val map = coerceUnionMemo ?: HashMap<CompiledNode, MemoRing>(4).also { coerceUnionMemo = it }
+        map.getOrPut(node) { MemoRing() }.store(value, result)
     }
 
     private fun enter(
@@ -102,6 +123,415 @@ private class CoercionState {
     }
 }
 
+/**
+ * Exact, zero-FP-drift representation of a positive JSON Schema `multipleOf` divisor.
+ * Normalized as `unscaled * 10^exp10` with no trailing base-10 zeros in `unscaled`.
+ *
+ * Mathematical invariant: for positive normalized `val = u * 10^a` (`u % 10 != 0`) and
+ * `mult = m * 10^b` (`m % 10 != 0`), `val / mult` is an integer iff `a >= b` and
+ * `(u * 10^(a - b)) % m == 0`.
+ */
+private class CompiledMultipleOf private constructor(
+    val displayValue: Double,
+    val exactLong: Long?,       // positive Long integer when multipleOf has no fractional part (b >= 0 and fits Long)
+    val normLong: Long?,        // normalized unscaled mantissa `m` (no trailing zeros) when fits <= 18 digits
+    val normExp10: Int,         // exponent `b` for `m * 10^b`
+    val bigMantissa: IntArray?, // base-10^9 limbs (little-endian) when `m` exceeds 18 digits
+) {
+    fun matches(raw: String, longVal: Long?): Boolean {
+        if (longVal != null) {
+            if (longVal == 0L) return true
+            val exLong = exactLong
+            if (exLong != null) return longVal % exLong == 0L
+            // Fast path when value is a non-zero Long integer and multipleOf is a normalized decimal
+            val m = normLong
+            if (m != null) {
+                var u = if (longVal == Long.MIN_VALUE) {
+                    return matchesRawDecimal(raw)
+                } else {
+                    abs(longVal)
+                }
+                var a = 0
+                while (u % 10L == 0L) {
+                    u /= 10L
+                    a++
+                }
+                if (a < normExp10) return false
+                if (m == 1L) return true
+                val shift = a.toLong() - normExp10.toLong()
+                val remU = u % m
+                if (remU == 0L) return true
+                if (shift == 0L) return false
+                val pow10 = pow10ModLong(shift, m)
+                return mulModLong(remU, pow10, m) == 0L
+            }
+        }
+        return matchesRawDecimal(raw)
+    }
+
+    private fun matchesRawDecimal(raw: String): Boolean {
+        val len = raw.length
+        if (len == 0) return false
+        var i = 0
+        if (raw[0] == '-' || raw[0] == '+') i++
+        if (i >= len) return false
+
+        // Locate integer digits, fractional digits, and optional scientific exponent in one pass
+        val intStart = i
+        while (i < len && raw[i] in '0'..'9') i++
+        val intEnd = i
+        var fracStart = i
+        var fracEnd = i
+        if (i < len && raw[i] == '.') {
+            i++
+            fracStart = i
+            while (i < len && raw[i] in '0'..'9') i++
+            fracEnd = i
+        }
+        if (intEnd == intStart && fracEnd == fracStart) return false
+
+        var exp10 = 0L
+        if (i < len && (raw[i] == 'e' || raw[i] == 'E')) {
+            i++
+            var expNeg = false
+            if (i < len && (raw[i] == '+' || raw[i] == '-')) {
+                expNeg = raw[i] == '-'
+                i++
+            }
+            val expStart = i
+            var expAcc = 0L
+            while (i < len && raw[i] in '0'..'9') {
+                if (expAcc < 1_000_000_000L) {
+                    expAcc = expAcc * 10L + (raw[i].code - '0'.code)
+                }
+                i++
+            }
+            if (i == expStart) return false
+            exp10 = if (expNeg) -expAcc else expAcc
+        }
+        if (i != len) return false
+
+        // Trim leading zeros across int + frac and trailing zeros across frac + int
+        val totalRawDigits = (intEnd - intStart) + (fracEnd - fracStart)
+        val fracLen = fracEnd - fracStart
+
+        fun digitAt(pos: Int): Char {
+            val intLen = intEnd - intStart
+            return if (pos < intLen) raw[intStart + pos] else raw[fracStart + (pos - intLen)]
+        }
+
+        var firstNonZero = 0
+        while (firstNonZero < totalRawDigits && digitAt(firstNonZero) == '0') firstNonZero++
+        if (firstNonZero == totalRawDigits) return true // zero is a multiple of every positive number
+
+        var lastNonZero = totalRawDigits - 1
+        while (lastNonZero > firstNonZero && digitAt(lastNonZero) == '0') lastNonZero--
+
+        val trailingZeros = (totalRawDigits - 1) - lastNonZero
+        val aLong = exp10 - fracLen.toLong() + trailingZeros.toLong()
+        val bLong = normExp10.toLong()
+        if (aLong < bLong) return false
+        val shiftLong = aLong - bLong
+        val sigLen = lastNonZero - firstNonZero + 1
+
+        // Fast Long path when divisor fits in normLong (up to 18 digits)
+        val m = normLong
+        if (m != null) {
+            if (m == 1L) return true
+            var rem = 0L
+            if (sigLen <= 18) {
+                var u = 0L
+                var p = firstNonZero
+                while (p <= lastNonZero) {
+                    u = u * 10L + (digitAt(p).code - '0'.code)
+                    p++
+                }
+                rem = u % m
+            } else {
+                // Stream arbitrary number of digits modulo m with zero allocation
+                var p = firstNonZero
+                while (p <= lastNonZero) {
+                    rem = mulModLong(rem, 10L, m)
+                    val d = (digitAt(p).code - '0'.code).toLong()
+                    rem = addModLong(rem, if (d >= m) d % m else d, m)
+                    p++
+                }
+            }
+            if (rem == 0L) return true
+            if (shiftLong == 0L) return false
+            val pow10 = pow10ModLong(shiftLong, m)
+            return mulModLong(rem, pow10, m) == 0L
+        }
+
+        // Exact arbitrary-precision fallback when divisor itself exceeds 18 significant digits
+        val divisorLimbs = bigMantissa ?: return false
+        if (shiftLong > 10_000_000L) return false // absurdly huge shift against >18-digit divisor
+        val sb = StringBuilder(sigLen + shiftLong.toInt())
+        var p = firstNonZero
+        while (p <= lastNonZero) {
+            sb.append(digitAt(p))
+            p++
+        }
+        repeat(shiftLong.toInt()) { sb.append('0') }
+        val dividendLimbs = parseBigUintBase1e9(sb)
+        return bigUintModIsZero(dividendLimbs, divisorLimbs)
+    }
+
+    companion object {
+        fun compile(prim: JsonPrimitive): CompiledMultipleOf? {
+            if (prim.isString || prim is JsonNull) return null
+            val d = prim.doubleOrNull ?: return null
+            if (!d.isFinite() || d <= 0.0) return null
+            val raw = prim.content
+            val len = raw.length
+            var i = 0
+            if (i < len && raw[i] == '+') i++
+            val intStart = i
+            while (i < len && raw[i] in '0'..'9') i++
+            val intEnd = i
+            var fracStart = i
+            var fracEnd = i
+            if (i < len && raw[i] == '.') {
+                i++
+                fracStart = i
+                while (i < len && raw[i] in '0'..'9') i++
+                fracEnd = i
+            }
+            var exp10 = 0L
+            if (i < len && (raw[i] == 'e' || raw[i] == 'E')) {
+                i++
+                var expNeg = false
+                if (i < len && (raw[i] == '+' || raw[i] == '-')) {
+                    expNeg = raw[i] == '-'
+                    i++
+                }
+                var expAcc = 0L
+                while (i < len && raw[i] in '0'..'9') {
+                    if (expAcc < 1_000_000_000L) expAcc = expAcc * 10L + (raw[i].code - '0'.code)
+                    i++
+                }
+                exp10 = if (expNeg) -expAcc else expAcc
+            }
+            val totalRawDigits = (intEnd - intStart) + (fracEnd - fracStart)
+            if (totalRawDigits == 0) return null
+            val fracLen = fracEnd - fracStart
+
+            fun digitAt(pos: Int): Char {
+                val intLen = intEnd - intStart
+                return if (pos < intLen) raw[intStart + pos] else raw[fracStart + (pos - intLen)]
+            }
+
+            var firstNonZero = 0
+            while (firstNonZero < totalRawDigits && digitAt(firstNonZero) == '0') firstNonZero++
+            if (firstNonZero == totalRawDigits) return null
+            var lastNonZero = totalRawDigits - 1
+            while (lastNonZero > firstNonZero && digitAt(lastNonZero) == '0') lastNonZero--
+
+            val trailingZeros = (totalRawDigits - 1) - lastNonZero
+            val bLong = exp10 - fracLen.toLong() + trailingZeros.toLong()
+            if (bLong < Int.MIN_VALUE.toLong() || bLong > Int.MAX_VALUE.toLong()) return null
+            val b = bLong.toInt()
+            val sigLen = lastNonZero - firstNonZero + 1
+
+            val normLong: Long? = if (sigLen <= 18) {
+                var u = 0L
+                var p = firstNonZero
+                while (p <= lastNonZero) {
+                    u = u * 10L + (digitAt(p).code - '0'.code)
+                    p++
+                }
+                u
+            } else {
+                null
+            }
+
+            val exactLong: Long? = if (normLong != null && b >= 0 && b <= 18) {
+                var v = normLong
+                var ok = true
+                repeat(b) {
+                    if (v > Long.MAX_VALUE / 10L) {
+                        ok = false
+                    } else {
+                        v *= 10L
+                    }
+                }
+                if (ok) v else null
+            } else {
+                null
+            }
+
+            val bigMantissa: IntArray? = if (normLong == null) {
+                val sb = StringBuilder(sigLen)
+                var p = firstNonZero
+                while (p <= lastNonZero) {
+                    sb.append(digitAt(p))
+                    p++
+                }
+                parseBigUintBase1e9(sb)
+            } else {
+                null
+            }
+
+            return CompiledMultipleOf(
+                displayValue = d,
+                exactLong = exactLong,
+                normLong = normLong,
+                normExp10 = b,
+                bigMantissa = bigMantissa,
+            )
+        }
+    }
+}
+
+private fun mulModLong(a: Long, b: Long, mod: Long): Long {
+    if (mod <= 3_000_000_000L) return ((a % mod) * (b % mod)) % mod
+    var x = a % mod
+    var y = b % mod
+    var res = 0L
+    while (y > 0L) {
+        if ((y and 1L) != 0L) {
+            res = addModLong(res, x, mod)
+        }
+        x = addModLong(x, x, mod)
+        y = y ushr 1
+    }
+    return res
+}
+
+private fun addModLong(a: Long, b: Long, mod: Long): Long {
+    val diff = mod - a
+    return if (b >= diff) b - diff else a + b
+}
+
+private fun pow10ModLong(exp: Long, mod: Long): Long {
+    if (mod == 1L) return 0L
+    var result = 1L
+    var base = 10L % mod
+    var e = exp
+    while (e > 0L) {
+        if ((e and 1L) != 0L) result = mulModLong(result, base, mod)
+        base = mulModLong(base, base, mod)
+        e = e ushr 1
+    }
+    return result
+}
+
+private fun pow10ModLong(exp: Int, mod: Long): Long = pow10ModLong(exp.toLong(), mod)
+
+private const val BIG_BASE: Long = 1_000_000_000L
+
+private fun parseBigUintBase1e9(digits: CharSequence): IntArray {
+    val n = digits.length
+    val limbCount = (n + 8) / 9
+    val limbs = IntArray(limbCount)
+    var limbIdx = 0
+    var end = n
+    while (end > 0) {
+        val start = (end - 9).coerceAtLeast(0)
+        var v = 0
+        var i = start
+        while (i < end) {
+            v = v * 10 + (digits[i].code - '0'.code)
+            i++
+        }
+        limbs[limbIdx++] = v
+        end = start
+    }
+    return trimBigLimbs(limbs)
+}
+
+private fun trimBigLimbs(limbs: IntArray): IntArray {
+    var top = limbs.size
+    while (top > 1 && limbs[top - 1] == 0) top--
+    return if (top == limbs.size) limbs else limbs.copyOf(top)
+}
+
+private fun compareBigLimbs(a: IntArray, aLen: Int, b: IntArray): Int {
+    if (aLen != b.size) return aLen.compareTo(b.size)
+    for (i in aLen - 1 downTo 0) {
+        val av = a[i]
+        val bv = b[i]
+        if (av != bv) return av.compareTo(bv)
+    }
+    return 0
+}
+
+private fun bigUintModIsZero(dividend: IntArray, divisor: IntArray): Boolean {
+    if (divisor.size == 1 && divisor[0] == 0) return false
+    if (dividend.size == 1 && dividend[0] == 0) return true
+    if (compareBigLimbs(dividend, dividend.size, divisor) < 0) return false
+    if (divisor.size == 1) {
+        val d = divisor[0].toLong()
+        var rem = 0L
+        for (i in dividend.size - 1 downTo 0) {
+            rem = (rem * BIG_BASE + dividend[i].toLong()) % d
+        }
+        return rem == 0L
+    }
+    // Exact long division in base 10^9 using binary search per quotient limb
+    val rem = IntArray(divisor.size + 1)
+    var remLen = 0
+    for (i in dividend.size - 1 downTo 0) {
+        // rem = rem * BIG_BASE + dividend[i]
+        if (remLen > 0 || dividend[i] != 0) {
+            for (k in remLen downTo 1) rem[k] = rem[k - 1]
+            rem[0] = dividend[i]
+            remLen++
+            while (remLen > 1 && rem[remLen - 1] == 0) remLen--
+        }
+        if (compareBigLimbs(rem, remLen, divisor) >= 0) {
+            var lo = 1L
+            var hi = BIG_BASE - 1L
+            var best = 1L
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (bigMulLe(divisor, mid, rem, remLen)) {
+                    best = mid
+                    lo = mid + 1L
+                } else {
+                    hi = mid - 1L
+                }
+            }
+            // rem -= divisor * best
+            var borrow = 0L
+            for (k in divisor.indices) {
+                val prod = divisor[k].toLong() * best + borrow
+                val sub = prod % BIG_BASE
+                borrow = prod / BIG_BASE
+                var diff = rem[k].toLong() - sub
+                if (diff < 0L) {
+                    diff += BIG_BASE
+                    borrow++
+                }
+                rem[k] = diff.toInt()
+            }
+            if (divisor.size < remLen) {
+                rem[divisor.size] = (rem[divisor.size].toLong() - borrow).toInt()
+            }
+            while (remLen > 0 && rem[remLen - 1] == 0) remLen--
+        }
+    }
+    return remLen == 0
+}
+
+private fun bigMulLe(divisor: IntArray, q: Long, rem: IntArray, remLen: Int): Boolean {
+    var carry = 0L
+    val prod = IntArray(divisor.size + 1)
+    for (k in divisor.indices) {
+        val v = divisor[k].toLong() * q + carry
+        prod[k] = (v % BIG_BASE).toInt()
+        carry = v / BIG_BASE
+    }
+    prod[divisor.size] = carry.toInt()
+    var prodLen = divisor.size + 1
+    while (prodLen > 1 && prod[prodLen - 1] == 0) prodLen--
+    if (prodLen != remLen) return prodLen < remLen
+    for (k in prodLen - 1 downTo 0) {
+        if (prod[k] != rem[k]) return prod[k] < rem[k]
+    }
+    return true
+}
+
 private class CompiledNode(
     val raw: JsonElement,
     val boolSchema: Boolean?,
@@ -110,9 +540,16 @@ private class CompiledNode(
     val constValue: JsonElement?,
     val enumValues: List<JsonElement>?,
     val enumStringSet: Set<String>?,
-    val enumCanonicalSet: Set<CanonicalJsonKey>?,
     val enumPrimitiveKinds: IntArray? = null,
     val enumLongSet: Set<Long>? = null,
+    val enumHasFloatIntegral: Boolean = false,
+    val enumHasNull: Boolean = false,
+    val enumHasTrue: Boolean = false,
+    val enumHasFalse: Boolean = false,
+    val enumMixedStrings: Set<String>? = null,
+    val enumDoubleSet: Set<Double>? = null,
+    val enumNonPrimitiveSet: Set<CanonicalJsonKey>? = null,
+    val enumUseFastPartition: Boolean = false,
     val typeMask: Int,
     val typeNames: List<String>,
     val singleTypeName: String?,
@@ -129,6 +566,7 @@ private class CompiledNode(
     val exclusiveMinimum: Double?,
     val exclusiveMaximum: Double?,
     val multipleOf: Double?,
+    val compiledMultipleOf: CompiledMultipleOf? = null,
     val hasNumericBounds: Boolean,
     // Array constraints
     val minItems: Long?,
@@ -339,7 +777,6 @@ public class SchemaValidator internal constructor(
                 constValue = null,
                 enumValues = null,
                 enumStringSet = null,
-                enumCanonicalSet = null,
                 typeMask = 0,
                 typeNames = emptyList(),
                 singleTypeName = null,
@@ -396,7 +833,6 @@ public class SchemaValidator internal constructor(
                 constValue = null,
                 enumValues = null,
                 enumStringSet = null,
-                enumCanonicalSet = null,
                 typeMask = 0,
                 typeNames = emptyList(),
                 singleTypeName = null,
@@ -478,37 +914,66 @@ public class SchemaValidator internal constructor(
         }
         var enumPrimitiveKinds: IntArray? = null
         var enumLongSet: HashSet<Long>? = null
-        val enumCanonicalSet = if (enumStringSet == null && enumValues != null && enumValues.size >= 4) {
+        var enumHasFloatIntegral = false
+        var enumHasNull = false
+        var enumHasTrue = false
+        var enumHasFalse = false
+        var enumMixedStrings: HashSet<String>? = null
+        var enumDoubleSet: HashSet<Double>? = null
+        var enumNonPrimitiveSet: HashSet<CanonicalJsonKey>? = null
+        val enumUseFastPartition = enumStringSet == null && enumValues != null && enumValues.size >= 4
+        if (enumUseFastPartition) {
             var kindMask = 0
             val kindsBuf = IntArray(5)
             var kindsCount = 0
-            HashSet<CanonicalJsonKey>(enumValues.size * 2).apply {
-                for (el in enumValues) {
-                    add(CanonicalJsonKey(el))
-                    if (el is JsonPrimitive) {
-                        val kind = when {
-                            el is JsonNull -> ENUM_KIND_NULL
-                            el.isString -> ENUM_KIND_STRING
-                            el.booleanOrNull != null -> ENUM_KIND_BOOL
-                            el.longOrNull != null -> {
-                                (enumLongSet ?: HashSet<Long>().also { enumLongSet = it }).add(el.longOrNull!!)
-                                ENUM_KIND_INT
-                            }
-                            el.doubleOrNull != null -> ENUM_KIND_NUM
-                            else -> -1
+            for (el in enumValues) {
+                if (el is JsonPrimitive) {
+                    val kind = when {
+                        el is JsonNull -> {
+                            enumHasNull = true
+                            ENUM_KIND_NULL
                         }
-                        if (kind >= 0 && (kindMask and (1 shl kind)) == 0) {
-                            kindMask = kindMask or (1 shl kind)
-                            kindsBuf[kindsCount++] = kind
+                        el.isString -> {
+                            (enumMixedStrings ?: HashSet<String>().also { enumMixedStrings = it }).add(el.content)
+                            ENUM_KIND_STRING
+                        }
+                        isJsonBooleanLiteral(el.content) -> {
+                            if (el.content.length == 4) enumHasTrue = true else enumHasFalse = true
+                            ENUM_KIND_BOOL
+                        }
+                        else -> {
+                            val lv = parseLongFast(el.content)
+                            if (lv != null) {
+                                (enumLongSet ?: HashSet<Long>().also { enumLongSet = it }).add(lv)
+                                ENUM_KIND_INT
+                            } else {
+                                val dv = el.doubleOrNull
+                                if (dv != null && dv.isFinite()) {
+                                    val normD = if (dv == 0.0) 0.0 else dv
+                                    if (floor(normD) == normD && normD >= NEG_TWO_POW_63_DOUBLE && normD < TWO_POW_63_DOUBLE) {
+                                        (enumLongSet ?: HashSet<Long>().also { enumLongSet = it }).add(normD.toLong())
+                                        enumHasFloatIntegral = true
+                                    } else {
+                                        (enumDoubleSet ?: HashSet<Double>().also { enumDoubleSet = it }).add(normD)
+                                    }
+                                    ENUM_KIND_NUM
+                                } else {
+                                    -1
+                                }
+                            }
                         }
                     }
-                }
-                if (kindsCount > 0) {
-                    enumPrimitiveKinds = kindsBuf.copyOf(kindsCount)
+                    if (kind >= 0 && (kindMask and (1 shl kind)) == 0) {
+                        kindMask = kindMask or (1 shl kind)
+                        kindsBuf[kindsCount++] = kind
+                    }
+                } else {
+                    (enumNonPrimitiveSet ?: HashSet<CanonicalJsonKey>().also { enumNonPrimitiveSet = it }).add(CanonicalJsonKey(el))
                 }
             }
-        } else {
-            null
+            if (kindsCount > 0) {
+                enumPrimitiveKinds = kindsBuf.copyOf(kindsCount)
+            }
         }
 
         val typeNames = extractTypes(schema)
@@ -528,9 +993,11 @@ public class SchemaValidator internal constructor(
         val maximum = (schema["maximum"] as? JsonPrimitive)?.doubleOrNull
         val exclusiveMinimum = (schema["exclusiveMinimum"] as? JsonPrimitive)?.doubleOrNull
         val exclusiveMaximum = (schema["exclusiveMaximum"] as? JsonPrimitive)?.doubleOrNull
-        val multipleOf = (schema["multipleOf"] as? JsonPrimitive)?.doubleOrNull
+        val multipleOfPrim = schema["multipleOf"] as? JsonPrimitive
+        val multipleOf = multipleOfPrim?.doubleOrNull
+        val compiledMultipleOf = multipleOfPrim?.let { CompiledMultipleOf.compile(it) }
         val hasNumericBounds = minimum != null || maximum != null ||
-            exclusiveMinimum != null || exclusiveMaximum != null || multipleOf != null
+            exclusiveMinimum != null || exclusiveMaximum != null || compiledMultipleOf != null
 
         val minItems = (schema["minItems"] as? JsonPrimitive)?.longOrNull
         val maxItems = (schema["maxItems"] as? JsonPrimitive)?.longOrNull
@@ -601,9 +1068,16 @@ public class SchemaValidator internal constructor(
             constValue = constValue,
             enumValues = enumValues,
             enumStringSet = enumStringSet,
-            enumCanonicalSet = enumCanonicalSet,
             enumPrimitiveKinds = enumPrimitiveKinds,
             enumLongSet = enumLongSet,
+            enumHasFloatIntegral = enumHasFloatIntegral,
+            enumHasNull = enumHasNull,
+            enumHasTrue = enumHasTrue,
+            enumHasFalse = enumHasFalse,
+            enumMixedStrings = enumMixedStrings,
+            enumDoubleSet = enumDoubleSet,
+            enumNonPrimitiveSet = enumNonPrimitiveSet,
+            enumUseFastPartition = enumUseFastPartition,
             typeMask = typeMask,
             typeNames = typeNames,
             singleTypeName = singleTypeName,
@@ -618,6 +1092,7 @@ public class SchemaValidator internal constructor(
             exclusiveMinimum = exclusiveMinimum,
             exclusiveMaximum = exclusiveMaximum,
             multipleOf = multipleOf,
+            compiledMultipleOf = compiledMultipleOf,
             hasNumericBounds = hasNumericBounds,
             minItems = minItems,
             maxItems = maxItems,
@@ -705,31 +1180,30 @@ public class SchemaValidator internal constructor(
         val enumStrSet = node.enumStringSet
         if (enumStrSet != null) {
             if (value !is JsonPrimitive || !value.isString || value.content !in enumStrSet) return false
+        } else if (node.enumUseFastPartition) {
+            if (!matchesPartitionedEnum(node, value)) return false
         } else {
-            val enumSet = node.enumCanonicalSet
-            if (enumSet != null) {
-                if (CanonicalJsonKey(value) !in enumSet) return false
-            } else {
-                val enumValues = node.enumValues
-                if (enumValues != null) {
-                    var matched = false
-                    for (member in enumValues) {
-                        if (jsonDeepEqual(value, member)) {
-                            matched = true
-                            break
-                        }
+            val enumValues = node.enumValues
+            if (enumValues != null) {
+                var matched = false
+                for (member in enumValues) {
+                    if (jsonDeepEqual(value, member)) {
+                        matched = true
+                        break
                     }
-                    if (!matched) return false
                 }
+                if (!matched) return false
             }
         }
 
         val mask = node.typeMask
-        if (mask != 0 && !matchesTypeMask(value, mask, strictInteger)) return false
-
         when (value) {
+            is JsonNull -> {
+                if (mask != 0 && (mask and TYPE_NULL) == 0) return false
+            }
             is JsonPrimitive -> {
                 if (value.isString) {
+                    if (mask != 0 && (mask and TYPE_STRING) == 0) return false
                     val text = value.content
                     val minLen = node.minLength
                     val maxLen = node.maxLength
@@ -740,23 +1214,48 @@ public class SchemaValidator internal constructor(
                     if (patRegex != null && !patRegex.containsMatchIn(text)) return false
                     val fmtCheck = node.formatChecker
                     if (fmtCheck != null && !fmtCheck(text)) return false
-                } else if (node.hasNumericBounds && value !is JsonNull && value.booleanOrNull == null) {
-                    val num = value.doubleOrNull
-                    if (num != null && num.isFinite()) {
-                        node.minimum?.let { if (num < it) return false }
-                        node.maximum?.let { if (num > it) return false }
-                        node.exclusiveMinimum?.let { if (num <= it) return false }
-                        node.exclusiveMaximum?.let { if (num >= it) return false }
-                        node.multipleOf?.let { mult ->
-                            if (mult > 0.0) {
-                                val quotient = num / mult
-                                if (abs(quotient - kotlin.math.round(quotient)) > 1e-9) return false
+                } else {
+                    val raw = value.content
+                    if (isJsonBooleanLiteral(raw)) {
+                        if (mask != 0 && (mask and TYPE_BOOLEAN) == 0) return false
+                    } else {
+                        val allowNumber = (mask and TYPE_NUMBER) != 0
+                        val allowInteger = (mask and TYPE_INTEGER) != 0
+                        if (mask != 0 && !allowNumber && !allowInteger) return false
+                        val longVal = parseLongFast(raw)
+                        if (longVal != null) {
+                            if (node.hasNumericBounds) {
+                                val num = longVal.toDouble()
+                                node.minimum?.let { if (num < it) return false }
+                                node.maximum?.let { if (num > it) return false }
+                                node.exclusiveMinimum?.let { if (num <= it) return false }
+                                node.exclusiveMaximum?.let { if (num >= it) return false }
+                                node.compiledMultipleOf?.let { mult ->
+                                    if (!mult.matches(raw, longVal)) return false
+                                }
+                            }
+                        } else {
+                            val num = value.doubleOrNull
+                            if (num == null || !num.isFinite()) {
+                                if (mask != 0) return false
+                            } else {
+                                if (mask != 0 && !allowNumber && (strictInteger || floor(num) != num)) return false
+                                if (node.hasNumericBounds) {
+                                    node.minimum?.let { if (num < it) return false }
+                                    node.maximum?.let { if (num > it) return false }
+                                    node.exclusiveMinimum?.let { if (num <= it) return false }
+                                    node.exclusiveMaximum?.let { if (num >= it) return false }
+                                    node.compiledMultipleOf?.let { mult ->
+                                        if (!mult.matches(raw, null)) return false
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
             is JsonArray -> {
+                if (mask != 0 && (mask and TYPE_ARRAY) == 0) return false
                 if (node.hasArrayConstraints) {
                     node.minItems?.let { if (value.size < it) return false }
                     node.maxItems?.let { if (value.size > it) return false }
@@ -791,6 +1290,7 @@ public class SchemaValidator internal constructor(
                 }
             }
             is JsonObject -> {
+                if (mask != 0 && (mask and TYPE_OBJECT) == 0) return false
                 if (node.hasObjectConstraints) {
                     node.minProperties?.let { if (value.size < it) return false }
                     node.maxProperties?.let { if (value.size > it) return false }
@@ -985,7 +1485,7 @@ public class SchemaValidator internal constructor(
             val enumStrSet = node.enumStringSet
             val ok = when {
                 enumStrSet != null -> value is JsonPrimitive && value.isString && value.content in enumStrSet
-                node.enumCanonicalSet != null -> CanonicalJsonKey(value) in node.enumCanonicalSet
+                node.enumUseFastPartition -> matchesPartitionedEnum(node, value)
                 else -> enumValues.any { jsonDeepEqual(value, it) }
             }
             if (!ok) {
@@ -1030,8 +1530,10 @@ public class SchemaValidator internal constructor(
         }
 
         // number/integer keywords
-        if (node.hasNumericBounds && value is JsonPrimitive && !value.isString && value !is JsonNull && value.booleanOrNull == null) {
-            val num = value.doubleOrNull
+        if (node.hasNumericBounds && value is JsonPrimitive && !value.isString && value !is JsonNull && !isJsonBooleanLiteral(value.content)) {
+            val raw = value.content
+            val longVal = parseLongFast(raw)
+            val num = longVal?.toDouble() ?: value.doubleOrNull
             if (num != null && num.isFinite()) {
                 node.minimum?.let { min ->
                     if (num < min) errors += ValidationError(path, "minimum", "must be >= $min")
@@ -1045,12 +1547,9 @@ public class SchemaValidator internal constructor(
                 node.exclusiveMaximum?.let { exMax ->
                     if (num >= exMax) errors += ValidationError(path, "exclusiveMaximum", "must be < $exMax")
                 }
-                node.multipleOf?.let { mult ->
-                    if (mult > 0.0) {
-                        val quotient = num / mult
-                        if (abs(quotient - kotlin.math.round(quotient)) > 1e-9) {
-                            errors += ValidationError(path, "multipleOf", "must be a multiple of $mult")
-                        }
+                node.compiledMultipleOf?.let { mult ->
+                    if (!mult.matches(raw, longVal)) {
+                        errors += ValidationError(path, "multipleOf", "must be a multiple of ${mult.displayValue}")
                     }
                 }
             }
@@ -1393,9 +1892,8 @@ public class SchemaValidator internal constructor(
                 }
                 return value
             }
-            val enumCanonical = node.enumCanonicalSet
-            if (enumCanonical != null) {
-                if (CanonicalJsonKey(value) in enumCanonical) return value
+            if (node.enumUseFastPartition) {
+                if (matchesPartitionedEnum(node, value)) return value
                 val kinds = node.enumPrimitiveKinds
                 if (kinds != null) {
                     for (kind in kinds) {
@@ -1408,13 +1906,17 @@ public class SchemaValidator internal constructor(
                             else -> null
                         }
                         if (candidate != null && candidate != value) {
-                            val inEnum = if (kind == ENUM_KIND_INT) {
-                                val longVal = candidate.longOrNull
-                                longVal != null && node.enumLongSet?.contains(longVal) == true
-                            } else {
-                                CanonicalJsonKey(candidate) in enumCanonical
+                            if (matchesPartitionedEnum(node, candidate)) {
+                                val validForKind = if (kind == ENUM_KIND_INT && node.enumHasFloatIntegral) {
+                                    values.any { m ->
+                                        m is JsonPrimitive && !m.isString && m !is JsonNull &&
+                                            parseLongFast(m.content) != null && jsonDeepEqual(m, candidate)
+                                    }
+                                } else {
+                                    true
+                                }
+                                if (validForKind && passes(node, candidate)) return candidate
                             }
-                            if (inEnum && passes(node, candidate)) return candidate
                         }
                     }
                 }
@@ -1802,6 +2304,38 @@ private fun computeTypeMask(types: List<String>): Int {
     return mask
 }
 
+private fun matchesPartitionedEnum(node: CompiledNode, value: JsonElement): Boolean = when (value) {
+    is JsonNull -> node.enumHasNull
+    is JsonPrimitive -> {
+        if (value.isString) {
+            node.enumMixedStrings?.contains(value.content) == true
+        } else {
+            val raw = value.content
+            if (isJsonBooleanLiteral(raw)) {
+                if (raw.length == 4) node.enumHasTrue else node.enumHasFalse
+            } else {
+                val lv = parseLongFast(raw)
+                if (lv != null) {
+                    node.enumLongSet?.contains(lv) == true
+                } else {
+                    val dv = value.doubleOrNull
+                    if (dv == null || !dv.isFinite()) {
+                        false
+                    } else {
+                        val normD = if (dv == 0.0) 0.0 else dv
+                        if (floor(normD) == normD && normD >= NEG_TWO_POW_63_DOUBLE && normD < TWO_POW_63_DOUBLE) {
+                            node.enumLongSet?.contains(normD.toLong()) == true
+                        } else {
+                            node.enumDoubleSet?.contains(normD) == true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    else -> node.enumNonPrimitiveSet?.contains(CanonicalJsonKey(value)) == true
+}
+
 private fun matchesTypeMask(value: JsonElement, mask: Int, strictInteger: Boolean): Boolean = when (value) {
     is JsonNull -> (mask and TYPE_NULL) != 0
     is JsonArray -> (mask and TYPE_ARRAY) != 0
@@ -1809,25 +2343,28 @@ private fun matchesTypeMask(value: JsonElement, mask: Int, strictInteger: Boolea
     is JsonPrimitive -> {
         if (value.isString) {
             (mask and TYPE_STRING) != 0
-        } else if (value.booleanOrNull != null) {
-            (mask and TYPE_BOOLEAN) != 0
         } else {
-            val allowNumber = (mask and TYPE_NUMBER) != 0
-            val allowInteger = (mask and TYPE_INTEGER) != 0
-            if (!allowNumber && !allowInteger) {
-                false
-            } else if (value.longOrNull != null) {
-                true
+            val raw = value.content
+            if (isJsonBooleanLiteral(raw)) {
+                (mask and TYPE_BOOLEAN) != 0
             } else {
-                val d = value.doubleOrNull
-                if (d == null || !d.isFinite()) {
+                val allowNumber = (mask and TYPE_NUMBER) != 0
+                val allowInteger = (mask and TYPE_INTEGER) != 0
+                if (!allowNumber && !allowInteger) {
                     false
-                } else if (allowNumber) {
+                } else if (parseLongFast(raw) != null) {
                     true
                 } else {
-                    // Integer schema with floating-point literal (e.g. 1.0): valid in check(),
-                    // but if strictInteger is set for parse(coerce=true), fall through to normalize 1.0 -> 1.
-                    !strictInteger && floor(d) == d
+                    val d = value.doubleOrNull
+                    if (d == null || !d.isFinite()) {
+                        false
+                    } else if (allowNumber) {
+                        true
+                    } else {
+                        // Integer schema with floating-point literal (e.g. 1.0): valid in check(),
+                        // but if strictInteger is set for parse(coerce=true), fall through to normalize 1.0 -> 1.
+                        !strictInteger && floor(d) == d
+                    }
                 }
             }
         }
@@ -1843,28 +2380,38 @@ private class CanonicalJsonKey(val element: JsonElement) {
         other is CanonicalJsonKey && jsonDeepEqual(element, other.element)
 }
 
-private const val MAX_EXACT_DOUBLE_LONG: Long = 1L shl 53
-
 private fun canonicalJsonHash(el: JsonElement): Int = when (el) {
     is JsonNull -> 0
     is JsonPrimitive -> {
         if (el.isString) {
             31 + el.content.hashCode()
         } else {
-            val b = el.booleanOrNull
-            if (b != null) {
-                if (b) 1231 else 1237
+            val raw = el.content
+            if (isJsonBooleanLiteral(raw)) {
+                if (raw.length == 4) 1231 else 1237
             } else {
-                val l = el.longOrNull
-                if (l != null && abs(l) > MAX_EXACT_DOUBLE_LONG) {
-                    l.hashCode()
+                val l = parseLongFast(raw)
+                if (l != null) {
+                    if (l > MAX_EXACT_DOUBLE_LONG || l < -MAX_EXACT_DOUBLE_LONG) {
+                        l.hashCode()
+                    } else {
+                        val d = if (l == 0L) 0.0 else l.toDouble()
+                        d.toBits().hashCode()
+                    }
                 } else {
                     val d = el.doubleOrNull
-                    if (d != null && !d.isNaN()) {
+                    if (d != null && d.isFinite()) {
                         val normalized = if (d == 0.0) 0.0 else d
-                        normalized.toBits().hashCode()
+                        if ((normalized > MAX_EXACT_DOUBLE_LONG.toDouble() || normalized < -MAX_EXACT_DOUBLE_LONG.toDouble()) &&
+                            normalized >= NEG_TWO_POW_63_DOUBLE && normalized < TWO_POW_63_DOUBLE
+                        ) {
+                            // Every IEEE 754 Double with |d| > 2^53 is an exact integer; match Long.hashCode()
+                            normalized.toLong().hashCode()
+                        } else {
+                            normalized.toBits().hashCode()
+                        }
                     } else {
-                        el.content.hashCode()
+                        raw.hashCode()
                     }
                 }
             }
@@ -1884,8 +2431,70 @@ private fun canonicalJsonHash(el: JsonElement): Int = when (el) {
 }
 
 private fun hasUniqueItems(array: JsonArray): Boolean {
-    if (array.size <= 1) return true
-    val seen = HashSet<CanonicalJsonKey>(array.size * 2)
+    val size = array.size
+    if (size <= 1) return true
+    if (size == 2) return !jsonDeepEqual(array[0], array[1])
+    if (size <= 4) {
+        for (i in 0 until size - 1) {
+            val a = array[i]
+            for (j in i + 1 until size) {
+                if (jsonDeepEqual(a, array[j])) return false
+            }
+        }
+        return true
+    }
+
+    // Fast path for homogeneous string arrays (zero CanonicalJsonKey boxing)
+    val first = array[0]
+    if (first is JsonPrimitive && first.isString) {
+        val seenStrings = HashSet<String>(size * 2)
+        seenStrings.add(first.content)
+        for (i in 1 until size) {
+            val item = array[i]
+            if (item is JsonPrimitive && item.isString) {
+                if (!seenStrings.add(item.content)) return false
+            } else {
+                // Mixed array: promote seen strings into CanonicalJsonKey set cleanly
+                val seen = HashSet<CanonicalJsonKey>(size * 2)
+                for (j in 0 until i) seen.add(CanonicalJsonKey(array[j]))
+                for (j in i until size) {
+                    if (!seen.add(CanonicalJsonKey(array[j]))) return false
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    // Fast path for homogeneous integer arrays (zero CanonicalJsonKey boxing)
+    if (first is JsonPrimitive && !first.isString && first !is JsonNull) {
+        val firstLong = parseLongFast(first.content)
+        if (firstLong != null) {
+            val seenLongs = HashSet<Long>(size * 2)
+            seenLongs.add(firstLong)
+            for (i in 1 until size) {
+                val item = array[i]
+                val lv = if (item is JsonPrimitive && !item.isString && item !is JsonNull) {
+                    parseLongFast(item.content)
+                } else {
+                    null
+                }
+                if (lv != null) {
+                    if (!seenLongs.add(lv)) return false
+                } else {
+                    val seen = HashSet<CanonicalJsonKey>(size * 2)
+                    for (j in 0 until i) seen.add(CanonicalJsonKey(array[j]))
+                    for (j in i until size) {
+                        if (!seen.add(CanonicalJsonKey(array[j]))) return false
+                    }
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
+    val seen = HashSet<CanonicalJsonKey>(size * 2)
     for (item in array) {
         if (!seen.add(CanonicalJsonKey(item))) return false
     }

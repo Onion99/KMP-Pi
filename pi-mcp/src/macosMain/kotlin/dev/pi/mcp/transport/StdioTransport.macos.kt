@@ -20,6 +20,7 @@ import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
 import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -36,7 +37,10 @@ import kotlinx.coroutines.withContext
 import platform.posix.EAGAIN
 import platform.posix.EINTR
 import platform.posix.EWOULDBLOCK
+import platform.posix.FD_CLOEXEC
+import platform.posix.F_GETFD
 import platform.posix.F_GETFL
+import platform.posix.F_SETFD
 import platform.posix.F_SETFL
 import platform.posix.O_NONBLOCK
 import platform.posix.POLLERR
@@ -156,6 +160,12 @@ public class MacOsStdioTransport(
                 val errRead = stderrPipe[0]
                 val errWrite = stderrPipe[1]
 
+                // Mark parent-only pipe ends close-on-exec before fork() so concurrent start()
+                // calls cannot leak parent pipe descriptors into sibling forked children.
+                setCloExec(inWrite)
+                setCloExec(outRead)
+                setCloExec(errRead)
+
                 val pid = fork()
                 if (pid < 0) {
                     close(inRead); close(inWrite)
@@ -219,6 +229,7 @@ public class MacOsStdioTransport(
             memScoped {
                 val fds = allocArray<pollfd>(2)
                 val statusVar = alloc<IntVar>()
+                statusVar.value = 0
 
                 while (!closed && (outOpen || errOpen) && scope?.isActive == true) {
                     fds[0].fd = if (outOpen) outFd else -1
@@ -377,9 +388,17 @@ private fun setNonBlocking(fd: Int) {
     }
 }
 
+private fun setCloExec(fd: Int) {
+    val flags = fcntl(fd, F_GETFD, 0)
+    if (flags >= 0) {
+        fcntl(fd, F_SETFD, flags or FD_CLOEXEC)
+    }
+}
+
 private suspend fun terminateMacOsProcessGroup(pid: Int, closeTimeoutMs: Long) {
     memScoped {
         val status = alloc<IntVar>()
+        status.value = 0
         val graceMs = minOf(500L, closeTimeoutMs).coerceAtLeast(0L)
         if (waitForMacOsExit(pid, status.ptr, graceMs)) return
 
@@ -397,7 +416,11 @@ private suspend fun waitForMacOsExit(pid: Int, statusPtr: CPointer<IntVar>, time
     var waited = 0L
     while (waited <= timeoutMs) {
         val r = waitpid(pid, statusPtr, WNOHANG)
-        if (r > 0 || r < 0) return true
+        if (r > 0) return true
+        if (r < 0) {
+            if (errno == EINTR) continue
+            return true
+        }
         if (waited >= timeoutMs) return false
         delay(20)
         waited += 20

@@ -5,10 +5,50 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.longOrNull
-import kotlin.math.abs
+import kotlin.math.floor
+
+internal const val MAX_EXACT_DOUBLE_LONG: Long = 1L shl 53
+internal const val NEG_TWO_POW_63_DOUBLE: Double = -9223372036854775808.0
+internal const val TWO_POW_63_DOUBLE: Double = 9223372036854775808.0
+
+internal fun isJsonBooleanLiteral(raw: String): Boolean =
+    (raw.length == 4 && raw == "true") || (raw.length == 5 && raw == "false")
+
+internal fun parseLongFast(s: String): Long? {
+    val len = s.length
+    if (len == 0 || len > 20) return null
+    var i = 0
+    val neg = s[0] == '-'
+    if (neg) {
+        if (len == 1) return null
+        i = 1
+    }
+    val limit = if (neg) Long.MIN_VALUE else -Long.MAX_VALUE
+    val multMin = limit / 10L
+    var result = 0L
+    while (i < len) {
+        val d = s[i].code - '0'.code
+        if (d !in 0..9) return null
+        if (result < multMin) return null
+        result *= 10L
+        if (result < limit + d) return null
+        result -= d
+        i++
+    }
+    return if (neg) result else -result
+}
+
+/**
+ * Exact mathematical equality between a 64-bit signed [Long] and an IEEE 754 [Double],
+ * avoiding precision loss above 2^53 and saturation at 2^63 (`Long.MAX_VALUE`).
+ */
+internal fun longEqualsDouble(l: Long, d: Double): Boolean {
+    if (!d.isFinite()) return false
+    if (d < NEG_TWO_POW_63_DOUBLE || d >= TWO_POW_63_DOUBLE) return false
+    if (floor(d) != d) return false
+    return d.toLong() == l
+}
 
 /**
  * Policy for handling unresolved `$ref` pointers during schema compilation/validation.
@@ -78,29 +118,42 @@ public object StandardFormats {
 }
 
 /**
- * JSON Schema structural equality (`const`, `enum`, `uniqueItems`), where `1` equals `1.0`.
+ * JSON Schema structural equality (`const`, `enum`, `uniqueItems`), where `1` equals `1.0`
+ * and 64-bit integers above 2^53 are compared exactly without lossy Double rounding.
  */
 public fun jsonDeepEqual(a: JsonElement, b: JsonElement): Boolean {
     if (a === b) return true
     return when {
         a is JsonNull && b is JsonNull -> true
         a is JsonPrimitive && b is JsonPrimitive -> {
+            if (a is JsonNull || b is JsonNull) return false
             if (a.isString || b.isString) {
                 a.isString && b.isString && a.content == b.content
             } else {
-                val ab = a.booleanOrNull
-                val bb = b.booleanOrNull
-                if (ab != null || bb != null) {
-                    ab != null && bb != null && ab == bb
+                val ac = a.content
+                val bc = b.content
+                val aBool = isJsonBooleanLiteral(ac)
+                val bBool = isJsonBooleanLiteral(bc)
+                if (aBool || bBool) {
+                    aBool && bBool && ac.length == bc.length
                 } else {
-                    val al = a.longOrNull
-                    val bl = b.longOrNull
-                    if (al != null && bl != null) {
-                        al == bl
-                    } else {
-                        val ad = a.doubleOrNull
-                        val bd = b.doubleOrNull
-                        ad != null && bd != null && !ad.isNaN() && !bd.isNaN() && abs(ad - bd) == 0.0
+                    val al = parseLongFast(ac)
+                    val bl = parseLongFast(bc)
+                    when {
+                        al != null && bl != null -> al == bl
+                        al != null -> {
+                            val bd = b.doubleOrNull
+                            bd != null && longEqualsDouble(al, bd)
+                        }
+                        bl != null -> {
+                            val ad = a.doubleOrNull
+                            ad != null && longEqualsDouble(bl, ad)
+                        }
+                        else -> {
+                            val ad = a.doubleOrNull
+                            val bd = b.doubleOrNull
+                            ad != null && bd != null && ad.isFinite() && bd.isFinite() && ad == bd
+                        }
                     }
                 }
             }

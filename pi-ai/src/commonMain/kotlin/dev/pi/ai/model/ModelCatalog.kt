@@ -10,7 +10,11 @@ public fun calculateCost(model: Model, usage: Usage): UsageCost {
     val inputCost = (model.cost.input / 1_000_000.0) * usage.input
     val outputCost = (model.cost.output / 1_000_000.0) * usage.output
     val cacheReadCost = (model.cost.cacheRead / 1_000_000.0) * usage.cacheRead
-    val cacheWriteCost = (model.cost.cacheWrite / 1_000_000.0) * usage.cacheWrite
+    // Anthropic charges 2x base input rate for 1h prompt-cache writes; remaining writes use model.cost.cacheWrite.
+    val rawLongWrite = (usage.cacheWrite1h ?: 0L).coerceAtLeast(0L)
+    val longWrite = if (usage.cacheWrite > 0L) minOf(rawLongWrite, usage.cacheWrite) else rawLongWrite
+    val shortWrite = (usage.cacheWrite - longWrite).coerceAtLeast(0L)
+    val cacheWriteCost = (model.cost.cacheWrite * shortWrite + model.cost.input * 2.0 * longWrite) / 1_000_000.0
     val total = if (usage.cost.totalFromProvider == true) {
         usage.cost.total
     } else {

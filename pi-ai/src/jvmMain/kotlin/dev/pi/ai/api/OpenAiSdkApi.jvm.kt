@@ -1090,12 +1090,15 @@ internal class SdkClientPool<K : Any, C : Any>(
         var evicted: Boolean = false,
     )
 
+    private var closeEpoch: Long = 0L
     private val entries = object : LinkedHashMap<K, Lease<C>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, Lease<C>>): Boolean = false
     }
 
     fun acquire(key: K, factory: () -> C): Lease<C> {
+        val observedEpoch: Long
         synchronized(this) {
+            observedEpoch = closeEpoch
             val existing = entries[key]
             if (existing != null) {
                 existing.refCount++
@@ -1107,6 +1110,11 @@ internal class SdkClientPool<K : Any, C : Any>(
         var duplicateToClose: C? = null
         val toClose = mutableListOf<C>()
         val result: Lease<C> = synchronized(this) {
+            if (closeEpoch != observedEpoch) {
+                // closeAll() ran while factory() was constructing this client; hand back a detached
+                // lease so release() closes it cleanly without re-inserting into a closed pool.
+                return@synchronized Lease(newClient, refCount = 1, evicted = true)
+            }
             val existing = entries[key]
             if (existing != null) {
                 existing.refCount++
@@ -1149,6 +1157,7 @@ internal class SdkClientPool<K : Any, C : Any>(
 
     fun closeAll() {
         val toClose = synchronized(this) {
+            closeEpoch++
             val ready = mutableListOf<C>()
             for (lease in entries.values) {
                 lease.evicted = true

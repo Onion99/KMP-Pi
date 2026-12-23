@@ -50,6 +50,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlin.concurrent.Volatile
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -77,6 +78,8 @@ public data class StreamableHttpTransportOptions(
  */
 public class McpSharedHttpClient {
     internal val client: HttpClient = createDefaultHttpClient()
+    private val oauthClientLazy = lazy { HttpClient(client.engine) { followRedirects = false } }
+    internal val oauthClient: HttpClient get() = oauthClientLazy.value
 
     public fun createTransport(
         url: String,
@@ -101,10 +104,13 @@ public class McpSharedHttpClient {
         stateKey = stateKey,
         serverUrl = serverUrl,
         store = store,
-        sharedHttpClient = client,
+        sharedHttpClient = oauthClient,
     )
 
     public fun close() {
+        if (oauthClientLazy.isInitialized()) {
+            runCatching { oauthClientLazy.value.close() }
+        }
         client.close()
     }
 }
@@ -123,14 +129,23 @@ public class StreamableHttpTransport(
     private val transportJob = SupervisorJob(options.scope.coroutineContext[Job])
     private val scope = CoroutineScope(options.scope.coroutineContext + transportJob)
 
+    @Volatile
     private var started = false
+    @Volatile
     private var closed = false
+    @Volatile
     private var sessionId: String? = null
+    @Volatile
     private var protocolVersion: String? = null
+    @Volatile
     private var lastToken: String? = null
+    @Volatile
     private var lastEventId: String? = null
+    @Volatile
     private var serverRetryMs: Long? = null
+    @Volatile
     private var getStreamDisabled = false
+    @Volatile
     private var getStreamJob: Job? = null
 
     public fun getSessionId(): String? = sessionId
@@ -386,7 +401,25 @@ public class StreamableHttpTransport(
                     for (ev in events) {
                         handleEvent(ev)
                         if (expectedRequestId != null && gotExpectedResponse) {
-                            runCatching { channel.cancel() }
+                            // Drain clean EOF quickly so the HTTP client returns the TCP/TLS socket to the
+                            // keep-alive pool; only cancel if the server holds the POST SSE stream open.
+                            if (!channel.isClosedForRead) {
+                                val drainedCleanly = withContext(Dispatchers.Default) {
+                                    withTimeoutOrNull(50L) {
+                                        var extraRead = 0
+                                        while (!channel.isClosedForRead && extraRead < 4096) {
+                                            val r = channel.readAvailable(buf, 0, minOf(buf.size, 4096 - extraRead))
+                                            if (r < 0) return@withTimeoutOrNull true
+                                            if (r == 0) break
+                                            extraRead += r
+                                        }
+                                        channel.isClosedForRead
+                                    }
+                                } == true
+                                if (!drainedCleanly) {
+                                    runCatching { channel.cancel() }
+                                }
+                            }
                             return receivedEvents
                         }
                     }
@@ -483,7 +516,7 @@ public class StreamableHttpTransport(
                             break
                         }
                         val backoff = min(
-                            (options.reconnect.initialDelayMs * 2.0.pow(attempt)).toLong(),
+                            (options.reconnect.initialDelayMs * 2.0.pow(attempt.coerceAtMost(30))).toLong(),
                             options.reconnect.maxDelayMs,
                         )
                         val waitMs = max(serverRetryMs ?: 0L, backoff)
@@ -498,7 +531,7 @@ public class StreamableHttpTransport(
                         break
                     }
                     val backoff = min(
-                        (options.reconnect.initialDelayMs * 2.0.pow(attempt)).toLong(),
+                        (options.reconnect.initialDelayMs * 2.0.pow(attempt.coerceAtMost(30))).toLong(),
                         options.reconnect.maxDelayMs,
                     )
                     val waitMs = max(serverRetryMs ?: 0L, backoff)

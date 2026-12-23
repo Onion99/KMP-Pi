@@ -40,12 +40,12 @@ kotlin {
             implementation(libs.ktor.client.core)
         }
         jvmMain.dependencies {
-            implementation(libs.ktor.client.cio)
+            implementation(libs.ktor.client.okhttp)
             implementation(libs.openai.java)
             implementation(libs.google.genai)
         }
         androidMain.dependencies {
-            implementation(libs.ktor.client.cio)
+            implementation(libs.ktor.client.okhttp)
         }
         appleMain.dependencies {
             implementation(libs.ktor.client.darwin)

@@ -3,6 +3,8 @@ package dev.pi.ai.stream
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -164,14 +166,19 @@ public class AssistantMessageEventStream : EventStream<AssistantMessageEvent, As
     private val startedAtWallMs: Long = currentTimeMillis()
     private val startedMark = TimeSource.Monotonic.markNow()
 
+    private val partialLock: PiLock = createPiLock()
     @Volatile
     private var lastPartial: AssistantMessage? = null
     private val pendingTextDeltas = LinkedHashMap<Int, StringBuilder>()
     private val pendingThinkingDeltas = LinkedHashMap<Int, StringBuilder>()
 
-    internal fun latestPartial(): AssistantMessage? {
-        val base = lastPartial ?: return null
-        if (pendingTextDeltas.isEmpty() && pendingThinkingDeltas.isEmpty()) return base
+    /**
+     * Returns the most up-to-date partial [AssistantMessage] including any throttled text/thinking
+     * deltas not yet materialized onto the last emitted event snapshot. Safe to call concurrently on abort.
+     */
+    public fun latestPartial(): AssistantMessage? = partialLock.withLock {
+        val base = lastPartial ?: return@withLock null
+        if (pendingTextDeltas.isEmpty() && pendingThinkingDeltas.isEmpty()) return@withLock base
         val merged = base.content.toMutableList()
         var changed = false
         for ((idx, sb) in pendingTextDeltas) {
@@ -186,52 +193,54 @@ public class AssistantMessageEventStream : EventStream<AssistantMessageEvent, As
             merged[idx] = block.copy(thinking = block.thinking + sb.toString())
             changed = true
         }
-        return if (changed) base.copy(content = merged) else base
+        if (changed) base.copy(content = merged) else base
     }
 
     override fun prepare(event: AssistantMessageEvent): AssistantMessageEvent {
-        when (event) {
-            is AssistantMessageEvent.Start -> lastPartial = event.partial
-            is AssistantMessageEvent.TextStart -> {
-                pendingTextDeltas.remove(event.contentIndex)
-                lastPartial = event.partial
-            }
-            is AssistantMessageEvent.TextDelta -> {
-                val prevTextRef = (lastPartial?.content?.getOrNull(event.contentIndex) as? TextContent)?.text
-                val nextTextRef = (event.partial.content.getOrNull(event.contentIndex) as? TextContent)?.text
-                if (nextTextRef !== prevTextRef) {
+        partialLock.withLock {
+            when (event) {
+                is AssistantMessageEvent.Start -> lastPartial = event.partial
+                is AssistantMessageEvent.TextStart -> {
                     pendingTextDeltas.remove(event.contentIndex)
-                } else if (event.delta.isNotEmpty()) {
-                    pendingTextDeltas.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
+                    lastPartial = event.partial
                 }
-                lastPartial = event.partial
-            }
-            is AssistantMessageEvent.TextEnd -> {
-                pendingTextDeltas.remove(event.contentIndex)
-                lastPartial = event.partial
-            }
-            is AssistantMessageEvent.ThinkingStart -> {
-                pendingThinkingDeltas.remove(event.contentIndex)
-                lastPartial = event.partial
-            }
-            is AssistantMessageEvent.ThinkingDelta -> {
-                val prevThinkRef = (lastPartial?.content?.getOrNull(event.contentIndex) as? ThinkingContent)?.thinking
-                val nextThinkRef = (event.partial.content.getOrNull(event.contentIndex) as? ThinkingContent)?.thinking
-                if (nextThinkRef !== prevThinkRef) {
+                is AssistantMessageEvent.TextDelta -> {
+                    val prevTextRef = (lastPartial?.content?.getOrNull(event.contentIndex) as? TextContent)?.text
+                    val nextTextRef = (event.partial.content.getOrNull(event.contentIndex) as? TextContent)?.text
+                    if (nextTextRef !== prevTextRef) {
+                        pendingTextDeltas.remove(event.contentIndex)
+                    } else if (event.delta.isNotEmpty()) {
+                        pendingTextDeltas.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
+                    }
+                    lastPartial = event.partial
+                }
+                is AssistantMessageEvent.TextEnd -> {
+                    pendingTextDeltas.remove(event.contentIndex)
+                    lastPartial = event.partial
+                }
+                is AssistantMessageEvent.ThinkingStart -> {
                     pendingThinkingDeltas.remove(event.contentIndex)
-                } else if (event.delta.isNotEmpty()) {
-                    pendingThinkingDeltas.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
+                    lastPartial = event.partial
                 }
-                lastPartial = event.partial
+                is AssistantMessageEvent.ThinkingDelta -> {
+                    val prevThinkRef = (lastPartial?.content?.getOrNull(event.contentIndex) as? ThinkingContent)?.thinking
+                    val nextThinkRef = (event.partial.content.getOrNull(event.contentIndex) as? ThinkingContent)?.thinking
+                    if (nextThinkRef !== prevThinkRef) {
+                        pendingThinkingDeltas.remove(event.contentIndex)
+                    } else if (event.delta.isNotEmpty()) {
+                        pendingThinkingDeltas.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
+                    }
+                    lastPartial = event.partial
+                }
+                is AssistantMessageEvent.ThinkingEnd -> {
+                    pendingThinkingDeltas.remove(event.contentIndex)
+                    lastPartial = event.partial
+                }
+                is AssistantMessageEvent.ToolCallStart -> lastPartial = event.partial
+                is AssistantMessageEvent.ToolCallDelta -> lastPartial = event.partial
+                is AssistantMessageEvent.ToolCallEnd -> lastPartial = event.partial
+                is AssistantMessageEvent.Done, is AssistantMessageEvent.Error -> Unit
             }
-            is AssistantMessageEvent.ThinkingEnd -> {
-                pendingThinkingDeltas.remove(event.contentIndex)
-                lastPartial = event.partial
-            }
-            is AssistantMessageEvent.ToolCallStart -> lastPartial = event.partial
-            is AssistantMessageEvent.ToolCallDelta -> lastPartial = event.partial
-            is AssistantMessageEvent.ToolCallEnd -> lastPartial = event.partial
-            is AssistantMessageEvent.Done, is AssistantMessageEvent.Error -> Unit
         }
         return when (event) {
             is AssistantMessageEvent.Done -> event.copy(message = withDuration(event.message))
