@@ -175,21 +175,27 @@ public class Box(
     }
 
     override fun render(width: Int): List<String> {
-        val curBordered = bordered && borderStyle != BorderStyle.NONE
+        val safeW = width.coerceAtLeast(0)
+        val curBordered = bordered && borderStyle != BorderStyle.NONE && safeW >= 2
         val curStyle = borderStyle
         val curTitle = title
         val curTitleRight = titleRight
         val curBgFn = bgFn
         val curBorderColorFn = borderColorFn
         val borderCols = if (curBordered) 2 else 0
-        val innerW = (width - paddingX * 2 - borderCols).coerceAtLeast(1)
-        val childLines = super.render(innerW)
+        val safePadX = if (safeW > borderCols + 1) {
+            paddingX.coerceIn(0, ((safeW - borderCols - 1) / 2).coerceAtLeast(0))
+        } else {
+            0
+        }
+        val effectiveInnerW = (safeW - borderCols - safePadX * 2).coerceAtLeast(0)
+        val childLines = super.render(effectiveInnerW.coerceAtLeast(1))
 
         val prevOut = cachedOut
         val prevChildren = cachedChildLines
         if (prevOut != null &&
             prevChildren != null &&
-            cachedWidth == width &&
+            cachedWidth == safeW &&
             cachedBordered == curBordered &&
             cachedBorderStyle == curStyle &&
             cachedTitle == curTitle &&
@@ -208,7 +214,7 @@ public class Box(
         val br = if (curStyle == BorderStyle.ROUNDED) "╯" else "┘"
 
         if (curBordered) {
-            val topInner = (width - 2).coerceAtLeast(0)
+            val topInner = (safeW - 2).coerceAtLeast(0)
             val top = formatBoxTopBorder(
                 tl = tl,
                 tr = tr,
@@ -217,15 +223,14 @@ public class Box(
                 titleRight = curTitleRight,
                 borderColorFn = curBorderColorFn,
             )
-            out += truncateToWidth(top, width, ellipsis = "")
+            out += truncateToWidth(top, safeW, ellipsis = "")
         }
 
-        val safePadX = paddingX.coerceAtLeast(0)
-        val leftPad = " ".repeat(safePadX)
+        val leftPad = if (safePadX > 0) " ".repeat(safePadX) else ""
         val rightPad = leftPad
         val vBar = if (curBordered) (curBorderColorFn?.invoke("│") ?: "│") else ""
-        val blankInner = " ".repeat((width - borderCols).coerceAtLeast(0))
-        val exactWidth = !curBordered && (innerW + safePadX * 2 == width)
+        val blankInner = " ".repeat((safeW - borderCols).coerceAtLeast(0))
+        val exactWidth = !curBordered && (effectiveInnerW + safePadX * 2 == safeW)
 
         repeat(paddingY) {
             val row = curBgFn?.invoke(blankInner) ?: blankInner
@@ -233,13 +238,13 @@ public class Box(
         }
 
         for (line in childLines) {
-            val innerFitted = truncateToWidth(line, innerW, ellipsis = "", pad = true)
+            val innerFitted = if (effectiveInnerW > 0) truncateToWidth(line, effectiveInnerW, ellipsis = "", pad = true) else ""
             val contentRow = if (safePadX == 0) innerFitted else leftPad + innerFitted + rightPad
-            val styled = curBgFn?.invoke(contentRow) ?: contentRow
+            val styled = curBgFn?.invoke(contentRow) ?: if (curBordered && '\u001B' in contentRow) contentRow + SEGMENT_RESET else contentRow
             out += when {
                 curBordered -> "$vBar$styled$vBar"
                 exactWidth -> styled
-                else -> padToWidth(styled, width)
+                else -> padToWidth(styled, safeW)
             }
         }
 
@@ -249,11 +254,11 @@ public class Box(
         }
 
         if (curBordered) {
-            val bottom = bl + "─".repeat((width - 2).coerceAtLeast(0)) + br
+            val bottom = bl + "─".repeat((safeW - 2).coerceAtLeast(0)) + br
             out += curBorderColorFn?.invoke(bottom) ?: bottom
         }
 
-        cachedWidth = width
+        cachedWidth = safeW
         cachedBordered = curBordered
         cachedBorderStyle = curStyle
         cachedTitle = curTitle
@@ -369,10 +374,11 @@ public class HStack(
     }
 
     override fun render(width: Int): List<String> {
-        if (entries.isEmpty()) return emptyList()
-        val intrinsics = entries.map { it.basis ?: (width / entries.size).coerceAtLeast(1) }
-        val widths = allocateStackSizes(entries, intrinsics, width, gap)
-        val colRenders = entries.mapIndexed { idx, e ->
+        val visible = entries.filter { it.visible?.invoke(width, Int.MAX_VALUE) ?: true }
+        if (visible.isEmpty()) return emptyList()
+        val intrinsics = visible.map { it.basis ?: (width / visible.size).coerceAtLeast(1) }
+        val widths = allocateStackSizes(visible, intrinsics, width, gap)
+        val colRenders = visible.mapIndexed { idx, e ->
             if (widths[idx] > 0) e.component.render(widths[idx]) else emptyList()
         }
         val maxRows = colRenders.maxOfOrNull { it.size } ?: 0
@@ -384,7 +390,7 @@ public class HStack(
             val sb = StringBuilder(width + 24)
             var writtenW = 0
             var emittedCols = 0
-            for (i in entries.indices) {
+            for (i in visible.indices) {
                 val w = widths[i]
                 if (w <= 0) continue
                 if (emittedCols > 0 && safeGap > 0) {
@@ -445,6 +451,7 @@ public class ScrollView(
     internal var anchorLinesFromBottom: Int = 0
         private set
     private var pendingAbsoluteTop: Int? = null
+    internal val currentPendingAbsoluteTop: Int? get() = pendingAbsoluteTop
 
     public fun getScrollTop(): Int = scrollTop
 
@@ -531,6 +538,13 @@ public class ScrollView(
         scrollTop = resolvedScrollTop.coerceAtLeast(0)
         anchorLinesFromBottom = resolvedFromBottom.coerceAtLeast(0)
         pendingAbsoluteTop = null
+        if (follow == ScrollFollow.END &&
+            anchorMode == ScrollAnchorMode.ABSOLUTE &&
+            anchorLinesFromBottom == 0 &&
+            contentH > 0
+        ) {
+            anchorMode = ScrollAnchorMode.END
+        }
         followingEnd = follow == ScrollFollow.END &&
             (anchorMode == ScrollAnchorMode.END || (anchorMode == ScrollAnchorMode.FROM_BOTTOM && anchorLinesFromBottom == 0))
     }

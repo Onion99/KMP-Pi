@@ -83,41 +83,114 @@ public fun allocateStackSizes(
     }
 
     val used = sizes.sum()
-    val diff = budget - used
+    var diff = budget - used
     if (diff > 0.0) {
-        val totalGrow = entries.sumOf { it.grow.coerceAtLeast(0.0) }
-        if (totalGrow > 0.0) {
+        val frozen = BooleanArray(n) { i ->
+            entries[i].grow <= 0.0 || sizes[i] >= entries[i].maxSize.toDouble()
+        }
+        while (diff > 1e-6) {
+            var totalGrow = 0.0
             for (i in 0 until n) {
+                if (!frozen[i]) totalGrow += entries[i].grow.coerceAtLeast(0.0)
+            }
+            if (totalGrow <= 0.0) break
+            var clampedAny = false
+            var consumed = 0.0
+            for (i in 0 until n) {
+                if (frozen[i]) continue
                 val g = entries[i].grow.coerceAtLeast(0.0)
-                if (g > 0.0) {
-                    val next = sizes[i] + diff * (g / totalGrow)
-                    sizes[i] = next.coerceIn(entries[i].minSize.toDouble(), entries[i].maxSize.toDouble())
+                val share = diff * (g / totalGrow)
+                val maxD = entries[i].maxSize.toDouble()
+                val next = sizes[i] + share
+                if (next >= maxD) {
+                    consumed += (maxD - sizes[i]).coerceAtLeast(0.0)
+                    sizes[i] = maxD
+                    frozen[i] = true
+                    clampedAny = true
+                } else {
+                    consumed += share
+                    sizes[i] = next
                 }
             }
+            diff -= consumed
+            if (!clampedAny) break
         }
     } else if (diff < 0.0) {
-        val deficit = -diff
-        val weightedShrink = DoubleArray(n) { i -> entries[i].shrink.coerceAtLeast(0.0) * sizes[i] }
-        val totalShrink = weightedShrink.sum()
-        if (totalShrink > 0.0) {
+        var deficit = -diff
+        val frozen = BooleanArray(n) { i ->
+            entries[i].shrink <= 0.0 || sizes[i] <= entries[i].minSize.toDouble()
+        }
+        while (deficit > 1e-6) {
+            var totalShrink = 0.0
+            val weights = DoubleArray(n)
             for (i in 0 until n) {
-                if (weightedShrink[i] > 0.0) {
-                    val next = sizes[i] - deficit * (weightedShrink[i] / totalShrink)
-                    sizes[i] = next.coerceIn(entries[i].minSize.toDouble(), entries[i].maxSize.toDouble())
+                if (!frozen[i]) {
+                    val w = entries[i].shrink.coerceAtLeast(0.0) * sizes[i]
+                    weights[i] = w
+                    totalShrink += w
                 }
             }
+            if (totalShrink <= 0.0) break
+            var clampedAny = false
+            var recovered = 0.0
+            for (i in 0 until n) {
+                if (frozen[i] || weights[i] <= 0.0) continue
+                val share = deficit * (weights[i] / totalShrink)
+                val minD = entries[i].minSize.toDouble()
+                val next = sizes[i] - share
+                if (next <= minD) {
+                    recovered += (sizes[i] - minD).coerceAtLeast(0.0)
+                    sizes[i] = minD
+                    frozen[i] = true
+                    clampedAny = true
+                } else {
+                    recovered += share
+                    sizes[i] = next
+                }
+            }
+            deficit -= recovered
+            if (!clampedAny) break
         }
     }
 
     val out = IntArray(n) { i -> floor(sizes[i]).toInt().coerceAtLeast(0) }
     var remainder = budget - out.sum()
-    var idx = 0
-    while (remainder > 0 && idx < n) {
-        if (entries[idx].grow > 0.0 && out[idx] < entries[idx].maxSize) {
-            out[idx]++
+    if (remainder > 0) {
+        val used = BooleanArray(n)
+        while (remainder > 0) {
+            var bestIdx = -1
+            var bestFrac = -1.0
+            for (i in 0 until n) {
+                if (used[i] || out[i] >= entries[i].maxSize) continue
+                val eligible = if (diff > 0) {
+                    entries[i].grow > 0.0
+                } else if (diff < 0) {
+                    entries[i].shrink > 0.0 && (sizes[i] - out[i]) > 0.0
+                } else {
+                    entries[i].grow > 0.0
+                }
+                if (!eligible) continue
+                val frac = sizes[i] - out[i]
+                if (frac > bestFrac) {
+                    bestFrac = frac
+                    bestIdx = i
+                }
+            }
+            if (bestIdx < 0) break
+            out[bestIdx]++
+            used[bestIdx] = true
             remainder--
         }
-        idx++
+    } else if (remainder < 0) {
+        var excess = -remainder
+        for (i in n - 1 downTo 0) {
+            if (excess <= 0) break
+            if (entries[i].shrink > 0.0 && out[i] > entries[i].minSize) {
+                val cut = minOf(excess, out[i] - entries[i].minSize)
+                out[i] -= cut
+                excess -= cut
+            }
+        }
     }
     return out
 }
@@ -161,6 +234,9 @@ private fun measureVerticalIntrinsic(
     val comp = entry.component
     val node = (comp as? LayoutProvider)?.layoutNode()
     if (node == null) {
+        if (comp is SizedComponent && entry.grow > 0.0) {
+            return PreMeasured(height = entry.minSize)
+        }
         val rendered = comp.render(width)
         return PreMeasured(height = rendered.size, lines = rendered)
     }
@@ -376,7 +452,10 @@ private fun tryLazyHistoryViewport(
         ScrollView.ScrollAnchorMode.END -> history.tailViewport(width, 0, viewportHeight)
         ScrollView.ScrollAnchorMode.FROM_BOTTOM -> history.tailViewport(width, sv.anchorLinesFromBottom, viewportHeight)
         ScrollView.ScrollAnchorMode.TOP -> history.headViewport(width, 0, viewportHeight)
-        ScrollView.ScrollAnchorMode.ABSOLUTE -> return null
+        ScrollView.ScrollAnchorMode.ABSOLUTE -> {
+            val targetTop = sv.currentPendingAbsoluteTop ?: sv.getScrollTop()
+            history.headViewport(width, targetTop, viewportHeight)
+        }
     }
     sv.applyWindowMetrics(slice.contentHeight, viewportHeight, slice.scrollTop, slice.linesFromBottom)
     return ScrollViewportResult(
@@ -397,7 +476,6 @@ private fun tryLazyContainerHistoryViewport(
     width: Int,
     viewportHeight: Int,
 ): ScrollViewportResult? {
-    if (sv.anchorMode == ScrollView.ScrollAnchorMode.ABSOLUTE) return null
     var history: ScrollHistory? = null
     for (child in root.children) {
         if (child is ScrollHistory) {

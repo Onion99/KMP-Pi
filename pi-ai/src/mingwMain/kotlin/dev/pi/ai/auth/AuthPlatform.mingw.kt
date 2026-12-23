@@ -18,17 +18,22 @@ import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import platform.posix.AF_INET
 import platform.posix.INVALID_SOCKET
 import platform.posix.IPPROTO_TCP
 import platform.posix.SOCKET
 import platform.posix.SOCK_STREAM
+import platform.posix.S_IFMT
+import platform.posix.S_IFREG
 import platform.posix.WSADATA
+import platform.posix.WSAGetLastError
 import platform.posix.WSAStartup
 import platform.posix.accept
 import platform.posix.bind
@@ -53,10 +58,14 @@ import platform.windows.CryptGenRandom
 import platform.windows.CryptReleaseContext
 import platform.windows.FIONBIO
 import platform.windows.HCRYPTPROVVar
+import platform.windows.MOVEFILE_REPLACE_EXISTING
+import platform.windows.MOVEFILE_WRITE_THROUGH
+import platform.windows.MoveFileExW
 import platform.windows.PROV_RSA_FULL
 import platform.windows.SW_SHOWNORMAL
 import platform.windows.ShellExecuteW
 import platform.windows.ioctlsocket
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import kotlin.concurrent.Volatile
 
@@ -100,13 +109,21 @@ internal actual fun nativeHomeDir(): String =
 internal actual val nativePathSeparator: Char = '\\'
 
 internal actual fun nativeOpenBrowserUrl(url: String): Boolean {
-    if (!url.startsWith("https://") && !url.startsWith("http://")) return false
-    val res = ShellExecuteW(null, "open", url, null, null, SW_SHOWNORMAL)
+    if (!isSafeBrowserUrl(url)) return false
+    val res = ShellExecuteW(null, "open", url.trim(), null, null, SW_SHOWNORMAL)
     return res != null && res.rawValue.toLong() > 32L
 }
 
 internal actual fun nativeRestrictFilePermissions(path: String) {
     // Windows ACLs govern user profile directories; POSIX mode bits do not apply.
+}
+
+internal actual fun nativeAtomicReplaceFile(from: String, to: String): Boolean =
+    MoveFileExW(from, to, (MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH).convert()) != 0
+
+internal actual fun nativeIsRegularFile(path: String): Boolean = memScoped {
+    val st = alloc<stat>()
+    stat(path, st.ptr) == 0 && (st.st_mode.toInt() and S_IFMT) == S_IFREG
 }
 
 internal actual fun nativeWriteSecretFile(path: String, bytes: ByteArray) {
@@ -131,9 +148,19 @@ internal actual fun nativeFileStatStamp(path: String): Pair<Long, Long>? = memSc
     else st.st_mtime to st.st_size.toLong()
 }
 
+private const val WSAEWOULDBLOCK_CODE: Int = 10035
+
 private class WinClosedFlag {
+    private val lock = createPiLock()
     @Volatile
     var value: Boolean = false
+
+    fun markClosed(): Boolean = lock.withLock {
+        if (value) false else {
+            value = true
+            true
+        }
+    }
 }
 
 private fun swapUShort16(v: Int): UShort =
@@ -198,77 +225,91 @@ internal actual suspend fun startNativeOAuthCallbackServer(
     val result = CompletableDeferred<Map<String, String>>()
     val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val closed = WinClosedFlag()
+    val connPermits = Semaphore(8)
 
     serverScope.launch {
-        while (!closed.value && !result.isCompleted) {
-            val clientSock = accept(listenSock, null, null)
-            if (clientSock == INVALID_SOCKET) {
-                delay(15L)
-                continue
-            }
-            launch {
-                try {
-                    memScoped {
-                        val nonBlocking = alloc<UIntVar>().apply { value = 1u }
-                        ioctlsocket(clientSock, FIONBIO.convert(), nonBlocking.ptr)
-                    }
-                    val reqText = readWinSockHttpRequest(clientSock, closed)
-                    if (reqText.isNotBlank()) {
-                        val responseBytes = processNativeOAuthHttpRequest(
-                            rawRequest = reqText,
-                            providerName = providerName,
-                            normalizedPath = normalizedPath,
-                            expectedState = expectedState,
-                            onResult = { outcome ->
-                                outcome.onSuccess { result.complete(it) }
-                                    .onFailure { result.completeExceptionally(it) }
-                            },
-                        )
-                        writeAllWinSock(clientSock, responseBytes)
-                    }
-                } finally {
+        try {
+            while (!closed.value && !result.isCompleted) {
+                val clientSock = accept(listenSock, null, null)
+                if (clientSock == INVALID_SOCKET) {
+                    delay(15L)
+                    continue
+                }
+                if (!connPermits.tryAcquire()) {
                     closesocket(clientSock)
+                    continue
+                }
+                try {
+                    launch(start = CoroutineStart.ATOMIC) {
+                        var pendingOutcome: Result<Map<String, String>>? = null
+                        try {
+                            memScoped {
+                                val nonBlocking = alloc<UIntVar>().apply { value = 1u }
+                                ioctlsocket(clientSock, FIONBIO.convert(), nonBlocking.ptr)
+                            }
+                            val reqText = readWinSockHttpRequest(clientSock, closed)
+                            if (reqText.isNotBlank()) {
+                                val httpRes = processNativeOAuthHttpRequest(
+                                    rawRequest = reqText,
+                                    providerName = providerName,
+                                    normalizedPath = normalizedPath,
+                                    expectedState = expectedState,
+                                )
+                                writeAllWinSock(clientSock, httpRes.responseBytes)
+                                pendingOutcome = httpRes.outcome
+                            }
+                        } finally {
+                            closesocket(clientSock)
+                            connPermits.release()
+                            pendingOutcome?.onSuccess { result.complete(it) }
+                                ?.onFailure { result.completeExceptionally(it) }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    closesocket(clientSock)
+                    connPermits.release()
+                    throw t
                 }
             }
+        } finally {
+            closesocket(listenSock)
         }
     }
 
-    val uri = "http://$host:$boundPort$normalizedPath"
+    val uri = "http://${formatLoopbackUriHost(host)}:$boundPort$normalizedPath"
     return object : OAuthCallbackHandle {
         override val redirectUri: String = uri
 
         override suspend fun awaitCallback(): Map<String, String> = result.await()
 
         override fun close() {
-            if (closed.value) return
-            closed.value = true
+            if (!closed.markClosed()) return
             result.cancel()
-            closesocket(listenSock)
             serverScope.cancel()
         }
     }
 }
 
 private suspend fun readWinSockHttpRequest(sock: SOCKET, closed: WinClosedFlag): String {
-    val sb = StringBuilder()
-    val buf = ByteArray(4096)
+    val out = ByteArray(16_384)
     val deadline = currentTimeMillis() + 5_000L
     var total = 0
-    while (total < 16_384 && !closed.value && currentTimeMillis() < deadline) {
-        val n = buf.usePinned { pinned ->
-            recv(sock, pinned.addressOf(0), buf.size, 0)
+    while (total < out.size && !closed.value && currentTimeMillis() < deadline) {
+        val n = out.usePinned { pinned ->
+            recv(sock, pinned.addressOf(total), out.size - total, 0)
         }
         if (n > 0) {
-            sb.append(buf.decodeToString(0, n))
             total += n
-            if ("\r\n\r\n" in sb || "\n\n" in sb) break
+            if (containsNativeHttpHeaderEnd(out, total)) break
         } else if (n == 0) {
             break
-        } else {
+        } else if (WSAGetLastError() == WSAEWOULDBLOCK_CODE) {
             delay(10L)
+        } else {
+            break
         }
     }
-    return sb.toString()
+    return if (total == 0) "" else out.decodeToString(0, total)
 }
 
 private suspend fun writeAllWinSock(sock: SOCKET, data: ByteArray) {
@@ -282,8 +323,10 @@ private suspend fun writeAllWinSock(sock: SOCKET, data: ByteArray) {
             sent += n
         } else if (n == 0) {
             break
-        } else {
+        } else if (WSAGetLastError() == WSAEWOULDBLOCK_CODE) {
             delay(5L)
+        } else {
+            break
         }
     }
 }

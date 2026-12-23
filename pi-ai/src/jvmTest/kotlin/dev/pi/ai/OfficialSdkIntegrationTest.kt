@@ -734,7 +734,16 @@ data: {"type":"response.completed","sequence_number":11,"response":{"id":"resp_s
             expectedState = "st_xss",
         )
         try {
-            val conn = URL("http://127.0.0.1:$freePort/auth/callback?error=access_denied&error_description=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E")
+            // Unauthenticated error without matching state must be rejected with state mismatch (CSRF DoS protection)
+            val csrfConn = URL("http://127.0.0.1:$freePort/auth/callback?error=access_denied&error_description=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E")
+                .openConnection() as HttpURLConnection
+            assertEquals(400, csrfConn.responseCode)
+            val csrfBody = csrfConn.errorStream.readAllBytes().toString(StandardCharsets.UTF_8)
+            assertTrue("OAuth state mismatch" in csrfBody, "Expected state mismatch before trusting error: $csrfBody")
+            csrfConn.disconnect()
+
+            // Authenticated error with matching state escapes HTML and emits security headers
+            val conn = URL("http://127.0.0.1:$freePort/auth/callback?state=st_xss&error=access_denied&error_description=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E")
                 .openConnection() as HttpURLConnection
             assertEquals(400, conn.responseCode)
             assertEquals("nosniff", conn.getHeaderField("X-Content-Type-Options"))

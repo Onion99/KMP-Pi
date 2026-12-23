@@ -345,7 +345,7 @@ public class ExtensionRegistry private constructor(
             if (extensions.isEmpty()) return EMPTY
 
             val loaded = ArrayList<LoadedExtensionInfo>(extensions.size)
-            val tools = ArrayList<AgentTool>()
+            val toolsByName = LinkedHashMap<String, AgentTool>()
             val commandsByName = LinkedHashMap<String, ExtensionCommand>()
             val beforeTool = ArrayList<suspend (BeforeToolCallContext) -> BeforeToolCallResult?>()
             val afterTool = ArrayList<suspend (AfterToolCallContext) -> AfterToolCallResult?>()
@@ -360,8 +360,10 @@ public class ExtensionRegistry private constructor(
                 val extCmds = ArrayList<String>()
                 val api = object : PiExtensionApi {
                     override fun registerTool(tool: AgentTool) {
-                        tools.add(tool)
-                        extTools.add(tool.name)
+                        val toolName = tool.name.trim()
+                        require(toolName.isNotEmpty()) { "Extension tool name must not be blank (extension '${ext.name}')" }
+                        toolsByName[toolName] = tool
+                        extTools.add(toolName)
                     }
 
                     override fun registerCommand(command: ExtensionCommand) {
@@ -413,7 +415,7 @@ public class ExtensionRegistry private constructor(
 
             return ExtensionRegistry(
                 loadedExtensions = loaded,
-                tools = tools,
+                tools = toolsByName.values.toList(),
                 commandsByName = commandsByName,
                 beforeToolCallHandlers = beforeTool,
                 afterToolCallHandlers = afterTool,

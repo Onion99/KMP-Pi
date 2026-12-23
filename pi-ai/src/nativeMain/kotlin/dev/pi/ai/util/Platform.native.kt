@@ -23,7 +23,7 @@ public actual fun createDefaultHttpClient(): HttpClient = createNativeHttpClient
 
 public actual fun formatIsoUtc(epochMillis: Long): String = formatIsoUtcCommon(epochMillis)
 
-internal actual class IdentityCache<K : Any, V : Any> actual constructor(
+public actual class IdentityCache<K : Any, V : Any> actual constructor(
     private val maxEntries: Int,
 ) {
     private class IdentityKey<K : Any>(val key: K) {
@@ -32,15 +32,17 @@ internal actual class IdentityCache<K : Any, V : Any> actual constructor(
         override fun equals(other: Any?): Boolean = other is IdentityKey<*> && other.key === key
     }
 
+    private val writeLock: PiLock = createPiLock()
+
     @Volatile
     private var map: LinkedHashMap<IdentityKey<K>, V> = LinkedHashMap()
 
-    actual fun get(key: K): V? = map[IdentityKey(key)]
+    public actual fun get(key: K): V? = map[IdentityKey(key)]
 
-    actual fun put(key: K, value: V) {
+    public actual fun put(key: K, value: V) = writeLock.withLock {
         val cur = map
         val idKey = IdentityKey(key)
-        if (cur[idKey] === value) return
+        if (cur[idKey] === value) return@withLock
         val next = LinkedHashMap<IdentityKey<K>, V>(minOf(cur.size + 4, maxEntries + 4))
         if (cur.size >= maxEntries) {
             var skip = (maxEntries / 8).coerceAtLeast(1)

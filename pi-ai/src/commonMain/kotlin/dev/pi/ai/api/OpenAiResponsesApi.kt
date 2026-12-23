@@ -37,6 +37,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -117,8 +118,12 @@ internal suspend fun consumeOpenAiResponsesSse(
     val toolItemsById = LinkedHashMap<String, ToolItemAcc>()
     var activeTextIdx = -1
     var activeTextAcc: StreamingTextAccumulator? = null
+    var currentMessageEmitted = false
     var activeThinkingIdx = -1
     var activeThinkingAcc: StreamingTextAccumulator? = null
+    var activeReasoningItemOpen = false
+    var activeThinkingPartsDone = 0
+    var activeThinkingPartHasDeltas = false
 
     suspend fun emitStartIfNeeded() {
         if (!started) {
@@ -154,6 +159,7 @@ internal suspend fun consumeOpenAiResponsesSse(
                         blocks.add(TextContent(""))
                         activeTextIdx = blocks.lastIndex
                         activeTextAcc = StreamingTextAccumulator()
+                        currentMessageEmitted = true
                         output = output.copy(content = blocks.toList())
                         stream.send(AssistantMessageEvent.TextStart(activeTextIdx, output))
                     }
@@ -161,28 +167,37 @@ internal suspend fun consumeOpenAiResponsesSse(
                         blocks.add(ThinkingContent(""))
                         activeThinkingIdx = blocks.lastIndex
                         activeThinkingAcc = StreamingTextAccumulator()
+                        activeReasoningItemOpen = true
+                        activeThinkingPartsDone = 0
+                        activeThinkingPartHasDeltas = false
                         output = output.copy(content = blocks.toList())
                         stream.send(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                     }
                     "function_call" -> {
-                        val itemId = item["id"]?.jsonPrimitive?.contentOrNull ?: "fc_${blocks.size}"
-                        val callId = item["call_id"]?.jsonPrimitive?.contentOrNull ?: itemId
-                        val name = item["name"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val itemId = (item["id"] as? JsonPrimitive)?.contentOrNull ?: "fc_${blocks.size}"
+                        val callId = (item["call_id"] as? JsonPrimitive)?.contentOrNull ?: itemId
+                        val name = (item["name"] as? JsonPrimitive)?.contentOrNull ?: ""
                         blocks.add(ToolCall(id = callId, name = name, arguments = JsonObject(emptyMap())))
                         val idx = blocks.lastIndex
-                        toolItemsById[itemId] = ToolItemAcc(idx, callId, name)
+                        val acc = ToolItemAcc(idx, callId, name)
+                        val initialArgs = (item["arguments"] as? JsonPrimitive)?.contentOrNull
+                        if (!initialArgs.isNullOrEmpty()) {
+                            acc.argsAcc.append(initialArgs)
+                        }
+                        toolItemsById[itemId] = acc
                         output = output.copy(content = blocks.toList())
                         stream.send(AssistantMessageEvent.ToolCallStart(idx, output))
                     }
                 }
             }
-            "response.output_text.delta" -> {
+            "response.output_text.delta", "response.refusal.delta" -> {
                 emitStartIfNeeded()
-                val delta = obj["delta"]?.jsonPrimitive?.contentOrNull ?: return@executeSsePost
+                val delta = (obj["delta"] as? JsonPrimitive)?.contentOrNull ?: return@executeSsePost
                 if (activeTextIdx < 0) {
                     blocks.add(TextContent(""))
                     activeTextIdx = blocks.lastIndex
                     activeTextAcc = StreamingTextAccumulator()
+                    currentMessageEmitted = true
                     output = output.copy(content = blocks.toList())
                     stream.send(AssistantMessageEvent.TextStart(activeTextIdx, output))
                 }
@@ -196,9 +211,10 @@ internal suspend fun consumeOpenAiResponsesSse(
                 }
                 stream.send(AssistantMessageEvent.TextDelta(activeTextIdx, delta, output))
             }
-            "response.output_text.done" -> {
+            "response.output_text.done", "response.refusal.done" -> {
                 if (activeTextIdx in blocks.indices) {
-                    val full = obj["text"]?.jsonPrimitive?.contentOrNull
+                    val full = (obj["text"] as? JsonPrimitive)?.contentOrNull
+                        ?: (obj["refusal"] as? JsonPrimitive)?.contentOrNull
                         ?: activeTextAcc?.fullText()
                         ?: (blocks[activeTextIdx] as TextContent).text
                     blocks[activeTextIdx] = TextContent(full)
@@ -206,68 +222,181 @@ internal suspend fun consumeOpenAiResponsesSse(
                     stream.send(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
                     activeTextIdx = -1
                     activeTextAcc = null
+                } else {
+                    val full = (obj["text"] as? JsonPrimitive)?.contentOrNull
+                        ?: (obj["refusal"] as? JsonPrimitive)?.contentOrNull
+                    if (!full.isNullOrEmpty()) {
+                        emitStartIfNeeded()
+                        blocks.add(TextContent(full))
+                        val idx = blocks.lastIndex
+                        currentMessageEmitted = true
+                        output = output.copy(content = blocks.toList())
+                        stream.send(AssistantMessageEvent.TextStart(idx, output))
+                        stream.send(AssistantMessageEvent.TextDelta(idx, full, output))
+                        stream.send(AssistantMessageEvent.TextEnd(idx, full, output))
+                    }
                 }
             }
             "response.reasoning_summary_text.delta", "response.reasoning_text.delta" -> {
                 emitStartIfNeeded()
-                val delta = obj["delta"]?.jsonPrimitive?.contentOrNull ?: return@executeSsePost
+                val delta = (obj["delta"] as? JsonPrimitive)?.contentOrNull ?: return@executeSsePost
                 if (activeThinkingIdx < 0) {
                     blocks.add(ThinkingContent(""))
                     activeThinkingIdx = blocks.lastIndex
                     activeThinkingAcc = StreamingTextAccumulator()
+                    activeThinkingPartsDone = 0
+                    activeThinkingPartHasDeltas = false
                     output = output.copy(content = blocks.toList())
                     stream.send(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                 }
                 val acc = activeThinkingAcc
                     ?: StreamingTextAccumulator((blocks[activeThinkingIdx] as ThinkingContent).thinking).also { activeThinkingAcc = it }
-                acc.append(delta)
+                val effectiveDelta = if (activeThinkingPartsDone > 0 && acc.length > 0) {
+                    activeThinkingPartsDone = 0
+                    "\n\n$delta"
+                } else {
+                    delta
+                }
+                acc.append(effectiveDelta)
+                activeThinkingPartHasDeltas = true
                 val (snap, changed) = acc.previewSnapshot()
                 if (changed) {
                     val prev = blocks[activeThinkingIdx] as ThinkingContent
                     blocks[activeThinkingIdx] = prev.copy(thinking = snap)
                     output = output.copy(content = blocks.toList())
                 }
-                stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, delta, output))
+                stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, effectiveDelta, output))
             }
             "response.reasoning_summary_text.done", "response.reasoning_text.done" -> {
                 if (activeThinkingIdx in blocks.indices) {
                     val prev = blocks[activeThinkingIdx] as ThinkingContent
-                    val full = obj["text"]?.jsonPrimitive?.contentOrNull
-                        ?: activeThinkingAcc?.fullText()
-                        ?: prev.thinking
-                    blocks[activeThinkingIdx] = prev.copy(thinking = full)
-                    output = output.copy(content = blocks.toList())
-                    stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
-                    activeThinkingIdx = -1
-                    activeThinkingAcc = null
+                    val partText = (obj["text"] as? JsonPrimitive)?.contentOrNull
+                    if (activeReasoningItemOpen) {
+                        // Keep the reasoning block open across multi-part summaries until response.output_item.done.
+                        val acc = activeThinkingAcc
+                            ?: StreamingTextAccumulator(prev.thinking).also { activeThinkingAcc = it }
+                        var emittedDelta: String? = null
+                        if (!activeThinkingPartHasDeltas && !partText.isNullOrEmpty()) {
+                            val chunk = if (activeThinkingPartsDone > 0 && acc.length > 0) {
+                                activeThinkingPartsDone = 0
+                                "\n\n$partText"
+                            } else {
+                                partText
+                            }
+                            acc.append(chunk)
+                            emittedDelta = chunk
+                        }
+                        val full = acc.fullText()
+                        blocks[activeThinkingIdx] = prev.copy(thinking = full)
+                        output = output.copy(content = blocks.toList())
+                        if (emittedDelta != null) {
+                            stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, emittedDelta, output))
+                        }
+                        activeThinkingPartsDone++
+                        activeThinkingPartHasDeltas = false
+                    } else {
+                        val full = partText ?: activeThinkingAcc?.fullText() ?: prev.thinking
+                        blocks[activeThinkingIdx] = prev.copy(thinking = full)
+                        output = output.copy(content = blocks.toList())
+                        stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
+                        activeThinkingIdx = -1
+                        activeThinkingAcc = null
+                        activeThinkingPartHasDeltas = false
+                    }
+                }
+            }
+            "response.reasoning_summary_part.done" -> {
+                if (activeReasoningItemOpen && activeThinkingIdx in blocks.indices && activeThinkingPartHasDeltas) {
+                    activeThinkingPartsDone++
+                    activeThinkingPartHasDeltas = false
                 }
             }
             "response.output_item.done" -> {
                 val item = obj["item"] as? JsonObject ?: return@executeSsePost
-                if (item["type"]?.jsonPrimitive?.contentOrNull == "reasoning") {
-                    val serializedItem = PiAiJson.encodeToString(JsonObject.serializer(), item)
-                    val targetIdx = if (activeThinkingIdx in blocks.indices) {
-                        activeThinkingIdx
-                    } else {
-                        blocks.indexOfLast { it is ThinkingContent }
-                    }
-                    if (targetIdx in blocks.indices) {
-                        val prev = blocks[targetIdx] as ThinkingContent
-                        val full = if (targetIdx == activeThinkingIdx) {
-                            activeThinkingAcc?.fullText() ?: prev.thinking
+                when ((item["type"] as? JsonPrimitive)?.contentOrNull) {
+                    "reasoning" -> {
+                        val serializedItem = PiAiJson.encodeToString(JsonObject.serializer(), item)
+                        val targetIdx = if (activeThinkingIdx in blocks.indices) {
+                            activeThinkingIdx
                         } else {
-                            prev.thinking
+                            blocks.indexOfLast { it is ThinkingContent && it.thinkingSignature == null }
                         }
-                        blocks[targetIdx] = prev.copy(thinking = full, thinkingSignature = serializedItem)
-                        output = output.copy(content = blocks.toList())
-                        if (targetIdx == activeThinkingIdx) {
-                            stream.send(AssistantMessageEvent.ThinkingEnd(targetIdx, full, output))
-                            activeThinkingIdx = -1
-                            activeThinkingAcc = null
+                        if (targetIdx in blocks.indices) {
+                            val prev = blocks[targetIdx] as ThinkingContent
+                            val full = if (targetIdx == activeThinkingIdx) {
+                                activeThinkingAcc?.fullText() ?: prev.thinking
+                            } else {
+                                prev.thinking
+                            }
+                            blocks[targetIdx] = prev.copy(thinking = full, thinkingSignature = serializedItem)
+                            output = output.copy(content = blocks.toList())
+                            if (targetIdx == activeThinkingIdx) {
+                                stream.send(AssistantMessageEvent.ThinkingEnd(targetIdx, full, output))
+                                activeThinkingIdx = -1
+                                activeThinkingAcc = null
+                            }
+                        } else {
+                            emitStartIfNeeded()
+                            blocks.add(ThinkingContent(thinking = "", thinkingSignature = serializedItem))
+                            output = output.copy(content = blocks.toList())
                         }
-                    } else {
-                        blocks.add(ThinkingContent(thinking = "", thinkingSignature = serializedItem))
-                        output = output.copy(content = blocks.toList())
+                        activeReasoningItemOpen = false
+                        activeThinkingPartsDone = 0
+                        activeThinkingPartHasDeltas = false
+                    }
+                    "function_call" -> {
+                        val itemId = (item["id"] as? JsonPrimitive)?.contentOrNull
+                        val callId = (item["call_id"] as? JsonPrimitive)?.contentOrNull ?: itemId ?: "fc_${blocks.size}"
+                        val name = (item["name"] as? JsonPrimitive)?.contentOrNull ?: ""
+                        val rawArgs = (item["arguments"] as? JsonPrimitive)?.contentOrNull
+                        val acc = (itemId?.let { toolItemsById[it] })
+                            ?: toolItemsById.values.firstOrNull { it.callId == callId }
+                            ?: run {
+                                emitStartIfNeeded()
+                                blocks.add(ToolCall(id = callId, name = name, arguments = JsonObject(emptyMap())))
+                                val idx = blocks.lastIndex
+                                output = output.copy(content = blocks.toList())
+                                stream.send(AssistantMessageEvent.ToolCallStart(idx, output))
+                                ToolItemAcc(idx, callId, name).also { toolItemsById[itemId ?: callId] = it }
+                            }
+                        if (!acc.finalized) {
+                            val parsed = acc.argsAcc.finalize(rawArgs)
+                            val tc = ToolCall(
+                                id = acc.callId,
+                                name = acc.name.ifEmpty { name },
+                                arguments = parsed.arguments,
+                                argumentsError = parsed.argumentsError,
+                            )
+                            acc.finalized = true
+                            blocks[acc.contentIndex] = tc
+                            output = output.copy(content = blocks.toList())
+                            stream.send(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
+                        }
+                    }
+                    "message" -> {
+                        val doneContent = item["content"] as? JsonArray
+                        val itemText = doneContent?.mapNotNull { part ->
+                            val po = part as? JsonObject ?: return@mapNotNull null
+                            (po["text"] as? JsonPrimitive)?.contentOrNull
+                                ?: (po["refusal"] as? JsonPrimitive)?.contentOrNull
+                        }?.joinToString("")?.takeIf { it.isNotEmpty() }
+                        if (activeTextIdx in blocks.indices) {
+                            val full = itemText ?: activeTextAcc?.fullText() ?: (blocks[activeTextIdx] as TextContent).text
+                            blocks[activeTextIdx] = TextContent(full)
+                            output = output.copy(content = blocks.toList())
+                            stream.send(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
+                            activeTextIdx = -1
+                            activeTextAcc = null
+                        } else if (!currentMessageEmitted && itemText != null) {
+                            emitStartIfNeeded()
+                            blocks.add(TextContent(itemText))
+                            val idx = blocks.lastIndex
+                            output = output.copy(content = blocks.toList())
+                            stream.send(AssistantMessageEvent.TextStart(idx, output))
+                            stream.send(AssistantMessageEvent.TextDelta(idx, itemText, output))
+                            stream.send(AssistantMessageEvent.TextEnd(idx, itemText, output))
+                        }
+                        currentMessageEmitted = false
                     }
                 }
             }
@@ -300,7 +429,15 @@ internal suspend fun consumeOpenAiResponsesSse(
             }
             "response.completed", "response.incomplete", "response.done" -> {
                 val resp = obj["response"] as? JsonObject
-                val status = resp?.get("status")?.jsonPrimitive?.contentOrNull
+                if (resp != null) {
+                    output = output.copy(
+                        responseId = (resp["id"] as? JsonPrimitive)?.contentOrNull ?: output.responseId,
+                        responseModel = (resp["model"] as? JsonPrimitive)?.contentOrNull ?: output.responseModel,
+                    )
+                }
+                val status = (resp?.get("status") as? JsonPrimitive)?.contentOrNull
+                val incompleteReason = (resp?.get("incomplete_details") as? JsonObject)
+                    ?.get("reason")?.let { it as? JsonPrimitive }?.contentOrNull
                 (resp?.get("usage") as? JsonObject)?.let { u ->
                     val inputTok = u["input_tokens"]?.jsonPrimitive?.longOrNull ?: 0L
                     val outputTok = u["output_tokens"]?.jsonPrimitive?.longOrNull ?: 0L
@@ -320,11 +457,26 @@ internal suspend fun consumeOpenAiResponsesSse(
                     output = output.copy(usage = usage.copy(cost = calculateCost(model, usage)))
                 }
                 val reason = when {
-                    eventType == "response.incomplete" || status == "incomplete" -> StopReason.LENGTH
+                    status == "failed" -> StopReason.ERROR
+                    status == "cancelled" -> StopReason.ABORTED
+                    eventType == "response.incomplete" || status == "incomplete" -> {
+                        if (incompleteReason == "content_filter") StopReason.ERROR else StopReason.LENGTH
+                    }
                     blocks.any { it is ToolCall } -> StopReason.TOOL_USE
                     else -> StopReason.STOP
                 }
-                output = output.copy(rawStopReason = status, stopReason = reason)
+                val errMsg = if (reason == StopReason.ERROR) {
+                    (resp?.get("error") as? JsonObject)?.get("message")?.let { it as? JsonPrimitive }?.contentOrNull
+                        ?: incompleteReason?.let { "OpenAI Responses incomplete: $it" }
+                        ?: "OpenAI Responses failed"
+                } else {
+                    output.errorMessage
+                }
+                output = output.copy(
+                    rawStopReason = incompleteReason ?: status,
+                    stopReason = reason,
+                    errorMessage = errMsg,
+                )
             }
             "response.failed", "error" -> {
                 val errMsg = ((obj["response"] as? JsonObject)?.get("error") as? JsonObject)
@@ -345,8 +497,9 @@ internal suspend fun consumeOpenAiResponsesSse(
         stream.send(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
     }
     if (activeThinkingIdx in blocks.indices && activeThinkingAcc != null) {
+        val prev = blocks[activeThinkingIdx] as ThinkingContent
         val full = activeThinkingAcc!!.fullText()
-        blocks[activeThinkingIdx] = ThinkingContent(full)
+        blocks[activeThinkingIdx] = prev.copy(thinking = full)
         output = output.copy(content = blocks.toList())
         stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
     }
@@ -370,7 +523,11 @@ internal suspend fun consumeOpenAiResponsesSse(
         else -> StopReason.STOP
     }
     val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
-    stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+    if (finalReason == StopReason.ERROR || finalReason == StopReason.ABORTED) {
+        stream.send(AssistantMessageEvent.Error(finalReason, finalMsg))
+    } else {
+        stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+    }
     stream.end(finalMsg)
 }
 
@@ -397,9 +554,12 @@ internal fun buildOpenAiResponsesPayload(
         put("model", model.id)
         put("stream", true)
         put("store", false)
+        val reasoningActive = model.reasoning && options.reasoning != null && options.reasoning != ThinkingLevel.OFF
         if (codexMode) {
             put("parallel_tool_calls", true)
-            put("include", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("reasoning.encrypted_content")) })
+        }
+        if (codexMode || reasoningActive) {
+            put("include", buildJsonArray { add(JsonPrimitive("reasoning.encrypted_content")) })
         }
         if (systemPrompt.isNotEmpty()) {
             put("instructions", sanitizeSurrogates(systemPrompt))
@@ -474,37 +634,60 @@ private fun convertResponsesInputItems(messages: List<Message>): List<JsonObject
                 }
             }
             is AssistantMessage -> {
-                for (block in msg.content) {
-                    if (block is ThinkingContent && !block.thinkingSignature.isNullOrBlank()) {
-                        val parsed = runCatching {
-                            PiAiJson.parseToJsonElement(block.thinkingSignature) as? JsonObject
-                        }.getOrNull()
-                        if (parsed != null && parsed["type"]?.jsonPrimitive?.contentOrNull == "reasoning") {
-                            items += parsed
-                        }
-                    }
-                }
-                val text = msg.textContent()
-                if (text.isNotEmpty()) {
-                    items += buildJsonObject {
-                        put("type", "message")
-                        put("role", "assistant")
-                        put("content", buildJsonArray {
-                            add(buildJsonObject {
-                                put("type", "output_text")
-                                put("text", sanitizeSurrogates(text))
+                // Preserve original block ordering when replaying reasoning, text, and function_call items.
+                // With store=false, only replay reasoning items that carry encrypted_content.
+                val textBuf = StringBuilder()
+                fun flushText() {
+                    if (textBuf.isNotEmpty()) {
+                        items += buildJsonObject {
+                            put("type", "message")
+                            put("role", "assistant")
+                            put("content", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("type", "output_text")
+                                    put("text", sanitizeSurrogates(textBuf.toString()))
+                                })
                             })
-                        })
+                        }
+                        textBuf.setLength(0)
                     }
                 }
-                for (tc in msg.toolCalls()) {
-                    items += buildJsonObject {
-                        put("type", "function_call")
-                        put("call_id", tc.id)
-                        put("name", tc.name)
-                        put("arguments", PiAiJson.encodeToString(tc.arguments))
+                for (block in msg.content) {
+                    when (block) {
+                        is ThinkingContent -> {
+                            if (!block.thinkingSignature.isNullOrBlank()) {
+                                val parsed = runCatching {
+                                    PiAiJson.parseToJsonElement(block.thinkingSignature) as? JsonObject
+                                }.getOrNull()
+                                val hasEncrypted = (parsed?.get("encrypted_content") as? JsonPrimitive)
+                                    ?.contentOrNull?.isNotBlank() == true
+                                if (parsed != null &&
+                                    (parsed["type"] as? JsonPrimitive)?.contentOrNull == "reasoning" &&
+                                    hasEncrypted
+                                ) {
+                                    flushText()
+                                    items += parsed
+                                }
+                            }
+                        }
+                        is TextContent -> {
+                            if (block.text.isNotEmpty()) {
+                                textBuf.append(block.text)
+                            }
+                        }
+                        is ToolCall -> {
+                            flushText()
+                            items += buildJsonObject {
+                                put("type", "function_call")
+                                put("call_id", block.id)
+                                put("name", block.name)
+                                put("arguments", PiAiJson.encodeToString(block.arguments))
+                            }
+                        }
+                        else -> Unit
                     }
                 }
+                flushText()
             }
             is ToolResultMessage -> {
                 val images = msg.content.filterIsInstance<ImageContent>()

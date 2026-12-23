@@ -4,6 +4,7 @@ import dev.pi.tui.core.Component
 import dev.pi.tui.core.TuiLock
 import dev.pi.tui.core.createTuiLock
 import dev.pi.tui.util.AnsiColors
+import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.SyntaxHighlight
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
@@ -499,8 +500,14 @@ public class Markdown(
 
     private fun formatCodeBlockLine(styledCode: String, innerW: Int): String {
         val prefix = theme.codeBlockLinePrefix?.invoke() ?: "  "
-        val body = theme.codeBlockLineBg?.invoke(styledCode, (innerW - visibleWidth(prefix)).coerceAtLeast(4)) ?: styledCode
-        return prefix + body
+        val avail = (innerW - visibleWidth(prefix)).coerceAtLeast(0)
+        val body = theme.codeBlockLineBg?.invoke(styledCode, avail.coerceAtLeast(4)) ?: styledCode
+        val combined = prefix + body
+        return if (theme.codeBlockLineBg != null && avail < 6) {
+            truncateToWidth(combined, innerW, ellipsis = "")
+        } else {
+            combined
+        }
     }
 
     private fun isPrintableAscii(s: String): Boolean {
@@ -518,14 +525,8 @@ public class Markdown(
         return wrapTextWithAnsi(text, codeWrapW)
     }
 
-    private fun padCodeBlockLine(formatted: String, width: Int, pad: String, bgFn: ((String) -> String)?): String {
-        // When custom codeBlockLineBg is installed and there is no outer padding/bgFn, formatCodeBlockLine
-        // already padded the row to exact `width` columns; skip redundant O(W) visibleWidth rescan.
-        if (theme.codeBlockLineBg != null && paddingX == 0 && bgFn == null) {
-            return formatted
-        }
-        return padStyledLine(formatted, width, pad, bgFn)
-    }
+    private fun padCodeBlockLine(formatted: String, width: Int, pad: String, bgFn: ((String) -> String)?): String =
+        padStyledLine(formatted, width, pad, bgFn)
 
     private fun indexOfChar(sb: StringBuilder, ch: Char, start: Int): Int {
         var i = start
@@ -537,15 +538,39 @@ public class Markdown(
         return -1
     }
 
-    private fun trimmedStartsWith(sb: StringBuilder, lineStart: Int, lineEnd: Int, prefix: String): Boolean {
+    private fun isClosingFenceLine(sb: CharSequence, lineStart: Int, lineEnd: Int, fence: String): Boolean {
         var s = lineStart
         while (s < lineEnd && sb[s].isWhitespace()) s++
-        if (lineEnd - s < prefix.length) return false
-        for (k in prefix.indices) {
-            if (sb[s + k] != prefix[k]) return false
+        var e = lineEnd
+        while (e > s && sb[e - 1].isWhitespace()) e--
+        val trimmedLen = e - s
+        if (trimmedLen < fence.length) return false
+        val fenceChar = fence[0]
+        for (k in s until e) {
+            if (sb[k] != fenceChar) return false
         }
         return true
     }
+
+    private fun extractOpeningFence(str: CharSequence, trimStart: Int, trimEnd: Int): String? {
+        if (trimEnd - trimStart < 3) return null
+        val ch = str[trimStart]
+        if (ch != '`' && ch != '~') return null
+        var k = trimStart
+        while (k < trimEnd && str[k] == ch) k++
+        val count = k - trimStart
+        if (count < 3) return null
+        // CommonMark: backtick info strings cannot contain backticks
+        if (ch == '`') {
+            for (j in k until trimEnd) {
+                if (str[j] == '`') return null
+            }
+        }
+        return str.subSequence(trimStart, k).toString()
+    }
+
+    private fun trimmedStartsWith(sb: StringBuilder, lineStart: Int, lineEnd: Int, prefix: String): Boolean =
+        isClosingFenceLine(sb, lineStart, lineEnd, prefix)
 
     /**
      * Strictly O(delta) zero-copy advance for an already-open trailing fenced code block inside [normalizedTail].
@@ -701,15 +726,15 @@ public class Markdown(
         val firstNl = block.indexOf('\n')
         val openLine = if (firstNl < 0) block else block.substring(0, firstNl)
         val trimmedOpen = openLine.trim()
-        if (!trimmedOpen.startsWith("```") && !trimmedOpen.startsWith("~~~")) {
+        val fence = extractOpeningFence(trimmedOpen, 0, trimmedOpen.length)
+        if (fence == null) {
             clearTrailFenceCache()
             return null
         }
         if (trailListCommittedLen > 0 || trailListOpen || trailListTailAligned) {
             clearTrailListCache()
         }
-        val fence = trimmedOpen.substring(0, 3)
-        val lang = trimmedOpen.substring(3).trim()
+        val lang = trimmedOpen.substring(fence.length).trim()
         val prefixW = theme.codeBlockLinePrefix?.let { visibleWidth(it()) } ?: 2
         val codeWrapW = (innerW - prefixW - if (theme.codeBlockLineBg != null) 2 else 0).coerceAtLeast(4)
 
@@ -756,7 +781,7 @@ public class Markdown(
             val lineEnd = if (nl < 0) len else nl
             val codeLine = block.substring(pos, lineEnd)
 
-            if (codeLine.trim().startsWith(fence)) {
+            if (isClosingFenceLine(codeLine, 0, codeLine.length, fence)) {
                 // Closing fence encountered: if non-blank content follows in the same block, fall back to full parser
                 if (nl >= 0 && nl + 1 < len && block.substring(nl + 1).isNotBlank()) {
                     clearTrailFenceCache()
@@ -986,7 +1011,7 @@ public class Markdown(
 
             if (openFence != null) {
                 blockEnd = lineEnd
-                if (!isBlank && normalized.startsWith(openFence, trimStart)) {
+                if (!isBlank && isClosingFenceLine(normalized, trimStart, trimEnd, openFence)) {
                     openFence = null
                 }
             } else if (isBlank) {
@@ -999,10 +1024,9 @@ public class Markdown(
             } else {
                 if (blockStart < 0) blockStart = pos
                 blockEnd = lineEnd
-                if (trimEnd - trimStart >= 3 &&
-                    (normalized.startsWith("```", trimStart) || normalized.startsWith("~~~", trimStart))
-                ) {
-                    openFence = normalized.substring(trimStart, trimStart + 3)
+                val detected = extractOpeningFence(normalized, trimStart, trimEnd)
+                if (detected != null) {
+                    openFence = detected
                 }
             }
 
@@ -1032,22 +1056,22 @@ public class Markdown(
                 continue
             }
 
-            // Fenced code block (``` or ~~~)
-            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-                val fence = trimmed.substring(0, 3)
-                val lang = trimmed.substring(3).trim()
+            // Fenced code block (``` or ~~~ with CommonMark fence length >= 3)
+            val openFence = extractOpeningFence(trimmed, 0, trimmed.length)
+            if (openFence != null) {
+                val lang = trimmed.substring(openFence.length).trim()
                 val prefixW = theme.codeBlockLinePrefix?.let { visibleWidth(it()) } ?: 2
                 val codeWrapW = (width - prefixW - if (theme.codeBlockLineBg != null) 2 else 0).coerceAtLeast(4)
                 out += renderCodeBlockHeader(lang, width)
                 i++
                 while (i < rawLines.size) {
                     val codeLine = rawLines[i]
-                    if (codeLine.trim().startsWith(fence)) {
+                    if (isClosingFenceLine(codeLine, 0, codeLine.length, openFence)) {
                         i++
                         break
                     }
                     val highlighted = theme.highlightCodeLine?.invoke(codeLine, lang)
-                    val wrapped = wrapTextWithAnsi(highlighted ?: codeLine, codeWrapW)
+                    val wrapped = wrapCodeLineFast(codeLine, highlighted, codeWrapW)
                     for (wl in wrapped) {
                         val styled = if (highlighted != null) wl else theme.codeBlock(wl)
                         out += formatCodeBlockLine(styled, width)
@@ -1183,34 +1207,46 @@ public class Markdown(
                 if (rIdx == 0) theme.tableHeader(inline) else inline
             }
         }
-        val naturalWidths = IntArray(colCount) { c ->
-            styledRows.maxOf { visibleWidth(it[c]) }.coerceAtLeast(3)
-        }
         val overhead = colCount * 3 + 1
-        val avail = (width - overhead).coerceAtLeast(colCount * 3)
-        val totalNat = naturalWidths.sum()
-        val colWidths = if (totalNat <= avail) {
-            naturalWidths
-        } else {
-            IntArray(colCount) { c ->
-                ((naturalWidths[c].toDouble() / totalNat) * avail).toInt().coerceAtLeast(3)
+        // Compact stacked key-value fallback when terminal is too narrow to render bordered columns cleanly
+        if (width < colCount * 4 + 1) {
+            val out = mutableListOf<String>()
+            val headers = styledRows.first()
+            for (rIdx in 1 until styledRows.size) {
+                if (rIdx > 1) out += theme.tableBorder("─".repeat(width.coerceAtLeast(1)))
+                val row = styledRows[rIdx]
+                for (c in 0 until colCount) {
+                    val entry = "${headers[c]}$SEGMENT_RESET: ${row[c]}"
+                    out.addAll(wrapTextWithAnsi(entry, width.coerceAtLeast(4)))
+                }
             }
+            if (styledRows.size == 1) {
+                out.addAll(wrapTextWithAnsi(headers.joinToString(" | "), width.coerceAtLeast(4)))
+            }
+            return out
         }
+
+        val avail = (width - overhead).coerceAtLeast(colCount)
+        val naturalWidths = IntArray(colCount) { c ->
+            styledRows.maxOf { visibleWidth(it[c]) }.coerceAtLeast(1)
+        }
+        val colWidths = fitTableColumnWidths(naturalWidths, avail)
 
         fun border(left: String, mid: String, right: String): String =
             theme.tableBorder(left + colWidths.joinToString(mid) { "─".repeat(it + 2) } + right)
 
+        val vBar = theme.tableBorder("│")
         val out = mutableListOf<String>()
         out += border("┌", "┬", "┐")
         styledRows.forEachIndexed { rIdx, row ->
             val wrappedCols = row.mapIndexed { c, cell -> wrapTextWithAnsi(cell, colWidths[c]) }
             val rowHeight = wrappedCols.maxOfOrNull { it.size } ?: 1
             for (h in 0 until rowHeight) {
-                val sb = StringBuilder(theme.tableBorder("│"))
+                val sb = StringBuilder(vBar)
                 for (c in 0 until colCount) {
                     val cellLine = wrappedCols[c].getOrElse(h) { "" }
                     val fitted = truncateToWidth(cellLine, colWidths[c], pad = true)
-                    sb.append(' ').append(fitted).append(' ').append(theme.tableBorder("│"))
+                    sb.append(' ').append(fitted).append(SEGMENT_RESET).append(' ').append(vBar)
                 }
                 out += sb.toString()
             }
@@ -1219,6 +1255,57 @@ public class Markdown(
             }
         }
         out += border("└", "┴", "┘")
+        return out
+    }
+
+    /**
+     * Distributes [avail] columns across table columns so `sum(result) <= avail` strictly holds,
+     * preserving narrow columns first and shrinking wider columns proportionally without overflow.
+     */
+    private fun fitTableColumnWidths(naturalWidths: IntArray, avail: Int): IntArray {
+        val n = naturalWidths.size
+        val totalNat = naturalWidths.sum()
+        if (totalNat <= avail) return naturalWidths.copyOf()
+
+        val minCol = minOf(3, (avail / n).coerceAtLeast(1))
+        val out = IntArray(n) { c ->
+            ((naturalWidths[c].toLong() * avail) / totalNat).toInt().coerceAtLeast(minCol)
+        }
+        var sum = out.sum()
+        while (sum > avail) {
+            var widestIdx = -1
+            var widest = minCol
+            for (c in 0 until n) {
+                if (out[c] > widest) {
+                    widest = out[c]
+                    widestIdx = c
+                }
+            }
+            if (widestIdx < 0) {
+                // Fallback if minCol itself exceeded avail
+                var maxIdx = 0
+                for (c in 1 until n) if (out[c] > out[maxIdx]) maxIdx = c
+                if (out[maxIdx] <= 1) break
+                out[maxIdx]--
+            } else {
+                out[widestIdx]--
+            }
+            sum--
+        }
+        while (sum < avail) {
+            var bestIdx = -1
+            var bestDeficit = 0
+            for (c in 0 until n) {
+                val deficit = naturalWidths[c] - out[c]
+                if (deficit > bestDeficit) {
+                    bestDeficit = deficit
+                    bestIdx = c
+                }
+            }
+            if (bestIdx < 0) break
+            out[bestIdx]++
+            sum++
+        }
         return out
     }
 
@@ -1274,7 +1361,8 @@ public class Markdown(
                             if (closeParen > closeBracket + 1) {
                                 val label = input.substring(i + 1, closeBracket)
                                 val url = input.substring(closeBracket + 2, closeParen)
-                                sb.append(theme.link(label, url))
+                                val styledLabel = if ('[' !in label) renderInline(label) else label
+                                sb.append(theme.link(styledLabel, url))
                                 i = closeParen + 1
                                 continue
                             }

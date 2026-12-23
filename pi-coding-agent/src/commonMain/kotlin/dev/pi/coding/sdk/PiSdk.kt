@@ -33,7 +33,7 @@ import dev.pi.coding.resources.buildInitialSystemMessage
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.OutputGuard
-import dev.pi.coding.tools.createAllBuiltInTools
+import dev.pi.coding.tools.createBuiltInTools
 import dev.pi.mcp.config.McpServerConfig
 import dev.pi.mcp.oauth.McpAuthProvider
 import dev.pi.mcp.transport.McpTransport
@@ -183,9 +183,12 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     } else {
         options.toolNames ?: settingsManager.getSettings().enabledTools ?: listOf("read", "bash", "edit", "write")
     }
-    val allBuiltIns = createAllBuiltInTools(cwd, fs, options.processExecutor)
-    val builtInTools = selectedToolNames.mapNotNull { allBuiltIns[it] }
-    val allTools = builtInTools + options.customTools + extensionRegistry.tools
+    val builtInTools = createBuiltInTools(selectedToolNames, cwd, fs, options.processExecutor)
+    val deduplicatedTools = LinkedHashMap<String, AgentTool>()
+    for (t in builtInTools) deduplicatedTools[t.name] = t
+    for (t in options.customTools) deduplicatedTools[t.name] = t
+    for (t in extensionRegistry.tools) deduplicatedTools[t.name] = t
+    val allTools = deduplicatedTools.values.toList()
 
     val projectTrustBlockedMcp = options.enableMcp &&
         options.mcpManager == null &&

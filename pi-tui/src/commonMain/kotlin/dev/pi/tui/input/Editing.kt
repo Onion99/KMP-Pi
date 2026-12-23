@@ -1,5 +1,8 @@
 package dev.pi.tui.input
 
+import dev.pi.tui.util.nextGraphemeEnd
+import dev.pi.tui.util.prevGraphemeStart
+
 /**
  * Emacs-style kill ring supporting consecutive kill accumulation and yank-pop rotation.
  */
@@ -54,22 +57,33 @@ public class UndoStack<S>(private val maxDepth: Int = 100) {
 
 public fun findWordBackward(text: String, cursor: Int): Int {
     var i = cursor.coerceIn(0, text.length)
-    while (i > 0 && text[i - 1].isWhitespace()) i--
+    while (i > 0) {
+        val prev = prevGraphemeStart(text, i)
+        if (!text[prev].isWhitespace()) break
+        i = prev
+    }
     if (i == 0) return 0
-    val isWordChar = isWordCharacter(text[i - 1])
-    while (i > 0 && !text[i - 1].isWhitespace() && isWordCharacter(text[i - 1]) == isWordChar) {
-        i--
+    val lastStart = prevGraphemeStart(text, i)
+    val isWordChar = isWordCharacter(text[lastStart])
+    i = lastStart
+    while (i > 0) {
+        val prev = prevGraphemeStart(text, i)
+        val ch = text[prev]
+        if (ch.isWhitespace() || isWordCharacter(ch) != isWordChar) break
+        i = prev
     }
     return i
 }
 
 public fun findWordForward(text: String, cursor: Int): Int {
     var i = cursor.coerceIn(0, text.length)
-    while (i < text.length && text[i].isWhitespace()) i++
+    while (i < text.length && text[i].isWhitespace()) {
+        i = nextGraphemeEnd(text, i)
+    }
     if (i >= text.length) return text.length
     val isWordChar = isWordCharacter(text[i])
     while (i < text.length && !text[i].isWhitespace() && isWordCharacter(text[i]) == isWordChar) {
-        i++
+        i = nextGraphemeEnd(text, i)
     }
     return i
 }
@@ -142,14 +156,36 @@ public fun <T> fuzzyFilter(
     items: List<T>,
     query: String,
     getText: (T) -> String,
+): List<T> = fuzzyFilterPrelowered(items, query, limit = Int.MAX_VALUE) { getText(it).lowercase() }
+
+/**
+ * High-speed variant of [fuzzyFilter] accepting pre-lowercased search text and an optional [limit]
+ * to avoid per-keystroke String lowercasing and full O(N log N) sorting when only top-K items are needed.
+ */
+public fun <T> fuzzyFilterPrelowered(
+    items: List<T>,
+    query: String,
+    limit: Int = Int.MAX_VALUE,
+    getLowerText: (T) -> String,
 ): List<T> {
     val trimmed = query.trim()
-    if (trimmed.isEmpty()) return items
+    if (trimmed.isEmpty()) {
+        return if (limit < items.size) items.take(limit) else items
+    }
     val tokens = trimmed.lowercase().split(FUZZY_SPLIT_REGEX).filter { it.isNotEmpty() }
-    if (tokens.isEmpty()) return items
-    val scored = ArrayList<Pair<T, Double>>()
+    if (tokens.isEmpty()) {
+        return if (limit < items.size) items.take(limit) else items
+    }
+    val safeLimit = limit.coerceAtLeast(0)
+    if (safeLimit == 0) return emptyList()
+
+    val scored = ArrayList<Pair<T, Double>>(minOf(items.size, 64))
+    var worstKeptScore = Double.POSITIVE_INFINITY
+    var worstKeptIdx = -1
+    val bounded = safeLimit < items.size && safeLimit <= 64
+
     for (item in items) {
-        val lowerText = getText(item).lowercase()
+        val lowerText = getLowerText(item)
         var total = 0.0
         var ok = true
         for (i in tokens.indices) {
@@ -160,10 +196,38 @@ public fun <T> fuzzyFilter(
             }
             total += s
         }
-        if (ok) scored += item to total
+        if (!ok) continue
+        if (!bounded) {
+            scored += item to total
+        } else if (scored.size < safeLimit) {
+            scored += item to total
+            if (total > worstKeptScore || worstKeptIdx < 0) {
+                worstKeptScore = total
+                worstKeptIdx = scored.lastIndex
+            }
+        } else if (total < worstKeptScore) {
+            scored[worstKeptIdx] = item to total
+            var nextWorst = Double.NEGATIVE_INFINITY
+            var nextIdx = 0
+            for (k in scored.indices) {
+                val sc = scored[k].second
+                if (sc > nextWorst) {
+                    nextWorst = sc
+                    nextIdx = k
+                }
+            }
+            worstKeptScore = nextWorst
+            worstKeptIdx = nextIdx
+        }
     }
     scored.sortBy { it.second }
-    return scored.map { it.first }
+    return if (scored.size > safeLimit) {
+        ArrayList<T>(safeLimit).apply {
+            for (i in 0 until safeLimit) add(scored[i].first)
+        }
+    } else {
+        scored.map { it.first }
+    }
 }
 
 private fun isWordBoundary(prev: Char): Boolean =

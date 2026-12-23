@@ -230,8 +230,10 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         var offset = 0
         var idx = 0
         while (idx < entries.size && offset < targetEnd) {
-            val seg = ensureMeasured(entries[idx], width)
+            val entry = entries[idx]
+            val seg = ensureMeasured(entry, width)
             val segEnd = offset + seg.size
+            entry.end = segEnd
             if (segEnd > safeTop && offset < targetEnd) {
                 val from = (safeTop - offset).coerceAtLeast(0)
                 val to = (targetEnd - offset).coerceAtMost(seg.size)
@@ -241,9 +243,36 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             idx++
         }
         val reachedBottom = idx >= entries.size
+        if (reachedBottom) {
+            estimatedTotalHeight = offset
+            dirtyFrom = entries.size
+            exactValid = true
+        }
         val totalHeight = if (reachedBottom) offset else maxOf(estimatedTotalHeight, offset)
         val maxTop = (totalHeight - safeVp).coerceAtLeast(0)
         val resolvedTop = safeTop.coerceIn(0, maxTop)
+        if (resolvedTop < safeTop) {
+            // safeTop exceeded the real maxTop (e.g. after widening/shrinking content or cold scrollTo past end);
+            // all entries are now measured with exact `entry.end`, so re-slice the clamped window cleanly.
+            slice.clear()
+            val resolvedEnd = (resolvedTop + safeVp).coerceAtMost(totalHeight)
+            var lo = 0
+            var hi = entries.size - 1
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (entries[mid].end <= resolvedTop) lo = mid + 1 else hi = mid
+            }
+            var curIdx = lo
+            while (curIdx < entries.size) {
+                val entry = entries[curIdx]
+                val segStart = if (curIdx == 0) 0 else entries[curIdx - 1].end
+                if (segStart >= resolvedEnd) break
+                val from = (resolvedTop - segStart).coerceAtLeast(0)
+                val to = (resolvedEnd - segStart).coerceAtMost(entry.lines.size)
+                for (r in from until to) slice.add(entry.lines[r])
+                curIdx++
+            }
+        }
         return ViewportSlice(
             lines = slice,
             contentHeight = totalHeight,

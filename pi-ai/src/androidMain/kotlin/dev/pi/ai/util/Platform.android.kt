@@ -5,6 +5,8 @@ import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.http.Url
 import okhttp3.ConnectionPool
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.WeakReference
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
@@ -46,25 +48,66 @@ private fun resolveEnvHttpProxyUrl(): String? =
 
 public actual fun formatIsoUtc(epochMillis: Long): String = formatIsoUtcCommon(epochMillis)
 
-internal actual class IdentityCache<K : Any, V : Any> actual constructor(
+public actual class IdentityCache<K : Any, V : Any> actual constructor(
     private val maxEntries: Int,
 ) {
-    private class IdentityKey<K : Any>(val key: K) {
+    private class WeakIdentityKey<K : Any>(
+        key: K,
+        queue: ReferenceQueue<K>,
+    ) : WeakReference<K>(key, queue) {
         private val hash: Int = System.identityHashCode(key)
         override fun hashCode(): Int = hash
-        override fun equals(other: Any?): Boolean = other is IdentityKey<*> && other.key === key
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            val k = get() ?: return false
+            return when (other) {
+                is LookupKey -> other.key === k
+                is WeakIdentityKey<*> -> other.get() === k
+                else -> false
+            }
+        }
     }
 
-    private val map = object : LinkedHashMap<IdentityKey<K>, V>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<IdentityKey<K>, V>): Boolean =
+    private class LookupKey {
+        var key: Any? = null
+        var hash: Int = 0
+        override fun hashCode(): Int = hash
+        override fun equals(other: Any?): Boolean = when (other) {
+            is WeakIdentityKey<*> -> other.get() === key
+            is LookupKey -> other.key === key
+            else -> false
+        }
+    }
+
+    private val queue = ReferenceQueue<K>()
+    private val lookupKey = LookupKey()
+    private val map = object : LinkedHashMap<Any, V>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Any, V>): Boolean =
             size > maxEntries
     }
 
-    @Synchronized
-    actual fun get(key: K): V? = map[IdentityKey(key)]
+    private fun expungeStale() {
+        while (true) {
+            val stale = queue.poll() ?: break
+            map.remove(stale)
+        }
+    }
 
     @Synchronized
-    actual fun put(key: K, value: V) {
-        map[IdentityKey(key)] = value
+    public actual fun get(key: K): V? {
+        expungeStale()
+        lookupKey.key = key
+        lookupKey.hash = System.identityHashCode(key)
+        return try {
+            map[lookupKey]
+        } finally {
+            lookupKey.key = null
+        }
+    }
+
+    @Synchronized
+    public actual fun put(key: K, value: V) {
+        expungeStale()
+        map[WeakIdentityKey(key, queue)] = value
     }
 }

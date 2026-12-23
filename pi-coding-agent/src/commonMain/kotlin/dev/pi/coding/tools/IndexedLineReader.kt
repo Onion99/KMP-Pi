@@ -31,7 +31,8 @@ internal class IndexedLineReader(private val fs: FileSystem) {
             current
         }
         return index.mutex.withLock {
-            if (source.stamp(path) != stamp) {
+            val currentStamp = runCatching { source.stamp(path) }.getOrNull()
+            if (currentStamp != stamp) {
                 return@withLock fs.forEachLineBounded(path, skipLines, maxLineBytes, action)
             }
             index.scan(source, path, skipLines, maxLineBytes, action)
@@ -73,7 +74,10 @@ internal class IndexedLineReader(private val fs: FileSystem) {
             var stopped = false
             var carry = ByteArray(0)
             var used = 0
-            val buf = ByteArray(32 * 1024)
+            // Size read buffer proportionally to file size (capped at 32 KiB) so small source files
+            // do not allocate 32 KiB + 50 KiB buffers per read call.
+            val bufSize = minOf(32 * 1024L, stamp.size.coerceAtLeast(1L)).toInt().coerceAtLeast(256)
+            val buf = ByteArray(bufSize)
 
             fun emit(text: String, overflow: Boolean): Boolean {
                 if (!action(text, overflow)) {
@@ -108,9 +112,13 @@ internal class IndexedLineReader(private val fs: FileSystem) {
                     } else if (pos < n && used == 0) {
                         if (!emit(buf.decodeToString(from, pos), false)) return@readChunks false
                     } else {
-                        if (used + len > carry.size) carry = carry.copyOf(limit)
+                        val needed = used + len
+                        if (needed > carry.size) {
+                            val nextCap = minOf(limit, maxOf(256, carry.size * 2, needed))
+                            carry = carry.copyOf(nextCap)
+                        }
                         buf.copyInto(carry, used, from, pos)
-                        used += len
+                        used = needed
                         if (pos < n && !emit(carry.decodeToString(0, used), false)) return@readChunks false
                     }
                     if (pos < n) {

@@ -38,7 +38,9 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -66,22 +68,33 @@ public class GoogleGenerativeAiApi(
         options: SimpleStreamOptions,
     ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
         val apiKey = resolveApiKey(model, options)
-            ?: throw IllegalStateException("No API key for provider: ${model.provider}")
-
-        val defaultAuthHeader = if (api == KnownApi.GOOGLE_VERTEX && apiKey.startsWith("ya29.")) {
-            "Authorization" to "Bearer $apiKey"
+        val defaultAuthHeaders = if (!apiKey.isNullOrBlank()) {
+            if (api == KnownApi.GOOGLE_VERTEX && apiKey.startsWith("ya29.")) {
+                mapOf("Authorization" to "Bearer $apiKey")
+            } else {
+                mapOf("x-goog-api-key" to apiKey)
+            }
         } else {
-            "x-goog-api-key" to apiKey
+            emptyMap()
         }
         val headers = mergeRequestHeaders(
-            defaults = mapOf(defaultAuthHeader),
+            defaults = defaultAuthHeaders,
             modelHeaders = model.headers,
             optionHeaders = options.headers,
         )
+        if (apiKey == null && headers.keys.none {
+                it.equals("authorization", ignoreCase = true) || it.equals("x-goog-api-key", ignoreCase = true)
+            }
+        ) {
+            throw IllegalStateException("No API key for provider: ${model.provider}")
+        }
 
         val normalized = collapseSystemMessages(context)
         val payload = buildRequestPayload(model, normalized, options)
-        val url = resolveEndpointUrl(model)
+        val envLookup: (String) -> String? = { key ->
+            options.providerEnv?.get(key)?.takeIf { it.isNotBlank() } ?: getEnv(key)
+        }
+        val url = resolveEndpointUrl(model, envLookup)
 
         val blocks = mutableListOf<ContentBlock>()
         var output = initial
@@ -126,6 +139,19 @@ public class GoogleGenerativeAiApi(
                 PiAiJson.parseToJsonElement(data).jsonObject
             } catch (_: Exception) {
                 return@executeSsePost
+            }
+
+            val inBandError = chunk["error"]
+            if (inBandError != null && inBandError !is JsonNull) {
+                val errObj = inBandError as? JsonObject
+                val errCode = (errObj?.get("code") as? JsonPrimitive)?.contentOrNull
+                val errStatus = (errObj?.get("status") as? JsonPrimitive)?.contentOrNull
+                val errMsg = (errObj?.get("message") as? JsonPrimitive)?.contentOrNull
+                    ?: (inBandError as? JsonPrimitive)?.contentOrNull
+                    ?: inBandError.toString()
+                val label = listOfNotNull(errCode, errStatus).joinToString(" ").ifEmpty { null }
+                val prefix = if (label != null) "Google API stream error ($label): " else "Google API stream error: "
+                throw IllegalStateException(prefix + errMsg)
             }
 
             emitStartIfNeeded()
@@ -196,6 +222,27 @@ public class GoogleGenerativeAiApi(
                     }
 
                     val fnCall = part["functionCall"] as? JsonObject
+                    if (text == null && fnCall == null && !thoughtSig.isNullOrEmpty()) {
+                        // Standalone thoughtSignature part without text/functionCall: attach to active/last matching block
+                        if (isThought) {
+                            if (activeBlockType == "thinking" && activeBlockIndex in blocks.indices) {
+                                val prev = blocks[activeBlockIndex] as ThinkingContent
+                                blocks[activeBlockIndex] = prev.copy(thinkingSignature = thoughtSig)
+                            } else {
+                                closeActiveBlock()
+                                blocks.add(ThinkingContent(thinking = "", thinkingSignature = thoughtSig))
+                            }
+                            output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
+                        } else if (activeBlockType == "text" && activeBlockIndex in blocks.indices) {
+                            val prev = blocks[activeBlockIndex] as TextContent
+                            blocks[activeBlockIndex] = prev.copy(textSignature = thoughtSig)
+                            output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
+                        } else {
+                            closeActiveBlock()
+                            blocks.add(ThinkingContent(thinking = "", thinkingSignature = thoughtSig))
+                            output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
+                        }
+                    }
                     if (fnCall != null) {
                         closeActiveBlock()
                         val name = fnCall["name"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -260,8 +307,17 @@ public class GoogleGenerativeAiApi(
             content = blocks.toList(),
             usage = latestUsage ?: output.usage,
             stopReason = finalReason,
+            errorMessage = if (finalReason == StopReason.ERROR && output.errorMessage == null) {
+                "Google API terminated with finishReason=${output.rawStopReason ?: "ERROR"}"
+            } else {
+                output.errorMessage
+            },
         )
-        stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        if (finalReason == StopReason.ERROR) {
+            stream.send(AssistantMessageEvent.Error(finalReason, finalMsg))
+        } else {
+            stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        }
         stream.end(finalMsg)
     }
 
@@ -269,17 +325,27 @@ public class GoogleGenerativeAiApi(
         model: Model,
         envLookup: (String) -> String? = ::getEnv,
     ): String {
+        val modelId = model.id.trim()
+        require(modelId.isNotEmpty() && ".." !in modelId && SAFE_MODEL_ID_REGEX.matches(modelId)) {
+            "Invalid Google model id: ${model.id}"
+        }
         val explicitBase = model.baseUrl.trim().trimEnd('/')
         val baseUrl = when {
             explicitBase.isNotEmpty() -> explicitBase
-            api == KnownApi.GOOGLE_VERTEX -> {
+            api == KnownApi.GOOGLE_VERTEX || model.api == KnownApi.GOOGLE_VERTEX -> {
                 val project = envLookup("GOOGLE_CLOUD_PROJECT")?.trim()?.takeIf { it.isNotEmpty() }
                     ?: envLookup("GCLOUD_PROJECT")?.trim()?.takeIf { it.isNotEmpty() }
                     ?: throw IllegalStateException(
                         "Google Vertex AI requires model.baseUrl or GOOGLE_CLOUD_PROJECT environment variable",
                     )
+                require(project != "." && ".." !in project && SAFE_VERTEX_PROJECT_REGEX.matches(project)) {
+                    "Invalid GOOGLE_CLOUD_PROJECT identifier: $project"
+                }
                 val location = envLookup("GOOGLE_CLOUD_LOCATION")?.trim()?.takeIf { it.isNotEmpty() }
                     ?: "us-central1"
+                require(SAFE_VERTEX_LOCATION_REGEX.matches(location)) {
+                    "Invalid GOOGLE_CLOUD_LOCATION identifier: $location"
+                }
                 val host = if (location.equals("global", ignoreCase = true)) {
                     "https://aiplatform.googleapis.com"
                 } else {
@@ -289,7 +355,7 @@ public class GoogleGenerativeAiApi(
             }
             else -> "https://generativelanguage.googleapis.com/v1beta"
         }
-        return "$baseUrl/models/${model.id}:streamGenerateContent?alt=sse"
+        return "$baseUrl/models/$modelId:streamGenerateContent?alt=sse"
     }
 
     internal fun buildRequestPayload(
@@ -373,140 +439,147 @@ public class GoogleGenerativeAiApi(
     }
 
     private fun convertContents(messages: List<Message>, model: Model): List<JsonObject> {
-        val out = mutableListOf<JsonObject>()
+        val rawTurns = mutableListOf<Triple<String, MutableList<JsonObject>, Boolean>>()
+        fun addTurn(role: String, parts: List<JsonObject>, allowMerge: Boolean = true, mergeable: Boolean = true) {
+            if (parts.isEmpty()) return
+            val last = rawTurns.lastOrNull()
+            if (allowMerge && last != null && last.first == role && last.third) {
+                last.second.addAll(parts)
+            } else {
+                rawTurns.add(Triple(role, parts.toMutableList(), mergeable))
+            }
+        }
+
         val multimodalFnResponse = supportsMultimodalFunctionResponse(model.id)
         var i = 0
         while (i < messages.size) {
             when (val msg = messages[i]) {
                 is UserMessage -> {
-                    out += buildJsonObject {
-                        put("role", "user")
-                        put("parts", buildJsonArray {
-                            for (b in msg.content) {
-                                when (b) {
-                                    is TextContent -> add(buildJsonObject { put("text", sanitizeSurrogates(b.text)) })
-                                    is ImageContent -> add(buildJsonObject {
-                                        put("inlineData", buildJsonObject {
-                                            put("mimeType", b.mimeType)
-                                            put("data", b.data)
-                                        })
-                                    })
-                                    else -> Unit
-                                }
-                            }
-                        })
+                    val parts = mutableListOf<JsonObject>()
+                    for (b in msg.content) {
+                        when (b) {
+                            is TextContent -> parts.add(buildJsonObject { put("text", sanitizeSurrogates(b.text)) })
+                            is ImageContent -> parts.add(buildJsonObject {
+                                put("inlineData", buildJsonObject {
+                                    put("mimeType", b.mimeType)
+                                    put("data", b.data)
+                                })
+                            })
+                            else -> Unit
+                        }
                     }
+                    if (parts.isEmpty()) {
+                        parts.add(buildJsonObject { put("text", "") })
+                    }
+                    addTurn("user", parts)
                     i++
                 }
                 is AssistantMessage -> {
-                    val parts = buildJsonArray {
-                        for (b in msg.content) {
-                            when (b) {
-                                is TextContent -> if (b.text.isNotEmpty()) {
-                                    add(buildJsonObject {
-                                        put("text", sanitizeSurrogates(b.text))
-                                        b.textSignature?.let { put("thoughtSignature", it) }
-                                    })
-                                }
-                                is ThinkingContent -> if (b.thinking.isNotEmpty()) {
-                                    add(buildJsonObject {
-                                        put("text", sanitizeSurrogates(b.thinking))
-                                        put("thought", true)
-                                        b.thinkingSignature?.let { put("thoughtSignature", it) }
-                                    })
-                                }
-                                is ToolCall -> add(buildJsonObject {
-                                    put("functionCall", buildJsonObject {
-                                        put("id", b.id)
-                                        put("name", b.name)
-                                        put("args", b.arguments)
-                                    })
-                                    b.thoughtSignature?.let { put("thoughtSignature", it) }
+                    val parts = mutableListOf<JsonObject>()
+                    for (b in msg.content) {
+                        when (b) {
+                            is TextContent -> if (b.text.isNotEmpty() || !b.textSignature.isNullOrEmpty()) {
+                                parts.add(buildJsonObject {
+                                    put("text", sanitizeSurrogates(b.text))
+                                    b.textSignature?.let { put("thoughtSignature", it) }
                                 })
-                                else -> Unit
                             }
+                            is ThinkingContent -> if (b.thinking.isNotEmpty() || !b.thinkingSignature.isNullOrEmpty()) {
+                                parts.add(buildJsonObject {
+                                    put("text", sanitizeSurrogates(b.thinking))
+                                    put("thought", true)
+                                    b.thinkingSignature?.let { put("thoughtSignature", it) }
+                                })
+                            }
+                            is ToolCall -> parts.add(buildJsonObject {
+                                put("functionCall", buildJsonObject {
+                                    put("id", b.id)
+                                    put("name", b.name)
+                                    put("args", b.arguments)
+                                })
+                                b.thoughtSignature?.let { put("thoughtSignature", it) }
+                            })
+                            else -> Unit
                         }
                     }
-                    if (parts.isNotEmpty()) {
-                        out += buildJsonObject {
-                            put("role", "model")
-                            put("parts", parts)
-                        }
-                    }
+                    addTurn("model", parts)
                     i++
                 }
                 is ToolResultMessage -> {
                     val trailingImages = mutableListOf<ImageContent>()
-                    val parts = buildJsonArray {
-                        while (i < messages.size && messages[i] is ToolResultMessage) {
-                            val tr = messages[i] as ToolResultMessage
-                            val images = tr.content.filterIsInstance<ImageContent>()
-                            val text = contentText(tr.content).ifEmpty {
-                                if (images.isNotEmpty()) "(see attached image)" else "(no output)"
-                            }
-                            add(buildJsonObject {
-                                put("functionResponse", buildJsonObject {
-                                    put("id", tr.toolCallId)
-                                    put("name", tr.toolName)
-                                    put("response", buildJsonObject {
-                                        if (tr.isError) put("error", sanitizeSurrogates(text))
-                                        else put("output", sanitizeSurrogates(text))
-                                    })
-                                    if (images.isNotEmpty() && multimodalFnResponse) {
-                                        put("parts", buildJsonArray {
-                                            for (img in images) {
-                                                add(buildJsonObject {
-                                                    put("inlineData", buildJsonObject {
-                                                        put("mimeType", img.mimeType)
-                                                        put("data", img.data)
-                                                    })
-                                                })
-                                            }
-                                        })
-                                    }
-                                })
-                            })
-                            if (images.isNotEmpty() && !multimodalFnResponse) {
-                                trailingImages += images
-                            }
-                            i++
+                    val parts = mutableListOf<JsonObject>()
+                    while (i < messages.size && messages[i] is ToolResultMessage) {
+                        val tr = messages[i] as ToolResultMessage
+                        val images = tr.content.filterIsInstance<ImageContent>()
+                        val text = contentText(tr.content).ifEmpty {
+                            if (images.isNotEmpty()) "(see attached image)" else "(no output)"
                         }
-                    }
-                    out += buildJsonObject {
-                        put("role", "user")
-                        put("parts", parts)
-                    }
-                    if (trailingImages.isNotEmpty()) {
-                        out += buildJsonObject {
-                            put("role", "user")
-                            put("parts", buildJsonArray {
-                                add(buildJsonObject { put("text", "Tool result image:") })
-                                for (img in trailingImages) {
-                                    add(buildJsonObject {
-                                        put("inlineData", buildJsonObject {
-                                            put("mimeType", img.mimeType)
-                                            put("data", img.data)
-                                        })
+                        parts.add(buildJsonObject {
+                            put("functionResponse", buildJsonObject {
+                                put("id", tr.toolCallId)
+                                put("name", tr.toolName)
+                                put("response", buildJsonObject {
+                                    if (tr.isError) put("error", sanitizeSurrogates(text))
+                                    else put("output", sanitizeSurrogates(text))
+                                })
+                                if (images.isNotEmpty() && multimodalFnResponse) {
+                                    put("parts", buildJsonArray {
+                                        for (img in images) {
+                                            add(buildJsonObject {
+                                                put("inlineData", buildJsonObject {
+                                                    put("mimeType", img.mimeType)
+                                                    put("data", img.data)
+                                                })
+                                            })
+                                        }
                                     })
                                 }
                             })
+                        })
+                        if (images.isNotEmpty() && !multimodalFnResponse) {
+                            trailingImages += images
                         }
+                        i++
+                    }
+                    addTurn("user", parts, allowMerge = false, mergeable = false)
+                    if (trailingImages.isNotEmpty()) {
+                        val imageParts = mutableListOf<JsonObject>()
+                        imageParts.add(buildJsonObject { put("text", "Tool result image:") })
+                        for (img in trailingImages) {
+                            imageParts.add(buildJsonObject {
+                                put("inlineData", buildJsonObject {
+                                    put("mimeType", img.mimeType)
+                                    put("data", img.data)
+                                })
+                            })
+                        }
+                        addTurn("user", imageParts, allowMerge = false, mergeable = false)
                     }
                 }
                 else -> i++
             }
         }
-        return out
+        return rawTurns.map { (role, parts, _) ->
+            buildJsonObject {
+                put("role", role)
+                put("parts", JsonArray(parts))
+            }
+        }
     }
 
     private fun mapGoogleFinishReason(reason: String): StopReason = when (reason) {
         "STOP" -> StopReason.STOP
         "MAX_TOKENS" -> StopReason.LENGTH
-        "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "MALFORMED_FUNCTION_CALL" -> StopReason.ERROR
+        "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "MALFORMED_FUNCTION_CALL",
+        "SPII", "IMAGE_SAFETY", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
+        -> StopReason.ERROR
         else -> StopReason.STOP
     }
 }
 
+private val SAFE_VERTEX_LOCATION_REGEX = Regex("^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
+private val SAFE_VERTEX_PROJECT_REGEX = Regex("^[a-zA-Z0-9._:-]+$")
+private val SAFE_MODEL_ID_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 private val GEMINI_MAJOR_VERSION_REGEX = Regex("""gemini(?:-live)?-(\d+)""", RegexOption.IGNORE_CASE)
 
 /**

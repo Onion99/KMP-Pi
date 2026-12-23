@@ -4,6 +4,7 @@ import dev.pi.agent.asAssistantOrNull
 import dev.pi.agent.asLlmOrNull
 import dev.pi.agent.asToolResultOrNull
 import dev.pi.agent.asUserOrNull
+import dev.pi.agent.toAgentMessage
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.ContentBlock
 import dev.pi.ai.model.ImageContent
@@ -15,33 +16,79 @@ import dev.pi.ai.util.contentText
 import dev.pi.coding.messages.asBashExecutionOrNull
 import dev.pi.coding.messages.asBranchSummaryOrNull
 import dev.pi.coding.messages.asCompactionSummaryOrNull
+import dev.pi.coding.messages.asCustomAppOrNull
 import kotlinx.serialization.json.JsonObject
 
 /**
  * Exports a [SessionManager]'s active branch (or full history) into a clean, self-contained HTML5 document
- * suitable for sharing, archiving, or offline inspection.
+ * suitable for sharing, archiving, or offline inspection. Respects [ContextEditEntry] deletions/replacements
+ * and streams HTML escaping directly into the output buffer without intermediate full-document String copies.
  */
 public fun exportSessionToHtml(
     sessionManager: SessionManager,
     title: String? = null,
     leafId: String? = sessionManager.getLeafId(),
+    applyContextEdits: Boolean = false,
 ): String {
     val header = sessionManager.getHeader()
-    val branch = sessionManager.getBranch(leafId)
+    val rawBranch = sessionManager.getBranch(leafId)
+
+    // Optionally apply ContextEditEntry omissions and replacements so redacted/deleted content can be excluded.
+    val branch = if (!applyContextEdits) {
+        rawBranch
+    } else {
+        val omittedIds = HashSet<String>()
+        val replacements = HashMap<String, List<ContentBlock>>()
+        for (entry in rawBranch) {
+            if (entry is ContextEditEntry) {
+                if (entry.replacement == null) {
+                    omittedIds.add(entry.targetId)
+                    replacements.remove(entry.targetId)
+                } else {
+                    omittedIds.remove(entry.targetId)
+                    replacements[entry.targetId] = entry.replacement.content
+                }
+            }
+        }
+        rawBranch.mapNotNull { entry ->
+            if (entry.id in omittedIds) return@mapNotNull null
+            val repl = replacements[entry.id]
+            if (repl != null) {
+                when (entry) {
+                    is SessionMessageEntry -> {
+                        val replacedMsg = when (val llm = entry.message.asLlmOrNull()) {
+                            is dev.pi.ai.model.UserMessage -> llm.copy(content = repl).toAgentMessage()
+                            is AssistantMessage -> llm.copy(content = repl).toAgentMessage()
+                            is dev.pi.ai.model.ToolResultMessage -> llm.copy(content = repl).toAgentMessage()
+                            else -> entry.message
+                        }
+                        entry.copy(message = replacedMsg)
+                    }
+                    is CustomMessageEntry -> entry.copy(content = repl)
+                    else -> entry
+                }
+            } else {
+                entry
+            }
+        }
+    }
+
     val sessionName = title?.takeIf { it.isNotBlank() }
         ?: sessionManager.getSessionName()?.takeIf { it.isNotBlank() }
         ?: "Pi Session ${header?.id?.take(8) ?: ""}".trim()
 
     var totalInput = 0L
     var totalOutput = 0L
+    var totalCacheRead = 0L
+    var totalCacheWrite = 0L
     var totalCost = 0.0
     var userCount = 0
     var assistantCount = 0
     var toolCallCount = 0
 
     for (entry in branch) {
-        if (entry is SessionMessageEntry) {
-            when (entry.message.role) {
+        when (entry) {
+            is SessionMessageEntry -> when (entry.message.role) {
                 "user" -> userCount++
                 "assistant" -> {
                     assistantCount++
@@ -49,36 +96,49 @@ public fun exportSessionToHtml(
                     if (asst != null) {
                         totalInput += asst.usage.input
                         totalOutput += asst.usage.output
+                        totalCacheRead += asst.usage.cacheRead
+                        totalCacheWrite += asst.usage.cacheWrite
                         totalCost += asst.usage.cost.total
                         toolCallCount += asst.content.count { it is ToolCall }
                     }
                 }
             }
+            is UsageEntry -> {
+                totalInput += entry.usage.input
+                totalOutput += entry.usage.output
+                totalCacheRead += entry.usage.cacheRead
+                totalCacheWrite += entry.usage.cacheWrite
+                totalCost += entry.usage.cost.total
+            }
+            else -> Unit
         }
     }
 
-    return buildString {
+    return buildString(maxOf(4096, branch.size * 256)) {
         appendLine("<!DOCTYPE html>")
         appendLine("<html lang=\"en\">")
         appendLine("<head>")
         appendLine("  <meta charset=\"UTF-8\" />")
         appendLine("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />")
-        appendLine("  <title>${escapeHtml(sessionName)}</title>")
+        append("  <title>"); appendEscapedHtml(this, sessionName); appendLine("</title>")
         appendLine("  <style>")
         appendLine(EXPORT_CSS)
         appendLine("  </style>")
         appendLine("</head>")
         appendLine("<body>")
         appendLine("  <header class=\"session-header\">")
-        appendLine("    <h1>${escapeHtml(sessionName)}</h1>")
+        append("    <h1>"); appendEscapedHtml(this, sessionName); appendLine("</h1>")
         appendLine("    <div class=\"meta\">")
         header?.let {
-            appendLine("      <span><strong>ID:</strong> ${escapeHtml(it.id)}</span>")
-            appendLine("      <span><strong>CWD:</strong> <code>${escapeHtml(it.cwd)}</code></span>")
-            appendLine("      <span><strong>Created:</strong> ${escapeHtml(it.timestamp)}</span>")
+            append("      <span><strong>ID:</strong> "); appendEscapedHtml(this, it.id); appendLine("</span>")
+            append("      <span><strong>CWD:</strong> <code>"); appendEscapedHtml(this, it.cwd); appendLine("</code></span>")
+            append("      <span><strong>Created:</strong> "); appendEscapedHtml(this, it.timestamp); appendLine("</span>")
         }
         appendLine("      <span><strong>Turns:</strong> $userCount user / $assistantCount assistant / $toolCallCount tool calls</span>")
-        appendLine("      <span><strong>Tokens:</strong> in=$totalInput out=$totalOutput</span>")
+        append("      <span><strong>Tokens:</strong> in=$totalInput out=$totalOutput")
+        if (totalCacheRead > 0L) append(" cacheRead=$totalCacheRead")
+        if (totalCacheWrite > 0L) append(" cacheWrite=$totalCacheWrite")
+        appendLine("</span>")
         if (totalCost > 0.0) {
             appendLine("      <span><strong>Cost:</strong> $${formatCost(totalCost)}</span>")
         }
@@ -89,27 +149,33 @@ public fun exportSessionToHtml(
         for (entry in branch) {
             when (entry) {
                 is SessionMessageEntry -> renderMessageEntryHtml(this, entry)
-                is ModelChangeEntry -> appendLine(
-                    "    <div class=\"event-badge\">Model switched to <code>${escapeHtml(entry.provider)}/${escapeHtml(entry.modelId)}</code></div>",
-                )
-                is ThinkingLevelChangeEntry -> appendLine(
-                    "    <div class=\"event-badge\">Thinking level set to <code>${escapeHtml(entry.thinkingLevel)}</code></div>",
-                )
+                is ModelChangeEntry -> {
+                    append("    <div class=\"event-badge\">Model switched to <code>")
+                    appendEscapedHtml(this, entry.provider)
+                    append('/')
+                    appendEscapedHtml(this, entry.modelId)
+                    appendLine("</code></div>")
+                }
+                is ThinkingLevelChangeEntry -> {
+                    append("    <div class=\"event-badge\">Thinking level set to <code>")
+                    appendEscapedHtml(this, entry.thinkingLevel)
+                    appendLine("</code></div>")
+                }
                 is CompactionEntry -> {
                     appendLine("    <section class=\"card compaction\">")
                     appendLine("      <div class=\"card-header\">Context Compaction (${entry.tokensBefore} tokens before)</div>")
-                    appendLine("      <pre>${escapeHtml(entry.summary)}</pre>")
+                    append("      <pre>"); appendEscapedHtml(this, entry.summary); appendLine("</pre>")
                     appendLine("    </section>")
                 }
                 is BranchSummaryEntry -> {
                     appendLine("    <section class=\"card branch-summary\">")
-                    appendLine("      <div class=\"card-header\">Branch Summary (from ${escapeHtml(entry.fromId)})</div>")
-                    appendLine("      <pre>${escapeHtml(entry.summary)}</pre>")
+                    append("      <div class=\"card-header\">Branch Summary (from "); appendEscapedHtml(this, entry.fromId); appendLine(")</div>")
+                    append("      <pre>"); appendEscapedHtml(this, entry.summary); appendLine("</pre>")
                     appendLine("    </section>")
                 }
                 is CustomMessageEntry -> if (entry.display) {
                     appendLine("    <section class=\"card custom\">")
-                    appendLine("      <div class=\"card-header\">${escapeHtml(entry.customType)}</div>")
+                    append("      <div class=\"card-header\">"); appendEscapedHtml(this, entry.customType); appendLine("</div>")
                     renderBlocksHtml(this, entry.content)
                     appendLine("    </section>")
                 }
@@ -128,8 +194,8 @@ private fun renderMessageEntryHtml(sb: StringBuilder, entry: SessionMessageEntry
     val bash = msg.asBashExecutionOrNull()
     if (bash != null) {
         sb.appendLine("    <section class=\"card bash\">")
-        sb.appendLine("      <div class=\"card-header\">! ${escapeHtml(bash.command)} (exit ${bash.exitCode ?: "?"})</div>")
-        sb.appendLine("      <pre>${escapeHtml(bash.output)}</pre>")
+        sb.append("      <div class=\"card-header\">! "); appendEscapedHtml(sb, bash.command); sb.appendLine(" (exit ${bash.exitCode ?: "?"})</div>")
+        sb.append("      <pre>"); appendEscapedHtml(sb, bash.output); sb.appendLine("</pre>")
         sb.appendLine("    </section>")
         return
     }
@@ -137,7 +203,7 @@ private fun renderMessageEntryHtml(sb: StringBuilder, entry: SessionMessageEntry
     if (comp != null) {
         sb.appendLine("    <section class=\"card compaction\">")
         sb.appendLine("      <div class=\"card-header\">Compaction Summary</div>")
-        sb.appendLine("      <pre>${escapeHtml(comp.summary)}</pre>")
+        sb.append("      <pre>"); appendEscapedHtml(sb, comp.summary); sb.appendLine("</pre>")
         sb.appendLine("    </section>")
         return
     }
@@ -145,15 +211,25 @@ private fun renderMessageEntryHtml(sb: StringBuilder, entry: SessionMessageEntry
     if (br != null) {
         sb.appendLine("    <section class=\"card branch-summary\">")
         sb.appendLine("      <div class=\"card-header\">Branch Summary</div>")
-        sb.appendLine("      <pre>${escapeHtml(br.summary)}</pre>")
+        sb.append("      <pre>"); appendEscapedHtml(sb, br.summary); sb.appendLine("</pre>")
         sb.appendLine("    </section>")
+        return
+    }
+    val custom = msg.asCustomAppOrNull()
+    if (custom != null) {
+        if (custom.display) {
+            sb.appendLine("    <section class=\"card custom\">")
+            sb.append("      <div class=\"card-header\">"); appendEscapedHtml(sb, custom.customType); sb.appendLine("</div>")
+            renderBlocksHtml(sb, custom.content)
+            sb.appendLine("    </section>")
+        }
         return
     }
 
     val user = msg.asUserOrNull()
     if (user != null) {
         sb.appendLine("    <section class=\"card user\">")
-        sb.appendLine("      <div class=\"card-header\">User <span class=\"ts\">${escapeHtml(entry.timestamp)}</span></div>")
+        sb.append("      <div class=\"card-header\">User <span class=\"ts\">"); appendEscapedHtml(sb, entry.timestamp); sb.appendLine("</span></div>")
         renderBlocksHtml(sb, user.content)
         sb.appendLine("    </section>")
         return
@@ -162,10 +238,9 @@ private fun renderMessageEntryHtml(sb: StringBuilder, entry: SessionMessageEntry
     val asst = msg.asAssistantOrNull()
     if (asst != null) {
         sb.appendLine("    <section class=\"card assistant\">")
-        sb.appendLine(
-            "      <div class=\"card-header\">Assistant <code>${escapeHtml(asst.provider)}/${escapeHtml(asst.model)}</code> " +
-                "<span class=\"ts\">${escapeHtml(entry.timestamp)}</span></div>",
-        )
+        sb.append("      <div class=\"card-header\">Assistant <code>")
+        appendEscapedHtml(sb, asst.provider); sb.append('/'); appendEscapedHtml(sb, asst.model)
+        sb.append("</code> <span class=\"ts\">"); appendEscapedHtml(sb, entry.timestamp); sb.appendLine("</span></div>")
         renderAssistantBlocksHtml(sb, asst)
         sb.appendLine("    </section>")
         return
@@ -175,11 +250,9 @@ private fun renderMessageEntryHtml(sb: StringBuilder, entry: SessionMessageEntry
     if (tr != null) {
         val errClass = if (tr.isError) " error" else ""
         sb.appendLine("    <section class=\"card tool-result$errClass\">")
-        sb.appendLine(
-            "      <div class=\"card-header\">Tool Result: <code>${escapeHtml(tr.toolName)}</code> " +
-                (if (tr.isError) "<span class=\"badge-err\">ERROR</span>" else "<span class=\"badge-ok\">OK</span>") +
-                "</div>",
-        )
+        sb.append("      <div class=\"card-header\">Tool Result: <code>"); appendEscapedHtml(sb, tr.toolName); sb.append("</code> ")
+        sb.append(if (tr.isError) "<span class=\"badge-err\">ERROR</span>" else "<span class=\"badge-ok\">OK</span>")
+        sb.appendLine("</div>")
         renderBlocksHtml(sb, tr.content)
         sb.appendLine("    </section>")
         return
@@ -194,50 +267,67 @@ private fun renderAssistantBlocksHtml(sb: StringBuilder, asst: AssistantMessage)
         when (block) {
             is ThinkingContent -> if (block.thinking.isNotBlank()) {
                 sb.appendLine("      <details class=\"thinking\"><summary>Thinking</summary>")
-                sb.appendLine("        <pre>${escapeHtml(block.thinking)}</pre>")
+                sb.append("        <pre>"); appendEscapedHtml(sb, block.thinking); sb.appendLine("</pre>")
                 sb.appendLine("      </details>")
             }
             is TextContent -> if (block.text.isNotEmpty()) {
-                sb.appendLine("      <div class=\"text-block\">${escapeHtml(block.text)}</div>")
+                sb.append("      <div class=\"text-block\">"); appendEscapedHtml(sb, block.text); sb.appendLine("</div>")
             }
             is ToolCall -> {
                 val argsJson = PiAiJson.encodeToString(JsonObject.serializer(), block.arguments)
                 sb.appendLine("      <div class=\"tool-call\">")
-                sb.appendLine("        <div class=\"tool-call-title\">Tool Call: <code>${escapeHtml(block.name)}</code></div>")
-                sb.appendLine("        <pre>${escapeHtml(argsJson)}</pre>")
+                sb.append("        <div class=\"tool-call-title\">Tool Call: <code>"); appendEscapedHtml(sb, block.name); sb.appendLine("</code></div>")
+                sb.append("        <pre>"); appendEscapedHtml(sb, argsJson); sb.appendLine("</pre>")
                 sb.appendLine("      </div>")
             }
             is ImageContent -> {
-                sb.appendLine("      <div class=\"image-note\">[image ${escapeHtml(block.mimeType)}]</div>")
+                sb.append("      <div class=\"image-note\">[image "); appendEscapedHtml(sb, block.mimeType); sb.appendLine("]</div>")
             }
         }
     }
     asst.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
-        sb.appendLine("      <div class=\"error-banner\">${escapeHtml(err)}</div>")
+        sb.append("      <div class=\"error-banner\">"); appendEscapedHtml(sb, err); sb.appendLine("</div>")
     }
 }
 
 private fun renderBlocksHtml(sb: StringBuilder, blocks: List<ContentBlock>) {
     for (block in blocks) {
         when (block) {
-            is TextContent -> sb.appendLine("      <pre class=\"content-pre\">${escapeHtml(block.text)}</pre>")
-            is ImageContent -> sb.appendLine("      <div class=\"image-note\">[image ${escapeHtml(block.mimeType)}]</div>")
-            else -> sb.appendLine("      <pre class=\"content-pre\">${escapeHtml(contentText(listOf(block)))}</pre>")
+            is TextContent -> {
+                sb.append("      <pre class=\"content-pre\">"); appendEscapedHtml(sb, block.text); sb.appendLine("</pre>")
+            }
+            is ImageContent -> {
+                sb.append("      <div class=\"image-note\">[image "); appendEscapedHtml(sb, block.mimeType); sb.appendLine("]</div>")
+            }
+            else -> {
+                sb.append("      <pre class=\"content-pre\">"); appendEscapedHtml(sb, contentText(listOf(block))); sb.appendLine("</pre>")
+            }
         }
     }
 }
 
-private fun escapeHtml(raw: String): String = buildString(raw.length + 16) {
-    for (ch in raw) {
-        when (ch) {
-            '&' -> append("&amp;")
-            '<' -> append("&lt;")
-            '>' -> append("&gt;")
-            '"' -> append("&quot;")
-            '\'' -> append("&#39;")
-            else -> append(ch)
+/**
+ * Bulk-span HTML escaper writing directly into [sb] without allocating intermediate escaped strings.
+ */
+private fun appendEscapedHtml(sb: StringBuilder, raw: String) {
+    val len = raw.length
+    var runStart = 0
+    for (i in 0 until len) {
+        val replacement = when (raw[i]) {
+            '&' -> "&amp;"
+            '<' -> "&lt;"
+            '>' -> "&gt;"
+            '"' -> "&quot;"
+            '\'' -> "&#39;"
+            else -> null
+        }
+        if (replacement != null) {
+            if (i > runStart) sb.append(raw, runStart, i)
+            sb.append(replacement)
+            runStart = i + 1
         }
     }
+    if (runStart < len) sb.append(raw, runStart, len)
 }
 
 private fun formatCost(cost: Double): String {

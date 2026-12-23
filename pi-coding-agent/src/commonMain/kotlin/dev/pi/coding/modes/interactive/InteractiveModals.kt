@@ -9,7 +9,7 @@ import dev.pi.tui.components.SelectList
 import dev.pi.tui.core.Component
 import dev.pi.tui.input.KeybindingsManager
 import dev.pi.tui.input.decodePrintableKey
-import dev.pi.tui.input.fuzzyFilter
+import dev.pi.tui.input.fuzzyFilterPrelowered
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.CURSOR_MARKER
@@ -200,6 +200,9 @@ public class CommandPaletteComponent(
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
+    private val searchKeyByEntry: Map<PaletteEntry, String> = entries.associateWith {
+        "${it.category.label} ${it.label} ${it.meta} ${it.keywords}".lowercase()
+    }
     private var query: String = ""
     private var categoryFilter: PaletteCategory? = null
     private var filtered: List<PaletteEntry> = entries
@@ -227,7 +230,7 @@ public class CommandPaletteComponent(
         filtered = if (query.isBlank()) {
             base
         } else {
-            fuzzyFilter(base, query) { "${it.category.label} ${it.label} ${it.meta} ${it.keywords}" }
+            fuzzyFilterPrelowered(base, query) { searchKeyByEntry[it].orEmpty() }
         }
         selectedIndex = 0
         invalidate()
@@ -357,8 +360,10 @@ public class CommandPaletteComponent(
                     PaletteCategory.COMMAND -> InteractiveTheme.secondary(catText)
                 }
                 val labelStyled = if (selected) AnsiColors.bold(InteractiveTheme.primary(item.label)) else InteractiveTheme.primary(item.label)
+                val isCurrentItem = item.meta.startsWith("current") || item.meta == "active"
+                val statusDot = if (isCurrentItem) InteractiveTheme.success("● ") else ""
                 val metaStyled = if (item.meta.isNotBlank()) InteractiveTheme.muted(item.meta) else ""
-                val row = spreadLeftRight("$arrow$catStyled  $labelStyled", metaStyled, width)
+                val row = spreadLeftRight("$arrow$catStyled  $statusDot$labelStyled", metaStyled, width)
                 out += if (selected) {
                     InteractiveTheme.fillSurface(row, width, InteractiveTheme.current.bgSelected)
                 } else {
@@ -423,7 +428,7 @@ public class ModelSelectorModal(
         val defaultTag = if (item.isDefault) "default" else ""
         val currentTag = if (item.isCurrent) "current" else ""
         val reasoningTag = if (item.model.reasoning) "reasoning thinking" else "standard"
-        "${item.model.provider}/${item.model.id} ${item.model.name} $readyTag $defaultTag $currentTag $reasoningTag"
+        "${item.model.provider}/${item.model.id} ${item.model.name} $readyTag $defaultTag $currentTag $reasoningTag".lowercase()
     }
 
     private var query: String = ""
@@ -465,7 +470,7 @@ public class ModelSelectorModal(
         filtered = if (query.isBlank()) {
             base
         } else {
-            fuzzyFilter(base, query) { item -> searchTextByItem[item].orEmpty() }
+            fuzzyFilterPrelowered(base, query) { item -> searchTextByItem[item].orEmpty() }
         }
         selectedIndex = when {
             filtered.isEmpty() -> 0

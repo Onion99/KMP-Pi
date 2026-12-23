@@ -30,13 +30,18 @@ import platform.windows.ENABLE_LINE_INPUT
 import platform.windows.ENABLE_PROCESSED_INPUT
 import platform.windows.ENABLE_VIRTUAL_TERMINAL_INPUT
 import platform.windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
-import platform.windows.ENABLE_WINDOW_INPUT
+import platform.windows.GetConsoleCP
 import platform.windows.GetConsoleMode
+import platform.windows.GetConsoleOutputCP
 import platform.windows.GetConsoleScreenBufferInfo
 import platform.windows.GetNumberOfConsoleInputEvents
 import platform.windows.GetStdHandle
 import platform.windows.HANDLE
+import platform.windows.INPUT_RECORD
 import platform.windows.INVALID_HANDLE_VALUE
+import platform.windows.KEY_EVENT
+import platform.windows.PeekConsoleInputW
+import platform.windows.ReadConsoleInputW
 import platform.windows.ReadFile
 import platform.windows.STD_INPUT_HANDLE
 import platform.windows.STD_OUTPUT_HANDLE
@@ -44,6 +49,7 @@ import platform.windows.SetConsoleCP
 import platform.windows.SetConsoleMode
 import platform.windows.SetConsoleOutputCP
 import platform.windows.WAIT_OBJECT_0
+import platform.windows.WINDOW_BUFFER_SIZE_EVENT
 import platform.windows.WaitForSingleObject
 import platform.windows.WriteFile
 import kotlin.concurrent.Volatile
@@ -78,6 +84,8 @@ public class WindowsConsoleTerminal(
 ) : Terminal {
     private var savedInMode: UInt? = null
     private var savedOutMode: UInt? = null
+    private var savedInputCp: UInt? = null
+    private var savedOutputCp: UInt? = null
     private var readerScope: CoroutineScope? = null
     private var readerJob: Job? = null
     @Volatile
@@ -111,8 +119,7 @@ public class WindowsConsoleTerminal(
             if (GetConsoleMode(hIn, origIn.ptr) != 0) {
                 savedInMode = origIn.value
                 val rawIn = (origIn.value and (ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or ENABLE_PROCESSED_INPUT).inv().toUInt()) or
-                    ENABLE_VIRTUAL_TERMINAL_INPUT.toUInt() or
-                    ENABLE_WINDOW_INPUT.toUInt()
+                    ENABLE_VIRTUAL_TERMINAL_INPUT.toUInt()
                 SetConsoleMode(hIn, rawIn)
             }
             if (GetConsoleMode(hOut, origOut.ptr) != 0) {
@@ -123,6 +130,8 @@ public class WindowsConsoleTerminal(
                 SetConsoleMode(hOut, vtOut)
             }
         }
+        savedInputCp = GetConsoleCP()
+        savedOutputCp = GetConsoleOutputCP()
         SetConsoleCP(CP_UTF8.toUInt())
         SetConsoleOutputCP(CP_UTF8.toUInt())
         write("\u001B[?2004h")
@@ -132,6 +141,7 @@ public class WindowsConsoleTerminal(
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
             coalescePrintable = true,
         )
+        val utf8Decoder = NativeUtf8ChunkDecoder()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         readerScope = scope
         readerJob = scope.launch {
@@ -146,11 +156,14 @@ public class WindowsConsoleTerminal(
                 }
                 val waitRes = WaitForSingleObject(hIn, 25u)
                 if (waitRes == WAIT_OBJECT_0.convert<UInt>()) {
-                    val hasEvents = memScoped {
-                        val count = alloc<DWORDVar>()
-                        GetNumberOfConsoleInputEvents(hIn, count.ptr) != 0 && count.value > 0u
+                    val hasKeyInput = drainNonKeyConsoleRecords {
+                        val nextSize = queryConsoleSize()
+                        if (nextSize != lastSize) {
+                            lastSize = nextSize
+                            onResize()
+                        }
                     }
-                    if (hasEvents) {
+                    if (hasKeyInput) {
                         val readCount = memScoped {
                             val bytesRead = alloc<DWORDVar>()
                             val ok = rawBuf.usePinned { pinned ->
@@ -160,7 +173,8 @@ public class WindowsConsoleTerminal(
                         }
                         if (readCount > 0) {
                             pendingIdleTicks = 0
-                            stdinBuf.process(rawBuf.decodeToString(0, readCount))
+                            val decoded = utf8Decoder.decode(rawBuf, readCount)
+                            if (decoded.isNotEmpty()) stdinBuf.process(decoded)
                         } else {
                             delay(5L)
                         }
@@ -178,6 +192,41 @@ public class WindowsConsoleTerminal(
         }
     }
 
+    /**
+     * Inspects queued Win32 console input records and consumes non-key records (`WINDOW_BUFFER_SIZE_EVENT`,
+     * `FOCUS_EVENT`, `MENU_EVENT`, etc.) as well as key-release / modifier-only `KEY_EVENT` records
+     * (which yield 0 bytes from `ReadFile`) so `ReadFile` never stalls waiting on non-character input.
+     * Returns `true` only when a character-producing key-down `KEY_EVENT` is at the head of the queue.
+     */
+    private fun drainNonKeyConsoleRecords(onWindowEvent: () -> Unit): Boolean = memScoped {
+        val count = alloc<DWORDVar>()
+        val rec = alloc<INPUT_RECORD>()
+        val readCount = alloc<DWORDVar>()
+        while (running) {
+            if (GetNumberOfConsoleInputEvents(hIn, count.ptr) == 0 || count.value == 0u) {
+                return false
+            }
+            if (PeekConsoleInputW(hIn, rec.ptr, 1u, readCount.ptr) == 0 || readCount.value == 0u) {
+                return false
+            }
+            val evType = rec.EventType.toInt()
+            if (evType == KEY_EVENT) {
+                val ke = rec.Event.KeyEvent
+                if (ke.bKeyDown != 0 && ke.uChar.UnicodeChar.toInt() != 0) {
+                    return true
+                }
+            }
+            // Consume non-character / non-key record so it does not stall ReadFile
+            if (ReadConsoleInputW(hIn, rec.ptr, 1u, readCount.ptr) == 0 || readCount.value == 0u) {
+                return false
+            }
+            if (evType == WINDOW_BUFFER_SIZE_EVENT) {
+                onWindowEvent()
+            }
+        }
+        false
+    }
+
     override fun stop() {
         if (!running) return
         running = false
@@ -191,6 +240,10 @@ public class WindowsConsoleTerminal(
         savedOutMode?.let { SetConsoleMode(hOut, it) }
         savedInMode = null
         savedOutMode = null
+        savedInputCp?.takeIf { it != 0u }?.let { SetConsoleCP(it) }
+        savedOutputCp?.takeIf { it != 0u }?.let { SetConsoleOutputCP(it) }
+        savedInputCp = null
+        savedOutputCp = null
     }
 
     override fun write(data: String) {

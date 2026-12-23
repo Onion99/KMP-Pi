@@ -94,6 +94,44 @@ internal fun requireLoopbackOAuthHost(host: String) {
     }
 }
 
+internal fun requireValidOAuthPort(port: Int) {
+    require(port in 0..65535) {
+        "OAuth callback port must be in 0..65535 (got: $port)"
+    }
+}
+
+internal fun normalizeOAuthBindHost(host: String): String {
+    val trimmed = host.trim()
+    return if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        trimmed.substring(1, trimmed.length - 1)
+    } else {
+        trimmed
+    }
+}
+
+internal fun formatLoopbackUriHost(host: String): String {
+    val bare = normalizeOAuthBindHost(host)
+    return if (':' in bare) "[$bare]" else bare
+}
+
+private val ANSI_ESCAPE_REGEX = Regex("\u001B(?:\\[[0-?]*[ -/]*[@-~]|\\][^\\u0007\\u001B]*(?:\\u0007|\u001B\\\\))")
+
+internal fun sanitizeOAuthErrorText(raw: String, maxLen: Int = 512): String {
+    val stripped = ANSI_ESCAPE_REGEX.replace(raw, "")
+    val sb = StringBuilder(minOf(stripped.length, maxLen))
+    for (ch in stripped) {
+        if (sb.length >= maxLen) break
+        when {
+            ch == '\r' || ch == '\n' || ch == '\t' -> {
+                if (sb.isNotEmpty() && sb[sb.length - 1] != ' ') sb.append(' ')
+            }
+            ch.code < 0x20 || ch.code == 0x7F -> continue
+            else -> sb.append(ch)
+        }
+    }
+    return sb.toString().trim()
+}
+
 public fun constantTimeEquals(expected: String, actual: String?): Boolean {
     if (actual == null) return false
     val a = expected.encodeToByteArray()
@@ -109,8 +147,14 @@ public fun constantTimeEquals(expected: String, actual: String?): Boolean {
 }
 
 internal fun isSafeBrowserUrl(url: String): Boolean {
-    val trimmed = url.trim().lowercase()
-    return trimmed.startsWith("https://") || trimmed.startsWith("http://")
+    val trimmed = url.trim()
+    val lower = trimmed.lowercase()
+    if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
+    for (ch in trimmed) {
+        val code = ch.code
+        if (code <= 0x20 || code == 0x7F || ch == '"' || ch == '\'' || ch == '`') return false
+    }
+    return true
 }
 
 internal fun renderOAuthCallbackHtml(title: String, message: String): String {
@@ -137,42 +181,75 @@ internal fun renderOAuthCallbackHtml(title: String, message: String): String {
 public fun parseOAuthQueryParams(rawQuery: String?): Map<String, String> {
     if (rawQuery.isNullOrEmpty()) return emptyMap()
     val out = LinkedHashMap<String, String>()
-    for (pair in rawQuery.substringBefore('#').split('&')) {
-        if (pair.isEmpty()) continue
-        val eq = pair.indexOf('=')
-        val k = percentDecodeUtf8(if (eq >= 0) pair.substring(0, eq) else pair)
-        val v = percentDecodeUtf8(if (eq >= 0) pair.substring(eq + 1) else "")
-        out[k] = v
+    val end = rawQuery.indexOf('#').let { if (it >= 0) it else rawQuery.length }
+    var pos = 0
+    while (pos < end) {
+        val amp = rawQuery.indexOf('&', pos).let { if (it < 0 || it > end) end else it }
+        if (amp > pos) {
+            val eq = rawQuery.indexOf('=', pos).let { if (it < 0 || it >= amp) -1 else it }
+            val k = percentDecodeUtf8(rawQuery, pos, if (eq >= 0) eq else amp)
+            val v = if (eq >= 0) percentDecodeUtf8(rawQuery, eq + 1, amp) else ""
+            out[k] = v
+        }
+        pos = amp + 1
     }
     return out
 }
 
-private fun percentDecodeUtf8(s: String): String {
-    val bytes = mutableListOf<Byte>()
-    var i = 0
-    while (i < s.length) {
+private fun percentDecodeUtf8(s: String, start: Int, end: Int): String {
+    var hasEncoded = false
+    for (i in start until end) {
+        val c = s[i]
+        if (c == '%' || c == '+') {
+            hasEncoded = true
+            break
+        }
+    }
+    if (!hasEncoded) return s.substring(start, end)
+
+    var bytes = ByteArray((end - start).coerceAtLeast(16))
+    var len = 0
+    fun ensureCap(extra: Int) {
+        if (len + extra > bytes.size) {
+            bytes = bytes.copyOf(maxOf(bytes.size * 2, len + extra))
+        }
+    }
+    var i = start
+    while (i < end) {
         val c = s[i]
         when {
             c == '+' -> {
-                bytes.add(' '.code.toByte())
+                ensureCap(1)
+                bytes[len++] = ' '.code.toByte()
                 i++
             }
-            c == '%' && i + 2 < s.length -> {
+            c == '%' && i + 2 < end -> {
                 val hi = s[i + 1].digitToIntOrNull(16)
                 val lo = s[i + 2].digitToIntOrNull(16)
                 if (hi != null && lo != null) {
-                    bytes.add(((hi shl 4) or lo).toByte())
+                    ensureCap(1)
+                    bytes[len++] = ((hi shl 4) or lo).toByte()
                     i += 3
                 } else {
-                    bytes.add(c.code.toByte())
+                    ensureCap(1)
+                    bytes[len++] = '%'.code.toByte()
                     i++
                 }
             }
-            else -> {
-                for (b in c.toString().encodeToByteArray()) bytes.add(b)
+            c.code < 0x80 -> {
+                ensureCap(1)
+                bytes[len++] = c.code.toByte()
                 i++
+            }
+            else -> {
+                val charEnd = if (c.isHighSurrogate() && i + 1 < end && s[i + 1].isLowSurrogate()) i + 2 else i + 1
+                val utf8 = s.substring(i, charEnd).encodeToByteArray()
+                ensureCap(utf8.size)
+                utf8.copyInto(bytes, len)
+                len += utf8.size
+                i = charEnd
             }
         }
     }
-    return bytes.toByteArray().decodeToString()
+    return bytes.decodeToString(0, len)
 }

@@ -298,8 +298,42 @@ public data class AssistantMessage(
     override val timestamp: Long = currentTimeMillis(),
     val durationMs: Long? = null,
 ) : Message {
-    public fun textContent(): String = content.filterIsInstance<TextContent>().joinToString("") { it.text }
-    public fun thinkingContent(): String = content.filterIsInstance<ThinkingContent>().joinToString("") { it.thinking }
+    public fun textContent(): String {
+        var first: String? = null
+        var sb: StringBuilder? = null
+        for (i in content.indices) {
+            val block = content[i] as? TextContent ?: continue
+            if (first == null) {
+                first = block.text
+            } else {
+                if (sb == null) {
+                    sb = StringBuilder(first.length + block.text.length)
+                    sb.append(first)
+                }
+                sb.append(block.text)
+            }
+        }
+        return sb?.toString() ?: first ?: ""
+    }
+
+    public fun thinkingContent(): String {
+        var first: String? = null
+        var sb: StringBuilder? = null
+        for (i in content.indices) {
+            val block = content[i] as? ThinkingContent ?: continue
+            if (first == null) {
+                first = block.thinking
+            } else {
+                if (sb == null) {
+                    sb = StringBuilder(first.length + block.thinking.length)
+                    sb.append(first)
+                }
+                sb.append(block.thinking)
+            }
+        }
+        return sb?.toString() ?: first ?: ""
+    }
+
     public fun toolCalls(): List<ToolCall> = content.filterIsInstance<ToolCall>()
 }
 

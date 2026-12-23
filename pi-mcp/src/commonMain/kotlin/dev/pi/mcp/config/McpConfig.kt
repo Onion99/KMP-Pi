@@ -113,25 +113,25 @@ public fun validateMcpServerConfig(
         return McpValidatedConfig.Invalid("Invalid MCP server name '$name'. Must match ^[A-Za-z0-9_-]+$")
     }
 
-    val type = raw["type"]?.jsonPrimitive?.contentOrNull?.lowercase()
+    val type = (raw["type"] as? JsonPrimitive)?.contentOrNull?.lowercase()
     if (type == "sse") {
         return McpValidatedConfig.Invalid("Legacy 'sse' transport is not supported for '$name'; use 'http' / 'streamable-http'.")
     }
 
-    val description = raw["description"]?.jsonPrimitive?.contentOrNull
-    val enabled = raw["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
-    val timeout = raw["timeout"]?.jsonPrimitive?.doubleOrNull ?: DEFAULT_MCP_TIMEOUT_SECONDS
+    val description = (raw["description"] as? JsonPrimitive)?.contentOrNull
+    val enabled = (raw["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true
+    val timeout = (raw["timeout"] as? JsonPrimitive)?.doubleOrNull ?: DEFAULT_MCP_TIMEOUT_SECONDS
     if (timeout <= 0.0 || !timeout.isFinite()) {
         return McpValidatedConfig.Invalid("Invalid timeout for '$name': must be > 0 seconds")
     }
-    val protocolRaw = raw["protocol"]?.jsonPrimitive?.contentOrNull
+    val protocolRaw = (raw["protocol"] as? JsonPrimitive)?.contentOrNull
     val protocol = when (protocolRaw) {
         null, "auto" -> McpProtocolMode.AUTO
         "2026-07-28" -> McpProtocolMode.STATELESS_2026_07_28
         else -> return McpValidatedConfig.Invalid("Invalid protocol '$protocolRaw' for '$name'")
     }
 
-    val exposureRaw = raw["exposure"]?.jsonPrimitive?.contentOrNull
+    val exposureRaw = (raw["exposure"] as? JsonPrimitive)?.contentOrNull
     val exposure = if (exposureRaw != null) {
         parseMcpExposure(exposureRaw)
             ?: return McpValidatedConfig.Invalid("Invalid exposure '$exposureRaw' for '$name'")
@@ -197,7 +197,7 @@ public fun validateMcpServerConfig(
                 ?: return McpValidatedConfig.Invalid("HTTP server '$name' headers must be a string map")
             val oauth = parseOAuthConfig(raw["oauth"], name)
                 .getOrElse { return McpValidatedConfig.Invalid(it.message ?: "Invalid oauth config") }
-            val auth = (raw["auth"] as? JsonObject)?.get("provider")?.jsonPrimitive?.contentOrNull
+            val auth = ((raw["auth"] as? JsonObject)?.get("provider") as? JsonPrimitive)?.contentOrNull
                 ?.takeIf { it.isNotBlank() }
                 ?.let { McpAuthProviderRef(it) }
             McpValidatedConfig.Http(
@@ -234,11 +234,11 @@ private fun parseOAuthConfig(elem: kotlinx.serialization.json.JsonElement?, serv
     if (elem == null) return Result.success(null)
     val obj = elem as? JsonObject
         ?: return Result.failure(IllegalArgumentException("oauth for '$serverName' must be an object"))
-    val port = obj["callbackPort"]?.jsonPrimitive?.intOrNull
+    val port = (obj["callbackPort"] as? JsonPrimitive)?.intOrNull
     if (port != null && port !in 1..65535) {
         return Result.failure(IllegalArgumentException("oauth.callbackPort for '$serverName' must be in 1..65535"))
     }
-    val callbackUrl = obj["callbackUrl"]?.jsonPrimitive?.contentOrNull
+    val callbackUrl = (obj["callbackUrl"] as? JsonPrimitive)?.contentOrNull
     if (callbackUrl != null) {
         if (!isValidLoopbackCallbackUrl(callbackUrl)) {
             return Result.failure(
@@ -246,20 +246,20 @@ private fun parseOAuthConfig(elem: kotlinx.serialization.json.JsonElement?, serv
             )
         }
     }
-    val reg = obj["clientRegistration"]?.jsonPrimitive?.contentOrNull
+    val reg = (obj["clientRegistration"] as? JsonPrimitive)?.contentOrNull
     if (reg != null && reg !in setOf("auto", "dcr", "cimd")) {
         return Result.failure(IllegalArgumentException("Invalid oauth.clientRegistration '$reg' for '$serverName'"))
     }
     return Result.success(
         McpOAuthConfig(
-            clientId = obj["clientId"]?.jsonPrimitive?.contentOrNull,
-            clientSecret = obj["clientSecret"]?.jsonPrimitive?.contentOrNull,
+            clientId = (obj["clientId"] as? JsonPrimitive)?.contentOrNull,
+            clientSecret = (obj["clientSecret"] as? JsonPrimitive)?.contentOrNull,
             callbackPort = port,
             callbackUrl = callbackUrl,
-            scope = obj["scope"]?.jsonPrimitive?.contentOrNull,
-            clientName = obj["clientName"]?.jsonPrimitive?.contentOrNull,
+            scope = (obj["scope"] as? JsonPrimitive)?.contentOrNull,
+            clientName = (obj["clientName"] as? JsonPrimitive)?.contentOrNull,
             clientRegistration = reg,
-            authServerMetadataUrl = obj["authServerMetadataUrl"]?.jsonPrimitive?.contentOrNull,
+            authServerMetadataUrl = (obj["authServerMetadataUrl"] as? JsonPrimitive)?.contentOrNull,
         ),
     )
 }

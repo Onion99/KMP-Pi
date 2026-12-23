@@ -21,12 +21,19 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import platform.posix.EAGAIN
+import platform.posix.EINTR
+import platform.posix.POLLERR
+import platform.posix.POLLHUP
 import platform.posix.POLLIN
+import platform.posix.POLLNVAL
+import platform.posix.POLLOUT
 import platform.posix.STDIN_FILENO
 import platform.posix.STDOUT_FILENO
 import platform.posix.TCSAFLUSH
 import platform.posix.TIOCGWINSZ
 import platform.posix.cfmakeraw
+import platform.posix.errno
 import platform.posix.ioctl
 import platform.posix.isatty
 import platform.posix.poll
@@ -101,6 +108,7 @@ public class MacOsPosixTerminal(
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
             coalescePrintable = true,
         )
+        val utf8Decoder = NativeUtf8ChunkDecoder()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         readerScope = scope
         readerJob = scope.launch {
@@ -124,8 +132,12 @@ public class MacOsPosixTerminal(
                         read(STDIN_FILENO, pinned.addressOf(0), buf.size.convert()).toInt()
                     }
                     if (n > 0) {
-                        stdinBuf.process(buf.decodeToString(0, n))
+                        val decoded = utf8Decoder.decode(buf, n)
+                        if (decoded.isNotEmpty()) stdinBuf.process(decoded)
                     } else if (n == 0) {
+                        val trailing = utf8Decoder.flush()
+                        if (trailing.isNotEmpty()) stdinBuf.process(trailing)
+                        if (running) onInput("\u0004")
                         break
                     }
                 } else if (stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
@@ -155,11 +167,35 @@ public class MacOsPosixTerminal(
         if (data.isEmpty()) return
         val bytes = data.encodeToByteArray()
         var offset = 0
+        var eagainRetries = 0
         bytes.usePinned { pinned ->
             while (offset < bytes.size) {
                 val n = write(STDOUT_FILENO, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
-                if (n <= 0) break
-                offset += n
+                if (n > 0) {
+                    offset += n
+                    eagainRetries = 0
+                } else if (n < 0 && errno == EINTR) {
+                    continue
+                } else if (n < 0 && errno == EAGAIN) {
+                    if (++eagainRetries > 50) break
+                    val canWrite = memScoped {
+                        val pfd = alloc<pollfd>().apply {
+                            fd = STDOUT_FILENO
+                            events = POLLOUT.convert()
+                        }
+                        var pollRes: Int
+                        do {
+                            pollRes = poll(pfd.ptr, 1u, 100)
+                        } while (pollRes < 0 && errno == EINTR)
+                        val revents = pfd.revents.toInt()
+                        pollRes > 0 &&
+                            (revents and POLLOUT) != 0 &&
+                            (revents and (POLLERR or POLLHUP or POLLNVAL)) == 0
+                    }
+                    if (!canWrite) break
+                } else {
+                    break
+                }
             }
         }
     }

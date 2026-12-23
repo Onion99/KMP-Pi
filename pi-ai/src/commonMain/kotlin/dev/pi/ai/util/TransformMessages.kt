@@ -43,6 +43,7 @@ public fun transformMessages(
 
     val supportsImages = ModelInputModality.IMAGE in model.input
     val toolCallIdMap = HashMap<String, String>()
+    val usedNormalizedIds = HashSet<String>()
 
     // Pass 1: downgrade unsupported images, strip foreign thinking/signatures, remap tool call IDs
     val transformed = ArrayList<Message>(messages.size)
@@ -50,6 +51,7 @@ public fun transformMessages(
         when (rawMsg) {
             is SystemMessage -> transformed.add(rawMsg)
             is UserMessage -> {
+                toolCallIdMap.clear()
                 if (supportsImages || rawMsg.content.none { it is ImageContent }) {
                     transformed.add(rawMsg)
                 } else {
@@ -74,6 +76,13 @@ public fun transformMessages(
                 }
             }
             is AssistantMessage -> {
+                toolCallIdMap.clear()
+                if (rawMsg.stopReason == StopReason.ERROR || rawMsg.stopReason == StopReason.ABORTED) {
+                    // Preserve in transformed so Pass 2 closes any prior pending calls and drops this turn
+                    // without polluting toolCallIdMap with IDs from a discarded message.
+                    transformed.add(rawMsg)
+                    continue
+                }
                 val isSameModel = rawMsg.provider == model.provider &&
                     rawMsg.api == model.api &&
                     rawMsg.model == model.id
@@ -102,11 +111,14 @@ public fun transformMessages(
                                 block
                             }
                             if (!isSameModel && normalizeToolCallId != null) {
-                                val normalizedId = normalizeToolCallId(block.id, model, rawMsg)
-                                if (normalizedId != block.id) {
-                                    toolCallIdMap[block.id] = normalizedId
-                                    nextCall = nextCall.copy(id = normalizedId)
+                                val rawNormalized = normalizeToolCallId(block.id, model, rawMsg)
+                                val uniqueNormalized = disambiguateNormalizedToolCallId(rawNormalized, usedNormalizedIds)
+                                if (uniqueNormalized != block.id) {
+                                    toolCallIdMap[block.id] = uniqueNormalized
+                                    nextCall = nextCall.copy(id = uniqueNormalized)
                                 }
+                            } else {
+                                usedNormalizedIds.add(nextCall.id)
                             }
                             newContent.add(nextCall)
                         }
@@ -118,9 +130,10 @@ public fun transformMessages(
         }
     }
 
-    // Pass 2: drop errored/aborted assistant turns and synthesize missing results for orphaned tool calls
+    // Pass 2: drop errored/aborted assistant turns, drop orphaned tool results, and synthesize missing results
     val result = ArrayList<Message>(transformed.size)
     var pendingToolCalls: List<ToolCall> = emptyList()
+    val pendingToolCallIds = HashSet<String>()
     val existingToolResultIds = HashSet<String>()
     val heldSystemMessages = ArrayList<Message>()
 
@@ -140,6 +153,7 @@ public fun transformMessages(
                 }
             }
             pendingToolCalls = emptyList()
+            pendingToolCallIds.clear()
             existingToolResultIds.clear()
         }
         if (heldSystemMessages.isNotEmpty()) {
@@ -158,13 +172,17 @@ public fun transformMessages(
                 val calls = msg.toolCalls()
                 if (calls.isNotEmpty()) {
                     pendingToolCalls = calls
+                    pendingToolCallIds.clear()
+                    for (tc in calls) pendingToolCallIds.add(tc.id)
                     existingToolResultIds.clear()
                 }
                 result.add(msg)
             }
             is ToolResultMessage -> {
-                existingToolResultIds.add(msg.toolCallId)
-                result.add(msg)
+                // Only emit tool results that match an active pending tool call and are not duplicates.
+                if (msg.toolCallId in pendingToolCallIds && existingToolResultIds.add(msg.toolCallId)) {
+                    result.add(msg)
+                }
             }
             is SystemMessage -> {
                 if (pendingToolCalls.isNotEmpty()) {
@@ -181,6 +199,23 @@ public fun transformMessages(
     }
     closePendingToolCalls()
     return result
+}
+
+private fun disambiguateNormalizedToolCallId(
+    candidate: String,
+    usedIds: MutableSet<String>,
+    maxLen: Int = 64,
+): String {
+    if (usedIds.add(candidate)) return candidate
+    var suffixIndex = 2
+    while (true) {
+        val suffix = "_$suffixIndex"
+        val prefixLen = (maxLen - suffix.length).coerceAtLeast(1)
+        val base = if (candidate.length > prefixLen) candidate.substring(0, prefixLen) else candidate
+        val next = base + suffix
+        if (usedIds.add(next)) return next
+        suffixIndex++
+    }
 }
 
 private fun replaceImagesWithPlaceholder(content: List<ContentBlock>, placeholder: String): List<ContentBlock> {

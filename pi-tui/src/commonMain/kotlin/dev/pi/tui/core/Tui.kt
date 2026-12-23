@@ -79,8 +79,13 @@ public class TUI(
     private var renderScope = CoroutineScope(parentScope.coroutineContext + tuiJob)
     private val renderLock: TuiLock = createTuiLock()
 
+    private enum class LifecycleState { STOPPED, STARTING, STARTED }
+
     @Volatile
-    private var started = false
+    private var lifecycleState: LifecycleState = LifecycleState.STOPPED
+
+    private val started: Boolean
+        get() = lifecycleState == LifecycleState.STARTED
     private var focusedComponent: Component? = null
     private var layoutRoot: Component? = null
     private val inputListeners = mutableListOf<TuiInputListener>()
@@ -110,6 +115,9 @@ public class TUI(
     private var previousWidth: Int = 0
     private var previousHeight: Int = 0
     private var hardwareCursorRow: Int = 0
+    private var previousFsCursorRow: Int = -1
+    private var previousFsCursorCol: Int = -1
+    private var previousFsCursorVisible: Boolean = false
     private var maxLinesRendered: Int = 0
     private var pendingRenderJob: Job? = null
     private var forceNextRender: Boolean = false
@@ -188,6 +196,9 @@ public class TUI(
             previousWidth = 0
             previousHeight = 0
             hardwareCursorRow = 0
+            previousFsCursorRow = -1
+            previousFsCursorCol = -1
+            previousFsCursorVisible = false
             maxLinesRendered = 0
             wasStarted
         }
@@ -282,35 +293,60 @@ public class TUI(
 
     public fun start() {
         val shouldStart = renderLock.withLock {
-            if (started) return@withLock false
+            if (lifecycleState != LifecycleState.STOPPED) return@withLock false
             if (!tuiJob.isActive) {
                 tuiJob = SupervisorJob(parentScope.coroutineContext[Job])
                 renderScope = CoroutineScope(parentScope.coroutineContext + tuiJob)
             }
-            started = true
+            lifecycleState = LifecycleState.STARTING
             true
         }
         if (!shouldStart) return
-        if (mode == TuiMode.FULLSCREEN) {
-            mouseTrackingEnabled = true
-            terminal.write("\u001B[?1049h\u001B[?7l$MOUSE_TRACKING_ON")
-        }
-        terminal.hideCursor()
-        terminal.start(
-            onInput = { handleTerminalInput(it) },
-            onResize = {
-                renderLock.withLock {
-                    renderNow(force = true)
+        // Start the underlying terminal driver FIRST so raw mode, JLine writer, and Win32 VT
+        // processing are active before writing alt-screen, mouse tracking, and cursor escapes.
+        try {
+            terminal.start(
+                onInput = { handleTerminalInput(it) },
+                onResize = {
+                    renderLock.withLock {
+                        renderNow(force = true)
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            renderLock.withLock {
+                if (lifecycleState == LifecycleState.STARTING) {
+                    lifecycleState = LifecycleState.STOPPED
                 }
-            },
-        )
-        renderNow(force = true)
+            }
+            throw t
+        }
+        val racedWithStop = renderLock.withLock {
+            if (lifecycleState != LifecycleState.STARTING) return@withLock true
+            if (mode == TuiMode.FULLSCREEN) {
+                mouseTrackingEnabled = true
+                terminal.write("\u001B[?1049h\u001B[?7l$MOUSE_TRACKING_ON")
+            }
+            terminal.hideCursor()
+            lifecycleState = LifecycleState.STARTED
+            renderNow(force = true)
+            false
+        }
+        if (racedWithStop) {
+            runCatching { terminal.stop() }
+        }
     }
 
     public fun stop() {
         renderLock.withLock {
-            if (!started) return@withLock
-            started = false
+            if (lifecycleState != LifecycleState.STARTED) {
+                lifecycleState = LifecycleState.STOPPED
+                pendingRenderJob?.cancel()
+                pendingRenderJob = null
+                tuiJob.cancel()
+                return@withLock
+            }
+            lifecycleState = LifecycleState.STOPPED
             pendingRenderJob?.cancel()
             pendingRenderJob = null
             dirtyDuringRender = false
@@ -342,6 +378,9 @@ public class TUI(
             previousWidth = 0
             previousHeight = 0
             hardwareCursorRow = 0
+            previousFsCursorRow = -1
+            previousFsCursorCol = -1
+            previousFsCursorVisible = false
             maxLinesRendered = 0
             terminal.showCursor()
             terminal.stop()
@@ -408,10 +447,24 @@ public class TUI(
                     val root = layoutRoot ?: this
                     val rawLines: List<String> = renderLayoutFrame(root, width, height).lines
 
-                    // Composite overlays BEFORE resolving fake cursors so focused overlay editors/inputs
-                    // convert FAKE_CURSOR_START/END into reverse-video instead of leaking raw APC markers.
-                    val withOverlays = compositeOverlays(rawLines, width, height)
-                    val withCursors = resolveFakeCursors(withOverlays, showHardwareCursor)
+                    // Resolve base fake cursors BEFORE compositing overlays so overlay slicing can never
+                    // split a background FAKE_CURSOR_START/END pair. Only strip base CURSOR_MARKER and
+                    // suppress hardware cursor on base lines when a capturing overlay owns focus; keep
+                    // base hardware cursor / IME intact for non-capturing HUD overlays.
+                    val hasCapturingOverlay = hasActiveOverlay && overlays.any { !it.hidden && !it.options.nonCapturing }
+                    val withCursors = if (hasCapturingOverlay) {
+                        val baseResolved = resolveFakeCursors(rawLines, showHardwareCursor = false).map { line ->
+                            if (CURSOR_MARKER in line) line.replace(CURSOR_MARKER, "") else line
+                        }
+                        val withOverlays = compositeOverlays(baseResolved, width, height)
+                        resolveFakeCursors(withOverlays, showHardwareCursor)
+                    } else if (hasActiveOverlay) {
+                        val baseResolved = resolveFakeCursors(rawLines, showHardwareCursor)
+                        val withOverlays = compositeOverlays(baseResolved, width, height)
+                        resolveFakeCursors(withOverlays, showHardwareCursor)
+                    } else {
+                        resolveFakeCursors(rawLines, showHardwareCursor)
+                    }
                     val (cleanLines, cursorPos) = extractCursorPositionAndFinalize(withCursors, width, height)
 
                     (terminal as? VirtualTerminal)?.recordRenderedLines(cleanLines)
@@ -561,6 +614,28 @@ public class TUI(
         val sizeChanged = width != previousWidth || height != previousHeight
         val fullRedraw = force || sizeChanged || previousLines.isEmpty()
 
+        val cursorVisible = cursorPos != null && showHardwareCursor
+        val targetRow = if (cursorVisible) cursorPos.row.coerceIn(0, height - 1) else -1
+        val targetCol = if (cursorVisible) cursorPos.col else -1
+        val cursorChanged = cursorVisible != previousFsCursorVisible ||
+            (cursorVisible && (targetRow != previousFsCursorRow || targetCol != previousFsCursorCol))
+
+        var anyRowChanged = fullRedraw
+        if (!anyRowChanged) {
+            for (row in 0 until height) {
+                val next = newLines.getOrElse(row) { "" }
+                val prev = previousLines.getOrNull(row)
+                if (next != prev) {
+                    anyRowChanged = true
+                    break
+                }
+            }
+        }
+        if (!anyRowChanged && !cursorChanged) {
+            previousLines = newLines
+            return
+        }
+
         val sb = StringBuilder(if (fullRedraw) width * height + 128 else 512)
         sb.append("\u001B[?2026h") // begin synchronized update
         if (fullRedraw) {
@@ -573,9 +648,8 @@ public class TUI(
                 sb.append("\u001B[${row + 1};1H\u001B[2K").append(next)
             }
         }
-        if (cursorPos != null && showHardwareCursor) {
-            val r = cursorPos.row.coerceIn(0, height - 1)
-            sb.append("\u001B[${r + 1};${cursorPos.col + 1}H\u001B[?25h")
+        if (cursorVisible) {
+            sb.append("\u001B[${targetRow + 1};${targetCol + 1}H\u001B[?25h")
         } else {
             sb.append("\u001B[?25l")
         }
@@ -585,7 +659,10 @@ public class TUI(
         previousLines = newLines
         previousWidth = width
         previousHeight = height
-        hardwareCursorRow = cursorPos?.row ?: 0
+        hardwareCursorRow = if (cursorVisible) targetRow else 0
+        previousFsCursorRow = targetRow
+        previousFsCursorCol = targetCol
+        previousFsCursorVisible = cursorVisible
     }
 
     private fun collectRegularLeafSegments(

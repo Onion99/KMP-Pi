@@ -15,28 +15,40 @@ import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
+import dev.pi.ai.util.currentTimeMillis
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import platform.posix.AF_INET
+import platform.posix.EAGAIN
+import platform.posix.EINTR
 import platform.posix.F_GETFL
 import platform.posix.F_SETFL
 import platform.posix.O_CREAT
 import platform.posix.O_EXCL
 import platform.posix.O_NONBLOCK
 import platform.posix.O_WRONLY
+import platform.posix.POLLERR
+import platform.posix.POLLHUP
 import platform.posix.POLLIN
+import platform.posix.POLLNVAL
+import platform.posix.POLLOUT
 import platform.posix.SOCK_STREAM
 import platform.posix.SOL_SOCKET
 import platform.posix.SO_REUSEADDR
+import platform.posix.S_IFMT
+import platform.posix.S_IFREG
 import platform.posix.accept
 import platform.posix.bind
 import platform.posix.chmod
 import platform.posix.close
+import platform.posix.errno
 import platform.posix.fclose
 import platform.posix.fcntl
 import platform.posix.fopen
@@ -52,12 +64,14 @@ import platform.posix.open
 import platform.posix.poll
 import platform.posix.pollfd
 import platform.posix.read
+import platform.posix.rename
 import platform.posix.setsockopt
 import platform.posix.sockaddr
 import platform.posix.sockaddr_in
 import platform.posix.socket
 import platform.posix.stat
 import platform.posix.write
+import dev.pi.ai.util.createPiLock
 import kotlin.concurrent.Volatile
 
 internal actual fun nativeSecureRandomBytes(size: Int): ByteArray {
@@ -77,7 +91,7 @@ internal actual fun nativeSecureRandomBytes(size: Int): ByteArray {
     throw IllegalStateException("Cryptographically secure random generator unavailable (/dev/urandom read failed)")
 }
 
-internal actual fun nativeMkdir(path: String): Boolean = mkdir(path, 0x1EDu) == 0
+internal actual fun nativeMkdir(path: String): Boolean = mkdir(path, 0x1C0u) == 0
 
 internal actual fun nativeHomeDir(): String = getenv("HOME")?.toKString() ?: "."
 
@@ -89,6 +103,14 @@ internal actual fun nativeRestrictFilePermissions(path: String) {
     chmod(path, 0x180.convert())
 }
 
+internal actual fun nativeAtomicReplaceFile(from: String, to: String): Boolean =
+    rename(from, to) == 0
+
+internal actual fun nativeIsRegularFile(path: String): Boolean = memScoped {
+    val st = alloc<stat>()
+    stat(path, st.ptr) == 0 && (st.st_mode.toInt() and S_IFMT) == S_IFREG
+}
+
 internal actual fun nativeWriteSecretFile(path: String, bytes: ByteArray) {
     val fd = open(path, O_WRONLY or O_CREAT or O_EXCL, 0x180)
     if (fd < 0) throw IllegalStateException("Cannot securely create secret file: $path")
@@ -98,7 +120,11 @@ internal actual fun nativeWriteSecretFile(path: String, bytes: ByteArray) {
                 var offset = 0
                 while (offset < bytes.size) {
                     val written = write(fd, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
-                    if (written <= 0) throw IllegalStateException("Failed writing secret file: $path")
+                    if (written < 0) {
+                        if (errno == EINTR) continue
+                        throw IllegalStateException("Failed writing secret file: $path")
+                    }
+                    if (written == 0) throw IllegalStateException("Failed writing secret file: $path")
                     offset += written
                 }
             }
@@ -115,8 +141,16 @@ internal actual fun nativeFileStatStamp(path: String): Pair<Long, Long>? = memSc
 }
 
 private class LinuxClosedFlag {
+    private val lock = createPiLock()
     @Volatile
     var value: Boolean = false
+
+    fun markClosed(): Boolean = lock.withLock {
+        if (value) false else {
+            value = true
+            true
+        }
+    }
 }
 
 internal actual suspend fun startNativeOAuthCallbackServer(
@@ -162,83 +196,111 @@ internal actual suspend fun startNativeOAuthCallbackServer(
     val result = CompletableDeferred<Map<String, String>>()
     val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val closed = LinuxClosedFlag()
+    val connPermits = Semaphore(8)
 
     serverScope.launch {
-        while (!closed.value && !result.isCompleted) {
-            val ready = memScoped {
-                val pfd = alloc<pollfd>().apply {
-                    fd = listenFd
-                    events = POLLIN.convert()
-                }
-                poll(pfd.ptr, 1u, 25) > 0 && (pfd.revents.toInt() and POLLIN) != 0
-            }
-            if (!ready) {
-                delay(10L)
-                continue
-            }
-            val clientFd = accept(listenFd, null, null)
-            if (clientFd < 0) continue
-            launch {
-                try {
-                    val reqText = readPosixHttpRequest(clientFd)
-                    if (reqText.isNotBlank()) {
-                        val responseBytes = processNativeOAuthHttpRequest(
-                            rawRequest = reqText,
-                            providerName = providerName,
-                            normalizedPath = normalizedPath,
-                            expectedState = expectedState,
-                            onResult = { outcome ->
-                                outcome.onSuccess { result.complete(it) }
-                                    .onFailure { result.completeExceptionally(it) }
-                            },
-                        )
-                        writeAllPosixFd(clientFd, responseBytes)
+        try {
+            while (!closed.value && !result.isCompleted) {
+                val ready = memScoped {
+                    val pfd = alloc<pollfd>().apply {
+                        fd = listenFd
+                        events = POLLIN.convert()
                     }
-                } finally {
+                    poll(pfd.ptr, 1u, 25) > 0 && (pfd.revents.toInt() and POLLIN) != 0
+                }
+                if (!ready) {
+                    delay(10L)
+                    continue
+                }
+                val clientFd = accept(listenFd, null, null)
+                if (clientFd < 0) continue
+                if (!connPermits.tryAcquire()) {
                     close(clientFd)
+                    continue
+                }
+                try {
+                    launch(start = CoroutineStart.ATOMIC) {
+                        var pendingOutcome: Result<Map<String, String>>? = null
+                        try {
+                            val reqText = readPosixHttpRequest(clientFd, closed)
+                            if (reqText.isNotBlank()) {
+                                val httpRes = processNativeOAuthHttpRequest(
+                                    rawRequest = reqText,
+                                    providerName = providerName,
+                                    normalizedPath = normalizedPath,
+                                    expectedState = expectedState,
+                                )
+                                writeAllPosixFd(clientFd, httpRes.responseBytes)
+                                pendingOutcome = httpRes.outcome
+                            }
+                        } finally {
+                            close(clientFd)
+                            connPermits.release()
+                            pendingOutcome?.onSuccess { result.complete(it) }
+                                ?.onFailure { result.completeExceptionally(it) }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    close(clientFd)
+                    connPermits.release()
+                    throw t
                 }
             }
+        } finally {
+            // Close listenFd exclusively inside the accept loop owner to prevent FD use-after-close races.
+            close(listenFd)
         }
     }
 
-    val uri = "http://$host:$boundPort$normalizedPath"
+    val uri = "http://${formatLoopbackUriHost(host)}:$boundPort$normalizedPath"
     return object : OAuthCallbackHandle {
         override val redirectUri: String = uri
 
         override suspend fun awaitCallback(): Map<String, String> = result.await()
 
         override fun close() {
-            if (closed.value) return
-            closed.value = true
+            if (!closed.markClosed()) return
             result.cancel()
-            close(listenFd)
             serverScope.cancel()
         }
     }
 }
 
-private fun readPosixHttpRequest(fd: Int): String {
-    val sb = StringBuilder()
-    val buf = ByteArray(4096)
+private fun readPosixHttpRequest(fd: Int, closed: LinuxClosedFlag): String {
+    val out = ByteArray(16_384)
+    val deadline = currentTimeMillis() + 5_000L
     var total = 0
-    while (total < 16_384) {
-        val ready = memScoped {
+    while (total < out.size && !closed.value) {
+        val remaining = (deadline - currentTimeMillis()).toInt()
+        if (remaining <= 0) break
+        val pollResult = memScoped {
             val pfd = alloc<pollfd>().apply {
                 this.fd = fd
                 events = POLLIN.convert()
             }
-            poll(pfd.ptr, 1u, 5_000) > 0
+            val r = poll(pfd.ptr, 1u, minOf(250, remaining))
+            val revents = pfd.revents.toInt()
+            when {
+                r > 0 && (revents and POLLIN) != 0 -> 1
+                r > 0 && (revents and (POLLERR or POLLHUP or POLLNVAL)) != 0 -> -1
+                r < 0 && errno != EINTR -> -1
+                else -> 0
+            }
         }
-        if (!ready) break
-        val n = buf.usePinned { pinned ->
-            read(fd, pinned.addressOf(0), buf.size.convert()).toInt()
+        if (pollResult < 0) break
+        if (pollResult == 0) continue
+        val n = out.usePinned { pinned ->
+            read(fd, pinned.addressOf(total), (out.size - total).convert()).toInt()
         }
-        if (n <= 0) break
-        sb.append(buf.decodeToString(0, n))
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue
+            break
+        }
+        if (n == 0) break
         total += n
-        if ("\r\n\r\n" in sb || "\n\n" in sb) break
+        if (containsNativeHttpHeaderEnd(out, total)) break
     }
-    return sb.toString()
+    return if (total == 0) "" else out.decodeToString(0, total)
 }
 
 private fun writeAllPosixFd(fd: Int, data: ByteArray) {
@@ -246,8 +308,22 @@ private fun writeAllPosixFd(fd: Int, data: ByteArray) {
     data.usePinned { pinned ->
         while (sent < data.size) {
             val n = write(fd, pinned.addressOf(sent), (data.size - sent).convert()).toInt()
-            if (n <= 0) break
-            sent += n
+            if (n > 0) {
+                sent += n
+            } else if (n < 0 && errno == EINTR) {
+                continue
+            } else if (n < 0 && errno == EAGAIN) {
+                val canWrite = memScoped {
+                    val pfd = alloc<pollfd>().apply {
+                        this.fd = fd
+                        events = POLLOUT.convert()
+                    }
+                    poll(pfd.ptr, 1u, 5_000) > 0
+                }
+                if (!canWrite) break
+            } else {
+                break
+            }
         }
     }
 }

@@ -28,16 +28,13 @@ public class OpenAiCodexResponsesApi(
         options: SimpleStreamOptions,
     ): AssistantMessageEventStream = launchProviderStream(scope, model) { stream, initial ->
         val apiKey = resolveApiKey(model, options)
-            ?: throw IllegalStateException("No OAuth token for provider: ${model.provider}. Run `pi auth login openai-codex`.")
-
-        val accountId = options.headers?.entries
-            ?.firstOrNull { it.key.equals("chatgpt-account-id", ignoreCase = true) }
-            ?.value
-            ?: extractChatGptAccountIdFromJwt(apiKey)
-
-        val headers = mergeRequestHeaders(
+        val mergedHeaders = mergeRequestHeaders(
             defaults = buildMap {
-                put("Authorization", "Bearer $apiKey")
+                if (!apiKey.isNullOrBlank()) put("Authorization", "Bearer $apiKey")
+                val accountId = options.headers?.entries
+                    ?.firstOrNull { it.key.equals("chatgpt-account-id", ignoreCase = true) }
+                    ?.value
+                    ?: apiKey?.let(::extractChatGptAccountIdFromJwt)
                 if (!accountId.isNullOrBlank()) {
                     put("chatgpt-account-id", accountId)
                 }
@@ -49,6 +46,10 @@ public class OpenAiCodexResponsesApi(
             modelHeaders = model.headers,
             optionHeaders = options.headers,
         )
+        if (apiKey == null && mergedHeaders.keys.none { it.equals("authorization", ignoreCase = true) }) {
+            throw IllegalStateException("No OAuth token for provider: ${model.provider}. Run `pi auth login openai-codex`.")
+        }
+        val headers = mergedHeaders
 
         val normalized = collapseSystemMessages(context)
         val payload = buildOpenAiResponsesPayload(model, normalized, options, codexMode = true)

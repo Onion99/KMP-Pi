@@ -9,6 +9,7 @@ import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.PromptOptions
 import dev.pi.coding.runtime.toJsonWireObject
 import dev.pi.coding.session.FileEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -90,6 +91,8 @@ public suspend fun runPrintMode(
             }
         }
         exitCode
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Throwable) {
         writeStderr((e.message ?: e.toString()) + "\n")
         1

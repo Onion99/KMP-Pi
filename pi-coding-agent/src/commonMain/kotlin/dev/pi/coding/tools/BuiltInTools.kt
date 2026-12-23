@@ -5,6 +5,8 @@ import dev.pi.agent.AgentToolResult
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.TextContent
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ShellKind
@@ -57,6 +59,7 @@ private val DEFAULT_IGNORED_DIRS = setOf(
     ".cache",
 )
 private const val MAX_GREP_FILE_BYTES: Long = 10L * 1024L * 1024L
+private const val MAX_READ_IMAGE_BYTES: Long = 10L * 1024L * 1024L
 private const val GREP_STREAM_THRESHOLD_BYTES: Long = 256L * 1024L
 private const val GREP_PARALLEL_BATCH_SIZE: Int = 8
 private const val EDIT_LOCK_MAP_MAX_ENTRIES: Int = 128
@@ -103,7 +106,18 @@ public class ReadTool(
 
         val mime = detectImageMimeType(absPath)
         if (mime != null) {
+            val imgSize = runCatching { fs.fileSize(absPath) }.getOrDefault(-1L)
+            if (imgSize > MAX_READ_IMAGE_BYTES) {
+                throw IllegalArgumentException(
+                    "Image file exceeds ${formatSize(MAX_READ_IMAGE_BYTES)} limit: $rawPath (${formatSize(imgSize)})",
+                )
+            }
             val bytes = fs.readBytes(absPath)
+            if (bytes.size.toLong() > MAX_READ_IMAGE_BYTES) {
+                throw IllegalArgumentException(
+                    "Image file exceeds ${formatSize(MAX_READ_IMAGE_BYTES)} limit: $rawPath (${formatSize(bytes.size)})",
+                )
+            }
             val b64 = Base64.encode(bytes)
             return AgentToolResult(
                 content = listOf(
@@ -246,27 +260,47 @@ public class ReadTool(
 /**
  * Shared per-file coroutine [Mutex] registry so concurrent [WriteTool] and [EditTool] calls
  * targeting the same path serialize cleanly instead of racing on read-modify-write.
+ * Reference-counted waiter tracking guarantees a lock with active waiters is never evicted.
  */
 public class FileLockRegistry(
     private val maxEntries: Int = EDIT_LOCK_MAP_MAX_ENTRIES,
+    private val caseInsensitivePaths: Boolean = isWindowsPlatform(),
 ) {
-    private val mapMutex = Mutex()
-    private val locks = LinkedHashMap<String, Mutex>()
+    private class LockEntry {
+        val mutex: Mutex = Mutex()
+        var waiters: Int = 0
+    }
+
+    private val mapLock: PiLock = createPiLock()
+    private val locks = LinkedHashMap<String, LockEntry>()
 
     public suspend fun <T> withFileLock(path: String, block: suspend () -> T): T {
-        val mutex = mapMutex.withLock {
+        val key = if (caseInsensitivePaths) path.replace('\\', '/').lowercase() else path
+        val entry = mapLock.withLock {
             if (locks.size >= maxEntries) {
                 val iter = locks.entries.iterator()
                 while (iter.hasNext()) {
-                    val entry = iter.next()
-                    if (entry.key != path && !entry.value.isLocked) {
+                    val existing = iter.next()
+                    if (existing.key != key && existing.value.waiters == 0 && !existing.value.mutex.isLocked) {
                         iter.remove()
                     }
                 }
             }
-            locks.getOrPut(path) { Mutex() }
+            val target = locks.getOrPut(key) { LockEntry() }
+            target.waiters++
+            target
         }
-        return mutex.withLock { block() }
+        return try {
+            entry.mutex.withLock { block() }
+        } finally {
+            // Non-suspending synchronous lock ensures waiter refcount is always decremented even on cancellation.
+            mapLock.withLock {
+                entry.waiters--
+                if (entry.waiters <= 0 && !entry.mutex.isLocked && locks.size > maxEntries) {
+                    locks.remove(key)
+                }
+            }
+        }
     }
 }
 
@@ -301,6 +335,9 @@ public class WriteTool(
         val absPath = fs.resolve(cwd, rawPath)
         val lockKey = fs.realPath(absPath)
         return fileLocks.withFileLock(lockKey) {
+            if (fs.exists(absPath) && fs.isDirectory(absPath)) {
+                throw IllegalArgumentException("Path is a directory, not a file: $rawPath")
+            }
             fs.writeText(absPath, content)
             val byteLen = utf8ByteLength(content)
             AgentToolResult(
@@ -454,6 +491,9 @@ public class BashTool(
         val command = params["command"]?.jsonPrimitive?.contentOrNull
             ?: throw IllegalArgumentException("Missing required parameter: command")
         val timeoutSec = params["timeout"]?.jsonPrimitive?.intOrNull
+        if (timeoutSec != null && timeoutSec <= 0) {
+            throw IllegalArgumentException("timeout must be a positive integer (got $timeoutSec)")
+        }
         val timeoutMs = timeoutSec?.let { it.toLong() * 1000L }
 
         val tailBuffer = RollingTailBuffer()
@@ -502,6 +542,8 @@ public class BashTool(
             }
             if (res.timedOut) {
                 append("\n\nCommand timed out after ${timeoutSec}s")
+            } else if (res.cancelled) {
+                append("\n\nCommand was cancelled.")
             } else if (res.exitCode != null && res.exitCode != 0) {
                 append("\n\nCommand exited with code ${res.exitCode}")
             }
@@ -547,6 +589,9 @@ public class PowerShellTool(
         val command = params["command"]?.jsonPrimitive?.contentOrNull
             ?: throw IllegalArgumentException("Missing required parameter: command")
         val timeoutSec = params["timeout"]?.jsonPrimitive?.intOrNull
+        if (timeoutSec != null && timeoutSec <= 0) {
+            throw IllegalArgumentException("timeout must be a positive integer (got $timeoutSec)")
+        }
         val timeoutMs = timeoutSec?.let { it.toLong() * 1000L }
 
         val tailBuffer = RollingTailBuffer()
@@ -595,6 +640,8 @@ public class PowerShellTool(
             }
             if (res.timedOut) {
                 append("\n\nCommand timed out after ${timeoutSec}s")
+            } else if (res.cancelled) {
+                append("\n\nCommand was cancelled.")
             } else if (res.exitCode != null && res.exitCode != 0) {
                 append("\n\nCommand exited with code ${res.exitCode}")
             }
@@ -1301,20 +1348,34 @@ public class LsTool(
 
         val entries = fs.listDir(absPath)
             .sortedWith { a, b -> a.name.compareTo(b.name, ignoreCase = true) }
-        val sliced = entries.take(limit)
-        val formatted = sliced.map { if (it.isDirectory) "${it.name}/" else it.name }
-        val text = if (formatted.isEmpty()) {
+        val takeCount = minOf(entries.size, limit)
+        var shownCount = 0
+        val rawText = if (takeCount == 0) {
             "(empty directory)"
         } else {
+            val joined = buildString(minOf(takeCount * 32, DEFAULT_MAX_BYTES)) {
+                for (idx in 0 until takeCount) {
+                    if (idx > 0) append('\n')
+                    val e = entries[idx]
+                    append(e.name)
+                    if (e.isDirectory) append('/')
+                }
+            }
+            val trunc = truncateHead(joined, maxLines = takeCount, maxBytes = DEFAULT_MAX_BYTES)
+            shownCount = trunc.outputLines
             buildString {
-                append(formatted.joinToString("\n"))
-                if (entries.size > limit) append("\n\n[$limit entries limit reached (${entries.size} total).]")
+                append(trunc.content)
+                if (trunc.truncated) {
+                    append("\n\n[Output truncated at ${formatSize(DEFAULT_MAX_BYTES)} (${trunc.outputLines} of ${entries.size} entries shown).]")
+                } else if (entries.size > limit) {
+                    append("\n\n[$limit entries limit reached (${entries.size} total).]")
+                }
             }
         }
         return AgentToolResult(
-            content = listOf(TextContent(text)),
+            content = listOf(TextContent(rawText)),
             details = buildJsonObject {
-                put("count", sliced.size)
+                put("count", shownCount)
                 put("total", entries.size)
             },
         )
@@ -1344,6 +1405,34 @@ public fun createReadOnlyTools(
     FindTool(cwd, fs),
     LsTool(cwd, fs),
 )
+
+public fun createBuiltInTools(
+    toolNames: Iterable<String>,
+    cwd: String,
+    fs: FileSystem,
+    executor: ProcessExecutor,
+): List<AgentTool> {
+    var sharedLocks: FileLockRegistry? = null
+    fun locks(): FileLockRegistry = sharedLocks ?: FileLockRegistry().also { sharedLocks = it }
+    val seen = LinkedHashSet<String>()
+    val result = ArrayList<AgentTool>()
+    for (name in toolNames) {
+        if (!seen.add(name)) continue
+        val tool: AgentTool = when (name) {
+            "read" -> ReadTool(cwd, fs)
+            "bash" -> BashTool(cwd, fs, executor)
+            "powershell" -> PowerShellTool(cwd, fs, executor)
+            "edit" -> EditTool(cwd, fs, locks())
+            "write" -> WriteTool(cwd, fs, locks())
+            "grep" -> GrepTool(cwd, fs)
+            "find" -> FindTool(cwd, fs)
+            "ls" -> LsTool(cwd, fs)
+            else -> continue
+        }
+        result.add(tool)
+    }
+    return result
+}
 
 public fun createAllBuiltInTools(
     cwd: String,

@@ -31,9 +31,18 @@ public actual fun secureRandomBytes(size: Int): ByteArray {
     if (size <= 0) return ByteArray(0)
     val webCrypto: dynamic = js("(typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') ? globalThis.crypto : null")
     if (webCrypto != null) {
-        val arr = Uint8Array(size)
-        webCrypto.getRandomValues(arr)
-        return ByteArray(size) { i -> arr[i] }
+        val out = ByteArray(size)
+        var offset = 0
+        while (offset < size) {
+            val chunk = minOf(65_536, size - offset)
+            val arr = Uint8Array(chunk)
+            webCrypto.getRandomValues(arr)
+            for (i in 0 until chunk) {
+                out[offset + i] = arr[i]
+            }
+            offset += chunk
+        }
+        return out
     }
     if (isNodeRuntime()) {
         val crypto = nodeRequire("crypto")
@@ -105,6 +114,8 @@ public actual suspend fun startOAuthCallbackServer(
         )
     }
     requireLoopbackOAuthHost(host)
+    requireValidOAuthPort(port)
+    val bindHost = normalizeOAuthBindHost(host)
     val http = nodeRequire("http")
         ?: throw UnsupportedOperationException("Node http module unavailable")
     val result = CompletableDeferred<Map<String, String>>()
@@ -118,12 +129,16 @@ public actual suspend fun startOAuthCallbackServer(
             val reqPath = rawUrl.substringBefore('?')
             val rawQuery = if ('?' in rawUrl) rawUrl.substringAfter('?') else null
 
-            fun sendHtml(status: Int, html: String) {
+            fun sendHtml(status: Int, html: String, onFinished: (() -> Unit)? = null) {
                 res.writeHead(
                     status,
                     js("{ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': \"default-src 'none'; style-src 'unsafe-inline'\", 'Connection': 'close' }"),
                 )
-                res.end(html)
+                if (onFinished != null) {
+                    res.end(html, onFinished)
+                } else {
+                    res.end(html)
+                }
             }
 
             if (reqPath != normalizedPath) {
@@ -135,15 +150,17 @@ public actual suspend fun startOAuthCallbackServer(
                 return@runCatching
             }
             val query = parseOAuthQueryParams(rawQuery)
-            val err = query["error"]
-            if (!err.isNullOrBlank()) {
-                val desc = query["error_description"] ?: err
-                sendHtml(400, renderOAuthCallbackHtml("Authentication failed", "$providerName authorization failed: $desc"))
-                result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
-                return@runCatching
-            }
+            // Always validate CSRF state BEFORE trusting callback error parameters.
             if (expectedState != null && !constantTimeEquals(expectedState, query["state"])) {
                 sendHtml(400, renderOAuthCallbackHtml("Authentication failed", "OAuth state mismatch."))
+                return@runCatching
+            }
+            val err = query["error"]
+            if (!err.isNullOrBlank()) {
+                val desc = sanitizeOAuthErrorText(query["error_description"] ?: err).ifEmpty { "authorization_error" }
+                sendHtml(400, renderOAuthCallbackHtml("Authentication failed", "$providerName authorization failed: $desc")) {
+                    result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
+                }
                 return@runCatching
             }
             if (query["code"].isNullOrBlank()) {
@@ -156,8 +173,9 @@ public actual suspend fun startOAuthCallbackServer(
                     "Authentication successful",
                     "Signed in to $providerName. You may now close this window and return to Pi.",
                 ),
-            )
-            result.complete(query)
+            ) {
+                result.complete(query)
+            }
         }
     }
 
@@ -175,7 +193,7 @@ public actual suspend fun startOAuthCallbackServer(
         val bound = if (addr != null && addr.port != null) (addr.port as Number).toInt() else port
         listeningPort.complete(bound)
     }
-    server.listen(port, host)
+    server.listen(port, bindHost)
 
     val boundPort = try {
         listeningPort.await()
@@ -183,7 +201,7 @@ public actual suspend fun startOAuthCallbackServer(
         runCatching { server.close() }
         throw t
     }
-    val uri = "http://$host:$boundPort$normalizedPath"
+    val uri = "http://${formatLoopbackUriHost(host)}:$boundPort$normalizedPath"
 
     return object : OAuthCallbackHandle {
         override val redirectUri: String = uri
@@ -251,14 +269,14 @@ public class NodeFileCredentialStore(
     override suspend fun modify(providerId: String, fn: suspend (Credential?) -> Credential?): Credential? =
         providerMutex(providerId).withLock {
             val current = fileMutex.withLock {
-                readRawMap()[providerId]?.let {
+                readRawMap(strict = true)[providerId]?.let {
                     runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
                 }
             }
             val next = fn(current)
             if (next != null) {
                 fileMutex.withLock {
-                    val raw = readRawMap().toMutableMap()
+                    val raw = readRawMap(strict = true).toMutableMap()
                     raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
                     writeRawMap(raw)
                 }
@@ -269,15 +287,17 @@ public class NodeFileCredentialStore(
         }
 
     override suspend fun delete(providerId: String) {
-        fileMutex.withLock {
-            val raw = readRawMap().toMutableMap()
-            if (raw.remove(providerId) != null) {
-                writeRawMap(raw)
+        providerMutex(providerId).withLock {
+            fileMutex.withLock {
+                val raw = readRawMap(strict = true).toMutableMap()
+                if (raw.remove(providerId) != null) {
+                    writeRawMap(raw)
+                }
             }
         }
     }
 
-    private fun readRawMap(): Map<String, JsonElement> {
+    private fun readRawMap(strict: Boolean = false): Map<String, JsonElement> {
         val fs = nodeRequire("fs") ?: return emptyMap()
         val stat: dynamic = runCatching { fs.statSync(authPath) }.getOrNull()
         if (stat == null || stat == undefined) {
@@ -290,15 +310,21 @@ public class NodeFileCredentialStore(
         if (cached != null && mtimeMs >= 0.0 && size >= 0.0 && cached.mtimeMs == mtimeMs && cached.size == size) {
             return cached.map
         }
-        val text = runCatching { fs.readFileSync(authPath, "utf8").toString() }.getOrNull()
-            ?.removePrefix("\uFEFF")
-            ?.trim()
-            .orEmpty()
+        val text = try {
+            fs.readFileSync(authPath, "utf8").toString().removePrefix("\uFEFF").trim()
+        } catch (t: Throwable) {
+            if (strict) throw IllegalStateException("Failed to read credentials file $authPath: ${t.message}", t)
+            return emptyMap()
+        }
         if (text.isEmpty()) {
             cachedFile = null
             return emptyMap()
         }
-        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return emptyMap()
+        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+        if (obj == null) {
+            if (strict) throw IllegalStateException("Refusing to overwrite malformed credentials file: $authPath")
+            return emptyMap()
+        }
         if (mtimeMs >= 0.0 && size >= 0.0) {
             cachedFile = CachedAuthFile(mtimeMs, size, obj)
         }
@@ -309,9 +335,9 @@ public class NodeFileCredentialStore(
         val fs = nodeRequire("fs") ?: return
         val pathMod = nodeRequire("path") ?: return
         val parent = pathMod.dirname(authPath).toString()
-        fs.mkdirSync(parent, js("{ recursive: true }"))
+        fs.mkdirSync(parent, js("{ recursive: true, mode: 0o700 }"))
         val json = PiAiJson.encodeToString(rawMapSerializer, map) + "\n"
-        val tmp = "$authPath.${uuidv7()}.tmp"
+        val tmp = "$authPath.${base64UrlNoPadding(secureRandomBytes(12))}.tmp"
         try {
             // Atomic exclusive create with 0600 permissions before writing secret contents.
             fs.writeFileSync(tmp, json, js("{ encoding: 'utf8', mode: 0o600, flag: 'wx' }"))

@@ -4,9 +4,25 @@ import dev.pi.ai.model.ContentBlock
 import dev.pi.ai.model.SystemMessage
 import dev.pi.ai.model.TextContent
 
-/** Extract and join text blocks from content. */
-public fun contentText(content: List<ContentBlock>, separator: String = "\n"): String =
-    content.filterIsInstance<TextContent>().joinToString(separator) { it.text }
+/** Extract and join text blocks from content with a zero-allocation fast path for 0/1 text blocks. */
+public fun contentText(content: List<ContentBlock>, separator: String = "\n"): String {
+    var first: String? = null
+    var sb: StringBuilder? = null
+    for (i in content.indices) {
+        val block = content[i] as? TextContent ?: continue
+        if (first == null) {
+            first = block.text
+        } else {
+            if (sb == null) {
+                sb = StringBuilder(first.length + separator.length + block.text.length)
+                sb.append(first)
+            }
+            sb.append(separator)
+            sb.append(block.text)
+        }
+    }
+    return sb?.toString() ?: first ?: ""
+}
 
 /** Render a system message as a complete prompt: its content followed by active sections. */
 public fun getSystemMessageText(message: SystemMessage): String {

@@ -9,9 +9,11 @@ import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.mcp.config.McpExposure
 import dev.pi.mcp.config.McpHttpServerConfig
 import dev.pi.mcp.config.McpStdioServerConfig
+import dev.pi.mcp.config.McpValidatedConfig
 import dev.pi.mcp.config.isValidMcpServerName
 import dev.pi.mcp.config.mcpNamespace
 import dev.pi.mcp.config.parseMcpExposure
+import dev.pi.mcp.config.validateMcpServerConfig
 import dev.pi.mcp.oauth.signInMcpOAuth
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -99,7 +101,13 @@ private fun handleMcpAdd(
                     terminal.stderr("Error: --header must be KEY=VALUE or KEY:VALUE\n")
                     return 1
                 }
-                headers[kv.substring(0, sep).trim()] = kv.substring(sep + 1).trim()
+                val hKey = kv.substring(0, sep).trim()
+                val hVal = kv.substring(sep + 1).trim()
+                if (hKey.isEmpty() || hKey.any { it == '\r' || it == '\n' } || hVal.any { it == '\r' || it == '\n' }) {
+                    terminal.stderr("Error: --header key/value must be non-empty and single-line\n")
+                    return 1
+                }
+                headers[hKey] = hVal
             }
             "--env" -> {
                 val kv = nextVal(a) ?: return 1
@@ -108,13 +116,28 @@ private fun handleMcpAdd(
                     terminal.stderr("Error: --env must be KEY=VALUE\n")
                     return 1
                 }
-                env[kv.substring(0, sep).trim()] = kv.substring(sep + 1)
+                val eKey = kv.substring(0, sep).trim()
+                if (eKey.isEmpty()) {
+                    terminal.stderr("Error: --env key must not be empty\n")
+                    return 1
+                }
+                env[eKey] = kv.substring(sep + 1)
             }
-            else -> positional += a
+            else -> {
+                if (a.startsWith("-")) {
+                    terminal.stderr("Error: Unknown option for mcp add: $a\n")
+                    return 1
+                }
+                positional += a
+            }
         }
         i++
     }
 
+    if (positional.size > 1) {
+        terminal.stderr("Error: Unexpected argument '${positional[1]}'. Use `-- <command> [args...]` for stdio servers.\n")
+        return 1
+    }
     val name = positional.firstOrNull()
     if (name.isNullOrBlank() || !isValidMcpServerName(name)) {
         terminal.stderr("Error: Provide a valid server name matching ^[A-Za-z0-9_-]+$\n")
@@ -126,24 +149,43 @@ private fun handleMcpAdd(
             terminal.stderr("Error: Specify either --url or -- <command>, not both\n")
             return 1
         }
-        url != null -> McpHttpServerConfig(
-            url = url,
-            headers = headers,
-            description = description,
-            exposure = exposure,
-        )
-        !cmdParts.isNullOrEmpty() -> McpStdioServerConfig(
-            command = cmdParts.first(),
-            args = cmdParts.drop(1),
-            env = env,
-            cwd = serverCwd,
-            description = description,
-            exposure = exposure,
-        )
+        url != null -> {
+            if (env.isNotEmpty() || serverCwd != null) {
+                terminal.stderr("Error: --env and --cwd are only valid for stdio MCP servers (`-- <command>`)\n")
+                return 1
+            }
+            McpHttpServerConfig(
+                url = url,
+                headers = headers,
+                description = description,
+                exposure = exposure,
+            )
+        }
+        !cmdParts.isNullOrEmpty() -> {
+            if (headers.isNotEmpty()) {
+                terminal.stderr("Error: --header is only valid for HTTP MCP servers (`--url <url>`)\n")
+                return 1
+            }
+            McpStdioServerConfig(
+                command = cmdParts.first(),
+                args = cmdParts.drop(1),
+                env = env,
+                cwd = serverCwd,
+                description = description,
+                exposure = exposure,
+            )
+        }
         else -> {
             terminal.stderr("Error: Provide --url <url> or -- <command> [args...]\n")
             return 1
         }
+    }
+
+    val encoded = McpConfigLoader.encodeServerConfigToJson(cfg)
+    val validated = validateMcpServerConfig(name, encoded)
+    if (validated is McpValidatedConfig.Invalid) {
+        terminal.stderr("Error: ${validated.error}\n")
+        return 1
     }
 
     val targetPath = if (local) {
@@ -151,7 +193,12 @@ private fun handleMcpAdd(
     } else {
         McpConfigLoader.globalConfigPath(agentDir, fs)
     }
-    McpConfigLoader.saveServerEntry(targetPath, name, McpConfigLoader.encodeServerConfigToJson(cfg), fs)
+    try {
+        McpConfigLoader.saveServerEntry(targetPath, name, encoded, fs)
+    } catch (e: Throwable) {
+        terminal.stderr("Error: Failed to save MCP server '$name': ${e.message}\n")
+        return 1
+    }
     terminal.stdout("Added MCP server '$name' to $targetPath\n")
     if (local && !ProjectTrustStore(agentDir = agentDir, fs = fs).isTrusted(cwd)) {
         terminal.stdout("Note: '$cwd' is not yet trusted. Pass --trust-project or trust this workspace before activating project MCP servers.\n")
@@ -177,7 +224,12 @@ private fun handleMcpRemove(
     } else {
         McpConfigLoader.globalConfigPath(agentDir, fs)
     }
-    val removed = McpConfigLoader.removeServerEntry(targetPath, name, fs)
+    val removed = try {
+        McpConfigLoader.removeServerEntry(targetPath, name, fs)
+    } catch (e: Throwable) {
+        terminal.stderr("Error: Failed to update $targetPath: ${e.message}\n")
+        return 1
+    }
     return if (removed) {
         terminal.stdout("Removed MCP server '$name' from $targetPath\n")
         0
@@ -282,6 +334,7 @@ private suspend fun handleMcpLogin(
     )
     val cfg = loaded.servers[name]
     if (cfg == null) {
+        for (d in loaded.diagnostics) terminal.stderr("Warning: $d\n")
         if (!includeProject && ProjectTrustStore.hasProjectMcpConfig(cwd, fs)) {
             terminal.stderr("MCP server '$name' not found in trusted config ('$cwd' has an untrusted .pi/mcp.json; pass --trust-project to include it)\n")
         } else {
@@ -353,6 +406,7 @@ private suspend fun handleMcpLogout(
     )
     val cfg = loaded.servers[name] as? McpHttpServerConfig
     if (cfg == null) {
+        for (d in loaded.diagnostics) terminal.stderr("Warning: $d\n")
         if (!includeProject && ProjectTrustStore.hasProjectMcpConfig(cwd, fs)) {
             terminal.stderr("HTTP MCP server '$name' not found in trusted config ('$cwd' has an untrusted .pi/mcp.json; pass --trust-project to include it).\n")
         } else {

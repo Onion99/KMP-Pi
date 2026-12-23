@@ -134,7 +134,7 @@ public object McpConfigLoader {
         entry: JsonObject,
         fs: FileSystem = defaultFileSystem(),
     ) {
-        val root = readRootObject(configPath, fs)?.toMutableMap() ?: linkedMapOf()
+        val root = readRootObjectStrict(configPath, fs)?.toMutableMap() ?: linkedMapOf()
         val servers = (root["mcpServers"] as? JsonObject)?.toMutableMap() ?: linkedMapOf()
         servers[name] = entry
         root["mcpServers"] = JsonObject(servers)
@@ -146,7 +146,7 @@ public object McpConfigLoader {
         name: String,
         fs: FileSystem = defaultFileSystem(),
     ): Boolean {
-        val root = readRootObject(configPath, fs)?.toMutableMap() ?: return false
+        val root = readRootObjectStrict(configPath, fs)?.toMutableMap() ?: return false
         val servers = (root["mcpServers"] as? JsonObject)?.toMutableMap() ?: return false
         if (servers.remove(name) == null) return false
         root["mcpServers"] = JsonObject(servers)
@@ -183,11 +183,16 @@ public object McpConfigLoader {
         if (config.exposure != McpExposure.DIRECT) put("exposure", config.exposure.name.lowercase())
     }
 
-    private fun readRootObject(path: String, fs: FileSystem): JsonObject? {
+    private fun readRootObjectStrict(path: String, fs: FileSystem): JsonObject? {
         if (!fs.exists(path) || !fs.isFile(path)) return null
-        val text = runCatching { fs.readText(path).removePrefix("\uFEFF").trim() }.getOrNull().orEmpty()
+        val text = fs.readText(path).removePrefix("\uFEFF").trim()
         if (text.isEmpty()) return null
-        return runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+        val parsed = try {
+            PiAiJson.parseToJsonElement(text) as? JsonObject
+        } catch (e: Throwable) {
+            throw IllegalStateException("Refusing to overwrite malformed MCP config $path: ${e.message}", e)
+        }
+        return parsed ?: throw IllegalStateException("Refusing to overwrite non-object MCP config $path")
     }
 
     private fun readServersMap(
@@ -215,8 +220,8 @@ public object McpConfigLoader {
     }
 
     private fun applyOverride(base: McpServerConfig, raw: JsonObject): McpServerConfig {
-        val enabled = raw["enabled"]?.jsonPrimitive?.booleanOrNull ?: base.enabled
-        val exposure = raw["exposure"]?.jsonPrimitive?.contentOrNull?.let(::parseMcpExposure) ?: base.exposure
+        val enabled = (raw["enabled"] as? JsonPrimitive)?.booleanOrNull ?: base.enabled
+        val exposure = (raw["exposure"] as? JsonPrimitive)?.contentOrNull?.let(::parseMcpExposure) ?: base.exposure
         val toolExp = (raw["toolExposure"] as? JsonObject)?.let { obj ->
             val merged = LinkedHashMap(base.toolExposure)
             for ((k, v) in obj) {

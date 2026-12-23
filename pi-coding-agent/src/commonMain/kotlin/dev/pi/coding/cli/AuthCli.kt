@@ -14,6 +14,9 @@ import dev.pi.ai.auth.OAuthCredential
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.util.currentTimeMillis
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -33,14 +36,19 @@ public interface AuthTerminal {
     public fun openBrowser(url: String): Boolean
 }
 
+private val DURATION_REGEX = Regex("^(\\d+(?:\\.\\d+)?)(ms|s|m|h|d)?$")
+private const val MAX_DURATION_MS: Long = 365L * 86_400_000L
+
 /**
  * Parses duration strings such as `30s`, `5m`, `1h`, `500ms`, `2d`, or bare seconds (`60`).
+ * Rejects non-finite, negative, or > 1 year values by returning `null`.
  */
 public fun parseDurationMs(raw: String): Long? {
     val trimmed = raw.trim().lowercase()
     if (trimmed.isEmpty()) return null
-    val match = Regex("^(\\d+(?:\\.\\d+)?)(ms|s|m|h|d)?$").matchEntire(trimmed) ?: return null
+    val match = DURATION_REGEX.matchEntire(trimmed) ?: return null
     val amount = match.groupValues[1].toDoubleOrNull() ?: return null
+    if (!amount.isFinite() || amount < 0.0) return null
     val unit = match.groupValues[2].ifEmpty { "s" }
     val multiplier = when (unit) {
         "ms" -> 1.0
@@ -50,7 +58,9 @@ public fun parseDurationMs(raw: String): Long? {
         "d" -> 86_400_000.0
         else -> return null
     }
-    return (amount * multiplier).toLong().coerceAtLeast(0L)
+    val product = amount * multiplier
+    if (!product.isFinite() || product > MAX_DURATION_MS.toDouble()) return null
+    return product.toLong().coerceIn(0L, MAX_DURATION_MS)
 }
 
 public fun formatAuthHelp(): String = """
@@ -170,21 +180,26 @@ private suspend fun runAuthLogin(
             return 2
         }
         val providers = authManager.getProviders()
-        promptSelect(
-            terminal = terminal,
-            message = "Select provider to log in",
-            options = providers.map { def ->
-                val modes = buildList {
-                    if (def.oauth != null) add("OAuth")
-                    if (def.apiKey != null) add("API key")
-                }.joinToString(" / ")
-                AuthSelectOption(
-                    id = def.id,
-                    label = "${def.id} — ${def.name}",
-                    description = modes,
-                )
-            },
-        ) ?: return 1
+        try {
+            promptSelect(
+                terminal = terminal,
+                message = "Select provider to log in",
+                options = providers.map { def ->
+                    val modes = buildList {
+                        if (def.oauth != null) add("OAuth")
+                        if (def.apiKey != null) add("API key")
+                    }.joinToString(" / ")
+                    AuthSelectOption(
+                        id = def.id,
+                        label = "${def.id} — ${def.name}",
+                        description = modes,
+                    )
+                },
+            ) ?: return 1
+        } catch (e: IllegalArgumentException) {
+            terminal.stderr("Error: ${e.message}\n")
+            return 2
+        }
     }
 
     val interaction = TerminalAuthInteraction(terminal = terminal, noBrowser = noBrowser)
@@ -254,11 +269,16 @@ private suspend fun runAuthLogout(
             terminal.stderr("Error: Specify a provider to log out (stored: ${stored.joinToString(", ")}).\n")
             return 2
         }
-        promptSelect(
-            terminal = terminal,
-            message = "Select provider to log out",
-            options = stored.map { AuthSelectOption(id = it, label = it) },
-        ) ?: return 1
+        try {
+            promptSelect(
+                terminal = terminal,
+                message = "Select provider to log out",
+                options = stored.map { AuthSelectOption(id = it, label = it) },
+            ) ?: return 1
+        } catch (e: IllegalArgumentException) {
+            terminal.stderr("Error: ${e.message}\n")
+            return 2
+        }
     }
 
     val existed = authManager.logout(providerId)
@@ -340,13 +360,17 @@ private suspend fun runAuthCheck(
         return if (check.status == AuthCheckStatus.READY) 0 else 1
     }
 
-    val results = authManager.getProviders().map { def ->
-        val check = authManager.checkAuth(def.id, refresh = refresh)
-        val storedCred = authManager.credentialStore.read(def.id)
-        val authRes = if (includeCredentials && check.status == AuthCheckStatus.READY) {
-            runCatching { authManager.resolveAuth(def.id, allowRefresh = false) }.getOrNull()
-        } else null
-        Triple(check, storedCred, authRes)
+    val results = coroutineScope {
+        authManager.getProviders().map { def ->
+            async {
+                val check = authManager.checkAuth(def.id, refresh = refresh)
+                val storedCred = authManager.credentialStore.read(def.id)
+                val authRes = if (includeCredentials && check.status == AuthCheckStatus.READY) {
+                    runCatching { authManager.resolveAuth(def.id, allowRefresh = false) }.getOrNull()
+                } else null
+                Triple(check, storedCred, authRes)
+            }
+        }.awaitAll()
     }
     if (jsonOutput) {
         val arr = JsonArray(results.map { (c, cred, res) -> checkToJson(c, cred, res) })
@@ -495,7 +519,7 @@ private fun formatCheckHuman(check: AuthCheckResult, storedCred: dev.pi.ai.auth.
             }
         }
         AuthCheckStatus.INVALID -> "invalid: ${check.reason ?: "error"}"
-        AuthCheckStatus.NOT_READY -> "not configured"
+        AuthCheckStatus.NOT_READY -> check.reason?.takeIf { it.isNotBlank() } ?: "not configured"
     }
     return "$mark ${check.provider.padEnd(15)} $detail"
 }

@@ -26,7 +26,7 @@ public expect fun createPiLock(): PiLock
  * Bounded O(1) reference-identity cache (uses `System.identityHashCode` + `===` on JVM/Android,
  * `kotlin.native.identityHashCode` + `===` on Native, and `WeakMap` on JS).
  */
-internal expect class IdentityCache<K : Any, V : Any>(maxEntries: Int = 256) {
-    fun get(key: K): V?
-    fun put(key: K, value: V)
+public expect class IdentityCache<K : Any, V : Any>(maxEntries: Int = 256) {
+    public fun get(key: K): V?
+    public fun put(key: K, value: V)
 }

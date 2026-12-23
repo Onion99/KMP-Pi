@@ -8,7 +8,6 @@ import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.userHomeDir
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -18,7 +17,18 @@ public data class RetrySettings(
     val maxRetries: Int = 3,
     val baseDelayMs: Long = 2000L,
     val maxDelayMs: Long = 60_000L,
-)
+) {
+    internal fun sanitized(): RetrySettings {
+        val safeMaxRetries = maxRetries.coerceIn(0, 20)
+        val safeBase = baseDelayMs.coerceIn(0L, 300_000L)
+        val safeMax = maxDelayMs.coerceIn(safeBase, 600_000L)
+        return if (safeMaxRetries == maxRetries && safeBase == baseDelayMs && safeMax == maxDelayMs) {
+            this
+        } else {
+            copy(maxRetries = safeMaxRetries, baseDelayMs = safeBase, maxDelayMs = safeMax)
+        }
+    }
+}
 
 @Serializable
 public data class PiSettings(
@@ -33,7 +43,12 @@ public data class PiSettings(
     val theme: String? = null,
     val tuiMode: String = "fullscreen",
     val showInspector: Boolean = true,
-)
+) {
+    internal fun sanitized(): PiSettings {
+        val cleanRetry = retry.sanitized()
+        return if (cleanRetry === retry) this else copy(retry = cleanRetry)
+    }
+}
 
 /**
  * Loads and merges global (`~/.pi/agent/settings.json`) and project (`<cwd>/.pi/settings.json`) settings.
@@ -46,6 +61,8 @@ public class SettingsManager private constructor(
     private val includeProjectSettings: Boolean,
     private val fs: FileSystem,
 ) {
+    private val clearedGlobalKeys = LinkedHashSet<String>()
+
     public fun getSettings(): PiSettings = settings
     public fun getDefaultProvider(): String? = settings.defaultProvider
     public fun getDefaultModel(): String? = settings.defaultModel
@@ -62,6 +79,15 @@ public class SettingsManager private constructor(
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
         settings = settings.copy(theme = norm)
         globalSettings = globalSettings.copy(theme = norm)
+        if (norm == null) clearedGlobalKeys.add("theme") else clearedGlobalKeys.remove("theme")
+    }
+
+    /**
+     * Applies a session-only theme override (e.g. from CLI `--theme`) without mutating persisted [globalSettings].
+     */
+    public fun setEphemeralTheme(theme: String?) {
+        val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
+        settings = settings.copy(theme = norm)
     }
 
     public fun setTuiMode(mode: String) {
@@ -80,6 +106,8 @@ public class SettingsManager private constructor(
         val normModel = modelId?.trim()?.takeIf { it.isNotEmpty() }
         settings = settings.copy(defaultProvider = normProvider, defaultModel = normModel)
         globalSettings = globalSettings.copy(defaultProvider = normProvider, defaultModel = normModel)
+        if (normProvider == null) clearedGlobalKeys.add("defaultProvider") else clearedGlobalKeys.remove("defaultProvider")
+        if (normModel == null) clearedGlobalKeys.add("defaultModel") else clearedGlobalKeys.remove("defaultModel")
     }
 
     public fun setDefaultThinkingLevel(level: ThinkingLevel) {
@@ -108,6 +136,7 @@ public class SettingsManager private constructor(
         val mergedParsed = mergedJson?.let(::decodeSettings) ?: globalParsed
         globalSettings = globalParsed
         settings = mergedParsed
+        clearedGlobalKeys.clear()
     }
 
     public fun setCompactionEnabled(enabled: Boolean) {
@@ -132,16 +161,22 @@ public class SettingsManager private constructor(
 
     public fun saveGlobal() {
         val path = globalPath ?: return
-        val existing = readSettingsJson(path, fs)
+        val existing = readSettingsJsonStrict(path, fs)
         val encoded = PiAiJson.encodeToJsonElement(PiSettings.serializer(), globalSettings) as? JsonObject
             ?: return
-        val merged = if (existing != null) deepMergeJson(existing, encoded) else encoded
+        val base = if (existing != null && clearedGlobalKeys.isNotEmpty()) {
+            JsonObject(existing.filterKeys { it !in clearedGlobalKeys })
+        } else {
+            existing
+        }
+        val merged = if (base != null) deepMergeJson(base, encoded) else encoded
         fs.writePrivateText(path, PiAiJson.encodeToString(JsonObject.serializer(), merged) + "\n")
+        clearedGlobalKeys.clear()
     }
 
     public companion object {
         public fun inMemory(initial: PiSettings = PiSettings(), fs: FileSystem = defaultFileSystem()): SettingsManager =
-            SettingsManager(initial, initial, null, null, false, fs)
+            SettingsManager(initial.sanitized(), initial.sanitized(), null, null, false, fs)
 
         public fun load(
             cwd: String,
@@ -168,12 +203,25 @@ public class SettingsManager private constructor(
         private fun readSettingsJson(path: String, fs: FileSystem): JsonObject? {
             if (!fs.exists(path) || !fs.isFile(path)) return null
             return runCatching {
-                PiAiJson.parseToJsonElement(fs.readText(path)) as? JsonObject
+                val text = fs.readText(path).removePrefix("\uFEFF").trim()
+                if (text.isEmpty()) null else PiAiJson.parseToJsonElement(text) as? JsonObject
             }.getOrNull()
         }
 
+        private fun readSettingsJsonStrict(path: String, fs: FileSystem): JsonObject? {
+            if (!fs.exists(path) || !fs.isFile(path)) return null
+            val text = fs.readText(path).removePrefix("\uFEFF").trim()
+            if (text.isEmpty()) return null
+            val parsed = try {
+                PiAiJson.parseToJsonElement(text) as? JsonObject
+            } catch (e: Throwable) {
+                throw IllegalStateException("Refusing to overwrite malformed settings file $path: ${e.message}", e)
+            }
+            return parsed ?: throw IllegalStateException("Refusing to overwrite non-object settings file $path")
+        }
+
         private fun decodeSettings(obj: JsonObject): PiSettings? =
-            runCatching { PiAiJson.decodeFromJsonElement(PiSettings.serializer(), obj) }.getOrNull()
+            runCatching { PiAiJson.decodeFromJsonElement(PiSettings.serializer(), obj).sanitized() }.getOrNull()
 
         private fun deepMergeJson(base: JsonObject, override: JsonObject): JsonObject {
             val merged = LinkedHashMap<String, JsonElement>(base.size + override.size)

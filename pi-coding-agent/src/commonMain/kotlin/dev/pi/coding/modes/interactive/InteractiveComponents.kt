@@ -454,13 +454,14 @@ public class AssistantMessageComponent(
     /**
      * O(delta) streaming thinking fast path: maintains only the first 20 preview lines and exact
      * remaining line/char counters so long thinking streams never rescan previous lines.
+     * Returns `true` if any visible rendered line changed (letting callers skip no-op renders).
      */
-    public fun appendThinkingDelta(delta: String) {
-        if (delta.isEmpty()) return
+    public fun appendThinkingDelta(delta: String): Boolean {
+        if (delta.isEmpty()) return false
         var startIdx = 0
         if (thinkingCharCount == 0) {
             while (startIdx < delta.length && delta[startIdx].isWhitespace()) startIdx++
-            if (startIdx >= delta.length) return
+            if (startIdx >= delta.length) return false
         }
         thinkingStreamedDirect = true
         var visibleChanged = !showThinking
@@ -502,6 +503,7 @@ public class AssistantMessageComponent(
             cachedThinkingLines = null
             cachedLines = null
         }
+        return visibleChanged
     }
 
     public fun update(next: AssistantMessage) {
@@ -542,7 +544,7 @@ public class AssistantMessageComponent(
         if (textChanged) {
             if (textStreamedDirect) {
                 textStreamedDirect = false
-                if (markdown.text.trim() != nextText) {
+                if (!trimmedEquals(markdown.text, nextText)) {
                     markdown.setText(nextText)
                 }
             } else if (extractedText.isNotEmpty() &&
@@ -689,6 +691,16 @@ public class AssistantMessageComponent(
         cachedThemeVersion = themeVer
         cachedLines = out
         return out
+    }
+
+    private fun trimmedEquals(raw: String, alreadyTrimmed: String): Boolean {
+        var s = 0
+        var e = raw.length
+        while (s < e && raw[s].isWhitespace()) s++
+        while (e > s && raw[e - 1].isWhitespace()) e--
+        val trimmedLen = e - s
+        if (trimmedLen != alreadyTrimmed.length) return false
+        return raw.regionMatches(s, alreadyTrimmed, 0, trimmedLen)
     }
 
     private fun isSimplePrintableAscii(s: String): Boolean {
@@ -1027,7 +1039,10 @@ public class BashExecutionComponent(
     private val excludedFromContext: Boolean,
     private var result: ProcessResult? = null,
 ) : Component {
-    private val liveOutput = StringBuilder()
+    private val liveRingLines = ArrayDeque<String>(LIVE_RING_CAPACITY + 1)
+    private val liveCurrentLine = StringBuilder()
+    private var liveEarlierLines: Int = 0
+    private var pendingCarriageReturn: Boolean = false
     private var spinnerGlyph: String = "⠹"
     private var elapsedLabel: String? = null
     private var bodyDirty: Boolean = true
@@ -1049,12 +1064,58 @@ public class BashExecutionComponent(
 
     public fun appendLiveChunk(chunk: String) {
         if (chunk.isEmpty()) return
-        liveOutput.append(chunk)
-        if (liveOutput.length > 64 * 1024) {
-            liveOutput.deleteRange(0, liveOutput.length - 48 * 1024)
+        for (i in 0 until chunk.length) {
+            when (val ch = chunk[i]) {
+                '\n' -> {
+                    pendingCarriageReturn = false
+                    liveRingLines.addLast(liveCurrentLine.toString())
+                    liveCurrentLine.setLength(0)
+                    if (liveRingLines.size > LIVE_RING_CAPACITY) {
+                        liveRingLines.removeFirst()
+                        liveEarlierLines++
+                    }
+                }
+                '\r' -> {
+                    // Defer clearing until a non-'\n' character arrives so split CRLF across chunks
+                    // never wipes the completed line and trailing bare '\r' progress bars stay visible.
+                    pendingCarriageReturn = true
+                }
+                else -> {
+                    if (pendingCarriageReturn) {
+                        liveCurrentLine.setLength(0)
+                        pendingCarriageReturn = false
+                    }
+                    if (liveCurrentLine.length < MAX_LIVE_LINE_CHARS) {
+                        liveCurrentLine.append(ch)
+                    }
+                }
+            }
         }
         bodyDirty = true
         cachedLines = null
+    }
+
+    private fun formatLiveRingPreview(maxTailLines: Int): String {
+        val hasCurrent = liveCurrentLine.isNotEmpty()
+        val totalInRing = liveRingLines.size + if (hasCurrent) 1 else 0
+        if (totalInRing == 0) return ""
+        val dropFromRing = (totalInRing - maxTailLines).coerceAtLeast(0)
+        val omitted = liveEarlierLines + dropFromRing
+        return buildString {
+            if (omitted > 0) {
+                append("… (").append(omitted).append(" earlier lines)\n")
+            }
+            var emitted = 0
+            for (i in dropFromRing until liveRingLines.size) {
+                if (emitted > 0) append('\n')
+                append(liveRingLines[i])
+                emitted++
+            }
+            if (hasCurrent) {
+                if (emitted > 0) append('\n')
+                append(liveCurrentLine)
+            }
+        }
     }
 
     public fun setResult(res: ProcessResult) {
@@ -1105,11 +1166,14 @@ public class BashExecutionComponent(
         val bodyLines = if (!bodyDirty && cachedBodyWidth == width && cachedBodyThemeVersion == themeVer) {
             cachedBodyLines
         } else {
-            val outputToShow = res?.output?.takeIf { it.isNotBlank() } ?: liveOutput.toString()
-            val built = if (outputToShow.isNotBlank()) {
+            val shown = if (res != null && res.output.isNotBlank()) {
+                formatCollapsedTailPreview(res.output, maxTailLines = 14)
+            } else {
+                formatLiveRingPreview(maxTailLines = 14)
+            }
+            val built = if (shown.isNotBlank()) {
                 val bodyPrefix = "   $rail   "
                 val bodyW = (width - 7).coerceAtLeast(10)
-                val shown = formatCollapsedTailPreview(outputToShow, maxTailLines = 14)
                 val acc = ArrayList<String>(16)
                 for (line in shown.lineSequence()) {
                     for (wl in wrapTextWithAnsi(InteractiveTheme.secondary(line), bodyW)) {
@@ -1132,6 +1196,11 @@ public class BashExecutionComponent(
         cachedThemeVersion = themeVer
         cachedLines = out
         return out
+    }
+
+    private companion object {
+        const val LIVE_RING_CAPACITY: Int = 64
+        const val MAX_LIVE_LINE_CHARS: Int = 4096
     }
 }
 
@@ -1230,6 +1299,7 @@ public class InspectorPanelComponent(
     private var cachedShowThinking: Boolean = true
     private var cachedExpandTools: Boolean = false
     private var cachedTools: List<InspectorToolEntry> = emptyList()
+    private var cachedPendingQueueCount: Int = 0
     private var cachedMcpKey: String = ""
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
@@ -1264,6 +1334,7 @@ public class InspectorPanelComponent(
         val showThinking = showThinkingProvider()
         val expandTools = expandToolsProvider()
         val tools = recentToolsProvider()
+        val pendingQueueCount = session.pendingMessageCount
         val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
         val mcpKey = if (mcpSnaps.isEmpty()) {
             ""
@@ -1283,6 +1354,7 @@ public class InspectorPanelComponent(
             cachedShowThinking == showThinking &&
             cachedExpandTools == expandTools &&
             cachedTools == tools &&
+            cachedPendingQueueCount == pendingQueueCount &&
             cachedMcpKey == mcpKey &&
             cachedThemeVersion == themeVer
         ) {
@@ -1302,12 +1374,17 @@ public class InspectorPanelComponent(
         // SESSION
         section("SESSION")
         val shortCwd = compactWorkspacePath(session.cwd)
-        val sessLine = if (!sessionName.isNullOrBlank()) {
+        val pathPart = if (!sessionName.isNullOrBlank()) {
             InteractiveTheme.primary(sessionName) + InteractiveTheme.muted(" · $shortCwd")
         } else {
             InteractiveTheme.secondary(shortCwd)
         }
-        rows += truncateToWidth(sessLine, innerW)
+        rows += if (pendingQueueCount > 0) {
+            val queueBadge = InteractiveTheme.accent("$pendingQueueCount queued")
+            spreadLeftRight(pathPart, queueBadge, innerW)
+        } else {
+            truncateToWidth(pathPart, innerW)
+        }
 
         // MODEL
         section("MODEL")
@@ -1413,6 +1490,7 @@ public class InspectorPanelComponent(
         cachedShowThinking = showThinking
         cachedExpandTools = expandTools
         cachedTools = tools
+        cachedPendingQueueCount = pendingQueueCount
         cachedMcpKey = mcpKey
         cachedThemeVersion = themeVer
         cachedLines = out
@@ -1510,13 +1588,14 @@ public class FooterComponent(
         val shortCwd = compactWorkspacePath(session.cwd)
 
         val line = if (width < 64) {
+            val modelBudget = (width / 3).coerceIn(10, 22)
+            val right = InteractiveTheme.accent(truncateToWidth(model.id, modelBudget)) + " "
             val left = when {
-                !toast.isNullOrBlank() -> " " + truncateToWidth(toast, (width - 14).coerceAtLeast(8))
+                !toast.isNullOrBlank() -> " " + truncateToWidth(toast, (width - modelBudget - 3).coerceAtLeast(8))
                 !following && linesBelow > 0 -> " " + InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End")
-                else -> " " + InteractiveTheme.secondary(truncateToWidth(shortCwd, 16)) + " " +
+                else -> " " + InteractiveTheme.secondary(truncateToWidth(shortCwd, 12)) + " " +
                     InteractiveTheme.progressBar(pct, 6) + " " + InteractiveTheme.muted("$pct%")
             }
-            val right = InteractiveTheme.accent(model.id) + " "
             spreadLeftRight(left, right, width)
         } else {
             val left = when {
@@ -1533,11 +1612,16 @@ public class FooterComponent(
                         InteractiveTheme.muted(" · ${formatCostUsd(stats.cost)}")
                 }
             }
-            val toggles = InteractiveTheme.muted(
-                " [T:${if (showThinking) "on" else "off"}][O:${if (expandTools) "full" else "brief"}]",
-            )
+            val toggles = if (width >= 86) {
+                InteractiveTheme.muted(
+                    " [T:${if (showThinking) "on" else "off"}][O:${if (expandTools) "full" else "brief"}]",
+                )
+            } else {
+                ""
+            }
             val mcpBadge = if (mcpTotal == 0 || width < 104) "" else InteractiveTheme.muted(" · mcp:$mcpConnected/$mcpTotal")
-            val right = InteractiveTheme.secondary(model.id) +
+            val modelDisplay = if (width < 92) truncateToWidth(model.id, (width / 4).coerceIn(14, 24)) else model.id
+            val right = InteractiveTheme.secondary(modelDisplay) +
                 InteractiveTheme.muted(" · ") + InteractiveTheme.accent(thinking.name.lowercase()) +
                 toggles + mcpBadge + " "
             spreadLeftRight(left, right, width)

@@ -31,6 +31,8 @@ internal expect val nativePathSeparator: Char
 internal expect fun nativeOpenBrowserUrl(url: String): Boolean
 internal expect fun nativeRestrictFilePermissions(path: String)
 internal expect fun nativeWriteSecretFile(path: String, bytes: ByteArray)
+internal expect fun nativeAtomicReplaceFile(from: String, to: String): Boolean
+internal expect fun nativeIsRegularFile(path: String): Boolean
 internal expect fun nativeFileStatStamp(path: String): Pair<Long, Long>?
 internal expect suspend fun startNativeOAuthCallbackServer(
     providerName: String,
@@ -44,12 +46,8 @@ public actual fun sha256(bytes: ByteArray): ByteArray = sha256PureKotlin(bytes)
 
 public actual fun secureRandomBytes(size: Int): ByteArray = nativeSecureRandomBytes(size)
 
-public actual fun localFileExists(path: String): Boolean {
-    val expanded = expandNativeHome(path)
-    val fp = fopen(expanded, "rb") ?: return false
-    fclose(fp)
-    return true
-}
+public actual fun localFileExists(path: String): Boolean =
+    nativeIsRegularFile(expandNativeHome(path))
 
 public actual fun defaultCredentialStore(agentDir: String?): CredentialStore {
     val dir = agentDir ?: joinNativePath(nativeHomeDir(), ".pi", "agent")
@@ -82,16 +80,24 @@ public actual suspend fun startOAuthCallbackServer(
     expectedState: String?,
 ): OAuthCallbackHandle {
     requireLoopbackOAuthHost(host)
+    requireValidOAuthPort(port)
+    require(normalizeOAuthBindHost(host) != "::1") {
+        "Native OAuth callback server only supports IPv4 loopback hosts (127.0.0.1 / localhost); got: $host"
+    }
     return startNativeOAuthCallbackServer(providerName, host, port, path, expectedState)
 }
+
+internal class NativeOAuthHttpResult(
+    val responseBytes: ByteArray,
+    val outcome: Result<Map<String, String>>? = null,
+)
 
 internal fun processNativeOAuthHttpRequest(
     rawRequest: String,
     providerName: String,
     normalizedPath: String,
     expectedState: String?,
-    onResult: (Result<Map<String, String>>) -> Unit,
-): ByteArray {
+): NativeOAuthHttpResult {
     val firstLine = rawRequest.substringBefore("\r\n").substringBefore('\n').trim()
     val parts = firstLine.split(' ')
     val method = parts.getOrNull(0).orEmpty()
@@ -112,33 +118,61 @@ internal fun processNativeOAuthHttpRequest(
     }
 
     if (reqPath != normalizedPath) {
-        return formatHttp(404, "Not Found", renderOAuthCallbackHtml("Not found", "Unknown callback path."))
+        return NativeOAuthHttpResult(
+            formatHttp(404, "Not Found", renderOAuthCallbackHtml("Not found", "Unknown callback path.")),
+        )
     }
     if (!method.equals("GET", ignoreCase = true)) {
-        return formatHttp(405, "Method Not Allowed", renderOAuthCallbackHtml("Authentication failed", "Method not allowed."))
+        return NativeOAuthHttpResult(
+            formatHttp(405, "Method Not Allowed", renderOAuthCallbackHtml("Authentication failed", "Method not allowed.")),
+        )
     }
     val query = parseOAuthQueryParams(rawQuery)
+    // Always verify CSRF state BEFORE trusting callback error parameters (RFC 6749 §4.1.2.1).
+    if (expectedState != null && !constantTimeEquals(expectedState, query["state"])) {
+        return NativeOAuthHttpResult(
+            formatHttp(400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "OAuth state mismatch.")),
+        )
+    }
     val err = query["error"]
     if (!err.isNullOrBlank()) {
-        val desc = query["error_description"] ?: err
-        onResult(Result.failure(IllegalStateException("$providerName authorization failed: $desc")))
-        return formatHttp(400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "$providerName authorization failed: $desc"))
-    }
-    if (expectedState != null && !constantTimeEquals(expectedState, query["state"])) {
-        return formatHttp(400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "OAuth state mismatch."))
+        val desc = sanitizeOAuthErrorText(query["error_description"] ?: err).ifEmpty { "authorization_error" }
+        return NativeOAuthHttpResult(
+            responseBytes = formatHttp(400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "$providerName authorization failed: $desc")),
+            outcome = Result.failure(IllegalStateException("$providerName authorization failed: $desc")),
+        )
     }
     if (query["code"].isNullOrBlank()) {
-        return formatHttp(400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "Missing authorization code."))
+        return NativeOAuthHttpResult(
+            formatHttp(400, "Bad Request", renderOAuthCallbackHtml("Authentication failed", "Missing authorization code.")),
+        )
     }
-    onResult(Result.success(query))
-    return formatHttp(
-        200,
-        "OK",
-        renderOAuthCallbackHtml(
-            "Authentication successful",
-            "Signed in to $providerName. You may now close this window and return to Pi.",
+    return NativeOAuthHttpResult(
+        responseBytes = formatHttp(
+            200,
+            "OK",
+            renderOAuthCallbackHtml(
+                "Authentication successful",
+                "Signed in to $providerName. You may now close this window and return to Pi.",
+            ),
         ),
+        outcome = Result.success(query),
     )
+}
+
+internal fun containsNativeHttpHeaderEnd(buf: ByteArray, len: Int): Boolean {
+    for (i in 0 until len - 1) {
+        if (buf[i] == '\n'.code.toByte() && buf[i + 1] == '\n'.code.toByte()) return true
+        if (i + 3 < len &&
+            buf[i] == '\r'.code.toByte() &&
+            buf[i + 1] == '\n'.code.toByte() &&
+            buf[i + 2] == '\r'.code.toByte() &&
+            buf[i + 3] == '\n'.code.toByte()
+        ) {
+            return true
+        }
+    }
+    return false
 }
 
 public class NativeFileCredentialStore(
@@ -191,14 +225,14 @@ public class NativeFileCredentialStore(
     override suspend fun modify(providerId: String, fn: suspend (Credential?) -> Credential?): Credential? =
         providerMutex(providerId).withLock {
             val current = fileMutex.withLock {
-                readRawMap()[providerId]?.let {
+                readRawMap(strict = true)[providerId]?.let {
                     runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
                 }
             }
             val next = fn(current)
             if (next != null) {
                 fileMutex.withLock {
-                    val raw = readRawMap().toMutableMap()
+                    val raw = readRawMap(strict = true).toMutableMap()
                     raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
                     writeRawMap(raw)
                 }
@@ -209,15 +243,17 @@ public class NativeFileCredentialStore(
         }
 
     override suspend fun delete(providerId: String) {
-        fileMutex.withLock {
-            val raw = readRawMap().toMutableMap()
-            if (raw.remove(providerId) != null) {
-                writeRawMap(raw)
+        providerMutex(providerId).withLock {
+            fileMutex.withLock {
+                val raw = readRawMap(strict = true).toMutableMap()
+                if (raw.remove(providerId) != null) {
+                    writeRawMap(raw)
+                }
             }
         }
     }
 
-    private fun readRawMap(): Map<String, JsonElement> {
+    private fun readRawMap(strict: Boolean = false): Map<String, JsonElement> {
         val stamp = nativeFileStatStamp(authPath)
         if (stamp == null) {
             cachedFile = null
@@ -227,15 +263,21 @@ public class NativeFileCredentialStore(
         if (cached != null && cached.mtimeStamp == stamp.first && cached.size == stamp.second) {
             return cached.map
         }
-        val text = readNativeTextOrNull(authPath)
-            ?.removePrefix("\uFEFF")
-            ?.trim()
-            .orEmpty()
+        val rawText = readNativeTextOrNull(authPath)
+        if (rawText == null) {
+            if (strict) throw IllegalStateException("Failed to read credentials file: $authPath")
+            return emptyMap()
+        }
+        val text = rawText.removePrefix("\uFEFF").trim()
         if (text.isEmpty()) {
             cachedFile = null
             return emptyMap()
         }
-        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return emptyMap()
+        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+        if (obj == null) {
+            if (strict) throw IllegalStateException("Refusing to overwrite malformed credentials file: $authPath")
+            return emptyMap()
+        }
         cachedFile = CachedAuthFile(stamp.first, stamp.second, obj)
         return obj
     }
@@ -244,15 +286,11 @@ public class NativeFileCredentialStore(
         ensureParentDirs(authPath)
         val json = PiAiJson.encodeToString(rawMapSerializer, map) + "\n"
         val bytes = json.encodeToByteArray()
-        val tmp = "$authPath.${uuidv7()}.tmp"
+        val tmp = "$authPath.${base64UrlNoPadding(secureRandomBytes(12))}.tmp"
         try {
             nativeWriteSecretFile(tmp, bytes)
-            if (rename(tmp, authPath) != 0) {
-                remove(authPath)
-                if (rename(tmp, authPath) != 0) {
-                    nativeWriteSecretFile(authPath, bytes)
-                    remove(tmp)
-                }
+            if (!nativeAtomicReplaceFile(tmp, authPath)) {
+                throw IllegalStateException("Failed to atomically replace credentials file: $authPath")
             }
         } catch (t: Throwable) {
             remove(tmp)

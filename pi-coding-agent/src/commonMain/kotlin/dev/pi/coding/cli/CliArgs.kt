@@ -106,9 +106,7 @@ public fun parseCliArgs(args: List<String>): CliArgs {
         when (arg) {
             "--" -> {
                 for (j in (i + 1) until args.size) {
-                    val pos = args[j]
-                    if (pos.startsWith("@") && pos.length > 1) fileArgs += pos.substring(1)
-                    else messages += pos
+                    messages += args[j]
                 }
                 break
             }

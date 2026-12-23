@@ -71,8 +71,15 @@ import dev.pi.coding.resources.parseFrontmatter
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.DEFAULT_MAX_BYTES
 import dev.pi.coding.tools.truncateTail
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -332,6 +339,12 @@ public class AgentSession(
     private val sessionLock = createPiLock()
     private var revision = 0L
     private var activePrompts = 0
+    private var promptRunning = false
+    private var abortRequested = false
+    private var compactionAbortRequested = false
+    private var systemPromptDirty = false
+    private var activeRecoveryJob: Job? = null
+    private var activeCompactionJob: Job? = null
     private var compacting: Operation? = null
     private data class Operation(val manager: SessionManager, val id: String, val revision: Long)
 
@@ -347,7 +360,7 @@ public class AgentSession(
         }
 
     private fun requireIdle() {
-        check(!isStreaming && activePrompts == 0) { "Cannot switch session during a prompt or retry" }
+        check(!isStreaming && !promptRunning && activePrompts == 0) { "Cannot switch session during a prompt or retry" }
     }
 
     private fun operation() = Operation(sessionManager, sessionId, revision)
@@ -378,7 +391,15 @@ public class AgentSession(
         bindAgentPersistence()
         unsubscribeMcp = mcpManager?.onToolsChanged { refreshMcpTools() }
         for (handler in extensionRegistry.sessionEventHandlers) {
-            subscribe(handler)
+            subscribe { ev ->
+                try {
+                    handler(ev)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Isolate buggy extension event handlers so they cannot disrupt persistence, UI, or RPC.
+                }
+            }
         }
     }
 
@@ -418,9 +439,17 @@ public class AgentSession(
 
     private suspend fun emit(event: AgentSessionEvent) {
         val snap = listenersSnapshot
+        var firstError: Throwable? = null
         for (i in snap.indices) {
-            snap[i](event)
+            try {
+                snap[i](event)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                if (firstError == null) firstError = e
+            }
         }
+        if (firstError != null) throw firstError
     }
 
     private fun bindAgentPersistence() {
@@ -469,33 +498,75 @@ public class AgentSession(
             effectiveText
         }
 
-        if (isStreaming) {
-            return when (options.streamingBehavior) {
-                "steer" -> {
-                    steer(expanded, effectiveImages)
-                    "steered"
-                }
-                "followUp" -> {
-                    followUp(expanded, effectiveImages)
-                    "followed_up"
-                }
-                else -> throw IllegalStateException(
-                    "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') or wait for idle.",
-                )
+        val busyAction = sessionLock.withLock {
+            if (isStreaming || promptRunning) {
+                options.streamingBehavior ?: "__BUSY__"
+            } else if (compacting?.let(::isCurrent) == true) {
+                "__COMPACTING__"
+            } else {
+                promptRunning = true
+                abortRequested = false
+                null
             }
         }
 
-        lastAssistantMessage = null
-        overflowRecoveryAttempted = false
-        agent.prompt(expanded, effectiveImages)
-        handlePostRunRecovery()
-        emit(AgentSessionEvent.AgentSettled)
-        return "started"
+        when (busyAction) {
+            "steer" -> {
+                enqueueSteer(expanded, effectiveImages)
+                return "steered"
+            }
+            "followUp" -> {
+                enqueueFollowUp(expanded, effectiveImages)
+                return "followed_up"
+            }
+            "__COMPACTING__" -> throw IllegalStateException("Cannot send prompt while compacting.")
+            "__BUSY__" -> throw IllegalStateException(
+                "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') or wait for idle.",
+            )
+            null -> Unit
+            else -> throw IllegalStateException(
+                "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') or wait for idle.",
+            )
+        }
+
+        try {
+            sessionLock.withLock {
+                if (systemPromptDirty) {
+                    rebuildActiveSystemPromptLocked()
+                    systemPromptDirty = false
+                }
+            }
+            lastAssistantMessage = null
+            overflowRecoveryAttempted = false
+            agent.prompt(expanded, effectiveImages)
+            handlePostRunRecovery()
+            // Drain any steer/followUp messages queued while handlePostRunRecovery() ran (e.g. during auto-compaction/retry).
+            while (!sessionLock.withLock { abortRequested } && agent.pendingQueueCount() > 0) {
+                lastAssistantMessage = null
+                overflowRecoveryAttempted = false
+                agent.continueRun()
+                handlePostRunRecovery()
+            }
+            emit(AgentSessionEvent.AgentSettled)
+            return "started"
+        } finally {
+            sessionLock.withLock {
+                promptRunning = false
+                if (systemPromptDirty && !isStreaming && compacting?.let(::isCurrent) != true) {
+                    rebuildActiveSystemPromptLocked()
+                    systemPromptDirty = false
+                }
+            }
+        }
     }
 
     public fun steer(text: String, images: List<ImageContent> = emptyList()) {
         val expanded = expandPromptTemplate(expandSkillCommand(text), resources.promptTemplates)
-        agent.steer(UserMessage(text = expanded, images = images, timestamp = currentTimeMillis()).toAgentMessage())
+        enqueueSteer(expanded, images)
+    }
+
+    private fun enqueueSteer(expandedText: String, images: List<ImageContent>) {
+        agent.steer(UserMessage(text = expandedText, images = images, timestamp = currentTimeMillis()).toAgentMessage())
     }
 
     private suspend fun expandUserInput(text: String): String {
@@ -590,7 +661,11 @@ public class AgentSession(
 
     public fun followUp(text: String, images: List<ImageContent> = emptyList()) {
         val expanded = expandPromptTemplate(expandSkillCommand(text), resources.promptTemplates)
-        agent.followUp(UserMessage(text = expanded, images = images, timestamp = currentTimeMillis()).toAgentMessage())
+        enqueueFollowUp(expanded, images)
+    }
+
+    private fun enqueueFollowUp(expandedText: String, images: List<ImageContent>) {
+        agent.followUp(UserMessage(text = expandedText, images = images, timestamp = currentTimeMillis()).toAgentMessage())
     }
 
     public fun clearQueue(): Pair<List<String>, List<String>> {
@@ -600,6 +675,14 @@ public class AgentSession(
     }
 
     public suspend fun abort() {
+        val jobsToCancel = sessionLock.withLock {
+            abortRequested = true
+            if (compacting != null) compactionAbortRequested = true
+            listOfNotNull(activeRecoveryJob, activeCompactionJob)
+        }
+        for (job in jobsToCancel) {
+            job.cancel(CancellationException("Aborted"))
+        }
         agent.abort()
         agent.waitForIdle()
     }
@@ -691,16 +774,32 @@ public class AgentSession(
     /**
      * Manually compact the current session branch and reload compacted context into [agent].
      */
-    public suspend fun compact(customInstructions: String? = null, reason: String = "manual"): CompactionResult {
+    public suspend fun compact(customInstructions: String? = null, reason: String = "manual"): CompactionResult =
+        compactInternal(customInstructions = customInstructions, reason = reason, allowWhilePromptRunning = false)
+
+    private suspend fun compactInternal(
+        customInstructions: String? = null,
+        reason: String = "manual",
+        allowWhilePromptRunning: Boolean,
+    ): CompactionResult {
         val op = sessionLock.withLock {
             check(compacting?.let(::isCurrent) != true) { "Already compacting this session" }
-            check(!isStreaming) { "Cannot compact while streaming" }
+            check(!isStreaming && (allowWhilePromptRunning || !promptRunning)) {
+                "Cannot compact while streaming or recovering"
+            }
+            compactionAbortRequested = false
             operation().also { compacting = it }
+        }
+        fun checkNotAbortedLocked() {
+            if (compactionAbortRequested || (allowWhilePromptRunning && abortRequested)) {
+                throw CancellationException("Aborted")
+            }
         }
         try {
             emit(AgentSessionEvent.CompactionStart(reason))
             val branchEntries = sessionLock.withLock {
                 checkCurrent(op)
+                checkNotAbortedLocked()
                 op.manager.getBranch()
             }
             var effectiveInstructions = customInstructions
@@ -730,7 +829,10 @@ public class AgentSession(
                 effectiveInstructions = hookRes.customInstructions
             }
 
-            sessionLock.withLock { checkCurrent(op) }
+            sessionLock.withLock {
+                checkCurrent(op)
+                checkNotAbortedLocked()
+            }
             val customSummary = hookRes?.customSummary
             val (result, boundarySys, fromHook) = if (customSummary != null) {
                 val settings = settingsManager.getCompactionSettings()
@@ -755,21 +857,47 @@ public class AgentSession(
                 val explicitKey = modelRegistry.getApiKeyOverride(model.provider)
                 val authRes = if (explicitKey == null) authManager?.resolveAuth(model.provider) else null
                 val apiKey = explicitKey ?: authRes?.auth?.apiKey ?: modelRegistry.resolveApiKey(model.provider)
-                val (compacted, sys) = compactBranch(
-                    branchEntries = branchEntries,
-                    model = model,
-                    streamFn = streamFn,
-                    apiKey = apiKey,
-                    headers = authRes?.auth?.headers,
-                    providerEnv = authRes?.env,
-                    settings = settingsManager.getCompactionSettings(),
-                    customInstructions = effectiveInstructions,
-                )
+                sessionLock.withLock {
+                    checkCurrent(op)
+                    checkNotAbortedLocked()
+                }
+                val (compacted, sys) = coroutineScope {
+                    val job = async {
+                        compactBranch(
+                            branchEntries = branchEntries,
+                            model = model,
+                            streamFn = streamFn,
+                            apiKey = apiKey,
+                            headers = authRes?.auth?.headers,
+                            providerEnv = authRes?.env,
+                            settings = settingsManager.getCompactionSettings(),
+                            customInstructions = effectiveInstructions,
+                        )
+                    }
+                    val alreadyAborted = sessionLock.withLock {
+                        if (compactionAbortRequested || (allowWhilePromptRunning && abortRequested)) {
+                            true
+                        } else {
+                            activeCompactionJob = job
+                            false
+                        }
+                    }
+                    if (alreadyAborted) {
+                        job.cancel(CancellationException("Aborted"))
+                        throw CancellationException("Aborted")
+                    }
+                    try {
+                        job.await()
+                    } finally {
+                        sessionLock.withLock { if (activeCompactionJob === job) activeCompactionJob = null }
+                    }
+                }
                 Triple(compacted, sys, false)
             }
 
             sessionLock.withLock {
                 checkCurrent(op)
+                checkNotAbortedLocked()
                 check(!isStreaming && sessionManager.getLeafId() == branchEntries.lastOrNull()?.id) {
                     "Session changed during compaction"
                 }
@@ -787,6 +915,18 @@ public class AgentSession(
             }
             emit(AgentSessionEvent.CompactionEnd(reason = reason, result = result))
             return result
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                emit(
+                    AgentSessionEvent.CompactionEnd(
+                        reason = reason,
+                        result = null,
+                        aborted = true,
+                        errorMessage = ce.message ?: "Compaction aborted",
+                    ),
+                )
+            }
+            throw ce
         } catch (e: Throwable) {
             if (e.message != "Compaction cancelled by extension") {
                 emit(AgentSessionEvent.CompactionEnd(reason = reason, result = null, errorMessage = e.message))
@@ -847,7 +987,8 @@ public class AgentSession(
      * Reloads settings, context files, skills, prompt templates, custom `models.json`,
      * and updates the active system prompt.
      */
-    public fun reloadResources(): ReloadResourcesResult {
+    public fun reloadResources(): ReloadResourcesResult = sessionLock.withLock {
+        requireIdle()
         settingsManager.reload()
         val nextResources = ResourceLoader.load(
             cwd = cwd,
@@ -868,6 +1009,17 @@ public class AgentSession(
         )
         ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
 
+        rebuildActiveSystemPromptLocked()
+        ReloadResourcesResult(
+            contextFileCount = nextResources.contextFiles.size,
+            skillCount = nextResources.skills.size,
+            promptTemplateCount = nextResources.promptTemplates.size,
+            customModelCount = loadedModels.models.size,
+            diagnostics = loadedModels.diagnostics,
+        )
+    }
+
+    private fun rebuildActiveSystemPromptLocked() {
         val mcpCustomSections = buildMap<String, String> {
             mcpManager?.formatPromptSummary()?.let { put("mcp_servers", it) }
         }
@@ -877,8 +1029,8 @@ public class AgentSession(
                 customPrompt = customSystemPrompt,
                 appendSystemPrompt = appendSystemPrompt,
                 selectedTools = agent.tools.map { it.name },
-                contextFiles = nextResources.contextFiles,
-                skills = nextResources.skills,
+                contextFiles = resources.contextFiles,
+                skills = resources.skills,
                 customSections = mcpCustomSections,
             ),
             tools = agent.tools.map { it.toToolDeclaration() },
@@ -890,13 +1042,6 @@ public class AgentSession(
         } else {
             agent.messages = listOf(rebuiltSystem.toAgentMessage()) + curMsgs
         }
-        return ReloadResourcesResult(
-            contextFileCount = nextResources.contextFiles.size,
-            skillCount = nextResources.skills.size,
-            promptTemplateCount = nextResources.promptTemplates.size,
-            customModelCount = loadedModels.models.size,
-            diagnostics = loadedModels.diagnostics,
-        )
     }
 
     /**
@@ -1077,7 +1222,7 @@ public class AgentSession(
     public fun switchSession(sessionPath: String) = sessionLock.withLock {
         requireIdle()
         sessionManager.flushPending()
-        sessionManager = SessionManager.open(sessionPath, cwd, fs = fs)
+        sessionManager = SessionManager.open(sessionPath, cwd, sessionDir = sessionManager.getSessionDir(), fs = fs)
         restoreFromSessionManager()
     }
 
@@ -1089,7 +1234,7 @@ public class AgentSession(
         val branched = if (parentId != null) {
             sessionManager.createBranchedSession(parentId)
         } else {
-            SessionManager.create(cwd, sessionManager.getSessionDir(), fs)
+            sessionManager.createEmptyBranchedSession()
         }
         sessionManager = branched
         restoreFromSessionManager()
@@ -1188,11 +1333,24 @@ public class AgentSession(
         for (t in baseTools) combined[t.name] = t
         for (t in mcpTools) combined[t.name] = t
         agent.tools = combined.values.toList()
+        sessionLock.withLock {
+            if (!isStreaming && !promptRunning && compacting?.let(::isCurrent) != true) {
+                rebuildActiveSystemPromptLocked()
+                systemPromptDirty = false
+            } else {
+                systemPromptDirty = true
+            }
+        }
     }
 
     public suspend fun close() {
-        runCatching { mcpManager?.closeAll() }
-        dispose()
+        try {
+            withContext(NonCancellable) {
+                runCatching { mcpManager?.closeAll() }
+            }
+        } finally {
+            dispose()
+        }
     }
 
     public fun dispose() {
@@ -1212,6 +1370,7 @@ public class AgentSession(
 
     private fun restoreFromSessionManager() {
         val ctx = sessionManager.buildSessionContext()
+        agent.clearAllQueues()
         agent.messages = ensureSystemMessage(ctx.messages)
         agent.sessionId = sessionManager.getSessionId()
         ctx.model?.let { ref ->
@@ -1219,25 +1378,31 @@ public class AgentSession(
         }
         if (sessionManager.getBranch().any { it is dev.pi.coding.session.ThinkingLevelChangeEntry }) {
             ThinkingLevel.entries.firstOrNull { it.name.equals(ctx.thinkingLevel, ignoreCase = true) }?.let {
-                agent.thinkingLevel = it
+                agent.thinkingLevel = clampThinkingLevel(agent.model, it)
             }
+        } else {
+            agent.thinkingLevel = clampThinkingLevel(agent.model, agent.thinkingLevel)
         }
     }
 
     private fun rewindTrailingErrorEntry(failedAssistant: AssistantMessage) {
-        val leafId = sessionManager.getLeafId()
-        val leafEntry = leafId?.let { sessionManager.getEntry(it) }
-        if (leafEntry is dev.pi.coding.session.SessionMessageEntry &&
-            leafEntry.message.asAssistantOrNull() == failedAssistant
-        ) {
-            sessionManager.branch(leafEntry.parentId)
-        }
-        if (agent.messages.lastOrNull()?.asAssistantOrNull() == failedAssistant) {
-            agent.messages = agent.messages.dropLast(1)
+        sessionLock.withLock {
+            val leafId = sessionManager.getLeafId()
+            val leafEntry = leafId?.let { sessionManager.getEntry(it) }
+            if (leafEntry is dev.pi.coding.session.SessionMessageEntry &&
+                leafEntry.message.asAssistantOrNull() == failedAssistant
+            ) {
+                sessionManager.branch(leafEntry.parentId)
+                revision++
+            }
+            if (agent.messages.lastOrNull()?.asAssistantOrNull() == failedAssistant) {
+                agent.messages = agent.messages.dropLast(1)
+            }
         }
     }
 
     private suspend fun handlePostRunRecovery() {
+        if (sessionLock.withLock { abortRequested }) return
         val last = lastAssistantMessage ?: return
 
         // 1. Overflow auto-compaction + retry
@@ -1245,18 +1410,40 @@ public class AgentSession(
             // Silent overflow on a completed response (StopReason.STOP): compact context for the next turn,
             // but do NOT call agent.continueRun() (cannot continue from a completed assistant response).
             if (last.stopReason == StopReason.STOP) {
-                compact(reason = "overflow")
+                try {
+                    compactInternal(reason = "overflow", allowWhilePromptRunning = true)
+                } catch (ce: CancellationException) {
+                    if (sessionLock.withLock { abortRequested }) return
+                    throw ce
+                }
                 lastAssistantMessage = null
                 return
             }
             // Recoverable overflow (StopReason.ERROR or zero-output StopReason.LENGTH):
             // rewind trailing failed/truncated assistant message, compact once, and retry.
+            // If compaction fails, restore the previous branch pointer so history is not silently altered.
             if (!overflowRecoveryAttempted) {
                 overflowRecoveryAttempted = true
+                val prevLeafId = sessionLock.withLock { sessionManager.getLeafId() }
+                val prevMessages = agent.messages
                 rewindTrailingErrorEntry(last)
-                compact(reason = "overflow")
+                try {
+                    compactInternal(reason = "overflow", allowWhilePromptRunning = true)
+                } catch (e: Throwable) {
+                    sessionLock.withLock {
+                        if (prevLeafId != null && sessionManager.getEntry(prevLeafId) != null) {
+                            sessionManager.branch(prevLeafId)
+                            revision++
+                        }
+                        agent.messages = prevMessages
+                    }
+                    if (e is CancellationException && sessionLock.withLock { abortRequested }) return
+                    throw e
+                }
                 lastAssistantMessage = null
-                agent.continueRun()
+                if (!sessionLock.withLock { abortRequested }) {
+                    agent.continueRun()
+                }
             }
             return
         }
@@ -1268,16 +1455,55 @@ public class AgentSession(
             var latestErr = last.errorMessage ?: "Transient error"
             var failedMsg: AssistantMessage = last
             while (attempt <= retrySettings.maxRetries) {
+                if (sessionLock.withLock { abortRequested }) {
+                    emit(AgentSessionEvent.AutoRetryEnd(success = false, attempt = attempt, finalError = "Aborted"))
+                    return
+                }
                 val delayMs = min(
                     (retrySettings.baseDelayMs * 2.0.pow(attempt - 1)).toLong(),
                     retrySettings.maxDelayMs,
                 )
                 emit(AgentSessionEvent.AutoRetryStart(attempt, retrySettings.maxRetries, delayMs, latestErr))
-                delay(delayMs)
+                val abortedDuringDelay = try {
+                    coroutineScope {
+                        val delayJob = launch { delay(delayMs) }
+                        val alreadyAborted = sessionLock.withLock {
+                            if (abortRequested) {
+                                true
+                            } else {
+                                activeRecoveryJob = delayJob
+                                false
+                            }
+                        }
+                        if (alreadyAborted) {
+                            delayJob.cancel(CancellationException("Aborted"))
+                        }
+                        try {
+                            delayJob.join()
+                            sessionLock.withLock { abortRequested }
+                        } finally {
+                            sessionLock.withLock { if (activeRecoveryJob === delayJob) activeRecoveryJob = null }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    withContext(NonCancellable) {
+                        emit(AgentSessionEvent.AutoRetryEnd(success = false, attempt = attempt, finalError = "Aborted"))
+                    }
+                    if (sessionLock.withLock { abortRequested }) return
+                    throw ce
+                }
+                if (abortedDuringDelay) {
+                    emit(AgentSessionEvent.AutoRetryEnd(success = false, attempt = attempt, finalError = "Aborted"))
+                    return
+                }
                 rewindTrailingErrorEntry(failedMsg)
                 lastAssistantMessage = null
                 agent.continueRun()
                 val retried = lastAssistantMessage
+                if (retried?.stopReason == StopReason.ABORTED || sessionLock.withLock { abortRequested }) {
+                    emit(AgentSessionEvent.AutoRetryEnd(success = false, attempt = attempt, finalError = "Aborted"))
+                    return
+                }
                 if (retried == null || retried.stopReason != StopReason.ERROR) {
                     emit(AgentSessionEvent.AutoRetryEnd(success = true, attempt = attempt))
                     break
@@ -1297,7 +1523,12 @@ public class AgentSession(
         if (autoCompactionEnabled && after != null && after.stopReason != StopReason.ERROR && after.stopReason != StopReason.ABORTED) {
             val tokens = estimateContextTokens(agent.messages)
             if (shouldCompact(tokens, model.contextWindow, settingsManager.getCompactionSettings())) {
-                runCatching { compact(reason = "threshold") }
+                try {
+                    compactInternal(reason = "threshold", allowWhilePromptRunning = true)
+                } catch (ce: CancellationException) {
+                    if (!sessionLock.withLock { abortRequested }) throw ce
+                } catch (_: Throwable) {
+                }
             }
         }
     }

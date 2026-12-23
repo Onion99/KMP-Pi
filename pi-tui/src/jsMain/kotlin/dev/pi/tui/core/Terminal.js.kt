@@ -23,6 +23,7 @@ public class NodeProcessTerminal(
     private var resizeListener: (() -> Unit)? = null
     private var escapeFlushTimer: dynamic = null
     private var rawMode = false
+    private var running = false
 
     override val columns: Int
         get() = runCatching {
@@ -41,6 +42,8 @@ public class NodeProcessTerminal(
             .getOrDefault(false)
 
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
+        if (running) return
+        running = true
         val stdin: dynamic = js("process.stdin")
         val stdout: dynamic = js("process.stdout")
         if (isTty && js("typeof process.stdin.setRawMode === 'function'").unsafeCast<Boolean>()) {
@@ -78,6 +81,8 @@ public class NodeProcessTerminal(
     }
 
     override fun stop() {
+        if (!running) return
+        running = false
         if (escapeFlushTimer != null) {
             js("clearTimeout")(escapeFlushTimer)
             escapeFlushTimer = null

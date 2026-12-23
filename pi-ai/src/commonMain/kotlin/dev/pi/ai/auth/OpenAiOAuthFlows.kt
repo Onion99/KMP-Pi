@@ -5,14 +5,19 @@ import dev.pi.ai.util.createDefaultHttpClient
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.getEnv
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpRedirect
+import io.ktor.client.plugins.pluginOrNull
 import io.ktor.client.request.headers
-import io.ktor.client.request.post
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.encodeURLParameter
 import io.ktor.http.isSuccess
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.cancel
+import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -20,6 +25,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -54,6 +62,9 @@ private const val CODEX_DEVICE_REDIRECT_URI = "$OPENAI_AUTH_BASE/deviceauth/call
 private const val CODEX_SCOPE = "openid profile email offline_access"
 private const val CODEX_JWT_CLAIM_PATH = "https://api.openai.com/auth"
 private const val CODEX_DEVICE_TIMEOUT_SECONDS = 15 * 60
+private const val DEFAULT_OAUTH_CALLBACK_TIMEOUT_MS = 10L * 60L * 1000L
+private const val DEFAULT_OAUTH_HTTP_TIMEOUT_MS = 30_000L
+private const val MAX_OAUTH_RESPONSE_BYTES = 256 * 1024
 
 private val UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", RegexOption.IGNORE_CASE)
 
@@ -294,14 +305,15 @@ public class OpenAiCodexOAuthHandler(
     }
 
     private suspend fun loginDeviceCode(interaction: AuthInteraction): OAuthCredential = withHttpClient { client ->
-        val startResp = client.post(deviceUserCodeUrl) {
-            contentType(ContentType.Application.Json)
-            setBody(PiAiJson.encodeToString(JsonObject.serializer(), buildJsonObject { put("client_id", CODEX_CLIENT_ID) }))
+        val (startStatus, startBody) = postJsonBounded(
+            client = client,
+            url = deviceUserCodeUrl,
+            body = PiAiJson.encodeToString(JsonObject.serializer(), buildJsonObject { put("client_id", CODEX_CLIENT_ID) }),
+        )
+        if (startStatus !in 200..299) {
+            throw IllegalStateException("OpenAI Codex device code request failed ($startStatus): $startBody")
         }
-        if (!startResp.status.isSuccess()) {
-            throw IllegalStateException("OpenAI Codex device code request failed (${startResp.status.value}): ${startResp.bodyAsText()}")
-        }
-        val startJson = PiAiJson.parseToJsonElement(startResp.bodyAsText()).jsonObject
+        val startJson = PiAiJson.parseToJsonElement(startBody).jsonObject
         val deviceAuthId = startJson["device_auth_id"]?.jsonPrimitive?.contentOrNull
             ?: throw IllegalStateException("Missing device_auth_id in device code response")
         val userCode = startJson["user_code"]?.jsonPrimitive?.contentOrNull
@@ -322,32 +334,29 @@ public class OpenAiCodexOAuthHandler(
         val deadline = currentTimeMillis() + CODEX_DEVICE_TIMEOUT_SECONDS * 1000L
         var intervalMs = (intervalSec.coerceAtLeast(1)) * 1000L
         while (currentTimeMillis() < deadline) {
-            val pollResp = client.post(deviceTokenUrl) {
-                contentType(ContentType.Application.Json)
-                setBody(
-                    PiAiJson.encodeToString(
-                        JsonObject.serializer(),
-                        buildJsonObject {
-                            put("device_auth_id", deviceAuthId)
-                            put("user_code", userCode)
-                        },
-                    ),
-                )
-            }
-            if (pollResp.status.isSuccess()) {
-                val json = PiAiJson.parseToJsonElement(pollResp.bodyAsText()).jsonObject
+            val (status, body) = postJsonBounded(
+                client = client,
+                url = deviceTokenUrl,
+                body = PiAiJson.encodeToString(
+                    JsonObject.serializer(),
+                    buildJsonObject {
+                        put("device_auth_id", deviceAuthId)
+                        put("user_code", userCode)
+                    },
+                ),
+            )
+            if (status in 200..299) {
+                val json = PiAiJson.parseToJsonElement(body).jsonObject
                 val authCode = json["authorization_code"]?.jsonPrimitive?.contentOrNull
                     ?: throw IllegalStateException("Missing authorization_code in device auth response")
                 val codeVerifier = json["code_verifier"]?.jsonPrimitive?.contentOrNull
                     ?: throw IllegalStateException("Missing code_verifier in device auth response")
                 return@withHttpClient exchangeCodexCodeWithClient(client, authCode, codeVerifier, CODEX_DEVICE_REDIRECT_URI)
             }
-            val status = pollResp.status.value
             if (status == 403 || status == 404) {
                 delay(intervalMs)
                 continue
             }
-            val body = pollResp.bodyAsText()
             val errCode = runCatching {
                 val obj = PiAiJson.parseToJsonElement(body).jsonObject
                 val err = obj["error"]
@@ -433,6 +442,7 @@ internal suspend fun raceCallbackOrManual(
     interaction: AuthInteraction,
     prompt: AuthPrompt.ManualCode,
     parseManual: (String) -> Map<String, String>,
+    callbackTimeoutMs: Long = DEFAULT_OAUTH_CALLBACK_TIMEOUT_MS,
 ): Map<String, String> {
     if (callbackServer == null) {
         return parseManual(interaction.prompt(prompt))
@@ -479,7 +489,12 @@ internal suspend fun raceCallbackOrManual(
     }
 
     return try {
-        winner.await()
+        val effectiveTimeout = callbackTimeoutMs.coerceAtLeast(1L)
+        withContext(Dispatchers.Default) {
+            withTimeoutOrNull(effectiveTimeout) {
+                winner.await()
+            }
+        } ?: throw IllegalStateException("OAuth browser callback timed out after ${callbackTimeoutMs}ms")
     } finally {
         callbackJob.cancel()
         manualJob.cancel()
@@ -487,24 +502,93 @@ internal suspend fun raceCallbackOrManual(
     }
 }
 
+private suspend fun <T> withRealAuthTimeout(timeoutMs: Long, block: suspend () -> T): T =
+    withContext(Dispatchers.Default) { withTimeout(timeoutMs) { block() } }
+
+private suspend fun <T> withNoRedirectClient(
+    client: HttpClient,
+    block: suspend (HttpClient) -> T,
+): T {
+    if (client.pluginOrNull(HttpRedirect) == null) return block(client)
+    val noRedirect = HttpClient(client.engine) { followRedirects = false }
+    return try {
+        block(noRedirect)
+    } finally {
+        runCatching { noRedirect.close() }
+    }
+}
+
+private suspend fun readBoundedAuthBody(channel: ByteReadChannel, maxBytes: Int): String {
+    val out = ArrayList<ByteArray>()
+    var total = 0
+    val buf = ByteArray(minOf(4096, maxBytes.coerceAtLeast(1)))
+    while (!channel.isClosedForRead) {
+        val n = channel.readAvailable(buf, 0, buf.size)
+        if (n < 0) break
+        if (n == 0) continue
+        if (total + n > maxBytes) {
+            runCatching { channel.cancel() }
+            throw IllegalStateException("OAuth response body exceeded limit of $maxBytes bytes")
+        }
+        out.add(buf.copyOf(n))
+        total += n
+    }
+    if (total == 0) return ""
+    val merged = ByteArray(total)
+    var pos = 0
+    for (chunk in out) {
+        chunk.copyInto(merged, pos)
+        pos += chunk.size
+    }
+    return merged.decodeToString()
+}
+
+private suspend fun postJsonBounded(
+    client: HttpClient,
+    url: String,
+    body: String,
+): Pair<Int, String> = withNoRedirectClient(client) { safeClient ->
+    withRealAuthTimeout(DEFAULT_OAUTH_HTTP_TIMEOUT_MS) {
+        safeClient.preparePost(url) {
+            headers { append("Accept", "application/json") }
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }.execute { resp ->
+            val status = resp.status.value
+            if (status in 300..399) {
+                throw IllegalStateException("Refusing HTTP redirect ($status) on OpenAI OAuth endpoint")
+            }
+            val text = readBoundedAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
+            status to text
+        }
+    }
+}
+
 private suspend fun postForm(
     client: HttpClient,
     url: String,
     fields: Map<String, String>,
-): JsonObject {
+): JsonObject = withNoRedirectClient(client) { safeClient ->
     val encoded = fields.entries.joinToString("&") { (k, v) ->
         "${k.encodeURLParameter()}=${v.encodeURLParameter()}"
     }
-    val resp = client.post(url) {
-        headers { append("Accept", "application/json") }
-        contentType(ContentType.Application.FormUrlEncoded)
-        setBody(encoded)
+    withRealAuthTimeout(DEFAULT_OAUTH_HTTP_TIMEOUT_MS) {
+        safeClient.preparePost(url) {
+            headers { append("Accept", "application/json") }
+            contentType(ContentType.Application.FormUrlEncoded)
+            setBody(encoded)
+        }.execute { resp ->
+            val status = resp.status.value
+            if (status in 300..399) {
+                throw IllegalStateException("Refusing HTTP redirect ($status) on OpenAI OAuth token endpoint")
+            }
+            val text = readBoundedAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
+            if (!resp.status.isSuccess()) {
+                throw IllegalStateException("OpenAI OAuth token request failed ($status): $text")
+            }
+            PiAiJson.parseToJsonElement(text).jsonObject
+        }
     }
-    val text = resp.bodyAsText()
-    if (!resp.status.isSuccess()) {
-        throw IllegalStateException("OpenAI OAuth token request failed (${resp.status.value}): $text")
-    }
-    return PiAiJson.parseToJsonElement(text).jsonObject
 }
 
 private fun credentialFromChatGptToken(tokenObj: JsonObject, clientId: String): OAuthCredential {
@@ -572,10 +656,10 @@ internal fun parseChatGptManualCallback(input: String, expectedState: String): M
     require(trimmed.startsWith(CHATGPT_REDIRECT_URI) && qIdx == CHATGPT_REDIRECT_URI.length) {
         "Paste the full callback URL starting with $CHATGPT_REDIRECT_URI"
     }
-    val params = parseRawQuery(trimmed.substring(qIdx + 1))
-    params["error"]?.let { throw IllegalStateException("ChatGPT authorization failed: $it") }
+    val params = parseOAuthQueryParams(trimmed.substring(qIdx + 1))
     val state = params["state"]
     require(constantTimeEquals(expectedState, state)) { "OAuth state mismatch" }
+    params["error"]?.let { throw IllegalStateException("ChatGPT authorization failed: ${sanitizeOAuthErrorText(it)}") }
     return params
 }
 
@@ -583,8 +667,8 @@ internal fun parseCodexManualInput(input: String, expectedState: String): Map<St
     val trimmed = input.trim()
     require(trimmed.isNotEmpty()) { "Missing authorization code" }
     val params = when {
-        '?' in trimmed -> parseRawQuery(trimmed.substringAfter('?'))
-        "code=" in trimmed -> parseRawQuery(trimmed)
+        '?' in trimmed -> parseOAuthQueryParams(trimmed.substringAfter('?'))
+        "code=" in trimmed -> parseOAuthQueryParams(trimmed)
         '#' in trimmed -> {
             val (c, s) = trimmed.split('#', limit = 2)
             mapOf("code" to c, "state" to s)
@@ -603,46 +687,4 @@ private fun buildUrl(base: String, params: Map<String, String>): String {
         "${k.encodeURLParameter()}=${v.encodeURLParameter()}"
     }
     return "$base?$query"
-}
-
-private fun parseRawQuery(raw: String): Map<String, String> {
-    val out = LinkedHashMap<String, String>()
-    for (pair in raw.substringBefore('#').split('&')) {
-        if (pair.isEmpty()) continue
-        val eq = pair.indexOf('=')
-        val k = decodePercent(if (eq >= 0) pair.substring(0, eq) else pair)
-        val v = decodePercent(if (eq >= 0) pair.substring(eq + 1) else "")
-        out[k] = v
-    }
-    return out
-}
-
-private fun decodePercent(s: String): String {
-    val bytes = mutableListOf<Byte>()
-    var i = 0
-    while (i < s.length) {
-        val c = s[i]
-        when {
-            c == '+' -> {
-                bytes.add(' '.code.toByte())
-                i++
-            }
-            c == '%' && i + 2 < s.length -> {
-                val hi = s[i + 1].digitToIntOrNull(16)
-                val lo = s[i + 2].digitToIntOrNull(16)
-                if (hi != null && lo != null) {
-                    bytes.add(((hi shl 4) or lo).toByte())
-                    i += 3
-                } else {
-                    bytes.add(c.code.toByte())
-                    i++
-                }
-            }
-            else -> {
-                for (b in c.toString().encodeToByteArray()) bytes.add(b)
-                i++
-            }
-        }
-    }
-    return bytes.toByteArray().decodeToString()
 }

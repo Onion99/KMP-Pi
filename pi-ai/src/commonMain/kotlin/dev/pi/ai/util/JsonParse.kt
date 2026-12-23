@@ -82,12 +82,52 @@ private fun escapeControlChar(c: Char): String = when (c) {
     else -> "\\u" + c.code.toString(16).padStart(4, '0')
 }
 
+private const val MAX_JSON_NESTING_DEPTH: Int = 128
+private const val MAX_ERROR_ARGS_CHARS: Int = 4096
+
+internal fun truncateReceivedArgumentsForError(raw: String, maxChars: Int = MAX_ERROR_ARGS_CHARS): String {
+    if (raw.length <= maxChars) return raw
+    val omitted = raw.length - maxChars
+    return raw.substring(0, maxChars) + "\n... (truncated $omitted chars)"
+}
+
+private fun checkJsonNestingDepth(json: String, maxDepth: Int = MAX_JSON_NESTING_DEPTH) {
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (i in json.indices) {
+        val c = json[i]
+        if (inString) {
+            if (escaped) {
+                escaped = false
+            } else if (c == '\\') {
+                escaped = true
+            } else if (c == '"') {
+                inString = false
+            }
+            continue
+        }
+        when (c) {
+            '"' -> inString = true
+            '{', '[' -> {
+                depth++
+                if (depth > maxDepth) {
+                    throw IllegalArgumentException("JSON nesting depth exceeds maximum of $maxDepth")
+                }
+            }
+            '}', ']' -> if (depth > 0) depth--
+        }
+    }
+}
+
 public fun parseJsonWithRepair(json: String): JsonElement {
+    checkJsonNestingDepth(json)
     return try {
         PiAiJson.parseToJsonElement(json)
     } catch (firstError: Exception) {
         val repaired = repairJson(json)
         if (repaired != json) {
+            checkJsonNestingDepth(repaired)
             PiAiJson.parseToJsonElement(repaired)
         } else {
             throw firstError
@@ -115,7 +155,7 @@ public fun parseToolCallArguments(json: String?): ParsedToolCallArguments {
     } catch (e: Exception) {
         ParsedToolCallArguments(
             arguments = JsonObject(emptyMap()),
-            argumentsError = "${e.message ?: e.toString()}\n\nReceived arguments:\n$json",
+            argumentsError = "${e.message ?: e.toString()}\n\nReceived arguments:\n${truncateReceivedArgumentsForError(json)}",
         )
     }
 }
@@ -175,6 +215,7 @@ public class StreamingJsonParser {
     private var root: JsonElement? = null
     private var done: Boolean = false
     private val stack = ArrayList<Frame>(8)
+    private var overflowDepth: Int = 0
     private var openString: OpenString? = null
     private val scalar = StringBuilder()
     private var scalarValidSlot: Boolean = false
@@ -378,6 +419,14 @@ public class StreamingJsonParser {
     }
 
     private fun structural(c: Char) {
+        if (overflowDepth > 0) {
+            when (c) {
+                '"' -> openString = OpenString(isKey = false, validSlot = false, targetKey = null)
+                '{', '[' -> overflowDepth++
+                '}', ']' -> overflowDepth--
+            }
+            return
+        }
         when (c) {
             ' ', '\t', '\n', '\r' -> return
             '"' -> startString()
@@ -429,6 +478,11 @@ public class StreamingJsonParser {
     }
 
     private fun openContainer(isArray: Boolean) {
+        if (stack.size >= MAX_JSON_NESTING_DEPTH) {
+            // Stop nesting deeper than MAX_JSON_NESTING_DEPTH without allocating extra stack frames.
+            overflowDepth++
+            return
+        }
         val (valid, key) = resolveValueSlot()
         val frame = Frame(
             isArray = isArray,
@@ -593,6 +647,8 @@ internal class StreamingTextAccumulator(
     private var cachedSnapshot: String = initial
     private var lastSnapshotLen: Int = initial.length
     private var copyCredit: Long = 0L
+
+    val length: Int get() = buffer.length
 
     fun append(delta: String) {
         if (delta.isNotEmpty()) {

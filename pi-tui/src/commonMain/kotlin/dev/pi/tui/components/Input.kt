@@ -176,10 +176,13 @@ public class Input(
     }
 
     override fun render(width: Int): List<String> {
+        if (width <= 0) return listOf("")
         val promptW = visibleWidth(prompt)
-        val available = (width - promptW).coerceAtLeast(1)
+        val effectivePrompt = if (width > promptW) prompt else ""
+        val effectivePromptW = if (effectivePrompt.isEmpty()) 0 else promptW
+        val available = (width - effectivePromptW).coerceAtLeast(1)
         if (value.isEmpty() && placeholder.isNotEmpty() && !focused) {
-            return listOf(prompt + AnsiColors.dim(sliceByColumn(placeholder, 0, available)))
+            return listOf(effectivePrompt + AnsiColors.dim(sliceByColumn(placeholder, 0, available, strict = true)))
         }
 
         val safeCursor = cursor.coerceIn(0, value.length)
@@ -188,14 +191,27 @@ public class Input(
         val atCursor = if (nextEnd > safeCursor) value.substring(safeCursor, nextEnd) else " "
         val after = if (nextEnd < value.length) value.substring(nextEnd) else ""
 
-        val cursorCol = visibleWidth(before)
-        val scrollStart = (cursorCol - available + 2).coerceAtLeast(0)
-        val display = if (focused) {
-            val renderedFull = before + CURSOR_MARKER + renderFakeCursor(atCursor) + after
-            if (scrollStart == 0) renderedFull else sliceByColumn(renderedFull, scrollStart, available)
-        } else {
-            sliceByColumn(value, 0, available)
+        if (!focused) {
+            return listOf(effectivePrompt + sliceByColumn(value, 0, available, strict = true))
         }
-        return listOf(prompt + display)
+
+        val cursorCol = visibleWidth(before)
+        val cursorW = visibleWidth(atCursor).coerceAtLeast(1)
+        val scrollStart = (cursorCol + cursorW - available).coerceAtLeast(0)
+        val visibleBefore = if (scrollStart < cursorCol) {
+            sliceByColumn(before, scrollStart, cursorCol - scrollStart, strict = true)
+        } else {
+            ""
+        }
+        val usedBefore = visibleWidth(visibleBefore)
+        val remainingAfterCursor = (available - usedBefore - cursorW).coerceAtLeast(0)
+        val visibleCursor = if (usedBefore + cursorW <= available) atCursor else " "
+        val visibleAfter = if (remainingAfterCursor > 0 && after.isNotEmpty()) {
+            sliceByColumn(after, 0, remainingAfterCursor, strict = true)
+        } else {
+            ""
+        }
+        val display = visibleBefore + CURSOR_MARKER + renderFakeCursor(visibleCursor) + visibleAfter
+        return listOf(effectivePrompt + display)
     }
 }

@@ -41,10 +41,11 @@ public class JvmProcessTerminal(
     @Volatile
     private var jlineTerminal: JLineTerminal? = null
     private var savedAttributes: Attributes? = null
+    private var savedWinchHandler: JLineTerminal.SignalHandler? = null
     @Volatile
-    private var _columns: Int = detectEnvInt("COLUMNS", defaultColumns, min = 20)
+    private var _columns: Int = detectEnvInt("COLUMNS", defaultColumns, min = 10)
     @Volatile
-    private var _rows: Int = detectEnvInt("LINES", defaultRows, min = 6)
+    private var _rows: Int = detectEnvInt("LINES", defaultRows, min = 4)
     @Volatile
     private var running = false
     @Volatile
@@ -55,13 +56,13 @@ public class JvmProcessTerminal(
     override val columns: Int
         get() {
             val w = jlineTerminal?.width ?: 0
-            return if (w >= 20) w else _columns
+            return if (w >= 10) w else _columns
         }
 
     override val rows: Int
         get() {
             val h = jlineTerminal?.height ?: 0
-            return if (h >= 6) h else _rows
+            return if (h >= 4) h else _rows
         }
 
     override val isTty: Boolean
@@ -79,7 +80,7 @@ public class JvmProcessTerminal(
             refreshDimensions(jline)
 
             runCatching {
-                jline.handle(JLineTerminal.Signal.WINCH) {
+                savedWinchHandler = jline.handle(JLineTerminal.Signal.WINCH) {
                     if (refreshDimensions(jline)) onResize()
                 }
             }
@@ -185,8 +186,8 @@ public class JvmProcessTerminal(
         }
 
         // Portable line-mode fallback for piped stdin, redirected streams, or non-TTY CI consoles
-        _columns = detectEnvInt("COLUMNS", defaultColumns, min = 20)
-        _rows = detectEnvInt("LINES", defaultRows, min = 6)
+        _columns = detectEnvInt("COLUMNS", defaultColumns, min = 10)
+        _rows = detectEnvInt("LINES", defaultRows, min = 4)
         readerThread = thread(start = true, isDaemon = true, name = "pi-tui-line-stdin") {
             try {
                 val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
@@ -218,8 +219,8 @@ public class JvmProcessTerminal(
         if (!running) return
         running = false
         val jline = jlineTerminal
-        jlineTerminal = null
 
+        // Write terminal cleanup escapes BEFORE nulling jlineTerminal so they flush through JLine's writer.
         if (rawModeActive) {
             runCatching { write("\u001B[?2004l") }
             rawModeActive = false
@@ -230,7 +231,10 @@ public class JvmProcessTerminal(
         runCatching { readerThread?.interrupt() }
         readerThread = null
 
+        jlineTerminal = null
         if (jline != null) {
+            savedWinchHandler?.let { prev -> runCatching { jline.handle(JLineTerminal.Signal.WINCH, prev) } }
+            savedWinchHandler = null
             savedAttributes?.let { attrs -> runCatching { jline.attributes = attrs } }
             savedAttributes = null
             runCatching { jline.writer().flush() }
@@ -272,8 +276,8 @@ public class JvmProcessTerminal(
     private fun refreshDimensions(jline: JLineTerminal): Boolean {
         val w = jline.width
         val h = jline.height
-        val nextW = if (w >= 20) w else _columns
-        val nextH = if (h >= 6) h else _rows
+        val nextW = if (w >= 10) w else _columns
+        val nextH = if (h >= 4) h else _rows
         val changed = nextW != _columns || nextH != _rows
         _columns = nextW
         _rows = nextH

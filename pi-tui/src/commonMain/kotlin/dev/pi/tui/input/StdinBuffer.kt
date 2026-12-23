@@ -115,16 +115,23 @@ public class StdinBuffer(
 
             val c0 = buffer[readPos]
             if (c0 != '\u001B') {
+                if (c0.isHighSurrogate() && remaining() == 1) {
+                    // Wait for trailing low surrogate (or flushIncompleteSequence) before emitting.
+                    return
+                }
                 if (coalescePrintable && isCoalescablePrintable(c0)) {
                     var end = readPos + 1
                     val limit = minOf(buffer.length, readPos + MAX_COALESCED_RUN_LENGTH)
                     while (end < limit && isCoalescablePrintable(buffer[end])) {
                         end++
                     }
-                    // Keep trailing unpaired high surrogate in buffer if at end of chunk
-                    if (end == buffer.length && end > readPos + 1 && buffer[end - 1].isHighSurrogate()) {
+                    // Keep trailing unpaired high surrogate in buffer (at end of chunk or across MAX_COALESCED_RUN_LENGTH)
+                    if (end > readPos && buffer[end - 1].isHighSurrogate() &&
+                        (end == buffer.length || buffer[end].isLowSurrogate())
+                    ) {
                         end--
                     }
+                    if (end <= readPos) return
                     val count = end - readPos
                     val token = buffer.substring(readPos, end)
                     consume(count)

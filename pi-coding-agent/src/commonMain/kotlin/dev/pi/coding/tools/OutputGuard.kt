@@ -2,6 +2,7 @@ package dev.pi.coding.tools
 
 import dev.pi.agent.AgentToolResult
 import dev.pi.ai.model.ContentBlock
+import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.TextContent
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.sanitizeTempFileComponent
@@ -12,56 +13,93 @@ import kotlinx.serialization.json.put
 /**
  * Safety net for custom, MCP, or built-in tool results ensuring no single tool invocation can flood
  * the LLM context window beyond [maxBytes]. Oversized text payloads are middle-truncated and spilled
- * to a temporary file on [fs] with a recovery hint.
+ * to a temporary file on [fs] with a recovery hint, and oversized image payloads are rejected cleanly.
  */
 public object OutputGuard {
     public const val DEFAULT_GUARD_MAX_BYTES: Int = 100 * 1024
+    public const val DEFAULT_MAX_IMAGE_BASE64_BYTES: Int = 14 * 1024 * 1024 // ~10 MiB raw image
 
     public fun guardResult(
         toolName: String,
         result: AgentToolResult,
         fs: FileSystem,
         maxBytes: Int = DEFAULT_GUARD_MAX_BYTES,
+        maxImageBase64Bytes: Int = DEFAULT_MAX_IMAGE_BASE64_BYTES,
     ): AgentToolResult {
         if (maxBytes <= 0 || result.content.isEmpty()) return result
         var totalTextBytes = 0
+        var totalImageBytes = 0
+        var hasOversizedImage = false
         for (block in result.content) {
-            if (block is TextContent) {
-                totalTextBytes += utf8ByteLength(block.text)
+            when (block) {
+                is TextContent -> totalTextBytes += utf8ByteLength(block.text)
+                is ImageContent -> {
+                    totalImageBytes += block.data.length
+                    if (maxImageBase64Bytes > 0 && totalImageBytes > maxImageBase64Bytes) {
+                        hasOversizedImage = true
+                    }
+                }
+                else -> Unit
             }
         }
-        if (totalTextBytes <= maxBytes) return result
+        if (totalTextBytes <= maxBytes && !hasOversizedImage) return result
 
         val textParts = mutableListOf<String>()
         val otherBlocks = mutableListOf<ContentBlock>()
+        var keptImageBytes = 0
+        var droppedImages = 0
         for (block in result.content) {
-            if (block is TextContent) textParts += block.text
-            else otherBlocks += block
-        }
-        val combined = textParts.joinToString("\n")
-        val safeToolName = sanitizeTempFileComponent(toolName, "tool")
-        val spillPath = runCatching {
-            val path = fs.createTempFile("pi-tool-$safeToolName-", ".log")
-            fs.writePrivateText(path, combined)
-            path
-        }.getOrNull()
-
-        val headBudget = (maxBytes / 2).coerceAtLeast(1024)
-        val tailBudget = (maxBytes - headBudget).coerceAtLeast(1024)
-        val head = takeLeadingUtf8(combined, headBudget)
-        val tail = takeTrailingUtf8(combined, tailBudget, minStart = head.length)
-        val omittedChars = (combined.length - head.length - tail.length).coerceAtLeast(0)
-
-        val guardedText = buildString {
-            append(head)
-            append("\n\n[OutputGuard: $toolName output exceeded ${formatSize(maxBytes)} (${formatSize(totalTextBytes)} total); ")
-            append("omitted $omittedChars chars.")
-            if (spillPath != null) {
-                append(" Full output saved to: $spillPath")
+            when (block) {
+                is TextContent -> textParts += block.text
+                is ImageContent -> {
+                    if (maxImageBase64Bytes > 0 && keptImageBytes + block.data.length > maxImageBase64Bytes) {
+                        droppedImages++
+                    } else {
+                        keptImageBytes += block.data.length
+                        otherBlocks += block
+                    }
+                }
+                else -> otherBlocks += block
             }
-            append("]\n\n")
-            append(tail)
         }
+
+        val combined = textParts.joinToString("\n")
+        val finalBlocks = mutableListOf<ContentBlock>()
+        var spillPath: String? = null
+        if (totalTextBytes > maxBytes) {
+            val safeToolName = sanitizeTempFileComponent(toolName, "tool")
+            spillPath = runCatching {
+                val path = fs.createTempFile("pi-tool-$safeToolName-", ".log")
+                fs.writePrivateText(path, combined)
+                path
+            }.getOrNull()
+
+            val headBudget = (maxBytes / 2).coerceAtLeast(1024)
+            val tailBudget = (maxBytes - headBudget).coerceAtLeast(1024)
+            val head = takeLeadingUtf8(combined, headBudget)
+            val tail = takeTrailingUtf8(combined, tailBudget, minStart = head.length)
+            val omittedChars = (combined.length - head.length - tail.length).coerceAtLeast(0)
+
+            val guardedText = buildString {
+                append(head)
+                append("\n\n[OutputGuard: $toolName output exceeded ${formatSize(maxBytes)} (${formatSize(totalTextBytes)} total); ")
+                append("omitted $omittedChars chars.")
+                if (spillPath != null) {
+                    append(" Full output saved to: $spillPath")
+                }
+                append("]\n\n")
+                append(tail)
+            }
+            finalBlocks += TextContent(guardedText)
+        } else if (combined.isNotEmpty()) {
+            finalBlocks += TextContent(combined)
+        }
+        if (droppedImages > 0) {
+            finalBlocks += TextContent(
+                "[OutputGuard: omitted $droppedImages oversized image block(s) from $toolName (exceeded ${formatSize(maxImageBase64Bytes)} encoded limit)]",
+            )
+        }
+        finalBlocks.addAll(otherBlocks)
 
         val mergedDetails = buildJsonObject {
             val prev = result.details as? JsonObject
@@ -69,12 +107,13 @@ public object OutputGuard {
                 for ((k, v) in prev) put(k, v)
             }
             put("outputGuarded", true)
-            put("originalBytes", totalTextBytes)
+            if (totalTextBytes > maxBytes) put("originalBytes", totalTextBytes)
+            if (droppedImages > 0) put("droppedImages", droppedImages)
             spillPath?.let { put("fullOutputPath", it) }
         }
 
         return result.copy(
-            content = listOf(TextContent(guardedText)) + otherBlocks,
+            content = finalBlocks,
             details = mergedDetails,
         )
     }

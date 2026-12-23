@@ -29,6 +29,7 @@ import dev.pi.coding.modes.runPrintMode
 import dev.pi.coding.modes.runRpcMode
 import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.resources.ModelsConfigLoader
 import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.coding.resources.TrustStatus
@@ -40,14 +41,20 @@ import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.createSystemTerminal
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.system.exitProcess
+
+private const val MAX_CLI_TEXT_FILE_BYTES: Long = 2L * 1024L * 1024L
+private const val MAX_CLI_IMAGE_FILE_BYTES: Long = 10L * 1024L * 1024L
+private const val MAX_PIPED_STDIN_BYTES: Int = 2 * 1024 * 1024
 
 public fun main(args: Array<String>) {
     val code = runBlocking { runCli(args.toList()) }
@@ -58,19 +65,28 @@ public fun main(args: Array<String>) {
 
 @OptIn(ExperimentalEncodingApi::class)
 public suspend fun runCli(args: List<String>): Int {
-    val authManager = AuthManager(credentialStore = defaultCredentialStore())
-    if (args.firstOrNull() == "auth") {
+    // Allow leading `--agent-dir <dir>` before `auth` / `mcp` subcommand dispatch
+    var subcommandAgentDir: String? = null
+    var dispatchArgs = args
+    if (args.size >= 3 && args[0] == "--agent-dir" && (args[2] == "auth" || args[2] == "mcp")) {
+        subcommandAgentDir = args[1]
+        dispatchArgs = args.drop(2)
+    }
+
+    val authManager = AuthManager(credentialStore = defaultCredentialStore(subcommandAgentDir))
+    if (dispatchArgs.firstOrNull() == "auth") {
         return runAuthCli(
-            args = args.drop(1),
+            args = dispatchArgs.drop(1),
             authManager = authManager,
             modelRegistry = ModelRegistry(),
             terminal = JvmAuthTerminal(),
         )
     }
-    if (args.firstOrNull() == "mcp") {
+    if (dispatchArgs.firstOrNull() == "mcp") {
         return runMcpCli(
-            args = args.drop(1),
+            args = dispatchArgs.drop(1),
             cwd = currentWorkingDir(),
+            agentDir = subcommandAgentDir,
             fs = defaultFileSystem(),
             authManager = authManager,
             terminal = JvmAuthTerminal(),
@@ -122,7 +138,7 @@ public suspend fun runCli(args: List<String>): Int {
         return 0
     }
 
-    val sessionManager = try {
+    var sessionManager = try {
         when {
             parsed.noSession || parsed.demo -> SessionManager.inMemory(cwd, fs)
             parsed.session != null -> SessionManager.open(parsed.session, cwd, parsed.sessionDir, fs)
@@ -135,10 +151,30 @@ public suspend fun runCli(args: List<String>): Int {
         return 1
     }
 
+    if (!parsed.forkEntryId.isNullOrBlank()) {
+        sessionManager = try {
+            val target = sessionManager.getEntry(parsed.forkEntryId)
+                ?: throw IllegalArgumentException("Entry not found: ${parsed.forkEntryId}")
+            val parentId = target.parentId
+            if (parentId != null) {
+                sessionManager.createBranchedSession(parentId)
+            } else {
+                sessionManager.createEmptyBranchedSession()
+            }
+        } catch (e: Throwable) {
+            System.err.println("Error: Failed to fork from entry '${parsed.forkEntryId}': ${e.message}")
+            return 1
+        }
+    }
+
+    if (!parsed.name.isNullOrBlank()) {
+        sessionManager.appendSessionInfo(parsed.name)
+    }
+
     if (!parsed.exportHtmlPath.isNullOrBlank()) {
         val html = exportSessionToHtml(sessionManager)
         val outPath = fs.resolve(cwd, parsed.exportHtmlPath)
-        fs.writeText(outPath, html)
+        fs.writePrivateText(outPath, html)
         println("Exported session ${sessionManager.getSessionId()} to $outPath")
         return 0
     }
@@ -149,15 +185,17 @@ public suspend fun runCli(args: List<String>): Int {
     val isInteractiveTty = System.console() != null
     val trustStore = ProjectTrustStore(agentDir = parsed.agentDir, fs = fs)
     var trustProjectOverride: Boolean? = parsed.trustProject
+    val projectConfigFiles = ProjectTrustStore.detectProjectConfigFiles(cwd, fs)
     if (
-        !parsed.noMcp &&
         trustProjectOverride == null &&
         trustStore.getStatus(cwd) == TrustStatus.UNDECIDED &&
-        ProjectTrustStore.hasProjectMcpConfig(cwd, fs)
+        projectConfigFiles.isNotEmpty() &&
+        (!parsed.noMcp || projectConfigFiles.any { it != ".pi/mcp.json" })
     ) {
         if (isInteractiveTty && parsed.mode != CliMode.RPC && parsed.mode != CliMode.JSON) {
-            System.err.println("Project '$cwd' contains .pi/mcp.json with project-scoped MCP servers.")
-            System.err.print("Trust this project and allow loading .pi/mcp.json? [y/N/a(lways)]: ")
+            val fileList = projectConfigFiles.joinToString(", ")
+            System.err.println("Project '$cwd' contains project-scoped config file(s): $fileList")
+            System.err.print("Trust this project and allow loading $fileList? [y/N/a(lways)]: ")
             System.err.flush()
             val answer = withContext(Dispatchers.IO) { System.console()?.readLine() }?.trim()?.lowercase().orEmpty()
             when (answer) {
@@ -202,33 +240,40 @@ public suspend fun runCli(args: List<String>): Int {
         ),
     )
 
-    if (!parsed.forkEntryId.isNullOrBlank()) {
-        try {
-            session.fork(parsed.forkEntryId)
-        } catch (e: Throwable) {
-            System.err.println("Error: Failed to fork from entry '${parsed.forkEntryId}': ${e.message}")
-            session.close()
-            return 1
+    val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    val shutdownHook = Thread({
+        if (closed.compareAndSet(false, true)) {
+            runCatching {
+                runBlocking {
+                    try {
+                        withTimeoutOrNull(3_000L) { session.close() }
+                    } finally {
+                        runCatching { session.dispose() }
+                    }
+                }
+            }
         }
-    }
-
-    if (!parsed.theme.isNullOrBlank()) {
-        session.settingsManager.setTheme(parsed.theme)
-    }
-
-    if (session.projectTrustBlockedMcp && parsed.mode != CliMode.RPC && parsed.mode != CliMode.JSON) {
-        System.err.println("Warning: Skipped untrusted project .pi/mcp.json in $cwd (pass --trust-project to allow).")
-    }
-
-    if (!parsed.name.isNullOrBlank()) {
-        session.setSessionName(parsed.name)
-    }
+    }, "pi-session-shutdown")
+    runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
 
     return try {
+        if (!parsed.theme.isNullOrBlank()) {
+            session.settingsManager.setEphemeralTheme(parsed.theme)
+        }
+
+        if (session.projectTrustBlockedMcp && parsed.mode != CliMode.RPC && parsed.mode != CliMode.JSON) {
+            System.err.println("Warning: Skipped untrusted project .pi/mcp.json in $cwd (pass --trust-project to allow).")
+        }
+
         val effectiveMode = resolveEffectiveCliMode(parsed, isInteractiveTty = isInteractiveTty)
         when (effectiveMode) {
             CliMode.TUI -> {
-                val (filePrefix, fileImages) = loadFileArgs(cwd, parsed.fileArgs, fs)
+                val (filePrefix, fileImages) = try {
+                    loadFileArgs(cwd, parsed.fileArgs, fs)
+                } catch (e: Throwable) {
+                    System.err.println("Error loading file argument: ${e.message}")
+                    return 1
+                }
                 val initial = buildString {
                     if (filePrefix.isNotEmpty()) append(filePrefix)
                     if (parsed.messages.isNotEmpty()) {
@@ -273,12 +318,20 @@ public suspend fun runCli(args: List<String>): Int {
                 0
             }
             CliMode.TEXT, CliMode.JSON -> {
-                val (filePrefix, fileImages) = loadFileArgs(cwd, parsed.fileArgs, fs)
+                val (filePrefix, fileImages) = try {
+                    loadFileArgs(cwd, parsed.fileArgs, fs)
+                } catch (e: Throwable) {
+                    System.err.println("Error loading file argument: ${e.message}")
+                    return 1
+                }
                 val promptList = parsed.messages.toMutableList()
                 val shouldReadPipedStdin = !isInteractiveTty
                 if (shouldReadPipedStdin) {
-                    val stdinText = withContext(Dispatchers.IO) {
-                        System.`in`.bufferedReader(StandardCharsets.UTF_8).readText().trim()
+                    val stdinText = try {
+                        withContext(Dispatchers.IO) { readBoundedStdinText(MAX_PIPED_STDIN_BYTES).trim() }
+                    } catch (e: Throwable) {
+                        System.err.println("Error reading stdin: ${e.message}")
+                        return 1
                     }
                     if (stdinText.isNotEmpty()) {
                         if (promptList.isEmpty()) {
@@ -322,8 +375,30 @@ public suspend fun runCli(args: List<String>): Int {
             }
         }
     } finally {
-        session.close()
+        runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+        if (closed.compareAndSet(false, true)) {
+            withContext(NonCancellable) {
+                session.close()
+            }
+        }
     }
+}
+
+private fun readBoundedStdinText(maxBytes: Int): String {
+    val input = System.`in`
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var total = 0
+    while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        total += n
+        if (total > maxBytes) {
+            throw IllegalArgumentException("Piped stdin exceeds ${maxBytes / (1024 * 1024)}MB limit")
+        }
+        out.write(buf, 0, n)
+    }
+    return out.toString(StandardCharsets.UTF_8.name())
 }
 
 private fun resolveResumedSession(
@@ -347,6 +422,7 @@ private fun resolveResumedSession(
         if (match != null) {
             return SessionManager.open(match.path, cwd, dir, fs)
         }
+        throw IllegalArgumentException("No session matching '$query' found in $dir")
     }
     return SessionManager.continueRecent(cwd, sessionDir, fs)
 }
@@ -362,6 +438,10 @@ private fun loadFileArgs(
     val images = mutableListOf<ImageContent>()
     for (raw in fileArgs) {
         val abs = fs.resolve(cwd, raw)
+        if (!fs.exists(abs)) throw IllegalArgumentException("File not found: $raw")
+        if (fs.isDirectory(abs)) throw IllegalArgumentException("Path is a directory: $raw")
+        if (!fs.isFile(abs)) throw IllegalArgumentException("Not a regular file: $raw")
+        val fileSize = runCatching { fs.fileSize(abs) }.getOrDefault(-1L)
         val ext = abs.substringAfterLast('.', "").lowercase()
         val mime = when (ext) {
             "png" -> "image/png"
@@ -371,13 +451,48 @@ private fun loadFileArgs(
             else -> null
         }
         if (mime != null) {
-            images += ImageContent(data = Base64.encode(fs.readBytes(abs)), mimeType = mime)
+            if (fileSize > MAX_CLI_IMAGE_FILE_BYTES) {
+                throw IllegalArgumentException("Image '$raw' exceeds ${MAX_CLI_IMAGE_FILE_BYTES / (1024 * 1024)}MB limit")
+            }
+            val bytes = readBoundedFileBytes(abs, fs, MAX_CLI_IMAGE_FILE_BYTES.toInt())
+                ?: throw IllegalArgumentException("Image '$raw' exceeds ${MAX_CLI_IMAGE_FILE_BYTES / (1024 * 1024)}MB limit")
+            images += ImageContent(data = Base64.encode(bytes), mimeType = mime)
         } else {
-            val content = fs.readText(abs)
+            if (fileSize > MAX_CLI_TEXT_FILE_BYTES) {
+                throw IllegalArgumentException("File '$raw' exceeds ${MAX_CLI_TEXT_FILE_BYTES / (1024 * 1024)}MB limit")
+            }
+            val bytes = readBoundedFileBytes(abs, fs, MAX_CLI_TEXT_FILE_BYTES.toInt())
+                ?: throw IllegalArgumentException("File '$raw' exceeds ${MAX_CLI_TEXT_FILE_BYTES / (1024 * 1024)}MB limit")
+            val content = String(bytes, StandardCharsets.UTF_8)
             textBlocks += """<file name="$raw">${'\n'}$content${'\n'}</file>"""
         }
     }
     return textBlocks.joinToString("\n\n") to images
+}
+
+private fun readBoundedFileBytes(
+    absPath: String,
+    fs: dev.pi.coding.platform.FileSystem,
+    maxBytes: Int,
+): ByteArray? {
+    val positioned = fs.positionedFiles()
+    if (positioned != null) {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(minOf(32 * 1024, maxBytes + 1))
+        var exceeded = false
+        positioned.readChunks(absPath, 0L, buf) { n ->
+            if (out.size() + n > maxBytes) {
+                exceeded = true
+                false
+            } else {
+                out.write(buf, 0, n)
+                true
+            }
+        }
+        return if (exceeded) null else out.toByteArray()
+    }
+    val bytes = fs.readBytes(absPath)
+    return if (bytes.size > maxBytes) null else bytes
 }
 
 private class JvmAuthTerminal : AuthTerminal {

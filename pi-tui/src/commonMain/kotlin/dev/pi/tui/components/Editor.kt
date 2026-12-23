@@ -128,6 +128,7 @@ public open class Editor(
     // Embedded top-border status text
     private var embeddedStatus: String? = null
     private var embeddedStatusRight: String? = null
+    public var idleStatusLeftProvider: ((width: Int) -> String?)? = null
     public var idleStatusRightProvider: ((width: Int) -> String?)? = null
 
     // Versioned render cache: avoids re-wrapping and re-allocating editor lines while assistant streams
@@ -302,6 +303,7 @@ public open class Editor(
                 lastEditWasWordChar = false
                 lastActionWasYank = false
                 preferredVisualCol = -1
+                closeAutocompleteLocked()
                 handlePasteLocked(pasted)
                 pendingFirstLineChange = snapshotFirstLineChangeLocked()
                 pendingChange = snapshotTextForChangeLocked()
@@ -347,6 +349,9 @@ public open class Editor(
                             if (applyAutocompleteItemLocked(chosen)) {
                                 pendingFirstLineChange = snapshotFirstLineChangeLocked()
                                 pendingChange = snapshotTextForChangeLocked()
+                                if (chosen.value.startsWith("@") && chosen.value.endsWith("/")) {
+                                    pendingAutocompleteForce = true
+                                }
                             }
                             return@withLock
                         }
@@ -401,6 +406,10 @@ public open class Editor(
                         if (deleteForwardLocked()) {
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
+                            if (autocompleteList != null || autocompleteJob != null) {
+                                if (shouldTriggerAutocompleteLocked()) pendingAutocompleteForce = false
+                                else closeAutocompleteLocked()
+                            }
                         }
                     }
                     "tui.editor.deleteWordBackward" in actions -> {
@@ -408,6 +417,10 @@ public open class Editor(
                         if (deleteWordBackwardLocked()) {
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
+                            if (autocompleteList != null || autocompleteJob != null) {
+                                if (shouldTriggerAutocompleteLocked()) pendingAutocompleteForce = false
+                                else closeAutocompleteLocked()
+                            }
                         }
                     }
                     "tui.editor.deleteWordForward" in actions -> {
@@ -415,6 +428,10 @@ public open class Editor(
                         if (deleteWordForwardLocked()) {
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
+                            if (autocompleteList != null || autocompleteJob != null) {
+                                if (shouldTriggerAutocompleteLocked()) pendingAutocompleteForce = false
+                                else closeAutocompleteLocked()
+                            }
                         }
                     }
                     "tui.editor.deleteToLineStart" in actions -> {
@@ -422,6 +439,10 @@ public open class Editor(
                         if (deleteToLineStartLocked()) {
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
+                            if (autocompleteList != null || autocompleteJob != null) {
+                                if (shouldTriggerAutocompleteLocked()) pendingAutocompleteForce = false
+                                else closeAutocompleteLocked()
+                            }
                         }
                     }
                     "tui.editor.deleteToLineEnd" in actions -> {
@@ -429,6 +450,10 @@ public open class Editor(
                         if (deleteToLineEndLocked()) {
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
+                            if (autocompleteList != null || autocompleteJob != null) {
+                                if (shouldTriggerAutocompleteLocked()) pendingAutocompleteForce = false
+                                else closeAutocompleteLocked()
+                            }
                         }
                     }
                     "tui.editor.yank" in actions -> {
@@ -437,6 +462,7 @@ public open class Editor(
                             wasYankAction = true
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
+                            if (autocompleteList != null || autocompleteJob != null) closeAutocompleteLocked()
                         }
                     }
                     "tui.editor.yankPop" in actions -> {
@@ -445,6 +471,7 @@ public open class Editor(
                             wasYankAction = true
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
+                            if (autocompleteList != null || autocompleteJob != null) closeAutocompleteLocked()
                         }
                     }
                     "tui.editor.undo" in actions -> {
@@ -452,15 +479,21 @@ public open class Editor(
                         if (undoLocked()) {
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
+                            if (autocompleteList != null || autocompleteJob != null) {
+                                if (shouldTriggerAutocompleteLocked()) pendingAutocompleteForce = false
+                                else closeAutocompleteLocked()
+                            }
                         }
                     }
                     "tui.editor.cursorLeft" in actions -> {
                         lastEditWasWordChar = false
                         moveLeft()
+                        if (autocompleteList != null || autocompleteJob != null) closeAutocompleteLocked()
                     }
                     "tui.editor.cursorRight" in actions -> {
                         lastEditWasWordChar = false
                         moveRight()
+                        if (autocompleteList != null || autocompleteJob != null) closeAutocompleteLocked()
                     }
                     "tui.editor.cursorUp" in actions -> {
                         lastEditWasWordChar = false
@@ -483,18 +516,22 @@ public open class Editor(
                     "tui.editor.wordLeft" in actions -> {
                         lastEditWasWordChar = false
                         cursorCol = findWordBackward(lines[cursorLine], cursorCol)
+                        if (autocompleteList != null || autocompleteJob != null) closeAutocompleteLocked()
                     }
                     "tui.editor.wordRight" in actions -> {
                         lastEditWasWordChar = false
                         cursorCol = findWordForward(lines[cursorLine], cursorCol)
+                        if (autocompleteList != null || autocompleteJob != null) closeAutocompleteLocked()
                     }
                     "tui.editor.lineStart" in actions -> {
                         lastEditWasWordChar = false
                         cursorCol = 0
+                        if (autocompleteList != null || autocompleteJob != null) closeAutocompleteLocked()
                     }
                     "tui.editor.lineEnd" in actions -> {
                         lastEditWasWordChar = false
                         cursorCol = lines[cursorLine].length
+                        if (autocompleteList != null || autocompleteJob != null) closeAutocompleteLocked()
                     }
                     else -> handledAction = false
                 }
@@ -628,6 +665,7 @@ public open class Editor(
             cursorCol = lines[cursorLine].length
             lines[cursorLine] = lines[cursorLine] + currentText
             markAllLineHeightsDirtyLocked()
+            closeAutocompleteLocked()
             return DeleteOutcome(changed = true, triggerAutocomplete = false)
         }
         return DeleteOutcome(changed = false, triggerAutocomplete = false)
@@ -780,22 +818,8 @@ public open class Editor(
             val beforePrev = line[index - 2].code
             if (beforePrev in 0x20..0x7E) return index - 1
         }
-        // Step back to nearest safe ASCII boundary (or 0) so grapheme scanning stays O(cluster_len)
-        var scanStart = index - 1
-        while (scanStart > 0) {
-            val c = line[scanStart].code
-            if (c in 0x20..0x7E && line[scanStart - 1].code in 0x20..0x7E) {
-                break
-            }
-            scanStart--
-        }
-        var prev = scanStart
-        var pos = scanStart
-        while (pos < index) {
-            prev = pos
-            pos = nextGraphemeEnd(line, pos)
-        }
-        return prev
+        // Delegate to O(1)-fast-path prevGraphemeStart so CJK paragraphs never rescan from index 0
+        return dev.pi.tui.util.prevGraphemeStart(line, index)
     }
 
     private fun visualColumnBetween(line: String, startOffset: Int, targetOffset: Int): Int {
@@ -1095,12 +1119,22 @@ public open class Editor(
         }
         out += renderTopBorder(width, aboveCount)
 
-        val innerBudget = (width - 4).coerceAtLeast(4)
         val vBar = if (isBoxed) curTheme.borderColor("│") else ""
         val continuationPad = if (promptW > 0) " ".repeat(promptW) else ""
         fun formatEditorRow(rowContent: String): String {
-            if (!isBoxed) return " " + rowContent
-            val innerText = " " + truncateToWidth(rowContent, innerBudget, ellipsis = "", pad = true) + " "
+            if (!isBoxed) {
+                return if (width <= 1) truncateToWidth(rowContent, width.coerceAtLeast(0), ellipsis = "")
+                else " " + truncateToWidth(rowContent, width - 1, ellipsis = "")
+            }
+            if (width <= 2) {
+                return truncateToWidth(rowContent, width.coerceAtLeast(0), ellipsis = "", pad = true)
+            }
+            val avail = width - 2
+            val innerText = if (avail >= 3) {
+                " " + truncateToWidth(rowContent, avail - 2, ellipsis = "", pad = true) + " "
+            } else {
+                truncateToWidth(rowContent, avail, ellipsis = "", pad = true)
+            }
             val styledInner = curTheme.surfaceBg?.invoke(innerText) ?: innerText
             return "$vBar$styledInner$vBar"
         }
@@ -1137,8 +1171,9 @@ public open class Editor(
 
     protected open fun renderTopBorder(width: Int, aboveCount: Int): String {
         val curTheme = theme
-        val status = embeddedStatus?.takeIf { it.isNotBlank() }
-        val rightStatus = (embeddedStatusRight ?: if (status == null) idleStatusRightProvider?.invoke(width) else null)
+        val explicitStatus = embeddedStatus?.takeIf { it.isNotBlank() }
+        val status = (explicitStatus ?: idleStatusLeftProvider?.invoke(width))?.takeIf { it.isNotBlank() }
+        val rightStatus = (embeddedStatusRight ?: if (explicitStatus == null) idleStatusRightProvider?.invoke(width) else null)
             ?.takeIf { it.isNotBlank() }
         val overflow = if (aboveCount > 0) "↑ $aboveCount more" else ""
         val leftLabel = buildString {
@@ -1149,6 +1184,7 @@ public open class Editor(
             }
         }
         if (curTheme.borderStyle == BorderStyle.NONE) {
+            if (width <= 2) return curTheme.borderColor("─".repeat(width.coerceAtLeast(0)))
             val label = if (leftLabel.isEmpty()) "" else " $leftLabel "
             if (label.isEmpty() && rightStatus == null) return curTheme.borderColor("─".repeat(width))
             val rLabel = if (rightStatus != null) " $rightStatus " else ""
@@ -1158,10 +1194,13 @@ public open class Editor(
                 val mid = (width - 4 - lW - rW).coerceAtLeast(0)
                 return curTheme.borderColor("──") + label + curTheme.borderColor("─".repeat(mid)) + rLabel + curTheme.borderColor("──")
             }
-            val rightFill = (width - lW - 2).coerceAtLeast(0)
-            return curTheme.borderColor("──") + label + curTheme.borderColor("─".repeat(rightFill))
+            val clippedLabel = if (lW + 2 > width) truncateToWidth(label, (width - 2).coerceAtLeast(1)) else label
+            val clippedW = visibleWidth(clippedLabel)
+            val rightFill = (width - clippedW - 2).coerceAtLeast(0)
+            return curTheme.borderColor("──") + clippedLabel + curTheme.borderColor("─".repeat(rightFill))
         }
 
+        if (width < 2) return curTheme.borderColor("─".repeat(width.coerceAtLeast(0)))
         val tl = if (curTheme.borderStyle == BorderStyle.ROUNDED) "╭" else "┌"
         val tr = if (curTheme.borderStyle == BorderStyle.ROUNDED) "╮" else "┐"
         val innerCols = (width - 2).coerceAtLeast(0)
@@ -1187,11 +1226,14 @@ public open class Editor(
     protected open fun renderBottomBorder(width: Int, belowCount: Int): String {
         val curTheme = theme
         if (curTheme.borderStyle == BorderStyle.NONE) {
-            if (belowCount <= 0) return curTheme.borderColor("─".repeat(width))
+            if (belowCount <= 0 || width <= 2) return curTheme.borderColor("─".repeat(width.coerceAtLeast(0)))
             val tag = " ↓ $belowCount more "
-            val rightFill = (width - visibleWidth(tag) - 2).coerceAtLeast(0)
+            val tagW = visibleWidth(tag)
+            if (tagW + 2 > width) return curTheme.borderColor("─".repeat(width))
+            val rightFill = (width - tagW - 2).coerceAtLeast(0)
             return curTheme.borderColor("──") + AnsiColors.dim(tag) + curTheme.borderColor("─".repeat(rightFill))
         }
+        if (width < 2) return curTheme.borderColor("─".repeat(width.coerceAtLeast(0)))
         val bl = if (curTheme.borderStyle == BorderStyle.ROUNDED) "╰" else "└"
         val br = if (curTheme.borderStyle == BorderStyle.ROUNDED) "╯" else "┘"
         val innerCols = (width - 2).coerceAtLeast(0)

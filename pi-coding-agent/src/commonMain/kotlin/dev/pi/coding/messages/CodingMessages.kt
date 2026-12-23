@@ -8,6 +8,7 @@ import dev.pi.ai.model.Message
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.util.IdentityCache
 import dev.pi.ai.util.currentTimeMillis
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -124,17 +125,39 @@ public fun AgentMessage.asCustomAppOrNull(): CustomAppMessage? =
         runCatching { PiAiJson.decodeFromJsonElement(CustomAppMessage.serializer(), it.payload) }.getOrNull()
     }
 
+private sealed interface CachedLlmConversion {
+    data object Omitted : CachedLlmConversion
+    data class Present(val message: Message) : CachedLlmConversion
+}
+
+private val customMessageConversionCache: IdentityCache<AgentMessage.Custom, CachedLlmConversion> = IdentityCache(512)
+
 /**
  * Converts coding-agent [AgentMessage]s (including `bashExecution`, `custom`, `branchSummary`, `compactionSummary`)
- * into LLM-compatible [Message]s. Mirrors TS `packages/coding-agent/src/core/messages.ts`.
+ * into LLM-compatible [Message]s, memoizing decoded custom messages by [AgentMessage.Custom] identity across turns.
  */
 public fun convertCodingMessagesToLlm(messages: List<AgentMessage>): List<Message> =
     messages.mapNotNull { msg ->
         msg.asLlmOrNull() ?: when (msg) {
-            is AgentMessage.Custom -> convertCustomToLlm(msg)
+            is AgentMessage.Custom -> convertCustomToLlmCached(msg)
             is AgentMessage.Llm -> msg.message
         }
     }
+
+private fun convertCustomToLlmCached(msg: AgentMessage.Custom): Message? {
+    customMessageConversionCache.get(msg)?.let { cached ->
+        return when (cached) {
+            CachedLlmConversion.Omitted -> null
+            is CachedLlmConversion.Present -> cached.message
+        }
+    }
+    val converted = convertCustomToLlm(msg)
+    customMessageConversionCache.put(
+        msg,
+        if (converted == null) CachedLlmConversion.Omitted else CachedLlmConversion.Present(converted),
+    )
+    return converted
+}
 
 private fun convertCustomToLlm(msg: AgentMessage.Custom): Message? = when (msg.role) {
     "bashExecution" -> {

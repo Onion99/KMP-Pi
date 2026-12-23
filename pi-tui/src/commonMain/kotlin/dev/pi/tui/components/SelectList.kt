@@ -2,7 +2,7 @@ package dev.pi.tui.components
 
 import dev.pi.tui.core.Component
 import dev.pi.tui.input.KeybindingsManager
-import dev.pi.tui.input.fuzzyFilter
+import dev.pi.tui.input.fuzzyFilterPrelowered
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.padToWidth
@@ -43,6 +43,7 @@ public class SelectList(
     override val capturesViewportInput: Boolean = true
 
     private var allItems: List<SelectItem> = items
+    private var indexedItems: List<Pair<SelectItem, String>> = items.map { it to "${it.label} ${it.description.orEmpty()}".lowercase() }
     private var filteredItems: List<SelectItem> = items
     private var selectedIndex: Int = 0
     private var renderVersion: Long = 0L
@@ -60,13 +61,18 @@ public class SelectList(
 
     public fun setItems(newItems: List<SelectItem>) {
         allItems = newItems
+        indexedItems = newItems.map { it to "${it.label} ${it.description.orEmpty()}".lowercase() }
         filteredItems = newItems
         selectedIndex = selectedIndex.coerceIn(0, (filteredItems.size - 1).coerceAtLeast(0))
         invalidate()
     }
 
     public fun setFilter(query: String) {
-        filteredItems = if (query.isBlank()) allItems else fuzzyFilter(allItems, query) { "${it.label} ${it.description.orEmpty()}" }
+        filteredItems = if (query.isBlank()) {
+            allItems
+        } else {
+            fuzzyFilterPrelowered(indexedItems, query) { it.second }.map { it.first }
+        }
         selectedIndex = 0
         invalidate()
         getSelectedItem()?.let { onSelectionChange?.invoke(it) }
@@ -134,7 +140,7 @@ public class SelectList(
 
         val out = ArrayList<String>(visibleCount + 1)
         val twoCol = width > 40
-        val labelColWidth = if (twoCol) (width * 42 / 100).coerceIn(14, 34) else width - 4
+        val labelColWidth = if (twoCol) (width * 42 / 100).coerceIn(14, 34) else (width - 2).coerceAtLeast(1)
 
         for (i in start until end) {
             val item = filteredItems[i]
@@ -257,7 +263,7 @@ public class SettingsList(
                 invalidate()
             }
             parsed == "left" -> cycleSelected(-1)
-            parsed == "right" || "tui.select.confirm" in actions || data == " " -> cycleSelected(+1)
+            parsed == "right" || "tui.select.confirm" in actions || parsed == "space" || data == " " -> cycleSelected(+1)
         }
     }
 
@@ -287,7 +293,7 @@ public class SettingsList(
                 val item = itemsState[i]
                 val selected = i == selectedIndex
                 val prefix = if (selected) theme.selectedPrefix("→ ") else "  "
-                val labelW = (width / 2).coerceIn(12, 32)
+                val labelW = (width * 45 / 100).coerceIn(6, 32).coerceAtMost((width - 6).coerceAtLeast(4))
                 val labelPlain = truncateToWidth(item.label, labelW)
                 val labelStyled = padToWidth(if (selected) theme.selectedText(labelPlain) else theme.normalText(labelPlain), labelW)
                 val valStyled = if (selected) theme.valueSelected(item.currentValue) else theme.valueNormal(item.currentValue)

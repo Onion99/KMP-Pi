@@ -45,7 +45,7 @@ public fun buildSystemPromptSections(options: BuildSystemPromptOptions): Map<Str
             appendLine("Project-specific instructions and guidelines:")
             for (file in options.contextFiles) {
                 appendLine()
-                appendLine("""<project_instructions path="${file.path.replace('\\', '/')}">""")
+                appendLine("""<project_instructions path="${escapeXmlAttr(file.path.replace('\\', '/'))}">""")
                 appendLine(file.content)
                 appendLine("</project_instructions>")
             }
@@ -55,6 +55,7 @@ public fun buildSystemPromptSections(options: BuildSystemPromptOptions): Map<Str
     val readerTool = when {
         "read" in options.selectedTools -> "read"
         "bash" in options.selectedTools -> "bash"
+        "powershell" in options.selectedTools -> "powershell"
         else -> null
     }
     if (readerTool != null && options.skills.isNotEmpty()) {
@@ -63,7 +64,11 @@ public fun buildSystemPromptSections(options: BuildSystemPromptOptions): Map<Str
     }
 
     raw["cwd"] = options.cwd.replace('\\', '/')
-    options.customSections.forEach { (k, v) -> if (v.isNotBlank()) raw[k] = v }
+    options.customSections.forEach { (k, v) ->
+        if (v.isNotBlank() && SAFE_SECTION_NAME_REGEX.matches(k) && k !in RESERVED_CORE_SECTIONS) {
+            raw[k] = v
+        }
+    }
 
     val sections = LinkedHashMap<String, String>()
     sections["preamble"] = raw["preamble"].orEmpty()
@@ -73,6 +78,21 @@ public fun buildSystemPromptSections(options: BuildSystemPromptOptions): Map<Str
         }
     }
     return sections
+}
+
+private val SAFE_SECTION_NAME_REGEX = Regex("^[A-Za-z_][A-Za-z0-9_-]*$")
+private val RESERVED_CORE_SECTIONS = setOf("preamble", "tools", "rules", "cwd")
+
+private fun escapeXmlAttr(value: String): String = buildString(value.length) {
+    for (ch in value) {
+        when (ch) {
+            '&' -> append("&amp;")
+            '"' -> append("&quot;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            else -> append(ch)
+        }
+    }
 }
 
 public fun buildInitialSystemMessage(
@@ -91,8 +111,13 @@ private fun buildRules(
     promptGuidelines: List<String>,
 ): String {
     val rules = LinkedHashSet<String>()
-    if ("bash" in selectedTools && "grep" !in selectedTools && "find" !in selectedTools && "ls" !in selectedTools) {
-        rules += "Use bash for file operations like listing, searching, and finding files."
+    val shellTool = when {
+        "bash" in selectedTools -> "bash"
+        "powershell" in selectedTools -> "powershell"
+        else -> null
+    }
+    if (shellTool != null && "grep" !in selectedTools && "find" !in selectedTools && "ls" !in selectedTools) {
+        rules += "Use $shellTool for file operations like listing, searching, and finding files."
     }
     for (name in selectedTools) {
         toolGuidelines[name]?.forEach { r -> if (r.isNotBlank()) rules += r.trim() }

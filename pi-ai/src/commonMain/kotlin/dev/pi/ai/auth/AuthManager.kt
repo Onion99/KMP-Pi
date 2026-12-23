@@ -3,8 +3,10 @@ package dev.pi.ai.auth
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.getEnv
+import kotlinx.coroutines.CancellationException
 
 private const val DEFAULT_OAUTH_MIN_VALIDITY_MS: Long = 5 * 60 * 1000L
+private const val MAX_OAUTH_VALIDITY_WINDOW_MS: Long = 365L * 24L * 60L * 60L * 1000L
 private const val VERTEX_DEFAULT_ADC_PATH: String = "~/.config/gcloud/application_default_credentials.json"
 
 /**
@@ -279,9 +281,12 @@ public class AuthManager(
                         source = "OAuth",
                         authType = AuthType.OAUTH,
                     )
-                    val validityWindow = maxOf(DEFAULT_OAUTH_MIN_VALIDITY_MS, minOAuthValidityMs)
+                    val validityWindow = minOAuthValidityMs
+                        .coerceIn(0L, MAX_OAUTH_VALIDITY_WINDOW_MS)
+                        .coerceAtLeast(DEFAULT_OAUTH_MIN_VALIDITY_MS)
                     val expiresSoon: (OAuthCredential) -> Boolean = { cred ->
-                        currentTimeMillis() + validityWindow >= cred.expires
+                        val now = currentTimeMillis()
+                        cred.expires <= now || (cred.expires - now) <= validityWindow
                     }
                     val active = if (allowRefresh && expiresSoon(stored)) {
                         val refreshed = credentialStore.modify(id) { current ->
@@ -361,6 +366,8 @@ public class AuthManager(
                     source = resolved.source,
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             AuthCheckResult(
                 status = AuthCheckStatus.INVALID,

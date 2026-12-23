@@ -1,5 +1,7 @@
 package dev.pi.ai.model
 
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.getEnv
 import kotlin.concurrent.Volatile
 
@@ -38,6 +40,7 @@ public fun getEnvApiKey(provider: String): String? {
         KnownProvider.OPENAI -> listOf("OPENAI_API_KEY")
         KnownProvider.ANTHROPIC -> listOf("ANTHROPIC_API_KEY")
         KnownProvider.GOOGLE -> listOf("GEMINI_API_KEY", "GOOGLE_API_KEY")
+        KnownProvider.GOOGLE_VERTEX -> listOf("GOOGLE_CLOUD_API_KEY", "GOOGLE_VERTEX_API_KEY")
         KnownProvider.DEEPSEEK -> listOf("DEEPSEEK_API_KEY")
         KnownProvider.GROQ -> listOf("GROQ_API_KEY")
         KnownProvider.OPENROUTER -> listOf("OPENROUTER_API_KEY")
@@ -465,9 +468,13 @@ public object BuiltInModels {
  */
 public class ModelRegistry(
     initialModels: List<Model> = BuiltInModels.all,
-    private val apiKeyOverrides: MutableMap<String, String> = mutableMapOf(),
+    apiKeyOverrides: MutableMap<String, String> = mutableMapOf(),
     authAvailabilityChecker: ((String) -> Boolean)? = null,
 ) {
+    private val lock: PiLock = createPiLock()
+    private val apiKeyOverrides: MutableMap<String, String> = LinkedHashMap<String, String>().apply {
+        for ((k, v) in apiKeyOverrides) put(k.lowercase(), v)
+    }
     private val models = LinkedHashMap<Pair<String, String>, Model>()
     @Volatile
     private var authAvailabilityChecker: ((String) -> Boolean)? = authAvailabilityChecker
@@ -477,18 +484,19 @@ public class ModelRegistry(
     }
 
     public fun register(model: Model) {
-        models[model.provider to model.id] = model
+        lock.withLock {
+            models[model.provider.lowercase() to model.id.lowercase()] = model
+        }
     }
 
-    public fun getAll(provider: String? = null): List<Model> =
+    public fun getAll(provider: String? = null): List<Model> = lock.withLock {
         if (provider == null) models.values.toList()
         else models.values.filter { it.provider.equals(provider, ignoreCase = true) }
+    }
 
-    public fun find(provider: String, modelId: String): Model? =
-        models[provider to modelId]
-            ?: models.values.firstOrNull {
-                it.provider.equals(provider, ignoreCase = true) && it.id.equals(modelId, ignoreCase = true)
-            }
+    public fun find(provider: String, modelId: String): Model? = lock.withLock {
+        models[provider.lowercase() to modelId.lowercase()]
+    }
 
     /**
      * Resolves a model spec (`provider/modelId` or bare `modelId`), optionally falling back to
@@ -503,14 +511,25 @@ public class ModelRegistry(
         val slash = spec.indexOf('/')
         val (provider, modelId) = if (slash > 0 && providerHint == null) {
             spec.substring(0, slash) to spec.substring(slash + 1)
+        } else if (slash > 0 && providerHint != null && spec.substring(0, slash).equals(providerHint, ignoreCase = true)) {
+            providerHint to spec.substring(slash + 1)
         } else {
             providerHint to spec
         }
 
-        val found = if (provider != null) {
-            find(provider, modelId)
-        } else {
-            models.values.firstOrNull { it.id.equals(modelId, ignoreCase = true) }
+        val found = lock.withLock {
+            if (providerHint != null) {
+                models[providerHint.lowercase() to spec.lowercase()]
+                    ?: if (modelId != spec) models[providerHint.lowercase() to modelId.lowercase()] else null
+            } else if (provider != null) {
+                // Prefer explicit provider/modelId O(1) lookup first so direct providers (e.g.
+                // anthropic/claude-sonnet-4-5) are never hijacked by slash-bearing IDs on other providers,
+                // then fall back to exact slash-bearing IDs (e.g. meta-llama/llama-3.3-70b).
+                models[provider.lowercase() to modelId.lowercase()]
+                    ?: models.values.firstOrNull { it.id.equals(spec, ignoreCase = true) }
+            } else {
+                models.values.firstOrNull { it.id.equals(spec, ignoreCase = true) }
+            }
         }
 
         if (found != null) {
@@ -533,14 +552,17 @@ public class ModelRegistry(
     }
 
     public fun setApiKey(provider: String, apiKey: String) {
-        apiKeyOverrides[provider.lowercase()] = apiKey
+        lock.withLock {
+            apiKeyOverrides[provider.lowercase()] = apiKey
+        }
     }
 
-    public fun getApiKeyOverride(provider: String): String? =
+    public fun getApiKeyOverride(provider: String): String? = lock.withLock {
         apiKeyOverrides[provider.lowercase()]
+    }
 
     public fun resolveApiKey(provider: String): String? =
-        apiKeyOverrides[provider.lowercase()] ?: getEnvApiKey(provider)
+        getApiKeyOverride(provider) ?: getEnvApiKey(provider)
 
     /**
      * Installs a synchronous auth availability predicate (e.g. `authManager::isProviderConfiguredSync`)
@@ -560,8 +582,9 @@ public class ModelRegistry(
     }
 
     public fun getAvailable(): List<Model> {
+        val snapshot = lock.withLock { models.values.toList() }
         val providerCache = HashMap<String, Boolean>()
-        return models.values.filter { model ->
+        return snapshot.filter { model ->
             providerCache.getOrPut(model.provider.lowercase()) {
                 isProviderAvailable(model.provider)
             }

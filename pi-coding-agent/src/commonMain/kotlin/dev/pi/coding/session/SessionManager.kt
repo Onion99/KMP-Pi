@@ -283,6 +283,13 @@ public class SessionManager private constructor(
         leafId = entryId
     }
 
+    /** Create an empty child session preserving [persist], [cwd], [sessionDir], and `parentSession`. */
+    public fun createEmptyBranchedSession(): SessionManager = lock.withLock {
+        val child = SessionManager(cwd, sessionDir, null, persist, fs)
+        child.newSession(parentSession = sessionFile)
+        child
+    }
+
     /** Create a new branched session file containing entries from root up to [leafEntryId]. */
     public fun createBranchedSession(leafEntryId: String): SessionManager = lock.withLock {
         val path = getBranch(leafEntryId)

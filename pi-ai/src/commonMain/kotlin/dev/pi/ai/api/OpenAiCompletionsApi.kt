@@ -4,6 +4,7 @@ import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.ContentBlock
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Message
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
@@ -39,6 +40,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -135,6 +137,17 @@ public class OpenAiCompletionsApi(
                 return@executeSsePost
             }
 
+            val inBandError = chunk["error"]
+            if (inBandError != null && inBandError !is JsonNull) {
+                val errObj = inBandError as? JsonObject
+                val errCode = (errObj?.get("code") as? JsonPrimitive)?.contentOrNull
+                val errMsg = (errObj?.get("message") as? JsonPrimitive)?.contentOrNull
+                    ?: (inBandError as? JsonPrimitive)?.contentOrNull
+                    ?: inBandError.toString()
+                val prefix = if (!errCode.isNullOrBlank()) "OpenAI stream error ($errCode): " else "OpenAI stream error: "
+                throw IllegalStateException(prefix + errMsg)
+            }
+
             emitStartIfNeeded()
 
             chunk["id"]?.jsonPrimitive?.contentOrNull?.let { id ->
@@ -218,15 +231,21 @@ public class OpenAiCompletionsApi(
 
                 // Tool calls delta
                 val toolCallsDelta = delta["tool_calls"] as? JsonArray
-                if (toolCallsDelta != null) {
+                if (!toolCallsDelta.isNullOrEmpty()) {
                     closeActiveTextOrThinking()
                     for (tcElem in toolCallsDelta) {
                         val tcObj = tcElem as? JsonObject ?: continue
-                        val tcIndex = tcObj["index"]?.jsonPrimitive?.intOrNull ?: 0
-                        val tcId = tcObj["id"]?.jsonPrimitive?.contentOrNull
+                        val tcId = (tcObj["id"] as? JsonPrimitive)?.contentOrNull
+                        val explicitIndex = (tcObj["index"] as? JsonPrimitive)?.intOrNull
+                        val tcIndex = when {
+                            explicitIndex != null -> explicitIndex
+                            !tcId.isNullOrEmpty() -> toolAccs.entries.firstOrNull { it.value.id == tcId }?.key
+                                ?: generateSequence(0) { it + 1 }.first { it !in toolAccs }
+                            else -> toolAccs.keys.lastOrNull() ?: 0
+                        }
                         val fnObj = tcObj["function"] as? JsonObject
-                        val fnName = fnObj?.get("name")?.jsonPrimitive?.contentOrNull
-                        val fnArgsDelta = fnObj?.get("arguments")?.jsonPrimitive?.contentOrNull
+                        val fnName = (fnObj?.get("name") as? JsonPrimitive)?.contentOrNull
+                        val fnArgsDelta = (fnObj?.get("arguments") as? JsonPrimitive)?.contentOrNull
 
                         val acc = toolAccs.getOrPut(tcIndex) {
                             val block = ToolCall(
@@ -292,8 +311,17 @@ public class OpenAiCompletionsApi(
         val finalMsg = output.copy(
             content = blocks.toList(),
             stopReason = resolvedStopReason,
+            errorMessage = if (resolvedStopReason == StopReason.ERROR && output.errorMessage == null) {
+                "OpenAI stream terminated with finish_reason=${output.rawStopReason ?: "error"}"
+            } else {
+                output.errorMessage
+            },
         )
-        stream.send(AssistantMessageEvent.Done(resolvedStopReason, finalMsg))
+        if (resolvedStopReason == StopReason.ERROR) {
+            stream.send(AssistantMessageEvent.Error(resolvedStopReason, finalMsg))
+        } else {
+            stream.send(AssistantMessageEvent.Done(resolvedStopReason, finalMsg))
+        }
         stream.end(finalMsg)
     }
 
@@ -302,8 +330,10 @@ public class OpenAiCompletionsApi(
         context: TranscriptContext,
         options: SimpleStreamOptions,
     ): JsonObject {
-        val useDeveloperRole = model.compat?.supportsDeveloperRole == true
-        val maxTokensField = model.compat?.maxTokensField ?: "max_tokens"
+        val isOpenAiProvider = model.provider.equals(KnownProvider.OPENAI, ignoreCase = true)
+        val useDeveloperRole = model.compat?.supportsDeveloperRole ?: (isOpenAiProvider && model.reasoning)
+        val maxTokensField = model.compat?.maxTokensField
+            ?: if (isOpenAiProvider) "max_completion_tokens" else "max_tokens"
         val transformed = transformMessages(context.messages, model) { id, _, _ ->
             normalizeSafeToolCallId(id)
         }
@@ -333,13 +363,16 @@ public class OpenAiCompletionsApi(
             }
 
             val reasoning = options.reasoning
+            val supportsReasoningEffort = model.compat?.supportsReasoningEffort ?: isOpenAiProvider
             if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF &&
-                model.compat?.supportsReasoningEffort == true
+                supportsReasoningEffort
             ) {
                 val effort = when (clampThinkingLevel(model, reasoning)) {
-                    ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> "low"
+                    ThinkingLevel.MINIMAL -> "minimal"
+                    ThinkingLevel.LOW -> "low"
                     ThinkingLevel.MEDIUM -> "medium"
-                    ThinkingLevel.HIGH, ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "high"
+                    ThinkingLevel.HIGH -> "high"
+                    ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "xhigh"
                     ThinkingLevel.OFF -> null
                 }
                 if (effort != null) put("reasoning_effort", effort)

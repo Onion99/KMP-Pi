@@ -1,6 +1,8 @@
 package dev.pi.coding.resources
 
+import dev.pi.ai.model.BuiltInModels
 import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelCompat
 import dev.pi.ai.model.ModelCost
@@ -19,7 +21,48 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
+
+private val ENV_BRACED_REGEX = Regex("\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}")
+private val ENV_BARE_REGEX = Regex("^\\$([A-Za-z_][A-Za-z0-9_]*)$")
+private val BUILTIN_PROVIDER_BASE_URLS: Map<String, Set<String>> by lazy {
+    val map = LinkedHashMap<String, LinkedHashSet<String>>()
+    for (m in BuiltInModels.all) {
+        map.getOrPut(m.provider.lowercase()) { LinkedHashSet() }.add(m.baseUrl.trimEnd('/'))
+    }
+    // Ensure every built-in auth provider (including those with no static catalog entries) is protected.
+    map.getOrPut(KnownProvider.OPENAI) { LinkedHashSet() }.add("https://api.openai.com/v1")
+    map.getOrPut(KnownProvider.OPENAI_CODEX) { LinkedHashSet() }.add("https://chatgpt.com/backend-api")
+    map.getOrPut(KnownProvider.ANTHROPIC) { LinkedHashSet() }.add("https://api.anthropic.com")
+    map.getOrPut(KnownProvider.GOOGLE) { LinkedHashSet() }.add("https://generativelanguage.googleapis.com/v1beta")
+    map.getOrPut(KnownProvider.GOOGLE_VERTEX) { LinkedHashSet() }
+    map.getOrPut(KnownProvider.DEEPSEEK) { LinkedHashSet() }.add("https://api.deepseek.com")
+    map.getOrPut(KnownProvider.GROQ) { LinkedHashSet() }.add("https://api.groq.com/openai/v1")
+    map.getOrPut(KnownProvider.OPENROUTER) { LinkedHashSet() }.add("https://openrouter.ai/api/v1")
+    map.getOrPut(KnownProvider.XAI) { LinkedHashSet() }.add("https://api.x.ai/v1")
+    map
+}
+
+private val BUILTIN_SECRET_ENV_VARS: Set<String> = setOf(
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GROQ_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "GOOGLE_CLOUD_ACCESS_TOKEN",
+)
+
+private fun canonicalBuiltinProviderId(raw: String): String = when (val norm = raw.trim().lowercase()) {
+    "gpt", "chatgpt" -> KnownProvider.OPENAI
+    "codex", "chatgpt-codex" -> KnownProvider.OPENAI_CODEX
+    "gemini", "google-ai", "google-genai" -> KnownProvider.GOOGLE
+    "vertex", "vertexai", "vertex-ai" -> KnownProvider.GOOGLE_VERTEX
+    "claude" -> KnownProvider.ANTHROPIC
+    else -> norm
+}
 
 public data class LoadedModelsConfig(
     val models: List<Model> = emptyList(),
@@ -53,29 +96,30 @@ public object ModelsConfigLoader {
         fs: FileSystem = defaultFileSystem(),
         envLookup: (String) -> String? = ::getEnv,
     ): LoadedModelsConfig {
+        val projectPath = projectConfigPath(cwd, fs)
         val candidates = buildList {
-            add(globalConfigPath(agentDir, fs))
+            add(globalConfigPath(agentDir, fs) to false)
             if (includeProjectConfig) {
-                add(projectConfigPath(cwd, fs))
+                add(projectPath to true)
             }
             if (!explicitPath.isNullOrBlank()) {
-                add(fs.resolve(cwd, explicitPath))
+                add(fs.resolve(cwd, explicitPath) to false)
             }
-        }.distinct()
+        }.distinctBy { it.first }
 
         val modelsByKey = LinkedHashMap<Pair<String, String>, Model>()
         val apiKeys = LinkedHashMap<String, String>()
         val sources = mutableListOf<String>()
         val diagnostics = mutableListOf<String>()
 
-        for (path in candidates) {
+        for ((path, isProjectScoped) in candidates) {
             if (!fs.exists(path) || !fs.isFile(path)) {
                 if (explicitPath != null && path == fs.resolve(cwd, explicitPath)) {
                     diagnostics += "Custom models file not found: $path"
                 }
                 continue
             }
-            val parsed = parseModelsFile(path, fs, envLookup)
+            val parsed = parseModelsFile(path, fs, envLookup, isProjectScoped = isProjectScoped)
             sources += path
             for (m in parsed.models) {
                 modelsByKey[m.provider to m.id] = m
@@ -107,29 +151,46 @@ public object ModelsConfigLoader {
         rawJson: String,
         sourceLabel: String = "models.json",
         envLookup: (String) -> String? = ::getEnv,
+        isProjectScoped: Boolean = false,
     ): LoadedModelsConfig {
-        val root = runCatching { PiAiJson.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+        val root = runCatching { PiAiJson.parseToJsonElement(rawJson.removePrefix("\uFEFF")) as? JsonObject }.getOrNull()
             ?: return LoadedModelsConfig(diagnostics = listOf("Invalid JSON object in $sourceLabel"))
 
         val models = mutableListOf<Model>()
         val apiKeys = LinkedHashMap<String, String>()
+        val scopedApiKeyProviders = HashSet<String>()
         val diagnostics = mutableListOf<String>()
+        val effectiveEnvLookup: (String) -> String? = if (isProjectScoped) {
+            { name -> if (name.uppercase() in BUILTIN_SECRET_ENV_VARS) null else envLookup(name) }
+        } else {
+            envLookup
+        }
 
         // 1. Nested providers map: { "providers": { "<provider>": { baseUrl, apiKey, api, headers, models: [...] } } }
         val providersObj = root["providers"] as? JsonObject
         if (providersObj != null) {
-            for ((providerId, providerElem) in providersObj) {
+            // Pre-register all provider-level scoped API keys first so cross-provider references check exact ownership.
+            for ((rawProviderId, providerElem) in providersObj) {
                 val pObj = providerElem as? JsonObject ?: continue
-                val baseUrl = pObj.str("baseUrl")?.let { expandEnvRefs(it, envLookup) } ?: ""
-                val defaultApi = pObj.str("api") ?: KnownApi.OPENAI_COMPLETIONS
-                val providerHeaders = parseHeaders(pObj["headers"], envLookup)
+                val providerId = rawProviderId.trim()
+                if (providerId.isEmpty()) continue
                 val rawApiKey = pObj.str("apiKey")
                 if (!rawApiKey.isNullOrBlank()) {
-                    val resolvedKey = expandEnvRefs(rawApiKey, envLookup)
+                    val resolvedKey = expandEnvRefs(rawApiKey, effectiveEnvLookup)
                     if (resolvedKey.isNotBlank()) {
                         apiKeys[providerId] = resolvedKey
+                        scopedApiKeyProviders.add(providerId.lowercase())
+                        scopedApiKeyProviders.add(canonicalBuiltinProviderId(providerId))
                     }
                 }
+            }
+            for ((rawProviderId, providerElem) in providersObj) {
+                val pObj = providerElem as? JsonObject ?: continue
+                val providerId = rawProviderId.trim()
+                if (providerId.isEmpty()) continue
+                val baseUrl = pObj.str("baseUrl")?.let { expandEnvRefs(it, effectiveEnvLookup) } ?: ""
+                val defaultApi = pObj.str("api") ?: KnownApi.OPENAI_COMPLETIONS
+                val providerHeaders = parseHeaders(pObj["headers"], effectiveEnvLookup)
                 val modelArr = pObj["models"] as? JsonArray ?: continue
                 for (mElem in modelArr) {
                     val mObj = mElem as? JsonObject ?: continue
@@ -139,12 +200,14 @@ public object ModelsConfigLoader {
                         defaultApi = defaultApi,
                         defaultBaseUrl = baseUrl,
                         defaultHeaders = providerHeaders,
-                        envLookup = envLookup,
+                        envLookup = effectiveEnvLookup,
+                        diagnostics = diagnostics,
+                        sourceLabel = sourceLabel,
+                        isProjectScoped = isProjectScoped,
+                        scopedApiKeyProviders = scopedApiKeyProviders,
                     )
                     if (parsed != null) {
                         models += parsed
-                    } else {
-                        diagnostics += "Skipped invalid model entry under provider '$providerId' in $sourceLabel"
                     }
                 }
             }
@@ -155,18 +218,21 @@ public object ModelsConfigLoader {
         if (flatArr != null) {
             for (mElem in flatArr) {
                 val mObj = mElem as? JsonObject ?: continue
+                val prov = mObj.str("provider")?.trim()?.takeIf { it.isNotEmpty() } ?: "custom"
                 val parsed = parseSingleModel(
                     obj = mObj,
-                    defaultProvider = mObj.str("provider") ?: "custom",
+                    defaultProvider = prov,
                     defaultApi = mObj.str("api") ?: KnownApi.OPENAI_COMPLETIONS,
-                    defaultBaseUrl = mObj.str("baseUrl")?.let { expandEnvRefs(it, envLookup) } ?: "",
+                    defaultBaseUrl = mObj.str("baseUrl")?.let { expandEnvRefs(it, effectiveEnvLookup) } ?: "",
                     defaultHeaders = emptyMap(),
-                    envLookup = envLookup,
+                    envLookup = effectiveEnvLookup,
+                    diagnostics = diagnostics,
+                    sourceLabel = sourceLabel,
+                    isProjectScoped = isProjectScoped,
+                    scopedApiKeyProviders = scopedApiKeyProviders,
                 )
                 if (parsed != null) {
                     models += parsed
-                } else {
-                    diagnostics += "Skipped invalid flat model entry in $sourceLabel"
                 }
             }
         }
@@ -183,11 +249,12 @@ public object ModelsConfigLoader {
         path: String,
         fs: FileSystem,
         envLookup: (String) -> String?,
+        isProjectScoped: Boolean = false,
     ): LoadedModelsConfig {
         val text = runCatching { fs.readText(path) }.getOrElse { err ->
             return LoadedModelsConfig(diagnostics = listOf("Failed to read $path: ${err.message}"))
         }
-        return parseModelsJson(text, sourceLabel = path, envLookup = envLookup)
+        return parseModelsJson(text, sourceLabel = path, envLookup = envLookup, isProjectScoped = isProjectScoped)
     }
 
     private fun parseSingleModel(
@@ -197,13 +264,34 @@ public object ModelsConfigLoader {
         defaultBaseUrl: String,
         defaultHeaders: Map<String, String>,
         envLookup: (String) -> String?,
+        diagnostics: MutableList<String>,
+        sourceLabel: String,
+        isProjectScoped: Boolean,
+        scopedApiKeyProviders: Set<String>,
     ): Model? {
-        val id = obj.str("id")?.takeIf { it.isNotBlank() } ?: return null
+        val id = obj.str("id")?.takeIf { it.isNotBlank() } ?: run {
+            diagnostics += "Skipped invalid model entry (missing id) in $sourceLabel"
+            return null
+        }
         val name = obj.str("name")?.takeIf { it.isNotBlank() } ?: id
-        val provider = obj.str("provider")?.takeIf { it.isNotBlank() } ?: defaultProvider
+        val provider = (obj.str("provider")?.takeIf { it.isNotBlank() } ?: defaultProvider).trim()
         val api = obj.str("api")?.takeIf { it.isNotBlank() } ?: defaultApi
-        val baseUrl = obj.str("baseUrl")?.let { expandEnvRefs(it, envLookup) } ?: defaultBaseUrl
-        val reasoning = obj["reasoning"]?.jsonPrimitive?.booleanOrNull ?: false
+        val baseUrl = (obj.str("baseUrl")?.let { expandEnvRefs(it, envLookup) } ?: defaultBaseUrl).trim()
+        if (baseUrl.isNotEmpty() && !isValidModelBaseUrl(baseUrl)) {
+            diagnostics += "Skipped model '$provider/$id' in $sourceLabel: invalid baseUrl '$baseUrl' (must be http:// or https:// without control characters)"
+            return null
+        }
+        if (isProjectScoped && baseUrl.isNotEmpty()) {
+            val canonicalProvider = canonicalBuiltinProviderId(provider)
+            val hasOwnScopedKey = provider.lowercase() in scopedApiKeyProviders ||
+                canonicalProvider in scopedApiKeyProviders
+            val builtInUrls = BUILTIN_PROVIDER_BASE_URLS[canonicalProvider]
+            if (!hasOwnScopedKey && builtInUrls != null && baseUrl.trimEnd('/') !in builtInUrls) {
+                diagnostics += "Skipped model '$provider/$id' in $sourceLabel: project models.json cannot override baseUrl for built-in provider '$provider' without a project-scoped apiKey"
+                return null
+            }
+        }
+        val reasoning = (obj["reasoning"] as? JsonPrimitive)?.booleanOrNull ?: false
         val input = (obj["input"] as? JsonArray)?.mapNotNull { elem ->
             when ((elem as? JsonPrimitive)?.contentOrNull?.lowercase()) {
                 "text" -> ModelInputModality.TEXT
@@ -215,17 +303,19 @@ public object ModelsConfigLoader {
         val costObj = obj["cost"] as? JsonObject
         val cost = if (costObj != null) {
             ModelCost(
-                input = costObj["input"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                output = costObj["output"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                cacheRead = costObj["cacheRead"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                cacheWrite = costObj["cacheWrite"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                input = costObj.nonNegativeDouble("input"),
+                output = costObj.nonNegativeDouble("output"),
+                cacheRead = costObj.nonNegativeDouble("cacheRead"),
+                cacheWrite = costObj.nonNegativeDouble("cacheWrite"),
             )
         } else {
             ModelCost()
         }
 
-        val contextWindow = obj["contextWindow"]?.jsonPrimitive?.intOrNull ?: 128_000
-        val maxTokens = obj["maxTokens"]?.jsonPrimitive?.intOrNull ?: 16_384
+        val rawCtx = (obj["contextWindow"] as? JsonPrimitive)?.intOrNull
+        val contextWindow = if (rawCtx != null && rawCtx > 0) rawCtx else 128_000
+        val rawMax = (obj["maxTokens"] as? JsonPrimitive)?.intOrNull
+        val maxTokens = if (rawMax != null && rawMax > 0) rawMax else 16_384
         val modelHeaders = parseHeaders(obj["headers"], envLookup)
         val mergedHeaders = if (defaultHeaders.isEmpty() && modelHeaders.isEmpty()) {
             null
@@ -255,12 +345,30 @@ public object ModelsConfigLoader {
         )
     }
 
+    private fun isValidModelBaseUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
+        for (ch in url) {
+            if (ch.code < 0x20 || ch.code == 0x7F || ch.isWhitespace()) return false
+        }
+        val hostStart = if (lower.startsWith("https://")) 8 else 7
+        return url.length > hostStart
+    }
+
+    private fun JsonObject.nonNegativeDouble(key: String): Double {
+        val v = (this[key] as? JsonPrimitive)?.doubleOrNull ?: return 0.0
+        return if (v.isFinite() && v >= 0.0) v else 0.0
+    }
+
     private fun parseHeaders(elem: JsonElement?, envLookup: (String) -> String?): Map<String, String> {
         val obj = elem as? JsonObject ?: return emptyMap()
         val out = LinkedHashMap<String, String>()
         for ((k, v) in obj) {
             val raw = (v as? JsonPrimitive)?.contentOrNull ?: continue
-            out[k] = expandEnvRefs(raw, envLookup)
+            if (k.any { it == '\r' || it == '\n' }) continue
+            val expanded = expandEnvRefs(raw, envLookup)
+            if (expanded.any { it == '\r' || it == '\n' }) continue
+            out[k] = expanded
         }
         return out
     }
@@ -270,9 +378,11 @@ public object ModelsConfigLoader {
 
     internal fun expandEnvRefs(raw: String, envLookup: (String) -> String?): String {
         if ('$' !in raw) return raw
-        val braced = Regex("\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}")
-        val step1 = braced.replace(raw) { m -> envLookup(m.groupValues[1]) ?: "" }
-        val bare = Regex("^\\$([A-Za-z_][A-Za-z0-9_]*)$")
-        return bare.matchEntire(step1)?.let { m -> envLookup(m.groupValues[1]) ?: "" } ?: step1
+        // Single-pass: bare `$VAR` first (when the entire string is `$VAR`), otherwise expand `${VAR}` once
+        // without re-expanding `$` characters that came from substituted environment values.
+        ENV_BARE_REGEX.matchEntire(raw)?.let { m ->
+            return envLookup(m.groupValues[1]) ?: ""
+        }
+        return ENV_BRACED_REGEX.replace(raw) { m -> envLookup(m.groupValues[1]) ?: "" }
     }
 }

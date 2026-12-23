@@ -219,7 +219,9 @@ public fun truncateHead(
         if (nl < 0 || lineEnd >= effectiveEnd) break
         pos = nl + 1
     }
-    if (keptLines >= maxLines && outBytes <= maxBytes) {
+    if (totalBytes > maxBytes && keptLines == totalLines) {
+        truncatedBy = "bytes"
+    } else if (keptLines >= maxLines && outBytes <= maxBytes) {
         truncatedBy = "lines"
     }
     val outContent = if (keptLines == 0) "" else content.substring(0, sliceEnd)
@@ -305,6 +307,9 @@ public fun truncateTail(
         }
     }
 
+    if (totalBytes > maxBytes && keptLines == totalLines && truncatedBy != "bytes") {
+        truncatedBy = "bytes"
+    }
     val outContent = partialContent ?: if (keptLines == 0) "" else content.substring(sliceStart, effectiveEnd)
     return TruncationResult(
         content = outContent,

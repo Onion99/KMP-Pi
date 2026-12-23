@@ -63,9 +63,21 @@ public object ToolRenderers {
                 var adds = 0
                 var dels = 0
                 if (diff.isNotEmpty()) {
-                    for (line in diff.lineSequence()) {
-                        if (line.startsWith("+") && !line.startsWith("+++")) adds++
-                        else if (line.startsWith("-") && !line.startsWith("---")) dels++
+                    var pos = 0
+                    val len = diff.length
+                    while (pos < len) {
+                        val nl = diff.indexOf('\n', pos)
+                        val lineEnd = if (nl < 0) len else nl
+                        if (lineEnd > pos) {
+                            val first = diff[pos]
+                            if (first == '+' && !(lineEnd - pos >= 3 && diff[pos + 1] == '+' && diff[pos + 2] == '+')) {
+                                adds++
+                            } else if (first == '-' && !(lineEnd - pos >= 3 && diff[pos + 1] == '-' && diff[pos + 2] == '-')) {
+                                dels++
+                            }
+                        }
+                        if (nl < 0) break
+                        pos = nl + 1
                     }
                 }
                 val counts = if (adds > 0 || dels > 0) {
@@ -193,6 +205,7 @@ public object ToolRenderers {
         val lang = SyntaxHighlight.detectLanguageFromPath(args.str("path"))
         val startOffset = (args.int("offset") ?: 1).coerceAtLeast(1)
         val (lines, totalLines) = collectHeadLines(outputText, if (expanded) null else 10)
+        val gutterWidth = (startOffset + (lines.size - 1).coerceAtLeast(0)).toString().length.coerceAtLeast(4)
         val sb = StringBuilder()
         for (i in lines.indices) {
             if (i > 0) sb.append('\n')
@@ -200,7 +213,7 @@ public object ToolRenderers {
             if (line.startsWith("[Showing lines ") || line.startsWith("[More lines remain")) {
                 sb.append(InteractiveTheme.dim(line))
             } else {
-                val num = InteractiveTheme.dim((startOffset + i).toString().padStart(4) + " │ ")
+                val num = InteractiveTheme.dim((startOffset + i).toString().padStart(gutterWidth) + " │ ")
                 val highlighted = if (lang != null) {
                     SyntaxHighlight.highlightLine(line, lang, InteractiveTheme.current.syntax)
                 } else {
@@ -226,6 +239,7 @@ public object ToolRenderers {
         if (content.isNullOrEmpty()) return InteractiveTheme.dim(stripCr(outputText))
         val lang = SyntaxHighlight.detectLanguageFromPath(args.str("path"))
         val (lines, totalLines) = collectHeadLines(content, if (expanded) null else 8)
+        val gutterWidth = lines.size.coerceAtLeast(1).toString().length.coerceAtLeast(4)
         val sb = StringBuilder()
         for (i in lines.indices) {
             if (i > 0) sb.append('\n')
@@ -234,7 +248,7 @@ public object ToolRenderers {
             } else {
                 lines[i]
             }
-            sb.append(InteractiveTheme.dim((i + 1).toString().padStart(4) + " │ ")).append(highlighted)
+            sb.append(InteractiveTheme.dim((i + 1).toString().padStart(gutterWidth) + " │ ")).append(highlighted)
         }
         if (totalLines > lines.size) {
             sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)"))

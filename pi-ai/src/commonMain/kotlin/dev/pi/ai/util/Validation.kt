@@ -111,7 +111,7 @@ public fun validateToolArguments(tool: Tool, toolCall: ToolCall): JsonObject {
             val formattedErrors = result.errors.joinToString("\n") { err ->
                 "  - ${formatValidationPath(err.path)}: ${err.message}"
             }
-            val rawArgs = PiAiJson.encodeToString(toolCall.arguments)
+            val rawArgs = truncateReceivedArgumentsForError(PiAiJson.encodeToString(toolCall.arguments))
             throw IllegalArgumentException(
                 "Validation failed for tool \"${toolCall.name}\":\n$formattedErrors\n\nReceived arguments:\n$rawArgs",
             )

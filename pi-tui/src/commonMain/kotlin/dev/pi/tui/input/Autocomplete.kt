@@ -86,7 +86,7 @@ public class CombinedAutocompleteProvider(
             val token = beforeCursor.substring(atIdx + 1)
             if (' ' !in token) {
                 val candidates = fileCandidatesProvider(token)
-                val matched = fuzzyFilter(candidates, token) { it }.take(20)
+                val matched = fuzzyFilterPrelowered(candidates, token, limit = 20) { it.lowercase() }
                 if (matched.isEmpty()) return null
                 return AutocompleteSuggestions(
                     items = matched.map { AutocompleteItem(value = "@$it", label = it) },
@@ -105,17 +105,38 @@ public class CombinedAutocompleteProvider(
         item: AutocompleteItem,
         prefix: String,
     ): AppliedCompletion {
-        val nextLines = lines.toMutableList()
-        val line = nextLines.getOrElse(cursorLine) { "" }
+        val nextLines = if (lines.isEmpty()) mutableListOf("") else lines.toMutableList()
+        val safeLineIdx = cursorLine.coerceIn(0, nextLines.lastIndex)
+        val line = nextLines[safeLineIdx]
         val safeCol = cursorCol.coerceIn(0, line.length)
-        val replaceStart = (safeCol - prefix.length).coerceAtLeast(0)
+        val replaceStart = if (prefix.isEmpty()) {
+            safeCol
+        } else if (safeCol >= prefix.length &&
+            line.regionMatches(safeCol - prefix.length, prefix, 0, prefix.length, ignoreCase = true)
+        ) {
+            safeCol - prefix.length
+        } else {
+            // Re-anchor safely to nearest leading `/` or whitespace-delimited `@` if buffer changed before async apply
+            val candidateAnchor = if (item.value.startsWith("/")) {
+                if (line.startsWith("/") && !line.substring(0, safeCol).any { it.isWhitespace() }) 0 else safeCol
+            } else if (item.value.startsWith("@")) {
+                val at = line.lastIndexOf('@', (safeCol - 1).coerceAtLeast(0))
+                val validBoundary = at >= 0 &&
+                    (at == 0 || line[at - 1].isWhitespace()) &&
+                    !line.substring(at + 1, safeCol).any { it.isWhitespace() }
+                if (validBoundary) at else safeCol
+            } else {
+                (safeCol - prefix.length).coerceAtLeast(0)
+            }
+            candidateAnchor.coerceIn(0, safeCol)
+        }
         val suffix = if (item.value.startsWith("/") && line.substring(safeCol).isEmpty()) " " else ""
         val insertion = item.value + suffix
         val updated = line.substring(0, replaceStart) + insertion + line.substring(safeCol)
-        nextLines[cursorLine] = updated
+        nextLines[safeLineIdx] = updated
         return AppliedCompletion(
             lines = nextLines,
-            cursorLine = cursorLine,
+            cursorLine = safeLineIdx,
             cursorCol = replaceStart + insertion.length,
         )
     }

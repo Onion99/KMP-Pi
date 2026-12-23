@@ -3,6 +3,7 @@ package dev.pi.ai.api
 import com.openai.client.OpenAIClient
 import com.openai.client.okhttp.OpenAIOkHttpClient
 import com.openai.core.JsonValue
+import com.openai.core.RequestOptions
 import com.openai.models.FunctionDefinition
 import com.openai.models.FunctionParameters
 import com.openai.models.Reasoning
@@ -111,9 +112,11 @@ public class OpenAiSdkCompletionsApi(
         val state = CompletionsStreamState(initial, stream)
 
         withContext(Dispatchers.IO) {
-            val lease = acquireOpenAiSdkClient(clientPool, model, options)
+            val binding = acquireOpenAiSdkClient(clientPool, model, options)
             try {
-                withCloseOnCancel(lease.client.chat().completions().createStreaming(params)) { responseStream ->
+                withCloseOnCancel(
+                    binding.client.chat().completions().createStreaming(params, binding.requestOptions),
+                ) { responseStream ->
                     val iter = responseStream.stream().iterator()
                     while (iter.hasNext()) {
                         ensureActive()
@@ -121,7 +124,7 @@ public class OpenAiSdkCompletionsApi(
                     }
                 }
             } finally {
-                clientPool.release(lease)
+                clientPool.release(binding.lease)
             }
         }
 
@@ -146,8 +149,20 @@ public class OpenAiSdkCompletionsApi(
             state.toolCallsByIndex.isNotEmpty() -> StopReason.TOOL_USE
             else -> StopReason.STOP
         }
-        val finalMsg = state.output.copy(content = state.blocks.toList(), stopReason = finalReason)
-        stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        val finalMsg = state.output.copy(
+            content = state.blocks.toList(),
+            stopReason = finalReason,
+            errorMessage = if (finalReason == StopReason.ERROR && state.output.errorMessage == null) {
+                "OpenAI stream terminated with finish_reason=${state.output.rawStopReason ?: "error"}"
+            } else {
+                state.output.errorMessage
+            },
+        )
+        if (finalReason == StopReason.ERROR) {
+            stream.send(AssistantMessageEvent.Error(finalReason, finalMsg))
+        } else {
+            stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        }
         stream.end(finalMsg)
     }
 
@@ -604,9 +619,11 @@ public class OpenAiSdkResponsesApi(
         }
 
         withContext(Dispatchers.IO) {
-            val lease = acquireOpenAiSdkClient(clientPool, model, options)
+            val binding = acquireOpenAiSdkClient(clientPool, model, options)
             try {
-                withCloseOnCancel(lease.client.responses().createStreaming(params)) { responseStream ->
+                withCloseOnCancel(
+                    binding.client.responses().createStreaming(params, binding.requestOptions),
+                ) { responseStream ->
                     val iter = responseStream.stream().iterator()
                     while (iter.hasNext()) {
                         ensureActive()
@@ -825,7 +842,7 @@ public class OpenAiSdkResponsesApi(
                     }
                 }
             } finally {
-                clientPool.release(lease)
+                clientPool.release(binding.lease)
             }
         }
 
@@ -837,8 +854,9 @@ public class OpenAiSdkResponsesApi(
             stream.send(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
         }
         if (activeThinkingIdx in blocks.indices && activeThinkingAcc != null) {
+            val prev = blocks[activeThinkingIdx] as ThinkingContent
             val full = activeThinkingAcc!!.fullText()
-            blocks[activeThinkingIdx] = ThinkingContent(full)
+            blocks[activeThinkingIdx] = prev.copy(thinking = full)
             output = output.copy(content = blocks.toList())
             stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
         }
@@ -862,7 +880,11 @@ public class OpenAiSdkResponsesApi(
             else -> StopReason.STOP
         }
         val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
-        stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        if (finalReason == StopReason.ERROR || finalReason == StopReason.ABORTED) {
+            stream.send(AssistantMessageEvent.Error(finalReason, finalMsg))
+        } else {
+            stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        }
         stream.end(finalMsg)
     }
 
@@ -1175,17 +1197,21 @@ private val responsesToolParamsCache: IdentityCache<JsonObject, FunctionTool.Par
 
 internal data class OpenAiSdkClientKey(
     val baseUrl: String,
-    val apiKey: String,
-    val maxRetries: Int,
-    val timeoutMs: Long,
-    val authHeader: String?,
 )
+
+internal data class OpenAiSdkRequestBinding(
+    val lease: SdkClientPool.Lease<OpenAIClient>,
+    val client: OpenAIClient,
+    val requestOptions: RequestOptions,
+)
+
+private val DEFAULT_OPENAI_SDK_TIMEOUT: Duration = Duration.ofMinutes(10)
 
 internal fun acquireOpenAiSdkClient(
     pool: SdkClientPool<OpenAiSdkClientKey, OpenAIClient>,
     model: Model,
     options: SimpleStreamOptions,
-): SdkClientPool.Lease<OpenAIClient> {
+): OpenAiSdkRequestBinding {
     val apiKey = resolveApiKey(model, options)
     val mergedHeaders = mergeRequestHeaders(
         defaults = emptyMap(),
@@ -1198,27 +1224,51 @@ internal fun acquireOpenAiSdkClient(
     }
     val effectiveBaseUrl = model.baseUrl.trimEnd('/')
     val effectiveKey = apiKey ?: "placeholder"
-    val maxRetries = options.maxRetries ?: 2
-    val timeoutMs = options.timeoutMs?.takeIf { it > 0L } ?: Duration.ofMinutes(10).toMillis()
+    val maxRetries = (options.maxRetries ?: 2).coerceAtLeast(0)
+    val timeoutMs = options.timeoutMs?.takeIf { it > 0L } ?: DEFAULT_OPENAI_SDK_TIMEOUT.toMillis()
+    val bearerToken = if (authHeader != null && authHeader.startsWith("Bearer ", ignoreCase = true)) {
+        authHeader.substring(7).trim()
+    } else if (authHeader == null) {
+        effectiveKey
+    } else {
+        null
+    }
     val cacheKey = OpenAiSdkClientKey(
         baseUrl = effectiveBaseUrl,
-        apiKey = effectiveKey,
-        maxRetries = maxRetries,
-        timeoutMs = timeoutMs,
-        authHeader = authHeader,
     )
-    return pool.acquire(cacheKey) {
+    val lease = pool.acquire(cacheKey) {
         val builder = OpenAIOkHttpClient.builder()
-            .apiKey(effectiveKey)
-            .maxRetries(maxRetries)
-            .timeout(Duration.ofMillis(timeoutMs))
+            .maxRetries(2)
+            .timeout(DEFAULT_OPENAI_SDK_TIMEOUT)
+            .apiKey("placeholder")
         if (effectiveBaseUrl.isNotBlank()) {
             builder.baseUrl(effectiveBaseUrl)
         }
-        if (authHeader != null) {
-            builder.putHeader("Authorization", authHeader)
-        }
         builder.build()
+    }
+    try {
+        val perRequestClient = lease.client.withOptions { b ->
+            b.maxRetries(maxRetries)
+            if (bearerToken != null) {
+                b.apiKey(bearerToken)
+            } else {
+                // Non-Bearer Authorization scheme: keep placeholder apiKey so SDK credential validation
+                // succeeds, suppress the default Bearer header via removeHeaders, and attach the custom value.
+                b.removeHeaders("Authorization")
+                b.putHeader("Authorization", authHeader!!)
+            }
+        }
+        val requestOptions = RequestOptions.builder()
+            .timeout(Duration.ofMillis(timeoutMs))
+            .build()
+        return OpenAiSdkRequestBinding(
+            lease = lease,
+            client = perRequestClient,
+            requestOptions = requestOptions,
+        )
+    } catch (t: Throwable) {
+        pool.release(lease)
+        throw t
     }
 }
 

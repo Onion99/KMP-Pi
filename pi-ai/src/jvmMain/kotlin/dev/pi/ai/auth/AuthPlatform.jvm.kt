@@ -15,7 +15,6 @@ import java.awt.Desktop
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.URI
-import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -138,14 +137,14 @@ public class FileCredentialStore(
         providerMutex(providerId).withLock {
             // Only hold fileMutex around brief disk reads/writes, never across network OAuth refreshes inside `fn`
             val current = fileMutex.withLock {
-                readRawMap()[providerId]?.let {
+                readRawMap(strict = true)[providerId]?.let {
                     runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), it) }.getOrNull()
                 }
             }
             val next = fn(current)
             if (next != null) {
                 fileMutex.withLock {
-                    val raw = readRawMap().toMutableMap()
+                    val raw = readRawMap(strict = true).toMutableMap()
                     raw[providerId] = PiAiJson.encodeToJsonElement(Credential.serializer(), next)
                     writeRawMap(raw)
                 }
@@ -156,15 +155,17 @@ public class FileCredentialStore(
         }
 
     override suspend fun delete(providerId: String) {
-        fileMutex.withLock {
-            val raw = readRawMap().toMutableMap()
-            if (raw.remove(providerId) != null) {
-                writeRawMap(raw)
+        providerMutex(providerId).withLock {
+            fileMutex.withLock {
+                val raw = readRawMap(strict = true).toMutableMap()
+                if (raw.remove(providerId) != null) {
+                    writeRawMap(raw)
+                }
             }
         }
     }
 
-    private fun readRawMap(): Map<String, JsonElement> {
+    private fun readRawMap(strict: Boolean = false): Map<String, JsonElement> {
         if (!Files.isRegularFile(authPath)) {
             cachedFile = null
             return emptyMap()
@@ -175,15 +176,23 @@ public class FileCredentialStore(
         if (cached != null && mtime >= 0L && size >= 0L && cached.mtimeNanos == mtime && cached.size == size) {
             return cached.map
         }
-        val text = runCatching { Files.readString(authPath, StandardCharsets.UTF_8) }.getOrNull()
-            ?.removePrefix("\uFEFF")
-            ?.trim()
-            .orEmpty()
+        val text = try {
+            Files.readString(authPath, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim()
+        } catch (t: Throwable) {
+            if (strict) throw IllegalStateException("Failed to read credentials file $authPath: ${t.message}", t)
+            return emptyMap()
+        }
         if (text.isEmpty()) {
             cachedFile = null
             return emptyMap()
         }
-        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return emptyMap()
+        val obj = runCatching { PiAiJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+        if (obj == null) {
+            if (strict) {
+                throw IllegalStateException("Refusing to overwrite malformed credentials file: $authPath")
+            }
+            return emptyMap()
+        }
         if (mtime >= 0L && size >= 0L) {
             cachedFile = CachedAuthFile(mtime, size, obj)
         }
@@ -232,26 +241,27 @@ public actual suspend fun startOAuthCallbackServer(
     expectedState: String?,
 ): OAuthCallbackHandle {
     requireLoopbackOAuthHost(host)
+    requireValidOAuthPort(port)
+    val bindHost = normalizeOAuthBindHost(host)
+    val normalizedPath = if (path.startsWith("/")) path else "/$path"
     val result = CompletableDeferred<Map<String, String>>()
-    val executor = Executors.newCachedThreadPool { r -> Thread(r, "pi-oauth-callback").apply { isDaemon = true } }
+    val executor = Executors.newFixedThreadPool(4) { r -> Thread(r, "pi-oauth-callback").apply { isDaemon = true } }
     val servers = mutableListOf<HttpServer>()
 
     fun attachContext(server: HttpServer) {
         server.executor = executor
-        server.createContext(path) { exchange ->
+        server.createContext(normalizedPath) { exchange ->
             try {
+                if (exchange.requestURI.path != normalizedPath) {
+                    sendHtml(exchange, 404, renderOAuthHtml("Not found", "Unknown callback path."))
+                    return@createContext
+                }
                 if (!exchange.requestMethod.equals("GET", ignoreCase = true)) {
                     sendHtml(exchange, 405, renderOAuthHtml("Authentication failed", "Method not allowed."))
                     return@createContext
                 }
-                val query = parseQueryParams(exchange.requestURI.rawQuery)
-                val err = query["error"]
-                if (!err.isNullOrBlank()) {
-                    val desc = query["error_description"] ?: err
-                    sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "$providerName authorization failed: $desc"))
-                    result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
-                    return@createContext
-                }
+                val query = parseOAuthQueryParams(exchange.requestURI.rawQuery)
+                // Always verify CSRF state BEFORE trusting callback error parameters (RFC 6749 §4.1.2.1).
                 if (expectedState != null) {
                     val actualState = query["state"]
                     val stateMatches = actualState != null && MessageDigest.isEqual(
@@ -262,6 +272,13 @@ public actual suspend fun startOAuthCallbackServer(
                         sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "OAuth state mismatch."))
                         return@createContext
                     }
+                }
+                val err = query["error"]
+                if (!err.isNullOrBlank()) {
+                    val desc = sanitizeOAuthErrorText(query["error_description"] ?: err).ifEmpty { "authorization_error" }
+                    sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "$providerName authorization failed: $desc"))
+                    result.completeExceptionally(IllegalStateException("$providerName authorization failed: $desc"))
+                    return@createContext
                 }
                 if (query["code"].isNullOrBlank()) {
                     sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "Missing authorization code."))
@@ -277,20 +294,20 @@ public actual suspend fun startOAuthCallbackServer(
                 )
                 result.complete(query)
             } catch (t: Throwable) {
-                runCatching { sendHtml(exchange, 500, renderOAuthHtml("Authentication failed", t.message ?: "Internal error")) }
-                result.completeExceptionally(t)
+                // Never fail the pending OAuth login on malformed unauthenticated HTTP requests.
+                runCatching { sendHtml(exchange, 400, renderOAuthHtml("Authentication failed", "Malformed callback request.")) }
             }
         }
     }
 
-    val primary = HttpServer.create(InetSocketAddress(host, port), 0)
+    val primary = HttpServer.create(InetSocketAddress(bindHost, port), 0)
     attachContext(primary)
     primary.start()
     servers += primary
     val boundPort = primary.address.port
 
     // On Windows/macOS, `localhost` often resolves to IPv6 `::1` first. Best-effort bind `::1` as well.
-    if (host == "127.0.0.1" || host.equals("localhost", ignoreCase = true)) {
+    if (bindHost == "127.0.0.1" || bindHost.equals("localhost", ignoreCase = true)) {
         runCatching {
             val ipv6 = HttpServer.create(InetSocketAddress("::1", boundPort), 0)
             attachContext(ipv6)
@@ -299,7 +316,7 @@ public actual suspend fun startOAuthCallbackServer(
         }
     }
 
-    val uri = "http://$host:$boundPort$path"
+    val uri = "http://${formatLoopbackUriHost(host)}:$boundPort$normalizedPath"
 
     return object : OAuthCallbackHandle {
         override val redirectUri: String = uri
@@ -325,19 +342,6 @@ private fun sendHtml(exchange: com.sun.net.httpserver.HttpExchange, status: Int,
     exchange.responseHeaders.set("Connection", "close")
     exchange.sendResponseHeaders(status, bytes.size.toLong())
     exchange.responseBody.use { it.write(bytes) }
-}
-
-private fun parseQueryParams(rawQuery: String?): Map<String, String> {
-    if (rawQuery.isNullOrEmpty()) return emptyMap()
-    val out = LinkedHashMap<String, String>()
-    for (pair in rawQuery.split('&')) {
-        if (pair.isEmpty()) continue
-        val eq = pair.indexOf('=')
-        val k = URLDecoder.decode(if (eq >= 0) pair.substring(0, eq) else pair, StandardCharsets.UTF_8)
-        val v = if (eq >= 0) URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8) else ""
-        out[k] = v
-    }
-    return out
 }
 
 internal fun renderOAuthHtml(title: String, message: String): String =
