@@ -8,6 +8,336 @@ public const val FAKE_CURSOR_END: String = "\u001B_pi:/fc\u0007"
 public data class RgbColor(val r: Int, val g: Int, val b: Int)
 
 /**
+ * Host terminal color capability level used for automatic SGR degradation (`NO_COLOR`, 16-color,
+ * 256-color, or 24-bit TrueColor).
+ */
+public enum class TerminalColorSupport {
+    NONE,
+    ANSI_16,
+    ANSI_256,
+    TRUECOLOR,
+}
+
+/**
+ * Detects host terminal color depth from standard environment variables (`NO_COLOR`, `FORCE_COLOR`,
+ * `COLORTERM`, `TERM`, `TERM_PROGRAM`, `WT_SESSION`) and platform VTP support.
+ */
+public fun detectTerminalColorSupport(
+    noColorEnv: String? = null,
+    forceColorEnv: String? = null,
+    colorTermEnv: String? = null,
+    termEnv: String? = null,
+    termProgramEnv: String? = null,
+    wtSessionEnv: String? = null,
+    isWindows: Boolean = false,
+    hasWindowsVtp: Boolean = true,
+): TerminalColorSupport {
+    // https://no-color.org/: any non-empty NO_COLOR disables ANSI colors unless explicitly overridden.
+    if (!noColorEnv.isNullOrEmpty()) return TerminalColorSupport.NONE
+    val force = forceColorEnv?.trim()?.lowercase()
+    when (force) {
+        "0", "false", "none" -> return TerminalColorSupport.NONE
+        "1" -> return TerminalColorSupport.ANSI_16
+        "2" -> return TerminalColorSupport.ANSI_256
+        "3", "truecolor", "24bit" -> return TerminalColorSupport.TRUECOLOR
+    }
+    val term = termEnv?.trim()?.lowercase().orEmpty()
+    if (term == "dumb") return TerminalColorSupport.NONE
+
+    val colorTerm = colorTermEnv?.trim()?.lowercase().orEmpty()
+    if ("truecolor" in colorTerm || "24bit" in colorTerm) {
+        return TerminalColorSupport.TRUECOLOR
+    }
+    val termProgram = termProgramEnv?.trim()?.lowercase().orEmpty()
+    if (termProgram == "apple_terminal") {
+        return TerminalColorSupport.ANSI_256
+    }
+    if (termProgram in setOf("iterm.app", "wezterm", "vscode", "hyper", "warpterminal", "ghostty", "alacritty", "rio")) {
+        return TerminalColorSupport.TRUECOLOR
+    }
+    if ("direct" in term || "truecolor" in term || "kitty" in term || "wezterm" in term || "alacritty" in term || "ghostty" in term) {
+        return TerminalColorSupport.TRUECOLOR
+    }
+    if (isWindows) {
+        if (!wtSessionEnv.isNullOrBlank()) return TerminalColorSupport.TRUECOLOR
+        return if (hasWindowsVtp) TerminalColorSupport.TRUECOLOR else TerminalColorSupport.ANSI_16
+    }
+    if ("256color" in term || colorTerm.isNotEmpty()) {
+        return TerminalColorSupport.ANSI_256
+    }
+    if (term.isNotEmpty()) {
+        return TerminalColorSupport.ANSI_16
+    }
+    return TerminalColorSupport.TRUECOLOR
+}
+
+/**
+ * Maps a 24-bit RGB triplet to its nearest xterm 256-color palette index (16..255).
+ */
+public fun rgbToAnsi256(r: Int, g: Int, b: Int): Int {
+    val cr = r.coerceIn(0, 255)
+    val cg = g.coerceIn(0, 255)
+    val cb = b.coerceIn(0, 255)
+
+    // Nearest 6x6x6 color cube point (indices 16..231)
+    fun cubeLevel(v: Int): Int = when {
+        v < 48 -> 0
+        v < 115 -> 1
+        else -> ((v - 35) / 40).coerceIn(0, 5)
+    }
+    fun cubeValue(idx: Int): Int = if (idx == 0) 0 else 55 + idx * 40
+    val ri = cubeLevel(cr)
+    val gi = cubeLevel(cg)
+    val bi = cubeLevel(cb)
+    val cubeIdx = 16 + 36 * ri + 6 * gi + bi
+    val drC = cr - cubeValue(ri)
+    val dgC = cg - cubeValue(gi)
+    val dbC = cb - cubeValue(bi)
+    val cubeDist = drC * drC + dgC * dgC + dbC * dbC
+
+    // Nearest 24-step grayscale point (indices 232..255: 8, 18, ..., 238)
+    val avg = (cr + cg + cb) / 3
+    val grayStep = ((avg - 8 + 5) / 10).coerceIn(0, 23)
+    val grayVal = 8 + grayStep * 10
+    val drG = cr - grayVal
+    val dgG = cg - grayVal
+    val dbG = cb - grayVal
+    val grayDist = drG * drG + dgG * dgG + dbG * dbG
+
+    return if (grayDist < cubeDist) 232 + grayStep else cubeIdx
+}
+
+private val ANSI_16_PALETTE: Array<IntArray> = arrayOf(
+    intArrayOf(0, 0, 0),       // 0 black
+    intArrayOf(170, 0, 0),     // 1 red
+    intArrayOf(0, 170, 0),     // 2 green
+    intArrayOf(170, 85, 0),    // 3 yellow
+    intArrayOf(0, 0, 170),     // 4 blue
+    intArrayOf(170, 0, 170),   // 5 magenta
+    intArrayOf(0, 170, 170),   // 6 cyan
+    intArrayOf(170, 170, 170), // 7 white
+    intArrayOf(85, 85, 85),    // 8 bright black
+    intArrayOf(255, 85, 85),   // 9 bright red
+    intArrayOf(85, 255, 85),   // 10 bright green
+    intArrayOf(255, 255, 85),  // 11 bright yellow
+    intArrayOf(85, 85, 255),   // 12 bright blue
+    intArrayOf(255, 85, 255),  // 13 bright magenta
+    intArrayOf(85, 255, 255),  // 14 bright cyan
+    intArrayOf(255, 255, 255), // 15 bright white
+)
+
+/**
+ * Maps a 24-bit RGB triplet to the nearest ANSI 16-color SGR parameter (`30..37`/`90..97` for fg,
+ * `40..47`/`100..107` for bg).
+ */
+public fun rgbToAnsi16Sgr(r: Int, g: Int, b: Int, isBackground: Boolean = false): Int {
+    val cr = r.coerceIn(0, 255)
+    val cg = g.coerceIn(0, 255)
+    val cb = b.coerceIn(0, 255)
+    var bestIdx = 0
+    var bestDist = Int.MAX_VALUE
+    for (i in ANSI_16_PALETTE.indices) {
+        val p = ANSI_16_PALETTE[i]
+        val dr = cr - p[0]
+        val dg = cg - p[1]
+        val db = cb - p[2]
+        val dist = dr * dr + dg * dg + db * db
+        if (dist < bestDist) {
+            bestDist = dist
+            bestIdx = i
+        }
+    }
+    return ansi16IndexToSgr(bestIdx, isBackground)
+}
+
+/**
+ * Maps an xterm 256-color index (0..255) to the nearest ANSI 16-color SGR parameter.
+ */
+public fun ansi256ToAnsi16Sgr(index: Int, isBackground: Boolean = false): Int {
+    val idx = index.coerceIn(0, 255)
+    if (idx < 16) return ansi16IndexToSgr(idx, isBackground)
+    if (idx >= 232) {
+        val gray = 8 + (idx - 232) * 10
+        return rgbToAnsi16Sgr(gray, gray, gray, isBackground)
+    }
+    val c = idx - 16
+    val r = (c / 36).let { if (it == 0) 0 else 55 + it * 40 }
+    val g = ((c / 6) % 6).let { if (it == 0) 0 else 55 + it * 40 }
+    val b = (c % 6).let { if (it == 0) 0 else 55 + it * 40 }
+    return rgbToAnsi16Sgr(r, g, b, isBackground)
+}
+
+private fun ansi16IndexToSgr(idx: Int, isBackground: Boolean): Int {
+    val bright = idx >= 8
+    val slot = idx and 7
+    return when {
+        !isBackground && !bright -> 30 + slot
+        !isBackground && bright -> 90 + slot
+        isBackground && !bright -> 40 + slot
+        else -> 100 + slot
+    }
+}
+
+/**
+ * Adapts ANSI SGR color sequences in [line] to the host terminal's [support] level.
+ * Returns [line] untouched with zero allocations when [support] is [TerminalColorSupport.TRUECOLOR]
+ * or no escape sequences are present.
+ */
+public fun adaptAnsiColorsForSupport(line: String, support: TerminalColorSupport): String {
+    if (support == TerminalColorSupport.TRUECOLOR || '\u001B' !in line) return line
+    val len = line.length
+    val sb = StringBuilder(len)
+    var i = 0
+    while (i < len) {
+        if (line[i] == '\u001B') {
+            val ansiLen = ansiCodeLength(line, i)
+            if (ansiLen > 0) {
+                val end = i + ansiLen
+                if (ansiLen >= 3 && line[i + 1] == '[' && line[end - 1] == 'm') {
+                    appendAdaptedSgr(sb, line, i + 2, end - 1, support)
+                } else {
+                    sb.append(line, i, end)
+                }
+                i = end
+                continue
+            }
+        }
+        sb.append(line[i])
+        i++
+    }
+    return sb.toString()
+}
+
+private fun appendAdaptedSgr(
+    out: StringBuilder,
+    line: String,
+    bodyStart: Int,
+    bodyEnd: Int,
+    support: TerminalColorSupport,
+) {
+    if (bodyStart >= bodyEnd) {
+        out.append("\u001B[m")
+        return
+    }
+    // Preserve non-standard private CSI ...m untouched
+    for (k in bodyStart until bodyEnd) {
+        val ch = line[k]
+        if (ch !in '0'..'9' && ch != ';' && ch != ':') {
+            out.append(line, bodyStart - 2, bodyEnd + 1)
+            return
+        }
+    }
+
+    val tokens = line.substring(bodyStart, bodyEnd).split(';')
+    val emitted = ArrayList<String>(tokens.size)
+    var idx = 0
+    while (idx < tokens.size) {
+        val raw = tokens[idx]
+        if (raw.isEmpty()) {
+            emitted.add("0")
+            idx++
+            continue
+        }
+        if (':' in raw) {
+            val sub = raw.split(':')
+            val lead = sub.firstOrNull()?.toIntOrNull()
+            if (lead == 38 || lead == 48 || lead == 58) {
+                val isBg = lead == 48
+                val mode = sub.getOrNull(1)?.toIntOrNull()
+                if (mode == 5) {
+                    val colorIdx = sub.getOrNull(2)?.toIntOrNull()
+                    if (colorIdx != null) {
+                        when (support) {
+                            TerminalColorSupport.NONE -> Unit
+                            TerminalColorSupport.ANSI_16 -> if (lead != 58) emitted.add(ansi256ToAnsi16Sgr(colorIdx, isBg).toString())
+                            TerminalColorSupport.ANSI_256 -> emitted.add("$lead;5;$colorIdx")
+                            TerminalColorSupport.TRUECOLOR -> emitted.add(raw)
+                        }
+                    }
+                } else if (mode == 2) {
+                    // ITU T.416 `38:2:cs:r:g:b` (6 parts) or short `38:2:r:g:b` (5 parts)
+                    val offset = if (sub.size >= 6) 3 else 2
+                    val r = sub.getOrNull(offset)?.toIntOrNull()
+                    val g = sub.getOrNull(offset + 1)?.toIntOrNull()
+                    val b = sub.getOrNull(offset + 2)?.toIntOrNull()
+                    if (r != null && g != null && b != null) {
+                        when (support) {
+                            TerminalColorSupport.NONE -> Unit
+                            TerminalColorSupport.ANSI_16 -> if (lead != 58) emitted.add(rgbToAnsi16Sgr(r, g, b, isBg).toString())
+                            TerminalColorSupport.ANSI_256 -> emitted.add("$lead;5;${rgbToAnsi256(r, g, b)}")
+                            TerminalColorSupport.TRUECOLOR -> emitted.add(raw)
+                        }
+                    }
+                }
+            } else {
+                emitted.add(raw)
+            }
+            idx++
+            continue
+        }
+
+        val p = raw.toIntOrNull()
+        if (p == null) {
+            emitted.add(raw)
+            idx++
+            continue
+        }
+        when (p) {
+            38, 48, 58 -> {
+                val isBg = p == 48
+                val mode = tokens.getOrNull(idx + 1)?.toIntOrNull()
+                if (mode == 5 && idx + 2 < tokens.size) {
+                    val colorIdx = tokens[idx + 2].toIntOrNull()
+                    if (colorIdx != null) {
+                        when (support) {
+                            TerminalColorSupport.NONE -> Unit
+                            TerminalColorSupport.ANSI_16 -> if (p != 58) emitted.add(ansi256ToAnsi16Sgr(colorIdx, isBg).toString())
+                            TerminalColorSupport.ANSI_256 -> emitted.add("$p;5;$colorIdx")
+                            TerminalColorSupport.TRUECOLOR -> emitted.add("$p;5;$colorIdx")
+                        }
+                    }
+                    idx += 3
+                } else if (mode == 2 && idx + 4 < tokens.size) {
+                    val r = tokens[idx + 2].toIntOrNull()
+                    val g = tokens[idx + 3].toIntOrNull()
+                    val b = tokens[idx + 4].toIntOrNull()
+                    if (r != null && g != null && b != null) {
+                        when (support) {
+                            TerminalColorSupport.NONE -> Unit
+                            TerminalColorSupport.ANSI_16 -> if (p != 58) emitted.add(rgbToAnsi16Sgr(r, g, b, isBg).toString())
+                            TerminalColorSupport.ANSI_256 -> emitted.add("$p;5;${rgbToAnsi256(r, g, b)}")
+                            TerminalColorSupport.TRUECOLOR -> emitted.add("$p;2;$r;$g;$b")
+                        }
+                    }
+                    idx += 5
+                } else {
+                    idx++
+                }
+            }
+            in 30..37, 39, in 40..47, 49, 59, in 90..97, in 100..107 -> {
+                if (support != TerminalColorSupport.NONE && !(support == TerminalColorSupport.ANSI_16 && p == 59)) {
+                    emitted.add(raw)
+                }
+                idx++
+            }
+            else -> {
+                emitted.add(raw)
+                idx++
+            }
+        }
+    }
+
+    if (emitted.isNotEmpty()) {
+        out.append("\u001B[")
+        for (j in emitted.indices) {
+            if (j > 0) out.append(';')
+            out.append(emitted[j])
+        }
+        out.append('m')
+    }
+}
+
+/**
  * ANSI SGR & OSC styling helpers (16-color, 256-color, and 24-bit truecolor).
  */
 public object AnsiColors {

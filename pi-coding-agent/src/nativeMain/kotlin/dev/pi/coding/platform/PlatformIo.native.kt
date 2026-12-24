@@ -38,6 +38,7 @@ internal expect fun nativeListDirWithMetadata(path: String): List<DirEntryMeta>
 internal expect fun nativeRename(from: String, to: String): Boolean
 internal expect fun nativeRemove(path: String): Boolean
 internal expect fun nativeCopyToClipboard(text: String): Boolean
+internal expect suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String?
 internal expect fun createNativeProcessExecutor(): ProcessExecutor
 internal expect suspend fun nativeRunSearchBinary(
     binary: String,
@@ -673,7 +674,8 @@ public actual fun isWindowsPlatform(): Boolean = nativeIsWindows()
 
 public actual fun copyToClipboard(text: String): Boolean = nativeCopyToClipboard(text)
 
-public actual suspend fun openExternalEditor(initialText: String, extension: String): String? = null
+public actual suspend fun openExternalEditor(initialText: String, extension: String): String? =
+    nativeOpenExternalEditor(initialText, extension)
 
 public actual suspend fun runNativeSearchBinary(
     binary: String,

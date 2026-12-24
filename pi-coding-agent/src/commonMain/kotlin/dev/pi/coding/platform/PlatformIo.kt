@@ -164,10 +164,67 @@ public expect fun isWindowsPlatform(): Boolean
 public expect fun copyToClipboard(text: String): Boolean
 
 /**
+ * Thrown when launching the user's configured external editor fails (e.g. missing binary or non-zero exit)
+ * so interactive mode can report an actionable diagnostic instead of a generic cancellation message.
+ */
+public class ExternalEditorException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+/**
  * Launches the user's external `$VISUAL` / `$EDITOR` on a temporary file pre-filled with [initialText],
  * returning the edited contents when the editor exits cleanly, or `null` if unavailable/cancelled.
  */
 public expect suspend fun openExternalEditor(initialText: String, extension: String = ".md"): String?
+
+private val GUI_WAIT_EDITORS: Set<String> = setOf(
+    "code",
+    "code-insiders",
+    "cursor",
+    "windsurf",
+    "codium",
+    "subl",
+    "sublime_text",
+    "zed",
+    "atom",
+)
+
+/**
+ * Splits a `$VISUAL`/`$EDITOR` command line respecting single/double quotes and appends `--wait`
+ * automatically for known GUI editors when neither `-w` nor `--wait` is already present.
+ */
+internal fun prepareExternalEditorCommand(rawCommand: String, filePath: String): List<String> {
+    val parts = mutableListOf<String>()
+    val cur = StringBuilder()
+    var quote: Char? = null
+    for (ch in rawCommand) {
+        when {
+            quote != null -> {
+                if (ch == quote) quote = null else cur.append(ch)
+            }
+            ch == '"' || ch == '\'' -> quote = ch
+            ch.isWhitespace() -> if (cur.isNotEmpty()) {
+                parts += cur.toString()
+                cur.clear()
+            }
+            else -> cur.append(ch)
+        }
+    }
+    if (cur.isNotEmpty()) parts += cur.toString()
+    if (parts.isEmpty()) parts += rawCommand.trim()
+
+    val exeName = parts[0]
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .lowercase()
+        .removeSuffix(".exe")
+        .removeSuffix(".cmd")
+        .removeSuffix(".bat")
+    val hasWaitFlag = parts.drop(1).any { it == "--wait" || it == "-w" }
+    if (exeName in GUI_WAIT_EDITORS && !hasWaitFlag) {
+        parts += "--wait"
+    }
+    parts += filePath
+    return parts
+}
 
 internal fun sanitizeTempFileComponent(raw: String, fallback: String, allowLeadingDot: Boolean = false): String {
     if (raw.isEmpty()) return fallback

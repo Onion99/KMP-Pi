@@ -196,6 +196,30 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         return rows
     }
 
+    private fun sliceExactRange(top: Int, end: Int): ArrayList<String> {
+        val count = (end - top).coerceAtLeast(0)
+        val slice = ArrayList<String>(count)
+        if (count == 0 || entries.isEmpty()) return slice
+        var low = 0
+        var high = entries.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (entries[mid].end <= top) low = mid + 1 else high = mid
+        }
+        var curIdx = low
+        while (curIdx < entries.size) {
+            val entry = entries[curIdx]
+            val segStart = entry.end - entry.lines.size
+            if (segStart >= end) break
+            val from = (top - segStart).coerceAtLeast(0)
+            val to = (end - segStart).coerceAtMost(entry.lines.size)
+            val lines = entry.lines
+            for (r in from until to) slice.add(lines[r])
+            curIdx++
+        }
+        return slice
+    }
+
     /**
      * Renders only the trailing entries needed to cover `[linesFromBottom, linesFromBottom + viewportHeight)`
      * from the bottom of the transcript. Falls back to exact [scrollLines] for small histories or already-exact state.
@@ -223,8 +247,7 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             val clampedFromBottom = safeFromBottom.coerceIn(0, maxTop)
             val top = (maxTop - clampedFromBottom).coerceAtLeast(0)
             val end = (top + safeVp).coerceAtMost(total)
-            val slice = ArrayList<String>((end - top).coerceAtLeast(0))
-            for (i in top until end) slice.add(all[i])
+            val slice = sliceExactRange(top, end)
             return ViewportSlice(slice, total, top, clampedFromBottom).also {
                 cachedTailSlice = it
                 cachedTailWidth = width
@@ -318,8 +341,7 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             val maxTop = (total - safeVp).coerceAtLeast(0)
             val top = safeTop.coerceIn(0, maxTop)
             val end = (top + safeVp).coerceAtMost(total)
-            val slice = ArrayList<String>((end - top).coerceAtLeast(0))
-            for (i in top until end) slice.add(all[i])
+            val slice = sliceExactRange(top, end)
             return ViewportSlice(slice, total, top, (maxTop - top).coerceAtLeast(0)).also {
                 cachedHeadSlice = it
                 cachedHeadWidth = width

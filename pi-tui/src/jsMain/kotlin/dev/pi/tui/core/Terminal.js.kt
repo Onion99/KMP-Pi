@@ -7,6 +7,8 @@ import dev.pi.tui.input.StdinBuffer
 import dev.pi.tui.input.TerminalMultiplexer
 import dev.pi.tui.input.detectTerminalMultiplexer
 import dev.pi.tui.input.shouldProbeKittyProtocol
+import dev.pi.tui.util.TerminalColorSupport
+import dev.pi.tui.util.detectTerminalColorSupport
 
 private fun isNodeTty(): Boolean =
     js("typeof process !== 'undefined' && process != null && process.stdout != null && process.stdin != null")
@@ -28,9 +30,16 @@ public class NodeProcessTerminal(
     private var resizeListener: (() -> Unit)? = null
     private var exitListener: (() -> Unit)? = null
     private var escapeFlushTimer: dynamic = null
+    private var onBatchStartHook: (() -> Unit)? = null
+    private var onBatchEndHook: (() -> Unit)? = null
     private var rawMode = false
     private var running = false
     private val kittyNegotiator = KittyProtocolNegotiator()
+
+    override fun setInputBatchHooks(onBatchStart: () -> Unit, onBatchEnd: () -> Unit) {
+        onBatchStartHook = onBatchStart
+        onBatchEndHook = onBatchEnd
+    }
 
     override val kittyProtocolActive: Boolean
         get() = kittyNegotiator.isActive
@@ -60,6 +69,22 @@ public class NodeProcessTerminal(
                 termEnv = env?.TERM as? String,
             )
         }.getOrDefault(TerminalMultiplexer.NONE)
+
+    override val colorSupport: TerminalColorSupport by lazy {
+        runCatching {
+            val env: dynamic = js("process.env")
+            val isWin = js("process.platform === 'win32'").unsafeCast<Boolean>()
+            detectTerminalColorSupport(
+                noColorEnv = env?.NO_COLOR as? String,
+                forceColorEnv = env?.FORCE_COLOR as? String,
+                colorTermEnv = env?.COLORTERM as? String,
+                termEnv = env?.TERM as? String,
+                termProgramEnv = env?.TERM_PROGRAM as? String,
+                wtSessionEnv = env?.WT_SESSION as? String,
+                isWindows = isWin,
+            )
+        }.getOrDefault(TerminalColorSupport.TRUECOLOR)
+    }
 
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
         if (running) return
@@ -105,11 +130,23 @@ public class NodeProcessTerminal(
                 escapeFlushTimer = null
             }
             val str = chunk.toString()
-            buf.process(str)
+            onBatchStartHook?.invoke()
+            try {
+                buf.process(str)
+            } finally {
+                onBatchEndHook?.invoke()
+            }
             if (running && buf.hasPendingInput && !buf.isInPaste) {
                 escapeFlushTimer = js("setTimeout")({
                     escapeFlushTimer = null
-                    if (running) buf.flushIncompleteSequence()
+                    if (running) {
+                        onBatchStartHook?.invoke()
+                        try {
+                            buf.flushIncompleteSequence()
+                        } finally {
+                            onBatchEndHook?.invoke()
+                        }
+                    }
                 }, 25)
             }
         }

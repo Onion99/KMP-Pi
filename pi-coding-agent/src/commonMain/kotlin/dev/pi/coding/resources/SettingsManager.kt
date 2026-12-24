@@ -45,6 +45,7 @@ public data class PiSettings(
     val showInspector: Boolean = true,
     val showThinking: Boolean = true,
     val expandTools: Boolean = false,
+    val hardwareCursor: Boolean = false,
 ) {
     internal fun sanitized(): PiSettings {
         val cleanRetry = retry.sanitized()
@@ -78,6 +79,7 @@ public class SettingsManager private constructor(
     public fun getShowInspector(): Boolean = settings.showInspector
     public fun getShowThinking(): Boolean = settings.showThinking
     public fun getExpandTools(): Boolean = settings.expandTools
+    public fun getHardwareCursor(): Boolean = settings.hardwareCursor
 
     public fun setTheme(theme: String?) {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
@@ -113,6 +115,11 @@ public class SettingsManager private constructor(
     public fun setExpandTools(enabled: Boolean) {
         settings = settings.copy(expandTools = enabled)
         globalSettings = globalSettings.copy(expandTools = enabled)
+    }
+
+    public fun setHardwareCursor(enabled: Boolean) {
+        settings = settings.copy(hardwareCursor = enabled)
+        globalSettings = globalSettings.copy(hardwareCursor = enabled)
     }
 
     public fun setDefaultModel(provider: String?, modelId: String?) {

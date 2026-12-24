@@ -3,10 +3,10 @@ package dev.pi.tui.input
 public val TUI_DEFAULT_KEYBINDINGS: Map<String, List<String>> = linkedMapOf(
     // Editor & input actions
     "tui.editor.submit" to listOf("enter"),
-    "tui.editor.newline" to listOf("shift+enter", "alt+enter"),
+    "tui.editor.newline" to listOf("shift+enter", "alt+enter", "ctrl+j"),
     "tui.editor.backspace" to listOf("backspace"),
     "tui.editor.deleteForward" to listOf("delete", "ctrl+d"),
-    "tui.editor.deleteWordBackward" to listOf("ctrl+w", "alt+backspace"),
+    "tui.editor.deleteWordBackward" to listOf("ctrl+w", "alt+backspace", "ctrl+backspace"),
     "tui.editor.deleteWordForward" to listOf("alt+d"),
     "tui.editor.deleteToLineStart" to listOf("ctrl+u"),
     "tui.editor.deleteToLineEnd" to listOf("ctrl+k"),

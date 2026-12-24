@@ -178,7 +178,110 @@ internal actual fun nativeRename(from: String, to: String): Boolean = rename(fro
 
 internal actual fun nativeRemove(path: String): Boolean = remove(path) == 0
 
-internal actual fun nativeCopyToClipboard(text: String): Boolean = false
+private fun tryLinuxClipboardCommand(args: List<String>, bytes: ByteArray): Boolean = memScoped {
+    val inPipe = allocArray<IntVar>(2)
+    if (pipe(inPipe) != 0) return false
+    val readFd = inPipe[0]
+    val writeFd = inPipe[1]
+    val argv = allocArray<CPointerVar<ByteVar>>(args.size + 1)
+    for (i in args.indices) argv[i] = args[i].cstr.ptr
+    argv[args.size] = null
+
+    val pid = fork()
+    if (pid < 0) {
+        close(readFd)
+        close(writeFd)
+        return false
+    }
+    if (pid == 0) {
+        dup2(readFd, STDIN_FILENO)
+        val devNull = open("/dev/null", O_WRONLY)
+        if (devNull >= 0) {
+            dup2(devNull, STDOUT_FILENO)
+            dup2(devNull, STDERR_FILENO)
+            if (devNull != STDOUT_FILENO && devNull != STDERR_FILENO) close(devNull)
+        }
+        close(readFd)
+        close(writeFd)
+        execvp(args[0], argv)
+        _exit(127)
+    }
+    close(readFd)
+    if (bytes.isNotEmpty()) {
+        bytes.usePinned { pinned ->
+            var offset = 0
+            while (offset < bytes.size) {
+                val n = write(writeFd, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
+                if (n > 0) {
+                    offset += n
+                } else if (n < 0 && errno == EINTR) {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    close(writeFd)
+    val status = alloc<IntVar>()
+    while (true) {
+        val r = waitpid(pid, status.ptr, 0)
+        if (r < 0 && errno == EINTR) continue
+        break
+    }
+    status.value == 0
+}
+
+internal actual fun nativeCopyToClipboard(text: String): Boolean {
+    val bytes = text.encodeToByteArray()
+    val candidates = listOf(
+        listOf("wl-copy"),
+        listOf("xclip", "-selection", "clipboard"),
+        listOf("xsel", "--clipboard", "--input"),
+    )
+    return candidates.any { tryLinuxClipboardCommand(it, bytes) }
+}
+
+internal actual suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String? =
+    withContext(Dispatchers.IO) {
+        val editorRaw = getenv("VISUAL")?.toKString()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: getenv("EDITOR")?.toKString()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "vi"
+        val fs = defaultFileSystem()
+        val tmpPath = fs.createTempFile("pi-edit-", extension)
+        try {
+            fs.writeText(tmpPath, initialText)
+            val cmdParts = prepareExternalEditorCommand(editorRaw, tmpPath)
+            val exitStatus = memScoped {
+                val argv = allocArray<CPointerVar<ByteVar>>(cmdParts.size + 1)
+                for (i in cmdParts.indices) argv[i] = cmdParts[i].cstr.ptr
+                argv[cmdParts.size] = null
+                val pid = fork()
+                if (pid < 0) throw ExternalEditorException("fork() failed launching '${cmdParts.first()}'")
+                if (pid == 0) {
+                    execvp(cmdParts[0], argv)
+                    _exit(127)
+                }
+                val status = alloc<IntVar>()
+                while (true) {
+                    val r = waitpid(pid, status.ptr, 0)
+                    if (r < 0 && errno == EINTR) continue
+                    break
+                }
+                status.value
+            }
+            val code = if ((exitStatus and 0x7F) == 0) (exitStatus ushr 8) and 0xFF else 1
+            if (code == 127) {
+                throw ExternalEditorException("Could not start editor '${cmdParts.first()}'")
+            }
+            if (code != 0) {
+                throw ExternalEditorException("Editor '${cmdParts.first()}' exited with code $code")
+            }
+            fs.readText(tmpPath)
+        } finally {
+            runCatching { nativeRemove(tmpPath) }
+        }
+    }
 
 internal actual fun nativeWritePrivateBytes(path: String, bytes: ByteArray) {
     val fd = open(path, O_WRONLY or O_CREAT or O_EXCL, 0x180)

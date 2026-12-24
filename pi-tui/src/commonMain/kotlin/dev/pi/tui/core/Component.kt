@@ -1,5 +1,7 @@
 package dev.pi.tui.core
 
+import dev.pi.tui.input.MouseEvent
+
 /**
  * Core renderable UI building block (mirrors TS `@earendil-works/pi-tui` `Component`).
  */
@@ -9,6 +11,11 @@ public interface Component {
 
     public fun render(width: Int): List<String>
     public fun handleInput(data: String) {}
+    /**
+     * Optional mouse handler receiving [event] with 0-based coordinates local to this component's
+     * rendered bounds. Returns `true` if handled.
+     */
+    public fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean = false
     public fun invalidate() {}
 }
 

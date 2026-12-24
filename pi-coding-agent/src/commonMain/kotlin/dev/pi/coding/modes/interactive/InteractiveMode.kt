@@ -33,6 +33,7 @@ import dev.pi.coding.messages.BashExecutionMessage
 import dev.pi.coding.messages.BranchSummaryMessage
 import dev.pi.coding.messages.CompactionSummaryMessage
 import dev.pi.coding.messages.CustomAppMessage
+import dev.pi.coding.platform.ExternalEditorException
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.platform.copyToClipboard
@@ -59,6 +60,7 @@ import dev.pi.tui.components.VStack
 import dev.pi.tui.core.Component
 import dev.pi.tui.core.Container
 import dev.pi.tui.core.InputListenerResult
+import dev.pi.tui.core.LayoutRect
 import dev.pi.tui.core.OverlayAnchor
 import dev.pi.tui.core.OverlayHandle
 import dev.pi.tui.core.OverlayOptions
@@ -71,6 +73,7 @@ import dev.pi.tui.core.VirtualTerminal
 import dev.pi.tui.input.AutocompleteItem
 import dev.pi.tui.input.CombinedAutocompleteProvider
 import dev.pi.tui.input.KeybindingsManager
+import dev.pi.tui.input.MouseEvent
 import dev.pi.tui.input.MouseEventKind
 import dev.pi.tui.input.SlashCommand
 import dev.pi.tui.input.parseKey
@@ -102,6 +105,7 @@ public data class InteractiveModeOptions(
     val initialImages: List<ImageContent> = emptyList(),
     val connectMcpOnStart: Boolean = true,
     val showInspector: Boolean = true,
+    val showHardwareCursor: Boolean = false,
     val clipboardCopy: (String) -> Boolean = ::copyToClipboard,
     val externalEditor: suspend (String) -> String? = { current -> openExternalEditor(current) },
     val nowMs: () -> Long = ::currentTimeMillis,
@@ -124,7 +128,12 @@ public class InteractiveMode(
     private val modeJob = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + modeJob)
 
-    public val tui: TUI = TUI(terminal = terminal, mode = options.tuiMode, scope = scope)
+    public val tui: TUI = TUI(
+        terminal = terminal,
+        mode = options.tuiMode,
+        showHardwareCursor = options.showHardwareCursor,
+        scope = scope,
+    )
 
     private val headerContainer = Container()
     private val chatContainer = Container()
@@ -140,6 +149,8 @@ public class InteractiveMode(
     private val assistantComponents = mutableListOf<AssistantMessageComponent>()
     private val toolComponents = LinkedHashMap<String, ToolExecutionComponent>()
     private val toolOrder = mutableListOf<ToolExecutionComponent>()
+    private var cachedInspectorTools: List<InspectorToolEntry> = emptyList()
+    private var inspectorToolsDirty: Boolean = true
     private var activeAssistant: AssistantMessageComponent? = null
 
     private var showThinking: Boolean = options.showThinking
@@ -192,7 +203,8 @@ public class InteractiveMode(
     private var activeToast: String? = null
     private var toastJob: Job? = null
 
-    // Fullscreen mouse drag & multi-click (double-click word, triple-click line) selection state
+    // Fullscreen mouse drag, scrollbar drag & multi-click (double-click word, triple-click line) selection state
+    private var scrollbarDragActive: Boolean = false
     private var mouseDragActive: Boolean = false
     private var mouseDragMoved: Boolean = false
     private var mouseDragStartRow: Int = 0
@@ -422,20 +434,34 @@ public class InteractiveMode(
     }
 
     private fun snapshotInspectorTools(): List<InspectorToolEntry> {
-        if (toolOrder.isEmpty()) return emptyList()
+        if (toolOrder.isEmpty()) {
+            cachedInspectorTools = emptyList()
+            inspectorToolsDirty = false
+            return emptyList()
+        }
+        if (!inspectorToolsDirty && activeTools.isEmpty()) {
+            return cachedInspectorTools
+        }
         val glyph = currentSpinnerGlyph()
-        val recent = toolOrder.takeLast(5)
-        return recent.map { comp ->
+        val start = (toolOrder.size - 5).coerceAtLeast(0)
+        val out = ArrayList<InspectorToolEntry>(toolOrder.size - start)
+        for (i in start until toolOrder.size) {
+            val comp = toolOrder[i]
             val run = activeTools[comp.toolCallId]
             val elapsed = if (run != null && comp.state == ToolBoxState.PENDING) formatElapsedSince(run.startedAtMs) else null
-            InspectorToolEntry(
-                toolName = comp.toolName,
-                target = comp.targetSummary,
-                state = comp.state,
-                spinnerGlyph = glyph,
-                elapsedText = elapsed,
+            out.add(
+                InspectorToolEntry(
+                    toolName = comp.toolName,
+                    target = comp.targetSummary,
+                    state = comp.state,
+                    spinnerGlyph = glyph,
+                    elapsedText = elapsed,
+                ),
             )
         }
+        cachedInspectorTools = out
+        if (activeTools.isEmpty()) inspectorToolsDirty = false
+        return out
     }
 
     private fun addChat(component: Component) {
@@ -467,6 +493,8 @@ public class InteractiveMode(
         toolComponents.clear()
         toolOrder.clear()
         activeTools.clear()
+        cachedInspectorTools = emptyList()
+        inspectorToolsDirty = true
         activeAssistant = null
         pendingRenderedUserMessages = 0
         welcomeBanner.setVisible(true)
@@ -499,6 +527,7 @@ public class InteractiveMode(
                             val toolComp = ToolExecutionComponent(tc.id, tc.name, tc.arguments, expanded = expandTools)
                             toolComponents[tc.id] = toolComp
                             toolOrder += toolComp
+                            inspectorToolsDirty = true
                             addChat(toolComp)
                         }
                     }
@@ -511,12 +540,14 @@ public class InteractiveMode(
                         ).also {
                             toolComponents[llm.toolCallId] = it
                             toolOrder += it
+                            inspectorToolsDirty = true
                             addChat(it)
                         }
                         toolComp.complete(
                             AgentToolResult(content = llm.content, details = llm.details),
                             isError = llm.isError,
                         )
+                        inspectorToolsDirty = true
                     }
                     else -> Unit
                 }
@@ -1027,20 +1058,25 @@ public class InteractiveMode(
         scope.launch {
             try {
                 tui.stop()
+                var launchError: String? = null
                 val edited = try {
                     options.externalEditor(current)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Throwable) {
+                } catch (e: ExternalEditorException) {
+                    launchError = e.message ?: "External editor failed"
+                    null
+                } catch (e: Throwable) {
+                    launchError = e.message ?: e::class.simpleName ?: "External editor failed"
                     null
                 }
                 if (!isActive) return@launch
                 tui.start()
                 tui.withRenderLock {
-                    if (edited != null) {
-                        editor.setText(edited.trimEnd('\r', '\n'))
-                    } else {
-                        showToast("External editor closed without saving changes.")
+                    when {
+                        edited != null -> editor.setText(edited.trimEnd('\r', '\n'))
+                        launchError != null -> showToast("External editor error: $launchError", InteractiveTheme::error)
+                        else -> showToast("External editor closed without saving changes.")
                     }
                     tui.renderNow()
                 }
@@ -1064,127 +1100,194 @@ public class InteractiveMode(
         }
     }
 
+    private fun scrollToScrollbarRow(sv: ScrollView, sb: LayoutRect, screenRow: Int) {
+        val maxTop = (sv.getContentHeight() - sv.getViewportHeight()).coerceAtLeast(0)
+        if (maxTop == 0) return
+        val span = (sb.height - 1).coerceAtLeast(1)
+        val rel = (screenRow - sb.y).coerceIn(0, span)
+        if (rel >= span) {
+            sv.scrollToEnd()
+        } else {
+            val targetTop = ((rel.toLong() * maxTop + span / 2) / span).toInt().coerceIn(0, maxTop)
+            sv.scrollTo(targetTop)
+        }
+    }
+
     private fun handleGlobalInputLocked(data: String): InputListenerResult? {
-        // SGR / X10 mouse handling: smooth wheel scrolling in fullscreen & modals, plus pane-aware
-        // fullscreen drag-select with automatic native clipboard + OSC 52 copy on release.
+        // SGR / X10 mouse handling: smooth wheel scrolling in fullscreen, autocomplete, & modals;
+        // scrollbar click/drag; modal click/outside-dismiss; and pane-aware fullscreen drag-select.
         parseMouseEvent(data)?.let { mouse ->
+            val cols = terminal.columns.coerceAtLeast(10)
+            val rows = terminal.rows.coerceAtLeast(4)
+            val r = (mouse.row - 1).coerceIn(0, rows - 1)
+            val c = (mouse.col - 1).coerceIn(0, cols - 1)
+            val topOverlay = tui.getTopOverlayPlacement()
+
             when (mouse.kind) {
                 MouseEventKind.WHEEL_UP, MouseEventKind.WHEEL_DOWN -> {
                     val up = mouse.kind == MouseEventKind.WHEEL_UP
-                    if (activeOverlay != null) {
+                    if (topOverlay != null && !topOverlay.nonCapturing) {
+                        val localR = r - topOverlay.rect.y
+                        val localC = c - topOverlay.rect.x
+                        if (!topOverlay.component.handleMouse(mouse, localR, localC)) {
+                            tui.getFocusedComponent()?.handleInput(if (up) "\u001B[A" else "\u001B[B")
+                        }
+                        renderInteractiveLocked()
+                    } else if (activeOverlay != null) {
                         tui.getFocusedComponent()?.handleInput(if (up) "\u001B[A" else "\u001B[B")
-                        renderEventLocked()
-                    } else {
+                        renderInteractiveLocked()
+                    } else if (editor.isAutocompleteOpen()) {
+                        if (editor.handleAutocompleteMouse(mouse)) {
+                            renderInteractiveLocked()
+                        }
+                    } else if (!tui.isViewportInputCaptured()) {
                         val sv = scrollView
-                        if (sv != null && !editor.isAutocompleteOpen()) {
+                        if (sv != null) {
                             mouseClickCount = 0
                             lastMouseClickMs = 0L
                             mouseMultiClickActive = false
+                            scrollbarDragActive = false
                             if (tui.clearSelection()) {
                                 mouseDragActive = false
                             }
                             sv.scrollBy(if (up) -MOUSE_WHEEL_LINES else MOUSE_WHEEL_LINES)
-                            renderEventLocked()
+                            renderInteractiveLocked()
                         }
                     }
                 }
                 MouseEventKind.PRESS -> {
-                    if (mouse.button == 0 && tui.mode == TuiMode.FULLSCREEN && activeOverlay == null && !editor.isAutocompleteOpen()) {
-                        val cols = terminal.columns.coerceAtLeast(10)
-                        val rows = terminal.rows.coerceAtLeast(4)
-                        val r = (mouse.row - 1).coerceIn(0, rows - 1)
-                        val c = (mouse.col - 1).coerceIn(0, cols - 1)
-                        val (minC, maxC) = if (isSplitActive(cols)) {
-                            val splitCol = (cols - INSPECTOR_PANEL_WIDTH).coerceAtLeast(40)
-                            val sv = scrollView
-                            val hasScrollbar = sv != null && sv.showScrollbar && splitCol >= 20 &&
-                                sv.getContentHeight() > sv.getViewportHeight()
-                            val leftMax = (splitCol - 1 - if (hasScrollbar) 1 else 0).coerceAtLeast(0)
-                            if (c < splitCol) 0 to leftMax
-                            else (splitCol + 1).coerceAtMost(cols - 1) to (cols - 1)
-                        } else {
-                            val sv = scrollView
-                            val hasScrollbar = sv != null && sv.showScrollbar && cols >= 20 &&
-                                sv.getContentHeight() > sv.getViewportHeight()
-                            0 to (cols - 1 - if (hasScrollbar) 1 else 0).coerceAtLeast(0)
-                        }
-                        val clampedC = c.coerceIn(minC, maxC)
-                        val now = options.nowMs()
-                        val withinCadence = lastMouseClickMs > 0L &&
-                            (now - lastMouseClickMs) in 0L..MULTI_CLICK_WINDOW_MS &&
-                            r == lastMouseClickRow &&
-                            abs(clampedC - lastMouseClickCol) <= 1
-                        mouseClickCount = if (withinCadence) (mouseClickCount % 3) + 1 else 1
-                        lastMouseClickMs = now
-                        lastMouseClickRow = r
-                        lastMouseClickCol = clampedC
-
-                        when (mouseClickCount) {
-                            2 -> {
-                                mouseDragActive = false
-                                mouseDragMoved = false
-                                mouseMultiClickActive = true
-                                val sel = tui.selectWordAt(r, clampedC, minC, maxC)
-                                if (sel != null) {
-                                    val selected = tui.extractSelectedText()
-                                    if (selected.isNotEmpty()) {
-                                        val copied = copyTextToClipboardAndOsc52(selected)
-                                        if (copied) {
-                                            showToast("✓ Copied word (${selected.length} chars) (Esc to clear)", InteractiveTheme::success)
-                                        } else {
-                                            showToast("Clipboard copy unavailable in this terminal.", InteractiveTheme::warning)
-                                        }
-                                    } else {
-                                        tui.clearSelection()
-                                    }
-                                } else {
-                                    tui.clearSelection()
+                    if (mouse.button == 0) {
+                        if (topOverlay != null && !topOverlay.nonCapturing) {
+                            scrollbarDragActive = false
+                            mouseDragActive = false
+                            if (topOverlay.rect.contains(c, r)) {
+                                if (topOverlay.component.handleMouse(mouse, r - topOverlay.rect.y, c - topOverlay.rect.x)) {
+                                    renderInteractiveLocked()
                                 }
-                                renderEventLocked()
-                            }
-                            3 -> {
-                                mouseDragActive = false
-                                mouseDragMoved = false
-                                mouseMultiClickActive = true
-                                val sel = tui.selectLineAt(r, minC, maxC)
-                                if (sel != null) {
-                                    val selected = tui.extractSelectedText()
-                                    if (selected.isNotEmpty()) {
-                                        val copied = copyTextToClipboardAndOsc52(selected)
-                                        if (copied) {
-                                            showToast("✓ Copied line (${selected.length} chars) (Esc to clear)", InteractiveTheme::success)
-                                        } else {
-                                            showToast("Clipboard copy unavailable in this terminal.", InteractiveTheme::warning)
-                                        }
-                                    } else {
-                                        tui.clearSelection()
-                                    }
-                                } else {
-                                    tui.clearSelection()
+                            } else {
+                                val prevOverlay = activeOverlay
+                                topOverlay.component.handleInput("\u0003")
+                                if (activeOverlay != null && activeOverlay === prevOverlay) {
+                                    closeOverlay()
                                 }
-                                renderEventLocked()
+                                renderInteractiveLocked()
                             }
-                            else -> {
+                        } else if (editor.isAutocompleteOpen()) {
+                            editor.closeAutocomplete()
+                            renderInteractiveLocked()
+                        } else if (tui.mode == TuiMode.FULLSCREEN && !tui.isViewportInputCaptured()) {
+                            val sv = scrollView
+                            val sb = sv?.let { tui.getScrollbarRect(it) }
+                            if (sv != null && sb != null && sb.contains(c, r)) {
+                                mouseClickCount = 0
+                                lastMouseClickMs = 0L
                                 mouseMultiClickActive = false
-                                mouseDragActive = true
-                                mouseDragMoved = false
-                                mouseDragStartRow = r
-                                mouseDragStartCol = clampedC
-                                mouseDragMinCol = minC
-                                mouseDragMaxCol = maxC
-                                if (tui.clearSelection()) {
+                                mouseDragActive = false
+                                scrollbarDragActive = true
+                                tui.clearSelection()
+                                scrollToScrollbarRow(sv, sb, r)
+                                renderInteractiveLocked()
+                                return InputListenerResult(consume = true)
+                            }
+                            scrollbarDragActive = false
+                            val (minC, maxC) = if (isSplitActive(cols)) {
+                                val splitCol = (cols - INSPECTOR_PANEL_WIDTH).coerceAtLeast(40)
+                                val hasScrollbar = sb != null || (
+                                    sv != null && sv.showScrollbar && splitCol >= 20 &&
+                                        sv.getContentHeight() > sv.getViewportHeight()
+                                    )
+                                val leftMax = (splitCol - 1 - if (hasScrollbar) 1 else 0).coerceAtLeast(0)
+                                if (c < splitCol) 0 to leftMax
+                                else (splitCol + 1).coerceAtMost(cols - 1) to (cols - 1)
+                            } else {
+                                val hasScrollbar = sb != null || (
+                                    sv != null && sv.showScrollbar && cols >= 20 &&
+                                        sv.getContentHeight() > sv.getViewportHeight()
+                                    )
+                                0 to (cols - 1 - if (hasScrollbar) 1 else 0).coerceAtLeast(0)
+                            }
+                            val clampedC = c.coerceIn(minC, maxC)
+                            val now = options.nowMs()
+                            val withinCadence = lastMouseClickMs > 0L &&
+                                (now - lastMouseClickMs) in 0L..MULTI_CLICK_WINDOW_MS &&
+                                r == lastMouseClickRow &&
+                                abs(clampedC - lastMouseClickCol) <= 1
+                            mouseClickCount = if (withinCadence) (mouseClickCount % 3) + 1 else 1
+                            lastMouseClickMs = now
+                            lastMouseClickRow = r
+                            lastMouseClickCol = clampedC
+
+                            when (mouseClickCount) {
+                                2 -> {
+                                    mouseDragActive = false
+                                    mouseDragMoved = false
+                                    mouseMultiClickActive = true
+                                    val sel = tui.selectWordAt(r, clampedC, minC, maxC)
+                                    if (sel != null) {
+                                        val selected = tui.extractSelectedText()
+                                        if (selected.isNotEmpty()) {
+                                            val copied = copyTextToClipboardAndOsc52(selected)
+                                            if (copied) {
+                                                showToast("✓ Copied word (${selected.length} chars) (Esc to clear)", InteractiveTheme::success)
+                                            } else {
+                                                showToast("Clipboard copy unavailable in this terminal.", InteractiveTheme::warning)
+                                            }
+                                        } else {
+                                            tui.clearSelection()
+                                        }
+                                    } else {
+                                        tui.clearSelection()
+                                    }
                                     renderEventLocked()
+                                }
+                                3 -> {
+                                    mouseDragActive = false
+                                    mouseDragMoved = false
+                                    mouseMultiClickActive = true
+                                    val sel = tui.selectLineAt(r, minC, maxC)
+                                    if (sel != null) {
+                                        val selected = tui.extractSelectedText()
+                                        if (selected.isNotEmpty()) {
+                                            val copied = copyTextToClipboardAndOsc52(selected)
+                                            if (copied) {
+                                                showToast("✓ Copied line (${selected.length} chars) (Esc to clear)", InteractiveTheme::success)
+                                            } else {
+                                                showToast("Clipboard copy unavailable in this terminal.", InteractiveTheme::warning)
+                                            }
+                                        } else {
+                                            tui.clearSelection()
+                                        }
+                                    } else {
+                                        tui.clearSelection()
+                                    }
+                                    renderEventLocked()
+                                }
+                                else -> {
+                                    mouseMultiClickActive = false
+                                    mouseDragActive = true
+                                    mouseDragMoved = false
+                                    mouseDragStartRow = r
+                                    mouseDragStartCol = clampedC
+                                    mouseDragMinCol = minC
+                                    mouseDragMaxCol = maxC
+                                    if (tui.clearSelection()) {
+                                        renderEventLocked()
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 MouseEventKind.MOVE -> {
-                    if (mouseDragActive && tui.mode == TuiMode.FULLSCREEN && activeOverlay == null) {
-                        val cols = terminal.columns.coerceAtLeast(10)
-                        val rows = terminal.rows.coerceAtLeast(4)
-                        val r = (mouse.row - 1).coerceIn(0, rows - 1)
-                        val c = (mouse.col - 1).coerceIn(mouseDragMinCol, mouseDragMaxCol.coerceAtMost(cols - 1))
+                    if (scrollbarDragActive && tui.mode == TuiMode.FULLSCREEN && !tui.isViewportInputCaptured()) {
+                        val sv = scrollView
+                        val sb = sv?.let { tui.getScrollbarRect(it) }
+                        if (sv != null && sb != null) {
+                            scrollToScrollbarRow(sv, sb, r)
+                            renderInteractiveLocked()
+                        }
+                    } else if (mouseDragActive && tui.mode == TuiMode.FULLSCREEN && !tui.isViewportInputCaptured()) {
+                        val dragC = c.coerceIn(mouseDragMinCol, mouseDragMaxCol.coerceAtMost(cols - 1))
                         mouseDragMoved = true
                         mouseClickCount = 0
                         lastMouseClickMs = 0L
@@ -1193,31 +1296,30 @@ public class InteractiveMode(
                                 anchorRow = mouseDragStartRow,
                                 anchorCol = mouseDragStartCol,
                                 focusRow = r,
-                                focusCol = c,
+                                focusCol = dragC,
                                 minCol = mouseDragMinCol,
                                 maxCol = mouseDragMaxCol,
                             ),
                         )
-                        renderEventLocked()
+                        renderInteractiveLocked()
                     }
                 }
                 MouseEventKind.RELEASE -> {
-                    if (mouseMultiClickActive) {
+                    if (scrollbarDragActive) {
+                        scrollbarDragActive = false
+                    } else if (mouseMultiClickActive) {
                         mouseMultiClickActive = false
                     } else if (mouseDragActive) {
                         mouseDragActive = false
-                        if (tui.mode == TuiMode.FULLSCREEN && activeOverlay == null) {
-                            val cols = terminal.columns.coerceAtLeast(10)
-                            val rows = terminal.rows.coerceAtLeast(4)
-                            val r = (mouse.row - 1).coerceIn(0, rows - 1)
-                            val c = (mouse.col - 1).coerceIn(mouseDragMinCol, mouseDragMaxCol.coerceAtMost(cols - 1))
-                            if (mouseDragMoved || r != mouseDragStartRow || c != mouseDragStartCol) {
+                        if (tui.mode == TuiMode.FULLSCREEN && !tui.isViewportInputCaptured()) {
+                            val dragC = c.coerceIn(mouseDragMinCol, mouseDragMaxCol.coerceAtMost(cols - 1))
+                            if (mouseDragMoved || r != mouseDragStartRow || dragC != mouseDragStartCol) {
                                 tui.setSelection(
                                     TextSelection(
                                         anchorRow = mouseDragStartRow,
                                         anchorCol = mouseDragStartCol,
                                         focusRow = r,
-                                        focusCol = c,
+                                        focusCol = dragC,
                                         minCol = mouseDragMinCol,
                                         maxCol = mouseDragMaxCol,
                                     ),
@@ -1452,27 +1554,31 @@ public class InteractiveMode(
             else -> {
                 // Fullscreen viewport scroll navigation routed through configured keybindings (with Shift+PgUp/PgDn fallbacks)
                 val sv = scrollView
-                if (key != null && sv != null && activeOverlay == null && !editor.isAutocompleteOpen()) {
+                if (key != null && sv != null && !tui.isViewportInputCaptured()) {
                     val pageStep = (sv.getViewportHeight() - 1).coerceAtLeast(3)
                     when {
                         keybindings.matchesParsed(key, "tui.viewport.pageUp") || key == "shift+pageup" -> {
+                            tui.clearSelection()
                             sv.scrollBy(-pageStep)
-                            tui.renderNow()
+                            renderInteractiveLocked()
                             InputListenerResult(consume = true)
                         }
                         keybindings.matchesParsed(key, "tui.viewport.pageDown") || key == "shift+pagedown" -> {
+                            tui.clearSelection()
                             sv.scrollBy(pageStep)
-                            tui.renderNow()
+                            renderInteractiveLocked()
                             InputListenerResult(consume = true)
                         }
                         keybindings.matchesParsed(key, "tui.viewport.scrollTop") -> {
+                            tui.clearSelection()
                             sv.scrollToStart()
-                            tui.renderNow()
+                            renderInteractiveLocked()
                             InputListenerResult(consume = true)
                         }
                         keybindings.matchesParsed(key, "tui.viewport.scrollBottom") -> {
+                            tui.clearSelection()
                             sv.scrollToEnd()
-                            tui.renderNow()
+                            renderInteractiveLocked()
                             InputListenerResult(consume = true)
                         }
                         else -> null
@@ -1507,6 +1613,10 @@ public class InteractiveMode(
         lastEditorBashMode = isBash
         lastEditorThinking = level
         editor.theme = currentEditorTheme(isBash = isBash)
+    }
+
+    private fun renderInteractiveLocked() {
+        tui.requestInteractiveRender()
     }
 
     private fun renderEventLocked() {
@@ -2082,6 +2192,23 @@ public class InteractiveMode(
         )
         entries += PaletteEntry(
             category = PaletteCategory.ACTION,
+            label = if (tui.showHardwareCursor) "Use Styled Software Cursor" else "Use Hardware Terminal Cursor (IME)",
+            meta = "/settings · hardwareCursor",
+            keywords = "cursor hardware software ime accessibility",
+            onExecute = {
+                val next = !tui.showHardwareCursor
+                tui.showHardwareCursor = next
+                session.settingsManager.setHardwareCursor(next)
+                runCatching { session.settingsManager.saveGlobal() }
+                showToast(
+                    if (next) "✓ Hardware cursor enabled (saved)" else "✓ Software cursor enabled (saved)",
+                    InteractiveTheme::success,
+                )
+                tui.renderNow(force = true)
+            },
+        )
+        entries += PaletteEntry(
+            category = PaletteCategory.ACTION,
             label = "Open Settings",
             meta = "/settings",
             keywords = "preferences config compaction retry queue",
@@ -2502,6 +2629,15 @@ public class InteractiveMode(
                     description = "Show full tool outputs instead of collapsed previews (Ctrl+O)",
                 ),
             )
+            add(
+                SettingsItem(
+                    id = "hardwareCursor",
+                    label = "Hardware cursor",
+                    currentValue = if (tui.showHardwareCursor) "on" else "off",
+                    values = listOf("on", "off"),
+                    description = "Show native terminal cursor instead of inverse block (helpful for some IMEs / screen readers)",
+                ),
+            )
         }
         val settingsList = SettingsList(
             items = items,
@@ -2548,6 +2684,12 @@ public class InteractiveMode(
                         session.settingsManager.setExpandTools(expandTools)
                         runCatching { session.settingsManager.saveGlobal() }
                         toolComponents.values.forEach { tool -> updateChat(tool) { setExpanded(expandTools) } }
+                    }
+                    "hardwareCursor" -> {
+                        val enabled = newValue == "on"
+                        tui.showHardwareCursor = enabled
+                        session.settingsManager.setHardwareCursor(enabled)
+                        runCatching { session.settingsManager.saveGlobal() }
                     }
                 }
                 tui.renderNow()
@@ -3098,6 +3240,8 @@ public class InteractiveMode(
             }
 
             override fun handleInput(data: String) = content.handleInput(data)
+            override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean =
+                box.handleMouse(event, localRow, localCol)
         }
         activeOverlay = tui.showOverlay(
             modal,
@@ -3108,6 +3252,7 @@ public class InteractiveMode(
     }
 
     private fun closeOverlay() {
+        scrollbarDragActive = false
         mouseClickCount = 0
         lastMouseClickMs = 0L
         mouseMultiClickActive = false
@@ -3215,6 +3360,7 @@ public class InteractiveMode(
                         val comp = ToolExecutionComponent(ev.toolCallId, ev.toolName, ev.args, expanded = expandTools)
                         toolComponents[ev.toolCallId] = comp
                         toolOrder += comp
+                        inspectorToolsDirty = true
                         activeTools[ev.toolCallId] = ActiveToolRun(comp, currentTimeMillis())
                         addChat(comp)
                         val label = if (activeTools.size > 1) {
@@ -3236,6 +3382,7 @@ public class InteractiveMode(
                         val run = activeTools.remove(ev.toolCallId)
                         val elapsed = run?.let { formatElapsedSince(it.startedAtMs) }
                         toolComponents[ev.toolCallId]?.let { updateChat(it) { complete(ev.result, ev.isError, elapsed) } }
+                        inspectorToolsDirty = true
                         val remaining = activeTools.values.lastOrNull()
                         if (remaining != null) {
                             val label = if (activeTools.size > 1) {

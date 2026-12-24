@@ -8,6 +8,7 @@ import dev.pi.tui.core.StackAlign
 import dev.pi.tui.core.StackDirection
 import dev.pi.tui.core.StackEntry
 import dev.pi.tui.core.allocateStackSizes
+import dev.pi.tui.input.MouseEvent
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.padToWidth
@@ -179,6 +180,8 @@ public class Box(
     private var cachedPadLine: String? = null
     private var cachedRowIn: Array<String?> = emptyArray()
     private var cachedRowOut: Array<String?> = emptyArray()
+    private val rowIdKey: Array<String?> = arrayOfNulls(64)
+    private val rowIdVal: Array<String?> = arrayOfNulls(64)
 
     override fun invalidate() {
         super.invalidate()
@@ -190,6 +193,10 @@ public class Box(
         cachedPadLine = null
         cachedRowIn = emptyArray()
         cachedRowOut = emptyArray()
+        for (i in rowIdKey.indices) {
+            rowIdKey[i] = null
+            rowIdVal[i] = null
+        }
     }
 
     override fun render(width: Int): List<String> {
@@ -265,13 +272,30 @@ public class Box(
         }
         if (padLine != null) repeat(paddingY) { out += padLine }
 
+        if (!sameLayout) {
+            for (i in rowIdKey.indices) {
+                rowIdKey[i] = null
+                rowIdVal[i] = null
+            }
+        }
         val prevIn = if (sameLayout) cachedRowIn else emptyArray()
         val prevRowOut = if (sameLayout) cachedRowOut else emptyArray()
         val nextIn = arrayOfNulls<String>(childLines.size)
         val nextRowOut = arrayOfNulls<String>(childLines.size)
         for (idx in childLines.indices) {
             val line = childLines[idx]
-            val reused = if (idx < prevIn.size && prevIn[idx] === line) prevRowOut[idx] else null
+            val slot = if (line.isEmpty()) 0 else {
+                val len = line.length
+                val h = (len * 31) xor (line[0].code * 17) xor (line[len ushr 1].code * 7) xor line[len - 1].code
+                (h xor (h ushr 6)) and 63
+            }
+            val reused = when {
+                idx < prevIn.size && prevIn[idx] === line -> prevRowOut[idx]
+                idx + 1 < prevIn.size && prevIn[idx + 1] === line -> prevRowOut[idx + 1]
+                idx > 0 && idx - 1 < prevIn.size && prevIn[idx - 1] === line -> prevRowOut[idx - 1]
+                rowIdKey[slot] === line -> rowIdVal[slot]
+                else -> null
+            }
             val renderedRow = reused ?: run {
                 val innerFitted = if (effectiveInnerW > 0) truncateToWidth(line, effectiveInnerW, ellipsis = "", pad = true) else ""
                 val contentRow = if (safePadX == 0) innerFitted else leftPad + innerFitted + rightPad
@@ -282,6 +306,8 @@ public class Box(
                     else -> padToWidth(styled, safeW)
                 }
             }
+            rowIdKey[slot] = line
+            rowIdVal[slot] = renderedRow
             nextIn[idx] = line
             nextRowOut[idx] = renderedRow
             out += renderedRow
@@ -343,6 +369,25 @@ public class Box(
         return style(tl + "─".repeat(innerCols) + tr)
     }
 
+    override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean {
+        val borderOff = if (cachedBordered) 1 else 0
+        val safePadX = if (cachedWidth > borderOff * 2 + 1) {
+            paddingX.coerceIn(0, ((cachedWidth - borderOff * 2 - 1) / 2).coerceAtLeast(0))
+        } else {
+            0
+        }
+        val innerRow = localRow - borderOff - paddingY.coerceAtLeast(0)
+        val innerCol = localCol - borderOff - safePadX
+        val singleChild = children.singleOrNull()
+        if (singleChild != null) {
+            return singleChild.handleMouse(event, innerRow, innerCol)
+        }
+        for (child in children) {
+            if (child.handleMouse(event, innerRow, innerCol)) return true
+        }
+        return false
+    }
+
     private fun sameLineRefs(a: List<String>, b: List<String>): Boolean {
         if (a === b) return true
         if (a.size != b.size) return false
@@ -361,6 +406,8 @@ public class VStack(
     public val gap: Int = 0,
     public val align: StackAlign = StackAlign.STRETCH,
 ) : LayoutProvider {
+    private var cachedLayoutNode: LayoutNode? = null
+
     public fun add(
         component: Component,
         basis: Int? = null,
@@ -371,10 +418,13 @@ public class VStack(
         visible: ((width: Int, height: Int) -> Boolean)? = null,
     ) {
         entries += StackEntry(component, basis, grow, shrink, minSize, maxSize, visible)
+        cachedLayoutNode = null
     }
 
     override fun layoutNode(): LayoutNode =
-        LayoutNode.Stack(StackDirection.VERTICAL, entries.toList(), gap, align)
+        cachedLayoutNode ?: LayoutNode.Stack(StackDirection.VERTICAL, entries.toList(), gap, align).also {
+            cachedLayoutNode = it
+        }
 
     override fun invalidate() {
         entries.forEach { it.component.invalidate() }
@@ -399,6 +449,8 @@ public class HStack(
     public val gap: Int = 1,
     public val align: StackAlign = StackAlign.STRETCH,
 ) : LayoutProvider {
+    private var cachedLayoutNode: LayoutNode? = null
+
     public fun add(
         component: Component,
         basis: Int? = null,
@@ -409,10 +461,13 @@ public class HStack(
         visible: ((width: Int, height: Int) -> Boolean)? = null,
     ) {
         entries += StackEntry(component, basis, grow, shrink, minSize, maxSize, visible)
+        cachedLayoutNode = null
     }
 
     override fun layoutNode(): LayoutNode =
-        LayoutNode.Stack(StackDirection.HORIZONTAL, entries.toList(), gap, align)
+        cachedLayoutNode ?: LayoutNode.Stack(StackDirection.HORIZONTAL, entries.toList(), gap, align).also {
+            cachedLayoutNode = it
+        }
 
     override fun invalidate() {
         entries.forEach { it.component.invalidate() }

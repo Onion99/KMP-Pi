@@ -85,6 +85,47 @@ internal actual fun nativeCopyToClipboard(text: String): Boolean {
     }
 }
 
+internal actual suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String? =
+    withContext(Dispatchers.IO) {
+        val editorRaw = getenv("VISUAL")?.toKString()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: getenv("EDITOR")?.toKString()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "vi"
+        val fs = defaultFileSystem()
+        val tmpPath = fs.createTempFile("pi-edit-", extension)
+        try {
+            fs.writeText(tmpPath, initialText)
+            val cmdParts = prepareExternalEditorCommand(editorRaw, tmpPath)
+            val exitStatus = memScoped {
+                val argv = allocArray<CPointerVar<ByteVar>>(cmdParts.size + 1)
+                for (i in cmdParts.indices) argv[i] = cmdParts[i].cstr.ptr
+                argv[cmdParts.size] = null
+                val pid = fork()
+                if (pid < 0) throw ExternalEditorException("fork() failed launching '${cmdParts.first()}'")
+                if (pid == 0) {
+                    execvp(cmdParts[0], argv)
+                    _exit(127)
+                }
+                val status = alloc<IntVar>()
+                while (true) {
+                    val r = waitpid(pid, status.ptr, 0)
+                    if (r < 0 && errno == EINTR) continue
+                    break
+                }
+                status.value
+            }
+            val code = if ((exitStatus and 0x7F) == 0) (exitStatus ushr 8) and 0xFF else 1
+            if (code == 127) {
+                throw ExternalEditorException("Could not start editor '${cmdParts.first()}'")
+            }
+            if (code != 0) {
+                throw ExternalEditorException("Editor '${cmdParts.first()}' exited with code $code")
+            }
+            fs.readText(tmpPath)
+        } finally {
+            runCatching { nativeRemove(tmpPath) }
+        }
+    }
+
 private fun resolveMacOsShellArgs(command: String, shell: ShellKind): List<String> = when (shell) {
     ShellKind.POWERSHELL -> listOf("pwsh", "-NoProfile", "-NonInteractive", "-Command", command)
     ShellKind.BASH -> {

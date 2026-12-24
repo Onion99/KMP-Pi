@@ -9,8 +9,19 @@ import dev.pi.tui.input.StdinBuffer
 import dev.pi.tui.input.TerminalMultiplexer
 import dev.pi.tui.input.detectTerminalMultiplexer
 import dev.pi.tui.input.shouldProbeKittyProtocol
+import dev.pi.tui.util.TerminalColorSupport
+import dev.pi.tui.util.detectTerminalColorSupport
+import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
+import platform.posix.SIGHUP
+import platform.posix.SIGTERM
+import platform.posix._exit
+import platform.posix.atexit
 import platform.posix.getenv
+import platform.posix.signal
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
@@ -19,6 +30,7 @@ import kotlinx.cinterop.free
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.nativeHeap
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +68,51 @@ import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
+private val LINUX_EMERGENCY_RESET_BYTES: ByteArray =
+    "\u001B[<u\u001B[?1006l\u001B[?1002l\u001B[?1000l\u001B[?2004l\u001B[?7h\u001B[?1049l\u001B[?25h".encodeToByteArray()
+
+@Volatile private var linuxEmergencyTermiosPtr: CPointer<termios>? = null
+@Volatile private var linuxEmergencyResetPtr: CPointer<ByteVar>? = null
+@Volatile private var linuxEmergencyResetLen: Int = 0
+@Volatile private var linuxEmergencyHandlersInstalled: Boolean = false
+
+private fun performLinuxEmergencyRestore() {
+    val ptr = linuxEmergencyTermiosPtr ?: return
+    linuxEmergencyTermiosPtr = null
+    val resetPtr = linuxEmergencyResetPtr
+    val resetLen = linuxEmergencyResetLen
+    if (resetPtr != null && resetLen > 0) {
+        write(STDOUT_FILENO, resetPtr, resetLen.convert())
+    }
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, ptr)
+}
+
+private fun installLinuxEmergencyHandlersOnce() {
+    if (linuxEmergencyHandlersInstalled) return
+    linuxEmergencyHandlersInstalled = true
+    val buf = nativeHeap.allocArray<ByteVar>(LINUX_EMERGENCY_RESET_BYTES.size)
+    for (i in LINUX_EMERGENCY_RESET_BYTES.indices) {
+        buf[i] = LINUX_EMERGENCY_RESET_BYTES[i]
+    }
+    linuxEmergencyResetPtr = buf
+    linuxEmergencyResetLen = LINUX_EMERGENCY_RESET_BYTES.size
+    atexit(staticCFunction { -> performLinuxEmergencyRestore() })
+    signal(
+        SIGTERM,
+        staticCFunction { sig: Int ->
+            performLinuxEmergencyRestore()
+            _exit(128 + sig)
+        },
+    )
+    signal(
+        SIGHUP,
+        staticCFunction { sig: Int ->
+            performLinuxEmergencyRestore()
+            _exit(128 + sig)
+        },
+    )
+}
+
 internal actual fun createNativeSystemTerminal(columns: Int, rows: Int): Terminal {
     return if (isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0) {
         LinuxPosixTerminal(defaultColumns = columns, defaultRows = rows)
@@ -81,6 +138,10 @@ public class LinuxPosixTerminal(
     private var running: Boolean
         get() = @OptIn(ExperimentalAtomicApi::class) runningFlag.load()
         set(value) { @OptIn(ExperimentalAtomicApi::class) runningFlag.store(value) }
+    @Volatile private var cachedColumns: Int = defaultColumns.coerceAtLeast(10)
+    @Volatile private var cachedRows: Int = defaultRows.coerceAtLeast(4)
+    @Volatile private var onBatchStartHook: (() -> Unit)? = null
+    @Volatile private var onBatchEndHook: (() -> Unit)? = null
 
     override val isTty: Boolean = true
     override val kittyProtocolActive: Boolean
@@ -92,19 +153,38 @@ public class LinuxPosixTerminal(
             termEnv = getenv("TERM")?.toKString(),
         )
     }
+    override val colorSupport: TerminalColorSupport by lazy {
+        detectTerminalColorSupport(
+            noColorEnv = getenv("NO_COLOR")?.toKString(),
+            forceColorEnv = getenv("FORCE_COLOR")?.toKString(),
+            colorTermEnv = getenv("COLORTERM")?.toKString(),
+            termEnv = getenv("TERM")?.toKString(),
+            termProgramEnv = getenv("TERM_PROGRAM")?.toKString(),
+            isWindows = false,
+        )
+    }
+
+    override fun setInputBatchHooks(onBatchStart: () -> Unit, onBatchEnd: () -> Unit) {
+        onBatchStartHook = onBatchStart
+        onBatchEndHook = onBatchEnd
+    }
 
     override val columns: Int
-        get() = queryWindowSize().first
+        get() = cachedColumns
 
     override val rows: Int
-        get() = queryWindowSize().second
+        get() = cachedRows
 
     private fun queryWindowSize(): Pair<Int, Int> = memScoped {
         val ws = alloc<winsize>()
         if (ioctl(STDOUT_FILENO, TIOCGWINSZ.convert(), ws.ptr) == 0 && ws.ws_col > 0u && ws.ws_row > 0u) {
-            ws.ws_col.toInt().coerceAtLeast(10) to ws.ws_row.toInt().coerceAtLeast(4)
+            val cols = ws.ws_col.toInt().coerceAtLeast(10)
+            val rows = ws.ws_row.toInt().coerceAtLeast(4)
+            cachedColumns = cols
+            cachedRows = rows
+            cols to rows
         } else {
-            defaultColumns to defaultRows
+            cachedColumns to cachedRows
         }
     }
 
@@ -114,6 +194,8 @@ public class LinuxPosixTerminal(
         val orig = nativeHeap.alloc<termios>()
         if (tcgetattr(STDIN_FILENO, orig.ptr) == 0) {
             savedTermios = orig
+            linuxEmergencyTermiosPtr = orig.ptr
+            installLinuxEmergencyHandlersOnce()
             memScoped {
                 val raw = alloc<termios>()
                 if (tcgetattr(STDIN_FILENO, raw.ptr) == 0) {
@@ -139,16 +221,21 @@ public class LinuxPosixTerminal(
             coalescePrintable = true,
         )
         val utf8Decoder = NativeUtf8ChunkDecoder()
+        queryWindowSize()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         readerScope = scope
         readerJob = scope.launch {
-            var lastSize = queryWindowSize()
+            var lastSize = cachedColumns to cachedRows
+            var sizeCheckTicks = 0
             val buf = ByteArray(1024)
             while (running && isActive) {
-                val curSize = queryWindowSize()
-                if (curSize != lastSize) {
-                    lastSize = curSize
-                    onResize()
+                if (++sizeCheckTicks >= 4) {
+                    sizeCheckTicks = 0
+                    val curSize = queryWindowSize()
+                    if (curSize != lastSize) {
+                        lastSize = curSize
+                        onResize()
+                    }
                 }
                 var pollStatus = 0
                 var revents = 0
@@ -171,7 +258,14 @@ public class LinuxPosixTerminal(
                         }
                         if (n > 0) {
                             val decoded = utf8Decoder.decode(buf, n)
-                            if (decoded.isNotEmpty()) stdinBuf.process(decoded)
+                            if (decoded.isNotEmpty()) {
+                                onBatchStartHook?.invoke()
+                                try {
+                                    stdinBuf.process(decoded)
+                                } finally {
+                                    onBatchEndHook?.invoke()
+                                }
+                            }
                             continue
                         } else if (n < 0 && errno == EINTR) {
                             continue
@@ -187,7 +281,12 @@ public class LinuxPosixTerminal(
                     if (running) onInput("\u0004")
                     break
                 } else if (pollStatus == 0 && stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
-                    stdinBuf.flushIncompleteSequence()
+                    onBatchStartHook?.invoke()
+                    try {
+                        stdinBuf.flushIncompleteSequence()
+                    } finally {
+                        onBatchEndHook?.invoke()
+                    }
                 }
             }
         }
@@ -203,6 +302,7 @@ public class LinuxPosixTerminal(
         kittyNegotiator.restore(::write)
         write("\u001B[?2004l")
         showCursor()
+        linuxEmergencyTermiosPtr = null
         savedTermios?.let { orig ->
             tcsetattr(STDIN_FILENO, TCSAFLUSH, orig.ptr)
             nativeHeap.free(orig)

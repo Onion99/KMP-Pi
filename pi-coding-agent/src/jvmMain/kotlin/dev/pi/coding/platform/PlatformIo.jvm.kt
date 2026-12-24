@@ -746,40 +746,23 @@ public actual suspend fun openExternalEditor(initialText: String, extension: Str
         val tmpPath = Files.createTempFile("pi-edit-", extension)
         try {
             Files.writeString(tmpPath, initialText, StandardCharsets.UTF_8)
-            val cmdParts = splitEditorCommand(editorRaw) + tmpPath.toAbsolutePath().toString()
-            val proc = ProcessBuilder(cmdParts)
-                .inheritIO()
-                .start()
+            val cmdParts = prepareExternalEditorCommand(editorRaw, tmpPath.toAbsolutePath().toString())
+            val proc = try {
+                ProcessBuilder(cmdParts)
+                    .inheritIO()
+                    .start()
+            } catch (ioe: IOException) {
+                throw ExternalEditorException("Could not start editor '${cmdParts.first()}': ${ioe.message}", ioe)
+            }
             val exitCode = proc.waitFor()
-            if (exitCode != 0) return@withContext null
+            if (exitCode != 0) {
+                throw ExternalEditorException("Editor '${cmdParts.first()}' exited with code $exitCode")
+            }
             Files.readString(tmpPath, StandardCharsets.UTF_8)
-        } catch (_: Throwable) {
-            null
         } finally {
             runCatching { Files.deleteIfExists(tmpPath) }
         }
     }
-
-private fun splitEditorCommand(raw: String): List<String> {
-    val parts = mutableListOf<String>()
-    val cur = StringBuilder()
-    var quote: Char? = null
-    for (ch in raw) {
-        when {
-            quote != null -> {
-                if (ch == quote) quote = null else cur.append(ch)
-            }
-            ch == '"' || ch == '\'' -> quote = ch
-            ch.isWhitespace() -> if (cur.isNotEmpty()) {
-                parts += cur.toString()
-                cur.clear()
-            }
-            else -> cur.append(ch)
-        }
-    }
-    if (cur.isNotEmpty()) parts += cur.toString()
-    return parts.ifEmpty { listOf(raw) }
-}
 
 private val binaryAvailabilityCache = ConcurrentHashMap<String, Boolean>()
 

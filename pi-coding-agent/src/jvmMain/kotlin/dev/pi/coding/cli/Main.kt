@@ -40,6 +40,7 @@ import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.exportSessionToHtml
 import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.createSystemTerminal
+import dev.pi.tui.core.isJvmInteractiveTty
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -183,7 +184,7 @@ public suspend fun runCli(args: List<String>): Int {
     val demoModel = if (parsed.demo) createDemoModel() else null
     val demoStreamFn = if (parsed.demo) createDemoStreamFn() else null
 
-    val isInteractiveTty = System.console() != null
+    val isInteractiveTty = isJvmInteractiveTty()
     val trustStore = ProjectTrustStore(agentDir = parsed.agentDir, fs = fs)
     var trustProjectOverride: Boolean? = parsed.trustProject
     val projectConfigFiles = ProjectTrustStore.detectProjectConfigFiles(cwd, fs)
@@ -300,6 +301,7 @@ public suspend fun runCli(args: List<String>): Int {
                         initialPrompt = initial,
                         initialImages = fileImages,
                         showInspector = session.settingsManager.getShowInspector(),
+                        showHardwareCursor = session.settingsManager.getHardwareCursor(),
                     ),
                 )
                 interactive.run()

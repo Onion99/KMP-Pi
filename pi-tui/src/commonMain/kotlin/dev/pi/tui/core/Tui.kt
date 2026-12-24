@@ -1,10 +1,13 @@
 package dev.pi.tui.core
 
+import dev.pi.tui.components.ScrollView
 import dev.pi.tui.input.isKeyRelease
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.FAKE_CURSOR_START
 import dev.pi.tui.util.SEGMENT_RESET
+import dev.pi.tui.util.TerminalColorSupport
+import dev.pi.tui.util.adaptAnsiColorsForSupport
 import dev.pi.tui.util.compositeTuiLine
 import dev.pi.tui.util.extractPlainColumnRange
 import dev.pi.tui.util.extractSegments
@@ -23,6 +26,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
+import kotlin.time.TimeSource
 
 public enum class TuiMode {
     REGULAR,
@@ -65,6 +69,15 @@ public interface OverlayHandle {
 public data class InputListenerResult(
     val consume: Boolean = false,
     val data: String? = null,
+)
+
+/**
+ * Screen-space bounds of a visible overlay rendered in the most recent frame.
+ */
+public data class OverlayPlacement(
+    val component: Component,
+    val rect: LayoutRect,
+    val nonCapturing: Boolean,
 )
 
 /**
@@ -135,6 +148,9 @@ public class TUI(
     private var tuiJob = SupervisorJob(parentScope.coroutineContext[Job])
     private var renderScope = CoroutineScope(parentScope.coroutineContext + tuiJob)
     private val renderLock: TuiLock = createTuiLock()
+    private val writeLock: TuiLock = createTuiLock()
+    private val queueLock: TuiLock = createTuiLock()
+    private val pendingWrites: ArrayDeque<String> = ArrayDeque(4)
 
     private enum class LifecycleState { STOPPED, STARTING, STARTED }
 
@@ -168,6 +184,7 @@ public class TUI(
     private var previousChildSegments: List<List<String>> = emptyList()
     private var previousSegmentHasMarker: BooleanArray = BooleanArray(0)
     private var previousShowHardwareCursor: Boolean = false
+    private var previousColorSupport: TerminalColorSupport = TerminalColorSupport.TRUECOLOR
     private var previousFinalizedWidth: Int = -1
     private var previousWidth: Int = 0
     private var previousHeight: Int = 0
@@ -181,13 +198,66 @@ public class TUI(
     private var previousFsCursorVisible: Boolean = false
     private var maxLinesRendered: Int = 0
     private var pendingRenderJob: Job? = null
+    private var pendingRenderInteractive: Boolean = false
     private var forceNextRender: Boolean = false
     private var dirtyDuringRender: Boolean = false
+    private var dirtyInteractive: Boolean = false
     private var isRendering: Boolean = false
+    private var inputBatchDepth: Int = 0
+    private var batchNeedsRender: Boolean = false
+    private var batchInteractive: Boolean = false
+    private var lastFrameStartMark: TimeSource.Monotonic.ValueTimeMark? = null
     private var mouseTrackingEnabled: Boolean = false
     private var textSelection: TextSelection? = null
     private var lastUnselectedFullscreenLines: List<String> = emptyList()
     private val fullscreenLayoutCache: LayoutFrameCache = LayoutFrameCache()
+    private val fullscreenHitRegions: LayoutHitRegions = LayoutHitRegions()
+    private var lastOverlayPlacements: List<OverlayPlacement> = emptyList()
+
+    // Axis 2 & 3 fullscreen segment-level finalization cache, per-row segment history, & VT diff buffers
+    private class FinalizedSeg(
+        val raw: String,
+        val width: Int,
+        val colorSupport: TerminalColorSupport,
+        val cleanNoPad: String,
+        val visWidth: Int,
+        val hasAnsi: Boolean,
+        val hasOsc8: Boolean,
+        val hasCursor: Boolean = false,
+    ) {
+        fun appendReset(sb: StringBuilder) {
+            if (!hasAnsi) return
+            if (hasOsc8) sb.append(SEGMENT_RESET) else sb.append("\u001B[0m")
+        }
+    }
+
+    private val segFinCache: Array<FinalizedSeg?> = arrayOfNulls(SEG_FIN_CACHE_SIZE)
+    private val lineFinKey: Array<String?> = arrayOfNulls(SEG_FIN_CACHE_SIZE)
+    private val lineFinVal: Array<String?> = arrayOfNulls(SEG_FIN_CACHE_SIZE)
+    private var lineFinWidth: Int = -1
+    private var lineFinColorSupport: TerminalColorSupport = TerminalColorSupport.TRUECOLOR
+    private var lineFinHwCursor: Boolean = false
+
+    private var fsSegRowCap: Int = 0
+    private var prevFsSegCount: IntArray = IntArray(0)
+    private var prevFsSegX: IntArray = IntArray(0)
+    private var prevFsSegW: IntArray = IntArray(0)
+    private var prevFsSegVal: Array<FinalizedSeg?> = emptyArray()
+    private var curFsSegCount: IntArray = IntArray(0)
+    private var curFsSegX: IntArray = IntArray(0)
+    private var curFsSegW: IntArray = IntArray(0)
+    private var curFsSegVal: Array<FinalizedSeg?> = emptyArray()
+    private var fsRowChangedFlags: BooleanArray = BooleanArray(0)
+    private var prevFsHasSegmentState: Boolean = false
+    private var prevFsHadOverlayOrSelection: Boolean = false
+    private var prevScrollTopRow: Int = -1
+    private var prevScrollBottomRow: Int = -1
+    private var prevScrollContentW: Int = -1
+    private var prevScrollHasBar: Boolean = false
+    private var fsVirtualDisplayLines: Array<String?> = emptyArray()
+    private val fsDiffSb: StringBuilder = StringBuilder(4096)
+    private val fsJoinSb: StringBuilder = StringBuilder(512)
+    private val fsSpacesCache: Array<String?> = arrayOfNulls(257)
 
     // Single-overlay per-row background slice cache: avoids re-running extractSegments + AnsiCodeTracker
     // on unchanged split-pane rows on every keystroke inside a modal overlay.
@@ -200,6 +270,7 @@ public class TUI(
     private var overlayBgAfter: Array<String?> = emptyArray()
     private var overlayBgOverlayLine: Array<String?> = emptyArray()
     private var overlayBgComposited: Array<String?> = emptyArray()
+    private var overlayBgHwCursor: Boolean = false
     private var prevFsRawLines: List<String> = emptyList()
     private var prevFsBaseResolved: List<String> = emptyList()
     private var prevFsBaseCapturing: Boolean = false
@@ -217,6 +288,172 @@ public class TUI(
         prevFsRawLines = emptyList()
         prevFsBaseResolved = emptyList()
         prevFsCursorPos = null
+    }
+
+    private fun clearFsSegmentDiffState() {
+        prevFsHasSegmentState = false
+        prevFsHadOverlayOrSelection = false
+        prevScrollTopRow = -1
+        prevScrollBottomRow = -1
+        prevScrollContentW = -1
+        prevScrollHasBar = false
+        for (i in 0 until fsSegRowCap) {
+            prevFsSegCount[i] = 0
+            curFsSegCount[i] = 0
+            fsVirtualDisplayLines[i] = null
+            val base = i * LayoutFrameCache.MAX_ROW_SEGS
+            for (s in 0 until LayoutFrameCache.MAX_ROW_SEGS) {
+                prevFsSegVal[base + s] = null
+                curFsSegVal[base + s] = null
+            }
+        }
+        for (i in 0 until SEG_FIN_CACHE_SIZE) {
+            segFinCache[i] = null
+            lineFinKey[i] = null
+            lineFinVal[i] = null
+        }
+    }
+
+    private fun enqueueWriteLocked(payload: String) {
+        if (payload.isNotEmpty()) {
+            queueLock.withLock {
+                pendingWrites.addLast(payload)
+            }
+        }
+    }
+
+    private fun flushPendingWrites() {
+        writeLock.withLock {
+            while (true) {
+                val combined = queueLock.withLock {
+                    when (pendingWrites.size) {
+                        0 -> ""
+                        1 -> pendingWrites.removeFirst()
+                        else -> {
+                            var totalLen = 0
+                            for (s in pendingWrites) totalLen += s.length
+                            val sb = StringBuilder(totalLen)
+                            while (pendingWrites.isNotEmpty()) sb.append(pendingWrites.removeFirst())
+                            sb.toString()
+                        }
+                    }
+                }
+                if (combined.isEmpty()) break
+                terminal.write(combined)
+            }
+        }
+    }
+
+    private fun ensureFsSegmentCapacity(rows: Int) {
+        if (rows <= fsSegRowCap) return
+        fsSegRowCap = rows
+        prevFsSegCount = IntArray(rows)
+        prevFsSegX = IntArray(rows * LayoutFrameCache.MAX_ROW_SEGS)
+        prevFsSegW = IntArray(rows * LayoutFrameCache.MAX_ROW_SEGS)
+        prevFsSegVal = arrayOfNulls(rows * LayoutFrameCache.MAX_ROW_SEGS)
+        curFsSegCount = IntArray(rows)
+        curFsSegX = IntArray(rows * LayoutFrameCache.MAX_ROW_SEGS)
+        curFsSegW = IntArray(rows * LayoutFrameCache.MAX_ROW_SEGS)
+        curFsSegVal = arrayOfNulls(rows * LayoutFrameCache.MAX_ROW_SEGS)
+        fsRowChangedFlags = BooleanArray(rows)
+        fsVirtualDisplayLines = arrayOfNulls(rows)
+        prevFsHasSegmentState = false
+    }
+
+    private fun fastIdentitySlot(s: String, salt: Int): Int {
+        val len = s.length
+        if (len == 0) return salt and SEG_FIN_CACHE_MASK
+        val h = (len * 31) xor (s[0].code * 17) xor (s[len ushr 1].code * 7) xor s[len - 1].code xor (salt * 13)
+        return (h xor (h ushr 8)) and SEG_FIN_CACHE_MASK
+    }
+
+    private fun finalizeSegmentCached(
+        raw: String,
+        segWidth: Int,
+        colorSupport: TerminalColorSupport,
+    ): FinalizedSeg {
+        if (raw.isEmpty() || segWidth <= 0) return EMPTY_FINALIZED_SEG
+        val slot = fastIdentitySlot(raw, segWidth * 7 + colorSupport.ordinal)
+        val cached = segFinCache[slot]
+        if (cached != null &&
+            cached.raw === raw &&
+            cached.width == segWidth &&
+            cached.colorSupport == colorSupport
+        ) {
+            return cached
+        }
+        var line = normalizeTerminalOutput(raw)
+        if (colorSupport != TerminalColorSupport.TRUECOLOR) {
+            line = adaptAnsiColorsForSupport(line, colorSupport)
+        }
+        line = truncateToWidth(line, segWidth, ellipsis = "")
+        val visW = visibleWidth(line).coerceAtMost(segWidth)
+        val hasAnsi = '\u001B' in line
+        val hasOsc8 = hasAnsi && "\u001B]8;" in line
+        val created = FinalizedSeg(
+            raw = raw,
+            width = segWidth,
+            colorSupport = colorSupport,
+            cleanNoPad = line,
+            visWidth = visW,
+            hasAnsi = hasAnsi,
+            hasOsc8 = hasOsc8,
+        )
+        segFinCache[slot] = created
+        return created
+    }
+
+    private fun appendSpacesTo(sb: StringBuilder, count: Int) {
+        if (count <= 0) return
+        if (count < fsSpacesCache.size) {
+            val s = fsSpacesCache[count] ?: " ".repeat(count).also { fsSpacesCache[count] = it }
+            sb.append(s)
+        } else {
+            repeat(count) { sb.append(' ') }
+        }
+    }
+
+    private fun joinRowFromPrevSegments(row: Int): String {
+        if (!prevFsHasSegmentState || row !in 0 until fsSegRowCap) return ""
+        val k = prevFsSegCount[row]
+        if (k <= 0) return ""
+        val base = row * LayoutFrameCache.MAX_ROW_SEGS
+        if (k == 1 && prevFsSegX[base] == 0) {
+            val seg = prevFsSegVal[base] ?: return ""
+            return seg.cleanNoPad + SEGMENT_RESET
+        }
+        fsJoinSb.setLength(0)
+        var col = 0
+        for (s in 0 until k) {
+            val sx = prevFsSegX[base + s]
+            val sw = prevFsSegW[base + s]
+            val seg = prevFsSegVal[base + s] ?: EMPTY_FINALIZED_SEG
+            if (sx > col) {
+                appendSpacesTo(fsJoinSb, sx - col)
+                col = sx
+            }
+            fsJoinSb.append(seg.cleanNoPad)
+            val isLast = s == k - 1
+            if (!isLast) {
+                val pad = (sw - seg.visWidth).coerceAtLeast(0)
+                if (pad > 0) appendSpacesTo(fsJoinSb, pad)
+                fsJoinSb.append(SEGMENT_RESET)
+            } else {
+                fsJoinSb.append(SEGMENT_RESET)
+            }
+            col = sx + sw
+        }
+        return fsJoinSb.toString()
+    }
+
+    private fun getUnselectedFullscreenLineLocked(row: Int): String? {
+        if (lastUnselectedFullscreenLines.isNotEmpty()) {
+            return lastUnselectedFullscreenLines.getOrNull(row)
+        }
+        if (prevFsHasSegmentState && row in 0 until previousHeight) {
+            return joinRowFromPrevSegments(row)
+        }
+        return previousLines.getOrNull(row)
     }
 
     private fun compositeTuiLineCached(
@@ -256,10 +493,15 @@ public class TUI(
             if (sameBase) {
                 val prevComp = overlayBgComposited[rowIndex]
                 val prevOv = overlayBgOverlayLine[rowIndex]
-                if (prevComp != null && (prevOv === overlayLine || prevOv == overlayLine)) {
+                if (prevComp != null && overlayBgHwCursor == showHardwareCursor && (prevOv === overlayLine || prevOv == overlayLine)) {
                     return prevComp
                 }
-                val clippedOverlay = truncateToWidth(overlayLine, targetOverlayW, ellipsis = "", pad = true)
+                val resolvedOv = if (FAKE_CURSOR_START in overlayLine) {
+                    resolveFakeCursorsInLine(overlayLine, showHardwareCursor)
+                } else {
+                    overlayLine
+                }
+                val clippedOverlay = truncateToWidth(resolvedOv, targetOverlayW, ellipsis = "", pad = true)
                 val comp = buildString(cachedPref.length + clippedOverlay.length + SEGMENT_RESET.length + cachedAft.length) {
                     append(cachedPref)
                     append(clippedOverlay)
@@ -268,9 +510,15 @@ public class TUI(
                 }
                 overlayBgOverlayLine[rowIndex] = overlayLine
                 overlayBgComposited[rowIndex] = comp
+                overlayBgHwCursor = showHardwareCursor
                 return comp
             }
-            val clippedOverlay = truncateToWidth(overlayLine, targetOverlayW, ellipsis = "", pad = true)
+            val resolvedOv = if (FAKE_CURSOR_START in overlayLine) {
+                resolveFakeCursorsInLine(overlayLine, showHardwareCursor)
+            } else {
+                overlayLine
+            }
+            val clippedOverlay = truncateToWidth(resolvedOv, targetOverlayW, ellipsis = "", pad = true)
             val afterStart = clampedCol + targetOverlayW
             val afterLen = (totalWidth - afterStart).coerceAtLeast(0)
             val segs = extractSegments(baseLine, beforeEnd = clampedCol, afterStart = afterStart, afterLen = afterLen)
@@ -294,6 +542,7 @@ public class TUI(
             overlayBgAfter[rowIndex] = segs.after
             overlayBgOverlayLine[rowIndex] = overlayLine
             overlayBgComposited[rowIndex] = comp
+            overlayBgHwCursor = showHardwareCursor
             return comp
         }
         return compositeTuiLine(baseLine, overlayLine, col, overlayWidth, totalWidth)
@@ -325,6 +574,7 @@ public class TUI(
             layoutRoot?.invalidate()
             for (entry in overlays) entry.component.invalidate()
             fullscreenLayoutCache.reset()
+            clearFsSegmentDiffState()
             clearOverlayBgCache()
         }
     }
@@ -353,8 +603,7 @@ public class TUI(
         minCol: Int = 0,
         maxCol: Int = Int.MAX_VALUE,
     ): TextSelection? = renderLock.withLock {
-        val lines = lastUnselectedFullscreenLines.ifEmpty { previousLines }
-        val line = lines.getOrNull(row) ?: return@withLock null
+        val line = getUnselectedFullscreenLineLocked(row) ?: return@withLock null
         val width = previousWidth.takeIf { it > 0 } ?: terminal.columns.coerceAtLeast(10)
         val clampedMax = maxCol.coerceAtMost(width - 1)
         val range = findWordColumnRange(line, col, minCol, clampedMax) ?: return@withLock null
@@ -380,8 +629,7 @@ public class TUI(
         minCol: Int = 0,
         maxCol: Int = Int.MAX_VALUE,
     ): TextSelection? = renderLock.withLock {
-        val lines = lastUnselectedFullscreenLines.ifEmpty { previousLines }
-        val line = lines.getOrNull(row) ?: return@withLock null
+        val line = getUnselectedFullscreenLineLocked(row) ?: return@withLock null
         val width = previousWidth.takeIf { it > 0 } ?: terminal.columns.coerceAtLeast(10)
         val clampedMax = maxCol.coerceAtMost(width - 1)
         val range = findLineColumnRange(line, minCol, clampedMax) ?: return@withLock null
@@ -405,17 +653,22 @@ public class TUI(
     public fun extractSelectedText(): String = renderLock.withLock {
         val sel = textSelection ?: return@withLock ""
         if (sel.isEmpty) return@withLock ""
-        val lines = lastUnselectedFullscreenLines.ifEmpty { previousLines }
-        if (lines.isEmpty()) return@withLock ""
+        val totalRows = when {
+            lastUnselectedFullscreenLines.isNotEmpty() -> lastUnselectedFullscreenLines.size
+            prevFsHasSegmentState && previousHeight > 0 -> previousHeight
+            else -> previousLines.size
+        }
+        if (totalRows <= 0) return@withLock ""
         val width = previousWidth.takeIf { it > 0 } ?: terminal.columns.coerceAtLeast(10)
-        val sr = sel.startRow.coerceIn(0, lines.lastIndex)
-        val er = sel.endRow.coerceIn(0, lines.lastIndex)
+        val sr = sel.startRow.coerceIn(0, totalRows - 1)
+        val er = sel.endRow.coerceIn(sr, totalRows - 1)
         if (er < sr) return@withLock ""
         val sb = StringBuilder((er - sr + 1) * 48)
         for (row in sr..er) {
             if (row > sr) sb.append('\n')
             val range = sel.columnRangeForRow(row, width) ?: continue
-            val chunk = extractPlainColumnRange(lines[row], range.first, range.second).trimEnd(' ')
+            val rowLine = getUnselectedFullscreenLineLocked(row) ?: continue
+            val chunk = extractPlainColumnRange(rowLine, range.first, range.second).trimEnd(' ')
             sb.append(chunk)
         }
         sb.toString().trimEnd('\n')
@@ -440,14 +693,16 @@ public class TUI(
                 if (mode == TuiMode.FULLSCREEN && nextMode == TuiMode.REGULAR) {
                     val mouseOff = if (mouseTrackingEnabled) {
                         mouseTrackingEnabled = false
+                        terminal.setMouseTracking(false)
                         MOUSE_TRACKING_OFF
                     } else {
                         ""
                     }
-                    terminal.write("$mouseOff\u001B[?7h\u001B[?1049l")
+                    enqueueWriteLocked("$mouseOff\u001B[?7h\u001B[?1049l")
                 } else if (mode == TuiMode.REGULAR && nextMode == TuiMode.FULLSCREEN) {
                     mouseTrackingEnabled = true
-                    terminal.write("\u001B[?1049h\u001B[?7l$MOUSE_TRACKING_ON")
+                    enqueueWriteLocked("\u001B[?1049h\u001B[?7l$MOUSE_TRACKING_ON")
+                    terminal.setMouseTracking(true)
                 }
             }
             mode = nextMode
@@ -475,9 +730,13 @@ public class TUI(
             textSelection = null
             lastUnselectedFullscreenLines = emptyList()
             fullscreenLayoutCache.reset()
+            clearFsSegmentDiffState()
+            fullscreenHitRegions.clear()
+            lastOverlayPlacements = emptyList()
             clearOverlayBgCache()
             wasStarted
         }
+        flushPendingWrites()
         if (shouldRender) {
             renderNow(force = true)
         }
@@ -508,6 +767,48 @@ public class TUI(
     }
 
     public fun hasOverlay(): Boolean = renderLock.withLock { overlays.any { !it.hidden } }
+
+    /**
+     * Returns `true` when an active capturing overlay or the currently focused component
+     * declares [Component.capturesViewportInput], meaning global viewport scrolling should yield.
+     */
+    public fun isViewportInputCaptured(): Boolean = renderLock.withLock {
+        overlays.any { !it.hidden && !it.options.nonCapturing } ||
+            (focusedComponent?.capturesViewportInput == true)
+    }
+
+    /**
+     * Returns the rendered screen-space scrollbar rect for [scrollView] (or the first scrollable
+     * region if `null`), or `null` when no scrollbar is visible.
+     */
+    public fun getScrollbarRect(scrollView: ScrollView? = null): LayoutRect? = renderLock.withLock {
+        val hit = if (scrollView != null) {
+            fullscreenHitRegions.scrollRegions.firstOrNull { it.scrollView === scrollView }
+        } else {
+            fullscreenHitRegions.scrollRegions.firstOrNull()
+        }
+        hit?.scrollbarRect
+    }
+
+    /**
+     * Returns the rendered screen-space content rect for [scrollView] (or the first scrollable
+     * region if `null`).
+     */
+    public fun getScrollContentRect(scrollView: ScrollView? = null): LayoutRect? = renderLock.withLock {
+        val hit = if (scrollView != null) {
+            fullscreenHitRegions.scrollRegions.firstOrNull { it.scrollView === scrollView }
+        } else {
+            fullscreenHitRegions.scrollRegions.firstOrNull()
+        }
+        hit?.contentRect
+    }
+
+    /**
+     * Returns the topmost visible overlay placement (component + rendered screen rect), or `null`.
+     */
+    public fun getTopOverlayPlacement(): OverlayPlacement? = renderLock.withLock {
+        lastOverlayPlacements.lastOrNull()
+    }
 
     public fun showOverlay(
         component: Component,
@@ -593,13 +894,12 @@ public class TUI(
         if (!shouldStart) return
         // Start the underlying terminal driver FIRST so raw mode, JLine writer, and Win32 VT
         // processing are active before writing alt-screen, mouse tracking, and cursor escapes.
+        terminal.setInputBatchHooks(::beginInputBatch, ::endInputBatch)
         try {
             terminal.start(
                 onInput = { handleTerminalInput(it) },
                 onResize = {
-                    renderLock.withLock {
-                        renderNow(force = true)
-                    }
+                    renderNow(force = true)
                 },
             )
         } catch (t: Throwable) {
@@ -614,15 +914,18 @@ public class TUI(
             if (lifecycleState != LifecycleState.STARTING) return@withLock true
             if (mode == TuiMode.FULLSCREEN) {
                 mouseTrackingEnabled = true
-                terminal.write("\u001B[?1049h\u001B[?7l$MOUSE_TRACKING_ON")
+                enqueueWriteLocked("\u001B[?1049h\u001B[?7l$MOUSE_TRACKING_ON")
+                terminal.setMouseTracking(true)
             }
-            terminal.hideCursor()
+            enqueueWriteLocked("\u001B[?25l")
             lifecycleState = LifecycleState.STARTED
-            renderNow(force = true)
             false
         }
         if (racedWithStop) {
             runCatching { terminal.stop() }
+        } else {
+            flushPendingWrites()
+            renderNow(force = true)
         }
     }
 
@@ -643,6 +946,7 @@ public class TUI(
             if (mode == TuiMode.FULLSCREEN) {
                 val mouseOff = if (mouseTrackingEnabled) {
                     mouseTrackingEnabled = false
+                    terminal.setMouseTracking(false)
                     MOUSE_TRACKING_OFF
                 } else {
                     ""
@@ -678,31 +982,158 @@ public class TUI(
             textSelection = null
             lastUnselectedFullscreenLines = emptyList()
             fullscreenLayoutCache.reset()
+            clearFsSegmentDiffState()
+            fullscreenHitRegions.clear()
+            lastOverlayPlacements = emptyList()
             clearOverlayBgCache()
+            queueLock.withLock { pendingWrites.clear() }
+            inputBatchDepth = 0
+            batchNeedsRender = false
+            batchInteractive = false
+            dirtyInteractive = false
+            pendingRenderInteractive = false
+            lastFrameStartMark = null
             terminal.showCursor()
             terminal.stop()
             tuiJob.cancel()
         }
     }
 
-    public fun requestRender(force: Boolean = false) {
+    public fun beginInputBatch() {
         renderLock.withLock {
-            if (force) forceNextRender = true
-            if (!started) return@withLock
-            if (isRendering) {
-                dirtyDuringRender = true
-                return@withLock
-            }
-            if (pendingRenderJob?.isActive == true) return@withLock
-            scheduleDebouncedRenderLocked()
+            inputBatchDepth++
         }
     }
 
-    private fun scheduleDebouncedRenderLocked(delayMs: Long = 16L) {
+    public fun endInputBatch() {
+        var shouldRenderNow = false
+        var immediateForce = false
+        renderLock.withLock {
+            if (inputBatchDepth > 0) inputBatchDepth--
+            if (inputBatchDepth > 0 || !batchNeedsRender) return@withLock
+            val interactive = batchInteractive
+            batchNeedsRender = false
+            batchInteractive = false
+            if (!started) return@withLock
+            if (isRendering) {
+                dirtyDuringRender = true
+                if (interactive) dirtyInteractive = true
+                return@withLock
+            }
+            if (terminal is VirtualTerminal) {
+                pendingRenderJob?.cancel()
+                pendingRenderJob = null
+                pendingRenderInteractive = false
+                immediateForce = forceNextRender
+                forceNextRender = false
+                shouldRenderNow = true
+                return@withLock
+            }
+            val budgetMs = if (interactive) INTERACTIVE_FRAME_BUDGET_MS else STREAM_FRAME_BUDGET_MS
+            val elapsedMs = lastFrameStartMark?.elapsedNow()?.inWholeMilliseconds ?: Long.MAX_VALUE
+            if (interactive && elapsedMs >= budgetMs) {
+                // Leading-edge immediate render (0ms artificial timer wait when idle >= 8ms)
+                pendingRenderJob?.cancel()
+                pendingRenderJob = null
+                pendingRenderInteractive = false
+                immediateForce = forceNextRender
+                forceNextRender = false
+                shouldRenderNow = true
+                return@withLock
+            }
+            val remainingMs = (budgetMs - elapsedMs).coerceAtLeast(1L)
+            if (pendingRenderJob?.isActive == true) {
+                if (interactive && !pendingRenderInteractive) {
+                    pendingRenderJob?.cancel()
+                    pendingRenderJob = null
+                    scheduleDebouncedRenderLocked(remainingMs, interactive = true)
+                }
+                return@withLock
+            }
+            scheduleDebouncedRenderLocked(
+                delayMs = if (elapsedMs >= budgetMs) 0L else remainingMs,
+                interactive = interactive,
+            )
+        }
+        if (shouldRenderNow) {
+            renderNow(force = immediateForce)
+        }
+    }
+
+    public fun requestRender(force: Boolean = false) {
+        requestRenderInternal(force = force, interactive = false)
+    }
+
+    /**
+     * Requests a leading-edge interactive render (0ms idle latency, 120Hz deadline pacing,
+     * coalesced once per OS input batch when inside [beginInputBatch]..[endInputBatch]).
+     */
+    public fun requestInteractiveRender(force: Boolean = false) {
+        requestRenderInternal(force = force, interactive = true)
+    }
+
+    private fun requestRenderInternal(force: Boolean, interactive: Boolean) {
+        var shouldRenderNow = false
+        var immediateForce = false
+        renderLock.withLock {
+            if (force) forceNextRender = true
+            if (!started) return@withLock
+            if (inputBatchDepth > 0) {
+                batchNeedsRender = true
+                if (interactive) batchInteractive = true
+                return@withLock
+            }
+            if (isRendering) {
+                dirtyDuringRender = true
+                if (interactive) dirtyInteractive = true
+                return@withLock
+            }
+            if (interactive && terminal is VirtualTerminal) {
+                pendingRenderJob?.cancel()
+                pendingRenderJob = null
+                pendingRenderInteractive = false
+                immediateForce = forceNextRender
+                forceNextRender = false
+                shouldRenderNow = true
+                return@withLock
+            }
+            val budgetMs = if (interactive) INTERACTIVE_FRAME_BUDGET_MS else STREAM_FRAME_BUDGET_MS
+            val elapsedMs = lastFrameStartMark?.elapsedNow()?.inWholeMilliseconds ?: Long.MAX_VALUE
+            if (interactive && elapsedMs >= budgetMs) {
+                pendingRenderJob?.cancel()
+                pendingRenderJob = null
+                pendingRenderInteractive = false
+                immediateForce = forceNextRender
+                forceNextRender = false
+                shouldRenderNow = true
+                return@withLock
+            }
+            val remainingMs = (budgetMs - elapsedMs).coerceAtLeast(1L)
+            if (pendingRenderJob?.isActive == true) {
+                if (interactive && !pendingRenderInteractive) {
+                    pendingRenderJob?.cancel()
+                    pendingRenderJob = null
+                    scheduleDebouncedRenderLocked(remainingMs, interactive = true)
+                }
+                return@withLock
+            }
+            scheduleDebouncedRenderLocked(
+                delayMs = if (elapsedMs >= budgetMs) 0L else remainingMs,
+                interactive = interactive,
+            )
+        }
+        if (shouldRenderNow) {
+            renderNow(force = immediateForce)
+        }
+    }
+
+    private fun scheduleDebouncedRenderLocked(delayMs: Long = STREAM_FRAME_BUDGET_MS, interactive: Boolean = false) {
+        pendingRenderInteractive = interactive
         pendingRenderJob = renderScope.launch {
-            delay(delayMs)
+            if (delayMs > 0L) delay(delayMs)
             val (shouldRun, forceFlag) = renderLock.withLock {
                 pendingRenderJob = null
+                pendingRenderInteractive = false
                 val f = forceNextRender
                 forceNextRender = false
                 started to f
@@ -711,24 +1142,16 @@ public class TUI(
         }
     }
 
-    private fun requestInputRenderLocked() {
-        if (!started) return
-        if (isRendering) {
-            dirtyDuringRender = true
-            return
-        }
-        if (pendingRenderJob?.isActive == true) return
-        scheduleDebouncedRenderLocked(delayMs = 4L)
-    }
-
     public fun renderNow(force: Boolean = false) {
-        renderLock.withLock {
-            if (!started) return@withLock
+        val didEnqueue = renderLock.withLock {
+            if (!started) return@withLock false
             pendingRenderJob?.cancel()
             pendingRenderJob = null
+            pendingRenderInteractive = false
             val effectiveForce = force || forceNextRender
             forceNextRender = false
             isRendering = true
+            lastFrameStartMark = TimeSource.Monotonic.markNow()
             try {
                 val width = terminal.columns.coerceAtLeast(10)
                 val height = terminal.rows.coerceAtLeast(4)
@@ -737,106 +1160,657 @@ public class TUI(
                 if (mode == TuiMode.REGULAR) {
                     renderRegularDirect(width, height, effectiveForce, hasActiveOverlay)
                 } else {
-                    previousChildSegments = emptyList()
-                    previousSegmentHasMarker = BooleanArray(0)
-                    baseRegularLines.clear()
-                    baseRegularSnapshot = emptyList()
-                    baseRegularSnapshotDirty = false
-                    previousOverlayStart = -1
-                    val root = layoutRoot ?: this
-                    val rawLines: List<String> = renderLayoutFrameCached(root, width, height, fullscreenLayoutCache).lines
-
-                    // Resolve base fake cursors BEFORE compositing overlays so overlay slicing can never
-                    // split a background FAKE_CURSOR_START/END pair. Only strip base CURSOR_MARKER and
-                    // suppress hardware cursor on base lines when a capturing overlay owns focus; keep
-                    // base hardware cursor / IME intact for non-capturing HUD overlays.
-                    val hasCapturingOverlay = hasActiveOverlay && overlays.any { !it.hidden && !it.options.nonCapturing }
-                    val withCursors = if (hasActiveOverlay) {
-                        val baseResolved = if (
-                            prevFsBaseResolved.isNotEmpty() &&
-                            prevFsBaseCapturing == hasCapturingOverlay &&
-                            prevFsBaseHwCursor == showHardwareCursor &&
-                            sameLineRefs(rawLines, prevFsRawLines)
-                        ) {
-                            prevFsBaseResolved
-                        } else {
-                            val resolved = if (hasCapturingOverlay) {
-                                stripCursorMarkersCow(resolveFakeCursors(rawLines, showHardwareCursor = false))
-                            } else {
-                                resolveFakeCursors(rawLines, showHardwareCursor)
-                            }
-                            prevFsRawLines = rawLines
-                            prevFsBaseResolved = resolved
-                            prevFsBaseCapturing = hasCapturingOverlay
-                            prevFsBaseHwCursor = showHardwareCursor
-                            resolved
-                        }
-                        val withOverlays = compositeOverlays(baseResolved, width, height)
-                        resolveFakeCursors(withOverlays, showHardwareCursor)
-                    } else {
-                        prevFsRawLines = emptyList()
-                        prevFsBaseResolved = emptyList()
-                        resolveFakeCursors(rawLines, showHardwareCursor)
-                    }
-                    val (cleanLines, cursorPos) = extractCursorPositionAndFinalize(withCursors, width, height)
-                    prevFsCursorPos = cursorPos
-                    if (width != previousWidth || height != previousHeight) {
-                        textSelection = null
-                    }
-                    lastUnselectedFullscreenLines = cleanLines
-                    val activeSel = textSelection
-                    val displayLines = if (activeSel != null && !activeSel.isEmpty) {
-                        applyFullscreenSelectionHighlight(cleanLines, activeSel, width)
-                    } else {
-                        cleanLines
-                    }
-
-                    (terminal as? VirtualTerminal)?.recordRenderedLines(displayLines)
-                    renderFullscreenDiff(displayLines, width, height, cursorPos, effectiveForce)
-                    previousSourceLines = withCursors
-                    previousFinalizedWidth = width
-                    previousShowHardwareCursor = showHardwareCursor
+                    renderFullscreenFrameLocked(width, height, effectiveForce, hasActiveOverlay)
                 }
+                queueLock.withLock { pendingWrites.isNotEmpty() }
             } finally {
                 isRendering = false
                 if (dirtyDuringRender && started && pendingRenderJob?.isActive != true) {
+                    val wasInteractive = dirtyInteractive
                     dirtyDuringRender = false
-                    scheduleDebouncedRenderLocked()
+                    dirtyInteractive = false
+                    val budgetMs = if (wasInteractive) INTERACTIVE_FRAME_BUDGET_MS else STREAM_FRAME_BUDGET_MS
+                    val elapsedMs = lastFrameStartMark?.elapsedNow()?.inWholeMilliseconds ?: budgetMs
+                    val remainingMs = (budgetMs - elapsedMs).coerceAtLeast(1L)
+                    scheduleDebouncedRenderLocked(delayMs = remainingMs, interactive = wasInteractive)
+                }
+            }
+        }
+        if (didEnqueue) {
+            flushPendingWrites()
+        }
+    }
+
+    private fun renderFullscreenFrameLocked(
+        width: Int,
+        height: Int,
+        effectiveForce: Boolean,
+        hasActiveOverlay: Boolean,
+    ) {
+        previousChildSegments = emptyList()
+        previousSegmentHasMarker = BooleanArray(0)
+        baseRegularLines.clear()
+        baseRegularSnapshot = emptyList()
+        baseRegularSnapshotDirty = false
+        previousOverlayStart = -1
+
+        val root = layoutRoot ?: this
+        val colorSupport = terminal.colorSupport
+        val hasSelection = textSelection != null && !textSelection!!.isEmpty
+        val useSegmentFastPath = !hasActiveOverlay && !hasSelection
+        val layoutFrame = renderLayoutFrameCached(
+            root = root,
+            width = width,
+            height = height,
+            cache = fullscreenLayoutCache,
+            hitRegions = fullscreenHitRegions,
+            materializeCanvas = !useSegmentFastPath,
+        )
+
+        if (useSegmentFastPath &&
+            renderFullscreenSegmentFastPathLocked(width, height, colorSupport, effectiveForce)
+        ) {
+            return
+        }
+
+        // Standard full-line path for overlays, active text selection, or complex overlapping rows.
+        val rawLines: List<String> = if (useSegmentFastPath) {
+            // Segment fast path bailed out due to a complex overlapping row -> materialize remaining rows.
+            val mat = layoutFrame.lines as MutableList<String>
+            fullscreenLayoutCache.materializeRows(height, width, mat)
+            mat
+        } else {
+            layoutFrame.lines
+        }
+
+        val hasCapturingOverlay = hasActiveOverlay && overlays.any { !it.hidden && !it.options.nonCapturing }
+        val withCursors = if (hasActiveOverlay) {
+            val baseResolved = if (
+                prevFsBaseResolved.isNotEmpty() &&
+                prevFsBaseCapturing == hasCapturingOverlay &&
+                prevFsBaseHwCursor == showHardwareCursor &&
+                sameLineRefs(rawLines, prevFsRawLines)
+            ) {
+                prevFsBaseResolved
+            } else {
+                val resolved = if (hasCapturingOverlay) {
+                    stripCursorMarkersCow(resolveFakeCursors(rawLines, showHardwareCursor = false))
+                } else {
+                    resolveFakeCursors(rawLines, showHardwareCursor)
+                }
+                prevFsRawLines = rawLines
+                prevFsBaseResolved = resolved
+                prevFsBaseCapturing = hasCapturingOverlay
+                prevFsBaseHwCursor = showHardwareCursor
+                resolved
+            }
+            compositeOverlays(baseResolved, width, height)
+        } else {
+            prevFsRawLines = emptyList()
+            prevFsBaseResolved = emptyList()
+            lastOverlayPlacements = emptyList()
+            resolveFakeCursors(rawLines, showHardwareCursor)
+        }
+
+        val (cleanLines, cursorPos) = extractCursorPositionAndFinalize(withCursors, width, height, colorSupport)
+        prevFsCursorPos = cursorPos
+        val prevUnselected = lastUnselectedFullscreenLines
+        if (width != previousWidth || height != previousHeight) {
+            textSelection = null
+        } else {
+            val curSel = textSelection
+            if (curSel != null && !curSel.isEmpty) {
+                val sr = curSel.startRow.coerceIn(0, cleanLines.lastIndex)
+                val er = curSel.endRow.coerceIn(sr, cleanLines.lastIndex)
+                for (row in sr..er) {
+                    val prevRow = if (prevUnselected.isNotEmpty()) {
+                        prevUnselected.getOrNull(row)
+                    } else if (prevFsHasSegmentState) {
+                        joinRowFromPrevSegments(row)
+                    } else {
+                        null
+                    }
+                    if (prevRow != null &&
+                        cleanLines[row] !== prevRow &&
+                        cleanLines[row] != prevRow &&
+                        dev.pi.tui.util.stripAnsi(cleanLines[row]) != dev.pi.tui.util.stripAnsi(prevRow)
+                    ) {
+                        textSelection = null
+                        break
+                    }
+                }
+            }
+        }
+        lastUnselectedFullscreenLines = cleanLines
+        val activeSel = textSelection
+        val displayLines = if (activeSel != null && !activeSel.isEmpty) {
+            applyFullscreenSelectionHighlight(cleanLines, activeSel, width)
+        } else {
+            cleanLines
+        }
+
+        (terminal as? VirtualTerminal)?.recordRenderedLines(displayLines)
+        renderFullscreenDiff(displayLines, width, height, cursorPos, effectiveForce)
+        previousSourceLines = withCursors
+        previousFinalizedWidth = width
+        previousShowHardwareCursor = showHardwareCursor
+        previousColorSupport = colorSupport
+        prevFsHasSegmentState = false
+        prevFsHadOverlayOrSelection = hasActiveOverlay || (activeSel != null && !activeSel.isEmpty)
+        prevScrollTopRow = -1
+        prevScrollBottomRow = -1
+    }
+
+    /**
+     * Zero-join, segment-finalized fullscreen fast path (Axes 2 & 3):
+     * - Finalizes each layout segment via the 256-slot O(1) identity cache so scrolled transcript rows
+     *   never re-run `normalizeTerminalOutput` + `truncateToWidth`.
+     * - Uses single-column `DECSTBM` hardware scrolling when only a full-width `ScrollView` shifted.
+     * - Uses split-pane region-local updates (`CUP` + content + `ECH`) without `\x1b[2K`, keeping
+     *   unchanged Inspector and scrollbar columns at 0 bytes transmitted.
+     */
+    private fun renderFullscreenSegmentFastPathLocked(
+        width: Int,
+        height: Int,
+        colorSupport: TerminalColorSupport,
+        effectiveForce: Boolean,
+    ): Boolean {
+        val cache = fullscreenLayoutCache
+        for (r in 0 until height) {
+            if (cache.curRowComplex[r]) return false
+        }
+
+        prevFsRawLines = emptyList()
+        prevFsBaseResolved = emptyList()
+        lastOverlayPlacements = emptyList()
+
+        ensureFsSegmentCapacity(height)
+        val sizeChanged = width != previousWidth || height != previousHeight
+        val modeChanged = colorSupport != previousColorSupport || showHardwareCursor != previousShowHardwareCursor
+        val canUsePrevSegs = !effectiveForce && !sizeChanged && !modeChanged &&
+            prevFsHasSegmentState && !prevFsHadOverlayOrSelection
+
+        var cursorPos: CursorPos? = null
+        var anyRowChanged = effectiveForce || sizeChanged || modeChanged || !prevFsHasSegmentState || prevFsHadOverlayOrSelection
+        val rowChangedFlags = fsRowChangedFlags
+        for (r in 0 until height) rowChangedFlags[r] = false
+
+        for (r in 0 until height) {
+            val k = cache.curSegCount[r]
+            curFsSegCount[r] = k
+            val base = r * LayoutFrameCache.MAX_ROW_SEGS
+            val prevK = if (canUsePrevSegs) prevFsSegCount[r] else -1
+            var rowSame = canUsePrevSegs && k == prevK
+
+            for (s in 0 until k) {
+                val idx = base + s
+                val sx = cache.curSegX[idx]
+                val sw = cache.curSegW[idx]
+                val raw = cache.curSegRaw[idx] ?: ""
+                curFsSegX[idx] = sx
+                curFsSegW[idx] = sw
+
+                val prevSeg = if (canUsePrevSegs && s < prevK) prevFsSegVal[idx] else null
+                if (prevSeg != null &&
+                    prevFsSegX[idx] == sx && prevFsSegW[idx] == sw &&
+                    prevSeg.raw === raw &&
+                    !prevSeg.hasCursor
+                ) {
+                    curFsSegVal[idx] = prevSeg
+                    continue
+                }
+
+                val hasMarker = CURSOR_MARKER in raw || FAKE_CURSOR_START in raw
+                val fin: FinalizedSeg = if (hasMarker) {
+                    var line = if (FAKE_CURSOR_START in raw) resolveFakeCursorsInLine(raw, showHardwareCursor) else raw
+                    val markerIdx = line.indexOf(CURSOR_MARKER)
+                    if (markerIdx >= 0) {
+                        val localCol = visibleWidth(line.substring(0, markerIdx)).coerceIn(0, (sw - 1).coerceAtLeast(0))
+                        cursorPos = CursorPos(row = r, col = (sx + localCol).coerceIn(0, width - 1))
+                        line = line.replace(CURSOR_MARKER, "")
+                    }
+                    line = normalizeTerminalOutput(line)
+                    if (colorSupport != TerminalColorSupport.TRUECOLOR) {
+                        line = adaptAnsiColorsForSupport(line, colorSupport)
+                    }
+                    line = truncateToWidth(line, sw, ellipsis = "")
+                    val visW = visibleWidth(line).coerceAtMost(sw)
+                    val hasAnsi = '\u001B' in line
+                    val hasOsc8 = hasAnsi && "\u001B]8;" in line
+                    FinalizedSeg(
+                        raw = raw,
+                        width = sw,
+                        colorSupport = colorSupport,
+                        cleanNoPad = line,
+                        visWidth = visW,
+                        hasAnsi = hasAnsi,
+                        hasOsc8 = hasOsc8,
+                        hasCursor = true,
+                    )
+                } else {
+                    finalizeSegmentCached(raw, sw, colorSupport)
+                }
+                curFsSegVal[idx] = fin
+                if (rowSame) {
+                    if (prevSeg == null ||
+                        prevFsSegX[idx] != sx ||
+                        prevFsSegW[idx] != sw ||
+                        (prevSeg.cleanNoPad !== fin.cleanNoPad && prevSeg.cleanNoPad != fin.cleanNoPad)
+                    ) {
+                        rowSame = false
+                    }
+                }
+            }
+            if (!rowSame) {
+                rowChangedFlags[r] = true
+                anyRowChanged = true
+            }
+        }
+
+        // Preserve VirtualTerminal test snapshots cleanly (reusing unchanged row Strings in O(1))
+        val vt = terminal as? VirtualTerminal
+        if (vt != null) {
+            val snap = ArrayList<String>(height)
+            for (r in 0 until height) {
+                val existing = if (!rowChangedFlags[r] && !effectiveForce && !sizeChanged && !modeChanged) {
+                    fsVirtualDisplayLines[r]
+                } else {
+                    null
+                }
+                val rowStr = existing ?: joinRowFromCurSegments(r).also { fsVirtualDisplayLines[r] = it }
+                snap.add(rowStr)
+            }
+            vt.recordRenderedLines(snap)
+            previousLines = snap
+            lastUnselectedFullscreenLines = snap
+        } else {
+            // Defer joining full lines on real terminals until selection/overlay actually requests them
+            lastUnselectedFullscreenLines = emptyList()
+            if (previousLines.isEmpty()) previousLines = List(height) { "" }
+        }
+
+        val targetRow = cursorPos?.row?.coerceIn(0, height - 1) ?: -1
+        val targetCol = cursorPos?.col?.coerceIn(0, width - 1) ?: -1
+        val cursorVisible = cursorPos != null && showHardwareCursor
+        val cursorChanged = cursorVisible != previousFsCursorVisible ||
+            targetRow != previousFsCursorRow || targetCol != previousFsCursorCol
+
+        val fullRedraw = effectiveForce || sizeChanged || !prevFsHasSegmentState || prevFsHadOverlayOrSelection
+
+        // Identify single-column scroll region metadata for DECSTBM hardware scroll
+        val singleScrollRegion = fullscreenHitRegions.scrollRegions.singleOrNull()
+        val scrollTopRow: Int
+        val scrollBottomRow: Int
+        val scrollContentW: Int
+        val scrollHasBar: Boolean
+        if (singleScrollRegion != null &&
+            singleScrollRegion.contentRect.x == 0 &&
+            singleScrollRegion.contentRect.height >= 6
+        ) {
+            val cr = singleScrollRegion.contentRect
+            val br = singleScrollRegion.scrollbarRect
+            val hasBar = br != null && br.x == cr.width && br.width == 1 && br.y == cr.y && br.height == cr.height
+            if (cr.width + (if (hasBar) 1 else 0) == width) {
+                scrollTopRow = cr.y
+                scrollBottomRow = cr.y + cr.height - 1
+                scrollContentW = cr.width
+                scrollHasBar = hasBar
+            } else {
+                scrollTopRow = -1; scrollBottomRow = -1; scrollContentW = -1; scrollHasBar = false
+            }
+        } else {
+            scrollTopRow = -1; scrollBottomRow = -1; scrollContentW = -1; scrollHasBar = false
+        }
+
+        if (anyRowChanged || cursorChanged) {
+            val sb = fsDiffSb
+            sb.setLength(0)
+            sb.append("\u001B[?2026h")
+
+            if (fullRedraw) {
+                sb.append("\u001B[2J\u001B[H")
+                for (r in 0 until height) {
+                    sb.append("\u001B[").append(r + 1).append(";1H\u001B[2K")
+                    appendFullCurRow(sb, r)
+                }
+            } else {
+                val decstbmDelta = detectSingleColumnScrollDelta(
+                    scrollTopRow = scrollTopRow,
+                    scrollBottomRow = scrollBottomRow,
+                    scrollContentW = scrollContentW,
+                    scrollHasBar = scrollHasBar,
+                    cursorPos = cursorPos,
+                )
+                if (decstbmDelta != 0) {
+                    emitDecstbmScrollDiff(
+                        sb = sb,
+                        height = height,
+                        width = width,
+                        top = scrollTopRow,
+                        bottom = scrollBottomRow,
+                        contentW = scrollContentW,
+                        hasBar = scrollHasBar,
+                        delta = decstbmDelta,
+                        rowChangedFlags = rowChangedFlags,
+                    )
+                } else {
+                    for (r in 0 until height) {
+                        if (!rowChangedFlags[r]) continue
+                        emitSegmentOrFullRowDiff(sb, r, width)
+                    }
+                }
+            }
+
+            if (cursorPos != null) {
+                sb.append("\u001B[").append(targetRow + 1).append(';').append(targetCol + 1).append('H')
+            }
+            sb.append(if (cursorVisible) "\u001B[?25h" else "\u001B[?25l")
+            sb.append("\u001B[?2026l")
+            enqueueWriteLocked(sb.toString())
+        }
+
+        // O(1) swap curFsSeg* -> prevFsSeg* for next frame's exact diff
+        val tmpCount = prevFsSegCount; prevFsSegCount = curFsSegCount; curFsSegCount = tmpCount
+        val tmpX = prevFsSegX; prevFsSegX = curFsSegX; curFsSegX = tmpX
+        val tmpW = prevFsSegW; prevFsSegW = curFsSegW; curFsSegW = tmpW
+        val tmpVal = prevFsSegVal; prevFsSegVal = curFsSegVal; curFsSegVal = tmpVal
+
+        prevFsHasSegmentState = true
+        prevFsHadOverlayOrSelection = false
+        prevScrollTopRow = scrollTopRow
+        prevScrollBottomRow = scrollBottomRow
+        prevScrollContentW = scrollContentW
+        prevScrollHasBar = scrollHasBar
+        prevFsCursorPos = cursorPos
+        previousWidth = width
+        previousHeight = height
+        previousFinalizedWidth = width
+        previousShowHardwareCursor = showHardwareCursor
+        previousColorSupport = colorSupport
+        previousSourceLines = emptyList()
+        hardwareCursorRow = if (cursorPos != null) targetRow else 0
+        previousFsCursorRow = targetRow
+        previousFsCursorCol = targetCol
+        previousFsCursorVisible = cursorVisible
+        return true
+    }
+
+    private fun joinRowFromCurSegments(row: Int): String {
+        val k = curFsSegCount[row]
+        if (k <= 0) return ""
+        val base = row * LayoutFrameCache.MAX_ROW_SEGS
+        if (k == 1 && curFsSegX[base] == 0) {
+            val seg = curFsSegVal[base] ?: return ""
+            return seg.cleanNoPad + SEGMENT_RESET
+        }
+        fsJoinSb.setLength(0)
+        var col = 0
+        for (s in 0 until k) {
+            val sx = curFsSegX[base + s]
+            val sw = curFsSegW[base + s]
+            val seg = curFsSegVal[base + s] ?: EMPTY_FINALIZED_SEG
+            if (sx > col) {
+                appendSpacesTo(fsJoinSb, sx - col)
+                col = sx
+            }
+            fsJoinSb.append(seg.cleanNoPad)
+            val isLast = s == k - 1
+            if (!isLast) {
+                val pad = (sw - seg.visWidth).coerceAtLeast(0)
+                if (pad > 0) appendSpacesTo(fsJoinSb, pad)
+                fsJoinSb.append(SEGMENT_RESET)
+            } else {
+                fsJoinSb.append(SEGMENT_RESET)
+            }
+            col = sx + sw
+        }
+        return fsJoinSb.toString()
+    }
+
+    private fun appendFullCurRow(sb: StringBuilder, row: Int) {
+        val k = curFsSegCount[row]
+        if (k <= 0) return
+        val base = row * LayoutFrameCache.MAX_ROW_SEGS
+        var col = 0
+        for (s in 0 until k) {
+            val sx = curFsSegX[base + s]
+            val sw = curFsSegW[base + s]
+            val seg = curFsSegVal[base + s] ?: EMPTY_FINALIZED_SEG
+            if (sx > col) {
+                appendSpacesTo(sb, sx - col)
+                col = sx
+            }
+            sb.append(seg.cleanNoPad)
+            seg.appendReset(sb)
+            if (s < k - 1) {
+                val pad = (sw - seg.visWidth).coerceAtLeast(0)
+                if (pad > 0) appendSpacesTo(sb, pad)
+            }
+            col = sx + sw
+        }
+    }
+
+    private fun emitSegmentOrFullRowDiff(sb: StringBuilder, row: Int, totalWidth: Int) {
+        val k = curFsSegCount[row]
+        val prevK = prevFsSegCount[row]
+        val base = row * LayoutFrameCache.MAX_ROW_SEGS
+        var sameLayout = k >= 2 && k == prevK
+        if (sameLayout) {
+            var expectedX = 0
+            for (s in 0 until k) {
+                val sx = curFsSegX[base + s]
+                val sw = curFsSegW[base + s]
+                if (sx != prevFsSegX[base + s] || sw != prevFsSegW[base + s] || sx != expectedX) {
+                    sameLayout = false
+                    break
+                }
+                expectedX = sx + sw
+            }
+        }
+        if (!sameLayout) {
+            sb.append("\u001B[").append(row + 1).append(";1H\u001B[2K")
+            appendFullCurRow(sb, row)
+            return
+        }
+
+        // Region-local pane diff: update ONLY changed horizontal panes without `\x1b[2K` erasing unchanged right panes!
+        for (s in 0 until k) {
+            val idx = base + s
+            val curSeg = curFsSegVal[idx] ?: EMPTY_FINALIZED_SEG
+            val prevSeg = prevFsSegVal[idx] ?: EMPTY_FINALIZED_SEG
+            if (curSeg === prevSeg || curSeg.cleanNoPad === prevSeg.cleanNoPad || curSeg.cleanNoPad == prevSeg.cleanNoPad) {
+                continue
+            }
+            val sx = curFsSegX[idx]
+            val sw = curFsSegW[idx]
+            sb.append("\u001B[").append(row + 1).append(';').append(sx + 1).append('H')
+            sb.append(curSeg.cleanNoPad)
+            curSeg.appendReset(sb)
+            val clearCount = (prevSeg.visWidth - curSeg.visWidth).coerceAtLeast(0).coerceAtMost(sw - curSeg.visWidth)
+            if (clearCount > 0) {
+                val isRightEdge = (s == k - 1) && (sx + sw >= totalWidth)
+                if (isRightEdge && clearCount > 3) {
+                    sb.append("\u001B[K")
+                } else if (clearCount <= 6) {
+                    appendSpacesTo(sb, clearCount)
+                } else {
+                    sb.append("\u001B[").append(clearCount).append('X')
+                }
+            }
+        }
+    }
+
+    private fun detectSingleColumnScrollDelta(
+        scrollTopRow: Int,
+        scrollBottomRow: Int,
+        scrollContentW: Int,
+        scrollHasBar: Boolean,
+        cursorPos: CursorPos?,
+    ): Int {
+        if (scrollTopRow < 0 || scrollBottomRow <= scrollTopRow) return 0
+        if (scrollTopRow != prevScrollTopRow ||
+            scrollBottomRow != prevScrollBottomRow ||
+            scrollContentW != prevScrollContentW ||
+            scrollHasBar != prevScrollHasBar
+        ) {
+            return 0
+        }
+        if (cursorPos != null && cursorPos.row in scrollTopRow..scrollBottomRow) return 0
+        val vpH = scrollBottomRow - scrollTopRow + 1
+        val maxDelta = (vpH / 2).coerceAtLeast(1)
+        val expectedSegs = if (scrollHasBar) 2 else 1
+
+        // Verify uniform segment geometry on every row inside the scroll region
+        for (r in scrollTopRow..scrollBottomRow) {
+            val base = r * LayoutFrameCache.MAX_ROW_SEGS
+            if (curFsSegCount[r] != expectedSegs || prevFsSegCount[r] != expectedSegs) return 0
+            if (curFsSegX[base] != 0 || curFsSegW[base] != scrollContentW ||
+                prevFsSegX[base] != 0 || prevFsSegW[base] != scrollContentW
+            ) {
+                return 0
+            }
+            if (scrollHasBar && (curFsSegX[base + 1] != scrollContentW || curFsSegW[base + 1] != 1 ||
+                    prevFsSegX[base + 1] != scrollContentW || prevFsSegW[base + 1] != 1)
+            ) {
+                return 0
+            }
+        }
+
+        fun segContentEquals(curRow: Int, prevRow: Int): Boolean {
+            val a = curFsSegVal[curRow * LayoutFrameCache.MAX_ROW_SEGS] ?: EMPTY_FINALIZED_SEG
+            val b = prevFsSegVal[prevRow * LayoutFrameCache.MAX_ROW_SEGS] ?: EMPTY_FINALIZED_SEG
+            return a === b || a.cleanNoPad === b.cleanNoPad || a.cleanNoPad == b.cleanNoPad
+        }
+
+        // First verify whether scroll region actually changed; skip DECSTBM if identical
+        var anyContentDiff = false
+        for (r in scrollTopRow..scrollBottomRow) {
+            if (!segContentEquals(r, r)) {
+                anyContentDiff = true
+                break
+            }
+        }
+        if (!anyContentDiff) return 0
+
+        val mid = (scrollTopRow + scrollBottomRow) ushr 1
+        for (absD in 1..maxDelta) {
+            // Check scroll-down (content moved UP by +absD: cur[r] == prev[r + absD])
+            if (mid + absD <= scrollBottomRow && segContentEquals(mid, mid + absD)) {
+                var allMatch = true
+                for (r in scrollTopRow..(scrollBottomRow - absD)) {
+                    if (!segContentEquals(r, r + absD)) {
+                        allMatch = false
+                        break
+                    }
+                }
+                if (allMatch) return absD
+            }
+            // Check scroll-up (content moved DOWN by -absD: cur[r] == prev[r - absD])
+            if (mid - absD >= scrollTopRow && segContentEquals(mid, mid - absD)) {
+                var allMatch = true
+                for (r in (scrollTopRow + absD)..scrollBottomRow) {
+                    if (!segContentEquals(r, r - absD)) {
+                        allMatch = false
+                        break
+                    }
+                }
+                if (allMatch) return -absD
+            }
+        }
+        return 0
+    }
+
+    private fun emitDecstbmScrollDiff(
+        sb: StringBuilder,
+        height: Int,
+        width: Int,
+        top: Int,
+        bottom: Int,
+        contentW: Int,
+        hasBar: Boolean,
+        delta: Int,
+        rowChangedFlags: BooleanArray,
+    ) {
+        // 1. Update any changed rows outside the scroll region first
+        for (r in 0 until top) {
+            if (rowChangedFlags[r]) emitSegmentOrFullRowDiff(sb, r, width)
+        }
+        for (r in (bottom + 1) until height) {
+            if (rowChangedFlags[r]) emitSegmentOrFullRowDiff(sb, r, width)
+        }
+
+        // 2. Hardware VT100 scroll region shift (DECSTBM + LF/RI + reset margins)
+        sb.append(SEGMENT_RESET)
+        sb.append("\u001B[").append(top + 1).append(';').append(bottom + 1).append('r')
+        if (delta > 0) {
+            sb.append("\u001B[").append(bottom + 1).append(";1H")
+            repeat(delta) { sb.append('\n') }
+        } else {
+            sb.append("\u001B[").append(top + 1).append(";1H")
+            repeat(-delta) { sb.append("\u001BM") }
+        }
+        sb.append("\u001B[r")
+
+        // 3. Paint ONLY the |delta| newly exposed rows
+        val newStart = if (delta > 0) bottom - delta + 1 else top
+        val newEnd = if (delta > 0) bottom else top - delta - 1
+        for (r in newStart..newEnd) {
+            sb.append("\u001B[").append(r + 1).append(";1H\u001B[2K")
+            appendFullCurRow(sb, r)
+        }
+
+        // 4. Patch ONLY the few shifted scrollbar cells whose glyph changed after the hardware shift
+        if (hasBar) {
+            val shiftStart = if (delta > 0) top else top - delta
+            val shiftEnd = if (delta > 0) bottom - delta else bottom
+            val sbCol1Based = contentW + 1
+            for (r in shiftStart..shiftEnd) {
+                val curBar = curFsSegVal[r * LayoutFrameCache.MAX_ROW_SEGS + 1] ?: EMPTY_FINALIZED_SEG
+                val shiftedOldBar = prevFsSegVal[(r + delta) * LayoutFrameCache.MAX_ROW_SEGS + 1] ?: EMPTY_FINALIZED_SEG
+                if (curBar !== shiftedOldBar &&
+                    curBar.cleanNoPad !== shiftedOldBar.cleanNoPad &&
+                    curBar.cleanNoPad != shiftedOldBar.cleanNoPad
+                ) {
+                    sb.append("\u001B[").append(r + 1).append(';').append(sbCol1Based).append('H')
+                    sb.append(curBar.cleanNoPad)
+                    curBar.appendReset(sb)
                 }
             }
         }
     }
 
     private fun handleTerminalInput(rawData: String) {
-        renderLock.withLock {
-            var data = rawData
-            val release = isKeyRelease(data)
-            if (!release) {
-                val listeners = inputListenersSnapshot
-                for (i in listeners.indices) {
-                    val res = listeners[i](data) ?: continue
-                    if (res.consume) return@withLock
-                    if (res.data != null) data = res.data
+        beginInputBatch()
+        try {
+            renderLock.withLock {
+                var data = rawData
+                val release = isKeyRelease(data)
+                if (!release) {
+                    val listeners = inputListenersSnapshot
+                    for (i in listeners.indices) {
+                        val res = listeners[i](data) ?: continue
+                        if (res.consume) return@withLock
+                        if (res.data != null) data = res.data
+                    }
+
+                    if (parseKey(data) == DEBUG_KEY_ID) {
+                        onDebug?.invoke()
+                        return@withLock
+                    }
                 }
 
-                if (parseKey(data) == DEBUG_KEY_ID) {
-                    onDebug?.invoke()
-                    return@withLock
-                }
-            }
-
-            val target = focusedComponent
-            if (target != null) {
-                if (release && !target.wantsKeyRelease) return@withLock
-                target.handleInput(data)
-                if (started) {
-                    if (terminal is VirtualTerminal) {
-                        renderNow()
-                    } else {
-                        requestInputRenderLocked()
+                val target = focusedComponent
+                if (target != null) {
+                    if (release && !target.wantsKeyRelease) return@withLock
+                    target.handleInput(data)
+                    if (started) {
+                        batchNeedsRender = true
+                        batchInteractive = true
                     }
                 }
             }
+        } finally {
+            endInputBatch()
         }
     }
 
@@ -869,11 +1843,15 @@ public class TUI(
 
     private fun compositeOverlays(baseLines: List<String>, termW: Int, termH: Int): List<String> {
         val active = overlays.filter { !it.hidden }
-        if (active.isEmpty()) return baseLines
+        if (active.isEmpty()) {
+            lastOverlayPlacements = emptyList()
+            return baseLines
+        }
         val result = baseLines.toMutableList()
         val viewportStart = if (mode == TuiMode.REGULAR) (result.size - termH).coerceAtLeast(0) else 0
         while (result.size < viewportStart + termH) result += ""
         val singleOverlay = active.size == 1 && mode == TuiMode.FULLSCREEN
+        val placements = ArrayList<OverlayPlacement>(active.size)
 
         for (entry in active) {
             val margin = entry.options.margin.coerceAtLeast(0)
@@ -886,17 +1864,31 @@ public class TUI(
             val overlayH = overlayLines.size
             val col = computeOverlayCol(entry.options.anchor, termW, overlayW, margin, entry.options.offsetX)
             val row = computeOverlayRow(entry.options.anchor, termH, overlayH, margin, entry.options.offsetY)
+            placements.add(
+                OverlayPlacement(
+                    component = entry.component,
+                    rect = LayoutRect(x = col, y = row, width = overlayW, height = overlayH),
+                    nonCapturing = entry.options.nonCapturing,
+                ),
+            )
 
             for (i in overlayLines.indices) {
                 val y = viewportStart + row + i
                 if (y !in result.indices) continue
+                val ovLine = overlayLines[i]
                 result[y] = if (singleOverlay) {
-                    compositeTuiLineCached(y, result[y], overlayLines[i], col, overlayW, termW)
+                    compositeTuiLineCached(y, result[y], ovLine, col, overlayW, termW)
                 } else {
-                    compositeTuiLine(result[y], overlayLines[i], col, overlayW, termW)
+                    val resolvedOv = if (FAKE_CURSOR_START in ovLine) {
+                        resolveFakeCursorsInLine(ovLine, showHardwareCursor)
+                    } else {
+                        ovLine
+                    }
+                    compositeTuiLine(result[y], resolvedOv, col, overlayW, termW)
                 }
             }
         }
+        lastOverlayPlacements = placements
         return result
     }
 
@@ -954,10 +1946,21 @@ public class TUI(
         lines: List<String>,
         width: Int,
         height: Int,
+        colorSupport: TerminalColorSupport,
     ): Pair<List<String>, CursorPos?> {
+        if (lineFinWidth != width || lineFinColorSupport != colorSupport || lineFinHwCursor != showHardwareCursor) {
+            lineFinWidth = width
+            lineFinColorSupport = colorSupport
+            lineFinHwCursor = showHardwareCursor
+            for (k in 0 until SEG_FIN_CACHE_SIZE) {
+                lineFinKey[k] = null
+                lineFinVal[k] = null
+            }
+        }
         val prevClean = lastUnselectedFullscreenLines.ifEmpty { previousLines }
         val prevSrc = previousSourceLines
         val canReuse = previousFinalizedWidth == width &&
+            previousColorSupport == colorSupport &&
             prevSrc.isNotEmpty() &&
             prevClean.size == prevSrc.size
         if (canReuse &&
@@ -979,16 +1982,35 @@ public class TUI(
                     continue
                 }
             }
-            var line = raw
-            val markerIdx = line.indexOf(CURSOR_MARKER)
-            if (markerIdx >= 0) {
-                if (i >= scanStart) {
-                    val col = visibleWidth(line.substring(0, markerIdx)).coerceIn(0, width - 1)
-                    found = CursorPos(row = i, col = col)
+            val markerIdx = raw.indexOf(CURSOR_MARKER)
+            if (markerIdx < 0) {
+                val slot = fastIdentitySlot(raw, width)
+                if (lineFinKey[slot] === raw) {
+                    lineFinVal[slot]?.let {
+                        out += it
+                        continue
+                    }
                 }
-                line = line.replace(CURSOR_MARKER, "")
+                var line = normalizeTerminalOutput(raw)
+                if (colorSupport != TerminalColorSupport.TRUECOLOR) {
+                    line = adaptAnsiColorsForSupport(line, colorSupport)
+                }
+                line = truncateToWidth(line, width, ellipsis = "")
+                val finalized = line + SEGMENT_RESET
+                lineFinKey[slot] = raw
+                lineFinVal[slot] = finalized
+                out += finalized
+                continue
             }
+            if (i >= scanStart) {
+                val col = visibleWidth(raw.substring(0, markerIdx)).coerceIn(0, width - 1)
+                found = CursorPos(row = i, col = col)
+            }
+            var line = raw.replace(CURSOR_MARKER, "")
             line = normalizeTerminalOutput(line)
+            if (colorSupport != TerminalColorSupport.TRUECOLOR) {
+                line = adaptAnsiColorsForSupport(line, colorSupport)
+            }
             line = truncateToWidth(line, width, ellipsis = "")
             out += line + SEGMENT_RESET
         }
@@ -1052,7 +2074,7 @@ public class TUI(
         }
         sb.append(if (cursorVisible) "\u001B[?25h" else "\u001B[?25l")
         sb.append("\u001B[?2026l") // end synchronized update
-        terminal.write(sb.toString())
+        enqueueWriteLocked(sb.toString())
 
         previousLines = newLines
         previousWidth = width
@@ -1089,11 +2111,13 @@ public class TUI(
 
         val hasCapturingOverlay = hasActiveOverlay && overlays.any { !it.hidden && !it.options.nonCapturing }
         val baseShowHardwareCursor = showHardwareCursor && !hasCapturingOverlay
+        val colorSupport = terminal.colorSupport
         val canReusePrefix = !force &&
             baseRegularLines.isNotEmpty() &&
             width == previousWidth &&
             height == previousHeight &&
             baseShowHardwareCursor == previousShowHardwareCursor &&
+            colorSupport == previousColorSupport &&
             previousChildSegments.isNotEmpty()
 
         var firstChangedSeg = 0
@@ -1166,6 +2190,9 @@ public class TUI(
                         line = line.replace(CURSOR_MARKER, "")
                     }
                     line = normalizeTerminalOutput(line)
+                    if (colorSupport != TerminalColorSupport.TRUECOLOR) {
+                        line = adaptAnsiColorsForSupport(line, colorSupport)
+                    }
                     line = truncateToWidth(line, width, ellipsis = "")
                     finalizedTail.add(line + SEGMENT_RESET)
                     globalRow++
@@ -1196,6 +2223,7 @@ public class TUI(
         val vt = terminal as? VirtualTerminal
         val prevOverlayStart = if (previousOverlayStart >= 0) previousOverlayStart else Int.MAX_VALUE
         if (!hasActiveOverlay) {
+            lastOverlayPlacements = emptyList()
             val diffStart = if (previousRegularLines.size != baseRegularLines.size) {
                 minOf(unchangedLines, minOf(previousRegularLines.size, baseRegularLines.size))
             } else if (!baseChanged && previousLines === previousRegularLines) {
@@ -1238,6 +2266,7 @@ public class TUI(
 
             // Composite active overlays onto the 0-based `height`-row viewport slice
             val active = overlays.filter { !it.hidden }
+            val placements = ArrayList<OverlayPlacement>(active.size)
             for (entry in active) {
                 val margin = entry.options.margin.coerceAtLeast(0)
                 val overlayW = resolveOverlayWidth(entry.options, width, margin)
@@ -1246,6 +2275,13 @@ public class TUI(
                 if (overlayLines.size > maxH) overlayLines = overlayLines.take(maxH)
                 val col = computeOverlayCol(entry.options.anchor, width, overlayW, margin, entry.options.offsetX)
                 val row = computeOverlayRow(entry.options.anchor, height, overlayLines.size, margin, entry.options.offsetY)
+                placements.add(
+                    OverlayPlacement(
+                        component = entry.component,
+                        rect = LayoutRect(x = col, y = row, width = overlayW, height = overlayLines.size),
+                        nonCapturing = entry.options.nonCapturing,
+                    ),
+                )
                 for (i in overlayLines.indices) {
                     val y = row + i
                     if (y !in viewportRows.indices) continue
@@ -1253,6 +2289,7 @@ public class TUI(
                     touchedRow[y] = true
                 }
             }
+            lastOverlayPlacements = placements
 
             var foundOverlayCursor: CursorPos? = null
             for (r in viewportRows.indices) {
@@ -1268,6 +2305,9 @@ public class TUI(
                     line = line.replace(CURSOR_MARKER, "")
                 }
                 line = normalizeTerminalOutput(line)
+                if (colorSupport != TerminalColorSupport.TRUECOLOR) {
+                    line = adaptAnsiColorsForSupport(line, colorSupport)
+                }
                 line = truncateToWidth(line, width, ellipsis = "")
                 viewportRows[r] = line + SEGMENT_RESET
             }
@@ -1299,6 +2339,7 @@ public class TUI(
         previousChildSegments = segments
         previousSegmentHasMarker = nextMarkers
         previousShowHardwareCursor = baseShowHardwareCursor
+        previousColorSupport = colorSupport
         previousSourceLines = emptyList()
         previousFinalizedWidth = width
     }
@@ -1344,7 +2385,7 @@ public class TUI(
             previousViewportTop = (newLines.size - height).coerceAtLeast(0)
             appendHardwareCursorRegular(sb, cursorPos, endRow)
             sb.append("\u001B[?2026l")
-            terminal.write(sb.toString())
+            enqueueWriteLocked(sb.toString())
 
             previousLines = newLines
             previousWidth = width
@@ -1379,7 +2420,7 @@ public class TUI(
             sb.append("\u001B[?2026h")
             appendHardwareCursorRegular(sb, cursorPos, hardwareCursorRow)
             sb.append("\u001B[?2026l")
-            terminal.write(sb.toString())
+            enqueueWriteLocked(sb.toString())
             return
         }
 
@@ -1463,7 +2504,7 @@ public class TUI(
         hardwareCursorRow = curRow
         appendHardwareCursorRegular(sb, cursorPos, curRow)
         sb.append("\u001B[?2026l")
-        terminal.write(sb.toString())
+        enqueueWriteLocked(sb.toString())
 
         previousLines = newLines
         previousWidth = width
@@ -1495,6 +2536,19 @@ public class TUI(
         const val DEBUG_KEY_ID = "ctrl+shift+d"
         const val MOUSE_TRACKING_ON = "\u001B[?1000h\u001B[?1002h\u001B[?1006h"
         const val MOUSE_TRACKING_OFF = "\u001B[?1006l\u001B[?1002l\u001B[?1000l"
+        const val INTERACTIVE_FRAME_BUDGET_MS: Long = 8L
+        const val STREAM_FRAME_BUDGET_MS: Long = 16L
+        const val SEG_FIN_CACHE_SIZE: Int = 256
+        const val SEG_FIN_CACHE_MASK: Int = SEG_FIN_CACHE_SIZE - 1
+        val EMPTY_FINALIZED_SEG: FinalizedSeg = FinalizedSeg(
+            raw = "",
+            width = 0,
+            colorSupport = TerminalColorSupport.TRUECOLOR,
+            cleanNoPad = "",
+            visWidth = 0,
+            hasAnsi = false,
+            hasOsc8 = false,
+        )
     }
 }
 

@@ -846,3 +846,59 @@ internal actual suspend fun nativeStreamSearchBinary(
     }
     return code
 }
+
+internal actual suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String? =
+    withContext(Dispatchers.IO) {
+        val editorRaw = getWin32Env("VISUAL")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: getWin32Env("EDITOR")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "notepad.exe"
+        val fs = defaultFileSystem()
+        val tmpPath = fs.createTempFile("pi-edit-", extension)
+        try {
+            fs.writeText(tmpPath, initialText)
+            val cmdParts = prepareExternalEditorCommand(editorRaw, tmpPath)
+            val cmdLine = cmdParts.joinToString(" ") { quoteWin32Arg(it) }
+            val exitCode = memScoped {
+                val si = alloc<STARTUPINFOW>().apply {
+                    cb = sizeOf<STARTUPINFOW>().convert()
+                }
+                val pi = alloc<PROCESS_INFORMATION>()
+                val cmdBuf = cmdLine.wcstr.getPointer(this)
+                val ok = CreateProcessW(
+                    lpApplicationName = null,
+                    lpCommandLine = cmdBuf,
+                    lpProcessAttributes = null,
+                    lpThreadAttributes = null,
+                    bInheritHandles = 1,
+                    dwCreationFlags = 0u,
+                    lpEnvironment = null,
+                    lpCurrentDirectory = null,
+                    lpStartupInfo = si.ptr,
+                    lpProcessInformation = pi.ptr,
+                ) != 0
+                if (!ok) {
+                    throw ExternalEditorException("Could not start editor '${cmdParts.first()}' (Win32 error ${GetLastError()})")
+                }
+                try {
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        if (WaitForSingleObject(pi.hProcess, 50u) == WAIT_OBJECT_0.convert<UInt>()) break
+                    }
+                    val codeVar = alloc<DWORDVar>()
+                    if (GetExitCodeProcess(pi.hProcess, codeVar.ptr) != 0) codeVar.value.toInt() else 1
+                } catch (e: CancellationException) {
+                    TerminateProcess(pi.hProcess, 1u)
+                    throw e
+                } finally {
+                    CloseHandle(pi.hProcess)
+                    CloseHandle(pi.hThread)
+                }
+            }
+            if (exitCode != 0) {
+                throw ExternalEditorException("Editor '${cmdParts.first()}' exited with code $exitCode")
+            }
+            fs.readText(tmpPath)
+        } finally {
+            runCatching { nativeRemove(tmpPath) }
+        }
+    }

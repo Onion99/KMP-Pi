@@ -3,6 +3,7 @@ package dev.pi.tui.core
 import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.TerminalMultiplexer
 import dev.pi.tui.input.encodeOsc52Clipboard
+import dev.pi.tui.util.TerminalColorSupport
 import dev.pi.tui.util.stripAnsi
 
 /**
@@ -14,9 +15,22 @@ public interface Terminal {
     public val kittyProtocolActive: Boolean get() = false
     public val isTty: Boolean get() = true
     public val multiplexer: TerminalMultiplexer get() = TerminalMultiplexer.NONE
+    public val colorSupport: TerminalColorSupport get() = TerminalColorSupport.TRUECOLOR
 
     public fun start(onInput: (String) -> Unit, onResize: () -> Unit)
     public fun stop()
+
+    /**
+     * Notifies the platform terminal driver when mouse tracking is toggled (e.g. Windows Console
+     * `ENABLE_MOUSE_INPUT` / disabling `ENABLE_QUICK_EDIT_MODE`).
+     */
+    public fun setMouseTracking(enabled: Boolean) {}
+
+    /**
+     * Registers optional batch boundaries invoked around bursts of input events read from a single
+     * OS syscall (e.g. `ReadConsoleInput` / `read`), allowing [TUI] to coalesce renders once per batch.
+     */
+    public fun setInputBatchHooks(onBatchStart: () -> Unit, onBatchEnd: () -> Unit) {}
 
     public fun write(data: String)
     public fun moveBy(lines: Int) {
@@ -66,12 +80,16 @@ public class VirtualTerminal(
     override val isTty: Boolean = true,
     private val negotiateKittyProtocol: Boolean = false,
     override val multiplexer: TerminalMultiplexer = TerminalMultiplexer.NONE,
+    override val colorSupport: TerminalColorSupport = TerminalColorSupport.TRUECOLOR,
 ) : Terminal {
     private var _columns: Int = columns.coerceAtLeast(10)
     private var _rows: Int = rows.coerceAtLeast(4)
     private var onInputCallback: ((String) -> Unit)? = null
     private var onResizeCallback: (() -> Unit)? = null
+    private var onBatchStartCallback: (() -> Unit)? = null
+    private var onBatchEndCallback: (() -> Unit)? = null
     private var _started: Boolean = false
+    private var _mouseTrackingEnabled: Boolean = false
     private val kittyNegotiator: KittyProtocolNegotiator = KittyProtocolNegotiator()
 
     private val _writes = mutableListOf<String>()
@@ -81,7 +99,17 @@ public class VirtualTerminal(
     override val rows: Int get() = _rows
     override val kittyProtocolActive: Boolean get() = kittyNegotiator.isActive
     public val isStarted: Boolean get() = _started
+    public val mouseTrackingEnabled: Boolean get() = _mouseTrackingEnabled
     public val writes: List<String> get() = _writes
+
+    override fun setMouseTracking(enabled: Boolean) {
+        _mouseTrackingEnabled = enabled
+    }
+
+    override fun setInputBatchHooks(onBatchStart: () -> Unit, onBatchEnd: () -> Unit) {
+        onBatchStartCallback = onBatchStart
+        onBatchEndCallback = onBatchEnd
+    }
 
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
         onInputCallback = onInput
@@ -110,6 +138,18 @@ public class VirtualTerminal(
             return
         }
         onInputCallback?.invoke(data)
+    }
+
+    public fun sendInputBatch(events: List<String>) {
+        if (events.isEmpty()) return
+        onBatchStartCallback?.invoke()
+        try {
+            for (ev in events) {
+                sendInput(ev)
+            }
+        } finally {
+            onBatchEndCallback?.invoke()
+        }
     }
 
     public fun sendText(text: String) {

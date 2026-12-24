@@ -2,6 +2,8 @@ package dev.pi.tui.components
 
 import dev.pi.tui.core.Component
 import dev.pi.tui.input.KeybindingsManager
+import dev.pi.tui.input.MouseEvent
+import dev.pi.tui.input.MouseEventKind
 import dev.pi.tui.input.fuzzyFilterPrelowered
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
@@ -46,6 +48,8 @@ public class SelectList(
     private var indexedItems: List<Pair<SelectItem, String>>? = null
     private var filteredItems: List<SelectItem> = items
     private var selectedIndex: Int = 0
+    private var lastVisibleStart: Int = 0
+    private var lastVisibleCount: Int = 0
     private var renderVersion: Long = 0L
     private var cachedWidth: Int = -1
     private var cachedMaxVisible: Int = -1
@@ -121,6 +125,40 @@ public class SelectList(
         }
     }
 
+    override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean {
+        if (filteredItems.isEmpty()) return false
+        when (event.kind) {
+            MouseEventKind.WHEEL_UP -> {
+                selectedIndex = if (selectedIndex <= 0) filteredItems.lastIndex else selectedIndex - 1
+                invalidate()
+                getSelectedItem()?.let { onSelectionChange?.invoke(it) }
+                return true
+            }
+            MouseEventKind.WHEEL_DOWN -> {
+                selectedIndex = if (selectedIndex >= filteredItems.lastIndex) 0 else selectedIndex + 1
+                invalidate()
+                getSelectedItem()?.let { onSelectionChange?.invoke(it) }
+                return true
+            }
+            MouseEventKind.PRESS -> {
+                if (event.button == 0 && localRow in 0 until lastVisibleCount) {
+                    val target = lastVisibleStart + localRow
+                    if (target in filteredItems.indices) {
+                        val wasSelected = target == selectedIndex
+                        selectedIndex = target
+                        invalidate()
+                        getSelectedItem()?.let { item ->
+                            if (wasSelected) onSelect?.invoke(item) else onSelectionChange?.invoke(item)
+                        }
+                        return true
+                    }
+                }
+            }
+            else -> Unit
+        }
+        return false
+    }
+
     override fun render(width: Int): List<String> {
         val maxVis = effectiveMaxVisible()
         val existing = cachedLines
@@ -128,6 +166,8 @@ public class SelectList(
             return existing
         }
         if (filteredItems.isEmpty()) {
+            lastVisibleStart = 0
+            lastVisibleCount = 0
             val emptyOut = listOf(theme.noMatch("  (no matches)"))
             cachedWidth = width
             cachedMaxVisible = maxVis
@@ -139,6 +179,8 @@ public class SelectList(
         val half = visibleCount / 2
         val start = (selectedIndex - half).coerceIn(0, (filteredItems.size - visibleCount).coerceAtLeast(0))
         val end = (start + visibleCount).coerceAtMost(filteredItems.size)
+        lastVisibleStart = start
+        lastVisibleCount = (end - start).coerceAtLeast(0)
 
         val out = ArrayList<String>(visibleCount + 1)
         val twoCol = width > 40
@@ -211,6 +253,8 @@ public class SettingsList(
 
     private val itemsState = items.toMutableList()
     private var selectedIndex = 0
+    private var lastVisibleStart = 0
+    private var lastVisibleCount = 0
     private var renderVersion: Long = 0L
     private var cachedWidth: Int = -1
     private var cachedMaxVisible: Int = -1
@@ -270,6 +314,36 @@ public class SettingsList(
         }
     }
 
+    override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean {
+        if (itemsState.isEmpty()) return false
+        when (event.kind) {
+            MouseEventKind.WHEEL_UP -> {
+                selectedIndex = if (selectedIndex <= 0) itemsState.lastIndex else selectedIndex - 1
+                invalidate()
+                return true
+            }
+            MouseEventKind.WHEEL_DOWN -> {
+                selectedIndex = if (selectedIndex >= itemsState.lastIndex) 0 else selectedIndex + 1
+                invalidate()
+                return true
+            }
+            MouseEventKind.PRESS -> {
+                if (event.button == 0 && localRow in 0 until lastVisibleCount) {
+                    val target = lastVisibleStart + localRow
+                    if (target in itemsState.indices) {
+                        val wasSelected = target == selectedIndex
+                        selectedIndex = target
+                        invalidate()
+                        if (wasSelected) cycleSelected(+1)
+                        return true
+                    }
+                }
+            }
+            else -> Unit
+        }
+        return false
+    }
+
     override fun render(width: Int): List<String> {
         val maxVis = effectiveMaxVisible()
         val hasVersionProvider = themeVersionProvider != null
@@ -304,6 +378,8 @@ public class SettingsList(
             val half = visibleCount / 2
             val start = (selectedIndex - half).coerceIn(0, (itemsState.size - visibleCount).coerceAtLeast(0))
             val end = (start + visibleCount).coerceAtMost(itemsState.size)
+            lastVisibleStart = start
+            lastVisibleCount = (end - start).coerceAtLeast(0)
             for (i in start until end) {
                 val item = itemsState[i]
                 val selected = i == selectedIndex

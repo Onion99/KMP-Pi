@@ -660,11 +660,16 @@ public actual suspend fun openExternalEditor(initialText: String, extension: Str
     val tmp = pathMod.join(osMod.tmpdir().toString(), "pi-edit-${shortHexId(6)}$extension").toString()
     return try {
         fs.writeFileSync(tmp, initialText, "utf8")
-        val parts = editor.trim().split(Regex("\\s+"))
-        val res = cp.spawnSync(parts.first(), (parts.drop(1) + tmp).toTypedArray(), js("{ stdio: 'inherit' }"))
-        if ((res.status as? Number)?.toInt() != 0) null else fs.readFileSync(tmp, "utf8").toString()
-    } catch (_: Throwable) {
-        null
+        val cmdParts = prepareExternalEditorCommand(editor, tmp)
+        val res = cp.spawnSync(cmdParts.first(), cmdParts.drop(1).toTypedArray(), js("{ stdio: 'inherit' }"))
+        if (res.error != null) {
+            throw ExternalEditorException("Could not start editor '${cmdParts.first()}': ${res.error.message}")
+        }
+        val status = (res.status as? Number)?.toInt()
+        if (status != 0) {
+            throw ExternalEditorException("Editor '${cmdParts.first()}' exited with code ${status ?: -1}")
+        }
+        fs.readFileSync(tmp, "utf8").toString()
     } finally {
         runCatching { fs.unlinkSync(tmp) }
     }

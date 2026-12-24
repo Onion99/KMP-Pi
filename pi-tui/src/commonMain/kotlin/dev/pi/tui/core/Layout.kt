@@ -5,6 +5,7 @@ import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.compositeTuiLine
 import dev.pi.tui.util.truncateToWidth
+import dev.pi.tui.util.visibleWidth
 import kotlin.math.floor
 
 public enum class StackAlign {
@@ -54,7 +55,24 @@ public data class LayoutRect(
     val y: Int,
     val width: Int,
     val height: Int,
+) {
+    public fun contains(col: Int, row: Int): Boolean =
+        col in x until (x + width) && row in y until (y + height)
+}
+
+public data class ScrollHitRegion(
+    val scrollView: ScrollView,
+    val contentRect: LayoutRect,
+    val scrollbarRect: LayoutRect?,
 )
+
+internal class LayoutHitRegions {
+    val scrollRegions: MutableList<ScrollHitRegion> = ArrayList(2)
+
+    fun clear() {
+        scrollRegions.clear()
+    }
+}
 
 public data class LayoutFrame(
     val width: Int,
@@ -197,101 +215,299 @@ public fun allocateStackSizes(
 }
 
 /**
- * Per-row 2-pane HStack join cache for fullscreen [renderLayoutFrame]: when both left and right
- * panes return identical cached [String] references on a row, returns the exact previously joined
- * [String] reference with zero truncation, padding, or StringBuilder allocation.
+ * Double-buffered multi-segment per-row layout cache for fullscreen [renderLayoutFrameCached].
+ * Supports up to [MAX_ROW_SEGS] horizontal segments per row (e.g. conversation content + 1-col
+ * scrollbar + right-hand Inspector rail) with:
+ * - O(k) full-row reference reuse when every segment on a row is `===` unchanged (typing / modals).
+ * - 256-slot O(1) identity-keyed segment truncation cache so scrolled rows reuse prior `truncateToWidth` work.
+ * - Intact previous-vs-current frame segment tables enabling `DECSTBM` hardware scroll & split-pane
+ *   region-local VT diffing without `\x1b[2K` erasing unchanged panes.
  */
 internal class LayoutFrameCache {
-    private var cap: Int = 0
-    private var prevLeftRaw: Array<String?> = emptyArray()
-    private var prevRightRaw: Array<String?> = emptyArray()
-    private var prevLeftW: IntArray = IntArray(0)
-    private var prevRightW: IntArray = IntArray(0)
-    private var prevGap: IntArray = IntArray(0)
-    private var prevJoined: Array<String?> = emptyArray()
+    companion object {
+        const val MAX_ROW_SEGS: Int = 4
+        private const val FIT_CACHE_SIZE: Int = 256
+        private const val FIT_CACHE_MASK: Int = FIT_CACHE_SIZE - 1
+    }
 
-    private var pendingLeftRaw: Array<String?> = emptyArray()
-    private var pendingLeftW: IntArray = IntArray(0)
+    var rowCap: Int = 0
+        private set
+    var frameRows: Int = 0
+        private set
+    var frameWidth: Int = 0
+        private set
+    var hasPrevFrame: Boolean = false
+        private set
+    var prevFrameWidth: Int = 0
+        private set
+    var prevFrameRows: Int = 0
+        private set
+
+    // Current frame per-row horizontal segments
+    var curSegCount: IntArray = IntArray(0)
+        private set
+    var curRowComplex: BooleanArray = BooleanArray(0)
+        private set
+    var curSegRaw: Array<String?> = emptyArray()
+        private set
+    var curSegX: IntArray = IntArray(0)
+        private set
+    var curSegW: IntArray = IntArray(0)
+        private set
+    var curJoined: Array<String?> = emptyArray()
+        private set
+
+    // Previous frame per-row horizontal segments (preserved intact during current frame diff)
+    var prevSegCount: IntArray = IntArray(0)
+        private set
+    var prevRowComplex: BooleanArray = BooleanArray(0)
+        private set
+    var prevSegRaw: Array<String?> = emptyArray()
+        private set
+    var prevSegX: IntArray = IntArray(0)
+        private set
+    var prevSegW: IntArray = IntArray(0)
+        private set
+    var prevJoined: Array<String?> = emptyArray()
+        private set
+
+    // Interned scrollbar glyphs so unchanged scrollbar cells keep `===` reference stability
+    private var internedTrackCell: String? = null
+    private var internedThumbCell: String? = null
+
+    // 256-slot O(1) identity cache for `truncateToWidth(raw, w, ellipsis = "", pad = pad)`
+    private val fitKey: Array<String?> = arrayOfNulls(FIT_CACHE_SIZE)
+    private val fitW: IntArray = IntArray(FIT_CACHE_SIZE)
+    private val fitPad: BooleanArray = BooleanArray(FIT_CACHE_SIZE)
+    private val fitVal: Array<String?> = arrayOfNulls(FIT_CACHE_SIZE)
+
+    private val joinSb: StringBuilder = StringBuilder(512)
+    private val spacesCache: Array<String?> = arrayOfNulls(257)
+    internal var scratchFilledWidth: IntArray = IntArray(0)
+        private set
+    internal val scratchCanvas: ArrayList<String> = ArrayList(64)
 
     fun reset() {
-        for (i in 0 until cap) {
-            prevLeftRaw[i] = null
-            prevRightRaw[i] = null
+        hasPrevFrame = false
+        prevFrameWidth = 0
+        prevFrameRows = 0
+        frameWidth = 0
+        frameRows = 0
+        for (i in 0 until rowCap) {
+            curSegCount[i] = 0
+            prevSegCount[i] = 0
+            curRowComplex[i] = false
+            prevRowComplex[i] = false
+            curJoined[i] = null
             prevJoined[i] = null
-            pendingLeftRaw[i] = null
-        }
-    }
-
-    fun prepare(rows: Int) {
-        if (rows > cap) {
-            cap = rows
-            prevLeftRaw = arrayOfNulls(rows)
-            prevRightRaw = arrayOfNulls(rows)
-            prevLeftW = IntArray(rows)
-            prevRightW = IntArray(rows)
-            prevGap = IntArray(rows)
-            prevJoined = arrayOfNulls(rows)
-            pendingLeftRaw = arrayOfNulls(rows)
-            pendingLeftW = IntArray(rows)
-        } else {
-            for (i in 0 until rows) {
-                pendingLeftRaw[i] = null
-                pendingLeftW[i] = 0
+            val base = i * MAX_ROW_SEGS
+            for (s in 0 until MAX_ROW_SEGS) {
+                curSegRaw[base + s] = null
+                prevSegRaw[base + s] = null
             }
         }
-    }
-
-    fun setPendingLeft(row: Int, raw: String, width: Int) {
-        pendingLeftRaw[row] = raw
-        pendingLeftW[row] = width
-    }
-
-    fun hasPendingLeft(row: Int): Boolean = pendingLeftRaw[row] != null
-
-    fun flushPendingLeft(row: Int, canvas: MutableList<String>) {
-        val raw = pendingLeftRaw[row] ?: return
-        val w = pendingLeftW[row]
-        pendingLeftRaw[row] = null
-        pendingLeftW[row] = 0
-        canvas[row] = if (raw.isEmpty()) " ".repeat(w) else truncateToWidth(raw, w, ellipsis = "", pad = true)
-    }
-
-    fun joinWithPendingLeft(
-        row: Int,
-        rightRaw: String,
-        rightW: Int,
-        gap: Int,
-    ): String? {
-        val leftRaw = pendingLeftRaw[row] ?: return null
-        val leftW = pendingLeftW[row]
-        pendingLeftRaw[row] = null
-        pendingLeftW[row] = 0
-
-        val cached = prevJoined[row]
-        if (cached != null &&
-            prevLeftRaw[row] === leftRaw &&
-            prevRightRaw[row] === rightRaw &&
-            prevLeftW[row] == leftW &&
-            prevRightW[row] == rightW &&
-            prevGap[row] == gap
-        ) {
-            return cached
+        for (i in 0 until FIT_CACHE_SIZE) {
+            fitKey[i] = null
+            fitVal[i] = null
         }
-        val fittedLeft = if (leftRaw.isEmpty()) " ".repeat(leftW) else truncateToWidth(leftRaw, leftW, ellipsis = "", pad = true)
-        val fittedRight = if (rightRaw.isEmpty()) " ".repeat(rightW) else truncateToWidth(rightRaw, rightW, ellipsis = "", pad = true)
-        val sb = StringBuilder(fittedLeft.length + SEGMENT_RESET.length + gap + fittedRight.length)
-        sb.append(fittedLeft)
-        if (leftW > 0) sb.append(SEGMENT_RESET)
-        repeat(gap) { sb.append(' ') }
-        sb.append(fittedRight)
-        val joined = sb.toString()
-        prevLeftRaw[row] = leftRaw
-        prevRightRaw[row] = rightRaw
-        prevLeftW[row] = leftW
-        prevRightW[row] = rightW
-        prevGap[row] = gap
-        prevJoined[row] = joined
-        return joined
+        internedTrackCell = null
+        internedThumbCell = null
+    }
+
+    fun prepare(rows: Int, width: Int) {
+        if (rows > rowCap) {
+            rowCap = rows
+            curSegCount = IntArray(rows)
+            curRowComplex = BooleanArray(rows)
+            curSegRaw = arrayOfNulls(rows * MAX_ROW_SEGS)
+            curSegX = IntArray(rows * MAX_ROW_SEGS)
+            curSegW = IntArray(rows * MAX_ROW_SEGS)
+            curJoined = arrayOfNulls(rows)
+
+            prevSegCount = IntArray(rows)
+            prevRowComplex = BooleanArray(rows)
+            prevSegRaw = arrayOfNulls(rows * MAX_ROW_SEGS)
+            prevSegX = IntArray(rows * MAX_ROW_SEGS)
+            prevSegW = IntArray(rows * MAX_ROW_SEGS)
+            prevJoined = arrayOfNulls(rows)
+            scratchFilledWidth = IntArray(rows)
+            hasPrevFrame = false
+        } else if (frameRows > 0 && frameWidth > 0) {
+            // O(1) double-buffer swap: previous frame becomes `prev*`, old `prev*` arrays reused for `cur*`.
+            val tmpCount = prevSegCount; prevSegCount = curSegCount; curSegCount = tmpCount
+            val tmpComplex = prevRowComplex; prevRowComplex = curRowComplex; curRowComplex = tmpComplex
+            val tmpRaw = prevSegRaw; prevSegRaw = curSegRaw; curSegRaw = tmpRaw
+            val tmpX = prevSegX; prevSegX = curSegX; curSegX = tmpX
+            val tmpW = prevSegW; prevSegW = curSegW; curSegW = tmpW
+            val tmpJoined = prevJoined; prevJoined = curJoined; curJoined = tmpJoined
+            prevFrameWidth = frameWidth
+            prevFrameRows = frameRows
+            hasPrevFrame = (prevFrameWidth == width && prevFrameRows == rows)
+            for (r in 0 until rows) {
+                curSegCount[r] = 0
+                curRowComplex[r] = false
+                curJoined[r] = null
+            }
+        } else {
+            hasPrevFrame = false
+            for (r in 0 until rows) {
+                curSegCount[r] = 0
+                curRowComplex[r] = false
+                curJoined[r] = null
+            }
+        }
+        frameRows = rows
+        frameWidth = width
+    }
+
+    fun internTrackCell(cell: String): String {
+        val prev = internedTrackCell
+        if (prev != null && prev == cell) return prev
+        internedTrackCell = cell
+        return cell
+    }
+
+    fun internThumbCell(cell: String): String {
+        val prev = internedThumbCell
+        if (prev != null && prev == cell) return prev
+        internedThumbCell = cell
+        return cell
+    }
+
+    fun tryRecordSegment(row: Int, x: Int, width: Int, raw: String): Boolean {
+        if (curRowComplex[row]) return false
+        val count = curSegCount[row]
+        if (count >= MAX_ROW_SEGS) return false
+        val idx = row * MAX_ROW_SEGS + count
+        curSegRaw[idx] = raw
+        curSegX[idx] = x
+        curSegW[idx] = width
+        curSegCount[row] = count + 1
+        return true
+    }
+
+    fun flushRowToComplex(row: Int, totalWidth: Int, canvas: MutableList<String>) {
+        if (curRowComplex[row]) return
+        val k = curSegCount[row]
+        if (k > 0) {
+            canvas[row] = buildJoinedRow(row, k, totalWidth)
+        }
+        curSegCount[row] = 0
+        curRowComplex[row] = true
+    }
+
+    fun materializeCurrentRow(row: Int, totalWidth: Int): String {
+        if (row !in 0 until frameRows) return ""
+        curJoined[row]?.let { return it }
+        if (curRowComplex[row]) return ""
+        val k = curSegCount[row]
+        if (k == 0) return ""
+        return buildJoinedRow(row, k, totalWidth).also { curJoined[row] = it }
+    }
+
+    fun materializeRows(rows: Int, totalWidth: Int, canvas: MutableList<String>) {
+        val canReusePrev = hasPrevFrame && prevFrameWidth == totalWidth && prevFrameRows == rows
+        for (r in 0 until rows) {
+            if (curRowComplex[r]) {
+                curJoined[r] = canvas[r]
+                continue
+            }
+            val k = curSegCount[r]
+            if (k == 0) {
+                canvas[r] = ""
+                curJoined[r] = ""
+                continue
+            }
+            val base = r * MAX_ROW_SEGS
+            if (canReusePrev && !prevRowComplex[r] && prevSegCount[r] == k) {
+                val cached = prevJoined[r]
+                if (cached != null) {
+                    var allSame = true
+                    for (s in 0 until k) {
+                        if (curSegRaw[base + s] !== prevSegRaw[base + s] ||
+                            curSegX[base + s] != prevSegX[base + s] ||
+                            curSegW[base + s] != prevSegW[base + s]
+                        ) {
+                            allSame = false
+                            break
+                        }
+                    }
+                    if (allSame) {
+                        canvas[r] = cached
+                        curJoined[r] = cached
+                        continue
+                    }
+                }
+            }
+            val built = buildJoinedRow(r, k, totalWidth)
+            canvas[r] = built
+            curJoined[r] = built
+        }
+    }
+
+    private fun buildJoinedRow(row: Int, k: Int, totalWidth: Int): String {
+        val base = row * MAX_ROW_SEGS
+        if (k == 1 && curSegX[base] == 0 && curSegW[base] == totalWidth) {
+            val raw = curSegRaw[base]!!
+            return if (raw.isEmpty()) "" else fitSegment(raw, totalWidth, pad = false)
+        }
+        joinSb.setLength(0)
+        var col = 0
+        for (s in 0 until k) {
+            val sx = curSegX[base + s]
+            val sw = curSegW[base + s]
+            val raw = curSegRaw[base + s]!!
+            if (sx > col) {
+                appendSpaces(joinSb, sx - col)
+                col = sx
+            }
+            val isLast = s == k - 1
+            val fitted = fitSegment(raw, sw, pad = !isLast)
+            joinSb.append(fitted)
+            if (!isLast && sw > 0) {
+                joinSb.append(SEGMENT_RESET)
+            }
+            col = sx + sw
+        }
+        return joinSb.toString()
+    }
+
+    private fun fitSegment(raw: String, width: Int, pad: Boolean): String {
+        if (width <= 0) return ""
+        if (raw.isEmpty()) return if (pad) spaces(width) else ""
+        val slot = fastSlot(raw, width, pad)
+        if (fitKey[slot] === raw && fitW[slot] == width && fitPad[slot] == pad) {
+            fitVal[slot]?.let { return it }
+        }
+        val fitted = truncateToWidth(raw, width, ellipsis = "", pad = pad)
+        fitKey[slot] = raw
+        fitW[slot] = width
+        fitPad[slot] = pad
+        fitVal[slot] = fitted
+        return fitted
+    }
+
+    private fun fastSlot(s: String, w: Int, pad: Boolean): Int {
+        val len = s.length
+        val h = (len * 31) xor (s[0].code * 17) xor (s[len ushr 1].code * 7) xor s[len - 1].code xor (w * 13) xor (if (pad) 1 else 0)
+        return (h xor (h ushr 8)) and FIT_CACHE_MASK
+    }
+
+    private fun spaces(n: Int): String {
+        if (n <= 0) return ""
+        if (n < spacesCache.size) {
+            return spacesCache[n] ?: " ".repeat(n).also { spacesCache[n] = it }
+        }
+        return " ".repeat(n)
+    }
+
+    private fun appendSpaces(sb: StringBuilder, n: Int) {
+        if (n <= 0) return
+        if (n < spacesCache.size) {
+            sb.append(spaces(n))
+        } else {
+            repeat(n) { sb.append(' ') }
+        }
     }
 }
 
@@ -309,19 +525,60 @@ internal fun renderLayoutFrameCached(
     width: Int,
     height: Int,
     cache: LayoutFrameCache?,
+    hitRegions: LayoutHitRegions? = null,
+    materializeCanvas: Boolean = true,
 ): LayoutFrame {
     val safeW = width.coerceAtLeast(1)
     val safeH = height.coerceAtLeast(1)
-    cache?.prepare(safeH)
-    val canvas = MutableList(safeH) { "" }
-    val rowFilledWidth = IntArray(safeH)
-    paintComponent(root, LayoutRect(0, 0, safeW, safeH), canvas, rowFilledWidth, safeW, cache = cache)
-    if (cache != null) {
-        for (r in 0 until safeH) {
-            if (cache.hasPendingLeft(r)) cache.flushPendingLeft(r, canvas)
-        }
+    cache?.prepare(safeH, safeW)
+    hitRegions?.clear()
+    val canvas: MutableList<String> = if (cache != null && !materializeCanvas) {
+        val sc = cache.scratchCanvas
+        while (sc.size < safeH) sc.add("")
+        if (sc.size > safeH) sc.subList(safeH, sc.size).clear()
+        for (r in 0 until safeH) sc[r] = ""
+        sc
+    } else {
+        MutableList(safeH) { "" }
+    }
+    val rowFilledWidth: IntArray = if (cache != null) {
+        val fw = cache.scratchFilledWidth
+        for (r in 0 until safeH) fw[r] = 0
+        fw
+    } else {
+        IntArray(safeH)
+    }
+    paintComponent(root, LayoutRect(0, 0, safeW, safeH), canvas, rowFilledWidth, safeW, cache = cache, hitRegions = hitRegions)
+    if (cache != null && materializeCanvas) {
+        cache.materializeRows(safeH, safeW, canvas)
     }
     return LayoutFrame(width = width, height = height, lines = canvas)
+}
+
+private fun filterVisibleEntries(entries: List<StackEntry>, width: Int, height: Int): List<StackEntry> {
+    var hasPred = false
+    for (i in entries.indices) {
+        if (entries[i].visible != null) {
+            hasPred = true
+            break
+        }
+    }
+    if (!hasPred) return entries
+    var allVisible = true
+    for (i in entries.indices) {
+        val pred = entries[i].visible
+        if (pred != null && !pred(width, height)) {
+            allVisible = false
+            break
+        }
+    }
+    if (allVisible) return entries
+    val out = ArrayList<StackEntry>(entries.size)
+    for (i in entries.indices) {
+        val e = entries[i]
+        if (e.visible == null || e.visible.invoke(width, height)) out.add(e)
+    }
+    return out
 }
 
 private class PreMeasured(
@@ -364,7 +621,7 @@ private fun measureVerticalIntrinsic(
         }
         is LayoutNode.Stack -> {
             if (node.direction == StackDirection.VERTICAL) {
-                val visible = node.entries.filter { it.visible?.invoke(width, availableHeight) ?: true }
+                val visible = filterVisibleEntries(node.entries, width, availableHeight)
                 if (visible.isEmpty()) {
                     PreMeasured(height = 0, visibleEntries = visible, childMeasures = emptyArray())
                 } else {
@@ -393,6 +650,7 @@ private fun paintComponent(
     totalWidth: Int,
     preMeasured: PreMeasured? = null,
     cache: LayoutFrameCache? = null,
+    hitRegions: LayoutHitRegions? = null,
 ) {
     if (rect.width <= 0 || rect.height <= 0) return
     val node = (component as? LayoutProvider)?.layoutNode()
@@ -408,11 +666,11 @@ private fun paintComponent(
 
     when (node) {
         is LayoutNode.Scroll -> {
-            paintScrollNode(node, rect, canvas, rowFilledWidth, totalWidth, preMeasured?.lines, cache)
+            paintScrollNode(node, rect, canvas, rowFilledWidth, totalWidth, preMeasured?.lines, cache, hitRegions)
         }
         is LayoutNode.Stack -> {
             val visible = preMeasured?.visibleEntries
-                ?: node.entries.filter { it.visible?.invoke(rect.width, rect.height) ?: true }
+                ?: filterVisibleEntries(node.entries, rect.width, rect.height)
             if (visible.isEmpty()) return
             if (node.direction == StackDirection.VERTICAL) {
                 val childMeasures = preMeasured?.childMeasures ?: Array(visible.size) { i ->
@@ -424,14 +682,24 @@ private fun paintComponent(
                 for (i in visible.indices) {
                     val h = heights[i]
                     if (h > 0) {
+                        val childRect = alignVerticalChildRect(
+                            align = node.align,
+                            baseX = rect.x,
+                            y = curY,
+                            availW = rect.width,
+                            h = h,
+                            preLines = childMeasures[i]?.lines,
+                            comp = visible[i].component,
+                        )
                         paintComponent(
                             visible[i].component,
-                            LayoutRect(rect.x, curY, rect.width, h),
+                            childRect,
                             canvas,
                             rowFilledWidth,
                             totalWidth,
                             preMeasured = childMeasures[i],
                             cache = cache,
+                            hitRegions = hitRegions,
                         )
                     }
                     curY += h + node.gap
@@ -443,13 +711,31 @@ private fun paintComponent(
                 for (i in visible.indices) {
                     val w = widths[i]
                     if (w > 0) {
+                        val comp = visible[i].component
+                        var childPre: PreMeasured? = null
+                        val childRect = if (node.align != StackAlign.STRETCH && comp !is LayoutProvider) {
+                            val lines = if (comp is SizedComponent) comp.render(w, rect.height) else comp.render(w)
+                            childPre = PreMeasured(height = lines.size, lines = lines)
+                            val ch = lines.size.coerceIn(1, rect.height)
+                            val cy = when (node.align) {
+                                StackAlign.START -> rect.y
+                                StackAlign.CENTER -> rect.y + (rect.height - ch) / 2
+                                StackAlign.END -> rect.y + rect.height - ch
+                                StackAlign.STRETCH -> rect.y
+                            }
+                            LayoutRect(curX, cy, w, ch)
+                        } else {
+                            LayoutRect(curX, rect.y, w, rect.height)
+                        }
                         paintComponent(
-                            visible[i].component,
-                            LayoutRect(curX, rect.y, w, rect.height),
+                            comp,
+                            childRect,
                             canvas,
                             rowFilledWidth,
                             totalWidth,
+                            preMeasured = childPre,
                             cache = cache,
+                            hitRegions = hitRegions,
                         )
                     }
                     curX += w + node.gap
@@ -457,6 +743,34 @@ private fun paintComponent(
             }
         }
     }
+}
+
+private fun alignVerticalChildRect(
+    align: StackAlign,
+    baseX: Int,
+    y: Int,
+    availW: Int,
+    h: Int,
+    preLines: List<String>?,
+    comp: Component,
+): LayoutRect {
+    if (align == StackAlign.STRETCH || comp is LayoutProvider) {
+        return LayoutRect(baseX, y, availW, h)
+    }
+    val lines = preLines ?: comp.render(availW)
+    var maxW = 0
+    for (ln in lines) {
+        val w = visibleWidth(ln)
+        if (w > maxW) maxW = w
+    }
+    val childW = maxW.coerceIn(1, availW)
+    val childX = when (align) {
+        StackAlign.START -> baseX
+        StackAlign.CENTER -> baseX + (availW - childW) / 2
+        StackAlign.END -> baseX + availW - childW
+        StackAlign.STRETCH -> baseX
+    }
+    return LayoutRect(childX, y, childW, h)
 }
 
 private fun Component.scrollRows(width: Int): List<String> =
@@ -470,6 +784,7 @@ private fun paintScrollNode(
     totalWidth: Int,
     preRenderedLines: List<String>?,
     cache: LayoutFrameCache? = null,
+    hitRegions: LayoutHitRegions? = null,
 ) {
     val sv = node.scrollView
     val canShowScrollbar = sv != null && sv.showScrollbar && rect.width >= 20 && preRenderedLines == null
@@ -494,14 +809,18 @@ private fun paintScrollNode(
 
     val drawBar = canShowScrollbar && result.contentHeight > rect.height && contentW < rect.width
     val contentRect = if (drawBar) rect.copy(width = contentW) else rect
+    val scrollbarRect = if (drawBar) LayoutRect(rect.x + contentW, rect.y, 1, rect.height) else null
+    if (hitRegions != null && sv != null) {
+        hitRegions.scrollRegions.add(ScrollHitRegion(sv, contentRect, scrollbarRect))
+    }
     paintLines(result.lines, result.lineOffset, contentRect, canvas, rowFilledWidth, totalWidth, cache)
 
-    if (drawBar) {
+    if (drawBar && scrollbarRect != null) {
         paintScrollbar(
             sv = sv,
             contentHeight = result.contentHeight,
             scrollTop = result.scrollTop,
-            rect = LayoutRect(rect.x + contentW, rect.y, 1, rect.height),
+            rect = scrollbarRect,
             canvas = canvas,
             rowFilledWidth = rowFilledWidth,
             totalWidth = totalWidth,
@@ -680,10 +999,58 @@ private fun paintScrollbar(
     val thumbTop = ((scrollTop.toLong() * maxThumbTop + maxScroll / 2) / maxScroll).toInt().coerceIn(0, maxThumbTop)
     val thumbEnd = thumbTop + thumbSize
 
-    val trackCell = sv.scrollbarTrackStyle("│")
-    val thumbCell = sv.scrollbarThumbStyle("┃")
-    val barLines = List(vp) { row -> if (row in thumbTop until thumbEnd) thumbCell else trackCell }
-    paintLines(barLines, 0, rect, canvas, rowFilledWidth, totalWidth, cache)
+    val rawTrack = sv.scrollbarTrackStyle("│")
+    val rawThumb = sv.scrollbarThumbStyle("┃")
+    if (cache != null) {
+        val trackCell = cache.internTrackCell(rawTrack)
+        val thumbCell = cache.internThumbCell(rawThumb)
+        for (row in 0 until vp) {
+            val targetY = rect.y + row
+            if (targetY !in canvas.indices) continue
+            val cell = if (row in thumbTop until thumbEnd) thumbCell else trackCell
+            val filled = rowFilledWidth[targetY]
+            if (rect.x >= filled && cache.tryRecordSegment(targetY, rect.x, 1, cell)) {
+                rowFilledWidth[targetY] = (rect.x + 1).coerceAtMost(totalWidth)
+            } else {
+                cache.flushRowToComplex(targetY, totalWidth, canvas)
+                paintSingleCellFallback(cell, targetY, rect.x, totalWidth, canvas, rowFilledWidth)
+            }
+        }
+        return
+    }
+    val barLines = List(vp) { row -> if (row in thumbTop until thumbEnd) rawThumb else rawTrack }
+    paintLines(barLines, 0, rect, canvas, rowFilledWidth, totalWidth, cache = null)
+}
+
+private fun paintSingleCellFallback(
+    cell: String,
+    targetY: Int,
+    x: Int,
+    totalWidth: Int,
+    canvas: MutableList<String>,
+    rowFilledWidth: IntArray,
+) {
+    val filled = rowFilledWidth[targetY]
+    if (x >= filled) {
+        val fitted = truncateToWidth(cell, 1, ellipsis = "", pad = true)
+        if (filled == 0 && x == 0) {
+            canvas[targetY] = fitted
+        } else {
+            val prev = canvas[targetY]
+            val gap = x - filled
+            val sb = StringBuilder(prev.length + SEGMENT_RESET.length + gap + fitted.length)
+            sb.append(prev)
+            if (filled > 0) sb.append(SEGMENT_RESET)
+            repeat(gap) { sb.append(' ') }
+            sb.append(fitted)
+            canvas[targetY] = sb.toString()
+        }
+        rowFilledWidth[targetY] = (x + 1).coerceAtMost(totalWidth)
+    } else {
+        val fitted = truncateToWidth(cell, 1, ellipsis = "", pad = true)
+        canvas[targetY] = compositeTuiLine(canvas[targetY], fitted, x, 1, totalWidth)
+        rowFilledWidth[targetY] = maxOf(filled, (x + 1).coerceAtMost(totalWidth))
+    }
 }
 
 private fun paintLines(
@@ -701,8 +1068,15 @@ private fun paintLines(
         if (targetY !in canvas.indices) continue
         val srcIdx = lineOffset + row
         val line = if (srcIdx in lines.indices) lines[srcIdx] else ""
+        if (cache != null) {
+            val filled = rowFilledWidth[targetY]
+            if (rect.x >= filled && cache.tryRecordSegment(targetY, rect.x, rect.width, line)) {
+                rowFilledWidth[targetY] = (rect.x + rect.width).coerceAtMost(totalWidth)
+                continue
+            }
+            cache.flushRowToComplex(targetY, totalWidth, canvas)
+        }
         if (fullWidthRow) {
-            if (cache != null && cache.hasPendingLeft(targetY)) cache.flushPendingLeft(targetY, canvas)
             // Preserve exact String reference whenever line fits so TUI's `raw === prevSrc[i]` diff cache hits.
             // Fullscreen diff emits `\x1b[2K` before writing each changed row, so trailing space padding is unnecessary.
             canvas[targetY] = if (line.isEmpty()) "" else truncateToWidth(line, rect.width, ellipsis = "")
@@ -710,36 +1084,22 @@ private fun paintLines(
         } else {
             val filled = rowFilledWidth[targetY]
             if (rect.x >= filled) {
-                if (cache != null && filled == 0 && rect.x == 0) {
-                    // Defer left-pane truncation/padding so a matching right-pane HStack row hits the ref cache!
-                    cache.setPendingLeft(targetY, line, rect.width)
-                    rowFilledWidth[targetY] = rect.width.coerceAtMost(totalWidth)
-                } else if (cache != null && cache.hasPendingLeft(targetY)) {
-                    val gap = rect.x - filled
-                    val joined = cache.joinWithPendingLeft(targetY, line, rect.width, gap)
-                    if (joined != null) {
-                        canvas[targetY] = joined
-                        rowFilledWidth[targetY] = (rect.x + rect.width).coerceAtMost(totalWidth)
-                    }
+                // Fast O(width) left-to-right pane append for non-overlapping HStack regions (avoids ANSI re-slicing).
+                val fitted = if (line.isEmpty()) " ".repeat(rect.width) else truncateToWidth(line, rect.width, ellipsis = "", pad = true)
+                if (filled == 0 && rect.x == 0) {
+                    canvas[targetY] = fitted
                 } else {
-                    // Fast O(width) left-to-right pane append for non-overlapping HStack regions (avoids ANSI re-slicing).
-                    val fitted = if (line.isEmpty()) " ".repeat(rect.width) else truncateToWidth(line, rect.width, ellipsis = "", pad = true)
-                    if (filled == 0 && rect.x == 0) {
-                        canvas[targetY] = fitted
-                    } else {
-                        val prev = canvas[targetY]
-                        val gap = rect.x - filled
-                        val sb = StringBuilder(prev.length + SEGMENT_RESET.length + gap + fitted.length)
-                        sb.append(prev)
-                        if (filled > 0) sb.append(SEGMENT_RESET)
-                        repeat(gap) { sb.append(' ') }
-                        sb.append(fitted)
-                        canvas[targetY] = sb.toString()
-                    }
-                    rowFilledWidth[targetY] = (rect.x + rect.width).coerceAtMost(totalWidth)
+                    val prev = canvas[targetY]
+                    val gap = rect.x - filled
+                    val sb = StringBuilder(prev.length + SEGMENT_RESET.length + gap + fitted.length)
+                    sb.append(prev)
+                    if (filled > 0) sb.append(SEGMENT_RESET)
+                    repeat(gap) { sb.append(' ') }
+                    sb.append(fitted)
+                    canvas[targetY] = sb.toString()
                 }
+                rowFilledWidth[targetY] = (rect.x + rect.width).coerceAtMost(totalWidth)
             } else {
-                if (cache != null && cache.hasPendingLeft(targetY)) cache.flushPendingLeft(targetY, canvas)
                 val fitted = if (line.isEmpty()) " ".repeat(rect.width) else truncateToWidth(line, rect.width, ellipsis = "", pad = true)
                 canvas[targetY] = compositeTuiLine(canvas[targetY], fitted, rect.x, rect.width, totalWidth)
                 rowFilledWidth[targetY] = maxOf(filled, (rect.x + rect.width).coerceAtMost(totalWidth))

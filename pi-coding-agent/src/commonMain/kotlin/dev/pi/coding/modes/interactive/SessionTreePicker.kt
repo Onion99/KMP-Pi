@@ -13,15 +13,15 @@ import dev.pi.coding.session.ModelChangeEntry
 import dev.pi.coding.session.SessionMessageEntry
 import dev.pi.coding.session.SessionTreeNode
 import dev.pi.coding.session.ThinkingLevelChangeEntry
+import dev.pi.tui.components.SingleLineTextBuffer
 import dev.pi.tui.core.Component
 import dev.pi.tui.input.KeybindingsManager
-import dev.pi.tui.input.decodePrintableKey
+import dev.pi.tui.input.MouseEvent
+import dev.pi.tui.input.MouseEventKind
 import dev.pi.tui.input.parseKey
-import dev.pi.tui.util.CURSOR_MARKER
-import dev.pi.tui.util.prevGraphemeStart
-import dev.pi.tui.util.renderFakeCursor
 import dev.pi.tui.util.stripAnsi
 import dev.pi.tui.util.truncateToWidth
+import dev.pi.tui.util.visibleWidth
 
 internal class SessionTreePicker(
     roots: List<SessionTreeNode>,
@@ -46,15 +46,19 @@ internal class SessionTreePicker(
 
     private val rows = ArrayList<Row>()
     private var visibleRowIndices: IntArray = IntArray(0)
-    private var query: String = ""
+    private val queryBuf: SingleLineTextBuffer = SingleLineTextBuffer()
     private var selected = 0
+    private var lastVisibleStart = 0
+    private var lastVisibleCount = 0
+    private var lastListRowOffset = 0
     private var cachedWidth: Int = -1
     private var cachedPageSize: Int = -1
     private var cachedSelected: Int = -1
     private var cachedQuery: String = ""
+    private var cachedCursor: Int = 0
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
-    private val pageSize get() = (terminalRows() - if (query.isNotEmpty()) 8 else 6).coerceIn(1, 12)
+    private val pageSize get() = (terminalRows() - if (queryBuf.isNotEmpty()) 8 else 6).coerceIn(1, 12)
 
     override fun invalidate() {
         cachedLines = null
@@ -91,11 +95,12 @@ internal class SessionTreePicker(
         } else {
             -1
         }
-        if (query.isEmpty()) {
+        val q = queryBuf.value
+        if (q.isEmpty()) {
             visibleRowIndices = IntArray(rows.size) { it }
             selected = if (prevRowIdx in rows.indices) prevRowIdx else 0
         } else {
-            val needle = query.lowercase()
+            val needle = q.lowercase()
             val matched = ArrayList<Int>()
             for (i in rows.indices) {
                 if (needle in rows[i].searchText) matched.add(i)
@@ -106,39 +111,76 @@ internal class SessionTreePicker(
         cachedLines = null
     }
 
+    override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean {
+        if (visibleRowIndices.isEmpty()) return false
+        when (event.kind) {
+            MouseEventKind.WHEEL_UP -> {
+                selected = if (selected <= 0) visibleRowIndices.lastIndex else selected - 1
+                cachedLines = null
+                return true
+            }
+            MouseEventKind.WHEEL_DOWN -> {
+                selected = if (selected >= visibleRowIndices.lastIndex) 0 else selected + 1
+                cachedLines = null
+                return true
+            }
+            MouseEventKind.PRESS -> {
+                val listRow = localRow - lastListRowOffset
+                if (event.button == 0 && listRow in 0 until lastVisibleCount) {
+                    val target = lastVisibleStart + listRow
+                    if (target in visibleRowIndices.indices) {
+                        val wasSelected = target == selected
+                        selected = target
+                        cachedLines = null
+                        if (wasSelected) {
+                            onSelect(rows[visibleRowIndices[target]].node.entry.id)
+                        }
+                        return true
+                    }
+                }
+            }
+            else -> Unit
+        }
+        return false
+    }
+
     override fun handleInput(data: String) {
         val key = parseKey(data)
         val actions = if (key != null) keybindings.actionsForParsedKey(key) else emptySet()
         if (key == "ctrl+c") return onCancel()
         if ("tui.select.cancel" in actions) {
-            if (query.isNotEmpty()) {
-                query = ""
+            if (queryBuf.clear()) {
                 applyFilter(preserveSelectedRow = true)
             } else {
                 onCancel()
             }
             return
         }
-        if (key == "backspace" || "tui.editor.backspace" in actions) {
-            if (query.isNotEmpty()) {
-                query = query.substring(0, prevGraphemeStart(query, query.length))
-                applyFilter(preserveSelectedRow = query.isEmpty())
-            }
-            return
-        }
-        if (key == "ctrl+u" || "tui.editor.deleteToLineStart" in actions) {
-            if (query.isNotEmpty()) {
-                query = ""
-                applyFilter(preserveSelectedRow = true)
-            }
-            return
-        }
-        if (key == null || (actions.isEmpty() && key !in NAV_KEYS)) {
-            val printable = decodePrintableKey(data)
-            if (printable != null) {
-                query += printable
-                applyFilter()
-                return
+        val hasQuery = queryBuf.isNotEmpty()
+        // When no list-nav action claims this key, route editing / paste / cursor-movement to queryBuf.
+        val isListNav = "tui.select.confirm" in actions ||
+            "tui.select.up" in actions ||
+            "tui.select.down" in actions ||
+            "tui.select.pageUp" in actions ||
+            "tui.select.pageDown" in actions ||
+            (!hasQuery && key in NAV_KEYS)
+        if (!isListNav) {
+            val editRes = queryBuf.handleEditInput(
+                data = data,
+                keybindings = keybindings,
+                allowHorizontalArrows = hasQuery,
+                allowHomeEnd = hasQuery,
+            )
+            when (editRes) {
+                SingleLineTextBuffer.EditResult.CHANGED -> {
+                    applyFilter(preserveSelectedRow = queryBuf.isEmpty())
+                    return
+                }
+                SingleLineTextBuffer.EditResult.MOVED -> {
+                    cachedLines = null
+                    return
+                }
+                SingleLineTextBuffer.EditResult.IGNORED -> Unit
             }
         }
         if (visibleRowIndices.isEmpty()) return
@@ -162,19 +204,19 @@ internal class SessionTreePicker(
                 selected = (selected + pageSize).coerceAtMost(visibleRowIndices.lastIndex)
                 cachedLines = null
             }
-            key == "home" -> {
+            key == "home" && !hasQuery -> {
                 selected = 0
                 cachedLines = null
             }
-            key == "end" -> {
+            key == "end" && !hasQuery -> {
                 selected = visibleRowIndices.lastIndex
                 cachedLines = null
             }
-            key == "left" && query.isEmpty() && row.parent >= 0 -> {
+            key == "left" && !hasQuery && row.parent >= 0 -> {
                 selected = row.parent
                 cachedLines = null
             }
-            key == "right" && query.isEmpty() && row.node.children.isNotEmpty() -> {
+            key == "right" && !hasQuery && row.node.children.isNotEmpty() -> {
                 selected = (rowIndex + 1).coerceAtMost(visibleRowIndices.lastIndex)
                 cachedLines = null
             }
@@ -185,32 +227,45 @@ internal class SessionTreePicker(
         if (rows.isEmpty()) return emptyList()
         val page = pageSize
         val themeVer = InteractiveTheme.version
+        val curQuery = queryBuf.value
+        val curCursor = queryBuf.cursor
         val existing = cachedLines
         if (
             existing != null &&
             cachedWidth == width &&
             cachedPageSize == page &&
             cachedSelected == selected &&
-            cachedQuery == query &&
+            cachedQuery == curQuery &&
+            cachedCursor == curCursor &&
             cachedThemeVersion == themeVer
         ) {
             return existing
         }
         val out = ArrayList<String>(page + 4)
-        if (query.isNotEmpty()) {
-            val qDisplay = InteractiveTheme.accent("⌕ ") +
-                InteractiveTheme.primary(query) + CURSOR_MARKER + renderFakeCursor(" ")
+        if (curQuery.isNotEmpty()) {
             val badge = InteractiveTheme.muted("(${visibleRowIndices.size}/${rows.size})")
+            val queryBudget = (width - 3 - visibleWidth(badge)).coerceAtLeast(4)
+            val qDisplay = InteractiveTheme.accent("⌕ ") + queryBuf.renderViewport(
+                maxWidth = queryBudget,
+                valueStyle = InteractiveTheme::primary,
+                placeholderStyle = InteractiveTheme::muted,
+                mutedStyle = InteractiveTheme::muted,
+            )
             out += truncateToWidth(spreadLeftRight(qDisplay, badge, width), width)
             out += InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(0)))
         }
+        lastListRowOffset = out.size
         if (visibleRowIndices.isEmpty()) {
+            lastVisibleStart = 0
+            lastVisibleCount = 0
             out += InteractiveTheme.muted(truncateToWidth("  (no matching entries; Esc clears filter)", width))
         } else {
             val visCount = visibleRowIndices.size
             val safeSelected = selected.coerceIn(0, visCount - 1)
             val count = minOf(page, visCount)
             val start = (safeSelected - count / 2).coerceIn(0, visCount - count)
+            lastVisibleStart = start
+            lastVisibleCount = count
             for (v in start until start + count) {
                 val row = rows[visibleRowIndices[v]]
                 val isSelected = v == safeSelected
@@ -251,7 +306,7 @@ internal class SessionTreePicker(
             val date = if (width >= position.length + 2 + timestamp.length) timestamp else timestamp.take(10)
             val hint = when {
                 width < 72 -> ""
-                query.isNotEmpty() -> "  Type filter  Esc clear"
+                curQuery.isNotEmpty() -> "  Type filter  Esc clear"
                 else -> "  ← parent  → child  Type filter  Esc close"
             }
             out += InteractiveTheme.dim(truncateToWidth("$position  $date$hint", width))
@@ -259,7 +314,8 @@ internal class SessionTreePicker(
         cachedWidth = width
         cachedPageSize = page
         cachedSelected = selected
-        cachedQuery = query
+        cachedQuery = curQuery
+        cachedCursor = curCursor
         cachedThemeVersion = themeVer
         cachedLines = out
         return out

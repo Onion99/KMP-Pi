@@ -215,3 +215,200 @@ public class Input(
         return listOf(effectivePrompt + display)
     }
 }
+
+/**
+ * Reusable single-line text editing buffer shared by modal search bars, text prompts, and secret inputs.
+ * Supports bracketed paste, grapheme-safe inline cursor movement, word deletion, line-start/end jumps,
+ * and cursor-following horizontal viewport slicing so long queries never clip the active cursor.
+ */
+public class SingleLineTextBuffer(
+    initialValue: String = "",
+    public val secret: Boolean = false,
+) {
+    public enum class EditResult {
+        IGNORED,
+        MOVED,
+        CHANGED,
+    }
+
+    public var value: String = initialValue
+        private set
+
+    public var cursor: Int = initialValue.length
+        private set
+
+    public fun isEmpty(): Boolean = value.isEmpty()
+    public fun isNotEmpty(): Boolean = value.isNotEmpty()
+
+    public fun clear(): Boolean {
+        if (value.isEmpty() && cursor == 0) return false
+        value = ""
+        cursor = 0
+        return true
+    }
+
+    public fun setValue(newValue: String) {
+        value = newValue
+        cursor = newValue.length
+    }
+
+    public fun insertText(raw: String): Boolean {
+        val cleaned = if (secret) {
+            raw.replace("\r", "").replace("\n", "").trim()
+        } else {
+            raw.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
+        }
+        if (cleaned.isEmpty()) return false
+        val safeCursor = cursor.coerceIn(0, value.length)
+        value = value.substring(0, safeCursor) + cleaned + value.substring(safeCursor)
+        cursor = safeCursor + cleaned.length
+        return true
+    }
+
+    public fun handleEditInput(
+        data: String,
+        keybindings: KeybindingsManager = KeybindingsManager(),
+        allowHorizontalArrows: Boolean = true,
+        allowHomeEnd: Boolean = true,
+    ): EditResult {
+        extractBracketedPaste(data)?.let { pasted ->
+            return if (insertText(pasted)) EditResult.CHANGED else EditResult.IGNORED
+        }
+
+        val parsed = parseKey(data)
+        val actions = if (parsed != null) keybindings.actionsForParsedKey(parsed) else emptySet()
+        val safeCursor = cursor.coerceIn(0, value.length)
+        cursor = safeCursor
+
+        when {
+            parsed == "backspace" || "tui.editor.backspace" in actions -> {
+                if (safeCursor <= 0) return EditResult.IGNORED
+                val prev = prevGraphemeStart(value, safeCursor)
+                value = value.substring(0, prev) + value.substring(safeCursor)
+                cursor = prev
+                return EditResult.CHANGED
+            }
+            parsed == "delete" || "tui.editor.deleteForward" in actions -> {
+                if (safeCursor >= value.length) return EditResult.IGNORED
+                val next = nextGraphemeEnd(value, safeCursor)
+                value = value.substring(0, safeCursor) + value.substring(next)
+                return EditResult.CHANGED
+            }
+            "tui.editor.deleteWordBackward" in actions || parsed == "ctrl+w" || parsed == "alt+backspace" || parsed == "ctrl+backspace" -> {
+                val start = findWordBackward(value, safeCursor)
+                if (start >= safeCursor) return EditResult.IGNORED
+                value = value.substring(0, start) + value.substring(safeCursor)
+                cursor = start
+                return EditResult.CHANGED
+            }
+            "tui.editor.deleteWordForward" in actions || parsed == "alt+d" -> {
+                val end = findWordForward(value, safeCursor)
+                if (end <= safeCursor) return EditResult.IGNORED
+                value = value.substring(0, safeCursor) + value.substring(end)
+                return EditResult.CHANGED
+            }
+            parsed == "ctrl+u" || "tui.editor.deleteToLineStart" in actions -> {
+                if (safeCursor <= 0) return EditResult.IGNORED
+                value = value.substring(safeCursor)
+                cursor = 0
+                return EditResult.CHANGED
+            }
+            parsed == "ctrl+k" || "tui.editor.deleteToLineEnd" in actions -> {
+                if (safeCursor >= value.length) return EditResult.IGNORED
+                value = value.substring(0, safeCursor)
+                return EditResult.CHANGED
+            }
+            allowHorizontalArrows && (parsed == "left" || "tui.editor.cursorLeft" in actions) -> {
+                val next = prevGraphemeStart(value, safeCursor)
+                if (next == safeCursor) return EditResult.IGNORED
+                cursor = next
+                return EditResult.MOVED
+            }
+            allowHorizontalArrows && (parsed == "right" || "tui.editor.cursorRight" in actions) -> {
+                if (safeCursor >= value.length) return EditResult.IGNORED
+                cursor = nextGraphemeEnd(value, safeCursor)
+                return EditResult.MOVED
+            }
+            allowHorizontalArrows && ("tui.editor.wordLeft" in actions || parsed == "ctrl+left" || parsed == "alt+left") -> {
+                val next = findWordBackward(value, safeCursor)
+                if (next == safeCursor) return EditResult.IGNORED
+                cursor = next
+                return EditResult.MOVED
+            }
+            allowHorizontalArrows && ("tui.editor.wordRight" in actions || parsed == "ctrl+right" || parsed == "alt+right") -> {
+                val next = findWordForward(value, safeCursor)
+                if (next == safeCursor) return EditResult.IGNORED
+                cursor = next
+                return EditResult.MOVED
+            }
+            parsed == "ctrl+a" || (allowHomeEnd && (parsed == "home" || "tui.editor.lineStart" in actions)) -> {
+                if (safeCursor == 0) return EditResult.IGNORED
+                cursor = 0
+                return EditResult.MOVED
+            }
+            parsed == "ctrl+e" || (allowHomeEnd && (parsed == "end" || "tui.editor.lineEnd" in actions)) -> {
+                if (safeCursor == value.length) return EditResult.IGNORED
+                cursor = value.length
+                return EditResult.MOVED
+            }
+        }
+
+        val printable = decodePrintableKey(data) ?: return EditResult.IGNORED
+        value = value.substring(0, safeCursor) + printable + value.substring(safeCursor)
+        cursor = safeCursor + printable.length
+        return EditResult.CHANGED
+    }
+
+    /**
+     * Renders a horizontally scrolled viewport of up to [maxWidth] cells keeping the cursor visible.
+     */
+    public fun renderViewport(
+        maxWidth: Int,
+        placeholder: String = "",
+        valueStyle: (String) -> String = { it },
+        placeholderStyle: (String) -> String = { AnsiColors.dim(it) },
+        mutedStyle: (String) -> String = { AnsiColors.dim(it) },
+    ): String {
+        val avail = maxWidth.coerceAtLeast(2)
+        if (value.isEmpty()) {
+            val ph = if (placeholder.isNotEmpty()) {
+                placeholderStyle(sliceByColumn(placeholder, 0, (avail - 1).coerceAtLeast(1), strict = true))
+            } else {
+                ""
+            }
+            return CURSOR_MARKER + renderFakeCursor(" ") + ph
+        }
+        if (secret) {
+            val suffix = " (${value.length} chars)"
+            val maskBudget = (avail - suffix.length - 1).coerceAtLeast(4)
+            val masked = "•".repeat(value.length.coerceAtMost(maskBudget))
+            return valueStyle(masked) + CURSOR_MARKER + renderFakeCursor(" ") + mutedStyle(suffix)
+        }
+
+        val safeCursor = cursor.coerceIn(0, value.length)
+        val before = value.substring(0, safeCursor)
+        val nextEnd = if (safeCursor < value.length) nextGraphemeEnd(value, safeCursor) else safeCursor
+        val atCursor = if (nextEnd > safeCursor) value.substring(safeCursor, nextEnd) else " "
+        val after = if (nextEnd < value.length) value.substring(nextEnd) else ""
+
+        val cursorCol = visibleWidth(before)
+        val cursorW = visibleWidth(atCursor).coerceAtLeast(1)
+        val scrollStart = (cursorCol + cursorW - avail).coerceAtLeast(0)
+        val visibleBefore = if (scrollStart < cursorCol) {
+            sliceByColumn(before, scrollStart, cursorCol - scrollStart, strict = true)
+        } else {
+            ""
+        }
+        val usedBefore = visibleWidth(visibleBefore)
+        val remainingAfter = (avail - usedBefore - cursorW).coerceAtLeast(0)
+        val visibleCursor = if (usedBefore + cursorW <= avail) atCursor else " "
+        val visibleAfter = if (remainingAfter > 0 && after.isNotEmpty()) {
+            sliceByColumn(after, 0, remainingAfter, strict = true)
+        } else {
+            ""
+        }
+        val styledBefore = if (visibleBefore.isNotEmpty()) valueStyle(visibleBefore) else ""
+        val styledAfter = if (visibleAfter.isNotEmpty()) valueStyle(visibleAfter) else ""
+        return styledBefore + CURSOR_MARKER + renderFakeCursor(visibleCursor) + styledAfter
+    }
+}
