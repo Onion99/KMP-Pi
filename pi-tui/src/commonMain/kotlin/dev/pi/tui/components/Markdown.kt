@@ -9,6 +9,7 @@ import dev.pi.tui.util.SyntaxHighlight
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
+import dev.pi.tui.util.wrapSingleLineWithStarts
 import dev.pi.tui.util.wrapTextWithAnsi
 
 public data class MarkdownTheme(
@@ -77,9 +78,7 @@ public class Markdown(
     private var tailEndedWithCr: Boolean = false
     private var cachedBlockRaw: ArrayList<String> = ArrayList()
     private var cachedBlockRendered: ArrayList<List<String>> = ArrayList()
-    private var completedChunks: ArrayList<List<String>> = ArrayList()
-    private var completedLineCount: Int = 0
-    private var completedPrefixSnapshot: ChunkedPrefixList? = null
+    private var completedPrefix: GrowingChunkedPrefix = GrowingChunkedPrefix()
     private var hasCompletedBlocks: Boolean = false
 
     // Line-level incremental cache for a streaming trailing fenced code block (turns O(N^2) into O(N))
@@ -105,6 +104,15 @@ public class Markdown(
     private var trailListTailAligned: Boolean = false
     private var trailListSourceBlock: String = ""
     private var trailListCommittedRendered: ArrayList<String> = ArrayList()
+
+    // Wrapped-line-level incremental cache for a streaming trailing plain paragraph block (turns O(T^2) into O(T))
+    private var trailParaWidth: Int = -1
+    private var trailParaBgFn: ((String) -> String)? = null
+    private var trailParaTailOffset: Int = 0
+    private var trailParaFirstNl: Int = Int.MAX_VALUE
+    private var trailParaOpen: Boolean = false
+    private var trailParaTailAligned: Boolean = false
+    private var trailParaCommittedRendered: ArrayList<String> = ArrayList()
 
     public fun setText(newText: String) {
         lock.withLock {
@@ -151,13 +159,22 @@ public class Markdown(
             tailEndedWithCr = false
             cachedBlockRaw = ArrayList()
             cachedBlockRendered = ArrayList()
-            completedChunks = ArrayList()
-            completedLineCount = 0
-            completedPrefixSnapshot = null
+            completedPrefix = GrowingChunkedPrefix()
             hasCompletedBlocks = false
             clearTrailFenceCache()
             clearTrailListCache()
+            clearTrailParaCache()
         }
+    }
+
+    private fun clearTrailParaCache() {
+        trailParaWidth = -1
+        trailParaBgFn = null
+        trailParaTailOffset = 0
+        trailParaFirstNl = Int.MAX_VALUE
+        trailParaOpen = false
+        trailParaTailAligned = false
+        trailParaCommittedRendered = ArrayList()
     }
 
     private fun clearTrailFenceCache() {
@@ -213,14 +230,16 @@ public class Markdown(
 
             appendNormalizedDelta(normalizedTail, deltaStr, deltaHasCr)
 
-            // Ultra-fast O(delta) zero-copy path for streaming open fenced code blocks or tight lists:
-            // scans only characters appended since `committedLen` directly inside `normalizedTail` without
-            // allocating `normalizedTail.toString()` or rescanning from index 0.
+            // Ultra-fast O(delta) zero-copy path for streaming open fenced code blocks, tight lists,
+            // or long paragraphs: scans only characters appended since the committed offset directly inside
+            // `normalizedTail` without allocating `normalizedTail.toString()` or rescanning from index 0.
             val fastStreamingTail: List<String>? = when {
                 trailFenceOpen && trailFenceWidth == width && trailFenceBgFn === currentBgFn ->
                     tryAdvanceOpenFenceInTail(innerW, width, pad, currentBgFn)
                 trailListOpen && trailListWidth == width && trailListBgFn === currentBgFn ->
                     tryAdvanceOpenListInTail(innerW, width, pad, currentBgFn)
+                trailParaOpen && trailParaWidth == width && trailParaBgFn === currentBgFn ->
+                    tryAdvanceOpenParagraphInTail(innerW, width, pad, currentBgFn)
                 else -> null
             }
             if (fastStreamingTail != null) {
@@ -231,9 +250,7 @@ public class Markdown(
                     cachedBlockRaw[cachedBlockRaw.lastIndex] = ""
                     cachedBlockRendered[cachedBlockRendered.lastIndex] = fastStreamingTail
                 }
-                val prefixView = completedPrefixSnapshot ?: ChunkedPrefixList.from(completedChunks, completedLineCount).also {
-                    completedPrefixSnapshot = it
-                }
+                val prefixView = completedPrefix.snapshot()
                 val out: List<String> = CompositeMarkdownLines(
                     prefix = prefixView,
                     hasSeparator = hasCompletedBlocks && fastStreamingTail.isNotEmpty(),
@@ -253,10 +270,11 @@ public class Markdown(
             val trailingRendered: List<String> = if (tailBlocks.isEmpty()) {
                 clearTrailFenceCache()
                 clearTrailListCache()
+                clearTrailParaCache()
                 emptyList()
             } else {
                 if (tailBlocks.size > 1) {
-                    // Commit finalized blocks 0 until lastIndex into immutable prefix chunks
+                    // Commit finalized blocks 0 until lastIndex into append-only prefix chunks in O(1)
                     val sepChunk = listOf(emptyLine)
                     for (i in 0 until tailBlocks.lastIndex) {
                         val blk = tailBlocks[i]
@@ -267,6 +285,9 @@ public class Markdown(
                                 ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
                         } else if (i == 0 && trailListTailAligned) {
                             tryRenderTrailingListBlock(blk, innerW, width, pad, currentBgFn, prefixVerified = true)
+                                ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
+                        } else if (i == 0 && trailParaTailAligned) {
+                            tryRenderTrailingParagraphBlock(blk, innerW, width, pad, currentBgFn, prefixVerified = true, tailAligned = false)
                                 ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
                         } else {
                             renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
@@ -280,22 +301,21 @@ public class Markdown(
                         }
                         if (renderedBlk.isNotEmpty()) {
                             if (hasCompletedBlocks) {
-                                completedChunks.add(sepChunk)
-                                completedLineCount += 1
+                                completedPrefix.add(sepChunk)
                             }
-                            completedChunks.add(renderedBlk)
-                            completedLineCount += renderedBlk.size
+                            completedPrefix.add(renderedBlk)
                             hasCompletedBlocks = true
                         }
                     }
-                    completedPrefixSnapshot = ChunkedPrefixList.from(completedChunks, completedLineCount)
                     // Keep only the active trailing block (+ any trailing newlines) in normalizedTail
                     normalizedTail.deleteRange(0, tailStarts.last())
                     clearTrailFenceCache()
                     clearTrailListCache()
+                    clearTrailParaCache()
                     val activeRaw = tailBlocks.last()
                     val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
                         ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
+                        ?: tryRenderTrailingParagraphBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
                         ?: renderAndPadBlock(activeRaw, innerW, width, pad, currentBgFn)
                     cachedBlockRaw.add(activeRaw)
                     cachedBlockRendered.add(activeRendered)
@@ -307,14 +327,16 @@ public class Markdown(
                         normalizedTail.deleteRange(0, startOfActive)
                         clearTrailFenceCache()
                         clearTrailListCache()
+                        clearTrailParaCache()
                     }
                     if (cachedBlockRaw.isNotEmpty() && cachedBlockRaw.last().isNotEmpty() && activeRaw == cachedBlockRaw.last()) {
                         cachedBlockRendered.last()
                     } else {
                         val prefixVerified = (cachedBlockRaw.isNotEmpty() && startOfActive == 0) &&
-                            (trailFenceTailAligned || trailListTailAligned || cachedBlockRaw.last().isNotEmpty())
+                            (trailFenceTailAligned || trailListTailAligned || trailParaTailAligned || cachedBlockRaw.last().isNotEmpty())
                         val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                             ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
+                            ?: tryRenderTrailingParagraphBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                             ?: renderAndPadBlock(activeRaw, innerW, width, pad, currentBgFn)
                         if (cachedBlockRaw.isEmpty()) {
                             cachedBlockRaw.add(activeRaw)
@@ -328,9 +350,7 @@ public class Markdown(
                 }
             }
 
-            val prefixView = completedPrefixSnapshot ?: ChunkedPrefixList.from(completedChunks, completedLineCount).also {
-                completedPrefixSnapshot = it
-            }
+            val prefixView = completedPrefix.snapshot()
             val out: List<String> = CompositeMarkdownLines(
                 prefix = prefixView,
                 hasSeparator = hasCompletedBlocks && trailingRendered.isNotEmpty(),
@@ -363,12 +383,10 @@ public class Markdown(
             }
         }
 
-        if (allBlocks.isEmpty()) {
+        if (allBlocks.isEmpty() || !sameLayout || reusablePrefix == allBlocks.size || allBlocks.size != cachedBlockRaw.size) {
             clearTrailFenceCache()
             clearTrailListCache()
-        } else if (!sameLayout) {
-            clearTrailFenceCache()
-            clearTrailListCache()
+            clearTrailParaCache()
         }
         val nextBlockRaw = ArrayList<String>(allBlocks.size)
         val nextBlockRendered = ArrayList<List<String>>(allBlocks.size)
@@ -385,6 +403,7 @@ public class Markdown(
                     allBlocks[idx].startsWith(cachedBlockRaw[idx])
                 tryRenderTrailingFencedBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                     ?: tryRenderTrailingListBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
+                    ?: tryRenderTrailingParagraphBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
                     ?: renderAndPadBlock(allBlocks[idx], innerW, width, pad, currentBgFn)
             } else {
                 renderAndPadBlock(allBlocks[idx], innerW, width, pad, currentBgFn)
@@ -393,13 +412,11 @@ public class Markdown(
             nextBlockRendered.add(paddedBlock)
         }
 
-        // Populate immutable prefix chunks for blocks 0 until lastIndex (+ top paddingY)
-        completedChunks = ArrayList(allBlocks.size * 2 + 2)
-        completedLineCount = 0
+        // Populate append-only prefix chunks for blocks 0 until lastIndex (+ top paddingY)
+        completedPrefix = GrowingChunkedPrefix((allBlocks.size * 2 + 2).coerceAtLeast(8))
         if (paddingY > 0) {
             val topPad = List(paddingY) { emptyLine }
-            completedChunks.add(topPad)
-            completedLineCount += paddingY
+            completedPrefix.add(topPad)
         }
         hasCompletedBlocks = false
         val sepChunk = listOf(emptyLine)
@@ -407,14 +424,11 @@ public class Markdown(
             val blkLines = nextBlockRendered[idx]
             if (blkLines.isEmpty()) continue
             if (hasCompletedBlocks) {
-                completedChunks.add(sepChunk)
-                completedLineCount += 1
+                completedPrefix.add(sepChunk)
             }
-            completedChunks.add(blkLines)
-            completedLineCount += blkLines.size
+            completedPrefix.add(blkLines)
             hasCompletedBlocks = true
         }
-        completedPrefixSnapshot = ChunkedPrefixList.from(completedChunks, completedLineCount)
 
         normalizedTail.clear()
         if (allStarts.isNotEmpty()) {
@@ -425,7 +439,7 @@ public class Markdown(
 
         val trailingRendered = nextBlockRendered.lastOrNull() ?: emptyList()
         val out: List<String> = CompositeMarkdownLines(
-            prefix = completedPrefixSnapshot!!,
+            prefix = completedPrefix.snapshot(),
             hasSeparator = hasCompletedBlocks && trailingRendered.isNotEmpty(),
             separator = emptyLine,
             tail = trailingRendered,
@@ -737,6 +751,9 @@ public class Markdown(
         if (trailListCommittedLen > 0 || trailListOpen || trailListTailAligned) {
             clearTrailListCache()
         }
+        if (trailParaOpen || trailParaTailAligned || trailParaCommittedRendered.isNotEmpty()) {
+            clearTrailParaCache()
+        }
         val lang = trimmedOpen.substring(fence.length).trim()
         val prefixW = theme.codeBlockLinePrefix?.let { visibleWidth(it()) } ?: 2
         val codeWrapW = (innerW - prefixW - if (theme.codeBlockLineBg != null) 2 else 0).coerceAtLeast(4)
@@ -869,6 +886,9 @@ public class Markdown(
         if (trailFenceCommittedLen > 0 || trailFenceOpen || trailFenceTailAligned) {
             clearTrailFenceCache()
         }
+        if (trailParaOpen || trailParaTailAligned || trailParaCommittedRendered.isNotEmpty()) {
+            clearTrailParaCache()
+        }
 
         // Exact finalized-list hit when splitTopLevelBlocksFrom trimmed the single trailing '\n'
         // immediately before a blank line that closed the list.
@@ -954,11 +974,513 @@ public class Markdown(
         )
     }
 
+    /**
+     * Checks whether `cs[lineStart until lineEnd)` is unambiguously a regular paragraph line that
+     * can never morph into a heading, fence, HR, blockquote, list item, or pipe table regardless of
+     * what characters are appended later on this or subsequent lines.
+     */
+    private fun isGuaranteedParagraphLine(cs: CharSequence, lineStart: Int, lineEnd: Int): Boolean {
+        var s = lineStart
+        while (s < lineEnd && cs[s].isWhitespace()) s++
+        if (s >= lineEnd) return false
+        val c = cs[s]
+        if (c == '#' || c == '`' || c == '~' || c == '>' || c == '-' || c == '*' || c == '+' || c == '_' || c in '0'..'9') {
+            return false
+        }
+        var i = s
+        while (i < lineEnd) {
+            if (cs[i] == '|') return false
+            i++
+        }
+        return true
+    }
+
+    /**
+     * Strictly O(delta) wrapped-line incremental advance for a streaming plain paragraph inside
+     * [normalizedTail]. Permanently commits already-wrapped lines `0 .. m-2` whose prefix contains
+     * zero unclosed inline markers so long streaming paragraphs never re-parse or re-wrap from index 0.
+     */
+    private fun tryAdvanceOpenParagraphInTail(
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ): List<String>? {
+        val len = normalizedTail.length
+        if (trailParaTailOffset < 0 || trailParaTailOffset >= len) {
+            trailParaOpen = false
+            return null
+        }
+        // Ignore at most one single trailing '\n' (matching splitTopLevelBlocksFrom),
+        // but bail out immediately if a blank line (`\n\n`) arrived so the block splits cleanly.
+        val effectiveLen = if (normalizedTail[len - 1] == '\n') {
+            if (len >= 2 && normalizedTail[len - 2] == '\n') {
+                trailParaOpen = false
+                return null
+            }
+            len - 1
+        } else {
+            len
+        }
+        if (effectiveLen <= trailParaTailOffset) {
+            return TrailingListLinesView(trailParaCommittedRendered, trailParaCommittedRendered.size, null)
+        }
+        return advanceParagraphSlice(
+            src = normalizedTail,
+            srcLen = effectiveLen,
+            innerW = innerW,
+            width = width,
+            pad = pad,
+            bgFn = bgFn,
+            tailAligned = true,
+        )
+    }
+
+    /**
+     * Seeds or finalizes incremental wrapped-line paragraph caching for a trailing block.
+     * When [prefixVerified] is true and [trailParaTailAligned] holds, reuses all committed wrapped
+     * lines even when a non-paragraph construct (such as a fenced code block) appends directly after
+     * the paragraph without a blank line.
+     */
+    private fun tryRenderTrailingParagraphBlock(
+        block: String,
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+        prefixVerified: Boolean,
+        tailAligned: Boolean,
+    ): List<String>? {
+        val len = block.length
+        if (len == 0) {
+            clearTrailParaCache()
+            return null
+        }
+
+        // Reuse committed wrapped prefix even when the paragraph just closed into a mixed block
+        // (e.g., paragraph immediately followed by ```kotlin fence with no blank line).
+        if (
+            prefixVerified &&
+            trailParaTailAligned &&
+            trailParaWidth == width &&
+            trailParaBgFn === bgFn &&
+            trailParaTailOffset > 0 &&
+            trailParaCommittedRendered.isNotEmpty() &&
+            trailParaTailOffset < len
+        ) {
+            // Try continuing purely as an open paragraph first if tailAligned
+            if (tailAligned) {
+                advanceParagraphSlice(block, len, innerW, width, pad, bgFn, tailAligned = true)?.let { return it }
+            }
+            // Otherwise render the remaining paragraph lines directly (so a committed break landing
+            // before `-`, `*`, `#`, or digits can never be re-classified as a list/heading), and
+            // delegate only any subsequent non-paragraph lines to renderAndPadBlock.
+            // If `|` appeared on the partially-committed first line, that entire line may now be a
+            // pipe table header -> clear cache and fall back cleanly to full block parsing.
+            val remainderRaw = block.substring(trailParaTailOffset)
+            val pastFirst = trailParaTailOffset > trailParaFirstNl
+            val remLines = remainderRaw.split('\n')
+            if ('|' in remLines[0]) {
+                clearTrailParaCache()
+                return null
+            }
+            val paraSb = StringBuilder(if (pastFirst) remLines[0].trimEnd() else remLines[0])
+            var nextIdx = 1
+            while (nextIdx < remLines.size) {
+                val nt = remLines[nextIdx].trim()
+                if (nt.isEmpty() || parseHeadingFast(nt) != null || nt.startsWith("```") || nt.startsWith("~~~") ||
+                    nt.startsWith(">") || isParaUlFast(nt) || isParaOlFast(nt) ||
+                    isHrFast(nt) || ('|' in nt && nextIdx + 1 < remLines.size && isTableSeparator(remLines[nextIdx + 1]))
+                ) {
+                    break
+                }
+                paraSb.append(' ').append(nt)
+                nextIdx++
+            }
+            val tailLines = ArrayList<String>(8)
+            val rawTail = ArrayList<String>(8)
+            for (wl in wrapTextWithAnsi(renderInline(paraSb.toString()), innerW)) {
+                rawTail.add(theme.defaultText(wl))
+            }
+            if (nextIdx < remLines.size) {
+                val restBlock = remLines.subList(nextIdx, remLines.size).joinToString("\n")
+                rawTail.addAll(renderMarkdownBlocks(restBlock, innerW))
+            }
+            while (rawTail.isNotEmpty() && rawTail.last().isEmpty()) rawTail.removeAt(rawTail.lastIndex)
+            for (rl in rawTail) {
+                tailLines.add(padStyledLine(rl, width, pad, bgFn))
+            }
+            val snapshotCommitted = ArrayList(trailParaCommittedRendered)
+            trailParaOpen = false
+            trailParaTailAligned = false
+            return TrailingListLinesView(snapshotCommitted, snapshotCommitted.size, tailLines)
+        }
+
+        // Seed a brand-new incremental paragraph cache only if line 0 is an unambiguous paragraph line.
+        val firstNl = block.indexOf('\n')
+        val line0End = if (firstNl < 0) len else firstNl
+        if (!isGuaranteedParagraphLine(block, 0, line0End)) {
+            clearTrailParaCache()
+            return null
+        }
+
+        if (trailFenceCommittedLen > 0 || trailFenceOpen || trailFenceTailAligned) clearTrailFenceCache()
+        if (trailListCommittedLen > 0 || trailListOpen || trailListTailAligned) clearTrailListCache()
+
+        trailParaWidth = width
+        trailParaBgFn = bgFn
+        trailParaTailOffset = 0
+        trailParaFirstNl = if (firstNl < 0) Int.MAX_VALUE else firstNl
+        trailParaOpen = false
+        trailParaTailAligned = false
+        trailParaCommittedRendered = ArrayList(16)
+
+        val result = advanceParagraphSlice(block, len, innerW, width, pad, bgFn, tailAligned)
+        if (result == null) {
+            clearTrailParaCache()
+        }
+        return result
+    }
+
+    private fun advanceParagraphSlice(
+        src: CharSequence,
+        srcLen: Int,
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+        tailAligned: Boolean,
+    ): List<String>? {
+        val startOffset = trailParaTailOffset
+        val pastFirstLine = startOffset > trailParaFirstNl
+        val estCap = (srcLen - startOffset).coerceAtLeast(16)
+        val paraSb = StringBuilder(estCap)
+        var rawMap = IntArray(estCap + 16)
+        var rawMapLen = 0
+
+        fun appendMapped(cs: CharSequence, from: Int, to: Int) {
+            val count = to - from
+            if (count <= 0) return
+            val needed = rawMapLen + count
+            if (needed > rawMap.size) rawMap = rawMap.copyOf(maxOf(rawMap.size * 2, needed))
+            paraSb.append(cs, from, to)
+            var idx = from
+            while (idx < to) {
+                rawMap[rawMapLen++] = idx
+                idx++
+            }
+        }
+
+        fun appendSyntheticSpace() {
+            if (rawMapLen + 1 > rawMap.size) rawMap = rawMap.copyOf(rawMap.size * 2)
+            paraSb.append(' ')
+            rawMap[rawMapLen++] = -1
+        }
+
+        var pos = startOffset
+        var segmentIdx = 0
+        var firstNlSeen = trailParaFirstNl
+        while (pos < srcLen) {
+            val nl = indexOfCharSeq(src, '\n', pos, srcLen)
+            val lineEnd = if (nl < 0) srcLen else nl
+            if (segmentIdx == 0) {
+                // First segment in this slice: check no '|' was appended on line 0, and trim end if already past line 0
+                if (!pastFirstLine) {
+                    if (nl >= 0 && firstNlSeen == Int.MAX_VALUE) firstNlSeen = nl
+                    var k = pos
+                    while (k < lineEnd) {
+                        if (src[k] == '|') {
+                            clearTrailParaCache()
+                            return null
+                        }
+                        k++
+                    }
+                    appendMapped(src, pos, lineEnd)
+                } else {
+                    var trimmedEnd = lineEnd
+                    while (trimmedEnd > pos && src[trimmedEnd - 1].isWhitespace()) trimmedEnd--
+                    var k = pos
+                    while (k < trimmedEnd) {
+                        if (src[k] == '|') {
+                            clearTrailParaCache()
+                            return null
+                        }
+                        k++
+                    }
+                    appendMapped(src, pos, trimmedEnd)
+                }
+            } else {
+                // Subsequent line after '\n': must be an unambiguous paragraph continuation line
+                var trimStart = pos
+                while (trimStart < lineEnd && src[trimStart].isWhitespace()) trimStart++
+                var trimEnd = lineEnd
+                while (trimEnd > trimStart && src[trimEnd - 1].isWhitespace()) trimEnd--
+                if (trimStart >= trimEnd) {
+                    // Blank line inside slice -> paragraph ended
+                    trailParaOpen = false
+                    return null
+                }
+                if (!isGuaranteedParagraphLine(src, trimStart, trimEnd)) {
+                    trailParaOpen = false
+                    return null
+                }
+                appendSyntheticSpace()
+                appendMapped(src, trimStart, trimEnd)
+            }
+            if (nl < 0) break
+            pos = nl + 1
+            segmentIdx++
+        }
+
+        trailParaFirstNl = firstNlSeen
+        val paraStr = paraSb.toString()
+        val tracked = renderInlineTracked(paraStr)
+        val wrapped = wrapSingleLineWithStarts(tracked.styled, innerW)
+        val rawLines = wrapped.lines
+        val starts = wrapped.lineStarts
+        var effectiveLinesCount = rawLines.size
+        while (effectiveLinesCount > 0 && theme.defaultText(rawLines[effectiveLinesCount - 1]).isEmpty()) {
+            effectiveLinesCount--
+        }
+
+        // Find the latest wrapped line boundary `commitLineIdx` (`1 until effectiveLinesCount`) that maps
+        // cleanly to a top-level closed inline boundary inside `src` so lines `0 until commitLineIdx`
+        // can be permanently committed.
+        var commitLineIdx = 0
+        var commitRawIdx = -1
+        if (effectiveLinesCount > 1 && tracked.safeCount > 0) {
+            for (li in (effectiveLinesCount - 1) downTo 1) {
+                val styledOff = starts[li]
+                if (styledOff <= 0) continue
+                val rawParaPos = tracked.findSafeRawOffset(styledOff)
+                if (rawParaPos <= 0 || rawParaPos >= rawMapLen) continue
+                val mappedTailIdx = rawMap[rawParaPos]
+                if (mappedTailIdx > startOffset && !src[mappedTailIdx].isWhitespace()) {
+                    commitLineIdx = li
+                    commitRawIdx = mappedTailIdx
+                    break
+                }
+            }
+        }
+
+        if (commitLineIdx > 0 && commitRawIdx > startOffset) {
+            for (li in 0 until commitLineIdx) {
+                trailParaCommittedRendered.add(padStyledLine(theme.defaultText(rawLines[li]), width, pad, bgFn))
+            }
+            trailParaTailOffset = commitRawIdx
+        }
+
+        val activeCount = effectiveLinesCount - commitLineIdx
+        val active = ArrayList<String>(activeCount)
+        for (li in commitLineIdx until effectiveLinesCount) {
+            active.add(padStyledLine(theme.defaultText(rawLines[li]), width, pad, bgFn))
+        }
+        trailParaOpen = tailAligned
+        trailParaTailAligned = tailAligned
+        return TrailingListLinesView(
+            committed = trailParaCommittedRendered,
+            committedSize = trailParaCommittedRendered.size,
+            active = active,
+        )
+    }
+
+    private fun indexOfCharSeq(cs: CharSequence, ch: Char, start: Int, end: Int): Int {
+        var i = start
+        while (i < end) {
+            if (cs[i] == ch) return i
+            i++
+        }
+        return -1
+    }
+
+    private class TrackedInlineResult(
+        val styled: String,
+        val safeStyled: IntArray,
+        val safeRaw: IntArray,
+        val safeCount: Int,
+    ) {
+        fun findSafeRawOffset(styledOffset: Int): Int {
+            var lo = 0
+            var hi = safeCount - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val v = safeStyled[mid]
+                when {
+                    v == styledOffset -> return safeRaw[mid]
+                    v < styledOffset -> lo = mid + 1
+                    else -> hi = mid - 1
+                }
+            }
+            return -1
+        }
+    }
+
+    /**
+     * Exact parity with [renderInline] while recording monotonic top-level `(styledPos, rawPos)`
+     * cut points where zero unclosed inline markers have occurred before `rawPos`.
+     */
+    private fun renderInlineTracked(input: String): TrackedInlineResult {
+        val len = input.length
+        var hasInlineSyntax = false
+        for (idx in 0 until len) {
+            val ch = input[idx]
+            if (ch == '`' || ch == '[' || ch == '*' || ch == '~') {
+                hasInlineSyntax = true
+                break
+            }
+        }
+        if (!hasInlineSyntax) {
+            var cap = 16
+            var sArr = IntArray(cap)
+            var rArr = IntArray(cap)
+            var cnt = 0
+            for (i in 1 until len) {
+                val c = input[i]
+                if (!c.isWhitespace() && (input[i - 1] == ' ' || c.code >= 0x1100)) {
+                    if (cnt == cap) {
+                        cap *= 2
+                        sArr = sArr.copyOf(cap)
+                        rArr = rArr.copyOf(cap)
+                    }
+                    sArr[cnt] = i
+                    rArr[cnt] = i
+                    cnt++
+                }
+            }
+            return TrackedInlineResult(input, sArr, rArr, cnt)
+        }
+
+        val sb = StringBuilder(len + 16)
+        var cap = 16
+        var sArr = IntArray(cap)
+        var rArr = IntArray(cap)
+        var cnt = 0
+
+        fun recordSafe(styledPos: Int, rawPos: Int) {
+            if (cnt == cap) {
+                cap *= 2
+                sArr = sArr.copyOf(cap)
+                rArr = rArr.copyOf(cap)
+            }
+            sArr[cnt] = styledPos
+            rArr[cnt] = rawPos
+            cnt++
+        }
+
+        var noMoreBacktick = false
+        var cachedCloseBracket = -2
+        var cachedCloseParen = -2
+        var hasUnmatchedBracket = false
+        var noMoreBold = false
+        var noMoreStrike = false
+        var noMoreItalic = false
+        var i = 0
+        while (i < len) {
+            val cleanPrefix = !noMoreBacktick && !hasUnmatchedBracket && !noMoreBold && !noMoreStrike && !noMoreItalic
+            val c = input[i]
+            val canStartBoundary = cleanPrefix && i > 0 && !c.isWhitespace() &&
+                (input[i - 1] == ' ' || (c.code >= 0x1100 && input[i - 1] != '*' && input[i - 1] != '~' && input[i - 1] != '`' && input[i - 1] != '['))
+            when {
+                c == '`' -> {
+                    val close = if (noMoreBacktick) -1 else input.indexOf('`', i + 1)
+                    if (close > i) {
+                        if (canStartBoundary) recordSafe(sb.length, i)
+                        sb.append(theme.codeInline(input.substring(i + 1, close)))
+                        i = close + 1
+                    } else {
+                        noMoreBacktick = true
+                        sb.append('`')
+                        i++
+                    }
+                }
+                c == '[' -> {
+                    var matched = false
+                    if (cachedCloseBracket != -1) {
+                        if (cachedCloseBracket <= i) {
+                            cachedCloseBracket = input.indexOf(']', i + 1)
+                        }
+                        val closeBracket = cachedCloseBracket
+                        if (closeBracket > i &&
+                            closeBracket + 1 < len &&
+                            input[closeBracket + 1] == '(' &&
+                            cachedCloseParen != -1
+                        ) {
+                            if (cachedCloseParen <= closeBracket + 1) {
+                                cachedCloseParen = input.indexOf(')', closeBracket + 2)
+                            }
+                            val closeParen = cachedCloseParen
+                            if (closeParen > closeBracket + 1) {
+                                if (canStartBoundary) recordSafe(sb.length, i)
+                                val label = input.substring(i + 1, closeBracket)
+                                val url = input.substring(closeBracket + 2, closeParen)
+                                val styledLabel = if ('[' !in label) renderInline(label) else label
+                                sb.append(theme.link(styledLabel, url))
+                                i = closeParen + 1
+                                matched = true
+                            }
+                        }
+                    }
+                    if (!matched) {
+                        hasUnmatchedBracket = true
+                        sb.append('[')
+                        i++
+                    }
+                }
+                input.startsWith("**", i) -> {
+                    val close = if (noMoreBold) -1 else input.indexOf("**", i + 2)
+                    if (close > i + 1) {
+                        if (canStartBoundary) recordSafe(sb.length, i)
+                        sb.append(AnsiColors.bold(renderInline(input.substring(i + 2, close))))
+                        i = close + 2
+                    } else {
+                        noMoreBold = true
+                        sb.append("**")
+                        i += 2
+                    }
+                }
+                input.startsWith("~~", i) -> {
+                    val close = if (noMoreStrike) -1 else input.indexOf("~~", i + 2)
+                    if (close > i + 1) {
+                        if (canStartBoundary) recordSafe(sb.length, i)
+                        sb.append(AnsiColors.strikethrough(renderInline(input.substring(i + 2, close))))
+                        i = close + 2
+                    } else {
+                        noMoreStrike = true
+                        sb.append("~~")
+                        i += 2
+                    }
+                }
+                c == '*' &&
+                    (i == 0 || input[i - 1] != '*') &&
+                    i + 1 < len &&
+                    !input[i + 1].isWhitespace() -> {
+                    val close = if (noMoreItalic) -1 else findClosingSingleStar(input, i + 1)
+                    if (close > i + 1) {
+                        if (canStartBoundary) recordSafe(sb.length, i)
+                        sb.append(AnsiColors.italic(renderInline(input.substring(i + 1, close))))
+                        i = close + 1
+                    } else {
+                        noMoreItalic = true
+                        sb.append('*')
+                        i++
+                    }
+                }
+                else -> {
+                    if (canStartBoundary) recordSafe(sb.length, i)
+                    sb.append(c)
+                    i++
+                }
+            }
+        }
+        return TrackedInlineResult(sb.toString(), sArr, rArr, cnt)
+    }
+
     private fun renderSingleListItemLine(line: String, width: Int): List<String>? {
-        val ulMatch = UL_REGEX.matchEntire(line)
-        if (ulMatch != null) {
-            val indent = ulMatch.groupValues[1].length.coerceAtMost(width / 3)
-            val body = ulMatch.groupValues[2]
+        val ulIndentAndBody = parseUlLineFast(line)
+        if (ulIndentAndBody != null) {
+            val indent = ulIndentAndBody.first.coerceAtMost(width / 3)
+            val bodyStart = ulIndentAndBody.second
+            val body = line.substring(bodyStart)
             val (bullet, content) = when {
                 body.startsWith("[x] ", ignoreCase = true) -> "☑ " to body.substring(4)
                 body.startsWith("[ ] ") -> "☐ " to body.substring(4)
@@ -973,12 +1495,12 @@ public class Markdown(
             }
             return out
         }
-        val olMatch = OL_REGEX.matchEntire(line)
-        if (olMatch != null) {
-            val indent = olMatch.groupValues[1].length.coerceAtMost(width / 3)
-            val numStr = "${olMatch.groupValues[2]}. "
+        val olParsed = parseOlLineFast(line)
+        if (olParsed != null) {
+            val indent = olParsed.indent.coerceAtMost(width / 3)
+            val numStr = "${line.substring(olParsed.numStart, olParsed.numEnd)}. "
             val prefixW = indent + numStr.length
-            val wrapped = wrapTextWithAnsi(renderInline(olMatch.groupValues[3]), (width - prefixW).coerceAtLeast(4))
+            val wrapped = wrapTextWithAnsi(renderInline(line.substring(olParsed.bodyStart)), (width - prefixW).coerceAtLeast(4))
             val out = ArrayList<String>(wrapped.size)
             wrapped.forEachIndexed { idx, wl ->
                 val lead = if (idx == 0) " ".repeat(indent) + theme.listBullet(numStr) else " ".repeat(prefixW)
@@ -1086,17 +1608,17 @@ public class Markdown(
             }
 
             // Horizontal rule
-            if (HR_REGEX.matches(trimmed)) {
+            if (isHrFast(trimmed)) {
                 out += theme.hr("─".repeat(width))
                 i++
                 continue
             }
 
             // ATX Heading
-            val headingMatch = HEADING_REGEX.matchEntire(trimmed)
-            if (headingMatch != null) {
-                val level = headingMatch.groupValues[1].length
-                val title = renderInline(headingMatch.groupValues[2].trim())
+            val headingInfo = parseHeadingFast(trimmed)
+            if (headingInfo != null) {
+                val level = headingInfo.first
+                val title = renderInline(trimmed.substring(headingInfo.second).trim())
                 for (wl in wrapTextWithAnsi(title, width)) {
                     out += theme.heading(level, wl)
                 }
@@ -1133,10 +1655,10 @@ public class Markdown(
             }
 
             // Unordered / task list item
-            val ulMatch = UL_REGEX.matchEntire(line)
-            if (ulMatch != null) {
-                val indent = ulMatch.groupValues[1].length.coerceAtMost(width / 3)
-                val body = ulMatch.groupValues[2]
+            val ulParsed = parseUlLineFast(line)
+            if (ulParsed != null) {
+                val indent = ulParsed.first.coerceAtMost(width / 3)
+                val body = line.substring(ulParsed.second)
                 val (bullet, content) = when {
                     body.startsWith("[x] ", ignoreCase = true) -> "☑ " to body.substring(4)
                     body.startsWith("[ ] ") -> "☐ " to body.substring(4)
@@ -1153,12 +1675,12 @@ public class Markdown(
             }
 
             // Ordered list item
-            val olMatch = OL_REGEX.matchEntire(line)
-            if (olMatch != null) {
-                val indent = olMatch.groupValues[1].length.coerceAtMost(width / 3)
-                val numStr = "${olMatch.groupValues[2]}. "
+            val olParsed = parseOlLineFast(line)
+            if (olParsed != null) {
+                val indent = olParsed.indent.coerceAtMost(width / 3)
+                val numStr = "${line.substring(olParsed.numStart, olParsed.numEnd)}. "
                 val prefixW = indent + numStr.length
-                val wrapped = wrapTextWithAnsi(renderInline(olMatch.groupValues[3]), (width - prefixW).coerceAtLeast(4))
+                val wrapped = wrapTextWithAnsi(renderInline(line.substring(olParsed.bodyStart)), (width - prefixW).coerceAtLeast(4))
                 wrapped.forEachIndexed { idx, wl ->
                     val lead = if (idx == 0) " ".repeat(indent) + theme.listBullet(numStr) else " ".repeat(prefixW)
                     out += lead + theme.defaultText(wl)
@@ -1173,9 +1695,9 @@ public class Markdown(
             while (i < rawLines.size) {
                 val next = rawLines[i]
                 val nt = next.trim()
-                if (nt.isEmpty() || HEADING_REGEX.matches(nt) || nt.startsWith("```") || nt.startsWith("~~~") ||
-                    nt.startsWith(">") || PARA_UL_REGEX.matches(nt) || PARA_OL_REGEX.matches(nt) ||
-                    HR_REGEX.matches(nt) || ('|' in nt && i + 1 < rawLines.size && isTableSeparator(rawLines[i + 1]))
+                if (nt.isEmpty() || parseHeadingFast(nt) != null || nt.startsWith("```") || nt.startsWith("~~~") ||
+                    nt.startsWith(">") || isParaUlFast(nt) || isParaOlFast(nt) ||
+                    isHrFast(nt) || ('|' in nt && i + 1 < rawLines.size && isTableSeparator(rawLines[i + 1]))
                 ) {
                     break
                 }
@@ -1193,7 +1715,7 @@ public class Markdown(
 
     private fun isTableSeparator(line: String): Boolean {
         val cells = splitTableRow(line)
-        return cells.isNotEmpty() && cells.all { TABLE_SEP_REGEX.matches(it) }
+        return cells.isNotEmpty() && cells.all(::isTableSepCellFast)
     }
 
     private fun splitTableRow(line: String): List<String> {
@@ -1491,14 +2013,88 @@ public class Markdown(
         return -1
     }
 
-    private companion object {
-        val HR_REGEX = Regex("^(-{3,}|\\*{3,}|_{3,})$")
-        val HEADING_REGEX = Regex("^(#{1,6})\\s+(.+)$")
-        val UL_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
-        val OL_REGEX = Regex("^(\\s*)(\\d+)\\.\\s+(.*)$")
-        val PARA_UL_REGEX = Regex("^[-*+]\\s+.*")
-        val PARA_OL_REGEX = Regex("^\\d+\\.\\s+.*")
-        val TABLE_SEP_REGEX = Regex("^:?-{3,}:?$")
+    private class OlParsed(val indent: Int, val numStart: Int, val numEnd: Int, val bodyStart: Int)
+
+    private fun isHrFast(trimmed: String): Boolean {
+        val len = trimmed.length
+        if (len < 3) return false
+        val ch = trimmed[0]
+        if (ch != '-' && ch != '*' && ch != '_') return false
+        for (i in 1 until len) {
+            if (trimmed[i] != ch) return false
+        }
+        return true
+    }
+
+    private fun parseHeadingFast(trimmed: String): Pair<Int, Int>? {
+        val len = trimmed.length
+        if (len < 3 || trimmed[0] != '#') return null
+        var hashes = 0
+        while (hashes < len && hashes < 6 && trimmed[hashes] == '#') hashes++
+        if (hashes >= len || !trimmed[hashes].isWhitespace()) return null
+        var bodyStart = hashes
+        while (bodyStart < len && trimmed[bodyStart].isWhitespace()) bodyStart++
+        if (bodyStart >= len) return null
+        return hashes to bodyStart
+    }
+
+    private fun parseUlLineFast(line: String): Pair<Int, Int>? {
+        val len = line.length
+        var i = 0
+        while (i < len && line[i].isWhitespace()) i++
+        val indent = i
+        if (i >= len) return null
+        val c = line[i]
+        if (c != '-' && c != '*' && c != '+') return null
+        i++
+        val wsStart = i
+        while (i < len && line[i].isWhitespace()) i++
+        if (i == wsStart) return null
+        return indent to i
+    }
+
+    private fun parseOlLineFast(line: String): OlParsed? {
+        val len = line.length
+        var i = 0
+        while (i < len && line[i].isWhitespace()) i++
+        val indent = i
+        val numStart = i
+        while (i < len && line[i] in '0'..'9') i++
+        if (i == numStart || i >= len || line[i] != '.') return null
+        val numEnd = i
+        i++
+        val wsStart = i
+        while (i < len && line[i].isWhitespace()) i++
+        if (i == wsStart) return null
+        return OlParsed(indent, numStart, numEnd, i)
+    }
+
+    private fun isParaUlFast(trimmed: String): Boolean {
+        val len = trimmed.length
+        if (len < 2) return false
+        val c = trimmed[0]
+        return (c == '-' || c == '*' || c == '+') && trimmed[1].isWhitespace()
+    }
+
+    private fun isParaOlFast(trimmed: String): Boolean {
+        val len = trimmed.length
+        var i = 0
+        while (i < len && trimmed[i] in '0'..'9') i++
+        return i > 0 && i + 1 < len && trimmed[i] == '.' && trimmed[i + 1].isWhitespace()
+    }
+
+    private fun isTableSepCellFast(cell: String): Boolean {
+        val len = cell.length
+        if (len < 3) return false
+        var start = 0
+        var end = len
+        if (cell[start] == ':') start++
+        if (end > start && cell[end - 1] == ':') end--
+        if (end - start < 3) return false
+        for (i in start until end) {
+            if (cell[i] != '-') return false
+        }
+        return true
     }
 }
 
@@ -1541,29 +2137,57 @@ private class TrailingListLinesView(
 }
 
 /**
- * Immutable chunked list over finalized Markdown block line slices, offering O(1) sequential access
- * without flattening or copying thousands of historical lines on every streaming render frame.
+ * Append-only growable chunked prefix storage offering O(1)-amortized block commit and O(1)
+ * immutable-length snapshot creation without copying historical chunk arrays on every block close.
  */
-private class ChunkedPrefixList private constructor(
-    private val chunks: Array<List<String>>,
+private class GrowingChunkedPrefix(initialCapacity: Int = 8) {
+    private var chunks: Array<List<String>?> = arrayOfNulls(initialCapacity.coerceAtLeast(4))
+    private var offsets: IntArray = IntArray(initialCapacity.coerceAtLeast(4))
+    private var chunkCount: Int = 0
+    private var totalLines: Int = 0
+
+    fun add(chunk: List<String>) {
+        if (chunk.isEmpty()) return
+        if (chunkCount == chunks.size) {
+            val nextCap = chunks.size * 2
+            chunks = chunks.copyOf(nextCap)
+            offsets = offsets.copyOf(nextCap)
+        }
+        chunks[chunkCount] = chunk
+        offsets[chunkCount] = totalLines
+        chunkCount++
+        totalLines += chunk.size
+    }
+
+    fun snapshot(): List<String> {
+        if (totalLines == 0 || chunkCount == 0) return emptyList()
+        return ChunkedPrefixView(chunks, offsets, chunkCount, totalLines)
+    }
+}
+
+private class ChunkedPrefixView(
+    private val chunks: Array<List<String>?>,
     private val offsets: IntArray,
+    private val chunkCount: Int,
     override val size: Int,
 ) : AbstractList<String>() {
     private var hintIdx: Int = 0
 
     override fun get(index: Int): String {
         if (index < 0 || index >= size) throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
-        val cCount = chunks.size
+        val cCount = chunkCount
         var idx = hintIdx
         if (idx in 0 until cCount) {
             val start = offsets[idx]
+            val chunk = chunks[idx]!!
             val local = index - start
-            if (local >= 0 && local < chunks[idx].size) return chunks[idx][local]
+            if (local >= 0 && local < chunk.size) return chunk[local]
             if (idx + 1 < cCount) {
+                val nextChunk = chunks[idx + 1]!!
                 val nextLocal = index - offsets[idx + 1]
-                if (nextLocal >= 0 && nextLocal < chunks[idx + 1].size) {
+                if (nextLocal >= 0 && nextLocal < nextChunk.size) {
                     hintIdx = idx + 1
-                    return chunks[idx + 1][nextLocal]
+                    return nextChunk[nextLocal]
                 }
             }
         }
@@ -1572,32 +2196,17 @@ private class ChunkedPrefixList private constructor(
         while (lo <= hi) {
             val mid = (lo + hi) ushr 1
             val start = offsets[mid]
+            val chunk = chunks[mid]!!
             if (index < start) {
                 hi = mid - 1
-            } else if (index >= start + chunks[mid].size) {
+            } else if (index >= start + chunk.size) {
                 lo = mid + 1
             } else {
                 hintIdx = mid
-                return chunks[mid][index - start]
+                return chunk[index - start]
             }
         }
         throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
-    }
-
-    companion object {
-        val EMPTY = ChunkedPrefixList(emptyArray(), IntArray(0), 0)
-
-        fun from(source: List<List<String>>, totalLines: Int): ChunkedPrefixList {
-            if (totalLines == 0 || source.isEmpty()) return EMPTY
-            val arr = Array(source.size) { source[it] }
-            val offs = IntArray(source.size)
-            var acc = 0
-            for (i in arr.indices) {
-                offs[i] = acc
-                acc += arr[i].size
-            }
-            return ChunkedPrefixList(arr, offs, acc)
-        }
     }
 }
 

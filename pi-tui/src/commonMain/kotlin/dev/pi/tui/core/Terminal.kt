@@ -1,5 +1,7 @@
 package dev.pi.tui.core
 
+import dev.pi.tui.input.KittyProtocolNegotiator
+import dev.pi.tui.input.encodeOsc52Clipboard
 import dev.pi.tui.util.stripAnsi
 
 /**
@@ -28,6 +30,17 @@ public interface Terminal {
         val clean = title.filter { it.code >= 0x20 && it.code != 0x7F }
         write("\u001B]0;$clean\u0007")
     }
+
+    /**
+     * Writes [text] to the terminal clipboard via OSC 52 (`ESC ] 52 ; c ; <base64> BEL`),
+     * enabling clipboard copy over SSH, tmux, and modern terminal emulators.
+     */
+    public fun writeOsc52Clipboard(text: String): Boolean {
+        if (!isTty) return false
+        val seq = encodeOsc52Clipboard(text) ?: return false
+        write(seq)
+        return true
+    }
 }
 
 /**
@@ -49,18 +62,21 @@ public class VirtualTerminal(
     columns: Int = 80,
     rows: Int = 24,
     override val isTty: Boolean = true,
+    private val negotiateKittyProtocol: Boolean = false,
 ) : Terminal {
     private var _columns: Int = columns.coerceAtLeast(10)
     private var _rows: Int = rows.coerceAtLeast(4)
     private var onInputCallback: ((String) -> Unit)? = null
     private var onResizeCallback: (() -> Unit)? = null
     private var _started: Boolean = false
+    private val kittyNegotiator: KittyProtocolNegotiator = KittyProtocolNegotiator()
 
     private val _writes = mutableListOf<String>()
     private var _lastLines: List<String> = emptyList()
 
     override val columns: Int get() = _columns
     override val rows: Int get() = _rows
+    override val kittyProtocolActive: Boolean get() = kittyNegotiator.isActive
     public val isStarted: Boolean get() = _started
     public val writes: List<String> get() = _writes
 
@@ -68,9 +84,15 @@ public class VirtualTerminal(
         onInputCallback = onInput
         onResizeCallback = onResize
         _started = true
+        if (negotiateKittyProtocol && isTty) {
+            kittyNegotiator.beginProbe(::write)
+        }
     }
 
     override fun stop() {
+        if (negotiateKittyProtocol) {
+            kittyNegotiator.restore(::write)
+        }
         _started = false
         onInputCallback = null
         onResizeCallback = null
@@ -81,6 +103,9 @@ public class VirtualTerminal(
     }
 
     public fun sendInput(data: String) {
+        if (negotiateKittyProtocol && kittyNegotiator.handleInput(data, ::write)) {
+            return
+        }
         onInputCallback?.invoke(data)
     }
 

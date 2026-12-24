@@ -2,7 +2,9 @@ package dev.pi.tui.core
 
 import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
+import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.StdinBuffer
+import dev.pi.tui.input.shouldProbeKittyProtocol
 import org.jline.terminal.Attributes
 import org.jline.terminal.Terminal as JLineTerminal
 import org.jline.terminal.TerminalBuilder
@@ -10,6 +12,7 @@ import org.jline.utils.NonBlockingReader
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.thread
@@ -46,12 +49,19 @@ public class JvmProcessTerminal(
     private var _columns: Int = detectEnvInt("COLUMNS", defaultColumns, min = 10)
     @Volatile
     private var _rows: Int = detectEnvInt("LINES", defaultRows, min = 4)
-    @Volatile
-    private var running = false
+    private val runningFlag = AtomicBoolean(false)
+    private var running: Boolean
+        get() = runningFlag.get()
+        set(value) { runningFlag.set(value) }
     @Volatile
     private var rawModeActive = false
+    private val kittyNegotiator = KittyProtocolNegotiator()
+    private var shutdownHook: Thread? = null
     private var readerThread: Thread? = null
     private var resizeWatcherThread: Thread? = null
+
+    override val kittyProtocolActive: Boolean
+        get() = kittyNegotiator.isActive
 
     override val columns: Int
         get() {
@@ -69,8 +79,7 @@ public class JvmProcessTerminal(
         get() = rawModeActive || System.console() != null
 
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
-        if (running) return
-        running = true
+        if (!runningFlag.compareAndSet(false, true)) return
 
         val jline = if (System.console() != null) tryOpenJLineTerminal() else null
         if (jline != null) {
@@ -85,11 +94,28 @@ public class JvmProcessTerminal(
                 }
             }
 
-            // Enable bracketed paste in raw mode
+            // Enable bracketed paste and probe Kitty keyboard protocol in raw mode
             write("\u001B[?2004h")
+            if (shouldProbeKittyProtocol(System.getenv("TERM"), System.getenv("PI_DISABLE_KITTY_PROTOCOL"))) {
+                kittyNegotiator.beginProbe(::write)
+            }
+
+            // Register JVM shutdown hook so abrupt exit / SIGTERM never leaves terminal in raw/Kitty/mouse mode
+            val hook = Thread({
+                if (running) {
+                    runCatching { emergencyRestore() }
+                }
+            }, "pi-tui-shutdown-restore")
+            if (runCatching { Runtime.getRuntime().addShutdownHook(hook) }.isSuccess) {
+                shutdownHook = hook
+            }
 
             val stdinBuffer = StdinBuffer(
-                onData = { seq -> onInput(seq) },
+                onData = { seq ->
+                    if (!kittyNegotiator.handleInput(seq, ::write)) {
+                        onInput(seq)
+                    }
+                },
                 onPaste = { pasted -> onInput("$BRACKETED_PASTE_START$pasted$BRACKETED_PASTE_END") },
                 coalescePrintable = true,
             )
@@ -216,11 +242,16 @@ public class JvmProcessTerminal(
     }
 
     override fun stop() {
-        if (!running) return
-        running = false
+        if (!runningFlag.compareAndSet(true, false)) return
+        val hook = shutdownHook
+        shutdownHook = null
+        if (hook != null) {
+            runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
+        }
         val jline = jlineTerminal
 
         // Write terminal cleanup escapes BEFORE nulling jlineTerminal so they flush through JLine's writer.
+        runCatching { kittyNegotiator.restore(::write) }
         if (rawModeActive) {
             runCatching { write("\u001B[?2004l") }
             rawModeActive = false
@@ -235,6 +266,23 @@ public class JvmProcessTerminal(
         if (jline != null) {
             savedWinchHandler?.let { prev -> runCatching { jline.handle(JLineTerminal.Signal.WINCH, prev) } }
             savedWinchHandler = null
+            savedAttributes?.let { attrs -> runCatching { jline.attributes = attrs } }
+            savedAttributes = null
+            runCatching { jline.writer().flush() }
+            runCatching { jline.close() }
+        }
+    }
+
+    private fun emergencyRestore() {
+        if (!runningFlag.compareAndSet(true, false)) return
+        runCatching { kittyNegotiator.restore(::write) }
+        runCatching {
+            write("\u001B[?1006l\u001B[?1002l\u001B[?1000l\u001B[?2004l\u001B[?7h\u001B[?1049l\u001B[?25h")
+        }
+        val jline = jlineTerminal
+        jlineTerminal = null
+        rawModeActive = false
+        if (jline != null) {
             savedAttributes?.let { attrs -> runCatching { jline.attributes = attrs } }
             savedAttributes = null
             runCatching { jline.writer().flush() }

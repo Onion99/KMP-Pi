@@ -6,7 +6,10 @@ import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.util.createPiLock
 import dev.pi.coding.compaction.CompactionResult
+import dev.pi.coding.extensions.ExtensionUiContext
+import dev.pi.coding.extensions.ExtensionUiNotifyLevel
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.NavigateTreeOptions
 import dev.pi.coding.runtime.NavigateTreeResult
@@ -16,16 +19,19 @@ import dev.pi.coding.runtime.toJsonWireObject
 import dev.pi.coding.session.SessionEntry
 import dev.pi.coding.session.SessionTreeNode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
@@ -77,6 +83,10 @@ public suspend fun runRpcMode(
         emitJson(event.toJsonWireObject())
     }
 
+    val uiBridge = RpcExtensionUiContext(scope = this, emit = ::emitJson)
+    val previousUiContext = session.uiContext
+    session.uiContext = uiBridge
+
     val activeAsyncJobs = mutableListOf<Job>()
     val abortableCommandJobs = mutableListOf<AbortableRpcCommand>()
 
@@ -105,6 +115,11 @@ public suspend fun runRpcMode(
                 continue
             }
 
+            if (type == "extension_ui_response") {
+                uiBridge.handleResponse(cmdObj)
+                continue
+            }
+
             try {
                 if (type == "get_tree") {
                     emitLine(encodeTreeResponse(id, session.sessionManager.getTree(), session.sessionManager.getLeafId()))
@@ -126,9 +141,211 @@ public suspend fun runRpcMode(
                 emitJson(rpcError(id, type, e.message ?: e.toString()))
             }
         }
+        // EOF on stdin: no further `extension_ui_response` can arrive, so cancel pending UI dialogs
+        // before joining active async jobs so a waiting extension dialog never hangs shutdown.
+        uiBridge.cancelAllPending("RPC input stream closed")
         activeAsyncJobs.forEach { it.join() }
+        uiBridge.flushPendingNotifications()
     } finally {
+        uiBridge.cancelAllPending("RPC mode stopped")
+        if (session.uiContext === uiBridge) {
+            session.uiContext = previousUiContext
+        }
         unsub()
+    }
+}
+
+/**
+ * Bidirectional JSONL `extension_ui_request` / `extension_ui_response` bridge for [runRpcMode],
+ * matching TS `@earendil-works/pi-coding-agent` RPC extension UI protocol.
+ */
+private class RpcExtensionUiContext(
+    private val scope: CoroutineScope,
+    private val emit: suspend (JsonObject) -> Unit,
+) : ExtensionUiContext {
+    override val hasUi: Boolean = true
+
+    private val lock = createPiLock()
+    private val pending = LinkedHashMap<String, CompletableDeferred<JsonObject>>()
+    private val fireAndForgetJobs = mutableListOf<Job>()
+    private var seq: Long = 0L
+    private var closed: Boolean = false
+
+    private fun nextId(): String = lock.withLock { "ext-ui-${++seq}" }
+
+    fun handleResponse(response: JsonObject) {
+        val id = (response["id"] as? JsonPrimitive)?.contentOrNull ?: return
+        val deferred = lock.withLock { pending.remove(id) } ?: return
+        deferred.complete(response)
+    }
+
+    fun cancelAllPending(reason: String) {
+        val toCancel = lock.withLock {
+            closed = true
+            val copy = pending.values.toList()
+            pending.clear()
+            copy
+        }
+        for (d in toCancel) {
+            d.cancel(CancellationException(reason))
+        }
+    }
+
+    suspend fun flushPendingNotifications() {
+        val jobs = lock.withLock {
+            val copy = fireAndForgetJobs.toList()
+            fireAndForgetJobs.clear()
+            copy
+        }
+        for (j in jobs) {
+            runCatching { j.join() }
+        }
+    }
+
+    private suspend fun requestDialog(
+        method: String,
+        timeoutMs: Long?,
+        buildFields: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit,
+    ): JsonObject? {
+        val id = nextId()
+        val deferred = CompletableDeferred<JsonObject>()
+        val registered = lock.withLock {
+            if (closed) {
+                false
+            } else {
+                pending[id] = deferred
+                true
+            }
+        }
+        if (!registered) return null
+
+        val payload = buildJsonObject {
+            put("type", "extension_ui_request")
+            put("id", id)
+            put("method", method)
+            buildFields()
+            if (timeoutMs != null && timeoutMs > 0L) {
+                put("timeout", timeoutMs)
+            }
+        }
+        return try {
+            emit(payload)
+            if (timeoutMs != null && timeoutMs > 0L) {
+                withTimeoutOrNull(timeoutMs) { deferred.await() }
+            } else {
+                deferred.await()
+            }
+        } catch (ce: CancellationException) {
+            // Distinguish closed/cancelled dialog from caller coroutine cancellation
+            val isBridgeClosed = lock.withLock { closed }
+            if (isBridgeClosed && currentCoroutineContext().isActive) null else throw ce
+        } finally {
+            lock.withLock { pending.remove(id) }
+        }
+    }
+
+    private fun emitFireAndForget(
+        method: String,
+        buildFields: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit,
+    ) {
+        val isClosed = lock.withLock { closed }
+        if (isClosed) return
+        val id = nextId()
+        val payload = buildJsonObject {
+            put("type", "extension_ui_request")
+            put("id", id)
+            put("method", method)
+            buildFields()
+        }
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { emit(payload) }
+        }
+        if (!job.isCompleted) {
+            lock.withLock {
+                fireAndForgetJobs.removeAll { it.isCompleted }
+                fireAndForgetJobs += job
+            }
+        }
+    }
+
+    private fun isCancelledResponse(resp: JsonObject): Boolean =
+        (resp["cancelled"] as? JsonPrimitive)?.booleanOrNull == true
+
+    private fun stringValue(resp: JsonObject): String? =
+        (resp["value"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    override suspend fun select(title: String, options: List<String>, timeoutMs: Long?): String? {
+        val resp = requestDialog("select", timeoutMs) {
+            put("title", title)
+            put("options", JsonArray(options.map(::JsonPrimitive)))
+        } ?: return null
+        if (isCancelledResponse(resp)) return null
+        return stringValue(resp)
+    }
+
+    override suspend fun confirm(title: String, message: String, timeoutMs: Long?): Boolean {
+        val resp = requestDialog("confirm", timeoutMs) {
+            put("title", title)
+            put("message", message)
+        } ?: return false
+        if (isCancelledResponse(resp)) return false
+        return (resp["confirmed"] as? JsonPrimitive)?.booleanOrNull == true
+    }
+
+    override suspend fun input(title: String, placeholder: String?, timeoutMs: Long?): String? {
+        val resp = requestDialog("input", timeoutMs) {
+            put("title", title)
+            placeholder?.let { put("placeholder", it) }
+        } ?: return null
+        if (isCancelledResponse(resp)) return null
+        return stringValue(resp)
+    }
+
+    override suspend fun editor(title: String, prefill: String?): String? {
+        val resp = requestDialog("editor", timeoutMs = null) {
+            put("title", title)
+            prefill?.let { put("prefill", it) }
+        } ?: return null
+        if (isCancelledResponse(resp)) return null
+        return stringValue(resp)
+    }
+
+    override fun notify(message: String, level: ExtensionUiNotifyLevel) {
+        val notifyType = when (level) {
+            ExtensionUiNotifyLevel.INFO -> "info"
+            ExtensionUiNotifyLevel.WARNING -> "warning"
+            ExtensionUiNotifyLevel.ERROR -> "error"
+        }
+        emitFireAndForget("notify") {
+            put("message", message)
+            put("notifyType", notifyType)
+        }
+    }
+
+    override fun setStatus(key: String, text: String?) {
+        emitFireAndForget("setStatus") {
+            put("statusKey", key)
+            put("statusText", text?.let(::JsonPrimitive) ?: JsonNull)
+        }
+    }
+
+    override fun setWidget(key: String, lines: List<String>?) {
+        emitFireAndForget("setWidget") {
+            put("widgetKey", key)
+            put("widgetLines", if (lines != null) JsonArray(lines.map(::JsonPrimitive)) else JsonNull)
+        }
+    }
+
+    override fun setTitle(title: String) {
+        emitFireAndForget("setTitle") {
+            put("title", title)
+        }
+    }
+
+    override fun setEditorText(text: String) {
+        emitFireAndForget("setEditorText") {
+            put("text", text)
+        }
     }
 }
 
@@ -539,16 +756,36 @@ private suspend fun handleRpcCommand(
             val customInstructions = cmd["customInstructions"]?.jsonPrimitive?.contentOrNull
             val replaceInstructions = cmd["replaceInstructions"]?.jsonPrimitive?.booleanOrNull ?: false
             val label = cmd["label"]?.jsonPrimitive?.contentOrNull
-            val res = session.navigateTree(
-                targetId = targetId,
-                options = NavigateTreeOptions(
-                    summarize = summarize,
-                    customInstructions = customInstructions,
-                    replaceInstructions = replaceInstructions,
-                    label = label,
-                ),
-            )
-            emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(NavigateTreeResult.serializer(), res).jsonObject))
+            activeAsyncJobs.removeAll { it.isCompleted }
+            abortableCommandJobs.removeAll { it.job?.isCompleted != false }
+            val cmdHandle = AbortableRpcCommand()
+            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    val res = session.navigateTree(
+                        targetId = targetId,
+                        options = NavigateTreeOptions(
+                            summarize = summarize,
+                            customInstructions = customInstructions,
+                            replaceInstructions = replaceInstructions,
+                            label = label,
+                        ),
+                    )
+                    emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(NavigateTreeResult.serializer(), res).jsonObject))
+                } catch (e: CancellationException) {
+                    if (cmdHandle.abortedByRpc && scope.isActive) {
+                        withContext(NonCancellable) {
+                            emit(rpcError(id, type, e.message ?: "Tree navigation aborted"))
+                        }
+                    } else {
+                        throw e
+                    }
+                } catch (e: Throwable) {
+                    emit(rpcError(id, type, e.message ?: e.toString()))
+                }
+            }
+            cmdHandle.job = job
+            activeAsyncJobs += job
+            abortableCommandJobs += cmdHandle
         }
         "set_label" -> {
             val targetId = cmd["targetId"]?.jsonPrimitive?.contentOrNull
@@ -561,14 +798,35 @@ private suspend fun handleRpcCommand(
             val name = cmd["name"]?.jsonPrimitive?.contentOrNull
                 ?: return emit(rpcError(id, type, "Missing 'name'"))
             val args = cmd["args"]?.jsonPrimitive?.contentOrNull ?: ""
-            val output = session.executeExtensionCommand(name, args)
-            emit(
-                rpcSuccess(
-                    id,
-                    type,
-                    buildJsonObject { put("output", output?.let(::JsonPrimitive) ?: JsonNull) },
-                ),
-            )
+            // Launch async so extension commands invoking `ctx.ui.confirm/select/input` never deadlock stdin!
+            activeAsyncJobs.removeAll { it.isCompleted }
+            abortableCommandJobs.removeAll { it.job?.isCompleted != false }
+            val cmdHandle = AbortableRpcCommand()
+            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    val output = session.executeExtensionCommand(name, args)
+                    emit(
+                        rpcSuccess(
+                            id,
+                            type,
+                            buildJsonObject { put("output", output?.let(::JsonPrimitive) ?: JsonNull) },
+                        ),
+                    )
+                } catch (e: CancellationException) {
+                    if (cmdHandle.abortedByRpc && scope.isActive) {
+                        withContext(NonCancellable) {
+                            emit(rpcError(id, type, e.message ?: "Extension command aborted"))
+                        }
+                    } else {
+                        throw e
+                    }
+                } catch (e: Throwable) {
+                    emit(rpcError(id, type, e.message ?: e.toString()))
+                }
+            }
+            cmdHandle.job = job
+            activeAsyncJobs += job
+            abortableCommandJobs += cmdHandle
         }
         else -> emit(rpcError(id, type, "Unknown command: $type"))
     }

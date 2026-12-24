@@ -4,7 +4,11 @@ package dev.pi.tui.core
 
 import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
+import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.StdinBuffer
+import dev.pi.tui.input.shouldProbeKittyProtocol
+import kotlinx.cinterop.toKString
+import platform.posix.getenv
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
@@ -69,6 +73,7 @@ public class LinuxPosixTerminal(
     private var savedTermios: termios? = null
     private var readerScope: CoroutineScope? = null
     private var readerJob: Job? = null
+    private val kittyNegotiator = KittyProtocolNegotiator()
     @OptIn(ExperimentalAtomicApi::class)
     private val runningFlag = AtomicBoolean(false)
     private var running: Boolean
@@ -76,6 +81,8 @@ public class LinuxPosixTerminal(
         set(value) { @OptIn(ExperimentalAtomicApi::class) runningFlag.store(value) }
 
     override val isTty: Boolean = true
+    override val kittyProtocolActive: Boolean
+        get() = kittyNegotiator.isActive
 
     override val columns: Int
         get() = queryWindowSize().first
@@ -109,9 +116,16 @@ public class LinuxPosixTerminal(
             nativeHeap.free(orig)
         }
         write("\u001B[?2004h")
+        if (shouldProbeKittyProtocol(getenv("TERM")?.toKString(), getenv("PI_DISABLE_KITTY_PROTOCOL")?.toKString())) {
+            kittyNegotiator.beginProbe(::write)
+        }
 
         val stdinBuf = StdinBuffer(
-            onData = { onInput(it) },
+            onData = { seq ->
+                if (!kittyNegotiator.handleInput(seq, ::write)) {
+                    onInput(seq)
+                }
+            },
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
             coalescePrintable = true,
         )
@@ -177,6 +191,7 @@ public class LinuxPosixTerminal(
         readerJob = null
         readerScope?.cancel()
         readerScope = null
+        kittyNegotiator.restore(::write)
         write("\u001B[?2004l")
         showCursor()
         savedTermios?.let { orig ->

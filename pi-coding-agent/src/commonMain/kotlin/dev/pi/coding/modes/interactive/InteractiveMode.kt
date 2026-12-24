@@ -6,6 +6,14 @@ import dev.pi.agent.AgentToolResult
 import dev.pi.agent.QueueMode
 import dev.pi.agent.asAssistantOrNull
 import dev.pi.agent.asUserOrNull
+import dev.pi.ai.auth.ApiKeyCredential
+import dev.pi.ai.auth.AuthEvent
+import dev.pi.ai.auth.AuthInteraction
+import dev.pi.ai.auth.AuthPrompt
+import dev.pi.ai.auth.AuthType
+import dev.pi.ai.auth.OAuthCredential
+import dev.pi.ai.auth.ProviderAuthDefinition
+import dev.pi.ai.auth.openBrowserUrl
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Model
@@ -18,6 +26,8 @@ import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.coding.extensions.ExtensionUiContext
+import dev.pi.coding.extensions.ExtensionUiNotifyLevel
 import dev.pi.coding.mcp.McpConnectionStatus
 import dev.pi.coding.messages.BashExecutionMessage
 import dev.pi.coding.messages.BranchSummaryMessage
@@ -55,6 +65,7 @@ import dev.pi.tui.core.OverlayOptions
 import dev.pi.tui.core.ScrollHistory
 import dev.pi.tui.core.TUI
 import dev.pi.tui.core.Terminal
+import dev.pi.tui.core.TextSelection
 import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.VirtualTerminal
 import dev.pi.tui.input.AutocompleteItem
@@ -73,6 +84,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlin.concurrent.Volatile
 import kotlin.io.encoding.Base64
@@ -133,6 +147,12 @@ public class InteractiveMode(
     private var activePromptJob: Job? = null
     private var activeBashJob: Job? = null
     private var activeTreeJob: Job? = null
+    private var activeLoginJob: Job? = null
+    private var activeUiDialogCancel: (() -> Unit)? = null
+    private var activeOverlayDismiss: (() -> Unit)? = null
+    private val uiDialogMutex: Mutex = Mutex()
+    private var previousSessionUiContext: ExtensionUiContext? = null
+    private var installedSessionUiContext: ExtensionUiContext? = null
     private var pendingRenderedUserMessages: Int = 0
     private var pendingCtrlCConfirm: Boolean = false
     private var ctrlCExpiryJob: Job? = null
@@ -170,6 +190,14 @@ public class InteractiveMode(
     private var activeToast: String? = null
     private var toastJob: Job? = null
 
+    // Fullscreen mouse drag selection state (pane-aware in split mode, copies via native + OSC 52 on release)
+    private var mouseDragActive: Boolean = false
+    private var mouseDragMoved: Boolean = false
+    private var mouseDragStartRow: Int = 0
+    private var mouseDragStartCol: Int = 0
+    private var mouseDragMinCol: Int = 0
+    private var mouseDragMaxCol: Int = Int.MAX_VALUE
+
     private val welcomeBanner = WelcomeBannerComponent(
         session = session,
         isSplitActive = { isSplitActive(terminal.columns) },
@@ -199,7 +227,7 @@ public class InteractiveMode(
     public fun isInspectorVisible(): Boolean = inspectorVisible
 
     private fun isBusyUi(): Boolean =
-        session.isBusy || activeBashJob?.isActive == true || activeTreeJob?.isActive == true
+        session.isBusy || activeBashJob?.isActive == true || activeTreeJob?.isActive == true || activeLoginJob?.isActive == true
 
     private fun currentEditorTheme(isBash: Boolean, mode: TuiMode = tui.mode): dev.pi.tui.components.EditorTheme =
         InteractiveTheme.editorTheme(
@@ -672,6 +700,10 @@ public class InteractiveMode(
      */
     public suspend fun run(): Int {
         unsubSession = session.subscribe { ev -> handleSessionEvent(ev) }
+        val interactiveUi = InteractiveExtensionUiContext()
+        previousSessionUiContext = session.uiContext
+        installedSessionUiContext = interactiveUi
+        session.uiContext = interactiveUi
         tui.start()
 
         val mcpConnectJob: Job? = if (options.connectMcpOnStart && session.mcpManager != null) {
@@ -723,10 +755,192 @@ public class InteractiveMode(
         activeBashJob?.cancel()
         activeTreeJob?.cancel()
         activePromptJob?.cancel()
+        activeLoginJob?.cancel()
+        activeLoginJob = null
+        activeUiDialogCancel?.invoke()
+        activeUiDialogCancel = null
+        val installedUi = installedSessionUiContext
+        installedSessionUiContext = null
+        if (installedUi != null && session.uiContext === installedUi) {
+            previousSessionUiContext?.let { session.uiContext = it }
+        }
+        previousSessionUiContext = null
         unsubSession?.invoke()
         unsubSession = null
         tui.stop()
         modeJob.cancel()
+    }
+
+    private inner class InteractiveExtensionUiContext : ExtensionUiContext {
+        override val hasUi: Boolean = true
+
+        override suspend fun confirm(title: String, message: String, timeoutMs: Long?): Boolean =
+            uiDialogMutex.withLock {
+                val result = CompletableDeferred<Boolean>()
+                var handle: OverlayHandle? = null
+                tui.withRenderLock {
+                    val modal = ConfirmModal(
+                        message = message,
+                        onResult = { confirmed -> result.complete(confirmed) },
+                    )
+                    showModalComponent(title, modal, widthPercent = 64, maxWidth = 72)
+                    handle = activeOverlay
+                    val dismiss: () -> Unit = { result.complete(false) }
+                    activeUiDialogCancel = dismiss
+                    activeOverlayDismiss = dismiss
+                }
+                try {
+                    val res = if (timeoutMs != null && timeoutMs > 0L) {
+                        withTimeoutOrNull(timeoutMs) { result.await() } ?: false
+                    } else {
+                        result.await()
+                    }
+                    res
+                } finally {
+                    tui.withRenderLock {
+                        activeUiDialogCancel = null
+                        if (handle != null && activeOverlay === handle) {
+                            closeOverlay()
+                            renderEventLocked()
+                        }
+                    }
+                }
+            }
+
+        override suspend fun select(title: String, options: List<String>, timeoutMs: Long?): String? =
+            uiDialogMutex.withLock {
+                if (options.isEmpty()) return@withLock null
+                val result = CompletableDeferred<String?>()
+                var handle: OverlayHandle? = null
+                tui.withRenderLock {
+                    val modal = FilterableSelectModal(
+                        items = options.map { SelectItem(value = it, label = it) },
+                        maxVisible = 10,
+                        keybindings = keybindings,
+                        placeholder = "Filter options...",
+                        onSelect = { item -> result.complete(item.value) },
+                        onCancel = { result.complete(null) },
+                        maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 10) },
+                    )
+                    showModalComponent(title, modal)
+                    handle = activeOverlay
+                    val dismiss: () -> Unit = { result.complete(null) }
+                    activeUiDialogCancel = dismiss
+                    activeOverlayDismiss = dismiss
+                }
+                try {
+                    if (timeoutMs != null && timeoutMs > 0L) {
+                        withTimeoutOrNull(timeoutMs) { result.await() }
+                    } else {
+                        result.await()
+                    }
+                } finally {
+                    tui.withRenderLock {
+                        activeUiDialogCancel = null
+                        if (handle != null && activeOverlay === handle) {
+                            closeOverlay()
+                            renderEventLocked()
+                        }
+                    }
+                }
+            }
+
+        override suspend fun input(title: String, placeholder: String?, timeoutMs: Long?): String? =
+            uiDialogMutex.withLock {
+                val result = CompletableDeferred<String?>()
+                var handle: OverlayHandle? = null
+                tui.withRenderLock {
+                    val modal = TextInputModal(
+                        prompt = title,
+                        placeholder = placeholder.orEmpty(),
+                        onSubmit = { value -> result.complete(value) },
+                        onCancel = { result.complete(null) },
+                    )
+                    showModalComponent(title, modal, widthPercent = 70, maxWidth = 78)
+                    handle = activeOverlay
+                    val dismiss: () -> Unit = { result.complete(null) }
+                    activeUiDialogCancel = dismiss
+                    activeOverlayDismiss = dismiss
+                }
+                try {
+                    if (timeoutMs != null && timeoutMs > 0L) {
+                        withTimeoutOrNull(timeoutMs) { result.await() }
+                    } else {
+                        result.await()
+                    }
+                } finally {
+                    tui.withRenderLock {
+                        activeUiDialogCancel = null
+                        if (handle != null && activeOverlay === handle) {
+                            closeOverlay()
+                            renderEventLocked()
+                        }
+                    }
+                }
+            }
+
+        override suspend fun editor(title: String, prefill: String?): String? =
+            uiDialogMutex.withLock {
+                val result = CompletableDeferred<String?>()
+                var handle: OverlayHandle? = null
+                tui.withRenderLock {
+                    val modal = TextInputModal(
+                        prompt = title,
+                        initialValue = prefill.orEmpty(),
+                        onSubmit = { value -> result.complete(value) },
+                        onCancel = { result.complete(null) },
+                    )
+                    showModalComponent(title, modal, widthPercent = 76, maxWidth = 86)
+                    handle = activeOverlay
+                    val dismiss: () -> Unit = { result.complete(null) }
+                    activeUiDialogCancel = dismiss
+                    activeOverlayDismiss = dismiss
+                }
+                try {
+                    result.await()
+                } finally {
+                    tui.withRenderLock {
+                        activeUiDialogCancel = null
+                        if (handle != null && activeOverlay === handle) {
+                            closeOverlay()
+                            renderEventLocked()
+                        }
+                    }
+                }
+            }
+
+        override fun notify(message: String, level: ExtensionUiNotifyLevel) {
+            tui.withRenderLock {
+                val style = when (level) {
+                    ExtensionUiNotifyLevel.INFO -> InteractiveTheme::accent
+                    ExtensionUiNotifyLevel.WARNING -> InteractiveTheme::warning
+                    ExtensionUiNotifyLevel.ERROR -> InteractiveTheme::error
+                }
+                showToast(message, style)
+                renderEventLocked()
+            }
+        }
+
+        override fun setStatus(key: String, text: String?) {
+            tui.withRenderLock {
+                if (!text.isNullOrBlank()) {
+                    showToast("$key: $text", InteractiveTheme::secondary)
+                    renderEventLocked()
+                }
+            }
+        }
+
+        override fun setTitle(title: String) {
+            runCatching { terminal.setTitle(title) }
+        }
+
+        override fun setEditorText(text: String) {
+            tui.withRenderLock {
+                editor.setText(text)
+                updateEditorAppearance(editor.firstLine())
+                renderEventLocked()
+            }
+        }
     }
 
     private fun launchExternalEditor() {
@@ -779,7 +993,8 @@ public class InteractiveMode(
     }
 
     private fun handleGlobalInputLocked(data: String): InputListenerResult? {
-        // SGR / X10 mouse handling: smooth wheel scrolling in fullscreen & modals, consume clicks cleanly
+        // SGR / X10 mouse handling: smooth wheel scrolling in fullscreen & modals, plus pane-aware
+        // fullscreen drag-select with automatic native clipboard + OSC 52 copy on release.
         parseMouseEvent(data)?.let { mouse ->
             when (mouse.kind) {
                 MouseEventKind.WHEEL_UP, MouseEventKind.WHEEL_DOWN -> {
@@ -790,17 +1005,119 @@ public class InteractiveMode(
                     } else {
                         val sv = scrollView
                         if (sv != null && !editor.isAutocompleteOpen()) {
+                            if (tui.clearSelection()) {
+                                mouseDragActive = false
+                            }
                             sv.scrollBy(if (up) -MOUSE_WHEEL_LINES else MOUSE_WHEEL_LINES)
                             renderEventLocked()
                         }
                     }
                 }
-                else -> Unit
+                MouseEventKind.PRESS -> {
+                    if (mouse.button == 0 && tui.mode == TuiMode.FULLSCREEN && activeOverlay == null && !editor.isAutocompleteOpen()) {
+                        val cols = terminal.columns.coerceAtLeast(10)
+                        val rows = terminal.rows.coerceAtLeast(4)
+                        val r = (mouse.row - 1).coerceIn(0, rows - 1)
+                        val c = (mouse.col - 1).coerceIn(0, cols - 1)
+                        val (minC, maxC) = if (isSplitActive(cols)) {
+                            val splitCol = (cols - INSPECTOR_PANEL_WIDTH).coerceAtLeast(40)
+                            val sv = scrollView
+                            val hasScrollbar = sv != null && sv.showScrollbar && splitCol >= 20 &&
+                                sv.getContentHeight() > sv.getViewportHeight()
+                            val leftMax = (splitCol - 1 - if (hasScrollbar) 1 else 0).coerceAtLeast(0)
+                            if (c < splitCol) 0 to leftMax
+                            else (splitCol + 1).coerceAtMost(cols - 1) to (cols - 1)
+                        } else {
+                            val sv = scrollView
+                            val hasScrollbar = sv != null && sv.showScrollbar && cols >= 20 &&
+                                sv.getContentHeight() > sv.getViewportHeight()
+                            0 to (cols - 1 - if (hasScrollbar) 1 else 0).coerceAtLeast(0)
+                        }
+                        mouseDragActive = true
+                        mouseDragMoved = false
+                        mouseDragStartRow = r
+                        mouseDragStartCol = c.coerceIn(minC, maxC)
+                        mouseDragMinCol = minC
+                        mouseDragMaxCol = maxC
+                        if (tui.clearSelection()) {
+                            renderEventLocked()
+                        }
+                    }
+                }
+                MouseEventKind.MOVE -> {
+                    if (mouseDragActive && tui.mode == TuiMode.FULLSCREEN && activeOverlay == null) {
+                        val cols = terminal.columns.coerceAtLeast(10)
+                        val rows = terminal.rows.coerceAtLeast(4)
+                        val r = (mouse.row - 1).coerceIn(0, rows - 1)
+                        val c = (mouse.col - 1).coerceIn(mouseDragMinCol, mouseDragMaxCol.coerceAtMost(cols - 1))
+                        mouseDragMoved = true
+                        tui.setSelection(
+                            TextSelection(
+                                anchorRow = mouseDragStartRow,
+                                anchorCol = mouseDragStartCol,
+                                focusRow = r,
+                                focusCol = c,
+                                minCol = mouseDragMinCol,
+                                maxCol = mouseDragMaxCol,
+                            ),
+                        )
+                        renderEventLocked()
+                    }
+                }
+                MouseEventKind.RELEASE -> {
+                    if (mouseDragActive) {
+                        mouseDragActive = false
+                        if (tui.mode == TuiMode.FULLSCREEN && activeOverlay == null) {
+                            val cols = terminal.columns.coerceAtLeast(10)
+                            val rows = terminal.rows.coerceAtLeast(4)
+                            val r = (mouse.row - 1).coerceIn(0, rows - 1)
+                            val c = (mouse.col - 1).coerceIn(mouseDragMinCol, mouseDragMaxCol.coerceAtMost(cols - 1))
+                            if (mouseDragMoved || r != mouseDragStartRow || c != mouseDragStartCol) {
+                                tui.setSelection(
+                                    TextSelection(
+                                        anchorRow = mouseDragStartRow,
+                                        anchorCol = mouseDragStartCol,
+                                        focusRow = r,
+                                        focusCol = c,
+                                        minCol = mouseDragMinCol,
+                                        maxCol = mouseDragMaxCol,
+                                    ),
+                                )
+                                val selected = tui.extractSelectedText()
+                                if (selected.isNotEmpty()) {
+                                    val copied = copyTextToClipboardAndOsc52(selected)
+                                    if (copied) {
+                                        showToast("✓ Copied ${selected.length} chars (Esc to clear)", InteractiveTheme::success)
+                                    } else {
+                                        showToast("Clipboard copy unavailable in this terminal.", InteractiveTheme::warning)
+                                    }
+                                } else {
+                                    tui.clearSelection()
+                                }
+                            } else {
+                                tui.clearSelection()
+                            }
+                            renderEventLocked()
+                        } else {
+                            tui.clearSelection()
+                        }
+                    }
+                }
             }
             return InputListenerResult(consume = true)
         }
 
         val key = parseKey(data)
+        // Clear any active mouse text selection cleanly on the next keystroke (Esc consumes itself to avoid aborting)
+        if (tui.getSelection() != null) {
+            mouseDragActive = false
+            tui.clearSelection()
+            if (key == "escape") {
+                tui.renderNow()
+                return InputListenerResult(consume = true)
+            }
+            tui.requestRender()
+        }
         // Reset Ctrl+C confirmation and clear its border banner on any non-Ctrl+C key
         if (key != "ctrl+c" && pendingCtrlCConfirm) {
             clearCtrlCConfirm()
@@ -914,7 +1231,11 @@ public class InteractiveMode(
             // Ctrl+C: close overlay -> clear editor -> cancel bash/tree/session -> double-press exit confirmation
             "ctrl+c" -> {
                 if (activeOverlay != null) {
-                    closeOverlay()
+                    val prevOverlay = activeOverlay
+                    tui.getFocusedComponent()?.handleInput(data)
+                    if (activeOverlay === prevOverlay) {
+                        closeOverlay()
+                    }
                     tui.renderNow()
                 } else if (!editor.isEmpty()) {
                     editor.clear()
@@ -1376,7 +1697,7 @@ public class InteractiveMode(
                 val lastText = session.getLastAssistantText()
                 if (lastText.isNullOrBlank()) {
                     showToast("No assistant message available to copy.", InteractiveTheme::warning)
-                } else if (options.clipboardCopy(lastText)) {
+                } else if (copyTextToClipboardAndOsc52(lastText)) {
                     showToast("✓ Copied last assistant response (${lastText.length} chars)", InteractiveTheme::success)
                 } else {
                     showToast("Clipboard copy unavailable in this terminal environment.", InteractiveTheme::warning)
@@ -1606,6 +1927,13 @@ public class InteractiveMode(
                 }
                 tui.renderNow()
             },
+        )
+        entries += PaletteEntry(
+            category = PaletteCategory.ACTION,
+            label = "Provider Auth / Login",
+            meta = "/login",
+            keywords = "auth login oauth api key credentials token",
+            onExecute = { handleLoginSlashCommand("") },
         )
         entries += PaletteEntry(
             category = PaletteCategory.ACTION,
@@ -2281,25 +2609,41 @@ public class InteractiveMode(
             addNotice("AuthManager is not configured in this session.", InteractiveTheme::warning)
             return
         }
-        val providers = listOf("openai", "openai-codex", "anthropic", "google", "google-vertex", "deepseek", "groq", "openrouter", "xai")
-        if (arg.isNotBlank()) {
-            val resolved = am.resolveProviderId(arg) ?: arg
-            val configured = am.isProviderConfiguredSync(resolved)
-            val statusMsg = if (configured) {
-                "Provider '$resolved' already has valid credentials configured. To re-authenticate run `pi auth login $resolved`."
-            } else {
-                "Provider '$resolved' is not logged in yet. Run `pi auth login $resolved` in your terminal (or set its API key env var)."
+        val tokens = arg.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
+        var providerArg: String? = null
+        var forceApiKey = false
+        var noBrowser = false
+        for (tok in tokens) {
+            when (tok) {
+                "--api-key" -> forceApiKey = true
+                "--no-browser" -> noBrowser = true
+                else -> if (!tok.startsWith("-") && providerArg == null) providerArg = tok
             }
-            addNotice(statusMsg, if (configured) InteractiveTheme::success else InteractiveTheme::warning)
+        }
+        if (providerArg != null) {
+            val resolved = am.resolveProviderId(providerArg)
+            val def = resolved?.let { am.getProvider(it) }
+            if (def == null) {
+                val supported = am.getProviders().joinToString(", ") { it.id }
+                addNotice("Unknown provider '$providerArg'. Supported: $supported", InteractiveTheme::warning)
+                return
+            }
+            launchProviderLoginFlow(def, preferApiKey = forceApiKey, noBrowser = noBrowser)
             return
         }
+        val providers = am.getProviders()
         val modal = FilterableSelectModal(
-            items = providers.map { p ->
-                val ready = am.isProviderConfiguredSync(p)
+            items = providers.map { def ->
+                val ready = am.isProviderConfiguredSync(def.id)
+                val modes = buildList {
+                    if (def.oauth != null) add("OAuth")
+                    if (def.apiKey != null) add("API key")
+                }.joinToString(" / ")
+                val badge = if (ready) "● ready" else "○ not logged in"
                 SelectItem(
-                    value = p,
-                    label = "$p ${if (ready) "[configured]" else "[not logged in]"}",
-                    description = if (ready) "Credentials present" else "Run `pi auth login $p`",
+                    value = def.id,
+                    label = "${def.id} — ${def.name} [$badge]",
+                    description = modes.ifEmpty { "auth" },
                 )
             },
             maxVisible = 10,
@@ -2307,7 +2651,10 @@ public class InteractiveMode(
             placeholder = "Filter providers...",
             onSelect = { item ->
                 closeOverlay()
-                handleLoginSlashCommand(item.value)
+                val def = am.getProvider(item.value)
+                if (def != null) {
+                    launchProviderLoginFlow(def, preferApiKey = forceApiKey, noBrowser = noBrowser)
+                }
                 tui.renderNow()
             },
             onCancel = {
@@ -2316,7 +2663,178 @@ public class InteractiveMode(
             },
             maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 10) },
         )
-        showModalComponent("Provider Auth Status / Login", modal)
+        showModalComponent(
+            title = "Login Provider",
+            content = modal,
+            titleRightProvider = { InteractiveTheme.muted("Enter to authenticate") },
+        )
+    }
+
+    private fun launchProviderLoginFlow(
+        def: ProviderAuthDefinition,
+        preferApiKey: Boolean,
+        noBrowser: Boolean,
+    ) {
+        if (!preferApiKey && def.oauth != null && def.apiKey != null) {
+            val modal = FilterableSelectModal(
+                items = listOf(
+                    SelectItem("oauth", "OAuth (Browser / Device Code)", def.oauth!!.loginLabel ?: def.oauth!!.name),
+                    SelectItem("api-key", "API Key", def.apiKey!!.name),
+                ),
+                maxVisible = 4,
+                keybindings = keybindings,
+                placeholder = "Choose method...",
+                onSelect = { item ->
+                    closeOverlay()
+                    startInteractiveLoginModal(def, preferApiKey = item.value == "api-key", noBrowser = noBrowser)
+                    tui.renderNow()
+                },
+                onCancel = {
+                    closeOverlay()
+                    tui.renderNow()
+                },
+            )
+            showModalComponent("Login · ${def.name}", modal, widthPercent = 68, maxWidth = 76)
+            return
+        }
+        startInteractiveLoginModal(def, preferApiKey = preferApiKey, noBrowser = noBrowser)
+    }
+
+    private fun startInteractiveLoginModal(
+        def: ProviderAuthDefinition,
+        preferApiKey: Boolean,
+        noBrowser: Boolean,
+    ) {
+        val am = session.authManager ?: return
+        activeLoginJob?.cancel()
+
+        lateinit var loginModal: InteractiveLoginModal
+        var modalOverlayHandle: OverlayHandle? = null
+
+        loginModal = InteractiveLoginModal(
+            providerId = def.id,
+            providerName = def.name,
+            spinnerGlyphProvider = { currentSpinnerGlyph() },
+            onCopyText = { text -> copyTextToClipboardAndOsc52(text) },
+            onCancel = {
+                activeLoginJob?.cancel(CancellationException("Login cancelled by user"))
+                activeLoginJob = null
+                if (modalOverlayHandle != null && activeOverlay === modalOverlayHandle) {
+                    closeOverlay()
+                }
+                showToast("Login cancelled.", InteractiveTheme::warning)
+                renderEventLocked()
+            },
+        )
+        showModalComponent(
+            title = "Login · ${def.name}",
+            content = loginModal,
+            titleRightProvider = { InteractiveTheme.muted(if (preferApiKey) "API Key" else "Auth") },
+            widthPercent = 76,
+            maxWidth = 86,
+        )
+        modalOverlayHandle = activeOverlay
+        activeOverlayDismiss = {
+            loginModal.cancelActivePrompt()
+            activeLoginJob?.cancel(CancellationException("Login modal dismissed"))
+            activeLoginJob = null
+        }
+
+        val allowAutoBrowser = !noBrowser && terminal !is VirtualTerminal
+        val interaction = object : AuthInteraction {
+            override suspend fun prompt(prompt: AuthPrompt): String {
+                val deferred = CompletableDeferred<String>()
+                tui.withRenderLock {
+                    loginModal.beginPrompt(prompt, deferred)
+                    renderEventLocked()
+                }
+                return try {
+                    deferred.await()
+                } finally {
+                    tui.withRenderLock {
+                        if (!deferred.isCompleted) {
+                            loginModal.cancelActivePrompt()
+                        }
+                    }
+                }
+            }
+
+            override fun notify(event: AuthEvent) {
+                tui.withRenderLock {
+                    loginModal.onAuthEvent(event)
+                    renderEventLocked()
+                }
+                if (allowAutoBrowser) {
+                    when (event) {
+                        is AuthEvent.AuthUrl -> runCatching { openBrowserUrl(event.url) }
+                        is AuthEvent.DeviceCode -> runCatching { openBrowserUrl(event.verificationUri) }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+
+        val loginSpinnerJob: Job? = if (terminal.isTty && terminal !is VirtualTerminal) {
+            scope.launch {
+                while (isActive) {
+                    delay(100L)
+                    val keepSpinning = tui.withRenderLock {
+                        if (modalOverlayHandle == null || activeOverlay !== modalOverlayHandle) {
+                            false
+                        } else {
+                            if (!loginModal.hasActivePrompt()) {
+                                spinnerFrameIdx = (spinnerFrameIdx + 1) % BRAILLE_SPINNER_FRAMES.size
+                                tui.requestRender()
+                            }
+                            true
+                        }
+                    }
+                    if (!keepSpinning) break
+                }
+            }
+        } else {
+            null
+        }
+
+        val job = scope.launch {
+            val outcome = try {
+                runCatching {
+                    am.login(
+                        providerRef = def.id,
+                        interaction = interaction,
+                        preferApiKey = preferApiKey,
+                        preferBrowser = !noBrowser,
+                    )
+                }
+            } finally {
+                loginSpinnerJob?.cancel()
+            }
+            tui.withRenderLock {
+                if (modalOverlayHandle != null && activeOverlay === modalOverlayHandle) {
+                    activeOverlayDismiss = null
+                    closeOverlay()
+                }
+                outcome.onSuccess { (loggedDef, cred) ->
+                    val kind = when (cred) {
+                        is OAuthCredential -> "OAuth"
+                        is ApiKeyCredential -> if (cred.key.isNullOrBlank()) "Environment/ADC" else "API key"
+                    }
+                    showToast("✓ Logged in to ${loggedDef.id} ($kind)", InteractiveTheme::success)
+                }.onFailure { err ->
+                    if (err !is CancellationException) {
+                        addNotice("Login failed for ${def.id}: ${err.message ?: err}", InteractiveTheme::error)
+                    }
+                }
+                renderEventLocked()
+            }
+        }
+        activeLoginJob = job
+        job.invokeOnCompletion {
+            loginSpinnerJob?.cancel()
+            tui.withRenderLock {
+                if (activeLoginJob === job) activeLoginJob = null
+            }
+        }
     }
 
     private fun handleLogoutSlashCommand(arg: String) {
@@ -2331,38 +2849,50 @@ public class InteractiveMode(
                 val removed = runCatching { am.logout(resolved) }.getOrDefault(false)
                 tui.withRenderLock {
                     if (removed) {
-                        addNotice("Logged out of provider '$resolved'.", InteractiveTheme::success)
+                        showToast("✓ Logged out of provider '$resolved'", InteractiveTheme::success)
                     } else {
                         addNotice("No stored credentials found for provider '$resolved'.", InteractiveTheme::warning)
                     }
-                    tui.renderNow()
+                    renderEventLocked()
                 }
             }
             return
         }
-        val providers = listOf("openai", "openai-codex", "anthropic", "google", "google-vertex", "deepseek", "groq", "openrouter", "xai")
-            .filter { am.isProviderConfiguredSync(it) }
-        if (providers.isEmpty()) {
-            addNotice("No stored provider credentials to log out from.", InteractiveTheme::dim)
-            return
+        scope.launch {
+            val stored = runCatching { am.credentialStore.list() }.getOrDefault(emptyList())
+                .sortedBy { it.providerId }
+            tui.withRenderLock {
+                if (stored.isEmpty()) {
+                    addNotice("No stored provider credentials to log out from.", InteractiveTheme::dim)
+                    renderEventLocked()
+                    return@withRenderLock
+                }
+                val modal = FilterableSelectModal(
+                    items = stored.map { info ->
+                        val kind = if (info.type == AuthType.OAUTH) "OAuth" else "API key"
+                        SelectItem(
+                            value = info.providerId,
+                            label = "${info.providerId} ($kind)",
+                            description = "Remove stored credentials",
+                        )
+                    },
+                    maxVisible = 8,
+                    keybindings = keybindings,
+                    placeholder = "Filter stored providers...",
+                    onSelect = { item ->
+                        closeOverlay()
+                        handleLogoutSlashCommand(item.value)
+                        renderEventLocked()
+                    },
+                    onCancel = {
+                        closeOverlay()
+                        renderEventLocked()
+                    },
+                    maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 10) },
+                )
+                showModalComponent("Logout Provider", modal)
+            }
         }
-        val modal = FilterableSelectModal(
-            items = providers.map { p -> SelectItem(value = p, label = p, description = "Remove stored credentials") },
-            maxVisible = 8,
-            keybindings = keybindings,
-            placeholder = "Filter providers...",
-            onSelect = { item ->
-                closeOverlay()
-                handleLogoutSlashCommand(item.value)
-                tui.renderNow()
-            },
-            onCancel = {
-                closeOverlay()
-                tui.renderNow()
-            },
-            maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 10) },
-        )
-        showModalComponent("Logout Provider", modal)
     }
 
     private fun showModalComponent(
@@ -2418,9 +2948,12 @@ public class InteractiveMode(
     }
 
     private fun closeOverlay() {
+        val dismiss = activeOverlayDismiss
+        activeOverlayDismiss = null
         activeOverlay?.hide()
         activeOverlay = null
         tui.setFocus(editor)
+        dismiss?.invoke()
     }
 
     private inline fun <T : Component> updateChat(component: T, change: T.() -> Unit) {
@@ -2596,6 +3129,12 @@ public class InteractiveMode(
         }
     }
 
+    private fun copyTextToClipboardAndOsc52(text: String): Boolean {
+        val nativeOk = runCatching { options.clipboardCopy(text) }.getOrDefault(false)
+        val oscOk = runCatching { terminal.writeOsc52Clipboard(text) }.getOrDefault(false)
+        return nativeOk || oscOk
+    }
+
     private fun addNotice(text: String, style: (String) -> String = InteractiveTheme::dim) {
         addChat(SystemNoticeComponent(text, style))
     }
@@ -2707,6 +3246,7 @@ public class InteractiveMode(
 
     public companion object {
         public const val SPLIT_MIN_WIDTH: Int = 110
+        private const val INSPECTOR_PANEL_WIDTH: Int = 34
         private const val MOUSE_WHEEL_LINES: Int = 3
         private const val FILE_CANDIDATES_TTL_MS: Long = 5_000L
         private const val MAX_FILE_CANDIDATES: Int = 1500

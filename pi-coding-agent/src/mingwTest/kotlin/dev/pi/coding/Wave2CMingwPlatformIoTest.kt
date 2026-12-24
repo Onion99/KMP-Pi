@@ -9,6 +9,8 @@ import dev.pi.coding.platform.defaultProcessExecutor
 import dev.pi.coding.platform.nativeRemove
 import dev.pi.coding.platform.nativeTempDir
 import dev.pi.coding.platform.positionedFiles
+import dev.pi.coding.platform.runNativeSearchBinary
+import dev.pi.coding.platform.streamNativeSearchBinary
 import dev.pi.tui.core.createSystemTerminal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
@@ -118,5 +120,50 @@ class Wave2CMingwPlatformIoTest {
         val term = createSystemTerminal(columns = 100, rows = 30)
         assertTrue(term.columns > 0)
         assertTrue(term.rows > 0)
+    }
+
+    @Test
+    fun mingwNativeSearchBinaryExecutesStreamsStopsEarlyAndHandlesMissingBinary() = runTest {
+        withContext(Dispatchers.Default) {
+            val cwd = currentWorkingDir()
+            // 1. Missing binary returns null cleanly (ERROR_FILE_NOT_FOUND)
+            assertNull(runNativeSearchBinary("__pi_definitely_missing_binary_xyz__.exe", listOf("--version"), cwd))
+            assertNull(streamNativeSearchBinary("__pi_definitely_missing_binary_xyz__.exe", listOf("--version"), cwd) { true })
+
+            // 2. Real Win32 CreateProcessW direct binary run (where.exe cmd.exe)
+            val res = runNativeSearchBinary("where.exe", listOf("cmd.exe"), cwd)
+            assertNotNull(res)
+            assertEquals(0, res.exitCode)
+            assertTrue(res.stdout.lowercase().contains("cmd.exe"))
+
+            // 3. Streaming line reader with early stop on multi-line output
+            val lines = mutableListOf<String>()
+            val code = streamNativeSearchBinary(
+                "cmd.exe",
+                listOf("/d", "/c", "for /L %i in (1,1,50) do @echo item-%i"),
+                cwd,
+            ) { line ->
+                lines += line
+                lines.size < 4
+            }
+            assertEquals(0, code)
+            assertEquals(listOf("item-1", "item-2", "item-3", "item-4"), lines)
+
+            // 4. Empty cwd inherits current directory instead of failing CreateProcessW(ERROR_INVALID_NAME)
+            val emptyCwdRes = runNativeSearchBinary("where.exe", listOf("cmd.exe"), "")
+            assertNotNull(emptyCwdRes)
+            assertEquals(0, emptyCwdRes.exitCode)
+
+            // 5. Non-zero exit code propagates cleanly (distinguished from missing binary returning null)
+            val nonZero = runNativeSearchBinary("cmd.exe", listOf("/d", "/c", "exit /b 1"), cwd)
+            assertNotNull(nonZero)
+            assertEquals(1, nonZero.exitCode)
+
+            // 6. Invalid cwd does not poison availability cache for subsequent valid runs
+            assertNull(runNativeSearchBinary("where.exe", listOf("cmd.exe"), "$cwd\\__definitely_missing_dir_xyz__"))
+            val afterBad = runNativeSearchBinary("where.exe", listOf("cmd.exe"), cwd)
+            assertNotNull(afterBad)
+            assertEquals(0, afterBad.exitCode)
+        }
     }
 }

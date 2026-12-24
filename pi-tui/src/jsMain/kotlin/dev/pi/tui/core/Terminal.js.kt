@@ -2,7 +2,9 @@ package dev.pi.tui.core
 
 import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
+import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.StdinBuffer
+import dev.pi.tui.input.shouldProbeKittyProtocol
 
 private fun isNodeTty(): Boolean =
     js("typeof process !== 'undefined' && process != null && process.stdout != null && process.stdin != null")
@@ -22,9 +24,14 @@ public class NodeProcessTerminal(
     private var dataListener: ((dynamic) -> Unit)? = null
     private var endListener: (() -> Unit)? = null
     private var resizeListener: (() -> Unit)? = null
+    private var exitListener: (() -> Unit)? = null
     private var escapeFlushTimer: dynamic = null
     private var rawMode = false
     private var running = false
+    private val kittyNegotiator = KittyProtocolNegotiator()
+
+    override val kittyProtocolActive: Boolean
+        get() = kittyNegotiator.isActive
 
     override val columns: Int
         get() = runCatching {
@@ -51,12 +58,32 @@ public class NodeProcessTerminal(
             stdin.setRawMode(true)
             rawMode = true
             write("\u001B[?2004h")
+            val env: dynamic = js("process.env")
+            val termEnv = (env?.TERM as? String)
+            val disableFlag = (env?.PI_DISABLE_KITTY_PROTOCOL as? String)
+            if (shouldProbeKittyProtocol(termEnv, disableFlag)) {
+                kittyNegotiator.beginProbe(::write)
+            }
+            val proc: dynamic = js("process")
+            val onExitFn: () -> Unit = {
+                if (running) {
+                    runCatching { kittyNegotiator.restore(::write) }
+                    runCatching { write("\u001B[?1006l\u001B[?1002l\u001B[?1000l\u001B[?2004l\u001B[?7h\u001B[?1049l\u001B[?25h") }
+                    runCatching { stdin.setRawMode(false) }
+                }
+            }
+            exitListener = onExitFn
+            runCatching { proc.once("exit", onExitFn) }
         }
         stdin.setEncoding("utf8")
         stdin.resume()
 
         val buf = StdinBuffer(
-            onData = { onInput(it) },
+            onData = { seq ->
+                if (!kittyNegotiator.handleInput(seq, ::write)) {
+                    onInput(seq)
+                }
+            },
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
             coalescePrintable = true,
         )
@@ -100,12 +127,16 @@ public class NodeProcessTerminal(
         }
         val stdin: dynamic = js("process.stdin")
         val stdout: dynamic = js("process.stdout")
+        val proc: dynamic = js("process")
+        exitListener?.let { runCatching { proc.off("exit", it) } }
+        exitListener = null
         dataListener?.let { stdin.off("data", it) }
         endListener?.let { stdin.off("end", it) }
         resizeListener?.let { stdout.off("resize", it) }
         dataListener = null
         endListener = null
         resizeListener = null
+        kittyNegotiator.restore(::write)
         if (rawMode) {
             write("\u001B[?2004l")
             runCatching { stdin.setRawMode(false) }

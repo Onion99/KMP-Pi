@@ -1034,11 +1034,52 @@ private fun mayNeedLineEndReset(text: String): Boolean {
     return false
 }
 
-private fun wrapSingleLineInto(line: String, width: Int, tracker: AnsiCodeTracker, out: MutableList<String>) {
+internal class WrappedLineWithStarts(
+    val lines: List<String>,
+    val lineStarts: IntArray,
+)
+
+/**
+ * Wraps a single newline-free [line] at [width] using the exact same rules as [wrapTextWithAnsi],
+ * while also recording the exact character start offset in [line] for each produced wrapped row
+ * (`-1` if a row started mid-token or without a clean token boundary).
+ */
+internal fun wrapSingleLineWithStarts(line: String, width: Int): WrappedLineWithStarts {
+    val safeW = width.coerceAtLeast(1)
+    if (line.isEmpty()) return WrappedLineWithStarts(listOf(""), intArrayOf(0))
+    if (visibleWidth(line) <= safeW) {
+        val outLine = if (mayNeedLineEndReset(line)) {
+            val tracker = AnsiCodeTracker()
+            updateTrackerSlice(line, 0, line.length, tracker)
+            val reset = tracker.getLineEndReset()
+            if (reset.isEmpty()) line else line + reset
+        } else {
+            line
+        }
+        return WrappedLineWithStarts(listOf(outLine), intArrayOf(0))
+    }
+    val out = ArrayList<String>(8)
+    val starts = ArrayList<Int>(8)
+    wrapSingleLineInto(line, safeW, AnsiCodeTracker(), out, starts)
+    return WrappedLineWithStarts(out, IntArray(starts.size) { starts[it] })
+}
+
+private fun wrapSingleLineInto(
+    line: String,
+    width: Int,
+    tracker: AnsiCodeTracker,
+    out: MutableList<String>,
+    lineStarts: MutableList<Int>? = null,
+) {
     val curLine = StringBuilder(line.length + 16)
     val initialActive = tracker.getActiveCodes()
     if (initialActive.isNotEmpty()) curLine.append(initialActive)
     var lineWidth = 0
+    var curLineHasStart = false
+    if (lineStarts != null) {
+        lineStarts.add(0)
+        curLineHasStart = true
+    }
 
     fun finishLine() {
         val lineReset = tracker.getLineEndReset()
@@ -1048,6 +1089,7 @@ private fun wrapSingleLineInto(line: String, width: Int, tracker: AnsiCodeTracke
         val active = tracker.getActiveCodes()
         if (active.isNotEmpty()) curLine.append(active)
         lineWidth = 0
+        curLineHasStart = false
     }
 
     var i = 0
@@ -1130,6 +1172,10 @@ private fun wrapSingleLineInto(line: String, width: Int, tracker: AnsiCodeTracke
                 if (lineWidth + cw > width && lineWidth > 0) {
                     finishLine()
                 }
+                if (lineStarts != null && !curLineHasStart) {
+                    lineStarts.add(-1) // mid-word split: do not treat as clean word-boundary commit point
+                    curLineHasStart = true
+                }
                 curLine.append(line, ti, nextEnd)
                 lineWidth += cw
                 ti = nextEnd
@@ -1149,6 +1195,12 @@ private fun wrapSingleLineInto(line: String, width: Int, tracker: AnsiCodeTracke
                 continue
             }
         }
+        if (lineStarts != null && !curLineHasStart) {
+            // Only record clean non-space token starts (when active ANSI state is empty) as safe commit points
+            val safeOffset = if (tokHasNonSpace && tracker.getActiveCodes().isEmpty()) tokStart else -1
+            lineStarts.add(safeOffset)
+            curLineHasStart = true
+        }
         if (tokHasAnsi) updateTrackerSlice(line, tokStart, tokEnd, tracker)
         curLine.append(line, tokStart, tokEnd)
         lineWidth += tokWidth
@@ -1156,6 +1208,9 @@ private fun wrapSingleLineInto(line: String, width: Int, tracker: AnsiCodeTracke
 
     val endReset = tracker.getLineEndReset()
     if (endReset.isNotEmpty()) curLine.append(endReset)
+    if (lineStarts != null && !curLineHasStart) {
+        lineStarts.add(-1)
+    }
     out += curLine.toString()
 }
 
@@ -1466,6 +1521,154 @@ public fun compositeTuiLine(
         append(SEGMENT_RESET)
         append(segs.after)
     }
+}
+
+/**
+ * Applies [highlightStart]..[highlightEnd] (reverse-video by default) to the visible display column
+ * range `[startCol, endColExclusive)` of [line] while preserving ANSI styles outside and inside the
+ * selection and never shifting display column width or tearing wide characters.
+ */
+public fun highlightColumnRangeWithAnsi(
+    line: String,
+    startCol: Int,
+    endColExclusive: Int,
+    highlightStart: String = "\u001B[7m",
+    highlightEnd: String = "\u001B[27m",
+): String {
+    if (line.isEmpty() || endColExclusive <= startCol) return line
+    val safeStart = startCol.coerceAtLeast(0)
+    val len = line.length
+    val out = StringBuilder(len + highlightStart.length + highlightEnd.length + 16)
+    var col = 0
+    var inHighlight = false
+    var i = 0
+
+    while (i < len) {
+        if (inHighlight && col >= endColExclusive) {
+            out.append(highlightEnd)
+            inHighlight = false
+        }
+        val c = line[i]
+        if (c == '\u001B') {
+            val ansiLen = ansiCodeLength(line, i)
+            if (ansiLen > 0) {
+                out.append(line, i, i + ansiLen)
+                if (inHighlight && i + 1 < len && line[i + 1] == '[' && line[i + ansiLen - 1] == 'm') {
+                    // Re-assert reverse highlight if an inline SGR reset cleared it mid-selection
+                    if (sgrMayClearReverse(line, i + 2, i + ansiLen - 1)) {
+                        out.append(highlightStart)
+                    }
+                }
+                i += ansiLen
+                continue
+            }
+        }
+        val nextEnd: Int
+        val cw: Int
+        val code = c.code
+        if (code in 0x20..0x7E && (i + 1 >= len || line[i + 1].code in 0x20..0x7E || line[i + 1] == '\u001B')) {
+            nextEnd = i + 1
+            cw = 1
+        } else {
+            nextEnd = nextGraphemeEnd(line, i)
+            cw = if (nextEnd == i + 1 && code in 0x20..0x7E) 1 else graphemeWidth(line, i, nextEnd)
+        }
+        val cellEnd = col + cw
+        val overlaps = cw > 0 && cellEnd > safeStart && col < endColExclusive
+        if (overlaps && !inHighlight) {
+            out.append(highlightStart)
+            inHighlight = true
+        } else if (!overlaps && inHighlight && col >= endColExclusive) {
+            out.append(highlightEnd)
+            inHighlight = false
+        }
+        out.append(line, i, nextEnd)
+        col = cellEnd
+        i = nextEnd
+    }
+    if (inHighlight) {
+        out.append(highlightEnd)
+    }
+    return out.toString()
+}
+
+private fun sgrMayClearReverse(str: String, start: Int, end: Int): Boolean {
+    if (start >= end) return true // ESC [ m == reset
+    var param = 0
+    var hasDigits = false
+    var skipColorArgs = 0
+    var i = start
+    while (i <= end) {
+        val ch = if (i < end) str[i] else ';'
+        if (ch in '0'..'9') {
+            param = param * 10 + (ch.code - '0'.code)
+            hasDigits = true
+        } else if (ch == ':') {
+            while (i < end && str[i] != ';') i++
+            param = 0
+            hasDigits = false
+        } else if (ch == ';') {
+            if (!hasDigits) {
+                if (skipColorArgs == 0) return true
+                skipColorArgs--
+            } else if (skipColorArgs > 0) {
+                skipColorArgs--
+            } else if (param == 38 || param == 48 || param == 58) {
+                skipColorArgs = if (i + 1 < end && str[i + 1] == '2') 4 else 2
+            } else if (param == 0 || param == 27) {
+                return true
+            }
+            param = 0
+            hasDigits = false
+        }
+        i++
+    }
+    return false
+}
+
+/**
+ * Extracts plain text (stripped of ANSI escape sequences) overlapping display columns
+ * `[startCol, endColExclusive)` from a rendered terminal row.
+ */
+public fun extractPlainColumnRange(
+    line: String,
+    startCol: Int,
+    endColExclusive: Int,
+): String {
+    if (line.isEmpty() || endColExclusive <= startCol) return ""
+    val safeStart = startCol.coerceAtLeast(0)
+    val len = line.length
+    val out = StringBuilder(minOf(len, (endColExclusive - safeStart).coerceAtLeast(0) * 2))
+    var col = 0
+    var i = 0
+    while (i < len) {
+        val c = line[i]
+        if (c == '\u001B') {
+            val ansiLen = ansiCodeLength(line, i)
+            if (ansiLen > 0) {
+                i += ansiLen
+                continue
+            }
+        }
+        val nextEnd: Int
+        val cw: Int
+        val code = c.code
+        if (code in 0x20..0x7E && (i + 1 >= len || line[i + 1].code in 0x20..0x7E || line[i + 1] == '\u001B')) {
+            nextEnd = i + 1
+            cw = 1
+        } else {
+            nextEnd = nextGraphemeEnd(line, i)
+            cw = if (nextEnd == i + 1 && code in 0x20..0x7E) 1 else graphemeWidth(line, i, nextEnd)
+        }
+        if (col >= endColExclusive) break
+        val cellEnd = col + cw
+        if (cw > 0 && cellEnd > safeStart && col < endColExclusive) {
+            out.append(line, i, nextEnd)
+        }
+        col = cellEnd
+        i = nextEnd
+    }
+    return out.toString()
 }
 
 public fun renderFakeCursor(text: String): String = "$FAKE_CURSOR_START$text$FAKE_CURSOR_END"

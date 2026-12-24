@@ -13,3 +13,17 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         exitCode = 1,
     )
 }
+
+internal actual suspend fun nativeRunSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    maxOutputBytes: Int,
+): NativeSearchResult? = null
+
+internal actual suspend fun nativeStreamSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int? = null

@@ -49,9 +49,11 @@ import dev.pi.coding.extensions.BeforeTreeNavigateContext
 import dev.pi.coding.extensions.ExtensionCommand
 import dev.pi.coding.extensions.ExtensionContext
 import dev.pi.coding.extensions.ExtensionRegistry
+import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.extensions.InputHookAction
 import dev.pi.coding.extensions.InputHookContext
 import dev.pi.coding.extensions.LoadedExtensionInfo
+import dev.pi.coding.extensions.NoOpExtensionUiContext
 import dev.pi.coding.mcp.McpManager
 import dev.pi.coding.mcp.McpServerSnapshot
 import dev.pi.coding.mcp.formatMcpPromptResult
@@ -329,6 +331,13 @@ public class AgentSession(
 ) {
     public var resources: LoadedResources = resources
         private set
+
+    /**
+     * Active UI context for extensions (`InteractiveMode` modals, `RpcMode` JSONL bridge, or no-op).
+     */
+    @Volatile
+    public var uiContext: ExtensionUiContext = NoOpExtensionUiContext
+
     private val listenerLock: PiLock = createPiLock()
     private val listeners = LinkedHashSet<suspend (AgentSessionEvent) -> Unit>()
     @Volatile

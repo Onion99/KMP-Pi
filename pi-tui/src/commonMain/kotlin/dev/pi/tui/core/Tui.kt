@@ -6,6 +6,9 @@ import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.FAKE_CURSOR_START
 import dev.pi.tui.util.SEGMENT_RESET
 import dev.pi.tui.util.compositeTuiLine
+import dev.pi.tui.util.extractPlainColumnRange
+import dev.pi.tui.util.extractSegments
+import dev.pi.tui.util.highlightColumnRangeWithAnsi
 import dev.pi.tui.util.normalizeTerminalOutput
 import dev.pi.tui.util.resolveFakeCursors
 import dev.pi.tui.util.resolveFakeCursorsInLine
@@ -58,6 +61,53 @@ public data class InputListenerResult(
     val consume: Boolean = false,
     val data: String? = null,
 )
+
+/**
+ * Screen-space text selection region for fullscreen mouse drag-select and clipboard copy.
+ * Coordinates are 0-based screen `(row, col)` cells; optional `[minCol, maxCol]` clamps selection
+ * to a single split pane so dragging across the conversation never scoops up the Inspector rail.
+ */
+public data class TextSelection(
+    val anchorRow: Int,
+    val anchorCol: Int,
+    val focusRow: Int,
+    val focusCol: Int,
+    val minCol: Int = 0,
+    val maxCol: Int = Int.MAX_VALUE,
+) {
+    public val isEmpty: Boolean
+        get() = anchorRow == focusRow && anchorCol == focusCol
+
+    public val startRow: Int
+        get() = if (anchorRow < focusRow || (anchorRow == focusRow && anchorCol <= focusCol)) anchorRow else focusRow
+
+    public val startCol: Int
+        get() = if (anchorRow < focusRow || (anchorRow == focusRow && anchorCol <= focusCol)) anchorCol else focusCol
+
+    public val endRow: Int
+        get() = if (anchorRow < focusRow || (anchorRow == focusRow && anchorCol <= focusCol)) focusRow else anchorRow
+
+    public val endCol: Int
+        get() = if (anchorRow < focusRow || (anchorRow == focusRow && anchorCol <= focusCol)) focusCol else anchorCol
+
+    /**
+     * Returns `(startColInclusive, endColExclusive)` for screen [row] within [screenWidth], or `null`.
+     */
+    public fun columnRangeForRow(row: Int, screenWidth: Int): Pair<Int, Int>? {
+        if (isEmpty || screenWidth <= 0) return null
+        val sr = startRow
+        val er = endRow
+        if (row < sr || row > er) return null
+        val clampMin = minCol.coerceIn(0, screenWidth - 1)
+        val clampMax = maxCol.coerceIn(clampMin, screenWidth - 1)
+        val rawStart = if (row == sr) startCol else clampMin
+        val rawEnd = if (row == er) endCol else clampMax
+        val s = rawStart.coerceIn(clampMin, clampMax)
+        val e = rawEnd.coerceIn(clampMin, clampMax)
+        if (e < s) return null
+        return s to (e + 1)
+    }
+}
 
 public typealias TuiInputListener = (String) -> InputListenerResult?
 
@@ -129,6 +179,93 @@ public class TUI(
     private var dirtyDuringRender: Boolean = false
     private var isRendering: Boolean = false
     private var mouseTrackingEnabled: Boolean = false
+    private var textSelection: TextSelection? = null
+    private var lastUnselectedFullscreenLines: List<String> = emptyList()
+    private val fullscreenLayoutCache: LayoutFrameCache = LayoutFrameCache()
+
+    // Single-overlay per-row background slice cache: avoids re-running extractSegments + AnsiCodeTracker
+    // on unchanged split-pane rows on every keystroke inside a modal overlay.
+    private var overlayBgCap: Int = 0
+    private var overlayBgBase: Array<String?> = emptyArray()
+    private var overlayBgCol: IntArray = IntArray(0)
+    private var overlayBgOverlayW: IntArray = IntArray(0)
+    private var overlayBgTermW: IntArray = IntArray(0)
+    private var overlayBgPrefix: Array<String?> = emptyArray()
+    private var overlayBgAfter: Array<String?> = emptyArray()
+
+    private fun clearOverlayBgCache() {
+        for (i in 0 until overlayBgCap) {
+            overlayBgBase[i] = null
+            overlayBgPrefix[i] = null
+            overlayBgAfter[i] = null
+        }
+    }
+
+    private fun compositeTuiLineCached(
+        rowIndex: Int,
+        baseLine: String,
+        overlayLine: String,
+        col: Int,
+        overlayWidth: Int,
+        totalWidth: Int,
+    ): String {
+        val clampedCol = col.coerceIn(0, totalWidth)
+        val availW = (totalWidth - clampedCol).coerceAtLeast(0)
+        val targetOverlayW = overlayWidth.coerceIn(0, availW)
+        val clippedOverlay = truncateToWidth(overlayLine, targetOverlayW, ellipsis = "", pad = true)
+
+        if (rowIndex >= 0) {
+            if (rowIndex >= overlayBgCap) {
+                val nextCap = maxOf(rowIndex + 1, overlayBgCap * 2, 32)
+                overlayBgBase = overlayBgBase.copyOf(nextCap)
+                overlayBgCol = overlayBgCol.copyOf(nextCap)
+                overlayBgOverlayW = overlayBgOverlayW.copyOf(nextCap)
+                overlayBgTermW = overlayBgTermW.copyOf(nextCap)
+                overlayBgPrefix = overlayBgPrefix.copyOf(nextCap)
+                overlayBgAfter = overlayBgAfter.copyOf(nextCap)
+                overlayBgCap = nextCap
+            }
+            val cachedBase = overlayBgBase[rowIndex]
+            val cachedPref = overlayBgPrefix[rowIndex]
+            val cachedAft = overlayBgAfter[rowIndex]
+            if (cachedPref != null &&
+                cachedAft != null &&
+                overlayBgCol[rowIndex] == clampedCol &&
+                overlayBgOverlayW[rowIndex] == targetOverlayW &&
+                overlayBgTermW[rowIndex] == totalWidth &&
+                (cachedBase === baseLine || cachedBase == baseLine)
+            ) {
+                return buildString(cachedPref.length + clippedOverlay.length + SEGMENT_RESET.length + cachedAft.length) {
+                    append(cachedPref)
+                    append(clippedOverlay)
+                    append(SEGMENT_RESET)
+                    append(cachedAft)
+                }
+            }
+            val afterStart = clampedCol + targetOverlayW
+            val afterLen = (totalWidth - afterStart).coerceAtLeast(0)
+            val segs = extractSegments(baseLine, beforeEnd = clampedCol, afterStart = afterStart, afterLen = afterLen)
+            val beforeGap = (clampedCol - visibleWidth(segs.before)).coerceAtLeast(0)
+            val prefix = buildString(segs.before.length + SEGMENT_RESET.length + beforeGap) {
+                append(segs.before)
+                append(SEGMENT_RESET)
+                if (beforeGap > 0) append(" ".repeat(beforeGap))
+            }
+            overlayBgBase[rowIndex] = baseLine
+            overlayBgCol[rowIndex] = clampedCol
+            overlayBgOverlayW[rowIndex] = targetOverlayW
+            overlayBgTermW[rowIndex] = totalWidth
+            overlayBgPrefix[rowIndex] = prefix
+            overlayBgAfter[rowIndex] = segs.after
+            return buildString(prefix.length + clippedOverlay.length + SEGMENT_RESET.length + segs.after.length) {
+                append(prefix)
+                append(clippedOverlay)
+                append(SEGMENT_RESET)
+                append(segs.after)
+            }
+        }
+        return compositeTuiLine(baseLine, overlayLine, col, overlayWidth, totalWidth)
+    }
 
     public var onDebug: (() -> Unit)? = null
 
@@ -155,7 +292,46 @@ public class TUI(
             super.invalidate()
             layoutRoot?.invalidate()
             for (entry in overlays) entry.component.invalidate()
+            fullscreenLayoutCache.reset()
+            clearOverlayBgCache()
         }
+    }
+
+    public fun setSelection(selection: TextSelection?) {
+        renderLock.withLock {
+            textSelection = selection?.takeUnless { it.isEmpty }
+        }
+    }
+
+    public fun clearSelection(): Boolean = renderLock.withLock {
+        val had = textSelection != null
+        textSelection = null
+        had
+    }
+
+    public fun getSelection(): TextSelection? = renderLock.withLock { textSelection }
+
+    /**
+     * Extracts plain UTF-8 text from the active fullscreen [TextSelection], stripping ANSI codes
+     * and trailing viewport padding spaces on each line.
+     */
+    public fun extractSelectedText(): String = renderLock.withLock {
+        val sel = textSelection ?: return@withLock ""
+        if (sel.isEmpty) return@withLock ""
+        val lines = lastUnselectedFullscreenLines.ifEmpty { previousLines }
+        if (lines.isEmpty()) return@withLock ""
+        val width = previousWidth.takeIf { it > 0 } ?: terminal.columns.coerceAtLeast(10)
+        val sr = sel.startRow.coerceIn(0, lines.lastIndex)
+        val er = sel.endRow.coerceIn(0, lines.lastIndex)
+        if (er < sr) return@withLock ""
+        val sb = StringBuilder((er - sr + 1) * 48)
+        for (row in sr..er) {
+            if (row > sr) sb.append('\n')
+            val range = sel.columnRangeForRow(row, width) ?: continue
+            val chunk = extractPlainColumnRange(lines[row], range.first, range.second).trimEnd(' ')
+            sb.append(chunk)
+        }
+        sb.toString().trimEnd('\n')
     }
 
     public fun setLayoutRoot(root: Component?) {
@@ -209,6 +385,10 @@ public class TUI(
             previousFsCursorCol = -1
             previousFsCursorVisible = false
             maxLinesRendered = 0
+            textSelection = null
+            lastUnselectedFullscreenLines = emptyList()
+            fullscreenLayoutCache.reset()
+            clearOverlayBgCache()
             wasStarted
         }
         if (shouldRender) {
@@ -251,6 +431,7 @@ public class TUI(
             )
             overlays += e
             if (!options.nonCapturing) {
+                textSelection = null
                 setFocus(component)
             }
             e
@@ -395,6 +576,10 @@ public class TUI(
             previousFsCursorCol = -1
             previousFsCursorVisible = false
             maxLinesRendered = 0
+            textSelection = null
+            lastUnselectedFullscreenLines = emptyList()
+            fullscreenLayoutCache.reset()
+            clearOverlayBgCache()
             terminal.showCursor()
             terminal.stop()
             tuiJob.cancel()
@@ -458,7 +643,7 @@ public class TUI(
                     baseRegularSnapshotDirty = false
                     previousOverlayStart = -1
                     val root = layoutRoot ?: this
-                    val rawLines: List<String> = renderLayoutFrame(root, width, height).lines
+                    val rawLines: List<String> = renderLayoutFrameCached(root, width, height, fullscreenLayoutCache).lines
 
                     // Resolve base fake cursors BEFORE compositing overlays so overlay slicing can never
                     // split a background FAKE_CURSOR_START/END pair. Only strip base CURSOR_MARKER and
@@ -466,9 +651,7 @@ public class TUI(
                     // base hardware cursor / IME intact for non-capturing HUD overlays.
                     val hasCapturingOverlay = hasActiveOverlay && overlays.any { !it.hidden && !it.options.nonCapturing }
                     val withCursors = if (hasCapturingOverlay) {
-                        val baseResolved = resolveFakeCursors(rawLines, showHardwareCursor = false).map { line ->
-                            if (CURSOR_MARKER in line) line.replace(CURSOR_MARKER, "") else line
-                        }
+                        val baseResolved = stripCursorMarkersCow(resolveFakeCursors(rawLines, showHardwareCursor = false))
                         val withOverlays = compositeOverlays(baseResolved, width, height)
                         resolveFakeCursors(withOverlays, showHardwareCursor)
                     } else if (hasActiveOverlay) {
@@ -479,9 +662,19 @@ public class TUI(
                         resolveFakeCursors(rawLines, showHardwareCursor)
                     }
                     val (cleanLines, cursorPos) = extractCursorPositionAndFinalize(withCursors, width, height)
+                    if (width != previousWidth || height != previousHeight) {
+                        textSelection = null
+                    }
+                    lastUnselectedFullscreenLines = cleanLines
+                    val activeSel = textSelection
+                    val displayLines = if (activeSel != null && !activeSel.isEmpty) {
+                        applyFullscreenSelectionHighlight(cleanLines, activeSel, width)
+                    } else {
+                        cleanLines
+                    }
 
-                    (terminal as? VirtualTerminal)?.recordRenderedLines(cleanLines)
-                    renderFullscreenDiff(cleanLines, width, height, cursorPos, effectiveForce)
+                    (terminal as? VirtualTerminal)?.recordRenderedLines(displayLines)
+                    renderFullscreenDiff(displayLines, width, height, cursorPos, effectiveForce)
                     previousSourceLines = withCursors
                     previousFinalizedWidth = width
                     previousShowHardwareCursor = showHardwareCursor
@@ -539,12 +732,30 @@ public class TUI(
         }
     }
 
+    private fun stripCursorMarkersCow(lines: List<String>): List<String> {
+        var copy: ArrayList<String>? = null
+        for (idx in lines.indices) {
+            val line = lines[idx]
+            if (CURSOR_MARKER in line) {
+                val out = copy ?: ArrayList<String>(lines.size).also {
+                    for (k in 0 until idx) it.add(lines[k])
+                    copy = it
+                }
+                out.add(line.replace(CURSOR_MARKER, ""))
+            } else {
+                copy?.add(line)
+            }
+        }
+        return copy ?: lines
+    }
+
     private fun compositeOverlays(baseLines: List<String>, termW: Int, termH: Int): List<String> {
         val active = overlays.filter { !it.hidden }
         if (active.isEmpty()) return baseLines
         val result = baseLines.toMutableList()
         val viewportStart = if (mode == TuiMode.REGULAR) (result.size - termH).coerceAtLeast(0) else 0
         while (result.size < viewportStart + termH) result += ""
+        val singleOverlay = active.size == 1 && mode == TuiMode.FULLSCREEN
 
         for (entry in active) {
             val margin = entry.options.margin.coerceAtLeast(0)
@@ -561,7 +772,11 @@ public class TUI(
             for (i in overlayLines.indices) {
                 val y = viewportStart + row + i
                 if (y !in result.indices) continue
-                result[y] = compositeTuiLine(result[y], overlayLines[i], col, overlayW, termW)
+                result[y] = if (singleOverlay) {
+                    compositeTuiLineCached(y, result[y], overlayLines[i], col, overlayW, termW)
+                } else {
+                    compositeTuiLine(result[y], overlayLines[i], col, overlayW, termW)
+                }
             }
         }
         return result
@@ -587,6 +802,27 @@ public class TUI(
 
     private data class CursorPos(val row: Int, val col: Int)
 
+    private fun applyFullscreenSelectionHighlight(
+        lines: List<String>,
+        selection: TextSelection,
+        width: Int,
+    ): List<String> {
+        if (lines.isEmpty() || selection.isEmpty) return lines
+        val sr = selection.startRow.coerceIn(0, lines.lastIndex)
+        val er = selection.endRow.coerceIn(0, lines.lastIndex)
+        if (er < sr) return lines
+        val out = ArrayList<String>(lines.size)
+        for (row in lines.indices) {
+            val range = if (row in sr..er) selection.columnRangeForRow(row, width) else null
+            if (range != null) {
+                out.add(highlightColumnRangeWithAnsi(lines[row], range.first, range.second))
+            } else {
+                out.add(lines[row])
+            }
+        }
+        return out
+    }
+
     private fun extractCursorPositionAndFinalize(
         lines: List<String>,
         width: Int,
@@ -594,11 +830,11 @@ public class TUI(
     ): Pair<List<String>, CursorPos?> {
         var found: CursorPos? = null
         val scanStart = (lines.size - height).coerceAtLeast(0)
+        val prevClean = lastUnselectedFullscreenLines.ifEmpty { previousLines }
         val canReuse = previousFinalizedWidth == width &&
             previousSourceLines.isNotEmpty() &&
-            previousLines.size == previousSourceLines.size
+            prevClean.size == previousSourceLines.size
         val prevSrc = previousSourceLines
-        val prevClean = previousLines
         val out = ArrayList<String>(lines.size)
 
         for (i in lines.indices) {
@@ -1118,8 +1354,8 @@ public class TUI(
 
     private companion object {
         const val DEBUG_KEY_ID = "ctrl+shift+d"
-        const val MOUSE_TRACKING_ON = "\u001B[?1000h\u001B[?1006h"
-        const val MOUSE_TRACKING_OFF = "\u001B[?1006l\u001B[?1000l"
+        const val MOUSE_TRACKING_ON = "\u001B[?1000h\u001B[?1002h\u001B[?1006h"
+        const val MOUSE_TRACKING_OFF = "\u001B[?1006l\u001B[?1002l\u001B[?1000l"
     }
 }
 

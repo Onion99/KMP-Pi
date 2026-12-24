@@ -53,6 +53,7 @@ import platform.windows.GMEM_MOVEABLE
 import platform.windows.GetCurrentDirectoryW
 import platform.windows.GetEnvironmentVariableW
 import platform.windows.GetExitCodeProcess
+import platform.windows.GetLastError
 import platform.windows.GET_FILEEX_INFO_LEVELS
 import platform.windows.GetFileAttributesExW
 import platform.windows.GetFileAttributesW
@@ -619,4 +620,229 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
             }
         }
     }
+}
+
+private suspend fun executeWin32SearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onChunk: (String, Int) -> Boolean,
+): Int? = withContext(Dispatchers.IO) {
+    if (NativeSearchBinaryCache.isKnownMissing(binary)) return@withContext null
+    memScoped {
+        val sa = alloc<SECURITY_ATTRIBUTES>().apply {
+            nLength = sizeOf<SECURITY_ATTRIBUTES>().convert()
+            bInheritHandle = 1
+            lpSecurityDescriptor = null
+        }
+        val readPipe = alloc<HANDLEVar>()
+        val writePipe = alloc<HANDLEVar>()
+        if (CreatePipe(readPipe.ptr, writePipe.ptr, sa.ptr, 0u) == 0) {
+            return@withContext null
+        }
+        SetHandleInformation(readPipe.value, HANDLE_FLAG_INHERIT.convert(), 0u)
+
+        val nulIn = CreateFileW(
+            lpFileName = "NUL",
+            dwDesiredAccess = 0x80000000u, // GENERIC_READ
+            dwShareMode = (FILE_SHARE_READ or FILE_SHARE_WRITE).convert(),
+            lpSecurityAttributes = sa.ptr,
+            dwCreationDisposition = OPEN_EXISTING.convert(),
+            dwFlagsAndAttributes = 0x80u,
+            hTemplateFile = null,
+        )
+        val nulErr = CreateFileW(
+            lpFileName = "NUL",
+            dwDesiredAccess = 0x40000000u, // GENERIC_WRITE
+            dwShareMode = (FILE_SHARE_READ or FILE_SHARE_WRITE).convert(),
+            lpSecurityAttributes = sa.ptr,
+            dwCreationDisposition = OPEN_EXISTING.convert(),
+            dwFlagsAndAttributes = 0x80u,
+            hTemplateFile = null,
+        )
+        val hasNulIn = nulIn != null && nulIn != INVALID_HANDLE_VALUE
+        val hasNulErr = nulErr != null && nulErr != INVALID_HANDLE_VALUE
+
+        val si = alloc<STARTUPINFOW>().apply {
+            cb = sizeOf<STARTUPINFOW>().convert()
+            dwFlags = STARTF_USESTDHANDLES.convert()
+            hStdOutput = writePipe.value
+            hStdError = if (hasNulErr) nulErr else INVALID_HANDLE_VALUE
+            hStdInput = if (hasNulIn) nulIn else INVALID_HANDLE_VALUE
+        }
+        val pi = alloc<PROCESS_INFORMATION>()
+
+        val cmdLine = buildList(args.size + 1) {
+            add(binary)
+            addAll(args)
+        }.joinToString(" ") { quoteWin32Arg(it) }
+        val cmdBuf = cmdLine.wcstr.getPointer(this)
+        val launched = CreateProcessW(
+            lpApplicationName = null,
+            lpCommandLine = cmdBuf,
+            lpProcessAttributes = null,
+            lpThreadAttributes = null,
+            bInheritHandles = 1,
+            dwCreationFlags = (CREATE_NO_WINDOW or CREATE_SUSPENDED).convert(),
+            lpEnvironment = null,
+            lpCurrentDirectory = cwd.takeIf { it.isNotBlank() },
+            lpStartupInfo = si.ptr,
+            lpProcessInformation = pi.ptr,
+        ) != 0
+        val launchErr = if (!launched) GetLastError() else 0u
+
+        CloseHandle(writePipe.value)
+        if (hasNulIn) CloseHandle(nulIn)
+        if (hasNulErr) CloseHandle(nulErr)
+
+        if (!launched) {
+            CloseHandle(readPipe.value)
+            if ((launchErr == 2u || launchErr == 3u) && (cwd.isBlank() || nativePathInfo(cwd).isDirectory)) {
+                NativeSearchBinaryCache.markMissing(binary)
+            }
+            return@withContext null
+        }
+
+        NativeSearchBinaryCache.markAvailable(binary)
+        val jobHandle = CreateJobObjectW(null, null)
+        if (jobHandle != null) {
+            val jeli = alloc<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.convert()
+            SetInformationJobObject(
+                jobHandle,
+                JobObjectExtendedLimitInformation,
+                jeli.ptr,
+                sizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>().convert(),
+            )
+            AssignProcessToJobObject(jobHandle, pi.hProcess)
+        }
+        ResumeThread(pi.hThread)
+
+        fun terminateTree() {
+            if (jobHandle != null) TerminateJobObject(jobHandle, 1u)
+            TerminateProcess(pi.hProcess, 1u)
+        }
+
+        val decoder = NativeUtf8StreamDecoder()
+        val buf = ByteArray(16384)
+        val avail = alloc<DWORDVar>()
+        val bytesRead = alloc<DWORDVar>()
+        var stoppedEarly = false
+
+        try {
+            while (!stoppedEarly) {
+                try {
+                    coroutineContext.ensureActive()
+                } catch (e: CancellationException) {
+                    terminateTree()
+                    throw e
+                }
+                avail.value = 0u
+                val peekOk = PeekNamedPipe(readPipe.value, null, 0u, null, avail.ptr, null) != 0
+                if (peekOk && avail.value > 0u) {
+                    val toRead = minOf(buf.size.toUInt(), avail.value)
+                    val readOk = buf.usePinned { pinned ->
+                        ReadFile(readPipe.value, pinned.addressOf(0), toRead, bytesRead.ptr, null) != 0
+                    }
+                    val n = bytesRead.value.toInt()
+                    if (readOk && n > 0) {
+                        val text = decoder.decode(buf, n)
+                        if (text.isNotEmpty() && !onChunk(text, n)) {
+                            stoppedEarly = true
+                            terminateTree()
+                            break
+                        }
+                    }
+                    continue
+                }
+                val waitRes = WaitForSingleObject(pi.hProcess, 10u)
+                if (waitRes == WAIT_OBJECT_0.convert<UInt>() || !peekOk) {
+                    while (!stoppedEarly) {
+                        avail.value = 0u
+                        if (PeekNamedPipe(readPipe.value, null, 0u, null, avail.ptr, null) == 0 || avail.value == 0u) {
+                            break
+                        }
+                        val toRead = minOf(buf.size.toUInt(), avail.value)
+                        val readOk = buf.usePinned { pinned ->
+                            ReadFile(readPipe.value, pinned.addressOf(0), toRead, bytesRead.ptr, null) != 0
+                        }
+                        val n = bytesRead.value.toInt()
+                        if (!readOk || n <= 0) break
+                        val text = decoder.decode(buf, n)
+                        if (text.isNotEmpty() && !onChunk(text, n)) {
+                            stoppedEarly = true
+                            terminateTree()
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+
+            if (!stoppedEarly) {
+                val tail = decoder.flush()
+                if (tail.isNotEmpty() && !onChunk(tail, tail.length)) {
+                    stoppedEarly = true
+                    terminateTree()
+                }
+            }
+
+            if (stoppedEarly) {
+                WaitForSingleObject(pi.hProcess, 200u)
+                return@withContext 0
+            }
+
+            while (true) {
+                try {
+                    coroutineContext.ensureActive()
+                } catch (e: CancellationException) {
+                    terminateTree()
+                    throw e
+                }
+                if (WaitForSingleObject(pi.hProcess, 15u) == WAIT_OBJECT_0.convert<UInt>()) break
+            }
+            val exitCodeVar = alloc<DWORDVar>()
+            if (GetExitCodeProcess(pi.hProcess, exitCodeVar.ptr) != 0) exitCodeVar.value.toInt() else 1
+        } finally {
+            if (jobHandle != null) CloseHandle(jobHandle)
+            CloseHandle(pi.hProcess)
+            CloseHandle(pi.hThread)
+            CloseHandle(readPipe.value)
+        }
+    }
+}
+
+internal actual suspend fun nativeRunSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    maxOutputBytes: Int,
+): NativeSearchResult? {
+    val sb = StringBuilder()
+    var bytesAcc = 0
+    val code = executeWin32SearchBinary(binary, args, cwd) { chunk, rawBytes ->
+        sb.append(chunk)
+        bytesAcc += rawBytes
+        bytesAcc < maxOutputBytes
+    } ?: return null
+    return NativeSearchResult(stdout = sb.toString(), exitCode = code)
+}
+
+internal actual suspend fun nativeStreamSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int? {
+    val splitter = NativeLineSplitter()
+    var stoppedEarly = false
+    val code = executeWin32SearchBinary(binary, args, cwd) { chunk, _ ->
+        val keep = splitter.feed(chunk, onLine)
+        if (!keep) stoppedEarly = true
+        keep
+    } ?: return null
+    if (!stoppedEarly && !splitter.finish(onLine)) {
+        return 0
+    }
+    return code
 }

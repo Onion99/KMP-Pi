@@ -670,16 +670,183 @@ public actual suspend fun openExternalEditor(initialText: String, extension: Str
     }
 }
 
+private val jsBinaryAvailabilityCache = HashMap<String, Boolean>()
+
+private fun createUtf8StringDecoder(sdMod: dynamic): dynamic = js("new sdMod.StringDecoder('utf8')")
+
+private fun isNodeChildAlive(child: dynamic): Boolean =
+    child != null && child.exitCode == null && child.signalCode == null
+
 public actual suspend fun runNativeSearchBinary(
     binary: String,
     args: List<String>,
     cwd: String,
     maxOutputBytes: Int,
-): NativeSearchResult? = null
+): NativeSearchResult? {
+    if (!isNodeEnv()) return null
+    if (jsBinaryAvailabilityCache[binary] == false) return null
+    val cp = requireNode("child_process") ?: return null
+    val isWin = isWindowsPlatform()
+    val opts: dynamic = js("({})")
+    if (cwd.isNotBlank()) opts.cwd = cwd
+    opts.stdio = arrayOf("ignore", "pipe", "ignore")
+    opts.windowsHide = true
+    if (!isWin) opts.detached = true
+
+    val child = try {
+        cp.spawn(binary, args.toTypedArray(), opts)
+    } catch (_: Throwable) {
+        if (cwd.isBlank() || defaultFileSystem().isDirectory(cwd)) jsBinaryAvailabilityCache[binary] = false
+        return null
+    }
+    val sdMod: dynamic = requireNode("string_decoder")
+    val decoder: dynamic = if (sdMod != null) createUtf8StringDecoder(sdMod) else null
+    val sb = StringBuilder()
+    var bytesAcc = 0
+    var capped = false
+    val result = CompletableDeferred<NativeSearchResult?>()
+
+    child.stdout.on("error") { _: dynamic -> }
+    child.stdout.on("data") { data: dynamic ->
+        if (capped || result.isCompleted) return@on
+        val rawLen = (data?.length as? Number)?.toInt() ?: 0
+        val text: String = if (decoder != null) decoder.write(data).toString() else data.toString()
+        if (text.isNotEmpty()) {
+            sb.append(text)
+            bytesAcc += if (rawLen > 0) rawLen else text.length
+            if (bytesAcc >= maxOutputBytes) {
+                capped = true
+                if (isNodeChildAlive(child)) killNodeProcessTree(child)
+                result.complete(NativeSearchResult(stdout = sb.toString(), exitCode = 0))
+            }
+        }
+    }
+    child.on("error") { err: dynamic ->
+        val code = err?.code?.toString()
+        if (code == "ENOENT" && (cwd.isBlank() || defaultFileSystem().isDirectory(cwd))) {
+            jsBinaryAvailabilityCache[binary] = false
+        }
+        result.complete(null)
+    }
+    child.on("close") { code: dynamic ->
+        if (result.isCompleted) return@on
+        jsBinaryAvailabilityCache[binary] = true
+        if (decoder != null) {
+            val tail = decoder.end().toString()
+            if (tail.isNotEmpty()) sb.append(tail)
+        }
+        val exitCode = if (code == null || code == undefined) 1 else (code as Number).toInt()
+        result.complete(NativeSearchResult(stdout = sb.toString(), exitCode = exitCode))
+    }
+
+    return try {
+        result.await()
+    } catch (e: CancellationException) {
+        if (isNodeChildAlive(child)) killNodeProcessTree(child)
+        throw e
+    }
+}
 
 public actual suspend fun streamNativeSearchBinary(
     binary: String,
     args: List<String>,
     cwd: String,
     onLine: (String) -> Boolean,
-): Int? = null
+): Int? {
+    if (!isNodeEnv()) return null
+    if (jsBinaryAvailabilityCache[binary] == false) return null
+    val cp = requireNode("child_process") ?: return null
+    val isWin = isWindowsPlatform()
+    val opts: dynamic = js("({})")
+    if (cwd.isNotBlank()) opts.cwd = cwd
+    opts.stdio = arrayOf("ignore", "pipe", "ignore")
+    opts.windowsHide = true
+    if (!isWin) opts.detached = true
+
+    val child = try {
+        cp.spawn(binary, args.toTypedArray(), opts)
+    } catch (_: Throwable) {
+        if (cwd.isBlank() || defaultFileSystem().isDirectory(cwd)) jsBinaryAvailabilityCache[binary] = false
+        return null
+    }
+    val sdMod: dynamic = requireNode("string_decoder")
+    val decoder: dynamic = if (sdMod != null) createUtf8StringDecoder(sdMod) else null
+    val pending = StringBuilder()
+    var stoppedEarly = false
+    val result = CompletableDeferred<Int?>()
+
+    fun emitLines(text: String) {
+        if (stoppedEarly || text.isEmpty()) return
+        var start = 0
+        val len = text.length
+        while (start < len && !stoppedEarly) {
+            val nl = text.indexOf('\n', start)
+            if (nl < 0) {
+                pending.append(text, start, len)
+                return
+            }
+            val line = if (pending.isEmpty()) {
+                val end = if (nl > start && text[nl - 1] == '\r') nl - 1 else nl
+                text.substring(start, end)
+            } else {
+                if (nl > start) pending.append(text, start, nl)
+                val pLen = pending.length
+                val end = if (pLen > 0 && pending[pLen - 1] == '\r') pLen - 1 else pLen
+                val built = pending.substring(0, end)
+                pending.clear()
+                built
+            }
+            if (!onLine(line)) {
+                stoppedEarly = true
+                if (isNodeChildAlive(child)) killNodeProcessTree(child)
+                result.complete(0)
+                return
+            }
+            start = nl + 1
+        }
+    }
+
+    child.stdout.on("error") { _: dynamic -> }
+    child.stdout.on("data") { data: dynamic ->
+        if (stoppedEarly || result.isCompleted) return@on
+        val text: String = if (decoder != null) decoder.write(data).toString() else data.toString()
+        emitLines(text)
+    }
+    child.on("error") { err: dynamic ->
+        val code = err?.code?.toString()
+        if (code == "ENOENT" && (cwd.isBlank() || defaultFileSystem().isDirectory(cwd))) {
+            jsBinaryAvailabilityCache[binary] = false
+        }
+        result.complete(null)
+    }
+    child.on("close") { code: dynamic ->
+        if (result.isCompleted) return@on
+        jsBinaryAvailabilityCache[binary] = true
+        if (!stoppedEarly) {
+            if (decoder != null) {
+                val tail = decoder.end().toString()
+                if (tail.isNotEmpty()) emitLines(tail)
+            }
+            if (!stoppedEarly && pending.isNotEmpty()) {
+                val pLen = pending.length
+                val end = if (pLen > 0 && pending[pLen - 1] == '\r') pLen - 1 else pLen
+                val line = pending.substring(0, end)
+                pending.clear()
+                if (!onLine(line)) {
+                    stoppedEarly = true
+                    result.complete(0)
+                    return@on
+                }
+            }
+        }
+        val exitCode = if (stoppedEarly) 0 else if (code == null || code == undefined) 1 else (code as Number).toInt()
+        result.complete(exitCode)
+    }
+
+    return try {
+        result.await()
+    } catch (e: CancellationException) {
+        if (isNodeChildAlive(child)) killNodeProcessTree(child)
+        throw e
+    }
+}

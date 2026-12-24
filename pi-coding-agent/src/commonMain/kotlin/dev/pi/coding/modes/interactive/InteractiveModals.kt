@@ -1,5 +1,7 @@
 package dev.pi.coding.modes.interactive
 
+import dev.pi.ai.auth.AuthEvent
+import dev.pi.ai.auth.AuthPrompt
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.availableThinkingLevels
@@ -9,6 +11,7 @@ import dev.pi.tui.components.SelectList
 import dev.pi.tui.core.Component
 import dev.pi.tui.input.KeybindingsManager
 import dev.pi.tui.input.decodePrintableKey
+import dev.pi.tui.input.extractBracketedPaste
 import dev.pi.tui.input.fuzzyFilterPrelowered
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
@@ -16,6 +19,9 @@ import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.prevGraphemeStart
 import dev.pi.tui.util.renderFakeCursor
 import dev.pi.tui.util.truncateToWidth
+import dev.pi.tui.util.visibleWidth
+import dev.pi.tui.util.wrapTextWithAnsi
+import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Searchable modal list wrapping [SelectList] with real-time type-to-filter fuzzy search,
@@ -201,12 +207,17 @@ public class CommandPaletteComponent(
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
-    private val searchKeyByEntry: Map<PaletteEntry, String> = entries.associateWith {
-        "${it.category.label} ${it.label} ${it.meta} ${it.keywords}".lowercase()
+    private class IndexedPaletteEntry(
+        val entry: PaletteEntry,
+        val searchKey: String,
+    )
+
+    private val indexedEntries: List<IndexedPaletteEntry> = entries.map {
+        IndexedPaletteEntry(it, "${it.category.label} ${it.label} ${it.meta} ${it.keywords}".lowercase())
     }
     private var query: String = ""
     private var categoryFilter: PaletteCategory? = null
-    private var filtered: List<PaletteEntry> = entries
+    private var filtered: List<IndexedPaletteEntry> = indexedEntries
     private var selectedIndex: Int = 0
     private var renderVersion: Long = 0L
     private var cachedWidth: Int = -1
@@ -224,14 +235,18 @@ public class CommandPaletteComponent(
 
     public fun getQuery(): String = query
     public fun getActiveCategory(): PaletteCategory? = categoryFilter
-    public fun getFilteredEntries(): List<PaletteEntry> = filtered
+    public fun getFilteredEntries(): List<PaletteEntry> = filtered.map { it.entry }
 
     private fun refilter() {
-        val base = if (categoryFilter == null) entries else entries.filter { it.category == categoryFilter }
+        val base = if (categoryFilter == null) {
+            indexedEntries
+        } else {
+            indexedEntries.filter { it.entry.category == categoryFilter }
+        }
         filtered = if (query.isBlank()) {
             base
         } else {
-            fuzzyFilterPrelowered(base, query) { searchKeyByEntry[it].orEmpty() }
+            fuzzyFilterPrelowered(base, query) { it.searchKey }
         }
         selectedIndex = 0
         invalidate()
@@ -290,7 +305,7 @@ public class CommandPaletteComponent(
                 }
             }
             "tui.select.confirm" in actions -> {
-                val chosen = filtered.getOrNull(selectedIndex) ?: return
+                val chosen = filtered.getOrNull(selectedIndex)?.entry ?: return
                 onClose()
                 chosen.onExecute()
             }
@@ -349,7 +364,7 @@ public class CommandPaletteComponent(
             val start = (selectedIndex - visibleCount / 2).coerceIn(0, (filtered.size - visibleCount).coerceAtLeast(0))
             val end = (start + visibleCount).coerceAtMost(filtered.size)
             for (i in start until end) {
-                val item = filtered[i]
+                val item = filtered[i].entry
                 val selected = i == selectedIndex
                 val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
                 val catText = item.category.label.padEnd(7)
@@ -422,25 +437,39 @@ public class ModelSelectorModal(
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
-    private val sortedItems: List<ModelSelectorItem> = items.sortedWith(
+    private class IndexedModelItem(
+        val item: ModelSelectorItem,
+        val searchKey: String,
+        val idPlain: String,
+        val metaPlain: String,
+    )
+
+    private val sortedItems: List<IndexedModelItem> = items.sortedWith(
         compareByDescending<ModelSelectorItem> { it.isCurrent }
             .thenByDescending { it.isDefault }
             .thenByDescending { it.isAvailable },
-    )
-    private val readyItems: List<ModelSelectorItem> = sortedItems.filter { it.isAvailable }
-    private val readyCount: Int = readyItems.size
-    private val searchTextByItem: Map<ModelSelectorItem, String> = sortedItems.associateWith { item ->
-        val readyTag = if (item.isAvailable) "ready" else ""
-        val defaultTag = if (item.isDefault) "default" else ""
-        val currentTag = if (item.isCurrent) "current" else ""
-        val reasoningTag = if (item.model.reasoning) "reasoning thinking" else "standard"
-        "${item.model.provider}/${item.model.id} ${item.model.name} $readyTag $defaultTag $currentTag $reasoningTag".lowercase()
+    ).map { item ->
+        val m = item.model
+        val idPlain = "${m.provider}/${m.id}"
+        val ctxText = if (m.contextWindow >= 1000) "${m.contextWindow / 1000}k" else ""
+        val kindText = if (m.reasoning) "reasoning" else "standard"
+        val metaPlain = if (ctxText.isNotEmpty()) "$ctxText · $kindText" else kindText
+        val searchKey = buildString(idPlain.length + m.name.length + 40) {
+            append(idPlain).append(' ').append(m.name)
+            if (item.isAvailable) append(" ready")
+            if (item.isDefault) append(" default")
+            if (item.isCurrent) append(" current")
+            append(if (m.reasoning) " reasoning thinking" else " standard")
+        }.lowercase()
+        IndexedModelItem(item, searchKey, idPlain, metaPlain)
     }
+    private val readyItems: List<IndexedModelItem> = sortedItems.filter { it.item.isAvailable }
+    private val readyCount: Int = readyItems.size
 
     private var query: String = ""
     private var scope: ModelSelectorScope = ModelSelectorScope.ALL
-    private var filtered: List<ModelSelectorItem> = sortedItems
-    private var selectedIndex: Int = sortedItems.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: 0
+    private var filtered: List<IndexedModelItem> = sortedItems
+    private var selectedIndex: Int = sortedItems.indexOfFirst { it.item.isCurrent }.takeIf { it >= 0 } ?: 0
     private var desiredEffort: ThinkingLevel = initialEffort
     private var renderVersion: Long = 0L
     private var cachedWidth: Int = -1
@@ -448,6 +477,11 @@ public class ModelSelectorModal(
     private var cachedThemeVersion: Long = -1L
     private var cachedRenderVersion: Long = -1L
     private var cachedLines: List<String>? = null
+    private var cachedEffortWidth: Int = -1
+    private var cachedEffortModel: Model? = null
+    private var cachedEffortLevel: ThinkingLevel? = null
+    private var cachedEffortThemeVer: Long = -1L
+    private var cachedEffortLines: List<String>? = null
 
     override fun invalidate() {
         renderVersion++
@@ -457,7 +491,7 @@ public class ModelSelectorModal(
     public fun getQuery(): String = query
     public fun getScope(): ModelSelectorScope = scope
     public fun getFilteredCount(): Int = filtered.size
-    public fun getSelectedItem(): ModelSelectorItem? = filtered.getOrNull(selectedIndex)
+    public fun getSelectedItem(): ModelSelectorItem? = filtered.getOrNull(selectedIndex)?.item
     public fun getDesiredEffort(): ThinkingLevel = desiredEffort
 
     public fun getEffectiveEffort(): ThinkingLevel {
@@ -465,7 +499,7 @@ public class ModelSelectorModal(
         return clampThinkingLevel(model, desiredEffort)
     }
 
-    private fun baseItemsForScope(): List<ModelSelectorItem> = when (scope) {
+    private fun baseItemsForScope(): List<IndexedModelItem> = when (scope) {
         ModelSelectorScope.ALL -> sortedItems
         ModelSelectorScope.READY -> readyItems
     }
@@ -476,42 +510,46 @@ public class ModelSelectorModal(
         filtered = if (query.isBlank()) {
             base
         } else {
-            fuzzyFilterPrelowered(base, query) { item -> searchTextByItem[item].orEmpty() }
+            fuzzyFilterPrelowered(base, query) { it.searchKey }
         }
         selectedIndex = when {
             filtered.isEmpty() -> 0
             prevSelected != null -> {
                 val kept = filtered.indexOfFirst {
-                    it.model.provider == prevSelected.provider && it.model.id == prevSelected.id
+                    it.item.model.provider == prevSelected.provider && it.item.model.id == prevSelected.id
                 }
                 if (kept >= 0) kept
-                else filtered.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: 0
+                else filtered.indexOfFirst { it.item.isCurrent }.takeIf { it >= 0 } ?: 0
             }
-            query.isBlank() -> filtered.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: 0
+            query.isBlank() -> filtered.indexOfFirst { it.item.isCurrent }.takeIf { it >= 0 } ?: 0
             else -> 0
         }
         invalidate()
     }
 
-    private fun stepEffort(delta: Int) {
-        val model = getSelectedItem()?.model ?: return
+    private fun stepEffort(delta: Int): Boolean {
+        val model = getSelectedItem()?.model ?: return false
         val levels = availableThinkingLevels(model)
-        if (levels.size <= 1) return
+        if (levels.size <= 1) return false
         val effective = clampThinkingLevel(model, desiredEffort)
         val curIdx = levels.indexOf(effective).coerceAtLeast(0)
         val nextIdx = (curIdx + delta).coerceIn(0, levels.lastIndex)
-        desiredEffort = levels[nextIdx]
+        val next = levels[nextIdx]
+        if (next == desiredEffort) return false
+        desiredEffort = next
         invalidate()
+        return true
     }
 
-    private fun cycleEffort() {
-        val model = getSelectedItem()?.model ?: return
+    private fun cycleEffort(): Boolean {
+        val model = getSelectedItem()?.model ?: return false
         val levels = availableThinkingLevels(model)
-        if (levels.size <= 1) return
+        if (levels.size <= 1) return false
         val effective = clampThinkingLevel(model, desiredEffort)
         val curIdx = levels.indexOf(effective).coerceAtLeast(0)
         desiredEffort = levels[(curIdx + 1) % levels.size]
         invalidate()
+        return true
     }
 
     override fun handleInput(data: String) {
@@ -546,23 +584,33 @@ public class ModelSelectorModal(
             "tui.select.up" in actions -> {
                 if (filtered.isNotEmpty()) {
                     selectedIndex = if (selectedIndex <= 0) filtered.lastIndex else selectedIndex - 1
+                    invalidate()
                 }
             }
             "tui.select.down" in actions -> {
                 if (filtered.isNotEmpty()) {
                     selectedIndex = if (selectedIndex >= filtered.lastIndex) 0 else selectedIndex + 1
+                    invalidate()
                 }
             }
             "tui.select.pageUp" in actions -> {
                 if (filtered.isNotEmpty()) {
                     val step = maxVisibleProvider().coerceAtLeast(1)
-                    selectedIndex = (selectedIndex - step).coerceAtLeast(0)
+                    val nextIdx = (selectedIndex - step).coerceAtLeast(0)
+                    if (nextIdx != selectedIndex) {
+                        selectedIndex = nextIdx
+                        invalidate()
+                    }
                 }
             }
             "tui.select.pageDown" in actions -> {
                 if (filtered.isNotEmpty()) {
                     val step = maxVisibleProvider().coerceAtLeast(1)
-                    selectedIndex = (selectedIndex + step).coerceAtMost(filtered.lastIndex)
+                    val nextIdx = (selectedIndex + step).coerceAtMost(filtered.lastIndex)
+                    if (nextIdx != selectedIndex) {
+                        selectedIndex = nextIdx
+                        invalidate()
+                    }
                 }
             }
             "tui.select.confirm" in actions -> {
@@ -587,7 +635,6 @@ public class ModelSelectorModal(
                 refilter(keepSelected = false)
             }
         }
-        invalidate()
     }
 
     override fun render(width: Int): List<String> {
@@ -648,29 +695,30 @@ public class ModelSelectorModal(
             val end = (start + visibleCount).coerceAtMost(filtered.size)
             val showMeta = width >= 54
             for (i in start until end) {
-                val item = filtered[i]
+                val indexed = filtered[i]
+                val item = indexed.item
                 val selected = i == selectedIndex
                 val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
                 val authDot = if (item.isAvailable) InteractiveTheme.success("●") else InteractiveTheme.muted("○")
-                val idPlain = "${item.model.provider}/${item.model.id}"
                 val idStyled = if (selected) {
-                    AnsiColors.bold(InteractiveTheme.primary(idPlain))
+                    AnsiColors.bold(InteractiveTheme.primary(indexed.idPlain))
                 } else {
-                    InteractiveTheme.primary(idPlain)
+                    InteractiveTheme.primary(indexed.idPlain)
                 }
-                val tags = buildString {
-                    if (item.isCurrent) append(" ").append(InteractiveTheme.accent("(current)"))
-                    if (item.isDefault) {
-                        val defStyle = if (selected) InteractiveTheme::secondary else InteractiveTheme::muted
-                        append(" ").append(defStyle("· default"))
+                val tags = if (!item.isCurrent && !item.isDefault) {
+                    ""
+                } else {
+                    buildString {
+                        if (item.isCurrent) append(" ").append(InteractiveTheme.accent("(current)"))
+                        if (item.isDefault) {
+                            val defStyle = if (selected) InteractiveTheme::secondary else InteractiveTheme::muted
+                            append(" ").append(defStyle("· default"))
+                        }
                     }
                 }
                 val left = "$arrow$authDot $idStyled$tags"
                 val right = if (showMeta) {
-                    val ctxText = if (item.model.contextWindow >= 1000) "${item.model.contextWindow / 1000}k" else ""
-                    val kindText = if (item.model.reasoning) "reasoning" else "standard"
-                    val meta = if (ctxText.isNotEmpty()) "$ctxText · $kindText" else kindText
-                    if (selected) InteractiveTheme.secondary(meta) else InteractiveTheme.muted(meta)
+                    if (selected) InteractiveTheme.secondary(indexed.metaPlain) else InteractiveTheme.muted(indexed.metaPlain)
                 } else {
                     ""
                 }
@@ -689,7 +737,24 @@ public class ModelSelectorModal(
         out += divider
         val selectedModel = getSelectedItem()?.model
         val effectiveEffort = getEffectiveEffort()
-        out.addAll(renderEffortSlider(width, selectedModel, effectiveEffort))
+        val effortLines = if (
+            cachedEffortLines != null &&
+            cachedEffortWidth == width &&
+            cachedEffortModel === selectedModel &&
+            cachedEffortLevel == effectiveEffort &&
+            cachedEffortThemeVer == themeVer
+        ) {
+            cachedEffortLines!!
+        } else {
+            renderEffortSlider(width, selectedModel, effectiveEffort).also {
+                cachedEffortWidth = width
+                cachedEffortModel = selectedModel
+                cachedEffortLevel = effectiveEffort
+                cachedEffortThemeVer = themeVer
+                cachedEffortLines = it
+            }
+        }
+        out.addAll(effortLines)
         out += divider
 
         val escAction = if (query.isNotEmpty()) "Esc clear" else "Esc close"
@@ -910,4 +975,485 @@ public class ModelSelectorModal(
         ThinkingLevel.XHIGH -> "~32k"
         ThinkingLevel.MAX -> "max"
     }
+}
+
+/**
+ * Compact, keyboard-first confirmation dialog modal (`←`/`→`/`Tab` toggle, `Enter` confirm, `Y`/`N`/`Esc`).
+ */
+public class ConfirmModal(
+    private val message: String,
+    private val confirmLabel: String = "Confirm",
+    private val cancelLabel: String = "Cancel",
+    defaultConfirmed: Boolean = true,
+    private val onResult: (Boolean) -> Unit,
+) : Component {
+    override val capturesViewportInput: Boolean = true
+
+    private var selectedConfirm: Boolean = defaultConfirmed
+    private var completed: Boolean = false
+    private var renderVersion: Long = 0L
+    private var cachedWidth: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedRenderVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    private fun finish(value: Boolean) {
+        if (completed) return
+        completed = true
+        onResult(value)
+    }
+
+    override fun invalidate() {
+        renderVersion++
+        cachedLines = null
+    }
+
+    override fun handleInput(data: String) {
+        val parsed = parseKey(data)
+        when (parsed) {
+            "escape", "ctrl+c", "n", "shift+n" -> finish(false)
+            "y", "shift+y" -> finish(true)
+            "enter" -> finish(selectedConfirm)
+            "left", "right", "tab", "shift+tab" -> {
+                selectedConfirm = !selectedConfirm
+                invalidate()
+            }
+        }
+    }
+
+    override fun render(width: Int): List<String> {
+        val themeVer = InteractiveTheme.version
+        val existing = cachedLines
+        if (existing != null && cachedWidth == width && cachedThemeVersion == themeVer && cachedRenderVersion == renderVersion) {
+            return existing
+        }
+        val safeW = width.coerceAtLeast(12)
+        val out = ArrayList<String>(8)
+        for (line in wrapTextWithAnsi(InteractiveTheme.primary(message), safeW)) {
+            out += truncateToWidth(line, safeW)
+        }
+        out += ""
+        val confirmBtn = if (selectedConfirm) {
+            InteractiveTheme.selectedBg(InteractiveTheme.accentBold(" [ $confirmLabel ] "))
+        } else {
+            InteractiveTheme.muted(" [ $confirmLabel ] ")
+        }
+        val cancelBtn = if (!selectedConfirm) {
+            InteractiveTheme.selectedBg(InteractiveTheme.accentBold(" [ $cancelLabel ] "))
+        } else {
+            InteractiveTheme.muted(" [ $cancelLabel ] ")
+        }
+        out += truncateToWidth("$confirmBtn  $cancelBtn", safeW)
+        out += InteractiveTheme.borderSubtle("─".repeat(safeW))
+        out += InteractiveTheme.muted(truncateToWidth("←→/Tab switch · Enter choose · Y yes · N/Esc cancel", safeW))
+        cachedWidth = width
+        cachedThemeVersion = themeVer
+        cachedRenderVersion = renderVersion
+        cachedLines = out
+        return out
+    }
+}
+
+/**
+ * Single-line interactive text or masked secret input modal supporting grapheme backspace,
+ * bracketed paste, `Ctrl+U` clear, `Enter` submit, and `Esc`/`Ctrl+C` cancel.
+ */
+public class TextInputModal(
+    private val prompt: String,
+    private val placeholder: String = "",
+    initialValue: String = "",
+    private val secret: Boolean = false,
+    private val onSubmit: (String) -> Unit,
+    private val onCancel: () -> Unit,
+) : Component {
+    override val capturesViewportInput: Boolean = true
+
+    private var value: String = initialValue
+    private var completed: Boolean = false
+    private var renderVersion: Long = 0L
+    private var cachedWidth: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedRenderVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    public fun getValue(): String = value
+
+    override fun invalidate() {
+        renderVersion++
+        cachedLines = null
+    }
+
+    private fun appendSanitized(raw: String) {
+        val cleaned = if (secret) {
+            raw.replace("\r", "").replace("\n", "").trim()
+        } else {
+            raw.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
+        }
+        if (cleaned.isNotEmpty()) {
+            value += cleaned
+            invalidate()
+        }
+    }
+
+    override fun handleInput(data: String) {
+        if (completed) return
+        val pasted = extractBracketedPaste(data)
+        if (pasted != null) {
+            appendSanitized(pasted)
+            return
+        }
+        val parsed = parseKey(data)
+        when (parsed) {
+            "escape", "ctrl+c" -> {
+                completed = true
+                onCancel()
+            }
+            "enter" -> {
+                completed = true
+                onSubmit(value)
+            }
+            "backspace" -> {
+                if (value.isNotEmpty()) {
+                    value = value.substring(0, prevGraphemeStart(value, value.length))
+                    invalidate()
+                }
+            }
+            "ctrl+u" -> {
+                if (value.isNotEmpty()) {
+                    value = ""
+                    invalidate()
+                }
+            }
+            else -> {
+                val printable = decodePrintableKey(data) ?: return
+                value += printable
+                invalidate()
+            }
+        }
+    }
+
+    override fun render(width: Int): List<String> {
+        val themeVer = InteractiveTheme.version
+        val existing = cachedLines
+        if (existing != null && cachedWidth == width && cachedThemeVersion == themeVer && cachedRenderVersion == renderVersion) {
+            return existing
+        }
+        val safeW = width.coerceAtLeast(12)
+        val out = ArrayList<String>(8)
+        for (line in wrapTextWithAnsi(InteractiveTheme.primary(prompt), safeW)) {
+            out += truncateToWidth(line, safeW)
+        }
+        out += ""
+        val displayVal = if (value.isEmpty()) {
+            val ph = placeholder.ifEmpty { if (secret) "Paste or type secret..." else "Type here..." }
+            CURSOR_MARKER + renderFakeCursor(" ") + InteractiveTheme.muted(ph)
+        } else if (secret) {
+            val masked = "•".repeat(value.length.coerceAtMost((safeW - 18).coerceAtLeast(4)))
+            InteractiveTheme.primary(masked) + CURSOR_MARKER + renderFakeCursor(" ") +
+                InteractiveTheme.muted(" (${value.length} chars)")
+        } else {
+            val visibleTail = tailFitToWidth(value, (safeW - 6).coerceAtLeast(4))
+            InteractiveTheme.primary(visibleTail) + CURSOR_MARKER + renderFakeCursor(" ")
+        }
+        val inputRow = InteractiveTheme.fillSurface(" " + InteractiveTheme.accent("› ") + displayVal, safeW, InteractiveTheme.current.bgSurface1)
+        out += inputRow
+        out += InteractiveTheme.borderSubtle("─".repeat(safeW))
+        out += InteractiveTheme.muted(truncateToWidth("Enter submit · Ctrl+U clear · Esc cancel", safeW))
+        cachedWidth = width
+        cachedThemeVersion = themeVer
+        cachedRenderVersion = renderVersion
+        cachedLines = out
+        return out
+    }
+}
+
+/**
+ * Live in-TUI OAuth (PKCE / Device Code) and API-key onboarding modal driven by [dev.pi.ai.auth.AuthInteraction].
+ */
+public class InteractiveLoginModal(
+    private val providerId: String,
+    private val providerName: String,
+    private val spinnerGlyphProvider: () -> String,
+    private val onCopyText: (String) -> Boolean,
+    private val onCancel: () -> Unit,
+) : Component {
+    override val capturesViewportInput: Boolean = true
+
+    private var statusMessage: String = "Initializing authentication for $providerName..."
+    private var authUrl: String? = null
+    private var authUrlInstructions: String? = null
+    private var deviceUserCode: String? = null
+    private var deviceVerificationUri: String? = null
+    private val infoMessages = mutableListOf<String>()
+    private val infoLinks = mutableListOf<Pair<String, String>>()
+    private var activePrompt: AuthPrompt? = null
+    private var promptDeferred: CompletableDeferred<String>? = null
+    private var promptValue: String = ""
+    private var promptSelectIdx: Int = 0
+    private var copyFeedback: String? = null
+    private var cancelled: Boolean = false
+
+    public fun hasActivePrompt(): Boolean = activePrompt != null
+
+    public fun onAuthEvent(event: AuthEvent) {
+        copyFeedback = null
+        when (event) {
+            is AuthEvent.AuthUrl -> {
+                authUrl = event.url
+                authUrlInstructions = event.instructions
+                statusMessage = "Waiting for browser authorization..."
+            }
+            is AuthEvent.DeviceCode -> {
+                deviceUserCode = event.userCode
+                deviceVerificationUri = event.verificationUri
+                statusMessage = "Waiting for device authorization..."
+            }
+            is AuthEvent.Progress -> {
+                statusMessage = event.message
+            }
+            is AuthEvent.Info -> {
+                if (event.message.isNotBlank()) infoMessages += event.message
+                for (link in event.links) infoLinks += link
+            }
+        }
+    }
+
+    public fun beginPrompt(prompt: AuthPrompt, deferred: CompletableDeferred<String>) {
+        activePrompt = prompt
+        promptDeferred = deferred
+        promptValue = ""
+        promptSelectIdx = 0
+        copyFeedback = null
+    }
+
+    public fun cancelActivePrompt(reason: String = "Login cancelled") {
+        val d = promptDeferred
+        promptDeferred = null
+        activePrompt = null
+        promptValue = ""
+        d?.cancel(kotlinx.coroutines.CancellationException(reason))
+    }
+
+    override fun handleInput(data: String) {
+        if (cancelled) return
+        val currentPrompt = activePrompt
+        val pasted = extractBracketedPaste(data)
+        if (pasted != null && currentPrompt != null && currentPrompt !is AuthPrompt.Select) {
+            val cleaned = if (currentPrompt is AuthPrompt.Secret || currentPrompt is AuthPrompt.ManualCode) {
+                pasted.replace("\r", "").replace("\n", "").trim()
+            } else {
+                pasted.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
+            }
+            promptValue += cleaned
+            return
+        }
+
+        val parsed = parseKey(data)
+        if (parsed == "ctrl+c" || parsed == "escape") {
+            cancelled = true
+            cancelActivePrompt()
+            onCancel()
+            return
+        }
+
+        if (currentPrompt != null) {
+            when (currentPrompt) {
+                is AuthPrompt.Select -> {
+                    val opts = currentPrompt.options
+                    when (parsed) {
+                        "up", "k" -> if (opts.isNotEmpty()) {
+                            promptSelectIdx = if (promptSelectIdx <= 0) opts.lastIndex else promptSelectIdx - 1
+                        }
+                        "down", "j" -> if (opts.isNotEmpty()) {
+                            promptSelectIdx = if (promptSelectIdx >= opts.lastIndex) 0 else promptSelectIdx + 1
+                        }
+                        "enter" -> {
+                            val chosen = opts.getOrNull(promptSelectIdx) ?: return
+                            val d = promptDeferred
+                            promptDeferred = null
+                            activePrompt = null
+                            d?.complete(chosen.id)
+                        }
+                    }
+                }
+                is AuthPrompt.Text, is AuthPrompt.Secret, is AuthPrompt.ManualCode -> {
+                    when (parsed) {
+                        "enter" -> {
+                            val submitted = promptValue
+                            val d = promptDeferred
+                            promptDeferred = null
+                            activePrompt = null
+                            promptValue = ""
+                            d?.complete(submitted)
+                        }
+                        "backspace" -> {
+                            if (promptValue.isNotEmpty()) {
+                                promptValue = promptValue.substring(0, prevGraphemeStart(promptValue, promptValue.length))
+                            }
+                        }
+                        "ctrl+u" -> promptValue = ""
+                        else -> {
+                            val printable = decodePrintableKey(data) ?: return
+                            promptValue += printable
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // No active text prompt: allow single-key clipboard helpers while waiting on browser/device OAuth
+        when (parsed) {
+            "c", "shift+c" -> {
+                val target = deviceUserCode ?: authUrl ?: deviceVerificationUri ?: return
+                val label = if (deviceUserCode != null) "device code" else "URL"
+                copyFeedback = if (onCopyText(target)) "✓ Copied $label" else "Clipboard unavailable"
+            }
+            "u", "shift+u" -> {
+                val url = deviceVerificationUri ?: authUrl ?: return
+                copyFeedback = if (onCopyText(url)) "✓ Copied URL" else "Clipboard unavailable"
+            }
+        }
+    }
+
+    override fun render(width: Int): List<String> {
+        val safeW = width.coerceAtLeast(16)
+        val out = ArrayList<String>(14)
+        out += truncateToWidth(
+            InteractiveTheme.secondary("Provider: ") + InteractiveTheme.accentBold(providerName) +
+                InteractiveTheme.muted(" ($providerId)"),
+            safeW,
+        )
+
+        val code = deviceUserCode
+        val verifyUri = deviceVerificationUri
+        if (code != null && verifyUri != null) {
+            out += ""
+            out += InteractiveTheme.fillSurface(
+                " " + InteractiveTheme.secondary("Device Code: ") + InteractiveTheme.accentBold(code),
+                safeW,
+                InteractiveTheme.current.bgSurface1,
+            )
+            val linkLine = "Open: " + AnsiColors.underline(InteractiveTheme.accent(AnsiColors.hyperlink(verifyUri, verifyUri)))
+            for (ln in wrapTextWithAnsi(linkLine, safeW)) out += truncateToWidth(ln, safeW)
+        }
+
+        val url = authUrl
+        if (url != null) {
+            out += ""
+            out += truncateToWidth(InteractiveTheme.secondary("Authorize in browser:"), safeW)
+            for (ln in wrapTextWithAnsi(InteractiveTheme.accent(AnsiColors.hyperlink(url, url)), safeW)) {
+                out += truncateToWidth(ln, safeW)
+            }
+            authUrlInstructions?.takeIf { it.isNotBlank() }?.let { inst ->
+                for (ln in wrapTextWithAnsi(InteractiveTheme.muted(inst), safeW)) {
+                    out += truncateToWidth(ln, safeW)
+                }
+            }
+        }
+
+        if (infoMessages.isNotEmpty()) {
+            out += ""
+            for (msg in infoMessages.takeLast(2)) {
+                for (ln in wrapTextWithAnsi(InteractiveTheme.secondary(msg), safeW)) {
+                    out += truncateToWidth(ln, safeW)
+                }
+            }
+            for ((lbl, linkUrl) in infoLinks.takeLast(2)) {
+                out += truncateToWidth(
+                    "  " + InteractiveTheme.muted("$lbl: ") + InteractiveTheme.accent(AnsiColors.hyperlink(linkUrl, linkUrl)),
+                    safeW,
+                )
+            }
+        }
+
+        val currentPrompt = activePrompt
+        if (currentPrompt != null) {
+            out += ""
+            for (ln in wrapTextWithAnsi(InteractiveTheme.primary(currentPrompt.message), safeW)) {
+                out += truncateToWidth(ln, safeW)
+            }
+            when (currentPrompt) {
+                is AuthPrompt.Select -> {
+                    currentPrompt.options.forEachIndexed { idx, opt ->
+                        val selected = idx == promptSelectIdx
+                        val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
+                        val labelStyled = if (selected) AnsiColors.bold(InteractiveTheme.primary(opt.label)) else InteractiveTheme.primary(opt.label)
+                        val desc = opt.description?.takeIf { it.isNotBlank() }?.let {
+                            if (selected) InteractiveTheme.secondary(" · $it") else InteractiveTheme.muted(" · $it")
+                        }.orEmpty()
+                        val row = "$arrow$labelStyled$desc"
+                        out += if (selected) {
+                            InteractiveTheme.fillSurface(row, safeW, InteractiveTheme.current.bgSelected)
+                        } else {
+                            truncateToWidth(row, safeW)
+                        }
+                    }
+                }
+                is AuthPrompt.Secret -> {
+                    val display = if (promptValue.isEmpty()) {
+                        CURSOR_MARKER + renderFakeCursor(" ") + InteractiveTheme.muted(currentPrompt.placeholder ?: "Paste or type API key...")
+                    } else {
+                        val masked = "•".repeat(promptValue.length.coerceAtMost((safeW - 18).coerceAtLeast(4)))
+                        InteractiveTheme.primary(masked) + CURSOR_MARKER + renderFakeCursor(" ") +
+                            InteractiveTheme.muted(" (${promptValue.length} chars)")
+                    }
+                    out += InteractiveTheme.fillSurface(" " + InteractiveTheme.accent("› ") + display, safeW, InteractiveTheme.current.bgSurface1)
+                }
+                is AuthPrompt.Text, is AuthPrompt.ManualCode -> {
+                    val ph = when (currentPrompt) {
+                        is AuthPrompt.Text -> currentPrompt.placeholder
+                        is AuthPrompt.ManualCode -> currentPrompt.placeholder
+                    } ?: "Type value..."
+                    val display = if (promptValue.isEmpty()) {
+                        CURSOR_MARKER + renderFakeCursor(" ") + InteractiveTheme.muted(ph)
+                    } else {
+                        val visibleTail = tailFitToWidth(promptValue, (safeW - 6).coerceAtLeast(4))
+                        InteractiveTheme.primary(visibleTail) + CURSOR_MARKER + renderFakeCursor(" ")
+                    }
+                    out += InteractiveTheme.fillSurface(" " + InteractiveTheme.accent("› ") + display, safeW, InteractiveTheme.current.bgSurface1)
+                }
+            }
+        } else {
+            out += ""
+            val statusRow = InteractiveTheme.accent(spinnerGlyphProvider()) + " " + InteractiveTheme.primary(statusMessage)
+            val feedbackRight = copyFeedback?.let { InteractiveTheme.success(it) }.orEmpty()
+            out += if (feedbackRight.isNotEmpty()) {
+                spreadLeftRight(statusRow, feedbackRight, safeW)
+            } else {
+                truncateToWidth(statusRow, safeW)
+            }
+        }
+
+        out += InteractiveTheme.borderSubtle("─".repeat(safeW))
+        val hint = when {
+            currentPrompt is AuthPrompt.Select -> "↑↓ navigate · Enter select · Esc cancel"
+            currentPrompt != null -> "Enter submit · Ctrl+U clear · Esc cancel"
+            deviceUserCode != null -> "C copy code · U copy URL · Esc cancel"
+            authUrl != null -> "C copy URL · Esc cancel"
+            else -> "Esc cancel"
+        }
+        out += InteractiveTheme.muted(truncateToWidth(hint, safeW))
+        return out
+    }
+}
+
+/**
+ * Fits the trailing portion of [text] into [maxWidth] display columns on grapheme boundaries so
+ * CJK characters and emoji surrogate pairs are never split and the cursor always stays in view.
+ */
+private fun tailFitToWidth(text: String, maxWidth: Int): String {
+    val limit = maxWidth.coerceAtLeast(2)
+    if (visibleWidth(text) <= limit) return text
+    val budget = (limit - 1).coerceAtLeast(1) // reserve 1 column for leading '…'
+    var used = 0
+    var pos = text.length
+    while (pos > 0) {
+        val prev = prevGraphemeStart(text, pos)
+        val gw = visibleWidth(text.substring(prev, pos))
+        if (used + gw > budget) break
+        used += gw
+        pos = prev
+    }
+    return "…" + text.substring(pos)
 }

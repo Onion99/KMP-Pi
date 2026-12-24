@@ -4,7 +4,13 @@ package dev.pi.tui.core
 
 import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
+import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.StdinBuffer
+import dev.pi.tui.input.shouldProbeKittyProtocol
+import kotlinx.cinterop.UShortVar
+import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.toKString
+import platform.windows.GetEnvironmentVariableW
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
@@ -88,10 +94,20 @@ public class WindowsConsoleTerminal(
     private var savedOutputCp: UInt? = null
     private var readerScope: CoroutineScope? = null
     private var readerJob: Job? = null
+    private val kittyNegotiator = KittyProtocolNegotiator()
     @Volatile
     private var running: Boolean = false
 
     override val isTty: Boolean = true
+    override val kittyProtocolActive: Boolean
+        get() = kittyNegotiator.isActive
+
+    private fun readWinEnv(name: String): String? = memScoped {
+        val cap = 1024
+        val buf = allocArray<UShortVar>(cap)
+        val len = GetEnvironmentVariableW(name, buf, cap.convert()).toInt()
+        if (len in 1 until cap) buf.toKString() else null
+    }
 
     override val columns: Int
         get() = queryConsoleSize().first
@@ -135,9 +151,16 @@ public class WindowsConsoleTerminal(
         SetConsoleCP(CP_UTF8.toUInt())
         SetConsoleOutputCP(CP_UTF8.toUInt())
         write("\u001B[?2004h")
+        if (shouldProbeKittyProtocol(readWinEnv("TERM"), readWinEnv("PI_DISABLE_KITTY_PROTOCOL"))) {
+            kittyNegotiator.beginProbe(::write)
+        }
 
         val stdinBuf = StdinBuffer(
-            onData = { onInput(it) },
+            onData = { seq ->
+                if (!kittyNegotiator.handleInput(seq, ::write)) {
+                    onInput(seq)
+                }
+            },
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
             coalescePrintable = true,
         )
@@ -247,6 +270,7 @@ public class WindowsConsoleTerminal(
         readerJob = null
         readerScope?.cancel()
         readerScope = null
+        kittyNegotiator.restore(::write)
         write("\u001B[?2004l")
         showCursor()
         savedInMode?.let { SetConsoleMode(hIn, it) }

@@ -1,7 +1,10 @@
 package dev.pi.coding
 
 import dev.pi.ai.model.TextContent
+import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.runNativeSearchBinary
+import dev.pi.coding.platform.streamNativeSearchBinary
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.ReadTool
 import kotlinx.coroutines.test.runTest
@@ -9,6 +12,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class NodeIndexedReadTest {
     @Test
@@ -33,5 +39,62 @@ class NodeIndexedReadTest {
             val node: dynamic = js("require('fs')")
             node.unlinkSync(path)
         }
+    }
+
+    @Test
+    fun nodeNativeSearchBinaryExecutesDirectlyStreamsLinesStopsEarlyAndHandlesMissingBinary() = runTest {
+        val cwd = currentWorkingDir()
+        // 1. Missing binary returns null cleanly (ENOENT) without throwing
+        val missing = runNativeSearchBinary("__pi_definitely_missing_binary_xyz__", listOf("--version"), cwd)
+        assertNull(missing)
+        val missingStream = streamNativeSearchBinary("__pi_definitely_missing_binary_xyz__", listOf("--version"), cwd) { true }
+        assertNull(missingStream)
+
+        // 2. Direct argv execution (no shell) via host `node` binary
+        val res = runNativeSearchBinary(
+            "node",
+            listOf("-e", "console.log('line-1'); console.log('line-2-中文'); console.log('line-3');"),
+            cwd,
+        )
+        assertNotNull(res)
+        assertEquals(0, res.exitCode)
+        assertTrue("line-1" in res.stdout && "line-2-中文" in res.stdout && "line-3" in res.stdout)
+
+        // 3. Streaming line reader with early termination when onLine returns false
+        val collected = mutableListOf<String>()
+        val exitCode = streamNativeSearchBinary(
+            "node",
+            listOf("-e", "for (let i = 1; i <= 200; i++) console.log('row-' + i);"),
+            cwd,
+        ) { line ->
+            collected += line
+            collected.size < 3
+        }
+        assertEquals(0, exitCode)
+        assertEquals(listOf("row-1", "row-2", "row-3"), collected)
+
+        // 4. Non-zero exit code propagates cleanly (e.g. rg exit code 1 = no matches, 2 = error)
+        val nonZero = runNativeSearchBinary("node", listOf("-e", "process.exit(1)"), cwd)
+        assertNotNull(nonZero)
+        assertEquals(1, nonZero.exitCode)
+
+        // 5. Invalid cwd must return null without poisoning binary availability cache for valid cwd
+        val badCwd = runNativeSearchBinary("node", listOf("-e", "console.log('ok')"), "$cwd/__definitely_missing_dir_xyz__")
+        assertNull(badCwd)
+        val afterBadCwd = runNativeSearchBinary("node", listOf("-e", "console.log('recovered')"), "")
+        assertNotNull(afterBadCwd)
+        assertEquals(0, afterBadCwd.exitCode)
+        assertTrue("recovered" in afterBadCwd.stdout)
+
+        // 6. maxOutputBytes cap stops early with exitCode 0 and preserves UTF-8
+        val capped = runNativeSearchBinary(
+            "node",
+            listOf("-e", "console.log('中文'.repeat(5000));"),
+            cwd,
+            maxOutputBytes = 256,
+        )
+        assertNotNull(capped)
+        assertEquals(0, capped.exitCode)
+        assertTrue(capped.stdout.isNotEmpty())
     }
 }

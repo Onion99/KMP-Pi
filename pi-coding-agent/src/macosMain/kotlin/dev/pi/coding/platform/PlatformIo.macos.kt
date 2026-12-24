@@ -26,14 +26,17 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import platform.posix.EAGAIN
 import platform.posix.EINTR
+import platform.posix.ENOENT
 import platform.posix.EWOULDBLOCK
 import platform.posix.FD_CLOEXEC
+import platform.posix.F_DUPFD
 import platform.posix.F_GETFD
 import platform.posix.F_GETFL
 import platform.posix.F_SETFD
 import platform.posix.F_SETFL
 import platform.posix.O_NONBLOCK
 import platform.posix.O_RDONLY
+import platform.posix.O_WRONLY
 import platform.posix.POLLERR
 import platform.posix.POLLHUP
 import platform.posix.POLLIN
@@ -64,6 +67,7 @@ import platform.posix.popen
 import platform.posix.read
 import platform.posix.setsid
 import platform.posix.waitpid
+import platform.posix.write
 
 internal actual fun nativeCopyToClipboard(text: String): Boolean {
     val fp = popen("pbcopy", "w") ?: return false
@@ -322,4 +326,286 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
             }
         }
     }
+}
+
+private suspend fun executeMacOsSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onChunk: (String, Int) -> Boolean,
+): Int? = withContext(Dispatchers.IO) {
+    if (NativeSearchBinaryCache.isKnownMissing(binary)) return@withContext null
+    memScoped {
+        val outPipe = allocArray<IntVar>(2)
+        if (pipe(outPipe) != 0) return@withContext null
+        val errPipe = allocArray<IntVar>(2)
+        if (pipe(errPipe) != 0) {
+            close(outPipe[0])
+            close(outPipe[1])
+            return@withContext null
+        }
+        val readFd = outPipe[0]
+        val writeFd = outPipe[1]
+        val errReadFd = errPipe[0]
+        var errWriteFd = errPipe[1]
+
+        fun setCloExec(fd: Int) {
+            val f = fcntl(fd, F_GETFD, 0)
+            if (f >= 0) fcntl(fd, F_SETFD, f or FD_CLOEXEC)
+        }
+        // Keep errWriteFd above stdin/stdout/stderr (0..2) so child dup2 calls never clobber it.
+        if (errWriteFd <= 2) {
+            val moved = fcntl(errWriteFd, F_DUPFD, 3)
+            if (moved >= 3) {
+                close(errWriteFd)
+                errWriteFd = moved
+            }
+        }
+        setCloExec(readFd)
+        setCloExec(writeFd)
+        setCloExec(errReadFd)
+        setCloExec(errWriteFd)
+
+        val fullArgs = buildList(args.size + 1) {
+            add(binary)
+            addAll(args)
+        }
+        val argv = allocArray<CPointerVar<ByteVar>>(fullArgs.size + 1)
+        for (i in fullArgs.indices) argv[i] = fullArgs[i].cstr.ptr
+        argv[fullArgs.size] = null
+        val cwdStr = cwd.takeIf { it.isNotBlank() }
+        val childErrVar = alloc<IntVar>()
+
+        val pid = fork()
+        if (pid < 0) {
+            close(readFd)
+            close(writeFd)
+            close(errReadFd)
+            close(errWriteFd)
+            return@withContext null
+        }
+        if (pid == 0) {
+            setsid()
+            val devNullR = open("/dev/null", O_RDONLY)
+            if (devNullR >= 0) {
+                if (devNullR != STDIN_FILENO) {
+                    dup2(devNullR, STDIN_FILENO)
+                    close(devNullR)
+                }
+            }
+            val devNullW = open("/dev/null", O_WRONLY)
+            if (devNullW >= 0) {
+                if (devNullW != STDERR_FILENO) {
+                    dup2(devNullW, STDERR_FILENO)
+                    close(devNullW)
+                }
+            }
+            if (writeFd != STDOUT_FILENO) {
+                dup2(writeFd, STDOUT_FILENO)
+                close(writeFd)
+            }
+            if (readFd > 2) close(readFd)
+            if (errReadFd > 2) close(errReadFd)
+            if (cwdStr != null && chdir(cwdStr) != 0) {
+                childErrVar.value = errno
+                write(errWriteFd, childErrVar.ptr, 4.convert())
+                close(errWriteFd)
+                _exit(126)
+            }
+            execvp(binary, argv)
+            childErrVar.value = errno
+            write(errWriteFd, childErrVar.ptr, 4.convert())
+            close(errWriteFd)
+            _exit(127)
+        }
+
+        close(writeFd)
+        close(errWriteFd)
+
+        val statusVar = alloc<IntVar>().apply { value = 0 }
+        fun waitpidNoIntr(flags: Int): Int {
+            while (true) {
+                val r = waitpid(pid, statusVar.ptr, flags)
+                if (r < 0 && errno == EINTR) continue
+                return r
+            }
+        }
+
+        val execErrVar = alloc<IntVar>().apply { value = 0 }
+        var execFailed = false
+        while (true) {
+            val n = read(errReadFd, execErrVar.ptr, 4.convert()).toInt()
+            if (n < 0 && errno == EINTR) continue
+            if (n > 0) execFailed = true
+            break
+        }
+        close(errReadFd)
+
+        if (execFailed) {
+            close(readFd)
+            waitpidNoIntr(0)
+            if (execErrVar.value == ENOENT && (cwd.isBlank() || nativePathInfo(cwd).isDirectory)) {
+                NativeSearchBinaryCache.markMissing(binary)
+            }
+            return@withContext null
+        }
+
+        NativeSearchBinaryCache.markAvailable(binary)
+        val flags = fcntl(readFd, F_GETFL, 0)
+        if (flags >= 0) fcntl(readFd, F_SETFL, flags or O_NONBLOCK)
+
+        val decoder = NativeUtf8StreamDecoder()
+        val buf = ByteArray(16384)
+        val pfd = alloc<pollfd>()
+        var reaped = false
+        var stoppedEarly = false
+
+        fun killGroupAndReap() {
+            kill(-pid, SIGKILL)
+            kill(pid, SIGKILL)
+            if (!reaped) {
+                waitpidNoIntr(0)
+                reaped = true
+            }
+        }
+
+        try {
+            var eof = false
+            while (!eof && !stoppedEarly) {
+                try {
+                    coroutineContext.ensureActive()
+                } catch (e: CancellationException) {
+                    killGroupAndReap()
+                    throw e
+                }
+                pfd.fd = readFd
+                pfd.events = POLLIN.toShort()
+                pfd.revents = 0
+                val pr = poll(pfd.ptr, 1u, 20)
+                if (pr < 0) {
+                    if (errno == EINTR) continue
+                    break
+                }
+                if (pr == 0) {
+                    if (waitpidNoIntr(WNOHANG) > 0) {
+                        reaped = true
+                        while (!stoppedEarly) {
+                            val n = buf.usePinned { read(readFd, it.addressOf(0), buf.size.convert()).toInt() }
+                            if (n > 0) {
+                                val text = decoder.decode(buf, n)
+                                if (text.isNotEmpty() && !onChunk(text, n)) {
+                                    stoppedEarly = true
+                                    break
+                                }
+                            } else if (n < 0 && errno == EINTR) {
+                                continue
+                            } else {
+                                break
+                            }
+                        }
+                        break
+                    }
+                    continue
+                }
+                val rev = pfd.revents.toInt()
+                if ((rev and (POLLIN or POLLHUP or POLLERR)) != 0) {
+                    while (!stoppedEarly) {
+                        val n = buf.usePinned { read(readFd, it.addressOf(0), buf.size.convert()).toInt() }
+                        when {
+                            n > 0 -> {
+                                val text = decoder.decode(buf, n)
+                                if (text.isNotEmpty() && !onChunk(text, n)) {
+                                    stoppedEarly = true
+                                    killGroupAndReap()
+                                    break
+                                }
+                            }
+                            n == 0 -> {
+                                eof = true
+                                break
+                            }
+                            else -> {
+                                val err = errno
+                                if (err == EINTR) continue
+                                if (err == EAGAIN || err == EWOULDBLOCK) {
+                                    if ((rev and (POLLHUP or POLLERR)) != 0) eof = true
+                                    break
+                                }
+                                eof = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!stoppedEarly) {
+                val tail = decoder.flush()
+                if (tail.isNotEmpty() && !onChunk(tail, tail.length)) {
+                    stoppedEarly = true
+                    killGroupAndReap()
+                }
+            }
+
+            if (stoppedEarly) {
+                killGroupAndReap()
+                return@withContext 0
+            }
+
+            while (!reaped) {
+                try {
+                    coroutineContext.ensureActive()
+                } catch (e: CancellationException) {
+                    killGroupAndReap()
+                    throw e
+                }
+                val w = waitpidNoIntr(WNOHANG)
+                if (w > 0 || w < 0) {
+                    reaped = true
+                    break
+                }
+                poll(null, 0u, 15)
+            }
+            val raw = statusVar.value
+            val sig = raw and 0x7F
+            if (sig == 0) (raw shr 8) and 0xFF else 128 + sig
+        } finally {
+            close(readFd)
+        }
+    }
+}
+
+internal actual suspend fun nativeRunSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    maxOutputBytes: Int,
+): NativeSearchResult? {
+    val sb = StringBuilder()
+    var bytesAcc = 0
+    val code = executeMacOsSearchBinary(binary, args, cwd) { chunk, rawBytes ->
+        sb.append(chunk)
+        bytesAcc += rawBytes
+        bytesAcc < maxOutputBytes
+    } ?: return null
+    return NativeSearchResult(stdout = sb.toString(), exitCode = code)
+}
+
+internal actual suspend fun nativeStreamSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int? {
+    val splitter = NativeLineSplitter()
+    var stoppedEarly = false
+    val code = executeMacOsSearchBinary(binary, args, cwd) { chunk, _ ->
+        val keep = splitter.feed(chunk, onLine)
+        if (!keep) stoppedEarly = true
+        keep
+    } ?: return null
+    if (!stoppedEarly && !splitter.finish(onLine)) {
+        return 0
+    }
+    return code
 }

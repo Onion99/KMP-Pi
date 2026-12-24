@@ -2,6 +2,7 @@
 
 package dev.pi.coding.platform
 
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.shortHexId
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -38,6 +39,70 @@ internal expect fun nativeRename(from: String, to: String): Boolean
 internal expect fun nativeRemove(path: String): Boolean
 internal expect fun nativeCopyToClipboard(text: String): Boolean
 internal expect fun createNativeProcessExecutor(): ProcessExecutor
+internal expect suspend fun nativeRunSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    maxOutputBytes: Int,
+): NativeSearchResult?
+internal expect suspend fun nativeStreamSearchBinary(
+    binary: String,
+    args: List<String>,
+    cwd: String,
+    onLine: (String) -> Boolean,
+): Int?
+
+internal object NativeSearchBinaryCache {
+    private val lock = createPiLock()
+    private val availability = HashMap<String, Boolean>()
+
+    fun isKnownMissing(binary: String): Boolean = lock.withLock { availability[binary] == false }
+    fun markAvailable(binary: String) = lock.withLock { availability[binary] = true }
+    fun markMissing(binary: String) = lock.withLock { availability[binary] = false }
+}
+
+/**
+ * Streaming line splitter shared by Native Windows/Linux/macOS search binary runners.
+ */
+internal class NativeLineSplitter {
+    private val pending = StringBuilder()
+
+    fun feed(chunk: String, onLine: (String) -> Boolean): Boolean {
+        if (chunk.isEmpty()) return true
+        var start = 0
+        val len = chunk.length
+        while (start < len) {
+            val nl = chunk.indexOf('\n', start)
+            if (nl < 0) {
+                pending.append(chunk, start, len)
+                return true
+            }
+            val line = if (pending.isEmpty()) {
+                val end = if (nl > start && chunk[nl - 1] == '\r') nl - 1 else nl
+                chunk.substring(start, end)
+            } else {
+                if (nl > start) pending.append(chunk, start, nl)
+                val pLen = pending.length
+                val end = if (pLen > 0 && pending[pLen - 1] == '\r') pLen - 1 else pLen
+                val built = pending.substring(0, end)
+                pending.clear()
+                built
+            }
+            if (!onLine(line)) return false
+            start = nl + 1
+        }
+        return true
+    }
+
+    fun finish(onLine: (String) -> Boolean): Boolean {
+        if (pending.isEmpty()) return true
+        val pLen = pending.length
+        val end = if (pLen > 0 && pending[pLen - 1] == '\r') pLen - 1 else pLen
+        val built = pending.substring(0, end)
+        pending.clear()
+        return onLine(built)
+    }
+}
 
 /**
  * Streaming UTF-8 decoder preserving incomplete trailing multi-byte sequences across pipe chunks.
@@ -615,11 +680,11 @@ public actual suspend fun runNativeSearchBinary(
     args: List<String>,
     cwd: String,
     maxOutputBytes: Int,
-): NativeSearchResult? = null
+): NativeSearchResult? = nativeRunSearchBinary(binary, args, cwd, maxOutputBytes)
 
 public actual suspend fun streamNativeSearchBinary(
     binary: String,
     args: List<String>,
     cwd: String,
     onLine: (String) -> Boolean,
-): Int? = null
+): Int? = nativeStreamSearchBinary(binary, args, cwd, onLine)

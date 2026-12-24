@@ -70,12 +70,72 @@ public data class BeforeTreeNavigateResult(
 )
 
 /**
+ * Notification severity level for [ExtensionUiContext.notify].
+ */
+public enum class ExtensionUiNotifyLevel {
+    INFO,
+    WARNING,
+    ERROR,
+}
+
+/**
+ * Interactive UI bridge exposed to extensions, hooks, and tools via [ExtensionContext.ui] and
+ * [AgentSession.uiContext]. Implemented by JSONL `extension_ui_request`/`extension_ui_response`
+ * in [dev.pi.coding.modes.runRpcMode], interactive modals in [dev.pi.coding.modes.interactive.InteractiveMode],
+ * and [NoOpExtensionUiContext] in headless/print modes.
+ */
+public interface ExtensionUiContext {
+    public val hasUi: Boolean get() = false
+
+    public suspend fun select(
+        title: String,
+        options: List<String>,
+        timeoutMs: Long? = null,
+    ): String? = null
+
+    public suspend fun confirm(
+        title: String,
+        message: String,
+        timeoutMs: Long? = null,
+    ): Boolean = false
+
+    public suspend fun input(
+        title: String,
+        placeholder: String? = null,
+        timeoutMs: Long? = null,
+    ): String? = null
+
+    public suspend fun editor(
+        title: String,
+        prefill: String? = null,
+    ): String? = null
+
+    public fun notify(
+        message: String,
+        level: ExtensionUiNotifyLevel = ExtensionUiNotifyLevel.INFO,
+    ) {}
+
+    public fun setStatus(key: String, text: String?) {}
+    public fun setWidget(key: String, lines: List<String>?) {}
+    public fun setTitle(title: String) {}
+    public fun setEditorText(text: String) {}
+}
+
+/**
+ * Default no-op [ExtensionUiContext] for headless/print/non-interactive sessions.
+ */
+public object NoOpExtensionUiContext : ExtensionUiContext
+
+/**
  * Runtime context passed to [ExtensionCommand] handlers.
  */
 public class ExtensionContext(
     public val session: AgentSession,
     public val cwd: String = session.cwd,
 ) {
+    /** Active interactive or RPC UI bridge for dialogs, notifications, status, and editor updates. */
+    public val ui: ExtensionUiContext get() = session.uiContext
+
     /** Appends an opaque extension state entry to the active session JSONL log. */
     public fun appendCustomEntry(customType: String, data: JsonElement? = null): String =
         session.appendCustomEntry(customType, data)
