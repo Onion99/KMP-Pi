@@ -35,6 +35,7 @@ public open class Text(
 
     private var cachedWidth: Int = -1
     private var cachedText: String? = null
+    private var cachedBgFn: ((String) -> String)? = null
     private var cachedLines: List<String>? = null
 
     public fun setText(newText: String) {
@@ -50,29 +51,34 @@ public open class Text(
     }
 
     override fun render(width: Int): List<String> {
+        val currentBg = bgFn
         val existing = cachedLines
-        if (cachedWidth == width && existing != null && (cachedText === text || cachedText == text)) {
+        if (cachedWidth == width && cachedBgFn === currentBg && existing != null && (cachedText === text || cachedText == text)) {
             return existing
         }
         if (text.isBlank()) {
             cachedWidth = width
             cachedText = text
+            cachedBgFn = currentBg
             cachedLines = emptyList()
             return emptyList()
         }
-        val innerW = (width - paddingX * 2).coerceAtLeast(1)
+        val safePadX = paddingX.coerceAtLeast(0)
+        val safePadY = paddingY.coerceAtLeast(0)
+        val innerW = (width - safePadX * 2).coerceAtLeast(1)
         val wrapped = wrapTextWithAnsi(text, innerW)
-        val padLeft = " ".repeat(paddingX.coerceAtLeast(0))
-        val out = mutableListOf<String>()
-        val emptyLine = padToWidth("", width).let { bgFn?.invoke(it) ?: it }
-        repeat(paddingY) { out += emptyLine }
+        val padLeft = if (safePadX == 0) "" else " ".repeat(safePadX)
+        val out = ArrayList<String>(wrapped.size + safePadY * 2)
+        val emptyLine = if (currentBg != null) currentBg.invoke(padToWidth("", width)) else ""
+        repeat(safePadY) { out += emptyLine }
         for (line in wrapped) {
-            val padded = padToWidth(padLeft + line, width)
-            out += bgFn?.invoke(padded) ?: padded
+            val prefixed = if (padLeft.isEmpty()) line else padLeft + line
+            out += if (currentBg != null) currentBg.invoke(padToWidth(prefixed, width)) else prefixed
         }
-        repeat(paddingY) { out += emptyLine }
+        repeat(safePadY) { out += emptyLine }
         cachedWidth = width
         cachedText = text
+        cachedBgFn = currentBg
         cachedLines = out
         return out
     }
@@ -111,13 +117,15 @@ public class TruncatedText(
             return existing
         }
         val firstLine = text.substringBefore('\n')
-        val innerW = (width - paddingX * 2).coerceAtLeast(1)
-        val trunc = truncateToWidth(firstLine, innerW, pad = paddingX == 0)
-        val line = if (paddingX == 0) trunc else padToWidth(" ".repeat(paddingX) + trunc, width)
-        val out = ArrayList<String>(1 + paddingY * 2)
-        repeat(paddingY) { out += "" }
+        val safePadX = paddingX.coerceAtLeast(0)
+        val safePadY = paddingY.coerceAtLeast(0)
+        val innerW = (width - safePadX * 2).coerceAtLeast(1)
+        val trunc = truncateToWidth(firstLine, innerW, pad = false)
+        val line = if (safePadX == 0) trunc else " ".repeat(safePadX) + trunc
+        val out = ArrayList<String>(1 + safePadY * 2)
+        repeat(safePadY) { out += "" }
         out += line
-        repeat(paddingY) { out += "" }
+        repeat(safePadY) { out += "" }
         cachedWidth = width
         cachedText = text
         cachedLines = out
@@ -481,9 +489,9 @@ public class ScrollView(
     public fun scrollBy(delta: Int): Int {
         val before = scrollTop
         val maxTop = (lastContentHeight - lastViewportHeight).coerceAtLeast(0)
-        if (anchorMode == ScrollAnchorMode.END || anchorMode == ScrollAnchorMode.FROM_BOTTOM) {
+        if (follow == ScrollFollow.END && (anchorMode == ScrollAnchorMode.END || anchorMode == ScrollAnchorMode.FROM_BOTTOM)) {
             val nextFromBottom = (anchorLinesFromBottom - delta).coerceIn(0, maxTop)
-            if (nextFromBottom == 0 && follow == ScrollFollow.END) {
+            if (nextFromBottom == 0) {
                 scrollToEnd()
             } else {
                 anchorMode = ScrollAnchorMode.FROM_BOTTOM
@@ -520,11 +528,25 @@ public class ScrollView(
 
     public fun scrollToEnd() {
         val maxTop = (lastContentHeight - lastViewportHeight).coerceAtLeast(0)
-        anchorMode = ScrollAnchorMode.END
-        anchorLinesFromBottom = 0
-        pendingAbsoluteTop = null
-        scrollTop = maxTop
-        followingEnd = (follow == ScrollFollow.END)
+        if (follow == ScrollFollow.END) {
+            anchorMode = ScrollAnchorMode.END
+            anchorLinesFromBottom = 0
+            pendingAbsoluteTop = null
+            scrollTop = maxTop
+            followingEnd = true
+        } else {
+            anchorMode = ScrollAnchorMode.ABSOLUTE
+            anchorLinesFromBottom = 0
+            pendingAbsoluteTop = if (lastContentHeight == 0) Int.MAX_VALUE else maxTop
+            scrollTop = maxTop
+            followingEnd = false
+        }
+    }
+
+    internal fun restorePendingAbsoluteTop(top: Int?) {
+        if (top != null && anchorMode == ScrollAnchorMode.ABSOLUTE) {
+            pendingAbsoluteTop = top
+        }
     }
 
     internal fun applyWindowMetrics(

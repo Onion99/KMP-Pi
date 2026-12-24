@@ -199,7 +199,7 @@ private suspend fun handleRpcCommand(
             val images = parseImages(cmd["images"])
             val streamingBehavior = cmd["streamingBehavior"]?.jsonPrimitive?.contentOrNull
 
-            if (session.isStreaming) {
+            if (session.isBusy) {
                 val disposition = session.prompt(message, PromptOptions(images = images, streamingBehavior = streamingBehavior))
                 emit(rpcSuccess(id, type, buildJsonObject { put("disposition", disposition) }))
             } else {

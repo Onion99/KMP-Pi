@@ -1002,11 +1002,14 @@ public suspend fun beginMcpOAuthSignIn(
             resource = info.resource,
             scope = effectiveScope,
         )
+        val existing = store.load(stateKey)
         store.save(
             stateKey,
             McpOAuthState(
                 serverUrl = serverUrl,
                 clientInfo = resolvedClient,
+                tokens = existing?.tokens,
+                tokensExpireAt = existing?.tokensExpireAt,
                 codeVerifier = pkce.verifier,
                 oauthState = state,
                 redirectUri = redirectUri,
@@ -1181,11 +1184,14 @@ public suspend fun signInMcpOAuth(
                 resource = info.resource,
                 scope = effectiveScope,
             )
+            val existing = store.load(stateKey)
             store.save(
                 stateKey,
                 McpOAuthState(
                     serverUrl = serverUrl,
                     clientInfo = resolvedClient,
+                    tokens = existing?.tokens,
+                    tokensExpireAt = existing?.tokensExpireAt,
                     codeVerifier = pkce.verifier,
                     oauthState = state,
                     redirectUri = effectiveRedirectUri,

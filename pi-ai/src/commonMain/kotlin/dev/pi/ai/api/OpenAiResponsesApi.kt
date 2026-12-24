@@ -124,6 +124,7 @@ internal suspend fun consumeOpenAiResponsesSse(
     var activeReasoningItemOpen = false
     var activeThinkingPartsDone = 0
     var activeThinkingPartHasDeltas = false
+    var sawTerminalResponse = false
 
     suspend fun emitStartIfNeeded() {
         if (!started) {
@@ -337,8 +338,17 @@ internal suspend fun consumeOpenAiResponsesSse(
                             }
                         } else {
                             emitStartIfNeeded()
-                            blocks.add(ThinkingContent(thinking = "", thinkingSignature = serializedItem))
+                            val summaryText = (item["summary"] as? JsonArray)?.mapNotNull { elem ->
+                                (elem as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                            }?.joinToString("\n\n").orEmpty()
+                            blocks.add(ThinkingContent(thinking = summaryText, thinkingSignature = serializedItem))
+                            val idx = blocks.lastIndex
                             output = output.copy(content = blocks.toList())
+                            stream.send(AssistantMessageEvent.ThinkingStart(idx, output))
+                            if (summaryText.isNotEmpty()) {
+                                stream.send(AssistantMessageEvent.ThinkingDelta(idx, summaryText, output))
+                            }
+                            stream.send(AssistantMessageEvent.ThinkingEnd(idx, summaryText, output))
                         }
                         activeReasoningItemOpen = false
                         activeThinkingPartsDone = 0
@@ -415,6 +425,7 @@ internal suspend fun consumeOpenAiResponsesSse(
             "response.function_call_arguments.done" -> {
                 val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull ?: return@executeSsePost
                 val acc = toolItemsById[itemId] ?: return@executeSsePost
+                if (acc.finalized) return@executeSsePost
                 val parsed = acc.argsAcc.finalize(obj["arguments"]?.jsonPrimitive?.contentOrNull)
                 val tc = ToolCall(
                     id = acc.callId,
@@ -428,6 +439,7 @@ internal suspend fun consumeOpenAiResponsesSse(
                 stream.send(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
             }
             "response.completed", "response.incomplete", "response.done" -> {
+                sawTerminalResponse = true
                 val resp = obj["response"] as? JsonObject
                 if (resp != null) {
                     output = output.copy(
@@ -460,7 +472,11 @@ internal suspend fun consumeOpenAiResponsesSse(
                     status == "failed" -> StopReason.ERROR
                     status == "cancelled" -> StopReason.ABORTED
                     eventType == "response.incomplete" || status == "incomplete" -> {
-                        if (incompleteReason == "content_filter") StopReason.ERROR else StopReason.LENGTH
+                        if (incompleteReason == null || incompleteReason == "max_output_tokens") {
+                            StopReason.LENGTH
+                        } else {
+                            StopReason.ERROR
+                        }
                     }
                     blocks.any { it is ToolCall } -> StopReason.TOOL_USE
                     else -> StopReason.STOP
@@ -517,12 +533,19 @@ internal suspend fun consumeOpenAiResponsesSse(
             stream.send(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
         }
     }
+    val prematureEof = !sawTerminalResponse
     val finalReason = when {
+        prematureEof -> StopReason.ERROR
         output.stopReason != StopReason.PENDING -> output.stopReason
         blocks.any { it is ToolCall } -> StopReason.TOOL_USE
         else -> StopReason.STOP
     }
-    val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
+    val errMsg = if (prematureEof && output.errorMessage == null) {
+        "OpenAI Responses stream ended prematurely before response.completed"
+    } else {
+        output.errorMessage
+    }
+    val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason, errorMessage = errMsg)
     if (finalReason == StopReason.ERROR || finalReason == StopReason.ABORTED) {
         stream.send(AssistantMessageEvent.Error(finalReason, finalMsg))
     } else {

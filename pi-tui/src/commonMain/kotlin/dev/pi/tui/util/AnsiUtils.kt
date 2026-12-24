@@ -12,6 +12,8 @@ public data class RgbColor(val r: Int, val g: Int, val b: Int)
  */
 public object AnsiColors {
     public const val RESET: String = "\u001B[0m"
+    public const val FG_RESET: String = "\u001B[39m"
+    public const val BG_RESET: String = "\u001B[49m"
     private val FG_256_CACHE: Array<String> = Array(256) { "\u001B[38;5;${it}m" }
     private val BG_256_CACHE: Array<String> = Array(256) { "\u001B[48;5;${it}m" }
 
@@ -126,8 +128,8 @@ public fun ansiCodeLength(str: String, pos: Int): Int {
             }
             0
         }
-        ']', '_' -> {
-            // OSC (ESC ]) or APC (ESC _): terminated by BEL (\x07) or ST (ESC \)
+        ']', '_', 'P', '^', 'X' -> {
+            // OSC (ESC ]), APC (ESC _), DCS (ESC P), PM (ESC ^), SOS (ESC X): terminated by BEL or ST (ESC \)
             val limit = minOf(len, pos + MAX_OSC_APC_SEQUENCE_LEN)
             var i = pos + 2
             while (i < limit) {
@@ -140,7 +142,15 @@ public fun ansiCodeLength(str: String, pos: Int): Int {
             }
             0
         }
-        else -> 0
+        '(', ')', '*', '+', '#', '%' -> {
+            // 3-byte nF / charset designation sequences such as `tput sgr0` (`\x1b(B`)
+            if (pos + 2 < len && str[pos + 2].code in 0x20..0x7E) 3 else 0
+        }
+        else -> {
+            val c1 = str[pos + 1].code
+            // 2-byte ESC Fe/Fp/Fs final sequences (e.g., `\x1b7`, `\x1b8`, `\x1bc`, `\x1bM`)
+            if (c1 in 0x30..0x7E) 2 else 0
+        }
     }
 }
 
@@ -271,8 +281,15 @@ public fun codePointWidth(cp: Int): Int {
 }
 
 private fun isZeroWidthCodePoint(cp: Int): Boolean =
-    cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0xFEFF ||
+    cp == 0x00AD || // Soft hyphen
+        cp == 0x200B || cp == 0x200C || cp == 0x200D ||
+        cp == 0x200E || cp == 0x200F || // LRM / RLM
+        cp in 0x202A..0x202E || // Bidi embedding/override (Trojan Source)
+        cp in 0x2060..0x2069 || // Word joiner & bidi isolates
+        cp == 0x20E3 || // Combining enclosing keycap
+        cp == 0xFEFF ||
         cp in 0x0300..0x036F ||
+        cp in 0x0483..0x0489 || // Cyrillic combining marks
         cp in 0x0591..0x05BD || cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 ||
         cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7 ||
         cp in 0x0610..0x061A || cp in 0x064B..0x065F || cp == 0x0670 ||
@@ -280,7 +297,8 @@ private fun isZeroWidthCodePoint(cp: Int): Boolean =
         cp in 0x06EA..0x06ED ||
         cp in 0x0900..0x0902 || cp == 0x093A || cp == 0x093C || cp in 0x0941..0x0948 ||
         cp == 0x094D || cp in 0x0951..0x0957 ||
-        cp == 0x0E31 || cp in 0x0E34..0x0E3A || cp in 0x0E47..0x0E4E ||
+        cp in 0x0E31..0x0E31 || cp in 0x0E34..0x0E3A || cp in 0x0E47..0x0E4E ||
+        cp in 0x1160..0x11FF || // Hangul Jamo medial vowels & trailing consonants
         cp in 0x1AB0..0x1AFF ||
         cp in 0x1DC0..0x1DFF ||
         cp in 0x20D0..0x20FF ||
@@ -382,10 +400,14 @@ public fun graphemeWidth(str: String, start: Int, end: Int): Int {
         }
         i += step
     }
-    if (hasEmojiJoinerOrMod || hasVs16) return 2
+    if (hasEmojiJoinerOrMod) return 2
+    if (hasVs16 && isVs16EmojiCandidate(firstCp)) return 2
     if (hasVs15) return 1
     return codePointWidth(firstCp)
 }
+
+private fun isVs16EmojiCandidate(cp: Int): Boolean =
+    cp >= 0x203C || cp == 0x00A9 || cp == 0x00AE || cp == '#'.code || cp == '*'.code || cp in '0'.code..'9'.code
 
 private fun isWideCodePoint(cp: Int): Boolean =
     cp >= 0x1100 && (
@@ -408,7 +430,8 @@ private fun isWideCodePoint(cp: Int): Boolean =
             cp in 0x2795..0x2797 || cp == 0x27B0 || cp == 0x27BF ||
             cp == 0x2B1B || cp == 0x2B1C || cp == 0x2B50 || cp == 0x2B55 ||
             cp in 0x2E80..0x303E ||
-            cp in 0x3040..0xA4CF ||
+            cp in 0x3040..0x4DBF ||
+            cp in 0x4E00..0xA4CF ||
             cp in 0xAC00..0xD7A3 ||
             cp in 0xF900..0xFAFF ||
             cp in 0xFE10..0xFE19 ||
@@ -422,6 +445,26 @@ private fun isWideCodePoint(cp: Int): Boolean =
             cp in 0x1FA70..0x1FAFF ||
             cp in 0x20000..0x3FFFD
         )
+
+private const val BMP_TAG_ZERO: Byte = 0
+private const val BMP_TAG_W1: Byte = 1
+private const val BMP_TAG_W2: Byte = 2
+private const val BMP_TAG_SPECIAL: Byte = 3
+
+/**
+ * 64 KB O(1) BMP display-width & grapheme-safety lookup table:
+ * - `1` / `2`: non-extending width-1 / width-2 BMP code point (ASCII, box-drawing, symbols, CJK, Hangul)
+ * - `0`: zero-width / combining / control character
+ * - `3`: ESC, tab, surrogates, or ZWJ requiring slow-path inspection
+ */
+private val BMP_WIDTH_TAG: ByteArray = ByteArray(65536) { cp ->
+    when {
+        cp == 0x1B || cp == '\t'.code || cp == 0x200D || cp in 0xD800..0xDFFF -> BMP_TAG_SPECIAL
+        cp < 0x20 || cp in 0x7F..0x9F || isZeroWidthCodePoint(cp) -> BMP_TAG_ZERO
+        isWideCodePoint(cp) -> BMP_TAG_W2
+        else -> BMP_TAG_W1
+    }
+}
 
 /**
  * Returns the UTF-16 start offset of the grapheme cluster immediately preceding [offset] in [str].
@@ -501,14 +544,21 @@ internal fun codePointAt(str: String, index: Int): Int {
 public fun visibleWidth(str: String): Int {
     val len = str.length
     if (len == 0) return 0
+    val table = BMP_WIDTH_TAG
     var width = 0
     var i = 0
     while (i < len) {
         val c = str[i]
-        val code = c.code
-        if (code in 0x20..0x7E) {
-            if (i + 1 >= len || str[i + 1].code in 0x20..0x7E || str[i + 1] == '\u001B') {
-                width++
+        val tag = table[c.code]
+        if (tag == BMP_TAG_W1 || tag == BMP_TAG_W2) {
+            if (i + 1 >= len) {
+                width += tag.toInt()
+                break
+            }
+            val nextC = str[i + 1]
+            val nextTag = table[nextC.code]
+            if (nextTag == BMP_TAG_W1 || nextTag == BMP_TAG_W2 || nextC == '\u001B') {
+                width += tag.toInt()
                 i++
                 continue
             }
@@ -527,7 +577,7 @@ public fun visibleWidth(str: String): Int {
             i++
             continue
         }
-        if (code < 0x20 || code in 0x7F..0x9F) {
+        if (tag == BMP_TAG_ZERO) {
             i++
             continue
         }
@@ -563,7 +613,25 @@ public class AnsiCodeTracker {
             fgMode != 0 || bgMode != 0 || hyperlinkOpen != null
 
     public fun process(code: String) {
-        processSlice(code, 0, code.length)
+        val len = code.length
+        if (len < 3) return
+        val firstLen = if (code[0] == '\u001B') ansiCodeLength(code, 0) else 0
+        if (firstLen == len) {
+            processSlice(code, 0, len)
+            return
+        }
+        var i = 0
+        while (i < len) {
+            if (code[i] == '\u001B') {
+                val seqLen = ansiCodeLength(code, i)
+                if (seqLen > 0 && i + seqLen <= len) {
+                    processSlice(code, i, i + seqLen)
+                    i += seqLen
+                    continue
+                }
+            }
+            i++
+        }
     }
 
     private fun nextSgrParam(str: String, bodyEnd: Int): Int {
@@ -577,6 +645,13 @@ public class AnsiCodeTracker {
                 pos++
                 break
             }
+            if (ch == ':') {
+                // Skip remaining colon sub-parameters within this semicolon group so e.g. `4:3`
+                // returns primary `4` instead of concatenating into `43` (yellow background).
+                while (pos < bodyEnd && str[pos] != ';') pos++
+                if (pos < bodyEnd && str[pos] == ';') pos++
+                break
+            }
             if (ch in '0'..'9') {
                 value = value * 10 + (ch - '0')
                 hasDigit = true
@@ -585,6 +660,66 @@ public class AnsiCodeTracker {
         }
         parsePos = pos
         return if (hasDigit) value else 0
+    }
+
+    private fun parseColonSubInt(str: String, start: Int, end: Int): Int {
+        if (start >= end) return -1
+        var v = 0
+        var i = start
+        while (i < end) {
+            val ch = str[i]
+            if (ch !in '0'..'9') return -1
+            v = v * 10 + (ch - '0')
+            i++
+        }
+        return v
+    }
+
+    private fun processColonSgrGroup(str: String, grpStart: Int, grpEnd: Int) {
+        val c1 = str.indexOf(':', grpStart)
+        if (c1 < 0 || c1 >= grpEnd) return
+        val primary = parseColonSubInt(str, grpStart, c1)
+        when (primary) {
+            4 -> {
+                // Underline styles: 4:0 = off, 4:1..5 = underline variants
+                val c2 = str.indexOf(':', c1 + 1).let { if (it in (c1 + 1) until grpEnd) it else grpEnd }
+                val sub = parseColonSubInt(str, c1 + 1, c2)
+                underline = sub != 0
+            }
+            38, 48 -> {
+                // ITU T.416 colon colors: `38:5:idx`, `38:2:r:g:b`, or `38:2:cs:r:g:b`
+                val subs = IntArray(6) { -1 }
+                var count = 0
+                var s = c1 + 1
+                while (s <= grpEnd && count < subs.size) {
+                    val nextC = str.indexOf(':', s).let { if (it in s until grpEnd) it else grpEnd }
+                    subs[count++] = parseColonSubInt(str, s, nextC)
+                    if (nextC >= grpEnd) break
+                    s = nextC + 1
+                }
+                val mode = subs[0]
+                if (mode == 5 && count >= 2 && subs[1] >= 0) {
+                    if (primary == 38) { fgMode = 2; fgVal = subs[1] } else { bgMode = 2; bgVal = subs[1] }
+                } else if (mode == 2) {
+                    val r: Int
+                    val g: Int
+                    val b: Int
+                    if (count >= 5) {
+                        // 38:2:colorspace:r:g:b (colorspace may be empty -> -1)
+                        r = subs[2]; g = subs[3]; b = subs[4]
+                    } else if (count >= 4) {
+                        // 38:2:r:g:b
+                        r = subs[1]; g = subs[2]; b = subs[3]
+                    } else {
+                        r = -1; g = -1; b = -1
+                    }
+                    if (r >= 0 && g >= 0 && b >= 0) {
+                        val packed = ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+                        if (primary == 38) { fgMode = 3; fgVal = packed } else { bgMode = 3; bgVal = packed }
+                    }
+                }
+            }
+        }
     }
 
     internal fun processSlice(str: String, start: Int, end: Int) {
@@ -617,9 +752,27 @@ public class AnsiCodeTracker {
             resetSgr()
             return
         }
+        // Reject private/intermediate CSI ...m sequences (e.g., XTMODKEYS `\x1b[>4;2m`, `\x1b[?4m`)
+        for (k in bodyStart until bodyEnd) {
+            val ch = str[k]
+            if (ch !in '0'..'9' && ch != ';' && ch != ':') return
+        }
 
+        val trailingEmptyReset = str[bodyEnd - 1] == ';'
         parsePos = bodyStart
         while (parsePos < bodyEnd) {
+            val grpStart = parsePos
+            var colonPos = -1
+            var scan = grpStart
+            while (scan < bodyEnd && str[scan] != ';') {
+                if (str[scan] == ':' && colonPos < 0) colonPos = scan
+                scan++
+            }
+            if (colonPos >= 0) {
+                processColonSgrGroup(str, grpStart, scan)
+                parsePos = if (scan < bodyEnd) scan + 1 else bodyEnd
+                continue
+            }
             val p = nextSgrParam(str, bodyEnd)
             if (p < 0) break
             when (p) {
@@ -643,6 +796,17 @@ public class AnsiCodeTracker {
                 39 -> { fgMode = 0; fgVal = 0 }
                 in 40..47, in 100..107 -> { bgMode = 1; bgVal = p }
                 49 -> { bgMode = 0; bgVal = 0 }
+                58 -> {
+                    // Semicolon underline color (`58;5;n` / `58;2;r;g;b`): consume sub-args cleanly
+                    val mode = nextSgrParam(str, bodyEnd)
+                    if (mode == 5) {
+                        nextSgrParam(str, bodyEnd)
+                    } else if (mode == 2) {
+                        nextSgrParam(str, bodyEnd)
+                        nextSgrParam(str, bodyEnd)
+                        nextSgrParam(str, bodyEnd)
+                    }
+                }
                 38 -> {
                     val mode = nextSgrParam(str, bodyEnd)
                     if (mode == 5) {
@@ -675,34 +839,49 @@ public class AnsiCodeTracker {
                 }
             }
         }
+        if (trailingEmptyReset) resetSgr()
     }
 
     public fun getActiveCodes(): String {
         if (!hasActiveStyles) return ""
-        return buildString {
-            if (bold) append("\u001B[1m")
-            if (dim) append("\u001B[2m")
-            if (italic) append("\u001B[3m")
-            if (underline) append("\u001B[4m")
-            if (blink) append("\u001B[5m")
-            if (inverse) append("\u001B[7m")
-            if (hidden) append("\u001B[8m")
-            if (strikethrough) append("\u001B[9m")
-            when (fgMode) {
-                1 -> append("\u001B[").append(fgVal).append('m')
-                2 -> append("\u001B[38;5;").append(fgVal).append('m')
-                3 -> append("\u001B[38;2;")
-                    .append((fgVal ushr 16) and 0xFF).append(';')
-                    .append((fgVal ushr 8) and 0xFF).append(';')
-                    .append(fgVal and 0xFF).append('m')
-            }
-            when (bgMode) {
-                1 -> append("\u001B[").append(bgVal).append('m')
-                2 -> append("\u001B[48;5;").append(bgVal).append('m')
-                3 -> append("\u001B[48;2;")
-                    .append((bgVal ushr 16) and 0xFF).append(';')
-                    .append((bgVal ushr 8) and 0xFF).append(';')
-                    .append(bgVal and 0xFF).append('m')
+        val hasSgr = bold || dim || italic || underline || blink || inverse || hidden || strikethrough ||
+            fgMode != 0 || bgMode != 0
+        return buildString(32) {
+            if (hasSgr) {
+                append("\u001B[")
+                var first = true
+                fun sep() {
+                    if (first) first = false else append(';')
+                }
+                if (bold) { sep(); append('1') }
+                if (dim) { sep(); append('2') }
+                if (italic) { sep(); append('3') }
+                if (underline) { sep(); append('4') }
+                if (blink) { sep(); append('5') }
+                if (inverse) { sep(); append('7') }
+                if (hidden) { sep(); append('8') }
+                if (strikethrough) { sep(); append('9') }
+                when (fgMode) {
+                    1 -> { sep(); append(fgVal) }
+                    2 -> { sep(); append("38;5;"); append(fgVal) }
+                    3 -> {
+                        sep(); append("38;2;")
+                        append((fgVal ushr 16) and 0xFF).append(';')
+                        append((fgVal ushr 8) and 0xFF).append(';')
+                        append(fgVal and 0xFF)
+                    }
+                }
+                when (bgMode) {
+                    1 -> { sep(); append(bgVal) }
+                    2 -> { sep(); append("48;5;"); append(bgVal) }
+                    3 -> {
+                        sep(); append("48;2;")
+                        append((bgVal ushr 16) and 0xFF).append(';')
+                        append((bgVal ushr 8) and 0xFF).append(';')
+                        append(bgVal and 0xFF)
+                    }
+                }
+                append('m')
             }
             hyperlinkOpen?.let(::append)
         }
@@ -814,11 +993,26 @@ private fun mayNeedLineEndReset(text: String): Boolean {
                     j++
                     continue
                 }
+                if (c == ':') {
+                    // Colon SGR sub-parameters (e.g. `4:3` curly underline, `38:2::r:g:b`, `58:5:n`)
+                    if (hasDigits && skipColorArgs == 0 && (param == 4 || param == 9)) {
+                        return true
+                    }
+                    // Skip remaining colon sub-params in this semicolon group
+                    while (j < len && text[j] != ';' && text[j] != 'm' && text[j].code !in 0x40..0x7E) j++
+                    param = 0
+                    hasDigits = false
+                    if (j < len && text[j] == ';') {
+                        j++
+                        continue
+                    }
+                    break
+                }
                 if (c == ';' || c == 'm') {
                     if (hasDigits) {
                         if (skipColorArgs > 0) {
                             skipColorArgs--
-                        } else if (param == 38 || param == 48) {
+                        } else if (param == 38 || param == 48 || param == 58) {
                             // 38;5;n (2 args) or 38;2;r;g;b (4 args): peek next param
                             skipColorArgs = if (c == ';' && j + 1 < len && text[j + 1] == '2') 4 else 2
                         } else if (param == 4 || param == 9) {
@@ -997,6 +1191,7 @@ public fun truncateToWidth(
     val ellipsisWidth = if (ellipsis.isEmpty()) 0 else visibleWidth(ellipsis)
     val budget = (maxWidth - ellipsisWidth).coerceAtLeast(0)
 
+    val table = BMP_WIDTH_TAG
     var totalWidth = 0
     var cutIdx = -1
     var widthAtCut = 0
@@ -1005,12 +1200,24 @@ public fun truncateToWidth(
     var i = 0
     while (i < len) {
         val c = text[i]
-        val code = c.code
+        val tag = table[c.code]
         val nextEnd: Int
         val cw: Int
-        if (code in 0x20..0x7E && (i + 1 >= len || text[i + 1].code in 0x20..0x7E || text[i + 1] == '\u001B')) {
-            nextEnd = i + 1
-            cw = 1
+        if (tag == BMP_TAG_W1 || tag == BMP_TAG_W2) {
+            if (i + 1 >= len) {
+                nextEnd = i + 1
+                cw = tag.toInt()
+            } else {
+                val nextC = text[i + 1]
+                val nextTag = table[nextC.code]
+                if (nextTag == BMP_TAG_W1 || nextTag == BMP_TAG_W2 || nextC == '\u001B') {
+                    nextEnd = i + 1
+                    cw = tag.toInt()
+                } else {
+                    nextEnd = nextGraphemeEnd(text, i)
+                    cw = graphemeWidth(text, i, nextEnd)
+                }
+            }
         } else if (c == '\u001B') {
             val ansiLen = ansiCodeLength(text, i)
             if (ansiLen > 0) {
@@ -1020,9 +1227,12 @@ public fun truncateToWidth(
             }
             nextEnd = i + 1
             cw = 0
+        } else if (tag == BMP_TAG_ZERO) {
+            nextEnd = i + 1
+            cw = 0
         } else {
             nextEnd = nextGraphemeEnd(text, i)
-            cw = if (nextEnd == i + 1 && code in 0x20..0x7E) 1 else graphemeWidth(text, i, nextEnd)
+            cw = graphemeWidth(text, i, nextEnd)
         }
         if (cutIdx < 0 && totalWidth + cw > budget) {
             cutIdx = i

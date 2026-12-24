@@ -151,8 +151,9 @@ public class FilterableSelectModal(
             width,
         )
         val divider = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4)))
+        val escAction = if (query.isNotEmpty()) "Esc clear" else "Esc close"
         val hint = InteractiveTheme.muted(
-            truncateToWidth("↑↓ navigate · Enter select · Type to filter · Esc close", width),
+            truncateToWidth("↑↓ navigate · Enter select · Type to filter · $escAction", width),
         )
 
         val listLines = list.render(width)
@@ -362,7 +363,11 @@ public class CommandPaletteComponent(
                 val labelStyled = if (selected) AnsiColors.bold(InteractiveTheme.primary(item.label)) else InteractiveTheme.primary(item.label)
                 val isCurrentItem = item.meta.startsWith("current") || item.meta == "active"
                 val statusDot = if (isCurrentItem) InteractiveTheme.success("● ") else ""
-                val metaStyled = if (item.meta.isNotBlank()) InteractiveTheme.muted(item.meta) else ""
+                val metaStyled = when {
+                    item.meta.isBlank() -> ""
+                    selected -> InteractiveTheme.secondary(item.meta)
+                    else -> InteractiveTheme.muted(item.meta)
+                }
                 val row = spreadLeftRight("$arrow$catStyled  $statusDot$labelStyled", metaStyled, width)
                 out += if (selected) {
                     InteractiveTheme.fillSurface(row, width, InteractiveTheme.current.bgSelected)
@@ -376,8 +381,9 @@ public class CommandPaletteComponent(
         }
 
         out += divider
+        val escAction = if (query.isNotEmpty()) "Esc clear" else "Esc close"
         out += InteractiveTheme.muted(
-            truncateToWidth("↑↓ navigate · Enter run · Tab filter ($catLabel) · Esc close", width),
+            truncateToWidth("↑↓ navigate · Enter run · Tab filter ($catLabel) · $escAction", width),
         )
         cachedWidth = width
         cachedMaxVisible = maxVis
@@ -654,14 +660,17 @@ public class ModelSelectorModal(
                 }
                 val tags = buildString {
                     if (item.isCurrent) append(" ").append(InteractiveTheme.accent("(current)"))
-                    if (item.isDefault) append(" ").append(InteractiveTheme.muted("· default"))
+                    if (item.isDefault) {
+                        val defStyle = if (selected) InteractiveTheme::secondary else InteractiveTheme::muted
+                        append(" ").append(defStyle("· default"))
+                    }
                 }
                 val left = "$arrow$authDot $idStyled$tags"
                 val right = if (showMeta) {
                     val ctxText = if (item.model.contextWindow >= 1000) "${item.model.contextWindow / 1000}k" else ""
                     val kindText = if (item.model.reasoning) "reasoning" else "standard"
                     val meta = if (ctxText.isNotEmpty()) "$ctxText · $kindText" else kindText
-                    InteractiveTheme.muted(meta)
+                    if (selected) InteractiveTheme.secondary(meta) else InteractiveTheme.muted(meta)
                 } else {
                     ""
                 }
@@ -683,10 +692,11 @@ public class ModelSelectorModal(
         out.addAll(renderEffortSlider(width, selectedModel, effectiveEffort))
         out += divider
 
+        val escAction = if (query.isNotEmpty()) "Esc clear" else "Esc close"
         val hintText = when {
-            width < 44 -> "↑↓ model · ←→ effort · Enter · Esc"
-            onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Ctrl+S default · Esc"
-            else -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Esc close"
+            width < 44 -> "↑↓ model · ←→ effort · Enter · $escAction"
+            onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Ctrl+S default · $escAction"
+            else -> "↑↓ model · ←→ effort · Tab scope · Enter apply · $escAction"
         }
         out += InteractiveTheme.muted(truncateToWidth(hintText, width))
         cachedWidth = width

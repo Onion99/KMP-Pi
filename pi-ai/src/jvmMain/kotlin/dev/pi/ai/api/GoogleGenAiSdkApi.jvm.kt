@@ -35,6 +35,7 @@ import dev.pi.ai.model.TranscriptContext
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
+import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
 import dev.pi.ai.util.IdentityCache
@@ -208,6 +209,39 @@ public class GoogleGenAiSdkApi(
                                     }
 
                                     val fnCall = part.functionCall().orElse(null)
+                                    if (text == null && fnCall == null && thoughtSig != null) {
+                                        val expectedType = if (isThought) "thinking" else "text"
+                                        if (activeBlockIndex in blocks.indices && activeBlockType == expectedType) {
+                                            when (val cur = blocks[activeBlockIndex]) {
+                                                is ThinkingContent -> {
+                                                    blocks[activeBlockIndex] = cur.copy(thinkingSignature = thoughtSig)
+                                                    output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
+                                                }
+                                                is TextContent -> {
+                                                    blocks[activeBlockIndex] = cur.copy(textSignature = thoughtSig)
+                                                    output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
+                                                }
+                                                else -> Unit
+                                            }
+                                        } else {
+                                            closeActiveBlock()
+                                            val block: ContentBlock = if (isThought) {
+                                                ThinkingContent("", thinkingSignature = thoughtSig)
+                                            } else {
+                                                TextContent("", textSignature = thoughtSig)
+                                            }
+                                            blocks.add(block)
+                                            val idx = blocks.lastIndex
+                                            output = output.copy(content = blocks.toList(), usage = latestUsage ?: output.usage)
+                                            if (isThought) {
+                                                stream.send(AssistantMessageEvent.ThinkingStart(idx, output))
+                                                stream.send(AssistantMessageEvent.ThinkingEnd(idx, "", output))
+                                            } else {
+                                                stream.send(AssistantMessageEvent.TextStart(idx, output))
+                                                stream.send(AssistantMessageEvent.TextEnd(idx, "", output))
+                                            }
+                                        }
+                                    }
                                     if (fnCall != null) {
                                         closeActiveBlock()
                                         val name = fnCall.name().orElse("")
@@ -277,12 +311,22 @@ public class GoogleGenAiSdkApi(
             blocks.any { it is ToolCall } -> StopReason.TOOL_USE
             else -> StopReason.STOP
         }
+        val errMsg = if (finalReason == StopReason.ERROR && output.errorMessage == null) {
+            "Google GenAI stream terminated with finishReason=${output.rawStopReason ?: "ERROR"}"
+        } else {
+            output.errorMessage
+        }
         val finalMsg = output.copy(
             content = blocks.toList(),
             usage = latestUsage ?: output.usage,
             stopReason = finalReason,
+            errorMessage = errMsg,
         )
-        stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        if (finalReason == StopReason.ERROR) {
+            stream.send(AssistantMessageEvent.Error(finalReason, finalMsg))
+        } else {
+            stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        }
         stream.end(finalMsg)
     }
 
@@ -332,10 +376,20 @@ public class GoogleGenAiSdkApi(
                     ?: getEnv("GOOGLE_APPLICATION_CREDENTIALS")?.takeIf { it.isNotBlank() }
             }
         } else {
-            if (apiKey.isNullOrBlank()) {
+            val effectiveHeaders = mergeRequestHeaders(
+                defaults = emptyMap(),
+                modelHeaders = model.headers,
+                optionHeaders = options.headers,
+            )
+            val headerApiKey = effectiveHeaders.entries
+                .firstOrNull { it.key.equals("x-goog-api-key", ignoreCase = true) }
+                ?.value?.takeIf { it.isNotBlank() }
+            val hasBearerHeader = effectiveHeaders.entries
+                .any { it.key.equals("authorization", ignoreCase = true) && it.value.isNotBlank() }
+            effectiveKey = apiKey?.takeIf { it.isNotBlank() } ?: headerApiKey
+            if (effectiveKey == null && !hasBearerHeader) {
                 throw IllegalStateException("No API key for provider: ${model.provider}. Run `pi auth login google` or set GEMINI_API_KEY.")
             }
-            effectiveKey = apiKey
         }
 
         val key = GoogleClientKey(
@@ -368,7 +422,12 @@ public class GoogleGenAiSdkApi(
                     }
                 }
             } else {
-                builder.apiKey(effectiveKey!!)
+                if (effectiveKey != null) {
+                    builder.apiKey(effectiveKey)
+                } else {
+                    // Bearer-only custom gateway auth without x-goog-api-key: avoid sending bogus key value
+                    builder.apiKey("")
+                }
             }
             builder.build()
         }
@@ -438,8 +497,26 @@ public class GoogleGenAiSdkApi(
 
         val reasoning = options.reasoning
         if (model.reasoning && reasoning != null) {
+            val isGemini3 = model.id.contains("gemini-3", ignoreCase = true)
             val isGemini25Pro = model.id.contains("2.5-pro", ignoreCase = true)
-            if (reasoning != ThinkingLevel.OFF || !isGemini25Pro) {
+            if (isGemini3) {
+                if (reasoning != ThinkingLevel.OFF) {
+                    val level = when (clampThinkingLevel(model, reasoning)) {
+                        ThinkingLevel.MINIMAL -> "MINIMAL"
+                        ThinkingLevel.LOW -> "LOW"
+                        ThinkingLevel.MEDIUM -> "MEDIUM"
+                        ThinkingLevel.HIGH -> "HIGH"
+                        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "HIGH"
+                        ThinkingLevel.OFF -> "LOW"
+                    }
+                    builder.thinkingConfig(
+                        ThinkingConfig.builder()
+                            .includeThoughts(true)
+                            .thinkingLevel(level)
+                            .build(),
+                    )
+                }
+            } else if (reasoning != ThinkingLevel.OFF || !isGemini25Pro) {
                 val budget = when (reasoning) {
                     ThinkingLevel.OFF -> 0
                     ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
@@ -475,8 +552,36 @@ public class GoogleGenAiSdkApi(
         return builder.build()
     }
 
+    private val decodedImageCache = dev.pi.ai.util.IdentityCache<String, ByteArray>(maxEntries = 32)
+
+    private fun decodeBase64Safe(data: String): ByteArray {
+        decodedImageCache.get(data)?.let { return it }
+        val bytes = try {
+            Base64.getMimeDecoder().decode(data)
+        } catch (_: IllegalArgumentException) {
+            ByteArray(0)
+        }
+        // Only cache reasonably sized images (<= 8 MB) so weak entries stay bounded
+        if (bytes.isNotEmpty() && bytes.size <= 8 * 1024 * 1024) {
+            decodedImageCache.put(data, bytes)
+        }
+        return bytes
+    }
+
     internal fun convertContents(messages: List<Message>, model: Model): List<Content> {
-        val out = mutableListOf<Content>()
+        // Track (role, isFunctionResponseTurn, parts) so plain consecutive same-role turns merge cleanly
+        // without mixing functionResponse parts with trailing user text/image turns (which Gemini 2.5 rejects).
+        val grouped = mutableListOf<Triple<String, Boolean, MutableList<Part>>>()
+        fun appendRoleParts(role: String, parts: List<Part>, isFnResponse: Boolean = false) {
+            if (parts.isEmpty()) return
+            val last = grouped.lastOrNull()
+            if (last != null && last.first == role && last.second == isFnResponse) {
+                last.third.addAll(parts)
+            } else {
+                grouped.add(Triple(role, isFnResponse, parts.toMutableList()))
+            }
+        }
+
         val multimodalFnResponse = supportsMultimodalFunctionResponse(model.id)
         var i = 0
         while (i < messages.size) {
@@ -487,30 +592,37 @@ public class GoogleGenAiSdkApi(
                         when (b) {
                             is TextContent -> parts += Part.fromText(sanitizeSurrogates(b.text))
                             is ImageContent -> parts += Part.fromBytes(
-                                Base64.getDecoder().decode(b.data),
+                                decodeBase64Safe(b.data),
                                 b.mimeType,
                             )
                             else -> Unit
                         }
                     }
-                    out += Content.builder().role("user").parts(parts).build()
+                    if (parts.isEmpty()) parts += Part.fromText("")
+                    appendRoleParts("user", parts, isFnResponse = false)
                     i++
                 }
                 is AssistantMessage -> {
                     val parts = mutableListOf<Part>()
                     for (b in msg.content) {
                         when (b) {
-                            is TextContent -> if (b.text.isNotEmpty()) {
-                                val pb = Part.builder().text(sanitizeSurrogates(b.text))
-                                decodeSignatureBytes(b.textSignature)?.let { pb.thoughtSignature(it) }
-                                parts += pb.build()
+                            is TextContent -> {
+                                val sig = decodeSignatureBytes(b.textSignature)
+                                if (b.text.isNotEmpty() || sig != null) {
+                                    val pb = Part.builder()
+                                    if (b.text.isNotEmpty()) pb.text(sanitizeSurrogates(b.text))
+                                    if (sig != null) pb.thoughtSignature(sig)
+                                    parts += pb.build()
+                                }
                             }
-                            is ThinkingContent -> if (b.thinking.isNotEmpty()) {
-                                val pb = Part.builder()
-                                    .text(sanitizeSurrogates(b.thinking))
-                                    .thought(true)
-                                decodeSignatureBytes(b.thinkingSignature)?.let { pb.thoughtSignature(it) }
-                                parts += pb.build()
+                            is ThinkingContent -> {
+                                val sig = decodeSignatureBytes(b.thinkingSignature)
+                                if (b.thinking.isNotEmpty() || sig != null) {
+                                    val pb = Part.builder().thought(true)
+                                    if (b.thinking.isNotEmpty()) pb.text(sanitizeSurrogates(b.thinking))
+                                    if (sig != null) pb.thoughtSignature(sig)
+                                    parts += pb.build()
+                                }
                             }
                             is ToolCall -> {
                                 @Suppress("UNCHECKED_CAST")
@@ -528,9 +640,7 @@ public class GoogleGenAiSdkApi(
                             else -> Unit
                         }
                     }
-                    if (parts.isNotEmpty()) {
-                        out += Content.builder().role("model").parts(parts).build()
-                    }
+                    appendRoleParts("model", parts)
                     i++
                 }
                 is ToolResultMessage -> {
@@ -557,7 +667,7 @@ public class GoogleGenAiSdkApi(
                                     .inlineData(
                                         FunctionResponseBlob.builder()
                                             .mimeType(img.mimeType)
-                                            .data(Base64.getDecoder().decode(img.data))
+                                            .data(decodeBase64Safe(img.data))
                                             .build(),
                                     )
                                     .build()
@@ -571,23 +681,23 @@ public class GoogleGenAiSdkApi(
                             .build()
                         i++
                     }
-                    out += Content.builder().role("user").parts(parts).build()
+                    appendRoleParts("user", parts, isFnResponse = true)
                     if (trailingImages.isNotEmpty()) {
                         val imageParts = mutableListOf<Part>()
                         imageParts += Part.fromText("Tool result image:")
                         for (img in trailingImages) {
                             imageParts += Part.fromBytes(
-                                Base64.getDecoder().decode(img.data),
+                                decodeBase64Safe(img.data),
                                 img.mimeType,
                             )
                         }
-                        out += Content.builder().role("user").parts(imageParts).build()
+                        appendRoleParts("user", imageParts)
                     }
                 }
                 else -> i++
             }
         }
-        return out
+        return grouped.map { (role, _, parts) -> Content.builder().role(role).parts(parts).build() }
     }
 
     private fun decodeSignatureBytes(signature: String?): ByteArray? {

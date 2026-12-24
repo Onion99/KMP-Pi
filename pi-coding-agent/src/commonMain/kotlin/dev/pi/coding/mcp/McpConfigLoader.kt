@@ -288,7 +288,7 @@ public class FileMcpOAuthStateStore(
 
     override suspend fun save(key: String, state: McpOAuthState) {
         mutex.withLock {
-            val all = readAll().toMutableMap()
+            val all = readAll(strictOnCorrupt = true).toMutableMap()
             all[key] = state
             writeAll(all)
         }
@@ -296,12 +296,12 @@ public class FileMcpOAuthStateStore(
 
     override suspend fun delete(key: String) {
         mutex.withLock {
-            val all = readAll().toMutableMap()
+            val all = readAll(strictOnCorrupt = true).toMutableMap()
             if (all.remove(key) != null) writeAll(all)
         }
     }
 
-    private fun readAll(): Map<String, McpOAuthState> {
+    private fun readAll(strictOnCorrupt: Boolean = false): Map<String, McpOAuthState> {
         val exists = fs.exists(authFilePath) && fs.isFile(authFilePath)
         if (!exists) {
             cachedMap = emptyMap()
@@ -318,11 +318,26 @@ public class FileMcpOAuthStateStore(
         ) {
             return existing
         }
-        val text = runCatching { fs.readText(authFilePath).removePrefix("\uFEFF").trim() }.getOrNull().orEmpty()
+        val text = try {
+            fs.readText(authFilePath).removePrefix("\uFEFF").trim()
+        } catch (t: Throwable) {
+            if (strictOnCorrupt) throw t
+            return emptyMap()
+        }
         val parsed = if (text.isEmpty()) {
             emptyMap()
         } else {
-            runCatching { PiAiJson.decodeFromString(mapSerializer, text) }.getOrDefault(emptyMap())
+            try {
+                PiAiJson.decodeFromString(mapSerializer, text)
+            } catch (t: Throwable) {
+                if (strictOnCorrupt) {
+                    throw IllegalStateException(
+                        "Refusing to overwrite malformed MCP OAuth store '$authFilePath': ${t.message}",
+                        t,
+                    )
+                }
+                return emptyMap()
+            }
         }
         cachedMap = parsed
         cachedExisted = true

@@ -20,6 +20,7 @@ public class NodeProcessTerminal(
     private val defaultRows: Int = 24,
 ) : Terminal {
     private var dataListener: ((dynamic) -> Unit)? = null
+    private var endListener: (() -> Unit)? = null
     private var resizeListener: (() -> Unit)? = null
     private var escapeFlushTimer: dynamic = null
     private var rawMode = false
@@ -66,17 +67,27 @@ public class NodeProcessTerminal(
             }
             val str = chunk.toString()
             buf.process(str)
-            if (buf.hasPendingInput && !buf.isInPaste) {
+            if (running && buf.hasPendingInput && !buf.isInPaste) {
                 escapeFlushTimer = js("setTimeout")({
                     escapeFlushTimer = null
-                    buf.flushIncompleteSequence()
+                    if (running) buf.flushIncompleteSequence()
                 }, 25)
             }
         }
+        val onEndFn: () -> Unit = {
+            if (escapeFlushTimer != null) {
+                js("clearTimeout")(escapeFlushTimer)
+                escapeFlushTimer = null
+            }
+            buf.flush()
+            if (running) onInput("\u0004")
+        }
         val onResizeFn: () -> Unit = { onResize() }
         dataListener = onDataFn
+        endListener = onEndFn
         resizeListener = onResizeFn
         stdin.on("data", onDataFn)
+        stdin.on("end", onEndFn)
         stdout.on("resize", onResizeFn)
     }
 
@@ -90,8 +101,10 @@ public class NodeProcessTerminal(
         val stdin: dynamic = js("process.stdin")
         val stdout: dynamic = js("process.stdout")
         dataListener?.let { stdin.off("data", it) }
+        endListener?.let { stdin.off("end", it) }
         resizeListener?.let { stdout.off("resize", it) }
         dataListener = null
+        endListener = null
         resizeListener = null
         if (rawMode) {
             write("\u001B[?2004l")

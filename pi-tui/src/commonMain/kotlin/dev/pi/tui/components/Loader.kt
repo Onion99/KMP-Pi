@@ -11,6 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.concurrent.Volatile
 
 public val BRAILLE_SPINNER_FRAMES: List<String> = listOf("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
@@ -27,8 +28,11 @@ public open class Loader(
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : Component {
     private val loaderScope = scope
+    private val effectiveFrames: List<String> = frames.ifEmpty { BRAILLE_SPINNER_FRAMES }
+    @Volatile
     private var frameIdx = 0
     private var tickJob: Job? = null
+    @Volatile
     private var messageText: String = message
 
     public fun setMessage(newMessage: String) {
@@ -36,14 +40,14 @@ public open class Loader(
         tui?.requestRender()
     }
 
-    public fun currentSpinnerFrame(): String = frames[frameIdx % frames.size]
+    public fun currentSpinnerFrame(): String = effectiveFrames[frameIdx % effectiveFrames.size]
 
     public fun start() {
         if (tickJob?.isActive == true) return
         tickJob = loaderScope.launch {
             while (isActive) {
                 delay(intervalMs)
-                frameIdx = (frameIdx + 1) % frames.size
+                frameIdx = (frameIdx + 1) % effectiveFrames.size
                 tui?.requestRender()
             }
         }

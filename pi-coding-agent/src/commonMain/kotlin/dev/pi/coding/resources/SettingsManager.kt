@@ -43,6 +43,8 @@ public data class PiSettings(
     val theme: String? = null,
     val tuiMode: String = "fullscreen",
     val showInspector: Boolean = true,
+    val showThinking: Boolean = true,
+    val expandTools: Boolean = false,
 ) {
     internal fun sanitized(): PiSettings {
         val cleanRetry = retry.sanitized()
@@ -74,6 +76,8 @@ public class SettingsManager private constructor(
     public fun getTheme(): String? = settings.theme
     public fun getTuiMode(): String = normalizeTuiMode(settings.tuiMode)
     public fun getShowInspector(): Boolean = settings.showInspector
+    public fun getShowThinking(): Boolean = settings.showThinking
+    public fun getExpandTools(): Boolean = settings.expandTools
 
     public fun setTheme(theme: String?) {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
@@ -99,6 +103,16 @@ public class SettingsManager private constructor(
     public fun setShowInspector(enabled: Boolean) {
         settings = settings.copy(showInspector = enabled)
         globalSettings = globalSettings.copy(showInspector = enabled)
+    }
+
+    public fun setShowThinking(enabled: Boolean) {
+        settings = settings.copy(showThinking = enabled)
+        globalSettings = globalSettings.copy(showThinking = enabled)
+    }
+
+    public fun setExpandTools(enabled: Boolean) {
+        settings = settings.copy(expandTools = enabled)
+        globalSettings = globalSettings.copy(expandTools = enabled)
     }
 
     public fun setDefaultModel(provider: String?, modelId: String?) {

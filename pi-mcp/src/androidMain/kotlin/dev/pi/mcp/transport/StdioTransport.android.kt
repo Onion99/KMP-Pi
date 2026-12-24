@@ -8,10 +8,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.thread
@@ -32,7 +31,7 @@ public class AndroidStdioTransport(
     @Volatile
     private var process: Process? = null
     @Volatile
-    private var stdinWriter: BufferedWriter? = null
+    private var stdinStream: OutputStream? = null
     @Volatile
     private var closed = false
 
@@ -48,7 +47,7 @@ public class AndroidStdioTransport(
 
             val proc = pb.start()
             process = proc
-            stdinWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, StandardCharsets.UTF_8))
+            stdinStream = proc.outputStream
 
             thread(start = true, isDaemon = true, name = "pi-mcp-android-stdout") {
                 try {
@@ -84,12 +83,13 @@ public class AndroidStdioTransport(
 
     override suspend fun send(message: JsonRpcMessage, options: McpSendOptions) {
         if (closed) throw McpConnectionClosedError("StdioTransport is closed")
-        val writer = stdinWriter ?: throw McpConnectionClosedError("StdioTransport not started")
-        val line = encodeJsonRpcMessageToString(message) + "\n"
+        val payload = (encodeJsonRpcMessageToString(message) + "\n").toByteArray(StandardCharsets.UTF_8)
         writeMutex.withLock {
+            if (closed) throw McpConnectionClosedError("StdioTransport is closed")
+            val stream = stdinStream ?: throw McpConnectionClosedError("StdioTransport not started")
             withContext(Dispatchers.IO) {
-                writer.write(line)
-                writer.flush()
+                stream.write(payload)
+                stream.flush()
             }
         }
     }
@@ -99,9 +99,10 @@ public class AndroidStdioTransport(
         closed = true
         val proc = process
         process = null
+        val out = stdinStream
+        stdinStream = null
         withContext(NonCancellable + Dispatchers.IO) {
-            runCatching { stdinWriter?.close() }
-            stdinWriter = null
+            runCatching { out?.close() }
             if (proc != null && isProcessAliveCompat(proc)) {
                 proc.destroy()
                 if (!waitForProcessExitCompat(proc, options.closeTimeoutMs)) {

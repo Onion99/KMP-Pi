@@ -833,6 +833,10 @@ public class GrepTool(
         val runDir = if (isSingleFile) (fs.parent(targetPath) ?: cwd) else targetPath
         val targetArg = if (isSingleFile) fs.fileName(targetPath) else "."
         val args = buildList {
+            add("--no-config")
+            add("--hidden")
+            add("--glob=!.git")
+            add("--glob=!.git/**")
             add("--json")
             add("--max-filesize")
             add(MAX_GREP_FILE_BYTES.toString())
@@ -842,9 +846,9 @@ public class GrepTool(
                 add("-C")
                 add(context.toString())
             }
-            if (!glob.isNullOrBlank()) {
-                add("-g")
-                add(glob)
+            val cleanGlob = glob?.trim()?.replace('\\', '/')?.removePrefix("./")?.takeIf { it.isNotEmpty() }
+            if (cleanGlob != null) {
+                add("--glob=$cleanGlob")
             }
             add("--max-count")
             add(limit.toString())
@@ -1586,6 +1590,7 @@ private fun loadRootGitIgnore(fs: FileSystem, rootDir: String): CompiledGitIgnor
         val body = if (negated) line.substring(1).trim() else line
         if (body.isEmpty()) continue
         val dirOnly = body.endsWith('/')
+        val rootAnchored = body.startsWith('/')
         val clean = body.trimStart('/').trimEnd('/')
         if (clean.isEmpty()) continue
 
@@ -1595,8 +1600,8 @@ private fun loadRootGitIgnore(fs: FileSystem, rootDir: String): CompiledGitIgnor
         curNegated = negated
         hasCur = true
 
-        val hasSlash = '/' in clean
-        val hasWildcard = '*' in clean || '?' in clean
+        val hasSlash = rootAnchored || '/' in clean
+        val hasWildcard = '*' in clean || '?' in clean || '[' in clean
         when {
             !hasSlash && !hasWildcard && !dirOnly -> exactAny.add(clean)
             !hasSlash && !hasWildcard && dirOnly -> exactDir.add(clean)
@@ -1604,6 +1609,7 @@ private fun loadRootGitIgnore(fs: FileSystem, rootDir: String): CompiledGitIgnor
                 clean.length > 2 &&
                 clean.indexOf('*', 2) < 0 &&
                 clean.indexOf('?', 2) < 0 &&
+                clean.indexOf('[', 2) < 0 &&
                 clean.indexOf('.', 2) < 0 -> extAny.add(clean.substring(2))
             else -> {
                 val patternStr = globToRegexPattern(clean)

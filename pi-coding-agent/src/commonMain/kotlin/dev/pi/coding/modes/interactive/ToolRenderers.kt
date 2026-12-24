@@ -185,19 +185,44 @@ public object ToolRenderers {
         outputText: String,
         details: JsonElement?,
         expanded: Boolean,
+        state: ToolBoxState = ToolBoxState.SUCCESS,
     ): String? {
         val detailsObj = details as? JsonObject
+        if (state == ToolBoxState.ERROR) {
+            if (outputText.isBlank()) return null
+            return renderErrorBody(outputText, detailsObj, expanded)
+        }
         if (outputText.isBlank() && toolName != "write") return null
 
         return when (toolName) {
             "read" -> renderReadBody(args, outputText, expanded)
             "edit" -> renderEditBody(outputText, detailsObj, expanded)
             "write" -> renderWriteBody(args, outputText, expanded)
-            "bash", "powershell" -> renderShellBody(outputText, detailsObj, expanded)
+            "bash", "powershell" -> renderShellBody(outputText, detailsObj, expanded, isPending = state == ToolBoxState.PENDING)
             "grep" -> renderGrepBody(outputText, expanded)
             "find" -> renderFindBody(outputText, expanded)
             "ls" -> renderLsBody(outputText, expanded)
             else -> renderDefaultBody(outputText, expanded)
+        }
+    }
+
+    private fun renderErrorBody(outputText: String, details: JsonObject?, expanded: Boolean): String {
+        val base = if (expanded) {
+            stripCr(outputText).trimEnd().lineSequence().joinToString("\n") { InteractiveTheme.error(it) }
+        } else {
+            val (lines, totalLines) = collectHeadLines(outputText.trimEnd(), maxShow = 12)
+            val colored = lines.joinToString("\n") { InteractiveTheme.error(it) }
+            if (totalLines > lines.size) {
+                "$colored\n${InteractiveTheme.dim("… (+${totalLines - lines.size} more error lines; press Ctrl+O to expand)")}"
+            } else {
+                colored
+            }
+        }
+        val spill = details?.str("fullOutputPath")
+        return if (spill != null && spill !in base) {
+            base + "\n" + InteractiveTheme.dim("Full output: $spill")
+        } else {
+            base
         }
     }
 
@@ -256,19 +281,29 @@ public object ToolRenderers {
         return sb.toString()
     }
 
-    private fun renderShellBody(outputText: String, details: JsonObject?, expanded: Boolean): String {
+    private fun renderShellBody(
+        outputText: String,
+        details: JsonObject?,
+        expanded: Boolean,
+        isPending: Boolean = false,
+    ): String {
         var end = outputText.length
         while (end > 0 && outputText[end - 1].isWhitespace()) end--
-        val body = if (expanded) {
+        val body = if (expanded && !isPending) {
             stripCr(outputText.substring(0, end))
         } else {
-            val (tailLines, totalLines) = collectTailLines(outputText, end, maxShow = 12)
-            if (totalLines <= 12) {
+            val maxShow = if (expanded) 60 else 12
+            val (tailLines, totalLines) = collectTailLines(outputText, end, maxShow = maxShow)
+            if (totalLines <= maxShow) {
                 tailLines.joinToString("\n")
             } else {
                 val omitted = totalLines - tailLines.size
-                InteractiveTheme.dim("… ($omitted earlier lines; press Ctrl+O to expand)\n") +
-                    tailLines.joinToString("\n")
+                val hint = if (expanded) {
+                    "… ($omitted earlier live lines; full output shown on completion)"
+                } else {
+                    "… ($omitted earlier lines; press Ctrl+O to expand)"
+                }
+                InteractiveTheme.dim(hint) + "\n" + tailLines.joinToString("\n")
             }
         }
         val spill = details?.str("fullOutputPath")
@@ -332,10 +367,13 @@ public object ToolRenderers {
     }
 
     private fun renderDefaultBody(outputText: String, expanded: Boolean): String {
-        if (expanded) return InteractiveTheme.dim(stripCr(outputText))
+        if (expanded) {
+            return stripCr(outputText).lineSequence().joinToString("\n") { InteractiveTheme.dim(it) }
+        }
         val (lines, totalLines) = collectHeadLines(outputText, maxShow = 8)
-        if (totalLines <= 8) return InteractiveTheme.dim(lines.joinToString("\n"))
-        return InteractiveTheme.dim("${lines.joinToString("\n")}\n… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)")
+        val styled = lines.joinToString("\n") { InteractiveTheme.dim(it) }
+        if (totalLines <= 8) return styled
+        return "$styled\n${InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)")}"
     }
 
     /**

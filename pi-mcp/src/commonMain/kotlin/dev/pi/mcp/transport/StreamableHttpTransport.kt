@@ -5,6 +5,7 @@ import dev.pi.ai.util.SseDecoder
 import dev.pi.ai.util.SseEventTooLargeException
 import dev.pi.ai.util.createDefaultHttpClient
 import dev.pi.mcp.oauth.McpAuthProvider
+import dev.pi.mcp.oauth.McpOAuthAuthorizationRequiredError
 import dev.pi.mcp.oauth.McpOAuthStateStore
 import dev.pi.mcp.oauth.StoredMcpOAuthProvider
 import dev.pi.mcp.oauth.UnauthorizedContext
@@ -197,8 +198,12 @@ public class StreamableHttpTransport(
             contentType(ContentType.Application.Json)
             headers {
                 append("Accept", "application/json, text/event-stream")
-                extraHeaders.forEach { (k, v) -> append(k, v) }
+                extraHeaders.forEach { (k, v) ->
+                    remove(k)
+                    append(k, v)
+                }
                 if (!token.isNullOrBlank()) {
+                    remove("Authorization")
                     append("Authorization", "Bearer $token")
                 }
             }
@@ -236,6 +241,9 @@ public class StreamableHttpTransport(
             }
 
             if (status == 202 || status == 204) {
+                if (message is JsonRpcRequest) {
+                    throw McpHttpError(status = status, message = "MCP server returned HTTP $status for JSON-RPC request '${message.method}'")
+                }
                 if (message is JsonRpcNotification && message.method == "notifications/initialized") {
                     maybeStartGetStream()
                 }
@@ -251,6 +259,10 @@ public class StreamableHttpTransport(
                 throw McpHttpError(status = status, message = "MCP HTTP error ($status): $snippet", body = errBody)
             }
 
+            if (message is JsonRpcNotification && message.method == "notifications/initialized") {
+                maybeStartGetStream()
+            }
+
             val contentTypeHeader = response.headers["Content-Type"].orEmpty().lowercase()
             if (contentTypeHeader.contains("text/event-stream")) {
                 consumeSseResponse(response, expectedRequestId = (message as? JsonRpcRequest)?.id)
@@ -258,6 +270,11 @@ public class StreamableHttpTransport(
                 val respText = readBoundedText(response.bodyAsChannel(), maxBytes = options.maxMessageBytes, throwOnOverflow = true)
                 if (respText.isNotBlank()) {
                     parseAndEmitJsonPayload(respText)
+                } else if (message is JsonRpcRequest) {
+                    throw McpHttpError(
+                        status = status,
+                        message = "MCP server returned empty HTTP $status body for JSON-RPC request '${message.method}'",
+                    )
                 }
             }
         }
@@ -369,6 +386,7 @@ public class StreamableHttpTransport(
         fun handleEvent(ev: dev.pi.ai.util.ServerSentEvent) {
             ev.id?.let { lastEventId = it }
             ev.retryMs?.let { if (it >= 0L) serverRetryMs = it }
+            if (ev.event != null && ev.event != "message") return
             val data = ev.data.trim()
             if (data.isEmpty()) return
             if (utf8ByteLength(data) > options.maxMessageBytes) {
@@ -378,7 +396,9 @@ public class StreamableHttpTransport(
             try {
                 val msg = parseJsonRpcMessage(data)
                 receivedEvents++
-                if (msg is JsonRpcResponse && msg.id == expectedRequestId) {
+                if (msg is JsonRpcResponse && expectedRequestId != null &&
+                    (msg.id == expectedRequestId || dev.pi.mcp.protocol.JsonRpcId.normalizeOwnRequestId(msg.id) == dev.pi.mcp.protocol.JsonRpcId.normalizeOwnRequestId(expectedRequestId))
+                ) {
                     gotExpectedResponse = true
                 }
                 emitMessage(msg)
@@ -478,33 +498,56 @@ public class StreamableHttpTransport(
         if (getStreamJob?.isActive == true) return
         getStreamJob = scope.launch {
             var attempt = 0
+            var retriedGetAuth = false
             while (!closed && !getStreamDisabled) {
                 var receivedEvents = 0
                 var connected = false
+                var refreshAuthAndRetry = false
                 try {
                     val token = options.authProvider?.token()?.also { lastToken = it }
                     httpClient.prepareGet(options.url) {
                         headers {
                             append("Accept", "text/event-stream")
-                            options.headers.forEach { (k, v) -> append(k, v) }
-                            sessionId?.let { append("Mcp-Session-Id", it) }
-                            protocolVersion?.let { append("MCP-Protocol-Version", it) }
-                            lastEventId?.let { append("Last-Event-ID", it) }
-                            if (!token.isNullOrBlank()) append("Authorization", "Bearer $token")
+                            options.headers.forEach { (k, v) ->
+                                remove(k)
+                                append(k, v)
+                            }
+                            sessionId?.let { remove("Mcp-Session-Id"); append("Mcp-Session-Id", it) }
+                            protocolVersion?.let { remove("MCP-Protocol-Version"); append("MCP-Protocol-Version", it) }
+                            lastEventId?.let { remove("Last-Event-ID"); append("Last-Event-ID", it) }
+                            if (!token.isNullOrBlank()) {
+                                remove("Authorization")
+                                append("Authorization", "Bearer $token")
+                            }
                         }
                     }.execute { response ->
                         val status = response.status.value
+                        if (status == 401 && !retriedGetAuth && options.authProvider != null) {
+                            retriedGetAuth = true
+                            options.authProvider.onUnauthorized(
+                                UnauthorizedContext(
+                                    status = status,
+                                    wwwAuthenticate = response.headers["WWW-Authenticate"],
+                                    serverUrl = options.url,
+                                    token = token,
+                                ),
+                            )
+                            refreshAuthAndRetry = true
+                            return@execute
+                        }
                         if (status == 405 || status == 404 || status == 401 || status == 403) {
                             getStreamDisabled = true
                             return@execute
                         }
                         if (status in 200..299 && response.headers["Content-Type"].orEmpty().lowercase().contains("text/event-stream")) {
                             connected = true
+                            retriedGetAuth = false
                             receivedEvents = consumeSseResponse(response, expectedRequestId = null)
                         } else {
                             getStreamDisabled = true
                         }
                     }
+                    if (refreshAuthAndRetry) continue
                     if (closed || getStreamDisabled) break
                     if (connected && receivedEvents > 0) {
                         attempt = 0
@@ -525,6 +568,9 @@ public class StreamableHttpTransport(
                     }
                 } catch (e: CancellationException) {
                     throw e
+                } catch (_: McpOAuthAuthorizationRequiredError) {
+                    getStreamDisabled = true
+                    break
                 } catch (_: Throwable) {
                     if (closed || attempt >= options.reconnect.maxRetries) {
                         getStreamDisabled = true
@@ -554,10 +600,20 @@ public class StreamableHttpTransport(
                         runCatching {
                             httpClient.delete(options.url) {
                                 headers {
-                                    options.headers.forEach { (k, v) -> append(k, v) }
+                                    options.headers.forEach { (k, v) ->
+                                        remove(k)
+                                        append(k, v)
+                                    }
+                                    remove("Mcp-Session-Id")
                                     append("Mcp-Session-Id", activeSession)
-                                    protocolVersion?.let { append("MCP-Protocol-Version", it) }
-                                    lastToken?.takeIf { it.isNotBlank() }?.let { append("Authorization", "Bearer $it") }
+                                    protocolVersion?.let {
+                                        remove("MCP-Protocol-Version")
+                                        append("MCP-Protocol-Version", it)
+                                    }
+                                    lastToken?.takeIf { it.isNotBlank() }?.let {
+                                        remove("Authorization")
+                                        append("Authorization", "Bearer $it")
+                                    }
                                 }
                             }
                         }

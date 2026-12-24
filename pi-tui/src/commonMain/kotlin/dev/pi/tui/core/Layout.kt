@@ -83,7 +83,8 @@ public fun allocateStackSizes(
     }
 
     val used = sizes.sum()
-    var diff = budget - used
+    val initialDiff = budget - used
+    var diff = initialDiff
     if (diff > 0.0) {
         val frozen = BooleanArray(n) { i ->
             entries[i].grow <= 0.0 || sizes[i] >= entries[i].maxSize.toDouble()
@@ -162,9 +163,9 @@ public fun allocateStackSizes(
             var bestFrac = -1.0
             for (i in 0 until n) {
                 if (used[i] || out[i] >= entries[i].maxSize) continue
-                val eligible = if (diff > 0) {
+                val eligible = if (initialDiff > 0.0) {
                     entries[i].grow > 0.0
-                } else if (diff < 0) {
+                } else if (initialDiff < 0.0) {
                     entries[i].shrink > 0.0 && (sizes[i] - out[i]) > 0.0
                 } else {
                     entries[i].grow > 0.0
@@ -360,14 +361,17 @@ private fun paintScrollNode(
     // so steady-state and cold large-history frames render in a single pass.
     val initialReserveBar = canShowScrollbar && predictMayOverflow(node, sv, rect.height)
     var contentW = if (initialReserveBar) rect.width - 1 else rect.width
+    val savedPendingTop = sv?.currentPendingAbsoluteTop
 
     var result = computeScrollViewport(node, contentW, rect.height, preRenderedLines)
     if (canShowScrollbar && !initialReserveBar && result.contentHeight > rect.height) {
-        // Content just transitioned past viewport height: re-slice at width - 1 so scrollbar never overlaps text.
+        // Content just transitioned past viewport height: restore pending target & re-slice at width - 1.
+        sv.restorePendingAbsoluteTop(savedPendingTop)
         contentW = rect.width - 1
         result = computeScrollViewport(node, contentW, rect.height, preRenderedLines = null)
     } else if (canShowScrollbar && initialReserveBar && result.contentHeight <= rect.height) {
-        // Content shrank back to fit viewport: reclaim full width cleanly without scrollbar.
+        // Content shrank back to fit viewport: restore pending target & reclaim full width cleanly.
+        sv.restorePendingAbsoluteTop(savedPendingTop)
         contentW = rect.width
         result = computeScrollViewport(node, contentW, rect.height, preRenderedLines = null)
     }

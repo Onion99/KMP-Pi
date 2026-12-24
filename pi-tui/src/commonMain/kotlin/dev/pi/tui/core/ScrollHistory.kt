@@ -32,6 +32,25 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
     private var estimatedTotalHeight: Int = 0
     private var lastWidth: Int = -1
     private var lastVersion: Long = version()
+    private var cachedFlatLines: List<String>? = null
+    private var cachedFlatWidth: Int = -1
+    private var cachedFlatEpoch: Long = -1L
+    private var cachedFlatDirty: Boolean = true
+    private var cachedTailSlice: ViewportSlice? = null
+    private var cachedTailWidth: Int = -1
+    private var cachedTailFromBottom: Int = -1
+    private var cachedTailVp: Int = -1
+    private var cachedTailEpoch: Long = -1L
+    private var cachedHeadSlice: ViewportSlice? = null
+    private var cachedHeadWidth: Int = -1
+    private var cachedHeadTop: Int = -1
+    private var cachedHeadVp: Int = -1
+    private var cachedHeadEpoch: Long = -1L
+
+    private fun clearViewportCaches() {
+        cachedTailSlice = null
+        cachedHeadSlice = null
+    }
 
     internal val entryCount: Int get() = entries.size
 
@@ -44,12 +63,28 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         if (exactValid) {
             dirtyFrom = minOf(dirtyFrom, index)
         }
+        cachedFlatDirty = true
+        clearViewportCaches()
     }
 
     public fun changed(component: Component) {
         val index = positions[component] ?: return
         entries[index].dirty = true
         dirtyFrom = minOf(dirtyFrom, index)
+        cachedFlatDirty = true
+        clearViewportCaches()
+    }
+
+    public fun removeLast(): Component? {
+        if (entries.isEmpty()) return null
+        val idx = entries.lastIndex
+        val removed = entries.removeAt(idx)
+        positions.remove(removed.child)
+        estimatedTotalHeight = (estimatedTotalHeight - removed.height).coerceAtLeast(0)
+        dirtyFrom = minOf(dirtyFrom, entries.size)
+        cachedFlatDirty = true
+        clearViewportCaches()
+        return removed.child
     }
 
     public fun clear() {
@@ -58,6 +93,9 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         dirtyFrom = 0
         exactValid = true
         estimatedTotalHeight = 0
+        cachedFlatLines = null
+        cachedFlatDirty = true
+        clearViewportCaches()
     }
 
     override fun invalidate() {
@@ -65,9 +103,28 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         childInvalidatedEpoch = layoutEpoch
         exactValid = false
         dirtyFrom = 0
+        cachedFlatLines = null
+        cachedFlatDirty = true
+        clearViewportCaches()
     }
 
-    override fun render(width: Int): List<String> = entries.flatMap { it.child.render(width) }
+    override fun render(width: Int): List<String> {
+        checkLayoutEpoch(width)
+        val existing = cachedFlatLines
+        if (!cachedFlatDirty && existing != null && cachedFlatWidth == width && cachedFlatEpoch == layoutEpoch) {
+            return existing
+        }
+        val all = scrollLines(width)
+        val flat = ArrayList<String>(all.size)
+        for (i in entries.indices) {
+            flat.addAll(entries[i].lines)
+        }
+        cachedFlatLines = flat
+        cachedFlatWidth = width
+        cachedFlatEpoch = layoutEpoch
+        cachedFlatDirty = false
+        return flat
+    }
 
     private fun checkLayoutEpoch(width: Int) {
         val currentVersion = version()
@@ -80,6 +137,7 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             lastWidth = width
             exactValid = false
             dirtyFrom = 0
+            clearViewportCaches()
         }
     }
 
@@ -146,6 +204,15 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         checkLayoutEpoch(width)
         val safeVp = viewportHeight.coerceAtLeast(1)
         val safeFromBottom = linesFromBottom.coerceAtLeast(0)
+        val existingTail = cachedTailSlice
+        if (existingTail != null &&
+            cachedTailWidth == width &&
+            cachedTailFromBottom == safeFromBottom &&
+            cachedTailVp == safeVp &&
+            cachedTailEpoch == layoutEpoch
+        ) {
+            return existingTail
+        }
         if (entries.isEmpty()) {
             return ViewportSlice(emptyList(), contentHeight = 0, scrollTop = 0, linesFromBottom = 0)
         }
@@ -158,14 +225,20 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             val end = (top + safeVp).coerceAtMost(total)
             val slice = ArrayList<String>((end - top).coerceAtLeast(0))
             for (i in top until end) slice.add(all[i])
-            return ViewportSlice(slice, total, top, clampedFromBottom)
+            return ViewportSlice(slice, total, top, clampedFromBottom).also {
+                cachedTailSlice = it
+                cachedTailWidth = width
+                cachedTailFromBottom = safeFromBottom
+                cachedTailVp = safeVp
+                cachedTailEpoch = layoutEpoch
+            }
         }
 
-        val needed = safeFromBottom + safeVp
+        val needed = safeFromBottom.toLong() + safeVp.toLong()
         val reversedSegs = ArrayList<List<String>>(16)
         var collected = 0
         var idx = entries.lastIndex
-        while (idx >= 0 && collected < needed) {
+        while (idx >= 0 && collected.toLong() < needed) {
             val seg = ensureMeasured(entries[idx], width)
             if (seg.isNotEmpty()) {
                 reversedSegs.add(seg)
@@ -175,6 +248,16 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         }
 
         val reachedTop = idx < 0
+        if (reachedTop) {
+            var end = 0
+            for (i in entries.indices) {
+                end += entries[i].lines.size
+                entries[i].end = end
+            }
+            estimatedTotalHeight = end
+            dirtyFrom = entries.size
+            exactValid = true
+        }
         val totalHeight = if (reachedTop) collected else maxOf(estimatedTotalHeight, collected)
         val maxTop = (totalHeight - safeVp).coerceAtLeast(0)
         val clampedFromBottom = safeFromBottom.coerceIn(0, maxTop)
@@ -196,12 +279,18 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             offset = segEnd
             if (offset >= sliceEndInCollected) break
         }
-        return ViewportSlice(
+        val result = ViewportSlice(
             lines = slice,
             contentHeight = totalHeight,
             scrollTop = resolvedScrollTop,
             linesFromBottom = clampedFromBottom,
         )
+        cachedTailSlice = result
+        cachedTailWidth = width
+        cachedTailFromBottom = safeFromBottom
+        cachedTailVp = safeVp
+        cachedTailEpoch = layoutEpoch
+        return result
     }
 
     /**
@@ -211,6 +300,15 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         checkLayoutEpoch(width)
         val safeVp = viewportHeight.coerceAtLeast(1)
         val safeTop = scrollTop.coerceAtLeast(0)
+        val existingHead = cachedHeadSlice
+        if (existingHead != null &&
+            cachedHeadWidth == width &&
+            cachedHeadTop == safeTop &&
+            cachedHeadVp == safeVp &&
+            cachedHeadEpoch == layoutEpoch
+        ) {
+            return existingHead
+        }
         if (entries.isEmpty()) {
             return ViewportSlice(emptyList(), contentHeight = 0, scrollTop = 0, linesFromBottom = 0)
         }
@@ -222,21 +320,27 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             val end = (top + safeVp).coerceAtMost(total)
             val slice = ArrayList<String>((end - top).coerceAtLeast(0))
             for (i in top until end) slice.add(all[i])
-            return ViewportSlice(slice, total, top, (maxTop - top).coerceAtLeast(0))
+            return ViewportSlice(slice, total, top, (maxTop - top).coerceAtLeast(0)).also {
+                cachedHeadSlice = it
+                cachedHeadWidth = width
+                cachedHeadTop = safeTop
+                cachedHeadVp = safeVp
+                cachedHeadEpoch = layoutEpoch
+            }
         }
 
-        val targetEnd = safeTop + safeVp
+        val targetEnd = safeTop.toLong() + safeVp.toLong()
         val slice = ArrayList<String>(safeVp)
         var offset = 0
         var idx = 0
-        while (idx < entries.size && offset < targetEnd) {
+        while (idx < entries.size && offset.toLong() < targetEnd) {
             val entry = entries[idx]
             val seg = ensureMeasured(entry, width)
             val segEnd = offset + seg.size
             entry.end = segEnd
-            if (segEnd > safeTop && offset < targetEnd) {
+            if (segEnd > safeTop && offset.toLong() < targetEnd) {
                 val from = (safeTop - offset).coerceAtLeast(0)
-                val to = (targetEnd - offset).coerceAtMost(seg.size)
+                val to = (targetEnd - offset.toLong()).coerceAtMost(seg.size.toLong()).toInt()
                 for (r in from until to) slice.add(seg[r])
             }
             offset = segEnd
@@ -278,7 +382,13 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             contentHeight = totalHeight,
             scrollTop = resolvedTop,
             linesFromBottom = (maxTop - resolvedTop).coerceAtLeast(0),
-        )
+        ).also {
+            cachedHeadSlice = it
+            cachedHeadWidth = width
+            cachedHeadTop = safeTop
+            cachedHeadVp = safeVp
+            cachedHeadEpoch = layoutEpoch
+        }
     }
 
     private companion object {

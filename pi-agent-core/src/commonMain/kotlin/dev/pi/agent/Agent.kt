@@ -28,6 +28,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -172,7 +174,9 @@ public class Agent(options: AgentOptions) {
     public var toolExecution: ToolExecutionMode = options.toolExecution
     public var samplingParams: Map<String, JsonElement>? = options.samplingParams
 
+    @Volatile
     private var _model: Model = options.initialState.model
+    @Volatile
     private var _thinkingLevel: ThinkingLevel = options.initialState.thinkingLevel
     private var _tools: MutableList<AgentTool> = options.initialState.tools.toMutableList()
     @Volatile
@@ -181,9 +185,12 @@ public class Agent(options: AgentOptions) {
     private var _streamingMessage: AgentMessage? = null
     private var _pendingToolCalls: MutableSet<String> = LinkedHashSet()
     private var _errorMessage: String? = null
+    private var currentRunMessages: MutableList<AgentMessage>? = null
 
     // Cached immutable snapshot components so streaming MessageUpdate stays O(1) with reference equality
+    @Volatile
     private var cachedTools: List<AgentTool> = _tools.toList()
+    @Volatile
     private var cachedSystemPrompt: String = computeSystemPrompt(history.snapshot)
     private var cachedPendingToolCalls: Set<String> = emptySet()
 
@@ -209,21 +216,21 @@ public class Agent(options: AgentOptions) {
 
     public var model: Model
         get() = _model
-        set(value) {
+        set(value) = stateLock.withLock {
             _model = value
             publishSnapshot()
         }
 
     public var thinkingLevel: ThinkingLevel
         get() = _thinkingLevel
-        set(value) {
+        set(value) = stateLock.withLock {
             _thinkingLevel = value
             publishSnapshot()
         }
 
     public var tools: List<AgentTool>
         get() = cachedTools
-        set(value) {
+        set(value) = stateLock.withLock {
             _tools = value.toMutableList()
             cachedTools = _tools.toList()
             publishSnapshot()
@@ -336,59 +343,94 @@ public class Agent(options: AgentOptions) {
     }
 
     public suspend fun prompt(messages: List<AgentMessage>) {
-        check(!runActive && activeJob == null) {
-            "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion."
+        currentCoroutineContext().ensureActive()
+        val (done, ctx, cfg) = stateLock.withLock {
+            check(!runActive && activeJob == null) {
+                "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion."
+            }
+            val d = acquireRunLocked()
+            Triple(d, createContextSnapshotLocked(), createLoopConfigLocked(skipInitialSteeringPoll = false))
         }
-        runPromptMessages(messages, skipInitialSteeringPoll = false)
+        executeAcquiredLifecycle(done) {
+            runAgentLoop(
+                prompts = messages,
+                context = ctx,
+                config = cfg,
+                emit = ::processEvent,
+                streamFn = streamFn,
+            )
+        }
     }
 
     public suspend fun continueRun() {
-        check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before continuing." }
-        val last = history.snapshot.lastOrNull()
-        require(last != null && history.snapshot.any { it.role != "system" }) { "No messages to continue from" }
+        currentCoroutineContext().ensureActive()
+        var promptsToRun: List<AgentMessage>? = null
+        var skipInitialSteering = false
+        val (done, ctx, cfg) = stateLock.withLock {
+            check(!runActive && activeJob == null) { "Agent is already processing. Wait for completion before continuing." }
+            val snap = history.snapshot
+            val last = snap.lastOrNull()
+            require(last != null && snap.any { it.role != "system" }) { "No messages to continue from" }
 
-        if (last.role == "assistant") {
-            val queuedSteering = steeringQueue.drain()
-            if (queuedSteering.isNotEmpty()) {
-                runPromptMessages(queuedSteering, skipInitialSteeringPoll = true)
-                return
+            if (last.role == "assistant") {
+                val queuedSteering = steeringQueue.drain()
+                if (queuedSteering.isNotEmpty()) {
+                    promptsToRun = queuedSteering
+                    skipInitialSteering = true
+                } else {
+                    val queuedFollowUps = followUpQueue.drain()
+                    if (queuedFollowUps.isNotEmpty()) {
+                        promptsToRun = queuedFollowUps
+                        skipInitialSteering = false
+                    } else {
+                        throw IllegalStateException("Cannot continue from message role: assistant")
+                    }
+                }
             }
-            val queuedFollowUps = followUpQueue.drain()
-            if (queuedFollowUps.isNotEmpty()) {
-                runPromptMessages(queuedFollowUps, skipInitialSteeringPoll = false)
-                return
-            }
-            throw IllegalStateException("Cannot continue from message role: assistant")
+            val d = acquireRunLocked()
+            Triple(d, createContextSnapshotLocked(), createLoopConfigLocked(skipInitialSteeringPoll = skipInitialSteering))
         }
 
-        runWithLifecycle {
-            runAgentLoopContinue(
-                context = createContextSnapshot(),
-                config = createLoopConfig(skipInitialSteeringPoll = false),
-                emit = ::processEvent,
-                streamFn = streamFn,
-            )
+        val prompts = promptsToRun
+        executeAcquiredLifecycle(done, preDrainedPrompts = prompts) {
+            if (prompts != null) {
+                runAgentLoop(
+                    prompts = prompts,
+                    context = ctx,
+                    config = cfg,
+                    emit = ::processEvent,
+                    streamFn = streamFn,
+                )
+            } else {
+                runAgentLoopContinue(
+                    context = ctx,
+                    config = cfg,
+                    emit = ::processEvent,
+                    streamFn = streamFn,
+                )
+            }
         }
     }
 
-    private suspend fun runPromptMessages(messages: List<AgentMessage>, skipInitialSteeringPoll: Boolean) {
-        runWithLifecycle {
-            runAgentLoop(
-                prompts = messages,
-                context = createContextSnapshot(),
-                config = createLoopConfig(skipInitialSteeringPoll),
-                emit = ::processEvent,
-                streamFn = streamFn,
-            )
-        }
+    private fun acquireRunLocked(): CompletableDeferred<Unit> {
+        val done = CompletableDeferred<Unit>()
+        runActive = true
+        abortRequested = false
+        idleSignal = done
+        _isStreaming = true
+        _streamingMessage = null
+        _errorMessage = null
+        currentRunMessages = ArrayList(4)
+        publishSnapshot()
+        return done
     }
 
-    private fun createContextSnapshot(): AgentContext = AgentContext(
+    private fun createContextSnapshotLocked(): AgentContext = AgentContext(
         messages = history.snapshot.toMutableList(),
-        tools = _tools.toList(),
+        tools = cachedTools.toList(),
     )
 
-    private fun createLoopConfig(skipInitialSteeringPoll: Boolean): AgentLoopConfig {
+    private fun createLoopConfigLocked(skipInitialSteeringPoll: Boolean): AgentLoopConfig {
         var skipFirstSteering = skipInitialSteeringPoll
         return AgentLoopConfig(
             model = _model,
@@ -426,22 +468,16 @@ public class Agent(options: AgentOptions) {
         )
     }
 
-    private suspend fun runWithLifecycle(executor: suspend () -> Unit) {
-        val done = CompletableDeferred<Unit>()
-        stateLock.withLock {
-            check(!runActive && activeJob == null) { "Agent is already processing." }
-            runActive = true
-            abortRequested = false
-            idleSignal = done
-            _isStreaming = true
-            _streamingMessage = null
-            _errorMessage = null
-            publishSnapshot()
-        }
-
+    private suspend fun executeAcquiredLifecycle(
+        done: CompletableDeferred<Unit>,
+        preDrainedPrompts: List<AgentMessage>? = null,
+        executor: suspend () -> Unit,
+    ) {
+        var executorEntered = false
         try {
             coroutineScope {
                 val job = launch {
+                    executorEntered = true
                     try {
                         executor()
                     } catch (e: CancellationException) {
@@ -462,6 +498,20 @@ public class Agent(options: AgentOptions) {
                     job.cancel(CancellationException("Aborted"))
                 }
                 job.join()
+                if (!executorEntered) {
+                    // Job was cancelled before its body started (pre-start abort() or parent cancellation):
+                    // emit a consistent aborted lifecycle and preserve any pre-drained prompts.
+                    withContext(NonCancellable) {
+                        processEvent(AgentEvent.AgentStart)
+                        if (preDrainedPrompts != null) {
+                            for (p in preDrainedPrompts) {
+                                processEvent(AgentEvent.MessageStart(p))
+                                processEvent(AgentEvent.MessageEnd(p))
+                            }
+                        }
+                        handleRunFailure(CancellationException("Aborted"), aborted = true)
+                    }
+                }
             }
         } finally {
             stateLock.withLock {
@@ -472,6 +522,7 @@ public class Agent(options: AgentOptions) {
                 activeJob = null
                 runActive = false
                 abortRequested = false
+                currentRunMessages = null
                 publishSnapshot()
                 idleSignal = null
             }
@@ -493,16 +544,19 @@ public class Agent(options: AgentOptions) {
         processEvent(AgentEvent.MessageStart(failureMessage))
         processEvent(AgentEvent.MessageEnd(failureMessage))
         processEvent(AgentEvent.TurnEnd(failureMessage, emptyList()))
-        processEvent(AgentEvent.AgentEnd(listOf(failureMessage)))
+        val runMsgs = stateLock.withLock { currentRunMessages?.toList() } ?: listOf(failureMessage)
+        processEvent(AgentEvent.AgentEnd(runMsgs))
     }
 
     private suspend fun processEvent(event: AgentEvent) {
         when (event) {
             is AgentEvent.MessageUpdate -> {
-                // O(1) hot path: skip StateFlow snapshot copy & structural equality when throttled reference is unchanged
-                if (_streamingMessage !== event.message) {
-                    _streamingMessage = event.message
-                    _stateFlow.value = _stateFlow.value.copy(streamingMessage = event.message)
+                // O(1) hot path synchronized with stateLock so concurrent setter updates are never overwritten
+                stateLock.withLock {
+                    if (_streamingMessage !== event.message) {
+                        _streamingMessage = event.message
+                        _stateFlow.value = _stateFlow.value.copy(streamingMessage = event.message)
+                    }
                 }
                 val snap = listenersSnapshot
                 for (i in snap.indices) {
@@ -510,27 +564,39 @@ public class Agent(options: AgentOptions) {
                 }
                 return
             }
-            is AgentEvent.MessageStart -> _streamingMessage = event.message
+            is AgentEvent.MessageStart -> stateLock.withLock {
+                _streamingMessage = event.message
+                publishSnapshot()
+            }
             is AgentEvent.MessageEnd -> stateLock.withLock {
                 _streamingMessage = null
                 recordMessage(event.message)
+                currentRunMessages?.add(event.message)
+                publishSnapshot()
             }
-            is AgentEvent.ToolExecutionStart -> {
+            is AgentEvent.ToolExecutionStart -> stateLock.withLock {
                 _pendingToolCalls.add(event.toolCallId)
                 cachedPendingToolCalls = _pendingToolCalls.toSet()
+                publishSnapshot()
             }
-            is AgentEvent.ToolExecutionEnd -> {
+            is AgentEvent.ToolExecutionEnd -> stateLock.withLock {
                 _pendingToolCalls.remove(event.toolCallId)
                 cachedPendingToolCalls = _pendingToolCalls.toSet()
+                publishSnapshot()
             }
-            is AgentEvent.TurnEnd -> {
+            is AgentEvent.TurnEnd -> stateLock.withLock {
                 val err = event.message.asAssistantOrNull()?.errorMessage
                 if (err != null) _errorMessage = err
+                publishSnapshot()
             }
-            is AgentEvent.AgentEnd -> _streamingMessage = null
-            else -> Unit
+            is AgentEvent.AgentEnd -> stateLock.withLock {
+                _streamingMessage = null
+                publishSnapshot()
+            }
+            else -> stateLock.withLock {
+                publishSnapshot()
+            }
         }
-        publishSnapshot()
 
         val snap = listenersSnapshot
         for (i in snap.indices) {

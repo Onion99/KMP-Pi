@@ -43,7 +43,7 @@ public class SelectList(
     override val capturesViewportInput: Boolean = true
 
     private var allItems: List<SelectItem> = items
-    private var indexedItems: List<Pair<SelectItem, String>> = items.map { it to "${it.label} ${it.description.orEmpty()}".lowercase() }
+    private var indexedItems: List<Pair<SelectItem, String>>? = null
     private var filteredItems: List<SelectItem> = items
     private var selectedIndex: Int = 0
     private var renderVersion: Long = 0L
@@ -61,7 +61,7 @@ public class SelectList(
 
     public fun setItems(newItems: List<SelectItem>) {
         allItems = newItems
-        indexedItems = newItems.map { it to "${it.label} ${it.description.orEmpty()}".lowercase() }
+        indexedItems = null
         filteredItems = newItems
         selectedIndex = selectedIndex.coerceIn(0, (filteredItems.size - 1).coerceAtLeast(0))
         invalidate()
@@ -71,7 +71,9 @@ public class SelectList(
         filteredItems = if (query.isBlank()) {
             allItems
         } else {
-            fuzzyFilterPrelowered(indexedItems, query) { it.second }.map { it.first }
+            val idx = indexedItems ?: allItems.map { it to "${it.label} ${it.description.orEmpty()}".lowercase() }
+                .also { indexedItems = it }
+            fuzzyFilterPrelowered(idx, query) { it.second }.map { it.first }
         }
         selectedIndex = 0
         invalidate()
@@ -213,6 +215,7 @@ public class SettingsList(
     private var cachedWidth: Int = -1
     private var cachedMaxVisible: Int = -1
     private var cachedThemeVersion: Long = -1L
+    private var cachedThemeRef: SettingsListTheme? = null
     private var cachedVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
@@ -269,20 +272,32 @@ public class SettingsList(
 
     override fun render(width: Int): List<String> {
         val maxVis = effectiveMaxVisible()
-        val themeVer = themeVersionProvider?.invoke() ?: -1L
+        val hasVersionProvider = themeVersionProvider != null
+        val themeVer = themeVersionProvider?.invoke() ?: 0L
         val existing = cachedLines
+        if (hasVersionProvider) {
+            if (
+                existing != null &&
+                cachedWidth == width &&
+                cachedMaxVisible == maxVis &&
+                cachedThemeVersion == themeVer &&
+                cachedVersion == renderVersion
+            ) {
+                return existing
+            }
+        }
+        val theme = themeProvider()
         if (
+            !hasVersionProvider &&
             existing != null &&
-            themeVersionProvider != null &&
             cachedWidth == width &&
             cachedMaxVisible == maxVis &&
-            cachedThemeVersion == themeVer &&
+            cachedThemeRef === theme &&
             cachedVersion == renderVersion
         ) {
             return existing
         }
 
-        val theme = themeProvider()
         val out = ArrayList<String>(maxVis + 5)
         if (itemsState.isNotEmpty()) {
             val visibleCount = maxVis.coerceAtMost(itemsState.size)
@@ -312,6 +327,7 @@ public class SettingsList(
         cachedWidth = width
         cachedMaxVisible = maxVis
         cachedThemeVersion = themeVer
+        cachedThemeRef = theme
         cachedVersion = renderVersion
         cachedLines = out
         return out

@@ -184,11 +184,11 @@ public class OpenAiCompletionsApi(
 
             if (delta != null) {
                 // Reasoning delta (DeepSeek / OpenRouter / vLLM / custom compat reasoningField)
-                val reasoningDelta = extractReasoningDelta(delta, model)
+                val (reasoningDelta, reasoningField) = extractReasoningDeltaWithField(delta, model)
                 if (!reasoningDelta.isNullOrEmpty()) {
                     if (activeBlockType != "thinking") {
                         closeActiveTextOrThinking()
-                        blocks.add(ThinkingContent(""))
+                        blocks.add(ThinkingContent("", thinkingSignature = reasoningField))
                         activeBlockIndex = blocks.lastIndex
                         activeBlockType = "thinking"
                         activeTextAcc = StreamingTextAccumulator()
@@ -200,7 +200,10 @@ public class OpenAiCompletionsApi(
                     val (snap, changed) = acc.previewSnapshot()
                     if (changed) {
                         val prev = blocks[activeBlockIndex] as ThinkingContent
-                        blocks[activeBlockIndex] = prev.copy(thinking = snap)
+                        blocks[activeBlockIndex] = prev.copy(
+                            thinking = snap,
+                            thinkingSignature = prev.thinkingSignature ?: reasoningField,
+                        )
                         output = output.copy(content = blocks.toList())
                     }
                     stream.send(AssistantMessageEvent.ThinkingDelta(activeBlockIndex, reasoningDelta, output))
@@ -337,7 +340,7 @@ public class OpenAiCompletionsApi(
         val transformed = transformMessages(context.messages, model) { id, _, _ ->
             normalizeSafeToolCallId(id)
         }
-        val messages = convertMessages(transformed, useDeveloperRole)
+        val messages = convertMessages(transformed, useDeveloperRole, model)
         val tools = getCurrentTools(context.messages)
 
         return buildJsonObject {
@@ -391,7 +394,7 @@ public class OpenAiCompletionsApi(
         })
     }
 
-    private fun convertMessages(messages: List<Message>, useDeveloperRole: Boolean): List<JsonObject> {
+    private fun convertMessages(messages: List<Message>, useDeveloperRole: Boolean, model: Model): List<JsonObject> {
         val out = mutableListOf<JsonObject>()
         var seenSystem = false
         var i = 0
@@ -442,10 +445,18 @@ public class OpenAiCompletionsApi(
                 is AssistantMessage -> {
                     val text = msg.textContent()
                     val toolCalls = msg.toolCalls()
+                    val thinkingBlocks = msg.content.filterIsInstance<ThinkingContent>().filter { it.thinking.isNotEmpty() }
+                    val compatReasoningField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
+                    val replayReasoningField = compatReasoningField
+                        ?: thinkingBlocks.firstNotNullOfOrNull { it.thinkingSignature?.takeIf { s -> s in DEFAULT_REASONING_KEYS } }
                     out += buildJsonObject {
                         put("role", "assistant")
                         if (text.isNotEmpty() || toolCalls.isEmpty()) {
                             put("content", sanitizeSurrogates(text))
+                        }
+                        if (thinkingBlocks.isNotEmpty() && replayReasoningField != null) {
+                            val combinedThinking = thinkingBlocks.joinToString("\n\n") { sanitizeSurrogates(it.thinking) }
+                            put(replayReasoningField, combinedThinking)
                         }
                         if (toolCalls.isNotEmpty()) {
                             put("tool_calls", buildJsonArray {
@@ -516,18 +527,21 @@ public class OpenAiCompletionsApi(
         return out
     }
 
-    private fun extractReasoningDelta(delta: JsonObject, model: Model): String? {
+    private fun extractReasoningDeltaWithField(delta: JsonObject, model: Model): Pair<String?, String?> {
         val customField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
         if (customField != null) {
             val customVal = delta[customField]?.jsonPrimitive?.contentOrNull
-            if (!customVal.isNullOrEmpty()) return customVal
+            if (!customVal.isNullOrEmpty()) return customVal to customField
         }
         for (key in DEFAULT_REASONING_KEYS) {
-            val v = delta[key]?.jsonPrimitive?.contentOrNull
-            if (!v.isNullOrEmpty()) return v
+            val value = delta[key]?.jsonPrimitive?.contentOrNull
+            if (!value.isNullOrEmpty()) return value to key
         }
-        return null
+        return null to null
     }
+
+    private fun extractReasoningDelta(delta: JsonObject, model: Model): String? =
+        extractReasoningDeltaWithField(delta, model).first
 
     private fun mapOpenAiFinishReason(reason: String): StopReason = when (reason) {
         "stop" -> StopReason.STOP

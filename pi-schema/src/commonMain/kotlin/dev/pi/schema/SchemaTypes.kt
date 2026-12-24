@@ -176,5 +176,67 @@ internal fun appendPointer(base: String, segment: String): String {
     return "$base/$escaped"
 }
 
-internal fun unescapePointerSegment(segment: String): String =
-    segment.replace("~1", "/").replace("~0", "~")
+internal fun unescapePointerSegment(segment: String): String {
+    val decoded = if ('%' in segment) percentDecodeUtf8(segment) else segment
+    return decoded.replace("~1", "/").replace("~0", "~")
+}
+
+private fun percentDecodeUtf8(input: String): String {
+    val len = input.length
+    val bytes = ByteArray(len)
+    var bLen = 0
+    var i = 0
+    while (i < len) {
+        val c = input[i]
+        if (c == '%' && i + 2 < len) {
+            val hi = hexDigit(input[i + 1])
+            val lo = hexDigit(input[i + 2])
+            if (hi >= 0 && lo >= 0) {
+                bytes[bLen++] = ((hi shl 4) or lo).toByte()
+                i += 3
+                continue
+            }
+        }
+        // Flush accumulated UTF-8 bytes before appending non-percent Unicode characters directly
+        if (c.code < 0x80) {
+            bytes[bLen++] = c.code.toByte()
+            i++
+        } else {
+            val sb = StringBuilder(len)
+            if (bLen > 0) {
+                sb.append(bytes.decodeToString(0, bLen))
+                bLen = 0
+            }
+            while (i < len) {
+                val ch = input[i]
+                if (ch == '%' && i + 2 < len) {
+                    val hi = hexDigit(input[i + 1])
+                    val lo = hexDigit(input[i + 2])
+                    if (hi >= 0 && lo >= 0) {
+                        var runLen = 0
+                        while (i + 2 < len && input[i] == '%') {
+                            val h = hexDigit(input[i + 1])
+                            val l = hexDigit(input[i + 2])
+                            if (h < 0 || l < 0) break
+                            bytes[runLen++] = ((h shl 4) or l).toByte()
+                            i += 3
+                        }
+                        sb.append(bytes.decodeToString(0, runLen))
+                        continue
+                    }
+                }
+                sb.append(ch)
+                i++
+            }
+            return sb.toString()
+        }
+    }
+    return bytes.decodeToString(0, bLen)
+}
+
+private fun hexDigit(c: Char): Int = when (c) {
+    in '0'..'9' -> c.code - '0'.code
+    in 'a'..'f' -> c.code - 'a'.code + 10
+    in 'A'..'F' -> c.code - 'A'.code + 10
+    else -> -1
+}

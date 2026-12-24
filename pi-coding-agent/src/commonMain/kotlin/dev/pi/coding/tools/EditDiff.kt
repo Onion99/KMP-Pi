@@ -409,6 +409,7 @@ private fun generateUnifiedDiffFromReplacements(
     sb.appendLine("+++ b/$filePath")
 
     var cumulativeDelta = 0
+    var firstChangedLine: Int? = null
     for (cluster in clusters) {
         val first = cluster.first()
         val last = cluster.last()
@@ -457,11 +458,18 @@ private fun generateUnifiedDiffFromReplacements(
             oldEnd--
             newEnd--
         }
+        if (prefix == oldEnd && prefix == newEnd) {
+            cumulativeDelta += hunkNew.size - hunkOld.size
+            continue
+        }
 
         val ctxStart = (prefix - contextLines).coerceAtLeast(0)
         val oldCtxEnd = (oldEnd + contextLines).coerceAtMost(hunkOld.size)
         val newCtxEnd = (newEnd + contextLines).coerceAtMost(hunkNew.size)
 
+        if (firstChangedLine == null) {
+            firstChangedLine = rawOldStart + prefix + 1
+        }
         val oldStartLineNum = rawOldStart + ctxStart + 1
         val newStartLineNum = rawOldStart + cumulativeDelta + ctxStart + 1
         val oldCount = oldCtxEnd - ctxStart
@@ -476,7 +484,7 @@ private fun generateUnifiedDiffFromReplacements(
         cumulativeDelta += hunkNew.size - hunkOld.size
     }
 
-    return sb.toString().trimEnd() to (ranges.first().startLine + 1)
+    return sb.toString().trimEnd() to (firstChangedLine ?: (ranges.first().startLine + 1))
 }
 
 /**

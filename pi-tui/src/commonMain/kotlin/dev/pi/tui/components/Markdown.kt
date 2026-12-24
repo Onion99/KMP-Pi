@@ -14,10 +14,10 @@ import dev.pi.tui.util.wrapTextWithAnsi
 public data class MarkdownTheme(
     val heading: (Int, String) -> String = { level, txt ->
         val prefix = if (level <= 2) AnsiColors.fg256(75) else AnsiColors.fg256(110)
-        AnsiColors.bold(prefix + txt + AnsiColors.RESET)
+        AnsiColors.bold(prefix + txt + AnsiColors.FG_RESET)
     },
-    val codeInline: (String) -> String = { AnsiColors.fg256(215) + it + AnsiColors.RESET },
-    val codeBlock: (String) -> String = { AnsiColors.fg256(250) + it + AnsiColors.RESET },
+    val codeInline: (String) -> String = { AnsiColors.fg256(215) + it + AnsiColors.FG_RESET },
+    val codeBlock: (String) -> String = { AnsiColors.fg256(250) + it + AnsiColors.FG_RESET },
     val highlightCodeLine: ((line: String, language: String?) -> String?)? = { line, lang ->
         SyntaxHighlight.highlightLineIfSupported(line, lang)
     },
@@ -26,14 +26,14 @@ public data class MarkdownTheme(
     val codeBlockFooter: ((innerWidth: Int) -> String)? = null,
     val codeBlockLinePrefix: (() -> String)? = null,
     val codeBlockLineBg: ((line: String, innerWidth: Int) -> String)? = null,
-    val quote: (String) -> String = { AnsiColors.italic(AnsiColors.fg256(245) + it + AnsiColors.RESET) },
-    val quoteBorder: (String) -> String = { AnsiColors.fg256(240) + it + AnsiColors.RESET },
-    val listBullet: (String) -> String = { AnsiColors.fg256(39) + it + AnsiColors.RESET },
+    val quote: (String) -> String = { AnsiColors.italic(AnsiColors.fg256(245) + it + AnsiColors.FG_RESET) },
+    val quoteBorder: (String) -> String = { AnsiColors.fg256(240) + it + AnsiColors.FG_RESET },
+    val listBullet: (String) -> String = { AnsiColors.fg256(39) + it + AnsiColors.FG_RESET },
     val link: (text: String, url: String) -> String = { text, url ->
-        AnsiColors.underline(AnsiColors.fg256(75) + AnsiColors.hyperlink(text, url) + AnsiColors.RESET)
+        AnsiColors.underline(AnsiColors.fg256(75) + AnsiColors.hyperlink(text, url) + AnsiColors.FG_RESET)
     },
     val hr: (String) -> String = { AnsiColors.dim(it) },
-    val tableBorder: (String) -> String = { AnsiColors.fg256(240) + it + AnsiColors.RESET },
+    val tableBorder: (String) -> String = { AnsiColors.fg256(240) + it + AnsiColors.FG_RESET },
     val tableHeader: (String) -> String = { AnsiColors.bold(it) },
     val defaultText: (String) -> String = { it },
 )
@@ -198,8 +198,10 @@ public class Markdown(
         val sameLayout = cachedBlockWidth == width && cachedBlockBgFn === currentBgFn
         val emptyLine = if (sameLayout && cachedEmptyLine != null) {
             cachedEmptyLine!!
+        } else if (currentBgFn != null) {
+            currentBgFn.invoke(padToWidth("", width))
         } else {
-            padToWidth("", width).let { currentBgFn?.invoke(it) ?: it }
+            ""
         }
 
         // Fast incremental append path: never concatenates or copies the full document!
@@ -467,8 +469,9 @@ public class Markdown(
     }
 
     private fun padStyledLine(line: String, width: Int, pad: String, bgFn: ((String) -> String)?): String {
-        val padded = padToWidth(if (pad.isEmpty()) line else pad + line, width)
-        return bgFn?.invoke(padded) ?: padded
+        val prefixed = if (pad.isEmpty()) line else pad + line
+        if (bgFn == null) return prefixed
+        return bgFn.invoke(padToWidth(prefixed, width))
     }
 
     private fun renderAndPadBlock(
@@ -1170,9 +1173,9 @@ public class Markdown(
             while (i < rawLines.size) {
                 val next = rawLines[i]
                 val nt = next.trim()
-                if (nt.isEmpty() || nt.startsWith("#") || nt.startsWith("```") || nt.startsWith("~~~") ||
+                if (nt.isEmpty() || HEADING_REGEX.matches(nt) || nt.startsWith("```") || nt.startsWith("~~~") ||
                     nt.startsWith(">") || PARA_UL_REGEX.matches(nt) || PARA_OL_REGEX.matches(nt) ||
-                    HR_REGEX.matches(nt)
+                    HR_REGEX.matches(nt) || ('|' in nt && i + 1 < rawLines.size && isTableSeparator(rawLines[i + 1]))
                 ) {
                     break
                 }
@@ -1193,8 +1196,59 @@ public class Markdown(
         return cells.isNotEmpty() && cells.all { TABLE_SEP_REGEX.matches(it) }
     }
 
-    private fun splitTableRow(line: String): List<String> =
-        line.trim().removePrefix("|").removeSuffix("|").split('|').map { it.trim() }
+    private fun splitTableRow(line: String): List<String> {
+        val trimmed = line.trim()
+        val start = if (trimmed.startsWith("|")) 1 else 0
+        var trailingPipeEscaped = false
+        if (trimmed.length > start && trimmed.endsWith("|")) {
+            var bs = 0
+            var k = trimmed.length - 2
+            while (k >= start && trimmed[k] == '\\') {
+                bs++
+                k--
+            }
+            trailingPipeEscaped = (bs and 1) == 1
+        }
+        val end = if (trimmed.length > start && trimmed.endsWith("|") && !trailingPipeEscaped) {
+            trimmed.length - 1
+        } else {
+            trimmed.length
+        }
+        val cells = ArrayList<String>(4)
+        val cur = StringBuilder()
+        var codeTickLen = 0
+        var i = start
+        while (i < end) {
+            val c = trimmed[i]
+            if (c == '\\' && codeTickLen == 0 && i + 1 < end && trimmed[i + 1] == '|') {
+                cur.append('|')
+                i += 2
+                continue
+            }
+            if (c == '`') {
+                var ticks = 0
+                while (i + ticks < end && trimmed[i + ticks] == '`') ticks++
+                cur.append(trimmed, i, i + ticks)
+                if (codeTickLen == 0) {
+                    codeTickLen = ticks
+                } else if (ticks == codeTickLen) {
+                    codeTickLen = 0
+                }
+                i += ticks
+                continue
+            }
+            if (c == '|' && codeTickLen == 0) {
+                cells.add(cur.toString().trim())
+                cur.clear()
+                i++
+                continue
+            }
+            cur.append(c)
+            i++
+        }
+        cells.add(cur.toString().trim())
+        return cells
+    }
 
     private fun renderTable(rows: List<List<String>>, width: Int): List<String> {
         val colCount = rows.maxOfOrNull { it.size } ?: return emptyList()

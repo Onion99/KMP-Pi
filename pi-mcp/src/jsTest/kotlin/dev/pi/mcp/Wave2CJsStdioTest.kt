@@ -73,4 +73,64 @@ class Wave2CJsStdioTest {
             }
         }
     }
+
+    @Test
+    fun jsStdioTransportWindowsBatchSafeQuotingAndInjectionRejection() = runTest {
+        val isWin = js("process.platform === 'win32'") as Boolean
+        if (!isWin) return@runTest
+        withContext(Dispatchers.Default) {
+            val fs = js("require('fs')")
+            val os = js("require('os')")
+            val path = js("require('path')")
+            val tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-bat-")) as String
+            val cmdFile = path.join(tmpDir, "echo-mcp.cmd") as String
+            val nodeExe = js("process.execPath").toString()
+            val helperJs = path.join(tmpDir, "server.js") as String
+            fs.writeFileSync(
+                helperJs,
+                """
+                const readline = require('readline');
+                const rl = readline.createInterface({ input: process.stdin });
+                rl.on('line', () => {
+                  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { argv: process.argv.slice(2) } }) + '\n');
+                  process.exit(0);
+                });
+                """.trimIndent(),
+                "utf8",
+            )
+            fs.writeFileSync(cmdFile, "@echo off\r\n\"$nodeExe\" \"$helperJs\" %*\r\n", "utf8")
+
+            try {
+                // 1. Safe metacharacters (spaces, &, parentheses) pass verbatim via windowsVerbatimArguments=true
+                val tOk = createStdioTransport(
+                    StdioTransportOptions(
+                        command = cmdFile,
+                        args = listOf("hello world", "a&b"),
+                    ),
+                )
+                val got = CompletableDeferred<JsonRpcSuccessResponse>()
+                tOk.onMessage { msg -> if (msg is JsonRpcSuccessResponse) got.complete(msg) }
+                try {
+                    tOk.start()
+                    tOk.send(JsonRpcRequest(id = JsonRpcId.NumberId(1), method = "ping"))
+                    val resp = withTimeout(10_000L) { got.await() }
+                    val argv = resp.result.jsonObject["argv"].toString()
+                    kotlin.test.assertTrue("hello world" in argv && "a&b" in argv, "Expected verbatim args, got: $argv")
+                } finally {
+                    tOk.close()
+                }
+
+                // 2. Unsafe batch chars (", %, \n) must be rejected before spawning cmd.exe (CVE-2024-27980)
+                for (bad in listOf("bad\"arg", "%COMSPEC%", "line1\nline2")) {
+                    val tBad = createStdioTransport(StdioTransportOptions(command = cmdFile, args = listOf(bad)))
+                    kotlin.test.assertFailsWith<IllegalArgumentException> {
+                        tBad.start()
+                    }
+                    tBad.close()
+                }
+            } finally {
+                runCatching { fs.rmSync(tmpDir, js("({ recursive: true, force: true })")) }
+            }
+        }
+    }
 }

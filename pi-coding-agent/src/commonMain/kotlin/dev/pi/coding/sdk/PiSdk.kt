@@ -138,18 +138,24 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     // when --api-key is supplied so an unrelated env-configured provider earlier in BuiltInModels
     // cannot hijack the session and receive the wrong provider's API key.
     val settingsDefaultProvider = settingsManager.getDefaultProvider()?.let { authManager.resolveProviderId(it) ?: it }
+    val baseUrlOverride = options.baseUrl?.trim()?.takeIf { it.isNotEmpty() }
     val defaultProviderFallbackModel = if (preAvailableModel == null && cliApiKey != null && !settingsDefaultProvider.isNullOrBlank()) {
         modelRegistry.getAll(settingsDefaultProvider).firstOrNull()?.let { m ->
-            if (options.baseUrl != null) m.copy(baseUrl = options.baseUrl) else m
+            if (baseUrlOverride != null) m.copy(baseUrl = baseUrlOverride) else m
         }
     } else {
         null
     }
 
-    val resolvedModel = preAvailableModel
+    val rawResolvedModel = preAvailableModel
         ?: defaultProviderFallbackModel
         ?: modelRegistry.getAvailable().firstOrNull()
         ?: BuiltInModels.all.first()
+    val resolvedModel = if (baseUrlOverride != null && rawResolvedModel.baseUrl != baseUrlOverride) {
+        rawResolvedModel.copy(baseUrl = baseUrlOverride)
+    } else {
+        rawResolvedModel
+    }
 
     // Scope --api-key strictly to the single intended target provider so switching models later
     // in the session never leaks one provider's API key to another provider's endpoint.

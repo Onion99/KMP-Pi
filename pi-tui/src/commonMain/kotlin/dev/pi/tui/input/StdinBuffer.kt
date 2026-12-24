@@ -46,6 +46,13 @@ public class StdinBuffer(
         val rem = buffer.substring(readPos, buffer.length)
         buffer.clear()
         readPos = 0
+        // Double-ESC (`\x1b\x1b`) left buffered waiting for `[`/`O` must emit two distinct Escape events
+        // rather than a single unparseable `"\u001B\u001B"` token.
+        if (rem.length >= 2 && rem.all { it == '\u001B' }) {
+            val out = List(rem.length) { "\u001B" }
+            for (esc in out) onData(esc)
+            return out
+        }
         onData(rem)
         return listOf(rem)
     }
@@ -67,8 +74,15 @@ public class StdinBuffer(
             val rem = buffer.substring(readPos, buffer.length)
             buffer.clear()
             readPos = 0
-            flushed += rem
-            onData(rem)
+            if (rem.length >= 2 && rem.all { it == '\u001B' }) {
+                repeat(rem.length) {
+                    flushed += "\u001B"
+                    onData("\u001B")
+                }
+            } else {
+                flushed += rem
+                onData(rem)
+            }
         }
         return flushed
     }
@@ -154,6 +168,22 @@ public class StdinBuffer(
                     if (remaining() == 2) return
                     when (buffer[readPos + 2]) {
                         '[' -> {
+                            // Do not merge a preceding standalone ESC with BRACKETED_PASTE_START (`\x1b\x1b[200~`).
+                            val remAfterEsc = remaining() - 1
+                            val matchLen = minOf(remAfterEsc, BRACKETED_PASTE_START.length)
+                            var matchesPastePrefix = true
+                            for (k in 0 until matchLen) {
+                                if (buffer[readPos + 1 + k] != BRACKETED_PASTE_START[k]) {
+                                    matchesPastePrefix = false
+                                    break
+                                }
+                            }
+                            if (matchesPastePrefix) {
+                                if (remAfterEsc < BRACKETED_PASTE_START.length) return
+                                consume(1)
+                                onData("\u001B")
+                                continue
+                            }
                             val innerLen = findCsiEnd(buffer, readPos + 1)
                             if (innerLen < 0) return
                             val totalLen = 1 + innerLen

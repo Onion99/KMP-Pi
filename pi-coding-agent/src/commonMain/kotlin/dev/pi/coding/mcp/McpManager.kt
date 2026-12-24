@@ -54,6 +54,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -651,31 +652,46 @@ public class McpManager(
         return if (lines.isEmpty()) null else lines.joinToString("\n").take(4096)
     }
 
-    public suspend fun <T> withClient(serverName: String, block: suspend (McpClient) -> T): T {
-        val conn = stateLock.withLock { connections[serverName] } ?: run {
-            connectServer(serverName)
-            stateLock.withLock { connections[serverName] }
-                ?: throw IllegalArgumentException("Unknown MCP server: $serverName")
-        }
-        val active = stateLock.withLock { conn.client } ?: run {
+    private val reconnectLocks = HashMap<String, Mutex>()
+
+    private suspend fun ensureReconnected(serverName: String, failedClient: McpClient?): McpClient? {
+        val lock = stateLock.withLock {
+            if (serverName !in configs && serverName !in connections) {
+                null
+            } else {
+                reconnectLocks.getOrPut(serverName) { Mutex() }
+            }
+        } ?: return null
+        return lock.withLock {
+            val current = stateLock.withLock { connections[serverName]?.client }
+            if (current != null && current !== failedClient) {
+                return@withLock current
+            }
             connectServer(serverName)
             stateLock.withLock { connections[serverName]?.client }
-                ?: throw IllegalStateException(
-                    "MCP server '$serverName' is not connected (${stateLock.withLock { connections[serverName]?.errorMessage ?: connections[serverName]?.status }})",
-                )
         }
+    }
+
+    public suspend fun <T> withClient(serverName: String, block: suspend (McpClient) -> T): T {
+        val active = stateLock.withLock { connections[serverName]?.client }
+            ?: ensureReconnected(serverName, failedClient = null)
+            ?: run {
+                val conn = stateLock.withLock { connections[serverName] }
+                    ?: throw IllegalArgumentException("Unknown MCP server: $serverName")
+                throw IllegalStateException(
+                    "MCP server '$serverName' is not connected (${stateLock.withLock { conn.errorMessage ?: conn.status }})",
+                )
+            }
         return try {
             block(active)
         } catch (_: McpSessionExpiredError) {
-            // Reconnect once with a fresh session on HTTP 404
-            connectServer(serverName)
-            val fresh = stateLock.withLock { connections[serverName]?.client }
+            // Single-flight reconnect once with a fresh session on HTTP 404
+            val fresh = ensureReconnected(serverName, failedClient = active)
                 ?: throw IllegalStateException("Failed to reconnect MCP server '$serverName' after session expiry")
             block(fresh)
         } catch (_: McpConnectionClosedError) {
-            // Reconnect once if transport closed between checks and send
-            connectServer(serverName)
-            val fresh = stateLock.withLock { connections[serverName]?.client }
+            // Single-flight reconnect once if transport closed between checks and send
+            val fresh = ensureReconnected(serverName, failedClient = active)
                 ?: throw IllegalStateException("Failed to reconnect MCP server '$serverName' after connection close")
             block(fresh)
         }
@@ -693,6 +709,7 @@ public class McpManager(
                 closeEpoch++
                 val list = connections.values.toList()
                 connections.clear()
+                reconnectLocks.clear()
                 refreshSnapshotsCache()
                 list
             }
@@ -839,12 +856,45 @@ private class McpAgentToolAdapter(
         params: JsonObject,
         onUpdate: suspend (AgentToolResult) -> Unit,
     ): AgentToolResult {
-        val rawResult = manager.withClient(serverName) { client ->
-            client.callTool(
-                name = mcpTool.name,
-                arguments = params,
-                requestOptions = McpRequestOptions(),
-            )
+        val rawResult = coroutineScope {
+            val progressChannel = Channel<String>(Channel.CONFLATED)
+            val progressForwarder = launch {
+                for (label in progressChannel) {
+                    try {
+                        onUpdate(AgentToolResult(content = listOf(TextContent(label))))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Ignore UI progress callback failures so tool execution continues cleanly
+                    }
+                }
+            }
+            try {
+                manager.withClient(serverName) { client ->
+                    client.callTool(
+                        name = mcpTool.name,
+                        arguments = params,
+                        requestOptions = McpRequestOptions(
+                            onProgress = { progress ->
+                                val label = buildString {
+                                    append(progress.message?.takeIf { it.isNotBlank() } ?: "Running ${mcpTool.name}")
+                                    val total = progress.total
+                                    if (total != null && total > 0.0) {
+                                        val pct = ((progress.progress / total) * 100.0).toInt().coerceIn(0, 100)
+                                        append(" ($pct%)")
+                                    } else if (progress.progress > 0.0) {
+                                        append(" (${progress.progress})")
+                                    }
+                                }
+                                progressChannel.trySend(label)
+                            },
+                        ),
+                    )
+                }
+            } finally {
+                progressChannel.close()
+                progressForwarder.cancel()
+            }
         }
         val modelContent = toMcpModelContent(
             server = serverName,

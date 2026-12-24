@@ -25,12 +25,14 @@ import com.openai.models.responses.FunctionTool
 import com.openai.models.responses.ResponseCreateParams
 import com.openai.models.responses.ResponseFunctionCallOutputItem
 import com.openai.models.responses.ResponseFunctionToolCall
+import com.openai.models.responses.ResponseIncludable
 import com.openai.models.responses.ResponseInputContent
 import com.openai.models.responses.ResponseInputImage
 import com.openai.models.responses.ResponseInputImageContent
 import com.openai.models.responses.ResponseInputItem
 import com.openai.models.responses.ResponseInputText
 import com.openai.models.responses.ResponseInputTextContent
+import com.openai.models.responses.ResponseReasoningItem
 import com.openai.models.responses.ToolChoiceOptions
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.ContentBlock
@@ -84,8 +86,13 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.time.Duration
 
 /**
@@ -240,11 +247,11 @@ public class OpenAiSdkCompletionsApi(
         val choice = chunk.choices().orElse(emptyList()).firstOrNull() ?: return
         val delta = choice.delta().orElse(null) ?: return
 
-        val reasoningDelta = extractReasoningDelta(delta, model)
+        val (reasoningDelta, reasoningField) = extractReasoningDeltaWithField(delta, model)
         if (!reasoningDelta.isNullOrEmpty()) {
             if (state.activeBlockType != "thinking") {
                 state.closeActiveBlock()
-                state.blocks.add(ThinkingContent(""))
+                state.blocks.add(ThinkingContent("", thinkingSignature = reasoningField))
                 state.activeBlockIndex = state.blocks.lastIndex
                 state.activeBlockType = "thinking"
                 state.activeAcc = StreamingTextAccumulator()
@@ -255,9 +262,10 @@ public class OpenAiSdkCompletionsApi(
             val acc = state.activeAcc!!
             acc.append(reasoningDelta)
             val (snap, changed) = acc.previewSnapshot()
-            if (changed) {
-                val prev = state.blocks[idx] as ThinkingContent
-                state.blocks[idx] = prev.copy(thinking = snap)
+            val prev = state.blocks[idx] as ThinkingContent
+            val nextSig = prev.thinkingSignature ?: reasoningField
+            if (changed || nextSig != prev.thinkingSignature) {
+                state.blocks[idx] = prev.copy(thinking = snap, thinkingSignature = nextSig)
                 state.output = state.output.copy(content = state.blocks.toList())
             }
             state.stream.send(AssistantMessageEvent.ThinkingDelta(idx, reasoningDelta, state.output))
@@ -336,25 +344,28 @@ public class OpenAiSdkCompletionsApi(
         }
     }
 
-    private fun extractReasoningDelta(delta: ChatCompletionChunk.Choice.Delta, model: Model): String? {
+    private fun extractReasoningDeltaWithField(
+        delta: ChatCompletionChunk.Choice.Delta,
+        model: Model,
+    ): Pair<String?, String?> {
         val customField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
         // Fast-path: skip allocating delta._allProperties() map on text/tool-only chunks for non-reasoning models
         if (!model.reasoning && customField == null &&
             (delta.content().isPresent || delta.toolCalls().isPresent)
         ) {
-            return null
+            return null to null
         }
         val props = delta._allProperties()
-        if (props.isEmpty()) return null
+        if (props.isEmpty()) return null to null
         if (customField != null) {
             val customVal = props[customField]?.asStringOrNull()
-            if (!customVal.isNullOrEmpty()) return customVal
+            if (!customVal.isNullOrEmpty()) return customVal to customField
         }
         for (key in DEFAULT_SDK_REASONING_KEYS) {
             val value = props[key]?.asStringOrNull()
-            if (!value.isNullOrEmpty()) return value
+            if (!value.isNullOrEmpty()) return value to key
         }
-        return null
+        return null to null
     }
 
     internal fun buildChatCompletionParams(
@@ -428,10 +439,18 @@ public class OpenAiSdkCompletionsApi(
                 is AssistantMessage -> {
                     val assistantBuilder = ChatCompletionAssistantMessageParam.builder()
                     val text = msg.textContent()
-                    if (text.isNotEmpty()) {
+                    val toolCalls = msg.toolCalls()
+                    if (text.isNotEmpty() || toolCalls.isEmpty()) {
                         assistantBuilder.content(sanitizeSurrogates(text))
                     }
-                    for (tc in msg.toolCalls()) {
+                    val thinkingBlocks = msg.content.filterIsInstance<ThinkingContent>().filter { it.thinking.isNotEmpty() }
+                    val replayField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
+                        ?: thinkingBlocks.firstNotNullOfOrNull { it.thinkingSignature?.takeIf { s -> s in DEFAULT_SDK_REASONING_KEYS } }
+                    if (thinkingBlocks.isNotEmpty() && replayField != null) {
+                        val combined = thinkingBlocks.joinToString("\n\n") { sanitizeSurrogates(it.thinking) }
+                        assistantBuilder.putAdditionalProperty(replayField, JsonValue.from(combined))
+                    }
+                    for (tc in toolCalls) {
                         assistantBuilder.addToolCall(
                             ChatCompletionMessageFunctionToolCall.builder()
                                 .id(tc.id)
@@ -608,8 +627,13 @@ public class OpenAiSdkResponsesApi(
         val toolItemsById = LinkedHashMap<String, ToolItemAcc>()
         var activeTextIdx = -1
         var activeTextAcc: StreamingTextAccumulator? = null
+        var currentMessageEmitted = false
         var activeThinkingIdx = -1
         var activeThinkingAcc: StreamingTextAccumulator? = null
+        var activeReasoningItemOpen = false
+        var activeThinkingPartsDone = 0
+        var activeThinkingPartHasDeltas = false
+        var sawTerminalResponse = false
 
         suspend fun emitStartIfNeeded() {
             if (!started) {
@@ -647,6 +671,7 @@ public class OpenAiSdkResponsesApi(
                                         blocks.add(TextContent(""))
                                         activeTextIdx = blocks.lastIndex
                                         activeTextAcc = StreamingTextAccumulator()
+                                        currentMessageEmitted = true
                                         output = output.copy(content = blocks.toList())
                                         stream.send(AssistantMessageEvent.TextStart(activeTextIdx, output))
                                     }
@@ -654,17 +679,23 @@ public class OpenAiSdkResponsesApi(
                                         blocks.add(ThinkingContent(""))
                                         activeThinkingIdx = blocks.lastIndex
                                         activeThinkingAcc = StreamingTextAccumulator()
+                                        activeReasoningItemOpen = true
+                                        activeThinkingPartsDone = 0
+                                        activeThinkingPartHasDeltas = false
                                         output = output.copy(content = blocks.toList())
                                         stream.send(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                                     }
                                     item.isFunctionCall() -> {
                                         val fc = item.asFunctionCall()
-                                        val itemId = fc.id().orElse("fc_${blocks.size}")
+                                        val itemId = fc.id().orElse("").ifEmpty { "fc_${blocks.size}" }
                                         val callId = fc.callId().orElse("").ifEmpty { itemId }
                                         val name = fc.name().orElse("")
-                                        blocks.add(ToolCall(id = callId, name = name, arguments = JsonObject(emptyMap())))
+                                        val initialArgs = fc.arguments().orElse("")
+                                        val argsAcc = StreamingToolJsonAccumulator()
+                                        val previewArgs = if (initialArgs.isNotEmpty()) argsAcc.append(initialArgs) else JsonObject(emptyMap())
+                                        blocks.add(ToolCall(id = callId, name = name, arguments = previewArgs))
                                         val idx = blocks.lastIndex
-                                        toolItemsById[itemId] = ToolItemAcc(idx, callId, name)
+                                        toolItemsById[itemId] = ToolItemAcc(idx, callId, name, argsAcc)
                                         output = output.copy(content = blocks.toList())
                                         stream.send(AssistantMessageEvent.ToolCallStart(idx, output))
                                     }
@@ -679,6 +710,7 @@ public class OpenAiSdkResponsesApi(
                                     blocks.add(TextContent(""))
                                     activeTextIdx = blocks.lastIndex
                                     activeTextAcc = StreamingTextAccumulator()
+                                    currentMessageEmitted = true
                                     output = output.copy(content = blocks.toList())
                                     stream.send(AssistantMessageEvent.TextStart(activeTextIdx, output))
                                 }
@@ -694,15 +726,71 @@ public class OpenAiSdkResponsesApi(
                             }
 
                             ev.outputTextDone().orElse(null)?.let { textDone ->
+                                val full = textDone.text().orElse("")
                                 if (activeTextIdx in blocks.indices) {
-                                    val full = textDone.text().orElse("").ifEmpty {
+                                    val resolved = full.ifEmpty {
                                         activeTextAcc?.fullText() ?: (blocks[activeTextIdx] as TextContent).text
                                     }
-                                    blocks[activeTextIdx] = TextContent(full)
+                                    blocks[activeTextIdx] = TextContent(resolved)
                                     output = output.copy(content = blocks.toList())
-                                    stream.send(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
+                                    stream.send(AssistantMessageEvent.TextEnd(activeTextIdx, resolved, output))
                                     activeTextIdx = -1
                                     activeTextAcc = null
+                                } else if (full.isNotEmpty()) {
+                                    emitStartIfNeeded()
+                                    blocks.add(TextContent(full))
+                                    val idx = blocks.lastIndex
+                                    currentMessageEmitted = true
+                                    output = output.copy(content = blocks.toList())
+                                    stream.send(AssistantMessageEvent.TextStart(idx, output))
+                                    stream.send(AssistantMessageEvent.TextDelta(idx, full, output))
+                                    stream.send(AssistantMessageEvent.TextEnd(idx, full, output))
+                                }
+                            }
+
+                            ev.refusalDelta().orElse(null)?.let { refusalDelta ->
+                                emitStartIfNeeded()
+                                val delta = refusalDelta.delta().orElse("")
+                                if (delta.isEmpty()) return@let
+                                if (activeTextIdx < 0) {
+                                    blocks.add(TextContent(""))
+                                    activeTextIdx = blocks.lastIndex
+                                    activeTextAcc = StreamingTextAccumulator()
+                                    currentMessageEmitted = true
+                                    output = output.copy(content = blocks.toList())
+                                    stream.send(AssistantMessageEvent.TextStart(activeTextIdx, output))
+                                }
+                                val acc = activeTextAcc ?: StreamingTextAccumulator((blocks[activeTextIdx] as TextContent).text).also { activeTextAcc = it }
+                                acc.append(delta)
+                                val (snap, changed) = acc.previewSnapshot()
+                                if (changed) {
+                                    val prev = blocks[activeTextIdx] as TextContent
+                                    blocks[activeTextIdx] = prev.copy(text = snap)
+                                    output = output.copy(content = blocks.toList())
+                                }
+                                stream.send(AssistantMessageEvent.TextDelta(activeTextIdx, delta, output))
+                            }
+
+                            ev.refusalDone().orElse(null)?.let { refusalDone ->
+                                val full = refusalDone.refusal().orElse("")
+                                if (activeTextIdx in blocks.indices) {
+                                    val resolved = full.ifEmpty {
+                                        activeTextAcc?.fullText() ?: (blocks[activeTextIdx] as TextContent).text
+                                    }
+                                    blocks[activeTextIdx] = TextContent(resolved)
+                                    output = output.copy(content = blocks.toList())
+                                    stream.send(AssistantMessageEvent.TextEnd(activeTextIdx, resolved, output))
+                                    activeTextIdx = -1
+                                    activeTextAcc = null
+                                } else if (full.isNotEmpty()) {
+                                    emitStartIfNeeded()
+                                    blocks.add(TextContent(full))
+                                    val idx = blocks.lastIndex
+                                    currentMessageEmitted = true
+                                    output = output.copy(content = blocks.toList())
+                                    stream.send(AssistantMessageEvent.TextStart(idx, output))
+                                    stream.send(AssistantMessageEvent.TextDelta(idx, full, output))
+                                    stream.send(AssistantMessageEvent.TextEnd(idx, full, output))
                                 }
                             }
 
@@ -714,31 +802,62 @@ public class OpenAiSdkResponsesApi(
                                     blocks.add(ThinkingContent(""))
                                     activeThinkingIdx = blocks.lastIndex
                                     activeThinkingAcc = StreamingTextAccumulator()
+                                    activeThinkingPartsDone = 0
                                     output = output.copy(content = blocks.toList())
                                     stream.send(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                                 }
                                 val acc = activeThinkingAcc
                                     ?: StreamingTextAccumulator((blocks[activeThinkingIdx] as ThinkingContent).thinking).also { activeThinkingAcc = it }
-                                acc.append(delta)
+                                val effectiveDelta = if (activeThinkingPartsDone > 0 && acc.length > 0) {
+                                    activeThinkingPartsDone = 0
+                                    "\n\n$delta"
+                                } else {
+                                    delta
+                                }
+                                acc.append(effectiveDelta)
+                                activeThinkingPartHasDeltas = true
                                 val (snap, changed) = acc.previewSnapshot()
                                 if (changed) {
                                     val prev = blocks[activeThinkingIdx] as ThinkingContent
                                     blocks[activeThinkingIdx] = prev.copy(thinking = snap)
                                     output = output.copy(content = blocks.toList())
                                 }
-                                stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, delta, output))
+                                stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, effectiveDelta, output))
                             }
 
                             ev.reasoningSummaryTextDone().orElse(null)?.let { rd ->
                                 if (activeThinkingIdx in blocks.indices) {
-                                    val full = rd.text().orElse("").ifEmpty {
-                                        activeThinkingAcc?.fullText() ?: (blocks[activeThinkingIdx] as ThinkingContent).thinking
+                                    if (activeReasoningItemOpen) {
+                                        if (!activeThinkingPartHasDeltas) {
+                                            val fallback = rd.text().orElse("")
+                                            if (fallback.isNotEmpty()) {
+                                                val targetAcc = activeThinkingAcc ?: StreamingTextAccumulator().also { activeThinkingAcc = it }
+                                                val effectiveFallback = if (activeThinkingPartsDone > 0 && targetAcc.length > 0) {
+                                                    activeThinkingPartsDone = 0
+                                                    "\n\n$fallback"
+                                                } else {
+                                                    fallback
+                                                }
+                                                targetAcc.append(effectiveFallback)
+                                                val prev = blocks[activeThinkingIdx] as ThinkingContent
+                                                blocks[activeThinkingIdx] = prev.copy(thinking = targetAcc.fullText())
+                                                output = output.copy(content = blocks.toList())
+                                                stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, effectiveFallback, output))
+                                            }
+                                        }
+                                        activeThinkingPartsDone++
+                                        activeThinkingPartHasDeltas = false
+                                    } else {
+                                        val full = rd.text().orElse("").ifEmpty {
+                                            activeThinkingAcc?.fullText() ?: (blocks[activeThinkingIdx] as ThinkingContent).thinking
+                                        }
+                                        blocks[activeThinkingIdx] = ThinkingContent(full)
+                                        output = output.copy(content = blocks.toList())
+                                        stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
+                                        activeThinkingIdx = -1
+                                        activeThinkingAcc = null
+                                        activeThinkingPartHasDeltas = false
                                     }
-                                    blocks[activeThinkingIdx] = ThinkingContent(full)
-                                    output = output.copy(content = blocks.toList())
-                                    stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
-                                    activeThinkingIdx = -1
-                                    activeThinkingAcc = null
                                 }
                             }
 
@@ -750,31 +869,63 @@ public class OpenAiSdkResponsesApi(
                                     blocks.add(ThinkingContent(""))
                                     activeThinkingIdx = blocks.lastIndex
                                     activeThinkingAcc = StreamingTextAccumulator()
+                                    activeThinkingPartsDone = 0
+                                    activeThinkingPartHasDeltas = false
                                     output = output.copy(content = blocks.toList())
                                     stream.send(AssistantMessageEvent.ThinkingStart(activeThinkingIdx, output))
                                 }
                                 val acc = activeThinkingAcc
                                     ?: StreamingTextAccumulator((blocks[activeThinkingIdx] as ThinkingContent).thinking).also { activeThinkingAcc = it }
-                                acc.append(delta)
+                                val effectiveDelta = if (activeThinkingPartsDone > 0 && acc.length > 0) {
+                                    activeThinkingPartsDone = 0
+                                    "\n\n$delta"
+                                } else {
+                                    delta
+                                }
+                                acc.append(effectiveDelta)
+                                activeThinkingPartHasDeltas = true
                                 val (snap, changed) = acc.previewSnapshot()
                                 if (changed) {
                                     val prev = blocks[activeThinkingIdx] as ThinkingContent
                                     blocks[activeThinkingIdx] = prev.copy(thinking = snap)
                                     output = output.copy(content = blocks.toList())
                                 }
-                                stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, delta, output))
+                                stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, effectiveDelta, output))
                             }
 
                             ev.reasoningTextDone().orElse(null)?.let { rd ->
                                 if (activeThinkingIdx in blocks.indices) {
-                                    val full = rd.text().orElse("").ifEmpty {
-                                        activeThinkingAcc?.fullText() ?: (blocks[activeThinkingIdx] as ThinkingContent).thinking
+                                    if (activeReasoningItemOpen) {
+                                        if (!activeThinkingPartHasDeltas) {
+                                            val fallback = rd.text().orElse("")
+                                            if (fallback.isNotEmpty()) {
+                                                val targetAcc = activeThinkingAcc ?: StreamingTextAccumulator().also { activeThinkingAcc = it }
+                                                val effectiveFallback = if (activeThinkingPartsDone > 0 && targetAcc.length > 0) {
+                                                    activeThinkingPartsDone = 0
+                                                    "\n\n$fallback"
+                                                } else {
+                                                    fallback
+                                                }
+                                                targetAcc.append(effectiveFallback)
+                                                val prev = blocks[activeThinkingIdx] as ThinkingContent
+                                                blocks[activeThinkingIdx] = prev.copy(thinking = targetAcc.fullText())
+                                                output = output.copy(content = blocks.toList())
+                                                stream.send(AssistantMessageEvent.ThinkingDelta(activeThinkingIdx, effectiveFallback, output))
+                                            }
+                                        }
+                                        activeThinkingPartsDone++
+                                        activeThinkingPartHasDeltas = false
+                                    } else {
+                                        val full = rd.text().orElse("").ifEmpty {
+                                            activeThinkingAcc?.fullText() ?: (blocks[activeThinkingIdx] as ThinkingContent).thinking
+                                        }
+                                        blocks[activeThinkingIdx] = ThinkingContent(full)
+                                        output = output.copy(content = blocks.toList())
+                                        stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
+                                        activeThinkingIdx = -1
+                                        activeThinkingAcc = null
+                                        activeThinkingPartHasDeltas = false
                                     }
-                                    blocks[activeThinkingIdx] = ThinkingContent(full)
-                                    output = output.copy(content = blocks.toList())
-                                    stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
-                                    activeThinkingIdx = -1
-                                    activeThinkingAcc = null
                                 }
                             }
 
@@ -795,6 +946,7 @@ public class OpenAiSdkResponsesApi(
                             ev.functionCallArgumentsDone().orElse(null)?.let { fcd ->
                                 val itemId = fcd.itemId().orElse("")
                                 val acc = toolItemsById[itemId] ?: return@let
+                                if (acc.finalized) return@let
                                 val rawOverride = fcd.arguments().orElse("").ifEmpty { null }
                                 val parsed = acc.argsAcc.finalize(rawOverride)
                                 val tc = ToolCall(
@@ -809,23 +961,186 @@ public class OpenAiSdkResponsesApi(
                                 stream.send(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
                             }
 
+                            ev.outputItemDone().orElse(null)?.let { doneEvt ->
+                                val item = doneEvt.item().orElse(null) ?: return@let
+                                when {
+                                    item.isReasoning() -> {
+                                        val r = item.asReasoning()
+                                        val summaryTexts = r.summary().orElse(emptyList())
+                                            .mapNotNull { it.text().orElse(null)?.takeIf { t -> t.isNotEmpty() } }
+                                        val encrypted = r.encryptedContent().orElse(null)?.takeIf { it.isNotEmpty() }
+                                        val rId = r.id().orElse(null)?.takeIf { it.isNotEmpty() }
+                                        val sigJson = if (encrypted != null || rId != null) {
+                                            PiAiJson.encodeToString(
+                                                buildJsonObject {
+                                                    put("type", "reasoning")
+                                                    if (rId != null) put("id", rId)
+                                                    if (encrypted != null) put("encrypted_content", encrypted)
+                                                    put("summary", buildJsonArray {
+                                                        for (s in summaryTexts) {
+                                                            add(buildJsonObject {
+                                                                put("type", "summary_text")
+                                                                put("text", s)
+                                                            })
+                                                        }
+                                                    })
+                                                },
+                                            )
+                                        } else {
+                                            null
+                                        }
+                                        val full = activeThinkingAcc?.fullText()?.takeIf { it.isNotEmpty() }
+                                            ?: summaryTexts.joinToString("\n\n")
+                                        if (activeThinkingIdx in blocks.indices) {
+                                            blocks[activeThinkingIdx] = ThinkingContent(
+                                                thinking = full,
+                                                thinkingSignature = sigJson,
+                                            )
+                                            output = output.copy(content = blocks.toList())
+                                            stream.send(AssistantMessageEvent.ThinkingEnd(activeThinkingIdx, full, output))
+                                            activeThinkingIdx = -1
+                                            activeThinkingAcc = null
+                                        } else if (full.isNotEmpty() || sigJson != null) {
+                                            emitStartIfNeeded()
+                                            blocks.add(ThinkingContent(thinking = full, thinkingSignature = sigJson))
+                                            val idx = blocks.lastIndex
+                                            output = output.copy(content = blocks.toList())
+                                            stream.send(AssistantMessageEvent.ThinkingStart(idx, output))
+                                            if (full.isNotEmpty()) {
+                                                stream.send(AssistantMessageEvent.ThinkingDelta(idx, full, output))
+                                            }
+                                            stream.send(AssistantMessageEvent.ThinkingEnd(idx, full, output))
+                                        }
+                                        activeReasoningItemOpen = false
+                                        activeThinkingPartsDone = 0
+                                        activeThinkingPartHasDeltas = false
+                                    }
+                                    item.isMessage() -> {
+                                        val msgItem = item.asMessage()
+                                        val extracted = msgItem.content().orElse(emptyList()).joinToString("") { part ->
+                                            when {
+                                                part.isOutputText() -> part.asOutputText().text().orElse("")
+                                                part.isRefusal() -> part.asRefusal().refusal().orElse("")
+                                                else -> ""
+                                            }
+                                        }
+                                        if (activeTextIdx in blocks.indices) {
+                                            val full = activeTextAcc?.fullText()?.takeIf { it.isNotEmpty() } ?: extracted
+                                            blocks[activeTextIdx] = TextContent(full)
+                                            output = output.copy(content = blocks.toList())
+                                            stream.send(AssistantMessageEvent.TextEnd(activeTextIdx, full, output))
+                                            activeTextIdx = -1
+                                            activeTextAcc = null
+                                        } else if (!currentMessageEmitted && extracted.isNotEmpty()) {
+                                            emitStartIfNeeded()
+                                            blocks.add(TextContent(extracted))
+                                            val idx = blocks.lastIndex
+                                            output = output.copy(content = blocks.toList())
+                                            stream.send(AssistantMessageEvent.TextStart(idx, output))
+                                            stream.send(AssistantMessageEvent.TextDelta(idx, extracted, output))
+                                            stream.send(AssistantMessageEvent.TextEnd(idx, extracted, output))
+                                        }
+                                        currentMessageEmitted = false
+                                    }
+                                    item.isFunctionCall() -> {
+                                        val fc = item.asFunctionCall()
+                                        val itemId = fc.id().orElse("")
+                                        val fcCallId = fc.callId().orElse("")
+                                        val acc = (itemId.takeIf { it.isNotEmpty() }?.let { toolItemsById[it] })
+                                            ?: fcCallId.takeIf { it.isNotEmpty() }?.let { cid ->
+                                                toolItemsById.values.firstOrNull { it.callId == cid }
+                                            }
+                                        if (acc != null && !acc.finalized) {
+                                            val rawOverride = fc.arguments().orElse("").ifEmpty { null }
+                                            val parsed = acc.argsAcc.finalize(rawOverride)
+                                            val tc = ToolCall(
+                                                id = acc.callId,
+                                                name = acc.name,
+                                                arguments = parsed.arguments,
+                                                argumentsError = parsed.argumentsError,
+                                            )
+                                            acc.finalized = true
+                                            blocks[acc.contentIndex] = tc
+                                            output = output.copy(content = blocks.toList())
+                                            stream.send(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
+                                        } else if (acc == null) {
+                                            emitStartIfNeeded()
+                                            val callId = fc.callId().orElse("").ifEmpty { itemId.ifEmpty { "fc_${blocks.size}" } }
+                                            val name = fc.name().orElse("")
+                                            val rawArgs = fc.arguments().orElse("")
+                                            val parsed = StreamingToolJsonAccumulator().finalize(rawArgs.ifEmpty { null })
+                                            val tc = ToolCall(
+                                                id = callId,
+                                                name = name,
+                                                arguments = parsed.arguments,
+                                                argumentsError = parsed.argumentsError,
+                                            )
+                                            blocks.add(tc)
+                                            val idx = blocks.lastIndex
+                                            output = output.copy(content = blocks.toList())
+                                            stream.send(AssistantMessageEvent.ToolCallStart(idx, output))
+                                            stream.send(AssistantMessageEvent.ToolCallEnd(idx, tc, output))
+                                        }
+                                    }
+                                }
+                            }
+
                             ev.completed().orElse(null)?.let { completed ->
+                                sawTerminalResponse = true
                                 val resp = completed.response().orElse(null)
                                 if (resp != null) {
                                     applyResponseUsage(resp, model)?.let { output = output.copy(usage = it) }
                                 }
                                 val status = resp?.status()?.map { it.asString() }?.orElse("completed") ?: "completed"
-                                val reason = if (blocks.any { it is ToolCall }) StopReason.TOOL_USE else StopReason.STOP
-                                output = output.copy(rawStopReason = status, stopReason = reason)
+                                val incompleteReason = resp?.incompleteDetails()?.orElse(null)
+                                    ?.reason()?.map { it.asString() }?.orElse(null)
+                                val reason = when (status) {
+                                    "failed" -> StopReason.ERROR
+                                    "cancelled" -> StopReason.ABORTED
+                                    "incomplete" -> if (incompleteReason == null || incompleteReason == "max_output_tokens") {
+                                        StopReason.LENGTH
+                                    } else {
+                                        StopReason.ERROR
+                                    }
+                                    else -> if (blocks.any { it is ToolCall }) StopReason.TOOL_USE else StopReason.STOP
+                                }
+                                val errMsg = if (reason == StopReason.ERROR) {
+                                    resp?.error()?.orElse(null)?.message()?.orElse(null)
+                                        ?: incompleteReason?.let { "OpenAI Responses incomplete: $it" }
+                                        ?: "OpenAI Responses failed"
+                                } else {
+                                    output.errorMessage
+                                }
+                                output = output.copy(
+                                    rawStopReason = incompleteReason ?: status,
+                                    stopReason = reason,
+                                    errorMessage = errMsg,
+                                )
                             }
 
                             ev.incomplete().orElse(null)?.let { incomplete ->
+                                sawTerminalResponse = true
                                 val resp = incomplete.response().orElse(null)
                                 if (resp != null) {
                                     applyResponseUsage(resp, model)?.let { output = output.copy(usage = it) }
                                 }
-                                val status = resp?.status()?.map { it.asString() }?.orElse("incomplete") ?: "incomplete"
-                                output = output.copy(rawStopReason = status, stopReason = StopReason.LENGTH)
+                                val incompleteReason = resp?.incompleteDetails()?.orElse(null)
+                                    ?.reason()?.map { it.asString() }?.orElse(null)
+                                val reason = if (incompleteReason == null || incompleteReason == "max_output_tokens") {
+                                    StopReason.LENGTH
+                                } else {
+                                    StopReason.ERROR
+                                }
+                                val errMsg = if (reason == StopReason.ERROR) {
+                                    "OpenAI Responses incomplete: $incompleteReason"
+                                } else {
+                                    output.errorMessage
+                                }
+                                output = output.copy(
+                                    rawStopReason = incompleteReason ?: "incomplete",
+                                    stopReason = reason,
+                                    errorMessage = errMsg,
+                                )
                             }
 
                             ev.failed().orElse(null)?.let { failed ->
@@ -874,12 +1189,19 @@ public class OpenAiSdkResponsesApi(
                 stream.send(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, output))
             }
         }
+        val prematureEof = !sawTerminalResponse
         val finalReason = when {
+            prematureEof -> StopReason.ERROR
             output.stopReason != StopReason.PENDING -> output.stopReason
             blocks.any { it is ToolCall } -> StopReason.TOOL_USE
             else -> StopReason.STOP
         }
-        val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
+        val errMsg = if (prematureEof && output.errorMessage == null) {
+            "OpenAI Responses stream ended prematurely before response.completed"
+        } else {
+            output.errorMessage
+        }
+        val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason, errorMessage = errMsg)
         if (finalReason == StopReason.ERROR || finalReason == StopReason.ABORTED) {
             stream.send(AssistantMessageEvent.Error(finalReason, finalMsg))
         } else {
@@ -962,15 +1284,18 @@ public class OpenAiSdkResponsesApi(
         }
 
         val reasoning = options.reasoning
-        if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF) {
-            val effort = mapReasoningEffort(clampThinkingLevel(model, reasoning))
-            if (effort != null) {
-                builder.reasoning(
-                    Reasoning.builder()
-                        .effort(effort)
-                        .summary(Reasoning.Summary.AUTO)
-                        .build(),
-                )
+        if (model.reasoning) {
+            builder.addInclude(ResponseIncludable.REASONING_ENCRYPTED_CONTENT)
+            if (reasoning != null && reasoning != ThinkingLevel.OFF) {
+                val effort = mapReasoningEffort(clampThinkingLevel(model, reasoning))
+                if (effort != null) {
+                    builder.reasoning(
+                        Reasoning.builder()
+                            .effort(effort)
+                            .summary(Reasoning.Summary.AUTO)
+                            .build(),
+                    )
+                }
             }
         }
 
@@ -1016,24 +1341,67 @@ public class OpenAiSdkResponsesApi(
                     )
                 }
                 is AssistantMessage -> {
-                    val text = msg.textContent()
-                    if (text.isNotEmpty()) {
-                        items += ResponseInputItem.ofEasyInputMessage(
-                            EasyInputMessage.builder()
-                                .role(EasyInputMessage.Role.ASSISTANT)
-                                .content(sanitizeSurrogates(text))
-                                .build(),
-                        )
+                    // Preserve exact interleaved ordering of reasoning, text, and function_call items,
+                    // and only replay reasoning items with both non-blank `id` and `encrypted_content`
+                    // (required by OpenAI Responses under `store=false` and openai-java's builder).
+                    val textBuf = StringBuilder()
+                    fun flushPendingText() {
+                        if (textBuf.isNotEmpty()) {
+                            items += ResponseInputItem.ofEasyInputMessage(
+                                EasyInputMessage.builder()
+                                    .role(EasyInputMessage.Role.ASSISTANT)
+                                    .content(sanitizeSurrogates(textBuf.toString()))
+                                    .build(),
+                            )
+                            textBuf.setLength(0)
+                        }
                     }
-                    for (tc in msg.toolCalls()) {
-                        items += ResponseInputItem.ofFunctionCall(
-                            ResponseFunctionToolCall.builder()
-                                .callId(tc.id)
-                                .name(tc.name)
-                                .arguments(PiAiJson.encodeToString(tc.arguments))
-                                .build(),
-                        )
+                    for (block in msg.content) {
+                        when (block) {
+                            is ThinkingContent -> {
+                                if (!block.thinkingSignature.isNullOrBlank()) {
+                                    val parsedSig = runCatching {
+                                        PiAiJson.parseToJsonElement(block.thinkingSignature) as? JsonObject
+                                    }.getOrNull()
+                                    val sigType = (parsedSig?.get("type") as? JsonPrimitive)?.contentOrNull
+                                    val sigId = (parsedSig?.get("id") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                                    val enc = (parsedSig?.get("encrypted_content") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                                    if (parsedSig != null && sigType == "reasoning" && sigId != null && enc != null) {
+                                        val built = runCatching {
+                                            val rb = ResponseReasoningItem.builder()
+                                                .id(sigId)
+                                                .encryptedContent(enc)
+                                            val summaries = (parsedSig["summary"] as? JsonArray)?.mapNotNull { elem ->
+                                                val txt = ((elem as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull
+                                                if (txt != null) ResponseReasoningItem.Summary.builder().text(txt).build() else null
+                                            }.orEmpty()
+                                            rb.summary(summaries)
+                                            rb.build()
+                                        }.getOrNull()
+                                        if (built != null) {
+                                            flushPendingText()
+                                            items += ResponseInputItem.ofReasoning(built)
+                                        }
+                                    }
+                                }
+                            }
+                            is TextContent -> {
+                                if (block.text.isNotEmpty()) textBuf.append(block.text)
+                            }
+                            is ToolCall -> {
+                                flushPendingText()
+                                items += ResponseInputItem.ofFunctionCall(
+                                    ResponseFunctionToolCall.builder()
+                                        .callId(block.id)
+                                        .name(block.name)
+                                        .arguments(PiAiJson.encodeToString(block.arguments))
+                                        .build(),
+                                )
+                            }
+                            else -> Unit
+                        }
                     }
+                    flushPendingText()
                 }
                 is ToolResultMessage -> {
                     val images = msg.content.filterIsInstance<ImageContent>()

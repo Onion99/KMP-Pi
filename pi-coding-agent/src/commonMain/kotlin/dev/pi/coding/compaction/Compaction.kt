@@ -438,13 +438,42 @@ public suspend fun compactBranch(
     )
 
     val prevSummary = prevCompaction?.summary
-    val conversationText = serializeConversationForSummary(historyMsgs)
-    val turnPrefixText = if (turnPrefixMsgs.isNotEmpty()) serializeConversationForSummary(turnPrefixMsgs) else ""
+    if (activeMessages.none { it.role != "system" } && prevSummary.isNullOrBlank()) {
+        // Truly empty active session (no non-system messages and no prior summary); skip wasted LLM round-trip.
+        return CompactionResult(
+            summary = "",
+            firstKeptEntryId = firstKeptEntryId,
+            tokensBefore = tokensBefore,
+            details = PiAiJson.encodeToJsonElement(CompactionDetails.serializer(), fileOps),
+        ) to getCurrentSystemMessage(
+            branchEntries.filterIsInstance<SessionMessageEntry>().mapNotNull { it.message.asLlmOrNull() },
+        )
+    }
+    // Scale summary input character budget and max output tokens to the target model's context window
+    // so small-window models (e.g. 8K-32K) never overflow during compaction itself.
+    val safeCtxWindow = model.contextWindow.coerceAtLeast(4_096)
+    val summaryMaxTokens = (settings.reserveTokens * 4 / 5)
+        .coerceIn(512, (safeCtxWindow / 4).coerceAtLeast(512))
+    val summaryMaxChars = ((safeCtxWindow - summaryMaxTokens).coerceAtLeast(2_048).toLong() * 2L)
+        .coerceIn(8_000L, 200_000L)
+        .toInt()
+    val prevSummaryBudget = (summaryMaxChars / 4).coerceAtLeast(2_000)
+    val boundedPrevSummary = if (!prevSummary.isNullOrBlank() && prevSummary.length > prevSummaryBudget) {
+        prevSummary.take(prevSummaryBudget) + "\n…[previous summary truncated]"
+    } else {
+        prevSummary
+    }
+    val conversationText = serializeConversationForSummary(historyMsgs, maxChars = summaryMaxChars)
+    val turnPrefixText = if (turnPrefixMsgs.isNotEmpty()) {
+        serializeConversationForSummary(turnPrefixMsgs, maxChars = (summaryMaxChars / 3).coerceAtLeast(3_000))
+    } else {
+        ""
+    }
 
     val userPrompt = buildString {
-        if (!prevSummary.isNullOrBlank()) {
+        if (!boundedPrevSummary.isNullOrBlank()) {
             appendLine("<previous_summary>")
-            appendLine(prevSummary)
+            appendLine(boundedPrevSummary)
             appendLine("</previous_summary>\n")
         }
         appendLine("<conversation>")
@@ -480,7 +509,7 @@ public suspend fun compactBranch(
             apiKey = apiKey,
             headers = headers,
             providerEnv = providerEnv,
-            maxTokens = (settings.reserveTokens * 4 / 5).coerceAtLeast(1024),
+            maxTokens = summaryMaxTokens,
         ),
     ).result()
 

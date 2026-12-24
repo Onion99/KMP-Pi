@@ -69,6 +69,17 @@ public class SessionManager private constructor(
     public fun getSessionId(): String = lock.withLock { header?.id ?: "" }
     public fun getLeafId(): String? = lock.withLock { leafId }
     public fun getEntries(): List<SessionEntry> = lock.withLock { entries.toList() }
+    internal fun getEntryCountAndLastId(): Pair<Int, String?> = lock.withLock {
+        val sz = entries.size
+        sz to (if (sz > 0) entries[sz - 1].id else null)
+    }
+    internal fun getEntriesSlice(fromIndex: Int, expectedPrevId: String?): Pair<Int, List<SessionEntry>> = lock.withLock {
+        val sz = entries.size
+        if (sz == 0) return@withLock 0 to emptyList()
+        val canIncrement = fromIndex in 1..sz && expectedPrevId != null && entries[fromIndex - 1].id == expectedPrevId
+        val start = if (canIncrement) fromIndex else 0
+        start to entries.subList(start, sz).toList()
+    }
     public fun getEntry(id: String): SessionEntry? = lock.withLock { byId[id] }
     public fun getLabel(id: String): String? = lock.withLock { labelsById[id]?.first }
 
@@ -789,13 +800,18 @@ public class SessionManager private constructor(
                 }
             }
             if (next != null) sessionInfoCacheLock.withLock { lastDirectoryIndex = next }
+            val prevDirSize = previous.size
+            val hadPossibleDeletion = prevDirSize > 0 && entriesList.size < prevDirSize
+            if ((diskIndexDirty || hadPossibleDeletion) && !diskIndexLoaded && results.size <= MAX_INDEX_ENTRIES) {
+                ensureDiskIndexLoaded()
+            }
             if (diskIndexLoaded && results.size <= MAX_INDEX_ENTRIES) {
                 val indexExisted = diskIndexByName.isNotEmpty()
                 val hasRemovals = indexExisted && diskIndexByName.size != results.size
                 val worthPersisting = if (!indexExisted) {
                     entriesList.size >= SESSION_INDEX_MIN_FILES || totalScannedBytes >= SESSION_INDEX_MIN_BYTES
                 } else {
-                    inMemoryHits == 0 || totalScannedBytes >= SESSION_INDEX_MIN_BYTES || diskMisses >= 2 || hasRemovals
+                    diskIndexDirty || hasRemovals
                 }
                 if ((diskIndexDirty || hasRemovals) && worthPersisting) {
                     val toPersist = ArrayList<PersistedSessionIndexEntry>(results.size)

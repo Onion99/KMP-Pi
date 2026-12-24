@@ -10,6 +10,7 @@ import dev.pi.agent.StreamFn
 import dev.pi.agent.asAssistantOrNull
 import dev.pi.agent.asLlmOrNull
 import dev.pi.agent.asSystemOrNull
+import dev.pi.agent.asToolResultOrNull
 import dev.pi.agent.asUserOrNull
 import dev.pi.agent.isMessageHistoryExtension
 import dev.pi.agent.toAgentMessage
@@ -374,8 +375,17 @@ public class AgentSession(
     private var lastAssistantMessage: AssistantMessage? = null
     private var overflowRecoveryAttempted: Boolean = false
 
+    public val isBusy: Boolean
+        get() = sessionLock.withLock {
+            isStreaming || promptRunning || activePrompts > 0 || compacting?.let(::isCurrent) == true || activeRecoveryJob?.isActive == true
+        }
+
     // Incremental SessionStats accumulator so repeated footer renders and stats queries stay O(1) amortized
     private var statsRef: List<AgentMessage>? = null
+    private var statsEntryCount: Int = -1
+    private var statsLastEntryId: String? = null
+    private var statsSessionRev: Long = -1L
+    private var statsMsgCount: Int = -1
     private var statsUserCount: Int = 0
     private var statsAssistantCount: Int = 0
     private var statsToolCallCount: Int = 0
@@ -901,17 +911,19 @@ public class AgentSession(
                 check(!isStreaming && sessionManager.getLeafId() == branchEntries.lastOrNull()?.id) {
                     "Session changed during compaction"
                 }
-                sessionManager.appendCompaction(
-                    summary = result.summary,
-                    firstKeptEntryId = result.firstKeptEntryId,
-                    tokensBefore = result.tokensBefore,
-                    details = result.details,
-                    usage = result.usage,
-                    fromHook = if (fromHook) true else null,
-                    systemMessage = boundarySys,
-                )
-                val rebuilt = sessionManager.buildSessionContext()
-                agent.messages = ensureSystemMessage(rebuilt.messages)
+                if (result.summary.isNotBlank() || fromHook) {
+                    sessionManager.appendCompaction(
+                        summary = result.summary,
+                        firstKeptEntryId = result.firstKeptEntryId,
+                        tokensBefore = result.tokensBefore,
+                        details = result.details,
+                        usage = result.usage,
+                        fromHook = if (fromHook) true else null,
+                        systemMessage = boundarySys,
+                    )
+                    val rebuilt = sessionManager.buildSessionContext()
+                    agent.messages = ensureSystemMessage(rebuilt.messages)
+                }
             }
             emit(AgentSessionEvent.CompactionEnd(reason = reason, result = result))
             return result
@@ -1243,10 +1255,131 @@ public class AgentSession(
     }
 
     public fun getSessionStats(): SessionStats = sessionLock.withLock {
+        val (entryCount, lastId) = sessionManager.getEntryCountAndLastId()
         val msgs = agent.messages
         val curFile = sessionFile
         val curId = sessionId
+        val curRev = revision
         val cached = statsCachedResult
+
+        if (entryCount > 0) {
+            if (cached != null &&
+                statsSessionRev == curRev &&
+                statsEntryCount == entryCount &&
+                statsLastEntryId == lastId &&
+                statsMsgCount == msgs.size &&
+                cached.sessionFile == curFile &&
+                cached.sessionId == curId
+            ) {
+                return@withLock cached
+            }
+            val (startIdx, slice) = sessionManager.getEntriesSlice(
+                fromIndex = if (statsSessionRev == curRev) statsEntryCount else 0,
+                expectedPrevId = if (statsSessionRev == curRev) statsLastEntryId else null,
+            )
+            if (startIdx == 0) {
+                statsUserCount = 0
+                statsAssistantCount = 0
+                statsToolCallCount = 0
+                statsToolResultCount = 0
+                statsInTok = 0L
+                statsOutTok = 0L
+                statsCacheRead = 0L
+                statsCacheWrite = 0L
+                statsTotalCost = 0.0
+            }
+            for (i in slice.indices) {
+                when (val entry = slice[i]) {
+                    is dev.pi.coding.session.SessionMessageEntry -> {
+                        val msg = entry.message
+                        when (msg.role) {
+                            "user" -> statsUserCount++
+                            "assistant" -> {
+                                statsAssistantCount++
+                                val asst = msg.asAssistantOrNull()
+                                if (asst != null) {
+                                    for (b in asst.content) {
+                                        if (b is ToolCall) statsToolCallCount++
+                                    }
+                                    statsInTok += asst.usage.input
+                                    statsOutTok += asst.usage.output
+                                    statsCacheRead += asst.usage.cacheRead
+                                    statsCacheWrite += asst.usage.cacheWrite
+                                    statsTotalCost += asst.usage.cost.total
+                                }
+                            }
+                            "toolResult" -> {
+                                statsToolResultCount++
+                                val trUsage = msg.asToolResultOrNull()?.usage
+                                if (trUsage != null) {
+                                    statsInTok += trUsage.input
+                                    statsOutTok += trUsage.output
+                                    statsCacheRead += trUsage.cacheRead
+                                    statsCacheWrite += trUsage.cacheWrite
+                                    statsTotalCost += trUsage.cost.total
+                                }
+                            }
+                        }
+                    }
+                    is dev.pi.coding.session.UsageEntry -> {
+                        val u = entry.usage
+                        statsInTok += u.input
+                        statsOutTok += u.output
+                        statsCacheRead += u.cacheRead
+                        statsCacheWrite += u.cacheWrite
+                        statsTotalCost += u.cost.total
+                    }
+                    is dev.pi.coding.session.CompactionEntry -> {
+                        val u = entry.usage
+                        if (u != null) {
+                            statsInTok += u.input
+                            statsOutTok += u.output
+                            statsCacheRead += u.cacheRead
+                            statsCacheWrite += u.cacheWrite
+                            statsTotalCost += u.cost.total
+                        }
+                    }
+                    is dev.pi.coding.session.BranchSummaryEntry -> {
+                        val u = entry.usage
+                        if (u != null) {
+                            statsInTok += u.input
+                            statsOutTok += u.output
+                            statsCacheRead += u.cacheRead
+                            statsCacheWrite += u.cacheWrite
+                            statsTotalCost += u.cost.total
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            statsEntryCount = startIdx + slice.size
+            statsLastEntryId = slice.lastOrNull()?.id ?: lastId
+            statsSessionRev = curRev
+            statsMsgCount = msgs.size
+            statsRef = null
+
+            val totalMsgCount = statsUserCount + statsAssistantCount + statsToolResultCount
+            val result = SessionStats(
+                sessionFile = curFile,
+                sessionId = curId,
+                userMessages = statsUserCount,
+                assistantMessages = statsAssistantCount,
+                toolCalls = statsToolCallCount,
+                toolResults = statsToolResultCount,
+                totalMessages = maxOf(totalMsgCount, msgs.size),
+                tokens = SessionTokenStats(
+                    input = statsInTok,
+                    output = statsOutTok,
+                    cacheRead = statsCacheRead,
+                    cacheWrite = statsCacheWrite,
+                    total = statsInTok + statsOutTok + statsCacheRead + statsCacheWrite,
+                ),
+                cost = statsTotalCost,
+            )
+            statsCachedResult = result
+            return@withLock result
+        }
+
         if (cached != null && msgs === statsRef && cached.sessionFile == curFile && cached.sessionId == curId) {
             return@withLock cached
         }
@@ -1285,11 +1418,25 @@ public class AgentSession(
                         statsTotalCost += asst.usage.cost.total
                     }
                 }
-                "toolResult" -> statsToolResultCount++
+                "toolResult" -> {
+                    statsToolResultCount++
+                    val trUsage = msg.asToolResultOrNull()?.usage
+                    if (trUsage != null) {
+                        statsInTok += trUsage.input
+                        statsOutTok += trUsage.output
+                        statsCacheRead += trUsage.cacheRead
+                        statsCacheWrite += trUsage.cacheWrite
+                        statsTotalCost += trUsage.cost.total
+                    }
+                }
             }
         }
 
         statsRef = msgs
+        statsEntryCount = -1
+        statsLastEntryId = null
+        statsSessionRev = curRev
+        statsMsgCount = msgs.size
 
         val result = SessionStats(
             sessionFile = curFile,

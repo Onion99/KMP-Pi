@@ -865,4 +865,154 @@ data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_mm
             registry.close()
         }
     }
+
+    @Test
+    fun officialSdkAuditHardeningNoProxyIpv6CidrReplayOrderAndGoogleBearerAuth() = runBlocking {
+        // 1. NO_PROXY IPv6 unbracketed/bracketed, *.wildcard, and IPv4/IPv6 CIDR matching
+        val noProxy = dev.pi.ai.util.parseNoProxyList("::1, [fe80::1]:8080, *.internal.corp, 10.0.0.0/8, fc00::/7")
+        assertTrue(dev.pi.ai.util.shouldBypassProxy("::1", 443, noProxy))
+        assertTrue(dev.pi.ai.util.shouldBypassProxy("[::1]", 80, noProxy))
+        assertTrue(dev.pi.ai.util.shouldBypassProxy("0:0:0:0:0:0:0:1", 443, noProxy))
+        assertTrue(dev.pi.ai.util.shouldBypassProxy("fe80::1", 8080, noProxy))
+        assertFalse(dev.pi.ai.util.shouldBypassProxy("fe80::1", 443, noProxy))
+        assertTrue(dev.pi.ai.util.shouldBypassProxy("api.internal.corp", 443, noProxy))
+        assertTrue(dev.pi.ai.util.shouldBypassProxy("10.25.0.7", 443, noProxy))
+        assertFalse(dev.pi.ai.util.shouldBypassProxy("11.25.0.7", 443, noProxy))
+        assertTrue(dev.pi.ai.util.shouldBypassProxy("fd12:3456::1", 443, noProxy))
+
+        // 2. OpenAiSdkCompletionsApi captures thinkingSignature = "reasoning_content" and replays it
+        val capturedChatBodies = mutableListOf<String>()
+        val chatSse = listOf(
+            """data: {"id":"cmpl-r1","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"deep step"},"finish_reason":null}]}""",
+            """data: {"id":"cmpl-r1","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+        withLoopbackServer(handler = { _, _, _, body ->
+            capturedChatBodies += body
+            200 to chatSse
+        }) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val model = Model("deepseek-reasoner", "DeepSeek", KnownApi.OPENAI_COMPLETIONS, "deepseek", "$baseUrl/v1", reasoning = true)
+                val first = registry.complete(model, Context(messages = listOf(UserMessage("q1"))), SimpleStreamOptions(apiKey = "sk-ds"))
+                val th = first.content.filterIsInstance<dev.pi.ai.model.ThinkingContent>().single()
+                assertEquals("reasoning_content", th.thinkingSignature)
+
+                registry.complete(
+                    model,
+                    Context(messages = listOf(UserMessage("q1"), first, UserMessage("q2"))),
+                    SimpleStreamOptions(apiKey = "sk-ds"),
+                )
+                val replayJson = PiAiJson.parseToJsonElement(capturedChatBodies[1]).jsonObject
+                val asstTurn = replayJson["messages"]!!.jsonArray[1].jsonObject
+                assertEquals("deep step", asstTurn["reasoning_content"]?.jsonPrimitive?.content)
+            } finally {
+                registry.close()
+            }
+        }
+
+        // 3. OpenAiSdkResponsesApi preserves interleaved replay order and skips unencrypted reasoning safely
+        var capturedRespBody = ""
+        val respSse = listOf(
+            """event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_ord","object":"response","created_at":1700000000,"status":"in_progress","model":"gpt-5","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[]}}""",
+            """event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"text":"Standalone done text"}""",
+            """event: response.completed
+data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_ord","object":"response","created_at":1700000000,"status":"completed","model":"gpt-5","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[]}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+        withLoopbackServer(handler = { _, _, _, body ->
+            capturedRespBody = body
+            200 to respSse
+        }) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val model = Model("gpt-5", "GPT-5", KnownApi.OPENAI_RESPONSES, KnownProvider.OPENAI, "$baseUrl/v1", reasoning = true)
+                val prevAsst = AssistantMessage(
+                    content = listOf(
+                        dev.pi.ai.model.ThinkingContent(
+                            thinking = "encrypted thought",
+                            thinkingSignature = """{"type":"reasoning","id":"rs_enc_1","encrypted_content":"gAAAA_cipher","summary":[{"type":"summary_text","text":"encrypted thought"}]}""",
+                        ),
+                        dev.pi.ai.model.ThinkingContent(
+                            thinking = "unencrypted thought",
+                            thinkingSignature = """{"type":"reasoning","id":"rs_plain"}""",
+                        ),
+                        TextContent("before call"),
+                        ToolCall("call_ord_1", "ls", buildJsonObject { put("path", ".") }),
+                    ),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    stopReason = StopReason.TOOL_USE,
+                )
+                val msg = registry.complete(
+                    model,
+                    Context(
+                        messages = listOf(
+                            UserMessage("go"),
+                            prevAsst,
+                            ToolResultMessage("call_ord_1", "ls", listOf(TextContent("ok"))),
+                        ),
+                    ),
+                    SimpleStreamOptions(apiKey = "sk-resp"),
+                )
+                assertEquals("Standalone done text", msg.textContent())
+                val inputArr = PiAiJson.parseToJsonElement(capturedRespBody).jsonObject["input"]!!.jsonArray
+                val types = inputArr.map { it.jsonObject["type"]?.jsonPrimitive?.content ?: it.jsonObject["role"]?.jsonPrimitive?.content }
+                val rsIdx = types.indexOf("reasoning")
+                val asstMsgIdx = types.lastIndexOf("message")
+                val fcIdx = types.indexOf("function_call")
+                assertTrue(rsIdx in 1 until asstMsgIdx && asstMsgIdx < fcIdx, "Expected user < reasoning < assistant message < function_call order, got: $types")
+                assertEquals(1, types.count { it == "reasoning" }, "Unencrypted reasoning without encrypted_content must be skipped")
+            } finally {
+                registry.close()
+            }
+        }
+
+        // 4. GoogleGenAiSdkApi supports bearer-only gateway auth (no bogus apiKey) & standalone thoughtSignature type safety
+        var capturedGoogleAuth = ""
+        var capturedGoogleKeyHeader: String? = null
+        val sigBytes = Base64.getEncoder().encodeToString("sig-standalone".toByteArray(StandardCharsets.UTF_8))
+        val googleSse = listOf(
+            """data: {"responseId":"gem_auth_1","candidates":[{"content":{"role":"model","parts":[{"text":"Thinking...","thought":true}]}}]}""",
+            """data: {"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"$sigBytes"}]},"finishReason":"STOP"}]}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+        withLoopbackServer(handler = { _, _, headers, _ ->
+            capturedGoogleAuth = headers["authorization"].orEmpty()
+            capturedGoogleKeyHeader = headers["x-goog-api-key"]
+            200 to googleSse
+        }) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val model = Model(
+                    id = "gemini-2.5-pro",
+                    name = "Gemini 2.5 Pro",
+                    api = KnownApi.GOOGLE_GENERATIVE_AI,
+                    provider = KnownProvider.GOOGLE,
+                    baseUrl = "$baseUrl/v1beta",
+                    headers = mapOf("x-goog-api-key" to "should-be-removed"),
+                )
+                val msg = registry.complete(
+                    model = model,
+                    context = Context(messages = listOf(UserMessage("hi"))),
+                    options = SimpleStreamOptions(
+                        headers = mapOf(
+                            "x-goog-api-key" to null,
+                            "Authorization" to "Bearer gw-custom-token",
+                        ),
+                    ),
+                )
+                assertEquals(StopReason.STOP, msg.stopReason, "Bearer-only custom gateway failed: ${msg.errorMessage}")
+                assertEquals("Bearer gw-custom-token", capturedGoogleAuth)
+                assertTrue(capturedGoogleKeyHeader.isNullOrEmpty(), "Must not send bogus x-goog-api-key header, got: '$capturedGoogleKeyHeader'")
+                // Standalone thoughtSignature without thought=true must NOT attach to ThinkingContent; it creates TextContent
+                assertEquals(1, msg.content.filterIsInstance<dev.pi.ai.model.ThinkingContent>().size)
+                assertNull(msg.content.filterIsInstance<dev.pi.ai.model.ThinkingContent>().single().thinkingSignature)
+                assertEquals(sigBytes, msg.content.filterIsInstance<TextContent>().single().textSignature)
+            } finally {
+                registry.close()
+            }
+        }
+    }
 }

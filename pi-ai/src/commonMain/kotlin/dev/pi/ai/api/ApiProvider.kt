@@ -123,9 +123,14 @@ internal suspend fun executeSsePost(
     ) {
         suspend fun runAttempt() {
             httpClient.preparePost(url) {
-                contentType(ContentType.Application.Json)
+                if (requestHeaders.keys.none { it.equals("content-type", ignoreCase = true) }) {
+                    contentType(ContentType.Application.Json)
+                }
                 headers {
-                    requestHeaders.forEach { (k, v) -> append(k, v) }
+                    requestHeaders.forEach { (k, v) ->
+                        remove(k)
+                        append(k, v)
+                    }
                 }
                 setBody(bodyText)
             }.execute { response ->

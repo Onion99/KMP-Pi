@@ -31,6 +31,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlin.concurrent.Volatile
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 internal fun compactWorkspacePath(cwd: String): String {
     val normCwd = cwd.replace('\\', '/')
@@ -45,13 +46,29 @@ internal fun compactWorkspacePath(cwd: String): String {
 }
 
 internal fun spreadLeftRight(left: String, right: String, width: Int): String {
+    if (width <= 0) return ""
     val lw = visibleWidth(left)
     val rw = visibleWidth(right)
-    return if (lw + rw + 1 <= width) {
-        left + " ".repeat(width - lw - rw) + right
-    } else if (rw > 0 && width >= rw + 6) {
-        val leftBudget = (width - rw - 1).coerceAtLeast(4)
-        padToWidth(truncateToWidth(left, leftBudget), width - rw) + right
+    if (lw + rw + 1 <= width) {
+        return left + " ".repeat(width - lw - rw) + right
+    }
+    if (rw == 0) {
+        return truncateToWidth(left, width, pad = true)
+    }
+    val naturalLeft = width - rw - 1
+    if (naturalLeft >= 12 || lw <= naturalLeft) {
+        val leftBudget = naturalLeft.coerceAtLeast(1)
+        val fittedLeft = truncateToWidth(left, leftBudget)
+        val gap = (width - visibleWidth(fittedLeft) - rw).coerceAtLeast(1)
+        return fittedLeft + " ".repeat(gap) + right
+    }
+    val minLeft = minOf(lw, maxOf(8, width * 55 / 100)).coerceAtMost((width - 2).coerceAtLeast(1))
+    val rightBudget = width - minLeft - 1
+    return if (rightBudget >= 4) {
+        val fittedLeft = truncateToWidth(left, minLeft)
+        val fittedRight = truncateToWidth(right, rightBudget)
+        val gap = (width - visibleWidth(fittedLeft) - visibleWidth(fittedRight)).coerceAtLeast(1)
+        fittedLeft + " ".repeat(gap) + fittedRight
     } else {
         truncateToWidth(left, width, pad = true)
     }
@@ -64,9 +81,10 @@ internal fun formatTokenCount(n: Long): String = when {
 }
 
 internal fun formatCostUsd(cost: Double): String {
-    val cents = (cost * 10_000.0).roundToInt()
-    val whole = cents / 10_000
-    val frac = (cents % 10_000).toString().padStart(4, '0')
+    if (!cost.isFinite() || cost <= 0.0) return "$0.0000"
+    val tenThousandths = (cost * 10_000.0).roundToLong()
+    val whole = tenThousandths / 10_000L
+    val frac = (tenThousandths % 10_000L).toString().padStart(4, '0')
     return "$$whole.$frac"
 }
 
@@ -176,6 +194,7 @@ public class WelcomeBannerComponent(
     private val session: AgentSession,
     private val isSplitActive: () -> Boolean = { false },
 ) : Component {
+    private val shortCwd: String = compactWorkspacePath(session.cwd)
     private var visible: Boolean = true
     private var cachedWidth: Int = -1
     private var cachedModel: Model? = null
@@ -213,28 +232,34 @@ public class WelcomeBannerComponent(
             return cachedLines!!
         }
 
-        val shortCwd = compactWorkspacePath(session.cwd)
-        val rendered = if (split || width < 52) {
+        val rendered = if (split || width < 62) {
+            val innerBudget = (width - 2).coerceAtLeast(1)
             listOf(
                 "",
-                "  " + InteractiveTheme.accentBold("Ready to work in $shortCwd"),
-                "  " + InteractiveTheme.secondary(
-                    truncateToWidth(
-                        "Press Ctrl+K for command palette, or type a prompt below.",
-                        (width - 4).coerceAtLeast(12),
+                truncateToWidth("  " + InteractiveTheme.accentBold("Ready to work in $shortCwd"), width),
+                truncateToWidth(
+                    "  " + InteractiveTheme.secondary(
+                        truncateToWidth(
+                            "Press Ctrl+K for command palette, or type a prompt below.",
+                            (innerBudget - 2).coerceAtLeast(1),
+                        ),
                     ),
+                    width,
                 ),
                 "",
-                "  " + truncateToWidth(
-                    InteractiveTheme.accent("/model") + InteractiveTheme.muted(" model  ") +
-                        InteractiveTheme.accent("/tree") + InteractiveTheme.muted(" branches  ") +
-                        InteractiveTheme.accent("!cmd") + InteractiveTheme.muted(" shell  ") +
-                        InteractiveTheme.accent("Ctrl+B") + InteractiveTheme.muted(" inspector"),
-                    (width - 4).coerceAtLeast(12),
+                truncateToWidth(
+                    "  " + truncateToWidth(
+                        InteractiveTheme.accent("/model") + InteractiveTheme.muted(" model  ") +
+                            InteractiveTheme.accent("/tree") + InteractiveTheme.muted(" branches  ") +
+                            InteractiveTheme.accent("!cmd") + InteractiveTheme.muted(" shell  ") +
+                            InteractiveTheme.accent("Ctrl+B") + InteractiveTheme.muted(" inspector"),
+                        (innerBudget - 2).coerceAtLeast(1),
+                    ),
+                    width,
                 ),
             )
         } else {
-            val cardW = minOf(width - 4, 68).coerceAtLeast(44)
+            val cardW = minOf(width - 4, 68).coerceAtLeast(58)
             val card = Box(
                 paddingX = 1,
                 paddingY = 0,
@@ -255,19 +280,19 @@ public class WelcomeBannerComponent(
                 addChild(Text(" "))
                 addChild(
                     Text(
-                        InteractiveTheme.accent("Ctrl+K  ") + InteractiveTheme.secondary("Command palette       ") +
-                            InteractiveTheme.accent("!cmd   ") + InteractiveTheme.secondary("Run local shell"),
+                        InteractiveTheme.accent("Ctrl+K  ") + InteractiveTheme.secondary("Command palette     ") +
+                            InteractiveTheme.accent("!cmd   ") + InteractiveTheme.secondary("Local shell"),
                     ),
                 )
                 addChild(
                     Text(
-                        InteractiveTheme.accent("/model  ") + InteractiveTheme.secondary("Switch model (fuzzy)  ") +
-                            InteractiveTheme.accent("@file  ") + InteractiveTheme.secondary("Attach workspace file"),
+                        InteractiveTheme.accent("/model  ") + InteractiveTheme.secondary("Switch model        ") +
+                            InteractiveTheme.accent("@file  ") + InteractiveTheme.secondary("Attach file"),
                     ),
                 )
                 addChild(
                     Text(
-                        InteractiveTheme.accent("Ctrl+O  ") + InteractiveTheme.secondary("Expand tool outputs   ") +
+                        InteractiveTheme.accent("Ctrl+O  ") + InteractiveTheme.secondary("Expand tools        ") +
                             InteractiveTheme.accent("Ctrl+T ") + InteractiveTheme.secondary("Fold thinking"),
                     ),
                 )
@@ -350,7 +375,7 @@ public class UserMessageComponent(
             out += InteractiveTheme.fillSurface("$rail ${InteractiveTheme.userLabel("You")}$attachmentBadge", width, surfaceBg)
         }
 
-        if (isSimpleAscii && surfaceBg.isNotEmpty() && bodyLines.size == 1 && trimmedText.length <= innerW) {
+        if (isSimpleAscii && surfaceBg.isNotEmpty() && bodyLines.size == 1 && trimmedText.length <= width - 2) {
             val padCount = (width - 2 - trimmedText.length).coerceAtLeast(0)
             val sb = StringBuilder(surfaceBg.length * 2 + rail.length + 1 + bodyLines[0].length + padCount + AnsiColors.RESET.length)
             sb.append(surfaceBg).append(rail).append(surfaceBg).append(' ').append(bodyLines[0])
@@ -599,6 +624,8 @@ public class AssistantMessageComponent(
         }
     }
 
+    internal fun isErrorStop(): Boolean = message.stopReason == StopReason.ERROR
+
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
@@ -616,7 +643,7 @@ public class AssistantMessageComponent(
             markdown.invalidate()
             cachedMarkdownThemeVersion = themeVer
         }
-        val headerLine = if (cachedHeaderLine != null && cachedHeaderModel == message.model && cachedHeaderThemeVersion == themeVer) {
+        val rawHeaderLine = if (cachedHeaderLine != null && cachedHeaderModel == message.model && cachedHeaderThemeVersion == themeVer) {
             cachedHeaderLine!!
         } else {
             (" " + InteractiveTheme.accentBold("◆ Assistant") + " " + InteractiveTheme.muted("· ${message.model}")).also {
@@ -625,6 +652,7 @@ public class AssistantMessageComponent(
                 cachedHeaderThemeVersion = themeVer
             }
         }
+        val headerLine = if (visibleWidth(rawHeaderLine) > width) truncateToWidth(rawHeaderLine, width) else rawHeaderLine
         val mdLines = if (hasNonBlankText) markdown.render(width) else emptyList()
         val thinkingRendered = if (thinkingCharCount > 0) {
             val existingThinking = cachedThinkingLines
@@ -672,21 +700,39 @@ public class AssistantMessageComponent(
             emptyList()
         }
 
-        val stopLine: String? = when (message.stopReason) {
-            StopReason.ERROR -> "  " + InteractiveTheme.error("✖ Error: ${message.errorMessage ?: "Request failed"}")
-            StopReason.ABORTED -> "  " + InteractiveTheme.warning("◼ Aborted")
-            StopReason.LENGTH -> "  " + InteractiveTheme.warning("⚠ Output truncated (max token limit reached)")
-            else -> null
+        val stopInnerW = (width - 4).coerceAtLeast(8)
+        val stopLines: List<String> = when (message.stopReason) {
+            StopReason.ERROR -> {
+                val errText = "✖ Error: ${message.errorMessage ?: "Request failed"}"
+                wrapTextWithAnsi(InteractiveTheme.error(errText), stopInnerW).map { "  $it" }
+            }
+            StopReason.ABORTED -> listOf("  " + InteractiveTheme.warning("◼ Aborted"))
+            StopReason.LENGTH -> wrapTextWithAnsi(
+                InteractiveTheme.warning("⚠ Output truncated (max token limit reached)"),
+                stopInnerW,
+            ).map { "  $it" }
+            else -> emptyList()
         }
 
-        // Zero-copy composite view over [blank, header, thinking, mdLines, stopLine]:
-        // avoids copying O(L) Markdown lines into a new ArrayList on every streaming delta.
-        val out: List<String> = CompositeAssistantLines(
-            headerLine = headerLine,
-            thinking = thinkingRendered,
-            body = mdLines,
-            stopLine = stopLine,
-        )
+        // Suppress orphan `◆ Assistant` header when a finalized turn contains only tool calls
+        // (zero text, zero thinking, zero stop notice) so tool cards flow cleanly without dead headers.
+        val out: List<String> = if (
+            mdLines.isEmpty() &&
+            thinkingRendered.isEmpty() &&
+            stopLines.isEmpty() &&
+            message.toolCalls().isNotEmpty()
+        ) {
+            emptyList()
+        } else {
+            // Zero-copy composite view over [blank, header, thinking, mdLines, stopLines]:
+            // avoids copying O(L) Markdown lines into a new ArrayList on every streaming delta.
+            CompositeAssistantLines(
+                headerLine = headerLine,
+                thinking = thinkingRendered,
+                body = mdLines,
+                stopLines = stopLines,
+            )
+        }
         cachedWidth = width
         cachedThemeVersion = themeVer
         cachedLines = out
@@ -777,18 +823,18 @@ private class CompositeAssistantLines(
     private val headerLine: String,
     private val thinking: List<String>,
     private val body: List<String>,
-    private val stopLine: String?,
+    private val stopLines: List<String>,
 ) : AbstractList<String>() {
     private val thinkingEnd: Int = 2 + thinking.size
     private val bodyEnd: Int = thinkingEnd + body.size
-    override val size: Int = bodyEnd + if (stopLine != null) 1 else 0
+    override val size: Int = bodyEnd + stopLines.size
 
     override fun get(index: Int): String = when {
         index == 0 -> ""
         index == 1 -> headerLine
         index < thinkingEnd -> thinking[index - 2]
         index < bodyEnd -> body[index - thinkingEnd]
-        index == bodyEnd && stopLine != null -> stopLine
+        index < size -> stopLines[index - bodyEnd]
         else -> throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
     }
 }
@@ -901,7 +947,11 @@ public class ToolExecutionComponent(
             cachedContentThemeVersion = themeVer
         }
         if (cachedBodyThemeVersion != themeVer || !cachedBodyComputed) {
-            cachedBody = if (showBody) ToolRenderers.renderBody(toolName, args, outputText, details, expanded) else null
+            cachedBody = if (showBody) {
+                ToolRenderers.renderBody(toolName, args, outputText, details, expanded, state = state)
+            } else {
+                null
+            }
             cachedBodyComputed = true
             cachedBodyThemeVersion = themeVer
             cachedWrappedBodyLines = null
@@ -929,7 +979,7 @@ public class ToolExecutionComponent(
                 emptyList()
             } else {
                 val bodyPrefix = "   $railChar   "
-                val bodyW = (width - 7).coerceAtLeast(10)
+                val bodyW = (width - 7).coerceAtLeast(1)
                 val isDiff = toolName == "edit"
                 val addBg = InteractiveTheme.current.diffAddBg
                 val remBg = InteractiveTheme.current.diffRemoveBg
@@ -948,7 +998,7 @@ public class ToolExecutionComponent(
                     if (rowBg.isNotEmpty()) {
                         val wrapped = wrapTextWithAnsi(rawLine, bodyW)
                         for (wl in wrapped) {
-                            linesOut += bodyPrefix + InteractiveTheme.fillSurface(wl, bodyW, rowBg)
+                            linesOut += truncateToWidth(bodyPrefix + InteractiveTheme.fillSurface(wl, bodyW, rowBg), width, ellipsis = "")
                         }
                     } else {
                         val wrapped = wrapTextWithAnsi(rawLine, bodyW)
@@ -1120,6 +1170,12 @@ public class BashExecutionComponent(
 
     public fun setResult(res: ProcessResult) {
         result = res
+        if (res.output.isNotBlank()) {
+            liveRingLines.clear()
+            liveCurrentLine.setLength(0)
+            liveEarlierLines = 0
+            pendingCarriageReturn = false
+        }
         bodyDirty = true
         cachedLines = null
     }
@@ -1287,6 +1343,7 @@ public class InspectorPanelComponent(
     private val expandToolsProvider: () -> Boolean,
     private val recentToolsProvider: () -> List<InspectorToolEntry>,
 ) : SizedComponent {
+    private val shortCwd: String = compactWorkspacePath(session.cwd)
     private var cachedMessagesRef: List<AgentMessage>? = null
     private var cachedStats: SessionStats? = null
     private var cachedEstTokens: Long = 0L
@@ -1300,7 +1357,7 @@ public class InspectorPanelComponent(
     private var cachedExpandTools: Boolean = false
     private var cachedTools: List<InspectorToolEntry> = emptyList()
     private var cachedPendingQueueCount: Int = 0
-    private var cachedMcpKey: String = ""
+    private var cachedMcpSnaps: List<dev.pi.coding.mcp.McpServerSnapshot>? = null
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
@@ -1315,18 +1372,17 @@ public class InspectorPanelComponent(
     override fun render(width: Int, height: Int): List<String> {
         val msgs = session.messages
         val messagesChanged = msgs !== cachedMessagesRef
-        val stats: SessionStats
-        val estTokens: Long
-        if (messagesChanged || cachedStats == null) {
-            stats = session.getSessionStats()
-            estTokens = estimateContextTokens(msgs)
-            cachedMessagesRef = msgs
-            cachedStats = stats
-            cachedEstTokens = estTokens
+        val stats = session.getSessionStats()
+        val statsChanged = stats !== cachedStats
+        val estTokens: Long = if (messagesChanged || cachedStats == null) {
+            estimateContextTokens(msgs).also {
+                cachedMessagesRef = msgs
+                cachedEstTokens = it
+            }
         } else {
-            stats = cachedStats!!
-            estTokens = cachedEstTokens
+            cachedEstTokens
         }
+        if (statsChanged) cachedStats = stats
 
         val model = session.model
         val thinking = session.thinkingLevel
@@ -1335,16 +1391,12 @@ public class InspectorPanelComponent(
         val expandTools = expandToolsProvider()
         val tools = recentToolsProvider()
         val pendingQueueCount = session.pendingMessageCount
-        val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
-        val mcpKey = if (mcpSnaps.isEmpty()) {
-            ""
-        } else {
-            mcpSnaps.joinToString("|") { "${it.name}:${it.status}:${it.tools.size}" }
-        }
+        val mcpSnaps = session.mcpManager?.getSnapshots() ?: EMPTY_MCP_SNAPS
         val themeVer = InteractiveTheme.version
 
         if (
             !messagesChanged &&
+            !statsChanged &&
             cachedLines != null &&
             cachedWidth == width &&
             cachedHeight == height &&
@@ -1355,7 +1407,7 @@ public class InspectorPanelComponent(
             cachedExpandTools == expandTools &&
             cachedTools == tools &&
             cachedPendingQueueCount == pendingQueueCount &&
-            cachedMcpKey == mcpKey &&
+            cachedMcpSnaps === mcpSnaps &&
             cachedThemeVersion == themeVer
         ) {
             return cachedLines!!
@@ -1373,7 +1425,6 @@ public class InspectorPanelComponent(
 
         // SESSION
         section("SESSION")
-        val shortCwd = compactWorkspacePath(session.cwd)
         val pathPart = if (!sessionName.isNullOrBlank()) {
             InteractiveTheme.primary(sessionName) + InteractiveTheme.muted(" · $shortCwd")
         } else {
@@ -1411,9 +1462,16 @@ public class InspectorPanelComponent(
             InteractiveTheme.muted("${formatTokenCount(estTokens)} / ${ctxWindow / 1000}k · ${formatCostUsd(stats.cost)}"),
             innerW,
         )
-        if (!compact && (stats.tokens.input > 0 || stats.tokens.output > 0)) {
+        if (!compact && (stats.tokens.input > 0 || stats.tokens.output > 0 || stats.tokens.cacheRead > 0)) {
+            val totalPromptTok = stats.tokens.input + stats.tokens.cacheRead + stats.tokens.cacheWrite
+            val cachePart = if (stats.tokens.cacheRead > 0 && totalPromptTok > 0) {
+                val hitPct = ((stats.tokens.cacheRead.toDouble() / totalPromptTok) * 100.0).roundToInt().coerceIn(0, 100)
+                " · CH $hitPct%"
+            } else {
+                ""
+            }
             rows += truncateToWidth(
-                InteractiveTheme.muted("↑${formatTokenCount(stats.tokens.input)} ↓${formatTokenCount(stats.tokens.output)}"),
+                InteractiveTheme.muted("↑${formatTokenCount(stats.tokens.input)} ↓${formatTokenCount(stats.tokens.output)}$cachePart"),
                 innerW,
             )
         }
@@ -1491,10 +1549,14 @@ public class InspectorPanelComponent(
         cachedExpandTools = expandTools
         cachedTools = tools
         cachedPendingQueueCount = pendingQueueCount
-        cachedMcpKey = mcpKey
+        cachedMcpSnaps = mcpSnaps
         cachedThemeVersion = themeVer
         cachedLines = out
         return out
+    }
+
+    private companion object {
+        val EMPTY_MCP_SNAPS: List<dev.pi.coding.mcp.McpServerSnapshot> = emptyList()
     }
 }
 
@@ -1509,6 +1571,7 @@ public class FooterComponent(
     private val toastProvider: () -> String? = { null },
     private val scrollInfoProvider: () -> Pair<Boolean, Int> = { true to 0 },
 ) : Component {
+    private val shortCwd: String = compactWorkspacePath(session.cwd)
     private var cachedMessagesRef: List<AgentMessage>? = null
     private var cachedStats: SessionStats? = null
     private var cachedEstTokens: Long = 0L
@@ -1535,18 +1598,17 @@ public class FooterComponent(
     override fun render(width: Int): List<String> {
         val msgs = session.messages
         val messagesChanged = msgs !== cachedMessagesRef
-        val stats: SessionStats
-        val estTokens: Long
-        if (messagesChanged || cachedStats == null) {
-            stats = session.getSessionStats()
-            estTokens = estimateContextTokens(msgs)
-            cachedMessagesRef = msgs
-            cachedStats = stats
-            cachedEstTokens = estTokens
+        val stats = session.getSessionStats()
+        val statsChanged = stats !== cachedStats
+        val estTokens: Long = if (messagesChanged || cachedStats == null) {
+            estimateContextTokens(msgs).also {
+                cachedMessagesRef = msgs
+                cachedEstTokens = it
+            }
         } else {
-            stats = cachedStats!!
-            estTokens = cachedEstTokens
+            cachedEstTokens
         }
+        if (statsChanged) cachedStats = stats
 
         val model = session.model
         val thinking = session.thinkingLevel
@@ -1560,6 +1622,7 @@ public class FooterComponent(
 
         if (
             !messagesChanged &&
+            !statsChanged &&
             cachedLines != null &&
             cachedWidth == width &&
             cachedModel == model &&
@@ -1585,7 +1648,6 @@ public class FooterComponent(
             pct >= 70 -> InteractiveTheme.warning(pctLabel)
             else -> InteractiveTheme.secondary(pctLabel)
         }
-        val shortCwd = compactWorkspacePath(session.cwd)
 
         val line = if (width < 64) {
             val modelBudget = (width / 3).coerceIn(10, 22)
@@ -1684,7 +1746,7 @@ private fun formatCollapsedTailPreview(raw: String, maxTailLines: Int): String {
     val tailSlice = raw.substring(sliceStart, end)
     val cleanTail = if ('\r' in tailSlice) tailSlice.replace("\r\n", "\n") else tailSlice
     return if (earlierLines > 0) {
-        InteractiveTheme.muted("… ($earlierLines earlier lines)\n") + cleanTail
+        InteractiveTheme.muted("… ($earlierLines earlier lines)") + "\n" + cleanTail
     } else {
         cleanTail
     }

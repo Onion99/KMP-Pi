@@ -20,6 +20,7 @@ import dev.pi.ai.model.TranscriptContext
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
+import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
 import dev.pi.ai.util.StreamingTextAccumulator
@@ -104,6 +105,9 @@ public class AnthropicMessagesApi(
         val signatureBuffers = LinkedHashMap<Int, StringBuilder>()
         val toolJsonBuffers = LinkedHashMap<Int, StreamingToolJsonAccumulator>()
         val finalizedTools = HashSet<Int>()
+        val closedBlocks = HashSet<Int>()
+        var sawMessageStop = false
+        var sawStopReason = false
 
         var usageInput = 0L
         var usageOutput = 0L
@@ -257,6 +261,7 @@ public class AnthropicMessagesApi(
                 }
                 "content_block_stop" -> {
                     val anthropicIdx = obj["index"]?.jsonPrimitive?.intOrNull ?: return@executeSsePost
+                    if (anthropicIdx in closedBlocks) return@executeSsePost
                     val localIdx = blockIndexMap[anthropicIdx] ?: return@executeSsePost
                     when (val b = blocks[localIdx]) {
                         is TextContent -> {
@@ -264,6 +269,7 @@ public class AnthropicMessagesApi(
                             blocks[localIdx] = b.copy(text = full)
                             output = output.copy(content = blocks.toList())
                             stream.send(AssistantMessageEvent.TextEnd(localIdx, full, output))
+                            closedBlocks.add(anthropicIdx)
                         }
                         is ThinkingContent -> {
                             val full = textAccumulators[anthropicIdx]?.fullText() ?: b.thinking
@@ -271,6 +277,7 @@ public class AnthropicMessagesApi(
                             blocks[localIdx] = b.copy(thinking = full, thinkingSignature = sig)
                             output = output.copy(content = blocks.toList())
                             stream.send(AssistantMessageEvent.ThinkingEnd(localIdx, full, output))
+                            closedBlocks.add(anthropicIdx)
                         }
                         is ToolCall -> {
                             val acc = toolJsonBuffers[anthropicIdx]
@@ -281,6 +288,7 @@ public class AnthropicMessagesApi(
                                 b
                             }
                             finalizedTools.add(anthropicIdx)
+                            closedBlocks.add(anthropicIdx)
                             blocks[localIdx] = finalized
                             output = output.copy(content = blocks.toList())
                             stream.send(AssistantMessageEvent.ToolCallEnd(localIdx, finalized, output))
@@ -291,6 +299,7 @@ public class AnthropicMessagesApi(
                 "message_delta" -> {
                     val delta = obj["delta"] as? JsonObject
                     delta?.get("stop_reason")?.jsonPrimitive?.contentOrNull?.let { sr ->
+                        sawStopReason = true
                         output = output.copy(rawStopReason = sr, stopReason = mapAnthropicStopReason(sr))
                     }
                     (obj["usage"] as? JsonObject)?.let { u ->
@@ -307,6 +316,9 @@ public class AnthropicMessagesApi(
                         updateUsage()
                     }
                 }
+                "message_stop" -> {
+                    sawMessageStop = true
+                }
                 "error" -> {
                     val errObj = obj["error"] as? JsonObject
                     val errType = errObj?.get("type")?.jsonPrimitive?.contentOrNull ?: "error"
@@ -316,23 +328,34 @@ public class AnthropicMessagesApi(
             }
         }
 
-        // Ensure any unstopped blocks (e.g. stream EOF) materialize complete buffered content
+        // Ensure any unstopped blocks (e.g. stream EOF) materialize complete buffered content and emit *End
         for ((anthropicIdx, localIdx) in blockIndexMap) {
+            if (anthropicIdx in closedBlocks) continue
             when (val b = blocks[localIdx]) {
-                is TextContent -> textAccumulators[anthropicIdx]?.let {
-                    blocks[localIdx] = b.copy(text = it.fullText())
+                is TextContent -> {
+                    val full = textAccumulators[anthropicIdx]?.fullText() ?: b.text
+                    blocks[localIdx] = b.copy(text = full)
+                    output = output.copy(content = blocks.toList())
+                    stream.send(AssistantMessageEvent.TextEnd(localIdx, full, output))
                 }
                 is ThinkingContent -> {
                     val full = textAccumulators[anthropicIdx]?.fullText() ?: b.thinking
                     val sig = signatureBuffers[anthropicIdx]?.toString() ?: b.thinkingSignature
                     blocks[localIdx] = b.copy(thinking = full, thinkingSignature = sig)
+                    output = output.copy(content = blocks.toList())
+                    stream.send(AssistantMessageEvent.ThinkingEnd(localIdx, full, output))
                 }
                 is ToolCall -> if (anthropicIdx !in finalizedTools) {
                     val acc = toolJsonBuffers[anthropicIdx]
-                    if (acc != null && acc.isNotEmpty) {
+                    val finalized = if (acc != null && acc.isNotEmpty) {
                         val parsed = acc.finalize()
-                        blocks[localIdx] = b.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
+                        b.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
+                    } else {
+                        b
                     }
+                    blocks[localIdx] = finalized
+                    output = output.copy(content = blocks.toList())
+                    stream.send(AssistantMessageEvent.ToolCallEnd(localIdx, finalized, output))
                 }
                 else -> Unit
             }
@@ -341,14 +364,38 @@ public class AnthropicMessagesApi(
         if (!started) {
             stream.send(AssistantMessageEvent.Start(output))
         }
+        val prematureEof = !sawMessageStop && !sawStopReason
         val finalReason = when {
+            prematureEof -> StopReason.ERROR
             output.stopReason != StopReason.PENDING -> output.stopReason
             blocks.any { it is ToolCall } -> StopReason.TOOL_USE
             else -> StopReason.STOP
         }
-        val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason)
-        stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        val errMsg = when {
+            prematureEof -> "Anthropic stream ended prematurely before message_stop"
+            finalReason == StopReason.ERROR && output.errorMessage == null ->
+                "Anthropic stream terminated with stop_reason=${output.rawStopReason ?: "error"}"
+            else -> output.errorMessage
+        }
+        val finalMsg = output.copy(content = blocks.toList(), stopReason = finalReason, errorMessage = errMsg)
+        if (finalReason == StopReason.ERROR) {
+            stream.send(AssistantMessageEvent.Error(finalReason, finalMsg))
+        } else {
+            stream.send(AssistantMessageEvent.Done(finalReason, finalMsg))
+        }
         stream.end(finalMsg)
+    }
+
+    private fun supportsAdaptiveThinking(modelId: String): Boolean =
+        modelId.contains("claude-sonnet-4-6", ignoreCase = true) ||
+            modelId.contains("claude-opus-4-6", ignoreCase = true)
+
+    private fun mapAdaptiveEffort(level: ThinkingLevel): String = when (level) {
+        ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> "low"
+        ThinkingLevel.MEDIUM -> "medium"
+        ThinkingLevel.HIGH -> "high"
+        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "max"
+        ThinkingLevel.OFF -> "low"
     }
 
     internal fun buildRequestPayload(
@@ -368,7 +415,14 @@ public class AnthropicMessagesApi(
         }
 
         val reasoning = options.reasoning
-        val thinkingBudget = if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF) {
+        val adaptiveReasoning = if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF &&
+            supportsAdaptiveThinking(model.id)
+        ) {
+            reasoning
+        } else {
+            null
+        }
+        val thinkingBudget = if (adaptiveReasoning == null && model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF) {
             when (reasoning) {
                 ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
                 ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
@@ -392,7 +446,14 @@ public class AnthropicMessagesApi(
             put("model", model.id)
             put("stream", true)
             put("max_tokens", effectiveMaxTokens)
-            if (thinkingBudget != null) {
+            if (adaptiveReasoning != null) {
+                put("thinking", buildJsonObject {
+                    put("type", "adaptive")
+                })
+                put("output_config", buildJsonObject {
+                    put("effort", mapAdaptiveEffort(clampThinkingLevel(model, adaptiveReasoning)))
+                })
+            } else if (thinkingBudget != null) {
                 put("thinking", buildJsonObject {
                     put("type", "enabled")
                     put("budget_tokens", thinkingBudget)

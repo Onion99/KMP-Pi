@@ -86,7 +86,7 @@ public class CombinedAutocompleteProvider(
             val token = beforeCursor.substring(atIdx + 1)
             if (' ' !in token) {
                 val candidates = fileCandidatesProvider(token)
-                val matched = fuzzyFilterPrelowered(candidates, token, limit = 20) { it.lowercase() }
+                val matched = fuzzyFilterIgnoreCase(candidates, token, limit = 20) { it }
                 if (matched.isEmpty()) return null
                 return AutocompleteSuggestions(
                     items = matched.map { AutocompleteItem(value = "@$it", label = it) },

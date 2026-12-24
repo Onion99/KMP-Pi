@@ -20,8 +20,10 @@ private const val TYPE_INTEGER: Int = 1 shl 4
 private const val TYPE_ARRAY: Int = 1 shl 5
 private const val TYPE_OBJECT: Int = 1 shl 6
 
+private const val ALL_TYPES_MASK: Int =
+    TYPE_NULL or TYPE_BOOLEAN or TYPE_STRING or TYPE_NUMBER or TYPE_INTEGER or TYPE_ARRAY or TYPE_OBJECT
+
 private const val MAX_LISTED_ENUM_VALUES: Int = 20
-private const val MEMO_RING_CAP: Int = 32
 
 private const val ENUM_KIND_NULL: Int = 0
 private const val ENUM_KIND_STRING: Int = 1
@@ -35,25 +37,21 @@ private class TaggedUnionDispatch(
     val allRequireObject: Boolean,
 )
 
-private class MemoRing {
-    private val keys = arrayOfNulls<JsonElement>(MEMO_RING_CAP)
-    private val values = arrayOfNulls<JsonElement>(MEMO_RING_CAP)
-    private var size: Int = 0
-    private var nextSlot: Int = 0
-
-    fun lookup(key: JsonElement): JsonElement? {
-        for (i in 0 until size) {
-            if (keys[i] === key) return values[i]
+private class TypeBucketUnionDispatch(
+    private val byType: Array<Array<CompiledNode>>,
+) {
+    fun candidatesFor(value: JsonElement): Array<CompiledNode> {
+        val idx = when (value) {
+            is JsonNull -> 0
+            is JsonArray -> 4
+            is JsonObject -> 5
+            is JsonPrimitive -> when {
+                value.isString -> 2
+                isJsonBooleanLiteral(value.content) -> 1
+                else -> 3
+            }
         }
-        return null
-    }
-
-    fun store(key: JsonElement, value: JsonElement) {
-        val slot = nextSlot
-        keys[slot] = key
-        values[slot] = value
-        nextSlot = (slot + 1) and (MEMO_RING_CAP - 1)
-        if (size < MEMO_RING_CAP) size++
+        return byType[idx]
     }
 }
 
@@ -61,8 +59,12 @@ private class CoercionState {
     private var activeConvert: HashMap<CompiledNode, ArrayList<JsonElement>>? = null
     private var activeCoerce: HashMap<CompiledNode, ArrayList<JsonElement>>? = null
     private var activeDrop: HashMap<CompiledNode, ArrayList<JsonElement>>? = null
-    private var convertUnionMemo: HashMap<CompiledNode, MemoRing>? = null
-    private var coerceUnionMemo: HashMap<CompiledNode, MemoRing>? = null
+    private var convertUnionMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var coerceAnyOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var coerceOneOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+
+    /** Incremented whenever a cycle cut fires so results depending on a cycle cut are never memoized. */
+    var cuts: Int = 0
 
     fun enterDrop(node: CompiledNode, value: JsonElement): Boolean {
         val map = activeDrop ?: HashMap<CompiledNode, ArrayList<JsonElement>>(4).also { activeDrop = it }
@@ -74,7 +76,9 @@ private class CoercionState {
 
     fun enterConvert(node: CompiledNode, value: JsonElement): Boolean {
         val map = activeConvert ?: HashMap<CompiledNode, ArrayList<JsonElement>>(4).also { activeConvert = it }
-        return enter(map, node, value)
+        val entered = enter(map, node, value)
+        if (!entered) cuts++
+        return entered
     }
     fun leaveConvert(node: CompiledNode) {
         activeConvert?.let { leave(it, node) }
@@ -82,26 +86,34 @@ private class CoercionState {
 
     fun enterCoerce(node: CompiledNode, value: JsonElement): Boolean {
         val map = activeCoerce ?: HashMap<CompiledNode, ArrayList<JsonElement>>(4).also { activeCoerce = it }
-        return enter(map, node, value)
+        val entered = enter(map, node, value)
+        if (!entered) cuts++
+        return entered
     }
     fun leaveCoerce(node: CompiledNode) {
         activeCoerce?.let { leave(it, node) }
     }
 
     fun lookupConvertUnion(node: CompiledNode, value: JsonElement): JsonElement? =
-        convertUnionMemo?.get(node)?.lookup(value)
+        convertUnionMemo?.get(node)?.get(value)
 
     fun storeConvertUnion(node: CompiledNode, value: JsonElement, result: JsonElement) {
-        val map = convertUnionMemo ?: HashMap<CompiledNode, MemoRing>(4).also { convertUnionMemo = it }
-        map.getOrPut(node) { MemoRing() }.store(value, result)
+        val map = convertUnionMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also {
+            convertUnionMemo = it
+        }
+        map.getOrPut(node) { IdentityMap() }[value] = result
     }
 
-    fun lookupCoerceUnion(node: CompiledNode, value: JsonElement): JsonElement? =
-        coerceUnionMemo?.get(node)?.lookup(value)
+    fun lookupCoerceUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement): JsonElement? =
+        (if (isOneOf) coerceOneOfMemo else coerceAnyOfMemo)?.get(node)?.get(value)
 
-    fun storeCoerceUnion(node: CompiledNode, value: JsonElement, result: JsonElement) {
-        val map = coerceUnionMemo ?: HashMap<CompiledNode, MemoRing>(4).also { coerceUnionMemo = it }
-        map.getOrPut(node) { MemoRing() }.store(value, result)
+    fun storeCoerceUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement, result: JsonElement) {
+        val map = if (isOneOf) {
+            coerceOneOfMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { coerceOneOfMemo = it }
+        } else {
+            coerceAnyOfMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { coerceAnyOfMemo = it }
+        }
+        map.getOrPut(node) { IdentityMap() }[value] = result
     }
 
     private fun enter(
@@ -132,11 +144,13 @@ private class CoercionState {
  * `(u * 10^(a - b)) % m == 0`.
  */
 private class CompiledMultipleOf private constructor(
-    val displayValue: Double,
+    val displayText: String,
     val exactLong: Long?,       // positive Long integer when multipleOf has no fractional part (b >= 0 and fits Long)
     val normLong: Long?,        // normalized unscaled mantissa `m` (no trailing zeros) when fits <= 18 digits
     val normExp10: Int,         // exponent `b` for `m * 10^b`
     val bigMantissa: IntArray?, // base-10^9 limbs (little-endian) when `m` exceeds 18 digits
+    val bigNormMantissa: IntArray? = null, // Knuth-D normalized `bigMantissa * bigScale` (same limb length)
+    val bigScale: Long = 1L,
 ) {
     fun matches(raw: String, longVal: Long?): Boolean {
         if (longVal != null) {
@@ -263,29 +277,63 @@ private class CompiledMultipleOf private constructor(
             return mulModLong(rem, pow10, m) == 0L
         }
 
-        // Exact arbitrary-precision fallback when divisor itself exceeds 18 significant digits
+        // Exact arbitrary-precision fallback when divisor itself exceeds 18 significant digits:
+        // O(sigLen * L + log(shift) * L^2) streaming modular exponentiation with zero per-step allocations.
         val divisorLimbs = bigMantissa ?: return false
-        if (shiftLong > 10_000_000L) return false // absurdly huge shift against >18-digit divisor
-        val sb = StringBuilder(sigLen + shiftLong.toInt())
+        val normLimbs = bigNormMantissa ?: return false
+        val l = divisorLimbs.size
+        val rem = IntArray(l)
+        val work = IntArray(2 * l + 2)
+
+        // Step 1: stream `u` 9 digits at a time into `rem = u mod divisor`
         var p = firstNonZero
         while (p <= lastNonZero) {
-            sb.append(digitAt(p))
-            p++
+            val end = (p + 9).coerceAtMost(lastNonZero + 1)
+            var chunkVal = 0L
+            var chunkPow = 1L
+            while (p < end) {
+                chunkVal = chunkVal * 10L + (digitAt(p).code - '0'.code).toLong()
+                chunkPow *= 10L
+                p++
+            }
+            bigMulAddSmallMod(rem, chunkPow, chunkVal, divisorLimbs, normLimbs, bigScale, work)
         }
-        repeat(shiftLong.toInt()) { sb.append('0') }
-        val dividendLimbs = parseBigUintBase1e9(sb)
-        return bigUintModIsZero(dividendLimbs, divisorLimbs)
+        if (bigIsZero(rem)) return true
+        if (shiftLong == 0L) return false
+
+        // Step 2: compute `pow10 = 10^shiftLong mod divisor` via binary exponentiation
+        val pow10 = IntArray(l)
+        pow10[0] = 1
+        val base = IntArray(l)
+        base[0] = 10
+        val tmp = IntArray(l)
+        var e = shiftLong
+        while (e > 0L) {
+            if ((e and 1L) != 0L) {
+                bigMulMod(pow10, base, tmp, divisorLimbs, normLimbs, bigScale, work)
+                tmp.copyInto(pow10)
+            }
+            e = e ushr 1
+            if (e > 0L) {
+                bigMulMod(base, base, tmp, divisorLimbs, normLimbs, bigScale, work)
+                tmp.copyInto(base)
+            }
+        }
+
+        // Step 3: `(u * 10^shiftLong) mod divisor == 0`
+        bigMulMod(rem, pow10, tmp, divisorLimbs, normLimbs, bigScale, work)
+        return bigIsZero(tmp)
     }
 
     companion object {
         fun compile(prim: JsonPrimitive): CompiledMultipleOf? {
             if (prim.isString || prim is JsonNull) return null
-            val d = prim.doubleOrNull ?: return null
-            if (!d.isFinite() || d <= 0.0) return null
             val raw = prim.content
             val len = raw.length
+            if (len == 0) return null
             var i = 0
-            if (i < len && raw[i] == '+') i++
+            if (raw[i] == '-') return null
+            if (raw[i] == '+') i++
             val intStart = i
             while (i < len && raw[i] in '0'..'9') i++
             val intEnd = i
@@ -305,13 +353,16 @@ private class CompiledMultipleOf private constructor(
                     expNeg = raw[i] == '-'
                     i++
                 }
+                val expStart = i
                 var expAcc = 0L
                 while (i < len && raw[i] in '0'..'9') {
                     if (expAcc < 1_000_000_000L) expAcc = expAcc * 10L + (raw[i].code - '0'.code)
                     i++
                 }
+                if (i == expStart) return null
                 exp10 = if (expNeg) -expAcc else expAcc
             }
+            if (i != len) return null
             val totalRawDigits = (intEnd - intStart) + (fracEnd - fracStart)
             if (totalRawDigits == 0) return null
             val fracLen = fracEnd - fracStart
@@ -332,6 +383,8 @@ private class CompiledMultipleOf private constructor(
             if (bLong < Int.MIN_VALUE.toLong() || bLong > Int.MAX_VALUE.toLong()) return null
             val b = bLong.toInt()
             val sigLen = lastNonZero - firstNonZero + 1
+            val d = prim.doubleOrNull
+            val displayText = if (d != null && d.isFinite() && d > 0.0 && sigLen <= 15) d.toString() else raw
 
             val normLong: Long? = if (sigLen <= 18) {
                 var u = 0L
@@ -371,13 +424,24 @@ private class CompiledMultipleOf private constructor(
             } else {
                 null
             }
+            val bigScale: Long
+            val bigNormMantissa: IntArray?
+            if (bigMantissa != null && bigMantissa.size >= 2) {
+                bigScale = (BIG_BASE / (bigMantissa[bigMantissa.size - 1].toLong() + 1L)).coerceAtLeast(1L)
+                bigNormMantissa = bigMulScalarExact(bigMantissa, bigScale)
+            } else {
+                bigScale = 1L
+                bigNormMantissa = bigMantissa
+            }
 
             return CompiledMultipleOf(
-                displayValue = d,
+                displayText = displayText,
                 exactLong = exactLong,
                 normLong = normLong,
                 normExp10 = b,
                 bigMantissa = bigMantissa,
+                bigNormMantissa = bigNormMantissa,
+                bigScale = bigScale,
             )
         }
     }
@@ -456,80 +520,177 @@ private fun compareBigLimbs(a: IntArray, aLen: Int, b: IntArray): Int {
     return 0
 }
 
-private fun bigUintModIsZero(dividend: IntArray, divisor: IntArray): Boolean {
-    if (divisor.size == 1 && divisor[0] == 0) return false
-    if (dividend.size == 1 && dividend[0] == 0) return true
-    if (compareBigLimbs(dividend, dividend.size, divisor) < 0) return false
-    if (divisor.size == 1) {
-        val d = divisor[0].toLong()
-        var rem = 0L
-        for (i in dividend.size - 1 downTo 0) {
-            rem = (rem * BIG_BASE + dividend[i].toLong()) % d
-        }
-        return rem == 0L
-    }
-    // Exact long division in base 10^9 using binary search per quotient limb
-    val rem = IntArray(divisor.size + 1)
-    var remLen = 0
-    for (i in dividend.size - 1 downTo 0) {
-        // rem = rem * BIG_BASE + dividend[i]
-        if (remLen > 0 || dividend[i] != 0) {
-            for (k in remLen downTo 1) rem[k] = rem[k - 1]
-            rem[0] = dividend[i]
-            remLen++
-            while (remLen > 1 && rem[remLen - 1] == 0) remLen--
-        }
-        if (compareBigLimbs(rem, remLen, divisor) >= 0) {
-            var lo = 1L
-            var hi = BIG_BASE - 1L
-            var best = 1L
-            while (lo <= hi) {
-                val mid = (lo + hi) ushr 1
-                if (bigMulLe(divisor, mid, rem, remLen)) {
-                    best = mid
-                    lo = mid + 1L
-                } else {
-                    hi = mid - 1L
-                }
-            }
-            // rem -= divisor * best
-            var borrow = 0L
-            for (k in divisor.indices) {
-                val prod = divisor[k].toLong() * best + borrow
-                val sub = prod % BIG_BASE
-                borrow = prod / BIG_BASE
-                var diff = rem[k].toLong() - sub
-                if (diff < 0L) {
-                    diff += BIG_BASE
-                    borrow++
-                }
-                rem[k] = diff.toInt()
-            }
-            if (divisor.size < remLen) {
-                rem[divisor.size] = (rem[divisor.size].toLong() - borrow).toInt()
-            }
-            while (remLen > 0 && rem[remLen - 1] == 0) remLen--
-        }
-    }
-    return remLen == 0
+private fun bigIsZero(a: IntArray): Boolean {
+    for (i in a.indices) if (a[i] != 0) return false
+    return true
 }
 
-private fun bigMulLe(divisor: IntArray, q: Long, rem: IntArray, remLen: Int): Boolean {
+private fun bigMulScalarExact(a: IntArray, scale: Long): IntArray {
+    if (scale == 1L) return a.copyOf()
+    val out = IntArray(a.size)
     var carry = 0L
-    val prod = IntArray(divisor.size + 1)
-    for (k in divisor.indices) {
-        val v = divisor[k].toLong() * q + carry
-        prod[k] = (v % BIG_BASE).toInt()
+    for (i in a.indices) {
+        val v = a[i].toLong() * scale + carry
+        out[i] = (v % BIG_BASE).toInt()
         carry = v / BIG_BASE
     }
-    prod[divisor.size] = carry.toInt()
-    var prodLen = divisor.size + 1
-    while (prodLen > 1 && prod[prodLen - 1] == 0) prodLen--
-    if (prodLen != remLen) return prodLen < remLen
-    for (k in prodLen - 1 downTo 0) {
-        if (prod[k] != rem[k]) return prod[k] < rem[k]
+    return out
+}
+
+/**
+ * Reduces `work[0 until rawLen]` modulo `divisor` (length `L >= 2`, pre-scaled into `norm = divisor * scale`)
+ * using Knuth Algorithm D with zero heap allocations, writing the L-limb remainder into `out`.
+ */
+private fun bigReduceWork(
+    work: IntArray,
+    rawLen: Int,
+    divisor: IntArray,
+    norm: IntArray,
+    scale: Long,
+    out: IntArray,
+) {
+    val l = divisor.size
+    var wLen = rawLen
+    while (wLen > 0 && work[wLen - 1] == 0) wLen--
+    if (wLen == 0) {
+        out.fill(0)
+        return
     }
-    return true
+    if (l == 1) {
+        val d = divisor[0].toLong()
+        var r = 0L
+        for (i in wLen - 1 downTo 0) {
+            r = (r * BIG_BASE + work[i].toLong()) % d
+        }
+        out[0] = r.toInt()
+        return
+    }
+    if (wLen < l || (wLen == l && compareBigLimbs(work, wLen, divisor) < 0)) {
+        for (i in 0 until wLen) out[i] = work[i]
+        for (i in wLen until l) out[i] = 0
+        return
+    }
+
+    // Scale dividend in-place by `scale` so top limb of `norm` is >= BIG_BASE / 2
+    if (scale == 1L) {
+        work[wLen] = 0
+    } else {
+        var carry = 0L
+        for (i in 0 until wLen) {
+            val v = work[i].toLong() * scale + carry
+            work[i] = (v % BIG_BASE).toInt()
+            carry = v / BIG_BASE
+        }
+        work[wLen] = carry.toInt()
+    }
+
+    val v1 = norm[l - 1].toLong()
+    val v0 = norm[l - 2].toLong()
+    for (j in (wLen - l) downTo 0) {
+        val u2 = work[j + l].toLong()
+        val u1 = work[j + l - 1].toLong()
+        val u0 = work[j + l - 2].toLong()
+        val numHi = u2 * BIG_BASE + u1
+        var qHat = if (u2 >= v1) BIG_BASE - 1L else numHi / v1
+        var rHat = numHi - qHat * v1
+        while (qHat > 0L && rHat < BIG_BASE && qHat * v0 > rHat * BIG_BASE + u0) {
+            qHat--
+            rHat += v1
+        }
+        if (qHat == 0L) continue
+
+        var borrow = 0L
+        for (k in 0 until l) {
+            val prod = qHat * norm[k].toLong() + borrow
+            val sub = prod % BIG_BASE
+            borrow = prod / BIG_BASE
+            var diff = work[j + k].toLong() - sub
+            if (diff < 0L) {
+                diff += BIG_BASE
+                borrow++
+            }
+            work[j + k] = diff.toInt()
+        }
+        var topDiff = work[j + l].toLong() - borrow
+        if (topDiff < 0L) {
+            var carry = 0L
+            for (k in 0 until l) {
+                val sum = work[j + k].toLong() + norm[k].toLong() + carry
+                if (sum >= BIG_BASE) {
+                    work[j + k] = (sum - BIG_BASE).toInt()
+                    carry = 1L
+                } else {
+                    work[j + k] = sum.toInt()
+                    carry = 0L
+                }
+            }
+            topDiff += carry
+        }
+        work[j + l] = topDiff.toInt()
+    }
+
+    if (scale == 1L) {
+        for (i in 0 until l) out[i] = work[i]
+    } else {
+        var r = 0L
+        for (i in l - 1 downTo 0) {
+            val cur = r * BIG_BASE + work[i].toLong()
+            out[i] = (cur / scale).toInt()
+            r = cur % scale
+        }
+    }
+}
+
+private fun bigMulAddSmallMod(
+    rem: IntArray,
+    mul: Long,
+    add: Long,
+    divisor: IntArray,
+    norm: IntArray,
+    scale: Long,
+    work: IntArray,
+) {
+    val l = divisor.size
+    var carry = add
+    for (i in 0 until l) {
+        val v = rem[i].toLong() * mul + carry
+        work[i] = (v % BIG_BASE).toInt()
+        carry = v / BIG_BASE
+    }
+    work[l] = carry.toInt()
+    bigReduceWork(work, l + 1, divisor, norm, scale, rem)
+}
+
+private fun bigMulMod(
+    a: IntArray,
+    b: IntArray,
+    out: IntArray,
+    divisor: IntArray,
+    norm: IntArray,
+    scale: Long,
+    work: IntArray,
+) {
+    val l = divisor.size
+    val prodLen = 2 * l
+    for (i in 0..prodLen) work[i] = 0
+    for (i in 0 until l) {
+        val ai = a[i].toLong()
+        if (ai == 0L) continue
+        var carry = 0L
+        for (j in 0 until l) {
+            val cur = work[i + j].toLong() + ai * b[j].toLong() + carry
+            work[i + j] = (cur % BIG_BASE).toInt()
+            carry = cur / BIG_BASE
+        }
+        var pos = i + l
+        while (carry > 0L) {
+            val cur = work[pos].toLong() + carry
+            work[pos] = (cur % BIG_BASE).toInt()
+            carry = cur / BIG_BASE
+            pos++
+        }
+    }
+    bigReduceWork(work, prodLen, divisor, norm, scale, out)
 }
 
 private class CompiledNode(
@@ -603,6 +764,8 @@ private class CompiledNode(
     val oneOfConstStrings: Set<String>? = null,
     var anyOfTagged: TaggedUnionDispatch? = null,
     var oneOfTagged: TaggedUnionDispatch? = null,
+    var anyOfTypeBuckets: TypeBucketUnionDispatch? = null,
+    var oneOfTypeBuckets: TypeBucketUnionDispatch? = null,
     val hasSiblingConstraintsBesidesUnion: Boolean = false,
     // Pre-computed coercion flags
     val declaresObjectMembers: Boolean,
@@ -671,9 +834,15 @@ public class SchemaValidator internal constructor(
         if (!seen.add(node)) return
         if (node.anyOf != null && node.anyOfConstStrings == null) {
             node.anyOfTagged = extractTaggedUnionDispatch(node.anyOf)
+            if (node.anyOfTagged == null) {
+                node.anyOfTypeBuckets = extractTypeBucketUnionDispatch(node.anyOf)
+            }
         }
         if (node.oneOf != null && node.oneOfConstStrings == null) {
             node.oneOfTagged = extractTaggedUnionDispatch(node.oneOf)
+            if (node.oneOfTagged == null) {
+                node.oneOfTypeBuckets = extractTypeBucketUnionDispatch(node.oneOf)
+            }
         }
         node.resolvedRef?.let { buildTaggedUnionDispatches(it, seen) }
         node.prefixItems?.forEach { buildTaggedUnionDispatches(it, seen) }
@@ -1008,6 +1177,7 @@ public class SchemaValidator internal constructor(
         val prefixItems = rawPrefix?.map { compileNode(it, visitedRefs, refs, regexes) }
         val restItems = when (rawItems) {
             is JsonObject, is JsonPrimitive -> compileNode(rawItems, visitedRefs, refs, regexes)
+            is JsonArray -> schema["additionalItems"]?.let { compileNode(it, visitedRefs, refs, regexes) }
             else -> null
         }
         val contains = schema["contains"]?.let { compileNode(it, visitedRefs, refs, regexes) }
@@ -1373,15 +1543,28 @@ public class SchemaValidator internal constructor(
                         if (!ok) return false
                     }
                 } else {
-                    node.anyOf?.let { branches ->
+                    val anyOfBuckets = node.anyOfTypeBuckets
+                    if (anyOfBuckets != null) {
+                        val candidates = anyOfBuckets.candidatesFor(value)
                         var ok = false
-                        for (branch in branches) {
-                            if (checkCompiled(branch, value, activeRefsOnValue, strictInteger)) {
+                        for (i in candidates.indices) {
+                            if (checkCompiled(candidates[i], value, activeRefsOnValue, strictInteger)) {
                                 ok = true
                                 break
                             }
                         }
                         if (!ok) return false
+                    } else {
+                        node.anyOf?.let { branches ->
+                            var ok = false
+                            for (branch in branches) {
+                                if (checkCompiled(branch, value, activeRefsOnValue, strictInteger)) {
+                                    ok = true
+                                    break
+                                }
+                            }
+                            if (!ok) return false
+                        }
                     }
                 }
             }
@@ -1416,15 +1599,28 @@ public class SchemaValidator internal constructor(
                         if (matched != 1) return false
                     }
                 } else {
-                    node.oneOf?.let { branches ->
+                    val oneOfBuckets = node.oneOfTypeBuckets
+                    if (oneOfBuckets != null) {
+                        val candidates = oneOfBuckets.candidatesFor(value)
                         var matched = 0
-                        for (branch in branches) {
-                            if (checkCompiled(branch, value, activeRefsOnValue, strictInteger)) {
+                        for (i in candidates.indices) {
+                            if (checkCompiled(candidates[i], value, activeRefsOnValue, strictInteger)) {
                                 matched++
                                 if (matched > 1) return false
                             }
                         }
                         if (matched != 1) return false
+                    } else {
+                        node.oneOf?.let { branches ->
+                            var matched = 0
+                            for (branch in branches) {
+                                if (checkCompiled(branch, value, activeRefsOnValue, strictInteger)) {
+                                    matched++
+                                    if (matched > 1) return false
+                                }
+                            }
+                            if (matched != 1) return false
+                        }
                     }
                 }
             }
@@ -1549,7 +1745,7 @@ public class SchemaValidator internal constructor(
                 }
                 node.compiledMultipleOf?.let { mult ->
                     if (!mult.matches(raw, longVal)) {
-                        errors += ValidationError(path, "multipleOf", "must be a multiple of ${mult.displayValue}")
+                        errors += ValidationError(path, "multipleOf", "must be a multiple of ${mult.displayText}")
                     }
                 }
             }
@@ -1769,7 +1965,7 @@ public class SchemaValidator internal constructor(
     private fun itemNodeAt(node: CompiledNode, index: Int): CompiledNode? {
         val prefix = node.prefixItems
         if (prefix != null && index < prefix.size) return prefix[index]
-        return if (node.itemsIsArray) null else node.restItems
+        return node.restItems
     }
 
     private fun dropOptionalNulls(
@@ -1976,13 +2172,14 @@ public class SchemaValidator internal constructor(
     ): JsonElement {
         state.lookupConvertUnion(node, value)?.let { return it }
         if (!state.enterConvert(node, value)) return value
+        val cutsBefore = state.cuts
         return try {
             val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = true)
             val searchBranches = taggedCandidates ?: branches
             for (branch in searchBranches) {
                 if (passes(branch, value)) {
                     val res = convertObjectMembersIfDeclared(node, value, state)
-                    state.storeConvertUnion(node, value, res)
+                    if (state.cuts == cutsBefore) state.storeConvertUnion(node, value, res)
                     return res
                 }
             }
@@ -1997,12 +2194,12 @@ public class SchemaValidator internal constructor(
                     passes(branch, candidate)
                 }
                 if (matched) {
-                    state.storeConvertUnion(node, value, candidate)
+                    if (state.cuts == cutsBefore) state.storeConvertUnion(node, value, candidate)
                     return candidate
                 }
             }
             val fallback = convertObjectMembersIfDeclared(node, value, state)
-            state.storeConvertUnion(node, value, fallback)
+            if (state.cuts == cutsBefore) state.storeConvertUnion(node, value, fallback)
             fallback
         } finally {
             state.leaveConvert(node)
@@ -2047,7 +2244,7 @@ public class SchemaValidator internal constructor(
         val prefix = node.prefixItems
         if (prefix != null) {
             if (value !is JsonArray) return value
-            val rest = if (node.itemsIsArray) null else node.restItems
+            val rest = node.restItems
             var out: ArrayList<JsonElement>? = null
             for (idx in value.indices) {
                 val item = value[idx]
@@ -2153,8 +2350,8 @@ public class SchemaValidator internal constructor(
         }
         var next = value
         node.allOf?.forEach { member -> next = coerceTypes(next, member, state) }
-        node.anyOf?.let { branches -> next = coerceUnion(node, next, branches, node.anyOfTagged, state) }
-        node.oneOf?.let { branches -> next = coerceUnion(node, next, branches, node.oneOfTagged, state) }
+        node.anyOf?.let { branches -> next = coerceUnion(node, next, branches, node.anyOfTagged, isOneOf = false, state = state) }
+        node.oneOf?.let { branches -> next = coerceUnion(node, next, branches, node.oneOfTagged, isOneOf = true, state = state) }
 
         val types = node.typeNames
         val matchesUnionMember = types.size > 1 && matchesTypeMask(next, node.typeMask, strictInteger = false)
@@ -2183,27 +2380,29 @@ public class SchemaValidator internal constructor(
         value: JsonElement,
         branches: List<CompiledNode>,
         tagged: TaggedUnionDispatch?,
+        isOneOf: Boolean,
         state: CoercionState,
     ): JsonElement {
-        state.lookupCoerceUnion(node, value)?.let { return it }
+        state.lookupCoerceUnion(node, isOneOf, value)?.let { return it }
         if (!state.enterCoerce(node, value)) return value
+        val cutsBefore = state.cuts
         return try {
             val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = false)
             val searchBranches = taggedCandidates ?: branches
             for (branch in searchBranches) {
                 if (passes(branch, value)) {
-                    state.storeCoerceUnion(node, value, value)
+                    if (state.cuts == cutsBefore) state.storeCoerceUnion(node, isOneOf, value, value)
                     return value
                 }
             }
             for (branch in searchBranches) {
                 val coerced = coerceTypes(value, branch, state)
                 if (passes(branch, coerced)) {
-                    state.storeCoerceUnion(node, value, coerced)
+                    if (state.cuts == cutsBefore) state.storeCoerceUnion(node, isOneOf, value, coerced)
                     return coerced
                 }
             }
-            state.storeCoerceUnion(node, value, value)
+            if (state.cuts == cutsBefore) state.storeCoerceUnion(node, isOneOf, value, value)
             value
         } finally {
             state.leaveCoerce(node)
@@ -2697,6 +2896,87 @@ private fun extractTaggedUnionDispatch(branches: List<CompiledNode>): TaggedUnio
     }
 }
 
+private fun jsonElementTypeMask(value: JsonElement): Int = when (value) {
+    is JsonNull -> TYPE_NULL
+    is JsonArray -> TYPE_ARRAY
+    is JsonObject -> TYPE_OBJECT
+    is JsonPrimitive -> when {
+        value.isString -> TYPE_STRING
+        isJsonBooleanLiteral(value.content) -> TYPE_BOOLEAN
+        else -> TYPE_NUMBER or TYPE_INTEGER
+    }
+}
+
+private fun normalizeNumericSubtypeMask(mask: Int): Int =
+    if ((mask and TYPE_NUMBER) != 0) mask or TYPE_INTEGER else mask
+
+private fun effectiveBranchTypeMask(node: CompiledNode, visited: MutableSet<CompiledNode>): Int {
+    if (!visited.add(node)) return ALL_TYPES_MASK
+    node.boolSchema?.let { return if (it) ALL_TYPES_MASK else 0 }
+    var mask = if (node.typeMask != 0) normalizeNumericSubtypeMask(node.typeMask) else ALL_TYPES_MASK
+    if (node.hasConst) {
+        mask = mask and jsonElementTypeMask(node.constValue!!)
+        if (mask == 0) return 0
+    }
+    if (node.enumStringSet != null) {
+        mask = mask and TYPE_STRING
+        if (mask == 0) return 0
+    } else if (node.enumValues != null) {
+        var enumMask = 0
+        for (v in node.enumValues) enumMask = enumMask or jsonElementTypeMask(v)
+        mask = mask and enumMask
+        if (mask == 0) return 0
+    }
+    if (node.ref != null) {
+        val target = node.resolvedRef
+        if (target != null) {
+            mask = mask and effectiveBranchTypeMask(target, visited)
+            if (mask == 0) return 0
+        }
+    }
+    node.allOf?.forEach { sub ->
+        mask = mask and effectiveBranchTypeMask(sub, visited)
+        if (mask == 0) return 0
+    }
+    node.anyOf?.let { subs ->
+        var subMask = 0
+        for (s in subs) subMask = subMask or effectiveBranchTypeMask(s, HashSet(visited))
+        mask = mask and subMask
+        if (mask == 0) return 0
+    }
+    node.oneOf?.let { subs ->
+        var subMask = 0
+        for (s in subs) subMask = subMask or effectiveBranchTypeMask(s, HashSet(visited))
+        mask = mask and subMask
+        if (mask == 0) return 0
+    }
+    return mask
+}
+
+private fun extractTypeBucketUnionDispatch(branches: List<CompiledNode>): TypeBucketUnionDispatch? {
+    if (branches.size < 2) return null
+    val buckets = Array(6) { ArrayList<CompiledNode>(branches.size) }
+    for (b in branches) {
+        val m = effectiveBranchTypeMask(b, HashSet())
+        if (m == 0) continue
+        if ((m and TYPE_NULL) != 0) buckets[0].add(b)
+        if ((m and TYPE_BOOLEAN) != 0) buckets[1].add(b)
+        if ((m and TYPE_STRING) != 0) buckets[2].add(b)
+        if ((m and (TYPE_NUMBER or TYPE_INTEGER)) != 0) buckets[3].add(b)
+        if ((m and TYPE_ARRAY) != 0) buckets[4].add(b)
+        if ((m and TYPE_OBJECT) != 0) buckets[5].add(b)
+    }
+    var reducesWork = false
+    for (i in buckets.indices) {
+        if (buckets[i].size < branches.size) {
+            reducesWork = true
+            break
+        }
+    }
+    if (!reducesWork) return null
+    return TypeBucketUnionDispatch(Array(6) { i -> buckets[i].toTypedArray() })
+}
+
 private fun countCodePoints(text: String): Int {
     var count = 0
     var i = 0
@@ -2749,12 +3029,16 @@ private fun tryToNumber(value: JsonElement): JsonPrimitive? {
     }
 }
 
+private fun doubleFitsLong(d: Double): Boolean =
+    d.isFinite() && d >= NEG_TWO_POW_63_DOUBLE && d < TWO_POW_63_DOUBLE
+
 private fun tryToInteger(value: JsonElement): JsonPrimitive? {
     val num = tryToNumber(value) ?: return null
     num.longOrNull?.let { return JsonPrimitive(it) }
     val d = num.doubleOrNull ?: return null
-    if (!d.isFinite()) return null
-    return JsonPrimitive(truncate(d).toLong())
+    val t = truncate(d)
+    if (!doubleFitsLong(t)) return null
+    return JsonPrimitive(t.toLong())
 }
 
 private fun tryToBoolean(value: JsonElement): JsonPrimitive? {
@@ -2808,7 +3092,7 @@ private fun coercePrimitive(value: JsonElement, type: String): JsonElement = whe
         else if (value is JsonPrimitive && value.isString && value.content.trim().isNotEmpty()) {
             val trimmed = value.content.trim()
             trimmed.toLongOrNull()?.let { JsonPrimitive(it) }
-                ?: trimmed.toDoubleOrNull()?.takeIf { it.isFinite() && floor(it) == it }?.let { JsonPrimitive(it.toLong()) }
+                ?: trimmed.toDoubleOrNull()?.takeIf { doubleFitsLong(it) && floor(it) == it }?.let { JsonPrimitive(it.toLong()) }
                 ?: value
         } else if (value is JsonPrimitive && !value.isString && value.booleanOrNull != null) {
             JsonPrimitive(if (value.booleanOrNull == true) 1 else 0)

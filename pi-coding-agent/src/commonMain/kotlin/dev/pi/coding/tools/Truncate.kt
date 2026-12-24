@@ -390,110 +390,129 @@ private fun truncateRangeToLastUtf8Bytes(str: String, start: Int, end: Int, maxB
 }
 
 /**
- * Bounded O(1)-amortized rolling tail accumulator for streaming bash/process output.
- * Avoids O(chunks * totalBytes) repeated scanning and allocation during live streaming.
+ * Bounded O(1)-amortized, zero-per-line-allocation 2x sliding flat [CharArray] rolling tail buffer
+ * for streaming bash/process output.
+ *
+ * Since every UTF-16 code unit encodes to at least 1 UTF-8 byte, keeping a contiguous tail of at
+ * least `window = maxBytes + 64` chars inside a `2 * window` flat buffer guarantees:
+ * - Zero per-line `String` / `Pair` allocations on [append]
+ * - Zero ring-wrap modulo/copy overhead on [renderTail] (single contiguous `concatToString` slice!)
  */
 internal class RollingTailBuffer(
     private val maxLines: Int = DEFAULT_MAX_LINES,
     private val maxBytes: Int = DEFAULT_MAX_BYTES,
 ) {
-    private val lines = ArrayDeque<Pair<String, Int>>() // (lineText, utf8Bytes)
-    private var storedBytes: Int = 0
-    private val currentLine = StringBuilder()
-    private var currentLineBytes: Int = 0
+    private val window: Int = maxBytes.coerceIn(1, 16 * 1024 * 1024) + 64
+    private val maxBufCap: Int = window * 2
+    private var buf = CharArray(minOf(maxBufCap, 4096))
+    private var end: Int = 0
+    private var truncatedOnce: Boolean = false
+
+    private fun ensureCapacity(needed: Int) {
+        if (needed <= buf.size) return
+        var newCap = buf.size * 2
+        while (newCap < needed && newCap < maxBufCap) {
+            newCap *= 2
+        }
+        buf = buf.copyOf(minOf(newCap, maxBufCap))
+    }
 
     fun append(chunk: String) {
-        if (chunk.isEmpty()) return
-        var i = 0
         val len = chunk.length
-        while (i < len) {
-            val nl = chunk.indexOf('\n', i)
-            if (nl < 0) {
-                appendToCurrent(chunk, i, len)
-                break
-            }
-            appendToCurrent(chunk, i, nl)
-            commitCurrentLine()
-            i = nl + 1
-        }
-    }
-
-    private fun appendToCurrent(src: String, start: Int, end: Int) {
-        if (start >= end) return
-        val addedBytes = utf8ByteLength(src, start, end)
-        currentLine.append(src, start, end)
-        currentLineBytes += addedBytes
-        val limit = maxBytes * 2
-        if (currentLineBytes > limit) {
-            val trimmed = truncateStringToLastUtf8Bytes(currentLine.toString(), maxBytes)
-            currentLine.clear()
-            currentLine.append(trimmed)
-            currentLineBytes = utf8ByteLength(trimmed)
-            lines.clear()
-            storedBytes = 0
-        }
-    }
-
-    private fun commitCurrentLine() {
-        val text = currentLine.toString()
-        val byteLen = currentLineBytes
-        currentLine.clear()
-        currentLineBytes = 0
-
-        if (byteLen > maxBytes) {
-            lines.clear()
-            storedBytes = 0
-            val sliced = truncateStringToLastUtf8Bytes(text, maxBytes)
-            val slicedBytes = utf8ByteLength(sliced)
-            lines.addLast(sliced to slicedBytes)
-            storedBytes = slicedBytes
+        if (len == 0) return
+        if (len >= window) {
+            if (buf.size < window) buf = CharArray(minOf(maxBufCap, maxOf(buf.size * 2, window)))
+            chunk.toCharArray(buf, 0, len - window, len)
+            end = window
+            truncatedOnce = true
             return
         }
-
-        val sep = if (lines.isNotEmpty()) 1 else 0
-        lines.addLast(text to byteLen)
-        storedBytes += byteLen + sep
-        evictOverflow()
-    }
-
-    private fun evictOverflow() {
-        while (lines.size > maxLines || (lines.size > 1 && storedBytes > maxBytes)) {
-            val removed = lines.removeFirst()
-            storedBytes -= removed.second + if (lines.isNotEmpty()) 1 else 0
+        if (end + len > buf.size) {
+            if (buf.size < maxBufCap) {
+                ensureCapacity(end + len)
+            }
+            if (end + len > buf.size) {
+                val keep = minOf(end, window)
+                if (keep > 0) {
+                    buf.copyInto(buf, 0, end - keep, end)
+                }
+                end = keep
+                truncatedOnce = true
+            }
         }
+        chunk.toCharArray(buf, end, 0, len)
+        end += len
     }
 
     fun renderTail(): String {
-        val hasCurrent = currentLine.isNotEmpty()
-        if (lines.isEmpty() && !hasCurrent) return ""
-        if (hasCurrent && currentLineBytes >= maxBytes) {
-            return truncateStringToLastUtf8Bytes(currentLine.toString(), maxBytes)
+        if (end == 0 || maxLines <= 0 || maxBytes <= 0) return ""
+        val minStart = if (truncatedOnce && end > window) end - window else 0
+        // Match line-oriented semantics: a single trailing '\n' terminates the last complete line
+        // rather than appending an extra blank line.
+        val effectiveEnd = if (buf[end - 1] == '\n') end - 1 else end
+        if (effectiveEnd <= minStart) return ""
+
+        val b = buf
+        val maxB = maxBytes
+        val maxL = maxLines
+        var i = effectiveEnd
+        var bytes = 0
+        var lineCount = 1
+        var sawNewline = false
+        var bestLineStart = -1
+        var byteCutPos = effectiveEnd
+
+        while (i > minStart) {
+            val c = b[i - 1]
+            val code = c.code
+            if (code < 0x80) {
+                if (c == '\n') {
+                    if (bytes <= maxB) bestLineStart = i
+                    if (lineCount >= maxL || bytes + 1 > maxB) {
+                        sawNewline = true
+                        break
+                    }
+                    sawNewline = true
+                    bytes += 1
+                    lineCount++
+                    i--
+                } else {
+                    if (bytes + 1 > maxB) {
+                        byteCutPos = i
+                        break
+                    }
+                    bytes += 1
+                    i--
+                }
+            } else {
+                val step: Int
+                val charBytes: Int
+                if (code < 0x800) {
+                    step = 1
+                    charBytes = 2
+                } else if (c.isLowSurrogate() && i - 2 >= minStart && b[i - 2].isHighSurrogate()) {
+                    step = 2
+                    charBytes = 4
+                } else {
+                    step = 1
+                    charBytes = 3
+                }
+                if (bytes + charBytes > maxB) {
+                    byteCutPos = i
+                    break
+                }
+                bytes += charBytes
+                i -= step
+            }
         }
-        val sb = StringBuilder((storedBytes + currentLineBytes + 1).coerceAtMost(maxBytes + 128))
-        var remainingBytes = maxBytes
-        val suffix = if (hasCurrent) currentLine.toString() else null
-        if (suffix != null) {
-            remainingBytes -= currentLineBytes
+
+        val startIdx = when {
+            i == minStart && bytes <= maxB -> minStart
+            !sawNewline -> byteCutPos
+            bestLineStart >= 0 -> bestLineStart
+            else -> byteCutPos
         }
-        val kept = ArrayDeque<String>()
-        var lineCount = if (suffix != null) 1 else 0
-        for (idx in lines.lastIndex downTo 0) {
-            if (lineCount >= maxLines) break
-            val (line, b) = lines[idx]
-            val needed = b + if (kept.isNotEmpty() || suffix != null) 1 else 0
-            if (needed > remainingBytes) break
-            kept.addFirst(line)
-            remainingBytes -= needed
-            lineCount++
-        }
-        for (idx in kept.indices) {
-            if (idx > 0) sb.append('\n')
-            sb.append(kept[idx])
-        }
-        if (suffix != null) {
-            if (kept.isNotEmpty()) sb.append('\n')
-            sb.append(suffix)
-        }
-        return sb.toString()
+        if (startIdx >= effectiveEnd) return ""
+        return b.concatToString(startIdx, effectiveEnd)
     }
 }

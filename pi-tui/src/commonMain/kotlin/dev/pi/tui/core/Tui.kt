@@ -39,6 +39,7 @@ public enum class OverlayAnchor {
 public data class OverlayOptions(
     val width: Int? = null,
     val widthPercent: Int? = null,
+    val maxWidth: Int? = null,
     val maxHeight: Int? = null,
     val anchor: OverlayAnchor = OverlayAnchor.CENTER,
     val offsetX: Int = 0,
@@ -115,6 +116,10 @@ public class TUI(
     private var previousWidth: Int = 0
     private var previousHeight: Int = 0
     private var hardwareCursorRow: Int = 0
+    private var previousViewportTop: Int = 0
+    private var previousRegularCursorRow: Int = -1
+    private var previousRegularCursorCol: Int = -1
+    private var previousRegularCursorVisible: Boolean = false
     private var previousFsCursorRow: Int = -1
     private var previousFsCursorCol: Int = -1
     private var previousFsCursorVisible: Boolean = false
@@ -196,6 +201,10 @@ public class TUI(
             previousWidth = 0
             previousHeight = 0
             hardwareCursorRow = 0
+            previousViewportTop = 0
+            previousRegularCursorRow = -1
+            previousRegularCursorCol = -1
+            previousRegularCursorVisible = false
             previousFsCursorRow = -1
             previousFsCursorCol = -1
             previousFsCursorVisible = false
@@ -378,6 +387,10 @@ public class TUI(
             previousWidth = 0
             previousHeight = 0
             hardwareCursorRow = 0
+            previousViewportTop = 0
+            previousRegularCursorRow = -1
+            previousRegularCursorCol = -1
+            previousRegularCursorVisible = false
             previousFsCursorRow = -1
             previousFsCursorCol = -1
             previousFsCursorVisible = false
@@ -486,21 +499,24 @@ public class TUI(
     private fun handleTerminalInput(rawData: String) {
         renderLock.withLock {
             var data = rawData
-            val listeners = inputListenersSnapshot
-            for (i in listeners.indices) {
-                val res = listeners[i](data) ?: continue
-                if (res.consume) return@withLock
-                if (res.data != null) data = res.data
-            }
+            val release = isKeyRelease(data)
+            if (!release) {
+                val listeners = inputListenersSnapshot
+                for (i in listeners.indices) {
+                    val res = listeners[i](data) ?: continue
+                    if (res.consume) return@withLock
+                    if (res.data != null) data = res.data
+                }
 
-            if (parseKey(data) == DEBUG_KEY_ID) {
-                onDebug?.invoke()
-                return@withLock
+                if (parseKey(data) == DEBUG_KEY_ID) {
+                    onDebug?.invoke()
+                    return@withLock
+                }
             }
 
             val target = focusedComponent
             if (target != null) {
-                if (isKeyRelease(data) && !target.wantsKeyRelease) return@withLock
+                if (release && !target.wantsKeyRelease) return@withLock
                 target.handleInput(data)
                 if (started) {
                     if (terminal is VirtualTerminal) {
@@ -513,6 +529,16 @@ public class TUI(
         }
     }
 
+    private fun resolveOverlayWidth(options: OverlayOptions, termW: Int, margin: Int): Int {
+        val availMaxW = (termW - margin * 2).coerceAtLeast(4)
+        val capW = options.maxWidth?.let { minOf(it, availMaxW).coerceAtLeast(4) } ?: availMaxW
+        return when {
+            options.width != null -> options.width.coerceIn(4, capW)
+            options.widthPercent != null -> ((termW * options.widthPercent) / 100).coerceIn(4, capW)
+            else -> (termW * 3 / 4).coerceIn(4, capW)
+        }
+    }
+
     private fun compositeOverlays(baseLines: List<String>, termW: Int, termH: Int): List<String> {
         val active = overlays.filter { !it.hidden }
         if (active.isEmpty()) return baseLines
@@ -522,14 +548,9 @@ public class TUI(
 
         for (entry in active) {
             val margin = entry.options.margin.coerceAtLeast(0)
-            val maxW = (termW - margin * 2).coerceAtLeast(4)
-            val overlayW = when {
-                entry.options.width != null -> entry.options.width.coerceIn(4, maxW)
-                entry.options.widthPercent != null -> ((termW * entry.options.widthPercent) / 100).coerceIn(4, maxW)
-                else -> (termW * 3 / 4).coerceIn(4, maxW)
-            }
+            val overlayW = resolveOverlayWidth(entry.options, termW, margin)
             var overlayLines = entry.component.render(overlayW)
-            val maxH = (entry.options.maxHeight ?: (termH - margin * 2)).coerceAtLeast(1)
+            val maxH = minOf(entry.options.maxHeight ?: (termH - margin * 2), (termH - margin * 2).coerceAtLeast(1)).coerceAtLeast(1)
             if (overlayLines.size > maxH) {
                 overlayLines = overlayLines.take(maxH)
             }
@@ -620,18 +641,18 @@ public class TUI(
         val cursorChanged = cursorVisible != previousFsCursorVisible ||
             (cursorVisible && (targetRow != previousFsCursorRow || targetCol != previousFsCursorCol))
 
-        var anyRowChanged = fullRedraw
-        if (!anyRowChanged) {
+        var firstChangedRow = -1
+        if (!fullRedraw) {
             for (row in 0 until height) {
                 val next = newLines.getOrElse(row) { "" }
                 val prev = previousLines.getOrNull(row)
-                if (next != prev) {
-                    anyRowChanged = true
+                if (next !== prev && next != prev) {
+                    firstChangedRow = row
                     break
                 }
             }
         }
-        if (!anyRowChanged && !cursorChanged) {
+        if (!fullRedraw && firstChangedRow < 0 && !cursorChanged) {
             previousLines = newLines
             return
         }
@@ -640,12 +661,17 @@ public class TUI(
         sb.append("\u001B[?2026h") // begin synchronized update
         if (fullRedraw) {
             sb.append("\u001B[2J\u001B[H")
-        }
-        for (row in 0 until height) {
-            val next = newLines.getOrElse(row) { "" }
-            val prev = previousLines.getOrNull(row)
-            if (fullRedraw || next != prev) {
-                sb.append("\u001B[${row + 1};1H\u001B[2K").append(next)
+            for (row in 0 until height) {
+                sb.append("\u001B[${row + 1};1H\u001B[2K").append(newLines.getOrElse(row) { "" })
+            }
+        } else if (firstChangedRow >= 0) {
+            sb.append("\u001B[${firstChangedRow + 1};1H\u001B[2K").append(newLines.getOrElse(firstChangedRow) { "" })
+            for (row in (firstChangedRow + 1) until height) {
+                val next = newLines.getOrElse(row) { "" }
+                val prev = previousLines.getOrNull(row)
+                if (next !== prev && next != prev) {
+                    sb.append("\u001B[${row + 1};1H\u001B[2K").append(next)
+                }
             }
         }
         if (cursorVisible) {
@@ -689,11 +715,13 @@ public class TUI(
         val segments = ArrayList<List<String>>(32)
         collectRegularLeafSegments(this, width, segments)
 
+        val hasCapturingOverlay = hasActiveOverlay && overlays.any { !it.hidden && !it.options.nonCapturing }
+        val baseShowHardwareCursor = showHardwareCursor && !hasCapturingOverlay
         val canReusePrefix = !force &&
             baseRegularLines.isNotEmpty() &&
             width == previousWidth &&
             height == previousHeight &&
-            showHardwareCursor == previousShowHardwareCursor &&
+            baseShowHardwareCursor == previousShowHardwareCursor &&
             previousChildSegments.isNotEmpty()
 
         var firstChangedSeg = 0
@@ -754,12 +782,12 @@ public class TUI(
                     var line = seg[idx]
                     if (FAKE_CURSOR_START in line) {
                         segHasMarker = true
-                        line = resolveFakeCursorsInLine(line, showHardwareCursor)
+                        line = resolveFakeCursorsInLine(line, baseShowHardwareCursor)
                     }
                     val markerIdx = line.indexOf(CURSOR_MARKER)
                     if (markerIdx >= 0) {
                         segHasMarker = true
-                        if (globalRow >= scanStart) {
+                        if (!hasCapturingOverlay && globalRow >= scanStart) {
                             val col = visibleWidth(line.substring(0, markerIdx)).coerceIn(0, width - 1)
                             foundBaseCursor = CursorPos(row = globalRow, col = col)
                         }
@@ -840,14 +868,9 @@ public class TUI(
             val active = overlays.filter { !it.hidden }
             for (entry in active) {
                 val margin = entry.options.margin.coerceAtLeast(0)
-                val maxW = (width - margin * 2).coerceAtLeast(4)
-                val overlayW = when {
-                    entry.options.width != null -> entry.options.width.coerceIn(4, maxW)
-                    entry.options.widthPercent != null -> ((width * entry.options.widthPercent) / 100).coerceIn(4, maxW)
-                    else -> (width * 3 / 4).coerceIn(4, maxW)
-                }
+                val overlayW = resolveOverlayWidth(entry.options, width, margin)
                 var overlayLines = entry.component.render(overlayW)
-                val maxH = (entry.options.maxHeight ?: (height - margin * 2)).coerceAtLeast(1)
+                val maxH = minOf(entry.options.maxHeight ?: (height - margin * 2), (height - margin * 2).coerceAtLeast(1)).coerceAtLeast(1)
                 if (overlayLines.size > maxH) overlayLines = overlayLines.take(maxH)
                 val col = computeOverlayCol(entry.options.anchor, width, overlayW, margin, entry.options.offsetX)
                 val row = computeOverlayRow(entry.options.anchor, height, overlayLines.size, margin, entry.options.offsetY)
@@ -895,14 +918,15 @@ public class TUI(
 
             val diffStart = minOf(minOf(unchangedLines, viewportStart), prevOverlayStart)
             previousOverlayStart = viewportStart
-            renderRegularDiff(composedView, width, height, foundOverlayCursor ?: foundBaseCursor, force, startCheckIdx = diffStart)
+            val effectiveCursor = if (hasCapturingOverlay) foundOverlayCursor else (foundOverlayCursor ?: foundBaseCursor)
+            renderRegularDiff(composedView, width, height, effectiveCursor, force, startCheckIdx = diffStart)
             syncRegularLinesTail(previousRegularLines, composedView, diffStart)
             previousLines = previousRegularLines
         }
 
         previousChildSegments = segments
         previousSegmentHasMarker = nextMarkers
-        previousShowHardwareCursor = showHardwareCursor
+        previousShowHardwareCursor = baseShowHardwareCursor
         previousSourceLines = emptyList()
         previousFinalizedWidth = width
     }
@@ -945,6 +969,7 @@ public class TUI(
             }
             val endRow = (newLines.size - 1).coerceAtLeast(0)
             hardwareCursorRow = endRow
+            previousViewportTop = (newLines.size - height).coerceAtLeast(0)
             appendHardwareCursorRegular(sb, cursorPos, endRow)
             sb.append("\u001B[?2026l")
             terminal.write(sb.toString())
@@ -966,19 +991,28 @@ public class TUI(
                 lastChanged = i
             }
         }
+        val activeCursor = if (showHardwareCursor) cursorPos else null
+        val cursorVisible = activeCursor != null
+        val cursorChanged = cursorVisible != previousRegularCursorVisible ||
+            (activeCursor != null && (activeCursor.row != previousRegularCursorRow || activeCursor.col != previousRegularCursorCol))
         if (firstChanged < 0) {
-            // Content identical; only reposition hardware cursor if needed
-            if (cursorPos != null && showHardwareCursor) {
-                val sb = StringBuilder()
-                appendHardwareCursorRegular(sb, cursorPos, hardwareCursorRow)
-                terminal.write(sb.toString())
+            if (!cursorChanged) return
+            if (activeCursor != null && activeCursor.row < previousViewportTop) {
+                renderRegularDiff(newLines, width, height, cursorPos, force = true, startCheckIdx = 0)
+                return
             }
+            val sb = StringBuilder(48)
+            sb.append("\u001B[?2026h")
+            appendHardwareCursorRegular(sb, cursorPos, hardwareCursorRow)
+            sb.append("\u001B[?2026l")
+            terminal.write(sb.toString())
             return
         }
 
-        // If changed row scrolled above current viewport, trigger clean full redraw
-        val viewportTop = (previousLines.size - height).coerceAtLeast(0)
-        if (firstChanged < viewportTop) {
+        // Physical terminal viewport top never moves upward across differential frames (even after shrink);
+        // any change or cursor target above previousViewportTop requires a clean full redraw.
+        val viewportTop = maxOf(previousViewportTop, (previousLines.size - height).coerceAtLeast(0))
+        if (firstChanged < viewportTop || (activeCursor != null && activeCursor.row < viewportTop)) {
             renderRegularDiff(newLines, width, height, cursorPos, force = true, startCheckIdx = 0)
             return
         }
@@ -1060,6 +1094,7 @@ public class TUI(
         previousLines = newLines
         previousWidth = width
         previousHeight = height
+        previousViewportTop = maxOf(viewportTop, (newLines.size - height).coerceAtLeast(0))
         maxLinesRendered = maxOf(maxLinesRendered, newLines.size)
     }
 
@@ -1070,8 +1105,14 @@ public class TUI(
             else if (delta < 0) sb.append("\u001B[${-delta}A")
             sb.append("\u001B[${cursorPos.col + 1}G\u001B[?25h")
             hardwareCursorRow = cursorPos.row
+            previousRegularCursorRow = cursorPos.row
+            previousRegularCursorCol = cursorPos.col
+            previousRegularCursorVisible = true
         } else {
             sb.append("\u001B[?25l")
+            previousRegularCursorVisible = false
+            previousRegularCursorRow = -1
+            previousRegularCursorCol = -1
         }
     }
 

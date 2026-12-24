@@ -155,6 +155,10 @@ public class WindowsConsoleTerminal(
                     onResize()
                 }
                 val waitRes = WaitForSingleObject(hIn, 25u)
+                if (waitRes == 0xFFFFFFFFu) {
+                    // WAIT_FAILED (closed/detached console handle): exit cleanly instead of 100% CPU spin
+                    break
+                }
                 if (waitRes == WAIT_OBJECT_0.convert<UInt>()) {
                     val hasKeyInput = drainNonKeyConsoleRecords {
                         val nextSize = queryConsoleSize()
@@ -178,8 +182,9 @@ public class WindowsConsoleTerminal(
                         } else {
                             delay(5L)
                         }
-                        continue
                     }
+                    // Non-key/key-up records wake WaitForSingleObject at 0ms; never flush ESC early!
+                    continue
                 }
                 if (stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
                     pendingIdleTicks++
@@ -212,8 +217,16 @@ public class WindowsConsoleTerminal(
             val evType = rec.EventType.toInt()
             if (evType == KEY_EVENT) {
                 val ke = rec.Event.KeyEvent
-                if (ke.bKeyDown != 0 && ke.uChar.UnicodeChar.toInt() != 0) {
-                    return true
+                if (ke.bKeyDown != 0) {
+                    val ch = ke.uChar.UnicodeChar.toInt()
+                    val vk = ke.wVirtualKeyCode.toInt()
+                    // Keep character-producing keys AND explicit VT-producing navigation/function keys
+                    // (PgUp/PgDn/End/Home/Arrows/Insert/Delete/F1-F12). Reject non-VT VKs (PrintScreen,
+                    // Pause, Media/Volume, Apps, F13-F24, LShift-RMenu) so ReadFile() never stalls.
+                    val isVtNavigationKey = (vk in 0x21..0x28) || vk == 0x2D || vk == 0x2E || (vk in 0x70..0x7B)
+                    if (ch != 0 || isVtNavigationKey) {
+                        return true
+                    }
                 }
             }
             // Consume non-character / non-key record so it does not stall ReadFile

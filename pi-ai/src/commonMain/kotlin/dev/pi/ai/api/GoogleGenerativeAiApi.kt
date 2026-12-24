@@ -19,6 +19,7 @@ import dev.pi.ai.model.TranscriptContext
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.calculateCost
+import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
 import dev.pi.ai.util.IdentityCache
@@ -415,8 +416,24 @@ public class GoogleGenerativeAiApi(
                 (options.maxTokens ?: model.maxTokens.takeIf { it > 0 })?.let { put("maxOutputTokens", it) }
                 val reasoning = options.reasoning
                 if (model.reasoning && reasoning != null) {
+                    val isGemini3 = model.id.contains("gemini-3", ignoreCase = true)
                     val isGemini25Pro = model.id.contains("2.5-pro", ignoreCase = true)
-                    if (reasoning != ThinkingLevel.OFF || !isGemini25Pro) {
+                    if (isGemini3) {
+                        if (reasoning != ThinkingLevel.OFF) {
+                            val level = when (clampThinkingLevel(model, reasoning)) {
+                                ThinkingLevel.MINIMAL -> "MINIMAL"
+                                ThinkingLevel.LOW -> "LOW"
+                                ThinkingLevel.MEDIUM -> "MEDIUM"
+                                ThinkingLevel.HIGH -> "HIGH"
+                                ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "HIGH"
+                                ThinkingLevel.OFF -> "LOW"
+                            }
+                            put("thinkingConfig", buildJsonObject {
+                                put("includeThoughts", true)
+                                put("thinkingLevel", level)
+                            })
+                        }
+                    } else if (reasoning != ThinkingLevel.OFF || !isGemini25Pro) {
                         val budget = when (reasoning) {
                             ThinkingLevel.OFF -> 0
                             ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024

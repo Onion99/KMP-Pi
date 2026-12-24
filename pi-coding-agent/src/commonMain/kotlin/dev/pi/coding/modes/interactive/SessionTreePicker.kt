@@ -37,6 +37,10 @@ internal class SessionTreePicker(
         val parent: Int,
         val depth: Int,
         val last: Boolean,
+        val cleanId: String,
+        val cleanLabel: String,
+        val cleanTimestamp: String,
+        val preview: String,
         val searchText: String,
     )
 
@@ -67,20 +71,29 @@ internal class SessionTreePicker(
         while (pending.isNotEmpty()) {
             val tmp = pending.removeLast()
             val idx = rows.size
-            val previewText = buildPreview(tmp.node, 96)
-            val labelText = tmp.node.label.orEmpty()
-            val search = "${tmp.node.entry.id} $labelText $previewText".lowercase()
-            rows.add(Row(tmp.node, tmp.parent, tmp.depth, tmp.last, search))
+            val cleanId = clean(tmp.node.entry.id, 64)
+            val cleanLabel = tmp.node.label?.let { "[" + clean(it, 32) + "] " }.orEmpty()
+            val cleanTs = clean(tmp.node.entry.timestamp, 32)
+            val previewText = buildPreview(tmp.node, 160)
+            val search = "${tmp.node.entry.id} ${tmp.node.label.orEmpty()} $previewText".lowercase()
+            rows.add(Row(tmp.node, tmp.parent, tmp.depth, tmp.last, cleanId, cleanLabel, cleanTs, previewText, search))
             enqueue(tmp.node.children, idx, tmp.depth + 1)
         }
         visibleRowIndices = IntArray(rows.size) { it }
+        selected = 0
     }
 
     private class TempRow(val node: SessionTreeNode, val parent: Int, val depth: Int, val last: Boolean)
 
-    private fun applyFilter() {
+    private fun applyFilter(preserveSelectedRow: Boolean = false) {
+        val prevRowIdx = if (preserveSelectedRow && visibleRowIndices.isNotEmpty()) {
+            visibleRowIndices[selected.coerceIn(0, visibleRowIndices.lastIndex)]
+        } else {
+            -1
+        }
         if (query.isEmpty()) {
             visibleRowIndices = IntArray(rows.size) { it }
+            selected = if (prevRowIdx in rows.indices) prevRowIdx else 0
         } else {
             val needle = query.lowercase()
             val matched = ArrayList<Int>()
@@ -88,8 +101,8 @@ internal class SessionTreePicker(
                 if (needle in rows[i].searchText) matched.add(i)
             }
             visibleRowIndices = IntArray(matched.size) { matched[it] }
+            selected = 0
         }
-        selected = 0
         cachedLines = null
     }
 
@@ -100,7 +113,7 @@ internal class SessionTreePicker(
         if ("tui.select.cancel" in actions) {
             if (query.isNotEmpty()) {
                 query = ""
-                applyFilter()
+                applyFilter(preserveSelectedRow = true)
             } else {
                 onCancel()
             }
@@ -109,14 +122,14 @@ internal class SessionTreePicker(
         if (key == "backspace" || "tui.editor.backspace" in actions) {
             if (query.isNotEmpty()) {
                 query = query.substring(0, prevGraphemeStart(query, query.length))
-                applyFilter()
+                applyFilter(preserveSelectedRow = query.isEmpty())
             }
             return
         }
         if (key == "ctrl+u" || "tui.editor.deleteToLineStart" in actions) {
             if (query.isNotEmpty()) {
                 query = ""
-                applyFilter()
+                applyFilter(preserveSelectedRow = true)
             }
             return
         }
@@ -208,9 +221,9 @@ internal class SessionTreePicker(
                     width < 36 -> if (row.last) "└ " else "├ "
                     else -> indent(row) + if (row.last) "└─ " else "├─ "
                 }
-                val label = row.node.label?.let { "[" + clean(it, 32) + "] " }.orEmpty()
-                val id = clean(row.node.entry.id, 64)
-                val previewText = buildPreview(row.node, width)
+                val label = row.cleanLabel
+                val id = row.cleanId
+                val previewText = row.preview
                 if (isSelected) {
                     val plain = "$marker$active $id $branch$label$previewText"
                     val line = truncateToWidth(plain, width)
@@ -234,7 +247,7 @@ internal class SessionTreePicker(
             val row = rows[visibleRowIndices[safeSelected]]
             val current = if (row.node.entry.id == currentLeaf) " (current)" else ""
             val position = "  " + (safeSelected + 1) + "/" + visCount + current
-            val timestamp = clean(row.node.entry.timestamp, 32)
+            val timestamp = row.cleanTimestamp
             val date = if (width >= position.length + 2 + timestamp.length) timestamp else timestamp.take(10)
             val hint = when {
                 width < 72 -> ""

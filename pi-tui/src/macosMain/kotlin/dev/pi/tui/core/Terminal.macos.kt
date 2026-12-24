@@ -19,10 +19,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import platform.posix.EAGAIN
 import platform.posix.EINTR
+import platform.posix.EWOULDBLOCK
 import platform.posix.POLLERR
 import platform.posix.POLLHUP
 import platform.posix.POLLIN
@@ -45,6 +47,8 @@ import platform.posix.termios
 import platform.posix.winsize
 import platform.posix.write
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 internal actual fun createNativeSystemTerminal(columns: Int, rows: Int): Terminal {
     return if (isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0) {
@@ -65,8 +69,11 @@ public class MacOsPosixTerminal(
     private var savedTermios: termios? = null
     private var readerScope: CoroutineScope? = null
     private var readerJob: Job? = null
-    @Volatile
-    private var running: Boolean = false
+    @OptIn(ExperimentalAtomicApi::class)
+    private val runningFlag = AtomicBoolean(false)
+    private var running: Boolean
+        get() = @OptIn(ExperimentalAtomicApi::class) runningFlag.load()
+        set(value) { @OptIn(ExperimentalAtomicApi::class) runningFlag.store(value) }
 
     override val isTty: Boolean = true
 
@@ -85,9 +92,9 @@ public class MacOsPosixTerminal(
         }
     }
 
+    @OptIn(ExperimentalAtomicApi::class)
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
-        if (running) return
-        running = true
+        if (!runningFlag.compareAndSet(expectedValue = false, newValue = true)) return
         val orig = nativeHeap.alloc<termios>()
         if (tcgetattr(STDIN_FILENO, orig.ptr) == 0) {
             savedTermios = orig
@@ -120,36 +127,52 @@ public class MacOsPosixTerminal(
                     lastSize = curSize
                     onResize()
                 }
-                val ready = memScoped {
+                var pollStatus = 0
+                var revents = 0
+                memScoped {
                     val pfd = alloc<pollfd>().apply {
                         fd = STDIN_FILENO
                         events = POLLIN.convert()
                     }
-                    poll(pfd.ptr, 1u, 25) > 0 && (pfd.revents.toInt() and POLLIN) != 0
+                    pollStatus = poll(pfd.ptr, 1u, 25)
+                    revents = pfd.revents.toInt()
                 }
-                if (ready) {
-                    val n = buf.usePinned { pinned ->
-                        read(STDIN_FILENO, pinned.addressOf(0), buf.size.convert()).toInt()
+                if (pollStatus < 0) {
+                    if (errno == EINTR) continue
+                    break
+                }
+                if (pollStatus > 0 && (revents and (POLLIN or POLLHUP or POLLERR or POLLNVAL)) != 0) {
+                    if ((revents and POLLIN) != 0) {
+                        val n = buf.usePinned { pinned ->
+                            read(STDIN_FILENO, pinned.addressOf(0), buf.size.convert()).toInt()
+                        }
+                        if (n > 0) {
+                            val decoded = utf8Decoder.decode(buf, n)
+                            if (decoded.isNotEmpty()) stdinBuf.process(decoded)
+                            continue
+                        } else if (n < 0 && errno == EINTR) {
+                            continue
+                        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            delay(5L)
+                            continue
+                        }
                     }
-                    if (n > 0) {
-                        val decoded = utf8Decoder.decode(buf, n)
-                        if (decoded.isNotEmpty()) stdinBuf.process(decoded)
-                    } else if (n == 0) {
-                        val trailing = utf8Decoder.flush()
-                        if (trailing.isNotEmpty()) stdinBuf.process(trailing)
-                        if (running) onInput("\u0004")
-                        break
-                    }
-                } else if (stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
+                    // EOF, POLLHUP without POLLIN, POLLERR, or POLLNVAL -> flush & terminate cleanly
+                    val trailing = utf8Decoder.flush()
+                    if (trailing.isNotEmpty()) stdinBuf.process(trailing)
+                    stdinBuf.flush()
+                    if (running) onInput("\u0004")
+                    break
+                } else if (pollStatus == 0 && stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
                     stdinBuf.flushIncompleteSequence()
                 }
             }
         }
     }
 
+    @OptIn(ExperimentalAtomicApi::class)
     override fun stop() {
-        if (!running) return
-        running = false
+        if (!runningFlag.compareAndSet(expectedValue = true, newValue = false)) return
         readerJob?.cancel()
         readerJob = null
         readerScope?.cancel()

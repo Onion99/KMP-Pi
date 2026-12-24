@@ -80,12 +80,15 @@ public class JsStdioTransport(
         }
         spawnOpts.env = envObj
 
-        val (resolvedCmd, resolvedArgs, needsShell) = resolveSpawnCommand(options.command, options.args)
-        if (needsShell) {
+        val resolved = resolveSpawnCommand(options.command, options.args)
+        if (resolved.needsShell) {
             spawnOpts.shell = true
         }
+        if (resolved.windowsVerbatim) {
+            spawnOpts.windowsVerbatimArguments = true
+        }
 
-        val spawned = cp.spawn(resolvedCmd, resolvedArgs.toTypedArray(), spawnOpts)
+        val spawned = cp.spawn(resolved.command, resolved.args.toTypedArray(), spawnOpts)
         child = spawned
         stdinBroken = false
 
@@ -157,23 +160,30 @@ public class JsStdioTransport(
         emitClose()
     }
 
-    private fun resolveSpawnCommand(command: String, args: List<String>): Triple<String, List<String>, Boolean> {
+    private data class ResolvedSpawn(
+        val command: String,
+        val args: List<String>,
+        val needsShell: Boolean,
+        val windowsVerbatim: Boolean = false,
+    )
+
+    private fun resolveSpawnCommand(command: String, args: List<String>): ResolvedSpawn {
         if (!isWindowsNode()) {
-            return Triple(command, args, false)
+            return ResolvedSpawn(command, args, needsShell = false)
         }
         val lower = command.lowercase()
         if (lower == "node" || lower == "node.exe") {
             val execPath = runCatching { js("process.execPath").toString() }.getOrNull()
             if (!execPath.isNullOrBlank()) {
-                return Triple(execPath, args, false)
+                return ResolvedSpawn(execPath, args, needsShell = false)
             }
         }
         if (lower.endsWith(".exe") || lower.endsWith(".com")) {
-            return Triple(command, args, false)
+            return ResolvedSpawn(command, args, needsShell = false)
         }
         if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
             val quoted = quoteWindowsCmdArgs(command, args)
-            return Triple("cmd.exe", listOf("/d", "/s", "/c", quoted), false)
+            return ResolvedSpawn("cmd.exe", listOf("/d", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
         }
         // Probe PATH for .cmd/.bat shims (e.g. npx, npm, pnpm, uvx) vs native .exe binaries
         val fs = requireNode("fs")
@@ -185,21 +195,21 @@ public class JsStdioTransport(
                 if (trimmed.isEmpty()) continue
                 val exeCand = pathMod.join(trimmed, "$command.exe").toString()
                 if (runCatching { fs.existsSync(exeCand) == true }.getOrDefault(false)) {
-                    return Triple(exeCand, args, false)
+                    return ResolvedSpawn(exeCand, args, needsShell = false)
                 }
                 val cmdCand = pathMod.join(trimmed, "$command.cmd").toString()
                 if (runCatching { fs.existsSync(cmdCand) == true }.getOrDefault(false)) {
                     val quoted = quoteWindowsCmdArgs(cmdCand, args)
-                    return Triple("cmd.exe", listOf("/d", "/s", "/c", quoted), false)
+                    return ResolvedSpawn("cmd.exe", listOf("/d", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
                 }
                 val batCand = pathMod.join(trimmed, "$command.bat").toString()
                 if (runCatching { fs.existsSync(batCand) == true }.getOrDefault(false)) {
                     val quoted = quoteWindowsCmdArgs(batCand, args)
-                    return Triple("cmd.exe", listOf("/d", "/s", "/c", quoted), false)
+                    return ResolvedSpawn("cmd.exe", listOf("/d", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
                 }
             }
         }
-        return Triple(command, args, false)
+        return ResolvedSpawn(command, args, needsShell = false)
     }
 
     private fun quoteWindowsCmdArgs(cmd: String, args: List<String>): String {
@@ -207,13 +217,32 @@ public class JsStdioTransport(
             add(cmd)
             addAll(args)
         }
-        return all.joinToString(" ") { arg ->
-            if (arg.isEmpty() || arg.any { it.isWhitespace() || it == '"' || it == '&' || it == '|' || it == '<' || it == '>' || it == '^' }) {
-                "\"${arg.replace("\"", "\\\"")}\""
+        val inner = all.joinToString(" ") { arg ->
+            if ('\r' in arg || '\n' in arg) {
+                throw IllegalArgumentException("Windows .cmd/.bat argument cannot contain CR/LF")
+            }
+            if ('"' in arg || '%' in arg) {
+                throw IllegalArgumentException(
+                    "Windows .cmd/.bat argument cannot safely contain '\"' or '%' (CVE-2024-27980); invoke the target binary directly.",
+                )
+            }
+            if (arg.isEmpty()) {
+                "\"\""
             } else {
-                arg
+                // Double trailing backslashes so the closing quote is never escaped by C/Node argv parsing.
+                var trailingBs = 0
+                var k = arg.length - 1
+                while (k >= 0 && arg[k] == '\\') {
+                    trailingBs++
+                    k--
+                }
+                val safe = if (trailingBs > 0) arg + "\\".repeat(trailingBs) else arg
+                "\"$safe\""
             }
         }
+        // Per `cmd.exe /d /s /c` with `windowsVerbatimArguments = true`, wrap the full command line
+        // in outer quotes so cmd strips ONLY the outer pair while preserving every quoted arg verbatim.
+        return "\"$inner\""
     }
 
     private fun terminateProcessTree(proc: dynamic) {
@@ -230,12 +259,13 @@ public class JsStdioTransport(
             return
         }
         runCatching { proc.kill("SIGTERM") }
-        // Escalate to SIGKILL after 1.5s if child ignores SIGTERM (unref'd so Node never hangs)
+        // Escalate to SIGKILL after 1.5s if child ignores SIGTERM (unref'd so Node never hangs).
+        // Check `signalCode === null` (not `!proc.killed`, which Node flips immediately on SIGTERM).
         runCatching {
-            val timer: dynamic = js("setTimeout(function() { try { if (proc.exitCode === null && !proc.killed) proc.kill('SIGKILL'); } catch (e) {} }, 1500)")
-            if (js("timer && typeof timer.unref === 'function'").unsafeCast<Boolean>()) {
-                timer.unref()
-            }
+            val scheduleKill: dynamic = js(
+                "(function(p) { var t = setTimeout(function() { try { if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL'); } catch (e) {} }, 1500); if (t && typeof t.unref === 'function') t.unref(); })",
+            )
+            scheduleKill(proc)
         }
     }
 }

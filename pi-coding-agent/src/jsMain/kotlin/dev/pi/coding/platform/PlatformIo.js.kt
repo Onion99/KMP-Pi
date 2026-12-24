@@ -386,6 +386,7 @@ private class NodeProcessExecutor : ProcessExecutor {
         opts.cwd = cwd
         opts.stdio = arrayOf("ignore", "pipe", "pipe")
         opts.windowsHide = true
+        if (!isWin) opts.detached = true
 
         val child = cp.spawn(shell, args, opts)
         val sdMod: dynamic = requireNode("string_decoder")
@@ -446,14 +447,24 @@ private class NodeProcessExecutor : ProcessExecutor {
             return sb.toString()
         }
 
-        fun handleStreamData(data: dynamic, decoder: dynamic) {
+        val stdoutPendingBytes = IntArray(1)
+        val stderrPendingBytes = IntArray(1)
+
+        fun handleStreamData(data: dynamic, decoder: dynamic, pendingRawBytes: IntArray) {
             val rawLen = (data?.length as? Number)?.toInt() ?: -1
             val text: String = if (decoder != null) decoder.write(data).toString() else data.toString()
-            if (text.isEmpty()) return
-            recordChunk(text, rawLen)
+            if (text.isEmpty()) {
+                if (rawLen > 0) pendingRawBytes[0] += rawLen
+                return
+            }
+            val effectiveRawLen = if (rawLen >= 0) rawLen + pendingRawBytes[0] else -1
+            pendingRawBytes[0] = 0
+            recordChunk(text, effectiveRawLen)
             val sendRes = chunkChannel.trySend(text)
             if (sendRes.isSuccess) {
-                pendingPreviewBytes += if (rawLen > 0) rawLen else text.length
+                // Track UTF-16 char length on BOTH enqueue and dequeue so multi-byte CJK/emoji output
+                // can never cause monotonic byte/char drift that permanently leaves streams paused.
+                pendingPreviewBytes += text.length
                 if (!streamPaused && pendingPreviewBytes >= maxPreviewBufferBytes) {
                     streamPaused = true
                     runCatching { child.stdout?.pause() }
@@ -482,8 +493,8 @@ private class NodeProcessExecutor : ProcessExecutor {
             }
         }
 
-        child.stdout.on("data") { data: dynamic -> handleStreamData(data, stdoutDecoder) }
-        child.stderr.on("data") { data: dynamic -> handleStreamData(data, stderrDecoder) }
+        child.stdout.on("data") { data: dynamic -> handleStreamData(data, stdoutDecoder, stdoutPendingBytes) }
+        child.stderr.on("data") { data: dynamic -> handleStreamData(data, stderrDecoder, stderrPendingBytes) }
         child.on("error") { err: dynamic ->
             val msg = err?.message?.toString() ?: err.toString()
             recordChunk(msg)
@@ -494,15 +505,19 @@ private class NodeProcessExecutor : ProcessExecutor {
         child.on("close") { code: dynamic ->
             if (stdoutDecoder != null) {
                 val tail = stdoutDecoder.end().toString()
+                val carry = stdoutPendingBytes[0]
+                stdoutPendingBytes[0] = 0
                 if (tail.isNotEmpty()) {
-                    recordChunk(tail)
+                    recordChunk(tail, if (carry > 0) carry else -1)
                     chunkChannel.trySend(tail)
                 }
             }
             if (stderrDecoder != null) {
                 val tail = stderrDecoder.end().toString()
+                val carry = stderrPendingBytes[0]
+                stderrPendingBytes[0] = 0
                 if (tail.isNotEmpty()) {
-                    recordChunk(tail)
+                    recordChunk(tail, if (carry > 0) carry else -1)
                     chunkChannel.trySend(tail)
                 }
             }
@@ -528,7 +543,7 @@ private class NodeProcessExecutor : ProcessExecutor {
                 fullOutputPath = spillPath,
             )
         } catch (_: TimeoutCancellationException) {
-            runCatching { child.kill("SIGKILL") }
+            killNodeProcessTree(child)
             chunkChannel.close()
             consumerJob.join()
             val outStr = assembleOutput()
@@ -543,7 +558,7 @@ private class NodeProcessExecutor : ProcessExecutor {
                 fullOutputPath = spillPath,
             )
         } catch (e: CancellationException) {
-            runCatching { child.kill("SIGKILL") }
+            killNodeProcessTree(child)
             chunkChannel.close()
             consumerJob.cancel()
             throw e
@@ -553,6 +568,28 @@ private class NodeProcessExecutor : ProcessExecutor {
             }
         }
     }
+}
+
+private fun killNodeProcessTree(child: dynamic) {
+    val pid = (child?.pid as? Number)?.toInt()
+    if (pid != null && pid > 0) {
+        val isWin = runCatching { js("process.platform === 'win32'").unsafeCast<Boolean>() }.getOrDefault(false)
+        if (isWin) {
+            val cp = requireNode("child_process")
+            if (cp != null) {
+                runCatching {
+                    val opts: dynamic = js("({})")
+                    opts.stdio = "ignore"
+                    opts.windowsHide = true
+                    cp.spawnSync("taskkill", arrayOf("/pid", pid.toString(), "/T", "/F"), opts)
+                }
+            }
+        } else {
+            val proc: dynamic = js("process")
+            runCatching { proc.kill(-pid, "SIGKILL") }
+        }
+    }
+    runCatching { child.kill("SIGKILL") }
 }
 
 private val browserFallbackFs = InMemoryFileSystem()

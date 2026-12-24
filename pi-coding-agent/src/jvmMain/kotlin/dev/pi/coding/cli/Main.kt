@@ -293,6 +293,8 @@ public suspend fun runCli(args: List<String>): Int {
                     terminal = createSystemTerminal(),
                     options = InteractiveModeOptions(
                         tuiMode = effectiveTuiMode,
+                        showThinking = session.settingsManager.getShowThinking(),
+                        expandTools = session.settingsManager.getExpandTools(),
                         theme = parsed.theme,
                         initialPrompt = initial,
                         initialImages = fileImages,

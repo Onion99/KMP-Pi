@@ -289,6 +289,17 @@ private suspend fun runLoop(
                             else -> requestUpdate.thinkingLevel
                         },
                     )
+                    // If prepareRequest replaced context/tools, emit tool-change delta BEFORE this turn's LLM call
+                    if (lastDeclaredTools !== currentContext.tools) {
+                        lastDeclaredTools = currentContext.tools
+                        val extraToolUpdates = declareToolChanges(currentContext, emptyList())
+                        for (msg in extraToolUpdates) {
+                            emit(AgentEvent.MessageStart(msg))
+                            emit(AgentEvent.MessageEnd(msg))
+                            currentContext.messages.add(msg)
+                            newMessages.add(msg)
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 withContext(NonCancellable) {
@@ -790,7 +801,26 @@ private suspend fun executeToolCallsSequential(
                     cancelled = true
                     AgentToolCallOutcome(tc, executed.result, executed.isError, executed.durationMs)
                 } else {
-                    finalizeExecutedToolCall(currentContext, assistantMessage, prep, executed, config.afterToolCall)
+                    try {
+                        finalizeExecutedToolCall(currentContext, assistantMessage, prep, executed, config.afterToolCall)
+                    } catch (ce: CancellationException) {
+                        val abortedOutcome = AgentToolCallOutcome(
+                            toolCall = tc,
+                            result = AgentToolResult(content = listOf(TextContent("Tool execution aborted")), isError = true),
+                            isError = true,
+                            durationMs = executed.durationMs,
+                        )
+                        if (currentCoroutineContext().isActive) {
+                            withContext(NonCancellable) {
+                                emitToolExecutionEnd(abortedOutcome, emit)
+                                val tr = createToolResultMessage(abortedOutcome)
+                                emitToolResultMessage(tr, emit)
+                            }
+                            throw ce
+                        }
+                        cancelled = true
+                        abortedOutcome
+                    }
                 }
             }
         }

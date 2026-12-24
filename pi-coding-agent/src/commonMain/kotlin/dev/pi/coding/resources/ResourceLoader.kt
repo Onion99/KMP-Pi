@@ -95,14 +95,89 @@ private fun parseFrontmatterLine(line: String, out: LinkedHashMap<String, String
 
 private fun parseFrontmatterBlock(headerBlock: String): Map<String, String> {
     val meta = LinkedHashMap<String, String>()
-    var pos = 0
-    val len = headerBlock.length
-    while (pos < len) {
-        val nl = headerBlock.indexOf('\n', pos)
-        val end = if (nl < 0) len else nl
-        parseFrontmatterLine(headerBlock.substring(pos, end), meta)
-        if (nl < 0) break
-        pos = nl + 1
+    val lines = headerBlock.split('\n')
+    var i = 0
+    while (i < lines.size) {
+        val raw = lines[i].trimEnd('\r')
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+            i++
+            continue
+        }
+        // Skip indented nested YAML mapping/list lines so nested keys (e.g. `metadata:\n  name: inner`)
+        // never overwrite top-level scalar metadata keys.
+        if (raw[0] == ' ' || raw[0] == '\t') {
+            i++
+            continue
+        }
+        val colon = raw.indexOf(':')
+        if (colon <= 0) {
+            i++
+            continue
+        }
+        val key = raw.substring(0, colon).trim()
+        val rawValue = raw.substring(colon + 1).trim()
+        if (rawValue == ">" || rawValue == ">-" || rawValue == ">+" || rawValue == "|" || rawValue == "|-" || rawValue == "|+") {
+            val folded = rawValue.startsWith('>')
+            val chompStrip = rawValue.endsWith('-')
+            val chompKeep = rawValue.endsWith('+')
+            val blockLines = ArrayList<String>()
+            i++
+            while (i < lines.size) {
+                val nextRaw = lines[i].trimEnd('\r')
+                if (nextRaw.isNotEmpty() && nextRaw[0] != ' ' && nextRaw[0] != '\t') break
+                blockLines.add(nextRaw)
+                i++
+            }
+            if (folded) {
+                val joined = blockLines.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+                meta[key] = if (chompKeep && joined.isNotEmpty()) "$joined\n" else joined
+            } else {
+                // Strip common leading indentation while preserving relative indentation inside `|` blocks
+                val minIndent = blockLines
+                    .filter { it.isNotBlank() }
+                    .minOfOrNull { line -> line.indexOfFirst { it != ' ' && it != '\t' }.coerceAtLeast(0) }
+                    ?: 0
+                val dedented = blockLines.map { line ->
+                    if (line.length >= minIndent) line.substring(minIndent) else ""
+                }
+                val endIdx = if (chompKeep) {
+                    dedented.size
+                } else {
+                    var e = dedented.size
+                    while (e > 0 && dedented[e - 1].isEmpty()) e--
+                    e
+                }
+                val joined = dedented.subList(0, endIdx).joinToString("\n")
+                meta[key] = if (chompStrip || joined.isEmpty()) joined else joined
+            }
+            continue
+        }
+        var value = rawValue
+        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith('\'') && value.endsWith('\''))) {
+            if (value.length >= 2) value = value.substring(1, value.length - 1)
+        } else if (value.isNotEmpty()) {
+            val startsQuote = value[0] == '"' || value[0] == '\''
+            val cont = StringBuilder(value)
+            var j = i + 1
+            while (j < lines.size) {
+                val nextRaw = lines[j].trimEnd('\r')
+                if (nextRaw.isEmpty() || (nextRaw[0] != ' ' && nextRaw[0] != '\t')) break
+                val nextTrim = nextRaw.trim()
+                if (nextTrim.isNotEmpty()) cont.append(' ').append(nextTrim)
+                j++
+            }
+            if (j > i + 1) {
+                var merged = cont.toString()
+                if (startsQuote && merged.length >= 2 && merged.last() == value[0]) {
+                    merged = merged.substring(1, merged.length - 1)
+                }
+                value = merged
+                i = j - 1
+            }
+        }
+        meta[key] = value
+        i++
     }
     return meta
 }
@@ -124,7 +199,7 @@ internal fun readFrontmatterOnly(
         return readFrontmatterOnlyFromBytes(path, positioned, sharedBuf ?: ByteArray(4096))
     }
     if (!fs.exists(path) || !fs.isFile(path)) return null
-    val meta = LinkedHashMap<String, String>()
+    val headerBuf = StringBuilder(256)
     var lineNum = 0
     var closed = false
     var totalChars = 0
@@ -142,12 +217,13 @@ internal fun readFrontmatterOnly(
             }
             totalChars += line.length + 1
             if (totalChars > MAX_SKILL_FRONTMATTER_BYTES) return@forEachLine false
-            parseFrontmatterLine(line, meta)
+            if (headerBuf.isNotEmpty()) headerBuf.append('\n')
+            headerBuf.append(line)
             true
         }
     }.isSuccess
     if (!ok) return null
-    return if (closed) meta else emptyMap()
+    return if (closed) parseFrontmatterBlock(headerBuf.toString()) else emptyMap()
 }
 
 private fun readFrontmatterOnlyFromBytes(
@@ -155,7 +231,7 @@ private fun readFrontmatterOnlyFromBytes(
     source: PositionedFiles,
     buf: ByteArray,
 ): Map<String, String>? {
-    val meta = LinkedHashMap<String, String>()
+    val headerBuf = StringBuilder(256)
     var lineNum = 0
     var closed = false
     var aborted = false
@@ -188,11 +264,12 @@ private fun readFrontmatterOnlyFromBytes(
         ) {
             start += 3
         }
-        while (end > start && (src[end - 1] == 13.toByte() || src[end - 1] == 32.toByte() || src[end - 1] == 9.toByte())) {
-            end--
+        var trimEnd = end
+        while (trimEnd > start && (src[trimEnd - 1] == 13.toByte() || src[trimEnd - 1] == 32.toByte() || src[trimEnd - 1] == 9.toByte())) {
+            trimEnd--
         }
         lineNum++
-        val isDelim = end - start == 3 &&
+        val isDelim = trimEnd - start == 3 &&
             src[start] == 45.toByte() &&
             src[start + 1] == 45.toByte() &&
             src[start + 2] == 45.toByte()
@@ -207,8 +284,10 @@ private fun readFrontmatterOnlyFromBytes(
             closed = true
             return false
         }
+        while (end > start && src[end - 1] == 13.toByte()) end--
+        if (headerBuf.isNotEmpty()) headerBuf.append('\n')
         if (end > start) {
-            parseFrontmatterLine(src.decodeToString(start, end), meta)
+            headerBuf.append(src.decodeToString(start, end))
         }
         return true
     }
@@ -270,7 +349,7 @@ private fun readFrontmatterOnlyFromBytes(
     }.isSuccess
 
     if (!ok) return null
-    return if (closed) meta else emptyMap()
+    return if (closed) parseFrontmatterBlock(headerBuf.toString()) else emptyMap()
 }
 
 /**
@@ -458,23 +537,34 @@ public fun substituteTemplateArgs(content: String, args: List<String>): String {
                 val value = if (defaultTarget == "@" || defaultTarget == "ARGUMENTS") {
                     allArgs
                 } else {
-                    args.getOrNull(defaultTarget.toInt() - 1).orEmpty()
+                    val idx = defaultTarget.toIntOrNull()?.let { it - 1 } ?: -1
+                    args.getOrNull(idx).orEmpty()
                 }
                 value.ifEmpty { defaultValue }
             }
             sliceStart.isNotEmpty() -> {
-                val start = (sliceStart.toInt() - 1).coerceAtLeast(0)
-                if (start >= args.size) {
+                val parsedStart = sliceStart.toIntOrNull()
+                if (parsedStart == null || parsedStart <= 0) {
                     ""
-                } else if (sliceLen.isNotEmpty()) {
-                    val end = (start + sliceLen.toInt()).coerceAtMost(args.size)
-                    args.subList(start, end).joinToString(" ")
                 } else {
-                    args.subList(start, args.size).joinToString(" ")
+                    val start = (parsedStart - 1).coerceAtLeast(0)
+                    if (start >= args.size) {
+                        ""
+                    } else if (sliceLen.isNotEmpty()) {
+                        val lenVal = sliceLen.toIntOrNull()?.coerceAtLeast(0)
+                            ?: if (sliceLen.all { it.isDigit() }) args.size else 0
+                        val end = (start.toLong() + lenVal.toLong()).coerceAtMost(args.size.toLong()).toInt()
+                        args.subList(start, end).joinToString(" ")
+                    } else {
+                        args.subList(start, args.size).joinToString(" ")
+                    }
                 }
             }
             simple == "ARGUMENTS" || simple == "@" -> allArgs
-            else -> args.getOrNull(simple.toInt() - 1).orEmpty()
+            else -> {
+                val idx = simple.toIntOrNull()?.let { it - 1 } ?: -1
+                args.getOrNull(idx).orEmpty()
+            }
         }
     }
 }
