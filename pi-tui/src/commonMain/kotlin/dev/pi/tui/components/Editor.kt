@@ -130,6 +130,9 @@ public open class Editor(
     private var embeddedStatusRight: String? = null
     public var idleStatusLeftProvider: ((width: Int) -> String?)? = null
     public var idleStatusRightProvider: ((width: Int) -> String?)? = null
+    public var maxVisibleRowsProvider: (() -> Int)? = null
+    public var enterInsertsNewline: Boolean = false
+    public var collapseLargePastes: Boolean = true
 
     // Versioned render cache: avoids re-wrapping and re-allocating editor lines while assistant streams
     private var renderVersion: Long = 0L
@@ -192,6 +195,17 @@ public open class Editor(
     }
 
     public fun getText(): String = stateLock.withLock { lines.joinToString("\n") }
+
+    public fun getLineCount(): Int = stateLock.withLock { lines.size }
+
+    public fun getCharCount(): Int = stateLock.withLock {
+        if (pastes.isNotEmpty()) return@withLock getExpandedTextLocked().length
+        var total = (lines.size - 1).coerceAtLeast(0)
+        for (i in lines.indices) total += lines[i].length
+        total
+    }
+
+    public fun getCursorPosition(): Pair<Int, Int> = stateLock.withLock { cursorLine to cursorCol }
 
     public fun firstLine(): String = stateLock.withLock { lines.firstOrNull().orEmpty() }
 
@@ -378,18 +392,24 @@ public open class Editor(
                     }
                     "tui.editor.submit" in actions -> {
                         lastEditWasWordChar = false
-                        // Backslash + Enter inserts a literal newline
-                        val cur = lines[cursorLine]
-                        if (cursorCol > 0 && cur[cursorCol - 1] == '\\') {
-                            pushUndo()
-                            lines[cursorLine] = cur.substring(0, cursorCol - 1) + cur.substring(cursorCol)
-                            cursorCol--
+                        if (enterInsertsNewline) {
                             insertNewlineLocked()
                             pendingFirstLineChange = snapshotFirstLineChangeLocked()
                             pendingChange = snapshotTextForChangeLocked()
                         } else {
-                            pendingSubmit = getExpandedTextLocked()
-                            closeAutocompleteLocked()
+                            // Backslash + Enter inserts a literal newline
+                            val cur = lines[cursorLine]
+                            if (cursorCol > 0 && cur[cursorCol - 1] == '\\') {
+                                pushUndo()
+                                lines[cursorLine] = cur.substring(0, cursorCol - 1) + cur.substring(cursorCol)
+                                cursorCol--
+                                insertNewlineLocked()
+                                pendingFirstLineChange = snapshotFirstLineChangeLocked()
+                                pendingChange = snapshotTextForChangeLocked()
+                            } else {
+                                pendingSubmit = getExpandedTextLocked()
+                                closeAutocompleteLocked()
+                            }
                         }
                     }
                     "tui.editor.backspace" in actions -> {
@@ -577,7 +597,7 @@ public open class Editor(
         for (i in 0 until norm.length) {
             if (norm[i] == '\n') lineCount++
         }
-        if (lineCount > 10 || norm.length > 1000) {
+        if (collapseLargePastes && (lineCount > 10 || norm.length > 1000)) {
             pushUndo()
             val id = ++pasteCounter
             pastes[id] = norm
@@ -1074,7 +1094,8 @@ public open class Editor(
     }
 
     override fun render(width: Int): List<String> = stateLock.withLock {
-        val maxVisibleRows = ((tui?.terminal?.rows ?: 24) * 3 / 10).coerceAtLeast(5)
+        val maxVisibleRows = maxVisibleRowsProvider?.invoke()?.coerceAtLeast(3)
+            ?: ((tui?.terminal?.rows ?: 24) * 3 / 10).coerceAtLeast(5)
         val curTheme = theme
         val curPlaceholder = placeholder
         val existing = cachedLines

@@ -7,6 +7,7 @@ import dev.pi.mcp.protocol.McpConnectionClosedError
 import dev.pi.mcp.protocol.McpError
 import dev.pi.mcp.protocol.JsonRpcErrorCodes
 import dev.pi.mcp.protocol.parseJsonRpcMessage
+import dev.pi.mcp.protocol.parseJsonRpcMessageRange
 import dev.pi.mcp.protocol.utf8ByteLength
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -147,6 +148,8 @@ public class JsonRpcLineReader(
         }
     }
 
+    private val maxCharsGuaranteedUnderLimit: Int = maxMessageBytes / 3
+
     public fun feedStdout(chunk: String) {
         var i = 0
         val len = chunk.length
@@ -162,17 +165,16 @@ public class JsonRpcLineReader(
             } else if (stdoutBuffer.isEmpty()) {
                 // Zero-copy fast path for complete lines arriving within a single chunk
                 val end = if (nl > i && chunk[nl - 1] == '\r') nl - 1 else nl
-                val byteLen = utf8ByteLengthRange(chunk, i, end)
-                if (byteLen > maxMessageBytes) {
+                val charLen = end - i
+                val exceeds = charLen > maxCharsGuaranteedUnderLimit &&
+                    utf8ByteLengthRange(chunk, i, end) > maxMessageBytes
+                if (exceeds) {
                     onError(McpError(JsonRpcErrorCodes.INVALID_REQUEST, "MCP message exceeds max size of $maxMessageBytes bytes"))
-                } else if (end > i) {
-                    val line = chunk.substring(i, end)
-                    if (line.isNotBlank()) {
-                        try {
-                            onMessage(parseJsonRpcMessage(line))
-                        } catch (t: Throwable) {
-                            onError(t)
-                        }
+                } else if (charLen > 0 && hasNonWhitespace(chunk, i, end)) {
+                    try {
+                        onMessage(parseJsonRpcMessageRange(chunk, i, end))
+                    } catch (t: Throwable) {
+                        onError(t)
                     }
                 }
             } else {
@@ -194,6 +196,15 @@ public class JsonRpcLineReader(
             }
             i = nl + 1
         }
+    }
+
+    private fun hasNonWhitespace(text: String, start: Int, end: Int): Boolean {
+        var idx = start
+        while (idx < end) {
+            if (!text[idx].isWhitespace()) return true
+            idx++
+        }
+        return false
     }
 
     public fun feedStderr(chunk: String) {

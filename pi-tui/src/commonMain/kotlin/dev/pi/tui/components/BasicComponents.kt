@@ -174,12 +174,22 @@ public class Box(
     private var cachedBorderColorFn: ((String) -> String)? = null
     private var cachedChildLines: List<String>? = null
     private var cachedOut: List<String>? = null
+    private var cachedTopLine: String? = null
+    private var cachedBottomLine: String? = null
+    private var cachedPadLine: String? = null
+    private var cachedRowIn: Array<String?> = emptyArray()
+    private var cachedRowOut: Array<String?> = emptyArray()
 
     override fun invalidate() {
         super.invalidate()
         cachedWidth = -1
         cachedChildLines = null
         cachedOut = null
+        cachedTopLine = null
+        cachedBottomLine = null
+        cachedPadLine = null
+        cachedRowIn = emptyArray()
+        cachedRowOut = emptyArray()
     }
 
     override fun render(width: Int): List<String> {
@@ -199,19 +209,15 @@ public class Box(
         val effectiveInnerW = (safeW - borderCols - safePadX * 2).coerceAtLeast(0)
         val childLines = super.render(effectiveInnerW.coerceAtLeast(1))
 
-        val prevOut = cachedOut
-        val prevChildren = cachedChildLines
-        if (prevOut != null &&
-            prevChildren != null &&
-            cachedWidth == safeW &&
+        val sameLayout = cachedWidth == safeW &&
             cachedBordered == curBordered &&
             cachedBorderStyle == curStyle &&
-            cachedTitle == curTitle &&
-            cachedTitleRight == curTitleRight &&
             cachedBgFn === curBgFn &&
-            cachedBorderColorFn === curBorderColorFn &&
-            sameLineRefs(prevChildren, childLines)
-        ) {
+            cachedBorderColorFn === curBorderColorFn
+        val sameHeader = sameLayout && cachedTitle == curTitle && cachedTitleRight == curTitleRight
+        val prevOut = cachedOut
+        val prevChildren = cachedChildLines
+        if (prevOut != null && prevChildren != null && sameHeader && sameLineRefs(prevChildren, childLines)) {
             return prevOut
         }
 
@@ -222,48 +228,77 @@ public class Box(
         val br = if (curStyle == BorderStyle.ROUNDED) "╯" else "┘"
 
         if (curBordered) {
-            val topInner = (safeW - 2).coerceAtLeast(0)
-            val top = formatBoxTopBorder(
-                tl = tl,
-                tr = tr,
-                innerCols = topInner,
-                titleLeft = curTitle,
-                titleRight = curTitleRight,
-                borderColorFn = curBorderColorFn,
-            )
-            out += truncateToWidth(top, safeW, ellipsis = "")
+            val topLine = if (sameHeader && cachedTopLine != null) {
+                cachedTopLine!!
+            } else {
+                val topInner = (safeW - 2).coerceAtLeast(0)
+                val top = formatBoxTopBorder(
+                    tl = tl,
+                    tr = tr,
+                    innerCols = topInner,
+                    titleLeft = curTitle,
+                    titleRight = curTitleRight,
+                    borderColorFn = curBorderColorFn,
+                )
+                truncateToWidth(top, safeW, ellipsis = "").also { cachedTopLine = it }
+            }
+            out += topLine
+        } else {
+            cachedTopLine = null
         }
 
         val leftPad = if (safePadX > 0) " ".repeat(safePadX) else ""
         val rightPad = leftPad
         val vBar = if (curBordered) (curBorderColorFn?.invoke("│") ?: "│") else ""
-        val blankInner = " ".repeat((safeW - borderCols).coerceAtLeast(0))
         val exactWidth = !curBordered && (effectiveInnerW + safePadX * 2 == safeW)
 
-        repeat(paddingY) {
-            val row = curBgFn?.invoke(blankInner) ?: blankInner
-            out += if (curBordered) "$vBar$row$vBar" else row
-        }
-
-        for (line in childLines) {
-            val innerFitted = if (effectiveInnerW > 0) truncateToWidth(line, effectiveInnerW, ellipsis = "", pad = true) else ""
-            val contentRow = if (safePadX == 0) innerFitted else leftPad + innerFitted + rightPad
-            val styled = curBgFn?.invoke(contentRow) ?: if (curBordered && '\u001B' in contentRow) contentRow + SEGMENT_RESET else contentRow
-            out += when {
-                curBordered -> "$vBar$styled$vBar"
-                exactWidth -> styled
-                else -> padToWidth(styled, safeW)
+        val padLine: String? = if (paddingY > 0) {
+            if (sameLayout && cachedPadLine != null) {
+                cachedPadLine!!
+            } else {
+                val blankInner = " ".repeat((safeW - borderCols).coerceAtLeast(0))
+                val row = curBgFn?.invoke(blankInner) ?: blankInner
+                (if (curBordered) "$vBar$row$vBar" else row).also { cachedPadLine = it }
             }
+        } else {
+            null
+        }
+        if (padLine != null) repeat(paddingY) { out += padLine }
+
+        val prevIn = if (sameLayout) cachedRowIn else emptyArray()
+        val prevRowOut = if (sameLayout) cachedRowOut else emptyArray()
+        val nextIn = arrayOfNulls<String>(childLines.size)
+        val nextRowOut = arrayOfNulls<String>(childLines.size)
+        for (idx in childLines.indices) {
+            val line = childLines[idx]
+            val reused = if (idx < prevIn.size && prevIn[idx] === line) prevRowOut[idx] else null
+            val renderedRow = reused ?: run {
+                val innerFitted = if (effectiveInnerW > 0) truncateToWidth(line, effectiveInnerW, ellipsis = "", pad = true) else ""
+                val contentRow = if (safePadX == 0) innerFitted else leftPad + innerFitted + rightPad
+                val styled = curBgFn?.invoke(contentRow) ?: if (curBordered && '\u001B' in contentRow) contentRow + SEGMENT_RESET else contentRow
+                when {
+                    curBordered -> "$vBar$styled$vBar"
+                    exactWidth -> styled
+                    else -> padToWidth(styled, safeW)
+                }
+            }
+            nextIn[idx] = line
+            nextRowOut[idx] = renderedRow
+            out += renderedRow
         }
 
-        repeat(paddingY) {
-            val row = curBgFn?.invoke(blankInner) ?: blankInner
-            out += if (curBordered) "$vBar$row$vBar" else row
-        }
+        if (padLine != null) repeat(paddingY) { out += padLine }
 
         if (curBordered) {
-            val bottom = bl + "─".repeat((safeW - 2).coerceAtLeast(0)) + br
-            out += curBorderColorFn?.invoke(bottom) ?: bottom
+            val bottomLine = if (sameLayout && cachedBottomLine != null) {
+                cachedBottomLine!!
+            } else {
+                val bottom = bl + "─".repeat((safeW - 2).coerceAtLeast(0)) + br
+                (curBorderColorFn?.invoke(bottom) ?: bottom).also { cachedBottomLine = it }
+            }
+            out += bottomLine
+        } else {
+            cachedBottomLine = null
         }
 
         cachedWidth = safeW
@@ -274,6 +309,8 @@ public class Box(
         cachedBgFn = curBgFn
         cachedBorderColorFn = curBorderColorFn
         cachedChildLines = childLines
+        cachedRowIn = nextIn
+        cachedRowOut = nextRowOut
         cachedOut = out
         return out
     }

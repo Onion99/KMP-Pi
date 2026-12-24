@@ -21,6 +21,7 @@ internal interface PositionedFiles {
 /** Optional capability for single-pass directory enumeration with cached metadata & symlink detection. */
 internal interface DirectoryScanner {
     fun listDirWithMetadata(path: String): List<DirEntryMeta>
+    fun listDirForWalk(path: String): List<DirEntryMeta> = listDirWithMetadata(path)
 }
 
 internal fun FileSystem.positionedFiles(): PositionedFiles? = when (this) {

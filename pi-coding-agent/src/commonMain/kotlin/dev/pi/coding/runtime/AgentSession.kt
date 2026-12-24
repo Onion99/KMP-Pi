@@ -370,7 +370,9 @@ public class AgentSession(
         }
 
     private fun requireIdle() {
-        check(!isStreaming && !promptRunning && activePrompts == 0) { "Cannot switch session during a prompt or retry" }
+        check(!isStreaming && !promptRunning && activePrompts == 0) {
+            "Cannot switch session during a prompt or retry"
+        }
     }
 
     private fun operation() = Operation(sessionManager, sessionId, revision)
@@ -500,7 +502,7 @@ public class AgentSession(
         var effectiveImages = options.images
         if (extensionRegistry.hasInputHooks) {
             val hookRes = extensionRegistry.runInputHooks(
-                InputHookContext(text = effectiveText, images = effectiveImages, source = "prompt"),
+                InputHookContext(text = effectiveText, images = effectiveImages, source = "prompt", ui = uiContext),
             )
             when (hookRes.action) {
                 InputHookAction.HANDLED -> return "handled"
@@ -828,6 +830,7 @@ public class AgentSession(
                         branchEntries = branchEntries,
                         customInstructions = customInstructions,
                         reason = reason,
+                        ui = uiContext,
                     ),
                 )
             } else {
@@ -1097,6 +1100,7 @@ public class AgentSession(
                     targetId = targetId,
                     summarize = options.summarize,
                     customInstructions = options.customInstructions,
+                    ui = uiContext,
                 ),
             )
         } else {

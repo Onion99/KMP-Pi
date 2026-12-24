@@ -14,6 +14,34 @@ public const val KITTY_PUSH_DISAMBIGUATE: String = "\u001B[>1u"
 public const val KITTY_POP_SEQUENCE: String = "\u001B[<u"
 
 private const val DEFAULT_MAX_OSC52_BYTES: Int = 100_000
+private const val GNU_SCREEN_DCS_CHUNK_BYTES: Int = 760
+
+/**
+ * Outer terminal multiplexer environment affecting DCS passthrough for OSC 52 clipboard writes.
+ */
+public enum class TerminalMultiplexer {
+    NONE,
+    TMUX,
+    SCREEN,
+}
+
+/**
+ * Detects whether the current process is running inside `tmux` or GNU `screen` from standard
+ * environment variables (`TMUX`, `STY`, `TERM`).
+ */
+public fun detectTerminalMultiplexer(
+    tmuxEnv: String?,
+    styEnv: String?,
+    termEnv: String?,
+): TerminalMultiplexer {
+    if (!tmuxEnv.isNullOrBlank()) return TerminalMultiplexer.TMUX
+    if (!styEnv.isNullOrBlank()) return TerminalMultiplexer.SCREEN
+    val term = termEnv?.trim()?.lowercase().orEmpty()
+    if (term == "screen" || term.startsWith("screen.") || term.startsWith("screen-")) {
+        return TerminalMultiplexer.SCREEN
+    }
+    return TerminalMultiplexer.NONE
+}
 
 /**
  * Parses a Kitty keyboard protocol query reply (`ESC [ ? <flags> u`), returning `<flags>` or `null`.
@@ -68,14 +96,42 @@ public fun shouldProbeKittyProtocol(termEnv: String?, disableFlag: String?): Boo
 
 /**
  * Encodes [text] as an OSC 52 system-clipboard write sequence (`ESC ] 52 ; c ; <base64> BEL`),
- * returning `null` if [text] is empty or exceeds [maxBytes] UTF-8 bytes.
+ * wrapping in DCS passthrough when running inside `tmux` (`ESC P tmux ; ... ESC \`) or GNU `screen`
+ * (chunked `ESC P ... ESC \` segments respecting screen's 768-byte string buffer limit).
+ * Returns `null` if [text] is empty or exceeds [maxBytes] UTF-8 bytes.
  */
 @OptIn(ExperimentalEncodingApi::class)
-public fun encodeOsc52Clipboard(text: String, maxBytes: Int = DEFAULT_MAX_OSC52_BYTES): String? {
+public fun encodeOsc52Clipboard(
+    text: String,
+    maxBytes: Int = DEFAULT_MAX_OSC52_BYTES,
+    multiplexer: TerminalMultiplexer = TerminalMultiplexer.NONE,
+): String? {
     if (text.isEmpty() || maxBytes <= 0) return null
     val bytes = text.encodeToByteArray()
     if (bytes.size > maxBytes) return null
-    return "\u001B]52;c;${Base64.encode(bytes)}\u0007"
+    val rawOsc = "\u001B]52;c;${Base64.encode(bytes)}\u0007"
+    return when (multiplexer) {
+        TerminalMultiplexer.NONE -> rawOsc
+        // Base64 payload never contains ESC, so only the leading ESC of rawOsc needs doubling for tmux DCS
+        TerminalMultiplexer.TMUX -> "\u001BPtmux;\u001B$rawOsc\u001B\\"
+        TerminalMultiplexer.SCREEN -> {
+            if (rawOsc.length <= GNU_SCREEN_DCS_CHUNK_BYTES) {
+                "\u001BP$rawOsc\u001B\\"
+            } else {
+                val chunks = (rawOsc.length + GNU_SCREEN_DCS_CHUNK_BYTES - 1) / GNU_SCREEN_DCS_CHUNK_BYTES
+                buildString(rawOsc.length + chunks * 4) {
+                    var offset = 0
+                    while (offset < rawOsc.length) {
+                        val end = minOf(rawOsc.length, offset + GNU_SCREEN_DCS_CHUNK_BYTES)
+                        append("\u001BP")
+                        append(rawOsc, offset, end)
+                        append("\u001B\\")
+                        offset = end
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**

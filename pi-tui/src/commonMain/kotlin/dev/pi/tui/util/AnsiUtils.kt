@@ -1671,6 +1671,156 @@ public fun extractPlainColumnRange(
     return out.toString()
 }
 
+private fun classifySelectionGrapheme(line: String, start: Int, end: Int): Int {
+    val first = line[start]
+    if (first == ' ' || first == '\t') return 0 // whitespace
+    val code = first.code
+    if (code < 0x80) {
+        return if (first.isLetterOrDigit() || first == '_') 1 else 2 // 1 = word/ident, 2 = punctuation
+    }
+    // Non-ASCII: whitespace (NBSP, ideographic space, Unicode spaces) = 0;
+    // arrows, box-drawing, block/geometric/misc symbols, dingbats, CJK/fullwidth punctuation & emoji = 2;
+    // CJK/Unicode letters & digits = 1.
+    val cp = codePointAt(line, start)
+    if (cp == 0x00A0 || cp == 0x3000 || cp in 0x2000..0x200B) return 0
+    val isBoxOrSymbol = cp in 0x200C..0x206F || cp in 0x2190..0x21FF || cp in 0x2500..0x27BF ||
+        cp in 0x3001..0x303F || cp in 0xFF00..0xFF0F || cp in 0xFF1A..0xFF20 || cp in 0xFF3B..0xFF40 ||
+        cp in 0xFF5B..0xFF65 || cp in 0x1F000..0x1FAFF
+    return if (isBoxOrSymbol) 2 else 1
+}
+
+/**
+ * Locates the display-column range `(startColInclusive, endColExclusive)` of the word/token
+ * containing screen column [col] on [line] within `[minCol, maxCol]` (inclusive).
+ * Skips ANSI escape sequences, preserves CJK/emoji wide graphemes without splitting, and returns
+ * `null` when [col] lands on blank padding or outside visible text.
+ */
+public fun findWordColumnRange(
+    line: String,
+    col: Int,
+    minCol: Int = 0,
+    maxCol: Int = Int.MAX_VALUE,
+): Pair<Int, Int>? {
+    if (line.isEmpty() || maxCol < minCol) return null
+    val safeMin = minCol.coerceAtLeast(0)
+    val targetCol = col.coerceIn(safeMin, maxCol)
+
+    val starts = IntArray(64)
+    val ends = IntArray(64)
+    val classes = IntArray(64)
+    var sArr = starts
+    var eArr = ends
+    var cArr = classes
+    var count = 0
+    var hitIdx = -1
+
+    val len = line.length
+    var curCol = 0
+    var i = 0
+    while (i < len) {
+        val c = line[i]
+        if (c == '\u001B') {
+            val ansiLen = ansiCodeLength(line, i)
+            if (ansiLen > 0) {
+                i += ansiLen
+                continue
+            }
+        }
+        val nextEnd: Int
+        val cw: Int
+        val code = c.code
+        if (code in 0x20..0x7E && (i + 1 >= len || line[i + 1].code in 0x20..0x7E || line[i + 1] == '\u001B')) {
+            nextEnd = i + 1
+            cw = 1
+        } else {
+            nextEnd = nextGraphemeEnd(line, i)
+            cw = if (nextEnd == i + 1 && code in 0x20..0x7E) 1 else graphemeWidth(line, i, nextEnd)
+        }
+        val cellEnd = curCol + cw
+        if (curCol > maxCol) break
+        if (cw > 0 && curCol >= safeMin && cellEnd - 1 <= maxCol) {
+            if (count == sArr.size) {
+                val nextCap = sArr.size * 2
+                sArr = sArr.copyOf(nextCap)
+                eArr = eArr.copyOf(nextCap)
+                cArr = cArr.copyOf(nextCap)
+            }
+            sArr[count] = curCol
+            eArr[count] = cellEnd
+            cArr[count] = classifySelectionGrapheme(line, i, nextEnd)
+            if (targetCol in curCol until cellEnd) {
+                hitIdx = count
+            }
+            count++
+        }
+        curCol = cellEnd
+        i = nextEnd
+    }
+    if (hitIdx < 0) return null
+    val targetClass = cArr[hitIdx]
+    // Clicking trailing/leading blank space should not copy blank padding
+    if (targetClass == 0) return null
+
+    var left = hitIdx
+    while (left > 0 && cArr[left - 1] == targetClass && eArr[left - 1] == sArr[left]) {
+        left--
+    }
+    var right = hitIdx
+    while (right + 1 < count && cArr[right + 1] == targetClass && eArr[right] == sArr[right + 1]) {
+        right++
+    }
+    return sArr[left] to eArr[right]
+}
+
+/**
+ * Locates the trimmed display-column range `(startColInclusive, endColExclusive)` of all non-blank
+ * content on [line] within `[minCol, maxCol]` (inclusive), or `null` if the region is completely blank.
+ */
+public fun findLineColumnRange(
+    line: String,
+    minCol: Int = 0,
+    maxCol: Int = Int.MAX_VALUE,
+): Pair<Int, Int>? {
+    if (line.isEmpty() || maxCol < minCol) return null
+    val safeMin = minCol.coerceAtLeast(0)
+    val len = line.length
+    var curCol = 0
+    var firstNonBlank = -1
+    var lastNonBlankEnd = -1
+    var i = 0
+    while (i < len) {
+        val c = line[i]
+        if (c == '\u001B') {
+            val ansiLen = ansiCodeLength(line, i)
+            if (ansiLen > 0) {
+                i += ansiLen
+                continue
+            }
+        }
+        val nextEnd: Int
+        val cw: Int
+        val code = c.code
+        if (code in 0x20..0x7E && (i + 1 >= len || line[i + 1].code in 0x20..0x7E || line[i + 1] == '\u001B')) {
+            nextEnd = i + 1
+            cw = 1
+        } else {
+            nextEnd = nextGraphemeEnd(line, i)
+            cw = if (nextEnd == i + 1 && code in 0x20..0x7E) 1 else graphemeWidth(line, i, nextEnd)
+        }
+        val cellEnd = curCol + cw
+        if (curCol > maxCol) break
+        if (cw > 0 && curCol >= safeMin && cellEnd - 1 <= maxCol) {
+            if (classifySelectionGrapheme(line, i, nextEnd) != 0) {
+                if (firstNonBlank < 0) firstNonBlank = curCol
+                lastNonBlankEnd = cellEnd
+            }
+        }
+        curCol = cellEnd
+        i = nextEnd
+    }
+    return if (firstNonBlank >= 0 && lastNonBlankEnd > firstNonBlank) firstNonBlank to lastNonBlankEnd else null
+}
+
 public fun renderFakeCursor(text: String): String = "$FAKE_CURSOR_START$text$FAKE_CURSOR_END"
 
 internal fun resolveFakeCursorsInLine(line: String, showHardwareCursor: Boolean): String {

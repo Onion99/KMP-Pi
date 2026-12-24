@@ -466,23 +466,35 @@ public object InteractiveTheme {
 
     public fun fillSurface(line: String, width: Int, bgCode: String): String {
         val fitted = truncateToWidth(line, width, ellipsis = "", pad = true)
-        if (bgCode.isEmpty()) return fitted
-        val preserved = if (AnsiColors.RESET in fitted) {
-            fitted.replace(AnsiColors.RESET, AnsiColors.RESET + bgCode)
-        } else {
-            fitted
-        }
-        return bgCode + preserved + AnsiColors.RESET
+        return applyBg(fitted, bgCode)
     }
 
     public fun applyBg(text: String, bgCode: String): String {
         if (bgCode.isEmpty()) return text
-        val preserved = if (AnsiColors.RESET in text) {
-            text.replace(AnsiColors.RESET, AnsiColors.RESET + bgCode)
-        } else {
-            text
+        val reset = AnsiColors.RESET
+        val first = text.indexOf(reset)
+        if (first < 0) {
+            return buildString(bgCode.length + text.length + reset.length) {
+                append(bgCode)
+                append(text)
+                append(reset)
+            }
         }
-        return bgCode + preserved + AnsiColors.RESET
+        val sb = StringBuilder(bgCode.length * 4 + text.length + reset.length)
+        sb.append(bgCode)
+        var pos = 0
+        var idx = first
+        val resetLen = reset.length
+        while (idx >= 0) {
+            val after = idx + resetLen
+            sb.append(text, pos, after)
+            sb.append(bgCode)
+            pos = after
+            idx = text.indexOf(reset, pos)
+        }
+        if (pos < text.length) sb.append(text, pos, text.length)
+        sb.append(reset)
+        return sb.toString()
     }
 
     public fun surface1Bg(text: String): String = applyBg(text, current.bgSurface1)

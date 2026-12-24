@@ -6,6 +6,8 @@ import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.runNativeSearchBinary
 import dev.pi.coding.platform.streamNativeSearchBinary
 import dev.pi.coding.session.SessionManager
+import dev.pi.coding.tools.FindTool
+import dev.pi.coding.tools.GrepTool
 import dev.pi.coding.tools.ReadTool
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
@@ -96,5 +98,41 @@ class NodeIndexedReadTest {
         assertNotNull(capped)
         assertEquals(0, capped.exitCode)
         assertTrue(capped.stdout.isNotEmpty())
+    }
+
+    @Test
+    fun nodeEndToEndGrepAndFindToolsWorkOnRealFileSystem() = runTest {
+        val fs = defaultFileSystem()
+        val nodeFs: dynamic = js("require('fs')")
+        val osMod: dynamic = js("require('os')")
+        val pathMod: dynamic = js("require('path')")
+        val dir = nodeFs.mkdtempSync(pathMod.join(osMod.tmpdir(), "pi-node-tools-")) as String
+        try {
+            fs.writeText(fs.resolve(dir, ".gitignore"), "*.ignored\nbuild/\n")
+            fs.writeText(fs.resolve(dir, "src/One.kt"), "package demo\nval NODE_GREP_TARGET = \"中文\"\nval after = 1\n")
+            fs.writeText(fs.resolve(dir, "src/Two.kt"), "package demo\nval other = 2\n")
+            fs.writeText(fs.resolve(dir, "src/skip.ignored"), "NODE_GREP_TARGET\n")
+            fs.writeText(fs.resolve(dir, "build/gen.kt"), "NODE_GREP_TARGET\n")
+
+            val grep = GrepTool(dir, fs)
+            val grepRes = grep.execute("ng1", buildJsonObject {
+                put("pattern", "NODE_GREP_TARGET")
+                put("literal", true)
+                put("context", 1)
+            }) {}
+            val grepText = (grepRes.content.first() as TextContent).text
+            assertTrue("One.kt:2:" in grepText, "Expected match in One.kt, got:\n$grepText")
+            assertTrue("skip.ignored" !in grepText && "gen.kt" !in grepText, "Ignored files leaked:\n$grepText")
+
+            val find = FindTool(dir, fs)
+            val findRes = find.execute("nf1", buildJsonObject {
+                put("pattern", "*.kt")
+            }) {}
+            val findText = (findRes.content.first() as TextContent).text
+            assertTrue("One.kt" in findText && "Two.kt" in findText, "Expected kt files, got:\n$findText")
+            assertTrue("gen.kt" !in findText && "skip.ignored" !in findText, "Ignored files leaked:\n$findText")
+        } finally {
+            nodeFs.rmSync(dir, js("({ recursive: true, force: true })"))
+        }
     }
 }

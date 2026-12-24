@@ -52,6 +52,10 @@ public class SseDecoder(
     private var pendingLineBytes: ByteArray = ByteArray(256)
     private var pendingLineLen: Int = 0
 
+    // Reusable UTF-16 decode scratch buffer: avoids JDK String(byte[], UTF-8) speculative
+    // Latin-1 -> UTF-16 -> shrink triple-allocations on CJK/emoji SSE payloads.
+    private var decodeCharBuf: CharArray = CharArray(512)
+
     // Char buffer used only by pushText() when a text chunk ends mid-line
     private var pendingTextLine: StringBuilder = StringBuilder()
     private var pendingTextHighWater: Int = 0
@@ -67,6 +71,7 @@ public class SseDecoder(
     private var eventName: String? = null
     private var eventId: String? = null
     private var eventRetryMs: Long? = null
+    private var firstDataLine: String? = null
     private val dataLines = ArrayList<String>(2)
     private val rawLines = ArrayList<String>(0)
 
@@ -396,6 +401,151 @@ public class SseDecoder(
         if (pendingLineLen == 0 && pendingLineBytes.size > SHRINK_LINE_THRESHOLD) {
             pendingLineBytes = ByteArray(256)
         }
+        if (decodeCharBuf.size > SHRINK_LINE_THRESHOLD) {
+            decodeCharBuf = CharArray(512)
+        }
+    }
+
+    /**
+     * Strict RFC-3629 / WHATWG UTF-8 byte-slice decoder into a reusable [CharArray].
+     * Matches `ByteArray.decodeToString(start, end)` replacement behavior (U+FFFD on overlong,
+     * surrogate, out-of-range, or truncated sequences) with a single exact String allocation.
+     */
+    private fun decodeUtf8Slice(buf: ByteArray, start: Int, end: Int): String {
+        val len = end - start
+        if (len <= 0) return ""
+        var out = decodeCharBuf
+        if (len > out.size) {
+            var cap = out.size
+            while (cap < len) {
+                val next = cap * 2
+                cap = if (next <= 0) len else next
+            }
+            out = CharArray(cap)
+            decodeCharBuf = out
+        }
+        var o = 0
+        var i = start
+        while (i < end) {
+            val b0 = buf[i].toInt()
+            if (b0 >= 0) {
+                out[o++] = b0.toChar()
+                i++
+            } else {
+                val u0 = b0 and 0xFF
+                when {
+                    u0 in 0xC2..0xDF -> {
+                        if (i + 1 < end) {
+                            val u1 = buf[i + 1].toInt() and 0xFF
+                            if ((u1 and 0xC0) == 0x80) {
+                                out[o++] = (((u0 and 0x1F) shl 6) or (u1 and 0x3F)).toChar()
+                                i += 2
+                            } else {
+                                out[o++] = '\uFFFD'
+                                i++
+                            }
+                        } else {
+                            out[o++] = '\uFFFD'
+                            i++
+                        }
+                    }
+                    u0 in 0xE0..0xEF -> {
+                        if (i + 1 < end) {
+                            val u1 = buf[i + 1].toInt() and 0xFF
+                            val validSecond = (u1 and 0xC0) == 0x80 &&
+                                !(u0 == 0xE0 && u1 < 0xA0) &&
+                                !(u0 == 0xED && u1 >= 0xA0)
+                            if (validSecond) {
+                                if (i + 2 < end) {
+                                    val u2 = buf[i + 2].toInt() and 0xFF
+                                    if ((u2 and 0xC0) == 0x80) {
+                                        out[o++] = (((u0 and 0x0F) shl 12) or ((u1 and 0x3F) shl 6) or (u2 and 0x3F)).toChar()
+                                        i += 3
+                                    } else {
+                                        out[o++] = '\uFFFD'
+                                        i += 2
+                                    }
+                                } else {
+                                    out[o++] = '\uFFFD'
+                                    i += 2
+                                }
+                            } else {
+                                out[o++] = '\uFFFD'
+                                i++
+                            }
+                        } else {
+                            out[o++] = '\uFFFD'
+                            i++
+                        }
+                    }
+                    u0 in 0xF0..0xF4 -> {
+                        if (i + 1 < end) {
+                            val u1 = buf[i + 1].toInt() and 0xFF
+                            val validSecond = (u1 and 0xC0) == 0x80 &&
+                                !(u0 == 0xF0 && u1 < 0x90) &&
+                                !(u0 == 0xF4 && u1 >= 0x90)
+                            if (validSecond) {
+                                if (i + 2 < end) {
+                                    val u2 = buf[i + 2].toInt() and 0xFF
+                                    if ((u2 and 0xC0) == 0x80) {
+                                        if (i + 3 < end) {
+                                            val u3 = buf[i + 3].toInt() and 0xFF
+                                            if ((u3 and 0xC0) == 0x80) {
+                                                val cp = ((u0 and 0x07) shl 18) or
+                                                    ((u1 and 0x3F) shl 12) or
+                                                    ((u2 and 0x3F) shl 6) or
+                                                    (u3 and 0x3F)
+                                                val adj = cp - 0x10000
+                                                out[o++] = (0xD800 + (adj ushr 10)).toChar()
+                                                out[o++] = (0xDC00 + (adj and 0x3FF)).toChar()
+                                                i += 4
+                                            } else {
+                                                out[o++] = '\uFFFD'
+                                                i += 3
+                                            }
+                                        } else {
+                                            out[o++] = '\uFFFD'
+                                            i += 3
+                                        }
+                                    } else {
+                                        out[o++] = '\uFFFD'
+                                        i += 2
+                                    }
+                                } else {
+                                    out[o++] = '\uFFFD'
+                                    i += 2
+                                }
+                            } else {
+                                out[o++] = '\uFFFD'
+                                i++
+                            }
+                        } else {
+                            out[o++] = '\uFFFD'
+                            i++
+                        }
+                    }
+                    else -> {
+                        out[o++] = '\uFFFD'
+                        i++
+                    }
+                }
+            }
+        }
+        val str = out.concatToString(0, o)
+        if (out.size > SHRINK_LINE_THRESHOLD) {
+            decodeCharBuf = CharArray(512)
+        }
+        return str
+    }
+
+    private fun appendDataLine(line: String) {
+        val first = firstDataLine
+        if (first == null) {
+            firstDataLine = line
+        } else {
+            if (dataLines.isEmpty()) dataLines.add(first)
+            dataLines.add(line)
+        }
     }
 
     private fun decodeLineBytes(buf: ByteArray, start: Int, end: Int): ServerSentEvent? {
@@ -415,7 +565,7 @@ public class SseDecoder(
         }
 
         if (captureRaw) {
-            rawLines.add(buf.decodeToString(start, end))
+            rawLines.add(decodeUtf8Slice(buf, start, end))
         }
         if (buf[start] == COLON_BYTE) return null
 
@@ -441,14 +591,14 @@ public class SseDecoder(
                 buf[start + 3] == 'a'.code.toByte()
             ) {
                 if (hasLimit) {
-                    val addBytes = (end - valStart).toLong() + if (dataLines.isEmpty()) 0L else 1L
+                    val addBytes = (end - valStart).toLong() + if (firstDataLine == null) 0L else 1L
                     currentEventBytes += addBytes
                     if (currentEventBytes > maxDataBytesLong) {
                         resetCurrentEvent()
                         throw SseEventTooLargeException(maxEventBytes)
                     }
                 }
-                dataLines.add(if (valStart == end) "" else buf.decodeToString(valStart, end))
+                appendDataLine(if (valStart == end) "" else decodeUtf8Slice(buf, valStart, end))
             }
             5 -> if (
                 buf[start] == 'e'.code.toByte() &&
@@ -481,7 +631,7 @@ public class SseDecoder(
                     j++
                 }
                 if (!hasNul) {
-                    eventId = if (valStart == end) "" else buf.decodeToString(valStart, end)
+                    eventId = if (valStart == end) "" else decodeUtf8Slice(buf, valStart, end)
                 }
             }
         }
@@ -505,7 +655,7 @@ public class SseDecoder(
             }
             if (match) return cachedStr
         }
-        val decoded = buf.decodeToString(start, end)
+        val decoded = decodeUtf8Slice(buf, start, end)
         if (len <= 128) {
             cachedEventNameBytes = buf.copyOfRange(start, end)
             cachedEventNameLen = len
@@ -555,14 +705,14 @@ public class SseDecoder(
                 cs[start] == 'd' && cs[start + 1] == 'a' && cs[start + 2] == 't' && cs[start + 3] == 'a'
             ) {
                 if (hasLimit) {
-                    val addBytes = estimateUtf8Bytes(cs, valStart, end) + if (dataLines.isEmpty()) 0L else 1L
+                    val addBytes = estimateUtf8Bytes(cs, valStart, end) + if (firstDataLine == null) 0L else 1L
                     currentEventBytes += addBytes
                     if (currentEventBytes > maxDataBytesLong) {
                         resetCurrentEvent()
                         throw SseEventTooLargeException(maxEventBytes)
                     }
                 }
-                dataLines.add(if (valStart == end) "" else cs.substring(valStart, end))
+                appendDataLine(if (valStart == end) "" else cs.substring(valStart, end))
             }
             5 -> if (
                 cs[start] == 'e' && cs[start + 1] == 'v' && cs[start + 2] == 'e' && cs[start + 3] == 'n' && cs[start + 4] == 't'
@@ -597,7 +747,8 @@ public class SseDecoder(
         eventRetryMs = null
         currentEventBytes = 0L
         currentEventTotalBytes = 0L
-        dataLines.clear()
+        firstDataLine = null
+        if (dataLines.isNotEmpty()) dataLines.clear()
         if (captureRaw) rawLines.clear()
         pendingLineLen = 0
         maybeShrinkPendingBytes()
@@ -610,15 +761,16 @@ public class SseDecoder(
     }
 
     private fun flush(): ServerSentEvent? {
-        if (eventName == null && dataLines.isEmpty() && eventId == null && eventRetryMs == null) {
+        val first = firstDataLine
+        if (eventName == null && first == null && eventId == null && eventRetryMs == null) {
             if (captureRaw) rawLines.clear()
             currentEventBytes = 0L
             currentEventTotalBytes = 0L
             return null
         }
-        val data = when (dataLines.size) {
-            0 -> ""
-            1 -> dataLines[0]
+        val data = when {
+            first == null -> ""
+            dataLines.isEmpty() -> first
             else -> dataLines.joinToString("\n")
         }
         val ev = ServerSentEvent(

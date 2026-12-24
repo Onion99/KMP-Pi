@@ -4,6 +4,8 @@ import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.StdinBuffer
+import dev.pi.tui.input.TerminalMultiplexer
+import dev.pi.tui.input.detectTerminalMultiplexer
 import dev.pi.tui.input.shouldProbeKittyProtocol
 import org.jline.terminal.Attributes
 import org.jline.terminal.Terminal as JLineTerminal
@@ -77,6 +79,14 @@ public class JvmProcessTerminal(
 
     override val isTty: Boolean
         get() = rawModeActive || System.console() != null
+
+    override val multiplexer: TerminalMultiplexer by lazy {
+        detectTerminalMultiplexer(
+            tmuxEnv = System.getenv("TMUX"),
+            styEnv = System.getenv("STY"),
+            termEnv = System.getenv("TERM"),
+        )
+    }
 
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
         if (!runningFlag.compareAndSet(false, true)) return

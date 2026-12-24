@@ -417,8 +417,33 @@ private suspend fun handleRpcCommand(
             val streamingBehavior = cmd["streamingBehavior"]?.jsonPrimitive?.contentOrNull
 
             if (session.isBusy) {
-                val disposition = session.prompt(message, PromptOptions(images = images, streamingBehavior = streamingBehavior))
-                emit(rpcSuccess(id, type, buildJsonObject { put("disposition", disposition) }))
+                // Launch async with UNDISPATCHED so steering/follow-up completes immediately when
+                // no hook suspends, yet an onInput hook calling ctx.ui.* never deadlocks stdin!
+                activeAsyncJobs.removeAll { it.isCompleted }
+                abortableCommandJobs.removeAll { it.job?.isCompleted != false }
+                val cmdHandle = AbortableRpcCommand()
+                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        val disposition = session.prompt(
+                            message,
+                            PromptOptions(images = images, streamingBehavior = streamingBehavior),
+                        )
+                        emit(rpcSuccess(id, type, buildJsonObject { put("disposition", disposition) }))
+                    } catch (e: CancellationException) {
+                        if (cmdHandle.abortedByRpc && scope.isActive) {
+                            withContext(NonCancellable) {
+                                emit(rpcError(id, type, e.message ?: "Prompt aborted"))
+                            }
+                        } else {
+                            throw e
+                        }
+                    } catch (e: Throwable) {
+                        emit(rpcError(id, type, e.message ?: e.toString()))
+                    }
+                }
+                cmdHandle.job = job
+                activeAsyncJobs += job
+                abortableCommandJobs += cmdHandle
             } else {
                 emit(rpcSuccess(id, type, buildJsonObject { put("disposition", "started") }))
                 activeAsyncJobs.removeAll { it.isCompleted }

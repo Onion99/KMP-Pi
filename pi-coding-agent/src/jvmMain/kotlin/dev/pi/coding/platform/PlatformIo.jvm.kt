@@ -153,7 +153,13 @@ private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
         Files.createDirectories(toPath(path))
     }
 
-    override fun listDirWithMetadata(path: String): List<DirEntryMeta> {
+    override fun listDirWithMetadata(path: String): List<DirEntryMeta> =
+        listDirInternal(path, includeStamp = true)
+
+    override fun listDirForWalk(path: String): List<DirEntryMeta> =
+        listDirInternal(path, includeStamp = false)
+
+    private fun listDirInternal(path: String, includeStamp: Boolean): List<DirEntryMeta> {
         val base = toPath(path).toAbsolutePath().normalize()
         val rootAttrs = runCatching {
             Files.readAttributes(base, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
@@ -184,35 +190,43 @@ private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
                             }.getOrNull()
                             if (targetAttrs != null) {
                                 val isDir = targetAttrs.isDirectory
-                                val modMs = targetAttrs.lastModifiedTime().toMillis()
                                 val size = if (isDir) 0L else targetAttrs.size()
+                                if (includeStamp) {
+                                    val modMs = targetAttrs.lastModifiedTime().toMillis()
+                                    val stamp = if (isDir) {
+                                        null
+                                    } else {
+                                        FileStamp(
+                                            size,
+                                            modMs,
+                                            (targetAttrs.fileKey() ?: targetAttrs.creationTime()) to targetAttrs.lastModifiedTime(),
+                                        )
+                                    }
+                                    out.add(DirEntryMeta(name, childPath, isDir, isSymbolicLink = true, size = size, modifiedMs = modMs, stamp = stamp))
+                                } else {
+                                    out.add(DirEntryMeta(name, childPath, isDir, isSymbolicLink = true, size = size))
+                                }
+                            } else {
+                                out.add(DirEntryMeta(name, childPath, isDirectory = false, isSymbolicLink = true))
+                            }
+                        } else {
+                            val isDir = attrs.isDirectory
+                            val size = if (isDir) 0L else attrs.size()
+                            if (includeStamp) {
+                                val modMs = attrs.lastModifiedTime().toMillis()
                                 val stamp = if (isDir) {
                                     null
                                 } else {
                                     FileStamp(
                                         size,
                                         modMs,
-                                        (targetAttrs.fileKey() ?: targetAttrs.creationTime()) to targetAttrs.lastModifiedTime(),
+                                        (attrs.fileKey() ?: attrs.creationTime()) to attrs.lastModifiedTime(),
                                     )
                                 }
-                                out.add(DirEntryMeta(name, childPath, isDir, isSymbolicLink = true, size = size, modifiedMs = modMs, stamp = stamp))
+                                out.add(DirEntryMeta(name, childPath, isDir, isSymbolicLink = false, size = size, modifiedMs = modMs, stamp = stamp))
                             } else {
-                                out.add(DirEntryMeta(name, childPath, isDirectory = false, isSymbolicLink = true))
+                                out.add(DirEntryMeta(name, childPath, isDir, isSymbolicLink = false, size = size))
                             }
-                        } else {
-                            val isDir = attrs.isDirectory
-                            val modMs = attrs.lastModifiedTime().toMillis()
-                            val size = if (isDir) 0L else attrs.size()
-                            val stamp = if (isDir) {
-                                null
-                            } else {
-                                FileStamp(
-                                    size,
-                                    modMs,
-                                    (attrs.fileKey() ?: attrs.creationTime()) to attrs.lastModifiedTime(),
-                                )
-                            }
-                            out.add(DirEntryMeta(name, childPath, isDir, isSymbolicLink = false, size = size, modifiedMs = modMs, stamp = stamp))
                         }
                         return FileVisitResult.CONTINUE
                     }

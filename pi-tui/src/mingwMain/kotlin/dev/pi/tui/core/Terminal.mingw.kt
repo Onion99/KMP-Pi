@@ -6,6 +6,8 @@ import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.StdinBuffer
+import dev.pi.tui.input.TerminalMultiplexer
+import dev.pi.tui.input.detectTerminalMultiplexer
 import dev.pi.tui.input.shouldProbeKittyProtocol
 import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.allocArray
@@ -101,6 +103,13 @@ public class WindowsConsoleTerminal(
     override val isTty: Boolean = true
     override val kittyProtocolActive: Boolean
         get() = kittyNegotiator.isActive
+    override val multiplexer: TerminalMultiplexer by lazy {
+        detectTerminalMultiplexer(
+            tmuxEnv = readWinEnv("TMUX"),
+            styEnv = readWinEnv("STY"),
+            termEnv = readWinEnv("TERM"),
+        )
+    }
 
     private fun readWinEnv(name: String): String? = memScoped {
         val cap = 1024

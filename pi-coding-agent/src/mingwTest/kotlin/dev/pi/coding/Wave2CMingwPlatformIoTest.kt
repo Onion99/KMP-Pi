@@ -1,5 +1,6 @@
 package dev.pi.coding
 
+import dev.pi.ai.model.TextContent
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.shortHexId
 import dev.pi.coding.platform.ShellKind
@@ -11,10 +12,14 @@ import dev.pi.coding.platform.nativeTempDir
 import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.runNativeSearchBinary
 import dev.pi.coding.platform.streamNativeSearchBinary
+import dev.pi.coding.tools.FindTool
+import dev.pi.coding.tools.GrepTool
 import dev.pi.tui.core.createSystemTerminal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -164,6 +169,50 @@ class Wave2CMingwPlatformIoTest {
             val afterBad = runNativeSearchBinary("where.exe", listOf("cmd.exe"), cwd)
             assertNotNull(afterBad)
             assertEquals(0, afterBad.exitCode)
+        }
+    }
+
+    @Test
+    fun mingwEndToEndGrepAndFindToolsWorkOnRealFileSystem() = runTest {
+        withContext(Dispatchers.Default) {
+            val fs = defaultFileSystem()
+            val root = fs.resolve(nativeTempDir(), "pi-mingw-tools-${shortHexId(6)}")
+            val fIgnore = fs.resolve(root, ".gitignore")
+            val fOne = fs.resolve(root, "src/One.kt")
+            val fTwo = fs.resolve(root, "src/Two.kt")
+            val fSkip = fs.resolve(root, "src/skip.ignored")
+            val fBuild = fs.resolve(root, "build/gen.kt")
+            try {
+                fs.writeText(fIgnore, "*.ignored\nbuild/\n")
+                fs.writeText(fOne, "package demo\r\nval MINGW_GREP_TARGET = \"你好\"\r\nval next = 1\r\n")
+                fs.writeText(fTwo, "package demo\nval plain = 2\n")
+                fs.writeText(fSkip, "MINGW_GREP_TARGET\n")
+                fs.writeText(fBuild, "MINGW_GREP_TARGET\n")
+
+                val grep = GrepTool(root, fs)
+                val gRes = grep.execute("mg1", buildJsonObject {
+                    put("pattern", "MINGW_GREP_TARGET")
+                    put("literal", true)
+                    put("context", 1)
+                }) {}
+                val gText = (gRes.content.first() as TextContent).text
+                assertTrue("One.kt:2:" in gText, "Expected match in One.kt, got:\n$gText")
+                assertFalse("skip.ignored" in gText || "gen.kt" in gText, "Ignored files leaked:\n$gText")
+
+                val find = FindTool(root, fs)
+                val fRes = find.execute("mf1", buildJsonObject {
+                    put("pattern", "*.kt")
+                }) {}
+                val fText = (fRes.content.first() as TextContent).text
+                assertTrue("One.kt" in fText && "Two.kt" in fText, "Expected kt files, got:\n$fText")
+                assertFalse("gen.kt" in fText || "skip.ignored" in fText, "Ignored files leaked:\n$fText")
+            } finally {
+                nativeRemove(fOne)
+                nativeRemove(fTwo)
+                nativeRemove(fSkip)
+                nativeRemove(fBuild)
+                nativeRemove(fIgnore)
+            }
         }
     }
 }

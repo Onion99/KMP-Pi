@@ -1334,14 +1334,90 @@ public data class InspectorToolEntry(
 )
 
 /**
+ * Snapshot of a keyed extension widget registered via [dev.pi.coding.extensions.ExtensionUiContext.setWidget].
+ */
+public data class ExtensionWidgetSnapshot(
+    val key: String,
+    val lines: List<String>,
+)
+
+/**
+ * Snapshot of a persistent keyed extension status registered via [dev.pi.coding.extensions.ExtensionUiContext.setStatus].
+ */
+public data class ExtensionStatusSnapshot(
+    val key: String,
+    val text: String,
+)
+
+/**
+ * Compact HUD strip displaying active extension widgets above the composer in single-column
+ * (narrow fullscreen or regular scrollback) layouts. Renders zero lines when no widgets exist.
+ */
+public class ExtensionWidgetsHudComponent(
+    private val widgetsProvider: () -> List<ExtensionWidgetSnapshot>,
+    private val maxDisplayLines: Int = 6,
+) : Component {
+    private var cachedWidth: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedWidgets: List<ExtensionWidgetSnapshot>? = null
+    private var cachedLines: List<String>? = null
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
+    }
+
+    override fun render(width: Int): List<String> {
+        val widgets = widgetsProvider()
+        if (widgets.isEmpty() || width <= 0) {
+            cachedWidgets = widgets
+            cachedLines = emptyList()
+            return emptyList()
+        }
+        val themeVer = InteractiveTheme.version
+        val existing = cachedLines
+        if (existing != null && cachedWidth == width && cachedThemeVersion == themeVer && cachedWidgets === widgets) {
+            return existing
+        }
+
+        val safeW = width
+        val rawRows = ArrayList<String>(maxDisplayLines + 2)
+        var omitted = 0
+        for (w in widgets) {
+            for (lnIdx in w.lines.indices) {
+                if (rawRows.size >= maxDisplayLines) {
+                    omitted++
+                    continue
+                }
+                val prefix = if (lnIdx == 0) InteractiveTheme.accent("[${w.key}] ") else "  "
+                rawRows += truncateToWidth("  " + InteractiveTheme.borderSubtle("│ ") + prefix + InteractiveTheme.secondary(w.lines[lnIdx]), safeW)
+            }
+        }
+        if (omitted > 0) {
+            rawRows += truncateToWidth(
+                "  " + InteractiveTheme.borderSubtle("│ ") + InteractiveTheme.muted("… (+$omitted more widget line(s))"),
+                safeW,
+            )
+        }
+        cachedWidth = width
+        cachedThemeVersion = themeVer
+        cachedWidgets = widgets
+        cachedLines = rawRows
+        return rawRows
+    }
+}
+
+/**
  * Collapsible wide-screen Inspector side rail (Direction C) displaying live session metadata,
- * active model & toggles, context usage meter, recent tool checklist, MCP status, and quick keys.
+ * active model & toggles, context usage meter, recent tool checklist, MCP status, extension widgets/statuses, and quick keys.
  */
 public class InspectorPanelComponent(
     private val session: AgentSession,
     private val showThinkingProvider: () -> Boolean,
     private val expandToolsProvider: () -> Boolean,
     private val recentToolsProvider: () -> List<InspectorToolEntry>,
+    private val extensionWidgetsProvider: () -> List<ExtensionWidgetSnapshot> = { emptyList() },
+    private val extensionStatusesProvider: () -> List<ExtensionStatusSnapshot> = { emptyList() },
 ) : SizedComponent {
     private val shortCwd: String = compactWorkspacePath(session.cwd)
     private var cachedMessagesRef: List<AgentMessage>? = null
@@ -1358,6 +1434,8 @@ public class InspectorPanelComponent(
     private var cachedTools: List<InspectorToolEntry> = emptyList()
     private var cachedPendingQueueCount: Int = 0
     private var cachedMcpSnaps: List<dev.pi.coding.mcp.McpServerSnapshot>? = null
+    private var cachedExtWidgets: List<ExtensionWidgetSnapshot>? = null
+    private var cachedExtStatuses: List<ExtensionStatusSnapshot>? = null
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
@@ -1392,6 +1470,8 @@ public class InspectorPanelComponent(
         val tools = recentToolsProvider()
         val pendingQueueCount = session.pendingMessageCount
         val mcpSnaps = session.mcpManager?.getSnapshots() ?: EMPTY_MCP_SNAPS
+        val extWidgets = extensionWidgetsProvider()
+        val extStatuses = extensionStatusesProvider()
         val themeVer = InteractiveTheme.version
 
         if (
@@ -1408,6 +1488,8 @@ public class InspectorPanelComponent(
             cachedTools == tools &&
             cachedPendingQueueCount == pendingQueueCount &&
             cachedMcpSnaps === mcpSnaps &&
+            cachedExtWidgets === extWidgets &&
+            cachedExtStatuses === extStatuses &&
             cachedThemeVersion == themeVer
         ) {
             return cachedLines!!
@@ -1515,6 +1597,29 @@ public class InspectorPanelComponent(
             }
         }
 
+        // EXTENSION STATUSES & WIDGETS (shown when registered via ctx.ui.setStatus / setWidget)
+        if (extStatuses.isNotEmpty() || extWidgets.isNotEmpty()) {
+            section("EXTENSIONS")
+            for (st in extStatuses.take(if (compact) 2 else 3)) {
+                rows += truncateToWidth(
+                    InteractiveTheme.accent(st.key) + InteractiveTheme.muted(": ") + InteractiveTheme.secondary(st.text),
+                    innerW,
+                )
+            }
+            val maxWidgetRows = if (compact) 3 else 6
+            var renderedWidgetRows = 0
+            for (w in extWidgets) {
+                if (renderedWidgetRows >= maxWidgetRows) break
+                rows += truncateToWidth(InteractiveTheme.primary(w.key), innerW)
+                renderedWidgetRows++
+                for (ln in w.lines) {
+                    if (renderedWidgetRows >= maxWidgetRows) break
+                    rows += truncateToWidth("  " + InteractiveTheme.secondary(ln), innerW)
+                    renderedWidgetRows++
+                }
+            }
+        }
+
         // QUICK KEYS (shown when vertical space allows)
         if (!compact && rows.size + 6 < height - 2) {
             section("QUICK KEYS")
@@ -1550,6 +1655,8 @@ public class InspectorPanelComponent(
         cachedTools = tools
         cachedPendingQueueCount = pendingQueueCount
         cachedMcpSnaps = mcpSnaps
+        cachedExtWidgets = extWidgets
+        cachedExtStatuses = extStatuses
         cachedThemeVersion = themeVer
         cachedLines = out
         return out
@@ -1570,6 +1677,7 @@ public class FooterComponent(
     private val expandToolsProvider: () -> Boolean = { false },
     private val toastProvider: () -> String? = { null },
     private val scrollInfoProvider: () -> Pair<Boolean, Int> = { true to 0 },
+    private val extensionStatusTextProvider: () -> String? = { null },
 ) : Component {
     private val shortCwd: String = compactWorkspacePath(session.cwd)
     private var cachedMessagesRef: List<AgentMessage>? = null
@@ -1585,6 +1693,7 @@ public class FooterComponent(
     private var cachedShowThinking: Boolean = true
     private var cachedExpandTools: Boolean = false
     private var cachedToast: String? = null
+    private var cachedExtStatus: String? = null
     private var cachedFollowing: Boolean = true
     private var cachedLinesBelow: Int = 0
     private var cachedThemeVersion: Long = -1L
@@ -1617,6 +1726,7 @@ public class FooterComponent(
         val showThinking = showThinkingProvider()
         val expandTools = expandToolsProvider()
         val toast = toastProvider()
+        val extStatus = extensionStatusTextProvider()
         val (following, linesBelow) = scrollInfoProvider()
         val themeVer = InteractiveTheme.version
 
@@ -1633,6 +1743,7 @@ public class FooterComponent(
             cachedShowThinking == showThinking &&
             cachedExpandTools == expandTools &&
             cachedToast == toast &&
+            cachedExtStatus == extStatus &&
             cachedFollowing == following &&
             cachedLinesBelow == linesBelow &&
             cachedThemeVersion == themeVer
@@ -1665,6 +1776,7 @@ public class FooterComponent(
                 !following && linesBelow > 0 ->
                     " " + InteractiveTheme.warning("↓ $linesBelow lines below") +
                         InteractiveTheme.muted(" (press Ctrl+End to jump to bottom)")
+                !extStatus.isNullOrBlank() -> " " + InteractiveTheme.secondary(extStatus)
                 else -> {
                     val sessionTag = if (width >= 94 && !sessionName.isNullOrBlank()) " · $sessionName" else ""
                     val bar = InteractiveTheme.progressBar(pct, 8)
@@ -1699,6 +1811,7 @@ public class FooterComponent(
         cachedShowThinking = showThinking
         cachedExpandTools = expandTools
         cachedToast = toast
+        cachedExtStatus = extStatus
         cachedFollowing = following
         cachedLinesBelow = linesBelow
         cachedThemeVersion = themeVer

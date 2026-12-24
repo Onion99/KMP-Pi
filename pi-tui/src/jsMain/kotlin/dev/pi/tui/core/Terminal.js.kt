@@ -4,6 +4,8 @@ import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.StdinBuffer
+import dev.pi.tui.input.TerminalMultiplexer
+import dev.pi.tui.input.detectTerminalMultiplexer
 import dev.pi.tui.input.shouldProbeKittyProtocol
 
 private fun isNodeTty(): Boolean =
@@ -48,6 +50,16 @@ public class NodeProcessTerminal(
     override val isTty: Boolean
         get() = runCatching { js("Boolean(process.stdout.isTTY && process.stdin.isTTY)").unsafeCast<Boolean>() }
             .getOrDefault(false)
+
+    override val multiplexer: TerminalMultiplexer
+        get() = runCatching {
+            val env: dynamic = js("process.env")
+            detectTerminalMultiplexer(
+                tmuxEnv = env?.TMUX as? String,
+                styEnv = env?.STY as? String,
+                termEnv = env?.TERM as? String,
+            )
+        }.getOrDefault(TerminalMultiplexer.NONE)
 
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
         if (running) return

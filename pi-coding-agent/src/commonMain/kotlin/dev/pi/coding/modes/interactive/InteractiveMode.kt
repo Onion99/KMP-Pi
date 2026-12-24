@@ -91,6 +91,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlin.concurrent.Volatile
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlin.math.abs
 
 public data class InteractiveModeOptions(
     val tuiMode: TuiMode = TuiMode.FULLSCREEN,
@@ -103,6 +104,7 @@ public data class InteractiveModeOptions(
     val showInspector: Boolean = true,
     val clipboardCopy: (String) -> Boolean = ::copyToClipboard,
     val externalEditor: suspend (String) -> String? = { current -> openExternalEditor(current) },
+    val nowMs: () -> Long = ::currentTimeMillis,
 )
 
 /**
@@ -190,17 +192,33 @@ public class InteractiveMode(
     private var activeToast: String? = null
     private var toastJob: Job? = null
 
-    // Fullscreen mouse drag selection state (pane-aware in split mode, copies via native + OSC 52 on release)
+    // Fullscreen mouse drag & multi-click (double-click word, triple-click line) selection state
     private var mouseDragActive: Boolean = false
     private var mouseDragMoved: Boolean = false
     private var mouseDragStartRow: Int = 0
     private var mouseDragStartCol: Int = 0
     private var mouseDragMinCol: Int = 0
     private var mouseDragMaxCol: Int = Int.MAX_VALUE
+    private var lastMouseClickMs: Long = 0L
+    private var lastMouseClickRow: Int = -1
+    private var lastMouseClickCol: Int = -1
+    private var mouseClickCount: Int = 0
+    private var mouseMultiClickActive: Boolean = false
+
+    // Persistent keyed extension widgets & status entries registered via ExtensionUiContext
+    private val extensionWidgets = LinkedHashMap<String, List<String>>()
+    private var extensionWidgetsSnap: List<ExtensionWidgetSnapshot> = emptyList()
+    private val extensionStatuses = LinkedHashMap<String, String>()
+    private var extensionStatusesSnap: List<ExtensionStatusSnapshot> = emptyList()
+    private var extensionStatusBarText: String? = null
 
     private val welcomeBanner = WelcomeBannerComponent(
         session = session,
         isSplitActive = { isSplitActive(terminal.columns) },
+    )
+
+    private val extensionWidgetsHud = ExtensionWidgetsHudComponent(
+        widgetsProvider = { extensionWidgetsSnap },
     )
 
     private val inspectorPanel = InspectorPanelComponent(
@@ -208,6 +226,8 @@ public class InteractiveMode(
         showThinkingProvider = { showThinking },
         expandToolsProvider = { expandTools },
         recentToolsProvider = { snapshotInspectorTools() },
+        extensionWidgetsProvider = { extensionWidgetsSnap },
+        extensionStatusesProvider = { extensionStatusesSnap },
     )
 
     public val editor: Editor = Editor(
@@ -275,10 +295,13 @@ public class InteractiveMode(
                 expandToolsProvider = { expandTools },
                 toastProvider = { activeToast },
                 scrollInfoProvider = { scrollStatus() },
+                extensionStatusTextProvider = { extensionStatusBarText },
             ),
         )
         editor.setAutocompleteProvider(createAutocompleteProvider())
-        editor.idleStatusLeftProvider = { w -> if (isSplitActive(w)) activeToast else null }
+        editor.idleStatusLeftProvider = { w ->
+            if (isSplitActive(w)) activeToast ?: extensionStatusBarText?.let(InteractiveTheme::secondary) else null
+        }
         editor.idleStatusRightProvider = { w -> idleComposerRightHint(w) }
         editor.setEmbeddedStatus(null)
 
@@ -341,6 +364,11 @@ public class InteractiveMode(
                 )
             }
             val dock = VStack().apply {
+                add(
+                    extensionWidgetsHud,
+                    shrink = 0.0,
+                    visible = { w, _ -> !isSplitActive(w) && extensionWidgetsSnap.isNotEmpty() },
+                )
                 add(editor)
                 add(
                     footerContainer,
@@ -366,6 +394,7 @@ public class InteractiveMode(
             tui.addChild(welcomeBanner)
             tui.addChild(chatContainer)
             tui.addChild(Spacer(1))
+            tui.addChild(extensionWidgetsHud)
             tui.addChild(editor)
             tui.addChild(footerContainer)
         }
@@ -884,13 +913,21 @@ public class InteractiveMode(
                 val result = CompletableDeferred<String?>()
                 var handle: OverlayHandle? = null
                 tui.withRenderLock {
-                    val modal = TextInputModal(
-                        prompt = title,
+                    val modal = MultilineEditorModal(
                         initialValue = prefill.orEmpty(),
+                        maxVisibleRowsProvider = { (terminal.rows - 11).coerceIn(4, 16) },
+                        keybindings = keybindings,
+                        scope = scope,
                         onSubmit = { value -> result.complete(value) },
                         onCancel = { result.complete(null) },
                     )
-                    showModalComponent(title, modal, widthPercent = 76, maxWidth = 86)
+                    showModalComponent(
+                        title = title,
+                        content = modal,
+                        titleRightProvider = { InteractiveTheme.muted("Ctrl+S save · Esc cancel") },
+                        widthPercent = 82,
+                        maxWidth = 96,
+                    )
                     handle = activeOverlay
                     val dismiss: () -> Unit = { result.complete(null) }
                     activeUiDialogCancel = dismiss
@@ -922,11 +959,46 @@ public class InteractiveMode(
         }
 
         override fun setStatus(key: String, text: String?) {
+            val cleanKey = key.replace('\r', ' ').replace('\n', ' ').trim()
+            if (cleanKey.isEmpty()) return
             tui.withRenderLock {
-                if (!text.isNullOrBlank()) {
-                    showToast("$key: $text", InteractiveTheme::secondary)
-                    renderEventLocked()
+                val cleanText = text?.replace("\r\n", " ")?.replace('\r', ' ')?.replace('\n', ' ')?.trim()
+                if (cleanText.isNullOrBlank()) {
+                    extensionStatuses.remove(cleanKey)
+                } else {
+                    extensionStatuses[cleanKey] = cleanText
                 }
+                extensionStatusesSnap = extensionStatuses.entries.map { (k, v) -> ExtensionStatusSnapshot(k, v) }
+                extensionStatusBarText = if (extensionStatusesSnap.isEmpty()) {
+                    null
+                } else {
+                    extensionStatusesSnap.joinToString(" · ") { "${it.key}: ${it.text}" }
+                }
+                if (activityLabel == null) editor.invalidate()
+                inspectorPanel.invalidate()
+                renderEventLocked()
+            }
+        }
+
+        override fun setWidget(key: String, lines: List<String>?) {
+            val cleanKey = key.replace('\r', ' ').replace('\n', ' ').trim()
+            if (cleanKey.isEmpty()) return
+            tui.withRenderLock {
+                val cleanedLines = lines
+                    ?.flatMap { raw ->
+                        if ('\n' in raw || '\r' in raw) raw.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+                        else listOf(raw)
+                    }
+                    ?.filter { it.isNotEmpty() }
+                if (cleanedLines.isNullOrEmpty()) {
+                    extensionWidgets.remove(cleanKey)
+                } else {
+                    extensionWidgets[cleanKey] = cleanedLines
+                }
+                extensionWidgetsSnap = extensionWidgets.entries.map { (k, v) -> ExtensionWidgetSnapshot(k, v) }
+                extensionWidgetsHud.invalidate()
+                inspectorPanel.invalidate()
+                renderEventLocked()
             }
         }
 
@@ -1005,6 +1077,9 @@ public class InteractiveMode(
                     } else {
                         val sv = scrollView
                         if (sv != null && !editor.isAutocompleteOpen()) {
+                            mouseClickCount = 0
+                            lastMouseClickMs = 0L
+                            mouseMultiClickActive = false
                             if (tui.clearSelection()) {
                                 mouseDragActive = false
                             }
@@ -1033,14 +1108,74 @@ public class InteractiveMode(
                                 sv.getContentHeight() > sv.getViewportHeight()
                             0 to (cols - 1 - if (hasScrollbar) 1 else 0).coerceAtLeast(0)
                         }
-                        mouseDragActive = true
-                        mouseDragMoved = false
-                        mouseDragStartRow = r
-                        mouseDragStartCol = c.coerceIn(minC, maxC)
-                        mouseDragMinCol = minC
-                        mouseDragMaxCol = maxC
-                        if (tui.clearSelection()) {
-                            renderEventLocked()
+                        val clampedC = c.coerceIn(minC, maxC)
+                        val now = options.nowMs()
+                        val withinCadence = lastMouseClickMs > 0L &&
+                            (now - lastMouseClickMs) in 0L..MULTI_CLICK_WINDOW_MS &&
+                            r == lastMouseClickRow &&
+                            abs(clampedC - lastMouseClickCol) <= 1
+                        mouseClickCount = if (withinCadence) (mouseClickCount % 3) + 1 else 1
+                        lastMouseClickMs = now
+                        lastMouseClickRow = r
+                        lastMouseClickCol = clampedC
+
+                        when (mouseClickCount) {
+                            2 -> {
+                                mouseDragActive = false
+                                mouseDragMoved = false
+                                mouseMultiClickActive = true
+                                val sel = tui.selectWordAt(r, clampedC, minC, maxC)
+                                if (sel != null) {
+                                    val selected = tui.extractSelectedText()
+                                    if (selected.isNotEmpty()) {
+                                        val copied = copyTextToClipboardAndOsc52(selected)
+                                        if (copied) {
+                                            showToast("✓ Copied word (${selected.length} chars) (Esc to clear)", InteractiveTheme::success)
+                                        } else {
+                                            showToast("Clipboard copy unavailable in this terminal.", InteractiveTheme::warning)
+                                        }
+                                    } else {
+                                        tui.clearSelection()
+                                    }
+                                } else {
+                                    tui.clearSelection()
+                                }
+                                renderEventLocked()
+                            }
+                            3 -> {
+                                mouseDragActive = false
+                                mouseDragMoved = false
+                                mouseMultiClickActive = true
+                                val sel = tui.selectLineAt(r, minC, maxC)
+                                if (sel != null) {
+                                    val selected = tui.extractSelectedText()
+                                    if (selected.isNotEmpty()) {
+                                        val copied = copyTextToClipboardAndOsc52(selected)
+                                        if (copied) {
+                                            showToast("✓ Copied line (${selected.length} chars) (Esc to clear)", InteractiveTheme::success)
+                                        } else {
+                                            showToast("Clipboard copy unavailable in this terminal.", InteractiveTheme::warning)
+                                        }
+                                    } else {
+                                        tui.clearSelection()
+                                    }
+                                } else {
+                                    tui.clearSelection()
+                                }
+                                renderEventLocked()
+                            }
+                            else -> {
+                                mouseMultiClickActive = false
+                                mouseDragActive = true
+                                mouseDragMoved = false
+                                mouseDragStartRow = r
+                                mouseDragStartCol = clampedC
+                                mouseDragMinCol = minC
+                                mouseDragMaxCol = maxC
+                                if (tui.clearSelection()) {
+                                    renderEventLocked()
+                                }
+                            }
                         }
                     }
                 }
@@ -1051,6 +1186,8 @@ public class InteractiveMode(
                         val r = (mouse.row - 1).coerceIn(0, rows - 1)
                         val c = (mouse.col - 1).coerceIn(mouseDragMinCol, mouseDragMaxCol.coerceAtMost(cols - 1))
                         mouseDragMoved = true
+                        mouseClickCount = 0
+                        lastMouseClickMs = 0L
                         tui.setSelection(
                             TextSelection(
                                 anchorRow = mouseDragStartRow,
@@ -1065,7 +1202,9 @@ public class InteractiveMode(
                     }
                 }
                 MouseEventKind.RELEASE -> {
-                    if (mouseDragActive) {
+                    if (mouseMultiClickActive) {
+                        mouseMultiClickActive = false
+                    } else if (mouseDragActive) {
                         mouseDragActive = false
                         if (tui.mode == TuiMode.FULLSCREEN && activeOverlay == null) {
                             val cols = terminal.columns.coerceAtLeast(10)
@@ -1111,6 +1250,9 @@ public class InteractiveMode(
         // Clear any active mouse text selection cleanly on the next keystroke (Esc consumes itself to avoid aborting)
         if (tui.getSelection() != null) {
             mouseDragActive = false
+            mouseMultiClickActive = false
+            mouseClickCount = 0
+            lastMouseClickMs = 0L
             tui.clearSelection()
             if (key == "escape") {
                 tui.renderNow()
@@ -1489,6 +1631,7 @@ public class InteractiveMode(
     }
 
     private fun handleSlashCommand(raw: String): Boolean {
+        val hadOverlayBefore = activeOverlay != null
         val trimmed = raw.removePrefix("/").trim()
         val parts = trimmed.split(WHITESPACE_REGEX, limit = 2)
         val cmd = parts[0].lowercase()
@@ -1795,7 +1938,9 @@ public class InteractiveMode(
                 addNotice("Unknown command: /$cmd (type /help or press Ctrl+K)", InteractiveTheme::warning)
             }
         }
-        tui.renderNow()
+        if (activeOverlay == null || hadOverlayBefore) {
+            tui.renderNow()
+        }
         return true
     }
 
@@ -2906,7 +3051,7 @@ public class InteractiveMode(
         closeOverlay()
         val modal = object : Component {
             override val capturesViewportInput: Boolean = true
-            private var cachedThemeVersion: Long = -1L
+            private var cachedThemeVersion: Long = InteractiveTheme.version
             private val box = Box(
                 paddingX = 1,
                 paddingY = 0,
@@ -2943,14 +3088,18 @@ public class InteractiveMode(
         activeOverlay = tui.showOverlay(
             modal,
             OverlayOptions(widthPercent = widthPercent, maxWidth = maxWidth, anchor = OverlayAnchor.CENTER),
+            triggerRender = false,
         )
         tui.renderNow()
     }
 
     private fun closeOverlay() {
+        mouseClickCount = 0
+        lastMouseClickMs = 0L
+        mouseMultiClickActive = false
         val dismiss = activeOverlayDismiss
         activeOverlayDismiss = null
-        activeOverlay?.hide()
+        activeOverlay?.hide(triggerRender = false)
         activeOverlay = null
         tui.setFocus(editor)
         dismiss?.invoke()
@@ -3248,6 +3397,7 @@ public class InteractiveMode(
         public const val SPLIT_MIN_WIDTH: Int = 110
         private const val INSPECTOR_PANEL_WIDTH: Int = 34
         private const val MOUSE_WHEEL_LINES: Int = 3
+        private const val MULTI_CLICK_WINDOW_MS: Long = 400L
         private const val FILE_CANDIDATES_TTL_MS: Long = 5_000L
         private const val MAX_FILE_CANDIDATES: Int = 1500
         private const val MAX_FILE_CANDIDATE_DEPTH: Int = 4

@@ -8,11 +8,13 @@ import dev.pi.ai.model.TextContent
 import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.createPiLock
 import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ShellKind
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.directoryScanner
 import dev.pi.coding.platform.isWindowsPlatform
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.runNativeSearchBinary
 import dev.pi.coding.platform.streamNativeSearchBinary
 import dev.pi.schema.schemaArray
@@ -61,7 +63,8 @@ private val DEFAULT_IGNORED_DIRS = setOf(
 private const val MAX_GREP_FILE_BYTES: Long = 10L * 1024L * 1024L
 private const val MAX_READ_IMAGE_BYTES: Long = 10L * 1024L * 1024L
 private const val GREP_STREAM_THRESHOLD_BYTES: Long = 256L * 1024L
-private const val GREP_PARALLEL_BATCH_SIZE: Int = 8
+private const val GREP_PARALLEL_BATCH_SIZE: Int = 64
+private const val GREP_PARALLEL_WORKERS: Int = 8
 private const val EDIT_LOCK_MAP_MAX_ENTRIES: Int = 128
 private const val BASH_LIVE_UPDATE_INTERVAL_MS: Long = 50L
 
@@ -710,6 +713,30 @@ public class GrepTool(
         val lineRegex = if (literal) null else Regex(pattern, regexOptions)
         val prefilterRegex = if (literal) null else Regex(pattern, regexOptions + RegexOption.MULTILINE)
         val globRegex = glob?.let(::globToRegex)
+        val positioned = fs.positionedFiles()
+        // Raw UTF-8 byte prefilter for literal searches (exact UTF-8 bytes for case-sensitive,
+        // ASCII-lowercased bytes for ASCII case-insensitive): skips UTF-8 decoding & String alloc on non-matching files.
+        val rawLiteralNeedle: ByteArray? = if (literal && positioned != null && pattern.isNotEmpty()) {
+            if (!ignoreCase) {
+                pattern.encodeToByteArray()
+            } else if (pattern.all { it.code < 0x80 }) {
+                ByteArray(pattern.length) { idx ->
+                    val c = pattern[idx].code
+                    (if (c in 'A'.code..'Z'.code) c + 32 else c).toByte()
+                }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        val rawAsciiIgnoreCase = ignoreCase && rawLiteralNeedle != null
+        // Lazily allocated per-worker scratch buffers reused across all 64-file batches
+        val workerHolders: Array<Array<ByteArray>?>? = if (rawLiteralNeedle != null) {
+            arrayOfNulls(GREP_PARALLEL_WORKERS)
+        } else {
+            null
+        }
 
         val outputLines = mutableListOf<String>()
         var matchCount = 0
@@ -722,8 +749,14 @@ public class GrepTool(
                 return
             }
             val remaining = (limit - matchCount).coerceAtLeast(1)
-            val batchResults = if (batch.size == 1) {
+            val batchSize = batch.size
+            val batchResults: List<FileScanResult> = if (batchSize == 1) {
                 val cand = batch[0]
+                val holder = if (workerHolders != null) {
+                    workerHolders[0] ?: arrayOf(ByteArray(16_384), ByteArray(16_384)).also { workerHolders[0] = it }
+                } else {
+                    null
+                }
                 listOf(
                     scanFileForMatches(
                         absFile = cand.absPath,
@@ -736,27 +769,53 @@ public class GrepTool(
                         prefilterRegex = prefilterRegex,
                         context = context,
                         remainingLimit = remaining,
+                        positioned = positioned,
+                        rawLiteralNeedle = rawLiteralNeedle,
+                        rawAsciiIgnoreCase = rawAsciiIgnoreCase,
+                        scratchHolder = holder,
                     ),
                 )
             } else {
                 val snapshot = batch.toList()
-                coroutineScope {
-                    snapshot.map { cand ->
+                val workerCount = minOf(GREP_PARALLEL_WORKERS, batchSize)
+                val shardResults = coroutineScope {
+                    (0 until workerCount).map { shard ->
+                        val from = (shard * batchSize) / workerCount
+                        val to = ((shard + 1) * batchSize) / workerCount
                         async(Dispatchers.Default) {
-                            scanFileForMatches(
-                                absFile = cand.absPath,
-                                relFile = cand.relPath,
-                                fileSize = cand.size,
-                                pattern = pattern,
-                                literal = literal,
-                                ignoreCase = ignoreCase,
-                                lineRegex = lineRegex,
-                                prefilterRegex = prefilterRegex,
-                                context = context,
-                                remainingLimit = remaining,
-                            )
+                            val holder = if (workerHolders != null) {
+                                workerHolders[shard] ?: arrayOf(ByteArray(16_384), ByteArray(16_384)).also { workerHolders[shard] = it }
+                            } else {
+                                null
+                            }
+                            val shardOut = ArrayList<FileScanResult>(to - from)
+                            for (idx in from until to) {
+                                val cand = snapshot[idx]
+                                shardOut.add(
+                                    scanFileForMatches(
+                                        absFile = cand.absPath,
+                                        relFile = cand.relPath,
+                                        fileSize = cand.size,
+                                        pattern = pattern,
+                                        literal = literal,
+                                        ignoreCase = ignoreCase,
+                                        lineRegex = lineRegex,
+                                        prefilterRegex = prefilterRegex,
+                                        context = context,
+                                        remainingLimit = remaining,
+                                        positioned = positioned,
+                                        rawLiteralNeedle = rawLiteralNeedle,
+                                        rawAsciiIgnoreCase = rawAsciiIgnoreCase,
+                                        scratchHolder = holder,
+                                    ),
+                                )
+                            }
+                            shardOut
                         }
                     }.awaitAll()
+                }
+                ArrayList<FileScanResult>(batchSize).apply {
+                    for (part in shardResults) addAll(part)
                 }
             }
             batch.clear()
@@ -931,16 +990,40 @@ public class GrepTool(
         prefilterRegex: Regex?,
         context: Int,
         remainingLimit: Int,
+        positioned: PositionedFiles? = null,
+        rawLiteralNeedle: ByteArray? = null,
+        rawAsciiIgnoreCase: Boolean = false,
+        scratchHolder: Array<ByteArray>? = null,
     ): FileScanResult {
         if (fileSize > GREP_STREAM_THRESHOLD_BYTES) {
             return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit)
         }
-        val rawContent = try {
-            fs.readText(absFile)
-        } catch (_: Throwable) {
-            return FileScanResult(emptyList(), 0)
+        val rawContent: String = if (positioned != null && rawLiteralNeedle != null && scratchHolder != null) {
+            when (
+                val loaded = readRawBytesAndPrefilter(
+                    positioned = positioned,
+                    absFile = absFile,
+                    hintSize = fileSize,
+                    needle = rawLiteralNeedle,
+                    asciiIgnoreCase = rawAsciiIgnoreCase,
+                    scratchHolder = scratchHolder,
+                )
+            ) {
+                is String -> loaded
+                RAW_PREFILTER_TOO_LARGE -> {
+                    return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit)
+                }
+                else -> return EMPTY_FILE_SCAN
+            }
+        } else {
+            val text = try {
+                fs.readText(absFile)
+            } catch (_: Throwable) {
+                return EMPTY_FILE_SCAN
+            }
+            if (hasBinaryNulPrefix(text)) return EMPTY_FILE_SCAN
+            text
         }
-        if (hasBinaryNulPrefix(rawContent)) return FileScanResult(emptyList(), 0)
         // Normalize CRLF only when the regex pattern can observe line-end anchors or CR escapes,
         // avoiding two full-file copies on every Windows CRLF file for ordinary regex searches.
         val needsCrlfNorm = !literal && ('$' in pattern || "\\r" in pattern || "\\z" in pattern || "\\Z" in pattern)
@@ -1153,6 +1236,109 @@ public class GrepTool(
         } else {
             rawLine
         }
+
+    private fun readRawBytesAndPrefilter(
+        positioned: PositionedFiles,
+        absFile: String,
+        hintSize: Long,
+        needle: ByteArray,
+        asciiIgnoreCase: Boolean,
+        scratchHolder: Array<ByteArray>,
+    ): Any? {
+        val maxCap = GREP_STREAM_THRESHOLD_BYTES.toInt()
+        val readBuf = scratchHolder[0]
+        var accBuf = scratchHolder[1]
+        if (hintSize > accBuf.size && hintSize <= maxCap) {
+            var nextCap = accBuf.size
+            while (nextCap < hintSize) nextCap = minOf(maxCap, nextCap * 2)
+            accBuf = ByteArray(nextCap)
+            scratchHolder[1] = accBuf
+        }
+        var total = 0
+        var exceeded = false
+        try {
+            positioned.readChunks(absFile, 0L, readBuf) { n ->
+                val nextTotal = total + n
+                if (nextTotal > maxCap) {
+                    exceeded = true
+                    return@readChunks false
+                }
+                if (nextTotal > accBuf.size) {
+                    var nextCap = accBuf.size
+                    while (nextCap < nextTotal) nextCap = minOf(maxCap, nextCap * 2)
+                    accBuf = accBuf.copyOf(nextCap)
+                    scratchHolder[1] = accBuf
+                }
+                readBuf.copyInto(accBuf, destinationOffset = total, startIndex = 0, endIndex = n)
+                total = nextTotal
+                true
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        if (exceeded) return RAW_PREFILTER_TOO_LARGE
+        if (total == 0) return RAW_PREFILTER_NO_MATCH
+
+        val nulLimit = minOf(total, 8192)
+        for (i in 0 until nulLimit) {
+            if (accBuf[i] == 0.toByte()) return RAW_PREFILTER_NO_MATCH
+        }
+        if (!containsRawBytes(accBuf, total, needle, asciiIgnoreCase)) {
+            return RAW_PREFILTER_NO_MATCH
+        }
+        return accBuf.decodeToString(0, total)
+    }
+
+    private fun containsRawBytes(
+        haystack: ByteArray,
+        hayLen: Int,
+        needle: ByteArray,
+        asciiIgnoreCase: Boolean,
+    ): Boolean {
+        val nLen = needle.size
+        if (nLen == 0) return true
+        if (nLen > hayLen) return false
+        val limit = hayLen - nLen
+        if (!asciiIgnoreCase) {
+            val first = needle[0]
+            val last = needle[nLen - 1]
+            val lastOff = nLen - 1
+            var i = 0
+            while (i <= limit) {
+                if (haystack[i] == first && haystack[i + lastOff] == last) {
+                    var j = 1
+                    while (j < lastOff && haystack[i + j] == needle[j]) j++
+                    if (j >= lastOff) return true
+                }
+                i++
+            }
+            return false
+        }
+        val firstLower = needle[0].toInt()
+        val firstUpper = if (firstLower in 'a'.code..'z'.code) firstLower - 32 else firstLower
+        var i = 0
+        while (i <= limit) {
+            val b0 = haystack[i].toInt()
+            if (b0 == firstLower || b0 == firstUpper) {
+                var j = 1
+                while (j < nLen) {
+                    var hb = haystack[i + j].toInt()
+                    if (hb in 'A'.code..'Z'.code) hb += 32
+                    if (hb != needle[j].toInt()) break
+                    j++
+                }
+                if (j == nLen) return true
+            }
+            i++
+        }
+        return false
+    }
+
+    private companion object {
+        val EMPTY_FILE_SCAN = FileScanResult(emptyList(), 0)
+        val RAW_PREFILTER_NO_MATCH = Any()
+        val RAW_PREFILTER_TOO_LARGE = Any()
+    }
 
     private fun buildGrepResult(
         outputLines: List<String>,
@@ -1671,7 +1857,7 @@ private inline fun walkFiles(
 
         while (dirStack.isNotEmpty()) {
             val (dirPath, relPrefix, canonicalParent) = dirStack.removeLast()
-            val entries = runCatching { scanner.listDirWithMetadata(dirPath) }.getOrDefault(emptyList())
+            val entries = runCatching { scanner.listDirForWalk(dirPath) }.getOrDefault(emptyList())
                 .sortedWith { a, b -> a.name.compareTo(b.name, ignoreCase = true) }
 
             val subFrames = ArrayList<Triple<String, String, String>>(entries.size)

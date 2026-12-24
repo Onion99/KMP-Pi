@@ -6,6 +6,9 @@ import dev.pi.ai.model.Model
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.ai.model.clampThinkingLevel
+import dev.pi.tui.components.BorderStyle
+import dev.pi.tui.components.Editor
+import dev.pi.tui.components.EditorTheme
 import dev.pi.tui.components.SelectItem
 import dev.pi.tui.components.SelectList
 import dev.pi.tui.core.Component
@@ -13,6 +16,7 @@ import dev.pi.tui.input.KeybindingsManager
 import dev.pi.tui.input.decodePrintableKey
 import dev.pi.tui.input.extractBracketedPaste
 import dev.pi.tui.input.fuzzyFilterPrelowered
+import dev.pi.tui.input.isKeyRelease
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.CURSOR_MARKER
@@ -22,6 +26,9 @@ import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
 import dev.pi.tui.util.wrapTextWithAnsi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /**
  * Searchable modal list wrapping [SelectList] with real-time type-to-filter fuzzy search,
@@ -210,7 +217,12 @@ public class CommandPaletteComponent(
     private class IndexedPaletteEntry(
         val entry: PaletteEntry,
         val searchKey: String,
-    )
+    ) {
+        var cachedWidth: Int = -1
+        var cachedThemeVer: Long = -1L
+        var cachedNormalRow: String? = null
+        var cachedSelectedRow: String? = null
+    }
 
     private val indexedEntries: List<IndexedPaletteEntry> = entries.map {
         IndexedPaletteEntry(it, "${it.category.label} ${it.label} ${it.meta} ${it.keywords}".lowercase())
@@ -225,6 +237,9 @@ public class CommandPaletteComponent(
     private var cachedThemeVersion: Long = -1L
     private var cachedRenderVersion: Long = -1L
     private var cachedLines: List<String>? = null
+    private var cachedDividerWidth: Int = -1
+    private var cachedDividerThemeVer: Long = -1L
+    private var cachedDivider: String = ""
 
     private fun effectiveMaxVisible(): Int = (maxVisibleProvider?.invoke() ?: maxVisible).coerceAtLeast(1)
 
@@ -351,7 +366,15 @@ public class CommandPaletteComponent(
         }
         val badge = InteractiveTheme.muted("[$catLabel · ${filtered.size}/${entries.size}]")
         val searchRow = spreadLeftRight(InteractiveTheme.accent("⌘ ") + queryDisplay, badge, width)
-        val divider = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4)))
+        val divider = if (cachedDividerWidth == width && cachedDividerThemeVer == themeVer) {
+            cachedDivider
+        } else {
+            InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4))).also {
+                cachedDividerWidth = width
+                cachedDividerThemeVer = themeVer
+                cachedDivider = it
+            }
+        }
 
         val out = ArrayList<String>(maxVis + 5)
         out += truncateToWidth(searchRow, width)
@@ -364,30 +387,42 @@ public class CommandPaletteComponent(
             val start = (selectedIndex - visibleCount / 2).coerceIn(0, (filtered.size - visibleCount).coerceAtLeast(0))
             val end = (start + visibleCount).coerceAtMost(filtered.size)
             for (i in start until end) {
-                val item = filtered[i].entry
+                val indexed = filtered[i]
                 val selected = i == selectedIndex
-                val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
-                val catText = item.category.label.padEnd(7)
-                val catStyled = when (item.category) {
-                    PaletteCategory.MODEL -> InteractiveTheme.accent(catText)
-                    PaletteCategory.ACTION -> InteractiveTheme.toolBadge(catText)
-                    PaletteCategory.THEME -> InteractiveTheme.warning(catText)
-                    PaletteCategory.SESSION -> InteractiveTheme.success(catText)
-                    PaletteCategory.COMMAND -> InteractiveTheme.secondary(catText)
+                if (indexed.cachedWidth != width || indexed.cachedThemeVer != themeVer) {
+                    indexed.cachedWidth = width
+                    indexed.cachedThemeVer = themeVer
+                    indexed.cachedNormalRow = null
+                    indexed.cachedSelectedRow = null
                 }
-                val labelStyled = if (selected) AnsiColors.bold(InteractiveTheme.primary(item.label)) else InteractiveTheme.primary(item.label)
-                val isCurrentItem = item.meta.startsWith("current") || item.meta == "active"
-                val statusDot = if (isCurrentItem) InteractiveTheme.success("● ") else ""
-                val metaStyled = when {
-                    item.meta.isBlank() -> ""
-                    selected -> InteractiveTheme.secondary(item.meta)
-                    else -> InteractiveTheme.muted(item.meta)
-                }
-                val row = spreadLeftRight("$arrow$catStyled  $statusDot$labelStyled", metaStyled, width)
-                out += if (selected) {
-                    InteractiveTheme.fillSurface(row, width, InteractiveTheme.current.bgSelected)
-                } else {
-                    truncateToWidth(row, width)
+                val cachedRow = if (selected) indexed.cachedSelectedRow else indexed.cachedNormalRow
+                out += cachedRow ?: run {
+                    val item = indexed.entry
+                    val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
+                    val catText = item.category.label.padEnd(7)
+                    val catStyled = when (item.category) {
+                        PaletteCategory.MODEL -> InteractiveTheme.accent(catText)
+                        PaletteCategory.ACTION -> InteractiveTheme.toolBadge(catText)
+                        PaletteCategory.THEME -> InteractiveTheme.warning(catText)
+                        PaletteCategory.SESSION -> InteractiveTheme.success(catText)
+                        PaletteCategory.COMMAND -> InteractiveTheme.secondary(catText)
+                    }
+                    val labelStyled = if (selected) AnsiColors.bold(InteractiveTheme.primary(item.label)) else InteractiveTheme.primary(item.label)
+                    val isCurrentItem = item.meta.startsWith("current") || item.meta == "active"
+                    val statusDot = if (isCurrentItem) InteractiveTheme.success("● ") else ""
+                    val metaStyled = when {
+                        item.meta.isBlank() -> ""
+                        selected -> InteractiveTheme.secondary(item.meta)
+                        else -> InteractiveTheme.muted(item.meta)
+                    }
+                    val row = spreadLeftRight("$arrow$catStyled  $statusDot$labelStyled", metaStyled, width)
+                    val built = if (selected) {
+                        InteractiveTheme.fillSurface(row, width, InteractiveTheme.current.bgSelected)
+                    } else {
+                        truncateToWidth(row, width)
+                    }
+                    if (selected) indexed.cachedSelectedRow = built else indexed.cachedNormalRow = built
+                    built
                 }
             }
             if (filtered.size > visibleCount) {
@@ -442,7 +477,12 @@ public class ModelSelectorModal(
         val searchKey: String,
         val idPlain: String,
         val metaPlain: String,
-    )
+    ) {
+        var cachedWidth: Int = -1
+        var cachedThemeVer: Long = -1L
+        var cachedNormalRow: String? = null
+        var cachedSelectedRow: String? = null
+    }
 
     private val sortedItems: List<IndexedModelItem> = items.sortedWith(
         compareByDescending<ModelSelectorItem> { it.isCurrent }
@@ -482,6 +522,13 @@ public class ModelSelectorModal(
     private var cachedEffortLevel: ThinkingLevel? = null
     private var cachedEffortThemeVer: Long = -1L
     private var cachedEffortLines: List<String>? = null
+    private var cachedDividerWidth: Int = -1
+    private var cachedDividerThemeVer: Long = -1L
+    private var cachedDivider: String = ""
+    private var cachedHintWidth: Int = -1
+    private var cachedHintThemeVer: Long = -1L
+    private var cachedHintHasQuery: Boolean = false
+    private var cachedHintLine: String = ""
 
     override fun invalidate() {
         renderVersion++
@@ -676,7 +723,15 @@ public class ModelSelectorModal(
             InteractiveTheme.primary(query) + CURSOR_MARKER + renderFakeCursor(" ")
         }
         val searchRow = spreadLeftRight(InteractiveTheme.accent("⌕ ") + queryDisplay, scopeBadge, width)
-        val divider = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4)))
+        val divider = if (cachedDividerWidth == width && cachedDividerThemeVer == themeVer) {
+            cachedDivider
+        } else {
+            InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4))).also {
+                cachedDividerWidth = width
+                cachedDividerThemeVer = themeVer
+                cachedDivider = it
+            }
+        }
 
         val out = ArrayList<String>(maxVis + 8)
         out += truncateToWidth(searchRow, width)
@@ -696,37 +751,48 @@ public class ModelSelectorModal(
             val showMeta = width >= 54
             for (i in start until end) {
                 val indexed = filtered[i]
-                val item = indexed.item
                 val selected = i == selectedIndex
-                val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
-                val authDot = if (item.isAvailable) InteractiveTheme.success("●") else InteractiveTheme.muted("○")
-                val idStyled = if (selected) {
-                    AnsiColors.bold(InteractiveTheme.primary(indexed.idPlain))
-                } else {
-                    InteractiveTheme.primary(indexed.idPlain)
+                if (indexed.cachedWidth != width || indexed.cachedThemeVer != themeVer) {
+                    indexed.cachedWidth = width
+                    indexed.cachedThemeVer = themeVer
+                    indexed.cachedNormalRow = null
+                    indexed.cachedSelectedRow = null
                 }
-                val tags = if (!item.isCurrent && !item.isDefault) {
-                    ""
-                } else {
-                    buildString {
-                        if (item.isCurrent) append(" ").append(InteractiveTheme.accent("(current)"))
-                        if (item.isDefault) {
-                            val defStyle = if (selected) InteractiveTheme::secondary else InteractiveTheme::muted
-                            append(" ").append(defStyle("· default"))
+                val cachedRow = if (selected) indexed.cachedSelectedRow else indexed.cachedNormalRow
+                out += cachedRow ?: run {
+                    val item = indexed.item
+                    val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
+                    val authDot = if (item.isAvailable) InteractiveTheme.success("●") else InteractiveTheme.muted("○")
+                    val idStyled = if (selected) {
+                        AnsiColors.bold(InteractiveTheme.primary(indexed.idPlain))
+                    } else {
+                        InteractiveTheme.primary(indexed.idPlain)
+                    }
+                    val tags = if (!item.isCurrent && !item.isDefault) {
+                        ""
+                    } else {
+                        buildString {
+                            if (item.isCurrent) append(" ").append(InteractiveTheme.accent("(current)"))
+                            if (item.isDefault) {
+                                val defStyle = if (selected) InteractiveTheme::secondary else InteractiveTheme::muted
+                                append(" ").append(defStyle("· default"))
+                            }
                         }
                     }
-                }
-                val left = "$arrow$authDot $idStyled$tags"
-                val right = if (showMeta) {
-                    if (selected) InteractiveTheme.secondary(indexed.metaPlain) else InteractiveTheme.muted(indexed.metaPlain)
-                } else {
-                    ""
-                }
-                val row = if (right.isNotEmpty()) spreadLeftRight(left, right, width) else truncateToWidth(left, width)
-                out += if (selected) {
-                    InteractiveTheme.fillSurface(row, width, InteractiveTheme.current.bgSelected)
-                } else {
-                    truncateToWidth(row, width)
+                    val left = "$arrow$authDot $idStyled$tags"
+                    val right = if (showMeta) {
+                        if (selected) InteractiveTheme.secondary(indexed.metaPlain) else InteractiveTheme.muted(indexed.metaPlain)
+                    } else {
+                        ""
+                    }
+                    val row = if (right.isNotEmpty()) spreadLeftRight(left, right, width) else truncateToWidth(left, width)
+                    val built = if (selected) {
+                        InteractiveTheme.fillSurface(row, width, InteractiveTheme.current.bgSelected)
+                    } else {
+                        truncateToWidth(row, width)
+                    }
+                    if (selected) indexed.cachedSelectedRow = built else indexed.cachedNormalRow = built
+                    built
                 }
             }
             if (filtered.size > visibleCount) {
@@ -757,13 +823,24 @@ public class ModelSelectorModal(
         out.addAll(effortLines)
         out += divider
 
-        val escAction = if (query.isNotEmpty()) "Esc clear" else "Esc close"
-        val hintText = when {
-            width < 44 -> "↑↓ model · ←→ effort · Enter · $escAction"
-            onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Ctrl+S default · $escAction"
-            else -> "↑↓ model · ←→ effort · Tab scope · Enter apply · $escAction"
+        val hasQuery = query.isNotEmpty()
+        val hintRow = if (cachedHintWidth == width && cachedHintThemeVer == themeVer && cachedHintHasQuery == hasQuery) {
+            cachedHintLine
+        } else {
+            val escAction = if (hasQuery) "Esc clear" else "Esc close"
+            val hintText = when {
+                width < 44 -> "↑↓ model · ←→ effort · Enter · $escAction"
+                onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Ctrl+S default · $escAction"
+                else -> "↑↓ model · ←→ effort · Tab scope · Enter apply · $escAction"
+            }
+            InteractiveTheme.muted(truncateToWidth(hintText, width)).also {
+                cachedHintWidth = width
+                cachedHintThemeVer = themeVer
+                cachedHintHasQuery = hasQuery
+                cachedHintLine = it
+            }
         }
-        out += InteractiveTheme.muted(truncateToWidth(hintText, width))
+        out += hintRow
         cachedWidth = width
         cachedMaxVisible = maxVis
         cachedThemeVersion = themeVer
@@ -1163,6 +1240,124 @@ public class TextInputModal(
         cachedThemeVersion = themeVer
         cachedRenderVersion = renderVersion
         cachedLines = out
+        return out
+    }
+}
+
+/**
+ * True multi-line interactive modal editor (used by `ExtensionUiContext.editor()`), backed by
+ * [Editor] so newlines, prefilled multi-line buffers, cursor navigation, word-wrapping, undo/kill-ring,
+ * viewport scrolling, and multi-line bracketed paste are preserved faithfully.
+ *
+ * Keybindings:
+ * - `Enter` / `Shift+Enter`: insert newline
+ * - `Tab`: insert two spaces
+ * - `Ctrl+S` / `Alt+Enter` / `Ctrl+Enter`: save and submit
+ * - `Esc` / `Ctrl+C`: cancel
+ */
+public class MultilineEditorModal(
+    private val prompt: String = "",
+    initialValue: String = "",
+    private val maxVisibleRowsProvider: () -> Int = { 12 },
+    keybindings: KeybindingsManager = KeybindingsManager(),
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val onSubmit: (String) -> Unit,
+    private val onCancel: () -> Unit,
+) : Component {
+    override val capturesViewportInput: Boolean = true
+
+    private val editor = Editor(
+        theme = modalEditorTheme(),
+        keybindings = keybindings,
+        scope = scope,
+        placeholder = "Enter text (Enter for newline, Ctrl+S to save)...",
+    ).apply {
+        enterInsertsNewline = true
+        collapseLargePastes = false
+        focused = true
+        maxVisibleRowsProvider = this@MultilineEditorModal.maxVisibleRowsProvider
+        setText(initialValue)
+    }
+
+    private var completed: Boolean = false
+    private var lastThemeVersion: Long = InteractiveTheme.version
+
+    private fun modalEditorTheme(): EditorTheme = EditorTheme(
+        borderColor = InteractiveTheme::borderSubtle,
+        selectList = InteractiveTheme.selectListTheme(),
+        borderStyle = BorderStyle.NONE,
+        surfaceBg = InteractiveTheme::surface1Bg,
+        promptPrefix = "",
+        placeholderStyle = InteractiveTheme::muted,
+    )
+
+    public fun getText(): String = editor.getExpandedText()
+    public fun getLineCount(): Int = editor.getLineCount()
+    public fun getCursorPosition(): Pair<Int, Int> = editor.getCursorPosition()
+
+    override fun invalidate() {
+        editor.invalidate()
+    }
+
+    override fun handleInput(data: String) {
+        if (completed || isKeyRelease(data)) return
+        if (extractBracketedPaste(data) != null) {
+            editor.handleInput(data)
+            return
+        }
+        val parsed = parseKey(data)
+        when (parsed) {
+            "escape", "ctrl+c" -> {
+                completed = true
+                onCancel()
+            }
+            "ctrl+s", "alt+enter", "ctrl+enter" -> {
+                completed = true
+                onSubmit(editor.getExpandedText())
+            }
+            "tab" -> {
+                editor.handleInput(" ")
+                editor.handleInput(" ")
+            }
+            else -> editor.handleInput(data)
+        }
+    }
+
+    override fun render(width: Int): List<String> {
+        if (width <= 0) return emptyList()
+        val safeW = width
+        val themeVer = InteractiveTheme.version
+        if (lastThemeVersion != themeVer) {
+            editor.theme = modalEditorTheme()
+            editor.invalidate()
+            lastThemeVersion = themeVer
+        }
+        val out = ArrayList<String>(18)
+        if (prompt.isNotBlank()) {
+            for (line in wrapTextWithAnsi(InteractiveTheme.secondary(prompt), safeW)) {
+                out += truncateToWidth(line, safeW)
+            }
+        }
+        val edLines = editor.render(safeW)
+        val bg1 = InteractiveTheme.current.bgSurface1
+        for (idx in edLines.indices) {
+            val ln = edLines[idx]
+            // Editor top/bottom hairline borders stay on modal surface; body lines get subtle input surface1 tint
+            out += if (idx == 0 || idx == edLines.lastIndex) {
+                truncateToWidth(ln, safeW)
+            } else {
+                InteractiveTheme.fillSurface(ln, safeW, bg1)
+            }
+        }
+        val (curLine, curCol) = editor.getCursorPosition()
+        val lineCount = editor.getLineCount()
+        val charCount = editor.getCharCount()
+        val stats = InteractiveTheme.muted("Ln ${curLine + 1}, Col ${curCol + 1} · ${lineCount}L · ${charCount}c")
+        val hint = InteractiveTheme.muted(
+            if (safeW >= 58) "Ctrl+S / Alt+Enter save · Enter newline · Esc cancel"
+            else "Ctrl+S save · Enter ↵ · Esc cancel",
+        )
+        out += truncateToWidth(spreadLeftRight(hint, stats, safeW), safeW)
         return out
     }
 }

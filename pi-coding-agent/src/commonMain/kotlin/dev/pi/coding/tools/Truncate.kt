@@ -36,16 +36,19 @@ internal fun utf8ByteLength(text: String): Int {
     var bytes = len
     var i = 0
     while (i < len) {
-        val c = text[i].code
-        if (c >= 0x80) {
-            if (c < 0x800) {
-                bytes += 1
-            } else if (c in 0xD800..0xDBFF && i + 1 < len && text[i + 1].code in 0xDC00..0xDFFF) {
-                bytes += 2
-                i++
-            } else {
-                bytes += 2
-            }
+        val c = text[i]
+        if (c < '\u0080') {
+            i++
+            continue
+        }
+        val code = c.code
+        if (code < 0x800) {
+            bytes += 1
+        } else if (c.isHighSurrogate() && i + 1 < len && text[i + 1].isLowSurrogate()) {
+            bytes += 2
+            i++
+        } else {
+            bytes += 2
         }
         i++
     }
@@ -65,34 +68,40 @@ private fun scanBytesAndNewlines(content: String, effectiveEnd: Int): Long {
         while (p < len) {
             val n = minOf(CHUNK_BUF_SIZE, len - p)
             content.toCharArray(buf, 0, p, p + n)
-            val nlLimit = (effectiveEnd - p).coerceIn(0, n)
-            for (i in 0 until n) {
+            var i = 0
+            while (i < n) {
                 val c = buf[i]
-                if (c == '\n') {
-                    if (i < nlLimit) newlines++
-                } else if (c.code >= 0x80) {
-                    bytes += when {
-                        c.code < 0x800 -> 1
-                        c.isLowSurrogate() && (p + i) > 0 && (if (i > 0) buf[i - 1] else content[p + i - 1]).isHighSurrogate() -> 0
-                        else -> 2
-                    }
+                val code = c.code
+                if (code < 0x80) {
+                    if (code == 10) newlines++
+                } else if (code < 0x800) {
+                    bytes += 1
+                } else if (c.isLowSurrogate() && (p + i) > 0 && (if (i > 0) buf[i - 1] else content[p + i - 1]).isHighSurrogate()) {
+                    // Already counted 2 extra bytes on preceding high surrogate
+                } else {
+                    bytes += 2
                 }
+                i++
             }
             p += n
         }
     } else {
         for (i in 0 until len) {
             val c = content[i]
-            if (c == '\n') {
-                if (i < effectiveEnd) newlines++
-            } else if (c.code >= 0x80) {
-                bytes += when {
-                    c.code < 0x800 -> 1
-                    c.isLowSurrogate() && i > 0 && content[i - 1].isHighSurrogate() -> 0
-                    else -> 2
-                }
+            val code = c.code
+            if (code < 0x80) {
+                if (code == 10) newlines++
+            } else if (code < 0x800) {
+                bytes += 1
+            } else if (c.isLowSurrogate() && i > 0 && content[i - 1].isHighSurrogate()) {
+                // Already counted 2 extra bytes on preceding high surrogate
+            } else {
+                bytes += 2
             }
         }
+    }
+    if (effectiveEnd < len && content[len - 1] == '\n') {
+        newlines--
     }
     return (bytes.toLong() shl 32) or (newlines.toLong() and 0xFFFF_FFFFL)
 }
@@ -106,15 +115,20 @@ internal fun utf8ByteLength(text: String, start: Int = 0, end: Int = text.length
         while (p < end) {
             val n = minOf(CHUNK_BUF_SIZE, end - p)
             text.toCharArray(buf, 0, p, p + n)
-            for (i in 0 until n) {
+            var i = 0
+            while (i < n) {
                 val c = buf[i]
-                if (c.code >= 0x80) {
-                    bytes += when {
-                        c.code < 0x800 -> 1
-                        c.isLowSurrogate() && (p + i) > start && (if (i > 0) buf[i - 1] else text[p + i - 1]).isHighSurrogate() -> 0
-                        else -> 2
+                val code = c.code
+                if (code >= 0x80) {
+                    if (code < 0x800) {
+                        bytes += 1
+                    } else if (c.isLowSurrogate() && (p + i) > start && (if (i > 0) buf[i - 1] else text[p + i - 1]).isHighSurrogate()) {
+                        // Already counted on preceding high surrogate
+                    } else {
+                        bytes += 2
                     }
                 }
+                i++
             }
             p += n
         }
@@ -122,11 +136,14 @@ internal fun utf8ByteLength(text: String, start: Int = 0, end: Int = text.length
     }
     for (i in start until end) {
         val c = text[i]
-        if (c.code >= 0x80) {
-            bytes += when {
-                c.code < 0x800 -> 1
-                c.isLowSurrogate() && i > start && text[i - 1].isHighSurrogate() -> 0
-                else -> 2
+        val code = c.code
+        if (code >= 0x80) {
+            if (code < 0x800) {
+                bytes += 1
+            } else if (c.isLowSurrogate() && i > start && text[i - 1].isHighSurrogate()) {
+                // Already counted on preceding high surrogate
+            } else {
+                bytes += 2
             }
         }
     }

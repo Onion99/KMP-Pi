@@ -104,8 +104,11 @@ public class MingwStdioTransport(
     @Volatile
     private var closed = false
 
+    @Volatile
     private var scope: CoroutineScope? = null
+    @Volatile
     private var readerJob: Job? = null
+    @Volatile
     private var stderrJob: Job? = null
 
     public fun getStderrTail(): String = lineReader.getStderrTail()
@@ -232,22 +235,24 @@ public class MingwStdioTransport(
                 }
                 ResumeThread(pi.hThread)
 
+                val stdoutHandle = stdoutRead.value!!
+                val stderrHandle = stderrRead.value!!
                 hProcess = pi.hProcess
                 hThread = pi.hThread
                 hJob = jobHandle
                 hStdinWrite = stdinWrite.value
-                hStdoutRead = stdoutRead.value
-                hStderrRead = stderrRead.value
+                hStdoutRead = stdoutHandle
+                hStderrRead = stderrHandle
 
                 val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
                 scope = readerScope
                 val errJob = readerScope.launch {
-                    runBlockingPipeReadLoop(handle = stderrRead.value!!, isStdout = false)
+                    runBlockingPipeReadLoop(handle = stderrHandle, isStdout = false)
                 }
                 stderrJob = errJob
                 readerJob = readerScope.launch {
                     try {
-                        runBlockingPipeReadLoop(handle = stdoutRead.value!!, isStdout = true)
+                        runBlockingPipeReadLoop(handle = stdoutHandle, isStdout = true)
                         withTimeoutOrNull(200L) { errJob.join() }
                         lineReader.end()
                     } catch (t: Throwable) {

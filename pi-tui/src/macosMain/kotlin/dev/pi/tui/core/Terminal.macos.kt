@@ -6,6 +6,8 @@ import dev.pi.tui.input.BRACKETED_PASTE_END
 import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.input.KittyProtocolNegotiator
 import dev.pi.tui.input.StdinBuffer
+import dev.pi.tui.input.TerminalMultiplexer
+import dev.pi.tui.input.detectTerminalMultiplexer
 import dev.pi.tui.input.shouldProbeKittyProtocol
 import kotlinx.cinterop.toKString
 import platform.posix.getenv
@@ -83,6 +85,13 @@ public class MacOsPosixTerminal(
     override val isTty: Boolean = true
     override val kittyProtocolActive: Boolean
         get() = kittyNegotiator.isActive
+    override val multiplexer: TerminalMultiplexer by lazy {
+        detectTerminalMultiplexer(
+            tmuxEnv = getenv("TMUX")?.toKString(),
+            styEnv = getenv("STY")?.toKString(),
+            termEnv = getenv("TERM")?.toKString(),
+        )
+    }
 
     override val columns: Int
         get() = queryWindowSize().first

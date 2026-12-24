@@ -32,6 +32,7 @@ public data class InputHookContext(
     val text: String,
     val images: List<ImageContent> = emptyList(),
     val source: String = "prompt",
+    val ui: ExtensionUiContext = NoOpExtensionUiContext,
 )
 
 public data class InputHookResult(
@@ -45,6 +46,7 @@ public data class BeforeCompactContext(
     val branchEntries: List<SessionEntry>,
     val customInstructions: String?,
     val reason: String,
+    val ui: ExtensionUiContext = NoOpExtensionUiContext,
 )
 
 public data class BeforeCompactResult(
@@ -59,6 +61,7 @@ public data class BeforeTreeNavigateContext(
     val targetId: String?,
     val summarize: Boolean,
     val customInstructions: String?,
+    val ui: ExtensionUiContext = NoOpExtensionUiContext,
 )
 
 public data class BeforeTreeNavigateResult(
@@ -296,7 +299,7 @@ public class ExtensionRegistry private constructor(
         var transformed = false
 
         for (handler in inputHandlers) {
-            val res = handler(InputHookContext(currentText, currentImages, initial.source)) ?: continue
+            val res = handler(InputHookContext(currentText, currentImages, initial.source, initial.ui)) ?: continue
             when (res.action) {
                 InputHookAction.CONTINUE -> Unit
                 InputHookAction.TRANSFORM -> {

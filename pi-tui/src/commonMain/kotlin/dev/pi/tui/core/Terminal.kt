@@ -1,6 +1,7 @@
 package dev.pi.tui.core
 
 import dev.pi.tui.input.KittyProtocolNegotiator
+import dev.pi.tui.input.TerminalMultiplexer
 import dev.pi.tui.input.encodeOsc52Clipboard
 import dev.pi.tui.util.stripAnsi
 
@@ -12,6 +13,7 @@ public interface Terminal {
     public val rows: Int
     public val kittyProtocolActive: Boolean get() = false
     public val isTty: Boolean get() = true
+    public val multiplexer: TerminalMultiplexer get() = TerminalMultiplexer.NONE
 
     public fun start(onInput: (String) -> Unit, onResize: () -> Unit)
     public fun stop()
@@ -37,7 +39,7 @@ public interface Terminal {
      */
     public fun writeOsc52Clipboard(text: String): Boolean {
         if (!isTty) return false
-        val seq = encodeOsc52Clipboard(text) ?: return false
+        val seq = encodeOsc52Clipboard(text, multiplexer = multiplexer) ?: return false
         write(seq)
         return true
     }
@@ -63,6 +65,7 @@ public class VirtualTerminal(
     rows: Int = 24,
     override val isTty: Boolean = true,
     private val negotiateKittyProtocol: Boolean = false,
+    override val multiplexer: TerminalMultiplexer = TerminalMultiplexer.NONE,
 ) : Terminal {
     private var _columns: Int = columns.coerceAtLeast(10)
     private var _rows: Int = rows.coerceAtLeast(4)
