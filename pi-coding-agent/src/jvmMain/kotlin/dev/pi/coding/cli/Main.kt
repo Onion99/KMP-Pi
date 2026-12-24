@@ -111,7 +111,7 @@ public suspend fun runCli(args: List<String>): Int {
     val fs = defaultFileSystem()
     val cwd = currentWorkingDir()
     val effectiveAuthManager = if (parsed.agentDir != null) {
-        createCodingAgentAuthManager(agentDir = parsed.agentDir, fs = fs)
+        createCodingAgentAuthManager(agentDir = parsed.agentDir)
     } else {
         authManager
     }

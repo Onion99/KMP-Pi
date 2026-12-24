@@ -30,12 +30,9 @@ import dev.pi.coding.cli.parseDurationMs
 import dev.pi.coding.cli.runAuthCli
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.sdk.CreateAgentSessionOptions
-import dev.pi.coding.sdk.ENV_GOOGLE_AI_ULTRA_CLIENT_ID
-import dev.pi.coding.sdk.ENV_GOOGLE_AI_ULTRA_CLIENT_SECRET
-import dev.pi.coding.sdk.GOOGLE_AI_ULTRA_CLIENT_FILE
+import dev.pi.coding.sdk.PI_GOOGLE_AI_ULTRA_CLIENT
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.sdk.createCodingAgentAuthManager
-import dev.pi.coding.sdk.resolveGoogleAiUltraClient
 import dev.pi.coding.session.SessionManager
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.boolean
@@ -347,48 +344,16 @@ class AuthCliTest {
 
     @Test
     fun googleAiUltraCodingAgentAuthCliSignedInLabelPrintBearerTokenAndSessionPropagationWork() = runTest {
-        val cfgFs = InMemoryFileSystem()
-        // Unconfigured env/file omits google-ai-ultra provider instead of shipping hardcoded secrets
-        assertNull(resolveGoogleAiUltraClient(agentDir = "/agent", fs = cfgFs, envLookup = { null }))
-        val unconfiguredAuth = createCodingAgentAuthManager(
-            agentDir = "/agent",
-            credentialStore = InMemoryCredentialStore(),
-            fs = cfgFs,
-            envLookup = { null },
-        )
-        assertNull(unconfiguredAuth.getProvider(KnownProvider.GOOGLE_AI_ULTRA))
-
-        // Configured via environment variables registers google-ai-ultra with labels & aliases
-        val envAuth = createCodingAgentAuthManager(
-            agentDir = "/agent",
-            credentialStore = InMemoryCredentialStore(),
-            fs = cfgFs,
-            envLookup = { key ->
-                when (key) {
-                    ENV_GOOGLE_AI_ULTRA_CLIENT_ID -> "test-ultra-client-id"
-                    ENV_GOOGLE_AI_ULTRA_CLIENT_SECRET -> "test-ultra-client-secret"
-                    else -> null
-                }
-            },
-        )
-        val ultraDef = envAuth.getProvider(KnownProvider.GOOGLE_AI_ULTRA)
+        val defaultAuth = createCodingAgentAuthManager(credentialStore = InMemoryCredentialStore())
+        val ultraDef = defaultAuth.getProvider(KnownProvider.GOOGLE_AI_ULTRA)
         assertNotNull(ultraDef)
         assertEquals("Google AI Ultra plan", ultraDef.name)
         assertEquals("Sign in with Google (AI Ultra)", ultraDef.oauth?.loginLabel)
         assertEquals("Google AI Ultra plan connected", ultraDef.oauth?.signedInLabel)
-        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, envAuth.resolveProviderId("ai-ultra"))
-        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, envAuth.resolveProviderId("google-ultra"))
-        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, envAuth.resolveProviderId("gemini-ultra"))
-
-        // Configured via local <agentDir>/google-ai-ultra-client.json (both flat and installed formats)
-        cfgFs.writeText(
-            "/agent/$GOOGLE_AI_ULTRA_CLIENT_FILE",
-            """{"installed":{"client_id":"file-client-id","client_secret":"file-client-secret"}}""",
-        )
-        val fromFile = resolveGoogleAiUltraClient(agentDir = "/agent", fs = cfgFs, envLookup = { null })
-        assertNotNull(fromFile)
-        assertEquals("file-client-id", fromFile.clientId)
-        assertEquals("file-client-secret", fromFile.clientSecret)
+        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, defaultAuth.resolveProviderId("ai-ultra"))
+        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, defaultAuth.resolveProviderId("google-ultra"))
+        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, defaultAuth.resolveProviderId("gemini-ultra"))
+        assertNotNull(PI_GOOGLE_AI_ULTRA_CLIENT)
 
         // Stub Google AI Ultra handler with Authorization: Bearer header & signedInLabel
         val dpopKey: EcPrivateJwk = generateEcP256Jwk()
