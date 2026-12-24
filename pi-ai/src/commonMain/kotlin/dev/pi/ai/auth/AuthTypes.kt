@@ -31,6 +31,15 @@ public data class ApiKeyCredential(
 ) : Credential
 
 @Serializable
+public data class EcPrivateJwk(
+    val kty: String,
+    val crv: String,
+    val x: String,
+    val y: String,
+    val d: String,
+)
+
+@Serializable
 @SerialName("oauth")
 public data class OAuthCredential(
     val access: String,
@@ -39,6 +48,8 @@ public data class OAuthCredential(
     val clientId: String? = null,
     val accountId: String? = null,
     val scopes: List<String>? = null,
+    val dpopKey: EcPrivateJwk? = null,
+    val dpopNonce: String? = null,
 ) : Credential
 
 public data class CredentialInfo(
@@ -204,6 +215,7 @@ public interface OAuthAuthHandler {
     public val name: String
     public val isSubscription: Boolean get() = false
     public val loginLabel: String? get() = null
+    public val signedInLabel: String? get() = null
     public suspend fun login(interaction: AuthInteraction, options: LoginOptions): OAuthCredential
     public suspend fun refresh(credential: OAuthCredential): OAuthCredential
     public suspend fun toAuth(credential: OAuthCredential): ModelAuth

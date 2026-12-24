@@ -4,6 +4,7 @@ import dev.pi.ai.api.FauxProvider
 import dev.pi.ai.auth.ApiKeyCredential
 import dev.pi.ai.auth.AuthInteraction
 import dev.pi.ai.auth.AuthManager
+import dev.pi.ai.auth.EcPrivateJwk
 import dev.pi.ai.auth.GoogleVertexAuthHandler
 import dev.pi.ai.auth.InMemoryCredentialStore
 import dev.pi.ai.auth.LoginOptions
@@ -11,7 +12,9 @@ import dev.pi.ai.auth.ModelAuth
 import dev.pi.ai.auth.OAuthAuthHandler
 import dev.pi.ai.auth.OAuthCredential
 import dev.pi.ai.auth.ProviderAuthDefinition
+import dev.pi.ai.auth.generateEcP256Jwk
 import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.BuiltInModels
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
@@ -27,7 +30,12 @@ import dev.pi.coding.cli.parseDurationMs
 import dev.pi.coding.cli.runAuthCli
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.sdk.CreateAgentSessionOptions
+import dev.pi.coding.sdk.ENV_GOOGLE_AI_ULTRA_CLIENT_ID
+import dev.pi.coding.sdk.ENV_GOOGLE_AI_ULTRA_CLIENT_SECRET
+import dev.pi.coding.sdk.GOOGLE_AI_ULTRA_CLIENT_FILE
 import dev.pi.coding.sdk.createAgentSession
+import dev.pi.coding.sdk.createCodingAgentAuthManager
+import dev.pi.coding.sdk.resolveGoogleAiUltraClient
 import dev.pi.coding.session.SessionManager
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.boolean
@@ -334,6 +342,173 @@ class AuthCliTest {
             assertEquals("gpt-5.4-codex", cycled.id)
         } finally {
             session.dispose()
+        }
+    }
+
+    @Test
+    fun googleAiUltraCodingAgentAuthCliSignedInLabelPrintBearerTokenAndSessionPropagationWork() = runTest {
+        val cfgFs = InMemoryFileSystem()
+        // Unconfigured env/file omits google-ai-ultra provider instead of shipping hardcoded secrets
+        assertNull(resolveGoogleAiUltraClient(agentDir = "/agent", fs = cfgFs, envLookup = { null }))
+        val unconfiguredAuth = createCodingAgentAuthManager(
+            agentDir = "/agent",
+            credentialStore = InMemoryCredentialStore(),
+            fs = cfgFs,
+            envLookup = { null },
+        )
+        assertNull(unconfiguredAuth.getProvider(KnownProvider.GOOGLE_AI_ULTRA))
+
+        // Configured via environment variables registers google-ai-ultra with labels & aliases
+        val envAuth = createCodingAgentAuthManager(
+            agentDir = "/agent",
+            credentialStore = InMemoryCredentialStore(),
+            fs = cfgFs,
+            envLookup = { key ->
+                when (key) {
+                    ENV_GOOGLE_AI_ULTRA_CLIENT_ID -> "test-ultra-client-id"
+                    ENV_GOOGLE_AI_ULTRA_CLIENT_SECRET -> "test-ultra-client-secret"
+                    else -> null
+                }
+            },
+        )
+        val ultraDef = envAuth.getProvider(KnownProvider.GOOGLE_AI_ULTRA)
+        assertNotNull(ultraDef)
+        assertEquals("Google AI Ultra plan", ultraDef.name)
+        assertEquals("Sign in with Google (AI Ultra)", ultraDef.oauth?.loginLabel)
+        assertEquals("Google AI Ultra plan connected", ultraDef.oauth?.signedInLabel)
+        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, envAuth.resolveProviderId("ai-ultra"))
+        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, envAuth.resolveProviderId("google-ultra"))
+        assertEquals(KnownProvider.GOOGLE_AI_ULTRA, envAuth.resolveProviderId("gemini-ultra"))
+
+        // Configured via local <agentDir>/google-ai-ultra-client.json (both flat and installed formats)
+        cfgFs.writeText(
+            "/agent/$GOOGLE_AI_ULTRA_CLIENT_FILE",
+            """{"installed":{"client_id":"file-client-id","client_secret":"file-client-secret"}}""",
+        )
+        val fromFile = resolveGoogleAiUltraClient(agentDir = "/agent", fs = cfgFs, envLookup = { null })
+        assertNotNull(fromFile)
+        assertEquals("file-client-id", fromFile.clientId)
+        assertEquals("file-client-secret", fromFile.clientSecret)
+
+        // Stub Google AI Ultra handler with Authorization: Bearer header & signedInLabel
+        val dpopKey: EcPrivateJwk = generateEcP256Jwk()
+        val stubUltraOAuth = object : OAuthAuthHandler {
+            override val name: String = "Google AI Ultra plan"
+            override val isSubscription: Boolean = true
+            override val loginLabel: String = "Sign in with Google (AI Ultra)"
+            override val signedInLabel: String = "Google AI Ultra plan connected"
+
+            override suspend fun login(interaction: AuthInteraction, options: LoginOptions): OAuthCredential =
+                OAuthCredential(
+                    access = "ya29.ultra-login-token",
+                    refresh = "1//ultra-rt-1",
+                    expires = currentTimeMillis() + 3_600_000L,
+                    dpopKey = dpopKey,
+                )
+
+            override suspend fun refresh(credential: OAuthCredential): OAuthCredential =
+                credential.copy(
+                    access = "ya29.ultra-refreshed-token",
+                    expires = currentTimeMillis() + 3_600_000L,
+                    dpopNonce = "nonce-2",
+                )
+
+            override suspend fun toAuth(credential: OAuthCredential): ModelAuth =
+                ModelAuth(headers = mapOf("Authorization" to "Bearer ${credential.access}"))
+        }
+
+        val store = InMemoryCredentialStore()
+        val auth = AuthManager(
+            credentialStore = store,
+            providers = listOf(
+                ProviderAuthDefinition(
+                    id = KnownProvider.GOOGLE_AI_ULTRA,
+                    name = "Google AI Ultra plan",
+                    oauth = stubUltraOAuth,
+                ),
+            ),
+        )
+
+        // 1. `pi auth login google-ai-ultra` prints custom signedInLabel
+        val loginTerm = FakeTerminal()
+        assertEquals(0, runAuthCli(listOf("login", "google-ai-ultra"), auth, terminal = loginTerm))
+        assertTrue("Google AI Ultra plan connected. Credentials saved to" in loginTerm.out.toString())
+
+        // 2. `pi auth print-bearer-token --provider google-ai-ultra` extracts token from Authorization: Bearer header
+        val printTerm = FakeTerminal()
+        assertEquals(0, runAuthCli(listOf("print-bearer-token", "--provider", "google-ai-ultra"), auth, terminal = printTerm))
+        assertEquals("ya29.ultra-login-token", printTerm.out.toString().trim())
+
+        // 3. `createAgentSession` auto-selects gemini-helium and passes Authorization: Bearer header
+        val fs = InMemoryFileSystem()
+        var capturedAuthHeader: String? = null
+        val faux = FauxProvider(scope = this) { model, _, opts ->
+            capturedAuthHeader = opts.headers?.get("Authorization")
+            AssistantMessage(
+                content = listOf(TextContent("ultra-ok")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage.empty(),
+                stopReason = StopReason.STOP,
+            )
+        }
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                noTools = true,
+                sessionManager = SessionManager.inMemory("/repo", fs),
+                modelRegistry = ModelRegistry(initialModels = BuiltInModels.googleAiUltra),
+                authManager = auth,
+                streamFn = { m, ctx, opts -> faux.stream(m, ctx, opts) },
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+                fs = fs,
+            ),
+        )
+        try {
+            assertEquals("gemini-helium", session.model.id)
+            assertEquals(KnownProvider.GOOGLE_AI_ULTRA, session.model.provider)
+            session.prompt("Hello Ultra")
+            assertEquals("Bearer ya29.ultra-login-token", capturedAuthHeader)
+        } finally {
+            session.dispose()
+        }
+
+        // 4. AgentSession must NOT auto-retry monthly Google AI Ultra allowance 429 errors
+        var attempts = 0
+        val failingFaux = FauxProvider(scope = this) { model, _, _ ->
+            attempts++
+            AssistantMessage(
+                content = emptyList(),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage.empty(),
+                stopReason = StopReason.ERROR,
+                errorMessage = "429 You've reached your monthly Google AI Ultra allowance in third-party apps. Learn more: https://ai.dev/connect",
+            )
+        }
+        val retrySession = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                model = BuiltInModels.googleAiUltra.first(),
+                noTools = true,
+                sessionManager = SessionManager.inMemory("/repo", fs),
+                authManager = auth,
+                streamFn = { m, ctx, opts -> failingFaux.stream(m, ctx, opts) },
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+                fs = fs,
+            ),
+        )
+        try {
+            retrySession.prompt("Should not auto-retry")
+            assertEquals(1, attempts)
+        } finally {
+            retrySession.dispose()
         }
     }
 }

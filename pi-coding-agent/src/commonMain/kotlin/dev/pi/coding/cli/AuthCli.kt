@@ -73,10 +73,11 @@ Commands:
   login [provider] [--api-key] [--no-browser]
       Log in to a provider and save credentials to ~/.pi/agent/auth.json.
       Providers & aliases:
-        openai (gpt, chatgpt)    OpenAI ChatGPT OAuth (browser) or API key
-        openai-codex (codex)     OpenAI Codex OAuth (browser PKCE or headless device code)
-        google (gemini)          Google Gemini API key
-        google-vertex (vertex)   Google Vertex AI (API key, gcloud ADC, or service account JSON)
+        openai (gpt, chatgpt)        OpenAI ChatGPT OAuth (browser) or API key
+        openai-codex (codex)         OpenAI Codex OAuth (browser PKCE or headless device code)
+        google (gemini)              Google Gemini API key
+        google-ai-ultra (ai-ultra)   Google AI Ultra plan OAuth (browser PKCE + DPoP)
+        google-vertex (vertex)       Google Vertex AI (API key, gcloud ADC, or service account JSON)
         anthropic, deepseek, groq, openrouter, xai
 
   logout [provider]
@@ -210,11 +211,16 @@ private suspend fun runAuthLogin(
             preferApiKey = forceApiKey,
             preferBrowser = !noBrowser,
         )
-        val kind = when (saved) {
-            is OAuthCredential -> "OAuth"
-            is ApiKeyCredential -> if (saved.key.isNullOrBlank()) "Environment/ADC" else "API key"
+        val signedInLabel = if (saved is OAuthCredential) def.oauth?.signedInLabel?.takeIf { it.isNotBlank() } else null
+        if (signedInLabel != null) {
+            terminal.stdout("\n$signedInLabel. Credentials saved to ~/.pi/agent/auth.json\n")
+        } else {
+            val kind = when (saved) {
+                is OAuthCredential -> "OAuth"
+                is ApiKeyCredential -> if (saved.key.isNullOrBlank()) "Environment/ADC" else "API key"
+            }
+            terminal.stdout("\nSuccessfully logged in to ${def.id} ($kind). Credentials saved to ~/.pi/agent/auth.json\n")
         }
-        terminal.stdout("\nSuccessfully logged in to ${def.id} ($kind). Credentials saved to ~/.pi/agent/auth.json\n")
         0
     } catch (e: Throwable) {
         terminal.stderr("Login failed for $providerId: ${e.message ?: e}\n")
@@ -457,7 +463,7 @@ private suspend fun runPrintToken(
             providerRef = provider,
             minOAuthValidityMs = minExpiryMs ?: (5 * 60 * 1000L),
         )
-        val token = result?.auth?.apiKey?.takeIf { it.isNotBlank() }
+        val token = extractAuthCredentialToken(result)
         if (token == null) {
             terminal.stderr("No API key/token available for $provider. Run `pi auth login $provider`.\n")
             1
@@ -521,7 +527,20 @@ private fun formatCheckHuman(check: AuthCheckResult, storedCred: dev.pi.ai.auth.
         AuthCheckStatus.INVALID -> "invalid: ${check.reason ?: "error"}"
         AuthCheckStatus.NOT_READY -> check.reason?.takeIf { it.isNotBlank() } ?: "not configured"
     }
-    return "$mark ${check.provider.padEnd(15)} $detail"
+    return "$mark ${check.provider.padEnd(16)} $detail"
+}
+
+private val BEARER_HEADER_REGEX = Regex("^Bearer\\s+(.+)$", RegexOption.IGNORE_CASE)
+
+internal fun extractAuthCredentialToken(result: AuthResult?): String? {
+    val apiKey = result?.auth?.apiKey?.takeIf { it.isNotBlank() }
+    if (apiKey != null) return apiKey
+    val authHeader = result?.auth?.headers?.entries
+        ?.firstOrNull { it.key.equals("authorization", ignoreCase = true) }
+        ?.value
+        ?.trim()
+        ?: return null
+    return BEARER_HEADER_REGEX.matchEntire(authHeader)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
 }
 
 private fun formatRemainingTime(seconds: Long): String = when {

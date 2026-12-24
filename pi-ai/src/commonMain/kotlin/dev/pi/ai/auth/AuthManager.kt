@@ -188,6 +188,7 @@ public class AuthManager(
             "gpt", "chatgpt" -> KnownProvider.OPENAI
             "codex", "chatgpt-codex" -> KnownProvider.OPENAI_CODEX
             "gemini", "google-ai", "google-genai" -> KnownProvider.GOOGLE
+            "google-ultra", "ai-ultra", "gemini-ultra" -> KnownProvider.GOOGLE_AI_ULTRA
             "vertex", "vertexai", "vertex-ai" -> KnownProvider.GOOGLE_VERTEX
             "claude" -> KnownProvider.ANTHROPIC
             else -> providersById.keys.firstOrNull { it.equals(norm, ignoreCase = true) }
@@ -381,53 +382,82 @@ public class AuthManager(
         public fun defaultProviderAuthDefinitions(
             openAiChatGptOAuth: OAuthAuthHandler = OpenAiChatGptOAuthHandler(),
             openAiCodexOAuth: OAuthAuthHandler = OpenAiCodexOAuthHandler(),
-        ): List<ProviderAuthDefinition> = listOf(
-            ProviderAuthDefinition(
-                id = KnownProvider.OPENAI,
-                name = "OpenAI",
-                apiKey = EnvApiKeyAuthHandler("OpenAI API key", listOf("OPENAI_API_KEY")),
-                oauth = openAiChatGptOAuth,
-            ),
-            ProviderAuthDefinition(
-                id = KnownProvider.OPENAI_CODEX,
-                name = "OpenAI Codex",
-                oauth = openAiCodexOAuth,
-            ),
-            ProviderAuthDefinition(
-                id = KnownProvider.GOOGLE,
-                name = "Google Gemini",
-                apiKey = EnvApiKeyAuthHandler("Gemini API key", listOf("GEMINI_API_KEY", "GOOGLE_API_KEY")),
-            ),
-            ProviderAuthDefinition(
-                id = KnownProvider.GOOGLE_VERTEX,
-                name = "Google Vertex AI",
-                apiKey = GoogleVertexAuthHandler(),
-            ),
-            ProviderAuthDefinition(
-                id = KnownProvider.ANTHROPIC,
-                name = "Anthropic",
-                apiKey = EnvApiKeyAuthHandler("Anthropic API key", listOf("ANTHROPIC_API_KEY")),
-            ),
-            ProviderAuthDefinition(
-                id = KnownProvider.DEEPSEEK,
-                name = "DeepSeek",
-                apiKey = EnvApiKeyAuthHandler("DeepSeek API key", listOf("DEEPSEEK_API_KEY")),
-            ),
-            ProviderAuthDefinition(
-                id = KnownProvider.GROQ,
-                name = "Groq",
-                apiKey = EnvApiKeyAuthHandler("Groq API key", listOf("GROQ_API_KEY")),
-            ),
-            ProviderAuthDefinition(
-                id = KnownProvider.OPENROUTER,
-                name = "OpenRouter",
-                apiKey = EnvApiKeyAuthHandler("OpenRouter API key", listOf("OPENROUTER_API_KEY")),
-            ),
-            ProviderAuthDefinition(
-                id = KnownProvider.XAI,
-                name = "xAI",
-                apiKey = EnvApiKeyAuthHandler("xAI API key", listOf("XAI_API_KEY")),
-            ),
-        )
+            googleAiUltraClient: GoogleAiUltraClient? = null,
+            googleAiUltraOAuth: OAuthAuthHandler? = googleAiUltraClient?.let { GoogleAiUltraOAuthHandler(it) },
+        ): List<ProviderAuthDefinition> = buildList {
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.OPENAI,
+                    name = "OpenAI",
+                    apiKey = EnvApiKeyAuthHandler("OpenAI API key", listOf("OPENAI_API_KEY")),
+                    oauth = openAiChatGptOAuth,
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.OPENAI_CODEX,
+                    name = "OpenAI Codex",
+                    oauth = openAiCodexOAuth,
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.GOOGLE,
+                    name = "Google Gemini",
+                    apiKey = EnvApiKeyAuthHandler("Gemini API key", listOf("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+                ),
+            )
+            if (googleAiUltraOAuth != null) {
+                add(
+                    ProviderAuthDefinition(
+                        id = KnownProvider.GOOGLE_AI_ULTRA,
+                        name = "Google AI Ultra plan",
+                        oauth = googleAiUltraOAuth,
+                    ),
+                )
+            }
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.GOOGLE_VERTEX,
+                    name = "Google Vertex AI",
+                    apiKey = GoogleVertexAuthHandler(),
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.ANTHROPIC,
+                    name = "Anthropic",
+                    apiKey = EnvApiKeyAuthHandler("Anthropic API key", listOf("ANTHROPIC_API_KEY")),
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.DEEPSEEK,
+                    name = "DeepSeek",
+                    apiKey = EnvApiKeyAuthHandler("DeepSeek API key", listOf("DEEPSEEK_API_KEY")),
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.GROQ,
+                    name = "Groq",
+                    apiKey = EnvApiKeyAuthHandler("Groq API key", listOf("GROQ_API_KEY")),
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.OPENROUTER,
+                    name = "OpenRouter",
+                    apiKey = EnvApiKeyAuthHandler("OpenRouter API key", listOf("OPENROUTER_API_KEY")),
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.XAI,
+                    name = "xAI",
+                    apiKey = EnvApiKeyAuthHandler("xAI API key", listOf("XAI_API_KEY")),
+                ),
+            )
+        }
     }
 }

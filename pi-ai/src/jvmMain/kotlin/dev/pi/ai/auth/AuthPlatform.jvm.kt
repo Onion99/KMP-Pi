@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import java.awt.Desktop
 import java.io.File
+import java.math.BigInteger
 import java.net.InetSocketAddress
 import java.net.URI
 import java.nio.charset.StandardCharsets
@@ -22,8 +23,17 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.AlgorithmParameters
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.interfaces.ECPrivateKey
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPrivateKeySpec
 import java.util.concurrent.Executors
 import kotlin.concurrent.Volatile
 
@@ -34,6 +44,52 @@ public actual fun sha256(bytes: ByteArray): ByteArray =
 
 public actual fun secureRandomBytes(size: Int): ByteArray =
     ByteArray(size).also(secureRandom::nextBytes)
+
+private val jvmP256EcSpec: ECParameterSpec by lazy {
+    AlgorithmParameters.getInstance("EC").apply {
+        init(ECGenParameterSpec("secp256r1"))
+    }.getParameterSpec(ECParameterSpec::class.java)
+}
+
+public actual suspend fun generateEcP256Jwk(): EcPrivateJwk {
+    val kpg = KeyPairGenerator.getInstance("EC")
+    kpg.initialize(ECGenParameterSpec("secp256r1"), secureRandom)
+    val pair = kpg.generateKeyPair()
+    val pub = pair.public as ECPublicKey
+    val priv = pair.private as ECPrivateKey
+    return EcPrivateJwk(
+        kty = "EC",
+        crv = "P-256",
+        x = base64UrlNoPadding(bigIntToUnsignedFixed32(pub.w.affineX)),
+        y = base64UrlNoPadding(bigIntToUnsignedFixed32(pub.w.affineY)),
+        d = base64UrlNoPadding(bigIntToUnsignedFixed32(priv.s)),
+    )
+}
+
+public actual suspend fun signEs256Raw(key: EcPrivateJwk, data: ByteArray): ByteArray {
+    require(key.kty == "EC" && key.crv == "P-256") {
+        "Unsupported DPoP JWK key type: kty=${key.kty}, crv=${key.crv}"
+    }
+    val dBytes = decodeBase64UrlFixed(key.d, 32)
+    val privKey = KeyFactory.getInstance("EC").generatePrivate(
+        ECPrivateKeySpec(BigInteger(1, dBytes), jvmP256EcSpec),
+    )
+    val sig = Signature.getInstance("SHA256withECDSA")
+    sig.initSign(privKey, secureRandom)
+    sig.update(data)
+    return ecdsaDerToRaw64(sig.sign())
+}
+
+private fun bigIntToUnsignedFixed32(value: BigInteger): ByteArray {
+    val raw = value.toByteArray()
+    var start = 0
+    while (start < raw.size - 1 && raw[start] == 0.toByte()) start++
+    val len = raw.size - start
+    require(len <= 32) { "P-256 coordinate exceeds 32 bytes" }
+    val out = ByteArray(32)
+    raw.copyInto(out, 32 - len, start, raw.size)
+    return out
+}
 
 public actual fun localFileExists(path: String): Boolean {
     val expanded = expandHome(path)

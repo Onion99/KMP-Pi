@@ -40,6 +40,7 @@ public fun getEnvApiKey(provider: String): String? {
         KnownProvider.OPENAI -> listOf("OPENAI_API_KEY")
         KnownProvider.ANTHROPIC -> listOf("ANTHROPIC_API_KEY")
         KnownProvider.GOOGLE -> listOf("GEMINI_API_KEY", "GOOGLE_API_KEY")
+        KnownProvider.GOOGLE_AI_ULTRA -> emptyList()
         KnownProvider.GOOGLE_VERTEX -> listOf("GOOGLE_CLOUD_API_KEY", "GOOGLE_VERTEX_API_KEY")
         KnownProvider.DEEPSEEK -> listOf("DEEPSEEK_API_KEY")
         KnownProvider.GROQ -> listOf("GROQ_API_KEY")
@@ -83,6 +84,16 @@ private fun supportsMaxThinking(model: Model): Boolean {
  */
 public fun availableThinkingLevels(model: Model): List<ThinkingLevel> {
     if (!model.reasoning) return listOf(ThinkingLevel.OFF)
+    val explicitMap = model.thinkingLevelMap
+    if (explicitMap != null) {
+        return ALL_THINKING_LEVELS.filter { level ->
+            if (level in explicitMap) {
+                explicitMap[level] != null
+            } else {
+                level != ThinkingLevel.XHIGH && level != ThinkingLevel.MAX
+            }
+        }
+    }
     return buildList {
         add(ThinkingLevel.OFF)
         add(ThinkingLevel.MINIMAL)
@@ -112,6 +123,118 @@ public fun clampThinkingLevel(model: Model, level: ThinkingLevel): ThinkingLevel
  * Built-in curated catalog of major models across OpenAI, Anthropic, Google, DeepSeek, Groq, and OpenRouter.
  */
 public object BuiltInModels {
+    private val googleUltraMinimalToXhigh: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to "minimal",
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to "xhigh",
+        ThinkingLevel.MAX to null,
+    )
+
+    private val googleUltraGemini4Xhigh: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to "xhigh",
+        ThinkingLevel.MAX to null,
+    )
+
+    private val googleUltraGemini4: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to null,
+        ThinkingLevel.MAX to null,
+    )
+
+    private val googleUltraFlashLite: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to "minimal",
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to null,
+        ThinkingLevel.MAX to null,
+    )
+
+    /**
+     * Google AI Ultra plan models served by the Interactions API (`google-interactions`) on the user's
+     * monthly plan allowance. `gemini-helium` is listed first as the default model.
+     */
+    public val googleAiUltra: List<Model> = listOf(
+        Model(
+            id = "gemini-helium",
+            name = "Gemini Helium",
+            api = KnownApi.GOOGLE_INTERACTIONS,
+            provider = KnownProvider.GOOGLE_AI_ULTRA,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            thinkingLevelMap = googleUltraMinimalToXhigh,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "gemini-4-hydrogen",
+            name = "Gemini Hydrogen",
+            api = KnownApi.GOOGLE_INTERACTIONS,
+            provider = KnownProvider.GOOGLE_AI_ULTRA,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            thinkingLevelMap = googleUltraGemini4Xhigh,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "gemini-4-neon",
+            name = "Gemini Neon",
+            api = KnownApi.GOOGLE_INTERACTIONS,
+            provider = KnownProvider.GOOGLE_AI_ULTRA,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            thinkingLevelMap = googleUltraGemini4Xhigh,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "gemini-4-carbon",
+            name = "Gemini Carbon",
+            api = KnownApi.GOOGLE_INTERACTIONS,
+            provider = KnownProvider.GOOGLE_AI_ULTRA,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            thinkingLevelMap = googleUltraGemini4,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "gemini-3.5-flash-lite",
+            name = "Gemini 3.5 Flash-Lite",
+            api = KnownApi.GOOGLE_INTERACTIONS,
+            provider = KnownProvider.GOOGLE_AI_ULTRA,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            thinkingLevelMap = googleUltraFlashLite,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+    )
+
     public val all: List<Model> = listOf(
         // Anthropic
         Model(
@@ -370,6 +493,7 @@ public object BuiltInModels {
             contextWindow = 1_048_576,
             maxTokens = 65_536,
         ),
+    ) + googleAiUltra + listOf(
         // Google Vertex AI
         Model(
             id = "gemini-2.5-pro",
@@ -596,6 +720,7 @@ public class ModelRegistry(
         KnownProvider.OPENAI_CODEX -> KnownApi.OPENAI_CODEX_RESPONSES
         KnownProvider.ANTHROPIC -> KnownApi.ANTHROPIC_MESSAGES
         KnownProvider.GOOGLE -> KnownApi.GOOGLE_GENERATIVE_AI
+        KnownProvider.GOOGLE_AI_ULTRA -> KnownApi.GOOGLE_INTERACTIONS
         KnownProvider.GOOGLE_VERTEX -> KnownApi.GOOGLE_VERTEX
         else -> KnownApi.OPENAI_COMPLETIONS
     }
@@ -605,6 +730,7 @@ public class ModelRegistry(
         KnownProvider.OPENAI_CODEX -> "https://chatgpt.com/backend-api"
         KnownProvider.ANTHROPIC -> "https://api.anthropic.com"
         KnownProvider.GOOGLE -> "https://generativelanguage.googleapis.com/v1beta"
+        KnownProvider.GOOGLE_AI_ULTRA -> "https://generativelanguage.googleapis.com/v1beta"
         KnownProvider.GOOGLE_VERTEX -> ""
         KnownProvider.DEEPSEEK -> "https://api.deepseek.com/v1"
         KnownProvider.GROQ -> "https://api.groq.com/openai/v1"

@@ -9,6 +9,12 @@ public expect fun sha256(bytes: ByteArray): ByteArray
 /** Platform cryptographically secure random bytes. */
 public expect fun secureRandomBytes(size: Int): ByteArray
 
+/** Generates a fresh NIST P-256 (ES256) keypair exported as a minimal JWK (`kty`, `crv`, `x`, `y`, `d`). */
+public expect suspend fun generateEcP256Jwk(): EcPrivateJwk
+
+/** Signs [data] with ECDSA SHA-256 (ES256) using [key], returning a 64-byte raw IEEE P1363 (`R || S`) signature. */
+public expect suspend fun signEs256Raw(key: EcPrivateJwk, data: ByteArray): ByteArray
+
 /** Platform loopback OAuth HTTP callback server abstraction (JVM implements via JDK HttpServer). */
 public interface OAuthCallbackHandle {
     public val redirectUri: String

@@ -36,6 +36,7 @@ import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.getCurrentSystemMessage
 import dev.pi.ai.util.isContextOverflow
+import dev.pi.ai.util.isRetryableProviderErrorMessage
 import dev.pi.coding.compaction.CompactionResult
 import dev.pi.coding.compaction.collectEntriesForBranchSummary
 import dev.pi.coding.compaction.compactBranch
@@ -1693,27 +1694,6 @@ public class AgentSession(
         }
     }
 
-    private fun isTransientRetryableError(errorMessage: String?): Boolean {
-        if (errorMessage.isNullOrBlank()) return false
-        val lower = errorMessage.lowercase()
-        for (i in TRANSIENT_ERROR_PATTERNS.indices) {
-            if (TRANSIENT_ERROR_PATTERNS[i] in lower) return true
-        }
-        return false
-    }
-
-    private companion object {
-        val TRANSIENT_ERROR_PATTERNS = listOf(
-            "429",
-            "rate limit",
-            "overloaded",
-            "500",
-            "502",
-            "503",
-            "504",
-            "timeout",
-            "connection reset",
-            "temporarily unavailable",
-        )
-    }
+    private fun isTransientRetryableError(errorMessage: String?): Boolean =
+        isRetryableProviderErrorMessage(errorMessage)
 }

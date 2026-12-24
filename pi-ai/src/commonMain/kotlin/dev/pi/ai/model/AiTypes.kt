@@ -35,6 +35,7 @@ public object KnownApi {
     public const val ANTHROPIC_MESSAGES: String = "anthropic-messages"
     public const val GOOGLE_GENERATIVE_AI: String = "google-generative-ai"
     public const val GOOGLE_VERTEX: String = "google-vertex"
+    public const val GOOGLE_INTERACTIONS: String = "google-interactions"
     public const val FAUX: String = "faux"
 }
 
@@ -43,6 +44,7 @@ public object KnownProvider {
     public const val OPENAI_CODEX: String = "openai-codex"
     public const val ANTHROPIC: String = "anthropic"
     public const val GOOGLE: String = "google"
+    public const val GOOGLE_AI_ULTRA: String = "google-ai-ultra"
     public const val GOOGLE_VERTEX: String = "google-vertex"
     public const val DEEPSEEK: String = "deepseek"
     public const val GROQ: String = "groq"
@@ -380,6 +382,7 @@ public data class Model(
     val provider: String,
     val baseUrl: String,
     val reasoning: Boolean = false,
+    val thinkingLevelMap: Map<ThinkingLevel, String?>? = null,
     val input: List<ModelInputModality> = listOf(ModelInputModality.TEXT),
     val cost: ModelCost = ModelCost(),
     val contextWindow: Int = 128_000,

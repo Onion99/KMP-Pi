@@ -4,14 +4,19 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.util.sha256PureKotlin
 import dev.pi.ai.util.uuidv7
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import org.khronos.webgl.ArrayBuffer
 import org.khronos.webgl.Uint8Array
 import org.khronos.webgl.get
+import org.khronos.webgl.set
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 private val browserDefaultCredentialStore: CredentialStore by lazy { InMemoryCredentialStore() }
 
@@ -52,6 +57,69 @@ public actual fun secureRandomBytes(size: Int): ByteArray {
         }
     }
     throw IllegalStateException("Cryptographically secure random generator unavailable (WebCrypto and Node crypto are unavailable)")
+}
+
+private suspend fun awaitJsPromise(promise: dynamic): dynamic = suspendCancellableCoroutine { cont ->
+    promise.then(
+        { value: dynamic ->
+            if (cont.isActive) cont.resume(value)
+        },
+        { err: dynamic ->
+            if (cont.isActive) {
+                val ex = err as? Throwable ?: IllegalStateException(err?.message?.toString() ?: err.toString())
+                cont.resumeWithException(ex)
+            }
+        },
+    )
+}
+
+private fun getWebCryptoSubtle(): dynamic =
+    js("(typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle) ? globalThis.crypto.subtle : null")
+
+public actual suspend fun generateEcP256Jwk(): EcPrivateJwk {
+    val subtle = getWebCryptoSubtle()
+    if (subtle != null) {
+        val pair = awaitJsPromise(
+            subtle.generateKey(js("{ name: 'ECDSA', namedCurve: 'P-256' }"), true, js("['sign']")),
+        )
+        val exported = awaitJsPromise(subtle.exportKey("jwk", pair.privateKey))
+        val kty = exported?.kty as? String
+        val crv = exported?.crv as? String
+        val x = exported?.x as? String
+        val y = exported?.y as? String
+        val d = exported?.d as? String
+        if (!kty.isNullOrBlank() && !crv.isNullOrBlank() && !x.isNullOrBlank() && !y.isNullOrBlank() && !d.isNullOrBlank()) {
+            return EcPrivateJwk(kty = kty, crv = crv, x = x, y = y, d = d)
+        }
+        throw IllegalStateException("Failed to export DPoP key")
+    }
+    return PureP256Ecdsa.generateKeyPair(::secureRandomBytes)
+}
+
+public actual suspend fun signEs256Raw(key: EcPrivateJwk, data: ByteArray): ByteArray {
+    require(key.kty == "EC" && key.crv == "P-256") {
+        "Unsupported DPoP JWK key type: kty=${key.kty}, crv=${key.crv}"
+    }
+    val subtle = getWebCryptoSubtle()
+    if (subtle != null) {
+        val jwkObj: dynamic = js("({})")
+        jwkObj.kty = key.kty
+        jwkObj.crv = key.crv
+        jwkObj.x = key.x
+        jwkObj.y = key.y
+        jwkObj.d = key.d
+        val signingKey = awaitJsPromise(
+            subtle.importKey("jwk", jwkObj, js("{ name: 'ECDSA', namedCurve: 'P-256' }"), false, js("['sign']")),
+        )
+        val input = Uint8Array(data.size)
+        for (i in data.indices) input[i] = data[i]
+        val sigBuf = awaitJsPromise(
+            subtle.sign(js("{ name: 'ECDSA', hash: 'SHA-256' }"), signingKey, input),
+        )
+        val sigBytes = Uint8Array(sigBuf.unsafeCast<ArrayBuffer>())
+        return ByteArray(sigBytes.length) { i -> sigBytes[i] }
+    }
+    return PureP256Ecdsa.signRaw(key, data)
 }
 
 public actual fun localFileExists(path: String): Boolean {

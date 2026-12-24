@@ -96,7 +96,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         fs = fs,
     )
     ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
-    val authManager = options.authManager ?: AuthManager(credentialStore = defaultCredentialStore(options.agentDir))
+    val authManager = options.authManager ?: createCodingAgentAuthManager(agentDir = options.agentDir, fs = fs)
     if (!modelRegistry.hasAuthAvailabilityChecker()) {
         modelRegistry.setAuthAvailabilityChecker(authManager::isProviderConfiguredSync)
     }

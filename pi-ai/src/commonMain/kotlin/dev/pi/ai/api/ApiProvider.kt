@@ -254,6 +254,7 @@ internal fun kmpDefaultApiProviders(
     AnthropicMessagesApi(httpClient, scope),
     GoogleGenerativeAiApi(httpClient, scope, KnownApi.GOOGLE_GENERATIVE_AI),
     GoogleGenerativeAiApi(httpClient, scope, KnownApi.GOOGLE_VERTEX),
+    GoogleInteractionsApi(httpClient, scope),
 )
 
 internal expect fun platformDefaultApiProviders(

@@ -35,6 +35,7 @@ import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.coding.resources.TrustStatus
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
+import dev.pi.coding.sdk.createCodingAgentAuthManager
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.exportSessionToHtml
 import dev.pi.tui.core.TuiMode
@@ -73,7 +74,7 @@ public suspend fun runCli(args: List<String>): Int {
         dispatchArgs = args.drop(2)
     }
 
-    val authManager = AuthManager(credentialStore = defaultCredentialStore(subcommandAgentDir))
+    val authManager = createCodingAgentAuthManager(agentDir = subcommandAgentDir)
     if (dispatchArgs.firstOrNull() == "auth") {
         return runAuthCli(
             args = dispatchArgs.drop(1),
@@ -110,7 +111,7 @@ public suspend fun runCli(args: List<String>): Int {
     val fs = defaultFileSystem()
     val cwd = currentWorkingDir()
     val effectiveAuthManager = if (parsed.agentDir != null) {
-        AuthManager(credentialStore = defaultCredentialStore(parsed.agentDir))
+        createCodingAgentAuthManager(agentDir = parsed.agentDir, fs = fs)
     } else {
         authManager
     }

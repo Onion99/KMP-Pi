@@ -2871,8 +2871,13 @@ public class InteractiveMode(
                 renderEventLocked()
             },
         )
+        val modalTitle = if (!preferApiKey && !def.oauth?.loginLabel.isNullOrBlank()) {
+            def.oauth!!.loginLabel!!
+        } else {
+            "Login · ${def.name}"
+        }
         showModalComponent(
-            title = "Login · ${def.name}",
+            title = modalTitle,
             content = loginModal,
             titleRightProvider = { InteractiveTheme.muted(if (preferApiKey) "API Key" else "Auth") },
             widthPercent = 76,
@@ -2960,11 +2965,20 @@ public class InteractiveMode(
                     closeOverlay()
                 }
                 outcome.onSuccess { (loggedDef, cred) ->
-                    val kind = when (cred) {
-                        is OAuthCredential -> "OAuth"
-                        is ApiKeyCredential -> if (cred.key.isNullOrBlank()) "Environment/ADC" else "API key"
+                    val signedInLabel = if (cred is OAuthCredential) {
+                        loggedDef.oauth?.signedInLabel?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
                     }
-                    showToast("✓ Logged in to ${loggedDef.id} ($kind)", InteractiveTheme::success)
+                    if (signedInLabel != null) {
+                        showToast("✓ $signedInLabel", InteractiveTheme::success)
+                    } else {
+                        val kind = when (cred) {
+                            is OAuthCredential -> "OAuth"
+                            is ApiKeyCredential -> if (cred.key.isNullOrBlank()) "Environment/ADC" else "API key"
+                        }
+                        showToast("✓ Logged in to ${loggedDef.id} ($kind)", InteractiveTheme::success)
+                    }
                 }.onFailure { err ->
                     if (err !is CancellationException) {
                         addNotice("Login failed for ${def.id}: ${err.message ?: err}", InteractiveTheme::error)

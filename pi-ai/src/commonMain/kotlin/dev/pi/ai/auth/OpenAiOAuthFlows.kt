@@ -443,6 +443,7 @@ internal suspend fun raceCallbackOrManual(
     prompt: AuthPrompt.ManualCode,
     parseManual: (String) -> Map<String, String>,
     callbackTimeoutMs: Long = DEFAULT_OAUTH_CALLBACK_TIMEOUT_MS,
+    failOnInvalidManualInput: Boolean = false,
 ): Map<String, String> {
     if (callbackServer == null) {
         return parseManual(interaction.prompt(prompt))
@@ -483,6 +484,10 @@ internal suspend fun raceCallbackOrManual(
                 winner.complete(parsed)
                 return@launch
             } catch (e: Throwable) {
+                if (failOnInvalidManualInput) {
+                    winner.completeExceptionally(e)
+                    return@launch
+                }
                 interaction.notify(AuthEvent.Info("Manual input ignored (${e.message}); still waiting for browser callback..."))
             }
         }
@@ -502,10 +507,10 @@ internal suspend fun raceCallbackOrManual(
     }
 }
 
-private suspend fun <T> withRealAuthTimeout(timeoutMs: Long, block: suspend () -> T): T =
+internal suspend fun <T> withRealAuthTimeout(timeoutMs: Long, block: suspend () -> T): T =
     withContext(Dispatchers.Default) { withTimeout(timeoutMs) { block() } }
 
-private suspend fun <T> withNoRedirectClient(
+internal suspend fun <T> withNoRedirectClient(
     client: HttpClient,
     block: suspend (HttpClient) -> T,
 ): T {
@@ -518,7 +523,7 @@ private suspend fun <T> withNoRedirectClient(
     }
 }
 
-private suspend fun readBoundedAuthBody(channel: ByteReadChannel, maxBytes: Int): String {
+internal suspend fun readBoundedAuthBody(channel: ByteReadChannel, maxBytes: Int): String {
     val out = ArrayList<ByteArray>()
     var total = 0
     val buf = ByteArray(minOf(4096, maxBytes.coerceAtLeast(1)))

@@ -46,6 +46,10 @@ public actual fun sha256(bytes: ByteArray): ByteArray = sha256PureKotlin(bytes)
 
 public actual fun secureRandomBytes(size: Int): ByteArray = nativeSecureRandomBytes(size)
 
+public actual suspend fun generateEcP256Jwk(): EcPrivateJwk = PureP256Ecdsa.generateKeyPair(::nativeSecureRandomBytes)
+
+public actual suspend fun signEs256Raw(key: EcPrivateJwk, data: ByteArray): ByteArray = PureP256Ecdsa.signRaw(key, data)
+
 public actual fun localFileExists(path: String): Boolean =
     nativeIsRegularFile(expandNativeHome(path))
 

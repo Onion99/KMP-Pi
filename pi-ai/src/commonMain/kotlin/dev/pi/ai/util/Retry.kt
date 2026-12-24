@@ -1,5 +1,7 @@
 package dev.pi.ai.util
 
+import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.StopReason
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -21,6 +23,59 @@ public fun isRetryableStatus(statusCode: Int): Boolean =
         statusCode == 409 ||
         statusCode == 429 ||
         (statusCode >= 500 && statusCode != 501 && statusCode != 505 && statusCode != 511)
+
+private val NON_RETRYABLE_PROVIDER_LIMIT_ERROR_REGEX = Regex(
+    listOf(
+        "GoUsageLimitError",
+        "FreeUsageLimitError",
+        "Monthly usage limit reached",
+        "available balance",
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        """"code"\s*:\s*"?1308(?![0-9])""",
+        "reached (?:your monthly|today's) .*?(?:allowance|limit)",
+        "Monthly Google AI Ultra allowance reached",
+        "is not available on the Google AI Ultra plan",
+    ).joinToString("|"),
+    RegexOption.IGNORE_CASE,
+)
+
+private val TRANSIENT_PROVIDER_ERROR_SUBSTRINGS = listOf(
+    "429",
+    "rate limit",
+    "too many requests",
+    "overloaded",
+    "500",
+    "502",
+    "503",
+    "504",
+    "520",
+    "524",
+    "525",
+    "timeout",
+    "timed out",
+    "connection reset",
+    "temporarily unavailable",
+)
+
+/**
+ * Classifies whether a failed provider error message represents a transient error that is safe
+ * to auto-retry at the agent level. Rejects non-retryable quota/plan limits (including Google AI
+ * Ultra monthly allowance and models outside the plan).
+ */
+public fun isRetryableProviderErrorMessage(errorMessage: String?): Boolean {
+    if (errorMessage.isNullOrBlank()) return false
+    if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_REGEX.containsMatchIn(errorMessage)) return false
+    val lower = errorMessage.lowercase()
+    return TRANSIENT_PROVIDER_ERROR_SUBSTRINGS.any { it in lower }
+}
+
+public fun isRetryableAssistantError(message: AssistantMessage): Boolean =
+    message.stopReason == StopReason.ERROR && isRetryableProviderErrorMessage(message.errorMessage)
 
 /**
  * Parses an HTTP `Retry-After` header value in either delta-seconds (`"1.5"`) or RFC 9110 HTTP-date

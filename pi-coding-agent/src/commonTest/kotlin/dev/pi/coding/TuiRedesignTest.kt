@@ -265,7 +265,7 @@ class TuiRedesignTest {
             terminal.sendInput("\u001B") // first Esc clears filter query without closing modal
             advanceUntilIdle()
             assertTrue("Select Model" in terminal.plainScreenText())
-            terminal.sendText("ultra")
+            terminal.sendText("sonnet-ultra")
             advanceUntilIdle()
             assertTrue("anthropic/custom-sonnet-ultra" in terminal.plainScreenText())
             terminal.sendInput("\r")

@@ -16,6 +16,7 @@ internal actual fun platformDefaultApiProviders(
         AnthropicMessagesApi(httpClient, scope),
         GoogleGenAiSdkApi(KnownApi.GOOGLE_GENERATIVE_AI, scope),
         GoogleGenAiSdkApi(KnownApi.GOOGLE_VERTEX, scope),
+        GoogleInteractionsApi(httpClient, scope),
     )
 } else {
     kmpDefaultApiProviders(httpClient, scope)
