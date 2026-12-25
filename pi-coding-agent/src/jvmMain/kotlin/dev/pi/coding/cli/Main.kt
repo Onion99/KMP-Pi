@@ -30,9 +30,12 @@ import dev.pi.coding.modes.runRpcMode
 import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.positionedFiles
+import dev.pi.coding.resources.DEFAULT_MAX_IMAGE_READ_BYTES
+import dev.pi.coding.resources.LoadedAttachment
 import dev.pi.coding.resources.ModelsConfigLoader
 import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.coding.resources.TrustStatus
+import dev.pi.coding.resources.loadMultimodalFile
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.sdk.createCodingAgentAuthManager
@@ -432,7 +435,6 @@ private fun resolveResumedSession(
     return SessionManager.continueRecent(cwd, sessionDir, fs)
 }
 
-@OptIn(ExperimentalEncodingApi::class)
 private fun loadFileArgs(
     cwd: String,
     fileArgs: List<String>,
@@ -442,62 +444,22 @@ private fun loadFileArgs(
     val textBlocks = mutableListOf<String>()
     val images = mutableListOf<ImageContent>()
     for (raw in fileArgs) {
-        val abs = fs.resolve(cwd, raw)
-        if (!fs.exists(abs)) throw IllegalArgumentException("File not found: $raw")
-        if (fs.isDirectory(abs)) throw IllegalArgumentException("Path is a directory: $raw")
-        if (!fs.isFile(abs)) throw IllegalArgumentException("Not a regular file: $raw")
-        val fileSize = runCatching { fs.fileSize(abs) }.getOrDefault(-1L)
-        val ext = abs.substringAfterLast('.', "").lowercase()
-        val mime = when (ext) {
-            "png" -> "image/png"
-            "jpg", "jpeg" -> "image/jpeg"
-            "gif" -> "image/gif"
-            "webp" -> "image/webp"
-            else -> null
-        }
-        if (mime != null) {
-            if (fileSize > MAX_CLI_IMAGE_FILE_BYTES) {
-                throw IllegalArgumentException("Image '$raw' exceeds ${MAX_CLI_IMAGE_FILE_BYTES / (1024 * 1024)}MB limit")
+        when (val loaded = loadMultimodalFile(
+            rawPath = raw,
+            cwd = cwd,
+            fs = fs,
+            maxTextBytes = MAX_CLI_TEXT_FILE_BYTES.toInt(),
+            maxImageReadBytes = maxOf(MAX_CLI_IMAGE_FILE_BYTES, DEFAULT_MAX_IMAGE_READ_BYTES),
+            allowExtensionFallback = true,
+        )) {
+            is LoadedAttachment.Image -> images += loaded.imageContent
+            is LoadedAttachment.TextFile -> {
+                textBlocks += """<file name="$raw">${'\n'}${loaded.content}${'\n'}</file>"""
             }
-            val bytes = readBoundedFileBytes(abs, fs, MAX_CLI_IMAGE_FILE_BYTES.toInt())
-                ?: throw IllegalArgumentException("Image '$raw' exceeds ${MAX_CLI_IMAGE_FILE_BYTES / (1024 * 1024)}MB limit")
-            images += ImageContent(data = Base64.encode(bytes), mimeType = mime)
-        } else {
-            if (fileSize > MAX_CLI_TEXT_FILE_BYTES) {
-                throw IllegalArgumentException("File '$raw' exceeds ${MAX_CLI_TEXT_FILE_BYTES / (1024 * 1024)}MB limit")
-            }
-            val bytes = readBoundedFileBytes(abs, fs, MAX_CLI_TEXT_FILE_BYTES.toInt())
-                ?: throw IllegalArgumentException("File '$raw' exceeds ${MAX_CLI_TEXT_FILE_BYTES / (1024 * 1024)}MB limit")
-            val content = String(bytes, StandardCharsets.UTF_8)
-            textBlocks += """<file name="$raw">${'\n'}$content${'\n'}</file>"""
+            is LoadedAttachment.Unsupported -> throw IllegalArgumentException(loaded.reason)
         }
     }
     return textBlocks.joinToString("\n\n") to images
-}
-
-private fun readBoundedFileBytes(
-    absPath: String,
-    fs: dev.pi.coding.platform.FileSystem,
-    maxBytes: Int,
-): ByteArray? {
-    val positioned = fs.positionedFiles()
-    if (positioned != null) {
-        val out = java.io.ByteArrayOutputStream()
-        val buf = ByteArray(minOf(32 * 1024, maxBytes + 1))
-        var exceeded = false
-        positioned.readChunks(absPath, 0L, buf) { n ->
-            if (out.size() + n > maxBytes) {
-                exceeded = true
-                false
-            } else {
-                out.write(buf, 0, n)
-                true
-            }
-        }
-        return if (exceeded) null else out.toByteArray()
-    }
-    val bytes = fs.readBytes(absPath)
-    return if (bytes.size > maxBytes) null else bytes
 }
 
 private class JvmAuthTerminal : AuthTerminal {

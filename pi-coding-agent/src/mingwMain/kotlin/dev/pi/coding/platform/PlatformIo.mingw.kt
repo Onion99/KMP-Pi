@@ -3,15 +3,21 @@
 package dev.pi.coding.platform
 
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.coding.resources.detectImageMimeTypeFromBytes
+import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
+import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.plus
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
@@ -50,6 +56,7 @@ import platform.windows.FindClose
 import platform.windows.FindFirstFileW
 import platform.windows.FindNextFileW
 import platform.windows.GMEM_MOVEABLE
+import platform.windows.GetClipboardData
 import platform.windows.GetCurrentDirectoryW
 import platform.windows.GetEnvironmentVariableW
 import platform.windows.GetExitCodeProcess
@@ -61,11 +68,13 @@ import platform.windows.GetFinalPathNameByHandleW
 import platform.windows.GlobalAlloc
 import platform.windows.GlobalFree
 import platform.windows.GlobalLock
+import platform.windows.GlobalSize
 import platform.windows.GlobalUnlock
 import platform.windows.HANDLEVar
 import platform.windows.HANDLE_FLAG_INHERIT
 import platform.windows.INVALID_FILE_ATTRIBUTES
 import platform.windows.INVALID_HANDLE_VALUE
+import platform.windows.IsClipboardFormatAvailable
 import platform.windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 import platform.windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 import platform.windows.JobObjectExtendedLimitInformation
@@ -303,6 +312,117 @@ internal actual fun nativeCopyToClipboard(text: String): Boolean {
         true
     } finally {
         CloseClipboard()
+    }
+}
+
+private const val WIN_CF_BITMAP: UInt = 2u
+private const val WIN_CF_DIB: UInt = 8u
+private const val WIN_CF_HDROP: UInt = 15u
+
+internal actual suspend fun nativeReadClipboard(): ClipboardPayload? = withContext(Dispatchers.IO) {
+    val filePaths = mutableListOf<String>()
+    var text: String? = null
+    var hasImageFormat = false
+
+    if (OpenClipboard(null) != 0) {
+        try {
+            // 1. Explorer copied files (CF_HDROP -> DROPFILES struct)
+            if (IsClipboardFormatAvailable(WIN_CF_HDROP) != 0) {
+                val hDrop = GetClipboardData(WIN_CF_HDROP)
+                if (hDrop != null) {
+                    val totalBytes = GlobalSize(hDrop).toInt()
+                    val locked = GlobalLock(hDrop)
+                    if (locked != null) {
+                        try {
+                            if (totalBytes > 20) {
+                                val headerInts = locked.reinterpret<IntVar>()
+                                val pFiles = headerInts[0]
+                                val fWide = headerInts[4]
+                                val byteBase = locked.reinterpret<ByteVar>()
+                                if (fWide != 0 && pFiles in 20 until totalBytes) {
+                                    val wcharCount = (totalBytes - pFiles) / 2
+                                    val wPtr = (byteBase + pFiles)!!.reinterpret<UShortVar>()
+                                    var idx = 0
+                                    while (idx < wcharCount && wPtr[idx] != 0u.toUShort()) {
+                                        val start = idx
+                                        while (idx < wcharCount && wPtr[idx] != 0u.toUShort()) idx++
+                                        val sb = StringBuilder(idx - start)
+                                        for (k in start until idx) sb.append(wPtr[k].toInt().toChar())
+                                        val p = sb.toString().trim()
+                                        if (p.isNotEmpty()) filePaths += p
+                                        idx++ // skip NUL terminator
+                                    }
+                                }
+                            }
+                        } finally {
+                            GlobalUnlock(hDrop)
+                        }
+                    }
+                }
+            }
+
+            // 2. Plain Unicode text (CF_UNICODETEXT)
+            if (IsClipboardFormatAvailable(CF_UNICODETEXT.convert()) != 0) {
+                val hText = GetClipboardData(CF_UNICODETEXT.convert())
+                if (hText != null) {
+                    val locked = GlobalLock(hText)
+                    if (locked != null) {
+                        try {
+                            text = locked.reinterpret<UShortVar>().toKString().takeIf { it.isNotEmpty() }
+                        } finally {
+                            GlobalUnlock(hText)
+                        }
+                    }
+                }
+            }
+
+            // 3. Check whether clipboard holds an image/screenshot
+            hasImageFormat = filePaths.isEmpty() &&
+                (IsClipboardFormatAvailable(WIN_CF_DIB) != 0 || IsClipboardFormatAvailable(WIN_CF_BITMAP) != 0)
+        } finally {
+            CloseClipboard()
+        }
+    }
+
+    // Extract clipboard bitmap as PNG via STA PowerShell after releasing Win32 clipboard lock
+    val clipImage = if (hasImageFormat) {
+        readWin32ClipboardImageViaPowerShell()
+    } else {
+        null
+    }
+
+    ClipboardPayload(filePaths = filePaths, image = clipImage, text = text).takeUnless { it.isEmpty }
+}
+
+private suspend fun readWin32ClipboardImageViaPowerShell(): ClipboardImage? {
+    val fs = defaultFileSystem()
+    val tmpPng = runCatching { fs.createTempFile("pi-clip-", ".png") }.getOrNull() ?: return null
+    return try {
+        val escaped = tmpPng.replace("'", "''")
+        val innerScript =
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; " +
+                "if ([System.Windows.Forms.Clipboard]::ContainsImage()) { " +
+                "\$img = [System.Windows.Forms.Clipboard]::GetImage(); " +
+                "if (\$img) { \$img.Save('$escaped', [System.Drawing.Imaging.ImageFormat]::Png) } }"
+        val cmd = "& powershell.exe -NoProfile -NonInteractive -Sta -Command \"${innerScript.replace("\"", "`\"")}\""
+        defaultProcessExecutor().executeWithSpill(
+            command = cmd,
+            cwd = currentWorkingDir(),
+            timeoutMs = 4_000L,
+            maxTailBytes = 4096,
+            shell = ShellKind.POWERSHELL,
+        )
+        if (fs.exists(tmpPng) && fs.fileSize(tmpPng) > 0L) {
+            val bytes = fs.readBytes(tmpPng)
+            val mime = detectImageMimeTypeFromBytes(bytes)
+            if (mime != null) ClipboardImage(bytes, mime) else null
+        } else {
+            null
+        }
+    } catch (_: Throwable) {
+        null
+    } finally {
+        runCatching { nativeRemove(tmpPng) }
     }
 }
 

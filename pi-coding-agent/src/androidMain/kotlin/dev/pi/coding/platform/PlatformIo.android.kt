@@ -1,6 +1,7 @@
 package dev.pi.coding.platform
 
 import dev.pi.ai.util.shortHexId
+import dev.pi.coding.resources.passthroughNormalizeImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ public object AndroidCodingHooks {
     public var workingDirProvider: (() -> String)? = null
     public var homeDirProvider: (() -> String)? = null
     public var clipboardWriter: ((String) -> Boolean)? = null
+    public var clipboardReader: (suspend () -> ClipboardPayload?)? = null
 }
 
 private class AndroidFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
@@ -545,6 +547,16 @@ public actual fun isWindowsPlatform(): Boolean =
 
 public actual fun copyToClipboard(text: String): Boolean =
     AndroidCodingHooks.clipboardWriter?.invoke(text) ?: false
+
+public actual suspend fun readClipboard(): ClipboardPayload? =
+    AndroidCodingHooks.clipboardReader?.invoke()
+
+public actual fun normalizeImageForModel(
+    bytes: ByteArray,
+    mimeType: String,
+    maxDimension: Int,
+    maxBytes: Int,
+): ProcessedImage? = passthroughNormalizeImage(bytes, mimeType, maxDimension, maxBytes)
 
 public actual suspend fun openExternalEditor(initialText: String, extension: String): String? = null
 

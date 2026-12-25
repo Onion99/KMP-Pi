@@ -1,6 +1,9 @@
 package dev.pi.coding.platform
 
 import dev.pi.ai.util.shortHexId
+import dev.pi.coding.resources.decodeFileUri
+import dev.pi.coding.resources.detectImageMimeTypeFromBytes
+import dev.pi.coding.resources.passthroughNormalizeImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
@@ -646,6 +649,141 @@ public actual fun copyToClipboard(text: String): Boolean {
         (res.status as? Number)?.toInt() == 0
     }.getOrDefault(false)
 }
+
+private fun nodeSpawnReadBytes(cmd: String, args: Array<String>): ByteArray? {
+    val cp = requireNode("child_process") ?: return null
+    return runCatching {
+        val opts = js("{}")
+        opts.timeout = 4000
+        opts.maxBuffer = 20 * 1024 * 1024
+        opts.windowsHide = true
+        val res = cp.spawnSync(cmd, args, opts)
+        if ((res.status as? Number)?.toInt() != 0) return@runCatching null
+        val stdout: dynamic = res.stdout ?: return@runCatching null
+        val len = (stdout.length as? Number)?.toInt() ?: return@runCatching null
+        if (len <= 0) return@runCatching null
+        ByteArray(len) { idx -> (stdout[idx] as Int).toByte() }
+    }.getOrNull()
+}
+
+private fun nodeSpawnReadText(cmd: String, args: Array<String>): String? =
+    nodeSpawnReadBytes(cmd, args)?.decodeToString()?.takeIf { it.isNotEmpty() }
+
+public actual suspend fun readClipboard(): ClipboardPayload? {
+    if (!isNodeEnv()) return null
+    val platform = runCatching { js("process.platform").toString() }.getOrDefault("")
+    return when (platform) {
+        "win32" -> {
+            val fsMod = requireNode("fs")
+            val osMod = requireNode("os")
+            val pathMod = requireNode("path")
+            val tmpPath = if (fsMod != null && osMod != null && pathMod != null) {
+                pathMod.join(osMod.tmpdir(), "pi-clip-${shortHexId(8)}.png").toString()
+            } else {
+                null
+            }
+            try {
+                val escaped = tmpPath?.replace("'", "''").orEmpty()
+                val saveImg = if (escaped.isNotEmpty()) {
+                    "if (${'$'}img) { ${'$'}img.Save('$escaped', [System.Drawing.Imaging.ImageFormat]::Png) }"
+                } else {
+                    ""
+                }
+                val script = """
+                    Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+                    ${'$'}files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+                    if (${'$'}files -and ${'$'}files.Count -gt 0) {
+                        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+                        Write-Output '__PI_CLIP_FILES__'
+                        foreach (${'$'}f in ${'$'}files) { Write-Output ${'$'}f }
+                        exit 0
+                    }
+                    ${'$'}hasText = [System.Windows.Forms.Clipboard]::ContainsText()
+                    ${'$'}hasImg = [System.Windows.Forms.Clipboard]::ContainsImage()
+                    if (${'$'}hasImg) { ${'$'}img = [System.Windows.Forms.Clipboard]::GetImage(); $saveImg }
+                    if (${'$'}hasText) {
+                        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+                        Write-Output '__PI_CLIP_TEXT__'
+                        [Console]::Out.Write([System.Windows.Forms.Clipboard]::GetText())
+                    } elseif (${'$'}hasImg) {
+                        Write-Output '__PI_CLIP_IMG__'
+                    }
+                """.trimIndent()
+                val out = nodeSpawnReadText("powershell.exe", arrayOf("-NoProfile", "-NonInteractive", "-Sta", "-Command", script)).orEmpty()
+                val imgBytes = if (tmpPath != null && fsMod != null && runCatching { fsMod.existsSync(tmpPath) == true }.getOrDefault(false)) {
+                    runCatching {
+                        val buf: dynamic = fsMod.readFileSync(tmpPath)
+                        val len = (buf.length as Number).toInt()
+                        if (len > 0) ByteArray(len) { i -> (buf[i] as Int).toByte() } else null
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                val clipImg = imgBytes?.let { ClipboardImage(it, "image/png") }
+                when {
+                    out.startsWith("__PI_CLIP_FILES__") -> {
+                        val paths = out.lineSequence().drop(1).map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                        ClipboardPayload(filePaths = paths).takeUnless { it.isEmpty }
+                    }
+                    out.startsWith("__PI_CLIP_TEXT__") -> {
+                        val nl = out.indexOf('\n')
+                        val txt = if (nl >= 0) out.substring(nl + 1) else ""
+                        ClipboardPayload(image = clipImg, text = txt.ifEmpty { null }).takeUnless { it.isEmpty }
+                    }
+                    clipImg != null -> ClipboardPayload(image = clipImg)
+                    else -> null
+                }
+            } finally {
+                if (tmpPath != null && fsMod != null) runCatching { fsMod.unlinkSync(tmpPath) }
+            }
+        }
+        "darwin" -> {
+            val text = nodeSpawnReadText("pbpaste", emptyArray())
+            ClipboardPayload(text = text).takeUnless { it.isEmpty }
+        }
+        else -> {
+            val isWayland = runCatching { js("Boolean(process.env && process.env.WAYLAND_DISPLAY)").unsafeCast<Boolean>() }.getOrDefault(false)
+            val mimes = listOf("image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp")
+            if (isWayland) {
+                val types = nodeSpawnReadText("wl-paste", arrayOf("--list-types"))
+                    ?.lineSequence()?.map { it.trim().lowercase() }?.toSet().orEmpty()
+                val files = if ("text/uri-list" in types) {
+                    nodeSpawnReadText("wl-paste", arrayOf("--type", "text/uri-list", "--no-newline"))
+                        ?.lineSequence()?.map { it.trim() }?.filter { it.startsWith("file://", true) }
+                        ?.map(::decodeFileUri)?.toList().orEmpty()
+                } else emptyList()
+                val imgMime = if (files.isEmpty()) mimes.firstOrNull { it in types } else null
+                val img = imgMime?.let { m -> nodeSpawnReadBytes("wl-paste", arrayOf("--type", m, "--no-newline"))?.let { ClipboardImage(it, m) } }
+                val txt = nodeSpawnReadText("wl-paste", arrayOf("--no-newline"))
+                val payload = ClipboardPayload(filePaths = files, image = img, text = txt)
+                if (!payload.isEmpty) return payload
+            }
+            val targets = nodeSpawnReadText("xclip", arrayOf("-selection", "clipboard", "-t", "TARGETS", "-o"))
+                ?.lineSequence()?.map { it.trim().lowercase() }?.toSet().orEmpty()
+            val files = if ("text/uri-list" in targets) {
+                nodeSpawnReadText("xclip", arrayOf("-selection", "clipboard", "-t", "text/uri-list", "-o"))
+                    ?.lineSequence()?.map { it.trim() }?.filter { it.startsWith("file://", true) }
+                    ?.map(::decodeFileUri)?.toList().orEmpty()
+            } else emptyList()
+            val imgMime = if (files.isEmpty()) mimes.firstOrNull { it in targets } else null
+            val img = imgMime?.let { m ->
+                nodeSpawnReadBytes("xclip", arrayOf("-selection", "clipboard", "-t", m, "-o"))
+                    ?.takeIf { detectImageMimeTypeFromBytes(it) != null }
+                    ?.let { ClipboardImage(it, m) }
+            }
+            val txt = nodeSpawnReadText("xclip", arrayOf("-selection", "clipboard", "-o"))
+                ?: nodeSpawnReadText("xsel", arrayOf("--clipboard", "--output"))
+            ClipboardPayload(filePaths = files, image = img, text = txt).takeUnless { it.isEmpty }
+        }
+    }
+}
+
+public actual fun normalizeImageForModel(
+    bytes: ByteArray,
+    mimeType: String,
+    maxDimension: Int,
+    maxBytes: Int,
+): ProcessedImage? = passthroughNormalizeImage(bytes, mimeType, maxDimension, maxBytes)
 
 public actual suspend fun openExternalEditor(initialText: String, extension: String): String? {
     if (!isNodeEnv()) return null

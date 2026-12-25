@@ -616,10 +616,12 @@ public class AnthropicMessagesApi(
         }
         for (block in content) {
             when (block) {
-                is TextContent -> add(buildJsonObject {
-                    put("type", "text")
-                    put("text", sanitizeSurrogates(block.text))
-                })
+                is TextContent -> if (block.text.isNotEmpty() || !hasImages) {
+                    add(buildJsonObject {
+                        put("type", "text")
+                        put("text", sanitizeSurrogates(block.text))
+                    })
+                }
                 is ImageContent -> if (allowImages) {
                     add(buildJsonObject {
                         put("type", "image")

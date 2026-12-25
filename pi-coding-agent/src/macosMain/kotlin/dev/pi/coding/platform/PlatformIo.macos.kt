@@ -3,6 +3,7 @@
 package dev.pi.coding.platform
 
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.coding.resources.detectImageMimeTypeFromBytes
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -83,6 +84,127 @@ internal actual fun nativeCopyToClipboard(text: String): Boolean {
         pclose(fp)
         false
     }
+}
+
+private fun readMacCommandBytes(args: List<String>, maxBytes: Int = 20 * 1024 * 1024): ByteArray? = memScoped {
+    val outPipe = allocArray<IntVar>(2)
+    if (pipe(outPipe) != 0) return null
+    val readFd = outPipe[0]
+    val writeFd = outPipe[1]
+    val argv = allocArray<CPointerVar<ByteVar>>(args.size + 1)
+    for (i in args.indices) argv[i] = args[i].cstr.ptr
+    argv[args.size] = null
+
+    val pid = fork()
+    if (pid < 0) {
+        close(readFd)
+        close(writeFd)
+        return null
+    }
+    if (pid == 0) {
+        val devNullIn = open("/dev/null", O_RDONLY)
+        if (devNullIn >= 0) {
+            dup2(devNullIn, STDIN_FILENO)
+            if (devNullIn != STDIN_FILENO) close(devNullIn)
+        }
+        dup2(writeFd, STDOUT_FILENO)
+        val devNullErr = open("/dev/null", O_WRONLY)
+        if (devNullErr >= 0) {
+            dup2(devNullErr, STDERR_FILENO)
+            if (devNullErr != STDERR_FILENO) close(devNullErr)
+        }
+        close(readFd)
+        close(writeFd)
+        execvp(args[0], argv)
+        _exit(127)
+    }
+    close(writeFd)
+
+    val chunks = ArrayList<ByteArray>()
+    var total = 0
+    var exceeded = false
+    val buf = ByteArray(8192)
+    buf.usePinned { pinned ->
+        while (true) {
+            val n = read(readFd, pinned.addressOf(0), buf.size.convert()).toInt()
+            if (n > 0) {
+                if (total + n > maxBytes) {
+                    exceeded = true
+                    break
+                }
+                chunks.add(buf.copyOf(n))
+                total += n
+            } else if (n == 0) {
+                break
+            } else if (errno == EINTR) {
+                continue
+            } else {
+                break
+            }
+        }
+    }
+    close(readFd)
+    val status = alloc<IntVar>()
+    while (true) {
+        val r = waitpid(pid, status.ptr, 0)
+        if (r < 0 && errno == EINTR) continue
+        break
+    }
+    if (exceeded || status.value != 0 || total <= 0) return null
+    val out = ByteArray(total)
+    var off = 0
+    for (c in chunks) {
+        c.copyInto(out, off)
+        off += c.size
+    }
+    out
+}
+
+internal actual suspend fun nativeReadClipboard(): ClipboardPayload? = withContext(Dispatchers.IO) {
+    val fs = defaultFileSystem()
+    val tmpPng = runCatching { fs.createTempFile("pi-clip-", ".png") }.getOrNull()
+    var clipImage: ClipboardImage? = null
+    if (tmpPng != null) {
+        try {
+            val escaped = tmpPng.replace("\"", "\\\"")
+            val script = """
+                try
+                    set theData to the clipboard as «class PNGf»
+                    set outFile to open for access POSIX file "$escaped" with write permission
+                    set eof of outFile to 0
+                    write theData to outFile
+                    close access outFile
+                    return "ok"
+                on error
+                    try
+                        set theData to the clipboard as TIFF picture
+                        set outFile to open for access POSIX file "$escaped" with write permission
+                        set eof of outFile to 0
+                        write theData to outFile
+                        close access outFile
+                        return "tiff"
+                    on error
+                        return "none"
+                    end try
+                end try
+            """.trimIndent()
+            val res = readMacCommandBytes(listOf("osascript", "-e", script), maxBytes = 1024)?.decodeToString()?.trim()
+            if (res == "ok" || res == "tiff") {
+                if (res == "tiff") {
+                    readMacCommandBytes(listOf("sips", "-s", "format", "png", tmpPng, "--out", tmpPng), maxBytes = 4096)
+                }
+                if (fs.exists(tmpPng) && fs.fileSize(tmpPng) > 0L) {
+                    val bytes = fs.readBytes(tmpPng)
+                    val mime = detectImageMimeTypeFromBytes(bytes)
+                    if (mime != null) clipImage = ClipboardImage(bytes, mime)
+                }
+            }
+        } finally {
+            runCatching { nativeRemove(tmpPng) }
+        }
+    }
+    val text = readMacCommandBytes(listOf("pbpaste"), maxBytes = 4 * 1024 * 1024)?.decodeToString()?.takeIf { it.isNotEmpty() }
+    ClipboardPayload(image = clipImage, text = text).takeUnless { it.isEmpty }
 }
 
 internal actual suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String? =

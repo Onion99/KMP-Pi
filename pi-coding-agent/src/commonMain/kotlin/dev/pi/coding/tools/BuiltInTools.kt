@@ -17,6 +17,11 @@ import dev.pi.coding.platform.isWindowsPlatform
 import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.runNativeSearchBinary
 import dev.pi.coding.platform.streamNativeSearchBinary
+import dev.pi.coding.resources.DEFAULT_MAX_IMAGE_READ_BYTES
+import dev.pi.coding.resources.ImageSniffResult
+import dev.pi.coding.resources.LoadedAttachment
+import dev.pi.coding.resources.loadMultimodalFile
+import dev.pi.coding.resources.sniffImageFormat
 import dev.pi.schema.schemaArray
 import dev.pi.schema.schemaBoolean
 import dev.pi.schema.schemaInteger
@@ -107,31 +112,70 @@ public class ReadTool(
             throw IllegalArgumentException("Path is a directory, not a file: $rawPath")
         }
 
-        val mime = detectImageMimeType(absPath)
-        if (mime != null) {
-            val imgSize = runCatching { fs.fileSize(absPath) }.getOrDefault(-1L)
-            if (imgSize > MAX_READ_IMAGE_BYTES) {
-                throw IllegalArgumentException(
-                    "Image file exceeds ${formatSize(MAX_READ_IMAGE_BYTES)} limit: $rawPath (${formatSize(imgSize)})",
-                )
+        val extMime = detectImageMimeType(absPath)
+        val shouldCheckImage = if (extMime != null) {
+            true
+        } else if (offset == null && limit == null && '.' !in fs.fileName(absPath)) {
+            val header = runCatching {
+                val pos = fs.positionedFiles()
+                if (pos != null) {
+                    val buf = ByteArray(32)
+                    var got = 0
+                    pos.readChunks(absPath, 0L, buf) { n ->
+                        got = n
+                        false
+                    }
+                    if (got == buf.size) buf else buf.copyOf(got)
+                } else {
+                    val sz = runCatching { fs.fileSize(absPath) }.getOrDefault(-1L)
+                    if (sz in 1L..DEFAULT_MAX_IMAGE_READ_BYTES) {
+                        val all = fs.readBytes(absPath)
+                        if (all.size <= 32) all else all.copyOf(32)
+                    } else {
+                        ByteArray(0)
+                    }
+                }
+            }.getOrNull() ?: ByteArray(0)
+            sniffImageFormat(header) is ImageSniffResult.Supported
+        } else {
+            false
+        }
+        if (shouldCheckImage) {
+            when (val loaded = loadMultimodalFile(
+                rawPath = absPath,
+                cwd = cwd,
+                fs = fs,
+                maxImageReadBytes = DEFAULT_MAX_IMAGE_READ_BYTES,
+                allowExtensionFallback = true,
+            )) {
+                is LoadedAttachment.Image -> {
+                    val dimNote = if (loaded.width != null && loaded.height != null) {
+                        val origNote = if (loaded.wasResized && loaded.originalWidth != null && loaded.originalHeight != null) {
+                            ", resized from ${loaded.originalWidth}x${loaded.originalHeight}"
+                        } else {
+                            ""
+                        }
+                        " ${loaded.width}x${loaded.height}$origNote"
+                    } else {
+                        ""
+                    }
+                    return AgentToolResult(
+                        content = listOf(
+                            TextContent("Read image file [${loaded.imageContent.mimeType}]$dimNote (${formatSize(loaded.byteSize)})"),
+                            loaded.imageContent,
+                        ),
+                        details = buildJsonObject {
+                            put("mimeType", loaded.imageContent.mimeType)
+                            put("bytes", loaded.byteSize)
+                            loaded.width?.let { put("width", it) }
+                            loaded.height?.let { put("height", it) }
+                            if (loaded.wasResized) put("resized", true)
+                        },
+                    )
+                }
+                is LoadedAttachment.Unsupported -> throw IllegalArgumentException(loaded.reason)
+                is LoadedAttachment.TextFile -> Unit
             }
-            val bytes = fs.readBytes(absPath)
-            if (bytes.size.toLong() > MAX_READ_IMAGE_BYTES) {
-                throw IllegalArgumentException(
-                    "Image file exceeds ${formatSize(MAX_READ_IMAGE_BYTES)} limit: $rawPath (${formatSize(bytes.size)})",
-                )
-            }
-            val b64 = Base64.encode(bytes)
-            return AgentToolResult(
-                content = listOf(
-                    TextContent("Read image file [$mime] (${formatSize(bytes.size)})"),
-                    ImageContent(data = b64, mimeType = mime),
-                ),
-                details = buildJsonObject {
-                    put("mimeType", mime)
-                    put("bytes", bytes.size)
-                },
-            )
         }
 
         val startIdx = ((offset ?: 1) - 1).coerceAtLeast(0)
@@ -256,6 +300,7 @@ public class ReadTool(
         "jpg", "jpeg" -> "image/jpeg"
         "gif" -> "image/gif"
         "webp" -> "image/webp"
+        "bmp" -> "image/bmp"
         else -> null
     }
 }

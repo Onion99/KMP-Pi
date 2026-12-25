@@ -65,6 +65,7 @@ public open class Editor(
     public var onChange: ((String) -> Unit)? = null,
     public var onFirstLineChange: ((String) -> Unit)? = null,
     public var onExternalEditor: (() -> Unit)? = null,
+    public var onBracketedPaste: ((String) -> Boolean)? = null,
     inputFeedbackMode: EditorInputFeedbackMode = EditorInputFeedbackMode.OFF,
     feedbackClockMs: () -> Long = EditorKineticEngine.defaultMonotonicMs(),
 ) : Component, Focusable {
@@ -508,7 +509,90 @@ public open class Editor(
         )
     }
 
+    /**
+     * Pastes [rawPasted] through the editor's sanitization and large-paste collapsing pipeline
+     * (bypassing [onBracketedPaste] interception).
+     */
+    public fun pasteText(rawPasted: String) {
+        var pendingChange: String? = null
+        var pendingFirstLineChange: String? = null
+        var shouldStartKineticTicker = false
+        stateLock.withLock {
+            renderVersion++
+            cachedLines = null
+            lastEditWasWordChar = false
+            lastActionWasYank = false
+            preferredVisualCol = -1
+            closeAutocompleteLocked()
+            if (handlePasteLocked(rawPasted)) {
+                if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                    kinetic.onPaste(inputFeedbackMode, screenColumnAtLocked(cursorLine, cursorCol))
+                    shouldStartKineticTicker = kinetic.isActive()
+                }
+                pendingFirstLineChange = snapshotFirstLineChangeLocked()
+                pendingChange = snapshotTextForChangeLocked()
+            }
+        }
+        if (shouldStartKineticTicker) ensureKineticTickerStarted()
+        pendingFirstLineChange?.let { onFirstLineChange?.invoke(it) }
+        pendingChange?.let { onChange?.invoke(it) }
+    }
+
+    /**
+     * Inserts [text] directly at the current cursor position (used for atomic attachment chips
+     * such as `[image #1 ...]` or `[file #1 ...]`), optionally spacing around neighboring text.
+     */
+    public fun insertTextAtCursor(
+        text: String,
+        prependSpaceIfAfterWord: Boolean = false,
+        appendTrailingSpace: Boolean = false,
+    ) {
+        if (text.isEmpty()) return
+        var pendingChange: String? = null
+        var pendingFirstLineChange: String? = null
+        var shouldStartKineticTicker = false
+        stateLock.withLock {
+            renderVersion++
+            cachedLines = null
+            lastEditWasWordChar = false
+            lastActionWasYank = false
+            preferredVisualCol = -1
+            closeAutocompleteLocked()
+            pushUndo()
+            val cur = lines[cursorLine]
+            val needLeadingSpace = prependSpaceIfAfterWord &&
+                cursorCol > 0 &&
+                !cur[cursorCol - 1].isWhitespace() &&
+                cur[cursorCol - 1] !in "([\"'"
+            val needTrailingSpace = appendTrailingSpace &&
+                (cursorCol >= cur.length || !cur[cursorCol].isWhitespace())
+            val toInsert = buildString(text.length + 2) {
+                if (needLeadingSpace) append(' ')
+                append(text)
+                if (needTrailingSpace) append(' ')
+            }
+            insertInline(toInsert)
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                kinetic.onPaste(inputFeedbackMode, screenColumnAtLocked(cursorLine, cursorCol))
+                shouldStartKineticTicker = kinetic.isActive()
+            }
+            pendingFirstLineChange = snapshotFirstLineChangeLocked()
+            pendingChange = snapshotTextForChangeLocked()
+        }
+        if (shouldStartKineticTicker) ensureKineticTickerStarted()
+        pendingFirstLineChange?.let { onFirstLineChange?.invoke(it) }
+        pendingChange?.let { onChange?.invoke(it) }
+    }
+
     override fun handleInput(data: String) {
+        // 1. Handle bracketed paste outside stateLock so host interceptors (e.g. multimodal file drops)
+        // can inspect files and call insertTextAtCursor / pasteText cleanly without lock inversion.
+        extractBracketedPaste(data)?.let { pasted ->
+            if (onBracketedPaste?.invoke(pasted) == true) return
+            pasteText(pasted)
+            return
+        }
+
         var pendingSubmit: String? = null
         var pendingChange: String? = null
         var pendingFirstLineChange: String? = null
@@ -519,21 +603,6 @@ public open class Editor(
         stateLock.withLock {
             renderVersion++
             cachedLines = null
-            // 1. Handle bracketed paste
-            extractBracketedPaste(data)?.let { pasted ->
-                lastEditWasWordChar = false
-                lastActionWasYank = false
-                preferredVisualCol = -1
-                closeAutocompleteLocked()
-                handlePasteLocked(pasted)
-                if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
-                    kinetic.onPaste(inputFeedbackMode, screenColumnAtLocked(cursorLine, cursorCol))
-                    shouldStartKineticTicker = kinetic.isActive()
-                }
-                pendingFirstLineChange = snapshotFirstLineChangeLocked()
-                pendingChange = snapshotTextForChangeLocked()
-                return@withLock
-            }
 
             // Parse key sequence ONCE per input event and look up bound actions in O(1)
             val parsedKey = parseKey(data)
@@ -821,8 +890,10 @@ public open class Editor(
 
     private data class DeleteOutcome(val changed: Boolean, val triggerAutocomplete: Boolean)
 
-    private fun handlePasteLocked(rawPasted: String) {
-        val norm = if ('\r' in rawPasted) rawPasted.replace("\r\n", "\n").replace('\r', '\n') else rawPasted
+    private fun handlePasteLocked(rawPasted: String): Boolean {
+        val sanitized = sanitizePastedText(rawPasted, multiline = true)
+        if (sanitized.isEmpty()) return false
+        var norm = sanitized
         var lineCount = 1
         for (i in 0 until norm.length) {
             if (norm[i] == '\n') lineCount++
@@ -837,7 +908,13 @@ public open class Editor(
                 "[paste #$id ${norm.length} chars]"
             }
             insertInline(marker)
-            return
+            return true
+        }
+        if (lineCount == 1 && cursorCol > 0 && looksLikePastedFilePath(norm)) {
+            val prevCh = lines[cursorLine][cursorCol - 1]
+            if (prevCh.isLetterOrDigit() || prevCh == '_') {
+                norm = " $norm"
+            }
         }
         val pasteLines = norm.split('\n')
         pushUndo()
@@ -858,6 +935,7 @@ public open class Editor(
             cursorCol = pasteLines.last().length
             markAllLineHeightsDirtyLocked()
         }
+        return true
     }
 
     private fun insertInline(text: String) {
@@ -882,8 +960,8 @@ public open class Editor(
     }
 
     private fun findPasteMarkerSpan(line: String, index: Int, includeEndBoundary: Boolean = false): IntRange? {
-        if ("[paste #" !in line) return null
-        for (m in PASTE_MARKER_REGEX.findAll(line)) {
+        if ("[paste #" !in line && "[image #" !in line && "[file #" !in line) return null
+        for (m in ATOMIC_MARKER_REGEX.findAll(line)) {
             val range = m.range
             if (index in range.first..range.last || (includeEndBoundary && index == range.last + 1)) {
                 return range
@@ -2142,5 +2220,6 @@ public open class Editor(
     private companion object {
         const val KINETIC_TICK_MS: Long = 16L
         val PASTE_MARKER_REGEX = Regex("\\[paste #(\\d+) [^\\]]+\\]")
+        val ATOMIC_MARKER_REGEX = Regex("\\[(?:paste|image|file) #(\\d+) [^\\]]+\\]")
     }
 }

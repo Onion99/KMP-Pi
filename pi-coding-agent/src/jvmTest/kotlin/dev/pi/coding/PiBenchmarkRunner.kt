@@ -1,10 +1,17 @@
 package dev.pi.coding
 
+import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelInputModality
 import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.stream.AssistantMessageEventStream
 import dev.pi.ai.util.SseDecoder
 import dev.pi.ai.util.parseStreamingJson
 import dev.pi.coding.modes.interactive.InteractiveMode
@@ -12,12 +19,20 @@ import dev.pi.coding.modes.interactive.InteractiveModeOptions
 import dev.pi.coding.modes.interactive.ModelSelectorItem
 import dev.pi.coding.modes.interactive.ModelSelectorModal
 import dev.pi.coding.modes.interactive.ToolRenderers
+import dev.pi.coding.platform.ClipboardImage
+import dev.pi.coding.platform.ClipboardPayload
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.normalizeImageForModel
 import dev.pi.coding.platform.positionedFiles
+import dev.pi.coding.resources.ImageSniffResult
 import dev.pi.coding.resources.SettingsManager
+import dev.pi.coding.resources.detectImageMimeTypeFromBytes
+import dev.pi.coding.resources.extractPastedFilePaths
+import dev.pi.coding.resources.parseImageDimensions
+import dev.pi.coding.resources.sniffImageFormat
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
@@ -36,10 +51,13 @@ import dev.pi.tui.components.Editor
 import dev.pi.tui.components.Markdown
 import dev.pi.tui.components.MarkdownTheme
 import dev.pi.tui.components.Text
+import dev.pi.tui.components.sanitizePastedText
 import dev.pi.tui.core.Component
 import dev.pi.tui.core.TUI
 import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.VirtualTerminal
+import dev.pi.tui.input.BRACKETED_PASTE_END
+import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.visibleWidth
 import dev.pi.tui.util.wrapTextWithAnsi
@@ -79,6 +97,12 @@ public fun main(args: Array<String>) {
             val warmup = args.getOrElse(3) { "2" }.toInt()
             val measure = args.getOrElse(4) { "5" }.toInt()
             runAllBenchmarks(dir, label, warmup, measure)
+        }
+        "--run-paste" -> {
+            val label = args.getOrElse(1) { "paste" }
+            val warmup = args.getOrElse(2) { "3" }.toInt()
+            val measure = args.getOrElse(3) { "7" }.toInt()
+            runPasteAndMultimodalBenchmarks(label, warmup, measure)
         }
         else -> error("Unknown mode: ${args[0]}")
     }
@@ -1013,5 +1037,267 @@ private fun runAllBenchmarks(root: File, label: String, warmup: Int, measure: In
             benchScope.cancel()
         }
         Triple(25L, writtenBytes, err to chk)
+    }
+}
+
+private fun runPasteAndMultimodalBenchmarks(label: String, warmup: Int, measure: Int) {
+    // 1. Paste sanitizer on 200 x 50KB dirty ANSI + CSI-u + CRLF + control-char payloads (~10 MB/iter)
+    val dirtyLine = "\u001B[38;5;208mfun handle(x: Int)\u001B[0m = x\t\u001B[13;5u// note\u0007\u007F\r\n"
+    val dirty50k = dirtyLine.repeat(50_000 / dirtyLine.length + 1)
+    val dirtyBytes = dirty50k.encodeToByteArray().size.toLong()
+    measureBenchmark("paste_sanitize_dirty_50kb_200", label, warmup, measure, "inputUtf8Bytes") {
+        var err = 0L
+        var chk = 0L
+        repeat(200) {
+            val clean = sanitizePastedText(dirty50k, multiline = true)
+            if (clean.isEmpty() || '\u001B' in clean || '\r' in clean || '\u0007' in clean) err++
+            chk = chk * 31L + clean.length
+        }
+        Triple(200L, dirtyBytes * 200L, err to chk)
+    }
+
+    // 2. Paste sanitizer on 200 x 50KB clean UTF-8 source text (~10 MB/iter)
+    val cleanLine = "val recordItem = computePipelineValue(input = \"alpha_beta_gamma\", count = 42)\n"
+    val clean50k = cleanLine.repeat(50_000 / cleanLine.length + 1)
+    val cleanBytes = clean50k.encodeToByteArray().size.toLong()
+    measureBenchmark("paste_sanitize_clean_50kb_200", label, warmup, measure, "inputUtf8Bytes") {
+        var err = 0L
+        var chk = 0L
+        repeat(200) {
+            val clean = sanitizePastedText(clean50k, multiline = true)
+            if (clean.length != clean50k.length) err++
+            chk = chk * 31L + clean.length
+        }
+        Triple(200L, cleanBytes * 200L, err to chk)
+    }
+
+    // 3. Multimodal path extraction (2,000 mixed Explorer/PowerShell/POSIX/file:// URI/prose queries)
+    val pathFs = InMemoryFileSystem("/ws").apply {
+        writeBytes("/ws/My Shot.png", byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        writeText("/ws/notes 1.kt", "fun main() = Unit")
+        writeBytes("/ws/截图 1.png", byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        writeText("/ws/README", "readme")
+    }
+    val pathInputs = arrayOf(
+        "\"/ws/My Shot.png\"\n\"/ws/notes 1.kt\"",
+        "& '/ws/My Shot.png'",
+        "/ws/My\\ Shot.png /ws/notes\\ 1.kt",
+        "file:///ws/%E6%88%AA%E5%9B%BE%201.png\nfile:///ws/notes%201.kt",
+        "plain prose mentioning README and /ws/My Shot.png",
+    )
+    val pathBytesPerCycle = pathInputs.sumOf { it.encodeToByteArray().size.toLong() }
+    measureBenchmark("multimodal_path_extract_2k", label, warmup, measure, "inputUtf8Bytes") {
+        var err = 0L
+        var chk = 0L
+        repeat(400) {
+            for (idx in pathInputs.indices) {
+                val res = extractPastedFilePaths(pathInputs[idx], "/ws", pathFs, homeDir = "/home/user")
+                val expectedSize = when (idx) {
+                    0, 2, 3 -> 2
+                    1 -> 1
+                    else -> 0
+                }
+                if (res.size != expectedSize) err++
+                chk = chk * 31L + res.size
+            }
+        }
+        Triple(2_000L, pathBytesPerCycle * 400L, err to chk)
+    }
+
+    // 4. Pure-Kotlin magic-byte sniffing + dimension parsing (50,000 mixed headers)
+    val hdrPng = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0, 0, 0, 13, 'I'.code.toByte(), 'H'.code.toByte(), 'D'.code.toByte(), 'R'.code.toByte(),
+        0, 0, 5, 0, 0, 0, 2, 0xD0.toByte(), 8, 2, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 'I'.code.toByte(), 'D'.code.toByte(), 'A'.code.toByte(), 'T'.code.toByte(), 0, 0, 0, 0,
+    )
+    val hdrJpg = byteArrayOf(
+        0xFF.toByte(), 0xD8.toByte(),
+        0xFF.toByte(), 0xC0.toByte(), 0, 11, 8, 2, 0x58, 3, 0x20, 1, 1, 0x11, 0,
+        0xFF.toByte(), 0xD9.toByte(),
+    )
+    val hdrWebp = byteArrayOf(
+        'R'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 'F'.code.toByte(), 22, 0, 0, 0,
+        'W'.code.toByte(), 'E'.code.toByte(), 'B'.code.toByte(), 'P'.code.toByte(),
+        'V'.code.toByte(), 'P'.code.toByte(), '8'.code.toByte(), 'X'.code.toByte(), 10, 0, 0, 0,
+        0, 0, 0, 0, 0xFF.toByte(), 0x03, 0, 0xFF.toByte(), 0x02, 0,
+    )
+    val hdrBmp = byteArrayOf(
+        'B'.code.toByte(), 'M'.code.toByte(), 54, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+        40, 0, 0, 0, 0x80.toByte(), 0x02, 0, 0, 0xE0.toByte(), 0x01, 0, 0, 1, 0, 24, 0,
+    )
+    val hdrPdf = "%PDF-1.7\n1 0 obj".encodeToByteArray()
+    val hdrCorpus = arrayOf(hdrPng, hdrJpg, hdrWebp, hdrBmp, hdrPdf)
+    val hdrBytesPerCycle = hdrCorpus.sumOf { it.size.toLong() }
+    measureBenchmark("image_sniff_dims_50k", label, warmup, measure, "headerBytes") {
+        var err = 0L
+        var chk = 0L
+        repeat(10_000) {
+            for (idx in hdrCorpus.indices) {
+                val sniff = sniffImageFormat(hdrCorpus[idx])
+                if (idx < 4) {
+                    val sup = sniff as? ImageSniffResult.Supported
+                    val dims = sup?.let { parseImageDimensions(hdrCorpus[idx], it.mimeType) }
+                    if (sup == null || dims == null || dims.first <= 0 || dims.second <= 0) err++
+                    chk = chk * 31L + (dims?.first ?: 0) + (dims?.second ?: 0)
+                } else {
+                    if (sniff !is ImageSniffResult.Unsupported) err++
+                    chk = chk * 31L + 7L
+                }
+            }
+        }
+        Triple(50_000L, hdrBytesPerCycle * 10_000L, err to chk)
+    }
+
+    // Generate real JVM BufferedImage payloads for normalization benchmarks
+    fun makeRealImage(w: Int, h: Int, fmt: String, noisy: Boolean = false, alpha: Boolean = false): ByteArray {
+        val type = if (alpha && fmt == "png") java.awt.image.BufferedImage.TYPE_INT_ARGB else java.awt.image.BufferedImage.TYPE_INT_RGB
+        val img = java.awt.image.BufferedImage(w, h, type)
+        val g = img.createGraphics()
+        try {
+            g.color = java.awt.Color(20, 48, 96)
+            g.fillRect(0, 0, w, h)
+            g.color = java.awt.Color(240, 180, 40)
+            g.fillOval(w / 6, h / 6, w / 2, h / 2)
+        } finally {
+            g.dispose()
+        }
+        if (noisy) {
+            val rnd = java.util.Random(42L)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    img.setRGB(x, y, (0xFF shl 24) or (rnd.nextInt(256) shl 16) or (rnd.nextInt(256) shl 8) or rnd.nextInt(256))
+                }
+            }
+        }
+        val out = java.io.ByteArrayOutputStream()
+        check(javax.imageio.ImageIO.write(img, fmt, out))
+        return out.toByteArray()
+    }
+
+    val png720p = makeRealImage(1280, 720, "png")
+    val bmp720p = makeRealImage(1280, 720, "bmp")
+    val png4k = makeRealImage(3840, 2160, "png")
+    val noisyAlphaPng = makeRealImage(800, 600, "png", noisy = true, alpha = true)
+
+    // 5. Zero-copy fast path: 1,000 x 1280x720 PNGs through normalizeImageForModel
+    measureBenchmark("image_normalize_fast_png_1k", label, warmup, measure, "imageBytes") {
+        var err = 0L
+        var chk = 0L
+        repeat(1_000) {
+            val res = normalizeImageForModel(png720p, "image/png")
+            if (res == null || res.wasResized || res.wasConverted || res.width != 1280 || res.height != 720) err++
+            chk = chk * 31L + (res?.bytes?.size ?: 0)
+        }
+        Triple(1_000L, png720p.size.toLong() * 1_000L, err to chk)
+    }
+
+    // 6. Heavy path: 5x (BMP 720p -> PNG + 4K 3840x2160 PNG -> 2000x1125 + noisy alpha PNG -> <=180KB JPEG)
+    val heavyInputBytes = bmp720p.size.toLong() + png4k.size.toLong() + noisyAlphaPng.size.toLong()
+    measureBenchmark("image_normalize_bmp_4k_jpeg_5", label, warmup, measure, "inputImageBytes") {
+        var err = 0L
+        var chk = 0L
+        repeat(5) {
+            val rBmp = normalizeImageForModel(bmp720p, "image/bmp")
+            if (rBmp == null || rBmp.mimeType != "image/png" || !rBmp.wasConverted || rBmp.width != 1280) err++
+            val r4k = normalizeImageForModel(png4k, "image/png", maxDimension = 2000)
+            if (r4k == null || !r4k.wasResized || r4k.width != 2000 || r4k.height != 1125) err++
+            val rComp = normalizeImageForModel(noisyAlphaPng, "image/png", maxDimension = 2000, maxBytes = 180_000)
+            if (rComp == null || rComp.mimeType != "image/jpeg" || rComp.bytes.size > 180_000 || detectImageMimeTypeFromBytes(rComp.bytes) != "image/jpeg") err++
+            chk = chk * 31L + (rBmp?.bytes?.size ?: 0) + (r4k?.bytes?.size ?: 0) + (rComp?.bytes?.size ?: 0)
+        }
+        Triple(15L, heavyInputBytes * 5L, err to chk)
+    }
+
+    // 7. End-to-end InteractiveMode multimodal paste (40 cycles: drag-drop PNG + text file + submit + render on 126x32 split)
+    measureBenchmark("interactive_multimodal_paste_e2e_40", label, warmup, measure, "terminalUtf8Bytes") {
+        var err = 0L
+        var chk = 0L
+        var writtenBytes = 0L
+        val benchScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val memFs = InMemoryFileSystem("/bench").apply {
+                writeBytes("/bench/shot.png", png720p)
+                writeText("/bench/App.kt", "fun render() = \"ok\"\n".repeat(12))
+            }
+            val visionModel = Model(
+                id = "claude-sonnet-4-5",
+                name = "Claude Sonnet 4.5",
+                api = KnownApi.ANTHROPIC_MESSAGES,
+                provider = "anthropic",
+                baseUrl = "https://bench.local",
+                reasoning = true,
+                input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+                contextWindow = 200_000,
+                maxTokens = 8192,
+            )
+            var deliveredImages = 0
+            var deliveredTurns = 0
+            val session = createAgentSession(
+                CreateAgentSessionOptions(
+                    cwd = "/bench",
+                    agentDir = "/agent",
+                    model = visionModel,
+                    noTools = true,
+                    enableMcp = false,
+                    sessionManager = SessionManager.inMemory("/bench", memFs),
+                    settingsManager = SettingsManager.inMemory(),
+                    fs = memFs,
+                    streamFn = { m, ctx, _ ->
+                        val u = ctx.messages.filterIsInstance<UserMessage>().lastOrNull()
+                        if (u != null) {
+                            deliveredTurns++
+                            deliveredImages += u.content.filterIsInstance<ImageContent>().size
+                        }
+                        AssistantMessageEventStream().apply {
+                            val reply = AssistantMessage(
+                                content = listOf(TextContent("ok")),
+                                api = m.api,
+                                provider = m.provider,
+                                model = m.id,
+                                stopReason = StopReason.STOP,
+                            )
+                            push(AssistantMessageEvent.Start(reply))
+                            push(AssistantMessageEvent.Done(StopReason.STOP, reply))
+                        }
+                    },
+                ),
+            )
+            val vt = VirtualTerminal(columns = 126, rows = 32, isTty = true)
+            val mode = InteractiveMode(
+                session = session,
+                terminal = vt,
+                options = InteractiveModeOptions(
+                    tuiMode = TuiMode.FULLSCREEN,
+                    connectMcpOnStart = false,
+                    clipboardRead = { ClipboardPayload(image = ClipboardImage(png720p, "image/png")) },
+                ),
+                parentScope = benchScope,
+            )
+            val job = benchScope.async(start = CoroutineStart.UNDISPATCHED) { mode.run() }
+            try {
+                repeat(40) { i ->
+                    vt.sendInput("${BRACKETED_PASTE_START}file:///bench/shot.png\n/bench/App.kt$BRACKETED_PASTE_END")
+                    vt.sendInput("inspect-$i")
+                    vt.sendInput("\r")
+                    val deadline = System.nanoTime() + 5_000_000_000L
+                    while ((session.isBusy || deliveredTurns < i + 1) && System.nanoTime() < deadline) {
+                        Thread.sleep(0, 200_000)
+                    }
+                    if (deliveredTurns < i + 1) err++
+                    chk = chk * 31L + deliveredImages + vt.getRenderedLines().size
+                }
+                if (deliveredImages != 40) err++
+            } finally {
+                mode.requestExit(0)
+                runBlocking { job.await() }
+                session.dispose()
+            }
+            writtenBytes = vt.writes.sumOf { utf8ByteLength(it).toLong() }
+            if (writtenBytes == 0L) err++
+        } finally {
+            benchScope.cancel()
+        }
+        Triple(40L, writtenBytes, err to chk)
     }
 }

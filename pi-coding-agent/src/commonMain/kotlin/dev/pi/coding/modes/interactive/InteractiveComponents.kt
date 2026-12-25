@@ -287,13 +287,13 @@ public class WelcomeBannerComponent(
                 addChild(
                     Text(
                         InteractiveTheme.accent("/model  ") + InteractiveTheme.secondary("Switch model        ") +
-                            InteractiveTheme.accent("@file  ") + InteractiveTheme.secondary("Attach file"),
+                            InteractiveTheme.accent("Ctrl+V ") + InteractiveTheme.secondary("Paste image/file"),
                     ),
                 )
                 addChild(
                     Text(
                         InteractiveTheme.accent("Ctrl+O  ") + InteractiveTheme.secondary("Expand tools        ") +
-                            InteractiveTheme.accent("Ctrl+T ") + InteractiveTheme.secondary("Fold thinking"),
+                            InteractiveTheme.accent("@file  ") + InteractiveTheme.secondary("Attach file"),
                     ),
                 )
             }

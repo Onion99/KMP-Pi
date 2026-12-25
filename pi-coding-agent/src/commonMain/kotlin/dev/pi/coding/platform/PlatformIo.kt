@@ -159,9 +159,67 @@ public expect fun userHomeDir(): String
 public expect fun isWindowsPlatform(): Boolean
 
 /**
+ * Raw image payload read from the host system clipboard.
+ */
+public class ClipboardImage(
+    public val bytes: ByteArray,
+    public val mimeType: String,
+) {
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is ClipboardImage && mimeType == other.mimeType && bytes.contentEquals(other.bytes))
+
+    override fun hashCode(): Int = 31 * bytes.contentHashCode() + mimeType.hashCode()
+}
+
+/**
+ * Snapshot of the host system clipboard supporting OS-copied file lists, screenshots/images,
+ * and plain text simultaneously so callers can pick the best representation for the active context.
+ */
+public data class ClipboardPayload(
+    val filePaths: List<String> = emptyList(),
+    val image: ClipboardImage? = null,
+    val text: String? = null,
+) {
+    public val isEmpty: Boolean
+        get() = filePaths.isEmpty() && image == null && text.isNullOrEmpty()
+}
+
+/**
+ * Normalized image payload ready for multimodal LLM submission.
+ */
+public class ProcessedImage(
+    public val bytes: ByteArray,
+    public val mimeType: String,
+    public val width: Int? = null,
+    public val height: Int? = null,
+    public val originalWidth: Int? = null,
+    public val originalHeight: Int? = null,
+    public val wasResized: Boolean = false,
+    public val wasConverted: Boolean = false,
+)
+
+/**
  * Best-effort copy of [text] to the host system clipboard. Returns true on success.
  */
 public expect fun copyToClipboard(text: String): Boolean
+
+/**
+ * Best-effort read of the host system clipboard (copied OS files, image/screenshot, or plain text).
+ * Returns `null` if the clipboard is empty or unavailable in the current environment.
+ */
+public expect suspend fun readClipboard(): ClipboardPayload?
+
+/**
+ * Normalizes an image for multimodal LLM submission: converts BMP to PNG and downscales/recompresses
+ * oversized images so dimensions stay within [maxDimension] and payload size stays within [maxBytes].
+ * Returns `null` if the image cannot be processed on the current platform.
+ */
+public expect fun normalizeImageForModel(
+    bytes: ByteArray,
+    mimeType: String,
+    maxDimension: Int = 2000,
+    maxBytes: Int = 4_500_000,
+): ProcessedImage?
 
 /**
  * Thrown when launching the user's configured external editor fails (e.g. missing binary or non-zero exit)

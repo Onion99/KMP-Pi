@@ -4,6 +4,7 @@ package dev.pi.coding.platform
 
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.shortHexId
+import dev.pi.coding.resources.passthroughNormalizeImage
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
@@ -38,6 +39,7 @@ internal expect fun nativeListDirWithMetadata(path: String): List<DirEntryMeta>
 internal expect fun nativeRename(from: String, to: String): Boolean
 internal expect fun nativeRemove(path: String): Boolean
 internal expect fun nativeCopyToClipboard(text: String): Boolean
+internal expect suspend fun nativeReadClipboard(): ClipboardPayload?
 internal expect suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String?
 internal expect fun createNativeProcessExecutor(): ProcessExecutor
 internal expect suspend fun nativeRunSearchBinary(
@@ -673,6 +675,15 @@ public actual fun userHomeDir(): String = nativeUserHomeDir()
 public actual fun isWindowsPlatform(): Boolean = nativeIsWindows()
 
 public actual fun copyToClipboard(text: String): Boolean = nativeCopyToClipboard(text)
+
+public actual suspend fun readClipboard(): ClipboardPayload? = nativeReadClipboard()
+
+public actual fun normalizeImageForModel(
+    bytes: ByteArray,
+    mimeType: String,
+    maxDimension: Int,
+    maxBytes: Int,
+): ProcessedImage? = passthroughNormalizeImage(bytes, mimeType, maxDimension, maxBytes)
 
 public actual suspend fun openExternalEditor(initialText: String, extension: String): String? =
     nativeOpenExternalEditor(initialText, extension)

@@ -18,6 +18,7 @@ import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelInputModality
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolCall
@@ -35,11 +36,21 @@ import dev.pi.coding.messages.BashExecutionMessage
 import dev.pi.coding.messages.BranchSummaryMessage
 import dev.pi.coding.messages.CompactionSummaryMessage
 import dev.pi.coding.messages.CustomAppMessage
+import dev.pi.coding.platform.ClipboardImage
+import dev.pi.coding.platform.ClipboardPayload
 import dev.pi.coding.platform.ExternalEditorException
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.platform.copyToClipboard
 import dev.pi.coding.platform.openExternalEditor
+import dev.pi.coding.platform.readClipboard
+import dev.pi.coding.resources.DEFAULT_MAX_IMAGE_READ_BYTES
+import dev.pi.coding.resources.LoadedAttachment
+import dev.pi.coding.resources.ResolvedPastedFile
+import dev.pi.coding.resources.extractPastedFilePaths
+import dev.pi.coding.resources.formatAttachmentBytes
+import dev.pi.coding.resources.loadClipboardImage
+import dev.pi.coding.resources.loadMultimodalFile
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
 import dev.pi.coding.runtime.NavigateTreeOptions
@@ -74,6 +85,8 @@ import dev.pi.tui.core.TextSelection
 import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.VirtualTerminal
 import dev.pi.tui.input.AutocompleteItem
+import dev.pi.tui.input.BRACKETED_PASTE_END
+import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.input.CombinedAutocompleteProvider
 import dev.pi.tui.input.KeybindingsManager
 import dev.pi.tui.input.MouseEvent
@@ -111,6 +124,7 @@ public data class InteractiveModeOptions(
     val showHardwareCursor: Boolean = false,
     val inputFeedback: EditorInputFeedbackMode? = null,
     val clipboardCopy: (String) -> Boolean = ::copyToClipboard,
+    val clipboardRead: suspend () -> ClipboardPayload? = ::readClipboard,
     val externalEditor: suspend (String) -> String? = { current -> openExternalEditor(current) },
     val nowMs: () -> Long = ::currentTimeMillis,
 )
@@ -235,6 +249,37 @@ public class InteractiveMode(
     private var activeToast: String? = null
     private var toastJob: Job? = null
 
+    // Pending multimodal attachments referenced by atomic `[image #N ...]` / `[file #N ...]` editor markers
+    private sealed interface PendingAttachment {
+        val id: Int
+        val marker: String
+        val displayName: String
+
+        data class Image(
+            override val id: Int,
+            override val marker: String,
+            override val displayName: String,
+            val imageContent: ImageContent,
+            val width: Int?,
+            val height: Int?,
+            val byteSize: Int,
+        ) : PendingAttachment
+
+        data class TextFile(
+            override val id: Int,
+            override val marker: String,
+            override val displayName: String,
+            val absPath: String,
+            val content: String,
+            val byteSize: Int,
+            val lineCount: Int,
+        ) : PendingAttachment
+    }
+
+    private val pendingAttachments = LinkedHashMap<Int, PendingAttachment>()
+    private var nextAttachmentId: Int = 0
+    private var activePasteJob: Job? = null
+
     // Fullscreen mouse drag, scrollbar drag & multi-click (double-click word, triple-click line) selection state
     private var scrollbarDragActive: Boolean = false
     private var mouseDragActive: Boolean = false
@@ -279,10 +324,11 @@ public class InteractiveMode(
         theme = currentEditorTheme(isBash = false),
         keybindings = keybindings,
         scope = scope,
-        placeholder = "Ask Pi anything, /command, or !bash...",
+        placeholder = "Ask Pi anything, /command, !bash, or Ctrl+V paste...",
         onSubmit = { text -> handleEditorSubmit(text) },
         onFirstLineChange = { firstLine -> updateEditorAppearance(firstLine) },
         onExternalEditor = { launchExternalEditor() },
+        onBracketedPaste = { rawPasted -> handleBracketedPasteInterception(rawPasted) },
         inputFeedbackMode = inputFeedbackMode,
         feedbackClockMs = options.nowMs,
     )
@@ -1311,6 +1357,18 @@ public class InteractiveMode(
                                 }
                             }
                         }
+                    } else if (mouse.button == 2) {
+                        scrollbarDragActive = false
+                        mouseDragActive = false
+                        mouseMultiClickActive = false
+                        if (tui.clearSelection()) {
+                            renderEventLocked()
+                        }
+                        if (activeOverlay != null) {
+                            triggerOverlayClipboardPaste()
+                        } else if (tui.mode == TuiMode.FULLSCREEN) {
+                            triggerEditorClipboardPaste(preferImage = false)
+                        }
                     }
                 }
                 MouseEventKind.MOVE -> {
@@ -1402,6 +1460,21 @@ public class InteractiveMode(
             clearCtrlCConfirm()
         }
 
+        val isPasteAction = key == "ctrl+v" || key == "ctrl+shift+v" || key == "shift+insert" ||
+            keybindings.matchesParsed(key, "app.clipboard.paste")
+        val isPasteImageAction = key == "alt+v" || keybindings.matchesParsed(key, "app.clipboard.pasteImage")
+        if (isPasteAction || isPasteImageAction) {
+            if (activeOverlay != null) {
+                if (isPasteAction) {
+                    triggerOverlayClipboardPaste()
+                    return InputListenerResult(consume = true)
+                }
+                return null
+            }
+            triggerEditorClipboardPaste(preferImage = isPasteImageAction)
+            return InputListenerResult(consume = true)
+        }
+
         return when (key) {
             // Ctrl+K on empty editor (or Alt+K anytime) -> Unified Command Palette (Direction C)
             "ctrl+k" -> if (activeOverlay == null && editor.isEmpty()) {
@@ -1463,13 +1536,40 @@ public class InteractiveMode(
             }
             // Alt+Enter while streaming/retrying -> queue follow-up (only when no overlay is open)
             "alt+enter" -> if (activeOverlay == null && session.isBusy && !session.isCompacting) {
-                val text = editor.getExpandedText().trim()
-                if (text.isNotEmpty()) {
+                val rawText = editor.getExpandedText()
+                val draft = resolvePendingAttachments(rawText)
+                val trimmed = draft.promptText.trim()
+                if (trimmed.isNotEmpty() || draft.images.isNotEmpty() || draft.textBlocks.isNotEmpty()) {
                     editor.clear()
-                    val (expandedText, attachedImages, _) = expandInteractiveAtFiles(text, session.cwd, session.fs)
-                    session.followUp(expandedText, attachedImages)
+                    pendingAttachments.clear()
+                    val atExp = expandInteractiveAtFiles(trimmed, session.cwd, session.fs)
+                    val allTextBlocks = draft.textBlocks + atExp.textBlocks
+                    val allImages = draft.images + atExp.images
+                    val basePrompt = atExp.rawText.trim()
+                    val bodyPrompt = when {
+                        allTextBlocks.isEmpty() -> basePrompt
+                        basePrompt.isEmpty() -> allTextBlocks.joinToString("\n\n")
+                        else -> allTextBlocks.joinToString("\n\n") + "\n\n" + basePrompt
+                    }
+                    val finalPrompt = if (bodyPrompt.isBlank() && allImages.isNotEmpty()) {
+                        if (allImages.size == 1) "(see attached image)" else "(see ${allImages.size} attached images)"
+                    } else {
+                        bodyPrompt
+                    }
+                    if (allImages.isNotEmpty() && ModelInputModality.IMAGE !in session.model.input) {
+                        showToast(
+                            "Model ${session.model.provider}/${session.model.id} is text-only; image will be sent as placeholder.",
+                            InteractiveTheme::warning,
+                        )
+                    } else if (atExp.warnings.isNotEmpty()) {
+                        showToast(atExp.warnings.first(), InteractiveTheme::warning)
+                    }
+                    session.followUp(finalPrompt, allImages)
                     refreshActivityDisplayLocked()
-                    addNotice("Queued follow-up: $text")
+                    val summary = draft.displayText.ifBlank {
+                        "[+${allImages.size} image${if (allImages.size == 1) "" else "s"}]"
+                    }
+                    addNotice("Queued follow-up: $summary")
                     tui.renderNow()
                 }
                 InputListenerResult(consume = true)
@@ -1662,25 +1762,404 @@ public class InteractiveMode(
         }
     }
 
+    private data class ResolvedEditorDraft(
+        val promptText: String,
+        val displayText: String,
+        val textBlocks: List<String>,
+        val images: List<ImageContent>,
+        val attachedLabels: List<String>,
+        val hasAttachments: Boolean,
+    )
+
+    private fun triggerOverlayClipboardPaste() {
+        if (activePasteJob?.isActive == true) return
+        activePasteJob = scope.launch {
+            val payload = runCatching { options.clipboardRead() }.getOrNull()
+            tui.withRenderLock {
+                if (activeOverlay == null) return@withRenderLock
+                val pasteStr = payload?.text?.takeIf { it.isNotEmpty() }
+                    ?: payload?.filePaths?.takeIf { it.isNotEmpty() }?.joinToString(" ")
+                if (pasteStr.isNullOrEmpty()) {
+                    showToast("Clipboard has no text to paste.", InteractiveTheme::warning)
+                    tui.renderNow()
+                    return@withRenderLock
+                }
+                tui.getFocusedComponent()?.handleInput("$BRACKETED_PASTE_START$pasteStr$BRACKETED_PASTE_END")
+                tui.renderNow()
+            }
+        }
+    }
+
+    private fun triggerEditorClipboardPaste(preferImage: Boolean) {
+        if (activePasteJob?.isActive == true) return
+        activePasteJob = scope.launch {
+            val payload = runCatching { options.clipboardRead() }.getOrNull()
+            if (payload == null || payload.isEmpty) {
+                tui.withRenderLock {
+                    showToast("Clipboard is empty or unavailable.", InteractiveTheme::warning)
+                    tui.renderNow()
+                }
+                return@launch
+            }
+
+            // Prepare heavy attachment decoding/resizing off the TUI render lock.
+            val isBashMode = editor.firstLine().startsWith("!")
+            if (preferImage && payload.image != null) {
+                val loaded = loadClipboardImage(payload.image)
+                tui.withRenderLock {
+                    if (activeOverlay != null) return@withRenderLock
+                    applyLoadedClipboardImageLocked(loaded)
+                    tui.renderNow()
+                }
+                return@launch
+            }
+
+            if (payload.filePaths.isNotEmpty()) {
+                val existingFiles = payload.filePaths.mapNotNull { p ->
+                    val abs = runCatching { session.fs.resolve(session.cwd, p) }.getOrNull()
+                    if (abs != null && session.fs.exists(abs) && session.fs.isFile(abs)) {
+                        ResolvedPastedFile(displayPath = p, absPath = abs)
+                    } else {
+                        null
+                    }
+                }
+                if (existingFiles.isNotEmpty() && !isBashMode) {
+                    val loadedList = existingFiles.take(MAX_INTERACTIVE_ATTACHED_FILES).map { rf ->
+                        rf to loadMultimodalFile(
+                            rawPath = rf.absPath,
+                            cwd = session.cwd,
+                            fs = session.fs,
+                            maxTextBytes = MAX_INTERACTIVE_TEXT_FILE_BYTES,
+                            maxImageReadBytes = DEFAULT_MAX_IMAGE_READ_BYTES,
+                        )
+                    }
+                    val skippedExtra = (existingFiles.size - MAX_INTERACTIVE_ATTACHED_FILES).coerceAtLeast(0)
+                    tui.withRenderLock {
+                        if (activeOverlay != null) return@withRenderLock
+                        val fallbackText = payload.filePaths.joinToString(" ") { p ->
+                            if (' ' in p) "\"$p\"" else p
+                        }
+                        if (!applyLoadedFilesLocked(loadedList, skippedExtra)) {
+                            editor.pasteText(fallbackText)
+                        }
+                        tui.renderNow()
+                    }
+                    return@launch
+                }
+                val fallbackPaths = payload.filePaths.joinToString(" ") { p ->
+                    if (' ' in p) "\"$p\"" else p
+                }
+                tui.withRenderLock {
+                    if (activeOverlay != null) return@withRenderLock
+                    editor.pasteText(fallbackPaths)
+                    tui.renderNow()
+                }
+                return@launch
+            }
+
+            if (payload.image != null && payload.text.isNullOrBlank()) {
+                val loaded = loadClipboardImage(payload.image)
+                tui.withRenderLock {
+                    if (activeOverlay != null) return@withRenderLock
+                    applyLoadedClipboardImageLocked(loaded)
+                    tui.renderNow()
+                }
+                return@launch
+            }
+
+            val clipText = payload.text
+            if (!clipText.isNullOrEmpty()) {
+                val resolvedFiles = if (!isBashMode) {
+                    extractPastedFilePaths(clipText, session.cwd, session.fs)
+                } else {
+                    emptyList()
+                }
+                if (resolvedFiles.isNotEmpty()) {
+                    val loadedList = resolvedFiles.take(MAX_INTERACTIVE_ATTACHED_FILES).map { rf ->
+                        rf to loadMultimodalFile(
+                            rawPath = rf.absPath,
+                            cwd = session.cwd,
+                            fs = session.fs,
+                            maxTextBytes = MAX_INTERACTIVE_TEXT_FILE_BYTES,
+                            maxImageReadBytes = DEFAULT_MAX_IMAGE_READ_BYTES,
+                        )
+                    }
+                    val skippedExtra = (resolvedFiles.size - MAX_INTERACTIVE_ATTACHED_FILES).coerceAtLeast(0)
+                    tui.withRenderLock {
+                        if (activeOverlay != null) return@withRenderLock
+                        if (!applyLoadedFilesLocked(loadedList, skippedExtra)) {
+                            editor.pasteText(clipText)
+                        }
+                        tui.renderNow()
+                    }
+                    return@launch
+                }
+                tui.withRenderLock {
+                    if (activeOverlay != null) return@withRenderLock
+                    editor.pasteText(clipText)
+                    tui.renderNow()
+                }
+                return@launch
+            }
+
+            if (payload.image != null) {
+                val loaded = loadClipboardImage(payload.image)
+                tui.withRenderLock {
+                    if (activeOverlay != null) return@withRenderLock
+                    applyLoadedClipboardImageLocked(loaded)
+                    tui.renderNow()
+                }
+            }
+        }
+    }
+
+    private fun handleBracketedPasteInterception(rawPasted: String): Boolean {
+        if (editor.firstLine().startsWith("!")) return false
+        val resolvedFiles = extractPastedFilePaths(rawPasted, session.cwd, session.fs)
+        if (resolvedFiles.isEmpty()) return false
+        val loadedList = resolvedFiles.take(MAX_INTERACTIVE_ATTACHED_FILES).map { rf ->
+            rf to loadMultimodalFile(
+                rawPath = rf.absPath,
+                cwd = session.cwd,
+                fs = session.fs,
+                maxTextBytes = MAX_INTERACTIVE_TEXT_FILE_BYTES,
+                maxImageReadBytes = DEFAULT_MAX_IMAGE_READ_BYTES,
+            )
+        }
+        val skippedExtra = (resolvedFiles.size - MAX_INTERACTIVE_ATTACHED_FILES).coerceAtLeast(0)
+        return applyLoadedFilesLocked(loadedList, skippedExtra)
+    }
+
+    private fun sanitizeMarkerLabel(raw: String): String =
+        raw.replace(']', '_').replace('[', '_').replace('\n', ' ').replace('\r', ' ').trim().ifEmpty { "attachment" }
+
+    private fun registerPendingImageLocked(loaded: LoadedAttachment.Image): PendingAttachment.Image {
+        val id = ++nextAttachmentId
+        val safeName = sanitizeMarkerLabel(loaded.displayName)
+        val dimPart = if (loaded.width != null && loaded.height != null) " ${loaded.width}x${loaded.height}" else ""
+        val sizePart = if (loaded.absPath == null) " ${formatAttachmentBytes(loaded.byteSize.toLong())}" else ""
+        val marker = "[image #$id $safeName$dimPart$sizePart]"
+        val item = PendingAttachment.Image(
+            id = id,
+            marker = marker,
+            displayName = loaded.displayName,
+            imageContent = loaded.imageContent,
+            width = loaded.width,
+            height = loaded.height,
+            byteSize = loaded.byteSize,
+        )
+        pendingAttachments[id] = item
+        return item
+    }
+
+    private fun registerPendingTextFileLocked(
+        displayPath: String,
+        loaded: LoadedAttachment.TextFile,
+    ): PendingAttachment.TextFile {
+        val id = ++nextAttachmentId
+        val safeName = sanitizeMarkerLabel(loaded.displayName)
+        val metric = if (loaded.lineCount > 0) "${loaded.lineCount}L" else formatAttachmentBytes(loaded.byteSize.toLong())
+        val marker = "[file #$id $safeName $metric]"
+        val item = PendingAttachment.TextFile(
+            id = id,
+            marker = marker,
+            displayName = displayPath,
+            absPath = loaded.absPath,
+            content = loaded.content,
+            byteSize = loaded.byteSize,
+            lineCount = loaded.lineCount,
+        )
+        pendingAttachments[id] = item
+        return item
+    }
+
+    private fun applyLoadedClipboardImageLocked(loaded: LoadedAttachment) {
+        when (loaded) {
+            is LoadedAttachment.Image -> {
+                val pending = registerPendingImageLocked(loaded)
+                editor.insertTextAtCursor(pending.marker, prependSpaceIfAfterWord = true, appendTrailingSpace = true)
+                val dimStr = if (loaded.width != null && loaded.height != null) "${loaded.width}x${loaded.height}" else loaded.imageContent.mimeType
+                val resizeNote = if (loaded.wasResized && loaded.originalWidth != null && loaded.originalHeight != null) {
+                    ", resized from ${loaded.originalWidth}x${loaded.originalHeight}"
+                } else {
+                    ""
+                }
+                if (ModelInputModality.IMAGE !in session.model.input) {
+                    showToast(
+                        "⚠ Text-only model (${session.model.id}) · pasted image ($dimStr$resizeNote) — /model to switch",
+                        InteractiveTheme::warning,
+                    )
+                } else {
+                    showToast(
+                        "✓ Pasted image ($dimStr, ${formatAttachmentBytes(loaded.byteSize.toLong())}$resizeNote)",
+                        InteractiveTheme::success,
+                    )
+                }
+            }
+            is LoadedAttachment.Unsupported -> {
+                showToast(loaded.reason, InteractiveTheme::warning)
+            }
+            is LoadedAttachment.TextFile -> Unit
+        }
+    }
+
+    private fun applyLoadedFilesLocked(
+        loadedFiles: List<Pair<ResolvedPastedFile, LoadedAttachment>>,
+        skippedExtra: Int,
+    ): Boolean {
+        var attachedImages = 0
+        var attachedTexts = 0
+        var lastAttachedSummary = ""
+        val warnings = mutableListOf<String>()
+        var anyResizedNote: String? = null
+
+        for ((resolved, loaded) in loadedFiles) {
+            when (loaded) {
+                is LoadedAttachment.Image -> {
+                    val pending = registerPendingImageLocked(loaded)
+                    editor.insertTextAtCursor(pending.marker, prependSpaceIfAfterWord = true, appendTrailingSpace = true)
+                    attachedImages++
+                    val dimStr = if (loaded.width != null && loaded.height != null) " (${loaded.width}x${loaded.height})" else ""
+                    lastAttachedSummary = "${loaded.displayName}$dimStr"
+                    if (loaded.wasResized && loaded.originalWidth != null && loaded.originalHeight != null) {
+                        anyResizedNote = "resized from ${loaded.originalWidth}x${loaded.originalHeight}"
+                    }
+                }
+                is LoadedAttachment.TextFile -> {
+                    val pending = registerPendingTextFileLocked(resolved.displayPath, loaded)
+                    editor.insertTextAtCursor(pending.marker, prependSpaceIfAfterWord = true, appendTrailingSpace = true)
+                    attachedTexts++
+                    lastAttachedSummary = "${loaded.displayName} (${loaded.lineCount} lines)"
+                }
+                is LoadedAttachment.Unsupported -> {
+                    warnings += loaded.reason
+                }
+            }
+        }
+
+        if (skippedExtra > 0) {
+            warnings += "Skipped $skippedExtra extra file(s) (limit $MAX_INTERACTIVE_ATTACHED_FILES per paste)"
+        }
+
+        val totalAttached = attachedImages + attachedTexts
+        if (totalAttached == 0) {
+            if (warnings.isNotEmpty()) {
+                showToast(warnings.first(), InteractiveTheme::warning)
+            }
+            return false
+        }
+
+        val noVisionModel = attachedImages > 0 && ModelInputModality.IMAGE !in session.model.input
+        val summary = if (totalAttached == 1) {
+            val resizeSuffix = anyResizedNote?.let { ", $it" }.orEmpty()
+            "Attached $lastAttachedSummary$resizeSuffix"
+        } else {
+            val parts = buildList {
+                if (attachedImages > 0) add("$attachedImages image${if (attachedImages == 1) "" else "s"}")
+                if (attachedTexts > 0) add("$attachedTexts file${if (attachedTexts == 1) "" else "s"}")
+            }
+            "Attached ${parts.joinToString(" + ")}"
+        }
+        when {
+            noVisionModel -> showToast(
+                "⚠ Text-only model (${session.model.id}) · $summary (/model to switch)",
+                InteractiveTheme::warning,
+            )
+            warnings.isNotEmpty() -> showToast("$summary (${warnings.first()})", InteractiveTheme::warning)
+            else -> showToast("✓ $summary", InteractiveTheme::success)
+        }
+        return true
+    }
+
+    private fun resolvePendingAttachments(rawText: String): ResolvedEditorDraft {
+        if (pendingAttachments.isEmpty() || ("[image #" !in rawText && "[file #" !in rawText)) {
+            return ResolvedEditorDraft(
+                promptText = rawText,
+                displayText = rawText.trim(),
+                textBlocks = emptyList(),
+                images = emptyList(),
+                attachedLabels = emptyList(),
+                hasAttachments = false,
+            )
+        }
+        val textBlocks = ArrayList<String>()
+        val images = ArrayList<ImageContent>()
+        val labels = ArrayList<String>()
+        val seenIds = HashSet<Int>()
+
+        val sb = StringBuilder(rawText.length)
+        var lastIndex = 0
+        var hasPrecedingText = false
+        for (m in ATTACHMENT_MARKER_REGEX.findAll(rawText)) {
+            val chunk = rawText.substring(lastIndex, m.range.first)
+            sb.append(chunk)
+            if (!hasPrecedingText && chunk.any { !it.isWhitespace() }) {
+                hasPrecedingText = true
+            }
+            val id = m.groupValues[2].toIntOrNull()
+            val att = if (id != null) pendingAttachments[id] else null
+            if (att == null) {
+                sb.append(m.value)
+                hasPrecedingText = true
+            } else {
+                when (att) {
+                    is PendingAttachment.Image -> {
+                        if (seenIds.add(id!!)) {
+                            images += att.imageContent
+                            val dim = if (att.width != null && att.height != null) " (${att.width}x${att.height})" else ""
+                            labels += "${att.displayName}$dim"
+                        }
+                        if (hasPrecedingText) {
+                            sb.append(att.displayName)
+                        }
+                    }
+                    is PendingAttachment.TextFile -> {
+                        if (seenIds.add(id!!)) {
+                            textBlocks += """<file name="${att.displayName}">${'\n'}${att.content}${'\n'}</file>"""
+                            labels += att.displayName
+                        }
+                        sb.append(att.displayName)
+                        hasPrecedingText = true
+                    }
+                }
+            }
+            lastIndex = m.range.last + 1
+        }
+        if (lastIndex < rawText.length) {
+            sb.append(rawText, lastIndex, rawText.length)
+        }
+        val cleanedText = sb.toString().trim()
+        return ResolvedEditorDraft(
+            promptText = cleanedText,
+            displayText = cleanedText,
+            textBlocks = textBlocks,
+            images = images,
+            attachedLabels = labels,
+            hasAttachments = seenIds.isNotEmpty(),
+        )
+    }
+
     private fun handleEditorSubmit(rawInput: String, images: List<ImageContent> = emptyList()) {
-        val text = rawInput.trim()
-        if (text.isEmpty() && images.isEmpty()) return
+        val draft = resolvePendingAttachments(rawInput)
+        val rawTrimmed = rawInput.trim()
+        val text = draft.promptText.trim()
+        if (!draft.hasAttachments && text.isEmpty() && images.isEmpty()) return
         if (activeToast != null) {
             activeToast = null
             editor.invalidate()
         }
         toastJob?.cancel()
         toastJob = null
-        if (text.isNotEmpty()) {
-            editor.addToHistory(text)
+        if (draft.displayText.isNotEmpty()) {
+            editor.addToHistory(draft.displayText)
         }
         editor.clear()
         updateEditorAppearance("")
 
         // 1. Direct bash execution (!cmd or !!cmd) with live streaming & Esc cancellation
-        if (images.isEmpty() && text.startsWith("!")) {
-            val exclude = text.startsWith("!!")
-            val cmd = text.removePrefix(if (exclude) "!!" else "!").trim()
+        if (!draft.hasAttachments && images.isEmpty() && rawTrimmed.startsWith("!")) {
+            val exclude = rawTrimmed.startsWith("!!")
+            val cmd = rawTrimmed.removePrefix(if (exclude) "!!" else "!").trim()
             if (cmd.isEmpty()) return
             val comp = BashExecutionComponent(cmd, excludedFromContext = exclude)
             addChat(comp)
@@ -1718,11 +2197,11 @@ public class InteractiveMode(
         }
 
         // 2. Slash commands
-        if (images.isEmpty() && text.startsWith("/")) {
-            if (handleSlashCommand(text)) return
+        if (!draft.hasAttachments && images.isEmpty() && rawTrimmed.startsWith("/")) {
+            if (handleSlashCommand(rawTrimmed)) return
         }
 
-        // 3. Block gracefully while compacting or summarizing a branch (restore draft so user input is never lost)
+        // 3. Block gracefully while compacting or summarizing a branch (restore draft & pending attachments)
         if (session.isCompacting || activeTreeJob?.isActive == true) {
             editor.setText(rawInput)
             updateEditorAppearance(editor.firstLine())
@@ -1731,25 +2210,55 @@ public class InteractiveMode(
             return
         }
 
+        // Draft is accepted for submission — release pending attachment map cleanly
+        pendingAttachments.clear()
+
         // 4. Expand workspace `@file` references (text files & images) matching CLI `@file` behavior
-        val (expandedText, attachedImages, attachedFileNames) = expandInteractiveAtFiles(text, session.cwd, session.fs)
-        val allImages = if (attachedImages.isEmpty()) images else images + attachedImages
+        val atExp = expandInteractiveAtFiles(text, session.cwd, session.fs)
+        val allTextBlocks = draft.textBlocks + atExp.textBlocks
+        val allImages = buildList {
+            addAll(images)
+            addAll(draft.images)
+            addAll(atExp.images)
+        }
+        val allAttachedLabels = (draft.attachedLabels + atExp.attachedFiles).distinct()
+        val combinedBody = when {
+            allTextBlocks.isEmpty() -> atExp.rawText
+            atExp.rawText.isEmpty() -> allTextBlocks.joinToString("\n\n")
+            else -> allTextBlocks.joinToString("\n\n") + "\n\n" + atExp.rawText
+        }
+        val expandedText = if (combinedBody.isBlank() && allImages.isNotEmpty()) {
+            if (allImages.size == 1) "(see attached image)" else "(see ${allImages.size} attached images)"
+        } else {
+            combinedBody
+        }
+
+        if (allImages.isNotEmpty() && ModelInputModality.IMAGE !in session.model.input) {
+            showToast(
+                "Model ${session.model.provider}/${session.model.id} is text-only; attached image(s) sent as text placeholder.",
+                InteractiveTheme::warning,
+            )
+        } else if (atExp.warnings.isNotEmpty()) {
+            showToast(atExp.warnings.first(), InteractiveTheme::warning)
+        }
 
         // 5. While streaming or auto-retrying -> steer current run
         if (session.isBusy) {
             session.steer(expandedText, allImages)
             refreshActivityDisplayLocked()
-            addNotice("Steered: $text")
+            val steerSummary = draft.displayText.ifBlank {
+                "[+${allImages.size} image${if (allImages.size == 1) "" else "s"}]"
+            }
+            addNotice("Steered: $steerSummary")
             tui.renderNow()
             return
         }
 
         // 6. Normal user prompt
-        val displayPrompt = if (attachedFileNames.isEmpty()) {
-            text
-        } else {
-            val fileNote = attachedFileNames.joinToString(", ")
-            "$text\n\n_[Attached: $fileNote]_"
+        val displayPrompt = when {
+            allAttachedLabels.isEmpty() -> draft.displayText
+            draft.displayText.isEmpty() -> "_[Attached: ${allAttachedLabels.joinToString(", ")}]_"
+            else -> "${draft.displayText}\n\n_[Attached: ${allAttachedLabels.joinToString(", ")}]_"
         }
         pendingRenderedUserMessages++
         addChat(UserMessageComponent(displayPrompt, imageCount = allImages.size))
@@ -1813,6 +2322,7 @@ public class InteractiveMode(
                       /quit, /exit         Exit interactive mode
                       !cmd / !!cmd         Run shell command (Esc cancels; !! excludes from context)
                       Ctrl+O / Ctrl+T      Expand/collapse tools · Show/fold thinking
+                      Ctrl+V / Alt+V       Paste clipboard text, image/screenshot, or copied files (also right-click / drag-drop)
                       Ctrl+L / Ctrl+P      Open model picker · Cycle model
                       Shift+Tab / Ctrl+G   Cycle thinking · Edit in external ${'$'}VISUAL/${'$'}EDITOR
                       Alt+Enter / Alt+Up   Queue follow-up · Restore queued messages to editor
@@ -1843,6 +2353,7 @@ public class InteractiveMode(
                         return true
                     }
                     clearTranscript()
+                    pendingAttachments.clear()
                     updateEditorAppearance(editor.firstLine())
                     showToast("Started new session (${session.sessionId.take(8)}).", InteractiveTheme::success)
                 }
@@ -2255,6 +2766,13 @@ public class InteractiveMode(
             meta = "/settings",
             keywords = "preferences config compaction retry queue",
             onExecute = { openSettingsModal() },
+        )
+        entries += PaletteEntry(
+            category = PaletteCategory.ACTION,
+            label = "Paste From Clipboard (Text / Image / Files)",
+            meta = "Ctrl+V",
+            keywords = "clipboard paste image screenshot file multimodal",
+            onExecute = { triggerEditorClipboardPaste(preferImage = false) },
         )
         entries += PaletteEntry(
             category = PaletteCategory.ACTION,
@@ -3690,34 +4208,48 @@ public class InteractiveMode(
             ".cache",
         )
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val ATTACHMENT_MARKER_REGEX = Regex("\\[(image|file) #(\\d+) [^\\]]+\\]")
     }
 }
 
 private const val MAX_INTERACTIVE_TEXT_FILE_BYTES: Int = 64 * 1024
-private const val MAX_INTERACTIVE_IMAGE_FILE_BYTES: Int = 10 * 1024 * 1024
+private const val MAX_INTERACTIVE_IMAGE_FILE_BYTES: Int = 20 * 1024 * 1024
 private const val MAX_INTERACTIVE_ATTACHED_FILES: Int = 8
 
 internal data class InteractiveAtFileExpansion(
     val expandedPrompt: String,
     val images: List<ImageContent>,
     val attachedFiles: List<String>,
+    val textBlocks: List<String> = emptyList(),
+    val rawText: String = expandedPrompt,
+    val warnings: List<String> = emptyList(),
 )
 
 /**
  * Expands `@path/to/file` and `@"path with spaces"` references typed in interactive mode
  * when they resolve to existing regular workspace files (leaving unknown `@mentions` and emails untouched).
+ * Uses magic-byte sniffing, BMP->PNG conversion, and oversized image normalization via [loadMultimodalFile].
  */
-@OptIn(ExperimentalEncodingApi::class)
 internal fun expandInteractiveAtFiles(
     rawText: String,
     cwd: String,
     fs: FileSystem,
 ): InteractiveAtFileExpansion {
-    if ('@' !in rawText) return InteractiveAtFileExpansion(rawText, emptyList(), emptyList())
+    if ('@' !in rawText) {
+        return InteractiveAtFileExpansion(
+            expandedPrompt = rawText,
+            images = emptyList(),
+            attachedFiles = emptyList(),
+            textBlocks = emptyList(),
+            rawText = rawText,
+            warnings = emptyList(),
+        )
+    }
 
     val textBlocks = ArrayList<String>()
     val images = ArrayList<ImageContent>()
     val attached = ArrayList<String>()
+    val warnings = ArrayList<String>()
     val seen = HashSet<String>()
     val len = rawText.length
     var i = 0
@@ -3749,38 +4281,41 @@ internal fun expandInteractiveAtFiles(
         val (displayPath, absPath) = candidate
         if (!seen.add(absPath)) continue
 
-        val ext = absPath.substringAfterLast('.', "").lowercase()
-        val mime = when (ext) {
-            "png" -> "image/png"
-            "jpg", "jpeg" -> "image/jpeg"
-            "gif" -> "image/gif"
-            "webp" -> "image/webp"
-            else -> null
-        }
-        val fileSize = runCatching { fs.fileSize(absPath) }.getOrDefault(-1L)
-        if (mime != null) {
-            if (fileSize in 0L..MAX_INTERACTIVE_IMAGE_FILE_BYTES.toLong()) {
-                val bytes = runCatching { fs.readBytes(absPath) }.getOrNull() ?: continue
-                if (bytes.size <= MAX_INTERACTIVE_IMAGE_FILE_BYTES) {
-                    images += ImageContent(data = Base64.encode(bytes), mimeType = mime)
-                    attached += displayPath
-                }
-            }
-        } else if (fileSize in 0L..MAX_INTERACTIVE_TEXT_FILE_BYTES.toLong()) {
-            val bytes = runCatching { fs.readBytes(absPath) }.getOrNull() ?: continue
-            if (bytes.size <= MAX_INTERACTIVE_TEXT_FILE_BYTES && bytes.none { it == 0.toByte() }) {
-                val content = bytes.decodeToString()
-                textBlocks += """<file name="$displayPath">${'\n'}$content${'\n'}</file>"""
+        when (val loaded = loadMultimodalFile(
+            rawPath = absPath,
+            cwd = cwd,
+            fs = fs,
+            maxTextBytes = MAX_INTERACTIVE_TEXT_FILE_BYTES,
+            maxImageReadBytes = MAX_INTERACTIVE_IMAGE_FILE_BYTES.toLong(),
+            allowExtensionFallback = true,
+        )) {
+            is LoadedAttachment.Image -> {
+                images += loaded.imageContent
                 attached += displayPath
+            }
+            is LoadedAttachment.TextFile -> {
+                textBlocks += """<file name="$displayPath">${'\n'}${loaded.content}${'\n'}</file>"""
+                attached += displayPath
+            }
+            is LoadedAttachment.Unsupported -> {
+                warnings += loaded.reason
             }
         }
     }
 
-    if (textBlocks.isEmpty()) {
-        return InteractiveAtFileExpansion(rawText, images, attached)
+    val expanded = if (textBlocks.isEmpty()) {
+        rawText
+    } else {
+        textBlocks.joinToString("\n\n") + "\n\n" + rawText
     }
-    val expanded = textBlocks.joinToString("\n\n") + "\n\n" + rawText
-    return InteractiveAtFileExpansion(expanded, images, attached)
+    return InteractiveAtFileExpansion(
+        expandedPrompt = expanded,
+        images = images,
+        attachedFiles = attached,
+        textBlocks = textBlocks,
+        rawText = rawText,
+        warnings = warnings,
+    )
 }
 
 private fun resolveExistingAtFile(rawPath: String, cwd: String, fs: FileSystem): Pair<String, String>? {

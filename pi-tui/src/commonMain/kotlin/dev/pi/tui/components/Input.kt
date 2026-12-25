@@ -56,7 +56,8 @@ public class Input(
 
     override fun handleInput(data: String) {
         extractBracketedPaste(data)?.let { pasted ->
-            val clean = pasted.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+            val clean = sanitizePastedText(pasted, multiline = false)
+            if (clean.isEmpty()) return
             pushUndo()
             lastActionWasYank = false
             value = value.substring(0, cursor) + clean + value.substring(cursor)
@@ -253,11 +254,7 @@ public class SingleLineTextBuffer(
     }
 
     public fun insertText(raw: String): Boolean {
-        val cleaned = if (secret) {
-            raw.replace("\r", "").replace("\n", "").trim()
-        } else {
-            raw.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
-        }
+        val cleaned = sanitizePastedText(raw, multiline = false, trimSecret = secret)
         if (cleaned.isEmpty()) return false
         val safeCursor = cursor.coerceIn(0, value.length)
         value = value.substring(0, safeCursor) + cleaned + value.substring(safeCursor)

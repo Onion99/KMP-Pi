@@ -1,6 +1,9 @@
 package dev.pi.coding.platform
 
 import dev.pi.ai.util.shortHexId
+import dev.pi.coding.resources.decodeFileUri
+import dev.pi.coding.resources.detectImageMimeTypeFromBytes
+import dev.pi.coding.resources.parseImageDimensions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -736,6 +739,535 @@ public actual fun copyToClipboard(text: String): Boolean {
         if (ok) return true
     }
     return false
+}
+
+private const val MAX_CLIPBOARD_READ_BYTES: Int = 20 * 1024 * 1024
+private const val CLIPBOARD_CMD_TIMEOUT_MS: Long = 4_000L
+
+public actual suspend fun readClipboard(): ClipboardPayload? = withContext(Dispatchers.IO) {
+    // 1. Try AWT system clipboard when running in a non-headless desktop environment (Windows/macOS/X11)
+    val awtPayload = runCatching {
+        if (!java.awt.GraphicsEnvironment.isHeadless()) {
+            readAwtClipboard()
+        } else {
+            null
+        }
+    }.getOrNull()
+    if (awtPayload != null && !awtPayload.isEmpty) {
+        return@withContext awtPayload
+    }
+
+    // 2. Fallback to OS clipboard CLI utilities (headless JVM, Wayland, WSL, SSH/remote sessions)
+    val os = System.getProperty("os.name").orEmpty().lowercase()
+    when {
+        "win" in os -> readWindowsPowerShellClipboard()
+        "mac" in os -> readMacOsClipboard()
+        else -> readLinuxOrWslClipboard()
+    }
+}
+
+private fun readAwtClipboard(): ClipboardPayload? {
+    val clipboard = java.awt.Toolkit.getDefaultToolkit().systemClipboard
+    val contents = clipboard.getContents(null) ?: return null
+
+    val filePaths = if (contents.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor)) {
+        runCatching {
+            @Suppress("UNCHECKED_CAST")
+            val files = contents.getTransferData(java.awt.datatransfer.DataFlavor.javaFileListFlavor) as? List<*>
+            files.orEmpty().mapNotNull { (it as? File)?.absolutePath }
+        }.getOrDefault(emptyList())
+    } else {
+        emptyList()
+    }
+
+    val text = if (contents.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.stringFlavor)) {
+        runCatching {
+            contents.getTransferData(java.awt.datatransfer.DataFlavor.stringFlavor) as? String
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    } else {
+        null
+    }
+
+    // Skip expensive image encoding when Explorer/Finder file list already supplies the exact files.
+    val image = if (filePaths.isEmpty() && contents.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.imageFlavor)) {
+        runCatching {
+            val awtImage = contents.getTransferData(java.awt.datatransfer.DataFlavor.imageFlavor) as? java.awt.Image
+            if (awtImage != null) encodeAwtImageToPng(awtImage)?.let { ClipboardImage(it, "image/png") } else null
+        }.getOrNull()
+    } else {
+        null
+    }
+
+    val payload = ClipboardPayload(filePaths = filePaths, image = image, text = text)
+    return if (payload.isEmpty) null else payload
+}
+
+private fun encodeAwtImageToPng(awtImage: java.awt.Image): ByteArray? {
+    val buffered: java.awt.image.BufferedImage = if (awtImage is java.awt.image.BufferedImage) {
+        awtImage
+    } else {
+        val loaded = javax.swing.ImageIcon(awtImage).image
+        val w = loaded.getWidth(null)
+        val h = loaded.getHeight(null)
+        if (w <= 0 || h <= 0) return null
+        val bi = java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+        val g = bi.createGraphics()
+        try {
+            g.drawImage(loaded, 0, 0, null)
+        } finally {
+            g.dispose()
+        }
+        bi
+    }
+    if (buffered.width <= 0 || buffered.height <= 0) return null
+    val baos = ByteArrayOutputStream()
+    return if (javax.imageio.ImageIO.write(buffered, "png", baos)) baos.toByteArray() else null
+}
+
+private fun runClipboardCommandBytes(cmd: List<String>, maxBytes: Int = MAX_CLIPBOARD_READ_BYTES): ByteArray? {
+    return runCatching {
+        val proc = ProcessBuilder(cmd)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        runCatching { proc.outputStream.close() }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var exceeded = false
+        proc.inputStream.use { inp ->
+            while (true) {
+                val n = inp.read(buf)
+                if (n < 0) break
+                if (out.size() + n > maxBytes) {
+                    exceeded = true
+                    break
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        val finished = proc.waitFor(CLIPBOARD_CMD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            return@runCatching null
+        }
+        if (exceeded || proc.exitValue() != 0) null else out.toByteArray()
+    }.getOrNull()
+}
+
+private fun readWindowsPowerShellClipboard(executable: String = "powershell.exe"): ClipboardPayload? {
+    val tmpPng = Files.createTempFile("pi-clip-", ".png")
+    return try {
+        val escapedTmp = tmpPng.toAbsolutePath().toString().replace("'", "''")
+        val script = """
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+            ${'$'}files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+            if (${'$'}files -and ${'$'}files.Count -gt 0) {
+                [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+                Write-Output '__PI_CLIP_FILES__'
+                foreach (${'$'}f in ${'$'}files) { Write-Output ${'$'}f }
+                exit 0
+            }
+            ${'$'}hasText = [System.Windows.Forms.Clipboard]::ContainsText()
+            ${'$'}hasImg = [System.Windows.Forms.Clipboard]::ContainsImage()
+            if (${'$'}hasImg) {
+                ${'$'}img = [System.Windows.Forms.Clipboard]::GetImage()
+                if (${'$'}img) { ${'$'}img.Save('$escapedTmp', [System.Drawing.Imaging.ImageFormat]::Png) }
+            }
+            if (${'$'}hasText) {
+                [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+                Write-Output '__PI_CLIP_TEXT__'
+                [Console]::Out.Write([System.Windows.Forms.Clipboard]::GetText())
+            } elseif (${'$'}hasImg) {
+                Write-Output '__PI_CLIP_IMG__'
+            }
+        """.trimIndent()
+        val raw = runClipboardCommandBytes(listOf(executable, "-NoProfile", "-NonInteractive", "-Sta", "-Command", script))
+        val outStr = raw?.toString(StandardCharsets.UTF_8).orEmpty()
+        val imgBytes = runCatching {
+            if (Files.exists(tmpPng) && Files.size(tmpPng) > 0L) Files.readAllBytes(tmpPng) else null
+        }.getOrNull()
+        val clipImage = imgBytes?.takeIf { it.isNotEmpty() }?.let { ClipboardImage(it, "image/png") }
+
+        when {
+            outStr.startsWith("__PI_CLIP_FILES__") -> {
+                val paths = outStr.lineSequence().drop(1).map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                ClipboardPayload(filePaths = paths).takeUnless { it.isEmpty }
+            }
+            outStr.startsWith("__PI_CLIP_TEXT__") -> {
+                val nl = outStr.indexOf('\n')
+                val text = if (nl >= 0) outStr.substring(nl + 1) else ""
+                ClipboardPayload(image = clipImage, text = text.ifEmpty { null }).takeUnless { it.isEmpty }
+            }
+            clipImage != null -> ClipboardPayload(image = clipImage)
+            else -> null
+        }
+    } finally {
+        runCatching { Files.deleteIfExists(tmpPng) }
+    }
+}
+
+private fun readMacOsClipboard(): ClipboardPayload? {
+    val tmpPng = Files.createTempFile("pi-clip-", ".png")
+    return try {
+        val escapedTmp = tmpPng.toAbsolutePath().toString().replace("\"", "\\\"")
+        // Attempt PNG / TIFF pasteboard extraction via AppleScript
+        val imgScript = """
+            try
+                set theData to the clipboard as «class PNGf»
+                set outFile to open for access POSIX file "$escapedTmp" with write permission
+                set eof of outFile to 0
+                write theData to outFile
+                close access outFile
+                return "ok"
+            on error
+                try
+                    set theData to the clipboard as TIFF picture
+                    set outFile to open for access POSIX file "$escapedTmp" with write permission
+                    set eof of outFile to 0
+                    write theData to outFile
+                    close access outFile
+                    return "tiff"
+                on error
+                    return "none"
+                end try
+            end try
+        """.trimIndent()
+        val imgRes = runClipboardCommandBytes(listOf("osascript", "-e", imgScript))
+            ?.toString(StandardCharsets.UTF_8)?.trim().orEmpty()
+        var clipImage: ClipboardImage? = null
+        if (imgRes == "ok" || imgRes == "tiff") {
+            if (imgRes == "tiff") {
+                runClipboardCommandBytes(listOf("sips", "-s", "format", "png", tmpPng.toAbsolutePath().toString(), "--out", tmpPng.toAbsolutePath().toString()))
+            }
+            val bytes = runCatching { Files.readAllBytes(tmpPng) }.getOrNull()
+            val mime = bytes?.let(::detectImageMimeTypeFromBytes)
+            if (bytes != null && mime != null) {
+                clipImage = ClipboardImage(bytes, mime)
+            }
+        }
+        val text = runClipboardCommandBytes(listOf("pbpaste"))
+            ?.toString(StandardCharsets.UTF_8)
+            ?.takeIf { it.isNotEmpty() }
+        ClipboardPayload(image = clipImage, text = text).takeUnless { it.isEmpty }
+    } finally {
+        runCatching { Files.deleteIfExists(tmpPng) }
+    }
+}
+
+private fun readLinuxOrWslClipboard(): ClipboardPayload? {
+    val isWayland = !System.getenv("WAYLAND_DISPLAY").isNullOrBlank()
+    val preferredImageMimes = listOf("image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp")
+
+    if (isWayland) {
+        val types = runClipboardCommandBytes(listOf("wl-paste", "--list-types"))
+            ?.toString(StandardCharsets.UTF_8)
+            ?.lineSequence()?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.toSet()
+            .orEmpty()
+        if (types.isNotEmpty()) {
+            val filePaths = if ("text/uri-list" in types) {
+                runClipboardCommandBytes(listOf("wl-paste", "--type", "text/uri-list", "--no-newline"))
+                    ?.toString(StandardCharsets.UTF_8)?.let(::parseUriListPaths).orEmpty()
+            } else {
+                emptyList()
+            }
+            val imageMime = if (filePaths.isEmpty()) preferredImageMimes.firstOrNull { it in types } else null
+            val clipImage = imageMime?.let { mime ->
+                runClipboardCommandBytes(listOf("wl-paste", "--type", mime, "--no-newline"))
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { ClipboardImage(it, mime) }
+            }
+            val text = if ("text/plain;charset=utf-8" in types || "text/plain" in types || "utf8_string" in types) {
+                runClipboardCommandBytes(listOf("wl-paste", "--no-newline"))
+                    ?.toString(StandardCharsets.UTF_8)?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val payload = ClipboardPayload(filePaths = filePaths, image = clipImage, text = text)
+            if (!payload.isEmpty) return payload
+        }
+    }
+
+    // X11 (xclip / xsel)
+    val xTargets = runClipboardCommandBytes(listOf("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"))
+        ?.toString(StandardCharsets.UTF_8)
+        ?.lineSequence()?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.toSet()
+        .orEmpty()
+    if (xTargets.isNotEmpty()) {
+        val filePaths = if ("text/uri-list" in xTargets) {
+            runClipboardCommandBytes(listOf("xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"))
+                ?.toString(StandardCharsets.UTF_8)?.let(::parseUriListPaths).orEmpty()
+        } else {
+            emptyList()
+        }
+        val imageMime = if (filePaths.isEmpty()) preferredImageMimes.firstOrNull { it in xTargets } else null
+        val clipImage = imageMime?.let { mime ->
+            runClipboardCommandBytes(listOf("xclip", "-selection", "clipboard", "-t", mime, "-o"))
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { ClipboardImage(it, mime) }
+        }
+        val text = runClipboardCommandBytes(listOf("xclip", "-selection", "clipboard", "-o"))
+            ?.toString(StandardCharsets.UTF_8)?.takeIf { it.isNotEmpty() }
+        val payload = ClipboardPayload(filePaths = filePaths, image = clipImage, text = text)
+        if (!payload.isEmpty) return payload
+    }
+
+    val xselText = runClipboardCommandBytes(listOf("xsel", "--clipboard", "--output"))
+        ?.toString(StandardCharsets.UTF_8)?.takeIf { it.isNotEmpty() }
+    if (xselText != null) return ClipboardPayload(text = xselText)
+
+    // WSL fallback via powershell.exe
+    val isWsl = !System.getenv("WSL_DISTRO_NAME").isNullOrBlank() ||
+        runCatching { File("/proc/version").takeIf { it.isFile }?.readText()?.contains("microsoft", ignoreCase = true) == true }
+            .getOrDefault(false)
+    if (isWsl) {
+        return readWindowsPowerShellClipboard("powershell.exe")
+    }
+    return null
+}
+
+private fun parseUriListPaths(raw: String): List<String> =
+    raw.lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && !it.startsWith("#") }
+        .mapNotNull { line ->
+            if (line.startsWith("file://", ignoreCase = true)) decodeFileUri(line) else null
+        }
+        .toList()
+
+private val JVM_DIRECT_IMAGE_MIMES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
+// Cap simultaneous heavy ImageIO decode/scale/encode operations to prevent 4K raster heap spikes
+// and JVM JNI GCLocker contention when many images are attached concurrently.
+private val JVM_IMAGE_IO_SEMAPHORE = java.util.concurrent.Semaphore(
+    minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(2)),
+)
+
+public actual fun normalizeImageForModel(
+    bytes: ByteArray,
+    mimeType: String,
+    maxDimension: Int,
+    maxBytes: Int,
+): ProcessedImage? {
+    if (bytes.isEmpty()) return null
+    val detected = detectImageMimeTypeFromBytes(bytes) ?: mimeType
+    val dims = parseImageDimensions(bytes, detected)
+
+    // Fast path: already a supported non-BMP format within both dimension & payload limits.
+    if (detected != "image/bmp" &&
+        detected in JVM_DIRECT_IMAGE_MIMES &&
+        bytes.size <= maxBytes &&
+        (dims == null || (dims.first <= maxDimension && dims.second <= maxDimension))
+    ) {
+        return ProcessedImage(
+            bytes = bytes,
+            mimeType = detected,
+            width = dims?.first,
+            height = dims?.second,
+            originalWidth = dims?.first,
+            originalHeight = dims?.second,
+            wasResized = false,
+            wasConverted = false,
+        )
+    }
+
+    JVM_IMAGE_IO_SEMAPHORE.acquire()
+    try {
+        // Use in-memory ImageInputStream so ImageIO never creates %TEMP% disk cache files.
+        // Note: ImageIO.read(ImageInputStream) closes `iis` internally, so avoid double-close IOException.
+        val decoded = runCatching {
+            val iis = javax.imageio.stream.MemoryCacheImageInputStream(java.io.ByteArrayInputStream(bytes))
+            try {
+                javax.imageio.ImageIO.read(iis)
+            } finally {
+                runCatching { iis.close() }
+            }
+        }.getOrNull() ?: return if (detected != "image/bmp" && bytes.size <= maxBytes) {
+            ProcessedImage(
+                bytes = bytes,
+                mimeType = detected,
+                width = dims?.first,
+                height = dims?.second,
+                originalWidth = dims?.first,
+                originalHeight = dims?.second,
+                wasResized = false,
+                wasConverted = false,
+            )
+        } else {
+            null
+        }
+
+        try {
+            val origW = decoded.width
+            val origH = decoded.height
+            if (origW <= 0 || origH <= 0) return null
+
+            val curDimLimit = maxDimension.coerceAtLeast(256)
+            val preferJpeg = detected == "image/jpeg"
+
+            // Progressively try scaling at maxDimension, then smaller caps if the encoded image still exceeds maxBytes.
+            val dimensionSteps = listOf(curDimLimit, minOf(curDimLimit, 1536), minOf(curDimLimit, 1024), minOf(curDimLimit, 768))
+                .distinct()
+
+            for (dimLimit in dimensionSteps) {
+                val scaled = scaleBufferedImageIfNeeded(decoded, dimLimit)
+                try {
+                    val w = scaled.width
+                    val h = scaled.height
+                    val resized = w != origW || h != origH
+
+                    // 1. Try lossless PNG first unless source was JPEG or an unshrunk PNG already exceeded maxBytes.
+                    val skipRedundantPng = !resized && detected == "image/png" && bytes.size > maxBytes
+                    if (!preferJpeg && !skipRedundantPng) {
+                        val pngBytes = encodePng(scaled)
+                        if (pngBytes != null && pngBytes.size <= maxBytes) {
+                            return ProcessedImage(
+                                bytes = pngBytes,
+                                mimeType = "image/png",
+                                width = w,
+                                height = h,
+                                originalWidth = origW,
+                                originalHeight = origH,
+                                wasResized = resized,
+                                wasConverted = detected != "image/png",
+                            )
+                        }
+                    }
+
+                    // 2. Try JPEG with stepped quality (also used as fallback when huge PNG exceeds maxBytes)
+                    for (quality in floatArrayOf(0.86f, 0.74f, 0.60f, 0.45f)) {
+                        val jpgBytes = encodeJpeg(scaled, quality)
+                        if (jpgBytes != null && jpgBytes.size <= maxBytes) {
+                            return ProcessedImage(
+                                bytes = jpgBytes,
+                                mimeType = "image/jpeg",
+                                width = w,
+                                height = h,
+                                originalWidth = origW,
+                                originalHeight = origH,
+                                wasResized = resized,
+                                wasConverted = detected != "image/jpeg",
+                            )
+                        }
+                    }
+                } finally {
+                    if (scaled !== decoded) scaled.flush()
+                }
+            }
+            return null
+        } finally {
+            decoded.flush()
+        }
+    } finally {
+        JVM_IMAGE_IO_SEMAPHORE.release()
+    }
+}
+
+private fun scaleBufferedImageIfNeeded(
+    source: java.awt.image.BufferedImage,
+    maxDimension: Int,
+): java.awt.image.BufferedImage {
+    val origW = source.width
+    val origH = source.height
+    val longest = maxOf(origW, origH)
+    if (longest <= maxDimension) return source
+
+    val ratio = maxDimension.toDouble() / longest.toDouble()
+    val targetW = (origW * ratio).toInt().coerceAtLeast(1)
+    val targetH = (origH * ratio).toInt().coerceAtLeast(1)
+    val imgType = if (source.colorModel.hasAlpha()) {
+        java.awt.image.BufferedImage.TYPE_INT_ARGB
+    } else {
+        java.awt.image.BufferedImage.TYPE_INT_RGB
+    }
+
+    // Progressive half-step bilinear downscaling keeps UI screenshot text crisp while staying 4-6x faster than bicubic.
+    var current = source
+    var w = origW
+    var h = origH
+    while (w / 2 > targetW && h / 2 > targetH) {
+        val nextW = (w / 2).coerceAtLeast(targetW)
+        val nextH = (h / 2).coerceAtLeast(targetH)
+        val next = drawScaled(current, nextW, nextH, imgType)
+        if (current !== source) current.flush()
+        current = next
+        w = nextW
+        h = nextH
+    }
+    if (w == targetW && h == targetH) return current
+    val finalImg = drawScaled(current, targetW, targetH, imgType)
+    if (current !== source) current.flush()
+    return finalImg
+}
+
+private fun drawScaled(
+    src: java.awt.image.BufferedImage,
+    w: Int,
+    h: Int,
+    imgType: Int,
+): java.awt.image.BufferedImage {
+    val dst = java.awt.image.BufferedImage(w, h, imgType)
+    val g = dst.createGraphics()
+    try {
+        g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+        g.setRenderingHint(java.awt.RenderingHints.KEY_RENDERING, java.awt.RenderingHints.VALUE_RENDER_SPEED)
+        g.drawImage(src, 0, 0, w, h, null)
+    } finally {
+        g.dispose()
+    }
+    return dst
+}
+
+private fun encodePng(img: java.awt.image.BufferedImage): ByteArray? {
+    val out = ByteArrayOutputStream(minOf(img.width * img.height, 256 * 1024).coerceAtLeast(4096))
+    return try {
+        val ok = javax.imageio.stream.MemoryCacheImageOutputStream(out).use { ios ->
+            javax.imageio.ImageIO.write(img, "png", ios)
+        }
+        if (ok && out.size() > 0) out.toByteArray() else null
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+private fun encodeJpeg(img: java.awt.image.BufferedImage, quality: Float): ByteArray? {
+    // Flatten alpha onto a white background before JPEG encoding so ImageIO never emits corrupted channels.
+    val rgb = if (img.type == java.awt.image.BufferedImage.TYPE_INT_RGB) {
+        img
+    } else {
+        val flattened = java.awt.image.BufferedImage(img.width, img.height, java.awt.image.BufferedImage.TYPE_INT_RGB)
+        val g = flattened.createGraphics()
+        try {
+            g.color = java.awt.Color.WHITE
+            g.fillRect(0, 0, img.width, img.height)
+            g.drawImage(img, 0, 0, null)
+        } finally {
+            g.dispose()
+        }
+        flattened
+    }
+    val writers = javax.imageio.ImageIO.getImageWritersByFormatName("jpeg")
+    if (!writers.hasNext()) {
+        if (rgb !== img) rgb.flush()
+        return null
+    }
+    val writer = writers.next()
+    val out = ByteArrayOutputStream(64 * 1024)
+    return try {
+        javax.imageio.stream.MemoryCacheImageOutputStream(out).use { ios ->
+            writer.output = ios
+            val param = writer.defaultWriteParam
+            if (param.canWriteCompressed()) {
+                param.compressionMode = javax.imageio.ImageWriteParam.MODE_EXPLICIT
+                param.compressionQuality = quality.coerceIn(0.1f, 1.0f)
+            }
+            writer.write(null, javax.imageio.IIOImage(rgb, null, null), param)
+            ios.flush()
+        }
+        out.toByteArray()
+    } catch (_: Throwable) {
+        null
+    } finally {
+        writer.dispose()
+        if (rgb !== img) rgb.flush()
+    }
 }
 
 public actual suspend fun openExternalEditor(initialText: String, extension: String): String? =

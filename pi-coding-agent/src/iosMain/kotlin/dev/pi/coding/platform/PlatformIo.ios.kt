@@ -2,6 +2,8 @@ package dev.pi.coding.platform
 
 internal actual fun nativeCopyToClipboard(text: String): Boolean = false
 
+internal actual suspend fun nativeReadClipboard(): ClipboardPayload? = null
+
 internal actual suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String? = null
 
 internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : ProcessExecutor {

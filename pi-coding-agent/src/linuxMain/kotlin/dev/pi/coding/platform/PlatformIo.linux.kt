@@ -3,6 +3,8 @@
 package dev.pi.coding.platform
 
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.coding.resources.decodeFileUri
+import dev.pi.coding.resources.detectImageMimeTypeFromBytes
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
@@ -240,6 +242,137 @@ internal actual fun nativeCopyToClipboard(text: String): Boolean {
         listOf("xsel", "--clipboard", "--input"),
     )
     return candidates.any { tryLinuxClipboardCommand(it, bytes) }
+}
+
+private fun readLinuxClipboardCommandBytes(args: List<String>, maxBytes: Int = 20 * 1024 * 1024): ByteArray? = memScoped {
+    val outPipe = allocArray<IntVar>(2)
+    if (pipe(outPipe) != 0) return null
+    val readFd = outPipe[0]
+    val writeFd = outPipe[1]
+    val argv = allocArray<CPointerVar<ByteVar>>(args.size + 1)
+    for (i in args.indices) argv[i] = args[i].cstr.ptr
+    argv[args.size] = null
+
+    val pid = fork()
+    if (pid < 0) {
+        close(readFd)
+        close(writeFd)
+        return null
+    }
+    if (pid == 0) {
+        val devNullIn = open("/dev/null", O_RDONLY)
+        if (devNullIn >= 0) {
+            dup2(devNullIn, STDIN_FILENO)
+            if (devNullIn != STDIN_FILENO) close(devNullIn)
+        }
+        dup2(writeFd, STDOUT_FILENO)
+        val devNullErr = open("/dev/null", O_WRONLY)
+        if (devNullErr >= 0) {
+            dup2(devNullErr, STDERR_FILENO)
+            if (devNullErr != STDERR_FILENO) close(devNullErr)
+        }
+        close(readFd)
+        close(writeFd)
+        execvp(args[0], argv)
+        _exit(127)
+    }
+    close(writeFd)
+
+    val chunks = ArrayList<ByteArray>()
+    var total = 0
+    var exceeded = false
+    val buf = ByteArray(8192)
+    buf.usePinned { pinned ->
+        while (true) {
+            val n = read(readFd, pinned.addressOf(0), buf.size.convert()).toInt()
+            if (n > 0) {
+                if (total + n > maxBytes) {
+                    exceeded = true
+                    break
+                }
+                chunks.add(buf.copyOf(n))
+                total += n
+            } else if (n == 0) {
+                break
+            } else if (errno == EINTR) {
+                continue
+            } else {
+                break
+            }
+        }
+    }
+    close(readFd)
+    val status = alloc<IntVar>()
+    while (true) {
+        val r = waitpid(pid, status.ptr, 0)
+        if (r < 0 && errno == EINTR) continue
+        break
+    }
+    if (exceeded || status.value != 0 || total <= 0) return null
+    val out = ByteArray(total)
+    var off = 0
+    for (c in chunks) {
+        c.copyInto(out, off)
+        off += c.size
+    }
+    out
+}
+
+internal actual suspend fun nativeReadClipboard(): ClipboardPayload? = withContext(Dispatchers.IO) {
+    val isWayland = !getenv("WAYLAND_DISPLAY")?.toKString().isNullOrBlank()
+    val preferredMimes = listOf("image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp")
+
+    if (isWayland) {
+        val types = readLinuxClipboardCommandBytes(listOf("wl-paste", "--list-types"), maxBytes = 64 * 1024)
+            ?.decodeToString()?.lineSequence()?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.toSet()
+            .orEmpty()
+        if (types.isNotEmpty()) {
+            val filePaths = if ("text/uri-list" in types) {
+                readLinuxClipboardCommandBytes(listOf("wl-paste", "--type", "text/uri-list", "--no-newline"), maxBytes = 256 * 1024)
+                    ?.decodeToString()?.lineSequence()?.map { it.trim() }
+                    ?.filter { it.startsWith("file://", ignoreCase = true) }?.map(::decodeFileUri)?.toList().orEmpty()
+            } else {
+                emptyList()
+            }
+            val imgMime = if (filePaths.isEmpty()) preferredMimes.firstOrNull { it in types } else null
+            val clipImg = imgMime?.let { mime ->
+                readLinuxClipboardCommandBytes(listOf("wl-paste", "--type", mime, "--no-newline"))
+                    ?.takeIf { detectImageMimeTypeFromBytes(it) != null }
+                    ?.let { ClipboardImage(it, mime) }
+            }
+            val text = readLinuxClipboardCommandBytes(listOf("wl-paste", "--no-newline"), maxBytes = 4 * 1024 * 1024)
+                ?.decodeToString()?.takeIf { it.isNotEmpty() }
+            val payload = ClipboardPayload(filePaths = filePaths, image = clipImg, text = text)
+            if (!payload.isEmpty) return@withContext payload
+        }
+    }
+
+    val targets = readLinuxClipboardCommandBytes(listOf("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"), maxBytes = 64 * 1024)
+        ?.decodeToString()?.lineSequence()?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.toSet()
+        .orEmpty()
+    if (targets.isNotEmpty()) {
+        val filePaths = if ("text/uri-list" in targets) {
+            readLinuxClipboardCommandBytes(listOf("xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"), maxBytes = 256 * 1024)
+                ?.decodeToString()?.lineSequence()?.map { it.trim() }
+                ?.filter { it.startsWith("file://", ignoreCase = true) }?.map(::decodeFileUri)?.toList().orEmpty()
+        } else {
+            emptyList()
+        }
+        val imgMime = if (filePaths.isEmpty()) preferredMimes.firstOrNull { it in targets } else null
+        val clipImg = imgMime?.let { mime ->
+            readLinuxClipboardCommandBytes(listOf("xclip", "-selection", "clipboard", "-t", mime, "-o"))
+                ?.takeIf { detectImageMimeTypeFromBytes(it) != null }
+                ?.let { ClipboardImage(it, mime) }
+        }
+        val text = readLinuxClipboardCommandBytes(listOf("xclip", "-selection", "clipboard", "-o"), maxBytes = 4 * 1024 * 1024)
+            ?.decodeToString()?.takeIf { it.isNotEmpty() }
+        val payload = ClipboardPayload(filePaths = filePaths, image = clipImg, text = text)
+        if (!payload.isEmpty) return@withContext payload
+    }
+
+    val xselText = readLinuxClipboardCommandBytes(listOf("xsel", "--clipboard", "--output"), maxBytes = 4 * 1024 * 1024)
+        ?.decodeToString()?.takeIf { it.isNotEmpty() }
+    ClipboardPayload(text = xselText).takeUnless { it.isEmpty }
 }
 
 internal actual suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String? =

@@ -197,12 +197,16 @@ internal class Win32ConsoleInputTranslator {
     fun translateKeyBatch(events: List<KeyEvent>, alreadyInPaste: Boolean = false): String {
         if (events.isEmpty()) return ""
 
-        // Detect classic conhost multi-line paste burst: >=2 key-down events containing both printable text
-        // and Enter/newline, with no leading ESC (so real VT sequences like `\x1b[200~` pass through untouched),
-        // and only when StdinBuffer is NOT already inside an active VT bracketed paste spanning >1 batch.
+        // Detect classic conhost paste / drag-and-drop bursts arriving without VT bracketed-paste framing:
+        // - multi-line burst (>=2 key-downs with printable text + Enter/newline), OR
+        // - single-line burst (>=6 key-downs with >=2 distinct printable chars, e.g. dragged file path or pasted URL/snippet).
+        // Leading ESC, Ctrl/Alt shortcuts (excluding AltGr), and navigation keys disqualify paste wrap,
+        // and active VT pastes spanning >1 syscall batch (`alreadyInPaste`) pass through untouched.
         if (!alreadyInPaste && events.size >= 2) {
             var hasPrintable = false
             var hasNewline = false
+            var firstPrintable: Char? = null
+            var hasDistinctPrintable = false
             var eligibleForPasteWrap = true
             var keyDownCount = 0
             val pasteBuf = StringBuilder(events.size + 8)
@@ -223,6 +227,12 @@ internal class Win32ConsoleInputTranslator {
                 } else if (code >= 0x20 || code == 0x09) {
                     keyDownCount++
                     hasPrintable = true
+                    val prev = firstPrintable
+                    if (prev == null) {
+                        firstPrintable = ev.uchar
+                    } else if (ev.uchar != prev) {
+                        hasDistinctPrintable = true
+                    }
                     repeat(ev.repeatCount.coerceIn(1, 32)) { pasteBuf.append(ev.uchar) }
                 } else if (code == 0) {
                     // Modifier-only key-down (e.g. Shift) inside a paste is ignored; navigation keys disqualify paste wrap
@@ -235,7 +245,9 @@ internal class Win32ConsoleInputTranslator {
                     break
                 }
             }
-            if (eligibleForPasteWrap && keyDownCount >= 2 && hasPrintable && hasNewline) {
+            val isMultiLineBurst = hasNewline && keyDownCount >= 2
+            val isSingleLinePasteBurst = keyDownCount >= 6 && hasDistinctPrintable
+            if (eligibleForPasteWrap && hasPrintable && (isMultiLineBurst || isSingleLinePasteBurst)) {
                 return "$BRACKETED_PASTE_START$pasteBuf$BRACKETED_PASTE_END"
             }
         }

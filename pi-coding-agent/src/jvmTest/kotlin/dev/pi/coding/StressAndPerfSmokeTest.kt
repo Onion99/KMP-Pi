@@ -6,6 +6,7 @@ import dev.pi.agent.AgentLoopConfig
 import dev.pi.agent.AgentMessage
 import dev.pi.agent.AgentToolResult
 import dev.pi.agent.StreamFn
+import dev.pi.agent.asUserOrNull
 import dev.pi.agent.runAgentLoop
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.api.ApiRegistry
@@ -18,9 +19,11 @@ import dev.pi.ai.auth.startOAuthCallbackServer
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.BuiltInModels
 import dev.pi.ai.model.Context
+import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelInputModality
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.SimpleStreamOptions
 import dev.pi.ai.model.StopReason
@@ -34,7 +37,21 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
 import dev.pi.ai.util.transformMessages
+import dev.pi.coding.modes.interactive.InteractiveMode
+import dev.pi.coding.modes.interactive.InteractiveModeOptions
+import dev.pi.coding.platform.ClipboardImage
+import dev.pi.coding.platform.ClipboardPayload
+import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.normalizeImageForModel
+import dev.pi.coding.resources.LoadedAttachment
+import dev.pi.coding.resources.SettingsManager
+import dev.pi.coding.resources.detectImageMimeTypeFromBytes
+import dev.pi.coding.resources.extractPastedFilePaths
+import dev.pi.coding.resources.loadMultimodalFile
+import dev.pi.coding.sdk.CreateAgentSessionOptions
+import dev.pi.coding.sdk.createAgentSession
+import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.OutputGuard
 import dev.pi.coding.tools.ReadTool
 import dev.pi.coding.tools.TextEdit
@@ -46,9 +63,15 @@ import dev.pi.mcp.protocol.JsonRpcSuccessResponse
 import dev.pi.mcp.protocol.LATEST_PROTOCOL_VERSION
 import dev.pi.mcp.protocol.McpContentBlock
 import dev.pi.mcp.transport.createInMemoryTransportPair
+import dev.pi.tui.components.Editor
+import dev.pi.tui.core.TuiMode
+import dev.pi.tui.core.VirtualTerminal
+import dev.pi.tui.input.BRACKETED_PASTE_END
+import dev.pi.tui.input.BRACKETED_PASTE_START
 import dev.pi.tui.util.SyntaxHighlight
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -445,6 +468,211 @@ class StressAndPerfSmokeTest {
             server.stop(0)
             serverExec.shutdownNow()
             tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pasteAndMultimodalAttachmentsStressUnderConcurrentLoadAndLargePayloads() = runBlocking(Dispatchers.Default) {
+        val tempDir = Files.createTempDirectory("pi-stress-paste-").toFile()
+        try {
+            // Helper to generate real encoded images via ImageIO
+            fun makeImage(w: Int, h: Int, fmt: String, noisy: Boolean = false, alpha: Boolean = false): ByteArray {
+                val type = if (alpha && fmt == "png") java.awt.image.BufferedImage.TYPE_INT_ARGB else java.awt.image.BufferedImage.TYPE_INT_RGB
+                val img = java.awt.image.BufferedImage(w, h, type)
+                val g = img.createGraphics()
+                try {
+                    g.color = java.awt.Color(24, 60, 120)
+                    g.fillRect(0, 0, w, h)
+                    g.color = java.awt.Color(230, 190, 50)
+                    g.fillRect(w / 8, h / 8, w / 2, h / 2)
+                } finally {
+                    g.dispose()
+                }
+                if (noisy) {
+                    val rnd = java.util.Random(1337L)
+                    for (y in 0 until h) {
+                        for (x in 0 until w) {
+                            img.setRGB(x, y, (0xFF shl 24) or (rnd.nextInt(256) shl 16) or (rnd.nextInt(256) shl 8) or rnd.nextInt(256))
+                        }
+                    }
+                }
+                val out = java.io.ByteArrayOutputStream()
+                assertTrue(javax.imageio.ImageIO.write(img, fmt, out))
+                return out.toByteArray()
+            }
+
+            // 1. 100 consecutive 50KB dirty ANSI + CSI-u + CRLF + control-char bracketed pastes in Editor
+            val dirtyUnit = "\u001B[31mval x = 42\u001B[0m\t\u001B[13;5uhello\u0007\u007F\r\n"
+            val dirty50k = dirtyUnit.repeat(50_000 / dirtyUnit.length + 1)
+            val editor = Editor()
+            editor.focused = true
+            repeat(100) { i ->
+                editor.handleInput("$BRACKETED_PASTE_START$dirty50k$BRACKETED_PASTE_END")
+                val markerText = editor.getText()
+                assertTrue("[paste #${i + 1} " in markerText, "Expected collapsed paste marker for paste #${i + 1}")
+                val expanded = editor.getExpandedText()
+                assertFalse('\u001B' in expanded, "Residual ESC leaked into expanded paste")
+                assertFalse('\r' in expanded, "Residual CR leaked into expanded paste")
+                assertFalse('\u0007' in expanded, "Residual BEL leaked into expanded paste")
+                assertTrue("val x = 42    \nhello\n" in expanded)
+                // Atomic delete + undo roundtrip
+                editor.handleInput("\u007F")
+                assertEquals("", editor.getText())
+                editor.handleInput("\u001F")
+                assertEquals(markerText, editor.getText())
+                editor.clear()
+            }
+
+            // 2. 16 concurrent workers hammering loadMultimodalFile + normalizeImageForModel + extractPastedFilePaths
+            val fs = defaultFileSystem()
+            val smallPng = makeImage(640, 360, "png")
+            val bmpBytes = makeImage(480, 320, "bmp")
+            val big4kPng = makeImage(2600, 1500, "png")
+            val noisyPng = makeImage(700, 500, "png", noisy = true, alpha = true)
+            val apngBytes = byteArrayOf(
+                0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                0, 0, 0, 13, 'I'.code.toByte(), 'H'.code.toByte(), 'D'.code.toByte(), 'R'.code.toByte(),
+                0, 0, 0, 16, 0, 0, 0, 16, 8, 2, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 8, 'a'.code.toByte(), 'c'.code.toByte(), 'T'.code.toByte(), 'L'.code.toByte(),
+                0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 'I'.code.toByte(), 'D'.code.toByte(), 'A'.code.toByte(), 'T'.code.toByte(), 0, 0, 0, 0,
+            )
+
+            val fSmall = File(tempDir, "shot 1.png").apply { writeBytes(smallPng) }
+            val fBmp = File(tempDir, "capture.bmp").apply { writeBytes(bmpBytes) }
+            val fBig = File(tempDir, "4k screen.png").apply { writeBytes(big4kPng) }
+            val fNoisy = File(tempDir, "noisy.png").apply { writeBytes(noisyPng) }
+            val fApng = File(tempDir, "anim.png").apply { writeBytes(apngBytes) }
+            val fPdf = File(tempDir, "spec.pdf").apply { writeBytes("%PDF-1.7\nbody".toByteArray()) }
+            val fCode = File(tempDir, "Service.kt").apply { writeText("class Service { fun run() = 1 }") }
+
+            withTimeout(25_000L) {
+                (0 until 16).map { worker ->
+                    async {
+                        repeat(6) { iter ->
+                            val rSmall = loadMultimodalFile(fSmall.absolutePath, tempDir.absolutePath, fs)
+                            assertTrue(rSmall is LoadedAttachment.Image && rSmall.width == 640 && !rSmall.wasResized)
+
+                            val rBmp = loadMultimodalFile(fBmp.absolutePath, tempDir.absolutePath, fs)
+                            assertTrue(rBmp is LoadedAttachment.Image && rBmp.imageContent.mimeType == "image/png" && rBmp.wasConverted)
+
+                            val rBig = loadMultimodalFile(fBig.absolutePath, tempDir.absolutePath, fs)
+                            assertTrue(
+                                rBig is LoadedAttachment.Image && rBig.wasResized &&
+                                    (rBig.width ?: 9999) <= 2000 && (rBig.height ?: 9999) <= 2000,
+                            )
+
+                            val compressed = normalizeImageForModel(noisyPng, "image/png", maxDimension = 2000, maxBytes = 150_000)
+                            assertTrue(
+                                compressed != null && compressed.bytes.size <= 150_000 &&
+                                    detectImageMimeTypeFromBytes(compressed.bytes) == compressed.mimeType,
+                            )
+
+                            val rApng = loadMultimodalFile(fApng.absolutePath, tempDir.absolutePath, fs)
+                            assertTrue(rApng is LoadedAttachment.Unsupported && "APNG" in rApng.reason)
+
+                            val rPdf = loadMultimodalFile(fPdf.absolutePath, tempDir.absolutePath, fs)
+                            assertTrue(rPdf is LoadedAttachment.Unsupported && "PDF" in rPdf.reason)
+
+                            val rCode = loadMultimodalFile(fCode.absolutePath, tempDir.absolutePath, fs)
+                            assertTrue(rCode is LoadedAttachment.TextFile && "class Service" in rCode.content)
+
+                            val quoted = "\"${fSmall.absolutePath}\"\n\"${fCode.absolutePath}\""
+                            val extracted = extractPastedFilePaths(quoted, tempDir.absolutePath, fs)
+                            assertEquals(2, extracted.size, "worker=$worker iter=$iter")
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            // 3. 30 rapid end-to-end InteractiveMode multimodal paste -> undo -> submit cycles under fullscreen split layout
+            val memFs = InMemoryFileSystem("/ws")
+            memFs.writeBytes("/ws/screen shot.png", smallPng)
+            memFs.writeText("/ws/App.kt", "fun main() = println(\"ok\")")
+            val visionModel = Model(
+                id = "claude-sonnet-4-5",
+                name = "Claude Sonnet 4.5",
+                api = KnownApi.ANTHROPIC_MESSAGES,
+                provider = KnownProvider.ANTHROPIC,
+                baseUrl = "https://mock.local",
+                input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            )
+            val submittedCount = AtomicInteger(0)
+            val submittedImageCount = AtomicInteger(0)
+            val fastVisionStream: StreamFn = { m, ctx, _ ->
+                val lastUser = ctx.messages.filterIsInstance<UserMessage>().lastOrNull()
+                if (lastUser != null) {
+                    submittedCount.incrementAndGet()
+                    submittedImageCount.addAndGet(lastUser.content.filterIsInstance<ImageContent>().size)
+                }
+                AssistantMessageEventStream().apply {
+                    val msg = AssistantMessage(
+                        content = listOf(TextContent("done")),
+                        api = m.api,
+                        provider = m.provider,
+                        model = m.id,
+                        stopReason = StopReason.STOP,
+                    )
+                    push(AssistantMessageEvent.Start(msg))
+                    push(AssistantMessageEvent.Done(StopReason.STOP, msg))
+                }
+            }
+            val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val session = createAgentSession(
+                    CreateAgentSessionOptions(
+                        cwd = "/ws",
+                        agentDir = "/agent",
+                        model = visionModel,
+                        noTools = true,
+                        enableMcp = false,
+                        sessionManager = SessionManager.inMemory("/ws", memFs),
+                        settingsManager = SettingsManager.inMemory(),
+                        fs = memFs,
+                        streamFn = fastVisionStream,
+                    ),
+                )
+                val vt = VirtualTerminal(columns = 126, rows = 32, isTty = true)
+                val mode = InteractiveMode(
+                    session = session,
+                    terminal = vt,
+                    options = InteractiveModeOptions(
+                        tuiMode = TuiMode.FULLSCREEN,
+                        connectMcpOnStart = false,
+                        clipboardRead = { ClipboardPayload(image = ClipboardImage(smallPng, "image/png")) },
+                    ),
+                    parentScope = uiScope,
+                )
+                val runJob = uiScope.async(start = CoroutineStart.UNDISPATCHED) { mode.run() }
+                try {
+                    withTimeout(15_000L) {
+                        repeat(30) { cycle ->
+                            // Bracketed drop of file:// URI + text file
+                            vt.sendInput("${BRACKETED_PASTE_START}file:///ws/screen%20shot.png\n/ws/App.kt$BRACKETED_PASTE_END")
+                            vt.sendInput("cycle-$cycle")
+                            vt.sendInput("\r")
+                            // Wait for turn completion before next cycle
+                            while (session.isBusy || submittedCount.get() < cycle + 1) {
+                                delay(2)
+                            }
+                        }
+                    }
+                    assertEquals(30, submittedCount.get())
+                    assertEquals(30, submittedImageCount.get())
+                    assertEquals(30, session.messages.mapNotNull { it.asUserOrNull() }.count { u ->
+                        u.content.any { it is ImageContent } &&
+                            u.content.filterIsInstance<TextContent>().any { "<file name=" in it.text }
+                    })
+                } finally {
+                    mode.requestExit(0)
+                    withTimeout(5_000L) { runJob.await() }
+                    session.dispose()
+                }
+            } finally {
+                uiScope.cancel()
+            }
+        } finally {
+            tempDir.deleteRecursively()
         }
     }
 }
