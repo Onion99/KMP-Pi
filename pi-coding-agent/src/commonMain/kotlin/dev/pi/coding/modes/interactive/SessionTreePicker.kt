@@ -224,7 +224,13 @@ internal class SessionTreePicker(
     }
 
     override fun render(width: Int): List<String> {
-        if (rows.isEmpty()) return emptyList()
+        if (rows.isEmpty()) {
+            val safeW = width.coerceAtLeast(1)
+            return listOf(
+                InteractiveTheme.muted(truncateToWidth("  (no session entries yet)", safeW)),
+                InteractiveTheme.dim(truncateToWidth("  Esc close", safeW)),
+            )
+        }
         val page = pageSize
         val themeVer = InteractiveTheme.version
         val curQuery = queryBuf.value
@@ -280,10 +286,16 @@ internal class SessionTreePicker(
                 val id = row.cleanId
                 val previewText = row.preview
                 if (isSelected) {
-                    val plain = "$marker$active $id $branch$label$previewText"
-                    val line = truncateToWidth(plain, width)
+                    val activeStyled = if (active == "*") InteractiveTheme.accentBold("*") else " "
+                    val styled = buildString {
+                        append(InteractiveTheme.accentBold(marker)).append(activeStyled).append(' ')
+                        append(InteractiveTheme.secondary(id)).append(' ')
+                        if (branch.isNotEmpty()) append(InteractiveTheme.muted(branch))
+                        if (label.isNotEmpty()) append(InteractiveTheme.accentBold(label))
+                        append(dev.pi.tui.util.AnsiColors.bold(InteractiveTheme.primary(previewText)))
+                    }
                     out += InteractiveTheme.fillSurface(
-                        InteractiveTheme.accentBold(line),
+                        styled,
                         width,
                         InteractiveTheme.current.bgSelected,
                     )

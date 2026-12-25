@@ -2,6 +2,8 @@ package dev.pi.coding.modes.interactive
 
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.resolveAgentDir
@@ -768,19 +770,44 @@ public object KeybindingsLoader {
  * `gris-monolith` (C), and custom JSON themes.
  */
 public object InteractiveTheme {
-    @Volatile
-    public var current: PiThemePalette = PiThemePalettes.DARK
-        private set
+    private class RuleCacheEntry(
+        val width: Int,
+        val peakRgb: RgbColor,
+        val edgeRgb: RgbColor,
+        val midRgb: RgbColor,
+        val peakRatioBits: Int,
+        val peakSpreadBits: Int,
+        val bgCode: String,
+        val peakStrengthBits: Int,
+        val result: String,
+    )
+
+    private class ThemeRenderCache(
+        val palette: PiThemePalette,
+        val version: Long,
+    ) {
+        val blankCache: Array<String?> = arrayOfNulls(257)
+        val spacesCache: Array<String?> = arrayOfNulls(257)
+        val ruleCache: Array<RuleCacheEntry?> = arrayOfNulls(64)
+    }
+
+    private val themeLock: PiLock = createPiLock()
 
     @Volatile
-    public var version: Long = 0L
-        private set
+    private var themeState: ThemeRenderCache = ThemeRenderCache(PiThemePalettes.DARK, 0L)
+
+    public val current: PiThemePalette
+        get() = themeState.palette
+
+    public val version: Long
+        get() = themeState.version
 
     public const val MONOLITH_MAX_COL: Int = 88
 
     public fun applyTheme(palette: PiThemePalette) {
-        current = palette
-        version++
+        themeLock.withLock {
+            themeState = ThemeRenderCache(palette, themeState.version + 1L)
+        }
     }
 
     public fun applyThemeByName(
@@ -834,14 +861,30 @@ public object InteractiveTheme {
     }
 
     public fun canvasBlank(width: Int): String {
-        val bg = current.bgCanvas
-        if (bg.isEmpty() || width <= 0) return ""
+        if (width <= 0) return ""
+        val cache = themeState
+        val bg = cache.palette.bgCanvas
+        if (bg.isEmpty()) return ""
+        if (width < cache.blankCache.size) {
+            cache.blankCache[width]?.let { return it }
+            val built = bg + " ".repeat(width) + AnsiColors.RESET
+            cache.blankCache[width] = built
+            return built
+        }
         return bg + " ".repeat(width) + AnsiColors.RESET
     }
 
     public fun canvasSpaces(count: Int): String {
         if (count <= 0) return ""
-        val bg = current.bgCanvas
+        val cache = themeState
+        val bg = cache.palette.bgCanvas
+        if (count < cache.spacesCache.size) {
+            cache.spacesCache[count]?.let { return it }
+            val sp = " ".repeat(count)
+            val built = if (bg.isEmpty()) sp else bg + sp + AnsiColors.RESET
+            cache.spacesCache[count] = built
+            return built
+        }
         val sp = " ".repeat(count)
         return if (bg.isEmpty()) sp else bg + sp + AnsiColors.RESET
     }
@@ -940,8 +983,9 @@ public object InteractiveTheme {
 
     /**
      * Renders a continuous unbroken orthogonal horizontal stroke (`─`) with smooth 24-bit RGB
-     * feathering at both ends and a soft luminance peak at [peakRatio]. Degrades cleanly to a flat
-     * subtle rule on `minimal` or narrow widths.
+     * feathering at both ends and a soft luminance peak at [peakRatio]. Quantizes imperceptible
+     * sub-6 channel deltas to slash VT byte output (~5-6x fewer SGRs) and memoizes results in a
+     * lock-free per-theme cache so unchanged dividers keep exact `===` reference identity.
      */
     public fun featheredRule(
         width: Int,
@@ -954,35 +998,149 @@ public object InteractiveTheme {
         peakStrength: Double = 0.72,
     ): String {
         if (width <= 0) return ""
-        if (!current.useFeatheredRules || width <= 3) {
-            val base = borderSubtle("─".repeat(width))
-            return if (bgCode.isEmpty()) base else applyBg(base, bgCode)
+        val cache = themeState
+        val pal = cache.palette
+        val peakRatioBits = (peakRatio.coerceIn(0.0, 1.0) * 1000.0).roundToInt()
+        val peakSpreadBits = (peakSpread * 1000.0).roundToInt()
+        val peakStrengthBits = (peakStrength.coerceIn(0.0, 1.0) * 1000.0).roundToInt()
+        val slot = (
+            width * 31 +
+                peakRgb.hashCode() * 17 +
+                edgeRgb.hashCode() * 7 +
+                midRgb.hashCode() * 13 +
+                peakRatioBits * 23 +
+                peakSpreadBits * 29 +
+                peakStrengthBits * 37 +
+                bgCode.hashCode()
+            ).let { h -> (h xor (h ushr 16)) and 63 }
+        val hit = cache.ruleCache[slot]
+        if (hit != null &&
+            hit.width == width &&
+            hit.peakRgb == peakRgb &&
+            hit.edgeRgb == edgeRgb &&
+            hit.midRgb == midRgb &&
+            hit.peakRatioBits == peakRatioBits &&
+            hit.peakSpreadBits == peakSpreadBits &&
+            hit.peakStrengthBits == peakStrengthBits &&
+            hit.bgCode == bgCode
+        ) {
+            return hit.result
         }
-        val center = (width - 1) * peakRatio.coerceIn(0.0, 1.0)
-        val peakDenom = (width * peakSpread).coerceAtLeast(1.0)
-        val edgeDenom = (width * 0.16).coerceAtLeast(1.0)
-        val strength = peakStrength.coerceIn(0.0, 1.0)
-        val sb = StringBuilder(width * 6 + 32)
-        if (bgCode.isNotEmpty()) sb.append(bgCode)
-        var lastR = -1
-        var lastG = -1
-        var lastB = -1
-        for (i in 0 until width) {
-            val peakT = (1.0 - abs(i - center) / peakDenom).coerceIn(0.0, 1.0)
-            val edgeT = (minOf(i, width - 1 - i) / edgeDenom).coerceIn(0.0, 1.0)
-            val base = lerpRgb(edgeRgb, midRgb, edgeT)
-            val col = lerpRgb(base, peakRgb, peakT * peakT * strength)
-            if (col.r != lastR || col.g != lastG || col.b != lastB) {
-                sb.append(AnsiColors.fgRgb(col.r, col.g, col.b))
-                lastR = col.r
-                lastG = col.g
-                lastB = col.b
+
+        val built = if (!pal.useFeatheredRules || width <= 3) {
+            val base = fgWrap(pal.borderDimFg, "─".repeat(width))
+            if (bgCode.isEmpty()) base else applyBg(base, bgCode)
+        } else {
+            val center = (width - 1) * peakRatio.coerceIn(0.0, 1.0)
+            val peakDenom = (width * peakSpread).coerceAtLeast(1.0)
+            val edgeDenom = (width * 0.16).coerceAtLeast(1.0)
+            val strength = peakStrength.coerceIn(0.0, 1.0)
+            val eR = edgeRgb.r; val eG = edgeRgb.g; val eB = edgeRgb.b
+            val dMidR = midRgb.r - eR; val dMidG = midRgb.g - eG; val dMidB = midRgb.b - eB
+            val pR = peakRgb.r; val pG = peakRgb.g; val pB = peakRgb.b
+            val peakEndR = (midRgb.r + (pR - midRgb.r) * strength).roundToInt()
+            val peakEndG = (midRgb.g + (pG - midRgb.g) * strength).roundToInt()
+            val peakEndB = (midRgb.b + (pB - midRgb.b) * strength).roundToInt()
+            val maxSpan = maxOf(
+                maxOf(eR, midRgb.r, peakEndR) - minOf(eR, midRgb.r, peakEndR),
+                maxOf(eG, midRgb.g, peakEndG) - minOf(eG, midRgb.g, peakEndG),
+                maxOf(eB, midRgb.b, peakEndB) - minOf(eB, midRgb.b, peakEndB),
+            )
+            // Keep coarse step=6 on rich gradients for minimal VT bytes; tighten smoothly down to 3 on ultra-subtle fades
+            val rgbStep = (maxSpan / 8).coerceIn(3, FEATHER_RGB_STEP)
+            val sb = StringBuilder(width * 3 + 64)
+            if (bgCode.isNotEmpty()) sb.append(bgCode)
+            var lastR = -1
+            var lastG = -1
+            var lastB = -1
+            for (i in 0 until width) {
+                val peakT = (1.0 - abs(i - center) / peakDenom).coerceIn(0.0, 1.0)
+                val edgeT = (minOf(i, width - 1 - i) / edgeDenom).coerceAtLeast(0.0).coerceAtMost(1.0)
+                val baseR = eR + dMidR * edgeT
+                val baseG = eG + dMidG * edgeT
+                val baseB = eB + dMidB * edgeT
+                val k = peakT * peakT * strength
+                val r = (baseR + (pR - baseR) * k).roundToInt().coerceIn(0, 255)
+                val g = (baseG + (pG - baseG) * k).roundToInt().coerceIn(0, 255)
+                val b = (baseB + (pB - baseB) * k).roundToInt().coerceIn(0, 255)
+                if (lastR < 0 ||
+                    abs(r - lastR) >= rgbStep ||
+                    abs(g - lastG) >= rgbStep ||
+                    abs(b - lastB) >= rgbStep
+                ) {
+                    sb.append("\u001B[38;2;").append(r).append(';').append(g).append(';').append(b).append('m')
+                    lastR = r
+                    lastG = g
+                    lastB = b
+                }
+                sb.append('─')
             }
-            sb.append('─')
+            if (bgCode.isNotEmpty()) sb.append(AnsiColors.RESET) else sb.append("\u001B[39m")
+            sb.toString()
         }
-        if (bgCode.isNotEmpty()) sb.append(AnsiColors.RESET) else sb.append("\u001B[39m")
-        return sb.toString()
+        cache.ruleCache[slot] = RuleCacheEntry(
+            width = width,
+            peakRgb = peakRgb,
+            edgeRgb = edgeRgb,
+            midRgb = midRgb,
+            peakRatioBits = peakRatioBits,
+            peakSpreadBits = peakSpreadBits,
+            bgCode = bgCode,
+            peakStrengthBits = peakStrengthBits,
+            result = built,
+        )
+        return built
     }
+
+    private const val FEATHER_RGB_STEP: Int = 6
+
+    private fun parseAnsiBgRgb(sgr: String): RgbColor? {
+        val rgbIdx = sgr.indexOf("\u001B[48;2;")
+        if (rgbIdx >= 0) {
+            val start = rgbIdx + 7
+            val end = sgr.indexOf('m', start)
+            if (end < 0) return null
+            val s1 = sgr.indexOf(';', start)
+            if (s1 < 0 || s1 >= end) return null
+            val s2 = sgr.indexOf(';', s1 + 1)
+            if (s2 < 0 || s2 >= end) return null
+            val r = sgr.substring(start, s1).toIntOrNull() ?: return null
+            val g = sgr.substring(s1 + 1, s2).toIntOrNull() ?: return null
+            val b = sgr.substring(s2 + 1, end).toIntOrNull() ?: return null
+            return RgbColor(r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
+        }
+        val idx256 = sgr.indexOf("\u001B[48;5;")
+        if (idx256 >= 0) {
+            val start = idx256 + 7
+            val end = sgr.indexOf('m', start)
+            if (end < 0) return null
+            val n = sgr.substring(start, end).toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+            return ansi256IndexToRgb(n)
+        }
+        return null
+    }
+
+    private fun ansi256IndexToRgb(idx: Int): RgbColor = when {
+        idx < 16 -> ANSI_16_RGB[idx]
+        idx >= 232 -> {
+            val gray = 8 + (idx - 232) * 10
+            RgbColor(gray, gray, gray)
+        }
+        else -> {
+            val c = idx - 16
+            val r = (c / 36).let { if (it == 0) 0 else 55 + it * 40 }
+            val g = ((c / 6) % 6).let { if (it == 0) 0 else 55 + it * 40 }
+            val b = (c % 6).let { if (it == 0) 0 else 55 + it * 40 }
+            RgbColor(r, g, b)
+        }
+    }
+
+    private val ANSI_16_RGB: Array<RgbColor> = arrayOf(
+        RgbColor(0, 0, 0), RgbColor(170, 0, 0), RgbColor(0, 170, 0), RgbColor(170, 85, 0),
+        RgbColor(0, 0, 170), RgbColor(170, 0, 170), RgbColor(0, 170, 170), RgbColor(170, 170, 170),
+        RgbColor(85, 85, 85), RgbColor(255, 85, 85), RgbColor(85, 255, 85), RgbColor(255, 255, 85),
+        RgbColor(85, 85, 255), RgbColor(255, 85, 255), RgbColor(85, 255, 255), RgbColor(255, 255, 255),
+    )
 
     public fun progressBar(pct: Int, barWidth: Int): String {
         val safeW = barWidth.coerceAtLeast(4)
@@ -1096,31 +1254,39 @@ public object InteractiveTheme {
                 pillComboBg = RgbColor(76, 48, 60),
             )
         }
-        if (!isBashMode) return base
+        val matchedSurfaceBg = parseAnsiBgRgb(current.bgComposer)
+        val alignedBase = if (matchedSurfaceBg != null && base.surfaceBg != matchedSurfaceBg) {
+            base.copy(surfaceBg = matchedSurfaceBg)
+        } else if (current.bgComposer.isEmpty() && base.surfaceBg != null) {
+            base.copy(surfaceBg = null)
+        } else {
+            base
+        }
+        if (!isBashMode) return alignedBase
         return when {
-            current.name.equals("minimal", ignoreCase = true) -> base
-            !current.isGrisPalette && current.isLight -> base.copy(
+            current.name.equals("minimal", ignoreCase = true) -> alignedBase
+            !current.isGrisPalette && current.isLight -> alignedBase.copy(
                 hot = RgbColor(154, 78, 0),
                 peak = RgbColor(180, 108, 0),
                 accent = RgbColor(154, 103, 0),
                 pillHighlightBg = RgbColor(250, 232, 196),
                 pillComboBg = RgbColor(246, 218, 168),
             )
-            !current.isGrisPalette -> base.copy(
+            !current.isGrisPalette -> alignedBase.copy(
                 hot = RgbColor(255, 248, 220),
                 peak = RgbColor(255, 206, 108),
                 accent = RgbColor(210, 153, 34),
                 pillHighlightBg = RgbColor(86, 62, 24),
                 pillComboBg = RgbColor(112, 78, 28),
             )
-            current.isLight -> base.copy(
+            current.isLight -> alignedBase.copy(
                 hot = RgbColor(134, 88, 18),
                 peak = RgbColor(168, 123, 50),
                 accent = RgbColor(168, 123, 50),
                 pillHighlightBg = RgbColor(240, 228, 204),
                 pillComboBg = RgbColor(234, 216, 180),
             )
-            else -> base.copy(
+            else -> alignedBase.copy(
                 hot = RgbColor(252, 244, 220),
                 peak = RgbColor(238, 210, 142),
                 accent = RgbColor(229, 198, 130),
@@ -1349,8 +1515,7 @@ public object InteractiveTheme {
         )
     }
 
-    public val markdownTheme: MarkdownTheme
-        get() = MarkdownTheme(
+    public val markdownTheme: MarkdownTheme = MarkdownTheme(
             heading = { level, txt ->
                 val col = if (level <= 2) current.accentFg else current.fgPrimary
                 AnsiColors.bold(fgWrap(col, txt))
@@ -1419,7 +1584,11 @@ public object InteractiveTheme {
                 if (current.style == PiTuiStyle.CLASSIC_BOXED) borderSubtle(it) else accentSoft("▏ ")
             },
             listBullet = {
-                if (current.style == PiTuiStyle.CLASSIC_BOXED) fgWrap(current.accentFg, it) else accentSoft("– ")
+                when {
+                    current.style == PiTuiStyle.CLASSIC_BOXED -> fgWrap(current.accentFg, it)
+                    it == "• " -> accentSoft("– ")
+                    else -> accentSoft(it)
+                }
             },
             link = { text, url -> AnsiColors.underline(fgWrap(current.dirFg, AnsiColors.hyperlink(text, url))) },
             hr = { featheredRule(it.length.coerceAtLeast(8), current.ruleSoftRgb, current.ruleEdgeRgb, current.ruleMidRgb) },

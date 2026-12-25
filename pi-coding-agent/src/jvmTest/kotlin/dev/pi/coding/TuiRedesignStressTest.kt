@@ -680,4 +680,86 @@ class TuiRedesignStressTest {
             InteractiveTheme.applyTheme(prevTheme)
         }
     }
+
+    @Test
+    fun concurrentApplyThemeDuringFeatheredRuleCanvasBlankAndAssistantRenderStorm() {
+        val prevTheme = InteractiveTheme.current
+        try {
+            val palettes = listOf(
+                PiThemePalettes.DARK,
+                PiThemePalettes.LIGHT,
+                PiThemePalettes.MINIMAL,
+                PiThemePalettes.CLASSIC_BOXED,
+                PiThemePalettes.GRIS_NOCTURNE,
+                PiThemePalettes.GRIS_WATERCOLOR,
+                PiThemePalettes.GRIS_MONOLITH,
+            )
+            val threads = 6
+            val iters = 500
+            val pool = Executors.newFixedThreadPool(threads)
+            val latch = CountDownLatch(threads)
+            val failure = AtomicReference<Throwable?>(null)
+            val startVersion = InteractiveTheme.version
+
+            try {
+                for (tid in 0 until threads) {
+                    pool.submit {
+                        try {
+                            val localAsst = AssistantMessageComponent(
+                                AssistantMessage(
+                                    content = listOf(TextContent("## Heading\n\n1. First\n2. Second\n- [x] Done\n- Bullet")),
+                                    api = KnownApi.FAUX,
+                                    provider = "openai",
+                                    model = "gpt-5.4",
+                                    stopReason = StopReason.STOP,
+                                ),
+                            )
+                            var prevVer = startVersion
+                            for (i in 0 until iters) {
+                                when (tid) {
+                                    0, 1 -> InteractiveTheme.applyTheme(palettes[(i + tid) % palettes.size])
+                                    2 -> {
+                                        val v = InteractiveTheme.version
+                                        assertTrue(v >= prevVer, "InteractiveTheme.version regressed: $v < $prevVer")
+                                        prevVer = v
+                                        val w = 24 + (i % 100)
+                                        val rule = InteractiveTheme.featheredRule(w)
+                                        assertEquals(w, visibleWidth(rule), "featheredRule width mismatch under concurrent theme switch")
+                                    }
+                                    3 -> {
+                                        val w = 10 + (i % 120)
+                                        val blank = InteractiveTheme.canvasBlank(w)
+                                        if (blank.isNotEmpty()) {
+                                            assertEquals(w, visibleWidth(blank))
+                                        }
+                                        val sp = InteractiveTheme.canvasSpaces(1 + (i % 12))
+                                        assertEquals(1 + (i % 12), visibleWidth(sp))
+                                    }
+                                    4 -> {
+                                        val pal = InteractiveTheme.editorKineticPalette(isBashMode = i % 2 == 0)
+                                        assertTrue(pal.hot.r in 0..255)
+                                    }
+                                    else -> {
+                                        val lines = localAsst.render(60 + (i % 40))
+                                        assertTrue(lines.size >= 4)
+                                    }
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            failure.compareAndSet(null, t)
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                }
+                assertTrue(latch.await(20, TimeUnit.SECONDS), "Concurrent InteractiveTheme cache storm timed out")
+                assertNull(failure.get(), "Concurrent InteractiveTheme cache storm threw:\n${failure.get()?.stackTraceToString()}")
+                assertEquals(startVersion + 2L * iters, InteractiveTheme.version, "Atomic applyTheme version counter lost updates")
+            } finally {
+                pool.shutdownNow()
+            }
+        } finally {
+            InteractiveTheme.applyTheme(prevTheme)
+        }
+    }
 }

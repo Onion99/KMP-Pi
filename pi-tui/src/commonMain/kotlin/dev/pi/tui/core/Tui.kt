@@ -810,6 +810,55 @@ public class TUI(
         lastOverlayPlacements.lastOrNull()
     }
 
+    /**
+     * Returns the last rendered viewport placement and scroll offset of a leaf [component]
+     * in either [TuiMode.FULLSCREEN] or [TuiMode.REGULAR], or `null` if not currently laid out.
+     */
+    public fun getComponentPlacement(component: Component): ComponentPlacement? = renderLock.withLock {
+        if (mode == TuiMode.FULLSCREEN) {
+            val hit = fullscreenHitRegions.leafRegions.firstOrNull { it.component === component }
+                ?: return@withLock null
+            return@withLock ComponentPlacement(hit.rect, hit.lineOffset)
+        }
+        val segs = previousChildSegments
+        val totalLines = previousLines.size
+        val vpHeight = previousHeight
+        val vpWidth = previousWidth
+        if (segs.isEmpty() || vpHeight <= 0 || vpWidth <= 0) return@withLock null
+        var segIdx = 0
+        var docRow = 0
+        var foundStart = -1
+        var foundCount = 0
+        fun walk(container: Container) {
+            for (child in container.children) {
+                if (foundStart >= 0) return
+                if (child::class == Container::class) {
+                    walk(child as Container)
+                } else {
+                    val count = if (segIdx < segs.size) segs[segIdx].size else 0
+                    if (child === component) {
+                        foundStart = docRow
+                        foundCount = count
+                        return
+                    }
+                    docRow += count
+                    segIdx++
+                }
+            }
+        }
+        walk(this)
+        if (foundStart < 0 || foundCount <= 0) return@withLock null
+        val viewportStart = (totalLines - vpHeight).coerceAtLeast(0)
+        val rawY = foundStart - viewportStart
+        val lineOffset = (-rawY).coerceAtLeast(0)
+        if (lineOffset >= foundCount) return@withLock null
+        val rectY = rawY.coerceAtLeast(0)
+        if (rectY >= vpHeight) return@withLock null
+        val visibleH = (foundCount - lineOffset).coerceIn(0, vpHeight - rectY)
+        if (visibleH <= 0) return@withLock null
+        ComponentPlacement(LayoutRect(x = 0, y = rectY, width = vpWidth, height = visibleH), lineOffset)
+    }
+
     public fun showOverlay(
         component: Component,
         options: OverlayOptions = OverlayOptions(),

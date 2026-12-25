@@ -305,6 +305,7 @@ public class JvmProcessTerminal(
                         try {
                             Thread.sleep(250L)
                             if (running && refreshDimensions(jline)) {
+                                refreshWinWindowOrigin(winOutHandle)
                                 onResize()
                             }
                         } catch (_: InterruptedException) {

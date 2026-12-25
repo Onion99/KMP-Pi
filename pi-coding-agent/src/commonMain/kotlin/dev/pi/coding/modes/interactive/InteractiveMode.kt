@@ -95,6 +95,7 @@ import dev.pi.tui.input.MouseEventKind
 import dev.pi.tui.input.SlashCommand
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.input.parseMouseEvent
+import dev.pi.tui.util.TerminalColorSupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -979,6 +980,8 @@ public class InteractiveMode(
         activeBashJob?.cancel()
         activeTreeJob?.cancel()
         activePromptJob?.cancel()
+        activePasteJob?.cancel()
+        activePasteJob = null
         activeLoginJob?.cancel()
         activeLoginJob = null
         activeUiDialogCancel?.invoke()
@@ -1005,6 +1008,7 @@ public class InteractiveMode(
                 tui.withRenderLock {
                     val modal = ConfirmModal(
                         message = message,
+                        maxHeightProvider = { (terminal.rows - 4).coerceAtLeast(5) },
                         onResult = { confirmed -> result.complete(confirmed) },
                     )
                     showModalComponent(title, modal, widthPercent = 64, maxWidth = 72)
@@ -1077,6 +1081,7 @@ public class InteractiveMode(
                     val modal = TextInputModal(
                         prompt = title,
                         placeholder = placeholder.orEmpty(),
+                        keybindings = keybindings,
                         onSubmit = { value -> result.complete(value) },
                         onCancel = { result.complete(null) },
                     )
@@ -1337,7 +1342,22 @@ public class InteractiveMode(
                                 renderInteractiveLocked()
                             }
                         } else if (editor.isAutocompleteOpen()) {
-                            editor.closeAutocomplete()
+                            val placement = tui.getComponentPlacement(editor)
+                            val clicked = if (placement != null) {
+                                r in placement.rect.y until (placement.rect.y + placement.rect.height) &&
+                                    editor.handleAutocompleteClick(
+                                        editorLocalRow = (r - placement.rect.y) + placement.lineOffset,
+                                        screenCol = c - placement.rect.x,
+                                    )
+                            } else {
+                                val footerRows = if (tui.mode == TuiMode.FULLSCREEN && !isSplitActive(cols) && !isMonolithActive(cols)) 1 else 0
+                                val editorRows = editor.getLastRenderedLineCount()
+                                val editorTopRow = (terminal.rows - footerRows - editorRows).coerceAtLeast(0)
+                                editor.handleAutocompleteClick(r - editorTopRow, c)
+                            }
+                            if (!clicked) {
+                                editor.closeAutocomplete()
+                            }
                             renderInteractiveLocked()
                         } else if (tui.mode == TuiMode.FULLSCREEN && !tui.isViewportInputCaptured()) {
                             val sv = scrollView
@@ -1705,8 +1725,17 @@ public class InteractiveMode(
                     }
                     tui.renderNow()
                 } else if (!editor.isEmpty()) {
+                    activePasteJob?.cancel(CancellationException("Cancelled by Ctrl+C"))
+                    activePasteJob = null
+                    pendingAttachments.clear()
                     editor.clearWithFeedback()
                     armCtrlCConfirm(InteractiveTheme.muted("Press Ctrl+C again to exit"))
+                    tui.renderNow()
+                } else if (activePasteJob?.isActive == true && !pendingCtrlCConfirm) {
+                    activePasteJob?.cancel(CancellationException("Cancelled by Ctrl+C"))
+                    activePasteJob = null
+                    pendingAttachments.clear()
+                    armCtrlCConfirm(InteractiveTheme.warning("Cancelled file load · Press Ctrl+C again to exit"))
                     tui.renderNow()
                 } else if (activeBashJob?.isActive == true && !pendingCtrlCConfirm) {
                     activeBashJob?.cancel(CancellationException("Cancelled by Ctrl+C"))
@@ -1825,7 +1854,7 @@ public class InteractiveMode(
             }
 
             override fun render(width: Int): List<String> {
-                val targetH = (terminal.rows - 2).coerceIn(10, 44)
+                val targetH = (terminal.rows - 2).coerceIn(4, 44)
                 return inspectorPanel.render(width, targetH)
             }
 
@@ -1843,7 +1872,6 @@ public class InteractiveMode(
             OverlayOptions(
                 width = 34,
                 maxWidth = 36,
-                maxHeight = (terminal.rows - 2).coerceAtLeast(8),
                 anchor = OverlayAnchor.RIGHT_CENTER,
                 margin = 0,
             ),
@@ -2053,17 +2081,64 @@ public class InteractiveMode(
         if (editor.firstLine().startsWith("!")) return false
         val resolvedFiles = extractPastedFilePaths(rawPasted, session.cwd, session.fs)
         if (resolvedFiles.isEmpty()) return false
-        val loadedList = resolvedFiles.take(MAX_INTERACTIVE_ATTACHED_FILES).map { rf ->
-            rf to loadMultimodalFile(
-                rawPath = rf.absPath,
-                cwd = session.cwd,
-                fs = session.fs,
-                maxTextBytes = MAX_INTERACTIVE_TEXT_FILE_BYTES,
-                maxImageReadBytes = DEFAULT_MAX_IMAGE_READ_BYTES,
-            )
-        }
+        val capped = resolvedFiles.take(MAX_INTERACTIVE_ATTACHED_FILES)
         val skippedExtra = (resolvedFiles.size - MAX_INTERACTIVE_ATTACHED_FILES).coerceAtLeast(0)
-        return applyLoadedFilesLocked(loadedList, skippedExtra)
+        // Keep VirtualTerminal deterministic for tests/benchmarks; offload heavy disk/image I/O on real TTYs
+        // so drag-and-drop 4K images never block tui.renderLock or freeze spinners/Ctrl+C.
+        if (terminal is VirtualTerminal) {
+            val loadedList = capped.map { rf ->
+                rf to loadMultimodalFile(
+                    rawPath = rf.absPath,
+                    cwd = session.cwd,
+                    fs = session.fs,
+                    maxTextBytes = MAX_INTERACTIVE_TEXT_FILE_BYTES,
+                    maxImageReadBytes = DEFAULT_MAX_IMAGE_READ_BYTES,
+                )
+            }
+            return applyLoadedFilesLocked(loadedList, skippedExtra)
+        }
+        val prevPasteJob = activePasteJob
+        if (prevPasteJob?.isActive == true) {
+            showToast("Still loading previous pasted file(s)...", InteractiveTheme::warning)
+            return true
+        }
+        showToast(
+            if (capped.size == 1) "Loading ${capped[0].absPath.substringAfterLast('/').substringAfterLast('\\')}..."
+            else "Loading ${capped.size} dropped files...",
+            InteractiveTheme::muted,
+        )
+        activePasteJob = scope.launch {
+            val loadedList = try {
+                capped.map { rf ->
+                    rf to loadMultimodalFile(
+                        rawPath = rf.absPath,
+                        cwd = session.cwd,
+                        fs = session.fs,
+                        maxTextBytes = MAX_INTERACTIVE_TEXT_FILE_BYTES,
+                        maxImageReadBytes = DEFAULT_MAX_IMAGE_READ_BYTES,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                tui.withRenderLock {
+                    if (isActive) {
+                        showToast("Failed to load dropped file(s): ${t.message ?: t::class.simpleName}", InteractiveTheme::error)
+                        tui.renderNow()
+                    }
+                }
+                return@launch
+            }
+            tui.withRenderLock {
+                if (!isActive || activeOverlay != null) return@withRenderLock
+                val handled = applyLoadedFilesLocked(loadedList, skippedExtra)
+                if (!handled) {
+                    editor.pasteText(rawPasted)
+                }
+                tui.renderNow()
+            }
+        }
+        return true
     }
 
     private fun sanitizeMarkerLabel(raw: String): String =
@@ -2888,6 +2963,7 @@ public class InteractiveMode(
             onExecute = {
                 val next = !tui.showHardwareCursor
                 tui.showHardwareCursor = next
+                editor.invalidate()
                 session.settingsManager.setHardwareCursor(next)
                 runCatching { session.settingsManager.saveGlobal() }
                 showToast(
@@ -3428,6 +3504,7 @@ public class InteractiveMode(
                     "hardwareCursor" -> {
                         val enabled = newValue == "on"
                         tui.showHardwareCursor = enabled
+                        editor.invalidate()
                         session.settingsManager.setHardwareCursor(enabled)
                         runCatching { session.settingsManager.saveGlobal() }
                     }
@@ -3694,6 +3771,7 @@ public class InteractiveMode(
                             closeOverlay()
                             tui.renderNow()
                         },
+                        maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 6) },
                     )
                     showModalComponent(
                         title = "Login · GLM (Z.AI)",
@@ -3777,6 +3855,7 @@ public class InteractiveMode(
                     closeOverlay()
                     tui.renderNow()
                 },
+                maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 6) },
             )
             showModalComponent("Login · ${def.name}", modal, widthPercent = 68, maxWidth = 76)
             return
@@ -3809,6 +3888,7 @@ public class InteractiveMode(
                 showToast("Login cancelled.", InteractiveTheme::warning)
                 renderEventLocked()
             },
+            maxHeightProvider = { (terminal.rows - 4).coerceAtLeast(8) },
         )
         val isApiKeyFlow = preferApiKey || def.oauth == null
         val modalTitle = if (!isApiKeyFlow && !def.oauth?.loginLabel.isNullOrBlank()) {
@@ -4087,6 +4167,7 @@ public class InteractiveMode(
 
             private fun syncBoxStyleForTheme() {
                 val pal = InteractiveTheme.current
+                val noColor = terminal.colorSupport == TerminalColorSupport.NONE
                 when {
                     pal.style == PiTuiStyle.CLASSIC_BOXED -> {
                         box.borderStyle = BorderStyle.ROUNDED
@@ -4094,8 +4175,8 @@ public class InteractiveMode(
                         box.topBorderFn = null
                         box.bottomBorderFn = null
                     }
-                    pal.bgModal.isEmpty() -> {
-                        // Transparent theme (`minimal`): orthogonal square border cleanly separates modal over text
+                    pal.bgModal.isEmpty() || noColor -> {
+                        // Transparent (`minimal`) or `NO_COLOR`: square walls cleanly separate modal over text
                         box.borderStyle = BorderStyle.SQUARE
                         box.borderColorFn = InteractiveTheme::borderSubtle
                         box.topBorderFn = null

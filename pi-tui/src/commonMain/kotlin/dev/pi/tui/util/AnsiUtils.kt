@@ -107,65 +107,60 @@ public fun rgbToAnsi256(r: Int, g: Int, b: Int): Int {
     return if (grayDist < cubeDist) 232 + grayStep else cubeIdx
 }
 
-private val ANSI_16_PALETTE: Array<IntArray> = arrayOf(
-    intArrayOf(0, 0, 0),       // 0 black
-    intArrayOf(170, 0, 0),     // 1 red
-    intArrayOf(0, 170, 0),     // 2 green
-    intArrayOf(170, 85, 0),    // 3 yellow
-    intArrayOf(0, 0, 170),     // 4 blue
-    intArrayOf(170, 0, 170),   // 5 magenta
-    intArrayOf(0, 170, 170),   // 6 cyan
-    intArrayOf(170, 170, 170), // 7 white
-    intArrayOf(85, 85, 85),    // 8 bright black
-    intArrayOf(255, 85, 85),   // 9 bright red
-    intArrayOf(85, 255, 85),   // 10 bright green
-    intArrayOf(255, 255, 85),  // 11 bright yellow
-    intArrayOf(85, 85, 255),   // 12 bright blue
-    intArrayOf(255, 85, 255),  // 13 bright magenta
-    intArrayOf(85, 255, 255),  // 14 bright cyan
-    intArrayOf(255, 255, 255), // 15 bright white
-)
+private val ANSI_16_R: IntArray = intArrayOf(0, 170, 0, 170, 0, 170, 0, 170, 85, 255, 85, 255, 85, 255, 85, 255)
+private val ANSI_16_G: IntArray = intArrayOf(0, 0, 170, 85, 0, 0, 170, 170, 85, 85, 255, 255, 85, 85, 255, 255)
+private val ANSI_16_B: IntArray = intArrayOf(0, 0, 0, 0, 170, 170, 170, 170, 85, 85, 85, 85, 255, 255, 255, 255)
 
-/**
- * Maps a 24-bit RGB triplet to the nearest ANSI 16-color SGR parameter (`30..37`/`90..97` for fg,
- * `40..47`/`100..107` for bg).
- */
-public fun rgbToAnsi16Sgr(r: Int, g: Int, b: Int, isBackground: Boolean = false): Int {
+private fun nearestAnsi16Index(r: Int, g: Int, b: Int): Int {
     val cr = r.coerceIn(0, 255)
     val cg = g.coerceIn(0, 255)
     val cb = b.coerceIn(0, 255)
     var bestIdx = 0
     var bestDist = Int.MAX_VALUE
-    for (i in ANSI_16_PALETTE.indices) {
-        val p = ANSI_16_PALETTE[i]
-        val dr = cr - p[0]
-        val dg = cg - p[1]
-        val db = cb - p[2]
+    var i = 0
+    while (i < 16) {
+        val dr = cr - ANSI_16_R[i]
+        val dg = cg - ANSI_16_G[i]
+        val db = cb - ANSI_16_B[i]
         val dist = dr * dr + dg * dg + db * db
         if (dist < bestDist) {
             bestDist = dist
             bestIdx = i
         }
+        i++
     }
-    return ansi16IndexToSgr(bestIdx, isBackground)
+    return bestIdx
+}
+
+private val ANSI_256_TO_16_INDEX: ByteArray = ByteArray(256) { idx ->
+    when {
+        idx < 16 -> idx.toByte()
+        idx >= 232 -> {
+            val gray = 8 + (idx - 232) * 10
+            nearestAnsi16Index(gray, gray, gray).toByte()
+        }
+        else -> {
+            val c = idx - 16
+            val r = (c / 36).let { if (it == 0) 0 else 55 + it * 40 }
+            val g = ((c / 6) % 6).let { if (it == 0) 0 else 55 + it * 40 }
+            val b = (c % 6).let { if (it == 0) 0 else 55 + it * 40 }
+            nearestAnsi16Index(r, g, b).toByte()
+        }
+    }
 }
 
 /**
- * Maps an xterm 256-color index (0..255) to the nearest ANSI 16-color SGR parameter.
+ * Maps a 24-bit RGB triplet to the nearest ANSI 16-color SGR parameter (`30..37`/`90..97` for fg,
+ * `40..47`/`100..107` for bg).
  */
-public fun ansi256ToAnsi16Sgr(index: Int, isBackground: Boolean = false): Int {
-    val idx = index.coerceIn(0, 255)
-    if (idx < 16) return ansi16IndexToSgr(idx, isBackground)
-    if (idx >= 232) {
-        val gray = 8 + (idx - 232) * 10
-        return rgbToAnsi16Sgr(gray, gray, gray, isBackground)
-    }
-    val c = idx - 16
-    val r = (c / 36).let { if (it == 0) 0 else 55 + it * 40 }
-    val g = ((c / 6) % 6).let { if (it == 0) 0 else 55 + it * 40 }
-    val b = (c % 6).let { if (it == 0) 0 else 55 + it * 40 }
-    return rgbToAnsi16Sgr(r, g, b, isBackground)
-}
+public fun rgbToAnsi16Sgr(r: Int, g: Int, b: Int, isBackground: Boolean = false): Int =
+    ansi16IndexToSgr(nearestAnsi16Index(r, g, b), isBackground)
+
+/**
+ * Maps an xterm 256-color index (0..255) to the nearest ANSI 16-color SGR parameter in O(1).
+ */
+public fun ansi256ToAnsi16Sgr(index: Int, isBackground: Boolean = false): Int =
+    ansi16IndexToSgr(ANSI_256_TO_16_INDEX[index.coerceIn(0, 255)].toInt(), isBackground)
 
 private fun ansi16IndexToSgr(idx: Int, isBackground: Boolean): Int {
     val bright = idx >= 8
@@ -182,30 +177,66 @@ private fun ansi16IndexToSgr(idx: Int, isBackground: Boolean): Int {
  * Adapts ANSI SGR color sequences in [line] to the host terminal's [support] level.
  * Returns [line] untouched with zero allocations when [support] is [TerminalColorSupport.TRUECOLOR]
  * or no escape sequences are present.
+ *
+ * Uses a zero-allocation integer SGR scanner and elides redundant consecutive identical degraded
+ * fg/bg color codes (critical for feathered 24-bit rules downgraded to 256/16-color terminals).
  */
 public fun adaptAnsiColorsForSupport(line: String, support: TerminalColorSupport): String {
-    if (support == TerminalColorSupport.TRUECOLOR || '\u001B' !in line) return line
+    if (support == TerminalColorSupport.TRUECOLOR) return line
+    var esc = line.indexOf('\u001B')
+    if (esc < 0) return line
     val len = line.length
-    val sb = StringBuilder(len)
-    var i = 0
-    while (i < len) {
-        if (line[i] == '\u001B') {
-            val ansiLen = ansiCodeLength(line, i)
-            if (ansiLen > 0) {
-                val end = i + ansiLen
-                if (ansiLen >= 3 && line[i + 1] == '[' && line[end - 1] == 'm') {
-                    appendAdaptedSgr(sb, line, i + 2, end - 1, support)
-                } else {
-                    sb.append(line, i, end)
-                }
-                i = end
-                continue
+    val initCap = if (support == TerminalColorSupport.NONE) minOf(len, 160) else minOf(len, 256)
+    val sb = StringBuilder(initCap)
+    val state = SgrAdaptState()
+    var pos = 0
+    while (esc >= 0) {
+        if (esc > pos) sb.append(line, pos, esc)
+        val ansiLen = ansiCodeLength(line, esc)
+        if (ansiLen > 0) {
+            val end = esc + ansiLen
+            if (ansiLen >= 3 && line[esc + 1] == '[' && line[end - 1] == 'm') {
+                appendAdaptedSgr(sb, line, esc + 2, end - 1, support, state)
+            } else {
+                sb.append(line, esc, end)
             }
+            pos = end
+        } else {
+            sb.append('\u001B')
+            pos = esc + 1
         }
-        sb.append(line[i])
+        esc = if (pos < len) line.indexOf('\u001B', pos) else -1
+    }
+    if (pos < len) sb.append(line, pos, len)
+    return sb.toString()
+}
+
+private class SgrAdaptState {
+    // Encodes last emitted degraded fg/bg color key (-1 = unset/unknown) to skip consecutive duplicates.
+    var lastFgKey: Int = -1
+    var lastBgKey: Int = -1
+
+    fun resetAll() {
+        lastFgKey = -1
+        lastBgKey = -1
+    }
+}
+
+private const val SGR_KIND_256: Int = 1
+private const val SGR_KIND_16: Int = 2
+
+private fun parseAsciiInt(s: String, start: Int, end: Int): Int {
+    if (start >= end) return -1
+    var v = 0
+    var i = start
+    while (i < end) {
+        val d = s[i].code - '0'.code
+        if (d !in 0..9) return -1
+        if (v > 214_748_364) return -1
+        v = v * 10 + d
         i++
     }
-    return sb.toString()
+    return v
 }
 
 private fun appendAdaptedSgr(
@@ -214,126 +245,418 @@ private fun appendAdaptedSgr(
     bodyStart: Int,
     bodyEnd: Int,
     support: TerminalColorSupport,
+    state: SgrAdaptState,
 ) {
     if (bodyStart >= bodyEnd) {
         out.append("\u001B[m")
+        state.resetAll()
         return
     }
     // Preserve non-standard private CSI ...m untouched
+    var hasColon = false
     for (k in bodyStart until bodyEnd) {
         val ch = line[k]
-        if (ch !in '0'..'9' && ch != ';' && ch != ':') {
+        if (ch == ':') {
+            hasColon = true
+        } else if (ch !in '0'..'9' && ch != ';') {
             out.append(line, bodyStart - 2, bodyEnd + 1)
+            state.resetAll()
             return
         }
     }
 
-    val tokens = line.substring(bodyStart, bodyEnd).split(';')
-    val emitted = ArrayList<String>(tokens.size)
-    var idx = 0
-    while (idx < tokens.size) {
-        val raw = tokens[idx]
-        if (raw.isEmpty()) {
-            emitted.add("0")
-            idx++
-            continue
-        }
-        if (':' in raw) {
-            val sub = raw.split(':')
-            val lead = sub.firstOrNull()?.toIntOrNull()
+    // Fast path for the overwhelmingly common single-command SGRs: `38;2;r;g;b`, `48;2;r;g;b`, `38;5;n`, `48;5;n`, `0`, `39`, `49`
+    if (!hasColon) {
+        val firstSemi = indexOfCharInRange(line, ';', bodyStart, bodyEnd)
+        if (firstSemi < 0) {
+            val p = parseAsciiInt(line, bodyStart, bodyEnd)
+            when (p) {
+                0 -> {
+                    out.append("\u001B[0m")
+                    state.resetAll()
+                    return
+                }
+                39 -> {
+                    if (support != TerminalColorSupport.NONE) {
+                        if (state.lastFgKey != -2) {
+                            out.append("\u001B[39m")
+                            state.lastFgKey = -2
+                        }
+                    }
+                    return
+                }
+                49 -> {
+                    if (support != TerminalColorSupport.NONE) {
+                        if (state.lastBgKey != -2) {
+                            out.append("\u001B[49m")
+                            state.lastBgKey = -2
+                        }
+                    }
+                    return
+                }
+                59 -> {
+                    if (support == TerminalColorSupport.ANSI_256) out.append("\u001B[59m")
+                    return
+                }
+                in 30..37, in 90..97 -> {
+                    if (support != TerminalColorSupport.NONE) {
+                        val key = (SGR_KIND_16 shl 16) or p
+                        if (state.lastFgKey != key) {
+                            out.append("\u001B[").append(p).append('m')
+                            state.lastFgKey = key
+                        }
+                    }
+                    return
+                }
+                in 40..47, in 100..107 -> {
+                    if (support != TerminalColorSupport.NONE) {
+                        val key = (SGR_KIND_16 shl 16) or p
+                        if (state.lastBgKey != key) {
+                            out.append("\u001B[").append(p).append('m')
+                            state.lastBgKey = key
+                        }
+                    }
+                    return
+                }
+                else -> {
+                    out.append(line, bodyStart - 2, bodyEnd + 1)
+                    if (p == 7 || p == 27) state.resetAll()
+                    return
+                }
+            }
+        } else {
+            // Check exact single extended color `38;2;r;g;b` / `48;2;r;g;b` / `38;5;n` / `48;5;n`
+            val lead = parseAsciiInt(line, bodyStart, firstSemi)
             if (lead == 38 || lead == 48 || lead == 58) {
-                val isBg = lead == 48
-                val mode = sub.getOrNull(1)?.toIntOrNull()
-                if (mode == 5) {
-                    val colorIdx = sub.getOrNull(2)?.toIntOrNull()
-                    if (colorIdx != null) {
-                        when (support) {
-                            TerminalColorSupport.NONE -> Unit
-                            TerminalColorSupport.ANSI_16 -> if (lead != 58) emitted.add(ansi256ToAnsi16Sgr(colorIdx, isBg).toString())
-                            TerminalColorSupport.ANSI_256 -> emitted.add("$lead;5;$colorIdx")
-                            TerminalColorSupport.TRUECOLOR -> emitted.add(raw)
+                val s2 = indexOfCharInRange(line, ';', firstSemi + 1, bodyEnd)
+                val mode = if (s2 < 0) -1 else parseAsciiInt(line, firstSemi + 1, s2)
+                if (mode == 2 && s2 >= 0) {
+                    val s3 = indexOfCharInRange(line, ';', s2 + 1, bodyEnd)
+                    val s4 = if (s3 >= 0) indexOfCharInRange(line, ';', s3 + 1, bodyEnd) else -1
+                    val s5 = if (s4 >= 0) indexOfCharInRange(line, ';', s4 + 1, bodyEnd) else -1
+                    if (s3 >= 0 && s4 >= 0 && s5 < 0) {
+                        val r = parseAsciiInt(line, s2 + 1, s3)
+                        val g = parseAsciiInt(line, s3 + 1, s4)
+                        val b = parseAsciiInt(line, s4 + 1, bodyEnd)
+                        if (r >= 0 && g >= 0 && b >= 0) {
+                            emitSingleDegradedRgb(out, lead, r, g, b, support, state)
+                            return
                         }
                     }
-                } else if (mode == 2) {
-                    // ITU T.416 `38:2:cs:r:g:b` (6 parts) or short `38:2:r:g:b` (5 parts)
-                    val offset = if (sub.size >= 6) 3 else 2
-                    val r = sub.getOrNull(offset)?.toIntOrNull()
-                    val g = sub.getOrNull(offset + 1)?.toIntOrNull()
-                    val b = sub.getOrNull(offset + 2)?.toIntOrNull()
-                    if (r != null && g != null && b != null) {
-                        when (support) {
-                            TerminalColorSupport.NONE -> Unit
-                            TerminalColorSupport.ANSI_16 -> if (lead != 58) emitted.add(rgbToAnsi16Sgr(r, g, b, isBg).toString())
-                            TerminalColorSupport.ANSI_256 -> emitted.add("$lead;5;${rgbToAnsi256(r, g, b)}")
-                            TerminalColorSupport.TRUECOLOR -> emitted.add(raw)
+                } else if (mode == 5 && s2 >= 0) {
+                    val s3 = indexOfCharInRange(line, ';', s2 + 1, bodyEnd)
+                    if (s3 < 0) {
+                        val cIdx = parseAsciiInt(line, s2 + 1, bodyEnd)
+                        if (cIdx >= 0) {
+                            emitSingleDegraded256(out, lead, cIdx, support, state)
+                            return
                         }
                     }
                 }
-            } else {
-                emitted.add(raw)
-            }
-            idx++
-            continue
-        }
-
-        val p = raw.toIntOrNull()
-        if (p == null) {
-            emitted.add(raw)
-            idx++
-            continue
-        }
-        when (p) {
-            38, 48, 58 -> {
-                val isBg = p == 48
-                val mode = tokens.getOrNull(idx + 1)?.toIntOrNull()
-                if (mode == 5 && idx + 2 < tokens.size) {
-                    val colorIdx = tokens[idx + 2].toIntOrNull()
-                    if (colorIdx != null) {
-                        when (support) {
-                            TerminalColorSupport.NONE -> Unit
-                            TerminalColorSupport.ANSI_16 -> if (p != 58) emitted.add(ansi256ToAnsi16Sgr(colorIdx, isBg).toString())
-                            TerminalColorSupport.ANSI_256 -> emitted.add("$p;5;$colorIdx")
-                            TerminalColorSupport.TRUECOLOR -> emitted.add("$p;5;$colorIdx")
-                        }
-                    }
-                    idx += 3
-                } else if (mode == 2 && idx + 4 < tokens.size) {
-                    val r = tokens[idx + 2].toIntOrNull()
-                    val g = tokens[idx + 3].toIntOrNull()
-                    val b = tokens[idx + 4].toIntOrNull()
-                    if (r != null && g != null && b != null) {
-                        when (support) {
-                            TerminalColorSupport.NONE -> Unit
-                            TerminalColorSupport.ANSI_16 -> if (p != 58) emitted.add(rgbToAnsi16Sgr(r, g, b, isBg).toString())
-                            TerminalColorSupport.ANSI_256 -> emitted.add("$p;5;${rgbToAnsi256(r, g, b)}")
-                            TerminalColorSupport.TRUECOLOR -> emitted.add("$p;2;$r;$g;$b")
-                        }
-                    }
-                    idx += 5
-                } else {
-                    idx++
-                }
-            }
-            in 30..37, 39, in 40..47, 49, 59, in 90..97, in 100..107 -> {
-                if (support != TerminalColorSupport.NONE && !(support == TerminalColorSupport.ANSI_16 && p == 59)) {
-                    emitted.add(raw)
-                }
-                idx++
-            }
-            else -> {
-                emitted.add(raw)
-                idx++
             }
         }
     }
 
-    if (emitted.isNotEmpty()) {
-        out.append("\u001B[")
-        for (j in emitted.indices) {
-            if (j > 0) out.append(';')
-            out.append(emitted[j])
+    // General multi-parameter & colon-subparameter SGR scanner (zero substring/split/ArrayList allocations)
+    val startLen = out.length
+    var wroteAny = false
+    fun beginParam() {
+        if (!wroteAny) {
+            out.append("\u001B[")
+            wroteAny = true
+        } else {
+            out.append(';')
         }
+    }
+
+    var pos = bodyStart
+    while (pos <= bodyEnd) {
+        val nextSemi = indexOfCharInRange(line, ';', pos, bodyEnd)
+        val tokEnd = if (nextSemi < 0) bodyEnd else nextSemi
+
+        if (tokEnd == pos) {
+            beginParam()
+            out.append('0')
+            state.resetAll()
+            if (nextSemi < 0) break
+            pos = nextSemi + 1
+            continue
+        }
+
+        val colonIdx = if (hasColon) indexOfCharInRange(line, ':', pos, tokEnd) else -1
+        if (colonIdx >= 0) {
+            val lead = parseAsciiInt(line, pos, colonIdx)
+            if (lead == 38 || lead == 48 || lead == 58) {
+                val isBg = lead == 48
+                val c2 = indexOfCharInRange(line, ':', colonIdx + 1, tokEnd)
+                val mode = parseAsciiInt(line, colonIdx + 1, if (c2 < 0) tokEnd else c2)
+                if (mode == 5 && c2 >= 0) {
+                    val c3 = indexOfCharInRange(line, ':', c2 + 1, tokEnd)
+                    val colorIdx = parseAsciiInt(line, c2 + 1, if (c3 < 0) tokEnd else c3)
+                    if (colorIdx >= 0) {
+                        when (support) {
+                            TerminalColorSupport.NONE -> Unit
+                            TerminalColorSupport.ANSI_16 -> if (lead != 58) {
+                                val code16 = ansi256ToAnsi16Sgr(colorIdx, isBg)
+                                beginParam(); out.append(code16)
+                                updateTrackedColor(state, lead, (SGR_KIND_16 shl 16) or code16)
+                            }
+                            TerminalColorSupport.ANSI_256 -> {
+                                beginParam(); out.append(lead).append(";5;").append(colorIdx)
+                                updateTrackedColor(state, lead, (SGR_KIND_256 shl 16) or colorIdx)
+                            }
+                            TerminalColorSupport.TRUECOLOR -> {
+                                beginParam(); out.append(line, pos, tokEnd)
+                            }
+                        }
+                    }
+                } else if (mode == 2 && c2 >= 0) {
+                    // ITU T.416 `38:2:cs:r:g:b` (6 parts) or short `38:2:r:g:b` (5 parts)
+                    val c3 = indexOfCharInRange(line, ':', c2 + 1, tokEnd)
+                    val c4 = if (c3 >= 0) indexOfCharInRange(line, ':', c3 + 1, tokEnd) else -1
+                    val c5 = if (c4 >= 0) indexOfCharInRange(line, ':', c4 + 1, tokEnd) else -1
+                    val r: Int
+                    val g: Int
+                    val b: Int
+                    if (c5 >= 0) {
+                        val c6 = indexOfCharInRange(line, ':', c5 + 1, tokEnd)
+                        r = parseAsciiInt(line, c3 + 1, c4)
+                        g = parseAsciiInt(line, c4 + 1, c5)
+                        b = parseAsciiInt(line, c5 + 1, if (c6 < 0) tokEnd else c6)
+                    } else if (c4 >= 0) {
+                        r = parseAsciiInt(line, c2 + 1, c3)
+                        g = parseAsciiInt(line, c3 + 1, c4)
+                        b = parseAsciiInt(line, c4 + 1, tokEnd)
+                    } else {
+                        r = -1; g = -1; b = -1
+                    }
+                    if (r >= 0 && g >= 0 && b >= 0) {
+                        when (support) {
+                            TerminalColorSupport.NONE -> Unit
+                            TerminalColorSupport.ANSI_16 -> if (lead != 58) {
+                                val code16 = rgbToAnsi16Sgr(r, g, b, isBg)
+                                beginParam(); out.append(code16)
+                                updateTrackedColor(state, lead, (SGR_KIND_16 shl 16) or code16)
+                            }
+                            TerminalColorSupport.ANSI_256 -> {
+                                val idx256 = rgbToAnsi256(r, g, b)
+                                beginParam(); out.append(lead).append(";5;").append(idx256)
+                                updateTrackedColor(state, lead, (SGR_KIND_256 shl 16) or idx256)
+                            }
+                            TerminalColorSupport.TRUECOLOR -> {
+                                beginParam(); out.append(line, pos, tokEnd)
+                            }
+                        }
+                    }
+                }
+            } else {
+                beginParam()
+                out.append(line, pos, tokEnd)
+                state.resetAll()
+            }
+            if (nextSemi < 0) break
+            pos = nextSemi + 1
+            continue
+        }
+
+        val p = parseAsciiInt(line, pos, tokEnd)
+        if (p < 0) {
+            beginParam()
+            out.append(line, pos, tokEnd)
+            state.resetAll()
+            if (nextSemi < 0) break
+            pos = nextSemi + 1
+            continue
+        }
+
+        when (p) {
+            38, 48, 58 -> {
+                val isBg = p == 48
+                if (nextSemi < 0) break
+                val mStart = nextSemi + 1
+                val mSemi = indexOfCharInRange(line, ';', mStart, bodyEnd)
+                val mEnd = if (mSemi < 0) bodyEnd else mSemi
+                val mode = parseAsciiInt(line, mStart, mEnd)
+                if (mode == 5 && mSemi >= 0) {
+                    val vStart = mSemi + 1
+                    val vSemi = indexOfCharInRange(line, ';', vStart, bodyEnd)
+                    val vEnd = if (vSemi < 0) bodyEnd else vSemi
+                    val colorIdx = parseAsciiInt(line, vStart, vEnd)
+                    if (colorIdx >= 0) {
+                        when (support) {
+                            TerminalColorSupport.NONE -> Unit
+                            TerminalColorSupport.ANSI_16 -> if (p != 58) {
+                                val code16 = ansi256ToAnsi16Sgr(colorIdx, isBg)
+                                beginParam(); out.append(code16)
+                                updateTrackedColor(state, p, (SGR_KIND_16 shl 16) or code16)
+                            }
+                            TerminalColorSupport.ANSI_256, TerminalColorSupport.TRUECOLOR -> {
+                                beginParam(); out.append(p).append(";5;").append(colorIdx)
+                                updateTrackedColor(state, p, (SGR_KIND_256 shl 16) or colorIdx)
+                            }
+                        }
+                    }
+                    if (vSemi < 0) break
+                    pos = vSemi + 1
+                } else if (mode == 2 && mSemi >= 0) {
+                    val rStart = mSemi + 1
+                    val rSemi = indexOfCharInRange(line, ';', rStart, bodyEnd)
+                    val gSemi = if (rSemi >= 0) indexOfCharInRange(line, ';', rSemi + 1, bodyEnd) else -1
+                    if (rSemi >= 0 && gSemi >= 0) {
+                        val bStart = gSemi + 1
+                        val bSemi = indexOfCharInRange(line, ';', bStart, bodyEnd)
+                        val bEnd = if (bSemi < 0) bodyEnd else bSemi
+                        val r = parseAsciiInt(line, rStart, rSemi)
+                        val g = parseAsciiInt(line, rSemi + 1, gSemi)
+                        val b = parseAsciiInt(line, bStart, bEnd)
+                        if (r >= 0 && g >= 0 && b >= 0) {
+                            when (support) {
+                                TerminalColorSupport.NONE -> Unit
+                                TerminalColorSupport.ANSI_16 -> if (p != 58) {
+                                    val code16 = rgbToAnsi16Sgr(r, g, b, isBg)
+                                    beginParam(); out.append(code16)
+                                    updateTrackedColor(state, p, (SGR_KIND_16 shl 16) or code16)
+                                }
+                                TerminalColorSupport.ANSI_256 -> {
+                                    val idx256 = rgbToAnsi256(r, g, b)
+                                    beginParam(); out.append(p).append(";5;").append(idx256)
+                                    updateTrackedColor(state, p, (SGR_KIND_256 shl 16) or idx256)
+                                }
+                                TerminalColorSupport.TRUECOLOR -> {
+                                    beginParam(); out.append(p).append(";2;").append(r).append(';').append(g).append(';').append(b)
+                                }
+                            }
+                        }
+                        if (bSemi < 0) break
+                        pos = bSemi + 1
+                    } else {
+                        pos = mStart
+                    }
+                } else {
+                    pos = mStart
+                }
+            }
+            in 30..37, 39, in 40..47, 49, 59, in 90..97, in 100..107 -> {
+                if (support != TerminalColorSupport.NONE && !(support == TerminalColorSupport.ANSI_16 && p == 59)) {
+                    beginParam()
+                    out.append(line, pos, tokEnd)
+                    when (p) {
+                        39 -> state.lastFgKey = -2
+                        49 -> state.lastBgKey = -2
+                        in 30..37, in 90..97 -> state.lastFgKey = (SGR_KIND_16 shl 16) or p
+                        in 40..47, in 100..107 -> state.lastBgKey = (SGR_KIND_16 shl 16) or p
+                    }
+                }
+                if (nextSemi < 0) break
+                pos = nextSemi + 1
+            }
+            else -> {
+                beginParam()
+                out.append(line, pos, tokEnd)
+                if (p == 0 || p == 7 || p == 27) state.resetAll()
+                if (nextSemi < 0) break
+                pos = nextSemi + 1
+            }
+        }
+    }
+
+    if (wroteAny) {
         out.append('m')
+    } else if (out.length != startLen) {
+        out.setLength(startLen)
+    }
+}
+
+private fun indexOfCharInRange(s: String, ch: Char, start: Int, end: Int): Int {
+    var i = start
+    while (i < end) {
+        if (s[i] == ch) return i
+        i++
+    }
+    return -1
+}
+
+private fun updateTrackedColor(state: SgrAdaptState, lead: Int, key: Int) {
+    if (lead == 38) state.lastFgKey = key
+    else if (lead == 48) state.lastBgKey = key
+}
+
+private fun emitSingleDegradedRgb(
+    out: StringBuilder,
+    lead: Int,
+    r: Int,
+    g: Int,
+    b: Int,
+    support: TerminalColorSupport,
+    state: SgrAdaptState,
+) {
+    when (support) {
+        TerminalColorSupport.NONE -> Unit
+        TerminalColorSupport.ANSI_16 -> if (lead != 58) {
+            val isBg = lead == 48
+            val code16 = rgbToAnsi16Sgr(r, g, b, isBg)
+            val key = (SGR_KIND_16 shl 16) or code16
+            if (isBg) {
+                if (state.lastBgKey == key) return
+                state.lastBgKey = key
+            } else {
+                if (state.lastFgKey == key) return
+                state.lastFgKey = key
+            }
+            out.append("\u001B[").append(code16).append('m')
+        }
+        TerminalColorSupport.ANSI_256 -> {
+            val idx256 = rgbToAnsi256(r, g, b)
+            val key = (SGR_KIND_256 shl 16) or idx256
+            if (lead == 48) {
+                if (state.lastBgKey == key) return
+                state.lastBgKey = key
+            } else if (lead == 38) {
+                if (state.lastFgKey == key) return
+                state.lastFgKey = key
+            }
+            out.append("\u001B[").append(lead).append(";5;").append(idx256).append('m')
+        }
+        TerminalColorSupport.TRUECOLOR -> {
+            out.append("\u001B[").append(lead).append(";2;").append(r).append(';').append(g).append(';').append(b).append('m')
+        }
+    }
+}
+
+private fun emitSingleDegraded256(
+    out: StringBuilder,
+    lead: Int,
+    colorIdx: Int,
+    support: TerminalColorSupport,
+    state: SgrAdaptState,
+) {
+    when (support) {
+        TerminalColorSupport.NONE -> Unit
+        TerminalColorSupport.ANSI_16 -> if (lead != 58) {
+            val isBg = lead == 48
+            val code16 = ansi256ToAnsi16Sgr(colorIdx, isBg)
+            val key = (SGR_KIND_16 shl 16) or code16
+            if (isBg) {
+                if (state.lastBgKey == key) return
+                state.lastBgKey = key
+            } else {
+                if (state.lastFgKey == key) return
+                state.lastFgKey = key
+            }
+            out.append("\u001B[").append(code16).append('m')
+        }
+        TerminalColorSupport.ANSI_256, TerminalColorSupport.TRUECOLOR -> {
+            val safeIdx = colorIdx.coerceIn(0, 255)
+            val key = (SGR_KIND_256 shl 16) or safeIdx
+            if (lead == 48) {
+                if (state.lastBgKey == key) return
+                state.lastBgKey = key
+            } else if (lead == 38) {
+                if (state.lastFgKey == key) return
+                state.lastFgKey = key
+            }
+            out.append("\u001B[").append(lead).append(";5;").append(colorIdx).append('m')
+        }
     }
 }
 
@@ -1573,7 +1896,9 @@ public fun truncateToWidth(
     val len = text.length
     if (len == 0) return if (pad) " ".repeat(maxWidth) else ""
 
-    val ellipsisWidth = if (ellipsis.isEmpty()) 0 else visibleWidth(ellipsis)
+    val rawEllipsisWidth = if (ellipsis.isEmpty()) 0 else visibleWidth(ellipsis)
+    val effectiveEllipsis = if (rawEllipsisWidth <= maxWidth) ellipsis else ""
+    val ellipsisWidth = if (rawEllipsisWidth <= maxWidth) rawEllipsisWidth else 0
     val budget = (maxWidth - ellipsisWidth).coerceAtLeast(0)
 
     val table = BMP_WIDTH_TAG
@@ -1639,8 +1964,8 @@ public fun truncateToWidth(
                 }
             }
             if (hasAnsiBeforeCut) sb.append(SEGMENT_RESET)
-            val addedEllipsisW = if (ellipsisWidth <= maxWidth) {
-                sb.append(ellipsis)
+            val addedEllipsisW = if (effectiveEllipsis.isNotEmpty()) {
+                sb.append(effectiveEllipsis)
                 ellipsisWidth
             } else {
                 0

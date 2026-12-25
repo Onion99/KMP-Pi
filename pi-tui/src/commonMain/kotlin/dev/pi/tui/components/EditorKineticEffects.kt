@@ -1074,13 +1074,15 @@ internal fun lerpRgb(a: RgbColor, b: RgbColor, t: Double): RgbColor {
 
 /**
  * Patches sparse kinetic [overlays] (sorted by ascending `col`) ONLY onto plain horizontal border
- * rail cells (`─`) in [borderLine], preserving corners (`╭╮╰╯┌┐└┘`), embedded status/toast text,
- * overflow badges (`↑ N more` / `↓ N more`), and exact ANSI state across every unmodified cell!
+ * rail cells (`─`) in [borderLine] (or empty space cells when [allowSpaceCells] is true on rail-less
+ * bottom bars such as Watercolor), preserving corners (`╭╮╰╯┌┐└┘`), embedded status/toast text,
+ * overflow badges (`↑ N more` / `↓ N more`), and exact ANSI fg/bg state with zero per-SGR allocations!
  */
 internal fun patchBorderLineWithKineticCells(
     borderLine: String,
     overlays: List<KineticCellOverlay>,
     borderColor: (String) -> String,
+    allowSpaceCells: Boolean = false,
 ): String {
     if (overlays.isEmpty() || borderLine.isEmpty()) return borderLine
     val len = borderLine.length
@@ -1089,18 +1091,46 @@ internal fun patchBorderLineWithKineticCells(
     var col = 0
     var ovIdx = 0
     val ovCount = overlays.size
-    var activeSgr = ""
+    var activeFgStart = -1
+    var activeFgEnd = -1
+    var fallbackFgPrefix: String? = null
+    var fallbackProbed = false
+
+    fun appendFallbackBorderFg() {
+        if (!fallbackProbed) {
+            fallbackProbed = true
+            val probe = borderColor("")
+            val cut = probe.indexOf("\u001B[39m")
+                .takeIf { it >= 0 }
+                ?: probe.indexOf("\u001B[0m").takeIf { it >= 0 }
+                ?: probe.indexOf("\u001B[m").takeIf { it >= 0 }
+                ?: -1
+            if (cut > 0) fallbackFgPrefix = probe.substring(0, cut)
+        }
+        fallbackFgPrefix?.let { sb.append(it) }
+    }
 
     while (i < len) {
         if (borderLine[i] == '\u001B') {
             val ansiLen = ansiCodeLength(borderLine, i)
             if (ansiLen > 0) {
-                val seq = borderLine.substring(i, i + ansiLen)
-                sb.append(seq)
-                if (borderLine[i + 1] == '[' && borderLine[i + ansiLen - 1] == 'm') {
-                    activeSgr = if (seq == "\u001B[0m" || seq == "\u001B[m" || seq == "\u001B[39m") "" else seq
+                val end = i + ansiLen
+                sb.append(borderLine, i, end)
+                if (ansiLen >= 3 && borderLine[i + 1] == '[' && borderLine[end - 1] == 'm') {
+                    val bStart = i + 2
+                    val bEnd = end - 1
+                    if (bStart == bEnd ||
+                        (bEnd - bStart == 1 && borderLine[bStart] == '0') ||
+                        (bEnd - bStart == 2 && borderLine[bStart] == '3' && borderLine[bStart + 1] == '9')
+                    ) {
+                        activeFgStart = -1
+                        activeFgEnd = -1
+                    } else if (isForegroundSgrSlice(borderLine, bStart, bEnd)) {
+                        activeFgStart = i
+                        activeFgEnd = end
+                    }
                 }
-                i += ansiLen
+                i = end
                 continue
             }
         }
@@ -1109,21 +1139,19 @@ internal fun patchBorderLineWithKineticCells(
 
         while (ovIdx < ovCount && overlays[ovIdx].col < col) ovIdx++
         val ov = if (ovIdx < ovCount && overlays[ovIdx].col == col) overlays[ovIdx] else null
-        val isPlainRailCell = gw == 1 && nextEnd == i + 1 && borderLine[i] == '─'
+        val cellChar = borderLine[i]
+        val isPatchableCell = gw == 1 && nextEnd == i + 1 && (cellChar == '─' || (allowSpaceCells && cellChar == ' '))
 
-        if (ov != null && isPlainRailCell) {
+        if (ov != null && isPatchableCell) {
             if (ov.bold) sb.append("\u001B[1m")
             sb.append(AnsiColors.fgRgb(ov.fg.r, ov.fg.g, ov.fg.b))
             sb.append(ov.glyph)
             if (ov.bold) sb.append("\u001B[22m")
             sb.append("\u001B[39m")
-            if (activeSgr.isNotEmpty()) {
-                sb.append(activeSgr)
+            if (activeFgStart >= 0) {
+                sb.append(borderLine, activeFgStart, activeFgEnd)
             } else {
-                // Re-apply subtle border color prefix if borderColor used RESET
-                val probe = borderColor("")
-                val resetIdx = probe.indexOf("\u001B[0m")
-                if (resetIdx > 0) sb.append(probe, 0, resetIdx)
+                appendFallbackBorderFg()
             }
             ovIdx++
         } else {
@@ -1133,4 +1161,13 @@ internal fun patchBorderLineWithKineticCells(
         i = nextEnd
     }
     return sb.toString()
+}
+
+private fun isForegroundSgrSlice(s: String, start: Int, end: Int): Boolean {
+    if (start >= end) return false
+    val c0 = s[start]
+    if (c0 !in '0'..'9') return false
+    val c1 = if (start + 1 < end) s[start + 1] else '\u0000'
+    // Match `38;...`, `38:...`, `30..37`, `90..97` (ignore pure bg `48;...`, `40..47`, `100..107`)
+    return (c0 == '3' && c1 in '0'..'8') || (c0 == '9' && c1 in '0'..'7')
 }

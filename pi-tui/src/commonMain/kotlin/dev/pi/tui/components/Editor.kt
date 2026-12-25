@@ -21,6 +21,7 @@ import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.CURSOR_MARKER
 import dev.pi.tui.util.RgbColor
+import dev.pi.tui.util.TerminalColorSupport
 import dev.pi.tui.util.codePointStep
 import dev.pi.tui.util.graphemeWidth
 import dev.pi.tui.util.nextGraphemeEnd
@@ -186,7 +187,14 @@ public open class Editor(
     private var cachedVersion: Long = -1L
     private var cachedTheme: EditorTheme? = null
     private var cachedPlaceholder: String? = null
+    private var cachedUseHardwareCursor: Boolean = false
+    private var cachedColorSupport: TerminalColorSupport = TerminalColorSupport.TRUECOLOR
     private var cachedLines: List<String>? = null
+    private var lastRenderedLineCount: Int = 0
+    private var lastAcStartRow: Int = -1
+    private var lastAcRowCount: Int = 0
+    private var lastAcBoxStartCol: Int = 0
+    private var lastAcBoxWidth: Int = 0
     private var cachedTopBorderWidth: Int = -1
     private var cachedTopBorderAbove: Int = -1
     private var cachedTopBorderLeft: String? = null
@@ -232,6 +240,56 @@ public open class Editor(
     }
 
     public fun isAutocompleteOpen(): Boolean = stateLock.withLock { autocompleteList != null }
+
+    public fun getLastRenderedLineCount(): Int = stateLock.withLock { lastRenderedLineCount }
+
+    /**
+     * Handles a primary mouse click against an open autocomplete popup using coordinates relative to
+     * the top of this [Editor]'s rendered output. Returns `true` if a suggestion row was clicked and applied.
+     */
+    public fun handleAutocompleteClick(editorLocalRow: Int, screenCol: Int): Boolean {
+        var pendingChange: String? = null
+        var pendingFirstLineChange: String? = null
+        var pendingAutocompleteForce = false
+        val applied = stateLock.withLock {
+            val ac = autocompleteList ?: return@withLock false
+            if (lastAcRowCount <= 0 ||
+                editorLocalRow !in lastAcStartRow until (lastAcStartRow + lastAcRowCount) ||
+                screenCol !in lastAcBoxStartCol until (lastAcBoxStartCol + lastAcBoxWidth)
+            ) {
+                return@withLock false
+            }
+            val acLocalRow = editorLocalRow - lastAcStartRow
+            val acLocalCol = screenCol - lastAcBoxStartCol
+            val synthetic = MouseEvent(
+                kind = MouseEventKind.PRESS,
+                button = 0,
+                col = acLocalCol,
+                row = acLocalRow,
+            )
+            if (!ac.handleMouse(synthetic, acLocalRow, acLocalCol)) return@withLock false
+            val chosen = ac.getSelectedItem() ?: return@withLock false
+            lastEditWasWordChar = false
+            lastActionWasYank = false
+            preferredVisualCol = -1
+            if (applyAutocompleteItemLocked(chosen)) {
+                pendingFirstLineChange = snapshotFirstLineChangeLocked()
+                pendingChange = snapshotTextForChangeLocked()
+                if (chosen.value.startsWith("@") && chosen.value.endsWith("/")) {
+                    pendingAutocompleteForce = true
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if (applied) {
+            pendingFirstLineChange?.let { onFirstLineChange?.invoke(it) }
+            pendingChange?.let { onChange?.invoke(it) }
+            if (pendingAutocompleteForce) triggerAutocomplete(force = true)
+        }
+        return applied
+    }
 
     /**
      * Handles mouse wheel navigation while the autocomplete popup is open. Returns `true` if consumed.
@@ -1474,6 +1532,7 @@ public open class Editor(
                         maxVisible = 6,
                         theme = theme.selectList,
                         keybindings = keybindings,
+                        maxVisibleProvider = { ((tui?.terminal?.rows ?: 24) / 3).coerceIn(3, 8) },
                     )
                 }
                 renderVersion++
@@ -1516,6 +1575,8 @@ public open class Editor(
             ?: ((tui?.terminal?.rows ?: 24) * 3 / 10).coerceAtLeast(5)
         val curTheme = theme
         val curPlaceholder = placeholder
+        val useHardwareCursor = tui?.showHardwareCursor == true
+        val colorSupport = tui?.terminal?.colorSupport ?: TerminalColorSupport.TRUECOLOR
         val existing = cachedLines
         if (
             existing != null &&
@@ -1523,7 +1584,9 @@ public open class Editor(
             cachedMaxRows == maxVisibleRows &&
             cachedVersion == renderVersion &&
             cachedTheme == curTheme &&
-            cachedPlaceholder == curPlaceholder
+            cachedPlaceholder == curPlaceholder &&
+            cachedUseHardwareCursor == useHardwareCursor &&
+            cachedColorSupport == colorSupport
         ) {
             return@withLock existing
         }
@@ -1558,7 +1621,7 @@ public open class Editor(
             isBoxed -> (width - 3).coerceAtLeast(textStartCol)
             else -> (width - 1).coerceAtLeast(textStartCol)
         }
-        val useHardwareCursor = tui?.showHardwareCursor == true
+        val allowKineticBlockCursor = !useHardwareCursor
 
         val (slice, scrollTop, totalVisualRows, cursorScreenCol) = buildVisibleVisualRowsLocked(
             contentWidth = contentWidth,
@@ -1569,7 +1632,7 @@ public open class Editor(
             textStartCol = textStartCol,
             maxInnerScreenCol = maxInnerScreenCol,
             hasSurfaceBg = curTheme.surfaceBg != null,
-            useHardwareCursor = useHardwareCursor,
+            useHardwareCursor = !allowKineticBlockCursor,
         )
         val aboveCount = scrollTop
         val belowCount = (totalVisualRows - (scrollTop + slice.size)).coerceAtLeast(0)
@@ -1605,6 +1668,10 @@ public open class Editor(
 
         val out = ArrayList<String>(slice.size + 5 + (acLines?.size ?: 0))
         if (acLines != null && curTheme.autocompleteAbove) {
+            lastAcStartRow = out.size
+            lastAcRowCount = acLines.size
+            lastAcBoxStartCol = if (isHorizon) leftMargin else 0
+            lastAcBoxWidth = if (isHorizon) boxW else if (curTheme.autocompleteBg != null) width else if (isBoxed) (width - 2).coerceAtLeast(4) else width
             out.addAll(acLines)
         }
         val baseTopBorder = if (isHorizon) wrapHorizonMargin(renderTopBorder(boxW, aboveCount)) else renderTopBorder(width, aboveCount)
@@ -1626,12 +1693,18 @@ public open class Editor(
 
         val vBar = if (isBoxed) curTheme.borderColor("│") else ""
         val continuationPad = if (promptW > 0) " ".repeat(promptW) else ""
+        val promptKick = if (kineticActive) kinetic.promptKickKind() else PromptKickKind.NONE
         val effectivePrompt = if (kineticActive && promptPrefix.isNotEmpty()) {
-            applyPromptRecoil(promptPrefix, kinetic.promptKickKind(), kineticPalette)
+            applyPromptRecoil(promptPrefix, promptKick, kineticPalette)
         } else {
             promptPrefix
         }
-        val horizonLeadStr = if (horizonLeadPad > 0) " ".repeat(horizonLeadPad) else leftEdge
+        val effectiveLeftEdge = if (kineticActive && leftEdge.isNotEmpty() && promptPrefix.isEmpty()) {
+            applyLeftEdgeRecoil(leftEdge, promptKick, kineticPalette)
+        } else {
+            leftEdge
+        }
+        val horizonLeadStr = if (horizonLeadPad > 0) " ".repeat(horizonLeadPad) else effectiveLeftEdge
         fun formatEditorRow(rowContent: String): String {
             if (isHorizon) {
                 val combined = horizonLeadStr + rowContent
@@ -1659,18 +1732,15 @@ public open class Editor(
         val isEmpty = lines.size == 1 && lines[0].isEmpty()
         if (isEmpty && curPlaceholder.isNotEmpty()) {
             val rowContent = if (focused) {
-                val hint = curTheme.placeholderStyle(truncateToWidth(curPlaceholder, (contentWidth - 1).coerceAtLeast(1)))
-                val cursorCell = if (kineticActive && !useHardwareCursor && cursorSnap?.blockGlyph != null) {
+                val cursorCell = if (kineticActive && allowKineticBlockCursor && cursorSnap?.blockGlyph != null) {
                     renderFakeCursor(buildKineticBlockCursor(cursorSnap, kineticPalette, curTheme.surfaceBg != null))
                 } else {
                     renderFakeCursor(" ")
                 }
-                val baseRow = effectivePrompt + CURSOR_MARKER + cursorCell + hint
-                if (kineticActive) {
-                    val hintW = visibleWidth(hint)
-                    val emptyStart = textStartCol + 1 + hintW
+                if (kineticActive && kinetic.activeParticles() > 0) {
+                    // Keep the vacated line clean while final-char backspace fireworks bloom, then restore placeholder on settle
                     val trail = renderTrailingRowParticlesLocked(
-                        startEmptyScreenCol = emptyStart,
+                        startEmptyScreenCol = textStartCol + 1,
                         maxEmptyScreenCol = maxInnerScreenCol,
                         palette = kineticPalette,
                         cursorSnap = cursorSnap,
@@ -1678,9 +1748,10 @@ public open class Editor(
                         muzzleJetScreenCol = -1,
                         hasSurfaceBg = curTheme.surfaceBg != null,
                     )
-                    if (trail.isEmpty()) baseRow else baseRow + trail
+                    effectivePrompt + CURSOR_MARKER + cursorCell + trail
                 } else {
-                    baseRow
+                    val hint = curTheme.placeholderStyle(truncateToWidth(curPlaceholder, (contentWidth - 1).coerceAtLeast(1)))
+                    effectivePrompt + CURSOR_MARKER + cursorCell + hint
                 }
             } else {
                 promptPrefix + curTheme.placeholderStyle(truncateToWidth(curPlaceholder, contentWidth))
@@ -1704,7 +1775,12 @@ public open class Editor(
                 muzzleJetCol = -1,
                 out = overlayScratch,
             )
-            patchBorderLineWithKineticCells(baseBottomBorder, overlayScratch, curTheme.borderColor)
+            patchBorderLineWithKineticCells(
+                borderLine = baseBottomBorder,
+                overlays = overlayScratch,
+                borderColor = curTheme.borderColor,
+                allowSpaceCells = isHorizon && '─' !in baseBottomBorder,
+            )
         } else {
             baseBottomBorder
         }
@@ -1714,7 +1790,14 @@ public open class Editor(
         }
 
         if (acLines != null && !curTheme.autocompleteAbove) {
+            lastAcStartRow = out.size
+            lastAcRowCount = acLines.size
+            lastAcBoxStartCol = if (isHorizon) leftMargin else 0
+            lastAcBoxWidth = if (isHorizon) boxW else if (curTheme.autocompleteBg != null) width else if (isBoxed) (width - 2).coerceAtLeast(4) else width
             out.addAll(acLines)
+        } else if (acLines == null) {
+            lastAcStartRow = -1
+            lastAcRowCount = 0
         }
 
         cachedWidth = width
@@ -1722,6 +1805,9 @@ public open class Editor(
         cachedVersion = renderVersion
         cachedTheme = curTheme
         cachedPlaceholder = curPlaceholder
+        cachedUseHardwareCursor = useHardwareCursor
+        cachedColorSupport = colorSupport
+        lastRenderedLineCount = out.size
         cachedLines = out
         out
     }
@@ -1983,6 +2069,24 @@ public open class Editor(
                 PromptKickKind.NONE -> promptPrefix
             }
             else -> promptPrefix
+        }
+    }
+
+    private fun applyLeftEdgeRecoil(
+        leftEdge: String,
+        kick: PromptKickKind,
+        palette: EditorKineticPalette,
+    ): String {
+        if (kick == PromptKickKind.NONE) return leftEdge
+        val plain = stripAnsi(leftEdge)
+        if (plain.isEmpty() || plain[0] != '▏') return leftEdge
+        val rest = if (plain.length > 1) plain.substring(1) else ""
+        return when (kick) {
+            PromptKickKind.TYPE_SINGLE -> "\u001B[1m" + fgRgbCode(palette.peak) + "▏\u001B[22m\u001B[39m" + rest
+            PromptKickKind.TYPE_COMBO -> "\u001B[1m" + fgRgbCode(palette.hot) + "▏\u001B[22m\u001B[39m" + rest
+            PromptKickKind.DELETE -> "\u001B[1m" + fgRgbCode(palette.fireworkGold) + "▏\u001B[22m\u001B[39m" + rest
+            PromptKickKind.EMPTY_BUMP -> fgRgbCode(palette.mutedText) + "▏\u001B[39m" + rest
+            PromptKickKind.NONE -> leftEdge
         }
     }
 

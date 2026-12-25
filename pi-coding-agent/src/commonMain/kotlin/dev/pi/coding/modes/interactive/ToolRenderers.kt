@@ -243,13 +243,15 @@ public object ToolRenderers {
         val (lines, totalLines) = collectHeadLines(outputText, if (expanded) null else 10)
         val gutterWidth = (startOffset + (lines.size - 1).coerceAtLeast(0)).toString().length.coerceAtLeast(4)
         val sb = StringBuilder()
+        var lineNum = startOffset
         for (i in lines.indices) {
             if (i > 0) sb.append('\n')
             val line = lines[i]
             if (line.startsWith("[Showing lines ") || line.startsWith("[More lines remain")) {
                 sb.append(InteractiveTheme.dim(line))
             } else {
-                val num = InteractiveTheme.muted((startOffset + i).toString().padStart(gutterWidth) + "  ")
+                val num = InteractiveTheme.muted(lineNum.toString().padStart(gutterWidth) + "  ")
+                lineNum++
                 val highlighted = if (lang != null) {
                     SyntaxHighlight.highlightLine(line, lang, InteractiveTheme.current.syntax)
                 } else {

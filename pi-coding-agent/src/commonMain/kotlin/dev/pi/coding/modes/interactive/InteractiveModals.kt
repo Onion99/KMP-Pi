@@ -1138,6 +1138,7 @@ public class ConfirmModal(
     private val confirmLabel: String = "Confirm",
     private val cancelLabel: String = "Cancel",
     defaultConfirmed: Boolean = true,
+    private val maxHeightProvider: (() -> Int)? = null,
     private val onResult: (Boolean) -> Unit,
 ) : Component {
     override val capturesViewportInput: Boolean = true
@@ -1150,6 +1151,7 @@ public class ConfirmModal(
     private var lastCancelEnd: Int = 0
     private var renderVersion: Long = 0L
     private var cachedWidth: Int = -1
+    private var cachedMaxHeight: Int = -1
     private var cachedThemeVersion: Long = -1L
     private var cachedRenderVersion: Long = -1L
     private var cachedLines: List<String>? = null
@@ -1196,14 +1198,33 @@ public class ConfirmModal(
 
     override fun render(width: Int): List<String> {
         val themeVer = InteractiveTheme.version
+        val maxH = maxHeightProvider?.invoke()?.coerceAtLeast(5) ?: Int.MAX_VALUE
         val existing = cachedLines
-        if (existing != null && cachedWidth == width && cachedThemeVersion == themeVer && cachedRenderVersion == renderVersion) {
+        if (
+            existing != null &&
+            cachedWidth == width &&
+            cachedMaxHeight == maxH &&
+            cachedThemeVersion == themeVer &&
+            cachedRenderVersion == renderVersion
+        ) {
             return existing
         }
         val safeW = width.coerceAtLeast(12)
         val out = ArrayList<String>(8)
-        for (line in wrapTextWithAnsi(InteractiveTheme.primary(message), safeW)) {
-            out += truncateToWidth(line, safeW)
+        val wrapped = wrapTextWithAnsi(InteractiveTheme.primary(message), safeW)
+        val maxMsgLines = (maxH - 4).coerceAtLeast(1)
+        if (wrapped.size <= maxMsgLines) {
+            for (line in wrapped) {
+                out += truncateToWidth(line, safeW)
+            }
+        } else {
+            val keep = (maxMsgLines - 1).coerceAtLeast(1)
+            for (idx in 0 until keep) {
+                out += truncateToWidth(wrapped[idx], safeW)
+            }
+            if (maxMsgLines > 1) {
+                out += InteractiveTheme.muted(truncateToWidth("… (+${wrapped.size - keep} more lines)", safeW))
+            }
         }
         out += ""
         val confirmPlain = " [ $confirmLabel ] "
@@ -1226,6 +1247,7 @@ public class ConfirmModal(
         out += InteractiveTheme.borderSubtle("─".repeat(safeW))
         out += InteractiveTheme.muted(truncateToWidth("←→/Tab switch · Enter choose · Y yes · N/Esc cancel", safeW))
         cachedWidth = width
+        cachedMaxHeight = maxH
         cachedThemeVersion = themeVer
         cachedRenderVersion = renderVersion
         cachedLines = out
@@ -1242,6 +1264,7 @@ public class TextInputModal(
     private val placeholder: String = "",
     initialValue: String = "",
     private val secret: Boolean = false,
+    private val keybindings: KeybindingsManager = KeybindingsManager(),
     private val onSubmit: (String) -> Unit,
     private val onCancel: () -> Unit,
 ) : Component {
@@ -1278,7 +1301,7 @@ public class TextInputModal(
                 onSubmit(inputBuf.value)
             }
             else -> {
-                if (inputBuf.handleEditInput(data) != SingleLineTextBuffer.EditResult.IGNORED) {
+                if (inputBuf.handleEditInput(data, keybindings) != SingleLineTextBuffer.EditResult.IGNORED) {
                     invalidate()
                 }
             }
@@ -1459,6 +1482,7 @@ public class InteractiveLoginModal(
     private val spinnerGlyphProvider: () -> String,
     private val onCopyText: (String) -> Boolean,
     private val onCancel: () -> Unit,
+    private val maxHeightProvider: (() -> Int)? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
@@ -1474,6 +1498,8 @@ public class InteractiveLoginModal(
     private var promptBuf: SingleLineTextBuffer = SingleLineTextBuffer()
     private var promptSelectIdx: Int = 0
     private var lastSelectStartRow: Int = -1
+    private var lastSelectVisibleStart: Int = 0
+    private var lastSelectVisibleCount: Int = 0
     private var copyFeedback: String? = null
     private var cancelled: Boolean = false
 
@@ -1505,7 +1531,8 @@ public class InteractiveLoginModal(
     public fun beginPrompt(prompt: AuthPrompt, deferred: CompletableDeferred<String>) {
         activePrompt = prompt
         promptDeferred = deferred
-        promptBuf = SingleLineTextBuffer(secret = prompt is AuthPrompt.Secret || prompt is AuthPrompt.ManualCode)
+        // Only mask true secrets (API keys); keep ManualCode visible so pasted OAuth URLs/codes can be verified.
+        promptBuf = SingleLineTextBuffer(secret = prompt is AuthPrompt.Secret)
         promptSelectIdx = 0
         copyFeedback = null
     }
@@ -1535,21 +1562,23 @@ public class InteractiveLoginModal(
                 true
             }
             MouseEventKind.PRESS -> {
-                val idx = localRow - lastSelectStartRow
-                if (event.button == 0 && lastSelectStartRow >= 0 && idx in opts.indices) {
-                    val wasSelected = idx == promptSelectIdx
-                    promptSelectIdx = idx
-                    if (wasSelected) {
-                        val chosen = opts[idx]
-                        val d = promptDeferred
-                        promptDeferred = null
-                        activePrompt = null
-                        d?.complete(chosen.id)
+                val relRow = localRow - lastSelectStartRow
+                if (event.button == 0 && lastSelectStartRow >= 0 && relRow in 0 until lastSelectVisibleCount) {
+                    val idx = lastSelectVisibleStart + relRow
+                    if (idx in opts.indices) {
+                        val wasSelected = idx == promptSelectIdx
+                        promptSelectIdx = idx
+                        if (wasSelected) {
+                            val chosen = opts[idx]
+                            val d = promptDeferred
+                            promptDeferred = null
+                            activePrompt = null
+                            d?.complete(chosen.id)
+                        }
+                        return true
                     }
-                    true
-                } else {
-                    false
                 }
+                false
             }
             else -> false
         }
@@ -1618,6 +1647,7 @@ public class InteractiveLoginModal(
 
     override fun render(width: Int): List<String> {
         val safeW = width.coerceAtLeast(16)
+        val maxH = maxHeightProvider?.invoke()?.coerceAtLeast(8) ?: Int.MAX_VALUE
         val out = ArrayList<String>(14)
         out += truncateToWidth(
             InteractiveTheme.secondary("Provider: ") + InteractiveTheme.accentBold(providerName) +
@@ -1625,9 +1655,17 @@ public class InteractiveLoginModal(
             safeW,
         )
 
+        val currentPrompt = activePrompt
+        val reservedForPromptAndFooter = when (currentPrompt) {
+            is AuthPrompt.Select -> 6
+            null -> 4
+            else -> 6
+        }
+        fun contextRoom(): Int = (maxH - reservedForPromptAndFooter - out.size).coerceAtLeast(0)
+
         val code = deviceUserCode
         val verifyUri = deviceVerificationUri
-        if (code != null && verifyUri != null) {
+        if (code != null && verifyUri != null && contextRoom() >= 3) {
             out += ""
             out += InteractiveTheme.fillSurface(
                 " " + InteractiveTheme.secondary("Device Code: ") + InteractiveTheme.accentBold(code),
@@ -1635,31 +1673,36 @@ public class InteractiveLoginModal(
                 InteractiveTheme.current.bgSurface1,
             )
             val linkLine = "Open: " + AnsiColors.underline(InteractiveTheme.accent(AnsiColors.hyperlink(verifyUri, verifyUri)))
-            for (ln in wrapTextWithAnsi(linkLine, safeW)) out += truncateToWidth(ln, safeW)
+            val wrapped = wrapTextWithAnsi(linkLine, safeW)
+            for (ln in wrapped.take(contextRoom().coerceAtLeast(1))) out += truncateToWidth(ln, safeW)
         }
 
         val url = authUrl
-        if (url != null) {
+        if (url != null && contextRoom() >= 3) {
             out += ""
             out += truncateToWidth(InteractiveTheme.secondary("Authorize in browser:"), safeW)
-            for (ln in wrapTextWithAnsi(InteractiveTheme.accent(AnsiColors.hyperlink(url, url)), safeW)) {
+            val wrappedUrl = wrapTextWithAnsi(InteractiveTheme.accent(AnsiColors.hyperlink(url, url)), safeW)
+            val urlBudget = contextRoom().coerceAtLeast(1)
+            for (ln in wrappedUrl.take(urlBudget)) {
                 out += truncateToWidth(ln, safeW)
             }
-            authUrlInstructions?.takeIf { it.isNotBlank() }?.let { inst ->
-                for (ln in wrapTextWithAnsi(InteractiveTheme.muted(inst), safeW)) {
+            authUrlInstructions?.takeIf { it.isNotBlank() && contextRoom() > 0 }?.let { inst ->
+                for (ln in wrapTextWithAnsi(InteractiveTheme.muted(inst), safeW).take(contextRoom())) {
                     out += truncateToWidth(ln, safeW)
                 }
             }
         }
 
-        if (infoMessages.isNotEmpty()) {
+        if (infoMessages.isNotEmpty() && contextRoom() >= 2) {
             out += ""
             for (msg in infoMessages.takeLast(2)) {
-                for (ln in wrapTextWithAnsi(InteractiveTheme.secondary(msg), safeW)) {
+                if (contextRoom() <= 0) break
+                for (ln in wrapTextWithAnsi(InteractiveTheme.secondary(msg), safeW).take(contextRoom())) {
                     out += truncateToWidth(ln, safeW)
                 }
             }
             for ((lbl, linkUrl) in infoLinks.takeLast(2)) {
+                if (contextRoom() <= 0) break
                 out += truncateToWidth(
                     "  " + InteractiveTheme.muted("$lbl: ") + InteractiveTheme.accent(AnsiColors.hyperlink(linkUrl, linkUrl)),
                     safeW,
@@ -1667,17 +1710,29 @@ public class InteractiveLoginModal(
             }
         }
 
-        val currentPrompt = activePrompt
         if (currentPrompt != null) {
             out += ""
-            for (ln in wrapTextWithAnsi(InteractiveTheme.primary(currentPrompt.message), safeW)) {
+            val promptMsgLines = wrapTextWithAnsi(InteractiveTheme.primary(currentPrompt.message), safeW)
+            val maxPromptMsg = (maxH - out.size - 4).coerceAtLeast(1)
+            for (ln in promptMsgLines.take(maxPromptMsg)) {
                 out += truncateToWidth(ln, safeW)
             }
             when (currentPrompt) {
                 is AuthPrompt.Select -> {
+                    val opts = currentPrompt.options
+                    val rawAvail = (maxH - out.size - 2).coerceAtLeast(1)
+                    val needsIndicator = opts.size > rawAvail
+                    val availOptRows = if (needsIndicator) (rawAvail - 1).coerceAtLeast(1) else rawAvail
+                    val visibleCount = minOf(opts.size, availOptRows)
+                    val safeSel = if (opts.isEmpty()) 0 else promptSelectIdx.coerceIn(0, opts.lastIndex)
+                    val start = if (opts.size <= visibleCount) 0 else (safeSel - visibleCount / 2).coerceIn(0, opts.size - visibleCount)
+                    val end = (start + visibleCount).coerceAtMost(opts.size)
                     lastSelectStartRow = out.size
-                    currentPrompt.options.forEachIndexed { idx, opt ->
-                        val selected = idx == promptSelectIdx
+                    lastSelectVisibleStart = start
+                    lastSelectVisibleCount = (end - start).coerceAtLeast(0)
+                    for (idx in start until end) {
+                        val opt = opts[idx]
+                        val selected = idx == safeSel
                         val arrow = if (selected) InteractiveTheme.accentBold("› ") else "  "
                         val labelStyled = if (selected) AnsiColors.bold(InteractiveTheme.primary(opt.label)) else InteractiveTheme.primary(opt.label)
                         val desc = opt.description?.takeIf { it.isNotBlank() }?.let {
@@ -1690,9 +1745,14 @@ public class InteractiveLoginModal(
                             truncateToWidth(row, safeW)
                         }
                     }
+                    if (opts.size > visibleCount) {
+                        out += InteractiveTheme.muted("  (${safeSel + 1}/${opts.size})")
+                    }
                 }
                 is AuthPrompt.Secret -> {
                     lastSelectStartRow = -1
+                    lastSelectVisibleStart = 0
+                    lastSelectVisibleCount = 0
                     val display = promptBuf.renderViewport(
                         maxWidth = (safeW - 4).coerceAtLeast(4),
                         placeholder = currentPrompt.placeholder ?: "Paste or type API key...",
@@ -1704,6 +1764,8 @@ public class InteractiveLoginModal(
                 }
                 is AuthPrompt.Text, is AuthPrompt.ManualCode -> {
                     lastSelectStartRow = -1
+                    lastSelectVisibleStart = 0
+                    lastSelectVisibleCount = 0
                     val ph = when (currentPrompt) {
                         is AuthPrompt.Text -> currentPrompt.placeholder
                         is AuthPrompt.ManualCode -> currentPrompt.placeholder
@@ -1719,6 +1781,9 @@ public class InteractiveLoginModal(
                 }
             }
         } else {
+            lastSelectStartRow = -1
+            lastSelectVisibleStart = 0
+            lastSelectVisibleCount = 0
             out += ""
             val statusRow = InteractiveTheme.accent(spinnerGlyphProvider()) + " " + InteractiveTheme.primary(statusMessage)
             val feedbackRight = copyFeedback?.let { InteractiveTheme.success(it) }.orEmpty()

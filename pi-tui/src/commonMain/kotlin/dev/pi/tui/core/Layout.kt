@@ -60,17 +60,30 @@ public data class LayoutRect(
         col in x until (x + width) && row in y until (y + height)
 }
 
+public data class ComponentPlacement(
+    val rect: LayoutRect,
+    val lineOffset: Int = 0,
+)
+
 public data class ScrollHitRegion(
     val scrollView: ScrollView,
     val contentRect: LayoutRect,
     val scrollbarRect: LayoutRect?,
 )
 
+internal class LeafHitRegion(
+    val component: Component,
+    val rect: LayoutRect,
+    val lineOffset: Int,
+)
+
 internal class LayoutHitRegions {
     val scrollRegions: MutableList<ScrollHitRegion> = ArrayList(2)
+    val leafRegions: MutableList<LeafHitRegion> = ArrayList(8)
 
     fun clear() {
         scrollRegions.clear()
+        leafRegions.clear()
     }
 }
 
@@ -660,6 +673,7 @@ private fun paintComponent(
         // Auto-scroll leaf if CURSOR_MARKER lies below rect.height
         val cursorIdx = rendered.indexOfLast { CURSOR_MARKER in it }
         val offset = if (cursorIdx >= rect.height) (cursorIdx - rect.height + 1).coerceAtLeast(0) else 0
+        hitRegions?.leafRegions?.add(LeafHitRegion(component, rect, offset))
         paintLines(rendered, offset, rect, canvas, rowFilledWidth, totalWidth, cache)
         return
     }

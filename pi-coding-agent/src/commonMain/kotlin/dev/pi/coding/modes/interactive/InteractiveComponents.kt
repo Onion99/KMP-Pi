@@ -196,7 +196,7 @@ public class HeaderComponent(
             }
             row0 = truncateToWidth(spreadLeftRight(left, right, width), width)
             row1 = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(10)))
-        } else if (style == PiTuiStyle.MONOLITH && width >= 80) {
+        } else if (style == PiTuiStyle.MONOLITH && width >= InteractiveMode.SPLIT_MIN_WIDTH) {
             val ctxWindow = model.contextWindow.coerceAtLeast(1)
             val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
             val pctStyled = when {
@@ -670,8 +670,15 @@ public class AssistantMessageComponent(
     private var cachedMarkdownThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
     private var cachedHeaderLine: String? = null
+    private var cachedHeaderWidth: Int = -1
     private var cachedHeaderModel: String? = null
     private var cachedHeaderThemeVersion: Long = -1L
+    private var cachedHeaderHasThinking: Boolean = false
+    private var cachedMdWrapWidth: Int = -1
+    private var cachedMdWrapThemeVersion: Long = -1L
+    private var cachedMdWrapIn: Array<String?> = emptyArray()
+    private var cachedMdWrapOut: Array<String?> = emptyArray()
+    private val mdWrapGenBox: LongArray = LongArray(1)
     private var cachedThinkingLines: List<String>? = null
     private var cachedThinkingWidth: Int = -1
     private var cachedThinkingThemeVersion: Long = -1L
@@ -861,6 +868,10 @@ public class AssistantMessageComponent(
         cachedWidth = -1
         cachedLines = null
         cachedHeaderLine = null
+        cachedHeaderWidth = -1
+        cachedMdWrapWidth = -1
+        cachedMdWrapIn = emptyArray()
+        cachedMdWrapOut = emptyArray()
         cachedThinkingLines = null
         markdown.invalidate()
     }
@@ -881,19 +892,37 @@ public class AssistantMessageComponent(
             markdown.bgFn = if (canvasBg.isEmpty()) null else { row -> InteractiveTheme.applyBg(row, canvasBg) }
             markdown.invalidate()
             cachedMarkdownThemeVersion = themeVer
+            cachedMdWrapWidth = -1
         }
-        val leftHdr = " ".repeat(leadCols) + AnsiColors.bold(InteractiveTheme.primary("Assistant")) +
-            "   " + InteractiveTheme.muted(message.model)
-        val rawHeaderLine = if (isMonolith && thinkingCharCount > 0 && colW >= 54) {
-            spreadLeftRight(leftHdr, InteractiveTheme.muted("Ctrl+T thinking  "), colW)
+        val showMonolithThinkingHint = isMonolith && thinkingCharCount > 0 && colW >= 54
+        val headerLine = if (
+            cachedHeaderLine != null &&
+            cachedHeaderWidth == width &&
+            cachedHeaderModel == message.model &&
+            cachedHeaderThemeVersion == themeVer &&
+            cachedHeaderHasThinking == showMonolithThinkingHint
+        ) {
+            cachedHeaderLine!!
         } else {
-            truncateToWidth(leftHdr, colW)
+            val leftHdr = " ".repeat(leadCols) + AnsiColors.bold(InteractiveTheme.primary("Assistant")) +
+                "   " + InteractiveTheme.muted(message.model)
+            val rawHeaderLine = if (showMonolithThinkingHint) {
+                spreadLeftRight(leftHdr, InteractiveTheme.muted("Ctrl+T thinking  "), colW)
+            } else {
+                truncateToWidth(leftHdr, colW)
+            }
+            InteractiveTheme.wrapWithColumnMargins(
+                InteractiveTheme.fillCanvas(rawHeaderLine, colW),
+                leftM,
+                rightM,
+            ).also {
+                cachedHeaderLine = it
+                cachedHeaderWidth = width
+                cachedHeaderModel = message.model
+                cachedHeaderThemeVersion = themeVer
+                cachedHeaderHasThinking = showMonolithThinkingHint
+            }
         }
-        val headerLine = InteractiveTheme.wrapWithColumnMargins(
-            InteractiveTheme.fillCanvas(rawHeaderLine, colW),
-            leftM,
-            rightM,
-        )
 
         val mdPad = (bodyIndent - 2).coerceAtLeast(0) // markdown already uses paddingX = 2
         val mdTargetW = (colW - mdPad - 1).coerceAtLeast(10)
@@ -909,21 +938,29 @@ public class AssistantMessageComponent(
                 val pref = InteractiveTheme.canvasSpaces(mdLeft)
                 val suff = InteractiveTheme.canvasSpaces(mdRight)
                 val canvasBg = pal.bgCanvas
-                object : AbstractList<String>() {
-                    override val size: Int get() = rawMdLines.size
-                    override fun get(index: Int): String {
-                        val ln = rawMdLines[index]
-                        val fitted = if (canvasBg.isEmpty()) {
-                            truncateToWidth(ln, mdTargetW, ellipsis = "")
-                        } else if (ln.isEmpty()) {
-                            InteractiveTheme.canvasBlank(mdTargetW)
-                        } else {
-                            // Markdown already applies bgCanvas when set; preserve code block bgSurface2!
-                            truncateToWidth(ln, mdTargetW, ellipsis = "", pad = true)
-                        }
-                        return if (pref.isEmpty() && suff.isEmpty()) fitted else pref + fitted + suff
-                    }
+                if (cachedMdWrapWidth != width || cachedMdWrapThemeVersion != themeVer) {
+                    val initCap = maxOf(rawMdLines.size, 32)
+                    cachedMdWrapIn = arrayOfNulls(initCap)
+                    cachedMdWrapOut = arrayOfNulls(initCap)
+                    cachedMdWrapWidth = width
+                    cachedMdWrapThemeVersion = themeVer
+                } else if (rawMdLines.size > cachedMdWrapIn.size) {
+                    val nextCap = maxOf(rawMdLines.size, cachedMdWrapIn.size * 2)
+                    cachedMdWrapIn = cachedMdWrapIn.copyOf(nextCap)
+                    cachedMdWrapOut = cachedMdWrapOut.copyOf(nextCap)
                 }
+                val nextGen = ++mdWrapGenBox[0]
+                MemoizedMarginLines(
+                    rawLines = rawMdLines,
+                    targetW = mdTargetW,
+                    prefix = pref,
+                    suffix = suff,
+                    canvasBg = canvasBg,
+                    cacheIn = cachedMdWrapIn,
+                    cacheOut = cachedMdWrapOut,
+                    gen = nextGen,
+                    activeGenBox = mdWrapGenBox,
+                )
             }
         }
 
@@ -1124,6 +1161,44 @@ public class AssistantMessageComponent(
     }
 }
 
+private class MemoizedMarginLines(
+    private val rawLines: List<String>,
+    private val targetW: Int,
+    private val prefix: String,
+    private val suffix: String,
+    private val canvasBg: String,
+    private val cacheIn: Array<String?>,
+    private val cacheOut: Array<String?>,
+    private val gen: Long,
+    private val activeGenBox: LongArray,
+) : AbstractList<String>() {
+    override val size: Int get() = rawLines.size
+
+    override fun get(index: Int): String {
+        val raw = rawLines[index]
+        if (index < cacheIn.size && cacheIn[index] === raw) {
+            val hit = cacheOut[index]
+            if (hit != null) return hit
+        }
+        val fitted = if (canvasBg.isEmpty()) {
+            truncateToWidth(raw, targetW, ellipsis = "")
+        } else if (raw.isEmpty()) {
+            InteractiveTheme.canvasBlank(targetW)
+        } else {
+            // Markdown already applies bgCanvas when set; preserve code block bgSurface2!
+            truncateToWidth(raw, targetW, ellipsis = "", pad = true)
+        }
+        val built = if (prefix.isEmpty() && suffix.isEmpty()) fitted else prefix + fitted + suffix
+        // Only the active generation writes into the shared memo cache so older TUI diff snapshots
+        // never clobber the freshly rendered tail line back to the previous frame's value.
+        if (gen == activeGenBox[0] && index < cacheIn.size) {
+            cacheIn[index] = raw
+            cacheOut[index] = built
+        }
+        return built
+    }
+}
+
 private class CompositeAssistantLines(
     private val blankLine: String,
     private val headerLine: String,
@@ -1266,8 +1341,17 @@ public class ToolExecutionComponent(
         val pal = InteractiveTheme.current
         val (leftM, colW, rightM) = InteractiveTheme.contentColumnBounds(width)
         val isMonolith = pal.style == PiTuiStyle.MONOLITH
-        val headIndent = if (isMonolith) 4 else 5
-        val rightPad = if (isMonolith) 2 else 3
+        val compactSplit = !isMonolith && colW < 90
+        val headIndent = when {
+            compactSplit -> 3
+            isMonolith -> 4
+            else -> 5
+        }
+        val rightPad = when {
+            compactSplit -> 1
+            isMonolith -> 2
+            else -> 3
+        }
         val headPrefix = " ".repeat(headIndent)
         val rightMeta = cachedMeta?.takeIf { it.isNotBlank() }?.let { it + " ".repeat(rightPad) }.orEmpty()
         val headerRow = InteractiveTheme.wrapWithColumnMargins(
@@ -1300,7 +1384,7 @@ public class ToolExecutionComponent(
                 val linesOut = ArrayList<String>(16)
                 for (rawLine in body.lineSequence()) {
                     val diffClass = if (isDiff) classifyDiffPrefix(rawLine) else '\u0000'
-                    val isHunk = isDiff && diffClass == '\u0000' && stripAnsi(rawLine).trimStart().startsWith("@@")
+                    val isHunk = isDiff && diffClass == '@'
                     val rowBg = when {
                         checkDiffBg && diffClass == '+' -> addBg
                         checkDiffBg && diffClass == '-' -> remBg
@@ -1319,7 +1403,9 @@ public class ToolExecutionComponent(
                         val edgeW = if (isMonolith && (diffClass == '+' || diffClass == '-' || isHunk)) 2 else 1
                         val wrapped = wrapTextWithAnsi(rawLine, (bodyW - edgeW).coerceAtLeast(1))
                         for (wl in wrapped) {
-                            linesOut += prefCanvas + InteractiveTheme.fillSurface("$edgePrefix$wl", bodyW, rowBg) + suffCanvas
+                            // Close any mid-wrap inline highlight bg before fillSurface pads trailing spaces with rowBg
+                            val closed = if ('\u001B' in wl && !wl.endsWith(AnsiColors.RESET)) wl + AnsiColors.RESET else wl
+                            linesOut += prefCanvas + InteractiveTheme.fillSurface("$edgePrefix$closed", bodyW, rowBg) + suffCanvas
                         }
                     } else {
                         val wrapped = wrapTextWithAnsi(rawLine, bodyW)
@@ -1350,7 +1436,8 @@ public class ToolExecutionComponent(
 
     /**
      * Inspects the first visible non-ANSI characters of a diff line without allocating a `stripAnsi` String.
-     * Returns `'+'` for added lines (excluding `"+++"`), `'-'` for removed lines (excluding `"---"`), or `'\u0000'`.
+     * Returns `'+'` for added lines at column 0 (excluding `"+++"`), `'-'` for removed lines at column 0
+     * (excluding `"---"`), `'@'` for hunk headers (`"@@"` at column 0), or `'\u0000'`.
      */
     private fun classifyDiffPrefix(line: String): Char {
         val len = line.length
@@ -1369,9 +1456,11 @@ public class ToolExecutionComponent(
                 }
             }
             if (first == '\u0000') {
-                if (c != '+' && c != '-') return '\u0000'
+                if (c != '+' && c != '-' && c != '@') return '\u0000'
                 first = c
                 repeatCount = 1
+            } else if (first == '@') {
+                return if (c == '@') '@' else '\u0000'
             } else if (c == first) {
                 repeatCount++
                 if (repeatCount >= 3) return '\u0000' // +++ or --- header
@@ -1380,7 +1469,7 @@ public class ToolExecutionComponent(
             }
             i++
         }
-        return first
+        return if (first == '@') '\u0000' else first
     }
 
     private fun extractToolOutputText(result: AgentToolResult): String {

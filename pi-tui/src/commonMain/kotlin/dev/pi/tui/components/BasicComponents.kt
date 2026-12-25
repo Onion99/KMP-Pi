@@ -176,6 +176,8 @@ public class Box(
     private var cachedTitleRight: String? = null
     private var cachedBgFn: ((String) -> String)? = null
     private var cachedBorderColorFn: ((String) -> String)? = null
+    private var cachedTopBorderFn: ((width: Int, titleLeft: String?, titleRight: String?) -> String)? = null
+    private var cachedBottomBorderFn: ((width: Int) -> String)? = null
     private var cachedChildLines: List<String>? = null
     private var cachedOut: List<String>? = null
     private var cachedTopLine: String? = null
@@ -210,6 +212,8 @@ public class Box(
         val curTitleRight = titleRight
         val curBgFn = bgFn
         val curBorderColorFn = borderColorFn
+        val curTopBorderFn = topBorderFn
+        val curBottomBorderFn = bottomBorderFn
         val hasVerticalWalls = curBordered && curStyle != BorderStyle.HORIZON
         val borderCols = if (hasVerticalWalls) 2 else 0
         val safePadX = if (safeW > borderCols + 1) {
@@ -224,7 +228,9 @@ public class Box(
             cachedBordered == curBordered &&
             cachedBorderStyle == curStyle &&
             cachedBgFn === curBgFn &&
-            cachedBorderColorFn === curBorderColorFn
+            cachedBorderColorFn === curBorderColorFn &&
+            cachedTopBorderFn === curTopBorderFn &&
+            cachedBottomBorderFn === curBottomBorderFn
         val sameHeader = sameLayout && cachedTitle == curTitle && cachedTitleRight == curTitleRight
         val prevOut = cachedOut
         val prevChildren = cachedChildLines
@@ -322,7 +328,17 @@ public class Box(
             val renderedRow = reused ?: run {
                 val innerFitted = if (effectiveInnerW > 0) truncateToWidth(line, effectiveInnerW, ellipsis = "", pad = true) else ""
                 val contentRow = if (safePadX == 0) innerFitted else leftPad + innerFitted + rightPad
-                val styled = curBgFn?.invoke(contentRow) ?: if (hasVerticalWalls && '\u001B' in contentRow) contentRow + SEGMENT_RESET else contentRow
+                val styledRaw = curBgFn?.invoke(contentRow) ?: contentRow
+                val styled = if (
+                    hasVerticalWalls &&
+                    '\u001B' in styledRaw &&
+                    !styledRaw.endsWith(SEGMENT_RESET) &&
+                    !styledRaw.endsWith(AnsiColors.RESET)
+                ) {
+                    styledRaw + SEGMENT_RESET
+                } else {
+                    styledRaw
+                }
                 when {
                     hasVerticalWalls -> "$vBar$styled$vBar"
                     exactWidth -> styled
@@ -361,6 +377,8 @@ public class Box(
         cachedTitleRight = curTitleRight
         cachedBgFn = curBgFn
         cachedBorderColorFn = curBorderColorFn
+        cachedTopBorderFn = curTopBorderFn
+        cachedBottomBorderFn = curBottomBorderFn
         cachedChildLines = childLines
         cachedRowIn = nextIn
         cachedRowOut = nextRowOut
