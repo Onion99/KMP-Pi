@@ -60,6 +60,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
@@ -142,6 +144,41 @@ public class GoogleInteractionsApi(
             }
         }
 
+        suspend fun finalizeStep(stepIndex: Int) {
+            val contentIdx = blockByStepIndex.remove(stepIndex) ?: return
+            val block = blocks.getOrNull(contentIdx) ?: return
+            when (block) {
+                is TextContent -> {
+                    val full = textAccByStepIndex.remove(stepIndex)?.fullText() ?: block.text
+                    blocks[contentIdx] = block.copy(text = full)
+                    output = output.copy(content = blocks.toList())
+                    stream.send(AssistantMessageEvent.TextEnd(contentIdx, full, output))
+                }
+                is ThinkingContent -> {
+                    val full = textAccByStepIndex.remove(stepIndex)?.fullText() ?: block.thinking
+                    blocks[contentIdx] = block.copy(thinking = full)
+                    output = output.copy(content = blocks.toList())
+                    stream.send(AssistantMessageEvent.ThinkingEnd(contentIdx, full, output))
+                }
+                is ToolCall -> {
+                    val acc = toolArgsByStepIndex.remove(stepIndex)
+                    val updated = if (acc != null && acc.isNotEmpty) {
+                        val parsed = acc.finalize()
+                        block.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
+                    } else if (block.arguments.isNotEmpty()) {
+                        block
+                    } else {
+                        val parsed = parseToolCallArguments(null)
+                        block.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
+                    }
+                    blocks[contentIdx] = updated
+                    output = output.copy(content = blocks.toList())
+                    stream.send(AssistantMessageEvent.ToolCallEnd(contentIdx, updated, output))
+                }
+                else -> Unit
+            }
+        }
+
         executeInteractionsSsePost(
             httpClient = httpClient,
             url = url,
@@ -150,18 +187,28 @@ public class GoogleInteractionsApi(
             model = model,
             options = options,
             onConnected = { emitStartIfNeeded() },
+            shouldStop = { finalStatus != null },
         ) { sse ->
             if (finalStatus != null) return@executeInteractionsSsePost
             val data = sse.data.trim()
             if (data.isEmpty() || data == "[DONE]") return@executeInteractionsSsePost
-            val event = PiAiJson.parseToJsonElement(data).jsonObject
-            val eventType = event["event_type"]?.jsonPrimitive?.contentOrNull ?: return@executeInteractionsSsePost
+            val sseEventName = sse.event?.trim()?.lowercase()
+            if (sseEventName == "ping" || sseEventName == "keepalive") return@executeInteractionsSsePost
+            val event = runCatching { PiAiJson.parseToJsonElement(data) as? JsonObject }.getOrNull()
+                ?: return@executeInteractionsSsePost
+            val eventType = event["event_type"]?.jsonPrimitive?.contentOrNull
+                ?: sseEventName?.takeIf { it.isNotEmpty() }
+                ?: return@executeInteractionsSsePost
 
             when (eventType) {
+                "ping", "keepalive" -> return@executeInteractionsSsePost
                 "step.start" -> {
                     val stepIndex = event["index"]?.jsonPrimitive?.intOrNull ?: return@executeInteractionsSsePost
                     val step = event["step"] as? JsonObject ?: return@executeInteractionsSsePost
                     val stepType = step["type"]?.jsonPrimitive?.contentOrNull
+                    if (stepIndex in blockByStepIndex) {
+                        finalizeStep(stepIndex)
+                    }
                     when (stepType) {
                         "thought" -> {
                             val sig = step["signature"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
@@ -247,38 +294,7 @@ public class GoogleInteractionsApi(
                 }
                 "step.stop" -> {
                     val stepIndex = event["index"]?.jsonPrimitive?.intOrNull ?: return@executeInteractionsSsePost
-                    val contentIdx = blockByStepIndex.remove(stepIndex) ?: return@executeInteractionsSsePost
-                    val block = blocks.getOrNull(contentIdx) ?: return@executeInteractionsSsePost
-                    when (block) {
-                        is TextContent -> {
-                            val full = textAccByStepIndex.remove(stepIndex)?.fullText() ?: block.text
-                            blocks[contentIdx] = block.copy(text = full)
-                            output = output.copy(content = blocks.toList())
-                            stream.send(AssistantMessageEvent.TextEnd(contentIdx, full, output))
-                        }
-                        is ThinkingContent -> {
-                            val full = textAccByStepIndex.remove(stepIndex)?.fullText() ?: block.thinking
-                            blocks[contentIdx] = block.copy(thinking = full)
-                            output = output.copy(content = blocks.toList())
-                            stream.send(AssistantMessageEvent.ThinkingEnd(contentIdx, full, output))
-                        }
-                        is ToolCall -> {
-                            val acc = toolArgsByStepIndex.remove(stepIndex)
-                            val updated = if (acc != null && acc.isNotEmpty) {
-                                val parsed = acc.finalize()
-                                block.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
-                            } else if (block.arguments.isNotEmpty()) {
-                                block
-                            } else {
-                                val parsed = parseToolCallArguments(null)
-                                block.copy(arguments = parsed.arguments, argumentsError = parsed.argumentsError)
-                            }
-                            blocks[contentIdx] = updated
-                            output = output.copy(content = blocks.toList())
-                            stream.send(AssistantMessageEvent.ToolCallEnd(contentIdx, updated, output))
-                        }
-                        else -> Unit
-                    }
+                    finalizeStep(stepIndex)
                 }
                 "interaction.completed" -> {
                     val interaction = event["interaction"] as? JsonObject ?: return@executeInteractionsSsePost
@@ -293,7 +309,9 @@ public class GoogleInteractionsApi(
                     finalStatus = status
                 }
                 "error" -> {
-                    val errMsg = (event["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
+                    val errElem = event["error"]
+                    val errMsg = (errElem as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
+                        ?: (errElem as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
                         ?: "Google stream error"
                     throw IllegalStateException(errMsg)
                 }
@@ -305,6 +323,12 @@ public class GoogleInteractionsApi(
         val reason = mapInteractionStatus(status)
         if (reason == StopReason.ERROR) {
             throw IllegalStateException("Interaction ended with status $status")
+        }
+        if (blockByStepIndex.isNotEmpty()) {
+            val openStepIndices = blockByStepIndex.entries.sortedBy { it.value }.map { it.key }
+            for (stepIndex in openStepIndices) {
+                finalizeStep(stepIndex)
+            }
         }
         val finalMsg = output.copy(
             content = blocks.toList(),
@@ -592,6 +616,7 @@ private suspend fun executeInteractionsSsePost(
     model: Model,
     options: StreamOptions,
     onConnected: suspend () -> Unit,
+    shouldStop: () -> Boolean = { false },
     onEvent: suspend (ServerSentEvent) -> Unit,
 ) {
     val timeoutMs = options.timeoutMs?.takeIf { it > 0L }
@@ -649,18 +674,48 @@ private suspend fun executeInteractionsSsePost(
                         val channel = response.bodyAsChannel()
                         val decoder = SseDecoder(maxEventBytes = INTERACTIONS_MAX_SSE_EVENT_BYTES)
                         val buffer = ByteArray(8192)
-                        while (!channel.isClosedForRead) {
+                        while (!channel.isClosedForRead && !shouldStop()) {
                             val read = channel.readAvailable(buffer, 0, buffer.size)
                             if (read > 0) {
                                 for (ev in decoder.push(buffer, read)) {
                                     onEvent(ev)
+                                    if (shouldStop()) break
                                 }
                             } else if (read < 0) {
                                 break
                             }
                         }
-                        for (ev in decoder.end()) {
-                            onEvent(ev)
+                        if (shouldStop()) {
+                            // Drain clean EOF briefly so keep-alive sockets return to the pool; cancel if held open.
+                            // Never fail or trigger a retry on peer TCP reset after interaction.completed already arrived.
+                            if (!channel.isClosedForRead) {
+                                val drainedCleanly = try {
+                                    withContext(Dispatchers.Default) {
+                                        withTimeoutOrNull(50L) {
+                                            var extraRead = 0
+                                            while (!channel.isClosedForRead && extraRead < 4096) {
+                                                val r = channel.readAvailable(buffer, 0, minOf(buffer.size, 4096 - extraRead))
+                                                if (r < 0) return@withTimeoutOrNull true
+                                                if (r == 0) break
+                                                extraRead += r
+                                            }
+                                            channel.isClosedForRead
+                                        }
+                                    } == true
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    false
+                                }
+                                if (!drainedCleanly) {
+                                    runCatching { channel.cancel() }
+                                }
+                            }
+                        } else {
+                            for (ev in decoder.end()) {
+                                onEvent(ev)
+                                if (shouldStop()) break
+                            }
                         }
                     }
                 }

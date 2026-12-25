@@ -252,7 +252,8 @@ public class StreamableHttpTransport(
 
             if (status !in 200..299) {
                 val errBody = readBoundedText(response.bodyAsChannel(), maxBytes = 8192, throwOnOverflow = false)
-                if (status in 400..499 && tryEmitJsonRpcErrorBody(errBody)) {
+                val expectedId = (message as? JsonRpcRequest)?.id
+                if (status in 400..499 && tryEmitJsonRpcErrorBody(errBody, expectedId)) {
                     return@execute
                 }
                 val snippet = errBody.take(500)
@@ -264,12 +265,13 @@ public class StreamableHttpTransport(
             }
 
             val contentTypeHeader = response.headers["Content-Type"].orEmpty().lowercase()
+            val expectedRequestId = (message as? JsonRpcRequest)?.id
             if (contentTypeHeader.contains("text/event-stream")) {
-                consumeSseResponse(response, expectedRequestId = (message as? JsonRpcRequest)?.id)
+                consumeSseResponse(response, expectedRequestId = expectedRequestId)
             } else {
                 val respText = readBoundedText(response.bodyAsChannel(), maxBytes = options.maxMessageBytes, throwOnOverflow = true)
                 if (respText.isNotBlank()) {
-                    parseAndEmitJsonPayload(respText)
+                    parseAndEmitJsonPayload(respText, status = status, expectedRequestId = expectedRequestId)
                 } else if (message is JsonRpcRequest) {
                     throw McpHttpError(
                         status = status,
@@ -284,34 +286,64 @@ public class StreamableHttpTransport(
         }
     }
 
-    private fun tryEmitJsonRpcErrorBody(body: String): Boolean {
+    private fun tryEmitJsonRpcErrorBody(
+        body: String,
+        expectedRequestId: dev.pi.mcp.protocol.JsonRpcId?,
+    ): Boolean {
+        // Only suppress McpHttpError when the response carries a JSON-RPC error matching our outgoing
+        // request ID; otherwise McpClient would hang until requestTimeoutMs waiting for a mismatched ID.
+        if (expectedRequestId == null) return false
         val trimmed = body.trim()
         if (!trimmed.startsWith("{")) return false
         val parsed = runCatching { parseJsonRpcMessage(trimmed) }.getOrNull() ?: return false
-        if (parsed is JsonRpcErrorResponse) {
+        if (parsed is JsonRpcErrorResponse &&
+            (parsed.id == expectedRequestId ||
+                dev.pi.mcp.protocol.JsonRpcId.normalizeOwnRequestId(parsed.id) ==
+                dev.pi.mcp.protocol.JsonRpcId.normalizeOwnRequestId(expectedRequestId))
+        ) {
             emitMessage(parsed)
             return true
         }
         return false
     }
 
-    private fun parseAndEmitJsonPayload(rawText: String) {
+    private fun parseAndEmitJsonPayload(
+        rawText: String,
+        status: Int = 200,
+        expectedRequestId: dev.pi.mcp.protocol.JsonRpcId? = null,
+    ) {
         if (utf8ByteLength(rawText) > options.maxMessageBytes) {
             val err = McpHttpError(413, "MCP HTTP payload exceeds maxMessageBytes (${options.maxMessageBytes})")
             emitError(err)
             throw err
         }
+        val expectedNorm = expectedRequestId?.let { dev.pi.mcp.protocol.JsonRpcId.normalizeOwnRequestId(it) }
+        var matchedExpected = expectedRequestId == null
+        fun emitAndTrack(msg: JsonRpcMessage) {
+            if (!matchedExpected && msg is JsonRpcResponse &&
+                (msg.id == expectedRequestId || dev.pi.mcp.protocol.JsonRpcId.normalizeOwnRequestId(msg.id) == expectedNorm)
+            ) {
+                matchedExpected = true
+            }
+            emitMessage(msg)
+        }
         val elem = PiAiJson.parseToJsonElement(rawText)
         when (elem) {
             is JsonArray -> {
                 for (item in elem) {
-                    emitMessage(parseJsonRpcMessage(item))
+                    emitAndTrack(parseJsonRpcMessage(item))
                 }
             }
             is JsonObject -> {
-                emitMessage(parseJsonRpcMessage(elem))
+                emitAndTrack(parseJsonRpcMessage(elem))
             }
             else -> throw McpHttpError(500, "Unexpected non-object JSON-RPC HTTP response")
+        }
+        if (!matchedExpected) {
+            throw McpHttpError(
+                status = status,
+                message = "MCP server returned HTTP $status JSON response without matching id $expectedRequestId",
+            )
         }
     }
 
@@ -424,18 +456,24 @@ public class StreamableHttpTransport(
                             // Drain clean EOF quickly so the HTTP client returns the TCP/TLS socket to the
                             // keep-alive pool; only cancel if the server holds the POST SSE stream open.
                             if (!channel.isClosedForRead) {
-                                val drainedCleanly = withContext(Dispatchers.Default) {
-                                    withTimeoutOrNull(50L) {
-                                        var extraRead = 0
-                                        while (!channel.isClosedForRead && extraRead < 4096) {
-                                            val r = channel.readAvailable(buf, 0, minOf(buf.size, 4096 - extraRead))
-                                            if (r < 0) return@withTimeoutOrNull true
-                                            if (r == 0) break
-                                            extraRead += r
+                                val drainedCleanly = try {
+                                    withContext(Dispatchers.Default) {
+                                        withTimeoutOrNull(50L) {
+                                            var extraRead = 0
+                                            while (!channel.isClosedForRead && extraRead < 4096) {
+                                                val r = channel.readAvailable(buf, 0, minOf(buf.size, 4096 - extraRead))
+                                                if (r < 0) return@withTimeoutOrNull true
+                                                if (r == 0) break
+                                                extraRead += r
+                                            }
+                                            channel.isClosedForRead
                                         }
-                                        channel.isClosedForRead
-                                    }
-                                } == true
+                                    } == true
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    false
+                                }
                                 if (!drainedCleanly) {
                                     runCatching { channel.cancel() }
                                 }

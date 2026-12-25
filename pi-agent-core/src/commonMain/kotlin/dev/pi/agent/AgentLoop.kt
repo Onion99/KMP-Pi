@@ -26,6 +26,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -56,11 +57,57 @@ public suspend fun runAgentLoop(
         tools = context.tools,
     )
 
-    emit(AgentEvent.AgentStart)
-    emit(AgentEvent.TurnStart)
-    for (msg in initialMessages) {
-        emit(AgentEvent.MessageStart(msg))
-        emit(AgentEvent.MessageEnd(msg))
+    if (!currentCoroutineContext().isActive) {
+        withContext(NonCancellable) {
+            emit(AgentEvent.AgentStart)
+            emit(AgentEvent.TurnStart)
+            for (m in initialMessages) {
+                emit(AgentEvent.MessageStart(m))
+                emit(AgentEvent.MessageEnd(m))
+            }
+            emitPreStreamAbortTurn(currentContext, newMessages, config, emit, "Operation aborted")
+            emit(AgentEvent.AgentEnd(newMessages.snapshot))
+        }
+        return newMessages.snapshot
+    }
+
+    var agentStarted = false
+    var turnStarted = false
+    var emittedPromptCount = 0
+    var openPromptMessage: AgentMessage? = null
+    try {
+        agentStarted = true
+        emit(AgentEvent.AgentStart)
+        turnStarted = true
+        emit(AgentEvent.TurnStart)
+        for (msg in initialMessages) {
+            currentCoroutineContext().ensureActive()
+            openPromptMessage = msg
+            emit(AgentEvent.MessageStart(msg))
+            openPromptMessage = null
+            emittedPromptCount++
+            withContext(NonCancellable) {
+                emit(AgentEvent.MessageEnd(msg))
+            }
+        }
+    } catch (e: CancellationException) {
+        withContext(NonCancellable) {
+            if (!agentStarted) emit(AgentEvent.AgentStart)
+            if (!turnStarted) emit(AgentEvent.TurnStart)
+            val openMsg = openPromptMessage
+            if (openMsg != null) {
+                emit(AgentEvent.MessageEnd(openMsg))
+                emittedPromptCount++
+            }
+            for (i in emittedPromptCount until initialMessages.size) {
+                val m = initialMessages[i]
+                emit(AgentEvent.MessageStart(m))
+                emit(AgentEvent.MessageEnd(m))
+            }
+            emitPreStreamAbortTurn(currentContext, newMessages, config, emit, e.message ?: "Operation aborted")
+            emit(AgentEvent.AgentEnd(newMessages.snapshot))
+        }
+        return newMessages.snapshot
     }
 
     runLoop(currentContext, newMessages, config, emit, streamFn, initialDeclaredTools = context.tools)
@@ -85,11 +132,68 @@ public suspend fun runAgentLoopContinue(
         tools = context.tools,
     )
 
-    emit(AgentEvent.AgentStart)
-    emit(AgentEvent.TurnStart)
+    if (!currentCoroutineContext().isActive) {
+        withContext(NonCancellable) {
+            emit(AgentEvent.AgentStart)
+            emit(AgentEvent.TurnStart)
+            emitPreStreamAbortTurn(currentContext, newMessages, config, emit, "Operation aborted")
+            emit(AgentEvent.AgentEnd(newMessages.snapshot))
+        }
+        return newMessages.snapshot
+    }
+
+    var agentStarted = false
+    var turnStarted = false
+    try {
+        agentStarted = true
+        emit(AgentEvent.AgentStart)
+        turnStarted = true
+        emit(AgentEvent.TurnStart)
+    } catch (e: CancellationException) {
+        withContext(NonCancellable) {
+            if (!agentStarted) emit(AgentEvent.AgentStart)
+            if (!turnStarted) emit(AgentEvent.TurnStart)
+            emitPreStreamAbortTurn(currentContext, newMessages, config, emit, e.message ?: "Operation aborted")
+            emit(AgentEvent.AgentEnd(newMessages.snapshot))
+        }
+        return newMessages.snapshot
+    }
 
     runLoop(currentContext, newMessages, config, emit, streamFn)
     return newMessages.snapshot
+}
+
+private suspend fun emitPreStreamAbortTurn(
+    currentContext: AgentContext,
+    newMessages: MessageHistory,
+    config: AgentLoopConfig,
+    emit: AgentEventSink,
+    reason: String,
+) {
+    val abortedMsg = AssistantMessage(
+        content = emptyList(),
+        api = config.model.api,
+        provider = config.model.provider,
+        model = config.model.id,
+        usage = Usage.empty(),
+        stopReason = StopReason.ABORTED,
+        errorMessage = reason,
+        thinkingLevel = config.reasoning ?: ThinkingLevel.OFF,
+        timestamp = currentTimeMillis(),
+    )
+    val aborted = abortedMsg.toAgentMessage()
+    currentContext.messages.add(aborted)
+    newMessages.add(aborted)
+    emit(AgentEvent.MessageStart(aborted))
+    emit(AgentEvent.MessageEnd(aborted))
+    val turnCtx = AgentTurnContext(
+        message = abortedMsg,
+        toolResults = emptyList(),
+        context = currentContext,
+        newMessages = newMessages.snapshot,
+    )
+    config.finishTurn?.invoke(turnCtx)
+    emit(AgentEvent.TurnEnd(aborted, emptyList()))
 }
 
 /**
@@ -185,7 +289,8 @@ private suspend fun runLoop(
     var config = initialConfig
     var lastCompletedTurn: AgentTurnContext? = null
     var explicitContinuation = false
-    var pendingMessages: List<AgentMessage> = config.getSteeringMessages?.invoke().orEmpty()
+    var pendingMessages: List<AgentMessage> = emptyList()
+    var initialSteeringPolled = false
     var lastDeclaredTools: List<AgentTool>? = initialDeclaredTools
 
     while (true) {
@@ -195,30 +300,7 @@ private suspend fun runLoop(
             if (!currentCoroutineContext().isActive) {
                 withContext(NonCancellable) {
                     if (lastCompletedTurn == null) {
-                        val abortedMsg = AssistantMessage(
-                            content = emptyList(),
-                            api = config.model.api,
-                            provider = config.model.provider,
-                            model = config.model.id,
-                            usage = Usage.empty(),
-                            stopReason = StopReason.ABORTED,
-                            errorMessage = "Operation aborted",
-                            thinkingLevel = config.reasoning ?: ThinkingLevel.OFF,
-                            timestamp = currentTimeMillis(),
-                        )
-                        val aborted = abortedMsg.toAgentMessage()
-                        currentContext.messages.add(aborted)
-                        newMessages.add(aborted)
-                        emit(AgentEvent.MessageStart(aborted))
-                        emit(AgentEvent.MessageEnd(aborted))
-                        val turnCtx = AgentTurnContext(
-                            message = abortedMsg,
-                            toolResults = emptyList(),
-                            context = currentContext,
-                            newMessages = newMessages.snapshot,
-                        )
-                        config.finishTurn?.invoke(turnCtx)
-                        emit(AgentEvent.TurnEnd(aborted, emptyList()))
+                        emitPreStreamAbortTurn(currentContext, newMessages, config, emit, "Operation aborted")
                     }
                     emit(AgentEvent.AgentEnd(newMessages.snapshot))
                 }
@@ -226,7 +308,12 @@ private suspend fun runLoop(
             }
 
             var turnStarted = lastCompletedTurn == null
+            var openInjectedMessage: AgentMessage? = null
             try {
+                if (!initialSteeringPolled) {
+                    initialSteeringPolled = true
+                    pendingMessages = config.getSteeringMessages?.invoke().orEmpty()
+                }
                 var preparedMessages: List<AgentMessage> = emptyList()
                 if (lastCompletedTurn != null) {
                     val nextUpdate = config.prepareNextTurn?.invoke(lastCompletedTurn)
@@ -248,8 +335,9 @@ private suspend fun runLoop(
                     if (pendingMessages.isEmpty()) {
                         pendingMessages = config.getSteeringMessages?.invoke().orEmpty()
                     }
-                    emit(AgentEvent.TurnStart)
+                    currentCoroutineContext().ensureActive()
                     turnStarted = true
+                    emit(AgentEvent.TurnStart)
                 }
 
                 val incomingMessages = if (preparedMessages.isEmpty()) pendingMessages else preparedMessages + pendingMessages
@@ -262,10 +350,15 @@ private suspend fun runLoop(
                     incomingMessages
                 }
                 for (msg in toInject) {
+                    currentCoroutineContext().ensureActive()
+                    openInjectedMessage = msg
                     emit(AgentEvent.MessageStart(msg))
-                    emit(AgentEvent.MessageEnd(msg))
+                    openInjectedMessage = null
                     currentContext.messages.add(msg)
                     newMessages.add(msg)
+                    withContext(NonCancellable) {
+                        emit(AgentEvent.MessageEnd(msg))
+                    }
                 }
                 pendingMessages = emptyList()
 
@@ -294,40 +387,34 @@ private suspend fun runLoop(
                         lastDeclaredTools = currentContext.tools
                         val extraToolUpdates = declareToolChanges(currentContext, emptyList())
                         for (msg in extraToolUpdates) {
+                            currentCoroutineContext().ensureActive()
+                            openInjectedMessage = msg
                             emit(AgentEvent.MessageStart(msg))
-                            emit(AgentEvent.MessageEnd(msg))
+                            openInjectedMessage = null
                             currentContext.messages.add(msg)
                             newMessages.add(msg)
+                            withContext(NonCancellable) {
+                                emit(AgentEvent.MessageEnd(msg))
+                            }
                         }
                     }
                 }
             } catch (e: CancellationException) {
                 withContext(NonCancellable) {
+                    val openMsg = openInjectedMessage
+                    if (openMsg != null) {
+                        emit(AgentEvent.MessageEnd(openMsg))
+                        currentContext.messages.add(openMsg)
+                        newMessages.add(openMsg)
+                    }
                     if (turnStarted) {
-                        val abortedMsg = AssistantMessage(
-                            content = emptyList(),
-                            api = config.model.api,
-                            provider = config.model.provider,
-                            model = config.model.id,
-                            usage = Usage.empty(),
-                            stopReason = StopReason.ABORTED,
-                            errorMessage = e.message ?: "Operation aborted",
-                            thinkingLevel = config.reasoning ?: ThinkingLevel.OFF,
-                            timestamp = currentTimeMillis(),
+                        emitPreStreamAbortTurn(
+                            currentContext,
+                            newMessages,
+                            config,
+                            emit,
+                            e.message ?: "Operation aborted",
                         )
-                        val aborted = abortedMsg.toAgentMessage()
-                        currentContext.messages.add(aborted)
-                        newMessages.add(aborted)
-                        emit(AgentEvent.MessageStart(aborted))
-                        emit(AgentEvent.MessageEnd(aborted))
-                        val turnCtx = AgentTurnContext(
-                            message = abortedMsg,
-                            toolResults = emptyList(),
-                            context = currentContext,
-                            newMessages = newMessages.snapshot,
-                        )
-                        config.finishTurn?.invoke(turnCtx)
-                        emit(AgentEvent.TurnEnd(aborted, emptyList()))
                     }
                     emit(AgentEvent.AgentEnd(newMessages.snapshot))
                 }
@@ -591,6 +678,8 @@ private suspend fun streamAssistantResponse(
                 }
             }
         }
+        val resolvedFinal = terminalMessage ?: activeStream.result().copy(thinkingLevel = requestedThinkingLevel)
+        terminalMessage = resolvedFinal
     } catch (e: CancellationException) {
         response?.cancel()
         val alreadyDone = terminalMessage
@@ -637,15 +726,17 @@ private suspend fun streamAssistantResponse(
         response?.cancel()
     }
 
-    val finalMsg = terminalMessage ?: requireNotNull(response).result().copy(thinkingLevel = requestedThinkingLevel)
+    val finalMsg = requireNotNull(terminalMessage)
     val finalWrapped = finalMsg.toAgentMessage()
-    if (addedPartial) {
-        context.messages[context.messages.lastIndex] = finalWrapped
-    } else {
-        context.messages.add(finalWrapped)
-        emit(AgentEvent.MessageStart(finalWrapped))
+    withContext(NonCancellable) {
+        if (addedPartial) {
+            context.messages[context.messages.lastIndex] = finalWrapped
+        } else {
+            context.messages.add(finalWrapped)
+            emit(AgentEvent.MessageStart(finalWrapped))
+        }
+        emit(AgentEvent.MessageEnd(finalWrapped))
     }
-    emit(AgentEvent.MessageEnd(finalWrapped))
     return finalMsg
 }
 

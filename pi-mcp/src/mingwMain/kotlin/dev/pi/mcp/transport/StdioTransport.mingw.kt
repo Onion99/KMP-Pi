@@ -55,7 +55,6 @@ import platform.windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 import platform.windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 import platform.windows.JobObjectExtendedLimitInformation
 import platform.windows.PROCESS_INFORMATION
-import platform.windows.PeekNamedPipe
 import platform.windows.ReadFile
 import platform.windows.ResumeThread
 import platform.windows.SECURITY_ATTRIBUTES
@@ -162,7 +161,12 @@ public class MingwStdioTransport(
                 }
                 val pi = alloc<PROCESS_INFORMATION>()
 
-                val cmdLine = buildWin32StdioCommandLine(options.command, options.args)
+                val cmdLine = buildWin32StdioCommandLine(
+                    command = options.command,
+                    args = options.args,
+                    env = options.env,
+                    inheritEnv = options.inheritEnv,
+                )
                 val cmdBuf = cmdLine.wcstr.getPointer(this)
                 val cwdDir = options.cwd?.takeIf { it.isNotBlank() }
 
@@ -331,7 +335,9 @@ public class MingwStdioTransport(
     }
 
     override suspend fun close() {
-        if (closed && hProcess == null) return
+        if (closed && hProcess == null && hJob == null && hStdinWrite == null &&
+            hStdoutRead == null && hStderrRead == null && scope == null
+        ) return
         closed = true
         withContext(NonCancellable + Dispatchers.IO) {
             // Close stdin handle directly so any blocked WriteFile unblocks without deadlocking on writeMutex.
@@ -385,32 +391,98 @@ public class MingwStdioTransport(
     }
 }
 
-private fun buildWin32StdioCommandLine(command: String, args: List<String>): String {
-    val resolved = resolveWin32Command(command)
-    val lower = resolved.lowercase()
-    if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
-        val inner = buildWin32ArgvString(resolved, args)
-        return "cmd.exe /d /s /c \"$inner\""
+internal fun buildWin32StdioCommandLine(
+    command: String,
+    args: List<String>,
+    env: Map<String, String> = emptyMap(),
+    inheritEnv: Boolean = true,
+): String {
+    require('\u0000' !in command) { "Win32 stdio command cannot contain NUL characters" }
+    for (arg in args) {
+        require('\u0000' !in arg) { "Win32 stdio argument cannot contain NUL characters" }
+    }
+    val resolved = resolveWin32Command(command, env, inheritEnv)
+    val normalizedEnd = resolved.trimEnd('.', ' ').lowercase()
+    if (normalizedEnd.endsWith(".cmd") || normalizedEnd.endsWith(".bat")) {
+        val inner = quoteWin32BatchArgs(resolved, args)
+        return "cmd.exe /d /v:off /s /c \"$inner\""
     }
     return buildWin32ArgvString(resolved, args)
 }
 
-private fun resolveWin32Command(command: String): String {
-    val lower = command.lowercase()
-    if (lower.endsWith(".exe") || lower.endsWith(".com") || lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+/**
+ * Safely quotes a `.cmd`/`.bat` invocation for `cmd.exe /d /s /c "..."` without CVE-2024-27980
+ * command-injection exposure: rejects CR/LF/NUL, `"` and `%` (which `cmd.exe` interprets even
+ * inside quotes), quotes every token unconditionally so shell metacharacters (`&`, `|`, `<`, `>`,
+ * `^`, `(`, `)`, `!`) are never executed, and doubles trailing backslashes before closing quotes.
+ */
+internal fun quoteWin32BatchArgs(command: String, args: List<String>): String {
+    val all = buildList(args.size + 1) {
+        add(command)
+        addAll(args)
+    }
+    return all.joinToString(" ") { arg ->
+        if ('\r' in arg || '\n' in arg || '\u0000' in arg) {
+            throw IllegalArgumentException("Windows .cmd/.bat argument cannot contain CR/LF/NUL")
+        }
+        if ('"' in arg || '%' in arg) {
+            throw IllegalArgumentException(
+                "Windows .cmd/.bat argument cannot safely contain '\"' or '%' (CVE-2024-27980); invoke the target binary directly.",
+            )
+        }
+        if (arg.isEmpty()) {
+            "\"\""
+        } else {
+            var trailingBs = 0
+            var k = arg.length - 1
+            while (k >= 0 && arg[k] == '\\') {
+                trailingBs++
+                k--
+            }
+            val safe = if (trailingBs > 0) arg + "\\".repeat(trailingBs) else arg
+            "\"$safe\""
+        }
+    }
+}
+
+private fun isExistingWin32File(path: String): Boolean {
+    val attrs = GetFileAttributesW(path)
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs and FILE_ATTRIBUTE_DIRECTORY.convert()) == 0u
+}
+
+private fun resolveWin32Command(
+    command: String,
+    env: Map<String, String> = emptyMap(),
+    inheritEnv: Boolean = true,
+): String {
+    val normalizedEnd = command.trimEnd('.', ' ').lowercase()
+    if (normalizedEnd.endsWith(".exe") || normalizedEnd.endsWith(".com") ||
+        normalizedEnd.endsWith(".cmd") || normalizedEnd.endsWith(".bat")
+    ) {
         return command
     }
-    if ('/' in command || '\\' in command) return command
-    val pathEnv = getenv("PATH")?.toKString() ?: getenv("Path")?.toKString() ?: return command
     val extensions = arrayOf(".exe", ".com", ".cmd", ".bat")
+    if ('/' in command || '\\' in command) {
+        // Prefer executable extensions first so extensionless POSIX shims next to `.cmd` (e.g. npm's `npx` + `npx.cmd`)
+        // resolve to the Windows batch/binary target instead of failing CreateProcessW with ERROR_BAD_EXE_FORMAT.
+        for (ext in extensions) {
+            val candidate = "$command$ext"
+            if (isExistingWin32File(candidate)) return candidate
+        }
+        if (isExistingWin32File(command)) return command
+        return command
+    }
+    val pathEnv = (
+        env.entries.firstOrNull { it.key.equals("PATH", ignoreCase = true) }?.value
+            ?: if (inheritEnv) (getenv("PATH")?.toKString() ?: getenv("Path")?.toKString()) else null
+        ) ?: return command
     for (dir in pathEnv.split(';')) {
         val trimmed = dir.trim().trim('"')
         if (trimmed.isEmpty()) continue
         val sep = if (trimmed.endsWith('\\') || trimmed.endsWith('/')) "" else "\\"
         for (ext in extensions) {
             val candidate = "$trimmed$sep$command$ext"
-            val attrs = GetFileAttributesW(candidate)
-            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs and FILE_ATTRIBUTE_DIRECTORY.convert()) == 0u) {
+            if (isExistingWin32File(candidate)) {
                 return candidate
             }
         }

@@ -51,6 +51,24 @@ internal fun longEqualsDouble(l: Long, d: Double): Boolean {
 }
 
 /**
+ * Exact mathematical comparison between a 64-bit signed [Long] and a finite IEEE 754 [Double],
+ * avoiding precision loss above 2^53 and saturation at 2^63 (`Long.MAX_VALUE`).
+ * Returns `< 0` if `l < d`, `0` if `l == d`, `> 0` if `l > d`.
+ */
+internal fun compareLongToDouble(l: Long, d: Double): Int {
+    if (d < NEG_TWO_POW_63_DOUBLE) return 1
+    if (d >= TWO_POW_63_DOUBLE) return -1
+    val f = floor(d)
+    val fl = f.toLong()
+    return when {
+        l < fl -> -1
+        l > fl -> 1
+        d == f -> 0
+        else -> -1
+    }
+}
+
+/**
  * Policy for handling unresolved `$ref` pointers during schema compilation/validation.
  */
 public enum class UnresolvedRefPolicy {

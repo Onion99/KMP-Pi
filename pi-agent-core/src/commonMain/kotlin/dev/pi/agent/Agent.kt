@@ -25,6 +25,7 @@ import dev.pi.ai.util.getCurrentSystemMessage
 import dev.pi.ai.util.getCurrentSystemPrompt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
@@ -186,6 +187,10 @@ public class Agent(options: AgentOptions) {
     private var _pendingToolCalls: MutableSet<String> = LinkedHashSet()
     private var _errorMessage: String? = null
     private var currentRunMessages: MutableList<AgentMessage>? = null
+    private var runAgentStarted: Boolean = false
+    private var runTurnOpen: Boolean = false
+    private var runMessageOpen: Boolean = false
+    private var runAgentEnded: Boolean = false
 
     // Cached immutable snapshot components so streaming MessageUpdate stays O(1) with reference equality
     @Volatile
@@ -351,7 +356,7 @@ public class Agent(options: AgentOptions) {
             val d = acquireRunLocked()
             Triple(d, createContextSnapshotLocked(), createLoopConfigLocked(skipInitialSteeringPoll = false))
         }
-        executeAcquiredLifecycle(done) {
+        executeAcquiredLifecycle(done, initialPrompts = messages) {
             runAgentLoop(
                 prompts = messages,
                 context = ctx,
@@ -392,7 +397,7 @@ public class Agent(options: AgentOptions) {
         }
 
         val prompts = promptsToRun
-        executeAcquiredLifecycle(done, preDrainedPrompts = prompts) {
+        executeAcquiredLifecycle(done, initialPrompts = prompts) {
             if (prompts != null) {
                 runAgentLoop(
                     prompts = prompts,
@@ -421,6 +426,10 @@ public class Agent(options: AgentOptions) {
         _streamingMessage = null
         _errorMessage = null
         currentRunMessages = ArrayList(4)
+        runAgentStarted = false
+        runTurnOpen = false
+        runMessageOpen = false
+        runAgentEnded = false
         publishSnapshot()
         return done
     }
@@ -470,14 +479,16 @@ public class Agent(options: AgentOptions) {
 
     private suspend fun executeAcquiredLifecycle(
         done: CompletableDeferred<Unit>,
-        preDrainedPrompts: List<AgentMessage>? = null,
+        initialPrompts: List<AgentMessage>? = null,
         executor: suspend () -> Unit,
     ) {
         var executorEntered = false
         try {
             coroutineScope {
-                val job = launch {
-                    executorEntered = true
+                // Start lazily so activeJob & abortRequested are checked atomically BEFORE executor()
+                // can begin executing or issuing a billable streamFn call.
+                val job = launch(start = CoroutineStart.LAZY) {
+                    stateLock.withLock { executorEntered = true }
                     try {
                         executor()
                     } catch (e: CancellationException) {
@@ -496,57 +507,108 @@ public class Agent(options: AgentOptions) {
                 }
                 if (alreadyAborted) {
                     job.cancel(CancellationException("Aborted"))
+                } else {
+                    job.start()
                 }
                 job.join()
-                if (!executorEntered) {
-                    // Job was cancelled before its body started (pre-start abort() or parent cancellation):
-                    // emit a consistent aborted lifecycle and preserve any pre-drained prompts.
+            }
+        } finally {
+            try {
+                val (entered, needsRecovery) = stateLock.withLock {
+                    executorEntered to (!executorEntered || !runAgentEnded)
+                }
+                if (needsRecovery) {
                     withContext(NonCancellable) {
-                        processEvent(AgentEvent.AgentStart)
-                        if (preDrainedPrompts != null) {
-                            for (p in preDrainedPrompts) {
-                                processEvent(AgentEvent.MessageStart(p))
-                                processEvent(AgentEvent.MessageEnd(p))
+                        if (!entered) {
+                            processEvent(AgentEvent.AgentStart)
+                            processEvent(AgentEvent.TurnStart)
+                            if (initialPrompts != null) {
+                                for (p in initialPrompts) {
+                                    processEvent(AgentEvent.MessageStart(p))
+                                    processEvent(AgentEvent.MessageEnd(p))
+                                }
                             }
                         }
                         handleRunFailure(CancellationException("Aborted"), aborted = true)
                     }
                 }
+            } finally {
+                stateLock.withLock {
+                    _isStreaming = false
+                    _streamingMessage = null
+                    _pendingToolCalls.clear()
+                    cachedPendingToolCalls = emptySet()
+                    activeJob = null
+                    runActive = false
+                    abortRequested = false
+                    currentRunMessages = null
+                    runAgentStarted = false
+                    runTurnOpen = false
+                    runMessageOpen = false
+                    runAgentEnded = false
+                    publishSnapshot()
+                    idleSignal = null
+                }
+                done.complete(Unit)
             }
-        } finally {
-            stateLock.withLock {
-                _isStreaming = false
-                _streamingMessage = null
-                _pendingToolCalls.clear()
-                cachedPendingToolCalls = emptySet()
-                activeJob = null
-                runActive = false
-                abortRequested = false
-                currentRunMessages = null
-                publishSnapshot()
-                idleSignal = null
-            }
-            done.complete(Unit)
         }
     }
 
     private suspend fun handleRunFailure(error: Throwable, aborted: Boolean) {
-        val failureMessage = AssistantMessage(
-            content = listOf(TextContent("")),
-            api = _model.api,
-            provider = _model.provider,
-            model = _model.id,
-            usage = Usage.empty(),
-            stopReason = if (aborted) StopReason.ABORTED else StopReason.ERROR,
-            errorMessage = error.message ?: error.toString(),
-            timestamp = currentTimeMillis(),
-        ).toAgentMessage()
-        processEvent(AgentEvent.MessageStart(failureMessage))
+        val (alreadyEnded, started, turnOpen, msgOpen, openPartial) = stateLock.withLock {
+            LifecycleFlags(
+                ended = runAgentEnded,
+                started = runAgentStarted,
+                turnOpen = runTurnOpen,
+                msgOpen = runMessageOpen,
+                streamingMessage = _streamingMessage,
+            )
+        }
+        if (alreadyEnded) return
+        if (!started) processEvent(AgentEvent.AgentStart)
+        if (!turnOpen) processEvent(AgentEvent.TurnStart)
+
+        val partialAssistant = if (msgOpen) openPartial?.asAssistantOrNull() else null
+        if (msgOpen && partialAssistant == null && openPartial != null) {
+            // An open non-assistant message (e.g. UserMessage or ToolResultMessage) was interrupted by a
+            // listener failure; close it before starting the assistant failure message so MessageStart/End stay paired.
+            processEvent(AgentEvent.MessageEnd(openPartial))
+        }
+        val failureMessage = if (partialAssistant != null) {
+            partialAssistant.copy(
+                stopReason = if (aborted) StopReason.ABORTED else StopReason.ERROR,
+                errorMessage = error.message ?: error.toString(),
+                thinkingLevel = _thinkingLevel,
+            ).toAgentMessage()
+        } else {
+            AssistantMessage(
+                content = listOf(TextContent("")),
+                api = _model.api,
+                provider = _model.provider,
+                model = _model.id,
+                usage = Usage.empty(),
+                stopReason = if (aborted) StopReason.ABORTED else StopReason.ERROR,
+                errorMessage = error.message ?: error.toString(),
+                thinkingLevel = _thinkingLevel,
+                timestamp = currentTimeMillis(),
+            ).toAgentMessage()
+        }
+        if (partialAssistant == null) {
+            processEvent(AgentEvent.MessageStart(failureMessage))
+        }
         processEvent(AgentEvent.MessageEnd(failureMessage))
         processEvent(AgentEvent.TurnEnd(failureMessage, emptyList()))
         val runMsgs = stateLock.withLock { currentRunMessages?.toList() } ?: listOf(failureMessage)
         processEvent(AgentEvent.AgentEnd(runMsgs))
     }
+
+    private data class LifecycleFlags(
+        val ended: Boolean,
+        val started: Boolean,
+        val turnOpen: Boolean,
+        val msgOpen: Boolean,
+        val streamingMessage: AgentMessage?,
+    )
 
     private suspend fun processEvent(event: AgentEvent) {
         when (event) {
@@ -564,11 +626,21 @@ public class Agent(options: AgentOptions) {
                 }
                 return
             }
+            is AgentEvent.AgentStart -> stateLock.withLock {
+                runAgentStarted = true
+                publishSnapshot()
+            }
+            is AgentEvent.TurnStart -> stateLock.withLock {
+                runTurnOpen = true
+                publishSnapshot()
+            }
             is AgentEvent.MessageStart -> stateLock.withLock {
+                runMessageOpen = true
                 _streamingMessage = event.message
                 publishSnapshot()
             }
             is AgentEvent.MessageEnd -> stateLock.withLock {
+                runMessageOpen = false
                 _streamingMessage = null
                 recordMessage(event.message)
                 currentRunMessages?.add(event.message)
@@ -585,11 +657,15 @@ public class Agent(options: AgentOptions) {
                 publishSnapshot()
             }
             is AgentEvent.TurnEnd -> stateLock.withLock {
+                runTurnOpen = false
                 val err = event.message.asAssistantOrNull()?.errorMessage
                 if (err != null) _errorMessage = err
                 publishSnapshot()
             }
             is AgentEvent.AgentEnd -> stateLock.withLock {
+                runAgentEnded = true
+                runTurnOpen = false
+                runMessageOpen = false
                 _streamingMessage = null
                 publishSnapshot()
             }

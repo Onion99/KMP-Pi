@@ -28,7 +28,10 @@ public sealed interface Credential
 public data class ApiKeyCredential(
     val key: String? = null,
     val env: Map<String, String>? = null,
-) : Credential
+) : Credential {
+    override fun toString(): String =
+        "ApiKeyCredential(hasKey=${!key.isNullOrBlank()}, envKeys=${env?.keys})"
+}
 
 @Serializable
 public data class EcPrivateJwk(
@@ -37,7 +40,10 @@ public data class EcPrivateJwk(
     val x: String,
     val y: String,
     val d: String,
-)
+) {
+    override fun toString(): String =
+        "EcPrivateJwk(kty=$kty, crv=$crv, x=$x, y=$y, d=***)"
+}
 
 @Serializable
 @SerialName("oauth")
@@ -50,7 +56,10 @@ public data class OAuthCredential(
     val scopes: List<String>? = null,
     val dpopKey: EcPrivateJwk? = null,
     val dpopNonce: String? = null,
-) : Credential
+) : Credential {
+    override fun toString(): String =
+        "OAuthCredential(access=***, hasRefresh=${refresh.isNotBlank()}, expires=$expires, clientId=$clientId, accountId=$accountId, scopes=$scopes, hasDpopKey=${dpopKey != null}, hasDpopNonce=${!dpopNonce.isNullOrBlank()})"
+}
 
 public data class CredentialInfo(
     val providerId: String,
@@ -61,14 +70,20 @@ public data class ModelAuth(
     val apiKey: String? = null,
     val headers: Map<String, String?>? = null,
     val baseUrl: String? = null,
-)
+) {
+    override fun toString(): String =
+        "ModelAuth(hasApiKey=${!apiKey.isNullOrBlank()}, headerKeys=${headers?.keys}, baseUrl=$baseUrl)"
+}
 
 public data class AuthResult(
     val auth: ModelAuth,
     val env: Map<String, String>? = null,
     val source: String? = null,
     val authType: AuthType = AuthType.API_KEY,
-)
+) {
+    override fun toString(): String =
+        "AuthResult(auth=$auth, envKeys=${env?.keys}, source=$source, authType=$authType)"
+}
 
 @Serializable
 public enum class AuthCheckStatus {

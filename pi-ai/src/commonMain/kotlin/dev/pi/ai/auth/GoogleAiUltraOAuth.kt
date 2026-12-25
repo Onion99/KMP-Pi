@@ -12,6 +12,7 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.encodeURLParameter
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -30,7 +31,10 @@ import kotlinx.serialization.json.put
 public data class GoogleAiUltraClient(
     val clientId: String,
     val clientSecret: String,
-)
+) {
+    override fun toString(): String =
+        "GoogleAiUltraClient(clientId=$clientId, hasClientSecret=${clientSecret.isNotBlank()})"
+}
 
 private const val GOOGLE_AI_ULTRA_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 public const val GOOGLE_AI_ULTRA_TOKEN_URL: String = "https://oauth2.googleapis.com/token"
@@ -38,6 +42,7 @@ public const val GOOGLE_AI_ULTRA_QUOTA_SCOPE: String =
     "https://www.googleapis.com/auth/generative-language.peruserquota"
 private const val GOOGLE_AI_ULTRA_SCOPES = "openid email profile $GOOGLE_AI_ULTRA_QUOTA_SCOPE"
 private const val GOOGLE_AI_ULTRA_CALLBACK_PATH = "/oauth2callback"
+private const val DEFAULT_GOOGLE_AI_ULTRA_FALLBACK_REDIRECT_URI = "http://127.0.0.1:8765$GOOGLE_AI_ULTRA_CALLBACK_PATH"
 // Long enough to finish a plan upgrade checkout in the browser.
 private const val GOOGLE_AI_ULTRA_CALLBACK_TIMEOUT_MS = 10L * 60L * 1000L
 private const val GOOGLE_AI_ULTRA_HTTP_TIMEOUT_MS = 30_000L
@@ -79,7 +84,7 @@ public class GoogleAiUltraOAuthHandler(
     private val tokenUrl: String = GOOGLE_AI_ULTRA_TOKEN_URL,
     private val dpopHtu: String = GOOGLE_AI_ULTRA_TOKEN_URL,
     private val enableLocalCallbackServer: Boolean = true,
-    private val fallbackRedirectUri: String = "http://127.0.0.1:0$GOOGLE_AI_ULTRA_CALLBACK_PATH",
+    private val fallbackRedirectUri: String = DEFAULT_GOOGLE_AI_ULTRA_FALLBACK_REDIRECT_URI,
     private val nowMillis: () -> Long = ::currentTimeMillis,
 ) : OAuthAuthHandler {
     override val name: String = "Google AI Ultra plan"
@@ -94,14 +99,21 @@ public class GoogleAiUltraOAuthHandler(
         val dpopKey = generateEcP256Jwk()
 
         // Loopback only, on a free port: Desktop app clients accept any port, and 0.0.0.0 is not allowed.
+        // Fall back cleanly to manual redirect paste on platforms/sandboxes where local binding is unavailable.
         val callbackServer = if (enableLocalCallbackServer) {
-            startOAuthCallbackServer(
-                providerName = name,
-                host = "127.0.0.1",
-                port = 0,
-                path = GOOGLE_AI_ULTRA_CALLBACK_PATH,
-                expectedState = state,
-            )
+            try {
+                startOAuthCallbackServer(
+                    providerName = name,
+                    host = "127.0.0.1",
+                    port = 0,
+                    path = GOOGLE_AI_ULTRA_CALLBACK_PATH,
+                    expectedState = state,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         } else {
             null
         }
@@ -184,7 +196,12 @@ public class GoogleAiUltraOAuthHandler(
         }
         val body = result.body
         if (result.status != 200 || body.accessToken.isNullOrBlank() || body.refreshToken.isNullOrBlank()) {
-            throw describeTokenError("Google sign-in failed", result.status, body)
+            throw describeTokenError(
+                prefix = "Google sign-in failed",
+                status = result.status,
+                body = body,
+                secrets = listOf(client.clientSecret, code, verifier),
+            )
         }
         val grantedScopes = (body.scope ?: "").split(' ').filter { it.isNotEmpty() }
         if (GOOGLE_AI_ULTRA_QUOTA_SCOPE !in grantedScopes) {
@@ -233,7 +250,12 @@ public class GoogleAiUltraOAuthHandler(
                 if (body.error == "invalid_grant" || body.error == "unauthorized_client") {
                     throw IllegalStateException(GOOGLE_AI_ULTRA_SIGN_IN_AGAIN)
                 }
-                throw describeTokenError("Google token refresh failed", result.status, body)
+                throw describeTokenError(
+                    prefix = "Google token refresh failed",
+                    status = result.status,
+                    body = body,
+                    secrets = listOf(client.clientSecret, credential.refresh),
+                )
             }
             // Keep Google's newest nonce, else the one this request just used successfully.
             val nextNonce = result.nonce?.takeIf { it.isNotBlank() } ?: proofNonce
@@ -302,7 +324,15 @@ public class GoogleAiUltraOAuthHandler(
                     throw IllegalStateException("Refusing HTTP redirect ($status) on Google OAuth token endpoint")
                 }
                 val text = readBoundedAuthBody(resp.bodyAsChannel(), GOOGLE_AI_ULTRA_MAX_RESPONSE_BYTES)
-                val body = parseGoogleTokenResponse(status, text)
+                val body = parseGoogleTokenResponse(
+                    text = text,
+                    secrets = listOfNotNull(
+                        client.clientSecret,
+                        params["refresh_token"],
+                        params["code"],
+                        params["code_verifier"],
+                    ),
+                )
                 val nonceHeader = resp.headers.entries()
                     .firstOrNull { it.key.equals("dpop-nonce", ignoreCase = true) }
                     ?.value?.firstOrNull()?.takeIf { it.isNotBlank() }
@@ -386,9 +416,34 @@ private fun readValidDpopKey(credential: OAuthCredential): EcPrivateJwk {
     return key
 }
 
-private fun parseGoogleTokenResponse(status: Int, text: String): GoogleTokenResponse {
+private val SENSITIVE_TOKEN_VALUE_REGEX = Regex(
+    """((?:access_token|refresh_token|id_token|client_secret|authorization)(?:\\?"|')?\s*[:=]\s*(?:\\?"|')?)(?:Bearer\s+)?[^\s"',}&<>\\]+""",
+    RegexOption.IGNORE_CASE,
+)
+private val BEARER_TOKEN_REGEX = Regex("""\bBearer\s+[A-Za-z0-9._~+/=-]{8,}""", RegexOption.IGNORE_CASE)
+
+private fun redactGoogleOAuthErrorText(
+    raw: String,
+    secrets: List<String> = emptyList(),
+    maxLen: Int = 256,
+): String {
+    var redacted = raw
+    for (secret in secrets) {
+        if (secret.length >= 4 && secret in redacted) {
+            redacted = redacted.replace(secret, "[REDACTED]")
+        }
+    }
+    redacted = SENSITIVE_TOKEN_VALUE_REGEX.replace(redacted) { m -> "${m.groupValues[1]}[REDACTED]" }
+    redacted = BEARER_TOKEN_REGEX.replace(redacted, "Bearer [REDACTED]")
+    return sanitizeOAuthErrorText(redacted, maxLen = maxLen)
+}
+
+private fun parseGoogleTokenResponse(text: String, secrets: List<String> = emptyList()): GoogleTokenResponse {
     val obj = runCatching { PiAiJson.parseToJsonElement(text).jsonObject }.getOrNull()
-        ?: return GoogleTokenResponse(error = "HTTP $status", errorDescription = text)
+        ?: return GoogleTokenResponse(
+            error = null,
+            errorDescription = redactGoogleOAuthErrorText(text, secrets = secrets, maxLen = 256).ifEmpty { null },
+        )
     return GoogleTokenResponse(
         accessToken = obj["access_token"]?.jsonPrimitive?.contentOrNull,
         refreshToken = obj["refresh_token"]?.jsonPrimitive?.contentOrNull,
@@ -400,11 +455,18 @@ private fun parseGoogleTokenResponse(status: Int, text: String): GoogleTokenResp
     )
 }
 
-private fun describeTokenError(prefix: String, status: Int, body: GoogleTokenResponse): IllegalStateException {
+private fun describeTokenError(
+    prefix: String,
+    status: Int,
+    body: GoogleTokenResponse,
+    secrets: List<String> = emptyList(),
+): IllegalStateException {
+    val safeError = body.error?.let { redactGoogleOAuthErrorText(it, secrets = secrets, maxLen = 128) }?.takeIf { it.isNotEmpty() }
+    val safeDesc = body.errorDescription?.let { redactGoogleOAuthErrorText(it, secrets = secrets, maxLen = 256) }?.takeIf { it.isNotEmpty() }
     val detail = listOfNotNull(
         status.toString(),
-        body.error?.takeIf { it.isNotBlank() },
-        body.errorDescription?.takeIf { it.isNotBlank() },
+        safeError,
+        safeDesc,
     ).joinToString(" ")
     return IllegalStateException("$prefix: $detail".trim())
 }

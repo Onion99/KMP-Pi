@@ -86,54 +86,117 @@ public data class WwwAuthenticateChallenge(
 }
 
 /**
- * Parses HTTP `WWW-Authenticate` Bearer/DPoP challenge parameters (RFC 6750 / RFC 9728).
+ * Parses HTTP `WWW-Authenticate` Bearer/DPoP challenge parameters (RFC 6750 / RFC 9110 / RFC 9728),
+ * supporting multi-challenge headers (e.g. `DPoP algs="ES256", Bearer error="insufficient_scope", ...`)
+ * and preferring the `Bearer` challenge when multiple schemes are present.
  */
 public fun parseWwwAuthenticate(header: String?): WwwAuthenticateChallenge? {
     if (header.isNullOrBlank()) return null
-    val trimmed = header.trim()
-    val spaceIdx = trimmed.indexOf(' ')
-    if (spaceIdx <= 0) {
-        return WwwAuthenticateChallenge(scheme = trimmed, params = emptyMap())
+    val s = header.trim()
+    val len = s.length
+    val challenges = ArrayList<WwwAuthenticateChallenge>(2)
+
+    fun skipWs(pos: Int): Int {
+        var i = pos
+        while (i < len && (s[i] == ' ' || s[i] == '\t')) i++
+        return i
     }
-    val scheme = trimmed.substring(0, spaceIdx).trim()
-    val rest = trimmed.substring(spaceIdx + 1)
-    val params = LinkedHashMap<String, String>()
+
+    fun isTokenChar(c: Char): Boolean =
+        c.code in 0x21..0x7E && c !in "()<>@,;:\\\"/[]?={}"
+
+    fun readTokenEnd(pos: Int): Int {
+        var i = pos
+        while (i < len && isTokenChar(s[i])) i++
+        return i
+    }
+
+    // Lookahead: is `pos` starting a new auth-scheme (token followed by whitespace+token/end/comma, NOT '=')?
+    fun isNewChallengeStart(pos: Int): Boolean {
+        val tokEnd = readTokenEnd(pos)
+        if (tokEnd == pos) return false
+        val after = skipWs(tokEnd)
+        if (after >= len || s[after] == ',') return true
+        return s[after] != '='
+    }
+
     var i = 0
-    while (i < rest.length) {
-        while (i < rest.length && (rest[i] == ' ' || rest[i] == ',' || rest[i] == '\t')) i++
-        if (i >= rest.length) break
-        val keyStart = i
-        while (i < rest.length && rest[i] != '=' && rest[i] != ',' && rest[i] != ' ') i++
-        val key = rest.substring(keyStart, i).trim().lowercase()
-        while (i < rest.length && rest[i] == ' ') i++
-        if (i >= rest.length || rest[i] != '=') {
-            while (i < rest.length && rest[i] != ',') i++
+    while (i < len) {
+        i = skipWs(i)
+        while (i < len && s[i] == ',') i = skipWs(i + 1)
+        if (i >= len) break
+
+        val schemeEnd = readTokenEnd(i)
+        if (schemeEnd == i) {
+            while (i < len && s[i] != ',') i++
             continue
         }
-        i++ // skip '='
-        while (i < rest.length && rest[i] == ' ') i++
-        val value = if (i < rest.length && rest[i] == '"') {
-            i++ // skip opening quote
-            val sb = StringBuilder()
-            while (i < rest.length && rest[i] != '"') {
-                if (rest[i] == '\\' && i + 1 < rest.length) {
-                    sb.append(rest[i + 1])
-                    i += 2
-                } else {
-                    sb.append(rest[i])
-                    i++
-                }
-            }
-            if (i < rest.length && rest[i] == '"') i++
-            sb.toString()
-        } else {
-            val valStart = i
-            while (i < rest.length && rest[i] != ',') i++
-            rest.substring(valStart, i).trim()
+        val scheme = s.substring(i, schemeEnd)
+        i = skipWs(schemeEnd)
+        val params = LinkedHashMap<String, String>()
+
+        // Bare scheme followed immediately by ',' or end of header
+        if (i >= len || s[i] == ',') {
+            challenges.add(WwwAuthenticateChallenge(scheme = scheme, params = params))
+            continue
         }
-        if (key.isNotEmpty()) params[key] = value
+
+        while (i < len) {
+            i = skipWs(i)
+            if (i >= len) break
+            if (s[i] == ',') {
+                val next = skipWs(i + 1)
+                if (next >= len) {
+                    i = next
+                    break
+                }
+                if (isNewChallengeStart(next)) {
+                    i = next
+                    break
+                }
+                i = next
+                continue
+            }
+            val keyEnd = readTokenEnd(i)
+            if (keyEnd == i) {
+                while (i < len && s[i] != ',') i++
+                continue
+            }
+            val key = s.substring(i, keyEnd).lowercase()
+            val afterKey = skipWs(keyEnd)
+            if (afterKey >= len || s[afterKey] != '=') {
+                // Token68 or bare token; advance to next comma
+                i = afterKey
+                while (i < len && s[i] != ',') i++
+                continue
+            }
+            i = skipWs(afterKey + 1)
+            val value = if (i < len && s[i] == '"') {
+                i++ // skip opening quote
+                val sb = StringBuilder()
+                while (i < len && s[i] != '"') {
+                    if (s[i] == '\\' && i + 1 < len) {
+                        sb.append(s[i + 1])
+                        i += 2
+                    } else {
+                        sb.append(s[i])
+                        i++
+                    }
+                }
+                if (i < len && s[i] == '"') i++
+                sb.toString()
+            } else {
+                val valStart = i
+                while (i < len && s[i] != ',') i++
+                s.substring(valStart, i).trim()
+            }
+            if (key.isNotEmpty()) params[key] = value
+        }
+        challenges.add(WwwAuthenticateChallenge(scheme = scheme, params = params))
     }
-    return WwwAuthenticateChallenge(scheme = scheme, params = params)
+
+    if (challenges.isEmpty()) return null
+    return challenges.firstOrNull { it.scheme.equals("Bearer", ignoreCase = true) } ?: challenges.first()
 }
 
 @Serializable
@@ -418,19 +481,54 @@ private suspend fun <T> withOAuthHttpClient(
     }
 }
 
+private val MCP_OAUTH_ANSI_REGEX = Regex("\u001B(?:\\[[0-?]*[ -/]*[@-~]|\\][^\\u0007\\u001B]*(?:\\u0007|\u001B\\\\))")
+private val MCP_OAUTH_SECRET_REGEX = Regex(
+    """((?:access_token|refresh_token|id_token|client_secret|authorization)(?:\\?"|')?\s*[:=]\s*(?:\\?"|')?)(?:Bearer\s+)?[^\s"',}&<>\\]+""",
+    RegexOption.IGNORE_CASE,
+)
+private val MCP_OAUTH_BEARER_REGEX = Regex("""\bBearer\s+[A-Za-z0-9._~+/=-]{8,}""", RegexOption.IGNORE_CASE)
+
+private fun sanitizeMcpOAuthErrorText(
+    raw: String,
+    secrets: List<String> = emptyList(),
+    maxLen: Int = 512,
+): String {
+    var redacted = raw
+    for (secret in secrets) {
+        if (secret.length >= 4 && secret in redacted) {
+            redacted = redacted.replace(secret, "[REDACTED]")
+        }
+    }
+    redacted = MCP_OAUTH_SECRET_REGEX.replace(redacted) { m -> "${m.groupValues[1]}[REDACTED]" }
+    redacted = MCP_OAUTH_BEARER_REGEX.replace(redacted, "Bearer [REDACTED]")
+    val stripped = MCP_OAUTH_ANSI_REGEX.replace(redacted, "")
+    val sb = StringBuilder(minOf(stripped.length, maxLen))
+    for (ch in stripped) {
+        if (sb.length >= maxLen) break
+        when {
+            ch == '\r' || ch == '\n' || ch == '\t' -> {
+                if (sb.isNotEmpty() && sb[sb.length - 1] != ' ') sb.append(' ')
+            }
+            ch.code < 0x20 || ch.code == 0x7F -> continue
+            else -> sb.append(ch)
+        }
+    }
+    return sb.toString().trim()
+}
+
 public fun extractOrigin(url: String): String {
     val schemeEnd = url.indexOf("://")
     require(schemeEnd > 0) { "Invalid URL: $url" }
-    val pathStart = url.indexOf('/', schemeEnd + 3)
-    return if (pathStart >= 0) url.substring(0, pathStart) else url
+    val authorityEnd = url.indexOfAny(charArrayOf('/', '?', '#'), startIndex = schemeEnd + 3)
+    return if (authorityEnd >= 0) url.substring(0, authorityEnd) else url
 }
 
 public fun extractPath(url: String): String {
     val schemeEnd = url.indexOf("://")
     if (schemeEnd < 0) return "/"
-    val pathStart = url.indexOf('/', schemeEnd + 3)
-    if (pathStart < 0) return "/"
-    return url.substring(pathStart).substringBefore('?').substringBefore('#')
+    val authorityEnd = url.indexOfAny(charArrayOf('/', '?', '#'), startIndex = schemeEnd + 3)
+    if (authorityEnd < 0 || url[authorityEnd] != '/') return "/"
+    return url.substring(authorityEnd).substringBefore('?').substringBefore('#')
 }
 
 /**
@@ -669,7 +767,7 @@ public suspend fun registerOAuthClient(
                 }
                 val text = readBoundedOAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
                 if (!resp.status.isSuccess()) {
-                    throw IllegalStateException("OAuth dynamic client registration failed ($status): $text")
+                    throw IllegalStateException("OAuth dynamic client registration failed ($status): ${sanitizeMcpOAuthErrorText(text)}")
                 }
                 PiAiJson.decodeFromString(OAuthClientInfo.serializer(), text)
             }
@@ -766,7 +864,15 @@ public suspend fun exchangeOAuthCode(
         clientInfo.clientSecret?.takeIf { it.isNotBlank() }?.let { fields["client_secret"] = it }
         null
     }
-    return postTokenForm(metadata.tokenEndpoint, fields, httpClient, authorizationHeader = authHeader, timeoutMs = timeoutMs)
+    val secrets = listOfNotNull(clientInfo.clientSecret?.takeIf { it.isNotBlank() }, code, codeVerifier)
+    return postTokenForm(
+        metadata.tokenEndpoint,
+        fields,
+        httpClient,
+        authorizationHeader = authHeader,
+        secretsToRedact = secrets,
+        timeoutMs = timeoutMs,
+    )
 }
 
 public suspend fun refreshOAuthTokens(
@@ -793,7 +899,15 @@ public suspend fun refreshOAuthTokens(
         clientInfo.clientSecret?.takeIf { it.isNotBlank() }?.let { fields["client_secret"] = it }
         null
     }
-    return postTokenForm(metadata.tokenEndpoint, fields, httpClient, authorizationHeader = authHeader, timeoutMs = timeoutMs)
+    val secrets = listOfNotNull(clientInfo.clientSecret?.takeIf { it.isNotBlank() }, refreshToken)
+    return postTokenForm(
+        metadata.tokenEndpoint,
+        fields,
+        httpClient,
+        authorizationHeader = authHeader,
+        secretsToRedact = secrets,
+        timeoutMs = timeoutMs,
+    )
 }
 
 private suspend fun postTokenForm(
@@ -801,6 +915,7 @@ private suspend fun postTokenForm(
     fields: Map<String, String>,
     httpClient: HttpClient,
     authorizationHeader: String? = null,
+    secretsToRedact: List<String> = emptyList(),
     timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): OAuthTokens {
     val effectiveTimeout = normalizeOAuthTimeoutMs(timeoutMs)
@@ -825,7 +940,9 @@ private suspend fun postTokenForm(
                 }
                 val respBody = readBoundedOAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
                 if (!resp.status.isSuccess()) {
-                    throw IllegalStateException("MCP OAuth token request failed ($status): $respBody")
+                    throw IllegalStateException(
+                        "MCP OAuth token request failed ($status): ${sanitizeMcpOAuthErrorText(respBody, secrets = secretsToRedact)}",
+                    )
                 }
                 respBody
             }
@@ -1048,6 +1165,9 @@ public suspend fun completeMcpOAuthSignIn(
         ?: throw IllegalStateException("Pending MCP OAuth state is missing clientInfo")
     val authServer = pending.authServerMetadata
         ?: throw IllegalStateException("Pending MCP OAuth state is missing authServerMetadata")
+    require(isAllowedOAuthEndpoint(authServer.tokenEndpoint, allowLoopback = isLoopbackUrl(pending.serverUrl))) {
+        "Refusing disallowed OAuth token endpoint for ${pending.serverUrl}: ${authServer.tokenEndpoint}"
+    }
     if (pending.redirectUri != null) {
         require(pending.redirectUri == redirectUri) {
             "OAuth redirect_uri mismatch: expected '${pending.redirectUri}', got '$redirectUri'"
@@ -1057,14 +1177,14 @@ public suspend fun completeMcpOAuthSignIn(
 
     val params = parseManualOAuthCallback(callbackInput)
     val callbackState = params["state"]
-    if (callbackState != null) {
-        require(constantTimeEquals(expectedState, callbackState)) { "OAuth state mismatch" }
-    }
-    params["error"]?.takeIf { it.isNotBlank() }?.let { err ->
-        val desc = params["error_description"]?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
-        throw IllegalStateException("OAuth authorization failed ($err$desc)")
-    }
+    // Always enforce CSRF state verification BEFORE trusting any callback error/code parameters.
     require(constantTimeEquals(expectedState, callbackState)) { "OAuth state mismatch" }
+    params["error"]?.takeIf { it.isNotBlank() }?.let { err ->
+        val safeErr = sanitizeMcpOAuthErrorText(err, maxLen = 128).ifEmpty { "authorization_error" }
+        val desc = params["error_description"]?.let { sanitizeMcpOAuthErrorText(it, maxLen = 256) }
+            ?.takeIf { it.isNotEmpty() }?.let { ": $it" }.orEmpty()
+        throw IllegalStateException("OAuth authorization failed ($safeErr$desc)")
+    }
     val code = params["code"]?.takeIf { it.isNotBlank() }
         ?: throw IllegalStateException("Missing OAuth authorization code in callback input")
 
@@ -1210,14 +1330,14 @@ public suspend fun signInMcpOAuth(
                 parseManualOAuthCallback(pasted)
             }
             val callbackState = params["state"]
-            if (callbackState != null) {
-                require(constantTimeEquals(state, callbackState)) { "OAuth state mismatch" }
-            }
-            params["error"]?.takeIf { it.isNotBlank() }?.let { err ->
-                val desc = params["error_description"]?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
-                throw IllegalStateException("OAuth authorization failed ($err$desc)")
-            }
+            // Always enforce CSRF state verification BEFORE trusting any callback error/code parameters.
             require(constantTimeEquals(state, callbackState)) { "OAuth state mismatch" }
+            params["error"]?.takeIf { it.isNotBlank() }?.let { err ->
+                val safeErr = sanitizeMcpOAuthErrorText(err, maxLen = 128).ifEmpty { "authorization_error" }
+                val desc = params["error_description"]?.let { sanitizeMcpOAuthErrorText(it, maxLen = 256) }
+                    ?.takeIf { it.isNotEmpty() }?.let { ": $it" }.orEmpty()
+                throw IllegalStateException("OAuth authorization failed ($safeErr$desc)")
+            }
             val code = params["code"]?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Missing OAuth authorization code")
             val tokens = exchangeOAuthCode(

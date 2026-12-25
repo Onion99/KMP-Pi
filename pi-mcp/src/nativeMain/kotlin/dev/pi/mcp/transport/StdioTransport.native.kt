@@ -57,10 +57,10 @@ internal class NativeUtf8StreamDecoder {
             idx--
         }
         val lead = buf[idx].toInt() and 0xFF
-        val expected = when {
-            (lead and 0xE0) == 0xC0 -> 2
-            (lead and 0xF0) == 0xE0 -> 3
-            (lead and 0xF8) == 0xF0 -> 4
+        val expected = when (lead) {
+            in 0xC2..0xDF -> 2
+            in 0xE0..0xEF -> 3
+            in 0xF0..0xF4 -> 4
             else -> return 0
         }
         val available = len - idx
