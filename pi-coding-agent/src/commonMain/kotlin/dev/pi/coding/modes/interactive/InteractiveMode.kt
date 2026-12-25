@@ -27,6 +27,7 @@ import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.ai.util.getEnv
 import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.extensions.ExtensionUiNotifyLevel
 import dev.pi.coding.mcp.McpConnectionStatus
@@ -50,6 +51,7 @@ import dev.pi.tui.components.BRAILLE_SPINNER_FRAMES
 import dev.pi.tui.components.BorderStyle
 import dev.pi.tui.components.Box
 import dev.pi.tui.components.Editor
+import dev.pi.tui.components.EditorInputFeedbackMode
 import dev.pi.tui.components.HStack
 import dev.pi.tui.components.ScrollFollow
 import dev.pi.tui.components.ScrollView
@@ -107,10 +109,34 @@ public data class InteractiveModeOptions(
     val connectMcpOnStart: Boolean = true,
     val showInspector: Boolean = true,
     val showHardwareCursor: Boolean = false,
+    val inputFeedback: EditorInputFeedbackMode? = null,
     val clipboardCopy: (String) -> Boolean = ::copyToClipboard,
     val externalEditor: suspend (String) -> String? = { current -> openExternalEditor(current) },
     val nowMs: () -> Long = ::currentTimeMillis,
 )
+
+internal fun resolveEffectiveInputFeedbackMode(
+    configured: String,
+    reducedMotionEnv: String? = getEnv("REDUCED_MOTION") ?: getEnv("PI_REDUCED_MOTION"),
+    termEnv: String? = getEnv("TERM"),
+    isTty: Boolean = true,
+): EditorInputFeedbackMode {
+    if (!isTty) return EditorInputFeedbackMode.OFF
+    if (termEnv?.trim().equals("dumb", ignoreCase = true)) return EditorInputFeedbackMode.OFF
+    val reduced = reducedMotionEnv?.trim()?.lowercase()
+    if (reduced in setOf("1", "true", "yes", "reduce", "on")) return EditorInputFeedbackMode.OFF
+    return when (configured.trim().lowercase()) {
+        "off", "none", "false", "0" -> EditorInputFeedbackMode.OFF
+        "subtle", "low", "reduced" -> EditorInputFeedbackMode.SUBTLE
+        else -> EditorInputFeedbackMode.FULL
+    }
+}
+
+private fun EditorInputFeedbackMode.toSettingValue(): String = when (this) {
+    EditorInputFeedbackMode.OFF -> "off"
+    EditorInputFeedbackMode.SUBTLE -> "subtle"
+    EditorInputFeedbackMode.FULL -> "full"
+}
 
 /**
  * Interactive terminal UI mode for Pi KMP (`--mode tui` / `--mode interactive`).
@@ -157,6 +183,11 @@ public class InteractiveMode(
     private var showThinking: Boolean = options.showThinking
     private var expandTools: Boolean = options.expandTools
     private var inspectorVisible: Boolean = options.showInspector
+    private var inputFeedbackMode: EditorInputFeedbackMode = options.inputFeedback
+        ?: resolveEffectiveInputFeedbackMode(
+            configured = session.settingsManager.getInputFeedback(),
+            isTty = terminal.isTty,
+        )
     private var activeOverlay: OverlayHandle? = null
     private var activePromptJob: Job? = null
     private var activeBashJob: Job? = null
@@ -252,6 +283,8 @@ public class InteractiveMode(
         onSubmit = { text -> handleEditorSubmit(text) },
         onFirstLineChange = { firstLine -> updateEditorAppearance(firstLine) },
         onExternalEditor = { launchExternalEditor() },
+        inputFeedbackMode = inputFeedbackMode,
+        feedbackClockMs = options.nowMs,
     )
 
     public fun isSplitActive(width: Int = terminal.columns): Boolean =
@@ -807,6 +840,7 @@ public class InteractiveMode(
     }
 
     private fun shutdown() {
+        editor.resetInputFeedback()
         spinnerJob?.cancel()
         spinnerJob = null
         toastJob?.cancel()
@@ -1483,7 +1517,7 @@ public class InteractiveMode(
                     }
                     tui.renderNow()
                 } else if (!editor.isEmpty()) {
-                    editor.clear()
+                    editor.clearWithFeedback()
                     armCtrlCConfirm(InteractiveTheme.muted("Press Ctrl+C again to exit"))
                     tui.renderNow()
                 } else if (activeBashJob?.isActive == true && !pendingCtrlCConfirm) {
@@ -1970,6 +2004,13 @@ public class InteractiveMode(
                             editor.setKeybindings(keybindings)
                             session.settingsManager.getTheme()?.let {
                                 InteractiveTheme.applyThemeByName(it, session.agentDir, session.fs)
+                            }
+                            if (options.inputFeedback == null) {
+                                inputFeedbackMode = resolveEffectiveInputFeedbackMode(
+                                    configured = session.settingsManager.getInputFeedback(),
+                                    isTty = terminal.isTty,
+                                )
+                                editor.inputFeedbackMode = inputFeedbackMode
                             }
                             editor.theme = currentEditorTheme(isBash = lastEditorBashMode)
                             if (activityLabel == null) editor.invalidate()
@@ -2639,6 +2680,15 @@ public class InteractiveMode(
                     description = "Show native terminal cursor instead of inverse block (helpful for some IMEs / screen readers)",
                 ),
             )
+            add(
+                SettingsItem(
+                    id = "inputFeedback",
+                    label = "Input feedback",
+                    currentValue = inputFeedbackMode.toSettingValue(),
+                    values = listOf("full", "subtle", "off"),
+                    description = "Inline ballistic bullet-jump cursor & firework backspace feedback (honors REDUCED_MOTION)",
+                ),
+            )
         }
         val settingsList = SettingsList(
             items = items,
@@ -2690,6 +2740,17 @@ public class InteractiveMode(
                         val enabled = newValue == "on"
                         tui.showHardwareCursor = enabled
                         session.settingsManager.setHardwareCursor(enabled)
+                        runCatching { session.settingsManager.saveGlobal() }
+                    }
+                    "inputFeedback" -> {
+                        val next = when (newValue) {
+                            "off" -> EditorInputFeedbackMode.OFF
+                            "subtle" -> EditorInputFeedbackMode.SUBTLE
+                            else -> EditorInputFeedbackMode.FULL
+                        }
+                        inputFeedbackMode = next
+                        editor.inputFeedbackMode = next
+                        session.settingsManager.setInputFeedback(newValue)
                         runCatching { session.settingsManager.saveGlobal() }
                     }
                 }
@@ -3252,6 +3313,7 @@ public class InteractiveMode(
         widthPercent: Int = 80,
         maxWidth: Int? = 82,
     ) {
+        editor.resetInputFeedback()
         closeOverlay()
         val modal = object : Component {
             override val capturesViewportInput: Boolean = true

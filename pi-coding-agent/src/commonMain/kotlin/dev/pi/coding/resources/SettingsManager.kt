@@ -46,11 +46,23 @@ public data class PiSettings(
     val showThinking: Boolean = true,
     val expandTools: Boolean = false,
     val hardwareCursor: Boolean = false,
+    val inputFeedback: String = "full",
 ) {
     internal fun sanitized(): PiSettings {
         val cleanRetry = retry.sanitized()
-        return if (cleanRetry === retry) this else copy(retry = cleanRetry)
+        val cleanFeedback = normalizeInputFeedbackValue(inputFeedback)
+        return if (cleanRetry === retry && cleanFeedback == inputFeedback) {
+            this
+        } else {
+            copy(retry = cleanRetry, inputFeedback = cleanFeedback)
+        }
     }
+}
+
+internal fun normalizeInputFeedbackValue(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "off", "none", "false", "0" -> "off"
+    "subtle", "low", "reduced" -> "subtle"
+    else -> "full"
 }
 
 /**
@@ -80,6 +92,7 @@ public class SettingsManager private constructor(
     public fun getShowThinking(): Boolean = settings.showThinking
     public fun getExpandTools(): Boolean = settings.expandTools
     public fun getHardwareCursor(): Boolean = settings.hardwareCursor
+    public fun getInputFeedback(): String = normalizeInputFeedbackValue(settings.inputFeedback)
 
     public fun setTheme(theme: String?) {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
@@ -120,6 +133,12 @@ public class SettingsManager private constructor(
     public fun setHardwareCursor(enabled: Boolean) {
         settings = settings.copy(hardwareCursor = enabled)
         globalSettings = globalSettings.copy(hardwareCursor = enabled)
+    }
+
+    public fun setInputFeedback(mode: String) {
+        val norm = normalizeInputFeedbackValue(mode)
+        settings = settings.copy(inputFeedback = norm)
+        globalSettings = globalSettings.copy(inputFeedback = norm)
     }
 
     public fun setDefaultModel(provider: String?, modelId: String?) {

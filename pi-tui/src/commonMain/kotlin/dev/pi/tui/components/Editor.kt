@@ -4,6 +4,7 @@ import dev.pi.tui.core.Component
 import dev.pi.tui.core.Focusable
 import dev.pi.tui.core.TUI
 import dev.pi.tui.core.TuiLock
+import dev.pi.tui.core.VirtualTerminal
 import dev.pi.tui.core.createTuiLock
 import dev.pi.tui.input.AutocompleteItem
 import dev.pi.tui.input.AutocompleteProvider
@@ -19,17 +20,21 @@ import dev.pi.tui.input.findWordForward
 import dev.pi.tui.input.parseKey
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.CURSOR_MARKER
+import dev.pi.tui.util.RgbColor
 import dev.pi.tui.util.codePointStep
 import dev.pi.tui.util.graphemeWidth
 import dev.pi.tui.util.nextGraphemeEnd
 import dev.pi.tui.util.padToWidth
 import dev.pi.tui.util.renderFakeCursor
+import dev.pi.tui.util.stripAnsi
 import dev.pi.tui.util.truncateToWidth
 import dev.pi.tui.util.visibleWidth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 public data class EditorTheme(
@@ -41,12 +46,13 @@ public data class EditorTheme(
     val placeholderStyle: (String) -> String = { AnsiColors.dim(it) },
     val autocompleteAbove: Boolean = false,
     val autocompleteBg: ((String) -> String)? = null,
+    val kineticPalette: EditorKineticPalette = EditorKineticPalette.DARK,
 )
 
 /**
  * Multi-line word-wrapped interactive editor with top/bottom borders, embedded status display,
  * large paste markers (`[paste #N +L lines]`), Emacs kill ring, undo stack, prompt history,
- * and async autocomplete dropdown.
+ * async autocomplete dropdown, and optional Direction A inline ballistic/firework input feedback.
  * Mirrors TS `@earendil-works/pi-tui` `components/editor.ts`.
  */
 public open class Editor(
@@ -59,9 +65,32 @@ public open class Editor(
     public var onChange: ((String) -> Unit)? = null,
     public var onFirstLineChange: ((String) -> Unit)? = null,
     public var onExternalEditor: (() -> Unit)? = null,
+    inputFeedbackMode: EditorInputFeedbackMode = EditorInputFeedbackMode.OFF,
+    feedbackClockMs: () -> Long = EditorKineticEngine.defaultMonotonicMs(),
 ) : Component, Focusable {
     // Leaf lock guarding editor buffer, autocomplete, and status state (never acquire TUI lock inside).
     private val stateLock: TuiLock = createTuiLock()
+
+    private val kinetic: EditorKineticEngine = EditorKineticEngine(feedbackClockMs)
+    private var feedbackTickJob: Job? = null
+    private val overlayScratch: ArrayList<KineticCellOverlay> = ArrayList(32)
+
+    public var inputFeedbackMode: EditorInputFeedbackMode = inputFeedbackMode
+        get() = stateLock.withLock { field }
+        set(value) {
+            stateLock.withLock {
+                if (field != value) {
+                    field = value
+                    if (value == EditorInputFeedbackMode.OFF) {
+                        feedbackTickJob?.cancel()
+                        feedbackTickJob = null
+                        kinetic.reset()
+                    }
+                    renderVersion++
+                    cachedLines = null
+                }
+            }
+        }
 
     override var focused: Boolean = false
         get() = stateLock.withLock { field }
@@ -69,6 +98,11 @@ public open class Editor(
             stateLock.withLock {
                 if (field != value) {
                     field = value
+                    if (!value) {
+                        feedbackTickJob?.cancel()
+                        feedbackTickJob = null
+                        kinetic.reset()
+                    }
                     renderVersion++
                     cachedLines = null
                 }
@@ -290,6 +324,96 @@ public open class Editor(
     private fun snapshotTextForChangeLocked(): String? =
         if (onChange != null) lines.joinToString("\n") else null
 
+    public fun isInputFeedbackActive(): Boolean = stateLock.withLock {
+        inputFeedbackMode != EditorInputFeedbackMode.OFF && kinetic.isActive()
+    }
+
+    public fun activeInputFeedbackParticles(): Int = stateLock.withLock { kinetic.activeParticles() }
+
+    /**
+     * Advances inline kinetic feedback deterministically to [nowMs] (for tests and custom drivers).
+     * Returns `true` if kinetic effects remain active after this step.
+     */
+    public fun stepInputFeedback(nowMs: Long): Boolean = stateLock.withLock {
+        if (inputFeedbackMode == EditorInputFeedbackMode.OFF) return@withLock false
+        val wasActive = kinetic.isActive()
+        val stillActive = kinetic.advanceTo(nowMs)
+        if (wasActive || stillActive) {
+            renderVersion++
+            cachedLines = null
+        }
+        stillActive
+    }
+
+    public fun resetInputFeedback() {
+        stateLock.withLock {
+            feedbackTickJob?.cancel()
+            feedbackTickJob = null
+            if (kinetic.isActive()) {
+                kinetic.reset()
+                renderVersion++
+                cachedLines = null
+            } else {
+                kinetic.reset()
+            }
+        }
+    }
+
+    private fun ensureKineticTickerStarted() {
+        val hostTui = tui ?: return
+        val term = hostTui.terminal
+        // Never spawn background tickers on VirtualTerminal or non-TTY streams (keeps tests deterministic)
+        if (!term.isTty || term is VirtualTerminal) return
+        val shouldStart = stateLock.withLock {
+            inputFeedbackMode != EditorInputFeedbackMode.OFF &&
+                focused &&
+                kinetic.isActive() &&
+                feedbackTickJob?.isActive != true
+        }
+        if (!shouldStart) return
+        val job = scope.launch {
+            while (isActive) {
+                delay(KINETIC_TICK_MS)
+                val stillActive = stateLock.withLock {
+                    if (inputFeedbackMode == EditorInputFeedbackMode.OFF || !focused) {
+                        kinetic.reset()
+                        renderVersion++
+                        cachedLines = null
+                        false
+                    } else {
+                        val active = kinetic.advanceTo()
+                        renderVersion++
+                        cachedLines = null
+                        active
+                    }
+                }
+                hostTui.requestInteractiveRender()
+                if (!stillActive) break
+            }
+        }
+        stateLock.withLock {
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF && focused && kinetic.isActive()) {
+                feedbackTickJob?.cancel()
+                feedbackTickJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun editorLeadOffsetLocked(): Int {
+        val boxOffset = if (theme.borderStyle != BorderStyle.NONE) 2 else 1
+        val promptW = if (theme.promptPrefix.isEmpty()) 0 else visibleWidth(theme.promptPrefix)
+        return boxOffset + promptW
+    }
+
+    private fun screenColumnAtLocked(lineIdx: Int, col: Int): Int {
+        val lineStr = lines.getOrElse(lineIdx) { "" }
+        val width = lastContentWidth.coerceAtLeast(4)
+        val (_, localVisCol) = if (lineStr.isEmpty()) 0 to 0 else currentVisualRowAndColLocked(lineStr, col, width)
+        return editorLeadOffsetLocked() + localVisCol
+    }
+
     public fun setText(text: String) {
         var firstLineChanged: String? = null
         val updated = stateLock.withLock {
@@ -302,6 +426,9 @@ public open class Editor(
             pastes.clear()
             historyIndex = -1
             lastEditWasWordChar = false
+            feedbackTickJob?.cancel()
+            feedbackTickJob = null
+            kinetic.reset()
             markAllLineHeightsDirtyLocked()
             closeAutocompleteLocked()
             renderVersion++
@@ -315,6 +442,46 @@ public open class Editor(
 
     public fun clear() {
         setText("")
+    }
+
+    /**
+     * Clears a non-empty editor while firing a celebratory firework barrage across the cleared line
+     * (used for interactive `Ctrl+C` clear rather than silent programmatic resets).
+     */
+    public fun clearWithFeedback() {
+        var firstLineChanged: String? = null
+        var shouldStartTicker = false
+        val updated = stateLock.withLock {
+            val spanCols = if (lines.size == 1 && lines[0].isEmpty()) {
+                0
+            } else {
+                visibleWidth(lines[cursorLine]).coerceIn(1, lastContentWidth.coerceAtLeast(4))
+            }
+            val startCol = editorLeadOffsetLocked()
+            lines = mutableListOf("")
+            cursorLine = 0
+            cursorCol = 0
+            preferredVisualCol = -1
+            lastActionWasYank = false
+            pastes.clear()
+            historyIndex = -1
+            lastEditWasWordChar = false
+            markAllLineHeightsDirtyLocked()
+            closeAutocompleteLocked()
+            if (spanCols > 0 && inputFeedbackMode != EditorInputFeedbackMode.OFF && focused) {
+                kinetic.onDelete(inputFeedbackMode, startScreenCol = startCol, spanCols = spanCols)
+                shouldStartTicker = kinetic.isActive()
+            } else {
+                kinetic.reset()
+            }
+            renderVersion++
+            cachedLines = null
+            firstLineChanged = snapshotFirstLineChangeLocked()
+            snapshotTextForChangeLocked()
+        }
+        if (shouldStartTicker) ensureKineticTickerStarted()
+        firstLineChanged?.let { onFirstLineChange?.invoke(it) }
+        updated?.let { onChange?.invoke(it) }
     }
 
     public fun addToHistory(text: String) {
@@ -347,6 +514,7 @@ public open class Editor(
         var pendingFirstLineChange: String? = null
         var pendingAutocompleteForce: Boolean? = null
         var pendingExternalEditor = false
+        var shouldStartKineticTicker = false
 
         stateLock.withLock {
             renderVersion++
@@ -358,6 +526,10 @@ public open class Editor(
                 preferredVisualCol = -1
                 closeAutocompleteLocked()
                 handlePasteLocked(pasted)
+                if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                    kinetic.onPaste(inputFeedbackMode, screenColumnAtLocked(cursorLine, cursorCol))
+                    shouldStartKineticTicker = kinetic.isActive()
+                }
                 pendingFirstLineChange = snapshotFirstLineChangeLocked()
                 pendingChange = snapshotTextForChangeLocked()
                 return@withLock
@@ -606,7 +778,20 @@ public open class Editor(
                     pushUndo()
                 }
                 lastEditWasWordChar = isWordChar
+                val insertLine = cursorLine
+                val insertOffset = cursorCol
                 insertInline(printable)
+                if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                    val strikeScreenCol = screenColumnAtLocked(insertLine, insertOffset)
+                    val curScreenCol = screenColumnAtLocked(cursorLine, cursorCol)
+                    kinetic.onTypeChar(
+                        mode = inputFeedbackMode,
+                        lineIndex = insertLine,
+                        charOffset = insertOffset,
+                        strikeScreenCol = strikeScreenCol,
+                        cursorScreenCol = curScreenCol,
+                    )
+                }
                 pendingFirstLineChange = snapshotFirstLineChangeLocked()
                 pendingChange = snapshotTextForChangeLocked()
                 if (shouldTriggerAutocompleteLocked()) {
@@ -615,9 +800,15 @@ public open class Editor(
                     closeAutocompleteLocked()
                 }
             }
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF && kinetic.isActive()) {
+                shouldStartKineticTicker = true
+            }
         }
 
-        // Invoke external callbacks and launch async autocomplete outside stateLock to preserve strict lock hierarchy
+        // Invoke external callbacks and launch async autocomplete/ticker outside stateLock to preserve strict lock hierarchy
+        if (shouldStartKineticTicker) {
+            ensureKineticTickerStarted()
+        }
         if (pendingExternalEditor) {
             onExternalEditor?.invoke()
             return
@@ -685,6 +876,7 @@ public open class Editor(
         lines.add(cursorLine + 1, after)
         cursorLine++
         cursorCol = 0
+        kinetic.reset()
         markAllLineHeightsDirtyLocked()
         closeAutocompleteLocked()
     }
@@ -705,15 +897,25 @@ public open class Editor(
             pushUndo()
             val cur = lines[cursorLine]
             val markerSpan = findPasteMarkerSpan(cur, cursorCol, includeEndBoundary = true)
+            val deletedCols: Int
             if (markerSpan != null && cursorCol > markerSpan.first) {
+                deletedCols = visualColumnBetween(cur, markerSpan.first, markerSpan.last + 1).coerceAtLeast(1)
                 lines[cursorLine] = cur.substring(0, markerSpan.first) + cur.substring(markerSpan.last + 1)
                 cursorCol = markerSpan.first
             } else {
                 val prevCol = prevCodePointIndex(cur, cursorCol)
+                deletedCols = visualColumnBetween(cur, prevCol, cursorCol).coerceAtLeast(1)
                 lines[cursorLine] = cur.substring(0, prevCol) + cur.substring(cursorCol)
                 cursorCol = prevCol
             }
             markSingleLineHeightDirtyLocked(cursorLine)
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                kinetic.onDelete(
+                    mode = inputFeedbackMode,
+                    startScreenCol = screenColumnAtLocked(cursorLine, cursorCol),
+                    spanCols = deletedCols,
+                )
+            }
             val shouldTrigger = shouldTriggerAutocompleteLocked()
             if (!shouldTrigger) closeAutocompleteLocked()
             return DeleteOutcome(changed = true, triggerAutocomplete = shouldTrigger)
@@ -724,8 +926,18 @@ public open class Editor(
             cursorCol = lines[cursorLine].length
             lines[cursorLine] = lines[cursorLine] + currentText
             markAllLineHeightsDirtyLocked()
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                kinetic.onDelete(
+                    mode = inputFeedbackMode,
+                    startScreenCol = screenColumnAtLocked(cursorLine, cursorCol),
+                    spanCols = 1,
+                )
+            }
             closeAutocompleteLocked()
             return DeleteOutcome(changed = true, triggerAutocomplete = false)
+        }
+        if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+            kinetic.onEmptyBackspace(inputFeedbackMode)
         }
         return DeleteOutcome(changed = false, triggerAutocomplete = false)
     }
@@ -735,20 +947,37 @@ public open class Editor(
         if (cursorCol < cur.length) {
             pushUndo()
             val markerSpan = findPasteMarkerSpan(cur, cursorCol, includeEndBoundary = false)
+            val deletedCols: Int
             if (markerSpan != null) {
+                deletedCols = visualColumnBetween(cur, markerSpan.first, markerSpan.last + 1).coerceAtLeast(1)
                 lines[cursorLine] = cur.substring(0, markerSpan.first) + cur.substring(markerSpan.last + 1)
                 cursorCol = markerSpan.first
             } else {
                 val nextCol = nextGraphemeEnd(cur, cursorCol)
+                deletedCols = visualColumnBetween(cur, cursorCol, nextCol).coerceAtLeast(1)
                 lines[cursorLine] = cur.substring(0, cursorCol) + cur.substring(nextCol)
             }
             markSingleLineHeightDirtyLocked(cursorLine)
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                kinetic.onDelete(
+                    mode = inputFeedbackMode,
+                    startScreenCol = screenColumnAtLocked(cursorLine, cursorCol),
+                    spanCols = deletedCols,
+                )
+            }
             return true
         } else if (cursorLine < lines.lastIndex) {
             pushUndo()
             val next = lines.removeAt(cursorLine + 1)
             lines[cursorLine] = cur + next
             markAllLineHeightsDirtyLocked()
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                kinetic.onDelete(
+                    mode = inputFeedbackMode,
+                    startScreenCol = screenColumnAtLocked(cursorLine, cursorCol),
+                    spanCols = 1,
+                )
+            }
             return true
         }
         return false
@@ -759,11 +988,22 @@ public open class Editor(
         val start = findWordBackward(cur, cursorCol)
         if (start < cursorCol) {
             pushUndo()
+            val deletedCols = visualColumnBetween(cur, start, cursorCol).coerceAtLeast(1)
             killRing.push(cur.substring(start, cursorCol), prepend = true)
             lines[cursorLine] = cur.substring(0, start) + cur.substring(cursorCol)
             cursorCol = start
             markSingleLineHeightDirtyLocked(cursorLine)
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                kinetic.onDelete(
+                    mode = inputFeedbackMode,
+                    startScreenCol = screenColumnAtLocked(cursorLine, cursorCol),
+                    spanCols = deletedCols,
+                )
+            }
             return true
+        }
+        if (inputFeedbackMode != EditorInputFeedbackMode.OFF && cursorCol == 0 && cursorLine == 0) {
+            kinetic.onEmptyBackspace(inputFeedbackMode)
         }
         return false
     }
@@ -773,22 +1013,43 @@ public open class Editor(
         val end = findWordForward(cur, cursorCol)
         if (end > cursorCol) {
             pushUndo()
+            val deletedCols = visualColumnBetween(cur, cursorCol, end).coerceAtLeast(1)
             killRing.push(cur.substring(cursorCol, end))
             lines[cursorLine] = cur.substring(0, cursorCol) + cur.substring(end)
             markSingleLineHeightDirtyLocked(cursorLine)
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+                kinetic.onDelete(
+                    mode = inputFeedbackMode,
+                    startScreenCol = screenColumnAtLocked(cursorLine, cursorCol),
+                    spanCols = deletedCols,
+                )
+            }
             return true
         }
         return false
     }
 
     private fun deleteToLineStartLocked(): Boolean {
-        if (cursorCol == 0) return false
+        if (cursorCol == 0) {
+            if (inputFeedbackMode != EditorInputFeedbackMode.OFF && cursorLine == 0) {
+                kinetic.onEmptyBackspace(inputFeedbackMode)
+            }
+            return false
+        }
         pushUndo()
         val cur = lines[cursorLine]
+        val deletedCols = visualColumnBetween(cur, 0, cursorCol).coerceAtLeast(1)
         killRing.push(cur.substring(0, cursorCol), prepend = true)
         lines[cursorLine] = cur.substring(cursorCol)
         cursorCol = 0
         markSingleLineHeightDirtyLocked(cursorLine)
+        if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+            kinetic.onDelete(
+                mode = inputFeedbackMode,
+                startScreenCol = screenColumnAtLocked(cursorLine, 0),
+                spanCols = deletedCols,
+            )
+        }
         return true
     }
 
@@ -796,15 +1057,24 @@ public open class Editor(
         val cur = lines[cursorLine]
         if (cursorCol >= cur.length) return false
         pushUndo()
+        val deletedCols = visualColumnBetween(cur, cursorCol, cur.length).coerceAtLeast(1)
         killRing.push(cur.substring(cursorCol))
         lines[cursorLine] = cur.substring(0, cursorCol)
         markSingleLineHeightDirtyLocked(cursorLine)
+        if (inputFeedbackMode != EditorInputFeedbackMode.OFF) {
+            kinetic.onDelete(
+                mode = inputFeedbackMode,
+                startScreenCol = screenColumnAtLocked(cursorLine, cursorCol),
+                spanCols = deletedCols,
+            )
+        }
         return true
     }
 
     private fun yankLocked(): Boolean {
         val text = killRing.peek() ?: return false
         pushUndo()
+        kinetic.reset()
         lastYankLine = cursorLine
         lastYankStart = cursorCol
         insertInline(text)
@@ -819,6 +1089,7 @@ public open class Editor(
         killRing.rotate()
         val text = killRing.peek() ?: return false
         pushUndo()
+        kinetic.reset()
         lines[cursorLine] = cur.substring(0, lastYankStart) + text + cur.substring(lastYankEnd)
         cursorCol = lastYankStart + text.length
         lastYankEnd = cursorCol
@@ -828,6 +1099,7 @@ public open class Editor(
 
     private fun undoLocked(): Boolean {
         val snap = undoStack.pop() ?: return false
+        kinetic.reset()
         lines = snap.lines.toMutableList()
         cursorLine = snap.cursorLine.coerceIn(0, lines.lastIndex)
         cursorCol = snap.cursorCol.coerceIn(0, lines[cursorLine].length)
@@ -1160,7 +1432,24 @@ public open class Editor(
             (width - 3 - promptW).coerceAtLeast(4)
         }
         lastContentWidth = contentWidth
-        val (slice, scrollTop, totalVisualRows) = buildVisibleVisualRowsLocked(contentWidth, maxVisibleRows)
+        val kineticActive = inputFeedbackMode != EditorInputFeedbackMode.OFF && focused && width >= 8 && kinetic.isActive()
+        val kineticPalette = curTheme.kineticPalette
+        val cursorSnap = if (kineticActive) kinetic.cursorSnapshot(inputFeedbackMode, kineticPalette) else null
+        val textStartCol = (if (isBoxed) 2 else 1) + promptW
+        val maxInnerScreenCol = if (isBoxed) (width - 3).coerceAtLeast(textStartCol) else (width - 1).coerceAtLeast(textStartCol)
+        val useHardwareCursor = tui?.showHardwareCursor == true
+
+        val (slice, scrollTop, totalVisualRows, cursorScreenCol) = buildVisibleVisualRowsLocked(
+            contentWidth = contentWidth,
+            maxVisible = maxVisibleRows,
+            kineticActive = kineticActive,
+            palette = kineticPalette,
+            cursorSnap = cursorSnap,
+            textStartCol = textStartCol,
+            maxInnerScreenCol = maxInnerScreenCol,
+            hasSurfaceBg = curTheme.surfaceBg != null,
+            useHardwareCursor = useHardwareCursor,
+        )
         val aboveCount = scrollTop
         val belowCount = (totalVisualRows - (scrollTop + slice.size)).coerceAtLeast(0)
 
@@ -1177,10 +1466,30 @@ public open class Editor(
         if (acLines != null && curTheme.autocompleteAbove) {
             out.addAll(acLines)
         }
-        out += renderTopBorder(width, aboveCount)
+        val baseTopBorder = renderTopBorder(width, aboveCount)
+        out += if (kineticActive) {
+            kinetic.collectRowOverlays(
+                targetRow = 0,
+                minCol = 1,
+                maxColInclusive = (width - 2).coerceAtLeast(1),
+                palette = kineticPalette,
+                cursorSnap = cursorSnap,
+                cursorCol = cursorScreenCol,
+                muzzleJetCol = -1,
+                out = overlayScratch,
+            )
+            patchBorderLineWithKineticCells(baseTopBorder, overlayScratch, curTheme.borderColor)
+        } else {
+            baseTopBorder
+        }
 
         val vBar = if (isBoxed) curTheme.borderColor("│") else ""
         val continuationPad = if (promptW > 0) " ".repeat(promptW) else ""
+        val effectivePrompt = if (kineticActive && promptPrefix.isNotEmpty()) {
+            applyPromptRecoil(promptPrefix, kinetic.promptKickKind(), kineticPalette)
+        } else {
+            promptPrefix
+        }
         fun formatEditorRow(rowContent: String): String {
             if (!isBoxed) {
                 return if (width <= 1) truncateToWidth(rowContent, width.coerceAtLeast(0), ellipsis = "")
@@ -1203,18 +1512,54 @@ public open class Editor(
         if (isEmpty && curPlaceholder.isNotEmpty()) {
             val rowContent = if (focused) {
                 val hint = curTheme.placeholderStyle(truncateToWidth(curPlaceholder, (contentWidth - 1).coerceAtLeast(1)))
-                promptPrefix + CURSOR_MARKER + renderFakeCursor(" ") + hint
+                val cursorCell = if (kineticActive && !useHardwareCursor && cursorSnap?.blockGlyph != null) {
+                    renderFakeCursor(buildKineticBlockCursor(cursorSnap, kineticPalette, curTheme.surfaceBg != null))
+                } else {
+                    renderFakeCursor(" ")
+                }
+                val baseRow = effectivePrompt + CURSOR_MARKER + cursorCell + hint
+                if (kineticActive) {
+                    val hintW = visibleWidth(hint)
+                    val emptyStart = textStartCol + 1 + hintW
+                    val trail = renderTrailingRowParticlesLocked(
+                        startEmptyScreenCol = emptyStart,
+                        maxEmptyScreenCol = maxInnerScreenCol,
+                        palette = kineticPalette,
+                        cursorSnap = cursorSnap,
+                        cursorScreenCol = textStartCol,
+                        muzzleJetScreenCol = -1,
+                        hasSurfaceBg = curTheme.surfaceBg != null,
+                    )
+                    if (trail.isEmpty()) baseRow else baseRow + trail
+                } else {
+                    baseRow
+                }
             } else {
                 promptPrefix + curTheme.placeholderStyle(truncateToWidth(curPlaceholder, contentWidth))
             }
             out += formatEditorRow(rowContent)
         } else {
             for (idx in slice.indices) {
-                val lead = if (idx == 0 && scrollTop == 0) promptPrefix else continuationPad
+                val lead = if (idx == 0 && scrollTop == 0) effectivePrompt else continuationPad
                 out += formatEditorRow(lead + slice[idx])
             }
         }
-        out += renderBottomBorder(width, belowCount)
+        val baseBottomBorder = renderBottomBorder(width, belowCount)
+        out += if (kineticActive) {
+            kinetic.collectRowOverlays(
+                targetRow = 2,
+                minCol = 1,
+                maxColInclusive = (width - 2).coerceAtLeast(1),
+                palette = kineticPalette,
+                cursorSnap = cursorSnap,
+                cursorCol = cursorScreenCol,
+                muzzleJetCol = -1,
+                out = overlayScratch,
+            )
+            patchBorderLineWithKineticCells(baseBottomBorder, overlayScratch, curTheme.borderColor)
+        } else {
+            baseBottomBorder
+        }
 
         if (acLines != null && !curTheme.autocompleteAbove) {
             out.addAll(acLines)
@@ -1446,17 +1791,187 @@ public open class Editor(
         val rows: List<String>,
         val scrollTop: Int,
         val totalRows: Int,
+        val cursorScreenCol: Int,
     )
 
     private fun computeLineHeightLocked(line: String, contentWidth: Int): Int =
         if (line.isEmpty()) 1 else getOrComputeLineWrapLocked(line, contentWidth).plainChunks.size.coerceAtLeast(1)
 
+    private fun applyPromptRecoil(
+        promptPrefix: String,
+        kick: PromptKickKind,
+        palette: EditorKineticPalette,
+    ): String {
+        if (kick == PromptKickKind.NONE) return promptPrefix
+        val plain = stripAnsi(promptPrefix)
+        if (plain.isEmpty()) return promptPrefix
+        val first = plain[0]
+        val rest = if (plain.length > 1) plain.substring(1) else ""
+        return when (first) {
+            '›' -> when (kick) {
+                PromptKickKind.TYPE_SINGLE -> AnsiColors.bold(fgRgbCode(palette.hot) + "▸\u001B[39m") + rest
+                PromptKickKind.TYPE_COMBO -> AnsiColors.bold(fgRgbCode(palette.hot) + "»\u001B[39m") + rest
+                PromptKickKind.DELETE -> AnsiColors.bold(fgRgbCode(palette.fireworkGold) + "‹\u001B[39m") + rest
+                PromptKickKind.EMPTY_BUMP -> fgRgbCode(palette.mutedText) + "·\u001B[39m" + rest
+                PromptKickKind.NONE -> promptPrefix
+            }
+            '!' -> when (kick) {
+                PromptKickKind.TYPE_SINGLE, PromptKickKind.TYPE_COMBO ->
+                    AnsiColors.bold(fgRgbCode(palette.hot) + "!\u001B[39m") + rest
+                PromptKickKind.DELETE ->
+                    AnsiColors.bold(fgRgbCode(palette.fireworkCore) + "!\u001B[39m") + rest
+                PromptKickKind.EMPTY_BUMP ->
+                    fgRgbCode(palette.mutedText) + "!\u001B[39m" + rest
+                PromptKickKind.NONE -> promptPrefix
+            }
+            else -> promptPrefix
+        }
+    }
+
+    private fun fgRgbCode(c: RgbColor): String = AnsiColors.fgRgb(c.r, c.g, c.b)
+
+    private fun buildKineticBlockCursor(
+        snap: KineticCursorSnapshot,
+        palette: EditorKineticPalette,
+        hasSurfaceBg: Boolean,
+    ): String {
+        val glyph = snap.blockGlyph ?: return " "
+        val fg = snap.blockFg
+        val bg = snap.blockBg
+        val surf = if (hasSurfaceBg) palette.surfaceBg else null
+        return buildString(56) {
+            append("\u001B[27m")
+            if (snap.blockBold) append("\u001B[1m")
+            if (fg != null) append(AnsiColors.fgRgb(fg.r, fg.g, fg.b))
+            if (bg != null) append(AnsiColors.bgRgb(bg.r, bg.g, bg.b))
+            append(glyph)
+            if (snap.blockBold) append("\u001B[22m")
+            if (fg != null) append("\u001B[39m")
+            if (bg != null) {
+                if (surf != null) append(AnsiColors.bgRgb(surf.r, surf.g, surf.b)) else append("\u001B[49m")
+            }
+        }
+    }
+
+    private fun buildKineticMidLineCursor(at: String, snap: KineticCursorSnapshot): String {
+        val fg = snap.midLineFg ?: return at
+        return buildString(at.length + 32) {
+            if (snap.midLineBold) append("\u001B[1m")
+            append(AnsiColors.fgRgb(fg.r, fg.g, fg.b))
+            append(at)
+            if (snap.midLineBold) append("\u001B[22m")
+            append("\u001B[39m")
+        }
+    }
+
+    private fun styleBeforeChunkWithFlashesLocked(
+        lineIdx: Int,
+        chunkStartOffset: Int,
+        before: String,
+        palette: EditorKineticPalette,
+        hasSurfaceBg: Boolean,
+    ): String {
+        if (before.isEmpty()) return before
+        var anyFlash = false
+        var pos = 0
+        val len = before.length
+        while (pos < len) {
+            val next = nextGraphemeEnd(before, pos)
+            if (kinetic.charFlashStyle(lineIdx, chunkStartOffset + pos, palette) != null) {
+                anyFlash = true
+                break
+            }
+            pos = next
+        }
+        if (!anyFlash) return before
+
+        val surf = if (hasSurfaceBg) palette.surfaceBg else null
+        val sb = StringBuilder(len + 64)
+        var runStart = 0
+        pos = 0
+        while (pos < len) {
+            val next = nextGraphemeEnd(before, pos)
+            val style = kinetic.charFlashStyle(lineIdx, chunkStartOffset + pos, palette)
+            if (style != null) {
+                if (pos > runStart) sb.append(before, runStart, pos)
+                if (style.bold) sb.append("\u001B[1m")
+                sb.append(AnsiColors.fgRgb(style.fg.r, style.fg.g, style.fg.b))
+                if (style.bg != null) sb.append(AnsiColors.bgRgb(style.bg.r, style.bg.g, style.bg.b))
+                sb.append(before, pos, next)
+                if (style.bold) sb.append("\u001B[22m")
+                sb.append("\u001B[39m")
+                if (style.bg != null) {
+                    if (surf != null) sb.append(AnsiColors.bgRgb(surf.r, surf.g, surf.b)) else sb.append("\u001B[49m")
+                }
+                runStart = next
+            }
+            pos = next
+        }
+        if (runStart < len) sb.append(before, runStart, len)
+        return sb.toString()
+    }
+
+    private fun renderTrailingRowParticlesLocked(
+        startEmptyScreenCol: Int,
+        maxEmptyScreenCol: Int,
+        palette: EditorKineticPalette,
+        cursorSnap: KineticCursorSnapshot?,
+        cursorScreenCol: Int,
+        muzzleJetScreenCol: Int,
+        hasSurfaceBg: Boolean,
+    ): String {
+        if (startEmptyScreenCol > maxEmptyScreenCol) return ""
+        kinetic.collectRowOverlays(
+            targetRow = 1,
+            minCol = startEmptyScreenCol,
+            maxColInclusive = maxEmptyScreenCol,
+            palette = palette,
+            cursorSnap = cursorSnap,
+            cursorCol = cursorScreenCol,
+            muzzleJetCol = muzzleJetScreenCol,
+            out = overlayScratch,
+        )
+        if (overlayScratch.isEmpty()) return ""
+        val sb = StringBuilder(overlayScratch.size * 24)
+        var curCol = startEmptyScreenCol
+        for (i in overlayScratch.indices) {
+            val ov = overlayScratch[i]
+            if (ov.col < curCol || ov.col > maxEmptyScreenCol) continue
+            val gap = ov.col - curCol
+            if (gap > 0) {
+                repeat(gap) { sb.append(' ') }
+                curCol = ov.col
+            }
+            if (ov.bold) sb.append("\u001B[1m")
+            sb.append(AnsiColors.fgRgb(ov.fg.r, ov.fg.g, ov.fg.b))
+            sb.append(ov.glyph)
+            if (ov.bold) sb.append("\u001B[22m")
+            sb.append("\u001B[39m")
+            curCol++
+        }
+        // Preserve surfaceBg seamlessly if caller wraps innerText
+        if (hasSurfaceBg && palette.surfaceBg != null) {
+            // fg/bold already reset without touching bg; nothing extra needed
+        }
+        return sb.toString()
+    }
+
     /**
      * Windowed visual-row builder: maintains cached per-line wrapped heights incrementally in O(1)
      * on single-line edits so typing in huge multi-line drafts only wraps the visible viewport lines.
      */
-    private fun buildVisibleVisualRowsLocked(contentWidth: Int, maxVisible: Int): VisibleRowsWindow {
-        if (lines.isEmpty()) return VisibleRowsWindow(listOf(""), 0, 1)
+    private fun buildVisibleVisualRowsLocked(
+        contentWidth: Int,
+        maxVisible: Int,
+        kineticActive: Boolean = false,
+        palette: EditorKineticPalette = EditorKineticPalette.DARK,
+        cursorSnap: KineticCursorSnapshot? = null,
+        textStartCol: Int = 4,
+        maxInnerScreenCol: Int = 78,
+        hasSurfaceBg: Boolean = false,
+        useHardwareCursor: Boolean = false,
+    ): VisibleRowsWindow {
+        if (lines.isEmpty()) return VisibleRowsWindow(listOf(""), 0, 1, textStartCol)
 
         val lineCount = lines.size
         if (rowHeightsAllDirty || rowHeightsWidth != contentWidth || rowHeights.size != lineCount) {
@@ -1488,6 +2003,7 @@ public open class Editor(
         }
         val curLine = lines[cursorLine]
         var cursorSubRow = 0
+        var computedCursorScreenCol = textStartCol
         if (curLine.isNotEmpty()) {
             val spans = getOrComputeLineWrapLocked(curLine, contentWidth).spans
             var s = 0
@@ -1495,6 +2011,7 @@ public open class Editor(
                 val startPos = spans[s]
                 val endPos = spans[s + 1]
                 if (cursorCol in startPos until endPos || (cursorCol == curLine.length && endPos == curLine.length)) {
+                    computedCursorScreenCol = textStartCol + visualColumnBetween(curLine, startPos, cursorCol)
                     break
                 }
                 s += 2
@@ -1521,7 +2038,29 @@ public open class Editor(
             val line = lines[lineIdx]
             val isCursorLine = lineIdx == cursorLine
             if (line.isEmpty()) {
-                out.add(if (isCursorLine && focused) CURSOR_MARKER + renderFakeCursor(" ") else "")
+                if (isCursorLine && focused) {
+                    val cursorCell = if (kineticActive && !useHardwareCursor && cursorSnap?.blockGlyph != null) {
+                        renderFakeCursor(buildKineticBlockCursor(cursorSnap, palette, hasSurfaceBg))
+                    } else {
+                        renderFakeCursor(" ")
+                    }
+                    val trail = if (kineticActive) {
+                        renderTrailingRowParticlesLocked(
+                            startEmptyScreenCol = textStartCol + 1,
+                            maxEmptyScreenCol = maxInnerScreenCol,
+                            palette = palette,
+                            cursorSnap = cursorSnap,
+                            cursorScreenCol = textStartCol,
+                            muzzleJetScreenCol = textStartCol + 1,
+                            hasSurfaceBg = hasSurfaceBg,
+                        )
+                    } else {
+                        ""
+                    }
+                    out.add(CURSOR_MARKER + cursorCell + trail)
+                } else {
+                    out.add("")
+                }
                 rowOffset = lineEndRow
                 continue
             }
@@ -1548,7 +2087,42 @@ public open class Editor(
                         val atEnd = if (localCol < chunk.length) nextGraphemeEnd(chunk, localCol) else localCol
                         val at = if (atEnd > localCol) chunk.substring(localCol, atEnd) else " "
                         val after = if (atEnd < chunk.length) chunk.substring(atEnd) else ""
-                        out.add(before + CURSOR_MARKER + renderFakeCursor(at) + after)
+                        val onBlankEol = atEnd <= localCol
+                        if (!kineticActive) {
+                            out.add(before + CURSOR_MARKER + renderFakeCursor(at) + after)
+                        } else {
+                            val styledBefore = styleBeforeChunkWithFlashesLocked(
+                                lineIdx = lineIdx,
+                                chunkStartOffset = startPos,
+                                before = before,
+                                palette = palette,
+                                hasSurfaceBg = hasSurfaceBg,
+                            )
+                            val cursorCell = when {
+                                useHardwareCursor || cursorSnap == null -> renderFakeCursor(at)
+                                onBlankEol && cursorSnap.blockGlyph != null ->
+                                    renderFakeCursor(buildKineticBlockCursor(cursorSnap, palette, hasSurfaceBg))
+                                !onBlankEol && cursorSnap.midLineFg != null ->
+                                    renderFakeCursor(buildKineticMidLineCursor(at, cursorSnap))
+                                else -> renderFakeCursor(at)
+                            }
+                            val beforeW = visualColumnBetween(chunk, 0, localCol)
+                            val atW = if (onBlankEol) 1 else visualColumnBetween(chunk, localCol, atEnd)
+                            val afterW = if (after.isEmpty()) 0 else visualColumnBetween(chunk, atEnd, chunk.length)
+                            val rowCursorScreenCol = textStartCol + beforeW
+                            val emptyStart = rowCursorScreenCol + atW + afterW
+                            val muzzleCol = if (onBlankEol && after.isEmpty()) rowCursorScreenCol + 1 else -1
+                            val trail = renderTrailingRowParticlesLocked(
+                                startEmptyScreenCol = emptyStart,
+                                maxEmptyScreenCol = maxInnerScreenCol,
+                                palette = palette,
+                                cursorSnap = cursorSnap,
+                                cursorScreenCol = rowCursorScreenCol,
+                                muzzleJetScreenCol = muzzleCol,
+                                hasSurfaceBg = hasSurfaceBg,
+                            )
+                            out.add(styledBefore + CURSOR_MARKER + cursorCell + after + trail)
+                        }
                     } else {
                         out.add(plainChunks[sub])
                     }
@@ -1561,10 +2135,12 @@ public open class Editor(
             rows = if (out.isEmpty()) listOf("") else out,
             scrollTop = scrollTop,
             totalRows = totalRows.coerceAtLeast(1),
+            cursorScreenCol = computedCursorScreenCol,
         )
     }
 
     private companion object {
+        const val KINETIC_TICK_MS: Long = 16L
         val PASTE_MARKER_REGEX = Regex("\\[paste #(\\d+) [^\\]]+\\]")
     }
 }

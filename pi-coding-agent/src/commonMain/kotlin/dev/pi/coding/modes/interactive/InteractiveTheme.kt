@@ -6,6 +6,7 @@ import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.userHomeDir
 import dev.pi.tui.components.BorderStyle
+import dev.pi.tui.components.EditorKineticPalette
 import dev.pi.tui.components.EditorTheme
 import dev.pi.tui.components.MarkdownTheme
 import dev.pi.tui.components.SelectListTheme
@@ -13,6 +14,7 @@ import dev.pi.tui.components.SettingsListTheme
 import dev.pi.tui.input.KeybindingsManager
 import dev.pi.tui.input.TUI_DEFAULT_KEYBINDINGS
 import dev.pi.tui.util.AnsiColors
+import dev.pi.tui.util.RgbColor
 import dev.pi.tui.util.SyntaxHighlight
 import dev.pi.tui.util.SyntaxTheme
 import dev.pi.tui.util.truncateToWidth
@@ -551,6 +553,32 @@ public object InteractiveTheme {
         hint = { muted(it) },
     )
 
+    public fun editorKineticPalette(isBashMode: Boolean = false): EditorKineticPalette {
+        val base = when (current.name.lowercase()) {
+            "light" -> EditorKineticPalette.LIGHT
+            "minimal" -> EditorKineticPalette.MINIMAL
+            else -> EditorKineticPalette.DARK
+        }
+        if (!isBashMode) return base
+        return when (current.name.lowercase()) {
+            "light" -> base.copy(
+                hot = RgbColor(154, 78, 0),
+                peak = RgbColor(180, 108, 0),
+                accent = RgbColor(154, 103, 0),
+                pillHighlightBg = RgbColor(250, 232, 196),
+                pillComboBg = RgbColor(246, 218, 168),
+            )
+            "minimal" -> base
+            else -> base.copy(
+                hot = RgbColor(255, 248, 220),
+                peak = RgbColor(255, 206, 108),
+                accent = RgbColor(210, 153, 34),
+                pillHighlightBg = RgbColor(86, 62, 24),
+                pillComboBg = RgbColor(112, 78, 28),
+            )
+        }
+    }
+
     public fun editorTheme(
         level: ThinkingLevel,
         isBashMode: Boolean = false,
@@ -564,6 +592,7 @@ public object InteractiveTheme {
         placeholderStyle = { muted(it) },
         autocompleteAbove = autocompleteAbove,
         autocompleteBg = { row -> applyBg(row, current.bgSurface2) },
+        kineticPalette = editorKineticPalette(isBashMode),
     )
 
     public val markdownTheme: MarkdownTheme
