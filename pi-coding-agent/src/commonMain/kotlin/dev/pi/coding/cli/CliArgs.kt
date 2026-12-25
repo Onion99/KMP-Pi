@@ -294,7 +294,7 @@ Options:
       --fork <entryId>            Fork the opened session from a specific entry ID
       --export <file.html>        Export the opened session transcript to a self-contained HTML file
       --models <path>             Load custom providers/models from a models.json file
-      --agent-dir <dir>           Override agent config directory (default: ~/.pi/agent)
+      --agent-dir <dir>           Override agent config directory (default: ${'$'}PI_CODING_AGENT_DIR or ~/.pi/agent)
       --theme <name>              UI theme name (dark, light, minimal, or custom JSON theme)
   -nt, --no-tools                 Disable all built-in tools
       --no-mcp                    Disable MCP server loading and tools

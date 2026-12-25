@@ -10,11 +10,14 @@ import dev.pi.agent.asUserOrNull
 import dev.pi.agent.runAgentLoop
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.api.ApiRegistry
+import dev.pi.ai.auth.ApiKeyCredential
 import dev.pi.ai.auth.AuthEvent
 import dev.pi.ai.auth.AuthInteraction
 import dev.pi.ai.auth.AuthManager
 import dev.pi.ai.auth.AuthPrompt
 import dev.pi.ai.auth.FileCredentialStore
+import dev.pi.ai.auth.InMemoryCredentialStore
+import dev.pi.ai.auth.OAuthCredential
 import dev.pi.ai.auth.startOAuthCallbackServer
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.BuiltInModels
@@ -36,14 +39,17 @@ import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
+import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.transformMessages
 import dev.pi.coding.modes.interactive.InteractiveMode
 import dev.pi.coding.modes.interactive.InteractiveModeOptions
 import dev.pi.coding.platform.ClipboardImage
 import dev.pi.coding.platform.ClipboardPayload
 import dev.pi.coding.platform.InMemoryFileSystem
+import dev.pi.coding.platform.PI_CODING_AGENT_DIR_ENV
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.normalizeImageForModel
+import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.coding.resources.LoadedAttachment
 import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.resources.detectImageMimeTypeFromBytes
@@ -51,6 +57,8 @@ import dev.pi.coding.resources.extractPastedFilePaths
 import dev.pi.coding.resources.loadMultimodalFile
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
+import dev.pi.coding.sdk.createCodingAgentAuthManager
+import dev.pi.coding.sdk.selectPostLoginDefaultModel
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.OutputGuard
 import dev.pi.coding.tools.ReadTool
@@ -672,6 +680,151 @@ class StressAndPerfSmokeTest {
                 uiScope.cancel()
             }
         } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun modelPersistenceTolerantDecodeAndPostLoginConcurrencyStress() = runBlocking(Dispatchers.Default) {
+        val tempDir = Files.createTempDirectory("pi-stress-model-persist-").toFile()
+        val realFs = defaultFileSystem()
+        val agentDir = File(tempDir, "agent").apply { mkdirs() }.absolutePath
+        val settingsPath = File(agentDir, "settings.json").absolutePath
+        realFs.writeText(
+            settingsPath,
+            """{"defaultProvider":"zai","defaultModel":"glm-5.4","modelThinkingLevels":{"zai/glm-5.4":"high"},"customKeep":"alive"}""",
+        )
+
+        val sharedSettings = SettingsManager.load(tempDir.absolutePath, agentDir, realFs)
+        val pool = Executors.newFixedThreadPool(8)
+        val corruptions = AtomicInteger(0)
+        val completedWrites = AtomicInteger(0)
+        val models = listOf(
+            KnownProvider.ZAI to "glm-5.4",
+            KnownProvider.ZAI to "glm-5.3",
+            KnownProvider.OPENAI to "gpt-6.2-sol",
+            KnownProvider.ANTHROPIC to "claude-opus-4-6",
+            KnownProvider.GOOGLE_AI_ULTRA to "gemini-helium",
+        )
+        try {
+            // 1. 8-thread concurrent saveGlobal + reload + reader storm on real NTFS disk
+            val tasks = (0 until 8).map { tid ->
+                pool.submit {
+                    repeat(25) { iter ->
+                        val (prov, id) = models[(tid + iter) % models.size]
+                        try {
+                            when (tid % 4) {
+                                0, 1 -> {
+                                    sharedSettings.setDefaultModel(prov, id)
+                                    sharedSettings.setDefaultThinkingLevel(ThinkingLevel.entries[(tid + iter) % ThinkingLevel.entries.size])
+                                    sharedSettings.saveGlobal()
+                                    completedWrites.incrementAndGet()
+                                }
+                                2 -> {
+                                    sharedSettings.reload()
+                                    val p = sharedSettings.getDefaultProvider()
+                                    val m = sharedSettings.getDefaultModel()
+                                    if (p.isNullOrBlank() || m.isNullOrBlank()) corruptions.incrementAndGet()
+                                }
+                                else -> {
+                                    val fresh = SettingsManager.load(tempDir.absolutePath, agentDir, realFs)
+                                    if (fresh.loadWarnings.isNotEmpty()) corruptions.incrementAndGet()
+                                    if (fresh.getDefaultProvider().isNullOrBlank() || fresh.getDefaultModel().isNullOrBlank()) {
+                                        corruptions.incrementAndGet()
+                                    }
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            // Transient Windows rename contention under 8-thread hammer is tolerated;
+                            // JSON corruption or dropped unknown keys is never tolerated.
+                        }
+                    }
+                }
+            }
+            tasks.forEach { it.get(20, TimeUnit.SECONDS) }
+            assertEquals(0, corruptions.get(), "Concurrent SettingsManager saveGlobal/reload produced corrupted state")
+            assertTrue(completedWrites.get() >= 50, "Expected sustained successful disk saves, got ${completedWrites.get()}")
+            val finalRaw = realFs.readText(settingsPath)
+            assertTrue("modelThinkingLevels" in finalRaw && "\"customKeep\":\"alive\"" in finalRaw, "Unknown keys lost:\n$finalRaw")
+            val finalReloaded = SettingsManager.load(tempDir.absolutePath, agentDir, realFs)
+            assertTrue(finalReloaded.loadWarnings.isEmpty(), "Unexpected warnings after concurrent storm: ${finalReloaded.loadWarnings}")
+            assertTrue(!finalReloaded.getDefaultProvider().isNullOrBlank() && !finalReloaded.getDefaultModel().isNullOrBlank())
+
+            // 2. 2,000-iteration tolerant decode stress on hybrid partially-invalid TS+KMP settings.json
+            val memFs = InMemoryFileSystem("/ws")
+            memFs.writeText(
+                "/dirty-agent/settings.json",
+                """{"defaultProvider":"glm","defaultModel":"glm-5.4","defaultThinkingLevel":"bad","theme":{"dark":"x"},"retry":{"enabled":false,"maxRetries":"bad"}}""",
+            )
+            val envLookup: (String) -> String? = { if (it == PI_CODING_AGENT_DIR_ENV) "/dirty-agent" else null }
+            repeat(2_000) {
+                val mgr = SettingsManager.load("/ws", agentDir = null, fs = memFs, envLookup = envLookup)
+                assertEquals("glm", mgr.getDefaultProvider())
+                assertEquals("glm-5.4", mgr.getDefaultModel())
+                assertEquals(false, mgr.getRetrySettings().enabled)
+                assertTrue(mgr.loadWarnings.size >= 3)
+            }
+
+            // 3. 300-cycle startup + alias + fallback + post-login + cycleModel persistence stress on 200-model registry
+            val catalog = buildList {
+                add(Model("llama3", "Llama 3", KnownApi.OPENAI_COMPLETIONS, KnownProvider.OLLAMA, "http://localhost:11434/v1"))
+                addAll(BuiltInModels.all)
+                repeat(180) { i ->
+                    add(Model("stress-m-$i", "Stress $i", KnownApi.OPENAI_RESPONSES, KnownProvider.ZAI, "https://api.z.ai/api/coding/paas/v4"))
+                }
+            }
+            val auth = createCodingAgentAuthManager(
+                credentialStore = InMemoryCredentialStore(
+                    mapOf(
+                        KnownProvider.ZAI to ApiKeyCredential(key = "sk-zai"),
+                        KnownProvider.GOOGLE_AI_ULTRA to OAuthCredential(
+                            access = "ultra-a",
+                            refresh = "ultra-r",
+                            expires = currentTimeMillis() + 3_600_000L,
+                        ),
+                    ),
+                ),
+            )
+            val envAgentDir = resolveAgentDir(null, memFs, envLookup)
+            assertEquals("/dirty-agent", envAgentDir)
+
+            repeat(300) { i ->
+                val reg = ModelRegistry(initialModels = catalog, authAvailabilityChecker = auth::isProviderConfiguredSync)
+                val sess = createAgentSession(
+                    CreateAgentSessionOptions(
+                        cwd = "/ws",
+                        agentDir = "/cycle-agent",
+                        noTools = true,
+                        enableMcp = false,
+                        modelRegistry = reg,
+                        authManager = auth,
+                        sessionManager = SessionManager.inMemory("/ws", memFs),
+                        includeContextFiles = false,
+                        includeSkills = false,
+                        includePromptTemplates = false,
+                        fs = memFs,
+                    ),
+                )
+                try {
+                    if (i == 0) {
+                        // First start with empty settings picks authenticated cloud provider curated default (not ollama)
+                        assertTrue(sess.model.provider != KnownProvider.OLLAMA)
+                    }
+                    val next = sess.cycleModel()
+                    assertTrue(next != null)
+                    assertEquals(next.id, SettingsManager.load("/ws", "/cycle-agent", memFs).getDefaultModel())
+                    val postLogin = selectPostLoginDefaultModel(
+                        loggedProviderId = if (i % 2 == 0) "glm" else KnownProvider.GOOGLE_AI_ULTRA,
+                        modelRegistry = reg,
+                        authManager = auth,
+                    )
+                    assertEquals(if (i % 2 == 0) "glm-5.4" else "gemini-helium", postLogin?.id)
+                } finally {
+                    sess.dispose()
+                }
+            }
+        } finally {
+            pool.shutdownNow()
             tempDir.deleteRecursively()
         }
     }

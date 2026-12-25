@@ -55,6 +55,7 @@ import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
 import dev.pi.coding.runtime.NavigateTreeOptions
 import dev.pi.coding.runtime.PromptOptions
+import dev.pi.coding.sdk.selectPostLoginDefaultModel
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.SessionMessageEntry
 import dev.pi.coding.session.exportSessionToHtml
@@ -405,6 +406,12 @@ public class InteractiveMode(
                 "Skipped untrusted project .pi/mcp.json (restart with --trust-project to allow).",
                 InteractiveTheme::warning,
             )
+        }
+        for (warn in session.settingsLoadWarnings) {
+            addNotice(warn, InteractiveTheme::warning)
+        }
+        session.modelFallbackMessage?.let { msg ->
+            addNotice(msg, InteractiveTheme::warning)
         }
 
         tui.setFocus(editor)
@@ -1498,10 +1505,11 @@ public class InteractiveMode(
             }
             // Ctrl+P on empty editor -> Cycle model (non-empty keeps Ctrl+P for editor history)
             "ctrl+p" -> if (activeOverlay == null && editor.isEmpty()) {
-                val next = session.cycleModel()
+                val next = session.cycleModel(persist = false)
                 if (next != null) {
+                    val saveErr = session.persistDefaultSettings(next.provider, next.id).exceptionOrNull()
                     updateEditorAppearance(editor.firstLine())
-                    showToast("✓ Switched model to ${next.provider}/${next.id}", InteractiveTheme::success)
+                    reportModelSwitchResult(next, saveErr = saveErr)
                 } else {
                     showToast("No additional models available to cycle.", InteractiveTheme::warning)
                 }
@@ -2364,9 +2372,7 @@ public class InteractiveMode(
                 } else {
                     val found = session.modelRegistry.resolve(arg)
                     if (found != null) {
-                        session.setModel(found)
-                        updateEditorAppearance(editor.getText())
-                        showToast("✓ Switched model to ${found.provider}/${found.id}", InteractiveTheme::success)
+                        applyModelSelectionAndPersist(found)
                     } else {
                         addNotice("Model not found: $arg", InteractiveTheme::error)
                     }
@@ -2532,6 +2538,9 @@ public class InteractiveMode(
                                     "${res.promptTemplateCount} template(s), ${res.customModelCount} custom model(s)$diagSuffix.",
                                 InteractiveTheme::success,
                             )
+                            for (warn in session.settingsLoadWarnings) {
+                                addNotice(warn, InteractiveTheme::warning)
+                            }
                         }
                         .onFailure { e ->
                             addNotice("Reload failed: ${e.message}", InteractiveTheme::error)
@@ -2859,9 +2868,7 @@ public class InteractiveMode(
                 meta = "${curTag}${m.contextWindow / 1000}k · ${m.api}",
                 keywords = "model switch llm ${m.name} ${if (available) "ready" else ""}",
                 onExecute = {
-                    session.setModel(m)
-                    updateEditorAppearance(editor.firstLine())
-                    showToast("✓ Switched model to ${m.provider}/${m.id}", InteractiveTheme::success)
+                    applyModelSelectionAndPersist(m)
                     tui.renderNow()
                 },
             )
@@ -2919,6 +2926,46 @@ public class InteractiveMode(
         )
     }
 
+    private fun applyModelSelectionAndPersist(
+        chosenModel: Model,
+        chosenEffort: ThinkingLevel? = null,
+        showEffortInToast: Boolean = false,
+    ) {
+        val saveErr = if (chosenEffort != null) {
+            session.setModelAndThinkingLevel(chosenModel, chosenEffort, persist = false)
+            session.persistDefaultSettings(chosenModel.provider, chosenModel.id, session.thinkingLevel).exceptionOrNull()
+        } else {
+            session.setModel(chosenModel, persist = false)
+            session.persistDefaultSettings(chosenModel.provider, chosenModel.id).exceptionOrNull()
+        }
+        updateEditorAppearance(editor.firstLine())
+        reportModelSwitchResult(chosenModel, showEffortInToast = showEffortInToast, saveErr = saveErr)
+    }
+
+    private fun reportModelSwitchResult(
+        chosenModel: Model,
+        showEffortInToast: Boolean = false,
+        saveErr: Throwable? = null,
+    ) {
+        if (saveErr != null) {
+            addNotice(
+                "Switched model to ${chosenModel.provider}/${chosenModel.id}, but failed to save settings.json: ${saveErr.message ?: saveErr}",
+                InteractiveTheme::warning,
+            )
+            showToast(
+                "Switched to ${chosenModel.provider}/${chosenModel.id} (failed to save default)",
+                InteractiveTheme::warning,
+            )
+            return
+        }
+        val toast = if (showEffortInToast && chosenModel.reasoning) {
+            "✓ Saved default: ${chosenModel.provider}/${chosenModel.id} · effort: ${session.thinkingLevel.name.lowercase()}"
+        } else {
+            "✓ Saved default model: ${chosenModel.provider}/${chosenModel.id}"
+        }
+        showToast(toast, InteractiveTheme::success)
+    }
+
     private fun openModelSelector() {
         val registered = session.modelRegistry.getAll()
         val activeModel = session.model
@@ -2934,7 +2981,9 @@ public class InteractiveMode(
             addNotice("No models registered.")
             return
         }
-        val defaultProvider = session.settingsManager.getDefaultProvider()
+        val defaultProvider = session.settingsManager.getDefaultProvider()?.let { raw ->
+            session.authManager?.resolveProviderId(raw) ?: raw
+        }
         val defaultModelSpec = session.settingsManager.getDefaultModel()
         val availabilityByProvider = HashMap<String, Boolean>()
         val items = models.map { m ->
@@ -2962,29 +3011,12 @@ public class InteractiveMode(
             keybindings = keybindings,
             onApply = { chosenModel, chosenEffort ->
                 closeOverlay()
-                session.setModelAndThinkingLevel(chosenModel, chosenEffort)
-                updateEditorAppearance(editor.firstLine())
-                val toast = if (chosenModel.reasoning) {
-                    "✓ ${chosenModel.provider}/${chosenModel.id} · effort: ${session.thinkingLevel.name.lowercase()}"
-                } else {
-                    "✓ Switched model to ${chosenModel.provider}/${chosenModel.id}"
-                }
-                showToast(toast, InteractiveTheme::success)
+                applyModelSelectionAndPersist(chosenModel, chosenEffort, showEffortInToast = true)
                 tui.renderNow()
             },
             onSaveDefault = { chosenModel, chosenEffort ->
                 closeOverlay()
-                session.setModelAndThinkingLevel(chosenModel, chosenEffort)
-                session.settingsManager.setDefaultModel(chosenModel.provider, chosenModel.id)
-                session.settingsManager.setDefaultThinkingLevel(session.thinkingLevel)
-                runCatching { session.settingsManager.saveGlobal() }
-                updateEditorAppearance(editor.firstLine())
-                val toast = if (chosenModel.reasoning) {
-                    "✓ Saved default: ${chosenModel.provider}/${chosenModel.id} · effort: ${session.thinkingLevel.name.lowercase()}"
-                } else {
-                    "✓ Saved default model: ${chosenModel.provider}/${chosenModel.id}"
-                }
-                showToast(toast, InteractiveTheme::success)
+                applyModelSelectionAndPersist(chosenModel, chosenEffort, showEffortInToast = true)
                 tui.renderNow()
             },
             onCancel = {
@@ -3420,7 +3452,7 @@ public class InteractiveMode(
             }
         }
         val dir = session.sessionManager.getSessionDir().ifBlank {
-            SessionManager.defaultSessionDir(session.cwd, session.fs)
+            SessionManager.defaultSessionDir(session.cwd, session.fs, agentDir = session.agentDir)
         }
         val all = SessionManager.list(dir, session.fs)
         val filtered = if (query.isNullOrBlank()) {
@@ -3739,14 +3771,42 @@ public class InteractiveMode(
                     } else {
                         null
                     }
-                    if (signedInLabel != null) {
-                        showToast("✓ $signedInLabel", InteractiveTheme::success)
-                    } else {
+                    val baseLabel = signedInLabel ?: run {
                         val kind = when (cred) {
                             is OAuthCredential -> "OAuth"
                             is ApiKeyCredential -> if (cred.key.isNullOrBlank()) "Environment/ADC" else "API key"
                         }
-                        showToast("✓ Logged in to ${loggedDef.id} ($kind)", InteractiveTheme::success)
+                        "Logged in to ${loggedDef.id} ($kind)"
+                    }
+                    val selected = selectPostLoginDefaultModel(
+                        loggedProviderId = loggedDef.id,
+                        currentModel = session.model,
+                        savedDefaultProvider = session.settingsManager.getDefaultProvider(),
+                        savedDefaultModel = session.settingsManager.getDefaultModel(),
+                        modelRegistry = session.modelRegistry,
+                        authManager = am,
+                    )
+                    if (selected != null) {
+                        session.setModel(selected, persist = false)
+                        val saveErr = session.persistDefaultSettings(selected.provider, selected.id).exceptionOrNull()
+                        updateEditorAppearance(editor.firstLine())
+                        if (saveErr != null) {
+                            addNotice(
+                                "$baseLabel and selected ${selected.provider}/${selected.id}, but failed to save settings.json: ${saveErr.message ?: saveErr}",
+                                InteractiveTheme::warning,
+                            )
+                            showToast(
+                                "✓ $baseLabel · ${selected.provider}/${selected.id} (save failed)",
+                                InteractiveTheme::warning,
+                            )
+                        } else {
+                            showToast(
+                                "✓ $baseLabel · default: ${selected.provider}/${selected.id}",
+                                InteractiveTheme::success,
+                            )
+                        }
+                    } else {
+                        showToast("✓ $baseLabel", InteractiveTheme::success)
                     }
                 }.onFailure { err ->
                     if (err !is CancellationException) {

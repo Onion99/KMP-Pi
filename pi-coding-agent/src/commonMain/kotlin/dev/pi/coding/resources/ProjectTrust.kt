@@ -9,7 +9,7 @@ import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.isWindowsPlatform
 import dev.pi.coding.platform.positionedFiles
-import dev.pi.coding.platform.userHomeDir
+import dev.pi.coding.platform.resolveAgentDir
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
@@ -41,7 +41,7 @@ public class ProjectTrustStore(
     private var cachedStamp: FileStamp? = null
 
     public val trustFilePath: String = run {
-        val dir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
+        val dir = resolveAgentDir(agentDir, fs)
         fs.resolve(dir, "trust.json")
     }
 

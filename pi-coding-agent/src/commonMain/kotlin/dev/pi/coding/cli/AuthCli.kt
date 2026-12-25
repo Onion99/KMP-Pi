@@ -15,6 +15,10 @@ import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.resolveAgentDir
+import dev.pi.coding.resources.SettingsManager
+import dev.pi.coding.sdk.selectPostLoginDefaultModel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -107,6 +111,9 @@ public suspend fun runAuthCli(
     authManager: AuthManager,
     modelRegistry: ModelRegistry = ModelRegistry(),
     terminal: AuthTerminal,
+    cwd: String? = null,
+    agentDir: String? = null,
+    fs: FileSystem? = null,
 ): Int {
     val subcommand = args.firstOrNull()?.lowercase()
     if (subcommand == null || subcommand == "help" || subcommand == "-h" || subcommand == "--help") {
@@ -115,7 +122,15 @@ public suspend fun runAuthCli(
     }
     val rest = args.drop(1)
     return when (subcommand) {
-        "login" -> runAuthLogin(rest, authManager, terminal)
+        "login" -> runAuthLogin(
+            args = rest,
+            authManager = authManager,
+            modelRegistry = modelRegistry,
+            terminal = terminal,
+            cwd = cwd,
+            agentDir = agentDir,
+            fs = fs,
+        )
         "logout" -> runAuthLogout(rest, authManager, terminal)
         "check" -> runAuthCheck(rest, authManager, modelRegistry, terminal)
         "print-api-key" -> runPrintToken(rest, authManager, modelRegistry, terminal, bearerMode = false)
@@ -131,7 +146,11 @@ public suspend fun runAuthCli(
 private suspend fun runAuthLogin(
     args: List<String>,
     authManager: AuthManager,
+    modelRegistry: ModelRegistry,
     terminal: AuthTerminal,
+    cwd: String? = null,
+    agentDir: String? = null,
+    fs: FileSystem? = null,
 ): Int {
     var providerArg: String? = null
     var forceApiKey = false
@@ -243,15 +262,47 @@ private suspend fun runAuthLogin(
             preferApiKey = forceApiKey,
             preferBrowser = !noBrowser,
         )
+        val authPathLabel = if (fs != null) {
+            fs.resolve(resolveAgentDir(agentDir, fs), "auth.json")
+        } else {
+            "~/.pi/agent/auth.json"
+        }
         val signedInLabel = if (saved is OAuthCredential) def.oauth?.signedInLabel?.takeIf { it.isNotBlank() } else null
         if (signedInLabel != null) {
-            terminal.stdout("\n$signedInLabel. Credentials saved to ~/.pi/agent/auth.json\n")
+            terminal.stdout("\n$signedInLabel. Credentials saved to $authPathLabel\n")
         } else {
             val kind = when (saved) {
                 is OAuthCredential -> "OAuth"
                 is ApiKeyCredential -> if (saved.key.isNullOrBlank()) "Environment/ADC" else "API key"
             }
-            terminal.stdout("\nSuccessfully logged in to ${def.id} ($kind). Credentials saved to ~/.pi/agent/auth.json\n")
+            terminal.stdout("\nSuccessfully logged in to ${def.id} ($kind). Credentials saved to $authPathLabel\n")
+        }
+        if (fs != null) {
+            val settingsManager = SettingsManager.load(
+                cwd = cwd ?: "",
+                agentDir = agentDir,
+                fs = fs,
+                includeProjectSettings = false,
+            )
+            val selected = selectPostLoginDefaultModel(
+                loggedProviderId = def.id,
+                savedDefaultProvider = settingsManager.getDefaultProvider(),
+                savedDefaultModel = settingsManager.getDefaultModel(),
+                modelRegistry = modelRegistry,
+                authManager = authManager,
+            )
+            if (selected != null) {
+                settingsManager.setDefaultModel(selected.provider, selected.id)
+                runCatching { settingsManager.saveGlobal() }
+                    .onSuccess {
+                        terminal.stdout("Default model set to ${selected.provider}/${selected.id}\n")
+                    }
+                    .onFailure { err ->
+                        terminal.stderr(
+                            "Warning: Could not persist default model to settings.json: ${err.message ?: err}\n",
+                        )
+                    }
+            }
         }
         0
     } catch (e: Throwable) {

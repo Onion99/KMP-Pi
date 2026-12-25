@@ -4,6 +4,7 @@ import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.positionedFiles
+import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.coding.platform.userHomeDir
 import dev.pi.coding.tools.normalizeToLF
 import kotlinx.serialization.Serializable
@@ -365,7 +366,7 @@ public object ResourceLoader {
         includePromptTemplates: Boolean = true,
         fs: FileSystem = defaultFileSystem(),
     ): LoadedResources {
-        val resolvedAgentDir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
+        val resolvedAgentDir = resolveAgentDir(agentDir, fs)
         val contextFiles = if (includeContextFiles) loadContextFiles(cwd, resolvedAgentDir, fs) else emptyList()
         val skills = if (includeSkills) loadSkills(cwd, resolvedAgentDir, fs) else emptyList()
         val templates = if (includePromptTemplates) loadPromptTemplates(cwd, resolvedAgentDir, fs) else emptyList()

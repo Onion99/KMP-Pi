@@ -80,11 +80,24 @@ public suspend fun runCli(args: List<String>): Int {
 
     val authManager = createCodingAgentAuthManager(agentDir = subcommandAgentDir)
     if (dispatchArgs.firstOrNull() == "auth") {
+        val fs = defaultFileSystem()
+        val cwd = currentWorkingDir()
+        val reg = ModelRegistry()
+        val customLoaded = ModelsConfigLoader.load(
+            cwd = cwd,
+            agentDir = subcommandAgentDir,
+            includeProjectConfig = false,
+            fs = fs,
+        )
+        ModelsConfigLoader.applyTo(reg, customLoaded)
         return runAuthCli(
             args = dispatchArgs.drop(1),
             authManager = authManager,
-            modelRegistry = ModelRegistry(),
+            modelRegistry = reg,
             terminal = JvmAuthTerminal(),
+            cwd = cwd,
+            agentDir = subcommandAgentDir,
+            fs = fs,
         )
     }
     if (dispatchArgs.firstOrNull() == "mcp") {
@@ -147,9 +160,9 @@ public suspend fun runCli(args: List<String>): Int {
         when {
             parsed.noSession || parsed.demo -> SessionManager.inMemory(cwd, fs)
             parsed.session != null -> SessionManager.open(parsed.session, cwd, parsed.sessionDir, fs)
-            parsed.resume -> resolveResumedSession(cwd, parsed.resumeQuery, parsed.sessionDir, fs)
-            parsed.continueRecent -> SessionManager.continueRecent(cwd, parsed.sessionDir, fs)
-            else -> SessionManager.create(cwd, parsed.sessionDir, fs)
+            parsed.resume -> resolveResumedSession(cwd, parsed.resumeQuery, parsed.sessionDir, parsed.agentDir, fs)
+            parsed.continueRecent -> SessionManager.continueRecent(cwd, parsed.sessionDir, fs, agentDir = parsed.agentDir)
+            else -> SessionManager.create(cwd, parsed.sessionDir, fs, agentDir = parsed.agentDir)
         }
     } catch (e: Exception) {
         System.err.println("Cannot open session: ${e.message}")
@@ -271,6 +284,14 @@ public suspend fun runCli(args: List<String>): Int {
         }
 
         val effectiveMode = resolveEffectiveCliMode(parsed, isInteractiveTty = isInteractiveTty)
+        if (effectiveMode != CliMode.TUI && effectiveMode != CliMode.RPC && effectiveMode != CliMode.JSON) {
+            for (warn in session.settingsLoadWarnings) {
+                System.err.println("Warning: $warn")
+            }
+            session.modelFallbackMessage?.let { msg ->
+                System.err.println("Warning: $msg")
+            }
+        }
         when (effectiveMode) {
             CliMode.TUI -> {
                 val (filePrefix, fileImages) = try {
@@ -413,6 +434,7 @@ private fun resolveResumedSession(
     cwd: String,
     query: String?,
     sessionDir: String?,
+    agentDir: String?,
     fs: dev.pi.coding.platform.FileSystem,
 ): SessionManager {
     if (!query.isNullOrBlank()) {
@@ -420,7 +442,7 @@ private fun resolveResumedSession(
         if (fs.exists(candidatePath) && fs.isFile(candidatePath)) {
             return SessionManager.open(candidatePath, cwd, sessionDir, fs)
         }
-        val dir = sessionDir ?: SessionManager.defaultSessionDir(cwd, fs)
+        val dir = sessionDir ?: SessionManager.defaultSessionDir(cwd, fs, agentDir = agentDir)
         val needle = query.trim().lowercase()
         val match = SessionManager.list(dir, fs).firstOrNull { info ->
             info.id.lowercase().startsWith(needle) ||
@@ -432,7 +454,7 @@ private fun resolveResumedSession(
         }
         throw IllegalArgumentException("No session matching '$query' found in $dir")
     }
-    return SessionManager.continueRecent(cwd, sessionDir, fs)
+    return SessionManager.continueRecent(cwd, sessionDir, fs, agentDir = agentDir)
 }
 
 private fun loadFileArgs(

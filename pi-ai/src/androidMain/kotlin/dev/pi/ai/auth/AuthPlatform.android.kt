@@ -100,12 +100,12 @@ public actual fun localFileExists(path: String): Boolean {
 }
 
 public actual fun defaultCredentialStore(agentDir: String?): CredentialStore {
-    val dir = agentDir ?: resolveAndroidAgentDir()
+    val dir = resolveExplicitOrEnvAgentDir(agentDir)?.let(::expandAndroidHome) ?: resolveAndroidAgentDir()
     return AndroidFileCredentialStore(File(dir, "auth.json"))
 }
 
 public actual fun defaultDeviceId(agentDir: String?): String {
-    val dir = agentDir ?: resolveAndroidAgentDir()
+    val dir = resolveExplicitOrEnvAgentDir(agentDir)?.let(::expandAndroidHome) ?: resolveAndroidAgentDir()
     val file = File(dir, "device-id")
     if (file.isFile) {
         val existing = runCatching { file.readText(StandardCharsets.UTF_8).trim() }.getOrNull()

@@ -54,12 +54,14 @@ public actual fun localFileExists(path: String): Boolean =
     nativeIsRegularFile(expandNativeHome(path))
 
 public actual fun defaultCredentialStore(agentDir: String?): CredentialStore {
-    val dir = agentDir ?: joinNativePath(nativeHomeDir(), ".pi", "agent")
+    val dir = resolveExplicitOrEnvAgentDir(agentDir)?.let(::expandNativeHome)
+        ?: joinNativePath(nativeHomeDir(), ".pi", "agent")
     return NativeFileCredentialStore(joinNativePath(dir, "auth.json"))
 }
 
 public actual fun defaultDeviceId(agentDir: String?): String {
-    val dir = agentDir ?: joinNativePath(nativeHomeDir(), ".pi", "agent")
+    val dir = resolveExplicitOrEnvAgentDir(agentDir)?.let(::expandNativeHome)
+        ?: joinNativePath(nativeHomeDir(), ".pi", "agent")
     val file = joinNativePath(dir, "device-id")
     val existing = readNativeTextOrNull(file)?.trim()
     if (!existing.isNullOrBlank()) return existing

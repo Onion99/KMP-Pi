@@ -328,8 +328,10 @@ public class AgentSession(
     private val customSystemPrompt: String? = null,
     private val appendSystemPrompt: List<String> = emptyList(),
     public val extensionRegistry: ExtensionRegistry = ExtensionRegistry.EMPTY,
+    public val modelFallbackMessage: String? = null,
     private val onDispose: () -> Unit = {},
 ) {
+    public val settingsLoadWarnings: List<String> get() = settingsManager.loadWarnings
     public var resources: LoadedResources = resources
         private set
 
@@ -713,7 +715,23 @@ public class AgentSession(
         agent.waitForIdle()
     }
 
-    public fun setModel(newModel: Model) {
+    /**
+     * Persists [provider] / [modelId] (and optional [thinkingLevel]) as global defaults in `settings.json`.
+     * Returns a [Result] so interactive callers can surface disk/JSON errors rather than swallowing them.
+     */
+    public fun persistDefaultSettings(
+        provider: String,
+        modelId: String,
+        thinkingLevel: ThinkingLevel? = null,
+    ): Result<Unit> {
+        settingsManager.setDefaultModel(provider, modelId)
+        if (thinkingLevel != null) {
+            settingsManager.setDefaultThinkingLevel(thinkingLevel)
+        }
+        return runCatching { settingsManager.saveGlobal() }
+    }
+
+    public fun setModel(newModel: Model, persist: Boolean = true) {
         agent.model = newModel
         val clamped = clampThinkingLevel(newModel, agent.thinkingLevel)
         if (clamped != agent.thinkingLevel) {
@@ -721,13 +739,21 @@ public class AgentSession(
             sessionManager.appendThinkingLevelChange(clamped.name.lowercase())
         }
         sessionManager.appendModelChange(newModel.provider, newModel.id)
+        if (persist) {
+            persistDefaultSettings(newModel.provider, newModel.id)
+        }
     }
 
     /**
      * Atomically updates both active model and thinking level without writing a spurious
      * intermediate thinking-level clamp entry when switching between models with different caps.
      */
-    public fun setModelAndThinkingLevel(newModel: Model, level: ThinkingLevel) {
+    public fun setModelAndThinkingLevel(
+        newModel: Model,
+        level: ThinkingLevel,
+        persist: Boolean = true,
+        persistThinkingLevel: Boolean = persist,
+    ) {
         val modelChanged = agent.model.provider != newModel.provider || agent.model.id != newModel.id
         agent.model = newModel
         if (modelChanged) {
@@ -738,14 +764,21 @@ public class AgentSession(
             agent.thinkingLevel = clamped
             sessionManager.appendThinkingLevelChange(clamped.name.lowercase())
         }
+        if (persist) {
+            persistDefaultSettings(
+                provider = newModel.provider,
+                modelId = newModel.id,
+                thinkingLevel = if (persistThinkingLevel) agent.thinkingLevel else null,
+            )
+        }
     }
 
-    public fun cycleModel(): Model? {
+    public fun cycleModel(persist: Boolean = true): Model? {
         val available = modelRegistry.getAvailable()
         if (available.isEmpty()) return null
         val curIdx = available.indexOfFirst { it.provider == model.provider && it.id == model.id }
         val next = available[(curIdx + 1) % available.size]
-        setModel(next)
+        setModel(next, persist = persist)
         return next
     }
 

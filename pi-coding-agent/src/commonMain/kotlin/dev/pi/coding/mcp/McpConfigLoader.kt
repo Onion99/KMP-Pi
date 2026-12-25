@@ -4,6 +4,7 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.util.getEnv
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.coding.platform.userHomeDir
 import dev.pi.mcp.config.McpExposure
 import dev.pi.mcp.config.McpHttpServerConfig
@@ -47,7 +48,7 @@ private val ENV_TEMPLATE_REGEX = Regex("\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}|\\$([A
  */
 public object McpConfigLoader {
     public fun globalConfigPath(agentDir: String? = null, fs: FileSystem = defaultFileSystem()): String {
-        val dir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
+        val dir = resolveAgentDir(agentDir, fs)
         return fs.resolve(dir, "mcp.json")
     }
 

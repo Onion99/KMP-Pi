@@ -98,13 +98,15 @@ public actual fun localFileExists(path: String): Boolean {
 }
 
 public actual fun defaultCredentialStore(agentDir: String?): CredentialStore {
-    val dir = agentDir ?: Paths.get(System.getProperty("user.home") ?: ".", ".pi", "agent").toString()
+    val dir = resolveExplicitOrEnvAgentDir(agentDir)?.let(::expandHome)
+        ?: Paths.get(System.getProperty("user.home") ?: ".", ".pi", "agent").toString()
     val authFile = Paths.get(dir, "auth.json").toAbsolutePath().normalize()
     return FileCredentialStore(authFile)
 }
 
 public actual fun defaultDeviceId(agentDir: String?): String {
-    val dir = agentDir ?: Paths.get(System.getProperty("user.home") ?: ".", ".pi", "agent").toString()
+    val dir = resolveExplicitOrEnvAgentDir(agentDir)?.let(::expandHome)
+        ?: Paths.get(System.getProperty("user.home") ?: ".", ".pi", "agent").toString()
     val file = Paths.get(dir, "device-id").toAbsolutePath().normalize()
     if (Files.isRegularFile(file)) {
         val existing = runCatching { Files.readString(file, StandardCharsets.UTF_8).trim() }.getOrNull()

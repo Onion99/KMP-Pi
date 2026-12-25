@@ -1,5 +1,13 @@
 package dev.pi.coding.platform
 
+import dev.pi.ai.util.getEnv
+
+/** Environment variable overriding `~/.pi/agent` (mirrors TS Pi `PI_CODING_AGENT_DIR`). */
+public const val PI_CODING_AGENT_DIR_ENV: String = "PI_CODING_AGENT_DIR"
+
+/** Environment variable overriding the default session storage directory (mirrors TS Pi `PI_CODING_AGENT_SESSION_DIR`). */
+public const val PI_CODING_AGENT_SESSION_DIR_ENV: String = "PI_CODING_AGENT_SESSION_DIR"
+
 public data class DirEntry(
     val name: String,
     val path: String,
@@ -157,6 +165,42 @@ public expect fun currentWorkingDir(): String
 public expect fun userHomeDir(): String
 
 public expect fun isWindowsPlatform(): Boolean
+
+/**
+ * Expands a leading `~`, `~/`, or `~\` path against [homeDir] and normalizes via [fs].
+ */
+public fun expandHomePath(
+    path: String,
+    fs: FileSystem = defaultFileSystem(),
+    homeDir: String = userHomeDir(),
+): String {
+    val trimmed = path.trim()
+    val expanded = when {
+        trimmed == "~" -> homeDir
+        trimmed.startsWith("~/") || trimmed.startsWith("~\\") -> fs.resolve(homeDir, trimmed.substring(2))
+        else -> trimmed
+    }
+    return fs.normalize(expanded)
+}
+
+/**
+ * Resolves the effective Pi agent config directory in priority order:
+ * 1. Explicit [agentDir] argument (e.g. CLI `--agent-dir`)
+ * 2. `PI_CODING_AGENT_DIR` environment variable
+ * 3. `<userHomeDir>/.pi/agent`
+ */
+public fun resolveAgentDir(
+    agentDir: String? = null,
+    fs: FileSystem = defaultFileSystem(),
+    envLookup: (String) -> String? = ::getEnv,
+): String {
+    val raw = agentDir?.trim()?.takeIf { it.isNotEmpty() }
+        ?: envLookup(PI_CODING_AGENT_DIR_ENV)?.trim()?.takeIf { it.isNotEmpty() }
+    if (raw != null) {
+        return expandHomePath(raw, fs)
+    }
+    return fs.resolve(userHomeDir(), ".pi/agent")
+}
 
 /**
  * Raw image payload read from the host system clipboard.

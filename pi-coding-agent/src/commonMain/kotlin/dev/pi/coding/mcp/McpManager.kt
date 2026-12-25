@@ -12,7 +12,7 @@ import dev.pi.ai.util.createPiLock
 import dev.pi.coding.cli.PI_KMP_VERSION
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
-import dev.pi.coding.platform.userHomeDir
+import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.mcp.client.McpClient
 import dev.pi.mcp.client.McpClientOptions
 import dev.pi.mcp.client.McpRequestOptions
@@ -833,7 +833,7 @@ public class McpManager(
 
     public companion object {
         public fun defaultOAuthStore(agentDir: String? = null, fs: FileSystem = defaultFileSystem()): FileMcpOAuthStateStore {
-            val dir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
+            val dir = resolveAgentDir(agentDir, fs)
             return FileMcpOAuthStateStore(fs.resolve(dir, "mcp-auth.json"), fs)
         }
     }

@@ -17,6 +17,7 @@ import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.formatIsoUtc
 import dev.pi.ai.util.getCurrentSystemMessage
+import dev.pi.ai.util.getEnv
 import dev.pi.ai.util.shortHexId
 import dev.pi.ai.util.uuidv7
 import dev.pi.coding.messages.BranchSummaryMessage
@@ -25,12 +26,14 @@ import dev.pi.coding.messages.CustomAppMessage
 import dev.pi.coding.platform.DirectoryScanner
 import dev.pi.coding.platform.FileStamp
 import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.PI_CODING_AGENT_SESSION_DIR_ENV
 import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.directoryScanner
+import dev.pi.coding.platform.expandHomePath
 import dev.pi.coding.platform.needsLineSeparator
 import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.defaultFileSystem
-import dev.pi.coding.platform.userHomeDir
+import dev.pi.coding.platform.resolveAgentDir
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
@@ -550,9 +553,18 @@ public class SessionManager private constructor(
     }
 
     public companion object {
-        public fun defaultSessionDir(cwd: String, fs: FileSystem = defaultFileSystem()): String {
+        public fun defaultSessionDir(
+            cwd: String,
+            fs: FileSystem = defaultFileSystem(),
+            agentDir: String? = null,
+            envLookup: (String) -> String? = ::getEnv,
+        ): String {
+            val envSessionDir = envLookup(PI_CODING_AGENT_SESSION_DIR_ENV)?.trim()?.takeIf { it.isNotEmpty() }
+            if (envSessionDir != null) {
+                return expandHomePath(envSessionDir, fs)
+            }
             val safeCwd = "--" + cwd.replace('\\', '-').replace('/', '-').replace(':', '-').trim('-') + "--"
-            return fs.resolve(userHomeDir(), ".pi/agent/sessions/$safeCwd")
+            return fs.resolve(resolveAgentDir(agentDir, fs, envLookup), "sessions/$safeCwd")
         }
 
         public fun inMemory(cwd: String, fs: FileSystem = defaultFileSystem()): SessionManager =
@@ -562,8 +574,9 @@ public class SessionManager private constructor(
             cwd: String,
             sessionDir: String? = null,
             fs: FileSystem = defaultFileSystem(),
+            agentDir: String? = null,
         ): SessionManager {
-            val dir = sessionDir ?: defaultSessionDir(cwd, fs)
+            val dir = sessionDir ?: defaultSessionDir(cwd, fs, agentDir = agentDir)
             return SessionManager(cwd, dir, null, persist = true, fs = fs).apply { newSession() }
         }
 
@@ -595,8 +608,9 @@ public class SessionManager private constructor(
             cwd: String,
             sessionDir: String? = null,
             fs: FileSystem = defaultFileSystem(),
+            agentDir: String? = null,
         ): SessionManager {
-            val dir = sessionDir ?: defaultSessionDir(cwd, fs)
+            val dir = sessionDir ?: defaultSessionDir(cwd, fs, agentDir = agentDir)
             if (fs.exists(dir) && fs.isDirectory(dir)) {
                 val scanner = fs.directoryScanner()
                 val candidates: List<Pair<String, Long>> = if (scanner != null) {

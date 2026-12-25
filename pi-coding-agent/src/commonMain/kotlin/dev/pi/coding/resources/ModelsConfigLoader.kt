@@ -12,7 +12,7 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.util.getEnv
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
-import dev.pi.coding.platform.userHomeDir
+import dev.pi.coding.platform.resolveAgentDir
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -94,7 +94,7 @@ public data class LoadedModelsConfig(
  */
 public object ModelsConfigLoader {
     public fun globalConfigPath(agentDir: String? = null, fs: FileSystem = defaultFileSystem()): String {
-        val dir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
+        val dir = resolveAgentDir(agentDir, fs)
         return fs.resolve(dir, "models.json")
     }
 

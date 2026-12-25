@@ -651,6 +651,20 @@ public object BuiltInModels {
         ),
     ) + zai + zaiCodingCn
 
+    public val defaultModelIdByProvider: Map<String, String> = linkedMapOf(
+        KnownProvider.ANTHROPIC to "claude-opus-4-6",
+        KnownProvider.OPENAI to "gpt-6.2-sol",
+        KnownProvider.OPENAI_CODEX to "gpt-6.2-sol",
+        KnownProvider.GOOGLE to "gemini-2.5-pro",
+        KnownProvider.GOOGLE_AI_ULTRA to "gemini-helium",
+        KnownProvider.GOOGLE_VERTEX to "gemini-2.5-pro",
+        KnownProvider.DEEPSEEK to "deepseek-chat",
+        KnownProvider.GROQ to "llama-3.3-70b-versatile",
+        KnownProvider.XAI to "grok-3",
+        KnownProvider.ZAI to "glm-5.4",
+        KnownProvider.ZAI_CODING_CN to "glm-5.4",
+    )
+
     public val unknownModel: Model = Model(
         id = "unknown",
         name = "unknown",
@@ -698,6 +712,50 @@ public class ModelRegistry(
 
     public fun find(provider: String, modelId: String): Model? = lock.withLock {
         models[provider.lowercase() to modelId.lowercase()]
+    }
+
+    /**
+     * Returns the curated default model for [provider] when registered, falling back to the
+     * first registered model for that provider.
+     */
+    public fun findDefaultForProvider(provider: String): Model? {
+        val preferredId = BuiltInModels.defaultModelIdByProvider[provider.lowercase()]
+        if (preferredId != null) {
+            find(provider, preferredId)?.let { return it }
+        }
+        return getAll(provider).firstOrNull()
+    }
+
+    /**
+     * Returns true when at least one non-local/non-mock provider has configured credentials.
+     */
+    public fun hasAuthenticatedRemoteProvider(): Boolean =
+        getAvailable().any { model ->
+            val p = model.provider.lowercase()
+            p != KnownProvider.OLLAMA && p != KnownProvider.FAUX
+        }
+
+    /**
+     * Picks the preferred initial model from currently available providers, prioritizing
+     * authenticated remote providers over unconditionally-available local/mock providers
+     * (`ollama`, `faux`) and honoring [BuiltInModels.defaultModelIdByProvider].
+     */
+    public fun getPreferredAvailableModel(): Model? {
+        val available = getAvailable()
+        if (available.isEmpty()) return null
+        val remote = available.filterNot { model ->
+            val p = model.provider.lowercase()
+            p == KnownProvider.OLLAMA || p == KnownProvider.FAUX
+        }
+        val candidates = remote.ifEmpty { available }
+        val firstProvider = candidates.first().provider
+        val preferredId = BuiltInModels.defaultModelIdByProvider[firstProvider.lowercase()]
+        if (preferredId != null) {
+            candidates.firstOrNull {
+                it.provider.equals(firstProvider, ignoreCase = true) && it.id.equals(preferredId, ignoreCase = true)
+            }?.let { return it }
+        }
+        return candidates.first()
     }
 
     /**

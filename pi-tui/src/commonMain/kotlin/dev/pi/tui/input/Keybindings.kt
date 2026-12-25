@@ -34,6 +34,8 @@ public val TUI_DEFAULT_KEYBINDINGS: Map<String, List<String>> = linkedMapOf(
     "tui.viewport.pageDown" to listOf("pagedown"),
     "tui.viewport.scrollTop" to listOf("ctrl+home"),
     "tui.viewport.scrollBottom" to listOf("ctrl+end"),
+    // App actions
+    "app.models.save" to listOf("ctrl+s"),
 )
 
 public class KeybindingsManager(

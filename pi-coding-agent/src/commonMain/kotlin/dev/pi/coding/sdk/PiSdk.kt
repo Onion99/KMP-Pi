@@ -103,13 +103,14 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     val ownedApiRegistry = if (options.apiRegistry == null && options.streamFn == null) ApiRegistry() else null
     val apiRegistry = options.apiRegistry ?: ownedApiRegistry
 
-    val sessionManager = options.sessionManager ?: SessionManager.create(cwd = cwd, fs = fs)
+    val sessionManager = options.sessionManager ?: SessionManager.create(cwd = cwd, fs = fs, agentDir = options.agentDir)
     val restored = sessionManager.buildSessionContext()
 
     val normalizedProvider = options.provider?.let { authManager.resolveProviderId(it) ?: it }
     val cliApiKey = options.apiKey?.trim()?.takeIf { it.isNotEmpty() }
+    val baseUrlOverride = options.baseUrl?.trim()?.takeIf { it.isNotEmpty() }
 
-    val normalizedModelSpec = options.modelSpec?.let { spec ->
+    val normalizedModelSpec = options.modelSpec?.trim()?.takeIf { it.isNotEmpty() }?.let { spec ->
         val slash = spec.indexOf('/')
         if (slash > 0 && normalizedProvider == null) {
             val rawProv = spec.substring(0, slash)
@@ -119,42 +120,101 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         }
     }
 
-    // Resolve model priority: explicit Model > CLI modelSpec > CLI provider > restored session model > settings > available model > fallback
-    val preAvailableModel = options.model
-        ?: normalizedModelSpec?.let { spec ->
-            modelRegistry.resolve(spec, providerHint = normalizedProvider, baseUrlOverride = options.baseUrl)
+    val rawSettingsProvider = settingsManager.getDefaultProvider()?.trim()?.takeIf { it.isNotEmpty() }
+    val settingsDefaultProvider = rawSettingsProvider?.let { authManager.resolveProviderId(it) ?: it }
+    val rawSettingsModel = settingsManager.getDefaultModel()?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedSettingsModelSpec = rawSettingsModel?.let { spec ->
+        val slash = spec.indexOf('/')
+        if (slash > 0 && settingsDefaultProvider == null) {
+            val rawProv = spec.substring(0, slash)
+            "${authManager.resolveProviderId(rawProv) ?: rawProv}/${spec.substring(slash + 1)}"
+        } else {
+            spec
         }
-        ?: normalizedProvider?.let { p ->
-            modelRegistry.getAll(p).firstOrNull()?.let { m ->
-                if (options.baseUrl != null) m.copy(baseUrl = options.baseUrl) else m
-            }
-        }
-        ?: restored.model?.let { ref -> modelRegistry.find(ref.provider, ref.modelId) }
-        ?: settingsManager.getDefaultModel()?.let { spec ->
-            modelRegistry.resolve(spec, providerHint = settingsManager.getDefaultProvider(), baseUrlOverride = options.baseUrl)
-        }
-
-    // When no explicit model/provider/restored/settings-model was selected, honor settings.defaultProvider
-    // when --api-key is supplied so an unrelated env-configured provider earlier in BuiltInModels
-    // cannot hijack the session and receive the wrong provider's API key.
-    val settingsDefaultProvider = settingsManager.getDefaultProvider()?.let { authManager.resolveProviderId(it) ?: it }
-    val baseUrlOverride = options.baseUrl?.trim()?.takeIf { it.isNotEmpty() }
-    val defaultProviderFallbackModel = if (preAvailableModel == null && cliApiKey != null && !settingsDefaultProvider.isNullOrBlank()) {
-        modelRegistry.getAll(settingsDefaultProvider).firstOrNull()?.let { m ->
-            if (baseUrlOverride != null) m.copy(baseUrl = baseUrlOverride) else m
-        }
-    } else {
-        null
     }
 
-    val rawResolvedModel = preAvailableModel
-        ?: defaultProviderFallbackModel
-        ?: modelRegistry.getAvailable().firstOrNull()
+    fun formatModelRef(provider: String?, spec: String): String =
+        if (!provider.isNullOrBlank() && !spec.startsWith("$provider/", ignoreCase = true)) {
+            "$provider/$spec"
+        } else {
+            spec
+        }
+
+    val fallbackWarnings = mutableListOf<String>()
+    val shouldCheckRemoteAuth = options.streamFn == null && cliApiKey == null
+
+    // Resolve model priority: explicit Model > CLI modelSpec > CLI provider > restored session model > settings defaultModel > settings defaultProvider > available model > fallback
+    val explicitOrConfiguredModel: Model? = options.model
+        ?: normalizedModelSpec?.let { spec ->
+            val resolved = modelRegistry.resolve(spec, providerHint = normalizedProvider, baseUrlOverride = baseUrlOverride)
+            if (resolved == null) {
+                fallbackWarnings += "Requested model '${formatModelRef(normalizedProvider, spec)}' was not found in this catalog."
+            }
+            resolved
+        }
+        ?: normalizedProvider?.let { p ->
+            val resolved = modelRegistry.findDefaultForProvider(p)?.let { m ->
+                if (baseUrlOverride != null) m.copy(baseUrl = baseUrlOverride) else m
+            }
+            if (resolved == null) {
+                fallbackWarnings += "No models registered for provider '$p'."
+            }
+            resolved
+        }
+        ?: restored.model?.let { ref ->
+            val resolved = modelRegistry.find(ref.provider, ref.modelId)
+            if (resolved == null) {
+                fallbackWarnings += "Could not restore session model '${ref.provider}/${ref.modelId}'."
+            }
+            resolved
+        }
+        ?: normalizedSettingsModelSpec?.let { spec ->
+            val candidate = modelRegistry.resolve(spec, providerHint = settingsDefaultProvider, baseUrlOverride = baseUrlOverride)
+            when {
+                candidate == null -> {
+                    fallbackWarnings += "Saved default model '${formatModelRef(settingsDefaultProvider ?: rawSettingsProvider, rawSettingsModel)}' is unavailable in this catalog."
+                    null
+                }
+                shouldCheckRemoteAuth &&
+                    !modelRegistry.isProviderAvailable(candidate.provider) &&
+                    modelRegistry.hasAuthenticatedRemoteProvider() -> {
+                    fallbackWarnings += "Saved default model '${candidate.provider}/${candidate.id}' has no configured auth."
+                    null
+                }
+                else -> candidate
+            }
+        }
+        ?: settingsDefaultProvider?.let { provider ->
+            val candidate = modelRegistry.findDefaultForProvider(provider)?.let { m ->
+                if (baseUrlOverride != null) m.copy(baseUrl = baseUrlOverride) else m
+            }
+            when {
+                candidate == null -> {
+                    fallbackWarnings += "Saved default provider '$provider' has no models in this catalog."
+                    null
+                }
+                shouldCheckRemoteAuth &&
+                    !modelRegistry.isProviderAvailable(candidate.provider) &&
+                    modelRegistry.hasAuthenticatedRemoteProvider() -> {
+                    fallbackWarnings += "Saved default provider '$provider' has no configured auth."
+                    null
+                }
+                else -> candidate
+            }
+        }
+
+    val rawResolvedModel = explicitOrConfiguredModel
+        ?: modelRegistry.getPreferredAvailableModel()
         ?: BuiltInModels.all.first()
     val resolvedModel = if (baseUrlOverride != null && rawResolvedModel.baseUrl != baseUrlOverride) {
         rawResolvedModel.copy(baseUrl = baseUrlOverride)
     } else {
         rawResolvedModel
+    }
+    val modelFallbackMessage = if (fallbackWarnings.isNotEmpty()) {
+        fallbackWarnings.joinToString(" ") + " Using ${resolvedModel.provider}/${resolvedModel.id}."
+    } else {
+        null
     }
 
     // Scope --api-key strictly to the single intended target provider so switching models later
@@ -340,6 +400,40 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         customSystemPrompt = options.systemPrompt,
         appendSystemPrompt = options.appendSystemPrompt,
         extensionRegistry = extensionRegistry,
+        modelFallbackMessage = modelFallbackMessage,
         onDispose = { ownedApiRegistry?.close() },
     )
+}
+
+/**
+ * Chooses the model to activate and persist as default after a provider login succeeds.
+ * Preserves the current or previously saved model if it already belongs to [loggedProviderId],
+ * otherwise selects the provider's curated default model from [modelRegistry].
+ */
+public fun selectPostLoginDefaultModel(
+    loggedProviderId: String,
+    currentModel: Model? = null,
+    savedDefaultProvider: String? = null,
+    savedDefaultModel: String? = null,
+    modelRegistry: ModelRegistry,
+    authManager: AuthManager? = null,
+): Model? {
+    val canonicalProvider = authManager?.resolveProviderId(loggedProviderId) ?: loggedProviderId
+    if (
+        currentModel != null &&
+        currentModel.id != "unknown" &&
+        currentModel.provider.equals(canonicalProvider, ignoreCase = true)
+    ) {
+        return currentModel
+    }
+    val normalizedSavedProvider = savedDefaultProvider?.trim()?.takeIf { it.isNotEmpty() }
+        ?.let { authManager?.resolveProviderId(it) ?: it }
+    val trimmedSavedModel = savedDefaultModel?.trim()?.takeIf { it.isNotEmpty() }
+    if (trimmedSavedModel != null) {
+        val resolvedSaved = modelRegistry.resolve(trimmedSavedModel, providerHint = normalizedSavedProvider)
+        if (resolvedSaved != null && resolvedSaved.provider.equals(canonicalProvider, ignoreCase = true)) {
+            return resolvedSaved
+        }
+    }
+    return modelRegistry.findDefaultForProvider(canonicalProvider)
 }

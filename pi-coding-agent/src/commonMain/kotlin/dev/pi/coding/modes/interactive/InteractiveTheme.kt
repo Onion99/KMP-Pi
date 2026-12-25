@@ -4,7 +4,7 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
-import dev.pi.coding.platform.userHomeDir
+import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.tui.components.BorderStyle
 import dev.pi.tui.components.EditorKineticPalette
 import dev.pi.tui.components.EditorTheme
@@ -263,7 +263,7 @@ public object PiThemePalettes {
  */
 public object ThemeLoader {
     public fun themesDir(agentDir: String? = null, fs: FileSystem = defaultFileSystem()): String {
-        val dir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
+        val dir = resolveAgentDir(agentDir, fs)
         return fs.resolve(dir, "themes")
     }
 
@@ -377,7 +377,7 @@ public object ThemeLoader {
  */
 public object KeybindingsLoader {
     public fun configPath(agentDir: String? = null, fs: FileSystem = defaultFileSystem()): String {
-        val dir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
+        val dir = resolveAgentDir(agentDir, fs)
         return fs.resolve(dir, "keybindings.json")
     }
 

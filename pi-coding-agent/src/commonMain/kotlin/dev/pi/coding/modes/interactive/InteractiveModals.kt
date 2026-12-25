@@ -700,7 +700,7 @@ public class ModelSelectorModal(
                 scope = if (scope == ModelSelectorScope.ALL) ModelSelectorScope.READY else ModelSelectorScope.ALL
                 refilter(keepSelected = true)
             }
-            parsed == "ctrl+s" && onSaveDefault != null -> {
+            (parsed == "ctrl+s" || "app.models.save" in actions) && onSaveDefault != null -> {
                 val chosen = getSelectedItem() ?: return
                 onSaveDefault.invoke(chosen.model, clampThinkingLevel(chosen.model, desiredEffort))
             }
@@ -905,9 +905,9 @@ public class ModelSelectorModal(
         } else {
             val escAction = if (hasQuery) "Esc clear" else "Esc close"
             val hintText = when {
-                width < 44 -> "↑↓ model · ←→ effort · Enter · $escAction"
-                onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter apply · Ctrl+S default · $escAction"
-                else -> "↑↓ model · ←→ effort · Tab scope · Enter apply · $escAction"
+                width < 44 -> "↑↓ model · ←→ effort · Enter save · $escAction"
+                onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter/Ctrl+S save default · $escAction"
+                else -> "↑↓ model · ←→ effort · Tab scope · Enter select · $escAction"
             }
             InteractiveTheme.muted(truncateToWidth(hintText, width)).also {
                 cachedHintWidth = width

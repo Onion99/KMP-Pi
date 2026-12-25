@@ -3,13 +3,25 @@ package dev.pi.coding.resources
 import dev.pi.agent.QueueMode
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
+import dev.pi.ai.util.getEnv
+import kotlin.concurrent.Volatile
 import dev.pi.coding.compaction.CompactionSettings
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
-import dev.pi.coding.platform.userHomeDir
+import dev.pi.coding.platform.resolveAgentDir
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 
 @Serializable
 public data class RetrySettings(
@@ -69,14 +81,22 @@ internal fun normalizeInputFeedbackValue(raw: String?): String = when (raw?.trim
  * Loads and merges global (`~/.pi/agent/settings.json`) and project (`<cwd>/.pi/settings.json`) settings.
  */
 public class SettingsManager private constructor(
+    @Volatile
     private var settings: PiSettings,
     private var globalSettings: PiSettings,
     private val globalPath: String?,
     private val projectPath: String?,
     private val includeProjectSettings: Boolean,
     private val fs: FileSystem,
+    initialLoadWarnings: List<String> = emptyList(),
 ) {
+    private val lock: PiLock = createPiLock()
     private val clearedGlobalKeys = LinkedHashSet<String>()
+    @Volatile
+    private var _loadWarnings: List<String> = initialLoadWarnings
+
+    public val loadWarnings: List<String> get() = _loadWarnings
+    public val globalSettingsPath: String? get() = globalPath
 
     public fun getSettings(): PiSettings = settings
     public fun getDefaultProvider(): String? = settings.defaultProvider
@@ -94,7 +114,7 @@ public class SettingsManager private constructor(
     public fun getHardwareCursor(): Boolean = settings.hardwareCursor
     public fun getInputFeedback(): String = normalizeInputFeedbackValue(settings.inputFeedback)
 
-    public fun setTheme(theme: String?) {
+    public fun setTheme(theme: String?) = lock.withLock {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
         settings = settings.copy(theme = norm)
         globalSettings = globalSettings.copy(theme = norm)
@@ -104,44 +124,44 @@ public class SettingsManager private constructor(
     /**
      * Applies a session-only theme override (e.g. from CLI `--theme`) without mutating persisted [globalSettings].
      */
-    public fun setEphemeralTheme(theme: String?) {
+    public fun setEphemeralTheme(theme: String?) = lock.withLock {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
         settings = settings.copy(theme = norm)
     }
 
-    public fun setTuiMode(mode: String) {
+    public fun setTuiMode(mode: String) = lock.withLock {
         val norm = normalizeTuiMode(mode)
         settings = settings.copy(tuiMode = norm)
         globalSettings = globalSettings.copy(tuiMode = norm)
     }
 
-    public fun setShowInspector(enabled: Boolean) {
+    public fun setShowInspector(enabled: Boolean) = lock.withLock {
         settings = settings.copy(showInspector = enabled)
         globalSettings = globalSettings.copy(showInspector = enabled)
     }
 
-    public fun setShowThinking(enabled: Boolean) {
+    public fun setShowThinking(enabled: Boolean) = lock.withLock {
         settings = settings.copy(showThinking = enabled)
         globalSettings = globalSettings.copy(showThinking = enabled)
     }
 
-    public fun setExpandTools(enabled: Boolean) {
+    public fun setExpandTools(enabled: Boolean) = lock.withLock {
         settings = settings.copy(expandTools = enabled)
         globalSettings = globalSettings.copy(expandTools = enabled)
     }
 
-    public fun setHardwareCursor(enabled: Boolean) {
+    public fun setHardwareCursor(enabled: Boolean) = lock.withLock {
         settings = settings.copy(hardwareCursor = enabled)
         globalSettings = globalSettings.copy(hardwareCursor = enabled)
     }
 
-    public fun setInputFeedback(mode: String) {
+    public fun setInputFeedback(mode: String) = lock.withLock {
         val norm = normalizeInputFeedbackValue(mode)
         settings = settings.copy(inputFeedback = norm)
         globalSettings = globalSettings.copy(inputFeedback = norm)
     }
 
-    public fun setDefaultModel(provider: String?, modelId: String?) {
+    public fun setDefaultModel(provider: String?, modelId: String?) = lock.withLock {
         val normProvider = provider?.trim()?.takeIf { it.isNotEmpty() }
         val normModel = modelId?.trim()?.takeIf { it.isNotEmpty() }
         settings = settings.copy(defaultProvider = normProvider, defaultModel = normModel)
@@ -150,7 +170,7 @@ public class SettingsManager private constructor(
         if (normModel == null) clearedGlobalKeys.add("defaultModel") else clearedGlobalKeys.remove("defaultModel")
     }
 
-    public fun setDefaultThinkingLevel(level: ThinkingLevel) {
+    public fun setDefaultThinkingLevel(level: ThinkingLevel) = lock.withLock {
         settings = settings.copy(defaultThinkingLevel = level)
         globalSettings = globalSettings.copy(defaultThinkingLevel = level)
     }
@@ -162,48 +182,54 @@ public class SettingsManager private constructor(
             "fullscreen"
         }
 
-    public fun reload() {
-        val gPath = globalPath ?: return
-        val globalJson = readSettingsJson(gPath, fs)
-        val projectJson = if (includeProjectSettings && projectPath != null) readSettingsJson(projectPath, fs) else null
-        val globalParsed = globalJson?.let(::decodeSettings) ?: PiSettings()
-        val mergedJson = when {
-            globalJson != null && projectJson != null -> deepMergeJson(globalJson, projectJson)
-            projectJson != null -> projectJson
-            globalJson != null -> globalJson
-            else -> null
+    public fun reload() = lock.withLock {
+        val gPath = globalPath ?: return@withLock
+        val warnings = mutableListOf<String>()
+        val globalJson = readSettingsJson(gPath, fs, warnings)
+        val projectJson = if (includeProjectSettings && projectPath != null) {
+            readSettingsJson(projectPath, fs, warnings)
+        } else {
+            null
         }
-        val mergedParsed = mergedJson?.let(::decodeSettings) ?: globalParsed
+        val globalParsed = globalJson?.let { decodeSettings(it, gPath, warnings) } ?: PiSettings()
+        val mergedParsed = if (projectJson != null && projectPath != null) {
+            val mergedJson = if (globalJson != null) deepMergeJson(globalJson, projectJson) else projectJson
+            val source = if (globalJson != null) "$gPath + $projectPath" else projectPath
+            decodeSettings(mergedJson, source, warnings)
+        } else {
+            globalParsed
+        }
         globalSettings = globalParsed
         settings = mergedParsed
+        _loadWarnings = warnings.distinct()
         clearedGlobalKeys.clear()
     }
 
-    public fun setCompactionEnabled(enabled: Boolean) {
+    public fun setCompactionEnabled(enabled: Boolean) = lock.withLock {
         settings = settings.copy(compaction = settings.compaction.copy(enabled = enabled))
         globalSettings = globalSettings.copy(compaction = globalSettings.compaction.copy(enabled = enabled))
     }
 
-    public fun setRetryEnabled(enabled: Boolean) {
+    public fun setRetryEnabled(enabled: Boolean) = lock.withLock {
         settings = settings.copy(retry = settings.retry.copy(enabled = enabled))
         globalSettings = globalSettings.copy(retry = globalSettings.retry.copy(enabled = enabled))
     }
 
-    public fun setSteeringMode(mode: QueueMode) {
+    public fun setSteeringMode(mode: QueueMode) = lock.withLock {
         settings = settings.copy(steeringMode = mode)
         globalSettings = globalSettings.copy(steeringMode = mode)
     }
 
-    public fun setFollowUpMode(mode: QueueMode) {
+    public fun setFollowUpMode(mode: QueueMode) = lock.withLock {
         settings = settings.copy(followUpMode = mode)
         globalSettings = globalSettings.copy(followUpMode = mode)
     }
 
-    public fun saveGlobal() {
-        val path = globalPath ?: return
+    public fun saveGlobal() = lock.withLock {
+        val path = globalPath ?: return@withLock
         val existing = readSettingsJsonStrict(path, fs)
         val encoded = PiAiJson.encodeToJsonElement(PiSettings.serializer(), globalSettings) as? JsonObject
-            ?: return
+            ?: return@withLock
         val base = if (existing != null && clearedGlobalKeys.isNotEmpty()) {
             JsonObject(existing.filterKeys { it !in clearedGlobalKeys })
         } else {
@@ -223,29 +249,53 @@ public class SettingsManager private constructor(
             agentDir: String? = null,
             fs: FileSystem = defaultFileSystem(),
             includeProjectSettings: Boolean = true,
+            envLookup: (String) -> String? = ::getEnv,
         ): SettingsManager {
-            val resolvedAgentDir = agentDir ?: fs.resolve(userHomeDir(), ".pi/agent")
+            val resolvedAgentDir = resolveAgentDir(agentDir, fs, envLookup)
             val globalFile = fs.resolve(resolvedAgentDir, "settings.json")
             val projectFile = fs.resolve(cwd, ".pi/settings.json")
-            val globalJson = readSettingsJson(globalFile, fs)
-            val projectJson = if (includeProjectSettings) readSettingsJson(projectFile, fs) else null
-            val globalParsed = globalJson?.let(::decodeSettings) ?: PiSettings()
-            val mergedJson = when {
-                globalJson != null && projectJson != null -> deepMergeJson(globalJson, projectJson)
-                projectJson != null -> projectJson
-                globalJson != null -> globalJson
-                else -> null
+            val warnings = mutableListOf<String>()
+            val globalJson = readSettingsJson(globalFile, fs, warnings)
+            val projectJson = if (includeProjectSettings) readSettingsJson(projectFile, fs, warnings) else null
+            val globalParsed = globalJson?.let { decodeSettings(it, globalFile, warnings) } ?: PiSettings()
+            val mergedParsed = if (projectJson != null) {
+                val mergedJson = if (globalJson != null) deepMergeJson(globalJson, projectJson) else projectJson
+                val source = if (globalJson != null) "$globalFile + $projectFile" else projectFile
+                decodeSettings(mergedJson, source, warnings)
+            } else {
+                globalParsed
             }
-            val mergedParsed = mergedJson?.let(::decodeSettings) ?: globalParsed
-            return SettingsManager(mergedParsed, globalParsed, globalFile, projectFile, includeProjectSettings, fs)
+            return SettingsManager(
+                settings = mergedParsed,
+                globalSettings = globalParsed,
+                globalPath = globalFile,
+                projectPath = projectFile,
+                includeProjectSettings = includeProjectSettings,
+                fs = fs,
+                initialLoadWarnings = warnings.distinct(),
+            )
         }
 
-        private fun readSettingsJson(path: String, fs: FileSystem): JsonObject? {
+        private fun readSettingsJson(path: String, fs: FileSystem, warnings: MutableList<String>): JsonObject? {
             if (!fs.exists(path) || !fs.isFile(path)) return null
-            return runCatching {
-                val text = fs.readText(path).removePrefix("\uFEFF").trim()
-                if (text.isEmpty()) null else PiAiJson.parseToJsonElement(text) as? JsonObject
-            }.getOrNull()
+            val text = try {
+                fs.readText(path).removePrefix("\uFEFF").trim()
+            } catch (e: Throwable) {
+                warnings += "Failed to read settings file $path: ${e.message ?: e}"
+                return null
+            }
+            if (text.isEmpty()) return null
+            val parsed = try {
+                PiAiJson.parseToJsonElement(text)
+            } catch (e: Throwable) {
+                warnings += "Failed to parse settings file $path: ${e.message ?: e}"
+                return null
+            }
+            val obj = parsed as? JsonObject
+            if (obj == null) {
+                warnings += "Ignoring settings file $path because top-level JSON is not an object."
+            }
+            return obj
         }
 
         private fun readSettingsJsonStrict(path: String, fs: FileSystem): JsonObject? {
@@ -260,8 +310,110 @@ public class SettingsManager private constructor(
             return parsed ?: throw IllegalStateException("Refusing to overwrite non-object settings file $path")
         }
 
-        private fun decodeSettings(obj: JsonObject): PiSettings? =
-            runCatching { PiAiJson.decodeFromJsonElement(PiSettings.serializer(), obj).sanitized() }.getOrNull()
+        private fun decodeSettings(obj: JsonObject, sourceLabel: String, warnings: MutableList<String>): PiSettings {
+            val strict = runCatching { PiAiJson.decodeFromJsonElement(PiSettings.serializer(), obj).sanitized() }
+            if (strict.isSuccess) return strict.getOrThrow()
+            return decodeSettingsTolerant(obj, sourceLabel, warnings)
+        }
+
+        private fun decodeSettingsTolerant(
+            obj: JsonObject,
+            sourceLabel: String,
+            warnings: MutableList<String>,
+        ): PiSettings {
+            val defaults = PiSettings()
+
+            fun optionalString(key: String): String? {
+                val raw = obj[key] ?: return null
+                if (raw is JsonNull) return null
+                val prim = raw as? JsonPrimitive
+                if (prim != null && prim.isString) return prim.content
+                warnings += "Ignored invalid '$key' in $sourceLabel; using default."
+                return null
+            }
+
+            fun stringOrDefault(key: String, fallback: String): String {
+                val raw = obj[key] ?: return fallback
+                val prim = raw as? JsonPrimitive
+                if (prim != null && prim.isString) return prim.content
+                warnings += "Ignored invalid '$key' in $sourceLabel; using default '$fallback'."
+                return fallback
+            }
+
+            fun boolOrDefault(key: String, fallback: Boolean): Boolean {
+                val raw = obj[key] ?: return fallback
+                val v = (raw as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+                if (v != null) return v
+                warnings += "Ignored invalid '$key' in $sourceLabel; using default '$fallback'."
+                return fallback
+            }
+
+            fun <T> decodeFieldOrDefault(
+                key: String,
+                fallback: T,
+                decode: (JsonElement) -> T,
+            ): T {
+                val raw = obj[key] ?: return fallback
+                return runCatching { decode(raw) }.getOrElse {
+                    warnings += "Ignored invalid '$key' in $sourceLabel; using default."
+                    fallback
+                }
+            }
+
+            fun decodeCompaction(raw: JsonElement): CompactionSettings {
+                val strictComp = runCatching { PiAiJson.decodeFromJsonElement(CompactionSettings.serializer(), raw) }
+                if (strictComp.isSuccess) return strictComp.getOrThrow()
+                val compObj = raw as? JsonObject ?: throw IllegalArgumentException("Expected object")
+                warnings += "Ignored invalid field(s) inside 'compaction' in $sourceLabel; kept valid values."
+                val d = CompactionSettings()
+                return CompactionSettings(
+                    enabled = (compObj["enabled"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: d.enabled,
+                    reserveTokens = (compObj["reserveTokens"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: d.reserveTokens,
+                    keepRecentTokens = (compObj["keepRecentTokens"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: d.keepRecentTokens,
+                )
+            }
+
+            fun decodeRetry(raw: JsonElement): RetrySettings {
+                val strictRetry = runCatching { PiAiJson.decodeFromJsonElement(RetrySettings.serializer(), raw) }
+                if (strictRetry.isSuccess) return strictRetry.getOrThrow()
+                val retryObj = raw as? JsonObject ?: throw IllegalArgumentException("Expected object")
+                warnings += "Ignored invalid field(s) inside 'retry' in $sourceLabel; kept valid values."
+                val d = RetrySettings()
+                return RetrySettings(
+                    enabled = (retryObj["enabled"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: d.enabled,
+                    maxRetries = (retryObj["maxRetries"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: d.maxRetries,
+                    baseDelayMs = (retryObj["baseDelayMs"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: d.baseDelayMs,
+                    maxDelayMs = (retryObj["maxDelayMs"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: d.maxDelayMs,
+                )
+            }
+
+            return PiSettings(
+                defaultProvider = optionalString("defaultProvider"),
+                defaultModel = optionalString("defaultModel"),
+                defaultThinkingLevel = decodeFieldOrDefault("defaultThinkingLevel", defaults.defaultThinkingLevel) {
+                    PiAiJson.decodeFromJsonElement(ThinkingLevel.serializer(), it)
+                },
+                steeringMode = decodeFieldOrDefault("steeringMode", defaults.steeringMode) {
+                    PiAiJson.decodeFromJsonElement(QueueMode.serializer(), it)
+                },
+                followUpMode = decodeFieldOrDefault("followUpMode", defaults.followUpMode) {
+                    PiAiJson.decodeFromJsonElement(QueueMode.serializer(), it)
+                },
+                compaction = decodeFieldOrDefault("compaction", defaults.compaction, ::decodeCompaction),
+                retry = decodeFieldOrDefault("retry", defaults.retry, ::decodeRetry),
+                enabledTools = decodeFieldOrDefault("enabledTools", defaults.enabledTools) { raw ->
+                    if (raw is JsonNull) null
+                    else PiAiJson.decodeFromJsonElement(ListSerializer(String.serializer()), raw)
+                },
+                theme = optionalString("theme"),
+                tuiMode = stringOrDefault("tuiMode", defaults.tuiMode),
+                showInspector = boolOrDefault("showInspector", defaults.showInspector),
+                showThinking = boolOrDefault("showThinking", defaults.showThinking),
+                expandTools = boolOrDefault("expandTools", defaults.expandTools),
+                hardwareCursor = boolOrDefault("hardwareCursor", defaults.hardwareCursor),
+                inputFeedback = stringOrDefault("inputFeedback", defaults.inputFeedback),
+            ).sanitized()
+        }
 
         private fun deepMergeJson(base: JsonObject, override: JsonObject): JsonObject {
             val merged = LinkedHashMap<String, JsonElement>(base.size + override.size)

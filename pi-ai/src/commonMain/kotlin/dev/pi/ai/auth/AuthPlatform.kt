@@ -1,7 +1,18 @@
 package dev.pi.ai.auth
 
+import dev.pi.ai.util.getEnv
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+
+/** Environment variable overriding the default `~/.pi/agent` config directory (mirrors TS Pi). */
+public const val PI_CODING_AGENT_DIR_ENV: String = "PI_CODING_AGENT_DIR"
+
+internal fun resolveExplicitOrEnvAgentDir(
+    agentDir: String?,
+    envLookup: (String) -> String? = ::getEnv,
+): String? =
+    agentDir?.trim()?.takeIf { it.isNotEmpty() }
+        ?: envLookup(PI_CODING_AGENT_DIR_ENV)?.trim()?.takeIf { it.isNotEmpty() }
 
 /** Platform cryptographic SHA-256 digest. */
 public expect fun sha256(bytes: ByteArray): ByteArray

@@ -134,7 +134,8 @@ public actual fun localFileExists(path: String): Boolean {
 public actual fun defaultCredentialStore(agentDir: String?): CredentialStore {
     if (!isNodeRuntime()) return browserDefaultCredentialStore
     val pathMod = nodeRequire("path") ?: return browserDefaultCredentialStore
-    val dir = agentDir ?: pathMod.join(nodeHomeDir(), ".pi", "agent").toString()
+    val dir = resolveExplicitOrEnvAgentDir(agentDir)?.let(::expandNodeHome)
+        ?: pathMod.join(nodeHomeDir(), ".pi", "agent").toString()
     val authPath = pathMod.join(dir, "auth.json").toString()
     return NodeFileCredentialStore(authPath)
 }
@@ -143,7 +144,8 @@ public actual fun defaultDeviceId(agentDir: String?): String {
     if (!isNodeRuntime()) return uuidv7()
     val fs = nodeRequire("fs") ?: return uuidv7()
     val pathMod = nodeRequire("path") ?: return uuidv7()
-    val dir = agentDir ?: pathMod.join(nodeHomeDir(), ".pi", "agent").toString()
+    val dir = resolveExplicitOrEnvAgentDir(agentDir)?.let(::expandNodeHome)
+        ?: pathMod.join(nodeHomeDir(), ".pi", "agent").toString()
     val file = pathMod.join(dir, "device-id").toString()
     val existing = runCatching {
         if (fs.existsSync(file) == true) fs.readFileSync(file, "utf8").toString().trim() else null
