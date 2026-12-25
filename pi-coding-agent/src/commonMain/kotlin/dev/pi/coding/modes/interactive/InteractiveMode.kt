@@ -204,6 +204,7 @@ public class InteractiveMode(
             isTty = terminal.isTty,
         )
     private var activeOverlay: OverlayHandle? = null
+    private var inspectorDrawerOpen: Boolean = false
     private var activePromptJob: Job? = null
     private var activeBashJob: Job? = null
     private var activeTreeJob: Job? = null
@@ -334,19 +335,76 @@ public class InteractiveMode(
         feedbackClockMs = options.nowMs,
     )
 
-    public fun isSplitActive(width: Int = terminal.columns): Boolean =
-        tui.mode == TuiMode.FULLSCREEN && inspectorVisible && width >= SPLIT_MIN_WIDTH
+    public fun isMonolithActive(width: Int = terminal.columns): Boolean =
+        tui.mode == TuiMode.FULLSCREEN && InteractiveTheme.current.style == PiTuiStyle.MONOLITH && width >= SPLIT_MIN_WIDTH
 
-    public fun isInspectorVisible(): Boolean = inspectorVisible
+    public fun isSplitActive(width: Int = terminal.columns): Boolean =
+        tui.mode == TuiMode.FULLSCREEN &&
+            InteractiveTheme.current.style != PiTuiStyle.MONOLITH &&
+            inspectorVisible &&
+            width >= SPLIT_MIN_WIDTH
+
+    public fun isInspectorVisible(): Boolean =
+        if (InteractiveTheme.current.style == PiTuiStyle.MONOLITH) inspectorDrawerOpen else inspectorVisible
 
     private fun isBusyUi(): Boolean =
         session.isBusy || activeBashJob?.isActive == true || activeTreeJob?.isActive == true || activeLoginJob?.isActive == true
+
+    private fun renderComposerExternalFooter(width: Int): String? {
+        if (InteractiveTheme.current.style == PiTuiStyle.CLASSIC_BOXED) return null
+        val split = isSplitActive(width)
+        val monolith = isMonolithActive(width)
+        if (!split && !monolith) return null
+        val pal = InteractiveTheme.current
+        val level = session.thinkingLevel
+        val stageColor = InteractiveTheme.effortColor(level)
+        val toast = activeToast?.takeIf { it.isNotBlank() && activityLabel == null }
+        val ext = extensionStatusBarText?.takeIf { it.isNotBlank() && activityLabel == null }
+        val isBash = editor.firstLine().trimStart().startsWith("!")
+
+        if (monolith) {
+            val (leftM, colW, rightM) = InteractiveTheme.contentColumnBounds(width)
+            val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
+            val mcpPart = when {
+                mcpSnaps.isEmpty() -> ""
+                mcpSnaps.size == 1 -> "  ·  ${mcpSnaps[0].name} MCP"
+                else -> "  ·  ${mcpSnaps.size} MCP"
+            }
+            val left = when {
+                toast != null -> "  $toast"
+                ext != null -> "  " + InteractiveTheme.secondary(ext)
+                isBash -> "  " + InteractiveTheme.warning("shell mode") + InteractiveTheme.muted("  ·  Enter run")
+                else -> "  " + stageColor(InteractiveTheme.chapterLabel(level)) + InteractiveTheme.muted(mcpPart)
+            }
+            val right = InteractiveTheme.muted("Ctrl+K palette · Ctrl+B inspector · Shift+Tab  ")
+            val row = InteractiveTheme.fillCanvas(spreadLeftRight(left, right, colW), colW)
+            return InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
+        }
+
+        val left = when {
+            toast != null -> "   $toast"
+            ext != null -> "   " + InteractiveTheme.secondary(ext)
+            pal.style == PiTuiStyle.WATERCOLOR -> "   " + InteractiveTheme.muted(compactWorkspacePath(session.cwd))
+            isBash -> "   " + InteractiveTheme.warning("shell mode") +
+                InteractiveTheme.muted("  ·  " + compactWorkspacePath(session.cwd))
+            !pal.isGrisPalette -> "   " + InteractiveTheme.muted(compactWorkspacePath(session.cwd)) +
+                InteractiveTheme.muted("  ·  ") + stageColor("thinking: ${level.name.lowercase()}")
+            else -> "   " + InteractiveTheme.accentSoft(InteractiveTheme.chapterTitle(level)) +
+                InteractiveTheme.muted("  (thinking: ${level.name.lowercase()})")
+        }
+        val right = InteractiveTheme.muted(
+            if (pal.isGrisPalette) "Ctrl+K palette · Ctrl+B inspector · Shift+Tab stage   "
+            else "Ctrl+K palette · Ctrl+B inspector · Shift+Tab thinking   ",
+        )
+        return InteractiveTheme.fillCanvas(spreadLeftRight(left, right, width), width)
+    }
 
     private fun currentEditorTheme(isBash: Boolean, mode: TuiMode = tui.mode): dev.pi.tui.components.EditorTheme =
         InteractiveTheme.editorTheme(
             level = session.thinkingLevel,
             isBashMode = isBash,
             autocompleteAbove = mode == TuiMode.FULLSCREEN,
+            externalFooterRenderer = ::renderComposerExternalFooter,
         )
 
     private fun scrollStatus(): Pair<Boolean, Int> {
@@ -354,13 +412,15 @@ public class InteractiveMode(
         return sv.isFollowingEnd() to sv.getLinesBelowViewport()
     }
 
-    private fun idleComposerRightHint(width: Int = terminal.columns): String = if (isSplitActive(width)) {
-        InteractiveTheme.muted("Ctrl+K palette · Ctrl+B inspector")
-    } else {
-        InteractiveTheme.muted("Ctrl+K palette · Shift+Tab thinking")
-    }
+    private fun idleComposerRightHint(width: Int = terminal.columns): String =
+        if (InteractiveTheme.current.style == PiTuiStyle.CLASSIC_BOXED) {
+            if (isSplitActive(width)) InteractiveTheme.muted("Ctrl+K palette · Ctrl+B inspector")
+            else InteractiveTheme.muted("Ctrl+K palette · Shift+Tab thinking")
+        } else {
+            ""
+        }
 
-    private fun activeComposerRightHint(): String = if (isSplitActive(terminal.columns)) {
+    private fun activeComposerRightHint(): String = if (isSplitActive(terminal.columns) || isMonolithActive(terminal.columns)) {
         InteractiveTheme.muted("Ctrl+K palette · Esc abort")
     } else {
         InteractiveTheme.muted("Esc abort")
@@ -393,9 +453,19 @@ public class InteractiveMode(
         )
         editor.setAutocompleteProvider(createAutocompleteProvider())
         editor.idleStatusLeftProvider = { w ->
-            if (isSplitActive(w)) activeToast ?: extensionStatusBarText?.let(InteractiveTheme::secondary) else null
+            if (InteractiveTheme.current.style == PiTuiStyle.CLASSIC_BOXED && isSplitActive(w)) {
+                activeToast?.takeIf { it.isNotBlank() } ?: extensionStatusBarText?.let { InteractiveTheme.secondary(it) }
+            } else {
+                null
+            }
         }
-        editor.idleStatusRightProvider = { w -> idleComposerRightHint(w) }
+        editor.idleStatusRightProvider = { w ->
+            if (InteractiveTheme.current.style == PiTuiStyle.CLASSIC_BOXED) {
+                idleComposerRightHint(w).takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        }
         editor.setEmbeddedStatus(null)
 
         attachLayoutForMode(options.tuiMode)
@@ -436,14 +506,21 @@ public class InteractiveMode(
                 child = doc,
                 follow = ScrollFollow.END,
                 showScrollbar = true,
-                scrollbarTrackStyle = InteractiveTheme::borderSubtle,
+                scrollbarTrackStyle = { cell ->
+                    val styled = InteractiveTheme.borderSubtle(cell)
+                    val bg = InteractiveTheme.current.bgCanvas
+                    if (bg.isEmpty()) styled else InteractiveTheme.applyBg(styled, bg)
+                },
                 scrollbarThumbStyle = { cell ->
-                    if (scrollView?.isFollowingEnd() == false) {
+                    val styled = if (scrollView?.isFollowingEnd() == false) {
                         InteractiveTheme.accent(cell)
                     } else {
                         InteractiveTheme.secondary(cell)
                     }
+                    val bg = InteractiveTheme.current.bgCanvas
+                    if (bg.isEmpty()) styled else InteractiveTheme.applyBg(styled, bg)
                 },
+                emptyRowStyle = InteractiveTheme::canvasBlank,
             )
             scrollView = scroll
             val leftPane = VStack().apply {
@@ -454,7 +531,7 @@ public class InteractiveMode(
                 add(leftPane, basis = 0, grow = 1.0, minSize = 40)
                 add(
                     inspectorPanel,
-                    basis = 34,
+                    basis = 32,
                     grow = 0.0,
                     shrink = 0.0,
                     minSize = 28,
@@ -472,9 +549,8 @@ public class InteractiveMode(
                 add(
                     footerContainer,
                     shrink = 0.0,
-                    // Zero-jump split mode: header owns detached-scroll status and composer border owns
-                    // live activity/toasts so split-mode dock height never jumps by 1 row.
-                    visible = { w, _ -> !isSplitActive(w) },
+                    // Zero-jump split / monolith mode: composer external footer owns status/hints.
+                    visible = { w, _ -> !isSplitActive(w) && !isMonolithActive(w) },
                 )
             }
             val root = VStack().apply {
@@ -1535,8 +1611,12 @@ public class InteractiveMode(
             } else {
                 null
             }
-            // Ctrl+B on empty editor in fullscreen -> Toggle Inspector side rail (Direction C)
-            "ctrl+b" -> if (activeOverlay == null && tui.mode == TuiMode.FULLSCREEN && editor.isEmpty()) {
+            // Ctrl+B on empty editor in fullscreen -> Toggle Inspector (or close active Monolith Inspector drawer)
+            "ctrl+b" -> if (inspectorDrawerOpen && activeOverlay != null) {
+                closeOverlay()
+                tui.renderNow()
+                InputListenerResult(consume = true)
+            } else if (activeOverlay == null && tui.mode == TuiMode.FULLSCREEN && editor.isEmpty()) {
                 toggleInspector()
                 InputListenerResult(consume = true)
             } else {
@@ -1733,7 +1813,55 @@ public class InteractiveMode(
         }
     }
 
+    private fun openMonolithInspectorDrawer() {
+        editor.resetInputFeedback()
+        closeOverlay()
+        inspectorDrawerOpen = true
+        val drawer = object : Component {
+            override val capturesViewportInput: Boolean = true
+
+            override fun invalidate() {
+                inspectorPanel.invalidate()
+            }
+
+            override fun render(width: Int): List<String> {
+                val targetH = (terminal.rows - 2).coerceIn(10, 44)
+                return inspectorPanel.render(width, targetH)
+            }
+
+            override fun handleInput(data: String) {
+                val parsed = parseKey(data)
+                if (parsed == "escape" || parsed == "ctrl+c" || parsed == "ctrl+b" || parsed == "q") {
+                    closeOverlay()
+                    tui.renderNow()
+                }
+            }
+        }
+        activeOverlayDismiss = { inspectorDrawerOpen = false }
+        activeOverlay = tui.showOverlay(
+            drawer,
+            OverlayOptions(
+                width = 34,
+                maxWidth = 36,
+                maxHeight = (terminal.rows - 2).coerceAtLeast(8),
+                anchor = OverlayAnchor.RIGHT_CENTER,
+                margin = 0,
+            ),
+            triggerRender = false,
+        )
+        tui.renderNow()
+    }
+
     private fun toggleInspector() {
+        if (InteractiveTheme.current.style == PiTuiStyle.MONOLITH && tui.mode == TuiMode.FULLSCREEN) {
+            if (inspectorDrawerOpen) {
+                closeOverlay()
+                tui.renderNow()
+            } else {
+                openMonolithInspectorDrawer()
+            }
+            return
+        }
         inspectorVisible = !inspectorVisible
         session.settingsManager.setShowInspector(inspectorVisible)
         runCatching { session.settingsManager.saveGlobal() }
@@ -2478,7 +2606,7 @@ public class InteractiveMode(
                 if (arg.isBlank()) {
                     openThemeSelector()
                 } else if (applyThemeAndPersist(arg)) {
-                    showToast("✓ Theme switched to '${InteractiveTheme.current.name}'", InteractiveTheme::success)
+                    showToast("Theme switched to '${InteractiveTheme.current.name}'", InteractiveTheme::success)
                 } else {
                     val avail = ThemeLoader.listAvailableNames(session.agentDir, session.fs).joinToString(", ")
                     addNotice("Unknown theme '$arg'. Available: $avail", InteractiveTheme::error)
@@ -2875,18 +3003,19 @@ public class InteractiveMode(
         }
         for (m in readyModels) addModelEntry(m, availabilityByProvider[m.provider.lowercase()] == true)
 
-        // 4. Themes
+        // 4. Themes (includes rebuilt dark/light/minimal + Gris A/B/C style presets)
         val curTheme = InteractiveTheme.current.name
         for (name in ThemeLoader.listAvailableNames(session.agentDir, session.fs)) {
-            val mark = if (name.equals(curTheme, ignoreCase = true)) "active" else "/theme $name"
+            val desc = PiThemePalettes.descriptionFor(name)
+            val mark = if (name.equals(curTheme, ignoreCase = true)) "active" else desc
             entries += PaletteEntry(
                 category = PaletteCategory.THEME,
                 label = "Theme: $name",
                 meta = mark,
-                keywords = "color palette dark light minimal appearance",
+                keywords = "color palette style gris nocturne watercolor monolith hairline alabaster classic boxed rounded dark light minimal appearance $desc",
                 onExecute = {
                     if (applyThemeAndPersist(name)) {
-                        showToast("✓ Theme switched to '${InteractiveTheme.current.name}'", InteractiveTheme::success)
+                        showToast("Theme switched to '${InteractiveTheme.current.name}'", InteractiveTheme::success)
                         tui.renderNow()
                     }
                 },
@@ -3095,9 +3224,15 @@ public class InteractiveMode(
 
     private fun applyThemeAndPersist(name: String): Boolean {
         if (!InteractiveTheme.applyThemeByName(name, session.agentDir, session.fs)) return false
+        if (inspectorDrawerOpen) {
+            closeOverlay()
+        }
         session.settingsManager.setTheme(InteractiveTheme.current.name)
         runCatching { session.settingsManager.saveGlobal() }
         editor.theme = currentEditorTheme(isBash = lastEditorBashMode)
+        headerContainer.invalidate()
+        inspectorPanel.invalidate()
+        footerContainer.invalidate()
         if (activityLabel == null) {
             editor.invalidate()
         } else {
@@ -3113,15 +3248,19 @@ public class InteractiveMode(
         val modal = FilterableSelectModal(
             items = names.map { n ->
                 val mark = if (n.equals(curName, ignoreCase = true)) " (current)" else ""
-                SelectItem(value = n, label = "$n$mark")
+                SelectItem(
+                    value = n,
+                    label = "$n$mark",
+                    description = PiThemePalettes.descriptionFor(n),
+                )
             },
             maxVisible = 8,
             keybindings = keybindings,
-            placeholder = "Filter themes...",
+            placeholder = "Filter themes & Gris styles (A/B/C)...",
             onSelect = { item ->
                 closeOverlay()
                 applyThemeAndPersist(item.value)
-                showToast("✓ Theme switched to '${InteractiveTheme.current.name}'", InteractiveTheme::success)
+                showToast("Theme switched to '${InteractiveTheme.current.name}'", InteractiveTheme::success)
                 tui.renderNow()
             },
             onCancel = {
@@ -3143,10 +3282,10 @@ public class InteractiveMode(
             add(
                 SettingsItem(
                     id = "theme",
-                    label = "Theme",
+                    label = "Theme & style",
                     currentValue = InteractiveTheme.current.name,
                     values = themes,
-                    description = "Active color theme (dark, light, minimal, or custom JSON)",
+                    description = "Active theme & layout (dark, light, minimal, classic-boxed, gris-nocturne, gris-watercolor, gris-monolith)",
                 ),
             )
             add(
@@ -3895,18 +4034,84 @@ public class InteractiveMode(
         closeOverlay()
         val modal = object : Component {
             override val capturesViewportInput: Boolean = true
-            private var cachedThemeVersion: Long = InteractiveTheme.version
+            private var cachedThemeVersion: Long = -1L
+
+            private val horizonTopFn: (Int, String?, String?) -> String = { w, tL, tR ->
+                val pal = InteractiveTheme.current
+                val bg = pal.bgModal
+                fun paintFrag(s: String): String = if (bg.isEmpty()) s else InteractiveTheme.applyBg(s, bg)
+                val lPart = if (!tL.isNullOrBlank()) " $tL " else ""
+                val rPart = if (!tR.isNullOrBlank()) " $tR " else ""
+                val lW = dev.pi.tui.util.visibleWidth(lPart)
+                val rW = dev.pi.tui.util.visibleWidth(rPart)
+                val strength = if (pal.isGrisPalette) 0.65 else 0.55
+                when {
+                    lW + rW + 4 <= w -> {
+                        val mid = (w - 4 - lW - rW).coerceAtLeast(0)
+                        InteractiveTheme.featheredRule(2, pal.ruleAccentRgb, pal.ruleMidRgb, pal.ruleSoftRgb, peakRatio = 1.0, bgCode = bg, peakStrength = strength) +
+                            paintFrag(lPart) +
+                            InteractiveTheme.featheredRule(mid, pal.ruleSoftRgb, pal.ruleMidRgb, pal.ruleSoftRgb, peakRatio = 0.0, bgCode = bg, peakStrength = 0.45) +
+                            paintFrag(rPart) +
+                            InteractiveTheme.featheredRule(2, pal.ruleMidRgb, pal.ruleMidRgb, pal.ruleMidRgb, peakRatio = 0.0, bgCode = bg, peakStrength = 0.25)
+                    }
+                    lPart.isNotEmpty() && w >= 6 -> {
+                        val clipped = dev.pi.tui.util.truncateToWidth(lPart, (w - 3).coerceAtLeast(1))
+                        val rem = (w - 2 - dev.pi.tui.util.visibleWidth(clipped)).coerceAtLeast(0)
+                        InteractiveTheme.featheredRule(2, pal.ruleAccentRgb, pal.ruleMidRgb, pal.ruleSoftRgb, peakRatio = 1.0, bgCode = bg, peakStrength = strength) +
+                            paintFrag(clipped) +
+                            InteractiveTheme.featheredRule(rem, pal.ruleMidRgb, pal.ruleMidRgb, pal.ruleMidRgb, peakRatio = 0.0, bgCode = bg, peakStrength = 0.25)
+                    }
+                    else -> InteractiveTheme.featheredRule(w, pal.ruleAccentRgb, pal.ruleMidRgb, pal.ruleSoftRgb, peakRatio = 0.5, bgCode = bg, peakStrength = strength)
+                }
+            }
+
+            private val horizonBottomFn: (Int) -> String = { w ->
+                val pal = InteractiveTheme.current
+                InteractiveTheme.featheredRule(w, pal.ruleSoftRgb, pal.ruleMidRgb, pal.ruleMidRgb, peakRatio = 0.5, bgCode = pal.bgModal, peakStrength = 0.35)
+            }
+
             private val box = Box(
-                paddingX = 1,
+                paddingX = 2,
                 paddingY = 0,
                 bordered = true,
-                borderStyle = BorderStyle.ROUNDED,
+                borderStyle = BorderStyle.HORIZON,
                 borderColorFn = InteractiveTheme::borderFocus,
-                bgFn = InteractiveTheme::surface2Bg,
+                bgFn = InteractiveTheme::modalBg,
                 title = InteractiveTheme.accentBold(title),
                 titleRight = titleRightProvider?.invoke() ?: titleRight,
+                topBorderFn = horizonTopFn,
+                bottomBorderFn = horizonBottomFn,
             ).apply {
                 addChild(content)
+            }
+
+            private fun syncBoxStyleForTheme() {
+                val pal = InteractiveTheme.current
+                when {
+                    pal.style == PiTuiStyle.CLASSIC_BOXED -> {
+                        box.borderStyle = BorderStyle.ROUNDED
+                        box.borderColorFn = InteractiveTheme::accentSoft
+                        box.topBorderFn = null
+                        box.bottomBorderFn = null
+                    }
+                    pal.bgModal.isEmpty() -> {
+                        // Transparent theme (`minimal`): orthogonal square border cleanly separates modal over text
+                        box.borderStyle = BorderStyle.SQUARE
+                        box.borderColorFn = InteractiveTheme::borderSubtle
+                        box.topBorderFn = null
+                        box.bottomBorderFn = null
+                    }
+                    else -> {
+                        box.borderStyle = BorderStyle.HORIZON
+                        box.borderColorFn = InteractiveTheme::borderFocus
+                        box.topBorderFn = horizonTopFn
+                        box.bottomBorderFn = horizonBottomFn
+                    }
+                }
+                box.title = InteractiveTheme.accentBold(title)
+                if (titleRightProvider != null) {
+                    box.titleRight = titleRightProvider.invoke()
+                }
             }
 
             override fun invalidate() {
@@ -3917,10 +4122,7 @@ public class InteractiveMode(
             override fun render(width: Int): List<String> {
                 val themeVer = InteractiveTheme.version
                 if (cachedThemeVersion != themeVer) {
-                    box.title = InteractiveTheme.accentBold(title)
-                    if (titleRightProvider != null) {
-                        box.titleRight = titleRightProvider.invoke()
-                    }
+                    syncBoxStyleForTheme()
                     box.invalidate()
                     cachedThemeVersion = themeVer
                 }
@@ -4244,7 +4446,7 @@ public class InteractiveMode(
 
     public companion object {
         public const val SPLIT_MIN_WIDTH: Int = 110
-        private const val INSPECTOR_PANEL_WIDTH: Int = 34
+        private const val INSPECTOR_PANEL_WIDTH: Int = 32
         private const val MOUSE_WHEEL_LINES: Int = 3
         private const val MULTI_CLICK_WINDOW_MS: Long = 400L
         private const val FILE_CANDIDATES_TTL_MS: Long = 5_000L

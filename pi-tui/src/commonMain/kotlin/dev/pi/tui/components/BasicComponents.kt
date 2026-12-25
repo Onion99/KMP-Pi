@@ -20,6 +20,7 @@ public enum class BorderStyle {
     NONE,
     SQUARE,
     ROUNDED,
+    HORIZON,
 }
 
 /**
@@ -165,6 +166,8 @@ public class Box(
     public var borderStyle: BorderStyle = BorderStyle.SQUARE,
     public var title: String? = null,
     public var titleRight: String? = null,
+    public var topBorderFn: ((width: Int, titleLeft: String?, titleRight: String?) -> String)? = null,
+    public var bottomBorderFn: ((width: Int) -> String)? = null,
 ) : Container() {
     private var cachedWidth: Int = -1
     private var cachedBordered: Boolean = false
@@ -207,7 +210,8 @@ public class Box(
         val curTitleRight = titleRight
         val curBgFn = bgFn
         val curBorderColorFn = borderColorFn
-        val borderCols = if (curBordered) 2 else 0
+        val hasVerticalWalls = curBordered && curStyle != BorderStyle.HORIZON
+        val borderCols = if (hasVerticalWalls) 2 else 0
         val safePadX = if (safeW > borderCols + 1) {
             paddingX.coerceIn(0, ((safeW - borderCols - 1) / 2).coerceAtLeast(0))
         } else {
@@ -228,25 +232,44 @@ public class Box(
             return prevOut
         }
 
-        val out = ArrayList<String>(childLines.size + paddingY * 2 + borderCols)
-        val tl = if (curStyle == BorderStyle.ROUNDED) "╭" else "┌"
-        val tr = if (curStyle == BorderStyle.ROUNDED) "╮" else "┐"
-        val bl = if (curStyle == BorderStyle.ROUNDED) "╰" else "└"
-        val br = if (curStyle == BorderStyle.ROUNDED) "╯" else "┘"
+        val out = ArrayList<String>(childLines.size + paddingY * 2 + if (curBordered) 2 else 0)
+        val tl = when (curStyle) {
+            BorderStyle.ROUNDED -> "╭"
+            BorderStyle.HORIZON -> "─"
+            else -> "┌"
+        }
+        val tr = when (curStyle) {
+            BorderStyle.ROUNDED -> "╮"
+            BorderStyle.HORIZON -> "─"
+            else -> "┐"
+        }
+        val bl = when (curStyle) {
+            BorderStyle.ROUNDED -> "╰"
+            BorderStyle.HORIZON -> "─"
+            else -> "└"
+        }
+        val br = when (curStyle) {
+            BorderStyle.ROUNDED -> "╯"
+            BorderStyle.HORIZON -> "─"
+            else -> "┘"
+        }
 
         if (curBordered) {
             val topLine = if (sameHeader && cachedTopLine != null) {
                 cachedTopLine!!
             } else {
-                val topInner = (safeW - 2).coerceAtLeast(0)
-                val top = formatBoxTopBorder(
-                    tl = tl,
-                    tr = tr,
-                    innerCols = topInner,
-                    titleLeft = curTitle,
-                    titleRight = curTitleRight,
-                    borderColorFn = curBorderColorFn,
-                )
+                val customTop = topBorderFn?.invoke(safeW, curTitle, curTitleRight)
+                val top = customTop ?: run {
+                    val topInner = (safeW - 2).coerceAtLeast(0)
+                    formatBoxTopBorder(
+                        tl = tl,
+                        tr = tr,
+                        innerCols = topInner,
+                        titleLeft = curTitle,
+                        titleRight = curTitleRight,
+                        borderColorFn = curBorderColorFn,
+                    )
+                }
                 truncateToWidth(top, safeW, ellipsis = "").also { cachedTopLine = it }
             }
             out += topLine
@@ -256,8 +279,8 @@ public class Box(
 
         val leftPad = if (safePadX > 0) " ".repeat(safePadX) else ""
         val rightPad = leftPad
-        val vBar = if (curBordered) (curBorderColorFn?.invoke("│") ?: "│") else ""
-        val exactWidth = !curBordered && (effectiveInnerW + safePadX * 2 == safeW)
+        val vBar = if (hasVerticalWalls) (curBorderColorFn?.invoke("│") ?: "│") else ""
+        val exactWidth = !hasVerticalWalls && (effectiveInnerW + safePadX * 2 == safeW)
 
         val padLine: String? = if (paddingY > 0) {
             if (sameLayout && cachedPadLine != null) {
@@ -265,7 +288,7 @@ public class Box(
             } else {
                 val blankInner = " ".repeat((safeW - borderCols).coerceAtLeast(0))
                 val row = curBgFn?.invoke(blankInner) ?: blankInner
-                (if (curBordered) "$vBar$row$vBar" else row).also { cachedPadLine = it }
+                (if (hasVerticalWalls) "$vBar$row$vBar" else row).also { cachedPadLine = it }
             }
         } else {
             null
@@ -299,9 +322,9 @@ public class Box(
             val renderedRow = reused ?: run {
                 val innerFitted = if (effectiveInnerW > 0) truncateToWidth(line, effectiveInnerW, ellipsis = "", pad = true) else ""
                 val contentRow = if (safePadX == 0) innerFitted else leftPad + innerFitted + rightPad
-                val styled = curBgFn?.invoke(contentRow) ?: if (curBordered && '\u001B' in contentRow) contentRow + SEGMENT_RESET else contentRow
+                val styled = curBgFn?.invoke(contentRow) ?: if (hasVerticalWalls && '\u001B' in contentRow) contentRow + SEGMENT_RESET else contentRow
                 when {
-                    curBordered -> "$vBar$styled$vBar"
+                    hasVerticalWalls -> "$vBar$styled$vBar"
                     exactWidth -> styled
                     else -> padToWidth(styled, safeW)
                 }
@@ -319,8 +342,12 @@ public class Box(
             val bottomLine = if (sameLayout && cachedBottomLine != null) {
                 cachedBottomLine!!
             } else {
-                val bottom = bl + "─".repeat((safeW - 2).coerceAtLeast(0)) + br
-                (curBorderColorFn?.invoke(bottom) ?: bottom).also { cachedBottomLine = it }
+                val customBottom = bottomBorderFn?.invoke(safeW)
+                val bottom = customBottom ?: run {
+                    val raw = bl + "─".repeat((safeW - 2).coerceAtLeast(0)) + br
+                    curBorderColorFn?.invoke(raw) ?: raw
+                }
+                truncateToWidth(bottom, safeW, ellipsis = "").also { cachedBottomLine = it }
             }
             out += bottomLine
         } else {
@@ -370,14 +397,15 @@ public class Box(
     }
 
     override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean {
-        val borderOff = if (cachedBordered) 1 else 0
-        val safePadX = if (cachedWidth > borderOff * 2 + 1) {
-            paddingX.coerceIn(0, ((cachedWidth - borderOff * 2 - 1) / 2).coerceAtLeast(0))
+        val vBorderOff = if (cachedBordered) 1 else 0
+        val hBorderOff = if (cachedBordered && cachedBorderStyle != BorderStyle.HORIZON) 1 else 0
+        val safePadX = if (cachedWidth > hBorderOff * 2 + 1) {
+            paddingX.coerceIn(0, ((cachedWidth - hBorderOff * 2 - 1) / 2).coerceAtLeast(0))
         } else {
             0
         }
-        val innerRow = localRow - borderOff - paddingY.coerceAtLeast(0)
-        val innerCol = localCol - borderOff - safePadX
+        val innerRow = localRow - vBorderOff - paddingY.coerceAtLeast(0)
+        val innerCol = localCol - hBorderOff - safePadX
         val singleChild = children.singleOrNull()
         if (singleChild != null) {
             return singleChild.handleMouse(event, innerRow, innerCol)
@@ -534,6 +562,7 @@ public class ScrollView(
     public var showScrollbar: Boolean = false,
     public var scrollbarTrackStyle: (String) -> String = { AnsiColors.dim(it) },
     public var scrollbarThumbStyle: (String) -> String = { it },
+    public var emptyRowStyle: ((width: Int) -> String)? = null,
 ) : LayoutProvider {
     internal enum class ScrollAnchorMode {
         END,

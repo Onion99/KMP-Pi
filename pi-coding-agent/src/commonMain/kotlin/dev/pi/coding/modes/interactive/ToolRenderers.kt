@@ -45,9 +45,12 @@ public object ToolRenderers {
     ): String {
         val detailsObj = details as? JsonObject
         if (state == ToolBoxState.PENDING) {
-            return elapsedText?.let { InteractiveTheme.warning(it) } ?: InteractiveTheme.warning("running")
+            return elapsedText?.let { InteractiveTheme.warning("running · $it") } ?: InteractiveTheme.warning("running")
         }
         val elapsedSuffix = elapsedText?.let { " · $it" }.orEmpty()
+        if (state == ToolBoxState.ERROR) {
+            return InteractiveTheme.error("error$elapsedSuffix")
+        }
         return when (toolName) {
             "read" -> {
                 val lines = if (outputText.isBlank()) 0 else outputText.count { it == '\n' } + 1
@@ -102,11 +105,19 @@ public object ToolRenderers {
         details: JsonElement?,
         spinnerGlyph: String = "⋯",
     ): String {
-        val icon = when (state) {
-            ToolBoxState.PENDING -> InteractiveTheme.warning(spinnerGlyph)
-            ToolBoxState.SUCCESS -> InteractiveTheme.success("✓")
-            ToolBoxState.ERROR -> InteractiveTheme.error("✗")
+        val verbColor: (String) -> String = when (state) {
+            ToolBoxState.PENDING -> InteractiveTheme::warning
+            ToolBoxState.ERROR -> InteractiveTheme::error
+            ToolBoxState.SUCCESS -> when (toolName) {
+                "read", "grep", "find", "ls" -> InteractiveTheme::success
+                "edit", "write" -> InteractiveTheme::accent
+                "bash", "powershell" -> InteractiveTheme::warning
+                else -> InteractiveTheme::toolBadge
+            }
         }
+        fun verb(label: String): String = AnsiColors.bold(verbColor(label.padEnd(5)))
+        val pendingPrefix = if (state == ToolBoxState.PENDING) InteractiveTheme.warning("$spinnerGlyph ") else ""
+        val pathStyle: (String) -> String = { InteractiveTheme.dirEntry(it) }
         val detailsObj = details as? JsonObject
         return when (toolName) {
             "read" -> {
@@ -119,7 +130,7 @@ public object ToolRenderers {
                     limit != null -> ":1-$limit"
                     else -> ""
                 }
-                "$icon ${AnsiColors.bold("read")} ${InteractiveTheme.accent(path + range)}"
+                "$pendingPrefix${verb("read")} ${InteractiveTheme.secondary(path + range)}"
             }
             "edit" -> {
                 val path = args.str("path") ?: "?"
@@ -127,41 +138,41 @@ public object ToolRenderers {
                 val firstLine = detailsObj?.int("firstChangedLine")
                 val loc = firstLine?.let { ":$it" }.orEmpty()
                 val plural = if (editCount == 1) "1 edit" else "$editCount edits"
-                "$icon ${AnsiColors.bold("edit")} ${InteractiveTheme.accent(path + loc)} ${InteractiveTheme.dim("($plural)")}"
+                "$pendingPrefix${verb("edit")} ${pathStyle(path + loc)}  ${InteractiveTheme.muted(plural)}"
             }
             "write" -> {
                 val path = args.str("path") ?: "?"
                 val content = args.str("content").orEmpty()
                 val lines = if (content.isEmpty()) 0 else content.count { it == '\n' } + 1
-                "$icon ${AnsiColors.bold("write")} ${InteractiveTheme.accent(path)} ${InteractiveTheme.dim("($lines lines)")}"
+                "$pendingPrefix${verb("write")} ${pathStyle(path)}  ${InteractiveTheme.muted("$lines lines")}"
             }
             "bash" -> {
                 val cmd = args.str("command")?.replace('\n', ' ')?.let { if (it.length > 72) it.take(69) + "..." else it } ?: ""
                 val exitBadge = formatExitBadge(detailsObj)
-                "$icon ${AnsiColors.bold(InteractiveTheme.primary("$"))} ${InteractiveTheme.accent(cmd)}$exitBadge"
+                "$pendingPrefix${verb("bash")} ${InteractiveTheme.primary(cmd)}$exitBadge"
             }
             "powershell" -> {
                 val cmd = args.str("command")?.replace('\n', ' ')?.let { if (it.length > 72) it.take(69) + "..." else it } ?: ""
                 val exitBadge = formatExitBadge(detailsObj)
-                "$icon ${AnsiColors.bold(InteractiveTheme.primary("PS>"))} ${InteractiveTheme.accent(cmd)}$exitBadge"
+                "$pendingPrefix${verb("ps>")} ${InteractiveTheme.primary(cmd)}$exitBadge"
             }
             "grep" -> {
                 val pat = args.str("pattern") ?: ""
                 val path = args.str("path")?.takeIf { it != "." }?.let { " in $it" }.orEmpty()
                 val glob = args.str("glob")?.let { " ($it)" }.orEmpty()
-                val count = detailsObj?.int("matchCount")?.let { " — $it match(es)" }.orEmpty()
-                "$icon ${AnsiColors.bold("grep")} ${InteractiveTheme.accent("/$pat/")}${InteractiveTheme.dim(path + glob + count)}"
+                val count = detailsObj?.int("matchCount")?.let { " · $it match(es)" }.orEmpty()
+                "$pendingPrefix${verb("grep")} ${InteractiveTheme.primary("/$pat/")}${InteractiveTheme.muted(path + glob + count)}"
             }
             "find" -> {
                 val pat = args.str("pattern") ?: "*"
                 val path = args.str("path")?.takeIf { it != "." }?.let { " in $it" }.orEmpty()
-                val count = detailsObj?.int("count")?.let { " — $it file(s)" }.orEmpty()
-                "$icon ${AnsiColors.bold("find")} ${InteractiveTheme.accent(pat)}${InteractiveTheme.dim(path + count)}"
+                val count = detailsObj?.int("count")?.let { " · $it file(s)" }.orEmpty()
+                "$pendingPrefix${verb("find")} ${InteractiveTheme.primary(pat)}${InteractiveTheme.muted(path + count)}"
             }
             "ls" -> {
                 val path = args.str("path") ?: "."
-                val count = detailsObj?.int("count")?.let { " ($it entries)" }.orEmpty()
-                "$icon ${AnsiColors.bold("ls")} ${InteractiveTheme.accent(path)}${InteractiveTheme.dim(count)}"
+                val count = detailsObj?.int("count")?.let { " · $it entries" }.orEmpty()
+                "$pendingPrefix${verb("ls")} ${InteractiveTheme.primary(path)}${InteractiveTheme.muted(count)}"
             }
             else -> {
                 if (toolName.startsWith("mcp__") || toolName.startsWith("list_mcp_") ||
@@ -171,9 +182,9 @@ public object ToolRenderers {
                     val mcpTool = detailsObj?.str("tool")
                     val badge = if (srv != null && mcpTool != null) "$srv/$mcpTool" else toolName
                     val summary = compactArgs(args)
-                    "$icon ${InteractiveTheme.toolBadge("[MCP]")} ${AnsiColors.bold(badge)} ${InteractiveTheme.dim(summary)}"
+                    "$pendingPrefix${verb("mcp")} ${AnsiColors.bold(InteractiveTheme.primary(badge))} ${InteractiveTheme.muted(summary)}"
                 } else {
-                    "$icon ${AnsiColors.bold(toolName)} ${InteractiveTheme.dim(compactArgs(args))}"
+                    "$pendingPrefix${verb(toolName)} ${InteractiveTheme.muted(compactArgs(args))}"
                 }
             }
         }
@@ -238,7 +249,7 @@ public object ToolRenderers {
             if (line.startsWith("[Showing lines ") || line.startsWith("[More lines remain")) {
                 sb.append(InteractiveTheme.dim(line))
             } else {
-                val num = InteractiveTheme.dim((startOffset + i).toString().padStart(gutterWidth) + " │ ")
+                val num = InteractiveTheme.muted((startOffset + i).toString().padStart(gutterWidth) + "  ")
                 val highlighted = if (lang != null) {
                     SyntaxHighlight.highlightLine(line, lang, InteractiveTheme.current.syntax)
                 } else {
@@ -273,7 +284,7 @@ public object ToolRenderers {
             } else {
                 lines[i]
             }
-            sb.append(InteractiveTheme.dim((i + 1).toString().padStart(gutterWidth) + " │ ")).append(highlighted)
+            sb.append(InteractiveTheme.muted((i + 1).toString().padStart(gutterWidth) + "  ")).append(highlighted)
         }
         if (totalLines > lines.size) {
             sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)"))
@@ -435,7 +446,7 @@ public object ToolRenderers {
             val end = range.toInt()
             when {
                 lineStartsWith(start, end, "+++") || lineStartsWith(start, end, "---") || lineStartsWith(start, end, "@@") -> {
-                    rendered += InteractiveTheme.accent(diffText.substring(start, end))
+                    rendered += InteractiveTheme.diffHunk(diffText.substring(start, end))
                     totalLines++
                     advanceLine()
                 }

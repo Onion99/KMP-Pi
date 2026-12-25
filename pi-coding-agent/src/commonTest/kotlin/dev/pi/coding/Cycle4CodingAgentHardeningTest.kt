@@ -358,14 +358,17 @@ class Cycle4CodingAgentHardeningTest {
             val job = async { mode.run() }
             advanceUntilIdle()
 
-            // 1. Trigger toast via Ctrl+O in wide split mode -> toast renders in Editor border with NO 1-row footer jump!
+            // 1. Trigger toast via Ctrl+O in wide split mode -> toast renders in external composer footer with NO 1-row jump!
+            val beforeToastRows = vt.getRenderedLines().size
+            val beforeToastLast = stripAnsi(vt.getRenderedLines().last()).trim()
             vt.sendInput("\u000F") // Ctrl+O
             advanceUntilIdle()
             val lines = vt.getRenderedLines()
             val plain = vt.plainScreenText()
             assertTrue("Tool outputs expanded" in plain, "Toast must be visible:\n$plain")
+            assertEquals(beforeToastRows, lines.size, "Wide split toast must NOT change viewport height")
             val bottomPlain = stripAnsi(lines.last()).trim()
-            assertTrue(bottomPlain.startsWith("╰") && bottomPlain.endsWith("╯"), "Wide split toast must NOT cause 1-row footer layout jump: '$bottomPlain'")
+            assertTrue("Tool outputs expanded" in bottomPlain && "Ctrl+K palette" in bottomPlain, "Wide split toast must render inside fixed composer footer without layout jump (before='$beforeToastLast', after='$bottomPlain')")
 
             // 2. /tree supports inline type-to-filter AND renders ToolResultMessage preview
             vt.sendText("/tree\r")
@@ -594,7 +597,9 @@ class Cycle4CodingAgentHardeningTest {
             vtShort.sendText("/model\r")
             advanceUntilIdle()
             val modalScreen = vtShort.plainScreenText()
-            assertTrue("╰" in modalScreen && "╯" in modalScreen, "ModelSelectorModal at rows=14 must not clip bottom border:\n$modalScreen")
+            val modalPlainLines = modalScreen.lines()
+            val hintIdx = modalPlainLines.indexOfLast { "Esc close" in it }
+            assertTrue(hintIdx >= 0 && hintIdx + 1 < modalPlainLines.size && "────────" in modalPlainLines[hintIdx + 1], "ModelSelectorModal at rows=14 must not clip bottom horizon border:\n$modalScreen")
             modeShort.requestExit(0)
             modeJob.await()
             sess2.dispose()

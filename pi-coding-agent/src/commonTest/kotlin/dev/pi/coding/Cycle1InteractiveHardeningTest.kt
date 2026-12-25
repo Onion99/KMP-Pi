@@ -103,7 +103,7 @@ class Cycle1InteractiveHardeningTest {
             // 2. P0-3: No permanent 1-row dead blank gap below editor in wide split mode when idle
             val rendered = terminal.getRenderedLines()
             val lastPlain = stripAnsi(rendered.last()).trim()
-            assertTrue(lastPlain.startsWith("╰") && lastPlain.endsWith("╯"), "Last screen row must be editor bottom border, not blank gap: '$lastPlain'")
+            assertTrue(lastPlain.isNotEmpty() && "Ctrl+K palette" in lastPlain, "Last screen row must be active composer footer, not blank gap: '$lastPlain'")
             assertTrue(rendered.all { visibleWidth(it) <= 126 })
 
             // 3. Visual scrollbar thumb appears on overflowing fullscreen transcript
@@ -211,8 +211,11 @@ class Cycle1InteractiveHardeningTest {
             showThinking = true,
         )
         val rendered = asst.render(48)
-        val railLines = rendered.filter { "┆ " in stripAnsi(it) }
-        assertTrue(railLines.size >= 4, "Expanded long thinking line must wrap instead of clipping to 1 line: $railLines")
+        val thoughtLines = rendered.filter {
+            val plain = stripAnsi(it)
+            "Inspecting" in plain || "architecture-detail" in plain
+        }
+        assertTrue(thoughtLines.size >= 4, "Expanded long thinking line must wrap instead of clipping to 1 line: $thoughtLines")
         assertTrue(rendered.all { visibleWidth(it) <= 48 })
 
         // Narrow terminal with >20 thinking lines (both expanded & collapsed) must never overflow width 36

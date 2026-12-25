@@ -813,7 +813,8 @@ private fun paintScrollNode(
     if (hitRegions != null && sv != null) {
         hitRegions.scrollRegions.add(ScrollHitRegion(sv, contentRect, scrollbarRect))
     }
-    paintLines(result.lines, result.lineOffset, contentRect, canvas, rowFilledWidth, totalWidth, cache)
+    val emptyFill = sv?.emptyRowStyle?.invoke(contentRect.width).orEmpty()
+    paintLines(result.lines, result.lineOffset, contentRect, canvas, rowFilledWidth, totalWidth, cache, emptyRow = emptyFill)
 
     if (drawBar && scrollbarRect != null) {
         paintScrollbar(
@@ -1061,13 +1062,15 @@ private fun paintLines(
     rowFilledWidth: IntArray,
     totalWidth: Int,
     cache: LayoutFrameCache? = null,
+    emptyRow: String = "",
 ) {
     val fullWidthRow = rect.x == 0 && rect.width == totalWidth
     for (row in 0 until rect.height) {
         val targetY = rect.y + row
         if (targetY !in canvas.indices) continue
         val srcIdx = lineOffset + row
-        val line = if (srcIdx in lines.indices) lines[srcIdx] else ""
+        val rawLine = if (srcIdx in lines.indices) lines[srcIdx] else ""
+        val line = if (rawLine.isEmpty() && emptyRow.isNotEmpty()) emptyRow else rawLine
         if (cache != null) {
             val filled = rowFilledWidth[targetY]
             if (rect.x >= filled && cache.tryRecordSegment(targetY, rect.x, rect.width, line)) {

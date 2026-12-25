@@ -18,6 +18,7 @@ import dev.pi.coding.runtime.SessionStats
 import dev.pi.tui.components.BorderStyle
 import dev.pi.tui.components.Box
 import dev.pi.tui.components.Markdown
+import dev.pi.tui.components.Spacer
 import dev.pi.tui.components.Text
 import dev.pi.tui.core.Component
 import dev.pi.tui.core.SizedComponent
@@ -89,8 +90,11 @@ internal fun formatCostUsd(cost: Double): String {
 }
 
 /**
- * Slim adaptive top header bar: shows product badge + active model/MCP in single-column mode,
- * or conversation/scroll status when the wide-screen Inspector panel owns model telemetry.
+ * Slim adaptive top header bar (v2 GRIS pure-orthogonal system):
+ * - Single-column / split mode (`HAIRLINE` & `WATERCOLOR`): understated `pi  kmp` wordmark + stage/model
+ *   over an inset continuous RGB-feathered horizontal hairline.
+ * - `MONOLITH` wide mode: symmetrical 3-part horizon (`pi  <cwd>` | context meter | `model · thinking`)
+ *   over a full-width continuous RGB-feathered hairline.
  */
 public class HeaderComponent(
     private val session: AgentSession,
@@ -98,6 +102,9 @@ public class HeaderComponent(
     private val toolCountProvider: () -> Int = { 0 },
     private val scrollInfoProvider: () -> Pair<Boolean, Int> = { true to 0 },
 ) : Component {
+    private val shortCwd: String = compactWorkspacePath(session.cwd)
+    private var cachedMessagesRef: List<AgentMessage>? = null
+    private var cachedEstTokens: Long = 0L
     private var cachedWidth: Int = -1
     private var cachedModel: Model? = null
     private var cachedThinking: ThinkingLevel? = null
@@ -123,6 +130,20 @@ public class HeaderComponent(
         val toolCount = toolCountProvider()
         val (following, linesBelow) = scrollInfoProvider()
         val themeVer = InteractiveTheme.version
+        val style = InteractiveTheme.current.style
+        val msgs = session.messages
+        val estTokens = if (style == PiTuiStyle.MONOLITH) {
+            if (msgs !== cachedMessagesRef) {
+                estimateContextTokens(msgs).also {
+                    cachedMessagesRef = msgs
+                    cachedEstTokens = it
+                }
+            } else {
+                cachedEstTokens
+            }
+        } else {
+            cachedEstTokens
+        }
 
         if (
             cachedLines != null &&
@@ -135,43 +156,130 @@ public class HeaderComponent(
             cachedToolCount == toolCount &&
             cachedFollowing == following &&
             cachedLinesBelow == linesBelow &&
-            cachedThemeVersion == themeVer
+            cachedThemeVersion == themeVer &&
+            (style != PiTuiStyle.MONOLITH || msgs === cachedMessagesRef)
         ) {
             return cachedLines!!
         }
 
-        val left = if (split) {
-            " " + InteractiveTheme.accentBold("π pi-kmp") + InteractiveTheme.muted(" · Conversation")
-        } else {
-            " " + InteractiveTheme.accentBold("π pi-kmp") + " " + InteractiveTheme.muted("v$PI_KMP_VERSION")
-        }
-        val right = if (split) {
-            val scrollPart = if (!following && linesBelow > 0) {
+        val stageColor = InteractiveTheme.effortColor(thinking)
+        val stageRgb = InteractiveTheme.chapterRgb(thinking)
+
+        val row0: String
+        val row1: String
+        if (style == PiTuiStyle.CLASSIC_BOXED) {
+            val left = if (split) {
+                " " + InteractiveTheme.accentBold("π pi-kmp") + InteractiveTheme.muted(" · Conversation")
+            } else {
+                " " + InteractiveTheme.accentBold("π pi-kmp") + " " + InteractiveTheme.muted("v$PI_KMP_VERSION")
+            }
+            val right = if (split) {
+                val scrollPart = if (!following && linesBelow > 0) {
+                    InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End")
+                } else {
+                    InteractiveTheme.muted(if (toolCount > 0) "$toolCount tool(s) · bottom" else "bottom")
+                }
+                "$scrollPart "
+            } else {
+                val mcpPart = if (mcpTotal == 0) {
+                    ""
+                } else {
+                    InteractiveTheme.muted(" · ") + InteractiveTheme.secondary("MCP $mcpConnected/$mcpTotal")
+                }
+                val scrollPart = if (!following && linesBelow > 0) {
+                    InteractiveTheme.warning("↓ $linesBelow new") + InteractiveTheme.muted(" · ")
+                } else {
+                    ""
+                }
+                scrollPart + InteractiveTheme.secondary("${model.provider}/${model.id}") +
+                    InteractiveTheme.muted(" · ${thinking.name.lowercase()}") + mcpPart + " "
+            }
+            row0 = truncateToWidth(spreadLeftRight(left, right, width), width)
+            row1 = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(10)))
+        } else if (style == PiTuiStyle.MONOLITH && width >= 80) {
+            val ctxWindow = model.contextWindow.coerceAtLeast(1)
+            val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
+            val pctStyled = when {
+                pct >= 90 -> InteractiveTheme.error("$pct%")
+                pct >= 70 -> InteractiveTheme.warning("$pct%")
+                else -> InteractiveTheme.secondary("$pct%")
+            }
+            val left = "   " + AnsiColors.bold(InteractiveTheme.primary("pi")) +
+                InteractiveTheme.muted("  ${truncateToWidth(shortCwd, (width / 4).coerceAtLeast(12))}")
+            val center = if (!following && linesBelow > 0) {
                 InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End")
             } else {
-                InteractiveTheme.muted(if (toolCount > 0) "$toolCount tool(s) · bottom" else "bottom")
+                "$pctStyled" + InteractiveTheme.muted("  ·  ${formatTokenCount(estTokens)} / ${ctxWindow / 1000}k")
             }
-            "$scrollPart "
+            val right = InteractiveTheme.secondary(model.id) +
+                InteractiveTheme.muted("  ·  ") + stageColor(thinking.name.lowercase()) + "   "
+
+            val lw = visibleWidth(left)
+            val cw = visibleWidth(center)
+            val rw = visibleWidth(right)
+            val combined = if (lw + cw + rw + 4 <= width) {
+                val cStart = ((width - cw) / 2).coerceIn(lw + 2, width - rw - cw - 2)
+                val g1 = (cStart - lw).coerceAtLeast(1)
+                val g2 = (width - cStart - cw - rw).coerceAtLeast(1)
+                left + " ".repeat(g1) + center + " ".repeat(g2) + right
+            } else {
+                spreadLeftRight(left, right, width)
+            }
+            row0 = InteractiveTheme.fillCanvas(combined, width)
+            row1 = InteractiveTheme.featheredRule(
+                width = width,
+                peakRgb = stageRgb,
+                peakRatio = 0.5,
+                peakSpread = 0.34,
+                peakStrength = 0.68,
+            )
         } else {
-            val mcpPart = if (mcpTotal == 0) {
-                ""
+            val left = if (split) {
+                "   " + AnsiColors.bold(InteractiveTheme.primary("pi")) + InteractiveTheme.muted("-kmp")
             } else {
-                val dot = if (mcpConnected > 0) InteractiveTheme.success("●") else InteractiveTheme.warning("○")
-                InteractiveTheme.muted(" · ") + "$dot " + InteractiveTheme.secondary("MCP $mcpConnected/$mcpTotal")
+                "   " + AnsiColors.bold(InteractiveTheme.primary("pi")) + InteractiveTheme.muted("-kmp  v$PI_KMP_VERSION")
             }
-            val scrollPart = if (!following && linesBelow > 0) {
-                InteractiveTheme.warning("↓ $linesBelow new") + InteractiveTheme.muted(" · ")
+            val right = if (split) {
+                val scrollPart = if (!following && linesBelow > 0) {
+                    InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End")
+                } else {
+                    val stageTag = when {
+                        !InteractiveTheme.current.isGrisPalette -> stageColor("thinking: ${thinking.name.lowercase()}")
+                        style == PiTuiStyle.WATERCOLOR -> stageColor(InteractiveTheme.chapterTitle(thinking))
+                        else -> stageColor("${thinking.name.lowercase()} · ${InteractiveTheme.chapterLabel(thinking)}")
+                    }
+                    val toolTag = if (toolCount > 0) InteractiveTheme.muted("   $toolCount tools") else ""
+                    stageTag + toolTag
+                }
+                "$scrollPart   "
             } else {
-                ""
+                val mcpPart = if (mcpTotal == 0) {
+                    ""
+                } else {
+                    InteractiveTheme.muted(" · ") + InteractiveTheme.secondary("mcp $mcpConnected/$mcpTotal")
+                }
+                val scrollPart = if (!following && linesBelow > 0) {
+                    InteractiveTheme.warning("↓ $linesBelow new") + InteractiveTheme.muted(" · ")
+                } else {
+                    ""
+                }
+                scrollPart + InteractiveTheme.secondary("${model.provider}/${model.id}") +
+                    InteractiveTheme.muted(" · ") + stageColor(thinking.name.lowercase()) + mcpPart + "   "
             }
-            scrollPart + InteractiveTheme.secondary("${model.provider}/${model.id}") +
-                InteractiveTheme.muted(" · ${thinking.name.lowercase()}") + mcpPart + " "
+            row0 = InteractiveTheme.fillCanvas(spreadLeftRight(left, right, width), width)
+            val margin = if (width >= 32) 3 else 0
+            val ruleW = (width - margin * 2).coerceAtLeast(4)
+            val rule = InteractiveTheme.featheredRule(
+                width = ruleW,
+                peakRgb = stageRgb,
+                peakRatio = 0.5,
+                peakSpread = 0.38,
+                peakStrength = if (InteractiveTheme.current.isGrisPalette) 0.66 else 0.50,
+            )
+            row1 = InteractiveTheme.wrapWithColumnMargins(rule, margin, margin)
         }
 
-        val lines = listOf(
-            truncateToWidth(spreadLeftRight(left, right, width), width),
-            InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(10))),
-        )
+        val lines = listOf(row0, row1)
         cachedWidth = width
         cachedModel = model
         cachedThinking = thinking
@@ -188,7 +296,7 @@ public class HeaderComponent(
 }
 
 /**
- * Calm empty-state onboarding block shown until the first turn or notice enters the transcript.
+ * Calm empty-state onboarding sanctuary (v2 GRIS pure typography + continuous feathered hairlines).
  */
 public class WelcomeBannerComponent(
     private val session: AgentSession,
@@ -232,34 +340,13 @@ public class WelcomeBannerComponent(
             return cachedLines!!
         }
 
-        val rendered = if (split || width < 62) {
-            val innerBudget = (width - 2).coerceAtLeast(1)
-            listOf(
-                "",
-                truncateToWidth("  " + InteractiveTheme.accentBold("Ready to work in $shortCwd"), width),
-                truncateToWidth(
-                    "  " + InteractiveTheme.secondary(
-                        truncateToWidth(
-                            "Press Ctrl+K for command palette, or type a prompt below.",
-                            (innerBudget - 2).coerceAtLeast(1),
-                        ),
-                    ),
-                    width,
-                ),
-                "",
-                truncateToWidth(
-                    "  " + truncateToWidth(
-                        InteractiveTheme.accent("/model") + InteractiveTheme.muted(" model  ") +
-                            InteractiveTheme.accent("/tree") + InteractiveTheme.muted(" branches  ") +
-                            InteractiveTheme.accent("!cmd") + InteractiveTheme.muted(" shell  ") +
-                            InteractiveTheme.accent("Ctrl+B") + InteractiveTheme.muted(" inspector"),
-                        (innerBudget - 2).coerceAtLeast(1),
-                    ),
-                    width,
-                ),
-            )
-        } else {
-            val cardW = minOf(width - 4, 68).coerceAtLeast(58)
+        val blank = InteractiveTheme.canvasBlank(width)
+        val stageRgb = InteractiveTheme.chapterRgb(thinking)
+        val stageColor = InteractiveTheme.effortColor(thinking)
+        val style = InteractiveTheme.current.style
+
+        val rendered = if (style == PiTuiStyle.CLASSIC_BOXED && width >= 60) {
+            val cardW = minOf(width - 4, 68).coerceAtLeast(56)
             val card = Box(
                 paddingX = 1,
                 paddingY = 0,
@@ -274,26 +361,27 @@ public class WelcomeBannerComponent(
                     Text(
                         InteractiveTheme.primary("Start coding with ") +
                             InteractiveTheme.accentBold("${model.provider}/${model.id}") +
-                            InteractiveTheme.muted(" (${thinking.name.lowercase()})"),
+                            InteractiveTheme.muted("  ·  ") +
+                            stageColor("thinking: ${thinking.name.lowercase()}"),
                     ),
                 )
-                addChild(Text(" "))
+                addChild(Spacer(1))
                 addChild(
                     Text(
                         InteractiveTheme.accent("Ctrl+K  ") + InteractiveTheme.secondary("Command palette     ") +
-                            InteractiveTheme.accent("!cmd   ") + InteractiveTheme.secondary("Local shell"),
+                            InteractiveTheme.accent("/theme  ") + InteractiveTheme.secondary("Switch theme & style"),
                     ),
                 )
                 addChild(
                     Text(
                         InteractiveTheme.accent("/model  ") + InteractiveTheme.secondary("Switch model        ") +
-                            InteractiveTheme.accent("Ctrl+V ") + InteractiveTheme.secondary("Paste image/file"),
+                            InteractiveTheme.accent("Ctrl+B  ") + InteractiveTheme.secondary("Toggle inspector"),
                     ),
                 )
                 addChild(
                     Text(
-                        InteractiveTheme.accent("Ctrl+O  ") + InteractiveTheme.secondary("Expand tools        ") +
-                            InteractiveTheme.accent("@file  ") + InteractiveTheme.secondary("Attach file"),
+                        InteractiveTheme.accent("!cmd    ") + InteractiveTheme.secondary("Local shell         ") +
+                            InteractiveTheme.accent("Ctrl+V  ") + InteractiveTheme.secondary("Paste image or file"),
                     ),
                 )
             }
@@ -301,6 +389,93 @@ public class WelcomeBannerComponent(
             buildList {
                 add("")
                 for (ln in card.render(cardW)) add(leftPad + ln)
+            }
+        } else if (width < 60) {
+            val innerBudget = (width - 4).coerceAtLeast(1)
+            listOf(
+                blank,
+                InteractiveTheme.fillCanvas("  " + AnsiColors.bold(InteractiveTheme.primary("pi")) + InteractiveTheme.muted("  $shortCwd"), width),
+                InteractiveTheme.fillCanvas(
+                    "  " + InteractiveTheme.secondary(truncateToWidth("${model.provider}/${model.id} · ${thinking.name.lowercase()}", innerBudget)),
+                    width,
+                ),
+                blank,
+                InteractiveTheme.fillCanvas(
+                    "  " + truncateToWidth(
+                        InteractiveTheme.accent("Ctrl+K") + InteractiveTheme.muted(" palette  ") +
+                            InteractiveTheme.accent("/theme") + InteractiveTheme.muted(" style  ") +
+                            InteractiveTheme.accent("/model") + InteractiveTheme.muted(" model"),
+                        innerBudget,
+                    ),
+                    width,
+                ),
+            )
+        } else {
+            val (colL, colW, colR) = InteractiveTheme.contentColumnBounds(width)
+            val cardW = minOf(colW - 6, 72).coerceAtLeast(52)
+            val innerLeftPad = ((colW - cardW) / 2).coerceAtLeast(0)
+            val totalLeft = colL + innerLeftPad
+            val totalRight = (width - totalLeft - cardW).coerceAtLeast(0)
+            val isWatercolor = InteractiveTheme.current.style == PiTuiStyle.WATERCOLOR
+            val cardBg = if (isWatercolor) InteractiveTheme.current.bgSurface2 else InteractiveTheme.current.bgCanvas
+
+            fun cardRow(content: String): String {
+                val inner = InteractiveTheme.fillSurface("  $content", cardW, cardBg)
+                return InteractiveTheme.wrapWithColumnMargins(inner, totalLeft, totalRight)
+            }
+
+            val topRule = InteractiveTheme.wrapWithColumnMargins(
+                InteractiveTheme.featheredRule(cardW, peakRgb = stageRgb, peakRatio = 0.5, peakStrength = if (InteractiveTheme.current.isGrisPalette) 0.68 else 0.52),
+                totalLeft,
+                totalRight,
+            )
+            val botRule = InteractiveTheme.wrapWithColumnMargins(
+                InteractiveTheme.featheredRule(cardW, peakRgb = InteractiveTheme.current.ruleSoftRgb, peakRatio = 0.5, peakStrength = 0.45),
+                totalLeft,
+                totalRight,
+            )
+            val titleRow = spreadLeftRight(
+                AnsiColors.bold(InteractiveTheme.primary("pi")) + InteractiveTheme.muted("  ready"),
+                InteractiveTheme.muted("$shortCwd  "),
+                cardW - 2,
+            )
+            buildList {
+                add(blank)
+                if (!isWatercolor) add(topRule) else add(cardRow(""))
+                add(cardRow(titleRow))
+                val thinkingTag = if (InteractiveTheme.current.isGrisPalette) {
+                    "${thinking.name.lowercase()} (${InteractiveTheme.chapterLabel(thinking)})"
+                } else {
+                    "thinking: ${thinking.name.lowercase()}"
+                }
+                add(
+                    cardRow(
+                        InteractiveTheme.secondary("Start coding with ") +
+                            InteractiveTheme.primary("${model.provider}/${model.id}") +
+                            InteractiveTheme.muted("  ·  ") +
+                            stageColor(thinkingTag),
+                    ),
+                )
+                add(cardRow(""))
+                add(
+                    cardRow(
+                        InteractiveTheme.accent("Ctrl+K  ") + InteractiveTheme.secondary("Command palette     ") +
+                            InteractiveTheme.accent("/theme  ") + InteractiveTheme.secondary("Switch theme & style"),
+                    ),
+                )
+                add(
+                    cardRow(
+                        InteractiveTheme.accent("/model  ") + InteractiveTheme.secondary("Switch model        ") +
+                            InteractiveTheme.accent("Ctrl+B  ") + InteractiveTheme.secondary("Toggle inspector"),
+                    ),
+                )
+                add(
+                    cardRow(
+                        InteractiveTheme.accent("!cmd    ") + InteractiveTheme.secondary("Local shell         ") +
+                            InteractiveTheme.accent("Ctrl+V  ") + InteractiveTheme.secondary("Paste image or file"),
+                    ),
+                )
+                if (!isWatercolor) add(botRule) else add(cardRow(""))
             }
         }
 
@@ -315,7 +490,10 @@ public class WelcomeBannerComponent(
 }
 
 /**
- * Styled Editorial Rail user message block in the chat transcript with live theme-version invalidation.
+ * v2 GRIS user message block adapting dynamically to [PiTuiStyle]:
+ * - [PiTuiStyle.HAIRLINE]: inset 1/8 hairline left edge (`▏`) on seamless watercolor wash (`bgSurface1`).
+ * - [PiTuiStyle.WATERCOLOR]: borderless inset warm blush paper wash (`bgSurface1`).
+ * - [PiTuiStyle.MONOLITH]: centered 88-col horizontal architectural stanza (`── You ──` / wash / hairline).
  */
 public class UserMessageComponent(
     private val text: String,
@@ -340,7 +518,26 @@ public class UserMessageComponent(
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
-        val innerW = (width - 3).coerceAtLeast(8)
+        val pal = InteractiveTheme.current
+        val style = pal.style
+        val surfaceBg = pal.bgSurface1
+
+        val (leftM, cardW, rightM) = when (style) {
+            PiTuiStyle.MONOLITH -> InteractiveTheme.contentColumnBounds(width)
+            PiTuiStyle.CLASSIC_BOXED -> Triple(0, width.coerceAtLeast(8), 0)
+            PiTuiStyle.HAIRLINE, PiTuiStyle.WATERCOLOR -> {
+                val m = minOf(3, ((width - 28) / 2).coerceAtLeast(0))
+                Triple(m, (width - m * 2).coerceAtLeast(8), m)
+            }
+        }
+        val leadCols = when (style) {
+            PiTuiStyle.CLASSIC_BOXED -> 2 // "▎ "
+            PiTuiStyle.HAIRLINE -> 3 // "▏  "
+            PiTuiStyle.WATERCOLOR -> 2 // "  "
+            PiTuiStyle.MONOLITH -> 3 // "   "
+        }
+        val innerW = (cardW - leadCols - 2).coerceAtLeast(8)
+
         val bodyLines: List<String> = when {
             trimmedText.isEmpty() -> emptyList()
             useMarkdown -> {
@@ -352,53 +549,87 @@ public class UserMessageComponent(
             else -> wrapTextWithAnsi(InteractiveTheme.primary(trimmedText), innerW)
         }
 
-        val out = ArrayList<String>(bodyLines.size + 2)
-        out += ""
-        val rail = InteractiveTheme.accent("▎")
-        val surfaceBg = InteractiveTheme.current.bgSurface1
-        if (imageCount == 0) {
-            val cached = sharedYouHeader
-            val headerRow = if (cached != null && cached.width == width && cached.themeVer == themeVer) {
-                cached.line
-            } else {
-                InteractiveTheme.fillSurface("$rail ${InteractiveTheme.userLabel("You")}", width, surfaceBg).also {
-                    sharedYouHeader = CachedHeader(width, themeVer, it)
-                }
-            }
-            out += headerRow
-        } else {
-            val attachmentBadge = if (imageCount == 1) {
-                " " + InteractiveTheme.muted("[+1 image]")
-            } else {
-                " " + InteractiveTheme.muted("[+$imageCount images]")
-            }
-            out += InteractiveTheme.fillSurface("$rail ${InteractiveTheme.userLabel("You")}$attachmentBadge", width, surfaceBg)
+        val attachmentBadge = when (imageCount) {
+            0 -> ""
+            1 -> " " + InteractiveTheme.muted("[+1 image]")
+            else -> " " + InteractiveTheme.muted("[+$imageCount images]")
         }
 
-        if (isSimpleAscii && surfaceBg.isNotEmpty() && bodyLines.size == 1 && trimmedText.length <= width - 2) {
-            val padCount = (width - 2 - trimmedText.length).coerceAtLeast(0)
-            val sb = StringBuilder(surfaceBg.length * 2 + rail.length + 1 + bodyLines[0].length + padCount + AnsiColors.RESET.length)
-            sb.append(surfaceBg).append(rail).append(surfaceBg).append(' ').append(bodyLines[0])
-            repeat(padCount) { sb.append(' ') }
-            sb.append(AnsiColors.RESET)
-            out += sb.toString()
-        } else {
-            for (line in bodyLines) {
-                out += InteractiveTheme.fillSurface("$rail $line", width, surfaceBg)
+        val out = ArrayList<String>(bodyLines.size + 4)
+        out += InteractiveTheme.canvasBlank(width)
+
+        when (style) {
+            PiTuiStyle.CLASSIC_BOXED -> {
+                val rail = InteractiveTheme.accent("▎")
+                out += InteractiveTheme.fillSurface(
+                    "$rail ${InteractiveTheme.userLabel("You")}$attachmentBadge",
+                    cardW,
+                    surfaceBg,
+                )
+                for (line in bodyLines) {
+                    out += InteractiveTheme.fillSurface("$rail $line", cardW, surfaceBg)
+                }
+            }
+            PiTuiStyle.MONOLITH -> {
+                val leftPart = InteractiveTheme.accentSoft("── ") + InteractiveTheme.userLabel("You") + attachmentBadge + " "
+                val remW = (cardW - visibleWidth(leftPart)).coerceAtLeast(2)
+                val topRule = leftPart + InteractiveTheme.featheredRule(
+                    width = remW,
+                    peakRgb = pal.ruleSoftRgb,
+                    edgeRgb = pal.ruleMidRgb,
+                    midRgb = pal.ruleMidRgb,
+                    peakRatio = 0.0,
+                )
+                val paintedTop = if (pal.bgCanvas.isEmpty()) topRule else InteractiveTheme.applyBg(topRule, pal.bgCanvas)
+                out += InteractiveTheme.wrapWithColumnMargins(paintedTop, leftM, rightM)
+                for (line in bodyLines) {
+                    val row = InteractiveTheme.fillSurface("   $line", cardW, surfaceBg)
+                    out += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
+                }
+                val botRule = InteractiveTheme.featheredRule(
+                    width = cardW,
+                    peakRgb = pal.ruleSoftRgb,
+                    edgeRgb = pal.ruleEdgeRgb,
+                    midRgb = pal.ruleMidRgb,
+                    peakRatio = 0.5,
+                )
+                out += InteractiveTheme.wrapWithColumnMargins(botRule, leftM, rightM)
+            }
+            PiTuiStyle.WATERCOLOR -> {
+                val headerRow = InteractiveTheme.fillSurface(
+                    "  ${InteractiveTheme.userLabel("You")}$attachmentBadge",
+                    cardW,
+                    surfaceBg,
+                )
+                out += InteractiveTheme.wrapWithColumnMargins(headerRow, leftM, rightM)
+                for (line in bodyLines) {
+                    val row = InteractiveTheme.fillSurface("  $line", cardW, surfaceBg)
+                    out += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
+                }
+            }
+            PiTuiStyle.HAIRLINE -> {
+                val headEdge = InteractiveTheme.accent("▏")
+                val bodyEdge = InteractiveTheme.accentSoft("▏")
+                val headerRow = InteractiveTheme.fillSurface(
+                    "$headEdge  ${InteractiveTheme.userLabel("You")}$attachmentBadge",
+                    cardW,
+                    surfaceBg,
+                )
+                out += InteractiveTheme.wrapWithColumnMargins(headerRow, leftM, rightM)
+                for (line in bodyLines) {
+                    val row = InteractiveTheme.fillSurface("$bodyEdge  $line", cardW, surfaceBg)
+                    out += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
+                }
             }
         }
+
         cachedWidth = width
         cachedThemeVersion = themeVer
         cachedLines = out
         return out
     }
 
-    private class CachedHeader(val width: Int, val themeVer: Long, val line: String)
-
     private companion object {
-        @Volatile
-        var sharedYouHeader: CachedHeader? = null
-
         fun mayContainMarkdown(s: String): Boolean {
             for (i in s.indices) {
                 when (s[i]) {
@@ -436,7 +667,7 @@ public class AssistantMessageComponent(
     private val markdown = Markdown(text = extractedText, paddingX = 2, theme = InteractiveTheme.markdownTheme)
     private var cachedWidth: Int = -1
     private var cachedThemeVersion: Long = -1L
-    private var cachedMarkdownThemeVersion: Long = InteractiveTheme.version
+    private var cachedMarkdownThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
     private var cachedHeaderLine: String? = null
     private var cachedHeaderModel: String? = null
@@ -639,21 +870,63 @@ public class AssistantMessageComponent(
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
+        val pal = InteractiveTheme.current
+        val (leftM, colW, rightM) = InteractiveTheme.contentColumnBounds(width)
+        val isMonolith = pal.style == PiTuiStyle.MONOLITH
+        val leadCols = if (isMonolith) 2 else 3
+        val bodyIndent = if (isMonolith) 4 else 5
+
         if (cachedMarkdownThemeVersion != themeVer) {
+            val canvasBg = pal.bgCanvas
+            markdown.bgFn = if (canvasBg.isEmpty()) null else { row -> InteractiveTheme.applyBg(row, canvasBg) }
             markdown.invalidate()
             cachedMarkdownThemeVersion = themeVer
         }
-        val rawHeaderLine = if (cachedHeaderLine != null && cachedHeaderModel == message.model && cachedHeaderThemeVersion == themeVer) {
-            cachedHeaderLine!!
+        val leftHdr = " ".repeat(leadCols) + AnsiColors.bold(InteractiveTheme.primary("Assistant")) +
+            "   " + InteractiveTheme.muted(message.model)
+        val rawHeaderLine = if (isMonolith && thinkingCharCount > 0 && colW >= 54) {
+            spreadLeftRight(leftHdr, InteractiveTheme.muted("Ctrl+T thinking  "), colW)
         } else {
-            (" " + InteractiveTheme.accentBold("◆ Assistant") + " " + InteractiveTheme.muted("· ${message.model}")).also {
-                cachedHeaderLine = it
-                cachedHeaderModel = message.model
-                cachedHeaderThemeVersion = themeVer
+            truncateToWidth(leftHdr, colW)
+        }
+        val headerLine = InteractiveTheme.wrapWithColumnMargins(
+            InteractiveTheme.fillCanvas(rawHeaderLine, colW),
+            leftM,
+            rightM,
+        )
+
+        val mdPad = (bodyIndent - 2).coerceAtLeast(0) // markdown already uses paddingX = 2
+        val mdTargetW = (colW - mdPad - 1).coerceAtLeast(10)
+        val rawMdLines = if (hasNonBlankText) markdown.render(mdTargetW) else emptyList()
+        val mdLines: List<String> = if (rawMdLines.isEmpty()) {
+            emptyList()
+        } else {
+            val mdLeft = leftM + mdPad
+            val mdRight = (width - mdLeft - mdTargetW).coerceAtLeast(0)
+            if (mdLeft == 0 && mdRight == 0 && pal.bgCanvas.isEmpty()) {
+                rawMdLines
+            } else {
+                val pref = InteractiveTheme.canvasSpaces(mdLeft)
+                val suff = InteractiveTheme.canvasSpaces(mdRight)
+                val canvasBg = pal.bgCanvas
+                object : AbstractList<String>() {
+                    override val size: Int get() = rawMdLines.size
+                    override fun get(index: Int): String {
+                        val ln = rawMdLines[index]
+                        val fitted = if (canvasBg.isEmpty()) {
+                            truncateToWidth(ln, mdTargetW, ellipsis = "")
+                        } else if (ln.isEmpty()) {
+                            InteractiveTheme.canvasBlank(mdTargetW)
+                        } else {
+                            // Markdown already applies bgCanvas when set; preserve code block bgSurface2!
+                            truncateToWidth(ln, mdTargetW, ellipsis = "", pad = true)
+                        }
+                        return if (pref.isEmpty() && suff.isEmpty()) fitted else pref + fitted + suff
+                    }
+                }
             }
         }
-        val headerLine = if (visibleWidth(rawHeaderLine) > width) truncateToWidth(rawHeaderLine, width) else rawHeaderLine
-        val mdLines = if (hasNonBlankText) markdown.render(width) else emptyList()
+
         val thinkingRendered = if (thinkingCharCount > 0) {
             val existingThinking = cachedThinkingLines
             if (existingThinking != null &&
@@ -664,31 +937,53 @@ public class AssistantMessageComponent(
                 existingThinking
             } else {
                 val built = ArrayList<String>(if (showThinking) thinkingPreviewLines.size + 4 else 1)
+                val isClassicBoxed = pal.style == PiTuiStyle.CLASSIC_BOXED
+                val indentStr = if (isClassicBoxed) "  " + InteractiveTheme.borderSubtle("┆ ") else " ".repeat(bodyIndent)
                 if (showThinking) {
-                    val innerW = (width - 6).coerceAtLeast(8)
-                    val rail = "   " + InteractiveTheme.borderSubtle("┆ ")
+                    val innerW = (colW - bodyIndent - 2).coerceAtLeast(8)
                     for (i in thinkingPreviewLines.indices) {
                         val line = thinkingPreviewLines[i].toString()
                         if (line.length <= innerW && isSimplePrintableAscii(line)) {
-                            built += rail + InteractiveTheme.thinking(line)
+                            built += InteractiveTheme.wrapWithColumnMargins(
+                                InteractiveTheme.fillCanvas(indentStr + InteractiveTheme.thinking(line), colW),
+                                leftM,
+                                rightM,
+                            )
                         } else {
                             val wrapped = wrapTextWithAnsi(InteractiveTheme.thinking(line), innerW)
                             for (wl in wrapped) {
-                                built += rail + wl
+                                built += InteractiveTheme.wrapWithColumnMargins(
+                                    InteractiveTheme.fillCanvas(indentStr + wl, colW),
+                                    leftM,
+                                    rightM,
+                                )
                             }
                         }
                     }
                     if (thinkingExtraLines > 0) {
-                        built += rail + InteractiveTheme.muted(
-                            truncateToWidth("… ($thinkingExtraLines more thinking lines; Ctrl+T to fold)", innerW),
+                        built += InteractiveTheme.wrapWithColumnMargins(
+                            InteractiveTheme.fillCanvas(
+                                indentStr + InteractiveTheme.muted(
+                                    truncateToWidth("… ($thinkingExtraLines more thinking lines; Ctrl+T to fold)", innerW),
+                                ),
+                                colW,
+                            ),
+                            leftM,
+                            rightM,
                         )
                     }
                 } else {
-                    val collapsedW = (width - 6).coerceAtLeast(8)
-                    built += "   " + InteractiveTheme.borderSubtle("┆ ") +
-                        InteractiveTheme.muted(
-                            truncateToWidth("Thinking… ($thinkingCharCount chars; press Ctrl+T to expand)", collapsedW),
-                        )
+                    val collapsedW = (colW - bodyIndent - 2).coerceAtLeast(8)
+                    built += InteractiveTheme.wrapWithColumnMargins(
+                        InteractiveTheme.fillCanvas(
+                            indentStr + InteractiveTheme.muted(
+                                truncateToWidth("Thinking… ($thinkingCharCount chars; press Ctrl+T to expand)", collapsedW),
+                            ),
+                            colW,
+                        ),
+                        leftM,
+                        rightM,
+                    )
                 }
                 cachedThinkingLines = built
                 cachedThinkingWidth = width
@@ -700,22 +995,33 @@ public class AssistantMessageComponent(
             emptyList()
         }
 
-        val stopInnerW = (width - 4).coerceAtLeast(8)
+        val stopInnerW = (colW - bodyIndent - 2).coerceAtLeast(8)
+        val stopIndent = " ".repeat(bodyIndent)
         val stopLines: List<String> = when (message.stopReason) {
             StopReason.ERROR -> {
-                val errText = "✖ Error: ${message.errorMessage ?: "Request failed"}"
-                wrapTextWithAnsi(InteractiveTheme.error(errText), stopInnerW).map { "  $it" }
+                val errText = "error: ${message.errorMessage ?: "Request failed"}"
+                wrapTextWithAnsi(InteractiveTheme.error(errText), stopInnerW).map {
+                    InteractiveTheme.wrapWithColumnMargins(InteractiveTheme.fillCanvas("$stopIndent$it", colW), leftM, rightM)
+                }
             }
-            StopReason.ABORTED -> listOf("  " + InteractiveTheme.warning("◼ Aborted"))
+            StopReason.ABORTED -> listOf(
+                InteractiveTheme.wrapWithColumnMargins(
+                    InteractiveTheme.fillCanvas(stopIndent + InteractiveTheme.warning("aborted"), colW),
+                    leftM,
+                    rightM,
+                ),
+            )
             StopReason.LENGTH -> wrapTextWithAnsi(
-                InteractiveTheme.warning("⚠ Output truncated (max token limit reached)"),
+                InteractiveTheme.warning("output truncated (max token limit reached)"),
                 stopInnerW,
-            ).map { "  $it" }
+            ).map {
+                InteractiveTheme.wrapWithColumnMargins(InteractiveTheme.fillCanvas("$stopIndent$it", colW), leftM, rightM)
+            }
             else -> emptyList()
         }
 
-        // Suppress orphan `◆ Assistant` header when a finalized turn contains only tool calls
-        // (zero text, zero thinking, zero stop notice) so tool cards flow cleanly without dead headers.
+        // Suppress orphan `Assistant` header when a finalized turn contains only tool calls
+        // (zero text, zero thinking, zero stop notice) so tool rows flow cleanly without dead headers.
         val out: List<String> = if (
             mdLines.isEmpty() &&
             thinkingRendered.isEmpty() &&
@@ -724,9 +1030,8 @@ public class AssistantMessageComponent(
         ) {
             emptyList()
         } else {
-            // Zero-copy composite view over [blank, header, thinking, mdLines, stopLines]:
-            // avoids copying O(L) Markdown lines into a new ArrayList on every streaming delta.
             CompositeAssistantLines(
+                blankLine = InteractiveTheme.canvasBlank(width),
                 headerLine = headerLine,
                 thinking = thinkingRendered,
                 body = mdLines,
@@ -820,6 +1125,7 @@ public class AssistantMessageComponent(
 }
 
 private class CompositeAssistantLines(
+    private val blankLine: String,
     private val headerLine: String,
     private val thinking: List<String>,
     private val body: List<String>,
@@ -830,7 +1136,7 @@ private class CompositeAssistantLines(
     override val size: Int = bodyEnd + stopLines.size
 
     override fun get(index: Int): String = when {
-        index == 0 -> ""
+        index == 0 -> blankLine
         index == 1 -> headerLine
         index < thinkingEnd -> thinking[index - 2]
         index < bodyEnd -> body[index - thinkingEnd]
@@ -957,14 +1263,18 @@ public class ToolExecutionComponent(
             cachedWrappedBodyLines = null
         }
 
-        val railChar = when (state) {
-            ToolBoxState.PENDING -> InteractiveTheme.warning("│")
-            ToolBoxState.SUCCESS -> InteractiveTheme.borderSubtle("│")
-            ToolBoxState.ERROR -> InteractiveTheme.error("│")
-        }
-        val headPrefix = "   $railChar "
-        val rightMeta = cachedMeta?.takeIf { it.isNotBlank() }?.let { "$it " }.orEmpty()
-        val headerRow = truncateToWidth(spreadLeftRight(headPrefix + cachedHeader!!, rightMeta, width), width)
+        val pal = InteractiveTheme.current
+        val (leftM, colW, rightM) = InteractiveTheme.contentColumnBounds(width)
+        val isMonolith = pal.style == PiTuiStyle.MONOLITH
+        val headIndent = if (isMonolith) 4 else 5
+        val rightPad = if (isMonolith) 2 else 3
+        val headPrefix = " ".repeat(headIndent)
+        val rightMeta = cachedMeta?.takeIf { it.isNotBlank() }?.let { it + " ".repeat(rightPad) }.orEmpty()
+        val headerRow = InteractiveTheme.wrapWithColumnMargins(
+            InteractiveTheme.fillCanvas(spreadLeftRight(headPrefix + cachedHeader!!, rightMeta, colW), colW),
+            leftM,
+            rightM,
+        )
 
         val wrappedBody: List<String> = if (
             cachedWrappedBodyLines != null &&
@@ -978,32 +1288,43 @@ public class ToolExecutionComponent(
             val built: List<String> = if (body.isNullOrBlank()) {
                 emptyList()
             } else {
-                val bodyPrefix = "   $railChar   "
-                val bodyW = (width - 7).coerceAtLeast(1)
+                val bodyIndent = headIndent + 2
+                val bodyW = (colW - bodyIndent - rightPad).coerceAtLeast(1)
                 val isDiff = toolName == "edit"
-                val addBg = InteractiveTheme.current.diffAddBg
-                val remBg = InteractiveTheme.current.diffRemoveBg
+                val addBg = pal.diffAddBg
+                val remBg = pal.diffRemoveBg
+                val hunkBg = pal.bgSurface2
                 val checkDiffBg = isDiff && (addBg.isNotEmpty() || remBg.isNotEmpty())
+                val prefCanvas = InteractiveTheme.canvasSpaces(leftM + bodyIndent)
+                val suffCanvas = InteractiveTheme.canvasSpaces(rightM + rightPad)
                 val linesOut = ArrayList<String>(16)
                 for (rawLine in body.lineSequence()) {
-                    val rowBg = if (checkDiffBg) {
-                        when (classifyDiffPrefix(rawLine)) {
-                            '+' -> addBg
-                            '-' -> remBg
-                            else -> ""
-                        }
-                    } else {
-                        ""
+                    val diffClass = if (isDiff) classifyDiffPrefix(rawLine) else '\u0000'
+                    val isHunk = isDiff && diffClass == '\u0000' && stripAnsi(rawLine).trimStart().startsWith("@@")
+                    val rowBg = when {
+                        checkDiffBg && diffClass == '+' -> addBg
+                        checkDiffBg && diffClass == '-' -> remBg
+                        isHunk && hunkBg.isNotEmpty() -> hunkBg
+                        else -> ""
                     }
                     if (rowBg.isNotEmpty()) {
-                        val wrapped = wrapTextWithAnsi(rawLine, bodyW)
+                        val edgePrefix = when {
+                            isMonolith && (diffClass == '+' || diffClass == '-') -> {
+                                val edge = if (diffClass == '+') InteractiveTheme.diffAdd("▏") else InteractiveTheme.diffRemove("▏")
+                                "$edge "
+                            }
+                            isMonolith && isHunk -> "  "
+                            else -> " "
+                        }
+                        val edgeW = if (isMonolith && (diffClass == '+' || diffClass == '-' || isHunk)) 2 else 1
+                        val wrapped = wrapTextWithAnsi(rawLine, (bodyW - edgeW).coerceAtLeast(1))
                         for (wl in wrapped) {
-                            linesOut += truncateToWidth(bodyPrefix + InteractiveTheme.fillSurface(wl, bodyW, rowBg), width, ellipsis = "")
+                            linesOut += prefCanvas + InteractiveTheme.fillSurface("$edgePrefix$wl", bodyW, rowBg) + suffCanvas
                         }
                     } else {
                         val wrapped = wrapTextWithAnsi(rawLine, bodyW)
                         for (wl in wrapped) {
-                            linesOut += truncateToWidth(bodyPrefix + wl, width)
+                            linesOut += prefCanvas + InteractiveTheme.fillCanvas(wl, bodyW) + suffCanvas
                         }
                     }
                 }
@@ -1192,32 +1513,34 @@ public class BashExecutionComponent(
             return cachedLines!!
         }
         val res = result
+        val pal = InteractiveTheme.current
+        val (leftM, colW, rightM) = InteractiveTheme.contentColumnBounds(width)
+        val isMonolith = pal.style == PiTuiStyle.MONOLITH
+        val indent = if (isMonolith) 4 else 5
+        val rightPad = if (isMonolith) 2 else 3
         val rail = when {
-            excludedFromContext -> InteractiveTheme.muted("│")
-            res == null -> InteractiveTheme.bashBorder("│")
-            res.cancelled -> InteractiveTheme.warning("│")
-            res.exitCode == 0 && !res.timedOut -> InteractiveTheme.success("│")
-            else -> InteractiveTheme.error("│")
+            excludedFromContext -> InteractiveTheme.muted("▏")
+            res == null -> InteractiveTheme.bashBorder("▏")
+            res.cancelled -> InteractiveTheme.warning("▏")
+            res.exitCode == 0 && !res.timedOut -> InteractiveTheme.success("▏")
+            else -> InteractiveTheme.error("▏")
         }
-        val icon = when {
-            res == null -> InteractiveTheme.warning(spinnerGlyph)
-            res.cancelled -> InteractiveTheme.warning("◼")
-            res.timedOut -> InteractiveTheme.error("✗")
-            res.exitCode == 0 -> InteractiveTheme.success("✓")
-            else -> InteractiveTheme.error("✗")
-        }
-        val prefix = if (excludedFromContext) "!! " else "! "
+        val prefix = if (excludedFromContext) "!! " else "$ "
         val status = when {
             res == null -> {
                 val timePart = elapsedLabel?.let { " $it" }.orEmpty()
-                InteractiveTheme.warning("(running…$timePart Esc to cancel)")
+                InteractiveTheme.warning("$spinnerGlyph (running$timePart · Esc cancel)")
             }
             res.cancelled -> InteractiveTheme.warning("(cancelled)")
             res.timedOut -> InteractiveTheme.error("(timed out)")
             else -> InteractiveTheme.muted("(exit ${res.exitCode ?: "?"})")
         }
-        val headLeft = "   $rail $icon ${AnsiColors.bold(InteractiveTheme.primary(prefix + command))}"
-        val headerRow = truncateToWidth(spreadLeftRight(headLeft, "$status ", width), width)
+        val headLeft = " ".repeat(indent) + "$rail " + AnsiColors.bold(InteractiveTheme.primary(prefix + command))
+        val headerRow = InteractiveTheme.wrapWithColumnMargins(
+            InteractiveTheme.fillCanvas(spreadLeftRight(headLeft, status + " ".repeat(rightPad), colW), colW),
+            leftM,
+            rightM,
+        )
 
         val bodyLines = if (!bodyDirty && cachedBodyWidth == width && cachedBodyThemeVersion == themeVer) {
             cachedBodyLines
@@ -1228,12 +1551,16 @@ public class BashExecutionComponent(
                 formatLiveRingPreview(maxTailLines = 14)
             }
             val built = if (shown.isNotBlank()) {
-                val bodyPrefix = "   $rail   "
-                val bodyW = (width - 7).coerceAtLeast(10)
+                val bodyPrefix = " ".repeat(indent) + "$rail   "
+                val bodyW = (colW - indent - 4 - rightPad).coerceAtLeast(10)
                 val acc = ArrayList<String>(16)
                 for (line in shown.lineSequence()) {
                     for (wl in wrapTextWithAnsi(InteractiveTheme.secondary(line), bodyW)) {
-                        acc += truncateToWidth(bodyPrefix + wl, width)
+                        acc += InteractiveTheme.wrapWithColumnMargins(
+                            InteractiveTheme.fillCanvas(bodyPrefix + wl, colW),
+                            leftM,
+                            rightM,
+                        )
                     }
                 }
                 acc
@@ -1247,7 +1574,7 @@ public class BashExecutionComponent(
             built
         }
 
-        val out: List<String> = BlankHeaderPlusBodyLines(headerRow, bodyLines)
+        val out: List<String> = BlankHeaderPlusBodyLines(InteractiveTheme.canvasBlank(width), headerRow, bodyLines)
         cachedWidth = width
         cachedThemeVersion = themeVer
         cachedLines = out
@@ -1273,12 +1600,13 @@ private class HeaderPlusBodyLines(
 }
 
 private class BlankHeaderPlusBodyLines(
+    private val blank: String,
     private val header: String,
     private val body: List<String>,
 ) : AbstractList<String>() {
     override val size: Int = 2 + body.size
     override fun get(index: Int): String = when {
-        index == 0 -> ""
+        index == 0 -> blank
         index == 1 -> header
         index in 2 until size -> body[index - 2]
         else -> throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
@@ -1306,14 +1634,19 @@ public class SystemNoticeComponent(
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
-        val innerW = (width - 4).coerceAtLeast(8)
+        val (leftM, colW, rightM) = InteractiveTheme.contentColumnBounds(width)
+        val innerW = (colW - 6).coerceAtLeast(8)
         val styled = style(text)
         val wrapped = wrapTextWithAnsi(styled, innerW)
         val out = ArrayList<String>(wrapped.size)
-        val lead = "  " + InteractiveTheme.borderSubtle("· ")
+        val lead = "   " + InteractiveTheme.accentSoft("– ")
         for (idx in wrapped.indices) {
-            val prefix = if (idx == 0) lead else "    "
-            out += truncateToWidth(prefix + wrapped[idx], width)
+            val prefix = if (idx == 0) lead else "     "
+            out += InteractiveTheme.wrapWithColumnMargins(
+                InteractiveTheme.fillCanvas(prefix + wrapped[idx], colW),
+                leftM,
+                rightM,
+            )
         }
         cachedWidth = width
         cachedThemeVersion = themeVer
@@ -1380,7 +1713,7 @@ public class ExtensionWidgetsHudComponent(
             return existing
         }
 
-        val safeW = width
+        val (leftM, colW, rightM) = InteractiveTheme.contentColumnBounds(width)
         val rawRows = ArrayList<String>(maxDisplayLines + 2)
         var omitted = 0
         for (w in widgets) {
@@ -1390,14 +1723,16 @@ public class ExtensionWidgetsHudComponent(
                     continue
                 }
                 val prefix = if (lnIdx == 0) InteractiveTheme.accent("[${w.key}] ") else "  "
-                rawRows += truncateToWidth("  " + InteractiveTheme.borderSubtle("│ ") + prefix + InteractiveTheme.secondary(w.lines[lnIdx]), safeW)
+                val row = InteractiveTheme.fillCanvas("   " + InteractiveTheme.accentSoft("▏ ") + prefix + InteractiveTheme.secondary(w.lines[lnIdx]), colW)
+                rawRows += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
             }
         }
         if (omitted > 0) {
-            rawRows += truncateToWidth(
-                "  " + InteractiveTheme.borderSubtle("│ ") + InteractiveTheme.muted("… (+$omitted more widget line(s))"),
-                safeW,
+            val row = InteractiveTheme.fillCanvas(
+                "   " + InteractiveTheme.accentSoft("▏ ") + InteractiveTheme.muted("… (+$omitted more widget line(s))"),
+                colW,
             )
+            rawRows += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
         }
         cachedWidth = width
         cachedThemeVersion = themeVer
@@ -1495,14 +1830,17 @@ public class InspectorPanelComponent(
             return cachedLines!!
         }
 
-        val panelW = (width - 1).coerceAtLeast(10)
-        val innerW = (panelW - 2).coerceAtLeast(8)
+        val pal = InteractiveTheme.current
+        val isWatercolor = pal.style == PiTuiStyle.WATERCOLOR
+        val hasRail = !isWatercolor
+        val panelW = if (hasRail) (width - 1).coerceAtLeast(10) else width.coerceAtLeast(10)
+        val innerW = (panelW - 4).coerceAtLeast(8)
         val compact = height <= 22
         val rows = ArrayList<String>(height)
 
         fun section(title: String) {
             if (rows.isNotEmpty() && !compact) rows += ""
-            rows += InteractiveTheme.muted(AnsiColors.bold(title))
+            rows += if (isWatercolor) AnsiColors.italic(InteractiveTheme.muted(title)) else InteractiveTheme.muted(title)
         }
 
         // SESSION
@@ -1521,11 +1859,15 @@ public class InspectorPanelComponent(
 
         // MODEL
         section("MODEL")
-        rows += truncateToWidth(InteractiveTheme.accentBold("${model.provider}/${model.id}"), innerW)
-        val toggleSummary = "T:${if (showThinking) "on" else "off"} O:${if (expandTools) "full" else "brief"}"
+        rows += truncateToWidth(AnsiColors.bold(InteractiveTheme.primary(model.id)), innerW)
+        val stageColor = InteractiveTheme.effortColor(thinking)
+        val stageText = if (pal.isGrisPalette) {
+            "${thinking.name.lowercase()} · ${InteractiveTheme.chapterLabel(thinking)}"
+        } else {
+            thinking.name.lowercase()
+        }
         rows += truncateToWidth(
-            InteractiveTheme.secondary("thinking: ") + InteractiveTheme.accent(thinking.name.lowercase()) +
-                InteractiveTheme.muted(" · $toggleSummary"),
+            InteractiveTheme.muted(if (pal.isGrisPalette) "stage   " else "thinking: ") + stageColor(stageText),
             innerW,
         )
 
@@ -1533,13 +1875,13 @@ public class InspectorPanelComponent(
         section("CONTEXT")
         val ctxWindow = model.contextWindow.coerceAtLeast(1)
         val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
-        val barW = (innerW - 6).coerceIn(6, 18)
+        val barW = (innerW - 7).coerceIn(6, 18)
         val pctStyled = when {
             pct >= 90 -> InteractiveTheme.error("$pct%")
             pct >= 70 -> InteractiveTheme.warning("$pct%")
             else -> InteractiveTheme.secondary("$pct%")
         }
-        rows += InteractiveTheme.progressBar(pct, barW) + " " + pctStyled
+        rows += InteractiveTheme.progressBar(pct, barW) + "  " + pctStyled
         rows += truncateToWidth(
             InteractiveTheme.muted("${formatTokenCount(estTokens)} / ${ctxWindow / 1000}k · ${formatCostUsd(stats.cost)}"),
             innerW,
@@ -1548,7 +1890,7 @@ public class InspectorPanelComponent(
             val totalPromptTok = stats.tokens.input + stats.tokens.cacheRead + stats.tokens.cacheWrite
             val cachePart = if (stats.tokens.cacheRead > 0 && totalPromptTok > 0) {
                 val hitPct = ((stats.tokens.cacheRead.toDouble() / totalPromptTok) * 100.0).roundToInt().coerceIn(0, 100)
-                " · CH $hitPct%"
+                " · cache $hitPct%"
             } else {
                 ""
             }
@@ -1559,23 +1901,23 @@ public class InspectorPanelComponent(
         }
 
         // TOOLS
-        section(if (tools.isEmpty()) "TOOLS" else "TOOLS (${tools.size})")
+        section(if (tools.isEmpty()) "TOOLS" else "TOOLS · ${tools.size}")
         if (tools.isEmpty()) {
-            rows += InteractiveTheme.muted("No tools run yet")
+            rows += InteractiveTheme.muted("none yet")
         } else {
             val maxTools = if (compact) 3 else 5
             for (t in tools.takeLast(maxTools)) {
-                val icon = when (t.state) {
-                    ToolBoxState.PENDING -> InteractiveTheme.warning(t.spinnerGlyph)
-                    ToolBoxState.SUCCESS -> InteractiveTheme.success("✓")
-                    ToolBoxState.ERROR -> InteractiveTheme.error("✗")
+                val verbStyle: (String) -> String = when (t.state) {
+                    ToolBoxState.PENDING -> InteractiveTheme::warning
+                    ToolBoxState.ERROR -> InteractiveTheme::error
+                    ToolBoxState.SUCCESS -> if (t.toolName == "edit" || t.toolName == "write") InteractiveTheme::accent else InteractiveTheme::success
                 }
                 val suffix = if (t.state == ToolBoxState.PENDING && !t.elapsedText.isNullOrBlank()) {
                     " " + InteractiveTheme.warning(t.elapsedText)
                 } else {
-                    " " + InteractiveTheme.muted(t.target)
+                    " " + InteractiveTheme.secondary(t.target)
                 }
-                rows += truncateToWidth("$icon ${InteractiveTheme.primary(t.toolName)}$suffix", innerW)
+                rows += truncateToWidth(verbStyle(t.toolName.padEnd(5)) + suffix, innerW)
             }
         }
 
@@ -1585,19 +1927,19 @@ public class InspectorPanelComponent(
             rows += InteractiveTheme.muted("none configured")
         } else {
             for (snap in mcpSnaps.take(if (compact) 2 else 4)) {
-                val dot = when (snap.status) {
-                    McpConnectionStatus.CONNECTED -> InteractiveTheme.success("●")
-                    McpConnectionStatus.CONNECTING -> InteractiveTheme.warning("◌")
-                    else -> InteractiveTheme.error("○")
+                val nameStyled = when (snap.status) {
+                    McpConnectionStatus.CONNECTED -> InteractiveTheme.secondary(snap.name)
+                    McpConnectionStatus.CONNECTING -> InteractiveTheme.warning(snap.name)
+                    else -> InteractiveTheme.error(snap.name)
                 }
                 rows += truncateToWidth(
-                    "$dot ${InteractiveTheme.primary(snap.name)} " + InteractiveTheme.muted("(${snap.tools.size} tools)"),
+                    "$nameStyled " + InteractiveTheme.muted("· ${snap.tools.size} tools"),
                     innerW,
                 )
             }
         }
 
-        // EXTENSION STATUSES & WIDGETS (shown when registered via ctx.ui.setStatus / setWidget)
+        // EXTENSION STATUSES & WIDGETS
         if (extStatuses.isNotEmpty() || extWidgets.isNotEmpty()) {
             section("EXTENSIONS")
             for (st in extStatuses.take(if (compact) 2 else 3)) {
@@ -1620,29 +1962,52 @@ public class InspectorPanelComponent(
             }
         }
 
-        // QUICK KEYS (shown when vertical space allows)
+        // KEYS (shown when vertical space allows)
         if (!compact && rows.size + 6 < height - 2) {
-            section("QUICK KEYS")
-            rows += InteractiveTheme.accent("Ctrl+K ") + InteractiveTheme.muted("Command palette")
-            rows += InteractiveTheme.accent("Ctrl+B ") + InteractiveTheme.muted("Toggle inspector")
-            rows += InteractiveTheme.accent("Ctrl+O ") + InteractiveTheme.muted("Expand tools")
-            rows += InteractiveTheme.accent("Ctrl+T ") + InteractiveTheme.muted("Fold thinking")
+            section("KEYS")
+            val keyStyle: (String) -> String = { InteractiveTheme.dirEntry(it) }
+            rows += keyStyle("Ctrl+K  ") + InteractiveTheme.muted("palette")
+            rows += keyStyle("Ctrl+O  ") + InteractiveTheme.muted("expand tools")
+            rows += keyStyle("Ctrl+T  ") + InteractiveTheme.muted("fold thinking")
         }
 
-        val bg1 = InteractiveTheme.current.bgSurface1
-        val bg2 = InteractiveTheme.current.bgSurface2
-        val vBar = InteractiveTheme.borderSubtle("│")
-        val titleRow = spreadLeftRight(" " + InteractiveTheme.accentBold("Inspector"), InteractiveTheme.muted("Ctrl+B "), panelW)
+        val bgInsp = pal.bgInspector
+        val canvasSpacer = InteractiveTheme.canvasSpaces(1)
+        val titleRow = spreadLeftRight(
+            "  " + AnsiColors.bold(InteractiveTheme.primary("Inspector")),
+            InteractiveTheme.muted("Ctrl+B  "),
+            panelW,
+        )
+        val dividerW = (panelW - 4).coerceAtLeast(4)
+        val dividerInner = InteractiveTheme.featheredRule(
+            width = dividerW,
+            peakRgb = pal.ruleSoftRgb,
+            edgeRgb = pal.ruleEdgeRgb,
+            midRgb = pal.ruleMidRgb,
+            peakRatio = 0.15,
+            bgCode = bgInsp,
+            peakStrength = 0.45,
+        )
+        val dividerRow = InteractiveTheme.fillSurface("  $dividerInner  ", panelW, bgInsp)
 
         val out = ArrayList<String>(height.coerceAtLeast(2))
-        out += vBar + InteractiveTheme.fillSurface(titleRow, panelW, bg1)
+        out += (if (hasRail) canvasSpacer else "") + InteractiveTheme.fillSurface(titleRow, panelW, bgInsp)
         if (height >= 2) {
-            out += InteractiveTheme.borderSubtle("┼" + "─".repeat(panelW))
+            out += (if (hasRail) canvasSpacer else "") + dividerRow
         }
         val bodyRows = (height - 2).coerceAtLeast(0)
         for (r in 0 until bodyRows) {
-            val content = if (r < rows.size) " " + truncateToWidth(rows[r], innerW) else ""
-            out += vBar + InteractiveTheme.fillSurface(content, panelW, bg2)
+            val content = if (r < rows.size) "  " + truncateToWidth(rows[r], innerW) else ""
+            val railCell = if (!hasRail) {
+                ""
+            } else {
+                val vStr = when {
+                    r == 0 || r >= bodyRows - 2 -> if (pal.useFeatheredRules) AnsiColors.fgRgb(pal.ruleEdgeRgb.r, pal.ruleEdgeRgb.g, pal.ruleEdgeRgb.b) + "│\u001B[39m" else InteractiveTheme.borderSubtle("│")
+                    else -> InteractiveTheme.borderSubtle("│")
+                }
+                if (pal.bgCanvas.isEmpty()) vStr else InteractiveTheme.applyBg(vStr, pal.bgCanvas)
+            }
+            out += railCell + InteractiveTheme.fillSurface(content, panelW, bgInsp)
         }
 
         cachedWidth = width
@@ -1801,7 +2166,13 @@ public class FooterComponent(
             spreadLeftRight(left, right, width)
         }
 
-        val rendered = listOf(padToWidth(truncateToWidth(line, width, ellipsis = ""), width))
+        val rendered = listOf(
+            if (InteractiveTheme.current.bgCanvas.isEmpty()) {
+                padToWidth(truncateToWidth(line, width, ellipsis = ""), width)
+            } else {
+                InteractiveTheme.fillCanvas(line, width)
+            },
+        )
         cachedWidth = width
         cachedModel = model
         cachedThinkingLevel = thinking

@@ -156,7 +156,7 @@ public class FilterableSelectModal(
             mutedStyle = InteractiveTheme::muted,
         )
         val searchRow = spreadLeftRight(
-            InteractiveTheme.accent("⌕ ") + queryDisplay,
+            InteractiveTheme.accent("› ") + queryDisplay,
             countTag,
             width,
         )
@@ -392,7 +392,7 @@ public class CommandPaletteComponent(
             placeholderStyle = InteractiveTheme::muted,
             mutedStyle = InteractiveTheme::muted,
         )
-        val searchRow = spreadLeftRight(InteractiveTheme.accent("⌘ ") + queryDisplay, badge, width)
+        val searchRow = spreadLeftRight(InteractiveTheme.accent("› ") + queryDisplay, badge, width)
         val divider = if (cachedDividerWidth == width && cachedDividerThemeVer == themeVer) {
             cachedDivider
         } else {
@@ -429,7 +429,7 @@ public class CommandPaletteComponent(
                 val cachedRow = if (selected) indexed.cachedSelectedRow else indexed.cachedNormalRow
                 out += cachedRow ?: run {
                     val item = indexed.entry
-                    val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
+                    val arrow = if (selected) InteractiveTheme.accentBold("› ") else "  "
                     val catText = item.category.label.padEnd(7)
                     val catStyled = when (item.category) {
                         PaletteCategory.MODEL -> InteractiveTheme.accent(catText)
@@ -440,7 +440,7 @@ public class CommandPaletteComponent(
                     }
                     val labelStyled = if (selected) AnsiColors.bold(InteractiveTheme.primary(item.label)) else InteractiveTheme.primary(item.label)
                     val isCurrentItem = item.meta.startsWith("current") || item.meta == "active"
-                    val statusDot = if (isCurrentItem) InteractiveTheme.success("● ") else ""
+                    val statusDot = if (isCurrentItem) InteractiveTheme.success("· ") else ""
                     val metaStyled = when {
                         item.meta.isBlank() -> ""
                         selected -> InteractiveTheme.secondary(item.meta)
@@ -792,7 +792,7 @@ public class ModelSelectorModal(
             placeholderStyle = InteractiveTheme::muted,
             mutedStyle = InteractiveTheme::muted,
         )
-        val searchRow = spreadLeftRight(InteractiveTheme.accent("⌕ ") + queryDisplay, scopeBadge, width)
+        val searchRow = spreadLeftRight(InteractiveTheme.accent("› ") + queryDisplay, scopeBadge, width)
         val divider = if (cachedDividerWidth == width && cachedDividerThemeVer == themeVer) {
             cachedDivider
         } else {
@@ -835,8 +835,8 @@ public class ModelSelectorModal(
                 val cachedRow = if (selected) indexed.cachedSelectedRow else indexed.cachedNormalRow
                 out += cachedRow ?: run {
                     val item = indexed.item
-                    val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
-                    val authDot = if (item.isAvailable) InteractiveTheme.success("●") else InteractiveTheme.muted("○")
+                    val arrow = if (selected) InteractiveTheme.accentBold("› ") else "  "
+                    val authDot = if (item.isAvailable) InteractiveTheme.success("·") else InteractiveTheme.muted(" ")
                     val idStyled = if (selected) {
                         AnsiColors.bold(InteractiveTheme.primary(indexed.idPlain))
                     } else {
@@ -1678,7 +1678,7 @@ public class InteractiveLoginModal(
                     lastSelectStartRow = out.size
                     currentPrompt.options.forEachIndexed { idx, opt ->
                         val selected = idx == promptSelectIdx
-                        val arrow = if (selected) InteractiveTheme.accentBold("→ ") else "  "
+                        val arrow = if (selected) InteractiveTheme.accentBold("› ") else "  "
                         val labelStyled = if (selected) AnsiColors.bold(InteractiveTheme.primary(opt.label)) else InteractiveTheme.primary(opt.label)
                         val desc = opt.description?.takeIf { it.isNotBlank() }?.let {
                             if (selected) InteractiveTheme.secondary(" · $it") else InteractiveTheme.muted(" · $it")

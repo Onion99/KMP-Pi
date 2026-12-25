@@ -26,7 +26,9 @@ import dev.pi.coding.modes.interactive.ModelSelectorItem
 import dev.pi.coding.modes.interactive.ModelSelectorModal
 import dev.pi.coding.modes.interactive.ModelSelectorScope
 import dev.pi.coding.modes.interactive.PiThemePalettes
+import dev.pi.coding.modes.interactive.PiTuiStyle
 import dev.pi.coding.modes.interactive.SystemNoticeComponent
+import dev.pi.coding.modes.interactive.ThemeLoader
 import dev.pi.coding.modes.interactive.ToolExecutionComponent
 import dev.pi.coding.modes.interactive.UserMessageComponent
 import dev.pi.coding.platform.InMemoryFileSystem
@@ -47,6 +49,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.math.pow
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -700,6 +703,254 @@ class TuiRedesignTest {
             session.close()
         } finally {
             InteractiveTheme.applyTheme(prevTheme)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun grisV2ThemesExposeAllThreeDirectionsWithZeroDecorativeSymbolsAndMonolithDrawer() = runTest {
+        val prevTheme = InteractiveTheme.current
+        try {
+            val fs = InMemoryFileSystem("/workspace")
+            val available = ThemeLoader.listAvailableNames("/agent", fs)
+            assertTrue("dark" in available && "light" in available && "minimal" in available)
+            assertTrue("classic-boxed" in available, "Classic rounded-box preset must be selectable: $available")
+            assertTrue("gris-nocturne" in available, "Direction A preset must be selectable: $available")
+            assertTrue("gris-watercolor" in available, "Direction B preset must be selectable: $available")
+            assertTrue("gris-monolith" in available, "Direction C preset must be selectable: $available")
+
+            assertEquals(PiTuiStyle.HAIRLINE, PiThemePalettes.DARK.style)
+            assertEquals(PiTuiStyle.HAIRLINE, PiThemePalettes.LIGHT.style)
+            assertEquals(PiTuiStyle.HAIRLINE, PiThemePalettes.MINIMAL.style)
+            assertEquals(PiTuiStyle.CLASSIC_BOXED, PiThemePalettes.CLASSIC_BOXED.style)
+            assertEquals(PiTuiStyle.HAIRLINE, PiThemePalettes.GRIS_NOCTURNE.style)
+            assertEquals(PiTuiStyle.WATERCOLOR, PiThemePalettes.GRIS_WATERCOLOR.style)
+            assertEquals(PiTuiStyle.MONOLITH, PiThemePalettes.GRIS_MONOLITH.style)
+
+            // Classic built-ins preserve original GitHub Dark / Light palettes (distinct from Gris A/B/C)
+            assertFalse(PiThemePalettes.DARK.isGrisPalette)
+            assertFalse(PiThemePalettes.LIGHT.isGrisPalette)
+            assertFalse(PiThemePalettes.MINIMAL.isGrisPalette)
+            assertFalse(PiThemePalettes.CLASSIC_BOXED.isGrisPalette)
+            assertTrue(PiThemePalettes.GRIS_NOCTURNE.isGrisPalette)
+            assertTrue(PiThemePalettes.GRIS_WATERCOLOR.isGrisPalette)
+            assertTrue(PiThemePalettes.GRIS_MONOLITH.isGrisPalette)
+            assertEquals(dev.pi.tui.util.AnsiColors.fgHex("#58A6FF"), PiThemePalettes.DARK.accentFg)
+            assertEquals(dev.pi.tui.util.AnsiColors.fgHex("#0969DA"), PiThemePalettes.LIGHT.accentFg)
+            assertFalse(PiThemePalettes.DARK.accentFg == PiThemePalettes.GRIS_NOCTURNE.accentFg)
+            assertFalse(PiThemePalettes.LIGHT.accentFg == PiThemePalettes.GRIS_WATERCOLOR.accentFg)
+
+            val model = demoModel("claude-sonnet-4-5", "anthropic")
+            val faux = FauxProvider(scope = this) { m, _, _ ->
+                AssistantMessage(
+                    content = listOf(
+                        ThinkingContent("Checking orthogonal border geometry."),
+                        TextContent("Updated theme tokens:\n\n- Pure horizontal hairlines\n\n```kotlin\nval accent = \"#DE7E91\"\n```"),
+                    ),
+                    api = m.api,
+                    provider = m.provider,
+                    model = m.id,
+                    stopReason = StopReason.STOP,
+                )
+            }
+            val session = createAgentSession(
+                CreateAgentSessionOptions(
+                    cwd = "/workspace",
+                    agentDir = "/agent",
+                    model = model,
+                    thinkingLevel = ThinkingLevel.HIGH,
+                    noTools = true,
+                    enableMcp = false,
+                    sessionManager = SessionManager.inMemory("/workspace", fs),
+                    settingsManager = SettingsManager.inMemory(),
+                    streamFn = { m, c, o -> faux.stream(m, c, o) },
+                    fs = fs,
+                ),
+            )
+            val vt = VirtualTerminal(columns = 128, rows = 32)
+            val mode = InteractiveMode(
+                session = session,
+                terminal = vt,
+                options = InteractiveModeOptions(tuiMode = TuiMode.FULLSCREEN, connectMcpOnStart = false),
+                parentScope = this,
+            )
+            val job = async { mode.run() }
+            advanceUntilIdle()
+
+            // Classic DARK welcome banner uses clean thinking label (no duplicate "high (high)" or Gris chapter tag)
+            val welcomeScreen = vt.plainScreenText()
+            assertTrue("thinking: high" in welcomeScreen, "Classic dark welcome banner should show clean thinking label:\n$welcomeScreen")
+            assertFalse("high (high)" in welcomeScreen, "Duplicate thinking label leaked:\n$welcomeScreen")
+
+            // Verify /theme picker lists classic-boxed + all A/B/C style options
+            vt.sendText("/theme\r")
+            advanceUntilIdle()
+            val pickerScreen = vt.plainScreenText()
+            assertTrue(
+                "classic-boxed" in pickerScreen &&
+                    "gris-nocturne" in pickerScreen &&
+                    "gris-watercolor" in pickerScreen &&
+                    "gris-monolith" in pickerScreen,
+                "Theme picker must expose classic-boxed + A/B/C presets:\n$pickerScreen",
+            )
+            vt.sendInput("\u001B") // close picker
+            advanceUntilIdle()
+
+            // Seed a real conversation turn
+            vt.sendText("Refactor theme tokens\r")
+            advanceUntilIdle()
+
+            // Verify all 6 built-in themes render cleanly at 44x14, 80x24, 128x32 with zero ugly ornamental glyphs or rounded cages
+            val bannedOrnaments = listOf("◆", "◇", "◈", "✧", "✦", "◦", "╭", "╰", "▎", "┆")
+            for (themeName in listOf("dark", "light", "minimal", "gris-nocturne", "gris-watercolor", "gris-monolith")) {
+                vt.sendText("/theme $themeName\r")
+                advanceUntilIdle()
+                assertEquals(themeName, InteractiveTheme.current.name)
+                for ((cols, rows) in listOf(44 to 14, 80 to 24, 128 to 32)) {
+                    vt.resize(cols, rows)
+                    mode.tui.renderNow(force = true)
+                    val rendered = vt.getRenderedLines()
+                    assertTrue(rendered.all { visibleWidth(it) <= cols }, "Overflow in $themeName at ${cols}x$rows")
+                    assertTrue(rendered.none { CURSOR_MARKER in it || FAKE_CURSOR_START in it }, "Leaked cursor marker in $themeName at ${cols}x$rows")
+                    val plain = vt.plainScreenText()
+                    for (sym in bannedOrnaments) {
+                        assertFalse(sym in plain, "Banned ornamental/cage glyph '$sym' appeared in $themeName at ${cols}x$rows:\n$plain")
+                    }
+                }
+            }
+
+            // Verify classic-boxed restores original rounded-box borders & user rail cleanly across viewport sizes
+            vt.sendText("/theme classic-boxed\r")
+            advanceUntilIdle()
+            assertEquals("classic-boxed", InteractiveTheme.current.name)
+            for ((cols, rows) in listOf(44 to 14, 80 to 24, 128 to 32)) {
+                vt.resize(cols, rows)
+                mode.tui.renderNow(force = true)
+                val rendered = vt.getRenderedLines()
+                assertTrue(rendered.all { visibleWidth(it) <= cols }, "Overflow in classic-boxed at ${cols}x$rows")
+                assertTrue(rendered.none { CURSOR_MARKER in it || FAKE_CURSOR_START in it }, "Leaked cursor marker in classic-boxed at ${cols}x$rows")
+            }
+            val boxedPlain = vt.plainScreenText()
+            assertTrue("╭" in boxedPlain && "╰" in boxedPlain, "classic-boxed must render rounded borders:\n$boxedPlain")
+            assertTrue("▎" in boxedPlain, "classic-boxed must render classic thick user rail:\n$boxedPlain")
+
+            // Direction C (gris-monolith) at 128x32: centered layout hides permanent split, Ctrl+B toggles floating Inspector drawer
+            vt.sendText("/theme gris-monolith\r")
+            advanceUntilIdle()
+            vt.resize(128, 32)
+            mode.tui.renderNow(force = true)
+            assertTrue(mode.isMonolithActive(128))
+            assertFalse(mode.isSplitActive(128))
+            assertFalse("Inspector" in vt.plainScreenText(), "Monolith default view must keep permanent sidebar hidden")
+
+            vt.sendInput("\u0002") // Ctrl+B opens Monolith Inspector drawer
+            advanceUntilIdle()
+            assertTrue(mode.isInspectorVisible())
+            assertTrue("Inspector" in vt.plainScreenText(), "Ctrl+B must open Inspector drawer in Monolith mode")
+
+            vt.sendInput("\u0002") // Ctrl+B closes Monolith Inspector drawer
+            advanceUntilIdle()
+            assertFalse(mode.isInspectorVisible())
+            assertFalse("Inspector" in vt.plainScreenText(), "Second Ctrl+B must close Inspector drawer")
+
+            mode.requestExit(0)
+            assertEquals(0, job.await())
+            session.close()
+        } finally {
+            InteractiveTheme.applyTheme(prevTheme)
+        }
+    }
+
+    @Test
+    fun allBuiltInTrueColorThemesMeetContrastAndElevationInvariants() {
+        fun parseAnsiRgb(sgr: String): Triple<Int, Int, Int>? {
+            val idx = sgr.indexOf(";2;")
+            if (idx < 0) return null
+            val end = sgr.indexOf('m', idx)
+            if (end < 0) return null
+            val parts = sgr.substring(idx + 3, end).split(';')
+            if (parts.size != 3) return null
+            val r = parts[0].toIntOrNull() ?: return null
+            val g = parts[1].toIntOrNull() ?: return null
+            val b = parts[2].toIntOrNull() ?: return null
+            return Triple(r, g, b)
+        }
+
+        fun relativeLuminance(rgb: Triple<Int, Int, Int>): Double {
+            fun chan(v: Int): Double {
+                val c = v / 255.0
+                return if (c <= 0.03928) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+            }
+            return 0.2126 * chan(rgb.first) + 0.7152 * chan(rgb.second) + 0.0722 * chan(rgb.third)
+        }
+
+        fun contrastRatio(fg: Triple<Int, Int, Int>, bg: Triple<Int, Int, Int>): Double {
+            val l1 = relativeLuminance(fg)
+            val l2 = relativeLuminance(bg)
+            return (maxOf(l1, l2) + 0.05) / (minOf(l1, l2) + 0.05)
+        }
+
+        val themesWithCanvas = listOf(
+            PiThemePalettes.DARK to Triple(13, 17, 23),
+            PiThemePalettes.CLASSIC_BOXED to Triple(13, 17, 23),
+            PiThemePalettes.LIGHT to Triple(255, 255, 255),
+            PiThemePalettes.GRIS_NOCTURNE to Triple(17, 19, 26),
+            PiThemePalettes.GRIS_WATERCOLOR to Triple(245, 241, 235),
+            PiThemePalettes.GRIS_MONOLITH to Triple(13, 15, 20),
+        )
+
+        for ((pal, fallbackCanvas) in themesWithCanvas) {
+            val canvas = parseAnsiRgb(pal.bgCanvas) ?: fallbackCanvas
+            val s1 = requireNotNull(parseAnsiRgb(pal.bgSurface1)) { "${pal.name} missing bgSurface1 RGB" }
+            val s2 = requireNotNull(parseAnsiRgb(pal.bgSurface2)) { "${pal.name} missing bgSurface2 RGB" }
+            val modal = requireNotNull(parseAnsiRgb(pal.bgModal)) { "${pal.name} missing bgModal RGB" }
+            val sel = requireNotNull(parseAnsiRgb(pal.bgSelected)) { "${pal.name} missing bgSelected RGB" }
+            val fg1 = requireNotNull(parseAnsiRgb(pal.fgPrimary)) { "${pal.name} missing fgPrimary RGB" }
+            val fg2 = requireNotNull(parseAnsiRgb(pal.fgSecondary)) { "${pal.name} missing fgSecondary RGB" }
+            val muted = requireNotNull(parseAnsiRgb(pal.fgMuted)) { "${pal.name} missing fgMuted RGB" }
+            val acc = requireNotNull(parseAnsiRgb(pal.accentFg)) { "${pal.name} missing accentFg RGB" }
+            val user = requireNotNull(parseAnsiRgb(pal.userLabelFg)) { "${pal.name} missing userLabelFg RGB" }
+            val track = requireNotNull(parseAnsiRgb(pal.trackMutedFg)) { "${pal.name} missing trackMutedFg RGB" }
+            val dAddBg = requireNotNull(parseAnsiRgb(pal.diffAddBg))
+            val dAddHi = requireNotNull(parseAnsiRgb(pal.diffAddHighlightBg))
+            val dAddFg = requireNotNull(parseAnsiRgb(pal.diffAddFg))
+            val dRemBg = requireNotNull(parseAnsiRgb(pal.diffRemoveBg))
+            val dRemHi = requireNotNull(parseAnsiRgb(pal.diffRemoveHighlightBg))
+            val dRemFg = requireNotNull(parseAnsiRgb(pal.diffRemoveFg))
+
+            fun assertMinContrast(label: String, fg: Triple<Int, Int, Int>, bg: Triple<Int, Int, Int>, minRatio: Double) {
+                val actual = contrastRatio(fg, bg)
+                assertTrue(actual >= minRatio, "${pal.name} $label contrast $actual < $minRatio ($fg on $bg)")
+            }
+
+            assertFalse(modal == canvas, "${pal.name} modal surface must visually separate from canvas")
+            assertFalse(modal == s2, "${pal.name} modal surface must elevate distinctly above inspector/surface2")
+            assertFalse(sel == modal, "${pal.name} selected row must visually separate from modal surface")
+            assertMinContrast("fgPrimary/canvas", fg1, canvas, 7.0)
+            assertMinContrast("fgPrimary/s1", fg1, s1, 7.0)
+            assertMinContrast("fgPrimary/s2", fg1, s2, 7.0)
+            assertMinContrast("fgPrimary/modal", fg1, modal, 7.0)
+            assertMinContrast("fgPrimary/selected", fg1, sel, 5.5)
+            assertMinContrast("fgSecondary/canvas", fg2, canvas, 4.5)
+            assertMinContrast("fgMuted/canvas", muted, canvas, 3.8)
+            assertMinContrast("fgMuted/modal", muted, modal, 3.5)
+            assertMinContrast("accent/canvas", acc, canvas, 4.5)
+            assertMinContrast("accent/selected", acc, sel, 3.5)
+            assertMinContrast("userLabel/s1", user, s1, 4.5)
+            assertMinContrast("diffAddFg/diffAddBg", dAddFg, dAddBg, 4.5)
+            assertMinContrast("diffAddFg/diffAddHighlightBg", dAddFg, dAddHi, 4.5)
+            assertMinContrast("diffRemoveFg/diffRemoveBg", dRemFg, dRemBg, 4.5)
+            assertMinContrast("diffRemoveFg/diffRemoveHighlightBg", dRemFg, dRemHi, 4.5)
+            assertMinContrast("trackMuted/modal", track, modal, 1.8)
+            for ((lvlName, sgr) in listOf(
+                "low" to pal.thinkingLowFg,
+                "medium" to pal.thinkingMediumFg,
+                "high" to pal.thinkingHighFg,
+                "max" to pal.thinkingMaxFg,
+            )) {
+                val rgb = requireNotNull(parseAnsiRgb(sgr)) { "${pal.name} missing thinking $lvlName RGB" }
+                assertMinContrast("thinking-$lvlName/modal", rgb, modal, 4.0)
+            }
         }
     }
 }

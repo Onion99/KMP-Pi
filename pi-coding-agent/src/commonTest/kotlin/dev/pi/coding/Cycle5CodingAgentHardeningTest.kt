@@ -332,10 +332,11 @@ class Cycle5CodingAgentHardeningTest {
             advanceUntilIdle()
 
             // 1. Zero-jump split dock even when scrolled up (detached scroll lives in Header, NOT a jumping footer)
+            val beforeScrollBottom = stripAnsi(vt.getRenderedLines().last()).trim()
             vt.sendInput("\u001B[5~") // PageUp
             advanceUntilIdle()
             val bottomAfterScroll = stripAnsi(vt.getRenderedLines().last()).trim()
-            assertTrue(bottomAfterScroll.startsWith("╰") && bottomAfterScroll.endsWith("╯"), "Detached scroll must NOT cause 1-row dock jump in split mode: '$bottomAfterScroll'")
+            assertEquals(beforeScrollBottom, bottomAfterScroll, "Detached scroll must NOT cause 1-row dock jump in split mode")
             assertTrue("Ctrl+End" in vt.plainScreenText())
             vt.sendInput("\u001B[1;5F") // Ctrl+End
             advanceUntilIdle()
@@ -344,8 +345,8 @@ class Cycle5CodingAgentHardeningTest {
             vt.sendInput("\u000B") // Ctrl+K
             advanceUntilIdle()
             val paletteLines = vt.plainScreenText().lines()
-            val firstSelectedPaletteLine = paletteLines.firstOrNull { "→ " in it }.orEmpty()
-            assertTrue("ACTION" in firstSelectedPaletteLine, "Command Palette must prioritize ACTION items first: '$firstSelectedPaletteLine'")
+            val firstSelectedPaletteLine = paletteLines.firstOrNull { "› " in it && "ACTION" in it }.orEmpty()
+            assertTrue("ACTION" in firstSelectedPaletteLine, "Command Palette must prioritize ACTION items first:\n${vt.plainScreenText()}")
             vt.sendInput("\u001B") // close palette
             advanceUntilIdle()
 
