@@ -55,7 +55,7 @@ import kotlinx.serialization.json.put
 
 /**
  * OpenAI Chat Completions streaming API adapter (`openai-completions`).
- * Works with OpenAI, DeepSeek, Groq, OpenRouter, xAI, Ollama, vLLM, and OpenAI-compatible gateways.
+ * Works with OpenAI, DeepSeek, Groq, OpenRouter, xAI, Z.AI (GLM), Ollama, vLLM, and OpenAI-compatible gateways.
  */
 public class OpenAiCompletionsApi(
     private val httpClient: HttpClient,
@@ -358,6 +358,9 @@ public class OpenAiCompletionsApi(
 
             if (tools.isNotEmpty()) {
                 put("tools", JsonArray(tools.map(::convertTool)))
+                if (resolveZaiToolStream(model)) {
+                    put("tool_stream", true)
+                }
                 when (options.toolChoice) {
                     ToolChoice.AUTO -> put("tool_choice", "auto")
                     ToolChoice.NONE -> put("tool_choice", "none")
@@ -366,18 +369,33 @@ public class OpenAiCompletionsApi(
             }
 
             val reasoning = options.reasoning
-            val supportsReasoningEffort = model.compat?.supportsReasoningEffort ?: isOpenAiProvider
-            if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF &&
+            val thinkingFormat = resolveCompletionsThinkingFormat(model)
+            val supportsReasoningEffort = resolveCompletionsSupportsReasoningEffort(model)
+            if (thinkingFormat == "zai" && model.reasoning) {
+                if (reasoning != null && reasoning != ThinkingLevel.OFF) {
+                    put(
+                        "thinking",
+                        buildJsonObject {
+                            put("type", "enabled")
+                            put("clear_thinking", false)
+                        },
+                    )
+                    if (supportsReasoningEffort) {
+                        val effort = resolveCompletionsReasoningEffort(model, reasoning)
+                        if (effort != null) put("reasoning_effort", effort)
+                    }
+                } else {
+                    put(
+                        "thinking",
+                        buildJsonObject {
+                            put("type", "disabled")
+                        },
+                    )
+                }
+            } else if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF &&
                 supportsReasoningEffort
             ) {
-                val effort = when (clampThinkingLevel(model, reasoning)) {
-                    ThinkingLevel.MINIMAL -> "minimal"
-                    ThinkingLevel.LOW -> "low"
-                    ThinkingLevel.MEDIUM -> "medium"
-                    ThinkingLevel.HIGH -> "high"
-                    ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "xhigh"
-                    ThinkingLevel.OFF -> null
-                }
+                val effort = resolveCompletionsReasoningEffort(model, reasoning)
                 if (effort != null) put("reasoning_effort", effort)
             }
 
@@ -553,5 +571,41 @@ public class OpenAiCompletionsApi(
 
     private companion object {
         val DEFAULT_REASONING_KEYS = listOf("reasoning_content", "reasoning", "reasoning_text")
+    }
+}
+
+internal fun isZaiCompletionsModel(model: Model): Boolean {
+    val provider = model.provider.lowercase()
+    val baseUrl = model.baseUrl.lowercase()
+    return provider == KnownProvider.ZAI ||
+        provider == KnownProvider.ZAI_CODING_CN ||
+        "api.z.ai" in baseUrl ||
+        "open.bigmodel.cn" in baseUrl
+}
+
+internal fun resolveCompletionsThinkingFormat(model: Model): String? =
+    model.compat?.thinkingFormat?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        ?: if (isZaiCompletionsModel(model)) "zai" else null
+
+internal fun resolveCompletionsSupportsReasoningEffort(model: Model): Boolean =
+    model.compat?.supportsReasoningEffort ?: model.provider.equals(KnownProvider.OPENAI, ignoreCase = true)
+
+internal fun resolveZaiToolStream(model: Model): Boolean =
+    model.compat?.zaiToolStream ?: false
+
+internal fun resolveCompletionsReasoningEffort(model: Model, level: ThinkingLevel): String? {
+    val clamped = clampThinkingLevel(model, level)
+    val explicitMap = model.thinkingLevelMap
+    if (explicitMap != null && clamped in explicitMap) {
+        return explicitMap[clamped]
+    }
+    return when (clamped) {
+        ThinkingLevel.OFF -> null
+        ThinkingLevel.MINIMAL -> "minimal"
+        ThinkingLevel.LOW -> "low"
+        ThinkingLevel.MEDIUM -> "medium"
+        ThinkingLevel.HIGH -> "high"
+        ThinkingLevel.XHIGH -> "xhigh"
+        ThinkingLevel.MAX -> "max"
     }
 }

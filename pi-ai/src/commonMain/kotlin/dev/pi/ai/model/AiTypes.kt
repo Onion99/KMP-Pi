@@ -50,6 +50,8 @@ public object KnownProvider {
     public const val GROQ: String = "groq"
     public const val OPENROUTER: String = "openrouter"
     public const val XAI: String = "xai"
+    public const val ZAI: String = "zai"
+    public const val ZAI_CODING_CN: String = "zai-coding-cn"
     public const val OLLAMA: String = "ollama"
     public const val FAUX: String = "faux"
 }
@@ -372,6 +374,8 @@ public data class ModelCompat(
     val supportsMidConvoSystemMessages: Boolean? = null,
     val supportsReasoningEffort: Boolean? = null,
     val reasoningField: String? = null,
+    val thinkingFormat: String? = null,
+    val zaiToolStream: Boolean? = null,
 )
 
 @Serializable

@@ -15,8 +15,13 @@ private const val VERTEX_DEFAULT_ADC_PATH: String = "~/.config/gcloud/applicatio
 public class EnvApiKeyAuthHandler(
     override val name: String,
     private val envVars: List<String>,
+    private val infoMessage: String? = null,
+    private val links: List<Pair<String, String>> = emptyList(),
 ) : ApiKeyAuthHandler {
     override suspend fun login(interaction: AuthInteraction): ApiKeyCredential {
+        if (!infoMessage.isNullOrBlank() || links.isNotEmpty()) {
+            interaction.notify(AuthEvent.Info(message = infoMessage.orEmpty(), links = links))
+        }
         val key = interaction.prompt(AuthPrompt.Secret("Enter $name")).trim()
         require(key.isNotEmpty()) { "$name cannot be empty" }
         return ApiKeyCredential(key = key)
@@ -191,6 +196,9 @@ public class AuthManager(
             "google-ultra", "ai-ultra", "gemini-ultra" -> KnownProvider.GOOGLE_AI_ULTRA
             "vertex", "vertexai", "vertex-ai" -> KnownProvider.GOOGLE_VERTEX
             "claude" -> KnownProvider.ANTHROPIC
+            "glm", "z-ai", "z.ai", "zai-coding-plan" -> KnownProvider.ZAI
+            "glm-cn", "glm-coding-cn", "zai-cn", "zhipu", "zhipuai", "zhipu-cn", "zhipuai-coding-plan", "bigmodel", "bigmodel-cn" ->
+                KnownProvider.ZAI_CODING_CN
             else -> providersById.keys.firstOrNull { it.equals(norm, ignoreCase = true) }
         }
     }
@@ -456,6 +464,28 @@ public class AuthManager(
                     id = KnownProvider.XAI,
                     name = "xAI",
                     apiKey = EnvApiKeyAuthHandler("xAI API key", listOf("XAI_API_KEY")),
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.ZAI,
+                    name = "Z.AI (GLM)",
+                    apiKey = EnvApiKeyAuthHandler(
+                        name = "Z.AI API key",
+                        envVars = listOf("ZAI_API_KEY"),
+                        infoMessage = "Global GLM Coding Plan (https://api.z.ai/api/coding/paas/v4 · env: ZAI_API_KEY). For China open.bigmodel.cn, use provider zai-coding-cn.",
+                    ),
+                ),
+            )
+            add(
+                ProviderAuthDefinition(
+                    id = KnownProvider.ZAI_CODING_CN,
+                    name = "Z.AI Coding CN (GLM)",
+                    apiKey = EnvApiKeyAuthHandler(
+                        name = "Z.AI Coding CN API key",
+                        envVars = listOf("ZAI_CODING_CN_API_KEY"),
+                        infoMessage = "China GLM Coding Plan (https://open.bigmodel.cn/api/coding/paas/v4 · env: ZAI_CODING_CN_API_KEY). For Global api.z.ai, use provider zai.",
+                    ),
                 ),
             )
         }

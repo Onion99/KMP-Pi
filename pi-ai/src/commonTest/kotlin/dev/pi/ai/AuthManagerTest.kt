@@ -22,6 +22,7 @@ import dev.pi.ai.auth.parseChatGptManualCallback
 import dev.pi.ai.auth.parseCodexManualInput
 import dev.pi.ai.auth.renderOAuthCallbackHtml
 import dev.pi.ai.auth.requireLoopbackOAuthHost
+import dev.pi.ai.model.BuiltInModels
 import dev.pi.ai.model.Context
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
@@ -30,7 +31,10 @@ import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.SimpleStreamOptions
 import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.Tool
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.ai.util.currentTimeMillis
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -42,8 +46,10 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
@@ -491,6 +497,123 @@ class AuthManagerTest {
         assertEquals("abc", validCb["code"])
         assertFailsWith<IllegalStateException> {
             parseCodexManualInput("http://localhost:1455/auth/callback?code=abc&state=wrong", "st1")
+        }
+    }
+
+    @Test
+    fun zaiAndZaiCodingCnApiKeyLoginAliasesCatalogAndWireCompatWork() = runTest {
+        val store = InMemoryCredentialStore()
+        val auth = AuthManager(credentialStore = store)
+
+        // 1. Aliases map cleanly to zai (global) and zai-coding-cn (China)
+        assertEquals(KnownProvider.ZAI, auth.resolveProviderId("zai"))
+        assertEquals(KnownProvider.ZAI, auth.resolveProviderId("glm"))
+        assertEquals(KnownProvider.ZAI, auth.resolveProviderId("z-ai"))
+        assertEquals(KnownProvider.ZAI, auth.resolveProviderId("z.ai"))
+        assertEquals(KnownProvider.ZAI, auth.resolveProviderId("zai-coding-plan"))
+        assertEquals(KnownProvider.ZAI_CODING_CN, auth.resolveProviderId("zai-coding-cn"))
+        assertEquals(KnownProvider.ZAI_CODING_CN, auth.resolveProviderId("glm-cn"))
+        assertEquals(KnownProvider.ZAI_CODING_CN, auth.resolveProviderId("zhipu"))
+        assertEquals(KnownProvider.ZAI_CODING_CN, auth.resolveProviderId("zhipuai"))
+        assertEquals(KnownProvider.ZAI_CODING_CN, auth.resolveProviderId("bigmodel"))
+        assertEquals(KnownProvider.ZAI_CODING_CN, auth.resolveProviderId("zai-cn"))
+
+        // 2. Interactive login notifies endpoint info and saves ApiKeyCredential
+        val cnInteraction = ScriptedInteraction(ArrayDeque(listOf("cn-glm-key-123")))
+        val (cnDef, cnCred) = auth.login("zhipu", cnInteraction)
+        assertEquals(KnownProvider.ZAI_CODING_CN, cnDef.id)
+        assertEquals("cn-glm-key-123", assertIs<ApiKeyCredential>(cnCred).key)
+        assertTrue(
+            cnInteraction.events.any { it is AuthEvent.Info && "open.bigmodel.cn/api/coding/paas/v4" in it.message },
+            "China GLM login should display endpoint guidance",
+        )
+
+        // Stored credential wins over env override; logout falls back to ZAI_CODING_CN_API_KEY
+        val cnResolved = auth.resolveAuth("bigmodel", envOverride = mapOf("ZAI_CODING_CN_API_KEY" to "env-cn-key"))
+        assertEquals("cn-glm-key-123", cnResolved?.auth?.apiKey)
+        assertEquals("stored credential", cnResolved?.source)
+        assertEquals(AuthCheckStatus.READY, auth.checkAuth("glm-cn").status)
+
+        // 3. BuiltInModels & ModelRegistry prefer authenticated region for bare `glm-5.4`
+        val registry = ModelRegistry(authAvailabilityChecker = auth::isProviderConfiguredSync)
+        assertTrue(BuiltInModels.zai.map { it.id }.containsAll(listOf("glm-5.4", "glm-5.3", "glm-5.3-flash")))
+        assertTrue(BuiltInModels.zaiCodingCn.map { it.id }.containsAll(listOf("glm-5.4", "glm-5.3", "glm-5.3-flash")))
+        val resolvedBare = registry.resolve("glm-5.4")
+        assertNotNull(resolvedBare)
+        assertEquals(KnownProvider.ZAI_CODING_CN, resolvedBare.provider)
+        assertEquals("https://open.bigmodel.cn/api/coding/paas/v4", resolvedBare.baseUrl)
+        assertEquals(listOf(ThinkingLevel.LOW, ThinkingLevel.HIGH, ThinkingLevel.MAX), availableThinkingLevels(resolvedBare))
+
+        // Custom/older model ID under zai-coding-cn gets default China coding plan baseUrl
+        val customGlm = registry.resolve("zai-coding-cn/glm-4.7")
+        assertNotNull(customGlm)
+        assertEquals("https://open.bigmodel.cn/api/coding/paas/v4", customGlm.baseUrl)
+
+        assertTrue(auth.logout("zhipu"))
+        assertNull(store.read(KnownProvider.ZAI_CODING_CN))
+        val envFallback = auth.resolveAuth("zai-coding-cn", envOverride = mapOf("ZAI_CODING_CN_API_KEY" to "env-cn-key"))
+        assertEquals("env-cn-key", envFallback?.auth?.apiKey)
+        assertEquals("ZAI_CODING_CN_API_KEY", envFallback?.source)
+
+        // Global ZAI login
+        val globalInteraction = ScriptedInteraction(ArrayDeque(listOf("global-glm-key-456")))
+        val (globalDef, globalCred) = auth.login("zai", globalInteraction)
+        assertEquals(KnownProvider.ZAI, globalDef.id)
+        assertEquals("global-glm-key-456", assertIs<ApiKeyCredential>(globalCred).key)
+        assertTrue(
+            globalInteraction.events.any { it is AuthEvent.Info && "api.z.ai/api/coding/paas/v4" in it.message },
+            "Global GLM login should display endpoint guidance",
+        )
+        assertEquals(KnownProvider.ZAI, registry.resolve("glm-5.4")?.provider)
+
+        // 4. OpenAiCompletionsApi (Ktor) emits Z.AI thinking, reasoning_effort, tool_stream, and max_tokens
+        val capturedPayloads = mutableListOf<kotlinx.serialization.json.JsonObject>()
+        val sse = listOf(
+            """data: {"id":"cmpl-glm-1","model":"glm-5.4","choices":[{"index":0,"delta":{"reasoning_content":"step 1"},"finish_reason":null}]}""",
+            """data: {"id":"cmpl-glm-1","model":"glm-5.4","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+        val mockClient = HttpClient(MockEngine { req ->
+            capturedPayloads += PiAiJson.parseToJsonElement(req.body.toByteArray().decodeToString()).jsonObject
+            respond(sse, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+        })
+        try {
+            val apiRegistry = ApiRegistry(httpClient = mockClient, scope = this, useOfficialSdks = false)
+            val glmModel = BuiltInModels.zai.first { it.id == "glm-5.4" }
+            val pingTool = Tool(
+                name = "ping",
+                description = "Ping",
+                parameters = buildJsonObject { put("type", "object") },
+            )
+
+            // Reasoning MEDIUM clamps to HIGH + tools enables tool_stream=true
+            val msg1 = apiRegistry.complete(
+                glmModel,
+                Context(messages = listOf(UserMessage("hi")), tools = listOf(pingTool)),
+                SimpleStreamOptions(apiKey = "global-glm-key-456", reasoning = ThinkingLevel.MEDIUM),
+            )
+            assertEquals("hello", msg1.textContent())
+            assertEquals("step 1", msg1.thinkingContent())
+            val req1 = capturedPayloads[0]
+            assertEquals(true, req1["tool_stream"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("enabled", req1["thinking"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+            assertEquals(false, req1["thinking"]?.jsonObject?.get("clear_thinking")?.jsonPrimitive?.booleanOrNull)
+            assertEquals("high", req1["reasoning_effort"]?.jsonPrimitive?.content)
+            assertNotNull(req1["max_tokens"])
+            assertNull(req1["max_completion_tokens"])
+
+            // Reasoning OFF without tools -> thinking.type=disabled, no reasoning_effort, no tool_stream
+            apiRegistry.complete(
+                glmModel,
+                Context(messages = listOf(UserMessage("hi"))),
+                SimpleStreamOptions(apiKey = "global-glm-key-456", reasoning = ThinkingLevel.OFF),
+            )
+            val req2 = capturedPayloads[1]
+            assertEquals("disabled", req2["thinking"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+            assertNull(req2["reasoning_effort"])
+            assertNull(req2["tool_stream"])
+        } finally {
+            mockClient.close()
         }
     }
 }

@@ -11,6 +11,7 @@ import dev.pi.ai.auth.AuthResult
 import dev.pi.ai.auth.AuthSelectOption
 import dev.pi.ai.auth.AuthType
 import dev.pi.ai.auth.OAuthCredential
+import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.util.currentTimeMillis
@@ -64,7 +65,7 @@ public fun parseDurationMs(raw: String): Long? {
 }
 
 public fun formatAuthHelp(): String = """
-pi auth - Manage provider authentication (GPT / OpenAI, Codex, Gemini, Vertex AI)
+pi auth - Manage provider authentication (GPT / OpenAI, Codex, Gemini, Vertex AI, Z.AI / GLM)
 
 Usage:
   pi auth <command> [options]
@@ -78,6 +79,8 @@ Commands:
         google (gemini)              Google Gemini API key
         google-ai-ultra (ai-ultra)   Google AI Ultra plan OAuth (browser PKCE + DPoP)
         google-vertex (vertex)       Google Vertex AI (API key, gcloud ADC, or service account JSON)
+        zai (glm, z-ai)              Z.AI Global GLM Coding Plan API key (api.z.ai)
+        zai-coding-cn (glm-cn, zhipu, bigmodel)  Z.AI China GLM Coding Plan API key (open.bigmodel.cn)
         anthropic, deepseek, groq, openrouter, xai
 
   logout [provider]
@@ -167,14 +170,43 @@ private suspend fun runAuthLogin(
     }
 
     val providerId = if (providerArg != null) {
-        val resolved = authManager.resolveProviderId(providerArg)
-        if (resolved == null) {
-            terminal.stderr(
-                "Unknown provider: $providerArg\nSupported providers: ${authManager.getProviders().joinToString(", ") { it.id }}\n",
-            )
-            return 2
+        if (
+            providerArg.equals("glm", ignoreCase = true) &&
+            terminal.isInteractive &&
+            authManager.getProvider(KnownProvider.ZAI) != null &&
+            authManager.getProvider(KnownProvider.ZAI_CODING_CN) != null
+        ) {
+            try {
+                promptSelect(
+                    terminal = terminal,
+                    message = "Select GLM (Z.AI) region/endpoint",
+                    options = listOf(
+                        AuthSelectOption(
+                            id = KnownProvider.ZAI,
+                            label = "zai — Z.AI (GLM Global)",
+                            description = "https://api.z.ai/api/coding/paas/v4",
+                        ),
+                        AuthSelectOption(
+                            id = KnownProvider.ZAI_CODING_CN,
+                            label = "zai-coding-cn — Z.AI Coding CN (GLM China)",
+                            description = "https://open.bigmodel.cn/api/coding/paas/v4",
+                        ),
+                    ),
+                ) ?: return 1
+            } catch (e: IllegalArgumentException) {
+                terminal.stderr("Error: ${e.message}\n")
+                return 2
+            }
+        } else {
+            val resolved = authManager.resolveProviderId(providerArg)
+            if (resolved == null) {
+                terminal.stderr(
+                    "Unknown provider: $providerArg\nSupported providers: ${authManager.getProviders().joinToString(", ") { it.id }}\n",
+                )
+                return 2
+            }
+            resolved
         }
-        resolved
     } else {
         if (!terminal.isInteractive) {
             terminal.stderr("Error: Specify a provider in non-interactive mode (e.g. `pi auth login openai` or `pi auth login google`).\n")

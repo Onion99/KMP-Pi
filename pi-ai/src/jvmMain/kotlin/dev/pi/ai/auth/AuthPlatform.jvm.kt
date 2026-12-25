@@ -22,6 +22,7 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
@@ -158,21 +159,51 @@ public class FileCredentialStore(
         val mtimeNanos: Long,
         val size: Long,
         val map: Map<String, JsonElement>,
+        val decoded: Map<String, Credential>,
     )
 
     @Volatile
     private var cachedFile: CachedAuthFile? = null
 
+    private fun decodeAll(map: Map<String, JsonElement>): Map<String, Credential> {
+        if (map.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, Credential>(map.size)
+        for ((id, elem) in map) {
+            runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }
+                .getOrNull()
+                ?.let { out[id] = it }
+        }
+        return out
+    }
+
+    private fun readFileAttrs(): Pair<Long, Long>? = runCatching {
+        val attrs = Files.readAttributes(authPath, BasicFileAttributes::class.java)
+        if (!attrs.isRegularFile) return@runCatching null
+        val instant = attrs.lastModifiedTime().toInstant()
+        (instant.epochSecond * 1_000_000_000L + instant.nano) to attrs.size()
+    }.getOrNull()
+
     override fun readSyncOrNull(providerId: String): Credential? {
-        val raw = readRawMap()
+        val attrs = readFileAttrs()
+        if (attrs == null) {
+            cachedFile = null
+            return null
+        }
+        val cached = cachedFile
+        if (cached != null && cached.mtimeNanos == attrs.first && cached.size == attrs.second) {
+            return cached.decoded[providerId]
+        }
+        val raw = readRawMap(strict = false, prefetchedAttrs = attrs)
+        val refreshed = cachedFile
+        if (refreshed != null && refreshed.mtimeNanos == attrs.first && refreshed.size == attrs.second) {
+            return refreshed.decoded[providerId]
+        }
         val elem = raw[providerId] ?: return null
         return runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
     }
 
     override suspend fun read(providerId: String): Credential? = fileMutex.withLock {
-        val raw = readRawMap()
-        val elem = raw[providerId] ?: return@withLock null
-        runCatching { PiAiJson.decodeFromJsonElement(Credential.serializer(), elem) }.getOrNull()
+        readSyncOrNull(providerId)
     }
 
     override suspend fun list(): List<CredentialInfo> = fileMutex.withLock {
@@ -221,13 +252,14 @@ public class FileCredentialStore(
         }
     }
 
-    private fun readRawMap(strict: Boolean = false): Map<String, JsonElement> {
-        if (!Files.isRegularFile(authPath)) {
+    private fun readRawMap(strict: Boolean = false, prefetchedAttrs: Pair<Long, Long>? = null): Map<String, JsonElement> {
+        val attrs = prefetchedAttrs ?: readFileAttrs()
+        if (attrs == null) {
             cachedFile = null
             return emptyMap()
         }
-        val mtime = runCatching { Files.getLastModifiedTime(authPath).toInstant().let { it.epochSecond * 1_000_000_000L + it.nano } }.getOrDefault(-1L)
-        val size = runCatching { Files.size(authPath) }.getOrDefault(-1L)
+        val mtime = attrs.first
+        val size = attrs.second
         val cached = cachedFile
         if (cached != null && mtime >= 0L && size >= 0L && cached.mtimeNanos == mtime && cached.size == size) {
             return cached.map
@@ -250,7 +282,7 @@ public class FileCredentialStore(
             return emptyMap()
         }
         if (mtime >= 0L && size >= 0L) {
-            cachedFile = CachedAuthFile(mtime, size, obj)
+            cachedFile = CachedAuthFile(mtime, size, obj, decodeAll(obj))
         }
         return obj
     }
@@ -283,9 +315,13 @@ public class FileCredentialStore(
             runCatching { Files.deleteIfExists(tmp) }
             throw t
         }
-        val mtime = runCatching { Files.getLastModifiedTime(authPath).toInstant().let { it.epochSecond * 1_000_000_000L + it.nano } }.getOrDefault(-1L)
-        val size = runCatching { Files.size(authPath) }.getOrDefault(-1L)
-        cachedFile = if (mtime >= 0L && size >= 0L) CachedAuthFile(mtime, size, LinkedHashMap(map)) else null
+        val attrs = readFileAttrs()
+        cachedFile = if (attrs != null) {
+            val copy = LinkedHashMap(map)
+            CachedAuthFile(attrs.first, attrs.second, copy, decodeAll(copy))
+        } else {
+            null
+        }
     }
 }
 

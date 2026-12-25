@@ -44,6 +44,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -1010,6 +1011,60 @@ data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_or
                 assertEquals(1, msg.content.filterIsInstance<dev.pi.ai.model.ThinkingContent>().size)
                 assertNull(msg.content.filterIsInstance<dev.pi.ai.model.ThinkingContent>().single().thinkingSignature)
                 assertEquals(sigBytes, msg.content.filterIsInstance<TextContent>().single().textSignature)
+            } finally {
+                registry.close()
+            }
+        }
+    }
+
+    @Test
+    fun officialOpenAiSdkCompletionsSupportsZaiGlmThinkingAndToolStream() = runBlocking {
+        val capturedBodies = mutableListOf<String>()
+        val sse = listOf(
+            """data: {"id":"cmpl-zai-sdk","object":"chat.completion.chunk","created":1700000000,"model":"glm-5.4","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"zai sdk thought"},"finish_reason":null}]}""",
+            """data: {"id":"cmpl-zai-sdk","object":"chat.completion.chunk","created":1700000000,"model":"glm-5.4","choices":[{"index":0,"delta":{"content":"zai sdk ok"},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+
+        withLoopbackServer(handler = { _, _, _, body ->
+            capturedBodies += body
+            200 to sse
+        }) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                val model = dev.pi.ai.model.BuiltInModels.zaiCodingCn.first { it.id == "glm-5.4" }.copy(
+                    baseUrl = "$baseUrl/api/coding/paas/v4",
+                )
+                val tool = dev.pi.ai.model.Tool(
+                    name = "ping",
+                    description = "Ping tool",
+                    parameters = buildJsonObject { put("type", "object") },
+                )
+
+                val msg1 = registry.complete(
+                    model = model,
+                    context = Context(messages = listOf(UserMessage("hi")), tools = listOf(tool)),
+                    options = SimpleStreamOptions(apiKey = "cn-sdk-key", reasoning = dev.pi.ai.model.ThinkingLevel.MAX),
+                )
+                assertEquals("zai sdk ok", msg1.textContent())
+                assertEquals("zai sdk thought", msg1.thinkingContent())
+                val req1 = PiAiJson.parseToJsonElement(capturedBodies[0]).jsonObject
+                assertEquals(true, req1["tool_stream"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("enabled", req1["thinking"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+                assertEquals(false, req1["thinking"]?.jsonObject?.get("clear_thinking")?.jsonPrimitive?.booleanOrNull)
+                assertEquals("max", req1["reasoning_effort"]?.jsonPrimitive?.content)
+                assertNotNull(req1["max_tokens"])
+
+                // Off reasoning omits reasoning_effort and sends thinking.type=disabled
+                registry.complete(
+                    model = model,
+                    context = Context(messages = listOf(UserMessage("hi"))),
+                    options = SimpleStreamOptions(apiKey = "cn-sdk-key", reasoning = dev.pi.ai.model.ThinkingLevel.OFF),
+                )
+                val req2 = PiAiJson.parseToJsonElement(capturedBodies[1]).jsonObject
+                assertEquals("disabled", req2["thinking"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+                assertNull(req2["reasoning_effort"])
+                assertNull(req2["tool_stream"])
             } finally {
                 registry.close()
             }

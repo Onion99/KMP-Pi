@@ -669,4 +669,91 @@ class Cycle6CodingAgentHardeningTest {
         assertEquals(0, uiJob.await())
         session.dispose()
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun interactiveModeGlmLoginSupportsRegionSelectionDirectZaiAndFilterSearch() = runTest {
+        val fs = InMemoryFileSystem("/workspace")
+        val credStore = InMemoryCredentialStore()
+        val authManager = AuthManager(credentialStore = credStore)
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/workspace",
+                agentDir = "/agent",
+                model = testModel(),
+                noTools = true,
+                enableMcp = false,
+                authManager = authManager,
+                sessionManager = SessionManager.inMemory("/workspace", fs),
+                settingsManager = SettingsManager.inMemory(),
+                fs = fs,
+                streamFn = { _, _, _ -> error("unexpected") },
+            ),
+        )
+
+        val vt = VirtualTerminal(columns = 116, rows = 28, isTty = true)
+        val mode = InteractiveMode(
+            session = session,
+            terminal = vt,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                connectMcpOnStart = false,
+            ),
+            parentScope = this,
+        )
+        val uiJob = async { mode.run() }
+        advanceUntilIdle()
+
+        // 1. `/login glm` opens GLM region selector (Global api.z.ai vs China open.bigmodel.cn)
+        vt.sendText("/login glm\r")
+        advanceUntilIdle()
+        val regionScreen = vt.plainScreenText()
+        assertTrue("Login · GLM (Z.AI)" in regionScreen, "Expected GLM region selector:\n$regionScreen")
+        assertTrue("api.z.ai" in regionScreen && "open.bigmodel.cn" in regionScreen, "Expected both GLM endpoints:\n$regionScreen")
+
+        // Move down to China (`zai-coding-cn`), confirm, enter masked API key
+        vt.sendInput("\u001B[B")
+        vt.sendInput("\r")
+        advanceUntilIdle()
+        val cnModalScreen = vt.plainScreenText()
+        assertTrue("Z.AI Coding CN (GLM)" in cnModalScreen, "Expected China GLM login modal:\n$cnModalScreen")
+        assertTrue("API Key" in cnModalScreen, "API-key-only provider modal should show API Key badge:\n$cnModalScreen")
+        assertTrue("open.bigmodel.cn/api/coding/paas/v4" in cnModalScreen, "Expected China endpoint hint:\n$cnModalScreen")
+
+        vt.sendText("sk-zhipu-secret-99")
+        advanceUntilIdle()
+        assertFalse("sk-zhipu-secret-99" in vt.plainScreenText(), "GLM API key must stay masked")
+        vt.sendInput("\r")
+        advanceUntilIdle()
+        assertEquals("sk-zhipu-secret-99", (credStore.read("zai-coding-cn") as? ApiKeyCredential)?.key)
+        assertTrue(session.modelRegistry.isProviderAvailable("zai-coding-cn"))
+
+        // 2. `/login zai` goes directly to Global Z.AI API key modal
+        vt.sendText("/login zai\r")
+        advanceUntilIdle()
+        val globalScreen = vt.plainScreenText()
+        assertTrue("Login · Z.AI (GLM)" in globalScreen, "Expected direct Z.AI login modal:\n$globalScreen")
+        assertTrue("api.z.ai/api/coding/paas/v4" in globalScreen, "Expected Global endpoint hint:\n$globalScreen")
+        vt.sendText("sk-zai-global-88\r")
+        advanceUntilIdle()
+        assertEquals("sk-zai-global-88", (credStore.read("zai") as? ApiKeyCredential)?.key)
+        assertTrue(session.modelRegistry.isProviderAvailable("zai"))
+
+        // 3. `/login` (no args) fuzzy-filtering by "glm" surfaces both zai and zai-coding-cn as ready
+        vt.sendText("/login\r")
+        advanceUntilIdle()
+        vt.sendText("glm")
+        advanceUntilIdle()
+        val filterScreen = vt.plainScreenText()
+        assertTrue("zai — Z.AI (GLM)" in filterScreen, "Expected zai in filtered /login list:\n$filterScreen")
+        assertTrue("zai-coding-cn" in filterScreen, "Expected zai-coding-cn in filtered /login list:\n$filterScreen")
+        assertTrue("● ready" in filterScreen, "Expected ready badge visible in /login list:\n$filterScreen")
+        vt.sendInput("\u001B") // clear query
+        vt.sendInput("\u001B") // close modal
+        advanceUntilIdle()
+
+        mode.requestExit(0)
+        assertEquals(0, uiJob.await())
+        session.dispose()
+    }
 }

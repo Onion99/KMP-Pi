@@ -39,6 +39,14 @@ private val BUILTIN_PROVIDER_BASE_URLS: Map<String, Set<String>> by lazy {
     map.getOrPut(KnownProvider.GROQ) { LinkedHashSet() }.add("https://api.groq.com/openai/v1")
     map.getOrPut(KnownProvider.OPENROUTER) { LinkedHashSet() }.add("https://openrouter.ai/api/v1")
     map.getOrPut(KnownProvider.XAI) { LinkedHashSet() }.add("https://api.x.ai/v1")
+    map.getOrPut(KnownProvider.ZAI) { LinkedHashSet() }.apply {
+        add("https://api.z.ai/api/coding/paas/v4")
+        add("https://api.z.ai/api/paas/v4")
+    }
+    map.getOrPut(KnownProvider.ZAI_CODING_CN) { LinkedHashSet() }.apply {
+        add("https://open.bigmodel.cn/api/coding/paas/v4")
+        add("https://open.bigmodel.cn/api/paas/v4")
+    }
     map
 }
 
@@ -51,6 +59,8 @@ private val BUILTIN_SECRET_ENV_VARS: Set<String> = setOf(
     "DEEPSEEK_API_KEY",
     "GROQ_API_KEY",
     "XAI_API_KEY",
+    "ZAI_API_KEY",
+    "ZAI_CODING_CN_API_KEY",
     "MISTRAL_API_KEY",
     "GOOGLE_CLOUD_ACCESS_TOKEN",
 )
@@ -61,6 +71,9 @@ private fun canonicalBuiltinProviderId(raw: String): String = when (val norm = r
     "gemini", "google-ai", "google-genai" -> KnownProvider.GOOGLE
     "vertex", "vertexai", "vertex-ai" -> KnownProvider.GOOGLE_VERTEX
     "claude" -> KnownProvider.ANTHROPIC
+    "glm", "z-ai", "z.ai", "zai-coding-plan" -> KnownProvider.ZAI
+    "glm-cn", "glm-coding-cn", "zai-cn", "zhipu", "zhipuai", "zhipu-cn", "zhipuai-coding-plan", "bigmodel", "bigmodel-cn" ->
+        KnownProvider.ZAI_CODING_CN
     else -> norm
 }
 

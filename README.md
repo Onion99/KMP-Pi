@@ -76,6 +76,11 @@ Credentials are saved in `~/.pi/agent/auth.json` (compatible with TS Pi) and aut
 .\gradlew.bat :pi-coding-agent:jvmRun --args="auth login gemini"
 .\gradlew.bat :pi-coding-agent:jvmRun --args="auth login vertex"
 
+# Z.AI / GLM Coding Plan API key (Global api.z.ai or China open.bigmodel.cn)
+.\gradlew.bat :pi-coding-agent:jvmRun --args="auth login glm"
+.\gradlew.bat :pi-coding-agent:jvmRun --args="auth login zai"
+.\gradlew.bat :pi-coding-agent:jvmRun --args="auth login zai-coding-cn"
+
 # Inspect auth status & check credentials
 .\gradlew.bat :pi-coding-agent:jvmRun --args="auth status"
 .\gradlew.bat :pi-coding-agent:jvmRun --args="auth check --provider openai --json"

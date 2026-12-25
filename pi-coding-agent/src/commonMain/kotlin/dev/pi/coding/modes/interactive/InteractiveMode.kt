@@ -16,6 +16,7 @@ import dev.pi.ai.auth.ProviderAuthDefinition
 import dev.pi.ai.auth.openBrowserUrl
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
@@ -2908,6 +2909,52 @@ public class InteractiveMode(
             }
         }
         if (providerArg != null) {
+            if (providerArg.equals("glm", ignoreCase = true)) {
+                val zaiDef = am.getProvider(KnownProvider.ZAI)
+                val zaiCnDef = am.getProvider(KnownProvider.ZAI_CODING_CN)
+                if (zaiDef != null && zaiCnDef != null) {
+                    val glmProviders = listOf(zaiDef, zaiCnDef)
+                    val modal = FilterableSelectModal(
+                        items = glmProviders.map { def ->
+                            val ready = am.isProviderConfiguredSync(def.id)
+                            val badge = if (ready) "● ready" else "○ not logged in"
+                            val endpoint = if (def.id == KnownProvider.ZAI_CODING_CN) {
+                                "open.bigmodel.cn"
+                            } else {
+                                "api.z.ai"
+                            }
+                            SelectItem(
+                                value = def.id,
+                                label = "${def.id} — ${def.name}",
+                                description = "$endpoint · $badge",
+                            )
+                        },
+                        maxVisible = 4,
+                        keybindings = keybindings,
+                        placeholder = "Select GLM endpoint...",
+                        onSelect = { item ->
+                            closeOverlay()
+                            val chosen = am.getProvider(item.value)
+                            if (chosen != null) {
+                                launchProviderLoginFlow(chosen, preferApiKey = forceApiKey, noBrowser = noBrowser)
+                            }
+                            tui.renderNow()
+                        },
+                        onCancel = {
+                            closeOverlay()
+                            tui.renderNow()
+                        },
+                    )
+                    showModalComponent(
+                        title = "Login · GLM (Z.AI)",
+                        content = modal,
+                        titleRightProvider = { InteractiveTheme.muted("Select Region") },
+                        widthPercent = 68,
+                        maxWidth = 78,
+                    )
+                    return
+                }
+            }
             val resolved = am.resolveProviderId(providerArg)
             val def = resolved?.let { am.getProvider(it) }
             if (def == null) {
@@ -2929,8 +2976,8 @@ public class InteractiveMode(
                 val badge = if (ready) "● ready" else "○ not logged in"
                 SelectItem(
                     value = def.id,
-                    label = "${def.id} — ${def.name} [$badge]",
-                    description = modes.ifEmpty { "auth" },
+                    label = "${def.id} — ${def.name}",
+                    description = "${modes.ifEmpty { "auth" }} · $badge",
                 )
             },
             maxVisible = 10,
@@ -3013,7 +3060,8 @@ public class InteractiveMode(
                 renderEventLocked()
             },
         )
-        val modalTitle = if (!preferApiKey && !def.oauth?.loginLabel.isNullOrBlank()) {
+        val isApiKeyFlow = preferApiKey || def.oauth == null
+        val modalTitle = if (!isApiKeyFlow && !def.oauth?.loginLabel.isNullOrBlank()) {
             def.oauth!!.loginLabel!!
         } else {
             "Login · ${def.name}"
@@ -3021,7 +3069,7 @@ public class InteractiveMode(
         showModalComponent(
             title = modalTitle,
             content = loginModal,
-            titleRightProvider = { InteractiveTheme.muted(if (preferApiKey) "API Key" else "Auth") },
+            titleRightProvider = { InteractiveTheme.muted(if (isApiKeyFlow) "API Key" else "OAuth") },
             widthPercent = 76,
             maxWidth = 86,
         )

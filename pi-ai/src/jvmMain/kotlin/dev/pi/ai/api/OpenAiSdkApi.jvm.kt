@@ -555,6 +555,9 @@ public class OpenAiSdkCompletionsApi(
                         .build(),
                 )
             }
+            if (resolveZaiToolStream(model)) {
+                builder.putAdditionalBodyProperty("tool_stream", JsonValue.from(true))
+            }
             when (options.toolChoice) {
                 ToolChoice.AUTO -> builder.toolChoice(ChatCompletionToolChoiceOption.ofAuto(ChatCompletionToolChoiceOption.Auto.AUTO))
                 ToolChoice.NONE -> builder.toolChoice(ChatCompletionToolChoiceOption.ofAuto(ChatCompletionToolChoiceOption.Auto.NONE))
@@ -563,11 +566,28 @@ public class OpenAiSdkCompletionsApi(
         }
 
         val reasoning = options.reasoning
-        val supportsReasoningEffort = model.compat?.supportsReasoningEffort ?: isOpenAiProvider
-        if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF && supportsReasoningEffort) {
-            val effort = mapReasoningEffort(clampThinkingLevel(model, reasoning))
-            if (effort != null) {
-                builder.reasoningEffort(effort)
+        val thinkingFormat = resolveCompletionsThinkingFormat(model)
+        val supportsReasoningEffort = resolveCompletionsSupportsReasoningEffort(model)
+        if (thinkingFormat == "zai" && model.reasoning) {
+            if (reasoning != null && reasoning != ThinkingLevel.OFF) {
+                builder.putAdditionalBodyProperty(
+                    "thinking",
+                    JsonValue.from(mapOf("type" to "enabled", "clear_thinking" to false)),
+                )
+                if (supportsReasoningEffort) {
+                    resolveCompletionsReasoningEffort(model, reasoning)?.let { effort ->
+                        builder.reasoningEffort(ReasoningEffort.of(effort))
+                    }
+                }
+            } else {
+                builder.putAdditionalBodyProperty(
+                    "thinking",
+                    JsonValue.from(mapOf("type" to "disabled")),
+                )
+            }
+        } else if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF && supportsReasoningEffort) {
+            resolveCompletionsReasoningEffort(model, reasoning)?.let { effort ->
+                builder.reasoningEffort(ReasoningEffort.of(effort))
             }
         }
 
@@ -1588,7 +1608,16 @@ internal fun acquireOpenAiSdkClient(
     )
     val authHeader = mergedHeaders.entries.firstOrNull { it.key.equals("authorization", ignoreCase = true) }?.value
     if (apiKey.isNullOrBlank() && authHeader == null && model.provider != "ollama") {
-        throw IllegalStateException("No API key for provider: ${model.provider}. Run `pi auth login ${model.provider}` or set OPENAI_API_KEY.")
+        val envHint = when (model.provider.lowercase()) {
+            dev.pi.ai.model.KnownProvider.ZAI -> "ZAI_API_KEY"
+            dev.pi.ai.model.KnownProvider.ZAI_CODING_CN -> "ZAI_CODING_CN_API_KEY"
+            dev.pi.ai.model.KnownProvider.DEEPSEEK -> "DEEPSEEK_API_KEY"
+            dev.pi.ai.model.KnownProvider.GROQ -> "GROQ_API_KEY"
+            dev.pi.ai.model.KnownProvider.OPENROUTER -> "OPENROUTER_API_KEY"
+            dev.pi.ai.model.KnownProvider.XAI -> "XAI_API_KEY"
+            else -> "OPENAI_API_KEY"
+        }
+        throw IllegalStateException("No API key for provider: ${model.provider}. Run `pi auth login ${model.provider}` or set $envHint.")
     }
     val effectiveBaseUrl = model.baseUrl.trimEnd('/')
     val effectiveKey = apiKey ?: "placeholder"

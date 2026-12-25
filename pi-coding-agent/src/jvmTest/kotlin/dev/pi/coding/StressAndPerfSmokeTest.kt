@@ -8,14 +8,26 @@ import dev.pi.agent.AgentToolResult
 import dev.pi.agent.StreamFn
 import dev.pi.agent.runAgentLoop
 import dev.pi.agent.toAgentMessage
+import dev.pi.ai.api.ApiRegistry
+import dev.pi.ai.auth.AuthEvent
+import dev.pi.ai.auth.AuthInteraction
+import dev.pi.ai.auth.AuthManager
+import dev.pi.ai.auth.AuthPrompt
+import dev.pi.ai.auth.FileCredentialStore
 import dev.pi.ai.auth.startOAuthCallbackServer
 import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.BuiltInModels
+import dev.pi.ai.model.Context
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelRegistry
+import dev.pi.ai.model.SimpleStreamOptions
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.Tool
 import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.UserMessage
@@ -335,6 +347,104 @@ class StressAndPerfSmokeTest {
             )
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun glmConcurrentAuthStoreAndCompletionsStreamingStressHasZeroCorruptionOrDeadlock() = runBlocking(Dispatchers.Default) {
+        val tempDir = Files.createTempDirectory("pi-stress-glm-auth-")
+        val authPath = tempDir.resolve("auth.json")
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val serverExec = Executors.newFixedThreadPool(8)
+        server.executor = serverExec
+        val ssePayload = (
+            """data: {"id":"cmpl-glm-stress","object":"chat.completion.chunk","created":1700000000,"model":"glm-5.4","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step"},"finish_reason":null}]}""" + "\n\n" +
+                """data: {"id":"cmpl-glm-stress","object":"chat.completion.chunk","created":1700000000,"model":"glm-5.4","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n"
+            ).toByteArray(StandardCharsets.UTF_8)
+        val serverHits = AtomicInteger(0)
+        val serverBadPayloads = AtomicInteger(0)
+        server.createContext("/api/coding/paas/v4/chat/completions") { ex ->
+            val body = String(ex.requestBody.readAllBytes(), StandardCharsets.UTF_8)
+            val authHdr = ex.requestHeaders.getFirst("Authorization").orEmpty()
+            if (!authHdr.startsWith("Bearer glm-") || "\"thinking\"" !in body || "\"tool_stream\":true" !in body) {
+                serverBadPayloads.incrementAndGet()
+            }
+            serverHits.incrementAndGet()
+            ex.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+            ex.sendResponseHeaders(200, ssePayload.size.toLong())
+            ex.responseBody.use { it.write(ssePayload) }
+        }
+        server.start()
+
+        val sdkRegistry = ApiRegistry(scope = this, useOfficialSdks = true)
+        val ktorRegistry = ApiRegistry(scope = this, useOfficialSdks = false)
+        try {
+            val store = FileCredentialStore(authPath)
+            val auth = AuthManager(credentialStore = store)
+            val modelRegistry = ModelRegistry(authAvailabilityChecker = auth::isProviderConfiguredSync)
+
+            // 1. 16 concurrent workers hammering GLM login/resolve/check/ModelRegistry.resolve on real FileCredentialStore
+            withTimeout(15_000L) {
+                (0 until 16).map { worker ->
+                    async {
+                        val isCn = worker % 2 == 0
+                        val alias = if (isCn) "zhipu" else "zai"
+                        val expectedId = if (isCn) KnownProvider.ZAI_CODING_CN else KnownProvider.ZAI
+                        val key = "glm-stress-$worker"
+                        repeat(10) { iter ->
+                            val interaction = object : AuthInteraction {
+                                override suspend fun prompt(prompt: AuthPrompt): String = "$key-$iter"
+                                override fun notify(event: AuthEvent) {}
+                            }
+                            val (def, _) = auth.login(alias, interaction)
+                            assertEquals(expectedId, def.id)
+                            val resolved = auth.resolveAuth(alias)
+                            assertTrue(resolved?.auth?.apiKey?.startsWith("glm-stress-") == true)
+                            val model = modelRegistry.resolve("glm-5.4")
+                            assertTrue(
+                                model != null &&
+                                    (model.provider == KnownProvider.ZAI || model.provider == KnownProvider.ZAI_CODING_CN),
+                            )
+                            assertTrue(modelRegistry.isProviderAvailable(expectedId))
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            // 2. 40 concurrent GLM-5.4 requests (20 via Official OpenAI SDK + 20 via Ktor) with tools + reasoning
+            val baseUrl = "http://127.0.0.1:${server.address.port}/api/coding/paas/v4"
+            val cnModel = BuiltInModels.zaiCodingCn.first { it.id == "glm-5.4" }.copy(baseUrl = baseUrl)
+            val globalModel = BuiltInModels.zai.first { it.id == "glm-5.4" }.copy(baseUrl = baseUrl)
+            val pingTool = Tool("ping", "Ping", buildJsonObject { put("type", "object") })
+            val ctx = Context(messages = listOf(UserMessage("stress ping")), tools = listOf(pingTool))
+
+            withTimeout(20_000L) {
+                (0 until 40).map { i ->
+                    async {
+                        val useSdk = i % 2 == 0
+                        val model = if (i % 4 < 2) cnModel else globalModel
+                        val key = auth.resolveAuth(model.provider)?.auth?.apiKey ?: error("missing key for ${model.provider}")
+                        val reg = if (useSdk) sdkRegistry else ktorRegistry
+                        val msg = reg.complete(
+                            model = model,
+                            context = ctx,
+                            options = SimpleStreamOptions(apiKey = key, reasoning = ThinkingLevel.HIGH),
+                        )
+                        assertEquals(StopReason.STOP, msg.stopReason, "Failed on request #$i: ${msg.errorMessage}")
+                        assertEquals("ok", msg.textContent())
+                        assertEquals("step", msg.thinkingContent())
+                    }
+                }.awaitAll()
+            }
+
+            assertEquals(40, serverHits.get(), "All 40 GLM streaming requests must hit the loopback server")
+            assertEquals(0, serverBadPayloads.get(), "Every GLM request must carry Bearer token, thinking, and tool_stream")
+        } finally {
+            sdkRegistry.close()
+            ktorRegistry.close()
+            server.stop(0)
+            serverExec.shutdownNow()
+            tempDir.toFile().deleteRecursively()
         }
     }
 }

@@ -266,7 +266,7 @@ Usage:
   pi mcp <add|remove|list|login|logout|help>
 
 Auth Commands:
-  pi auth login [provider]        Log in via OAuth or API key (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex)
+  pi auth login [provider]        Log in via OAuth or API key (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu)
   pi auth logout [provider]       Remove stored credentials from ~/.pi/agent/auth.json
   pi auth status                  Show auth status for all providers
   pi auth check [--json]          Check provider auth status (exit code 0/1/2)
@@ -282,7 +282,7 @@ Options:
       --mode <tui|text|json|rpc>  Output/interaction mode (default: tui when interactive, text with prompt)
       --fullscreen                Force alternate-screen fullscreen TUI (default; switch via /settings or Ctrl+K)
       --demo                      Run with offline mock streaming model (no API key required)
-      --provider <name>           Provider name or alias (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, anthropic, ...)
+      --provider <name>           Provider name or alias (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu, anthropic, ...)
   -m, --model <id>                Model ID or provider/modelId
       --base-url <url>            Override provider API base URL
       --api-key <key>             Override API key (otherwise uses ~/.pi/agent/auth.json or env var)

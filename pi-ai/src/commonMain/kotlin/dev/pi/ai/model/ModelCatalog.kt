@@ -46,6 +46,8 @@ public fun getEnvApiKey(provider: String): String? {
         KnownProvider.GROQ -> listOf("GROQ_API_KEY")
         KnownProvider.OPENROUTER -> listOf("OPENROUTER_API_KEY")
         KnownProvider.XAI -> listOf("XAI_API_KEY")
+        KnownProvider.ZAI -> listOf("ZAI_API_KEY")
+        KnownProvider.ZAI_CODING_CN -> listOf("ZAI_CODING_CN_API_KEY")
         KnownProvider.OLLAMA -> listOf("OLLAMA_API_KEY")
         else -> listOf("${provider.uppercase().replace('-', '_')}_API_KEY")
     }
@@ -161,6 +163,82 @@ public object BuiltInModels {
         ThinkingLevel.HIGH to "high",
         ThinkingLevel.XHIGH to null,
         ThinkingLevel.MAX to null,
+    )
+
+    private val zaiThinkingLevelMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to null,
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to null,
+        ThinkingLevel.MAX to "max",
+    )
+
+    private val zaiCompletionsCompat: ModelCompat = ModelCompat(
+        supportsDeveloperRole = false,
+        maxTokensField = "max_tokens",
+        supportsReasoningEffort = true,
+        reasoningField = "reasoning_content",
+        thinkingFormat = "zai",
+        zaiToolStream = true,
+    )
+
+    private fun zaiCodingPlanCatalog(provider: String, baseUrl: String): List<Model> = listOf(
+        Model(
+            id = "glm-5.4",
+            name = "GLM-5.4",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = provider,
+            baseUrl = baseUrl,
+            reasoning = true,
+            thinkingLevelMap = zaiThinkingLevelMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 1.4, output = 4.4, cacheRead = 0.26, cacheWrite = 0.0),
+            contextWindow = 1_000_000,
+            maxTokens = 131_072,
+            compat = zaiCompletionsCompat,
+        ),
+        Model(
+            id = "glm-5.3",
+            name = "GLM-5.3",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = provider,
+            baseUrl = baseUrl,
+            reasoning = true,
+            thinkingLevelMap = zaiThinkingLevelMap,
+            input = listOf(ModelInputModality.TEXT),
+            cost = ModelCost(input = 1.4, output = 4.4, cacheRead = 0.26, cacheWrite = 0.0),
+            contextWindow = 1_000_000,
+            maxTokens = 131_072,
+            compat = zaiCompletionsCompat,
+        ),
+        Model(
+            id = "glm-5.3-flash",
+            name = "GLM-5.3-Flash",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = provider,
+            baseUrl = baseUrl,
+            reasoning = true,
+            thinkingLevelMap = zaiThinkingLevelMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.15, output = 0.5, cacheRead = 0.03, cacheWrite = 0.0),
+            contextWindow = 1_000_000,
+            maxTokens = 131_072,
+            compat = zaiCompletionsCompat,
+        ),
+    )
+
+    /** Z.AI Global GLM Coding Plan models (`https://api.z.ai/api/coding/paas/v4`). */
+    public val zai: List<Model> = zaiCodingPlanCatalog(
+        provider = KnownProvider.ZAI,
+        baseUrl = "https://api.z.ai/api/coding/paas/v4",
+    )
+
+    /** Z.AI China GLM Coding Plan models (`https://open.bigmodel.cn/api/coding/paas/v4`). */
+    public val zaiCodingCn: List<Model> = zaiCodingPlanCatalog(
+        provider = KnownProvider.ZAI_CODING_CN,
+        baseUrl = "https://open.bigmodel.cn/api/coding/paas/v4",
     )
 
     /**
@@ -571,7 +649,7 @@ public object BuiltInModels {
             contextWindow = 131_072,
             maxTokens = 32_768,
         ),
-    )
+    ) + zai + zaiCodingCn
 
     public val unknownModel: Model = Model(
         id = "unknown",
@@ -641,18 +719,31 @@ public class ModelRegistry(
             providerHint to spec
         }
 
-        val found = lock.withLock {
+        var directFound: Model? = null
+        var bareCandidates: List<Model>? = null
+        lock.withLock {
             if (providerHint != null) {
-                models[providerHint.lowercase() to spec.lowercase()]
+                directFound = models[providerHint.lowercase() to spec.lowercase()]
                     ?: if (modelId != spec) models[providerHint.lowercase() to modelId.lowercase()] else null
             } else if (provider != null) {
                 // Prefer explicit provider/modelId O(1) lookup first so direct providers (e.g.
                 // anthropic/claude-sonnet-4-5) are never hijacked by slash-bearing IDs on other providers,
                 // then fall back to exact slash-bearing IDs (e.g. meta-llama/llama-3.3-70b).
-                models[provider.lowercase() to modelId.lowercase()]
-                    ?: models.values.firstOrNull { it.id.equals(spec, ignoreCase = true) }
+                val direct = models[provider.lowercase() to modelId.lowercase()]
+                if (direct != null) {
+                    directFound = direct
+                } else {
+                    bareCandidates = models.values.filter { it.id.equals(spec, ignoreCase = true) }
+                }
             } else {
-                models.values.firstOrNull { it.id.equals(spec, ignoreCase = true) }
+                bareCandidates = models.values.filter { it.id.equals(spec, ignoreCase = true) }
+            }
+        }
+        val found = directFound ?: bareCandidates?.let { candidates ->
+            if (candidates.size <= 1) {
+                candidates.firstOrNull()
+            } else {
+                candidates.firstOrNull { isProviderAvailable(it.provider) } ?: candidates.first()
             }
         }
 
@@ -736,6 +827,8 @@ public class ModelRegistry(
         KnownProvider.GROQ -> "https://api.groq.com/openai/v1"
         KnownProvider.OPENROUTER -> "https://openrouter.ai/api/v1"
         KnownProvider.XAI -> "https://api.x.ai/v1"
+        KnownProvider.ZAI -> "https://api.z.ai/api/coding/paas/v4"
+        KnownProvider.ZAI_CODING_CN -> "https://open.bigmodel.cn/api/coding/paas/v4"
         KnownProvider.OLLAMA -> "http://localhost:11434/v1"
         else -> null
     }
