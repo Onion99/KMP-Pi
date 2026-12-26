@@ -21,6 +21,54 @@ public object FastJsonStreamScanner {
     )
 
     /**
+     * Fast zero-DOM check for idle/replay ACP `session/update` notifications when `activeSink == null`
+     * (e.g. during `session/load` historical replay or idle `available_commands_update`).
+     *
+     * Hard invariants:
+     * - Strictly verifies valid top-level JSON object with NO `"id"` field (never swallows RPC responses
+     *   or server-initiated requests like `session/request_permission`).
+     * - Requires `"method":"session/update"` with no escaped keys.
+     * - Returns `false` if the line mentions `"config_option_update"` so the full notification handler
+     *   always refreshes cached `sessionConfigOptions`.
+     */
+    public fun isIgnorableIdleAcpNotification(line: String): Boolean {
+        if (line.indexOf("session/update") < 0) return false
+        if (line.indexOf("config_option_update") >= 0) return false
+        val cur = Cursor(line)
+        if (!cur.expectChar('{')) return false
+
+        var methodMatched = false
+        var first = true
+        while (true) {
+            cur.skipWs()
+            if (cur.consumeChar('}')) break
+            if (!first && !cur.expectChar(',')) return false
+            first = false
+
+            val kStart = cur.readPlainStringStart()
+            if (kStart < 0 || cur.lastStrHadEscape) return false
+            val kEnd = cur.lastStrEnd
+            if (!cur.expectChar(':')) return false
+
+            when (kEnd - kStart) {
+                2 -> {
+                    if (cur.spanEqualsExact(kStart, "id")) return false
+                    if (!cur.skipValue()) return false
+                }
+                6 -> if (cur.spanEqualsExact(kStart, "method")) {
+                    val vStart = cur.readPlainStringStart()
+                    if (vStart < 0 || cur.lastStrHadEscape) return false
+                    if (!cur.spanEquals(vStart, cur.lastStrEnd, "session/update")) return false
+                    methodMatched = true
+                } else if (!cur.skipValue()) return false
+                else -> if (!cur.skipValue()) return false
+            }
+        }
+        cur.skipWs()
+        return methodMatched && cur.pos == line.length
+    }
+
+    /**
      * Extracts `(KIND_TEXT | KIND_THINKING, text)` from an ACP `session/update` notification line
      * whose `sessionId` (if present) equals [expectedSessionId]. Returns `null` if the line is
      * not a pure streaming text/thinking chunk notification or requires full DOM fallback.

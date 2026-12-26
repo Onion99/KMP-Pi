@@ -151,6 +151,8 @@ public interface CliDriver {
         mcpMode: CliMcpMode = CliMcpMode.INHERIT,
         forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
         debugLogSink: ((direction: String, line: String) -> Unit)? = null,
+        initialModelId: String? = null,
+        initialThinkingLevel: ThinkingLevel = ThinkingLevel.OFF,
     ): Boolean = false
 
     public fun loginCommand(config: SingleCliBackendConfig): Pair<String, List<String>>

@@ -284,6 +284,8 @@ public class ClaudeStreamJsonDriver(
         mcpMode: CliMcpMode,
         forwardedMcpServers: List<CliMcpServerSpec>,
         debugLogSink: ((direction: String, line: String) -> Unit)?,
+        initialModelId: String?,
+        initialThinkingLevel: ThinkingLevel,
     ): Boolean {
         if (!platformSupported()) return false
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "claude"

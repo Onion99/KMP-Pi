@@ -111,6 +111,13 @@ public object AcpProtocol {
         return byLevel.values.firstOrNull()
     }
 
+    /** Returns true if the ACP agent advertises an explicit `"off"` or `"none"` thought level option. */
+    public fun supportsExplicitOffThoughtLevel(allowedValues: List<String>): Boolean =
+        allowedValues.any { v ->
+            val norm = v.trim().lowercase()
+            norm == "off" || norm == "none"
+        }
+
     public fun mapPermissionPolicyToAcpMode(
         policy: CliPermissionPolicy,
         allowedModes: List<String>,
@@ -154,39 +161,69 @@ public object AcpProtocol {
     public fun buildSessionNewParams(
         cwd: String,
         mcpServers: List<CliMcpServerSpec>,
+        systemPromptAppend: String? = null,
     ): JsonObject = buildJsonObject {
         put("cwd", cwd)
         put("mcpServers", buildMcpServersArray(mcpServers))
+        putAntigravitySystemPromptMeta(systemPromptAppend)
     }
 
     public fun buildSessionLoadParams(
         sessionId: String,
         cwd: String,
         mcpServers: List<CliMcpServerSpec>,
+        systemPromptAppend: String? = null,
     ): JsonObject = buildJsonObject {
         put("sessionId", sessionId)
         put("cwd", cwd)
         put("mcpServers", buildMcpServersArray(mcpServers))
+        putAntigravitySystemPromptMeta(systemPromptAppend)
     }
 
     public fun buildSessionResumeParams(
         sessionId: String,
         cwd: String,
         mcpServers: List<CliMcpServerSpec>,
+        systemPromptAppend: String? = null,
     ): JsonObject = buildJsonObject {
         put("sessionId", sessionId)
         put("cwd", cwd)
         put("mcpServers", buildMcpServersArray(mcpServers))
+        putAntigravitySystemPromptMeta(systemPromptAppend)
     }
 
     public fun buildSessionForkParams(
         sessionId: String,
         cwd: String,
         mcpServers: List<CliMcpServerSpec>,
+        systemPromptAppend: String? = null,
     ): JsonObject = buildJsonObject {
         put("sessionId", sessionId)
         put("cwd", cwd)
         put("mcpServers", buildMcpServersArray(mcpServers))
+        putAntigravitySystemPromptMeta(systemPromptAppend)
+    }
+
+    private fun kotlinx.serialization.json.JsonObjectBuilder.putAntigravitySystemPromptMeta(
+        systemPromptAppend: String?,
+    ) {
+        val clean = systemPromptAppend?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        put(
+            "_meta",
+            buildJsonObject {
+                put(
+                    "antigravity",
+                    buildJsonObject {
+                        put(
+                            "systemPrompt",
+                            buildJsonObject {
+                                put("append", clean)
+                            },
+                        )
+                    },
+                )
+            },
+        )
     }
 
     public fun buildPromptParams(
@@ -264,6 +301,13 @@ public object AcpProtocol {
             ?: (caps["session_capabilities"] as? JsonObject)
             ?: return false
         return sessCaps["close"] != null
+    }
+
+    public fun supportsAntigravitySystemPromptAppend(initResult: JsonObject?): Boolean {
+        val caps = initResult?.get("agentCapabilities") as? JsonObject ?: return false
+        val agyMeta = (caps["_meta"] as? JsonObject)?.get("antigravity") as? JsonObject ?: return false
+        val sp = agyMeta["systemPrompt"] as? JsonObject ?: return false
+        return (sp["append"] as? JsonPrimitive)?.booleanOrNull == true
     }
 
     /**

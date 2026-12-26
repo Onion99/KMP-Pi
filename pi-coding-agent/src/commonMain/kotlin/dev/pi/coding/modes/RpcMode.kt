@@ -6,6 +6,7 @@ import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.isCliBackend
 import dev.pi.ai.model.isCliProvider
 import dev.pi.ai.util.createPiLock
 import dev.pi.coding.compaction.CompactionResult
@@ -92,11 +93,21 @@ public suspend fun runRpcMode(
 
     val activeAsyncJobs = mutableListOf<Job>()
     val abortableCommandJobs = mutableListOf<AbortableRpcCommand>()
-    // Background non-blocking CLI model discovery so RPC answers `get_state` / `prompt` / `set_model`
-    // immediately without stalling startup behind slow/unauthenticated local CLI subprocesses.
+    // Background non-blocking CLI pre-warm & model discovery so RPC answers `get_state` / `prompt` / `set_model`
+    // immediately without stalling startup, pre-warms active CLI backends (eliminating ~1.2s AGY cold start),
+    // and lets `refreshCliModels` borrow the warm pooled connection instead of spawning a second subprocess.
     val cliRefreshJob: Job? = if (refreshCliModelsOnStart && session.cliBackendRegistry != null) {
         launch {
             try {
+                if (session.model.isCliBackend) {
+                    try {
+                        session.prewarmActiveCliBackend()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Best-effort warm-up
+                    }
+                }
                 session.refreshCliModels(forceRefresh = false)
             } catch (ce: CancellationException) {
                 throw ce

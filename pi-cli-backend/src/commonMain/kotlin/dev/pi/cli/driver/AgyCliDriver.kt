@@ -35,10 +35,12 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlin.io.encoding.Base64
@@ -87,6 +89,7 @@ public class AgyCliDriver(
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "agy"
         val exe = executableResolver(cmd, null)
             ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
+        awaitInFlightPrewarm()
         val warmStatus = processPool.tryWithIdleResource<AcpConnection, CliProbeStatus>(
             providerId = providerId,
             predicate = { _, conn ->
@@ -136,6 +139,26 @@ public class AgyCliDriver(
     }
 
     override fun parseModelsFromAcpSession(sessionPayload: JsonObject?): List<Model> {
+        // Prefer `models.availableModels` when advertised by `agy acp --stdio`, because it carries
+        // exact per-model effort variants (e.g. Claude `[low, medium, high]`, Neon `[low..xhigh]`,
+        // Orchestrator `reasoning=false`), whereas `configOptions["thought_level"]` only reflects
+        // the currently selected model and would otherwise bleed across unrelated models.
+        val modelsObj = sessionPayload?.get("models") as? JsonObject
+        val avail = modelsObj?.get("availableModels") as? JsonArray
+        if (avail != null && avail.isNotEmpty()) {
+            val rawEntries = ArrayList<Pair<String, String>>(avail.size)
+            for (el in avail) {
+                val obj = el as? JsonObject ?: continue
+                val id = (obj.str("modelId") ?: obj.str("id") ?: obj.str("value"))?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val display = (obj.str("name") ?: obj.str("displayName"))?.trim()?.takeIf { it.isNotEmpty() } ?: id
+                rawEntries += id to display
+            }
+            if (rawEntries.isNotEmpty()) {
+                val currentId = modelsObj.str("currentModelId")
+                    ?: AcpProtocol.parseConfigOptions(sessionPayload)["model"]?.currentValue
+                return groupAgyModelEntries(rawEntries, currentId)
+            }
+        }
         val raw = AcpProtocol.parseDiscoveredModels(
             sessionPayload = sessionPayload,
             providerId = providerId,
@@ -155,8 +178,10 @@ public class AgyCliDriver(
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "agy"
         val exe = executableResolver(cmd, null) ?: return emptyList()
-        // Reuse models already advertised by a prewarmed/idle `agy acp --stdio` process (0 extra spawns,
-        // avoiding ~2.1s cold `agy models` startup when a warm ACP process is already in the pool).
+        // If a background `prewarm()` is already bootstrapping `agy acp --stdio`, await it so
+        // discovery borrows the warm pooled connection (0 extra spawns) instead of racing a ~2.1s
+        // throwaway `agy models` subprocess.
+        awaitInFlightPrewarm()
         val warmModels = processPool.tryWithIdleResource<AcpConnection, List<Model>>(
             providerId = providerId,
             block = { conn -> conn.cachedDiscoveredModels.orEmpty() },
@@ -252,7 +277,6 @@ public class AgyCliDriver(
         val existingConv = request.existingBinding?.remoteSessionId?.takeIf { it.isNotBlank() }
 
         val args = buildList {
-            add("-p")
             add("--input-format")
             add("stream-json")
             add("--output-format")
@@ -262,9 +286,7 @@ public class AgyCliDriver(
                 add("--model")
                 add(explicitModel)
             }
-            val shouldPassEffort = suffixEffort != null ||
-                request.thinkingLevel != ThinkingLevel.OFF ||
-                (explicitModel != null && request.model.reasoning)
+            val shouldPassEffort = suffixEffort != null || request.thinkingLevel != ThinkingLevel.OFF
             if (shouldPassEffort && effectiveEffortLevel != null) {
                 mapAgyEffort(effectiveEffortLevel)?.let { eff ->
                     add("--effort")
@@ -327,8 +349,18 @@ public class AgyCliDriver(
         var resolvedModel: String? = explicitModel
         var terminalStop = StopReason.STOP
         var terminalErr: String? = null
+        val startedStepTools = HashSet<String>()
         try {
             val promptBody = buildString {
+                val sysParts = buildList {
+                    request.explicitSystemPrompt?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                    request.appendSystemPrompt.map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+                }
+                if (sysParts.isNotEmpty() && existingConv == null) {
+                    append("<system_instructions>\n")
+                    append(sysParts.joinToString("\n\n"))
+                    append("\n</system_instructions>\n\n")
+                }
                 if (!request.contextPrefix.isNullOrBlank()) {
                     append(request.contextPrefix)
                     append("\n\n")
@@ -336,8 +368,9 @@ public class AgyCliDriver(
                 append(request.promptText)
                 append(imageNote)
             }
+            // agy 1.6.4 `--input-format stream-json` requires `{"event":"user","message":{"role":"user","content":"..."}}`.
             val userFrame = buildJsonObject {
-                put("type", "user")
+                put("event", "user")
                 put(
                     "message",
                     buildJsonObject {
@@ -352,6 +385,94 @@ public class AgyCliDriver(
             while (true) {
                 val line = proc.readLine() ?: break
                 val obj = runCatching { PiAiJson.parseToJsonElement(line.trim()) as? JsonObject }.getOrNull() ?: continue
+                val eventKind = obj.str("event")
+                if (eventKind != null) {
+                    when (eventKind) {
+                        "init" -> {
+                            convId = obj.str("conversation_id") ?: obj.str("session_id") ?: convId
+                            val initObj = obj["init"] as? JsonObject
+                            val m = initObj?.str("model") ?: obj.str("model")
+                            if (!m.isNullOrBlank()) {
+                                resolvedModel = m
+                                assembler.setResponseModel(m)
+                            }
+                        }
+                        "step_update" -> {
+                            val step = obj["step_update"] as? JsonObject ?: continue
+                            convId = step.str("conversation_id") ?: convId
+                            val stepType = step.str("step_type")?.lowercase()
+                            val state = step.str("state")?.uppercase()
+                            when (stepType) {
+                                "agent_response", "response" -> {
+                                    step.str("thinking_delta")?.takeIf { it.isNotEmpty() }?.let { assembler.onThinkingDelta(it) }
+                                    step.str("text_delta")?.takeIf { it.isNotEmpty() }?.let { assembler.onTextDelta(it) }
+                                    (step["usage"] as? JsonObject)?.let { parseStreamJsonUsage(it) }?.let { assembler.updateUsage(it) }
+                                }
+                                "thinking", "thought" -> {
+                                    val t = step.str("thinking_delta") ?: step.str("text_delta") ?: step.str("delta")
+                                    if (!t.isNullOrEmpty()) assembler.onThinkingDelta(t)
+                                }
+                                "tool" -> {
+                                    val stepIdx = (step["step_index"] as? JsonPrimitive)?.intOrNull
+                                    val toolInfo = step["tool_info"] as? JsonObject
+                                    val id = toolInfo?.str("tool_call_id")
+                                        ?: toolInfo?.str("id")
+                                        ?: step.str("tool_id")
+                                        ?: "agy_step_${stepIdx ?: startedStepTools.size}"
+                                    val name = step.str("tool_name") ?: toolInfo?.str("name") ?: "tool"
+                                    val params = (toolInfo?.get("parameters") as? JsonObject)
+                                        ?: (toolInfo?.get("input") as? JsonObject)
+                                        ?: JsonObject(emptyMap())
+                                    if (startedStepTools.add(id)) {
+                                        assembler.onToolStart(id, name, params)
+                                    }
+                                    val out = toolInfo?.str("output") ?: toolInfo?.str("result").orEmpty()
+                                    val errMsg = toolInfo?.str("error") ?: step.str("error")
+                                    when (state) {
+                                        "DONE", "COMPLETED", "ERROR", "FAILED", "CANCELLED", "CANCELED" -> {
+                                            val isShell = assembler.isShellTool(id)
+                                            val exitCode = if (isShell) AcpProtocol.extractExitCodeFromShellOutput(out) else null
+                                            val failed = state == "ERROR" || state == "FAILED" || state == "CANCELLED" || state == "CANCELED" ||
+                                                !errMsg.isNullOrBlank() || (isShell && exitCode != null && exitCode != 0)
+                                            assembler.onToolEnd(
+                                                callId = id,
+                                                output = out.ifBlank { errMsg.orEmpty() },
+                                                isError = failed,
+                                                exitCode = exitCode,
+                                            )
+                                        }
+                                        else -> {
+                                            if (out.isNotEmpty()) {
+                                                assembler.onToolUpdate(callId = id, outputDelta = out)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "result" -> {
+                            val resObj = obj["result"] as? JsonObject ?: obj
+                            convId = resObj.str("conversation_id") ?: obj.str("conversation_id") ?: convId
+                            (resObj["usage"] as? JsonObject)?.let { parseStreamJsonUsage(it) }?.let { assembler.updateUsage(it) }
+                            val status = resObj.str("status")?.uppercase()
+                            if (status == "ERROR" || status == "FAILED") {
+                                terminalStop = StopReason.ERROR
+                                terminalErr = resObj.str("error") ?: "AGY stream-json failed"
+                            } else {
+                                val respText = resObj.str("response")
+                                if (!respText.isNullOrEmpty() && !assembler.hasEmittedAssistantOutput) {
+                                    assembler.onTextDelta(respText)
+                                }
+                            }
+                        }
+                        "error" -> {
+                            terminalStop = StopReason.ERROR
+                            terminalErr = obj.str("error") ?: obj.str("message") ?: "AGY stream-json error"
+                        }
+                    }
+                    continue
+                }
+                // Legacy `type`-keyed stream-json compatibility
                 when (obj.str("type")) {
                     "init" -> {
                         convId = obj.str("conversation_id") ?: obj.str("session_id") ?: convId
@@ -388,16 +509,11 @@ public class AgyCliDriver(
                     }
                     "result" -> {
                         convId = obj.str("conversation_id") ?: obj.str("session_id") ?: convId
-                        val stats = obj["stats"] as? JsonObject
+                        val stats = (obj["stats"] as? JsonObject) ?: (obj["usage"] as? JsonObject)
                         if (stats != null) {
-                            val input = stats.lng("input_tokens") ?: 0L
-                            val output = stats.lng("output_tokens") ?: 0L
-                            val cached = stats.lng("cached_tokens") ?: 0L
-                            assembler.updateUsage(
-                                Usage(input = input, output = output, cacheRead = cached, totalTokens = input + output),
-                            )
+                            parseStreamJsonUsage(stats)?.let { assembler.updateUsage(it) }
                         }
-                        if (obj.str("status") == "error") {
+                        if (obj.str("status")?.equals("error", ignoreCase = true) == true) {
                             terminalStop = StopReason.ERROR
                             terminalErr = obj.str("error") ?: "AGY stream-json failed"
                         }
@@ -469,22 +585,30 @@ public class AgyCliDriver(
             return trimmed
         }
 
-        /**
-         * Parses `agy models` tab-separated output (`<model_id>\t<display_name>`) and groups
-         * effort-suffixed variants (`-low`/`-medium`/`-high`/`-xhigh`) into canonical base models
-         * with merged [Model.thinkingLevelMap], matching `google-ai-ultra` and ACP `configOptions`.
-         */
-        public fun parseAgyModelsOutput(stdout: String): List<Model> {
-            val groups = LinkedHashMap<String, AgyModelGroup>()
-            for (rawLine in stdout.lineSequence()) {
-                val line = rawLine.trim()
-                if (line.isEmpty() || line.startsWith("Fetching", ignoreCase = true)) continue
-                val parts = line.split('\t')
-                if (parts.size < 2) continue
-                val rawId = parts[0].trim()
-                val rawDisplay = parts[1].trim()
-                if (rawId.isEmpty() || ' ' in rawId) continue
+        private fun parseStreamJsonUsage(obj: JsonObject): Usage? {
+            val input = obj.lng("input_tokens") ?: obj.lng("inputTokens")
+            val output = obj.lng("output_tokens") ?: obj.lng("outputTokens")
+            val cached = obj.lng("cache_read_tokens") ?: obj.lng("cached_tokens") ?: obj.lng("cachedReadTokens") ?: 0L
+            val reasoning = obj.lng("thinking_tokens") ?: obj.lng("thoughtTokens")
+            val total = obj.lng("total_tokens") ?: obj.lng("totalTokens")
+            if (input == null && output == null && total == null) return null
+            val inVal = input ?: 0L
+            val outVal = output ?: 0L
+            return Usage(
+                input = inVal,
+                output = outVal,
+                cacheRead = cached,
+                reasoning = reasoning,
+                totalTokens = total ?: (inVal + outVal + cached),
+            )
+        }
 
+        private fun groupAgyModelEntries(
+            entries: List<Pair<String, String>>,
+            currentModelId: String? = null,
+        ): List<Model> {
+            val groups = LinkedHashMap<String, AgyModelGroup>()
+            for ((rawId, rawDisplay) in entries) {
                 val (baseId, suffixLevel) = splitEffortSuffix(rawId)
                 val cleanDisplay = if (suffixLevel != null) stripEffortFromDisplayName(rawDisplay) else rawDisplay
                 val group = groups.getOrPut(baseId.lowercase()) {
@@ -495,7 +619,10 @@ public class AgyCliDriver(
                 }
             }
 
-            return groups.values.map { group ->
+            val currentBase = currentModelId?.trim()?.takeIf { it.isNotEmpty() }?.let { splitEffortSuffix(it).first }
+            val firstList = mutableListOf<Model>()
+            val restList = mutableListOf<Model>()
+            for (group in groups.values) {
                 val isClaude = group.baseId.startsWith("claude", ignoreCase = true)
                 val hasAdjustableEffort = group.supportedLevels.isNotEmpty()
                 val levelMap = if (hasAdjustableEffort) {
@@ -505,7 +632,7 @@ public class AgyCliDriver(
                 } else {
                     null
                 }
-                Model(
+                val model = Model(
                     id = group.baseId,
                     name = "${group.displayName} (AGY CLI)",
                     api = KnownApi.CLI_AGY,
@@ -518,7 +645,33 @@ public class AgyCliDriver(
                     contextWindow = if (isClaude) 200_000 else 1_048_576,
                     maxTokens = if (isClaude) 64_000 else 65_536,
                 )
+                if (currentBase != null && group.baseId.equals(currentBase, ignoreCase = true)) {
+                    firstList += model
+                } else {
+                    restList += model
+                }
             }
+            return firstList + restList
+        }
+
+        /**
+         * Parses `agy models` tab-separated output (`<model_id>\t<display_name>`) and groups
+         * effort-suffixed variants (`-low`/`-medium`/`-high`/`-xhigh`) into canonical base models
+         * with merged [Model.thinkingLevelMap], matching `google-ai-ultra` and ACP `models.availableModels`.
+         */
+        public fun parseAgyModelsOutput(stdout: String): List<Model> {
+            val entries = mutableListOf<Pair<String, String>>()
+            for (rawLine in stdout.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith("Fetching", ignoreCase = true)) continue
+                val parts = line.split('\t')
+                if (parts.size < 2) continue
+                val rawId = parts[0].trim()
+                val rawDisplay = parts[1].trim()
+                if (rawId.isEmpty() || ' ' in rawId) continue
+                entries += rawId to rawDisplay
+            }
+            return groupAgyModelEntries(entries)
         }
 
         private fun mapAgyEffort(level: ThinkingLevel): String? = when (level) {
@@ -529,8 +682,8 @@ public class AgyCliDriver(
             ThinkingLevel.XHIGH -> "xhigh"
             ThinkingLevel.MAX -> "max"
         }
-    }
 
-    private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
-    private fun JsonObject.lng(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+        private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+        private fun JsonObject.lng(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+    }
 }

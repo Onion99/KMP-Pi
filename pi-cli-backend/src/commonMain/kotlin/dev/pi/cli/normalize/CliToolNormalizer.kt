@@ -56,7 +56,7 @@ public object CliToolNormalizer {
                 if (isLikelyPowerShellCommand(cmdPreview)) "powershell" else "bash"
             }
             "read", "read_file", "view_file", "imageview", "image_view" -> "read"
-            "edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch" -> "edit"
+            "edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch", "sed_file", "notebook_edit" -> "edit"
             "write", "write_file", "write_to_file" -> "write"
             "filechange", "file_change" -> {
                 val changeKind = rawArgs.firstStr("changeKind", "kind", "action")?.lowercase()
@@ -65,9 +65,10 @@ public object CliToolNormalizer {
             "grep", "grep_search", "search_content" -> "grep"
             "glob", "find", "find_by_name", "find_files" -> "find"
             "ls", "list_dir", "list_directory" -> "ls"
+            "search_web", "read_url_content" -> "web"
             "update_steps" -> "plan"
             "invoke_subagent", "manage_subagents" -> "agent"
-            "manage_task" -> "task"
+            "manage_task", "command_status", "send_command_input" -> "task"
             else -> if (acpKind != null) {
                 mapAcpKind(acpKind, rawArgs, title)
             } else {
@@ -897,28 +898,36 @@ public object CliToolNormalizer {
                 if (raw.size == 1 && raw.strOrNull("command") != null) return raw
             }
             "read" -> {
-                if (raw.size == 1 && raw.strOrNull("path") != null) return raw
-                if (raw.size <= 3 && raw.strOrNull("path") != null &&
-                    raw.keys.all { it == "path" || it == "offset" || it == "limit" }
-                ) return raw
+                val p = raw.strOrNull("path")
+                if (p != null && !hasWindowsLeadingSlash(p)) {
+                    if (raw.size == 1) return raw
+                    if (raw.size <= 3 && raw.keys.all { it == "path" || it == "offset" || it == "limit" }) return raw
+                }
             }
             "edit" -> {
-                if (raw.size == 1 && raw.strOrNull("path") != null) return raw
-                if (raw.size == 2 && raw.strOrNull("path") != null && raw["edits"] is JsonArray) return raw
+                val p = raw.strOrNull("path")
+                if (p != null && !hasWindowsLeadingSlash(p)) {
+                    if (raw.size == 1) return raw
+                    if (raw.size == 2 && raw["edits"] is JsonArray) return raw
+                }
             }
             "write" -> {
-                if (raw.size == 2 && raw.strOrNull("path") != null && raw.strOrNull("content") != null) return raw
+                val p = raw.strOrNull("path")
+                if (raw.size == 2 && p != null && !hasWindowsLeadingSlash(p) && raw.strOrNull("content") != null) return raw
             }
             "grep" -> {
                 if (raw.size == 1 && raw.strOrNull("pattern") != null) return raw
-                if (raw.size == 2 && raw.strOrNull("pattern") != null && raw.strOrNull("path") != null) return raw
+                val p = raw.strOrNull("path")
+                if (raw.size == 2 && raw.strOrNull("pattern") != null && p != null && !hasWindowsLeadingSlash(p)) return raw
             }
             "find" -> {
                 if (raw.size == 1 && raw.strOrNull("pattern") != null) return raw
-                if (raw.size == 2 && raw.strOrNull("pattern") != null && raw.strOrNull("path") != null) return raw
+                val p = raw.strOrNull("path")
+                if (raw.size == 2 && raw.strOrNull("pattern") != null && p != null && !hasWindowsLeadingSlash(p)) return raw
             }
             "ls" -> {
-                if (raw.size == 1 && raw.strOrNull("path") != null) return raw
+                val p = raw.strOrNull("path")
+                if (raw.size == 1 && p != null && !hasWindowsLeadingSlash(p)) return raw
             }
         }
 
@@ -941,7 +950,9 @@ public object CliToolNormalizer {
                 }
             }
             "read" -> {
-                val path = raw.firstStr("path", "file_path", "filePath", "Path", "AbsolutePath", "targetFile") ?: title
+                val path = raw.firstStr("path", "file_path", "filePath", "Path", "AbsolutePath", "targetFile")
+                    ?.let(::cleanWindowsLeadingSlashPath)
+                    ?: title?.let(::cleanWindowsLeadingSlashPath)
                 if (path != null) {
                     canonicalMap["path"] = JsonPrimitive(path)
                     suppressed1 = "absolutepath"
@@ -957,9 +968,9 @@ public object CliToolNormalizer {
                 }
             }
             "edit" -> {
-                val path = raw.firstStr("path", "file_path", "filePath", "TargetFile", "Path")
+                val path = (raw.firstStr("path", "file_path", "filePath", "TargetFile", "Path")
                     ?: extractFirstChangePath(raw)
-                    ?: title
+                    ?: title)?.let(::cleanWindowsLeadingSlashPath)
                 if (path != null) {
                     canonicalMap["path"] = JsonPrimitive(path)
                     suppressed1 = "targetfile"
@@ -972,9 +983,9 @@ public object CliToolNormalizer {
                 }
             }
             "write" -> {
-                val path = raw.firstStr("path", "file_path", "filePath", "TargetFile", "Path")
+                val path = (raw.firstStr("path", "file_path", "filePath", "TargetFile", "Path")
                     ?: extractFirstChangePath(raw)
-                    ?: title
+                    ?: title)?.let(::cleanWindowsLeadingSlashPath)
                 if (path != null) {
                     canonicalMap["path"] = JsonPrimitive(path)
                     suppressed1 = "targetfile"
@@ -990,19 +1001,23 @@ public object CliToolNormalizer {
                 val pat = raw.firstStr("pattern", "Query", "query", "regex") ?: title
                 if (pat != null) canonicalMap["pattern"] = JsonPrimitive(pat)
                 raw.firstStr("path", "SearchPath", "directory")?.let {
-                    canonicalMap["path"] = JsonPrimitive(it)
+                    canonicalMap["path"] = JsonPrimitive(cleanWindowsLeadingSlashPath(it))
                 }
             }
             "find" -> {
                 val pat = raw.firstStr("pattern", "Pattern", "glob") ?: title ?: "*"
                 canonicalMap["pattern"] = JsonPrimitive(pat)
                 raw.firstStr("path", "SearchDirectory", "directory")?.let {
-                    canonicalMap["path"] = JsonPrimitive(it)
+                    canonicalMap["path"] = JsonPrimitive(cleanWindowsLeadingSlashPath(it))
                 }
             }
             "ls" -> {
-                val path = raw.firstStr("path", "DirectoryPath", "directory") ?: "."
+                val path = cleanWindowsLeadingSlashPath(raw.firstStr("path", "DirectoryPath", "directory") ?: ".")
                 canonicalMap["path"] = JsonPrimitive(path)
+            }
+            "web" -> {
+                val target = raw.firstStr("url", "Url", "query", "Query") ?: title
+                if (target != null) canonicalMap["summary"] = JsonPrimitive(target)
             }
             "plan" -> {
                 val steps = (raw["steps"] as? JsonArray) ?: (raw["Steps"] as? JsonArray)
@@ -1046,7 +1061,7 @@ public object CliToolNormalizer {
             }
             "task" -> {
                 val action = raw.firstStr("Action", "action")
-                val taskId = raw.firstStr("TaskId", "taskId")
+                val taskId = raw.firstStr("TaskId", "taskId", "CommandId", "commandId")
                 if (action != null) canonicalMap["action"] = JsonPrimitive(action)
                 if (taskId != null) canonicalMap["taskId"] = JsonPrimitive(taskId)
                 val summary = listOfNotNull(action, taskId?.substringAfterLast('/')).joinToString(" ").ifBlank { title }
@@ -1075,6 +1090,13 @@ public object CliToolNormalizer {
             }
         }
     }
+
+    private fun hasWindowsLeadingSlash(path: String): Boolean =
+        path.length >= 3 && path[0] == '/' && path[1].isLetter() && path[2] == ':'
+
+    /** Strips URI-style leading `/` before a Windows drive letter (e.g. `/C:/foo` -> `C:/foo`). */
+    internal fun cleanWindowsLeadingSlashPath(path: String): String =
+        if (hasWindowsLeadingSlash(path)) path.substring(1) else path
 
     private fun extractFirstChangePath(raw: JsonObject): String? {
         val changes = raw["changes"] as? JsonArray ?: return null

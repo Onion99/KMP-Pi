@@ -1069,4 +1069,91 @@ class CliBackendIntegrationTest {
         assertTrue("-val item_100 = 100" in plain && "+val item_100 = 999" in plain)
         assertTrue("\u001B[" in colored, "Expected ANSI inline highlight sequences")
     }
+
+    @Test
+    fun rpcModePrewarmsActiveAgyBackendWithModelAndThinkingBeforeRefreshingModels() = runTest {
+        val eventsOrder = mutableListOf<String>()
+        var prewarmedModelId: String? = null
+        var prewarmedThinking: ThinkingLevel? = null
+        val doneSignal = CompletableDeferred<Unit>()
+
+        val agyDriver = object : CliDriver {
+            override val providerId: String = KnownProvider.AGY_CLI
+            override val api: String = KnownApi.CLI_AGY
+            override val capabilities: RuntimeCapabilities = RuntimeCapabilities.LOCAL_DEFAULT
+            override suspend fun probeStatus(config: SingleCliBackendConfig) =
+                CliProbeStatus(providerId, CliAvailabilityState.READY, "/bin/agy", "1.6.4", "agy-acp")
+            override suspend fun prewarm(
+                cwd: String,
+                config: SingleCliBackendConfig,
+                envPolicy: dev.pi.cli.config.CliEnvPolicy,
+                permissionPolicy: dev.pi.cli.config.CliPermissionPolicy,
+                projectTrusted: Boolean,
+                explicitSystemPrompt: String?,
+                appendSystemPrompt: List<String>,
+                mcpMode: dev.pi.cli.config.CliMcpMode,
+                forwardedMcpServers: List<dev.pi.cli.driver.CliMcpServerSpec>,
+                debugLogSink: ((direction: String, line: String) -> Unit)?,
+                initialModelId: String?,
+                initialThinkingLevel: ThinkingLevel,
+            ): Boolean {
+                eventsOrder += "prewarm"
+                prewarmedModelId = initialModelId
+                prewarmedThinking = initialThinkingLevel
+                return true
+            }
+            override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+                eventsOrder += "discover"
+                doneSignal.complete(Unit)
+                return listOf(
+                    Model("gemini-4-neon", "Gemini Neon (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true),
+                )
+            }
+            override suspend fun executeTurn(
+                request: CliTurnRequest,
+                emit: AgentEventSink,
+                onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+            ) = CliTurnOutcome(emptyList(), null, "agy-acp")
+            override fun loginCommand(config: SingleCliBackendConfig) = "agy" to listOf("login")
+        }
+
+        val fs = InMemoryFileSystem()
+        val cliRegistry = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
+            executableResolver = { cmd, _ -> if (cmd == "agy") "/bin/agy" else null },
+            fileFingerprintProvider = { "1|1" },
+            authMetadataFingerprintProvider = { "a:1" },
+            platformSupported = { true },
+            initialDrivers = listOf(agyDriver),
+        )
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                cliBackend = "agy",
+                thinkingLevel = ThinkingLevel.HIGH,
+                cliBackendRegistry = cliRegistry,
+                trustProjectConfig = true,
+                sessionManager = SessionManager.inMemory("/repo", fs),
+                fs = fs,
+            ),
+        )
+        val inCh = Channel<String>(Channel.UNLIMITED)
+        val rpcJob = launch {
+            runRpcMode(
+                session = session,
+                readLine = { inCh.receiveCatching().getOrNull() },
+                writeLine = {},
+                refreshCliModelsOnStart = true,
+            )
+        }
+        doneSignal.await()
+        assertEquals(listOf("prewarm", "discover"), eventsOrder, "RpcMode must prewarm active CLI backend before refreshing models")
+        assertEquals("default", prewarmedModelId)
+        assertEquals(ThinkingLevel.HIGH, prewarmedThinking)
+
+        inCh.close()
+        rpcJob.join()
+        session.close()
+    }
 }

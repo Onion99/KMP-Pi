@@ -2330,4 +2330,419 @@ class CliDriversProtocolTests {
         claudeDriver.close()
         claudePool.closeAll()
     }
+
+    @Test
+    fun agyStreamJson164ProtocolParsesInitStepUpdatesToolsUsageAndErrorsWithoutDashP() = runTest {
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        var capturedArgs: List<String> = emptyList()
+        var capturedStdin: String? = null
+        val toolEvents = mutableListOf<String>()
+
+        val driver = AgyCliDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/agy" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                capturedArgs = opts.args
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        capturedStdin = line
+                        emitStdout("""{"event":"init","conversation_id":"conv-164","init":{"model":"gemini-4-carbon","cwd":"/repo"}}""")
+                        emitStdout("""{"event":"step_update","step_update":{"conversation_id":"conv-164","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo HI"}}}}""")
+                        emitStdout("""{"event":"step_update","step_update":{"conversation_id":"conv-164","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo HI"},"output":"Command exited with code 0.\n\nCommand output:\nHI\n"}}}""")
+                        emitStdout("""{"event":"step_update","step_update":{"conversation_id":"conv-164","step_index":2,"state":"ACTIVE","step_type":"agent_response","thinking_delta":"Checking...","text_delta":"STREAM_"}}""")
+                        emitStdout("""{"event":"step_update","step_update":{"conversation_id":"conv-164","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"OK"}}""")
+                        emitStdout("""{"event":"result","result":{"conversation_id":"conv-164","status":"SUCCESS","response":"STREAM_OK","usage":{"input_tokens":1200,"output_tokens":25,"thinking_tokens":10,"cache_read_tokens":800,"total_tokens":2025}}}""")
+                        finish(0)
+                    },
+                )
+            },
+        )
+
+        val model = Model("gemini-4-carbon", "Gemini Carbon", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true)
+        val out = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = model,
+                thinkingLevel = ThinkingLevel.LOW,
+                initialPrompts = listOf(UserMessage("run echo").toAgentMessage()),
+                promptText = "run echo",
+                explicitSystemPrompt = "Be terse",
+                permissionPolicy = CliPermissionPolicy.YOLO,
+                backendConfig = SingleCliBackendConfig(protocol = CliProtocolMode.STREAM_JSON),
+            ),
+            emit = { ev ->
+                when (ev) {
+                    is dev.pi.agent.AgentEvent.ToolExecutionStart -> toolEvents += "START:${ev.toolName}"
+                    is dev.pi.agent.AgentEvent.ToolExecutionEnd -> toolEvents += "END:${ev.toolName}:err=${ev.isError}"
+                    else -> Unit
+                }
+            },
+            onLiveSteerSink = {},
+        )
+
+        assertFalse("-p" in capturedArgs, "agy 1.6.4 --input-format stream-json must not pass conflicting -p flag")
+        assertTrue("--input-format" in capturedArgs && "--output-format" in capturedArgs)
+        val stdinObj = PiAiJson.parseToJsonElement(capturedStdin!!).jsonObject
+        assertEquals("user", stdinObj["event"]?.jsonPrimitive?.contentOrNull, "agy 1.6.4 requires event=user input envelope")
+        val content = stdinObj["message"]!!.jsonObject["content"]!!.jsonPrimitive.content
+        assertTrue("Be terse" in content && "run echo" in content)
+        assertEquals("conv-164", out.remoteSessionId)
+        assertEquals("gemini-4-carbon", out.resolvedModel)
+        assertEquals(listOf("START:bash", "END:bash:err=false"), toolEvents)
+        val asst = out.messages.last().asAssistantOrNull()!!
+        assertEquals("STREAM_OK", asst.textContent())
+        assertEquals(1200L, asst.usage.input)
+        assertEquals(25L, asst.usage.output)
+        assertEquals(800L, asst.usage.cacheRead)
+        assertEquals(10L, asst.usage.reasoning)
+        assertEquals(2025L, asst.usage.totalTokens)
+        driver.close()
+        pool.closeAll()
+    }
+
+    @Test
+    fun agyAcpZeroDriftModelsPrewarmMcpNativeSystemPromptAndZeroTurn1SetupRpcs() = runTest {
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        var spawns = 0
+        var sessionNewCount = 0
+        var sessionCloseCount = 0
+        val sessionNewPayloads = mutableListOf<JsonObject>()
+        val setConfigCalls = mutableListOf<Pair<String, String>>()
+        var capturedPromptText: String? = null
+        var curModel = "gemini-4-neon"
+        var curThought = "high"
+
+        fun configOpts(): String {
+            val thought = if (curModel.startsWith("claude") || curModel == "gemini-4-carbon") {
+                """[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]"""
+            } else {
+                """[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]"""
+            }
+            return """[
+                {"id":"model","category":"model","currentValue":"$curModel","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"gemini-4-carbon","name":"Gemini Carbon"},{"value":"gemini-pro-orchestrator","name":"Orchestrator (Carbon)"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},
+                {"id":"thought_level","category":"thought_level","currentValue":"$curThought","options":$thought},
+                {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"},{"value":"plan","name":"Plan"}]}
+            ]"""
+        }
+
+        val driver = AgyCliDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/agy" },
+            platformSupported = { true },
+            commandRunner = OneShotCommandRunner { _, _, _, _, _, _ ->
+                error("One-shot command runner must not be called when warm ACP pool handles discovery/probe")
+            },
+            processFactory = LineProcessFactory { opts ->
+                spawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        val params = obj["params"] as? JsonObject ?: JsonObject(emptyMap())
+                        when (method) {
+                            "initialize" -> emitStdout(
+                                """{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.4"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{},"fork":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}""",
+                            )
+                            "session/new" -> {
+                                sessionNewCount++
+                                sessionNewPayloads += params
+                                emitStdout(
+                                    """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-pre-$sessionNewCount","models":{"currentModelId":"gemini-4-neon-high","availableModels":[
+                                        {"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"},
+                                        {"modelId":"gemini-4-neon-xhigh","name":"Gemini Neon (XHigh)"},
+                                        {"modelId":"gemini-4-neon-low","name":"Gemini Neon (Low)"},
+                                        {"modelId":"gemini-4-carbon-low","name":"Gemini Carbon (Low)"},
+                                        {"modelId":"gemini-4-carbon-high","name":"Gemini Carbon (High)"},
+                                        {"modelId":"gemini-pro-orchestrator","name":"Orchestrator (Carbon)"},
+                                        {"modelId":"claude-opus-5-5-low","name":"Claude Opus 5.5 (Low)"},
+                                        {"modelId":"claude-opus-5-5-medium","name":"Claude Opus 5.5 (Medium)"},
+                                        {"modelId":"claude-opus-5-5-high","name":"Claude Opus 5.5 (High)"}
+                                    ]},"configOptions":${configOpts()}}}""",
+                                )
+                            }
+                            "session/set_config_option" -> {
+                                val cid = params["configId"]!!.jsonPrimitive.content
+                                val value = params["value"]!!.jsonPrimitive.content
+                                setConfigCalls += cid to value
+                                if (cid == "model") curModel = value
+                                if (cid == "thought_level") curThought = value
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"configOptions":${configOpts()}}}""")
+                            }
+                            "session/close" -> {
+                                sessionCloseCount++
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+                            }
+                            "session/prompt" -> {
+                                val arr = params["prompt"] as? kotlinx.serialization.json.JsonArray
+                                capturedPromptText = arr?.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"${params["sessionId"]!!.jsonPrimitive.content}","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"PREWARM_PERFECT"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        val mcp = listOf(CliMcpServerSpec("docs", "http", url = "https://docs.example/mcp"))
+        assertTrue(
+            driver.prewarm(
+                cwd = "/repo",
+                config = SingleCliBackendConfig(),
+                permissionPolicy = CliPermissionPolicy.YOLO,
+                explicitSystemPrompt = "Follow strict rules",
+                mcpMode = dev.pi.cli.config.CliMcpMode.MERGE_PI,
+                forwardedMcpServers = mcp,
+                initialModelId = "claude-opus-5-5",
+                initialThinkingLevel = ThinkingLevel.LOW,
+            ),
+        )
+        assertEquals(1, spawns)
+        assertEquals(1, sessionNewCount)
+        assertEquals(listOf("model" to "claude-opus-5-5", "thought_level" to "low"), setConfigCalls)
+        // Verify prewarm forwarded MCP servers AND native `_meta.antigravity.systemPrompt.append`
+        assertTrue(sessionNewPayloads.first()["mcpServers"].toString().contains("docs"))
+        val metaAppend = sessionNewPayloads.first()["_meta"]!!.jsonObject["antigravity"]!!.jsonObject["systemPrompt"]!!.jsonObject["append"]!!.jsonPrimitive.content
+        assertEquals("Follow strict rules", metaAppend)
+
+        // Discover models from warm pool -> exact per-model capabilities with ZERO drift (no xhigh on claude, no reasoning on orchestrator)
+        val models = driver.discoverModels(SingleCliBackendConfig())
+        assertEquals(4, models.size)
+        val byId = models.associateBy { it.id }
+        assertEquals(listOf(ThinkingLevel.LOW, ThinkingLevel.HIGH, ThinkingLevel.XHIGH), availableThinkingLevels(byId["gemini-4-neon"]!!))
+        assertEquals(listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH), availableThinkingLevels(byId["claude-opus-5-5"]!!))
+        assertEquals(listOf(ThinkingLevel.LOW, ThinkingLevel.HIGH), availableThinkingLevels(byId["gemini-4-carbon"]!!))
+        assertFalse(byId["gemini-pro-orchestrator"]!!.reasoning)
+        assertNull(byId["gemini-pro-orchestrator"]!!.thinkingLevelMap)
+
+        // Probe status reuses warm pool with 0 one-shot commands
+        val st = driver.probeStatus(SingleCliBackendConfig())
+        assertTrue(st.isReady)
+        assertEquals("1.6.4", st.version)
+
+        // Turn 1 with matching MCP, system prompt, model, and thinking level -> 0 session/new and 0 set_config_option RPCs!
+        setConfigCalls.clear()
+        val out = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = byId["claude-opus-5-5"]!!,
+                thinkingLevel = ThinkingLevel.LOW,
+                initialPrompts = listOf(UserMessage("hello").toAgentMessage()),
+                promptText = "hello",
+                explicitSystemPrompt = "Follow strict rules",
+                permissionPolicy = CliPermissionPolicy.YOLO,
+                mcpMode = dev.pi.cli.config.CliMcpMode.MERGE_PI,
+                forwardedMcpServers = mcp,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(1, spawns)
+        assertEquals(1, sessionNewCount, "Turn 1 must claim prewarmed MCP session without creating a second session")
+        assertEquals(emptyList(), setConfigCalls, "Turn 1 must emit 0 set_config_option RPCs when prewarm already matched")
+        assertEquals("hello", capturedPromptText, "Native systemPrompt.append must not duplicate <system_instructions> into user text")
+        assertEquals("PREWARM_PERFECT", out.messages.last().asAssistantOrNull()?.textContent())
+        assertEquals(0, sessionCloseCount)
+
+        driver.close()
+        pool.closeAll()
+    }
+
+    @Test
+    fun agyOffThinkingPreservesServerDefaultConfigOptionUpdateAndZeroDomIdleSkip() = runTest {
+        // 1. FastJsonStreamScanner.isIgnorableIdleAcpNotification invariants
+        assertTrue(
+            dev.pi.cli.process.FastJsonStreamScanner.isIgnorableIdleAcpNotification(
+                """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hist"}}}}""",
+            ),
+        )
+        assertFalse(
+            dev.pi.cli.process.FastJsonStreamScanner.isIgnorableIdleAcpNotification(
+                """{"jsonrpc":"2.0","id":7,"result":{"sessionId":"s1"}}""",
+            ),
+            "Must never skip JSON-RPC responses carrying an id",
+        )
+        assertFalse(
+            dev.pi.cli.process.FastJsonStreamScanner.isIgnorableIdleAcpNotification(
+                """{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{}}""",
+            ),
+            "Must never skip server requests carrying an id",
+        )
+        assertFalse(
+            dev.pi.cli.process.FastJsonStreamScanner.isIgnorableIdleAcpNotification(
+                """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"config_option_update","configOptions":[]}}}""",
+            ),
+            "Must never skip config_option_update notifications",
+        )
+
+        // 2. Concrete AGY model + ThinkingLevel.OFF must NOT clobber server default `high` down to `low`,
+        //    and async `config_option_update` must refresh cached options cleanly.
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        val setConfigCalls = mutableListOf<Pair<String, String>>()
+        val driver = AgyCliDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        val params = obj["params"] as? JsonObject ?: JsonObject(emptyMap())
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1}}""")
+                            "session/new" -> emitStdout(
+                                """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"s-off","configOptions":[
+                                    {"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]},
+                                    {"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}
+                                ]}}""",
+                            )
+                            "session/set_config_option" -> {
+                                setConfigCalls += params["configId"]!!.jsonPrimitive.content to params["value"]!!.jsonPrimitive.content
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+                            }
+                            "session/prompt" -> {
+                                // Emit async config_option_update shifting thought_level -> medium, followed by text
+                                emitStdout(
+                                    """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-off","update":{"sessionUpdate":"config_option_update","configOptions":[
+                                        {"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]},
+                                        {"id":"thought_level","category":"thought_level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}
+                                    ]}}}""",
+                                )
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-off","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val neon = Model("gemini-4-neon", "Gemini Neon (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true)
+        val out = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = neon,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("hi").toAgentMessage()),
+                promptText = "hi",
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(emptyList(), setConfigCalls, "ThinkingLevel.OFF must not downgrade server default high to low when off/none is unsupported")
+        assertEquals("gemini-4-neon-high", out.resolvedModel)
+
+        // Turn 2 requesting MEDIUM must see the updated `medium` from config_option_update -> 0 RPCs!
+        driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = neon,
+                thinkingLevel = ThinkingLevel.MEDIUM,
+                initialPrompts = listOf(UserMessage("hi2").toAgentMessage()),
+                promptText = "hi2",
+                existingBinding = CliSessionBinding(KnownProvider.AGY_CLI, "agy-acp", "s-off", null, "l1", "/repo", "gemini-4-neon"),
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(emptyList(), setConfigCalls, "config_option_update must have refreshed cached thought_level to medium")
+
+        // 3. AGY tool normalization + Windows leading-slash drive cleanup
+        val normEdit = dev.pi.cli.normalize.CliToolNormalizer.normalizeToolCall(
+            vendor = "agy",
+            rawName = "sed_file",
+            rawArgs = PiAiJson.parseToJsonElement("""{"path":"/C:/Users/demo/App.kt"}""").jsonObject,
+        )
+        assertEquals("edit", normEdit.toolName)
+        assertEquals("C:/Users/demo/App.kt", normEdit.args["path"]?.jsonPrimitive?.contentOrNull)
+
+        val normWeb = dev.pi.cli.normalize.CliToolNormalizer.normalizeToolCall(
+            vendor = "agy",
+            rawName = "search_web",
+            rawArgs = PiAiJson.parseToJsonElement("""{"query":"kotlin multiplatform"}""").jsonObject,
+        )
+        assertEquals("web", normWeb.toolName)
+        assertEquals("kotlin multiplatform", normWeb.args["summary"]?.jsonPrimitive?.contentOrNull)
+
+        val normCmdStatus = dev.pi.cli.normalize.CliToolNormalizer.normalizeToolCall(
+            vendor = "agy",
+            rawName = "command_status",
+            rawArgs = PiAiJson.parseToJsonElement("""{"CommandId":"cmd-42"}""").jsonObject,
+        )
+        assertEquals("task", normCmdStatus.toolName)
+        assertEquals("cmd-42", normCmdStatus.args["taskId"]?.jsonPrimitive?.contentOrNull)
+
+        driver.close()
+        pool.closeAll()
+    }
+
+    @Test
+    fun agyConcurrentPrewarmDiscoverModelsAndProbeStatusShareSingleAcpSpawn() = runTest {
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        var acpSpawns = 0
+        var oneShotRuns = 0
+        val sessionNewGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val sessionNewStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+        val driver = AgyCliDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/agy" },
+            platformSupported = { true },
+            commandRunner = OneShotCommandRunner { _, _, _, _, _, _ ->
+                oneShotRuns++
+                CommandCaptureResult(0, "", "")
+            },
+            processFactory = LineProcessFactory { opts ->
+                acpSpawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.4"}}}""")
+                            "session/new" -> {
+                                sessionNewStarted.complete(Unit)
+                                launch {
+                                    sessionNewGate.await()
+                                    emitStdout(
+                                        """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"shared-1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"},{"modelId":"claude-opus-5-5-low","name":"Claude Opus 5.5 (Low)"}]}}}""",
+                                    )
+                                }
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        val prewarmJob = async { driver.prewarm("/repo", SingleCliBackendConfig()) }
+        sessionNewStarted.await()
+        val discoverJob = async { driver.discoverModels(SingleCliBackendConfig()) }
+        val probeJob = async { driver.probeStatus(SingleCliBackendConfig()) }
+        // Release the single ACP session/new handshake; all three callers must share the exact same warm connection!
+        sessionNewGate.complete(Unit)
+
+        assertTrue(prewarmJob.await())
+        val models = discoverJob.await()
+        val probe = probeJob.await()
+
+        assertEquals(1, acpSpawns, "Concurrent prewarm + discoverModels + probeStatus must spawn only 1 ACP process")
+        assertEquals(0, oneShotRuns, "Concurrent discoverModels/probeStatus must await in-flight prewarm instead of spawning one-shot CLI commands")
+        assertEquals(listOf("gemini-4-neon", "claude-opus-5-5"), models.map { it.id })
+        assertTrue(probe.isReady)
+        assertEquals("1.6.4", probe.version)
+
+        driver.close()
+        pool.closeAll()
+    }
 }

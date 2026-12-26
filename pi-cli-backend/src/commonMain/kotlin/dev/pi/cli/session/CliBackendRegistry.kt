@@ -5,6 +5,7 @@ import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
@@ -752,6 +753,8 @@ public class CliBackendRegistry(
         mcpMode: CliMcpMode = settings.mcpMode,
         forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
         debugLogSink: ((direction: String, line: String) -> Unit)? = null,
+        initialModelId: String? = null,
+        initialThinkingLevel: ThinkingLevel = ThinkingLevel.OFF,
     ): Boolean {
         if (!platformSupported()) return false
         syncCustomAcpDrivers(settings)
@@ -771,6 +774,8 @@ public class CliBackendRegistry(
                 mcpMode = mcpMode,
                 forwardedMcpServers = forwardedMcpServers,
                 debugLogSink = debugLogSink,
+                initialModelId = initialModelId,
+                initialThinkingLevel = initialThinkingLevel,
             )
         } catch (ce: CancellationException) {
             throw ce

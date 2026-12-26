@@ -644,6 +644,8 @@ public class AgentSession(
             mcpMode = cliSettings.mcpMode,
             forwardedMcpServers = if (cliSettings.mcpMode == CliMcpMode.MERGE_PI) forwardedMcpServers else emptyList(),
             debugLogSink = cliDebugLogSink,
+            initialModelId = current.id,
+            initialThinkingLevel = thinkingLevel,
         )
     }
 
