@@ -3,6 +3,7 @@ package dev.pi.mcp
 import dev.pi.mcp.protocol.JsonRpcId
 import dev.pi.mcp.protocol.JsonRpcRequest
 import dev.pi.mcp.protocol.JsonRpcSuccessResponse
+import dev.pi.mcp.transport.MingwStdioTransport
 import dev.pi.mcp.transport.NativeUtf8StreamDecoder
 import dev.pi.mcp.transport.StdioTransportOptions
 import dev.pi.mcp.transport.buildWin32StdioCommandLine
@@ -11,11 +12,16 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.toKString
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import platform.posix.fclose
 import platform.posix.fopen
 import platform.posix.fputs
@@ -170,6 +176,119 @@ class Wave2CMingwStdioTest {
                 remove(shimPath)
                 remove(cmdPath)
                 remove(markerPath)
+            }
+        }
+    }
+
+    @Test
+    fun mingwStdioReleasesAllHandlesOnNaturalChildExit() = runTest {
+        withContext(Dispatchers.Default) {
+            val transport = MingwStdioTransport(
+                StdioTransportOptions(
+                    command = "powershell.exe",
+                    args = listOf(
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Write-Output '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'",
+                    ),
+                ),
+            )
+            val gotMsg = CompletableDeferred<Unit>()
+            val gotClose = CompletableDeferred<Unit>()
+            transport.onMessage { gotMsg.complete(Unit) }
+            transport.onClose { gotClose.complete(Unit) }
+
+            transport.start()
+            withTimeout(10_000L) {
+                gotMsg.await()
+                gotClose.await()
+            }
+            // Allow readerJob finally to finish releasing all 6 Win32 handles + scope without explicit close()
+            withTimeout(2_000L) {
+                while (transport.hasOpenResources()) delay(20L)
+            }
+            assertTrue(!transport.hasOpenResources(), "Natural child exit leaked Win32 HANDLEs or scope!")
+        }
+    }
+
+    @Test
+    fun mingwStdioCloseUnblocksBlockedWriteFileWithoutDeadlockOrLeak() = runTest {
+        withContext(Dispatchers.Default) {
+            val transport = MingwStdioTransport(
+                StdioTransportOptions(
+                    command = "powershell.exe",
+                    args = listOf(
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Write-Output '{\"jsonrpc\":\"2.0\",\"method\":\"ready\"}'; Start-Sleep -Seconds 30",
+                    ),
+                    closeTimeoutMs = 500L,
+                ),
+            )
+            val ready = CompletableDeferred<Unit>()
+            transport.onMessage { ready.complete(Unit) }
+
+            transport.start()
+            try {
+                withTimeout(15_000L) { ready.await() }
+                val bigPayload = "x".repeat(64 * 1024)
+                val writerJob = launch(Dispatchers.Default) {
+                    try {
+                        for (i in 1..32) {
+                            transport.send(
+                                JsonRpcRequest(
+                                    id = JsonRpcId.NumberId(i.toLong()),
+                                    method = "flood",
+                                    params = buildJsonObject { put("data", bigPayload) },
+                                ),
+                            )
+                        }
+                    } catch (_: Throwable) {
+                        // Expected once close() terminates child and breaks pipe
+                    }
+                }
+                delay(350L)
+                withTimeout(5_000L) {
+                    transport.close()
+                    writerJob.join()
+                }
+                assertTrue(!transport.hasOpenResources(), "close() leaked Win32 handles or scope!")
+            } finally {
+                runCatching { withTimeout(3_000L) { transport.close() } }
+            }
+        }
+    }
+
+    @Test
+    fun mingwStdioParallelStartDoesNotLeakPipeHandlesAcrossChildren() = runTest {
+        withContext(Dispatchers.Default) {
+            val transports = (1..4).map { idx ->
+                MingwStdioTransport(
+                    StdioTransportOptions(
+                        command = "cmd.exe",
+                        args = listOf("/d", "/c", "set /p _l= & echo {\"jsonrpc\":\"2.0\",\"id\":$idx,\"result\":{\"ok\":true}}"),
+                    ),
+                )
+            }
+            val closedSignals = transports.map { t ->
+                val d = CompletableDeferred<Unit>()
+                t.onClose { d.complete(Unit) }
+                d
+            }
+            try {
+                val startJobs = transports.map { t -> async(Dispatchers.Default) { t.start() } }
+                startJobs.forEach { it.await() }
+
+                // Send to transport[0] so child[0] exits while children 1..3 remain alive.
+                // If child 1..3 inherited child[0]'s stdout write handle, closedSignals[0] would hang forever!
+                transports[0].send(JsonRpcRequest(id = JsonRpcId.NumberId(1), method = "ping"))
+                withTimeout(5_000L) { closedSignals[0].await() }
+            } finally {
+                for (t in transports) {
+                    runCatching { withTimeout(3_000L) { t.close() } }
+                }
             }
         }
     }

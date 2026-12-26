@@ -20,6 +20,7 @@ import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
+import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineScope
@@ -50,18 +51,21 @@ import platform.posix.POLLIN
 import platform.posix.SIGKILL
 import platform.posix.SIGPIPE
 import platform.posix.SIGTERM
+import platform.posix.SIG_DFL
 import platform.posix.SIG_IGN
 import platform.posix.STDERR_FILENO
 import platform.posix.STDIN_FILENO
 import platform.posix.STDOUT_FILENO
 import platform.posix.WNOHANG
+import platform.posix.X_OK
 import platform.posix._exit
+import platform.posix.access
 import platform.posix.chdir
-import platform.posix.clearenv
 import platform.posix.close
 import platform.posix.dup2
+import platform.posix.__environ
 import platform.posix.errno
-import platform.posix.execvp
+import platform.posix.execve
 import platform.posix.fcntl
 import platform.posix.fork
 import platform.posix.kill
@@ -69,12 +73,13 @@ import platform.posix.pipe
 import platform.posix.poll
 import platform.posix.pollfd
 import platform.posix.read
-import platform.posix.setenv
 import platform.posix.setsid
 import platform.posix.signal
 import platform.posix.waitpid
 import platform.posix.write
 import kotlin.concurrent.Volatile
+
+private val linuxSpawnLock: PiLock = createPiLock()
 
 internal actual fun createNativeStdioTransport(options: StdioTransportOptions): McpTransport =
     LinuxStdioTransport(options)
@@ -87,6 +92,7 @@ internal actual fun createNativeStdioTransport(options: StdioTransportOptions): 
 public class LinuxStdioTransport(
     private val options: StdioTransportOptions,
 ) : TransportEvents() {
+    private val startMutex = Mutex()
     private val writeMutex = Mutex()
     private val fdLock: PiLock = createPiLock()
     private val lineReader = JsonRpcLineReader(
@@ -144,39 +150,15 @@ public class LinuxStdioTransport(
             wakeReadFd >= 0 || wakeWriteFd >= 0 || scope != null
     }
 
-    override suspend fun start() {
+    override suspend fun start(): Unit = startMutex.withLock {
         if (closed) throw McpConnectionClosedError("StdioTransport already closed")
-        if (childPid > 0) return
+        if (childPid > 0) return@withLock
 
         // Avoid SIGPIPE terminating the host process when writing to an exited MCP child.
         signal(SIGPIPE, SIG_IGN)
 
         withContext(Dispatchers.IO) {
             memScoped {
-                val stdinPipe = allocArray<IntVar>(2)
-                val stdoutPipe = allocArray<IntVar>(2)
-                val stderrPipe = allocArray<IntVar>(2)
-                val wakePipe = allocArray<IntVar>(2)
-
-                if (pipe(stdinPipe) != 0) {
-                    throw IllegalStateException("Failed to create POSIX stdin pipe for '${options.command}'")
-                }
-                if (pipe(stdoutPipe) != 0) {
-                    close(stdinPipe[0]); close(stdinPipe[1])
-                    throw IllegalStateException("Failed to create POSIX stdout pipe for '${options.command}'")
-                }
-                if (pipe(stderrPipe) != 0) {
-                    close(stdinPipe[0]); close(stdinPipe[1])
-                    close(stdoutPipe[0]); close(stdoutPipe[1])
-                    throw IllegalStateException("Failed to create POSIX stderr pipe for '${options.command}'")
-                }
-                if (pipe(wakePipe) != 0) {
-                    close(stdinPipe[0]); close(stdinPipe[1])
-                    close(stdoutPipe[0]); close(stdoutPipe[1])
-                    close(stderrPipe[0]); close(stderrPipe[1])
-                    throw IllegalStateException("Failed to create POSIX wakeup pipe for '${options.command}'")
-                }
-
                 val cmd = options.command
                 val argv = allocArray<CPointerVar<ByteVar>>(options.args.size + 2)
                 argv[0] = cmd.cstr.ptr
@@ -185,66 +167,129 @@ public class LinuxStdioTransport(
                 }
                 argv[options.args.size + 1] = null
 
+                // Prepare complete envp, cwd pointer, and executable path candidates BEFORE fork()
+                // so the child executes strictly POSIX async-signal-safe syscalls (zero Kotlin heap/setenv/clearenv).
+                val mergedEnv = LinkedHashMap<String, String>()
+                if (options.inheritEnv) {
+                    val envArr = __environ
+                    if (envArr != null) {
+                        var idx = 0
+                        while (true) {
+                            val rawPtr = envArr[idx] ?: break
+                            val entry = rawPtr.toKString()
+                            val eq = entry.indexOf('=')
+                            if (eq > 0) {
+                                mergedEnv[entry.substring(0, eq)] = entry.substring(eq + 1)
+                            }
+                            idx++
+                        }
+                    }
+                }
+                for ((k, v) in options.env) {
+                    mergedEnv[k] = v
+                }
+                val envList = mergedEnv.entries.toList()
+                val envp = allocArray<CPointerVar<ByteVar>>(envList.size + 1)
+                for (i in envList.indices) {
+                    envp[i] = "${envList[i].key}=${envList[i].value}".cstr.ptr
+                }
+                envp[envList.size] = null
+
+                val resolvedExecPath = resolvePosixExecPath(cmd, mergedEnv["PATH"])
                 val cwdStr = options.cwd?.takeIf { it.isNotBlank() }
-                val envEntries = options.env.entries.toList()
-                val envCount = envEntries.size
-                val inheritEnv = options.inheritEnv
 
-                val inRead = stdinPipe[0]
-                val inWrite = stdinPipe[1]
-                val outRead = stdoutPipe[0]
-                val outWrite = stdoutPipe[1]
-                val errRead = stderrPipe[0]
-                val errWrite = stderrPipe[1]
-                val wakeRead = wakePipe[0]
-                val wakeWrite = wakePipe[1]
+                val stdinPipe = allocArray<IntVar>(2)
+                val stdoutPipe = allocArray<IntVar>(2)
+                val stderrPipe = allocArray<IntVar>(2)
+                val wakePipe = allocArray<IntVar>(2)
 
-                // Mark parent-only pipe ends close-on-exec before fork() so concurrent start()
-                // calls cannot leak parent pipe descriptors into sibling forked children.
-                setCloExec(inWrite)
-                setCloExec(outRead)
-                setCloExec(errRead)
-                setCloExec(wakeRead)
-                setCloExec(wakeWrite)
-                setNonBlocking(wakeRead)
-                setNonBlocking(wakeWrite)
+                var pid = -1
+                var inRead = -1
+                var inWrite = -1
+                var outRead = -1
+                var outWrite = -1
+                var errRead = -1
+                var errWrite = -1
+                var wakeRead = -1
+                var wakeWrite = -1
 
-                val pid = fork()
-                if (pid < 0) {
-                    close(inRead); close(inWrite)
-                    close(outRead); close(outWrite)
-                    close(errRead); close(errWrite)
-                    close(wakeRead); close(wakeWrite)
-                    throw IllegalStateException("fork() failed for MCP stdio process '${options.command}'")
+                // Serialize pipe() + FD_CLOEXEC + fork() so sibling spawns cannot inherit open pipes.
+                linuxSpawnLock.withLock {
+                    if (pipe(stdinPipe) != 0) {
+                        throw IllegalStateException("Failed to create POSIX stdin pipe for '${options.command}'")
+                    }
+                    if (pipe(stdoutPipe) != 0) {
+                        close(stdinPipe[0]); close(stdinPipe[1])
+                        throw IllegalStateException("Failed to create POSIX stdout pipe for '${options.command}'")
+                    }
+                    if (pipe(stderrPipe) != 0) {
+                        close(stdinPipe[0]); close(stdinPipe[1])
+                        close(stdoutPipe[0]); close(stdoutPipe[1])
+                        throw IllegalStateException("Failed to create POSIX stderr pipe for '${options.command}'")
+                    }
+                    if (pipe(wakePipe) != 0) {
+                        close(stdinPipe[0]); close(stdinPipe[1])
+                        close(stdoutPipe[0]); close(stdoutPipe[1])
+                        close(stderrPipe[0]); close(stderrPipe[1])
+                        throw IllegalStateException("Failed to create POSIX wakeup pipe for '${options.command}'")
+                    }
+
+                    inRead = stdinPipe[0]
+                    inWrite = stdinPipe[1]
+                    outRead = stdoutPipe[0]
+                    outWrite = stdoutPipe[1]
+                    errRead = stderrPipe[0]
+                    errWrite = stderrPipe[1]
+                    wakeRead = wakePipe[0]
+                    wakeWrite = wakePipe[1]
+
+                    setCloExec(inRead)
+                    setCloExec(inWrite)
+                    setCloExec(outRead)
+                    setCloExec(outWrite)
+                    setCloExec(errRead)
+                    setCloExec(errWrite)
+                    setCloExec(wakeRead)
+                    setCloExec(wakeWrite)
+                    setNonBlocking(wakeRead)
+                    setNonBlocking(wakeWrite)
+
+                    pid = fork()
+                    if (pid == 0) {
+                        // Child path: no setenv/clearenv (libc environ/malloc lock UB); uses pre-built envp & resolvedExecPath.
+                        signal(SIGPIPE, SIG_DFL)
+                        setsid()
+                        if (inRead != STDIN_FILENO) dup2(inRead, STDIN_FILENO) else fcntl(STDIN_FILENO, F_SETFD, 0)
+                        if (outWrite != STDOUT_FILENO) dup2(outWrite, STDOUT_FILENO) else fcntl(STDOUT_FILENO, F_SETFD, 0)
+                        if (errWrite != STDERR_FILENO) dup2(errWrite, STDERR_FILENO) else fcntl(STDERR_FILENO, F_SETFD, 0)
+                        if (inRead > STDERR_FILENO) close(inRead)
+                        close(inWrite)
+                        close(outRead)
+                        if (outWrite > STDERR_FILENO) close(outWrite)
+                        close(errRead)
+                        if (errWrite > STDERR_FILENO) close(errWrite)
+                        close(wakeRead)
+                        close(wakeWrite)
+                        if (cwdStr != null && chdir(cwdStr) != 0) {
+                            _exit(126)
+                        }
+                        execve(resolvedExecPath, argv, envp)
+                        _exit(127)
+                    }
+
+                    if (pid < 0) {
+                        close(inRead); close(inWrite)
+                        close(outRead); close(outWrite)
+                        close(errRead); close(errWrite)
+                        close(wakeRead); close(wakeWrite)
+                        throw IllegalStateException("fork() failed for MCP stdio process '${options.command}'")
+                    }
+
+                    // Parent closes child ends immediately while still inside linuxSpawnLock.
+                    close(inRead)
+                    close(outWrite)
+                    close(errWrite)
                 }
-                if (pid == 0) {
-                    setsid()
-                    dup2(inRead, STDIN_FILENO)
-                    dup2(outWrite, STDOUT_FILENO)
-                    dup2(errWrite, STDERR_FILENO)
-                    close(inRead); close(inWrite)
-                    close(outRead); close(outWrite)
-                    close(errRead); close(errWrite)
-                    close(wakeRead); close(wakeWrite)
-                    if (cwdStr != null && chdir(cwdStr) != 0) {
-                        _exit(126)
-                    }
-                    if (!inheritEnv) {
-                        clearenv()
-                    }
-                    var i = 0
-                    while (i < envCount) {
-                        setenv(envEntries[i].key, envEntries[i].value, 1)
-                        i++
-                    }
-                    execvp(cmd, argv)
-                    _exit(127)
-                }
-
-                // Parent closes child ends immediately.
-                close(inRead)
-                close(outWrite)
-                close(errWrite)
 
                 setNonBlocking(outRead)
                 setNonBlocking(errRead)
@@ -503,6 +548,17 @@ public class LinuxStdioTransport(
         }
         emitClose()
     }
+}
+
+private fun resolvePosixExecPath(command: String, pathEnv: String?): String {
+    if ('/' in command || command.isBlank()) return command
+    val searchPath = pathEnv?.takeIf { it.isNotBlank() } ?: "/usr/local/bin:/usr/bin:/bin"
+    for (dir in searchPath.split(':')) {
+        val base = if (dir.isEmpty()) "." else dir.trimEnd('/')
+        val candidate = "$base/$command"
+        if (access(candidate, X_OK) == 0) return candidate
+    }
+    return command
 }
 
 private fun setNonBlocking(fd: Int) {

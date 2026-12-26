@@ -39,18 +39,19 @@ import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
+import kotlin.concurrent.Volatile
 
 /**
  * Contract for an LLM wire-protocol adapter (OpenAI Completions, Anthropic Messages, Google Gemini, etc.).
@@ -101,6 +102,14 @@ private suspend fun readBoundedProviderErrorBody(channel: ByteReadChannel, maxBy
     return combined.decodeToString()
 }
 
+private class SseHeaderTimeoutState {
+    @Volatile
+    var headersReceived: Boolean = false
+
+    @Volatile
+    var headerTimedOut: Boolean = false
+}
+
 /**
  * Shared Ktor SSE POST helper used by HTTP-based provider adapters.
  */
@@ -121,65 +130,79 @@ internal suspend fun executeSsePost(
         maxRetries = options.maxRetries ?: 2,
         maxRetryDelayMs = options.maxRetryDelayMs ?: 60_000L,
     ) {
-        suspend fun runAttempt() {
-            httpClient.preparePost(url) {
-                if (requestHeaders.keys.none { it.equals("content-type", ignoreCase = true) }) {
-                    contentType(ContentType.Application.Json)
-                }
-                headers {
-                    requestHeaders.forEach { (k, v) ->
-                        remove(k)
-                        append(k, v)
+        val state = SseHeaderTimeoutState()
+        coroutineScope {
+            var headerTimer: Job? = null
+            val requestJob = launch(start = CoroutineStart.LAZY) {
+                httpClient.preparePost(url) {
+                    if (requestHeaders.keys.none { it.equals("content-type", ignoreCase = true) }) {
+                        contentType(ContentType.Application.Json)
                     }
-                }
-                setBody(bodyText)
-            }.execute { response ->
-                val statusCode = response.status.value
-                val respHeaders = response.headers.entries().associate { (k, v) -> k.lowercase() to v.joinToString(", ") }
-                options.onResponse?.invoke(ProviderResponse(statusCode, respHeaders), model)
-
-                if (statusCode !in 200..299) {
-                    val errBody = readBoundedProviderErrorBody(response.bodyAsChannel())
-                    val retryAfter = parseRetryAfterHeaders(respHeaders)
-                    val shouldRetry = parseShouldRetryHeader(respHeaders)
-                    throw ProviderHttpException(
-                        statusCode = statusCode,
-                        responseBody = errBody,
-                        retryAfterMs = retryAfter,
-                        message = "${model.provider} API error ($statusCode): $errBody",
-                        shouldRetryOverride = shouldRetry,
-                    )
-                }
-
-                val channel = response.bodyAsChannel()
-                val decoder = SseDecoder(maxEventBytes = DEFAULT_PROVIDER_MAX_SSE_EVENT_BYTES)
-                val buffer = ByteArray(8192)
-                while (!channel.isClosedForRead) {
-                    val read = channel.readAvailable(buffer, 0, buffer.size)
-                    if (read > 0) {
-                        for (ev in decoder.push(buffer, read)) {
-                            onEvent(ev)
+                    headers {
+                        requestHeaders.forEach { (k, v) ->
+                            remove(k)
+                            append(k, v)
                         }
-                    } else if (read < 0) {
-                        break
+                    }
+                    setBody(bodyText)
+                }.execute { response ->
+                    // `timeoutMs` covers waiting for response headers only, never killing healthy long SSE streams.
+                    state.headersReceived = true
+                    headerTimer?.cancel()
+                    val statusCode = response.status.value
+                    val respHeaders = response.headers.entries().associate { (k, v) -> k.lowercase() to v.joinToString(", ") }
+                    options.onResponse?.invoke(ProviderResponse(statusCode, respHeaders), model)
+
+                    if (statusCode !in 200..299) {
+                        val errBody = readBoundedProviderErrorBody(response.bodyAsChannel())
+                        val retryAfter = parseRetryAfterHeaders(respHeaders)
+                        val shouldRetry = parseShouldRetryHeader(respHeaders)
+                        throw ProviderHttpException(
+                            statusCode = statusCode,
+                            responseBody = errBody,
+                            retryAfterMs = retryAfter,
+                            message = "${model.provider} API error ($statusCode): $errBody",
+                            shouldRetryOverride = shouldRetry,
+                        )
+                    }
+
+                    val channel = response.bodyAsChannel()
+                    val decoder = SseDecoder(maxEventBytes = DEFAULT_PROVIDER_MAX_SSE_EVENT_BYTES)
+                    val buffer = ByteArray(8192)
+                    while (!channel.isClosedForRead) {
+                        val read = channel.readAvailable(buffer, 0, buffer.size)
+                        if (read > 0) {
+                            for (ev in decoder.push(buffer, read)) {
+                                onEvent(ev)
+                            }
+                        } else if (read < 0) {
+                            break
+                        }
+                    }
+                    for (ev in decoder.end()) {
+                        onEvent(ev)
                     }
                 }
-                for (ev in decoder.end()) {
-                    onEvent(ev)
+            }
+            if (timeoutMs != null) {
+                headerTimer = launch(Dispatchers.Default) {
+                    delay(timeoutMs)
+                    if (!state.headersReceived) {
+                        state.headerTimedOut = true
+                        requestJob.cancel(CancellationException("Request timed out after ${timeoutMs}ms"))
+                    }
                 }
+            }
+            requestJob.start()
+            try {
+                requestJob.join()
+            } finally {
+                headerTimer?.cancel()
             }
         }
-        if (timeoutMs != null) {
-            try {
-                withContext(Dispatchers.Default) {
-                    withTimeout(timeoutMs) { runAttempt() }
-                }
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                throw IllegalStateException("Request timed out after ${timeoutMs}ms", e)
-            }
-        } else {
-            runAttempt()
+        if (state.headerTimedOut) {
+            currentCoroutineContext().ensureActive()
+            throw IllegalStateException("Request timed out after ${timeoutMs}ms")
         }
     }
 }

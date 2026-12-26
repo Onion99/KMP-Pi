@@ -2,6 +2,7 @@ package dev.pi.ai.api
 
 import com.google.auth.oauth2.GoogleCredentials
 import com.google.genai.Client
+import com.google.genai.types.ClientOptions
 import com.google.genai.types.Content
 import com.google.genai.types.FinishReason
 import com.google.genai.types.FunctionCall
@@ -128,7 +129,9 @@ public class GoogleGenAiSdkApi(
         withContext(Dispatchers.IO) {
             val lease = acquireGoogleGenAiClient(model, options)
             try {
-                withCloseOnCancel(lease.client.models.generateContentStream(model.id, contents, config)) { responseStream ->
+                withCancelableOkHttpStream(
+                    open = { lease.client.models.generateContentStream(model.id, contents, config) },
+                ) { responseStream ->
                     for (chunk in responseStream) {
                         ensureActive()
                         emitStartIfNeeded()
@@ -403,7 +406,18 @@ public class GoogleGenAiSdkApi(
         )
 
         return clientPool.acquire(key) {
+            val cancelableHttpClient = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(java.time.Duration.ZERO)
+                .readTimeout(java.time.Duration.ZERO)
+                .writeTimeout(java.time.Duration.ZERO)
+                .addInterceptor(okHttpCancellationInterceptor)
+                .build()
             val builder = Client.builder()
+                .clientOptions(
+                    ClientOptions.builder()
+                        .customHttpClient(cancelableHttpClient)
+                        .build(),
+                )
             if (rootBase != null) {
                 val httpOptionsBuilder = HttpOptions.builder().baseUrl(rootBase)
                 if (version != null) httpOptionsBuilder.apiVersion(version)

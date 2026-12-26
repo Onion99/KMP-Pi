@@ -151,6 +151,9 @@ public class TUI(
     private val writeLock: TuiLock = createTuiLock()
     private val queueLock: TuiLock = createTuiLock()
     private val pendingWrites: ArrayDeque<String> = ArrayDeque(4)
+    private var pendingMouseTracking: Boolean? = null
+    private var writeClosed: Boolean = false
+    private var renderLockDepth: Int = 0
 
     private enum class LifecycleState { STOPPED, STARTING, STARTED }
 
@@ -317,29 +320,75 @@ public class TUI(
     private fun enqueueWriteLocked(payload: String) {
         if (payload.isNotEmpty()) {
             queueLock.withLock {
-                pendingWrites.addLast(payload)
+                if (!writeClosed) pendingWrites.addLast(payload)
             }
         }
+    }
+
+    private fun enqueueMouseTrackingLocked(enabled: Boolean) {
+        queueLock.withLock {
+            if (!writeClosed) pendingMouseTracking = enabled
+        }
+    }
+
+    private inline fun <T> withRenderLockInternal(
+        flushOnOutermostExit: Boolean = true,
+        crossinline block: () -> T,
+    ): T {
+        var shouldFlushAfterUnlock = false
+        val result = renderLock.withLock {
+            renderLockDepth++
+            try {
+                block()
+            } finally {
+                renderLockDepth--
+                if (renderLockDepth == 0 && flushOnOutermostExit) {
+                    shouldFlushAfterUnlock = queueLock.withLock {
+                        !writeClosed && (pendingWrites.isNotEmpty() || pendingMouseTracking != null)
+                    }
+                }
+            }
+        }
+        if (shouldFlushAfterUnlock) {
+            flushPendingWrites()
+        }
+        return result
     }
 
     private fun flushPendingWrites() {
         writeLock.withLock {
             while (true) {
-                val combined = queueLock.withLock {
-                    when (pendingWrites.size) {
-                        0 -> ""
-                        1 -> pendingWrites.removeFirst()
-                        else -> {
-                            var totalLen = 0
-                            for (s in pendingWrites) totalLen += s.length
-                            val sb = StringBuilder(totalLen)
-                            while (pendingWrites.isNotEmpty()) sb.append(pendingWrites.removeFirst())
-                            sb.toString()
+                var isClosed = false
+                var mouseToSet: Boolean? = null
+                var combined = ""
+                queueLock.withLock {
+                    if (writeClosed) {
+                        pendingWrites.clear()
+                        pendingMouseTracking = null
+                        isClosed = true
+                    } else {
+                        mouseToSet = pendingMouseTracking
+                        pendingMouseTracking = null
+                        combined = when (pendingWrites.size) {
+                            0 -> ""
+                            1 -> pendingWrites.removeFirst()
+                            else -> {
+                                var totalLen = 0
+                                for (s in pendingWrites) totalLen += s.length
+                                val sb = StringBuilder(totalLen)
+                                while (pendingWrites.isNotEmpty()) sb.append(pendingWrites.removeFirst())
+                                sb.toString()
+                            }
                         }
                     }
                 }
-                if (combined.isEmpty()) break
-                terminal.write(combined)
+                if (isClosed) break
+                mouseToSet?.let { terminal.setMouseTracking(it) }
+                if (combined.isNotEmpty()) {
+                    terminal.write(combined)
+                } else if (mouseToSet == null) {
+                    break
+                }
             }
         }
     }
@@ -552,9 +601,11 @@ public class TUI(
 
     /**
      * Runs [block] while holding the TUI's reentrant render/input lock so background
-     * component tree mutations cannot race with differential rendering.
+     * component tree mutations cannot race with differential rendering. Any queued terminal
+     * writes produced inside [block] flush immediately after the outermost lock releases.
      */
-    public fun <T> withRenderLock(block: () -> T): T = renderLock.withLock(block)
+    public fun <T> withRenderLock(block: () -> T): T =
+        withRenderLockInternal(flushOnOutermostExit = true, block = block)
 
     override fun addChild(component: Component) {
         renderLock.withLock { super.addChild(component) }
@@ -686,14 +737,14 @@ public class TUI(
      * (main screen scrollback), resetting differential caches and redrawing cleanly.
      */
     public fun setMode(nextMode: TuiMode) {
-        val shouldRender = renderLock.withLock {
-            if (mode == nextMode) return@withLock false
+        val shouldRender = withRenderLockInternal(flushOnOutermostExit = true) {
+            if (mode == nextMode) return@withRenderLockInternal false
             val wasStarted = started
             if (wasStarted) {
                 if (mode == TuiMode.FULLSCREEN && nextMode == TuiMode.REGULAR) {
                     val mouseOff = if (mouseTrackingEnabled) {
                         mouseTrackingEnabled = false
-                        terminal.setMouseTracking(false)
+                        enqueueMouseTrackingLocked(false)
                         MOUSE_TRACKING_OFF
                     } else {
                         ""
@@ -702,7 +753,7 @@ public class TUI(
                 } else if (mode == TuiMode.REGULAR && nextMode == TuiMode.FULLSCREEN) {
                     mouseTrackingEnabled = true
                     enqueueWriteLocked("\u001B[?1049h\u001B[?7l$MOUSE_TRACKING_ON")
-                    terminal.setMouseTracking(true)
+                    enqueueMouseTrackingLocked(true)
                 }
             }
             mode = nextMode
@@ -736,7 +787,6 @@ public class TUI(
             clearOverlayBgCache()
             wasStarted
         }
-        flushPendingWrites()
         if (shouldRender) {
             renderNow(force = true)
         }
@@ -941,6 +991,13 @@ public class TUI(
             true
         }
         if (!shouldStart) return
+        writeLock.withLock {
+            queueLock.withLock {
+                writeClosed = false
+                pendingWrites.clear()
+                pendingMouseTracking = null
+            }
+        }
         // Start the underlying terminal driver FIRST so raw mode, JLine writer, and Win32 VT
         // processing are active before writing alt-screen, mouse tracking, and cursor escapes.
         terminal.setInputBatchHooks(::beginInputBatch, ::endInputBatch)
@@ -959,54 +1016,63 @@ public class TUI(
             }
             throw t
         }
-        val racedWithStop = renderLock.withLock {
-            if (lifecycleState != LifecycleState.STARTING) return@withLock true
+        val racedWithStop = withRenderLockInternal(flushOnOutermostExit = true) {
+            if (lifecycleState != LifecycleState.STARTING) return@withRenderLockInternal true
             if (mode == TuiMode.FULLSCREEN) {
                 mouseTrackingEnabled = true
                 enqueueWriteLocked("\u001B[?1049h\u001B[?7l$MOUSE_TRACKING_ON")
-                terminal.setMouseTracking(true)
+                enqueueMouseTrackingLocked(true)
             }
             enqueueWriteLocked("\u001B[?25l")
             lifecycleState = LifecycleState.STARTED
             false
         }
         if (racedWithStop) {
-            runCatching { terminal.stop() }
+            writeLock.withLock {
+                runCatching { terminal.stop() }
+            }
         } else {
-            flushPendingWrites()
             renderNow(force = true)
         }
     }
 
+    private data class StopTeardown(
+        val wasFullscreen: Boolean,
+        val disableMouse: Boolean,
+        val regularMoveDelta: Int,
+        val regularNewline: Boolean,
+    )
+
     public fun stop() {
-        renderLock.withLock {
+        val teardown: StopTeardown? = renderLock.withLock {
             if (lifecycleState != LifecycleState.STARTED) {
                 lifecycleState = LifecycleState.STOPPED
                 pendingRenderJob?.cancel()
                 pendingRenderJob = null
+                queueLock.withLock {
+                    writeClosed = true
+                    pendingWrites.clear()
+                    pendingMouseTracking = null
+                }
                 tuiJob.cancel()
-                return@withLock
+                return@withLock null
             }
             lifecycleState = LifecycleState.STOPPED
             pendingRenderJob?.cancel()
             pendingRenderJob = null
             dirtyDuringRender = false
             forceNextRender = false
-            if (mode == TuiMode.FULLSCREEN) {
-                val mouseOff = if (mouseTrackingEnabled) {
-                    mouseTrackingEnabled = false
-                    terminal.setMouseTracking(false)
-                    MOUSE_TRACKING_OFF
-                } else {
-                    ""
-                }
-                terminal.write("$mouseOff\u001B[?7h\u001B[?1049l")
-            } else if (previousLines.isNotEmpty()) {
-                val targetBottom = previousLines.size - 1
-                val delta = targetBottom - hardwareCursorRow
-                if (delta > 0) terminal.moveBy(delta)
-                terminal.write("\r\n")
+
+            val wasFullscreen = mode == TuiMode.FULLSCREEN
+            val disableMouse = wasFullscreen && mouseTrackingEnabled
+            if (disableMouse) mouseTrackingEnabled = false
+            val regularNewline = !wasFullscreen && previousLines.isNotEmpty()
+            val regularMoveDelta = if (regularNewline) {
+                (previousLines.size - 1) - hardwareCursorRow
+            } else {
+                0
             }
+
             previousLines = emptyList()
             previousRegularLines.clear()
             baseRegularLines.clear()
@@ -1035,16 +1101,48 @@ public class TUI(
             fullscreenHitRegions.clear()
             lastOverlayPlacements = emptyList()
             clearOverlayBgCache()
-            queueLock.withLock { pendingWrites.clear() }
+            queueLock.withLock {
+                writeClosed = true
+                pendingWrites.clear()
+                pendingMouseTracking = null
+            }
             inputBatchDepth = 0
             batchNeedsRender = false
             batchInteractive = false
             dirtyInteractive = false
             pendingRenderInteractive = false
             lastFrameStartMark = null
-            terminal.showCursor()
-            terminal.stop()
             tuiJob.cancel()
+            StopTeardown(
+                wasFullscreen = wasFullscreen,
+                disableMouse = disableMouse,
+                regularMoveDelta = regularMoveDelta,
+                regularNewline = regularNewline,
+            )
+        }
+        if (teardown != null) {
+            // Serialize teardown under writeLock AFTER releasing renderLock so any in-flight
+            // flushPendingWrites() finishes completely before alt-screen exit & showCursor().
+            writeLock.withLock {
+                queueLock.withLock {
+                    pendingWrites.clear()
+                    pendingMouseTracking = null
+                }
+                if (teardown.wasFullscreen) {
+                    val mouseOff = if (teardown.disableMouse) {
+                        terminal.setMouseTracking(false)
+                        MOUSE_TRACKING_OFF
+                    } else {
+                        ""
+                    }
+                    terminal.write("$mouseOff\u001B[?7h\u001B[?1049l")
+                } else if (teardown.regularNewline) {
+                    if (teardown.regularMoveDelta > 0) terminal.moveBy(teardown.regularMoveDelta)
+                    terminal.write("\r\n")
+                }
+                terminal.showCursor()
+                terminal.stop()
+            }
         }
     }
 
@@ -1192,8 +1290,8 @@ public class TUI(
     }
 
     public fun renderNow(force: Boolean = false) {
-        val didEnqueue = renderLock.withLock {
-            if (!started) return@withLock false
+        withRenderLockInternal(flushOnOutermostExit = true) {
+            if (!started) return@withRenderLockInternal
             pendingRenderJob?.cancel()
             pendingRenderJob = null
             pendingRenderInteractive = false
@@ -1211,7 +1309,6 @@ public class TUI(
                 } else {
                     renderFullscreenFrameLocked(width, height, effectiveForce, hasActiveOverlay)
                 }
-                queueLock.withLock { pendingWrites.isNotEmpty() }
             } finally {
                 isRendering = false
                 if (dirtyDuringRender && started && pendingRenderJob?.isActive != true) {
@@ -1224,9 +1321,6 @@ public class TUI(
                     scheduleDebouncedRenderLocked(delayMs = remainingMs, interactive = wasInteractive)
                 }
             }
-        }
-        if (didEnqueue) {
-            flushPendingWrites()
         }
     }
 
@@ -1338,6 +1432,11 @@ public class TUI(
             cleanLines
         }
 
+        if (previousLines.isEmpty() && prevFsHasSegmentState && width == previousWidth && height == previousHeight) {
+            // Reconstruct what is actually on screen from prevFsSeg* when transitioning from segment
+            // fast path to full-line diff (overlay/selection open) so only changed rows redraw.
+            previousLines = List(height) { r -> joinRowFromPrevSegments(r) }
+        }
         (terminal as? VirtualTerminal)?.recordRenderedLines(displayLines)
         renderFullscreenDiff(displayLines, width, height, cursorPos, effectiveForce)
         previousSourceLines = withCursors
@@ -1473,9 +1572,11 @@ public class TUI(
             previousLines = snap
             lastUnselectedFullscreenLines = snap
         } else {
-            // Defer joining full lines on real terminals until selection/overlay actually requests them
+            // Defer joining full lines on real terminals until selection/overlay actually requests them.
+            // Always clear previousLines so a prior overlay/selection snapshot can never make a
+            // subsequent identical overlay render invisible on real terminals.
             lastUnselectedFullscreenLines = emptyList()
-            if (previousLines.isEmpty()) previousLines = List(height) { "" }
+            previousLines = emptyList()
         }
 
         val targetRow = cursorPos?.row?.coerceIn(0, height - 1) ?: -1
@@ -1831,26 +1932,26 @@ public class TUI(
     private fun handleTerminalInput(rawData: String) {
         beginInputBatch()
         try {
-            renderLock.withLock {
+            withRenderLockInternal(flushOnOutermostExit = true) {
                 var data = rawData
                 val release = isKeyRelease(data)
                 if (!release) {
                     val listeners = inputListenersSnapshot
                     for (i in listeners.indices) {
                         val res = listeners[i](data) ?: continue
-                        if (res.consume) return@withLock
+                        if (res.consume) return@withRenderLockInternal
                         if (res.data != null) data = res.data
                     }
 
                     if (parseKey(data) == DEBUG_KEY_ID) {
                         onDebug?.invoke()
-                        return@withLock
+                        return@withRenderLockInternal
                     }
                 }
 
                 val target = focusedComponent
                 if (target != null) {
-                    if (release && !target.wantsKeyRelease) return@withLock
+                    if (release && !target.wantsKeyRelease) return@withRenderLockInternal
                     target.handleInput(data)
                     if (started) {
                         batchNeedsRender = true

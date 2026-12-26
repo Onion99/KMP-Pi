@@ -21,6 +21,7 @@ public actual fun createStdioTransport(options: StdioTransportOptions): McpTrans
 public class AndroidStdioTransport(
     private val options: StdioTransportOptions,
 ) : TransportEvents() {
+    private val startMutex = Mutex()
     private val writeMutex = Mutex()
     private val lineReader = JsonRpcLineReader(
         maxMessageBytes = options.maxMessageBytes,
@@ -35,46 +36,50 @@ public class AndroidStdioTransport(
     @Volatile
     private var closed = false
 
+    public fun getStderrTail(): String = lineReader.getStderrTail()
+
     override suspend fun start() {
-        if (closed) throw McpConnectionClosedError("StdioTransport already closed")
-        if (process != null) return
-        withContext(Dispatchers.IO) {
-            val pb = ProcessBuilder(listOf(options.command) + options.args)
-            if (!options.cwd.isNullOrBlank()) pb.directory(File(options.cwd))
-            val env = pb.environment()
-            if (!options.inheritEnv) env.clear()
-            env.putAll(options.env)
+        startMutex.withLock {
+            if (closed) throw McpConnectionClosedError("StdioTransport already closed")
+            if (process != null) return@withLock
+            withContext(Dispatchers.IO) {
+                val pb = ProcessBuilder(listOf(options.command) + options.args)
+                if (!options.cwd.isNullOrBlank()) pb.directory(File(options.cwd))
+                val env = pb.environment()
+                if (!options.inheritEnv) env.clear()
+                env.putAll(options.env)
 
-            val proc = pb.start()
-            process = proc
-            stdinStream = proc.outputStream
+                val proc = pb.start()
+                process = proc
+                stdinStream = proc.outputStream
 
-            thread(start = true, isDaemon = true, name = "pi-mcp-android-stdout") {
-                try {
-                    val reader = InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)
-                    val buf = CharArray(4096)
-                    while (true) {
-                        val n = reader.read(buf)
-                        if (n < 0) break
-                        lineReader.feedStdout(String(buf, 0, n))
+                thread(start = true, isDaemon = true, name = "pi-mcp-android-stdout") {
+                    try {
+                        val reader = InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)
+                        val buf = CharArray(4096)
+                        while (true) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            lineReader.feedStdout(String(buf, 0, n))
+                        }
+                        lineReader.end()
+                    } catch (t: Throwable) {
+                        if (!closed) emitError(t)
+                    } finally {
+                        closed = true
+                        emitClose()
                     }
-                    lineReader.end()
-                } catch (t: Throwable) {
-                    if (!closed) emitError(t)
-                } finally {
-                    closed = true
-                    emitClose()
                 }
-            }
 
-            thread(start = true, isDaemon = true, name = "pi-mcp-android-stderr") {
-                runCatching {
-                    val reader = InputStreamReader(proc.errorStream, StandardCharsets.UTF_8)
-                    val buf = CharArray(4096)
-                    while (true) {
-                        val n = reader.read(buf)
-                        if (n < 0) break
-                        lineReader.feedStderr(String(buf, 0, n))
+                thread(start = true, isDaemon = true, name = "pi-mcp-android-stderr") {
+                    runCatching {
+                        val reader = InputStreamReader(proc.errorStream, StandardCharsets.UTF_8)
+                        val buf = CharArray(4096)
+                        while (true) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            lineReader.feedStderr(String(buf, 0, n))
+                        }
                     }
                 }
             }
@@ -85,29 +90,59 @@ public class AndroidStdioTransport(
         if (closed) throw McpConnectionClosedError("StdioTransport is closed")
         val payload = (encodeJsonRpcMessageToString(message) + "\n").toByteArray(StandardCharsets.UTF_8)
         writeMutex.withLock {
-            if (closed) throw McpConnectionClosedError("StdioTransport is closed")
-            val stream = stdinStream ?: throw McpConnectionClosedError("StdioTransport not started")
-            withContext(Dispatchers.IO) {
-                stream.write(payload)
-                stream.flush()
+            try {
+                if (closed) throw McpConnectionClosedError("StdioTransport is closed")
+                val stream = stdinStream ?: throw McpConnectionClosedError("StdioTransport not started")
+                withContext(Dispatchers.IO) {
+                    stream.write(payload)
+                    stream.flush()
+                }
+            } finally {
+                if (closed) {
+                    val s = stdinStream
+                    stdinStream = null
+                    runCatching { s?.close() }
+                }
             }
         }
     }
 
     override suspend fun close() {
-        if (closed && process == null) return
+        if (closed && process == null && stdinStream == null) return
         closed = true
         val proc = process
         process = null
-        val out = stdinStream
-        stdinStream = null
         withContext(NonCancellable + Dispatchers.IO) {
-            runCatching { out?.close() }
-            if (proc != null && isProcessAliveCompat(proc)) {
-                proc.destroy()
-                if (!waitForProcessExitCompat(proc, options.closeTimeoutMs)) {
-                    destroyForciblyCompat(proc)
+            // Avoid synchronized BufferedOutputStream.close() deadlock when send() is blocked on a full pipe.
+            var sentGracefulEof = false
+            if (writeMutex.tryLock()) {
+                try {
+                    val out = stdinStream
+                    stdinStream = null
+                    runCatching { out?.close() }
+                    sentGracefulEof = true
+                } finally {
+                    writeMutex.unlock()
                 }
+            }
+            if (proc != null && isProcessAliveCompat(proc)) {
+                val exitedGracefully = if (sentGracefulEof) {
+                    waitForProcessExitCompat(proc, minOf(500L, options.closeTimeoutMs))
+                } else {
+                    false
+                }
+                if (!exitedGracefully) {
+                    proc.destroy()
+                    if (!waitForProcessExitCompat(proc, options.closeTimeoutMs)) {
+                        destroyForciblyCompat(proc)
+                        waitForProcessExitCompat(proc, 500L)
+                    }
+                }
+            }
+            writeMutex.withLock {
+                val out = stdinStream
+                stdinStream = null
+                runCatching { out?.close() }
             }
         }
         emitClose()

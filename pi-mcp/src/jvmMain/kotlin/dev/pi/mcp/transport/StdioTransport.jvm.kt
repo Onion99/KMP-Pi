@@ -22,6 +22,7 @@ public actual fun createStdioTransport(options: StdioTransportOptions): McpTrans
 public class JvmStdioTransport(
     private val options: StdioTransportOptions,
 ) : TransportEvents() {
+    private val startMutex = Mutex()
     private val writeMutex = Mutex()
     private val lineReader = JsonRpcLineReader(
         maxMessageBytes = options.maxMessageBytes,
@@ -39,50 +40,52 @@ public class JvmStdioTransport(
     public fun getStderrTail(): String = lineReader.getStderrTail()
 
     override suspend fun start() {
-        if (closed) throw McpConnectionClosedError("StdioTransport already closed")
-        if (process != null) return
-        withContext(Dispatchers.IO) {
-            val pb = ProcessBuilder()
-            if (!options.cwd.isNullOrBlank()) {
-                pb.directory(File(options.cwd))
-            }
-            val env = pb.environment()
-            if (!options.inheritEnv) env.clear()
-            env.putAll(options.env)
-
-            val resolvedCommand = resolveJvmStdioCommand(options.command, options.cwd, env)
-            pb.command(listOf(resolvedCommand) + options.args)
-
-            val proc = pb.start()
-            process = proc
-            stdinStream = proc.outputStream
-
-            thread(start = true, isDaemon = true, name = "pi-mcp-stdout") {
-                try {
-                    val reader = InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)
-                    val buf = CharArray(8192)
-                    while (true) {
-                        val n = reader.read(buf)
-                        if (n < 0) break
-                        lineReader.feedStdout(String(buf, 0, n))
-                    }
-                    lineReader.end()
-                } catch (t: Throwable) {
-                    if (!closed) emitError(t)
-                } finally {
-                    closed = true
-                    emitClose()
+        startMutex.withLock {
+            if (closed) throw McpConnectionClosedError("StdioTransport already closed")
+            if (process != null) return@withLock
+            withContext(Dispatchers.IO) {
+                val pb = ProcessBuilder()
+                if (!options.cwd.isNullOrBlank()) {
+                    pb.directory(File(options.cwd))
                 }
-            }
+                val env = pb.environment()
+                if (!options.inheritEnv) env.clear()
+                env.putAll(options.env)
 
-            thread(start = true, isDaemon = true, name = "pi-mcp-stderr") {
-                runCatching {
-                    val reader = InputStreamReader(proc.errorStream, StandardCharsets.UTF_8)
-                    val buf = CharArray(4096)
-                    while (true) {
-                        val n = reader.read(buf)
-                        if (n < 0) break
-                        lineReader.feedStderr(String(buf, 0, n))
+                val resolvedCommand = resolveJvmStdioCommand(options.command, options.cwd, env)
+                pb.command(listOf(resolvedCommand) + options.args)
+
+                val proc = pb.start()
+                process = proc
+                stdinStream = proc.outputStream
+
+                thread(start = true, isDaemon = true, name = "pi-mcp-stdout") {
+                    try {
+                        val reader = InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)
+                        val buf = CharArray(8192)
+                        while (true) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            lineReader.feedStdout(String(buf, 0, n))
+                        }
+                        lineReader.end()
+                    } catch (t: Throwable) {
+                        if (!closed) emitError(t)
+                    } finally {
+                        closed = true
+                        emitClose()
+                    }
+                }
+
+                thread(start = true, isDaemon = true, name = "pi-mcp-stderr") {
+                    runCatching {
+                        val reader = InputStreamReader(proc.errorStream, StandardCharsets.UTF_8)
+                        val buf = CharArray(4096)
+                        while (true) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            lineReader.feedStderr(String(buf, 0, n))
+                        }
                     }
                 }
             }
@@ -93,35 +96,65 @@ public class JvmStdioTransport(
         if (closed) throw McpConnectionClosedError("StdioTransport is closed")
         val bytes = (encodeJsonRpcMessageToString(message) + "\n").toByteArray(StandardCharsets.UTF_8)
         writeMutex.withLock {
-            if (closed) throw McpConnectionClosedError("StdioTransport is closed")
-            val out = stdinStream ?: throw McpConnectionClosedError("StdioTransport not started")
-            withContext(Dispatchers.IO) {
-                out.write(bytes)
-                out.flush()
+            try {
+                if (closed) throw McpConnectionClosedError("StdioTransport is closed")
+                val out = stdinStream ?: throw McpConnectionClosedError("StdioTransport not started")
+                withContext(Dispatchers.IO) {
+                    out.write(bytes)
+                    out.flush()
+                }
+            } finally {
+                if (closed) {
+                    val s = stdinStream
+                    stdinStream = null
+                    runCatching { s?.close() }
+                }
             }
         }
     }
 
     override suspend fun close() {
-        if (closed && process == null) return
+        if (closed && process == null && stdinStream == null) return
         closed = true
         val proc = process
         process = null
-        val out = stdinStream
-        stdinStream = null
         withContext(NonCancellable + Dispatchers.IO) {
-            // Closing the raw OutputStream directly unblocks any stuck write() without deadlocking on writeMutex.
-            runCatching { out?.close() }
+            // Only close stdin before destroying the child when no send() is currently blocked in
+            // BufferedOutputStream.write(); calling synchronized BufferedOutputStream.close() while
+            // write() holds its monitor on a full OS pipe would deadlock before proc.destroy() runs.
+            var sentGracefulEof = false
+            if (writeMutex.tryLock()) {
+                try {
+                    val out = stdinStream
+                    stdinStream = null
+                    runCatching { out?.close() }
+                    sentGracefulEof = true
+                } finally {
+                    writeMutex.unlock()
+                }
+            }
             if (proc != null && proc.isAlive) {
-                val grace = minOf(500L, options.closeTimeoutMs)
-                if (!proc.waitFor(grace, TimeUnit.MILLISECONDS)) {
+                val exitedGracefully = if (sentGracefulEof) {
+                    val grace = minOf(500L, options.closeTimeoutMs)
+                    proc.waitFor(grace, TimeUnit.MILLISECONDS)
+                } else {
+                    false
+                }
+                if (!exitedGracefully) {
                     runCatching { proc.toHandle().descendants().forEach { it.destroy() } }
                     proc.destroy()
                     if (!proc.waitFor(options.closeTimeoutMs, TimeUnit.MILLISECONDS)) {
                         runCatching { proc.toHandle().descendants().forEach { it.destroyForcibly() } }
                         proc.destroyForcibly()
+                        runCatching { proc.waitFor(500L, TimeUnit.MILLISECONDS) }
                     }
                 }
+            }
+            // Once the child process is dead, any blocked write() unblocks with EPIPE/broken pipe.
+            writeMutex.withLock {
+                val out = stdinStream
+                stdinStream = null
+                runCatching { out?.close() }
             }
         }
         emitClose()

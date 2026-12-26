@@ -2,6 +2,8 @@
 
 package dev.pi.mcp.transport
 
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.mcp.protocol.JsonRpcMessage
 import dev.pi.mcp.protocol.McpConnectionClosedError
 import dev.pi.mcp.protocol.encodeJsonRpcMessageToString
@@ -72,6 +74,10 @@ import kotlin.concurrent.Volatile
 internal actual fun createNativeStdioTransport(options: StdioTransportOptions): McpTransport =
     MingwStdioTransport(options)
 
+// Serializes Win32 CreatePipe(bInheritHandle=1) -> SetHandleInformation -> CreateProcessW -> CloseHandle
+// across concurrent start() calls so sibling children can never inherit another transport's pipe ends.
+private val win32SpawnLock: PiLock = createPiLock()
+
 /**
  * Native Windows (MinGW) MCP stdio subprocess transport built on Win32 `CreateProcessW`
  * with three separate anonymous pipes (stdin / stdout / stderr), UTF-8 streaming decode,
@@ -80,7 +86,9 @@ internal actual fun createNativeStdioTransport(options: StdioTransportOptions): 
 public class MingwStdioTransport(
     private val options: StdioTransportOptions,
 ) : TransportEvents() {
+    private val startMutex = Mutex()
     private val writeMutex = Mutex()
+    private val handleLock: PiLock = createPiLock()
     private val lineReader = JsonRpcLineReader(
         maxMessageBytes = options.maxMessageBytes,
         maxStderrBytes = options.maxStderrBytes,
@@ -112,55 +120,28 @@ public class MingwStdioTransport(
 
     public fun getStderrTail(): String = lineReader.getStderrTail()
 
-    override suspend fun start() {
+    internal fun hasOpenResources(): Boolean = handleLock.withLock {
+        hProcess != null || hThread != null || hJob != null ||
+            hStdinWrite != null || hStdoutRead != null || hStderrRead != null || scope != null
+    }
+
+    private fun takeHandle(getter: () -> HANDLE?, setter: (HANDLE?) -> Unit): HANDLE? = handleLock.withLock {
+        val h = getter()
+        if (h != null) setter(null)
+        h
+    }
+
+    private fun closeHandleOnce(getter: () -> HANDLE?, setter: (HANDLE?) -> Unit) {
+        val h = takeHandle(getter, setter)
+        if (h != null) CloseHandle(h)
+    }
+
+    override suspend fun start(): Unit = startMutex.withLock {
         if (closed) throw McpConnectionClosedError("StdioTransport already closed")
-        if (hProcess != null) return
+        if (hProcess != null) return@withLock
 
         withContext(Dispatchers.IO) {
             memScoped {
-                val sa = alloc<SECURITY_ATTRIBUTES>().apply {
-                    nLength = sizeOf<SECURITY_ATTRIBUTES>().convert()
-                    bInheritHandle = 1
-                    lpSecurityDescriptor = null
-                }
-
-                val stdinRead = alloc<HANDLEVar>()
-                val stdinWrite = alloc<HANDLEVar>()
-                val stdoutRead = alloc<HANDLEVar>()
-                val stdoutWrite = alloc<HANDLEVar>()
-                val stderrRead = alloc<HANDLEVar>()
-                val stderrWrite = alloc<HANDLEVar>()
-
-                if (CreatePipe(stdinRead.ptr, stdinWrite.ptr, sa.ptr, 0u) == 0) {
-                    throw IllegalStateException("Failed to create Win32 stdin pipe for '${options.command}'")
-                }
-                if (CreatePipe(stdoutRead.ptr, stdoutWrite.ptr, sa.ptr, 0u) == 0) {
-                    CloseHandle(stdinRead.value)
-                    CloseHandle(stdinWrite.value)
-                    throw IllegalStateException("Failed to create Win32 stdout pipe for '${options.command}'")
-                }
-                if (CreatePipe(stderrRead.ptr, stderrWrite.ptr, sa.ptr, 0u) == 0) {
-                    CloseHandle(stdinRead.value)
-                    CloseHandle(stdinWrite.value)
-                    CloseHandle(stdoutRead.value)
-                    CloseHandle(stdoutWrite.value)
-                    throw IllegalStateException("Failed to create Win32 stderr pipe for '${options.command}'")
-                }
-
-                // Parent ends must not be inherited by the child process.
-                SetHandleInformation(stdinWrite.value, HANDLE_FLAG_INHERIT.convert(), 0u)
-                SetHandleInformation(stdoutRead.value, HANDLE_FLAG_INHERIT.convert(), 0u)
-                SetHandleInformation(stderrRead.value, HANDLE_FLAG_INHERIT.convert(), 0u)
-
-                val si = alloc<STARTUPINFOW>().apply {
-                    cb = sizeOf<STARTUPINFOW>().convert()
-                    dwFlags = STARTF_USESTDHANDLES.convert()
-                    hStdInput = stdinRead.value
-                    hStdOutput = stdoutWrite.value
-                    hStdError = stderrWrite.value
-                }
-                val pi = alloc<PROCESS_INFORMATION>()
-
                 val cmdLine = buildWin32StdioCommandLine(
                     command = options.command,
                     args = options.args,
@@ -181,8 +162,66 @@ public class MingwStdioTransport(
                     (CREATE_NO_WINDOW or CREATE_SUSPENDED).convert<UInt>()
                 }
 
-                val launched = if (customEnvBlock != null) {
-                    customEnvBlock.usePinned { pinned ->
+                val stdinRead = alloc<HANDLEVar>()
+                val stdinWrite = alloc<HANDLEVar>()
+                val stdoutRead = alloc<HANDLEVar>()
+                val stdoutWrite = alloc<HANDLEVar>()
+                val stderrRead = alloc<HANDLEVar>()
+                val stderrWrite = alloc<HANDLEVar>()
+                val pi = alloc<PROCESS_INFORMATION>()
+
+                val launched = win32SpawnLock.withLock {
+                    val sa = alloc<SECURITY_ATTRIBUTES>().apply {
+                        nLength = sizeOf<SECURITY_ATTRIBUTES>().convert()
+                        bInheritHandle = 1
+                        lpSecurityDescriptor = null
+                    }
+
+                    if (CreatePipe(stdinRead.ptr, stdinWrite.ptr, sa.ptr, 0u) == 0) {
+                        throw IllegalStateException("Failed to create Win32 stdin pipe for '${options.command}'")
+                    }
+                    if (CreatePipe(stdoutRead.ptr, stdoutWrite.ptr, sa.ptr, 0u) == 0) {
+                        CloseHandle(stdinRead.value)
+                        CloseHandle(stdinWrite.value)
+                        throw IllegalStateException("Failed to create Win32 stdout pipe for '${options.command}'")
+                    }
+                    if (CreatePipe(stderrRead.ptr, stderrWrite.ptr, sa.ptr, 0u) == 0) {
+                        CloseHandle(stdinRead.value)
+                        CloseHandle(stdinWrite.value)
+                        CloseHandle(stdoutRead.value)
+                        CloseHandle(stdoutWrite.value)
+                        throw IllegalStateException("Failed to create Win32 stderr pipe for '${options.command}'")
+                    }
+
+                    // Parent ends must not be inherited by the child process.
+                    SetHandleInformation(stdinWrite.value, HANDLE_FLAG_INHERIT.convert(), 0u)
+                    SetHandleInformation(stdoutRead.value, HANDLE_FLAG_INHERIT.convert(), 0u)
+                    SetHandleInformation(stderrRead.value, HANDLE_FLAG_INHERIT.convert(), 0u)
+
+                    val si = alloc<STARTUPINFOW>().apply {
+                        cb = sizeOf<STARTUPINFOW>().convert()
+                        dwFlags = STARTF_USESTDHANDLES.convert()
+                        hStdInput = stdinRead.value
+                        hStdOutput = stdoutWrite.value
+                        hStdError = stderrWrite.value
+                    }
+
+                    val ok = if (customEnvBlock != null) {
+                        customEnvBlock.usePinned { pinned ->
+                            CreateProcessW(
+                                lpApplicationName = null,
+                                lpCommandLine = cmdBuf,
+                                lpProcessAttributes = null,
+                                lpThreadAttributes = null,
+                                bInheritHandles = 1,
+                                dwCreationFlags = creationFlags,
+                                lpEnvironment = pinned.addressOf(0),
+                                lpCurrentDirectory = cwdDir,
+                                lpStartupInfo = si.ptr,
+                                lpProcessInformation = pi.ptr,
+                            ) != 0
+                        }
+                    } else {
                         CreateProcessW(
                             lpApplicationName = null,
                             lpCommandLine = cmdBuf,
@@ -190,31 +229,20 @@ public class MingwStdioTransport(
                             lpThreadAttributes = null,
                             bInheritHandles = 1,
                             dwCreationFlags = creationFlags,
-                            lpEnvironment = pinned.addressOf(0),
+                            lpEnvironment = null,
                             lpCurrentDirectory = cwdDir,
                             lpStartupInfo = si.ptr,
                             lpProcessInformation = pi.ptr,
                         ) != 0
                     }
-                } else {
-                    CreateProcessW(
-                        lpApplicationName = null,
-                        lpCommandLine = cmdBuf,
-                        lpProcessAttributes = null,
-                        lpThreadAttributes = null,
-                        bInheritHandles = 1,
-                        dwCreationFlags = creationFlags,
-                        lpEnvironment = null,
-                        lpCurrentDirectory = cwdDir,
-                        lpStartupInfo = si.ptr,
-                        lpProcessInformation = pi.ptr,
-                    ) != 0
-                }
 
-                // Close child pipe ends immediately in parent so EOF propagates cleanly.
-                CloseHandle(stdinRead.value)
-                CloseHandle(stdoutWrite.value)
-                CloseHandle(stderrWrite.value)
+                    // Close child pipe ends immediately inside win32SpawnLock before releasing so
+                    // sibling spawns cannot inherit them and EOF propagates cleanly.
+                    CloseHandle(stdinRead.value)
+                    CloseHandle(stdoutWrite.value)
+                    CloseHandle(stderrWrite.value)
+                    ok
+                }
 
                 if (!launched) {
                     CloseHandle(stdinWrite.value)
@@ -225,31 +253,36 @@ public class MingwStdioTransport(
 
                 // Attach child to a Job Object while suspended so grandchildren (e.g. cmd.exe -> node)
                 // are guaranteed terminated on close() or host exit.
-                val jobHandle = CreateJobObjectW(null, null)
+                var jobHandle = CreateJobObjectW(null, null)
                 if (jobHandle != null) {
                     val jeli = alloc<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()
                     jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.convert()
-                    SetInformationJobObject(
+                    val setOk = SetInformationJobObject(
                         jobHandle,
                         JobObjectExtendedLimitInformation,
                         jeli.ptr,
                         sizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>().convert(),
-                    )
-                    AssignProcessToJobObject(jobHandle, pi.hProcess)
+                    ) != 0
+                    val assignOk = setOk && AssignProcessToJobObject(jobHandle, pi.hProcess) != 0
+                    if (!assignOk) {
+                        CloseHandle(jobHandle)
+                        jobHandle = null
+                    }
                 }
                 ResumeThread(pi.hThread)
 
                 val stdoutHandle = stdoutRead.value!!
                 val stderrHandle = stderrRead.value!!
-                hProcess = pi.hProcess
-                hThread = pi.hThread
-                hJob = jobHandle
-                hStdinWrite = stdinWrite.value
-                hStdoutRead = stdoutHandle
-                hStderrRead = stderrHandle
-
                 val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-                scope = readerScope
+                handleLock.withLock {
+                    hProcess = pi.hProcess
+                    hThread = pi.hThread
+                    hJob = jobHandle
+                    hStdinWrite = stdinWrite.value
+                    hStdoutRead = stdoutHandle
+                    hStderrRead = stderrHandle
+                    scope = readerScope
+                }
                 val errJob = readerScope.launch {
                     runBlockingPipeReadLoop(handle = stderrHandle, isStdout = false)
                 }
@@ -263,7 +296,42 @@ public class MingwStdioTransport(
                         if (!closed) emitError(t)
                     } finally {
                         closed = true
+                        // Release all completed reader/exited-process handles immediately on natural exit (0 handle leaks).
+                        closeHandleOnce({ hStdoutRead }, { hStdoutRead = it })
+                        if (errJob.isCompleted) {
+                            closeHandleOnce({ hStderrRead }, { hStderrRead = it })
+                        }
+                        if (writeMutex.tryLock()) {
+                            try {
+                                closeHandleOnce({ hStdinWrite }, { hStdinWrite = it })
+                            } finally {
+                                writeMutex.unlock()
+                            }
+                        }
+                        val exitedProcess = handleLock.withLock {
+                            val p = hProcess
+                            if (p != null && WaitForSingleObject(p, 200u) == WAIT_OBJECT_0.convert<UInt>()) {
+                                hProcess = null
+                                p
+                            } else {
+                                null
+                            }
+                        }
+                        if (exitedProcess != null) {
+                            CloseHandle(exitedProcess)
+                            closeHandleOnce({ hThread }, { hThread = it })
+                            closeHandleOnce({ hJob }, { hJob = it })
+                        }
                         emitClose()
+                        val scopeToCancel = handleLock.withLock {
+                            if (scope === readerScope) {
+                                scope = null
+                                readerScope
+                            } else {
+                                null
+                            }
+                        }
+                        scopeToCancel?.cancel()
                     }
                 }
             }
@@ -306,54 +374,67 @@ public class MingwStdioTransport(
         if (closed) throw McpConnectionClosedError("StdioTransport is closed")
         val payload = (encodeJsonRpcMessageToString(message) + "\n").encodeToByteArray()
         writeMutex.withLock {
-            if (closed) throw McpConnectionClosedError("StdioTransport is closed")
-            val handle = hStdinWrite ?: throw McpConnectionClosedError("StdioTransport not started")
-            withContext(Dispatchers.IO) {
-                memScoped {
-                    val written = alloc<DWORDVar>()
-                    var offset = 0
-                    payload.usePinned { pinned ->
-                        while (offset < payload.size) {
-                            written.value = 0u
-                            val ok = WriteFile(
-                                hFile = handle,
-                                lpBuffer = pinned.addressOf(offset),
-                                nNumberOfBytesToWrite = (payload.size - offset).convert(),
-                                lpNumberOfBytesWritten = written.ptr,
-                                lpOverlapped = null,
-                            ) != 0
-                            val n = written.value.toInt()
-                            if (!ok || n <= 0) {
-                                throw McpConnectionClosedError("Failed writing to Win32 MCP stdio stdin")
+            try {
+                if (closed) throw McpConnectionClosedError("StdioTransport is closed")
+                val handle = hStdinWrite ?: throw McpConnectionClosedError("StdioTransport not started")
+                withContext(Dispatchers.IO) {
+                    memScoped {
+                        val written = alloc<DWORDVar>()
+                        var offset = 0
+                        payload.usePinned { pinned ->
+                            while (offset < payload.size) {
+                                written.value = 0u
+                                val ok = WriteFile(
+                                    hFile = handle,
+                                    lpBuffer = pinned.addressOf(offset),
+                                    nNumberOfBytesToWrite = (payload.size - offset).convert(),
+                                    lpNumberOfBytesWritten = written.ptr,
+                                    lpOverlapped = null,
+                                ) != 0
+                                val n = written.value.toInt()
+                                if (!ok || n <= 0) {
+                                    throw McpConnectionClosedError("Failed writing to Win32 MCP stdio stdin")
+                                }
+                                offset += n
                             }
-                            offset += n
                         }
                     }
+                }
+            } finally {
+                if (closed) {
+                    closeHandleOnce({ hStdinWrite }, { hStdinWrite = it })
                 }
             }
         }
     }
 
     override suspend fun close() {
-        if (closed && hProcess == null && hJob == null && hStdinWrite == null &&
-            hStdoutRead == null && hStderrRead == null && scope == null
-        ) return
+        if (closed && !hasOpenResources()) return
         closed = true
         withContext(NonCancellable + Dispatchers.IO) {
-            // Close stdin handle directly so any blocked WriteFile unblocks without deadlocking on writeMutex.
-            val stdinH = hStdinWrite
-            hStdinWrite = null
-            if (stdinH != null) {
-                CloseHandle(stdinH)
+            // Only close hStdinWrite while holding writeMutex so we never race with an in-flight
+            // WriteFile (Win32 HANDLE-reuse UB). If send() is blocked on a full pipe, terminating the
+            // child/job closes the pipe's read end immediately, unblocking WriteFile with ERROR_BROKEN_PIPE.
+            var sentGracefulEof = false
+            if (writeMutex.tryLock()) {
+                try {
+                    closeHandleOnce({ hStdinWrite }, { hStdinWrite = it })
+                    sentGracefulEof = true
+                } finally {
+                    writeMutex.unlock()
+                }
             }
 
-            val procH = hProcess
-            val jobH = hJob
-            hJob = null
+            val procH = takeHandle({ hProcess }, { hProcess = it })
+            val jobH = takeHandle({ hJob }, { hJob = it })
             if (procH != null) {
-                val graceMs = minOf(500L, options.closeTimeoutMs).coerceAtLeast(0L)
-                val res = WaitForSingleObject(procH, graceMs.toUInt())
-                if (res != WAIT_OBJECT_0.convert<UInt>()) {
+                val exitedGracefully = if (sentGracefulEof) {
+                    val graceMs = minOf(500L, options.closeTimeoutMs).coerceAtLeast(0L)
+                    WaitForSingleObject(procH, graceMs.toUInt()) == WAIT_OBJECT_0.convert<UInt>()
+                } else {
+                    false
+                }
+                if (!exitedGracefully) {
                     if (jobH != null) TerminateJobObject(jobH, 1u)
                     TerminateProcess(procH, 1u)
                     WaitForSingleObject(procH, 1_000u)
@@ -363,6 +444,10 @@ public class MingwStdioTransport(
             // grandchild still holding stdout/stderr handles is terminated immediately.
             if (jobH != null) {
                 CloseHandle(jobH)
+            }
+            // Wait for any blocked WriteFile to exit (pipe is broken now) and close stdin cleanly.
+            writeMutex.withLock {
+                closeHandleOnce({ hStdinWrite }, { hStdinWrite = it })
             }
 
             val rj = readerJob
@@ -375,17 +460,22 @@ public class MingwStdioTransport(
                 runCatching { rj?.join() }
                 runCatching { ej?.join() }
             }
-            scope?.cancel()
-            scope = null
+            val scopeToCancel = handleLock.withLock {
+                val s = scope
+                scope = null
+                s
+            }
+            scopeToCancel?.cancel()
 
-            hStdoutRead?.let { CloseHandle(it) }
-            hStdoutRead = null
-            hStderrRead?.let { CloseHandle(it) }
-            hStderrRead = null
-            hThread?.let { CloseHandle(it) }
-            hThread = null
-            hProcess?.let { CloseHandle(it) }
-            hProcess = null
+            // Only close pipe read handles once their reader coroutines have exited ReadFile (avoid Win32 handle-reuse UB).
+            if (rj == null || rj.isCompleted) {
+                closeHandleOnce({ hStdoutRead }, { hStdoutRead = it })
+            }
+            if (ej == null || ej.isCompleted) {
+                closeHandleOnce({ hStderrRead }, { hStderrRead = it })
+            }
+            closeHandleOnce({ hThread }, { hThread = it })
+            if (procH != null) CloseHandle(procH)
         }
         emitClose()
     }
@@ -556,15 +646,20 @@ private fun buildUnicodeEnvironmentBlock(inheritEnv: Boolean, overrides: Map<Str
         entries[k.uppercase()] = k to v
     }
 
+    if (entries.isEmpty()) return UShortArray(2)
+    // Win32 CREATE_UNICODE_ENVIRONMENT requires entries sorted alphabetically (case-insensitive).
+    val sorted = entries.entries.sortedBy { it.key }
+
     var totalUnits = 1 // final terminating NUL
-    for ((_, kv) in entries) {
+    for (entry in sorted) {
+        val kv = entry.value
         totalUnits += kv.first.length + 1 + kv.second.length + 1
     }
-    if (entries.isEmpty()) return UShortArray(2)
 
     val out = UShortArray(totalUnits)
     var pos = 0
-    for ((_, kv) in entries) {
+    for (entry in sorted) {
+        val kv = entry.value
         for (ch in kv.first) out[pos++] = ch.code.toUShort()
         out[pos++] = '='.code.toUShort()
         for (ch in kv.second) out[pos++] = ch.code.toUShort()

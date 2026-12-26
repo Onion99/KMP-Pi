@@ -116,7 +116,12 @@ public class JsStdioTransport(
             if (decoded.isNotEmpty()) lineReader.feedStderr(decoded)
         }
         spawned.on("error") { err: dynamic ->
-            if (!closed) emitError(IllegalStateException(err?.message?.toString() ?: err.toString()))
+            if (!closed) {
+                emitError(IllegalStateException(err?.message?.toString() ?: err.toString()))
+                closed = true
+                child = null
+                emitClose()
+            }
         }
         spawned.on("close") { _: dynamic ->
             if (stdoutDecoder != null) {
@@ -183,13 +188,18 @@ public class JsStdioTransport(
         }
         if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
             val quoted = quoteWindowsCmdArgs(command, args)
-            return ResolvedSpawn("cmd.exe", listOf("/d", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
+            return ResolvedSpawn("cmd.exe", listOf("/d", "/v:off", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
         }
         // Probe PATH for .cmd/.bat shims (e.g. npx, npm, pnpm, uvx) vs native .exe binaries
         val fs = requireNode("fs")
         val pathMod = requireNode("path")
         if (fs != null && pathMod != null && '/' !in command && '\\' !in command) {
-            val pathEnv = runCatching { js("process.env.PATH || process.env.Path || ''").toString() }.getOrDefault("")
+            val pathEnv = options.env.entries.firstOrNull { it.key.equals("PATH", ignoreCase = true) }?.value
+                ?: if (options.inheritEnv) {
+                    runCatching { js("process.env.PATH || process.env.Path || ''").toString() }.getOrDefault("")
+                } else {
+                    ""
+                }
             for (dir in pathEnv.split(';')) {
                 val trimmed = dir.trim().trim('"')
                 if (trimmed.isEmpty()) continue
@@ -200,12 +210,12 @@ public class JsStdioTransport(
                 val cmdCand = pathMod.join(trimmed, "$command.cmd").toString()
                 if (runCatching { fs.existsSync(cmdCand) == true }.getOrDefault(false)) {
                     val quoted = quoteWindowsCmdArgs(cmdCand, args)
-                    return ResolvedSpawn("cmd.exe", listOf("/d", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
+                    return ResolvedSpawn("cmd.exe", listOf("/d", "/v:off", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
                 }
                 val batCand = pathMod.join(trimmed, "$command.bat").toString()
                 if (runCatching { fs.existsSync(batCand) == true }.getOrDefault(false)) {
                     val quoted = quoteWindowsCmdArgs(batCand, args)
-                    return ResolvedSpawn("cmd.exe", listOf("/d", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
+                    return ResolvedSpawn("cmd.exe", listOf("/d", "/v:off", "/s", "/c", quoted), needsShell = false, windowsVerbatim = true)
                 }
             }
         }

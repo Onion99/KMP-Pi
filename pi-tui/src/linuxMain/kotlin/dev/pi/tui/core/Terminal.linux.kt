@@ -34,6 +34,7 @@ import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -222,7 +223,7 @@ public class LinuxPosixTerminal(
         )
         val utf8Decoder = NativeUtf8ChunkDecoder()
         queryWindowSize()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         readerScope = scope
         readerJob = scope.launch {
             var lastSize = cachedColumns to cachedRows

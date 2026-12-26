@@ -9,7 +9,6 @@ import dev.pi.tui.input.StdinBuffer
 import dev.pi.tui.input.TerminalMultiplexer
 import dev.pi.tui.input.Win32ConsoleInputTranslator
 import dev.pi.tui.input.detectTerminalMultiplexer
-import dev.pi.tui.input.shouldProbeKittyProtocol
 import dev.pi.tui.util.TerminalColorSupport
 import dev.pi.tui.util.detectTerminalColorSupport
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -18,6 +17,7 @@ import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
+import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.staticCFunction
@@ -26,10 +26,10 @@ import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import platform.posix.atexit
@@ -38,26 +38,19 @@ import platform.windows.CP_UTF8
 import platform.windows.DISABLE_NEWLINE_AUTO_RETURN
 import platform.windows.DWORD
 import platform.windows.DWORDVar
-import platform.windows.ENABLE_ECHO_INPUT
-import platform.windows.ENABLE_LINE_INPUT
-import platform.windows.ENABLE_PROCESSED_INPUT
-import platform.windows.ENABLE_VIRTUAL_TERMINAL_INPUT
 import platform.windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
 import platform.windows.GetConsoleCP
 import platform.windows.GetConsoleMode
 import platform.windows.GetConsoleOutputCP
 import platform.windows.GetConsoleScreenBufferInfo
 import platform.windows.GetEnvironmentVariableW
-import platform.windows.GetNumberOfConsoleInputEvents
 import platform.windows.GetStdHandle
 import platform.windows.HANDLE
 import platform.windows.INPUT_RECORD
 import platform.windows.INVALID_HANDLE_VALUE
 import platform.windows.KEY_EVENT
 import platform.windows.MOUSE_EVENT
-import platform.windows.PeekConsoleInputW
 import platform.windows.ReadConsoleInputW
-import platform.windows.ReadFile
 import platform.windows.STD_INPUT_HANDLE
 import platform.windows.STD_OUTPUT_HANDLE
 import platform.windows.SetConsoleCP
@@ -157,7 +150,7 @@ public class WindowsConsoleTerminal(
     private var readerScope: CoroutineScope? = null
     private var readerJob: Job? = null
     private val kittyNegotiator = KittyProtocolNegotiator()
-    private val mouseTranslator = Win32ConsoleInputTranslator()
+    private val inputTranslator = Win32ConsoleInputTranslator()
     @Volatile
     private var running: Boolean = false
     @Volatile
@@ -246,15 +239,14 @@ public class WindowsConsoleTerminal(
 
     private fun applyInputMode(mouseEnabled: Boolean) {
         val orig = savedInMode ?: return
-        val stripped = orig and (ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or ENABLE_PROCESSED_INPUT).inv().toUInt()
-        val withExt = (stripped and WIN_ENABLE_QUICK_EDIT_MODE.inv()) or
-            WIN_ENABLE_WINDOW_INPUT or
-            WIN_ENABLE_EXTENDED_FLAGS or
-            ENABLE_VIRTUAL_TERMINAL_INPUT.toUInt()
+        // Use direct Win32 INPUT_RECORD mode (without ENABLE_VIRTUAL_TERMINAL_INPUT) just like
+        // Terminal.jvm.kt so Shift+Tab, Ctrl+Space, Ctrl+-, Shift/Ctrl+Enter, Alt+Numpad, and
+        // classic conhost multi-line pastes arrive with full modifier fidelity and zero key loss.
+        val base = WIN_ENABLE_WINDOW_INPUT or WIN_ENABLE_EXTENDED_FLAGS
         val next = if (mouseEnabled) {
-            withExt or WIN_ENABLE_MOUSE_INPUT
+            base or WIN_ENABLE_MOUSE_INPUT
         } else {
-            (withExt and WIN_ENABLE_MOUSE_INPUT.inv()) or (orig and WIN_ENABLE_QUICK_EDIT_MODE)
+            base or (orig and WIN_ENABLE_QUICK_EDIT_MODE)
         }
         SetConsoleMode(hIn, next)
     }
@@ -262,7 +254,7 @@ public class WindowsConsoleTerminal(
     override fun start(onInput: (String) -> Unit, onResize: () -> Unit) {
         if (running) return
         running = true
-        mouseTranslator.reset()
+        inputTranslator.reset()
         memScoped {
             val origIn = alloc<DWORDVar>()
             val origOut = alloc<DWORDVar>()
@@ -294,10 +286,9 @@ public class WindowsConsoleTerminal(
         emergencyActive = true
         installWinEmergencyHandlersOnce()
 
+        // Enable bracketed paste. In Win32 direct INPUT_RECORD mode, key events already carry
+        // full Shift/Ctrl/Alt modifiers natively so Kitty protocol probing is unnecessary.
         write("\u001B[?2004h")
-        if (shouldProbeKittyProtocol(readWinEnv("TERM"), readWinEnv("PI_DISABLE_KITTY_PROTOCOL"))) {
-            kittyNegotiator.beginProbe(::write)
-        }
 
         val stdinBuf = StdinBuffer(
             onData = { seq ->
@@ -308,78 +299,149 @@ public class WindowsConsoleTerminal(
             onPaste = { onInput("$BRACKETED_PASTE_START$it$BRACKETED_PASTE_END") },
             coalescePrintable = true,
         )
-        val utf8Decoder = NativeUtf8ChunkDecoder()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         readerScope = scope
         readerJob = scope.launch {
             var lastSize = queryConsoleSize()
             var resizeCheckTicks = 0
-            var pendingIdleTicks = 0
-            val rawBuf = ByteArray(1024)
-            while (running && isActive) {
-                if (++resizeCheckTicks >= 8) {
-                    resizeCheckTicks = 0
-                    val curSize = queryConsoleSize()
-                    if (curSize != lastSize) {
-                        lastSize = curSize
-                        onResize()
-                    }
+            val keyBatch = ArrayList<Win32ConsoleInputTranslator.KeyEvent>(32)
+            val mouseBatch = ArrayList<Win32ConsoleInputTranslator.MouseEventRecord>(32)
+
+            fun flushKeyBatch() {
+                if (keyBatch.isEmpty()) return
+                val seq = inputTranslator.translateKeyBatch(keyBatch, alreadyInPaste = stdinBuf.isInPaste)
+                keyBatch.clear()
+                if (seq.isNotEmpty()) {
+                    stdinBuf.process(seq)
                 }
-                val waitRes = WaitForSingleObject(hIn, 25u)
-                if (waitRes == 0xFFFFFFFFu) {
-                    // WAIT_FAILED (closed/detached console handle): exit cleanly instead of 100% CPU spin
-                    break
+            }
+
+            fun flushMouseBatch() {
+                if (mouseBatch.isEmpty()) return
+                val seqs = inputTranslator.translateMouseBatch(mouseBatch, mouseTrackingEnabled = mouseTrackingEnabled)
+                mouseBatch.clear()
+                for (s in seqs) {
+                    stdinBuf.process(s)
                 }
-                if (waitRes == WAIT_OBJECT_0.convert<UInt>()) {
-                    var batchStarted = false
-                    fun ensureBatch() {
-                        if (!batchStarted) {
-                            batchStarted = true
-                            onBatchStartHook?.invoke()
+            }
+
+            memScoped {
+                val records = allocArray<INPUT_RECORD>(64)
+                val readCount = alloc<DWORDVar>()
+                while (running && isActive) {
+                    if (++resizeCheckTicks >= 8) {
+                        resizeCheckTicks = 0
+                        val curSize = queryConsoleSize()
+                        if (curSize != lastSize) {
+                            lastSize = curSize
+                            onResize()
                         }
                     }
-                    try {
-                        val hasKeyInput = drainNonKeyConsoleRecords(
-                            onWindowEvent = {
+                    val waitRes = WaitForSingleObject(hIn, 25u)
+                    if (waitRes == 0xFFFFFFFFu) {
+                        // WAIT_FAILED (closed/detached console handle): exit cleanly instead of 100% CPU spin
+                        break
+                    }
+                    if (waitRes == WAIT_OBJECT_0.convert<UInt>()) {
+                        readCount.value = 0u
+                        if (ReadConsoleInputW(hIn, records, 64u, readCount.ptr) == 0) {
+                            break
+                        }
+                        val n = readCount.value.toInt()
+                        if (n <= 0) continue
+
+                        var resized = false
+                        var hasDeliverable = false
+                        for (i in 0 until n) {
+                            val rec = records[i]
+                            when (rec.EventType.toInt()) {
+                                KEY_EVENT -> {
+                                    hasDeliverable = true
+                                    break
+                                }
+                                MOUSE_EVENT -> {
+                                    val me = rec.Event.MouseEvent
+                                    if (!inputTranslator.isIgnorableMouseRecord(
+                                            me.dwButtonState.toInt(),
+                                            me.dwEventFlags.toInt(),
+                                            mouseTrackingEnabled,
+                                        )
+                                    ) {
+                                        hasDeliverable = true
+                                        break
+                                    }
+                                }
+                                WINDOW_BUFFER_SIZE_EVENT -> resized = true
+                            }
+                        }
+                        if (!hasDeliverable) {
+                            if (resized && running) {
                                 val nextSize = queryConsoleSize()
                                 if (nextSize != lastSize) {
                                     lastSize = nextSize
                                     onResize()
                                 }
-                            },
-                            onMouseSequence = { seq ->
-                                ensureBatch()
-                                pendingIdleTicks = 0
-                                stdinBuf.process(seq)
-                            },
-                        )
-                        if (hasKeyInput) {
-                            val readCount = memScoped {
-                                val bytesRead = alloc<DWORDVar>()
-                                val ok = rawBuf.usePinned { pinned ->
-                                    ReadFile(hIn, pinned.addressOf(0), rawBuf.size.toUInt(), bytesRead.ptr, null) != 0
-                                }
-                                if (ok) bytesRead.value.toInt() else 0
                             }
-                            if (readCount > 0) {
-                                ensureBatch()
-                                pendingIdleTicks = 0
-                                val decoded = utf8Decoder.decode(rawBuf, readCount)
-                                if (decoded.isNotEmpty()) stdinBuf.process(decoded)
-                            } else {
-                                delay(5L)
+                            continue
+                        }
+
+                        val originLeft = cachedOriginLeft
+                        val originTop = cachedOriginTop
+                        onBatchStartHook?.invoke()
+                        try {
+                            for (i in 0 until n) {
+                                if (!running) break
+                                val rec = records[i]
+                                when (rec.EventType.toInt()) {
+                                    KEY_EVENT -> {
+                                        flushMouseBatch()
+                                        val ke = rec.Event.KeyEvent
+                                        keyBatch.add(
+                                            Win32ConsoleInputTranslator.KeyEvent(
+                                                keyDown = ke.bKeyDown != 0,
+                                                keyCode = ke.wVirtualKeyCode.toInt() and 0xFFFF,
+                                                uchar = (ke.uChar.UnicodeChar.toInt() and 0xFFFF).toChar(),
+                                                controlKeyState = ke.dwControlKeyState.toInt(),
+                                                repeatCount = (ke.wRepeatCount.toInt() and 0xFFFF).coerceAtLeast(1),
+                                            ),
+                                        )
+                                    }
+                                    MOUSE_EVENT -> {
+                                        val me = rec.Event.MouseEvent
+                                        val btnState = me.dwButtonState.toInt()
+                                        val evFlags = me.dwEventFlags.toInt()
+                                        if (inputTranslator.isIgnorableMouseRecord(btnState, evFlags, mouseTrackingEnabled)) {
+                                            continue
+                                        }
+                                        flushKeyBatch()
+                                        mouseBatch.add(
+                                            Win32ConsoleInputTranslator.MouseEventRecord(
+                                                x = me.dwMousePosition.X.toInt() - originLeft,
+                                                y = me.dwMousePosition.Y.toInt() - originTop,
+                                                buttonState = btnState,
+                                                controlKeyState = me.dwControlKeyState.toInt(),
+                                                eventFlags = evFlags,
+                                            ),
+                                        )
+                                    }
+                                    WINDOW_BUFFER_SIZE_EVENT -> resized = true
+                                }
+                            }
+                            flushKeyBatch()
+                            flushMouseBatch()
+                        } finally {
+                            onBatchEndHook?.invoke()
+                        }
+                        if (resized && running) {
+                            val nextSize = queryConsoleSize()
+                            if (nextSize != lastSize) {
+                                lastSize = nextSize
+                                onResize()
                             }
                         }
-                    } finally {
-                        if (batchStarted) onBatchEndHook?.invoke()
+                        continue
                     }
-                    // Non-key/key-up records wake WaitForSingleObject at 0ms; never flush ESC early!
-                    continue
-                }
-                if (stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
-                    pendingIdleTicks++
-                    if (pendingIdleTicks >= 1) {
-                        pendingIdleTicks = 0
+                    if (stdinBuf.hasPendingInput && !stdinBuf.isInPaste) {
                         onBatchStartHook?.invoke()
                         try {
                             stdinBuf.flushIncompleteSequence()
@@ -390,78 +452,6 @@ public class WindowsConsoleTerminal(
                 }
             }
         }
-    }
-
-    /**
-     * Inspects queued Win32 console input records, translating `MOUSE_EVENT` records to SGR sequences
-     * when mouse tracking is active, dispatching `WINDOW_BUFFER_SIZE_EVENT` resizes, and consuming
-     * non-character/key-release records so `ReadFile` never stalls waiting on non-character input.
-     */
-    private fun drainNonKeyConsoleRecords(
-        onWindowEvent: () -> Unit,
-        onMouseSequence: (String) -> Unit,
-    ): Boolean = memScoped {
-        val count = alloc<DWORDVar>()
-        val rec = alloc<INPUT_RECORD>()
-        val readCount = alloc<DWORDVar>()
-        val mouseBatch = ArrayList<Win32ConsoleInputTranslator.MouseEventRecord>(16)
-
-        fun flushMouseBatch() {
-            if (mouseBatch.isEmpty()) return
-            val seqs = mouseTranslator.translateMouseBatch(mouseBatch, mouseTrackingEnabled = mouseTrackingEnabled)
-            mouseBatch.clear()
-            for (s in seqs) onMouseSequence(s)
-        }
-
-        while (running) {
-            if (GetNumberOfConsoleInputEvents(hIn, count.ptr) == 0 || count.value == 0u) {
-                flushMouseBatch()
-                return false
-            }
-            if (PeekConsoleInputW(hIn, rec.ptr, 1u, readCount.ptr) == 0 || readCount.value == 0u) {
-                flushMouseBatch()
-                return false
-            }
-            val evType = rec.EventType.toInt()
-            if (evType == KEY_EVENT) {
-                val ke = rec.Event.KeyEvent
-                if (ke.bKeyDown != 0) {
-                    val ch = ke.uChar.UnicodeChar.toInt()
-                    val vk = ke.wVirtualKeyCode.toInt()
-                    val isVtNavigationKey = (vk in 0x21..0x28) || vk == 0x2D || vk == 0x2E || (vk in 0x70..0x7B)
-                    if (ch != 0 || isVtNavigationKey) {
-                        flushMouseBatch()
-                        return true
-                    }
-                }
-            }
-            if (ReadConsoleInputW(hIn, rec.ptr, 1u, readCount.ptr) == 0 || readCount.value == 0u) {
-                flushMouseBatch()
-                return false
-            }
-            if (evType == WINDOW_BUFFER_SIZE_EVENT) {
-                flushMouseBatch()
-                onWindowEvent()
-            } else if (evType == MOUSE_EVENT) {
-                val me = rec.Event.MouseEvent
-                val btnState = me.dwButtonState.toInt()
-                val evFlags = me.dwEventFlags.toInt()
-                if (mouseTranslator.isIgnorableMouseRecord(btnState, evFlags, mouseTrackingEnabled)) {
-                    continue
-                }
-                mouseBatch.add(
-                    Win32ConsoleInputTranslator.MouseEventRecord(
-                        x = me.dwMousePosition.X.toInt() - cachedOriginLeft,
-                        y = me.dwMousePosition.Y.toInt() - cachedOriginTop,
-                        buttonState = btnState,
-                        controlKeyState = me.dwControlKeyState.toInt(),
-                        eventFlags = evFlags,
-                    ),
-                )
-            }
-        }
-        flushMouseBatch()
-        false
     }
 
     override fun stop() {
