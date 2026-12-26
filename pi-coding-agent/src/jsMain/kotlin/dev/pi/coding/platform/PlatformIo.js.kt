@@ -21,7 +21,48 @@ private fun requireNode(moduleName: String): dynamic {
     return if (req != null) req(moduleName) else null
 }
 
-private class NodeFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
+private class NodeFileSystem : FileSystem, PositionedFiles, DirectoryScanner, PersistentAppendFiles {
+    private val openAppendFds = LinkedHashSet<Int>()
+    private var appendExitHookRegistered = false
+
+    private fun ensureAppendExitHook() {
+        if (appendExitHookRegistered) return
+        appendExitHookRegistered = true
+        runCatching {
+            val proc: dynamic = js("process")
+            proc.once("exit") {
+                val snapshot = openAppendFds.toList()
+                openAppendFds.clear()
+                for (fd in snapshot) {
+                    runCatching { fs.closeSync(fd) }
+                }
+            }
+        }
+    }
+
+    override fun openAppendWriter(path: String): AppendWriter {
+        val p = expandHome(path)
+        val dir = pathMod.dirname(p).toString()
+        fs.mkdirSync(dir, js("{ recursive: true }"))
+        val fd = (fs.openSync(p, "a", 384) as Number).toInt() // 0o600
+        ensureAppendExitHook()
+        openAppendFds.add(fd)
+        return object : AppendWriter {
+            private var closed = false
+            override fun append(content: String) {
+                check(!closed) { "AppendWriter is closed" }
+                fs.writeSync(fd, content, null, "utf8")
+            }
+
+            override fun close() {
+                if (closed) return
+                closed = true
+                openAppendFds.remove(fd)
+                runCatching { fs.closeSync(fd) }
+            }
+        }
+    }
+
     override fun stamp(path: String): FileStamp {
         val stat: dynamic = fs.statSync(expandHome(path))
         return FileStamp((stat.size as Number).toLong(), (stat.mtimeMs as Number).toLong(),

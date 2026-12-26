@@ -2015,4 +2015,319 @@ class CliDriversProtocolTests {
         driver.close()
         pool.closeAll()
     }
+
+    @Test
+    fun acpCodexAndClaudeDriversRetryOnceOnWarmPoolCrashBeforeOutput() = runTest {
+        // 1. ACP driver retries once when reused warm process dies before emitting assistant output
+        val acpPool = CliProcessPool(enableBackgroundReaper = false)
+        var acpSpawns = 0
+        val acpDriver = AcpCliDriver(
+            providerId = KnownProvider.ACP_CLI,
+            api = KnownApi.CLI_ACP,
+            defaultCommand = "fake-acp",
+            processPool = acpPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/fake-acp" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                val inst = ++acpSpawns
+                var prompts = 0
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (obj["method"]?.jsonPrimitive?.contentOrNull) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}""")
+                            "session/new" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"acp-s-$inst"}}""")
+                            "session/load" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+                            "session/prompt" -> {
+                                prompts++
+                                if (inst == 1 && prompts == 2) {
+                                    finish(137)
+                                } else {
+                                    emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP_OK_$inst"}}}}""")
+                                    emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                                }
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val acpModel = Model("default", "ACP", KnownApi.CLI_ACP, KnownProvider.ACP_CLI, "")
+        val acpOut1 = acpDriver.executeTurn(
+            CliTurnRequest("/repo", acpModel, ThinkingLevel.OFF, listOf(UserMessage("t1").toAgentMessage()), "t1"),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(1, acpSpawns)
+        val acpTurn2Events = mutableListOf<AgentEvent>()
+        val acpOut2 = acpDriver.executeTurn(
+            CliTurnRequest(
+                cwd = "/repo",
+                model = acpModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("t2").toAgentMessage()),
+                promptText = "t2",
+                existingBinding = CliSessionBinding(KnownProvider.ACP_CLI, "acp", acpOut1.remoteSessionId!!, null, "leaf1", "/repo", "default"),
+            ),
+            emit = { acpTurn2Events += it },
+            onLiveSteerSink = {},
+        )
+        assertEquals(2, acpSpawns, "ACP driver must retry once on fresh process after warm process crash")
+        assertEquals(StopReason.STOP, acpOut2.messages.last().asAssistantOrNull()?.stopReason)
+        assertEquals("ACP_OK_2", acpOut2.messages.last().asAssistantOrNull()?.textContent())
+        assertEquals(1, acpTurn2Events.count { it is AgentEvent.AgentStart }, "Retry must not duplicate AgentStart")
+        acpDriver.close()
+        acpPool.closeAll()
+
+        // 2. Codex driver retries once on warm crash before output
+        val codexPool = CliProcessPool(enableBackgroundReaper = false)
+        var codexSpawns = 0
+        val codexDriver = CodexAppServerDriver(
+            processPool = codexPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/codex" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                val inst = ++codexSpawns
+                var turns = 0
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (obj["method"]?.jsonPrimitive?.contentOrNull) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                            "thread/start" -> emitStdout("""{"id":$id,"result":{"thread":{"id":"th-1"}}}""")
+                            "thread/resume" -> emitStdout("""{"id":$id,"result":{"thread":{"id":"th-1"}}}""")
+                            "turn/start" -> {
+                                turns++
+                                if (inst == 1 && turns == 2) {
+                                    finish(137)
+                                } else {
+                                    emitStdout("""{"id":$id,"result":{"turn":{"id":"turn-$inst-$turns"}}}""")
+                                    emitStdout("""{"method":"item/agentMessage/delta","params":{"threadId":"th-1","delta":"CODEX_OK_$inst"}}""")
+                                    emitStdout("""{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"turn-$inst-$turns","status":"completed"}}}""")
+                                }
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val codexModel = Model("default", "Codex", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "")
+        val cOut1 = codexDriver.executeTurn(
+            CliTurnRequest("/repo", codexModel, ThinkingLevel.OFF, listOf(UserMessage("t1").toAgentMessage()), "t1"),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        val cOut2 = codexDriver.executeTurn(
+            CliTurnRequest(
+                cwd = "/repo",
+                model = codexModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("t2").toAgentMessage()),
+                promptText = "t2",
+                existingBinding = CliSessionBinding(KnownProvider.CODEX_CLI, "codex-app-server", cOut1.remoteSessionId!!, cOut1.lastTurnId, "l1", "/repo", "default"),
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(2, codexSpawns, "Codex driver must retry once on fresh process after warm crash")
+        assertEquals(StopReason.STOP, cOut2.messages.last().asAssistantOrNull()?.stopReason)
+        assertEquals("CODEX_OK_2", cOut2.messages.last().asAssistantOrNull()?.textContent())
+        codexDriver.close()
+        codexPool.closeAll()
+
+        // 3. Claude driver retries once on warm crash before output
+        val claudePool = CliProcessPool(enableBackgroundReaper = false)
+        var claudeSpawns = 0
+        val claudeDriver = ClaudeStreamJsonDriver(
+            processPool = claudePool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/claude" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                val inst = ++claudeSpawns
+                var turns = 0
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        if (obj["type"]?.jsonPrimitive?.contentOrNull == "user") {
+                            turns++
+                            if (inst == 1 && turns == 2) {
+                                finish(137)
+                            } else {
+                                emitStdout("""{"type":"system","subtype":"init","session_id":"cl-1","model":"claude-opus-4-6"}""")
+                                emitStdout("""{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"CLAUDE_OK_$inst"}}}""")
+                                emitStdout("""{"type":"result","subtype":"success","session_id":"cl-1","is_error":false}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val claudeModel = Model("default", "Claude", KnownApi.CLI_CLAUDE, KnownProvider.CLAUDE_CLI, "")
+        val clOut1 = claudeDriver.executeTurn(
+            CliTurnRequest("/repo", claudeModel, ThinkingLevel.OFF, listOf(UserMessage("t1").toAgentMessage()), "t1"),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        val clOut2 = claudeDriver.executeTurn(
+            CliTurnRequest(
+                cwd = "/repo",
+                model = claudeModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("t2").toAgentMessage()),
+                promptText = "t2",
+                existingBinding = CliSessionBinding(KnownProvider.CLAUDE_CLI, "claude-stream-json", clOut1.remoteSessionId!!, null, "l1", "/repo", "default"),
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(2, claudeSpawns, "Claude driver must retry once on fresh process after warm crash")
+        assertEquals(StopReason.STOP, clOut2.messages.last().asAssistantOrNull()?.stopReason)
+        assertEquals("CLAUDE_OK_2", clOut2.messages.last().asAssistantOrNull()?.textContent())
+        claudeDriver.close()
+        claudePool.closeAll()
+    }
+
+    @Test
+    fun prewarmedDriversPreserveDebugLogSinkCacheCodexModelsMatchClaudeFingerprintAndReuseWarmProbe() = runTest {
+        // 1. Codex prewarm caches model/list (0 extra RPCs on discoverModels), reuses warm probe (0 one-shot commands),
+        //    and attaches Turn 1 debugLogSink dynamically even when prewarm had debugLogSink = null!
+        val codexPool = CliProcessPool(enableBackgroundReaper = false)
+        var codexModelListRpcs = 0
+        var oneShotCmds = 0
+        val codexDriver = CodexAppServerDriver(
+            processPool = codexPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/codex" },
+            platformSupported = { true },
+            commandRunner = OneShotCommandRunner { _, _, _, _, _, _ ->
+                oneShotCmds++
+                CommandCaptureResult(0, "codex 0.177.4", "")
+            },
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (obj["method"]?.jsonPrimitive?.contentOrNull) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex-cli 0.177.4"}}""")
+                            "model/list" -> {
+                                codexModelListRpcs++
+                                emitStdout("""{"id":$id,"result":{"data":[{"id":"gpt-6-luna","displayName":"GPT-6-Luna","isDefault":true}]}}""")
+                            }
+                            "thread/start" -> emitStdout("""{"id":$id,"result":{"thread":{"id":"th-dbg"}}}""")
+                            "turn/start" -> {
+                                emitStdout("""{"id":$id,"result":{"turn":{"id":"turn-dbg"}}}""")
+                                emitStdout("""{"method":"item/agentMessage/delta","params":{"threadId":"th-dbg","delta":"LOGGED_OK"}}""")
+                                emitStdout("""{"method":"turn/completed","params":{"threadId":"th-dbg","turn":{"id":"turn-dbg","status":"completed"}}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        assertTrue(codexDriver.prewarm(cwd = "/repo", config = SingleCliBackendConfig()))
+        assertEquals(1, codexModelListRpcs)
+
+        val discovered = codexDriver.discoverModels(SingleCliBackendConfig())
+        assertEquals(listOf("gpt-6-luna"), discovered.map { it.id })
+        assertEquals(1, codexModelListRpcs, "Codex discoverModels must reuse prewarmed cachedDiscoveredModels with 0 extra RPCs")
+
+        val probe = codexDriver.probeStatus(SingleCliBackendConfig())
+        assertEquals(CliAvailabilityState.READY, probe.state)
+        assertEquals("codex-cli 0.177.4", probe.version)
+        assertEquals(0, oneShotCmds, "Codex probeStatus must reuse verified warm pool without spawning --version/login status")
+
+        val loggedLines = mutableListOf<String>()
+        codexDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = discovered.first(),
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("hi").toAgentMessage()),
+                promptText = "hi",
+                debugLogSink = { dir, l -> loggedLines += "$dir $l" },
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertTrue(loggedLines.any { it.startsWith("-> ") && "turn/start" in it }, "Dynamic debugLogSink must capture outbound traffic on prewarmed connection")
+        assertTrue(loggedLines.any { it.startsWith("<- ") && "LOGGED_OK" in it }, "Dynamic debugLogSink must capture inbound traffic on prewarmed connection")
+        codexDriver.close()
+        codexPool.closeAll()
+
+        // 2. Claude prewarm with appendSystemPrompt + explicitSystemPrompt + MCP matches Turn 1 ProcessKey (spawns == 1)
+        val claudePool = CliProcessPool(enableBackgroundReaper = false)
+        var claudeSpawns = 0
+        val claudeDriver = ClaudeStreamJsonDriver(
+            processPool = claudePool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/claude" },
+            platformSupported = { true },
+            tempFileCreator = { _, _, _ -> "/tmp/fake-mcp.json" },
+            tempFileDeleter = {},
+            processFactory = LineProcessFactory { opts ->
+                claudeSpawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        when (obj["type"]?.jsonPrimitive?.contentOrNull) {
+                            "control_request" -> {
+                                val reqId = obj["request_id"]?.jsonPrimitive?.contentOrNull ?: "r"
+                                emitStdout("""{"type":"control_response","response":{"subtype":"success","request_id":"$reqId","response":{"models":[{"value":"claude-opus-4-6","displayName":"Opus 4.6"}]}}}""")
+                            }
+                            "user" -> {
+                                emitStdout("""{"type":"system","subtype":"init","session_id":"cl-match-1","model":"claude-opus-4-6"}""")
+                                emitStdout("""{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"MATCHED"}}}""")
+                                emitStdout("""{"type":"result","subtype":"success","session_id":"cl-match-1","is_error":false}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val mcpSpecs = listOf(CliMcpServerSpec(name = "docs", transport = "http", url = "https://mcp.example"))
+        assertTrue(
+            claudeDriver.prewarm(
+                cwd = "/repo",
+                config = SingleCliBackendConfig(),
+                explicitSystemPrompt = "Be precise",
+                appendSystemPrompt = listOf("Be terse"),
+                mcpMode = dev.pi.cli.config.CliMcpMode.MERGE_PI,
+                forwardedMcpServers = mcpSpecs,
+            ),
+        )
+        assertEquals(1, claudeSpawns)
+        val claudeDebugLogs = mutableListOf<String>()
+        val clOut = claudeDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = Model("default", "Claude", KnownApi.CLI_CLAUDE, KnownProvider.CLAUDE_CLI, ""),
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("hi").toAgentMessage()),
+                promptText = "hi",
+                explicitSystemPrompt = "Be precise",
+                appendSystemPrompt = listOf("Be terse"),
+                mcpMode = dev.pi.cli.config.CliMcpMode.MERGE_PI,
+                forwardedMcpServers = mcpSpecs,
+                debugLogSink = { dir, l -> claudeDebugLogs += "$dir $l" },
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(1, claudeSpawns, "Claude Turn 1 with matching system prompt & MCP must reuse prewarmed process without eviction")
+        assertEquals("MATCHED", clOut.messages.last().asAssistantOrNull()?.textContent())
+        assertTrue(claudeDebugLogs.any { it.startsWith("-> ") } && claudeDebugLogs.any { it.startsWith("<- ") })
+        claudeDriver.close()
+        claudePool.closeAll()
+    }
 }

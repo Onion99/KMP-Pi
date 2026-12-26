@@ -402,19 +402,43 @@ private class JvmStdioLineProcess private constructor(
     @Volatile
     private var stdinStream: BufferedOutputStream? = BufferedOutputStream(process.outputStream, 16_384)
     @Volatile
+    private var activeDebugLogSink: ((String, String) -> Unit)? = options.debugLogSink
+    @Volatile
+    private var overflowError: CliLineOverflowException? = null
+    @Volatile
     private var closed = false
 
     override val isAlive: Boolean
-        get() = !closed && process.isAlive
+        get() = !closed && overflowError == null && process.isAlive
+
+    override fun setDebugLogSink(sink: ((direction: String, line: String) -> Unit)?) {
+        activeDebugLogSink = sink
+    }
+
+    internal fun logWire(direction: String, line: String) {
+        activeDebugLogSink?.invoke(direction, line)
+    }
+
+    internal fun onLineOverflow(err: CliLineOverflowException) {
+        if (overflowError == null) {
+            overflowError = err
+        }
+        linesChannel.close(err)
+    }
 
     override suspend fun readLine(): String? {
         val result = linesChannel.receiveCatching()
-        return result.getOrNull()
+        result.exceptionOrNull()?.let { throw it }
+        val line = result.getOrNull()
+        if (line == null) {
+            overflowError?.let { throw it }
+        }
+        return line
     }
 
     override suspend fun writeLine(line: String) {
         if (closed) throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
-        options.debugLogSink?.invoke("->", line)
+        activeDebugLogSink?.invoke("->", line)
         val bytes = line.toByteArray(StandardCharsets.UTF_8)
         writeMutex.withLock {
             if (closed) throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
@@ -478,29 +502,38 @@ private class JvmStdioLineProcess private constructor(
             val proc = pb.start()
             val channel = Channel<String>(capacity = BOUNDED_LINE_QUEUE_CAPACITY)
             val exitDeferred = CompletableDeferred<Int>()
+            val maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536)
+            var holder: JvmStdioLineProcess? = null
             val reader = NdjsonLineReader(
-                maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536),
+                maxLineChars = maxLineChars,
                 maxStderrChars = options.maxStderrBytes.coerceAtLeast(1_024),
                 onLine = { line ->
-                    options.debugLogSink?.invoke("<-", line)
+                    holder?.logWire("<-", line)
                     val sent = channel.trySend(line)
                     if (!sent.isSuccess && !sent.isClosed) {
                         runCatching { runBlocking { channel.send(line) } }
                     }
                 },
+                onOverflowLine = { dropped ->
+                    val err = CliLineOverflowException(maxLineChars, dropped)
+                    holder?.onLineOverflow(err) ?: channel.close(err)
+                },
             )
             val instance = JvmStdioLineProcess(proc, options, channel, reader, exitDeferred)
+            holder = instance
 
             thread(start = true, isDaemon = true, name = "pi-cli-stdout") {
                 try {
                     InputStreamReader(proc.inputStream, StandardCharsets.UTF_8).use { r ->
                         val buf = CharArray(32_768)
-                        while (true) {
+                        while (instance.overflowError == null) {
                             val n = r.read(buf)
                             if (n < 0) break
                             reader.feedStdout(buf, 0, n)
                         }
-                        reader.finishStdout()
+                        if (instance.overflowError == null) {
+                            reader.finishStdout()
+                        }
                     }
                 } catch (_: Throwable) {
                     // Process closed or stream interrupted

@@ -514,7 +514,9 @@ public class UserMessageComponent(
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
-        md?.invalidate()
+        if (cachedThemeVersion != InteractiveTheme.version) {
+            md?.invalidate()
+        }
     }
 
     override fun render(width: Int): List<String> {
@@ -871,13 +873,15 @@ public class AssistantMessageComponent(
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
-        cachedHeaderLine = null
-        cachedHeaderWidth = -1
-        cachedMdWrapWidth = -1
-        cachedMdWrapIn = emptyArray()
-        cachedMdWrapOut = emptyArray()
-        cachedThinkingLines = null
-        markdown.invalidate()
+        if (cachedMarkdownThemeVersion != InteractiveTheme.version) {
+            cachedHeaderLine = null
+            cachedHeaderWidth = -1
+            cachedMdWrapWidth = -1
+            cachedMdWrapIn = emptyArray()
+            cachedMdWrapOut = emptyArray()
+            cachedThinkingLines = null
+            markdown.invalidate()
+        }
     }
 
     override fun render(width: Int): List<String> {
@@ -1329,8 +1333,10 @@ public class ToolExecutionComponent(
 
     override fun invalidate() {
         cachedWidth = -1
-        cachedWrappedBodyLines = null
         cachedLines = null
+        if (cachedWrappedBodyThemeVersion != InteractiveTheme.version) {
+            cachedWrappedBodyLines = null
+        }
     }
 
     override fun render(width: Int): List<String> {
@@ -1609,8 +1615,10 @@ public class BashExecutionComponent(
 
     override fun invalidate() {
         cachedWidth = -1
-        bodyDirty = true
         cachedLines = null
+        if (cachedBodyThemeVersion != InteractiveTheme.version) {
+            bodyDirty = true
+        }
     }
 
     override fun render(width: Int): List<String> {

@@ -32,9 +32,11 @@ import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.model.isCliBackend
 import dev.pi.ai.model.isCliProvider
 import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.cli.config.CliMcpMode
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.config.CliProtocolMode
 import dev.pi.cli.config.resolveEffectivePermissionPolicy
+import dev.pi.cli.driver.CliMcpServerSpec
 import dev.pi.cli.session.CliBackendRegistry
 import dev.pi.cli.session.CliSessionBinding
 import dev.pi.ai.util.PiLock
@@ -189,6 +191,206 @@ public fun AgentSessionEvent.toJsonWireObject(): JsonObject = when (this) {
     }
 }
 
+private val EMPTY_USAGE: Usage = Usage.empty()
+private val EMPTY_USAGE_JSON: String = PiAiJson.encodeToString(Usage.serializer(), EMPTY_USAGE)
+
+private fun isZeroUsage(u: Usage): Boolean =
+    u === EMPTY_USAGE || (
+        u.input == 0L &&
+            u.output == 0L &&
+            u.cacheRead == 0L &&
+            u.cacheWrite == 0L &&
+            u.totalTokens == 0L &&
+            u.cost.input == 0.0 &&
+            u.cost.output == 0.0 &&
+            u.cost.cacheRead == 0.0 &&
+            u.cost.cacheWrite == 0.0 &&
+            u.cost.total == 0.0
+        )
+
+/**
+ * Direct zero-DOM wire serializer for [AgentSessionEvent] used by JSON/RPC modes.
+ * Produces output semantically and structurally identical to `PiAiJson.encodeToString(toJsonWireObject())`
+ * while eliminating intermediate `JsonObject`/`LinkedHashMap` DOM allocations and redundant `Usage` encoding.
+ */
+public fun AgentSessionEvent.toJsonWireString(): String = when (this) {
+    is AgentSessionEvent.Agent -> when (val ev = event) {
+        is AgentEvent.MessageUpdate -> encodeCompactMessageUpdateString(ev)
+        else -> PiAiJson.encodeToString(AgentEvent.serializer(), ev)
+    }
+    is AgentSessionEvent.CompactionStart -> buildString(48 + reason.length) {
+        append("{\"type\":\"compaction_start\",\"reason\":")
+        appendJsonEscapedString(this, reason)
+        append('}')
+    }
+    is AgentSessionEvent.CompactionEnd -> buildString(96 + reason.length) {
+        append("{\"type\":\"compaction_end\",\"reason\":")
+        appendJsonEscapedString(this, reason)
+        if (result != null) {
+            append(",\"result\":")
+            append(PiAiJson.encodeToString(CompactionResult.serializer(), result))
+        }
+        append(",\"aborted\":").append(aborted)
+        if (errorMessage != null) {
+            append(",\"errorMessage\":")
+            appendJsonEscapedString(this, errorMessage)
+        }
+        append('}')
+    }
+    is AgentSessionEvent.AutoRetryStart -> buildString(96 + errorMessage.length) {
+        append("{\"type\":\"auto_retry_start\",\"attempt\":").append(attempt)
+        append(",\"maxAttempts\":").append(maxAttempts)
+        append(",\"delayMs\":").append(delayMs)
+        append(",\"errorMessage\":")
+        appendJsonEscapedString(this, errorMessage)
+        append('}')
+    }
+    is AgentSessionEvent.AutoRetryEnd -> buildString(64 + (finalError?.length ?: 0)) {
+        append("{\"type\":\"auto_retry_end\",\"success\":").append(success)
+        append(",\"attempt\":").append(attempt)
+        if (finalError != null) {
+            append(",\"finalError\":")
+            appendJsonEscapedString(this, finalError)
+        }
+        append('}')
+    }
+    is AgentSessionEvent.TreeNavigated -> buildString(96) {
+        append("{\"type\":\"tree_navigated\"")
+        if (oldLeafId != null) {
+            append(",\"oldLeafId\":")
+            appendJsonEscapedString(this, oldLeafId)
+        }
+        if (newLeafId != null) {
+            append(",\"newLeafId\":")
+            appendJsonEscapedString(this, newLeafId)
+        }
+        append(",\"summarized\":").append(summarized)
+        append(",\"fromHook\":").append(fromHook)
+        append('}')
+    }
+    AgentSessionEvent.AgentSettled -> "{\"type\":\"agent_settled\"}"
+}
+
+private fun encodeCompactMessageUpdateString(ev: AgentEvent.MessageUpdate): String {
+    val asst = ev.message.asAssistantOrNull()
+    val ame = ev.assistantMessageEvent
+    val usageJson = when {
+        asst == null -> null
+        isZeroUsage(asst.usage) -> EMPTY_USAGE_JSON
+        else -> PiAiJson.encodeToString(Usage.serializer(), asst.usage)
+    }
+    val baseCap = 144 + (usageJson?.length ?: 0)
+    val estCap = when (ame) {
+        is AssistantMessageEvent.TextDelta -> baseCap + ame.delta.length
+        is AssistantMessageEvent.ThinkingDelta -> baseCap + ame.delta.length
+        is AssistantMessageEvent.ToolCallDelta -> baseCap + ame.delta.length
+        is AssistantMessageEvent.TextEnd -> baseCap + ame.content.length
+        is AssistantMessageEvent.ThinkingEnd -> baseCap + ame.content.length
+        else -> baseCap + 128
+    }
+    return buildString(estCap) {
+        append("{\"type\":\"message_update\"")
+        if (usageJson != null) {
+            append(",\"usage\":")
+            append(usageJson)
+        }
+        append(",\"assistantMessageEvent\":{")
+        when (ame) {
+            is AssistantMessageEvent.Start -> append("\"type\":\"start\"")
+            is AssistantMessageEvent.TextStart -> {
+                append("\"type\":\"text_start\",\"contentIndex\":").append(ame.contentIndex)
+            }
+            is AssistantMessageEvent.TextDelta -> {
+                append("\"type\":\"text_delta\",\"contentIndex\":").append(ame.contentIndex).append(",\"delta\":")
+                appendJsonEscapedString(this, ame.delta)
+            }
+            is AssistantMessageEvent.TextEnd -> {
+                append("\"type\":\"text_end\",\"contentIndex\":").append(ame.contentIndex).append(",\"content\":")
+                appendJsonEscapedString(this, ame.content)
+            }
+            is AssistantMessageEvent.ThinkingStart -> {
+                append("\"type\":\"thinking_start\",\"contentIndex\":").append(ame.contentIndex)
+            }
+            is AssistantMessageEvent.ThinkingDelta -> {
+                append("\"type\":\"thinking_delta\",\"contentIndex\":").append(ame.contentIndex).append(",\"delta\":")
+                appendJsonEscapedString(this, ame.delta)
+            }
+            is AssistantMessageEvent.ThinkingEnd -> {
+                append("\"type\":\"thinking_end\",\"contentIndex\":").append(ame.contentIndex).append(",\"content\":")
+                appendJsonEscapedString(this, ame.content)
+            }
+            is AssistantMessageEvent.ToolCallStart -> {
+                append("\"type\":\"toolcall_start\",\"contentIndex\":").append(ame.contentIndex)
+                val tc = asst?.content?.getOrNull(ame.contentIndex) as? ToolCall
+                if (tc != null) {
+                    append(",\"id\":")
+                    appendJsonEscapedString(this, tc.id)
+                    append(",\"toolName\":")
+                    appendJsonEscapedString(this, tc.name)
+                }
+            }
+            is AssistantMessageEvent.ToolCallDelta -> {
+                append("\"type\":\"toolcall_delta\",\"contentIndex\":").append(ame.contentIndex).append(",\"delta\":")
+                appendJsonEscapedString(this, ame.delta)
+            }
+            is AssistantMessageEvent.ToolCallEnd -> {
+                append("\"type\":\"toolcall_end\",\"contentIndex\":").append(ame.contentIndex).append(",\"toolCall\":")
+                append(PiAiJson.encodeToString(ToolCall.serializer(), ame.toolCall))
+            }
+            is AssistantMessageEvent.Done -> {
+                append("\"type\":\"done\",\"reason\":")
+                append(PiAiJson.encodeToString(StopReason.serializer(), ame.reason))
+                append(",\"message\":")
+                append(PiAiJson.encodeToString(AssistantMessage.serializer(), ame.message))
+            }
+            is AssistantMessageEvent.Error -> {
+                append("\"type\":\"error\",\"reason\":")
+                append(PiAiJson.encodeToString(StopReason.serializer(), ame.reason))
+                append(",\"error\":")
+                append(PiAiJson.encodeToString(AssistantMessage.serializer(), ame.error))
+            }
+        }
+        append("}}")
+    }
+}
+
+private val HEX_DIGITS: CharArray = "0123456789abcdef".toCharArray()
+
+internal fun appendJsonEscapedString(sb: StringBuilder, value: String) {
+    sb.append('"')
+    val len = value.length
+    var runStart = 0
+    var i = 0
+    while (i < len) {
+        val c = value[i]
+        val esc: String? = when (c) {
+            '"' -> "\\\""
+            '\\' -> "\\\\"
+            '\b' -> "\\b"
+            '\u000C' -> "\\f"
+            '\n' -> "\\n"
+            '\r' -> "\\r"
+            '\t' -> "\\t"
+            else -> if (c.code < 0x20) "" else null
+        }
+        if (esc != null) {
+            if (i > runStart) sb.append(value, runStart, i)
+            if (esc.isNotEmpty()) {
+                sb.append(esc)
+            } else {
+                val code = c.code
+                sb.append("\\u00")
+                sb.append(HEX_DIGITS[(code ushr 4) and 0xF])
+                sb.append(HEX_DIGITS[code and 0xF])
+            }
+            runStart = i + 1
+        }
+        i++
+    }
+    if (runStart < len) sb.append(value, runStart, len)
+    sb.append('"')
+}
+
 private fun encodeCompactAssistantMessageEvent(
     ame: AssistantMessageEvent,
     asst: AssistantMessage?,
@@ -339,6 +541,8 @@ public class AgentSession(
     private val includePromptTemplates: Boolean = true,
     private val customSystemPrompt: String? = null,
     private val appendSystemPrompt: List<String> = emptyList(),
+    private val forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
+    private val cliDebugLogSink: ((direction: String, line: String) -> Unit)? = null,
     public val extensionRegistry: ExtensionRegistry = ExtensionRegistry.EMPTY,
     public val modelFallbackMessage: String? = null,
     private val onDispose: () -> Unit = {},
@@ -428,12 +632,18 @@ public class AgentSession(
         val reg = cliBackendRegistry ?: return false
         val current = model
         if (!current.isCliBackend) return false
+        val cliSettings = settingsManager.getCliBackendsSettings()
         return reg.prewarm(
             providerId = current.provider,
             cwd = sessionManager.getCwd(),
-            settings = settingsManager.getCliBackendsSettings(),
+            settings = cliSettings,
             permissionPolicy = effectiveCliPermissionPolicy(),
             projectTrusted = projectTrusted,
+            explicitSystemPrompt = customSystemPrompt,
+            appendSystemPrompt = appendSystemPrompt,
+            mcpMode = cliSettings.mcpMode,
+            forwardedMcpServers = if (cliSettings.mcpMode == CliMcpMode.MERGE_PI) forwardedMcpServers else emptyList(),
+            debugLogSink = cliDebugLogSink,
         )
     }
 

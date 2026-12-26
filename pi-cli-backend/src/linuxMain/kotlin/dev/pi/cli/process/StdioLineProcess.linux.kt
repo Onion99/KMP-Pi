@@ -443,13 +443,28 @@ private class LinuxStdioLineProcess private constructor(
     private val writeMutex = Mutex()
     private val fdLock: PiLock = createPiLock()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var activeDebugLogSink: ((String, String) -> Unit)? = options.debugLogSink
+    @Volatile private var overflowError: CliLineOverflowException? = null
     @Volatile private var closed = false
     @Volatile private var alive = true
     private var outJob: Job? = null
     private var errJob: Job? = null
 
     override val isAlive: Boolean
-        get() = !closed && alive
+        get() = !closed && overflowError == null && alive
+
+    override fun setDebugLogSink(sink: ((direction: String, line: String) -> Unit)?) {
+        activeDebugLogSink = sink
+    }
+
+    internal fun logWire(direction: String, line: String) {
+        activeDebugLogSink?.invoke(direction, line)
+    }
+
+    internal fun onLineOverflow(err: CliLineOverflowException) {
+        if (overflowError == null) overflowError = err
+        linesChannel.close(err)
+    }
 
     private fun closeFdOnce(getter: () -> Int, setter: (Int) -> Unit) {
         val fd = fdLock.withLock {
@@ -483,7 +498,7 @@ private class LinuxStdioLineProcess private constructor(
             try {
                 val dec = NativeCliUtf8StreamDecoder()
                 val buf = ByteArray(32_768)
-                while (!closed) {
+                while (!closed && overflowError == null) {
                     val n = buf.usePinned { read(outFd, it.addressOf(0), buf.size.convert()).toInt() }
                     if (n < 0) {
                         if (errno == EINTR) continue
@@ -493,9 +508,11 @@ private class LinuxStdioLineProcess private constructor(
                     val text = dec.decode(buf, n)
                     if (text.isNotEmpty()) reader.feedStdout(text)
                 }
-                val tail = dec.flush()
-                if (tail.isNotEmpty()) reader.feedStdout(tail)
-                reader.finishStdout()
+                if (overflowError == null) {
+                    val tail = dec.flush()
+                    if (tail.isNotEmpty()) reader.feedStdout(tail)
+                    reader.finishStdout()
+                }
             } finally {
                 val p = fdLock.withLock { val cur = pid; if (cur > 0) pid = -1; cur }
                 val code = if (p > 0) waitLinuxPidBlocking(p) else -1
@@ -506,11 +523,17 @@ private class LinuxStdioLineProcess private constructor(
         }
     }
 
-    override suspend fun readLine(): String? = linesChannel.receiveCatching().getOrNull()
+    override suspend fun readLine(): String? {
+        val result = linesChannel.receiveCatching()
+        result.exceptionOrNull()?.let { throw it }
+        val line = result.getOrNull()
+        if (line == null) overflowError?.let { throw it }
+        return line
+    }
 
     override suspend fun writeLine(line: String) {
         if (closed || !alive) throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
-        options.debugLogSink?.invoke("->", line)
+        activeDebugLogSink?.invoke("->", line)
         val bytes = (line + "\n").encodeToByteArray()
         writeMutex.withLock {
             val fd = fdLock.withLock { stdinWriteFd }
@@ -568,19 +591,27 @@ private class LinuxStdioLineProcess private constructor(
             )
             val channel = Channel<String>(capacity = LINUX_BOUNDED_LINE_QUEUE)
             val exitDeferred = CompletableDeferred<Int>()
+            val maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536)
+            var holder: LinuxStdioLineProcess? = null
             val reader = NdjsonLineReader(
-                maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536),
+                maxLineChars = maxLineChars,
                 maxStderrChars = options.maxStderrBytes.coerceAtLeast(1_024),
                 onLine = { line ->
-                    options.debugLogSink?.invoke("<-", line)
+                    holder?.logWire("<-", line)
                     val sent = channel.trySend(line)
                     if (!sent.isSuccess && !sent.isClosed) runCatching { runBlocking { channel.send(line) } }
                 },
+                onOverflowLine = { dropped ->
+                    val err = CliLineOverflowException(maxLineChars, dropped)
+                    holder?.onLineOverflow(err) ?: channel.close(err)
+                },
             )
-            return LinuxStdioLineProcess(
+            val proc = LinuxStdioLineProcess(
                 options, channel, reader, exitDeferred,
                 launched.pid, launched.stdinWriteFd, launched.stdoutReadFd, launched.stderrReadFd,
-            ).apply { startReaders() }
+            )
+            holder = proc
+            return proc.apply { startReaders() }
         }
     }
 }

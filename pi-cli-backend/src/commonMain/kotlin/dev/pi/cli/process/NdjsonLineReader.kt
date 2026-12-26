@@ -120,6 +120,7 @@ public class NdjsonLineReader(
             droppingCurrentLine = true
             droppedCharCount = stdoutBuf.length + partLen
             stdoutBuf.clear()
+            onOverflowLine?.invoke(droppedCharCount)
             return
         }
         stdoutBuf.append(chunk, start, end)
@@ -136,6 +137,7 @@ public class NdjsonLineReader(
             droppingCurrentLine = true
             droppedCharCount = stdoutBuf.length + partLen
             stdoutBuf.clear()
+            onOverflowLine?.invoke(droppedCharCount)
             return
         }
         stdoutBuf.appendRange(buf, start, end)
@@ -143,10 +145,8 @@ public class NdjsonLineReader(
 
     private fun flushLine() {
         if (droppingCurrentLine) {
-            val total = droppedCharCount
             droppingCurrentLine = false
             droppedCharCount = 0
-            onOverflowLine?.invoke(total)
             return
         }
         var end = stdoutBuf.length

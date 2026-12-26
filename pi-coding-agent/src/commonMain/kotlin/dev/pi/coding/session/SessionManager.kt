@@ -54,10 +54,20 @@ public class SessionManager private constructor(
     private val persist: Boolean,
     private val fs: FileSystem,
 ) {
+    private class EntrySlot(
+        val id: String,
+        val parentId: String?,
+        val type: String,
+        val customType: String? = null,
+        val messageRole: String? = null,
+        val rawLine: String? = null,
+        var decoded: SessionEntry? = null,
+    )
+
     private val lock: PiLock = createPiLock()
     private var header: SessionHeader? = null
-    private val entries = mutableListOf<SessionEntry>()
-    private val byId = LinkedHashMap<String, SessionEntry>()
+    private val slots = mutableListOf<EntrySlot>()
+    private val slotById = LinkedHashMap<String, EntrySlot>()
     private val labelsById = LinkedHashMap<String, Pair<String, String>>() // targetId -> (label, timestamp)
     private var leafId: String? = null
     private var flushedToDisk: Boolean = false
@@ -68,6 +78,36 @@ public class SessionManager private constructor(
     private var cachedSessionName: String? = null
     private var appendWriter: AppendWriter? = null
     private var appendWriterPath: String? = null
+
+    private fun slotForDecoded(entry: SessionEntry): EntrySlot = EntrySlot(
+        id = entry.id,
+        parentId = entry.parentId,
+        type = when (entry) {
+            is SessionMessageEntry -> "message"
+            is ThinkingLevelChangeEntry -> "thinking_level_change"
+            is ModelChangeEntry -> "model_change"
+            is UsageEntry -> "usage"
+            is CompactionEntry -> "compaction"
+            is BranchSummaryEntry -> "branch_summary"
+            is CustomEntry -> "custom"
+            is CustomMessageEntry -> "custom_message"
+            is ContextEditEntry -> "context_edit"
+            is LabelEntry -> "label"
+            is SessionInfoEntry -> "session_info"
+        },
+        customType = (entry as? CustomEntry)?.customType,
+        messageRole = (entry as? SessionMessageEntry)?.message?.role,
+        rawLine = null,
+        decoded = entry,
+    )
+
+    private fun decodeSlotLocked(slot: EntrySlot): SessionEntry {
+        slot.decoded?.let { return it }
+        val raw = requireNotNull(slot.rawLine) { "Lazy slot ${slot.id} missing rawLine" }
+        val parsed = PiAiJson.decodeFromString(FileEntry.serializer(), raw) as SessionEntry
+        slot.decoded = parsed
+        return parsed
+    }
 
     private fun closeAppendWriterLocked() {
         val w = appendWriter
@@ -82,19 +122,45 @@ public class SessionManager private constructor(
     public fun getHeader(): SessionHeader? = lock.withLock { header }
     public fun getSessionId(): String = lock.withLock { header?.id ?: "" }
     public fun getLeafId(): String? = lock.withLock { leafId }
-    public fun getEntries(): List<SessionEntry> = lock.withLock { entries.toList() }
+    public fun getEntries(): List<SessionEntry> = lock.withLock {
+        val out = ArrayList<SessionEntry>(slots.size)
+        for (slot in slots) out.add(decodeSlotLocked(slot))
+        out
+    }
     internal fun getEntryCountAndLastId(): Pair<Int, String?> = lock.withLock {
-        val sz = entries.size
-        sz to (if (sz > 0) entries[sz - 1].id else null)
+        val sz = slots.size
+        sz to (if (sz > 0) slots[sz - 1].id else null)
     }
     internal fun getEntriesSlice(fromIndex: Int, expectedPrevId: String?): Pair<Int, List<SessionEntry>> = lock.withLock {
-        val sz = entries.size
+        val sz = slots.size
         if (sz == 0) return@withLock 0 to emptyList()
-        val canIncrement = fromIndex in 1..sz && expectedPrevId != null && entries[fromIndex - 1].id == expectedPrevId
+        val canIncrement = fromIndex in 1..sz && expectedPrevId != null && slots[fromIndex - 1].id == expectedPrevId
         val start = if (canIncrement) fromIndex else 0
-        start to entries.subList(start, sz).toList()
+        val out = ArrayList<SessionEntry>(sz - start)
+        for (i in start until sz) out.add(decodeSlotLocked(slots[i]))
+        start to out
     }
-    public fun getEntry(id: String): SessionEntry? = lock.withLock { byId[id] }
+    internal fun getCustomEntriesSlice(
+        customType: String,
+        fromIndex: Int,
+        expectedPrevId: String?,
+    ): Pair<Int, List<CustomEntry>> = lock.withLock {
+        val sz = slots.size
+        if (sz == 0) return@withLock 0 to emptyList()
+        val canIncrement = fromIndex in 1..sz && expectedPrevId != null && slots[fromIndex - 1].id == expectedPrevId
+        val start = if (canIncrement) fromIndex else 0
+        val out = ArrayList<CustomEntry>()
+        for (i in start until sz) {
+            val slot = slots[i]
+            if (slot.type == "custom" && slot.customType == customType) {
+                val entry = decodeSlotLocked(slot) as? CustomEntry
+                if (entry != null) out.add(entry)
+            }
+        }
+        start to out
+    }
+    internal fun getEntryParentId(id: String): String? = lock.withLock { slotById[id]?.parentId }
+    public fun getEntry(id: String): SessionEntry? = lock.withLock { slotById[id]?.let { decodeSlotLocked(it) } }
     public fun getLabel(id: String): String? = lock.withLock { labelsById[id]?.first }
 
     public fun getSessionName(): String? = lock.withLock { cachedSessionName }
@@ -113,8 +179,8 @@ public class SessionManager private constructor(
             cwd = cwd,
             parentSession = parentSession,
         )
-        entries.clear()
-        byId.clear()
+        slots.clear()
+        slotById.clear()
         labelsById.clear()
         leafId = null
         flushedToDisk = false
@@ -258,7 +324,7 @@ public class SessionManager private constructor(
     }
 
     public fun appendLabel(targetId: String, label: String?): String = lock.withLock {
-        require(targetId in byId) { "Target entry $targetId not found" }
+        require(targetId in slotById) { "Target entry $targetId not found" }
         val ts = formatIsoUtc(currentTimeMillis())
         val entry = LabelEntry(
             id = nextId(),
@@ -276,7 +342,7 @@ public class SessionManager private constructor(
         targetId: String,
         replacement: ContextEditReplacement? = null,
     ): String = lock.withLock {
-        require(targetId in byId) { "Target entry $targetId not found" }
+        require(targetId in slotById) { "Target entry $targetId not found" }
         val entry = ContextEditEntry(
             id = nextId(),
             parentId = leafId,
@@ -304,7 +370,7 @@ public class SessionManager private constructor(
     /** Move the active leaf pointer to [entryId] so subsequent appends branch from there. */
     public fun branch(entryId: String?) = lock.withLock {
         if (entryId != null) {
-            require(entryId in byId) { "Entry $entryId not found" }
+            require(entryId in slotById) { "Entry $entryId not found" }
         }
         leafId = entryId
     }
@@ -322,8 +388,9 @@ public class SessionManager private constructor(
         val child = SessionManager(cwd, sessionDir, null, persist, fs)
         child.newSession(parentSession = sessionFile)
         for (entry in path) {
-            child.entries += entry
-            child.byId[entry.id] = entry
+            val s = child.slotForDecoded(entry)
+            child.slots += s
+            child.slotById[entry.id] = s
             if (entry is LabelEntry) {
                 if (entry.label != null) child.labelsById[entry.targetId] = entry.label to entry.timestamp
                 else child.labelsById.remove(entry.targetId)
@@ -334,7 +401,7 @@ public class SessionManager private constructor(
             }
             child.leafId = entry.id
         }
-        if (persist && child.entries.isNotEmpty()) {
+        if (persist && child.slots.isNotEmpty()) {
             child.rewriteFile()
         }
         child
@@ -343,25 +410,25 @@ public class SessionManager private constructor(
     /** Walk parent pointers from [fromId] (default: current leaf) back to root, returning root-to-leaf order. */
     public fun getBranch(fromId: String? = leafId): List<SessionEntry> = lock.withLock {
         val result = ArrayDeque<SessionEntry>()
-        var current = fromId?.let { byId[it] }
+        var current = fromId?.let { slotById[it] }
         val visited = HashSet<String>()
         while (current != null && visited.add(current.id)) {
-            result.addFirst(current)
-            current = current.parentId?.let { byId[it] }
+            result.addFirst(decodeSlotLocked(current))
+            current = current.parentId?.let { slotById[it] }
         }
         result.toList()
     }
 
     /** Build a tree view of all entries in this session (iterative + cycle-safe). */
     public fun getTree(): List<SessionTreeNode> = lock.withLock {
-        val childrenMap = LinkedHashMap<String?, MutableList<SessionEntry>>()
-        for (entry in entries) {
-            childrenMap.getOrPut(entry.parentId) { mutableListOf() }.add(entry)
+        val childrenMap = LinkedHashMap<String?, MutableList<EntrySlot>>()
+        for (slot in slots) {
+            childrenMap.getOrPut(slot.parentId) { mutableListOf() }.add(slot)
         }
-        val roots = entries.filter { it.parentId == null || it.parentId !in byId }
-        val visited = HashSet<String>(entries.size * 2)
-        val built = HashMap<String, SessionTreeNode>(entries.size * 2)
-        val stack = ArrayDeque<Pair<SessionEntry, Boolean>>()
+        val roots = slots.filter { it.parentId == null || it.parentId !in slotById }
+        val visited = HashSet<String>(slots.size * 2)
+        val built = HashMap<String, SessionTreeNode>(slots.size * 2)
+        val stack = ArrayDeque<Pair<EntrySlot, Boolean>>()
 
         for (i in roots.lastIndex downTo 0) {
             val root = roots[i]
@@ -370,10 +437,10 @@ public class SessionManager private constructor(
             }
         }
         while (stack.isNotEmpty()) {
-            val (entry, expanded) = stack.removeLast()
+            val (slot, expanded) = stack.removeLast()
             if (!expanded) {
-                stack.addLast(entry to true)
-                val kids = childrenMap[entry.id]
+                stack.addLast(slot to true)
+                val kids = childrenMap[slot.id]
                 if (kids != null) {
                     for (i in kids.lastIndex downTo 0) {
                         val child = kids[i]
@@ -383,10 +450,10 @@ public class SessionManager private constructor(
                     }
                 }
             } else {
-                val lbl = labelsById[entry.id]
-                val kidNodes = childrenMap[entry.id].orEmpty().mapNotNull { built[it.id] }
-                built[entry.id] = SessionTreeNode(
-                    entry = entry,
+                val lbl = labelsById[slot.id]
+                val kidNodes = childrenMap[slot.id].orEmpty().mapNotNull { built[it.id] }
+                built[slot.id] = SessionTreeNode(
+                    entry = decodeSlotLocked(slot),
                     children = kidNodes,
                     label = lbl?.first,
                     labelTimestamp = lbl?.second,
@@ -396,14 +463,144 @@ public class SessionManager private constructor(
         roots.mapNotNull { built[it.id] }
     }
 
-    /** Reconstruct model-visible [SessionContext] from root to [targetLeafId]. */
+    /** Reconstruct model-visible [SessionContext] from root to [targetLeafId], decoding only active entries. */
     public fun buildSessionContext(targetLeafId: String? = leafId): SessionContext = lock.withLock {
-        buildSessionContext(entries, targetLeafId, byId)
+        buildSessionContextFromSlotsLocked(targetLeafId)
+    }
+
+    private fun buildSessionContextFromSlotsLocked(targetLeafId: String?): SessionContext {
+        if (targetLeafId == null || targetLeafId !in slotById) {
+            return SessionContext(emptyList(), thinkingLevel = "off", model = null, hasThinkingLevelChange = false)
+        }
+        val path = ArrayDeque<EntrySlot>()
+        var cur: EntrySlot? = slotById[targetLeafId]
+        val seen = HashSet<String>()
+        while (cur != null && seen.add(cur.id)) {
+            path.addFirst(cur)
+            cur = cur.parentId?.let { slotById[it] }
+        }
+        val branch = path.toList()
+
+        var thinkingLevel = "off"
+        var hasThinkingLevelChange = false
+        var model: SessionModelRef? = null
+        var lastCompactionIdx = -1
+        var firstAssistantSlotIdx = -1
+        val contextEdits = LinkedHashMap<String, ContextEditEntry>()
+
+        for (idx in branch.indices) {
+            val slot = branch[idx]
+            when (slot.type) {
+                "thinking_level_change" -> {
+                    val e = decodeSlotLocked(slot) as ThinkingLevelChangeEntry
+                    thinkingLevel = e.thinkingLevel
+                    hasThinkingLevelChange = true
+                }
+                "model_change" -> {
+                    val e = decodeSlotLocked(slot) as ModelChangeEntry
+                    model = SessionModelRef(e.provider, e.modelId)
+                }
+                "message" -> {
+                    if (firstAssistantSlotIdx < 0 && slot.messageRole == "assistant") {
+                        firstAssistantSlotIdx = idx
+                    }
+                }
+                "compaction" -> lastCompactionIdx = idx
+                "context_edit" -> {
+                    val e = decodeSlotLocked(slot) as ContextEditEntry
+                    contextEdits[e.targetId] = e
+                }
+            }
+        }
+        if (model == null && firstAssistantSlotIdx >= 0) {
+            val e = decodeSlotLocked(branch[firstAssistantSlotIdx]) as? SessionMessageEntry
+            e?.message?.asAssistantOrNull()?.let { asst ->
+                model = SessionModelRef(asst.provider, asst.model)
+            }
+        }
+
+        val messages = mutableListOf<AgentMessage>()
+
+        fun appendSlotMessages(slot: EntrySlot) {
+            if (slot.type != "message" && slot.type != "branch_summary" && slot.type != "custom_message") return
+            val edit = contextEdits[slot.id]
+            if (edit != null && edit.replacement == null) return
+            val entry = decodeSlotLocked(slot)
+            when (entry) {
+                is SessionMessageEntry -> {
+                    val msg = if (edit?.replacement != null) {
+                        replaceMessageContent(entry.message, edit.replacement.content)
+                    } else {
+                        entry.message
+                    }
+                    messages += msg
+                }
+                is BranchSummaryEntry -> {
+                    messages += BranchSummaryMessage(summary = entry.summary, fromId = entry.fromId).toAgentMessage()
+                }
+                is CustomMessageEntry -> {
+                    val content = edit?.replacement?.content ?: entry.content
+                    messages += CustomAppMessage(
+                        customType = entry.customType,
+                        content = content,
+                        display = entry.display,
+                        details = entry.details,
+                    ).toAgentMessage()
+                }
+                else -> Unit
+            }
+        }
+
+        if (lastCompactionIdx >= 0) {
+            val compaction = decodeSlotLocked(branch[lastCompactionIdx]) as CompactionEntry
+            val boundarySys = compaction.systemMessage ?: run {
+                val sysMsgs = ArrayList<dev.pi.ai.model.Message>(2)
+                for (i in 0 until lastCompactionIdx) {
+                    val s = branch[i]
+                    if (s.type == "message" && s.messageRole == "system") {
+                        val entry = decodeSlotLocked(s) as? SessionMessageEntry
+                        entry?.message?.asLlmOrNull()?.let { sysMsgs += it }
+                    }
+                }
+                getCurrentSystemMessage(sysMsgs)
+            }
+            if (boundarySys != null) {
+                messages += boundarySys.toAgentMessage()
+            }
+            messages += CompactionSummaryMessage(
+                summary = compaction.summary,
+                tokensBefore = compaction.tokensBefore,
+            ).toAgentMessage()
+
+            val keptStartIdx = branch.indexOfFirst { it.id == compaction.firstKeptEntryId }
+            if (keptStartIdx in 0 until lastCompactionIdx) {
+                for (i in keptStartIdx until lastCompactionIdx) {
+                    val s = branch[i]
+                    if (s.type == "message" && s.messageRole == "system") continue
+                    appendSlotMessages(s)
+                }
+            }
+            for (i in (lastCompactionIdx + 1) until branch.size) {
+                appendSlotMessages(branch[i])
+            }
+        } else {
+            for (s in branch) {
+                appendSlotMessages(s)
+            }
+        }
+
+        return SessionContext(
+            messages = messages,
+            thinkingLevel = thinkingLevel,
+            model = model,
+            hasThinkingLevelChange = hasThinkingLevelChange,
+        )
     }
 
     private fun appendEntry(entry: SessionEntry) {
-        entries += entry
-        byId[entry.id] = entry
+        val slot = slotForDecoded(entry)
+        slots += slot
+        slotById[entry.id] = slot
         if (entry is SessionMessageEntry && entry.message.role == "assistant") {
             hasAssistantEntry = true
         } else if (entry is SessionInfoEntry) {
@@ -418,7 +615,7 @@ public class SessionManager private constructor(
         val file = sessionFile ?: return
         if (!flushedToDisk) {
             // Defer creating file on disk until at least one assistant response or 2+ entries exist
-            if (!hasAssistantEntry && entries.size < 2) {
+            if (!hasAssistantEntry && slots.size < 2) {
                 dirtyOnDisk = true
                 return
             }
@@ -467,7 +664,7 @@ public class SessionManager private constructor(
     }
 
     internal fun flushPending() = lock.withLock {
-        if (persist && (dirtyOnDisk || !flushedToDisk && entries.isNotEmpty())) {
+        if (persist && (dirtyOnDisk || !flushedToDisk && slots.isNotEmpty())) {
             rewriteFile()
         } else {
             closeAppendWriterLocked()
@@ -480,9 +677,17 @@ public class SessionManager private constructor(
         val hdr = header ?: return
         val sb = StringBuilder()
         sb.appendLine(PiAiJson.encodeToString<FileEntry>(hdr))
-        for (index in 0..entries.size) {
+        for (index in 0..slots.size) {
             opaqueLines[index]?.forEach { sb.appendLine(it) }
-            if (index < entries.size) sb.appendLine(PiAiJson.encodeToString<FileEntry>(entries[index]))
+            if (index < slots.size) {
+                val slot = slots[index]
+                val raw = slot.rawLine
+                if (raw != null && slot.decoded == null) {
+                    sb.appendLine(raw)
+                } else {
+                    sb.appendLine(PiAiJson.encodeToString<FileEntry>(decodeSlotLocked(slot)))
+                }
+            }
         }
         fs.writePrivateText(file, sb.toString())
         separateFirstAppend = false
@@ -492,8 +697,8 @@ public class SessionManager private constructor(
 
     private fun loadFromFile(path: String) {
         closeAppendWriterLocked()
-        entries.clear()
-        byId.clear()
+        slots.clear()
+        slotById.clear()
         labelsById.clear()
         leafId = null
         header = null
@@ -501,6 +706,7 @@ public class SessionManager private constructor(
         cachedSessionName = null
 
         var needsVersionUpgrade = false
+        val lazyScanner = LazyV3LineScanner()
         fs.forEachLine(path) { raw ->
             val line = if (header == null) raw.removePrefix("\uFEFF") else raw
             if (line.isBlank()) return@forEachLine true
@@ -508,6 +714,16 @@ public class SessionManager private constructor(
                 val first = requireNotNull(decodeHeader(line)) { "Invalid or unsupported session header: $path" }
                 needsVersionUpgrade = first.version < CURRENT_SESSION_VERSION
                 header = first.copy(version = CURRENT_SESSION_VERSION)
+                return@forEachLine true
+            }
+            val lazySlot = lazyScanner.scan(line)
+            if (lazySlot != null) {
+                slots += lazySlot
+                slotById[lazySlot.id] = lazySlot
+                if (lazySlot.type == "message" && lazySlot.messageRole == "assistant") {
+                    hasAssistantEntry = true
+                }
+                leafId = lazySlot.id
                 return@forEachLine true
             }
             val parsed = runCatching { PiAiJson.decodeFromString(FileEntry.serializer(), line) }.getOrNull()
@@ -523,12 +739,13 @@ public class SessionManager private constructor(
                         needsVersionUpgrade = true
                         JsonObject(mapOf("type" to JsonPrimitive("unparsed"), "raw" to JsonPrimitive(line))).toString()
                     }
-                    opaqueLines.getOrPut(entries.size) { mutableListOf() }.add(preserved)
+                    opaqueLines.getOrPut(slots.size) { mutableListOf() }.add(preserved)
                 }
                 is SessionHeader -> throw IllegalArgumentException("Duplicate session header: $path")
                 is SessionEntry -> {
-                    entries += parsed
-                    byId[parsed.id] = parsed
+                    val slot = slotForDecoded(parsed)
+                    slots += slot
+                    slotById[parsed.id] = slot
                     if (parsed is LabelEntry) {
                         if (parsed.label != null) labelsById[parsed.targetId] = parsed.label to parsed.timestamp
                         else labelsById.remove(parsed.targetId)
@@ -546,6 +763,286 @@ public class SessionManager private constructor(
         separateFirstAppend = fs.needsLineSeparator(path)
         flushedToDisk = true
         dirtyOnDisk = needsVersionUpgrade
+    }
+
+    /**
+     * Reusable zero-closure RFC 8259 scanner that indexes bulky v3 `message`, `custom`, and `usage`
+     * entries without eagerly allocating decoded Kotlin/JSON object graphs or `Ref.IntRef` closures.
+     * Returns `null` on any non-lazy entry type, legacy v1/v2 line missing `id`/`parentId`/`timestamp`,
+     * malformed JSON, or escaped keys so [loadFromFile] falls back to full deserialization / migration / torn-line isolation.
+     */
+    private class LazyV3LineScanner {
+        private var line: String = ""
+        private var len: Int = 0
+        private var pos: Int = 0
+        private var strStart: Int = 0
+        private var strEnd: Int = 0
+        private var strEscaped: Boolean = false
+
+        private fun skipWs() {
+            val s = line
+            val l = len
+            var p = pos
+            while (p < l) {
+                val c = s[p]
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') p++ else break
+            }
+            pos = p
+        }
+
+        private fun readStringSpan(): Boolean {
+            val s = line
+            val l = len
+            var p = pos
+            while (p < l) {
+                val c = s[p]
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') p++ else break
+            }
+            if (p >= l || s[p] != '"') {
+                pos = p
+                return false
+            }
+            p++
+            strStart = p
+            var esc = false
+            while (p < l) {
+                val c = s[p]
+                if (c == '"') {
+                    strEnd = p
+                    strEscaped = esc
+                    pos = p + 1
+                    return true
+                }
+                if (c == '\\') {
+                    esc = true
+                    p += 2
+                    if (p > l) {
+                        pos = p
+                        return false
+                    }
+                } else if (c.code < 0x20) {
+                    pos = p
+                    return false
+                } else {
+                    p++
+                }
+            }
+            pos = p
+            return false
+        }
+
+        private fun spanEq(s: Int, e: Int, expected: String): Boolean =
+            (e - s) == expected.length && line.regionMatches(s, expected, 0, expected.length)
+
+        private fun spanEqExact(s: Int, expected: String): Boolean =
+            line.regionMatches(s, expected, 0, expected.length)
+
+        private fun skipNumber(): Boolean {
+            val s = line
+            val l = len
+            var p = pos
+            val start = p
+            if (p < l && s[p] == '-') p++
+            if (p >= l || s[p] !in '0'..'9') { pos = p; return false }
+            if (s[p] == '0') p++ else while (p < l && s[p] in '0'..'9') p++
+            if (p < l && s[p] == '.') {
+                p++
+                if (p >= l || s[p] !in '0'..'9') { pos = p; return false }
+                while (p < l && s[p] in '0'..'9') p++
+            }
+            if (p < l && (s[p] == 'e' || s[p] == 'E')) {
+                p++
+                if (p < l && (s[p] == '+' || s[p] == '-')) p++
+                if (p >= l || s[p] !in '0'..'9') { pos = p; return false }
+                while (p < l && s[p] in '0'..'9') p++
+            }
+            pos = p
+            return p > start
+        }
+
+        private fun skipValue(depth: Int): Boolean {
+            if (depth > 48) return false
+            skipWs()
+            if (pos >= len) return false
+            when (line[pos]) {
+                '"' -> return readStringSpan()
+                '{' -> {
+                    pos++
+                    var first = true
+                    while (true) {
+                        skipWs()
+                        if (pos < len && line[pos] == '}') { pos++; return true }
+                        if (!first) {
+                            if (pos >= len || line[pos] != ',') return false
+                            pos++
+                        }
+                        first = false
+                        if (!readStringSpan()) return false
+                        skipWs()
+                        if (pos >= len || line[pos] != ':') return false
+                        pos++
+                        if (!skipValue(depth + 1)) return false
+                    }
+                }
+                '[' -> {
+                    pos++
+                    var first = true
+                    while (true) {
+                        skipWs()
+                        if (pos < len && line[pos] == ']') { pos++; return true }
+                        if (!first) {
+                            if (pos >= len || line[pos] != ',') return false
+                            pos++
+                        }
+                        first = false
+                        if (!skipValue(depth + 1)) return false
+                    }
+                }
+                't' -> return if (pos + 4 <= len && line.regionMatches(pos, "true", 0, 4)) { pos += 4; true } else false
+                'f' -> return if (pos + 5 <= len && line.regionMatches(pos, "false", 0, 5)) { pos += 5; true } else false
+                'n' -> return if (pos + 4 <= len && line.regionMatches(pos, "null", 0, 4)) { pos += 4; true } else false
+                '-', in '0'..'9' -> return skipNumber()
+                else -> return false
+            }
+        }
+
+        fun scan(rawLine: String): EntrySlot? {
+            line = rawLine
+            len = rawLine.length
+            pos = 0
+            skipWs()
+            if (pos >= len || rawLine[pos] != '{') return null
+            pos++
+
+            var entryType: String? = null
+            var id: String? = null
+            var parentId: String? = null
+            var hasParentId = false
+            var hasTimestamp = false
+            var customType: String? = null
+            var messageRole: String? = null
+            var hasMessageContentOrPayload = false
+            var hasUsageObj = false
+
+            var first = true
+            while (true) {
+                skipWs()
+                if (pos < len && rawLine[pos] == '}') { pos++; break }
+                if (!first) {
+                    if (pos >= len || rawLine[pos] != ',') return null
+                    pos++
+                }
+                first = false
+                if (!readStringSpan() || strEscaped) return null
+                val kStart = strStart
+                val kEnd = strEnd
+                skipWs()
+                if (pos >= len || rawLine[pos] != ':') return null
+                pos++
+
+                when (kEnd - kStart) {
+                    2 -> if (spanEqExact(kStart, "id")) {
+                        if (!readStringSpan() || strEscaped || strEnd == strStart) return null
+                        id = rawLine.substring(strStart, strEnd)
+                    } else if (!skipValue(0)) return null
+                    4 -> if (spanEqExact(kStart, "type")) {
+                        if (!readStringSpan() || strEscaped) return null
+                        entryType = when (strEnd - strStart) {
+                            7 -> if (spanEqExact(strStart, "message")) "message" else return null
+                            6 -> if (spanEqExact(strStart, "custom")) "custom" else return null
+                            5 -> if (spanEqExact(strStart, "usage")) "usage" else return null
+                            else -> return null
+                        }
+                    } else if (!skipValue(0)) return null
+                    5 -> if (spanEqExact(kStart, "usage")) {
+                        skipWs()
+                        if (pos >= len || rawLine[pos] != '{') return null
+                        if (!skipValue(0)) return null
+                        hasUsageObj = true
+                    } else if (!skipValue(0)) return null
+                    7 -> if (spanEqExact(kStart, "message")) {
+                        skipWs()
+                        if (pos >= len || rawLine[pos] != '{') return null
+                        pos++
+                        var mFirst = true
+                        while (true) {
+                            skipWs()
+                            if (pos < len && rawLine[pos] == '}') { pos++; break }
+                            if (!mFirst) {
+                                if (pos >= len || rawLine[pos] != ',') return null
+                                pos++
+                            }
+                            mFirst = false
+                            if (!readStringSpan()) return null
+                            val mkStart = strStart
+                            val mkEnd = strEnd
+                            val mkEsc = strEscaped
+                            skipWs()
+                            if (pos >= len || rawLine[pos] != ':') return null
+                            pos++
+                            val mkLen = mkEnd - mkStart
+                            if (!mkEsc && mkLen == 4 && spanEqExact(mkStart, "role")) {
+                                if (!readStringSpan() || strEscaped) return null
+                                messageRole = when {
+                                    spanEq(strStart, strEnd, "user") -> "user"
+                                    spanEq(strStart, strEnd, "assistant") -> "assistant"
+                                    spanEq(strStart, strEnd, "toolResult") -> "toolResult"
+                                    spanEq(strStart, strEnd, "system") -> "system"
+                                    else -> rawLine.substring(strStart, strEnd)
+                                }
+                            } else {
+                                if (!mkEsc && mkLen == 7 && (spanEqExact(mkStart, "content") || spanEqExact(mkStart, "payload"))) {
+                                    hasMessageContentOrPayload = true
+                                }
+                                if (!skipValue(1)) return null
+                            }
+                        }
+                    } else if (!skipValue(0)) return null
+                    8 -> if (spanEqExact(kStart, "parentId")) {
+                        skipWs()
+                        if (pos + 4 <= len && rawLine.regionMatches(pos, "null", 0, 4)) {
+                            pos += 4
+                            parentId = null
+                            hasParentId = true
+                        } else if (readStringSpan() && !strEscaped) {
+                            parentId = rawLine.substring(strStart, strEnd)
+                            hasParentId = true
+                        } else {
+                            return null
+                        }
+                    } else if (!skipValue(0)) return null
+                    9 -> if (spanEqExact(kStart, "timestamp")) {
+                        if (!readStringSpan() || strEnd == strStart) return null
+                        hasTimestamp = true
+                    } else if (!skipValue(0)) return null
+                    10 -> if (spanEqExact(kStart, "customType")) {
+                        if (!readStringSpan() || strEscaped || strEnd == strStart) return null
+                        customType = rawLine.substring(strStart, strEnd)
+                    } else if (!skipValue(0)) return null
+                    else -> if (!skipValue(0)) return null
+                }
+            }
+            skipWs()
+            if (pos != len) return null
+            val type = entryType ?: return null
+            val entryId = id ?: return null
+            if (!hasParentId || !hasTimestamp) return null
+            return when (type) {
+                "message" -> {
+                    if (messageRole == null || !hasMessageContentOrPayload) return null
+                    EntrySlot(entryId, parentId, type, messageRole = messageRole, rawLine = rawLine)
+                }
+                "custom" -> {
+                    if (customType == null) return null
+                    EntrySlot(entryId, parentId, type, customType = customType, rawLine = rawLine)
+                }
+                "usage" -> {
+                    if (!hasUsageObj) return null
+                    EntrySlot(entryId, parentId, type, rawLine = rawLine)
+                }
+                else -> null
+            }
+        }
     }
 
     /**
@@ -587,7 +1084,7 @@ public class SessionManager private constructor(
 
     private fun nextId(): String {
         var id = shortHexId(4)
-        while (id in byId) {
+        while (id in slotById) {
             id = shortHexId(4)
         }
         return id
@@ -1769,13 +2266,17 @@ public class SessionManager private constructor(
             val branch = path.toList()
 
             var thinkingLevel = "off"
+            var hasThinkingLevelChange = false
             var model: SessionModelRef? = null
             var lastCompactionIdx = -1
             val contextEdits = LinkedHashMap<String, ContextEditEntry>()
 
             branch.forEachIndexed { idx, entry ->
                 when (entry) {
-                    is ThinkingLevelChangeEntry -> thinkingLevel = entry.thinkingLevel
+                    is ThinkingLevelChangeEntry -> {
+                        thinkingLevel = entry.thinkingLevel
+                        hasThinkingLevelChange = true
+                    }
                     is ModelChangeEntry -> model = SessionModelRef(entry.provider, entry.modelId)
                     is SessionMessageEntry -> {
                         entry.message.asAssistantOrNull()?.let { asst ->
@@ -1863,6 +2364,7 @@ public class SessionManager private constructor(
                 messages = messages,
                 thinkingLevel = thinkingLevel,
                 model = model,
+                hasThinkingLevelChange = hasThinkingLevelChange,
             )
         }
 

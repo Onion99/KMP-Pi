@@ -26,6 +26,7 @@ import dev.pi.cli.process.CliProcessExitedException
 import dev.pi.cli.process.CliProcessPool
 import dev.pi.cli.process.DefaultLineProcessFactory
 import dev.pi.cli.process.DefaultOneShotCommandRunner
+import dev.pi.cli.process.FastJsonStreamScanner
 import dev.pi.cli.process.LineProcessFactory
 import dev.pi.cli.process.LineProcessOptions
 import dev.pi.cli.process.OneShotCommandRunner
@@ -144,6 +145,22 @@ public class ClaudeStreamJsonDriver(
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "claude"
         val exe = executableResolver(cmd, null)
             ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
+        val warmStatus = processPool.tryWithIdleResource<ClaudePersistentConnection, CliProbeStatus>(
+            providerId = providerId,
+            predicate = { _, conn ->
+                conn.isAlive && (!conn.cachedDiscoveredModels.isNullOrEmpty() || !conn.sessionId.isNullOrBlank())
+            },
+            block = {
+                CliProbeStatus(
+                    providerId = providerId,
+                    state = CliAvailabilityState.READY,
+                    executablePath = exe,
+                    protocol = "claude-stream-json",
+                    detail = "Warm stream-json pool ready",
+                )
+            },
+        )
+        if (warmStatus != null) return warmStatus
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val (ver, auth) = coroutineScope {
             val verJob = async {
@@ -262,21 +279,32 @@ public class ClaudeStreamJsonDriver(
         envPolicy: CliEnvPolicy,
         permissionPolicy: CliPermissionPolicy,
         projectTrusted: Boolean,
+        explicitSystemPrompt: String?,
+        appendSystemPrompt: List<String>,
+        mcpMode: CliMcpMode,
+        forwardedMcpServers: List<CliMcpServerSpec>,
+        debugLogSink: ((direction: String, line: String) -> Unit)?,
     ): Boolean {
         if (!platformSupported()) return false
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "claude"
         if (executableResolver(cmd, cwd) == null) return false
         val envPlan = CliEnvSanitizer.buildPlan(providerId, envPolicy, config.extraEnv)
+        val effectiveMcpServers = if (mcpMode == CliMcpMode.MERGE_PI) forwardedMcpServers else emptyList()
         val probeReq = CliTurnRequest(
             cwd = cwd,
             model = Model("default", "Claude CLI", api, providerId, ""),
             thinkingLevel = ThinkingLevel.OFF,
             initialPrompts = emptyList(),
             promptText = "",
+            explicitSystemPrompt = explicitSystemPrompt,
+            appendSystemPrompt = appendSystemPrompt,
             permissionPolicy = permissionPolicy,
             envPolicy = envPolicy,
+            mcpMode = mcpMode,
+            forwardedMcpServers = effectiveMcpServers,
             projectTrusted = projectTrusted,
             backendConfig = config,
+            debugLogSink = debugLogSink,
         )
         val poolKey = ProcessKey(
             providerId = providerId,
@@ -288,31 +316,43 @@ public class ClaudeStreamJsonDriver(
                 key = poolKey,
                 reusableIf = { conn -> conn.sessionId == null },
                 create = {
+                    val mcpTempPath = writeMcpConfigTempFile(probeReq)
                     val args = buildLaunchArgs(
                         request = probeReq,
                         explicitModel = null,
                         resumeSessionId = null,
                         forkSession = false,
                         bidirectional = true,
-                        mcpTempPath = null,
+                        mcpTempPath = mcpTempPath,
                     )
-                    val proc = processFactory.spawn(
-                        LineProcessOptions(
-                            command = cmd,
-                            args = args,
-                            cwd = cwd,
-                            env = envPlan.overrideEnv,
-                            removeEnvKeys = envPlan.removeKeys,
-                        ),
-                    )
-                    ClaudePersistentConnection(proc, tempMcpPath = null, currentModelId = null, sessionId = null)
+                    try {
+                        val proc = processFactory.spawn(
+                            LineProcessOptions(
+                                command = cmd,
+                                args = args,
+                                cwd = cwd,
+                                env = envPlan.overrideEnv,
+                                removeEnvKeys = envPlan.removeKeys,
+                                debugLogSink = debugLogSink,
+                            ),
+                        )
+                        ClaudePersistentConnection(proc, tempMcpPath = mcpTempPath, currentModelId = null, sessionId = null)
+                    } catch (t: Throwable) {
+                        if (mcpTempPath != null) tempFileDeleter(mcpTempPath)
+                        throw t
+                    }
                 },
                 block = { conn, _ ->
-                    if (conn.isAlive && conn.cachedDiscoveredModels == null) {
-                        val models = runCatching { queryInitializeModels(conn.process) }.getOrDefault(emptyList())
-                        if (models.isNotEmpty()) conn.cachedDiscoveredModels = models
+                    conn.process.setDebugLogSink(debugLogSink)
+                    try {
+                        if (conn.isAlive && conn.cachedDiscoveredModels == null) {
+                            val models = runCatching { queryInitializeModels(conn.process) }.getOrDefault(emptyList())
+                            if (models.isNotEmpty()) conn.cachedDiscoveredModels = models
+                        }
+                        conn.isAlive
+                    } finally {
+                        conn.process.setDebugLogSink(null)
                     }
-                    conn.isAlive
                 },
             )
         }.getOrDefault(false)
@@ -348,70 +388,79 @@ public class ClaudeStreamJsonDriver(
 
         var spawnFailed = false
         try {
-            return processPool.withResource(
-                key = poolKey,
-                reusableIf = { conn ->
-                    !isFork && if (targetResumeId == null) {
-                        conn.sessionId == null
-                    } else {
-                        conn.sessionId == targetResumeId
-                    }
-                },
-                create = {
-                    val mcpTempPath = writeMcpConfigTempFile(request)
-                    val args = buildLaunchArgs(
-                        request = request,
-                        explicitModel = explicitModel,
-                        resumeSessionId = targetResumeId,
-                        forkSession = isFork,
-                        bidirectional = true,
-                        mcpTempPath = mcpTempPath,
-                    )
-                    try {
-                        val proc = processFactory.spawn(
-                            LineProcessOptions(
-                                command = cmd,
-                                args = args,
-                                cwd = request.cwd,
-                                env = envPlan.overrideEnv,
-                                removeEnvKeys = envPlan.removeKeys,
-                                debugLogSink = request.debugLogSink,
-                            ),
+            for (attempt in 0..1) {
+                val outcome = processPool.withResource<ClaudePersistentConnection, CliTurnOutcome?>(
+                    key = poolKey,
+                    reusableIf = { conn ->
+                        !isFork && if (targetResumeId == null) {
+                            conn.sessionId == null
+                        } else {
+                            conn.sessionId == targetResumeId
+                        }
+                    },
+                    create = {
+                        val mcpTempPath = writeMcpConfigTempFile(request)
+                        val args = buildLaunchArgs(
+                            request = request,
+                            explicitModel = explicitModel,
+                            resumeSessionId = targetResumeId,
+                            forkSession = isFork,
+                            bidirectional = true,
+                            mcpTempPath = mcpTempPath,
                         )
-                        ClaudePersistentConnection(proc, mcpTempPath, explicitModel, targetResumeId)
-                    } catch (ce: CancellationException) {
-                        if (mcpTempPath != null) tempFileDeleter(mcpTempPath)
-                        throw ce
-                    } catch (t: Throwable) {
-                        spawnFailed = true
-                        if (mcpTempPath != null) tempFileDeleter(mcpTempPath)
-                        throw t
-                    }
-                },
-                block = { conn, reused ->
-                    try {
-                        // Online model switch on an existing persistent process without restarting.
-                        if (reused && explicitModel != null && explicitModel != conn.currentModelId) {
-                            sendControlRequest(
-                                conn = conn,
-                                requestBody = buildJsonObject {
-                                    put("subtype", "set_model")
-                                    put("model", explicitModel)
-                                },
+                        try {
+                            val proc = processFactory.spawn(
+                                LineProcessOptions(
+                                    command = cmd,
+                                    args = args,
+                                    cwd = request.cwd,
+                                    env = envPlan.overrideEnv,
+                                    removeEnvKeys = envPlan.removeKeys,
+                                    debugLogSink = request.debugLogSink,
+                                ),
                             )
-                            conn.currentModelId = explicitModel
+                            ClaudePersistentConnection(proc, mcpTempPath, explicitModel, targetResumeId)
+                        } catch (ce: CancellationException) {
+                            if (mcpTempPath != null) tempFileDeleter(mcpTempPath)
+                            throw ce
+                        } catch (t: Throwable) {
+                            spawnFailed = true
+                            if (mcpTempPath != null) tempFileDeleter(mcpTempPath)
+                            throw t
                         }
-                        runBidirectionalTurn(conn, request, assembler)
-                    } catch (ex: CliProcessExitedException) {
-                        if (reused && !assembler.hasStartedAnyTool) {
-                            processPool.invalidate(poolKey)
-                            throw ex
+                    },
+                    block = { conn, reused ->
+                        conn.process.setDebugLogSink(request.debugLogSink)
+                        try {
+                            // Online model switch on an existing persistent process without restarting.
+                            if (reused && explicitModel != null && explicitModel != conn.currentModelId) {
+                                sendControlRequest(
+                                    conn = conn,
+                                    requestBody = buildJsonObject {
+                                        put("subtype", "set_model")
+                                        put("model", explicitModel)
+                                    },
+                                )
+                                conn.currentModelId = explicitModel
+                            }
+                            runBidirectionalTurn(conn, request, assembler)
+                        } catch (ex: CliProcessExitedException) {
+                            if (attempt == 0 && reused && !assembler.hasStartedAnyTool && !assembler.hasEmittedAssistantOutput) {
+                                processPool.invalidate(poolKey)
+                                null
+                            } else {
+                                val msgs = assembler.finishRun(StopReason.ERROR, ex.message)
+                                CliTurnOutcome(msgs, conn.sessionId ?: targetResumeId, "claude-stream-json")
+                            }
+                        } finally {
+                            conn.process.setDebugLogSink(null)
                         }
-                        val msgs = assembler.finishRun(StopReason.ERROR, ex.message)
-                        CliTurnOutcome(msgs, conn.sessionId ?: targetResumeId, "claude-stream-json")
-                    }
-                },
-            )
+                    },
+                )
+                if (outcome != null) return outcome
+            }
+            val msgs = assembler.finishRun(StopReason.ERROR, "Claude CLI process exited unexpectedly during retry")
+            return CliTurnOutcome(msgs, targetResumeId, "claude-stream-json")
         } catch (t: Throwable) {
             if (t is CliSessionExpiredException || t is CancellationException) throw t
             if (spawnFailed && request.backendConfig.protocol == CliProtocolMode.AUTO && !assembler.hasStartedAnyTool) {
@@ -443,7 +492,25 @@ public class ClaudeStreamJsonDriver(
                         exitCode = if (conn.process.exitCode.isCompleted) conn.process.exitCode.await() else null,
                         stderrTail = conn.process.stderrTail(),
                     )
-                val obj = runCatching { PiAiJson.parseToJsonElement(line.trim()) as? JsonObject }.getOrNull() ?: continue
+                val trimmed = line.trim { it.isWhitespace() || it == '\uFEFF' }
+                if (trimmed.isEmpty()) continue
+                val fastDelta = FastJsonStreamScanner.parseClaudeStreamDelta(trimmed)
+                if (fastDelta != null) {
+                    if (!emittedBegin) {
+                        assembler.beginRun(request.initialPrompts)
+                        emittedBegin = true
+                    }
+                    if (fastDelta.text.isNotEmpty()) {
+                        state.sawStreamTextOrThinking = true
+                        if (fastDelta.kind == FastJsonStreamScanner.KIND_TEXT) {
+                            assembler.onTextDelta(fastDelta.text)
+                        } else {
+                            assembler.onThinkingDelta(fastDelta.text)
+                        }
+                    }
+                    continue
+                }
+                val obj = runCatching { PiAiJson.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: continue
                 val type = obj.str("type") ?: continue
 
                 if (type == "control_request") {

@@ -146,6 +146,11 @@ public interface CliDriver {
         envPolicy: CliEnvPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
         permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.YOLO,
         projectTrusted: Boolean = true,
+        explicitSystemPrompt: String? = null,
+        appendSystemPrompt: List<String> = emptyList(),
+        mcpMode: CliMcpMode = CliMcpMode.INHERIT,
+        forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
+        debugLogSink: ((direction: String, line: String) -> Unit)? = null,
     ): Boolean = false
 
     public fun loginCommand(config: SingleCliBackendConfig): Pair<String, List<String>>

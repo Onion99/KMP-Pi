@@ -420,13 +420,14 @@ public suspend fun runCli(args: List<String>): Int {
                     session.connectMcpServers()
                 }
                 val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
+                val stdoutBuf = java.io.BufferedOutputStream(System.out, 32_768)
                 runRpcMode(
                     session = session,
                     readLine = { withContext(Dispatchers.IO) { reader.readLine() } },
                     writeLine = { line ->
-                        print(line)
-                        print('\n')
-                        System.out.flush()
+                        stdoutBuf.write(line.toByteArray(StandardCharsets.UTF_8))
+                        stdoutBuf.write('\n'.code)
+                        stdoutBuf.flush()
                     },
                     refreshCliModelsOnStart = true,
                 )
@@ -472,6 +473,7 @@ public suspend fun runCli(args: List<String>): Int {
                     }
                     if (promptList.isNotEmpty()) append(promptList.removeAt(0))
                 }
+                val stdoutBuf = java.io.BufferedOutputStream(System.out, 32_768)
                 runPrintMode(
                     session = session,
                     options = PrintModeOptions(
@@ -481,8 +483,8 @@ public suspend fun runCli(args: List<String>): Int {
                         messages = promptList,
                     ),
                     writeStdout = { chunk ->
-                        print(chunk)
-                        System.out.flush()
+                        stdoutBuf.write(chunk.toByteArray(StandardCharsets.UTF_8))
+                        stdoutBuf.flush()
                     },
                     writeStderr = { chunk ->
                         System.err.print(chunk)

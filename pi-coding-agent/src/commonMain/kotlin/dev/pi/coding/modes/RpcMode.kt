@@ -17,6 +17,7 @@ import dev.pi.coding.runtime.NavigateTreeResult
 import dev.pi.coding.runtime.PromptOptions
 import dev.pi.coding.runtime.SessionStats
 import dev.pi.coding.runtime.toJsonWireObject
+import dev.pi.coding.runtime.toJsonWireString
 import dev.pi.coding.session.SessionEntry
 import dev.pi.coding.session.SessionTreeNode
 import kotlinx.coroutines.CancellationException
@@ -82,7 +83,7 @@ public suspend fun runRpcMode(
     suspend fun emitJson(obj: JsonObject) = emitLine(PiAiJson.encodeToString(obj))
 
     val unsub = session.subscribe { event ->
-        emitJson(event.toJsonWireObject())
+        emitLine(event.toJsonWireString())
     }
 
     val uiBridge = RpcExtensionUiContext(scope = this, emit = ::emitJson)
@@ -140,6 +141,14 @@ public suspend fun runRpcMode(
             try {
                 if (type == "get_tree") {
                     emitLine(encodeTreeResponse(id, session.sessionManager.getTree(), session.sessionManager.getLeafId()))
+                    continue
+                }
+                if (type == "get_entries") {
+                    emitLine(encodeEntriesResponse(id, session.sessionManager.getEntries(), session.sessionManager.getLeafId()))
+                    continue
+                }
+                if (type == "get_messages") {
+                    emitLine(encodeMessagesResponse(id, session.messages))
                     continue
                 }
                 handleRpcCommand(
@@ -395,6 +404,26 @@ private fun encodeTreeResponse(id: String?, roots: List<SessionTreeNode>, leafId
         }
     }
     append(",\"leafId\":").append(PiAiJson.encodeToString(leafId)).append("}}")
+}
+
+private fun encodeEntriesResponse(id: String?, entries: List<SessionEntry>, leafId: String?): String = buildString(entries.size * 256 + 128) {
+    append(PiAiJson.encodeToString(rpcSuccess(id, "get_entries")).dropLast(1))
+    append(",\"data\":{\"entries\":[")
+    for (i in entries.indices) {
+        if (i > 0) append(',')
+        append(PiAiJson.encodeToString(SessionEntry.serializer(), entries[i]))
+    }
+    append("],\"leafId\":").append(PiAiJson.encodeToString(leafId)).append("}}")
+}
+
+private fun encodeMessagesResponse(id: String?, messages: List<AgentMessage>): String = buildString(messages.size * 256 + 128) {
+    append(PiAiJson.encodeToString(rpcSuccess(id, "get_messages")).dropLast(1))
+    append(",\"data\":{\"messages\":[")
+    for (i in messages.indices) {
+        if (i > 0) append(',')
+        append(PiAiJson.encodeToString(AgentMessage.serializer(), messages[i]))
+    }
+    append("]}}")
 }
 
 private fun rpcSuccess(id: String?, command: String, data: JsonElement? = null): JsonObject = buildJsonObject {

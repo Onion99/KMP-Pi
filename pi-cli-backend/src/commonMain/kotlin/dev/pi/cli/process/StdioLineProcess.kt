@@ -33,6 +33,12 @@ public class CliProcessExitedException(
     },
 ) : IllegalStateException(message)
 
+public class CliLineOverflowException(
+    public val maxLineChars: Int,
+    public val droppedChars: Int,
+    message: String = "CLI stdout line exceeded limit ($droppedChars > $maxLineChars chars); aborting stream to prevent RPC hang",
+) : IllegalStateException(message)
+
 /**
  * Bidirectional newline-delimited UTF-8 stdio subprocess abstraction.
  */
@@ -51,6 +57,9 @@ public interface StdioLineProcess {
 
     /** Returns the bounded trailing stderr output captured from the child process. */
     public fun stderrTail(): String
+
+    /** Dynamically updates or detaches the wire debug log sink on a live or pooled process. */
+    public fun setDebugLogSink(sink: ((direction: String, line: String) -> Unit)?) {}
 
     /** Gracefully terminates the child process and its descendant process tree. */
     public suspend fun close(graceMs: Long = 500L, destroyGraceMs: Long = 2_000L)

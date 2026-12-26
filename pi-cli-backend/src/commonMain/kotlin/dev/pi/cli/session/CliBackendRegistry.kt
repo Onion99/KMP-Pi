@@ -9,6 +9,7 @@ import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.cli.config.CliBackendsSettings
+import dev.pi.cli.config.CliMcpMode
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.config.SingleCliBackendConfig
 import dev.pi.cli.driver.AcpCliDriver
@@ -16,6 +17,7 @@ import dev.pi.cli.driver.AgyCliDriver
 import dev.pi.cli.driver.ClaudeStreamJsonDriver
 import dev.pi.cli.driver.CliAvailabilityState
 import dev.pi.cli.driver.CliDriver
+import dev.pi.cli.driver.CliMcpServerSpec
 import dev.pi.cli.driver.CliProbeStatus
 import dev.pi.cli.driver.CodexAppServerDriver
 import dev.pi.cli.process.CliProcessPool
@@ -745,6 +747,11 @@ public class CliBackendRegistry(
         settings: CliBackendsSettings,
         permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.YOLO,
         projectTrusted: Boolean = true,
+        explicitSystemPrompt: String? = null,
+        appendSystemPrompt: List<String> = emptyList(),
+        mcpMode: CliMcpMode = settings.mcpMode,
+        forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
+        debugLogSink: ((direction: String, line: String) -> Unit)? = null,
     ): Boolean {
         if (!platformSupported()) return false
         syncCustomAcpDrivers(settings)
@@ -759,6 +766,11 @@ public class CliBackendRegistry(
                 envPolicy = settings.envPolicy,
                 permissionPolicy = permissionPolicy,
                 projectTrusted = projectTrusted,
+                explicitSystemPrompt = explicitSystemPrompt,
+                appendSystemPrompt = appendSystemPrompt,
+                mcpMode = mcpMode,
+                forwardedMcpServers = forwardedMcpServers,
+                debugLogSink = debugLogSink,
             )
         } catch (ce: CancellationException) {
             throw ce

@@ -27,6 +27,7 @@ import dev.pi.cli.process.CliProcessExitedException
 import dev.pi.cli.process.CliProcessPool
 import dev.pi.cli.process.DefaultLineProcessFactory
 import dev.pi.cli.process.DefaultOneShotCommandRunner
+import dev.pi.cli.process.FastJsonStreamScanner
 import dev.pi.cli.process.JsonRpcRemoteException
 import dev.pi.cli.process.JsonRpcStdioClient
 import dev.pi.cli.process.LineProcessFactory
@@ -129,6 +130,8 @@ public class CodexAppServerDriver(
     ) : PooledCliResource {
         @Volatile var activeTurn: ActiveTurnSink? = null
         @Volatile var compactSignal: CompletableDeferred<Boolean>? = null
+        @Volatile var cachedDiscoveredModels: List<Model>? = null
+        @Volatile var serverVersion: String? = null
         val loadedThreads: MutableSet<String> = LinkedHashSet()
         val threadModels: MutableMap<String, String> = LinkedHashMap()
 
@@ -149,6 +152,25 @@ public class CodexAppServerDriver(
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
         val exe = executableResolver(cmd, null)
             ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
+        val warmStatus = processPool.tryWithIdleResource<CodexAppServerConnection, CliProbeStatus>(
+            providerId = providerId,
+            predicate = { key, conn ->
+                key.configFingerprint.startsWith("$cmd|") &&
+                    conn.isAlive &&
+                    (!conn.cachedDiscoveredModels.isNullOrEmpty() || conn.loadedThreads.isNotEmpty())
+            },
+            block = { conn ->
+                CliProbeStatus(
+                    providerId = providerId,
+                    state = CliAvailabilityState.READY,
+                    executablePath = exe,
+                    version = conn.serverVersion,
+                    protocol = "codex-app-server",
+                    detail = "Warm app-server pool ready",
+                )
+            },
+        )
+        if (warmStatus != null) return warmStatus
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val (ver, login) = coroutineScope {
             val verJob = async {
@@ -201,13 +223,18 @@ public class CodexAppServerDriver(
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
         val exe = executableResolver(cmd, null) ?: return emptyList()
 
-        // Fast path: reuse an already-warm idle `codex app-server` connection from the process pool
-        // (~1-5 ms single JSON-RPC round-trip instead of cold-spawning a throwaway subprocess).
+        // Fast path: reuse models already cached on a warm idle `codex app-server` connection
+        // (0 RPCs / <0.05 ms), or query once over the warm connection and cache for subsequent calls.
         val warmModels = try {
             processPool.tryWithIdleResource<CodexAppServerConnection, List<Model>>(
                 providerId = providerId,
                 predicate = { key, _ -> key.configFingerprint.startsWith("$cmd|") },
-                block = { conn -> queryModelList(conn.client) },
+                block = { conn ->
+                    conn.cachedDiscoveredModels?.takeIf { it.isNotEmpty() }?.let { return@tryWithIdleResource it }
+                    val queried = queryModelList(conn.client)
+                    if (queried.isNotEmpty()) conn.cachedDiscoveredModels = queried
+                    queried
+                },
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -337,71 +364,96 @@ public class CodexAppServerDriver(
 
         var handshakeFailed = false
         try {
-            return processPool.withResource(
-                key = poolKey,
-                create = {
-                    val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
-                    var holder: CodexAppServerConnection? = null
-                    val proc = processFactory.spawn(
-                        LineProcessOptions(
-                            command = cmd,
-                            args = listOf("app-server", "--stdio") + request.backendConfig.extraArgs,
-                            cwd = request.cwd,
-                            env = envPlan.overrideEnv,
-                            removeEnvKeys = envPlan.removeKeys,
-                            debugLogSink = request.debugLogSink,
-                        ),
-                    )
-                    val client = JsonRpcStdioClient(
-                        process = proc,
-                        scope = scope,
-                        includeJsonRpcVersion = false,
-                        onNotification = { method, params ->
-                            if (method == "thread/compacted") {
-                                holder?.compactSignal?.complete(true)
-                            }
-                            holder?.activeTurn?.let { sink ->
-                                handleNotification(method, params as? JsonObject, sink)
-                            }
-                        },
-                        onServerRequest = { _, method, params ->
-                            val sink = holder?.activeTurn
-                                ?: throw JsonRpcRemoteException(-32000, "No active turn for server request $method")
-                            handleServerRequest(method, params as? JsonObject, sink)
-                        },
-                    )
-                    val conn = CodexAppServerConnection(client, scope)
-                    holder = conn
-                    try {
-                        initializeHandshake(client)
-                    } catch (ce: CancellationException) {
-                        withContext(NonCancellable) { runCatching { conn.close() } }
-                        throw ce
-                    } catch (t: Throwable) {
-                        handshakeFailed = true
-                        withContext(NonCancellable) { runCatching { conn.close() } }
-                        throw t
-                    }
-                    conn
-                },
-                block = { conn, reused ->
-                    try {
-                        runAppServerTurn(conn, request, assembler, tempFiles, onLiveSteerSink)
-                    } catch (ex: CliProcessExitedException) {
-                        // Safe retry only if the warm process died before any tool executed and was reused.
-                        if (reused && !assembler.hasStartedAnyTool) {
-                            processPool.invalidate(poolKey)
-                            throw ex
-                        }
-                        val msgs = assembler.finishRun(StopReason.ERROR, ex.message)
-                        CliTurnOutcome(
-                            messages = msgs,
-                            remoteSessionId = request.existingBinding?.remoteSessionId,
-                            protocol = "codex-app-server",
-                            lastTurnId = request.existingBinding?.lastTurnId,
+            for (attempt in 0..1) {
+                val outcome = processPool.withResource<CodexAppServerConnection, CliTurnOutcome?>(
+                    key = poolKey,
+                    create = {
+                        val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+                        var holder: CodexAppServerConnection? = null
+                        val proc = processFactory.spawn(
+                            LineProcessOptions(
+                                command = cmd,
+                                args = listOf("app-server", "--stdio") + request.backendConfig.extraArgs,
+                                cwd = request.cwd,
+                                env = envPlan.overrideEnv,
+                                removeEnvKeys = envPlan.removeKeys,
+                                debugLogSink = request.debugLogSink,
+                            ),
                         )
-                    }
-                },
+                        val client = JsonRpcStdioClient(
+                            process = proc,
+                            scope = scope,
+                            includeJsonRpcVersion = false,
+                            onNotification = { method, params ->
+                                if (method == "thread/compacted") {
+                                    holder?.compactSignal?.complete(true)
+                                }
+                                holder?.activeTurn?.let { sink ->
+                                    handleNotification(method, params as? JsonObject, sink)
+                                }
+                            },
+                            onServerRequest = { _, method, params ->
+                                val sink = holder?.activeTurn
+                                    ?: throw JsonRpcRemoteException(-32000, "No active turn for server request $method")
+                                handleServerRequest(method, params as? JsonObject, sink)
+                            },
+                            onRawLineFastPath = { trimmed ->
+                                val sink = holder?.activeTurn ?: return@JsonRpcStdioClient false
+                                val fast = FastJsonStreamScanner.parseCodexDeltaNotification(trimmed, sink.activeThreadId)
+                                    ?: return@JsonRpcStdioClient false
+                                when (fast.kind) {
+                                    FastJsonStreamScanner.KIND_TEXT -> if (fast.text.isNotEmpty()) sink.assembler.onTextDelta(fast.text)
+                                    FastJsonStreamScanner.KIND_THINKING -> if (fast.text.isNotEmpty()) sink.assembler.onThinkingDelta(fast.text)
+                                    else -> Unit
+                                }
+                                true
+                            },
+                        )
+                        val conn = CodexAppServerConnection(client, scope)
+                        holder = conn
+                        try {
+                            conn.serverVersion = initializeHandshake(client)
+                        } catch (ce: CancellationException) {
+                            withContext(NonCancellable) { runCatching { conn.close() } }
+                            throw ce
+                        } catch (t: Throwable) {
+                            handshakeFailed = true
+                            withContext(NonCancellable) { runCatching { conn.close() } }
+                            throw t
+                        }
+                        conn
+                    },
+                    block = { conn, reused ->
+                        conn.client.setDebugLogSink(request.debugLogSink)
+                        try {
+                            runAppServerTurn(conn, request, assembler, tempFiles, onLiveSteerSink)
+                        } catch (ex: CliProcessExitedException) {
+                            // Safe single retry when a reused warm process died before emitting any output or starting a tool.
+                            if (attempt == 0 && reused && !assembler.hasStartedAnyTool && !assembler.hasEmittedAssistantOutput) {
+                                processPool.invalidate(poolKey)
+                                null
+                            } else {
+                                val msgs = assembler.finishRun(StopReason.ERROR, ex.message)
+                                CliTurnOutcome(
+                                    messages = msgs,
+                                    remoteSessionId = request.existingBinding?.remoteSessionId,
+                                    protocol = "codex-app-server",
+                                    lastTurnId = request.existingBinding?.lastTurnId,
+                                )
+                            }
+                        } finally {
+                            conn.client.setDebugLogSink(null)
+                        }
+                    },
+                )
+                if (outcome != null) return outcome
+            }
+            val msgs = assembler.finishRun(StopReason.ERROR, "Codex app-server exited unexpectedly during retry")
+            return CliTurnOutcome(
+                messages = msgs,
+                remoteSessionId = request.existingBinding?.remoteSessionId,
+                protocol = "codex-app-server",
+                lastTurnId = request.existingBinding?.lastTurnId,
             )
         } catch (t: Throwable) {
             if (t is CliSessionExpiredException || t is CancellationException) throw t
@@ -1074,6 +1126,11 @@ public class CodexAppServerDriver(
         envPolicy: CliEnvPolicy,
         permissionPolicy: CliPermissionPolicy,
         projectTrusted: Boolean,
+        explicitSystemPrompt: String?,
+        appendSystemPrompt: List<String>,
+        mcpMode: CliMcpMode,
+        forwardedMcpServers: List<CliMcpServerSpec>,
+        debugLogSink: ((direction: String, line: String) -> Unit)?,
     ): Boolean {
         if (!platformSupported()) return false
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
@@ -1087,8 +1144,19 @@ public class CodexAppServerDriver(
         return runCatching {
             processPool.withResource(
                 key = poolKey,
-                create = { spawnAppServerConnection(cmd, cwd, envPlan, config.extraArgs, debugLogSink = null) },
-                block = { conn, _ -> conn.isAlive },
+                create = { spawnAppServerConnection(cmd, cwd, envPlan, config.extraArgs, debugLogSink = debugLogSink) },
+                block = { conn, _ ->
+                    conn.client.setDebugLogSink(debugLogSink)
+                    try {
+                        if (conn.isAlive && conn.cachedDiscoveredModels == null) {
+                            val models = runCatching { queryModelList(conn.client) }.getOrNull()
+                            if (!models.isNullOrEmpty()) conn.cachedDiscoveredModels = models
+                        }
+                        conn.isAlive
+                    } finally {
+                        conn.client.setDebugLogSink(null)
+                    }
+                },
             )
         }.getOrDefault(false)
     }
@@ -1129,11 +1197,22 @@ public class CodexAppServerDriver(
                     ?: throw JsonRpcRemoteException(-32000, "No active turn for server request $method")
                 handleServerRequest(method, params as? JsonObject, sink)
             },
+            onRawLineFastPath = { trimmed ->
+                val sink = holder?.activeTurn ?: return@JsonRpcStdioClient false
+                val fast = FastJsonStreamScanner.parseCodexDeltaNotification(trimmed, sink.activeThreadId)
+                    ?: return@JsonRpcStdioClient false
+                when (fast.kind) {
+                    FastJsonStreamScanner.KIND_TEXT -> if (fast.text.isNotEmpty()) sink.assembler.onTextDelta(fast.text)
+                    FastJsonStreamScanner.KIND_THINKING -> if (fast.text.isNotEmpty()) sink.assembler.onThinkingDelta(fast.text)
+                    else -> Unit
+                }
+                true
+            },
         )
         val conn = CodexAppServerConnection(client, scope)
         holder = conn
         try {
-            initializeHandshake(client)
+            conn.serverVersion = initializeHandshake(client)
         } catch (t: Throwable) {
             withContext(NonCancellable) { runCatching { conn.close() } }
             throw t
@@ -1157,7 +1236,7 @@ public class CodexAppServerDriver(
         teardownScope.cancel()
     }
 
-    private suspend fun initializeHandshake(client: JsonRpcStdioClient) {
+    private suspend fun initializeHandshake(client: JsonRpcStdioClient): String? {
         val initParams = buildJsonObject {
             put(
                 "clientInfo",
@@ -1168,8 +1247,11 @@ public class CodexAppServerDriver(
                 },
             )
         }
-        client.request("initialize", initParams, timeoutMs = 15_000L)
+        val initRes = client.request("initialize", initParams, timeoutMs = 15_000L) as? JsonObject
         client.notify("initialized")
+        return initRes?.str("userAgent")?.takeIf { it.isNotBlank() }
+            ?: (initRes?.get("serverInfo") as? JsonObject)?.str("version")?.takeIf { it.isNotBlank() }
+            ?: (initRes?.get("agentInfo") as? JsonObject)?.str("version")?.takeIf { it.isNotBlank() }
     }
 
     private data class CodexPolicyMapping(

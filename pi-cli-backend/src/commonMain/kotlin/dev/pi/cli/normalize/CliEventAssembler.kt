@@ -158,6 +158,10 @@ public class CliEventAssembler(
     public var hasStartedAnyTool: Boolean = false
         private set
 
+    /** True once any assistant thinking, text, or tool output has been emitted to subscribers. */
+    public var hasEmittedAssistantOutput: Boolean = false
+        private set
+
     public val hasStarted: Boolean
         get() = agentStarted
 
@@ -199,6 +203,7 @@ public class CliEventAssembler(
 
     public suspend fun onThinkingDelta(delta: String) {
         if (delta.isEmpty() || finished) return
+        hasEmittedAssistantOutput = true
         ensureStepReadyForAssistant()
         ensureAssistantOpen()
         if (openBlockType != "thinking") {
@@ -223,6 +228,7 @@ public class CliEventAssembler(
 
     public suspend fun onTextDelta(delta: String) {
         if (delta.isEmpty() || finished) return
+        hasEmittedAssistantOutput = true
         ensureStepReadyForAssistant()
         ensureAssistantOpen()
         if (openBlockType != "text") {
@@ -255,6 +261,7 @@ public class CliEventAssembler(
         if (finished) return
         if (callId in activeTools) return
         hasStartedAnyTool = true
+        hasEmittedAssistantOutput = true
         ensureStepReadyForAssistant()
         ensureAssistantOpen()
         closeOpenContentBlock()

@@ -7,7 +7,7 @@ import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.PromptOptions
-import dev.pi.coding.runtime.toJsonWireObject
+import dev.pi.coding.runtime.toJsonWireString
 import dev.pi.coding.session.FileEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -43,7 +43,7 @@ public suspend fun runPrintMode(
 
     val unsub = if (options.mode == PrintOutputMode.JSON) {
         session.subscribe { event ->
-            safeWriteStdout(PiAiJson.encodeToString(event.toJsonWireObject()) + "\n")
+            safeWriteStdout(event.toJsonWireString() + "\n")
         }
     } else {
         null

@@ -609,6 +609,8 @@ private class MingwStdioLineProcess private constructor(
     @Volatile private var hStdinWrite: HANDLE? = hStdinInit
     @Volatile private var hStdoutRead: HANDLE? = hStdoutInit
     @Volatile private var hStderrRead: HANDLE? = hStderrInit
+    @Volatile private var activeDebugLogSink: ((String, String) -> Unit)? = options.debugLogSink
+    @Volatile private var overflowError: CliLineOverflowException? = null
     @Volatile private var closed = false
     @Volatile private var alive = true
 
@@ -616,7 +618,20 @@ private class MingwStdioLineProcess private constructor(
     private var stderrJob: Job? = null
 
     override val isAlive: Boolean
-        get() = !closed && alive
+        get() = !closed && overflowError == null && alive
+
+    override fun setDebugLogSink(sink: ((direction: String, line: String) -> Unit)?) {
+        activeDebugLogSink = sink
+    }
+
+    internal fun logWire(direction: String, line: String) {
+        activeDebugLogSink?.invoke(direction, line)
+    }
+
+    internal fun onLineOverflow(err: CliLineOverflowException) {
+        if (overflowError == null) overflowError = err
+        linesChannel.close(err)
+    }
 
     private fun takeHandle(getter: () -> HANDLE?, setter: (HANDLE?) -> Unit): HANDLE? = handleLock.withLock {
         val h = getter()
@@ -658,7 +673,7 @@ private class MingwStdioLineProcess private constructor(
                 val buf = ByteArray(32_768)
                 memScoped {
                     val readN = alloc<DWORDVar>()
-                    while (!closed) {
+                    while (!closed && overflowError == null) {
                         readN.value = 0u
                         val ok = buf.usePinned { p ->
                             ReadFile(outH, p.addressOf(0), buf.size.toUInt(), readN.ptr, null) != 0
@@ -669,9 +684,11 @@ private class MingwStdioLineProcess private constructor(
                         if (text.isNotEmpty()) reader.feedStdout(text)
                     }
                 }
-                val tail = dec.flush()
-                if (tail.isNotEmpty()) reader.feedStdout(tail)
-                reader.finishStdout()
+                if (overflowError == null) {
+                    val tail = dec.flush()
+                    if (tail.isNotEmpty()) reader.feedStdout(tail)
+                    reader.finishStdout()
+                }
             } catch (_: Throwable) {
                 // Pipe closed or teardown
             } finally {
@@ -691,13 +708,19 @@ private class MingwStdioLineProcess private constructor(
         }
     }
 
-    override suspend fun readLine(): String? = linesChannel.receiveCatching().getOrNull()
+    override suspend fun readLine(): String? {
+        val result = linesChannel.receiveCatching()
+        result.exceptionOrNull()?.let { throw it }
+        val line = result.getOrNull()
+        if (line == null) overflowError?.let { throw it }
+        return line
+    }
 
     override suspend fun writeLine(line: String) {
         if (closed || !alive) {
             throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
         }
-        options.debugLogSink?.invoke("->", line)
+        activeDebugLogSink?.invoke("->", line)
         val payload = (line + "\n").encodeToByteArray()
         writeMutex.withLock {
             if (closed || !alive) {
@@ -812,18 +835,24 @@ private class MingwStdioLineProcess private constructor(
             )
             val channel = Channel<String>(capacity = MINGW_BOUNDED_LINE_QUEUE)
             val exitDeferred = CompletableDeferred<Int>()
+            val maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536)
+            var holder: MingwStdioLineProcess? = null
             val reader = NdjsonLineReader(
-                maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536),
+                maxLineChars = maxLineChars,
                 maxStderrChars = options.maxStderrBytes.coerceAtLeast(1_024),
                 onLine = { line ->
-                    options.debugLogSink?.invoke("<-", line)
+                    holder?.logWire("<-", line)
                     val sent = channel.trySend(line)
                     if (!sent.isSuccess && !sent.isClosed) {
                         runCatching { runBlocking { channel.send(line) } }
                     }
                 },
+                onOverflowLine = { dropped ->
+                    val err = CliLineOverflowException(maxLineChars, dropped)
+                    holder?.onLineOverflow(err) ?: channel.close(err)
+                },
             )
-            return MingwStdioLineProcess(
+            val proc = MingwStdioLineProcess(
                 options = options,
                 linesChannel = channel,
                 reader = reader,
@@ -834,7 +863,9 @@ private class MingwStdioLineProcess private constructor(
                 hStdinInit = launched.hStdinWrite,
                 hStdoutInit = launched.hStdoutRead,
                 hStderrInit = launched.hStderrRead,
-            ).apply { startReaders() }
+            )
+            holder = proc
+            return proc.apply { startReaders() }
         }
     }
 }

@@ -58,9 +58,9 @@ public class SessionManagerCliBindingStore(
             }
             val sameInstance = indexedManager === sm && indexedSessionId == sessionId
             val (startIdx, slice) = if (sameInstance && count >= indexedCount) {
-                sm.getEntriesSlice(indexedCount, indexedLastId)
+                sm.getCustomEntriesSlice(CLI_SESSION_BINDING_CUSTOM_TYPE, indexedCount, indexedLastId)
             } else {
-                0 to sm.getEntries()
+                sm.getCustomEntriesSlice(CLI_SESSION_BINDING_CUSTOM_TYPE, 0, null)
             }
             if (startIdx == 0) {
                 bindingByEntryId.clear()
@@ -112,7 +112,7 @@ public class SessionManagerCliBindingStore(
                     // Ancestor binding already subsumed by another tip on a sibling branch; stop here.
                     break
                 }
-                cur = sm.getEntry(cur)?.parentId
+                cur = sm.getEntryParentId(cur)
                 steps++
                 if (steps > 100_000) break
             }
@@ -133,8 +133,8 @@ public class SessionManagerCliBindingStore(
         val leafId = sm.getLeafId()
             ?: return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
 
-        // Single backward walk from leafId via O(1) sm.getEntry(id), stopping immediately at the
-        // first `pi.cli.binding` for `providerId`. Path A stops in 1 step with zero branch allocations.
+        // Single backward walk from leafId via O(1) sm.getEntryParentId(id), stopping immediately at
+        // the first `pi.cli.binding` for `providerId` without decoding unrelated lazy message slots.
         var latestBinding: CliSessionBinding? = null
         var curId: String? = leafId
         var seenSteps = 0
@@ -144,8 +144,7 @@ public class SessionManagerCliBindingStore(
                 latestBinding = b
                 break
             }
-            val entry = sm.getEntry(curId) ?: break
-            curId = entry.parentId
+            curId = sm.getEntryParentId(curId)
             seenSteps++
             if (seenSteps > 100_000) break // defensive cycle guard
         }
@@ -255,7 +254,7 @@ public class SessionManagerCliBindingStore(
         var steps = 0
         while (cur != null && remaining.isNotEmpty()) {
             remaining.remove(cur)
-            cur = sm.getEntry(cur)?.parentId
+            cur = sm.getEntryParentId(cur)
             steps++
             if (steps > 100_000) break
         }
@@ -272,7 +271,7 @@ public class SessionManagerCliBindingStore(
             if (b != null && b.providerId.equals(providerId, ignoreCase = true)) {
                 return b
             }
-            cur = sm.getEntry(cur)?.parentId
+            cur = sm.getEntryParentId(cur)
             steps++
             if (steps > 100_000) break
         }

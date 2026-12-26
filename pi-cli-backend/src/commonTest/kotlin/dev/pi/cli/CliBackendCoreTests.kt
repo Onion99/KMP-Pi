@@ -530,4 +530,89 @@ class CliBackendCoreTests {
             assertEquals(n, applyUnifiedDiff(o, d), "Randomized case $caseIdx failed to reconstruct")
         }
     }
+
+    @Test
+    fun fastJsonStreamScannerMatchesDomEquivalenceAcrossKeyOrdersEscapesAndEdgeCases() {
+        // 1. ACP text & thought chunks with arbitrary key ordering, escapes, CJK, surrogate emoji, extra fields
+        val acpTextReordered = """{ "params": { "update": { "content": { "text": "Hello \"quoted\" \\ \n\t\u4e2d\u6587\uD83D\uDE80", "type": "text" }, "sessionUpdate": "agent_message_chunk", "_meta": {"n": 42, "arr": [true, null, -1.5e2]} }, "sessionId": "s-1" }, "method": "session/update", "jsonrpc": "2.0" }"""
+        val acpRes = dev.pi.cli.process.FastJsonStreamScanner.parseAcpDeltaNotification(acpTextReordered, "s-1")
+        assertNotNull(acpRes)
+        assertEquals(dev.pi.cli.process.FastJsonStreamScanner.KIND_TEXT, acpRes.kind)
+        assertEquals("Hello \"quoted\" \\ \n\t中文🚀", acpRes.text)
+
+        val acpThought = """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_thought_chunk","content":"thinking..."}}}"""
+        val thoughtRes = dev.pi.cli.process.FastJsonStreamScanner.parseAcpDeltaNotification(acpThought, "s-1")
+        assertNotNull(thoughtRes)
+        assertEquals(dev.pi.cli.process.FastJsonStreamScanner.KIND_THINKING, thoughtRes.kind)
+        assertEquals("thinking...", thoughtRes.text)
+
+        // Wrong sessionId -> dropped cleanly with kind == 0 (no DOM fallback needed)
+        val wrongSid = dev.pi.cli.process.FastJsonStreamScanner.parseAcpDeltaNotification(acpThought, "s-other")
+        assertNotNull(wrongSid)
+        assertEquals(0, wrongSid.kind)
+
+        // Presence of JSON-RPC "id" -> MUST bail to null so JsonRpcStdioClient handles request/response via DOM
+        val acpWithId = """{"jsonrpc":"2.0","id":7,"method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}"""
+        assertNull(dev.pi.cli.process.FastJsonStreamScanner.parseAcpDeltaNotification(acpWithId, "s-1"))
+
+        // Escaped key -> MUST bail to null for DOM fallback
+        val acpEscapedKey = """{"jsonrpc":"2.0","\u006dethod":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}"""
+        assertNull(dev.pi.cli.process.FastJsonStreamScanner.parseAcpDeltaNotification(acpEscapedKey, "s-1"))
+
+        // Truncated/malformed JSON -> MUST return null
+        assertNull(dev.pi.cli.process.FastJsonStreamScanner.parseAcpDeltaNotification("""{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"cut""", "s-1"))
+
+        // 2. Codex streaming deltas (text + reasoning + cross-thread filter + id bailout)
+        val codexText = """{"params":{"delta":"line1\nline2","threadId":"th-1","itemId":"i1"},"method":"item/agentMessage/delta"}"""
+        val cRes = dev.pi.cli.process.FastJsonStreamScanner.parseCodexDeltaNotification(codexText, "th-1")
+        assertNotNull(cRes)
+        assertEquals(dev.pi.cli.process.FastJsonStreamScanner.KIND_TEXT, cRes.kind)
+        assertEquals("line1\nline2", cRes.text)
+
+        val codexOtherThread = dev.pi.cli.process.FastJsonStreamScanner.parseCodexDeltaNotification(codexText, "th-2")
+        assertNotNull(codexOtherThread)
+        assertEquals(0, codexOtherThread.kind)
+
+        val codexReasoning = """{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th-1","delta":"plan"}}"""
+        val crRes = dev.pi.cli.process.FastJsonStreamScanner.parseCodexDeltaNotification(codexReasoning, "th-1")
+        assertNotNull(crRes)
+        assertEquals(dev.pi.cli.process.FastJsonStreamScanner.KIND_THINKING, crRes.kind)
+        assertEquals("plan", crRes.text)
+
+        assertNull(dev.pi.cli.process.FastJsonStreamScanner.parseCodexDeltaNotification("""{"id":1,"method":"item/agentMessage/delta","params":{"delta":"x"}}""", "th-1"))
+
+        // 3. Claude stream_event content_block_delta
+        val claudeText = """{"event":{"delta":{"text":"hi \"claude\"","type":"text_delta"},"type":"content_block_delta","index":0},"type":"stream_event"}"""
+        val clRes = dev.pi.cli.process.FastJsonStreamScanner.parseClaudeStreamDelta(claudeText)
+        assertNotNull(clRes)
+        assertEquals(dev.pi.cli.process.FastJsonStreamScanner.KIND_TEXT, clRes.kind)
+        assertEquals("hi \"claude\"", clRes.text)
+
+        val claudeThink = """{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"deep"}}}"""
+        val cltRes = dev.pi.cli.process.FastJsonStreamScanner.parseClaudeStreamDelta(claudeThink)
+        assertNotNull(cltRes)
+        assertEquals(dev.pi.cli.process.FastJsonStreamScanner.KIND_THINKING, cltRes.kind)
+        assertEquals("deep", cltRes.text)
+
+        assertNull(dev.pi.cli.process.FastJsonStreamScanner.parseClaudeStreamDelta("""{"type":"assistant","message":{"content":[{"type":"text","text":"full"}]}}"""))
+    }
+
+    @Test
+    fun ndjsonLineReaderFiresOverflowImmediatelyWithoutWaitingForNewline() {
+        val lines = mutableListOf<String>()
+        val overflows = mutableListOf<Int>()
+        val reader = NdjsonLineReader(
+            maxLineChars = 32,
+            onLine = { lines += it },
+            onOverflowLine = { overflows += it },
+        )
+        // Feed an unterminated oversized chunk (no '\n') -> must fire immediately, never hang waiting for '\n'
+        reader.feedStdout("A".repeat(40))
+        assertEquals(1, overflows.size, "Overflow callback must fire immediately when line exceeds cap")
+        assertTrue(overflows[0] > 32)
+        // More bytes on the same overflow line + newline must not double-fire; next valid line succeeds
+        reader.feedStdout("B".repeat(20) + "\n{\"ok\":true}\n")
+        assertEquals(1, overflows.size)
+        assertEquals(listOf("{\"ok\":true}"), lines)
+    }
 }

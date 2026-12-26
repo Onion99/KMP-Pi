@@ -367,13 +367,11 @@ private fun generateUnifiedDiffFromReplacements(
 
     fun advanceTo(targetOffset: Int) {
         val clamped = targetOffset.coerceIn(0, base.length)
-        var i = scanPos
-        while (i < clamped) {
-            if (base[i] == '\n') {
-                scanLine++
-                currentLineStart = i + 1
-            }
-            i++
+        var nl = base.indexOf('\n', scanPos)
+        while (nl in 0 until clamped) {
+            scanLine++
+            currentLineStart = nl + 1
+            nl = base.indexOf('\n', nl + 1)
         }
         scanPos = clamped
     }
@@ -488,7 +486,9 @@ private fun generateUnifiedDiffFromReplacements(
 }
 
 /**
- * Generates a readable unified diff snippet between [oldText] and [newText].
+ * Generates a readable unified diff snippet between [oldText] and [newText] using
+ * SIMD `String.regionMatches` prefix/suffix trimming and `indexOf('\n')` scanning
+ * with zero full-file `split("\n")` allocations.
  */
 public fun generateUnifiedDiff(
     filePath: String,
@@ -496,31 +496,252 @@ public fun generateUnifiedDiff(
     newText: String,
     contextLines: Int = 3,
 ): String {
-    val oldLines = oldText.split("\n")
-    val newLines = newText.split("\n")
+    val ctx = contextLines.coerceAtLeast(0)
+    val oldLen = oldText.length
+    val newLen = newText.length
 
-    var prefix = 0
-    while (prefix < oldLines.size && prefix < newLines.size && oldLines[prefix] == newLines[prefix]) {
-        prefix++
+    val commonPrefixChars = findCommonPrefixLen(oldText, newText)
+    if (commonPrefixChars == oldLen && commonPrefixChars == newLen) {
+        val totalLines = countNewlinesInRange(oldText, 0, oldLen) + 1
+        val ctxStart = (totalLines - ctx).coerceAtLeast(0)
+        val count = totalLines - ctxStart
+        val sb = StringBuilder(128)
+        sb.appendLine("--- a/$filePath")
+        sb.appendLine("+++ b/$filePath")
+        sb.appendLine("@@ -${ctxStart + 1},$count +${ctxStart + 1},$count @@")
+        appendTrailingContextLines(sb, oldText, oldLen, count)
+        return sb.toString().trimEnd()
     }
-    var oldEnd = oldLines.size
-    var newEnd = newLines.size
-    while (oldEnd > prefix && newEnd > prefix && oldLines[oldEnd - 1] == newLines[newEnd - 1]) {
-        oldEnd--
-        newEnd--
+
+    val lastPrefixNl = if (commonPrefixChars > 0) oldText.lastIndexOf('\n', commonPrefixChars - 1) else -1
+    var prefixCharEnd = if (lastPrefixNl < 0) 0 else lastPrefixNl + 1
+    var prefixLines = if (prefixCharEnd > 0) countNewlinesInRange(oldText, 0, prefixCharEnd) else 0
+
+    var oldMidStart = prefixCharEnd
+    var newMidStart = prefixCharEnd
+    var oldMidEmpty = false
+    var newMidEmpty = false
+    if (commonPrefixChars == oldLen && commonPrefixChars < newLen && newText[commonPrefixChars] == '\n') {
+        prefixCharEnd = oldLen
+        prefixLines++
+        oldMidStart = oldLen
+        newMidStart = commonPrefixChars + 1
+        oldMidEmpty = true
+    } else if (commonPrefixChars == newLen && commonPrefixChars < oldLen && oldText[commonPrefixChars] == '\n') {
+        prefixCharEnd = newLen
+        prefixLines++
+        oldMidStart = commonPrefixChars + 1
+        newMidStart = newLen
+        newMidEmpty = true
     }
 
-    val ctxStart = (prefix - contextLines).coerceAtLeast(0)
-    val oldCtxEnd = (oldEnd + contextLines).coerceAtMost(oldLines.size)
-    val newCtxEnd = (newEnd + contextLines).coerceAtMost(newLines.size)
+    var oldMidEnd = oldLen
+    var newMidEnd = newLen
+    var oldSuffixStart = oldLen
+    if (!oldMidEmpty && !newMidEmpty) {
+        val commonSuffixChars = findCommonSuffixLen(oldText, oldMidStart, newText, newMidStart)
+        if (commonSuffixChars > 0) {
+            val oldSufRaw = oldLen - commonSuffixChars
+            val newSufRaw = newLen - commonSuffixChars
+            when {
+                oldText[oldSufRaw] == '\n' -> {
+                    oldMidEnd = oldSufRaw
+                    newMidEnd = newSufRaw
+                    oldSuffixStart = oldSufRaw + 1
+                }
+                (oldSufRaw == oldMidStart || oldText[oldSufRaw - 1] == '\n') &&
+                    (newSufRaw == newMidStart || newText[newSufRaw - 1] == '\n') -> {
+                    if (oldSufRaw == oldMidStart) {
+                        oldMidEmpty = true
+                        oldMidEnd = oldMidStart
+                    } else {
+                        oldMidEnd = oldSufRaw - 1
+                    }
+                    if (newSufRaw == newMidStart) {
+                        newMidEmpty = true
+                        newMidEnd = newMidStart
+                    } else {
+                        newMidEnd = newSufRaw - 1
+                    }
+                    oldSuffixStart = oldSufRaw
+                }
+                else -> {
+                    val nl = oldText.indexOf('\n', oldSufRaw)
+                    if (nl >= 0) {
+                        val delta = newLen - oldLen
+                        oldMidEnd = nl
+                        newMidEnd = nl + delta
+                        oldSuffixStart = nl + 1
+                    }
+                }
+            }
+        }
+    }
 
-    return buildString {
-        appendLine("--- a/$filePath")
-        appendLine("+++ b/$filePath")
-        appendLine("@@ -${ctxStart + 1},${oldCtxEnd - ctxStart} +${ctxStart + 1},${newCtxEnd - ctxStart} @@")
-        for (i in ctxStart until prefix) appendLine(" ${oldLines[i]}")
-        for (i in prefix until oldEnd) appendLine("-${oldLines[i]}")
-        for (i in prefix until newEnd) appendLine("+${newLines[i]}")
-        for (i in oldEnd until oldCtxEnd) appendLine(" ${oldLines[i]}")
-    }.trimEnd()
+    val preCtxCount = minOf(prefixLines, ctx)
+    val oldMidLines = if (oldMidEmpty) 0 else countNewlinesInRange(oldText, oldMidStart, oldMidEnd) + 1
+    val newMidLines = if (newMidEmpty) 0 else countNewlinesInRange(newText, newMidStart, newMidEnd) + 1
+    val sufCtxLines = if (oldSuffixStart < oldLen || (oldSuffixStart == oldLen && oldLen > 0 && oldText[oldLen - 1] == '\n' && oldMidEnd < oldLen)) {
+        countLeadingLinesUpTo(oldText, oldSuffixStart, ctx)
+    } else {
+        0
+    }
+
+    val ctxStartLine = (prefixLines - preCtxCount) + 1
+    val oldCount = preCtxCount + oldMidLines + sufCtxLines
+    val newCount = preCtxCount + newMidLines + sufCtxLines
+
+    val sb = StringBuilder(256 + (oldMidEnd - oldMidStart) + (newMidEnd - newMidStart))
+    sb.appendLine("--- a/$filePath")
+    sb.appendLine("+++ b/$filePath")
+    sb.appendLine("@@ -$ctxStartLine,$oldCount +$ctxStartLine,$newCount @@")
+    if (preCtxCount > 0) {
+        val ctxSource = if (newMidEmpty && prefixCharEnd == newLen) newText else oldText
+        val endCursor = if (prefixCharEnd > 0 && ctxSource[prefixCharEnd - 1] == '\n') prefixCharEnd - 1 else prefixCharEnd
+        appendTrailingContextLines(sb, ctxSource, endCursor, preCtxCount)
+    }
+    if (!oldMidEmpty) {
+        appendPrefixedRangeLines(sb, '-', oldText, oldMidStart, oldMidEnd)
+    }
+    if (!newMidEmpty) {
+        appendPrefixedRangeLines(sb, '+', newText, newMidStart, newMidEnd)
+    }
+    if (sufCtxLines > 0) {
+        appendLeadingContextLines(sb, oldText, oldSuffixStart, sufCtxLines)
+    }
+    return sb.toString().trimEnd()
+}
+
+private fun findCommonPrefixLen(a: String, b: String): Int {
+    val minLen = minOf(a.length, b.length)
+    if (minLen == 0 || a[0] != b[0]) return 0
+    var lo = 0
+    var step = 64
+    while (lo < minLen) {
+        val len = minOf(step, minLen - lo)
+        if (a.regionMatches(lo, b, lo, len)) {
+            lo += len
+            if (step < 16384) step = step shl 1
+        } else {
+            break
+        }
+    }
+    if (lo >= minLen) return minLen
+    var hi = minOf(lo + step, minLen)
+    while (hi - lo > 16) {
+        val mid = (lo + hi) ushr 1
+        if (a.regionMatches(lo, b, lo, mid - lo)) lo = mid else hi = mid
+    }
+    while (lo < hi && a[lo] == b[lo]) lo++
+    return lo
+}
+
+private fun findCommonSuffixLen(a: String, aMinStart: Int, b: String, bMinStart: Int): Int {
+    val aLen = a.length
+    val bLen = b.length
+    val maxLen = minOf(aLen - aMinStart, bLen - bMinStart)
+    if (maxLen <= 0 || a[aLen - 1] != b[bLen - 1]) return 0
+    var lo = 0
+    var step = 64
+    while (lo < maxLen) {
+        val len = minOf(step, maxLen - lo)
+        if (a.regionMatches(aLen - lo - len, b, bLen - lo - len, len)) {
+            lo += len
+            if (step < 16384) step = step shl 1
+        } else {
+            break
+        }
+    }
+    if (lo >= maxLen) return maxLen
+    var hi = minOf(lo + step, maxLen)
+    while (hi - lo > 16) {
+        val mid = (lo + hi) ushr 1
+        if (a.regionMatches(aLen - mid, b, bLen - mid, mid - lo)) lo = mid else hi = mid
+    }
+    while (lo < hi && a[aLen - 1 - lo] == b[bLen - 1 - lo]) lo++
+    return lo
+}
+
+private fun countNewlinesInRange(text: String, start: Int, end: Int): Int {
+    var count = 0
+    var nl = text.indexOf('\n', start)
+    while (nl in 0 until end) {
+        count++
+        nl = text.indexOf('\n', nl + 1)
+    }
+    return count
+}
+
+private fun countLeadingLinesUpTo(text: String, start: Int, maxLines: Int): Int {
+    if (maxLines <= 0) return 0
+    val len = text.length
+    if (start > len) return 0
+    if (start == len) return 1
+    var count = 0
+    var pos = start
+    while (count < maxLines) {
+        val nl = text.indexOf('\n', pos)
+        count++
+        if (nl < 0) break
+        pos = nl + 1
+        if (pos == len) {
+            if (count < maxLines) count++
+            break
+        }
+    }
+    return count
+}
+
+private fun appendTrailingContextLines(sb: StringBuilder, text: String, endCursor: Int, lineCount: Int) {
+    if (lineCount <= 0) return
+    var found = 0
+    var scan = endCursor
+    while (found < lineCount) {
+        val prevNl = if (scan > 0) text.lastIndexOf('\n', scan - 1) else -1
+        found++
+        if (prevNl < 0) {
+            scan = 0
+            break
+        }
+        scan = prevNl
+        if (found == lineCount) {
+            scan = prevNl + 1
+            break
+        }
+    }
+    appendPrefixedRangeLines(sb, ' ', text, scan, endCursor)
+}
+
+private fun appendLeadingContextLines(sb: StringBuilder, text: String, start: Int, maxLines: Int) {
+    if (maxLines <= 0) return
+    val len = text.length
+    if (start == len) {
+        sb.append(" \n")
+        return
+    }
+    var count = 0
+    var pos = start
+    while (count < maxLines) {
+        val nl = text.indexOf('\n', pos)
+        val lineEnd = if (nl < 0) len else nl
+        sb.append(' ').append(text, pos, lineEnd).append('\n')
+        count++
+        if (nl < 0) break
+        pos = nl + 1
+        if (pos == len) {
+            if (count < maxLines) sb.append(" \n")
+            break
+        }
+    }
+}
+
+private fun appendPrefixedRangeLines(sb: StringBuilder, prefix: Char, text: String, start: Int, end: Int) {
+    var pos = start
+    while (true) {
+        val nl = text.indexOf('\n', pos)
+        val lineEnd = if (nl in 0 until end) nl else end
+        sb.append(prefix).append(text, pos, lineEnd).append('\n')
+        if (nl < 0 || nl >= end) break
+        pos = nl + 1
+    }
 }

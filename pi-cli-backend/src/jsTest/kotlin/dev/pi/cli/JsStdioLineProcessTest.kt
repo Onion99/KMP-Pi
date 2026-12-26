@@ -159,4 +159,29 @@ class JsStdioLineProcessTest {
             runCatching { fs.rmSync(tmpDir, js("{ recursive: true, force: true }")) }
         }
     }
+
+    @Test
+    fun oversizedStdoutLineThrowsCliLineOverflowExceptionOnNode() = runTest {
+        if (!isCliProcessSupported()) return@runTest
+        val nodeExe = dev.pi.cli.process.resolveCliExecutable("node") ?: return@runTest
+        val proc = spawnStdioLineProcess(
+            LineProcessOptions(
+                command = nodeExe,
+                args = listOf("-e", "process.stdout.write('X'.repeat(80000) + '\\n');"),
+                maxLineBytes = 131_072,
+            ),
+        )
+        try {
+            var caught: Throwable? = null
+            try {
+                proc.readLine()
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue(caught is dev.pi.cli.process.CliLineOverflowException, "Expected CliLineOverflowException, got $caught")
+            assertFalse(proc.isAlive)
+        } finally {
+            proc.close()
+        }
+    }
 }

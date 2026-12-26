@@ -146,6 +146,27 @@ class MingwStdioLineProcessTest {
                     assertNotNull(unwrapped, "Real npm codex.cmd must unwrap to node.exe + script")
                     assertTrue(unwrapped[0].endsWith("node.exe", ignoreCase = true))
                 }
+
+                // Oversized line fail-fast check on real Win32 pipe
+                val overflowProc = spawnStdioLineProcess(
+                    LineProcessOptions(
+                        command = nodeExe,
+                        args = listOf("-e", "process.stdout.write('X'.repeat(80000) + '\\n');"),
+                        maxLineBytes = 131_072,
+                    ),
+                )
+                try {
+                    var caught: Throwable? = null
+                    try {
+                        overflowProc.readLine()
+                    } catch (t: Throwable) {
+                        caught = t
+                    }
+                    assertTrue(caught is dev.pi.cli.process.CliLineOverflowException, "Expected CliLineOverflowException, got $caught")
+                    assertFalse(overflowProc.isAlive)
+                } finally {
+                    overflowProc.close()
+                }
             }
         }
     }

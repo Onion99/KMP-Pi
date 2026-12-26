@@ -75,6 +75,7 @@ public class JsonRpcStdioClient(
         throw JsonRpcRemoteException(-32601, "Method not handled: $method")
     },
     private val onNonJsonLine: ((String) -> Unit)? = null,
+    private val onRawLineFastPath: (suspend (trimmedLine: String) -> Boolean)? = null,
 ) {
     private val writeMutex = Mutex()
     private val stateLock: PiLock = createPiLock()
@@ -92,6 +93,10 @@ public class JsonRpcStdioClient(
 
     public val isClosed: Boolean
         get() = closed || !process.isAlive
+
+    public fun setDebugLogSink(sink: ((direction: String, line: String) -> Unit)?) {
+        process.setDebugLogSink(sink)
+    }
 
     public suspend fun request(
         method: String,
@@ -194,6 +199,16 @@ public class JsonRpcStdioClient(
                 val rawLine = process.readLine() ?: break
                 val trimmed = rawLine.trim { it.isWhitespace() || it == '\uFEFF' }
                 if (trimmed.isEmpty()) continue
+                if (onRawLineFastPath != null) {
+                    val handled = try {
+                        onRawLineFastPath.invoke(trimmed)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (handled) continue
+                }
                 val parsed = runCatching { PiAiJson.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
                 if (parsed == null) {
                     onNonJsonLine?.invoke(rawLine)

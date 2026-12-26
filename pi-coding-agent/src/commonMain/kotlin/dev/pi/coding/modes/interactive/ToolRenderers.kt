@@ -412,161 +412,372 @@ public object ToolRenderers {
 
     /**
      * Renders a unified diff with colored `-`/`+` lines and **word/token-level inline highlights**
-     * on paired removed/added lines. When [maxLines] is set, stops computing inline LCS diffs
-     * immediately once the visible window is filled while still counting remaining lines in O(1)
-     * per line without splitting or allocating hidden lines.
+     * on paired removed/added lines. Streams directly into a single `StringBuilder` using reusable
+     * primitive scratch buffers and 32-bit FNV-1a token hashes for zero per-token String/List/DP
+     * allocation and zero per-segment ANSI wrapper allocation.
      */
     public fun renderInlineColoredDiff(diffText: String, maxLines: Int? = null): String {
         val len = diffText.length
+        val pal = InteractiveTheme.current
+        val addPre = pal.diffAddFg
+        val addPost = if (addPre.isEmpty()) "" else "\u001B[39m"
+        val remPre = pal.diffRemoveFg
+        val remPost = if (remPre.isEmpty()) "" else "\u001B[39m"
+        val hunkPre = pal.dirFg
+        val hunkPost = if (hunkPre.isEmpty()) "" else "\u001B[39m"
+        val dimPre = if (pal.fgMuted.isNotEmpty()) pal.fgMuted else "\u001B[2m"
+        val dimPost = if (pal.fgMuted.isNotEmpty()) "\u001B[39m" else "\u001B[22m"
+        val addInPre = "${pal.diffAddHighlightBg}${pal.diffAddFg}\u001B[1m"
+        val remInPre = "${pal.diffRemoveHighlightBg}${pal.diffRemoveFg}\u001B[1m"
+        val inPost = "\u001B[22m\u001B[0m"
+
+        val estCap = if (maxLines != null) minOf(len * 3, maxLines * 240).coerceAtLeast(256) else (len * 3).coerceAtLeast(256)
+        val out = StringBuilder(estCap)
+        var scratch: DiffWordScratch? = null
+
         var pos = 0
+        var curStart = 0
+        var curEnd = 0
+        var curNextPos = 0
         var finished = false
-
-        fun peekLineRange(): Long {
-            val nl = diffText.indexOf('\n', pos)
+        run {
+            val nl = diffText.indexOf('\n', 0)
             val rawEnd = if (nl < 0) len else nl
-            val trimEnd = if (rawEnd > pos && diffText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
-            return (pos.toLong() shl 32) or (trimEnd.toLong() and 0xFFFFFFFFL)
+            curEnd = if (rawEnd > 0 && diffText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+            curNextPos = if (nl < 0) -1 else nl + 1
         }
 
-        fun advanceLine() {
-            val nl = diffText.indexOf('\n', pos)
-            if (nl < 0) {
-                pos = len
-                finished = true
-            } else {
-                pos = nl + 1
-            }
-        }
-
-        fun countRemainingLines(): Int {
-            if (finished) return 0
-            var count = 1
-            var p = pos
-            while (p < len) {
-                if (diffText[p] == '\n') count++
-                p++
-            }
-            pos = len
-            finished = true
-            return count
-        }
-
-        fun lineStartsWith(start: Int, end: Int, prefix: String): Boolean {
-            if (end - start < prefix.length) return false
-            return diffText.regionMatches(start, prefix, 0, prefix.length)
-        }
-
-        val rendered = ArrayList<String>(maxLines ?: 32)
+        var emittedLines = 0
         var totalLines = 0
 
         while (!finished) {
-            if (maxLines != null && rendered.size >= maxLines) {
-                totalLines += countRemainingLines()
+            if (maxLines != null && emittedLines >= maxLines) {
+                var remCount = 1
+                var nl = diffText.indexOf('\n', pos)
+                while (nl >= 0) {
+                    remCount++
+                    nl = diffText.indexOf('\n', nl + 1)
+                }
+                totalLines += remCount
                 break
             }
-            val range = peekLineRange()
-            val start = (range ushr 32).toInt()
-            val end = range.toInt()
+            val start = curStart
+            val end = curEnd
+            val lineLen = end - start
+            val c0 = if (lineLen > 0) diffText[start] else '\u0000'
             when {
-                lineStartsWith(start, end, "+++") || lineStartsWith(start, end, "---") || lineStartsWith(start, end, "@@") -> {
-                    rendered += InteractiveTheme.diffHunk(diffText.substring(start, end))
+                (lineLen >= 3 && ((c0 == '+' && diffText[start + 1] == '+' && diffText[start + 2] == '+') ||
+                    (c0 == '-' && diffText[start + 1] == '-' && diffText[start + 2] == '-'))) ||
+                    (lineLen >= 2 && c0 == '@' && diffText[start + 1] == '@') -> {
+                    if (emittedLines > 0) out.append('\n')
+                    out.append(hunkPre).append(diffText, start, end).append(hunkPost)
+                    emittedLines++
                     totalLines++
-                    advanceLine()
+                    if (curNextPos < 0) {
+                        finished = true
+                    } else {
+                        pos = curNextPos
+                        curStart = pos
+                        val nl = diffText.indexOf('\n', pos)
+                        val rawEnd = if (nl < 0) len else nl
+                        curEnd = if (rawEnd > pos && diffText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+                        curNextPos = if (nl < 0) -1 else nl + 1
+                    }
                 }
-                end > start && diffText[start] == '-' -> {
-                    val room = if (maxLines != null) (maxLines - rendered.size).coerceAtLeast(0) else Int.MAX_VALUE
-                    val minusHead = ArrayList<String>(minOf(room, 32))
+                c0 == '-' -> {
+                    val room = if (maxLines != null) (maxLines - emittedLines).coerceAtLeast(0) else Int.MAX_VALUE
+                    val sc = scratch ?: DiffWordScratch().also { scratch = it }
                     var minusCount = 0
+                    var minusStored = 0
                     while (!finished) {
-                        val r = peekLineRange()
-                        val s = (r ushr 32).toInt()
-                        val e = r.toInt()
-                        if (e <= s || diffText[s] != '-' || lineStartsWith(s, e, "---")) break
-                        if (minusHead.size < room) {
-                            minusHead += diffText.substring(s + 1, e)
+                        val s = curStart
+                        val e = curEnd
+                        val lLen = e - s
+                        if (lLen <= 0 || diffText[s] != '-' ||
+                            (lLen >= 3 && diffText[s + 1] == '-' && diffText[s + 2] == '-')
+                        ) break
+                        if (minusStored < room) {
+                            sc.ensureMinusCapacity(minusStored + 1)
+                            val off = minusStored shl 1
+                            sc.minusSpans[off] = s + 1
+                            sc.minusSpans[off + 1] = e
+                            minusStored++
                         }
                         minusCount++
-                        advanceLine()
+                        if (curNextPos < 0) {
+                            finished = true
+                        } else {
+                            pos = curNextPos
+                            curStart = pos
+                            val nl = diffText.indexOf('\n', pos)
+                            val rawEnd = if (nl < 0) len else nl
+                            curEnd = if (rawEnd > pos && diffText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+                            curNextPos = if (nl < 0) -1 else nl + 1
+                        }
                     }
-                    val plusHead = ArrayList<String>(minOf(room, 32))
                     var plusCount = 0
+                    var plusStored = 0
                     while (!finished) {
-                        val r = peekLineRange()
-                        val s = (r ushr 32).toInt()
-                        val e = r.toInt()
-                        if (e <= s || diffText[s] != '+' || lineStartsWith(s, e, "+++")) break
-                        if (plusHead.size < room) {
-                            plusHead += diffText.substring(s + 1, e)
+                        val s = curStart
+                        val e = curEnd
+                        val lLen = e - s
+                        if (lLen <= 0 || diffText[s] != '+' ||
+                            (lLen >= 3 && diffText[s + 1] == '+' && diffText[s + 2] == '+')
+                        ) break
+                        if (plusStored < room) {
+                            sc.ensurePlusCapacity(plusStored + 1)
+                            val off = plusStored shl 1
+                            sc.plusSpans[off] = s + 1
+                            sc.plusSpans[off + 1] = e
+                            plusStored++
                         }
                         plusCount++
-                        advanceLine()
+                        if (curNextPos < 0) {
+                            finished = true
+                        } else {
+                            pos = curNextPos
+                            curStart = pos
+                            val nl = diffText.indexOf('\n', pos)
+                            val rawEnd = if (nl < 0) len else nl
+                            curEnd = if (rawEnd > pos && diffText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+                            curNextPos = if (nl < 0) -1 else nl + 1
+                        }
                     }
                     totalLines += minusCount + plusCount
                     if (minusCount == plusCount && minusCount > 0) {
                         val needMinus = minOf(minusCount, room)
                         val needPlus = (room - needMinus).coerceAtLeast(0).coerceAtMost(plusCount)
-                        val pairCount = maxOf(needMinus, needPlus).coerceAtMost(minOf(minusHead.size, plusHead.size))
-                        val pairedMinus = ArrayList<String>(needMinus)
-                        val pairedPlus = ArrayList<String>(needPlus)
-                        for (k in 0 until pairCount) {
-                            val (mLine, pLine) = highlightWordDiffPair(minusHead[k], plusHead[k])
-                            if (k < needMinus) pairedMinus += mLine
-                            if (k < needPlus) pairedPlus += pLine
+                        val pairCount = maxOf(needMinus, needPlus).coerceAtMost(minOf(minusStored, plusStored))
+                        if (minusCount == 1) {
+                            val mS = sc.minusSpans[0]
+                            val mE = sc.minusSpans[1]
+                            val pS = sc.plusSpans[0]
+                            val pE = sc.plusSpans[1]
+                            if (emittedLines > 0) out.append('\n')
+                            val emitPlusBuf = if (needPlus > 0) out else null
+                            appendHighlightedWordDiffPair(
+                                scratch = sc,
+                                oldText = diffText, oldStart = mS, oldEnd = mE,
+                                newText = diffText, newStart = pS, newEnd = pE,
+                                minusOut = out,
+                                plusOut = emitPlusBuf,
+                                newlineBeforePlus = true,
+                                remPre = remPre, remPost = remPost, remInPre = remInPre,
+                                addPre = addPre, addPost = addPost, addInPre = addInPre,
+                                inPost = inPost,
+                            )
+                            emittedLines += 1 + needPlus
+                        } else {
+                            val pBuf = sc.plusBuf
+                            pBuf.setLength(0)
+                            for (k in 0 until pairCount) {
+                                val off = k shl 1
+                                val mS = sc.minusSpans[off]
+                                val mE = sc.minusSpans[off + 1]
+                                val pS = sc.plusSpans[off]
+                                val pE = sc.plusSpans[off + 1]
+                                val emitMinus = k < needMinus
+                                val emitPlus = k < needPlus
+                                if (emitMinus) {
+                                    if (emittedLines > 0) out.append('\n')
+                                    emittedLines++
+                                }
+                                if (emitPlus && pBuf.isNotEmpty()) {
+                                    pBuf.append('\n')
+                                }
+                                appendHighlightedWordDiffPair(
+                                    scratch = sc,
+                                    oldText = diffText, oldStart = mS, oldEnd = mE,
+                                    newText = diffText, newStart = pS, newEnd = pE,
+                                    minusOut = if (emitMinus) out else null,
+                                    plusOut = if (emitPlus) pBuf else null,
+                                    newlineBeforePlus = false,
+                                    remPre = remPre, remPost = remPost, remInPre = remInPre,
+                                    addPre = addPre, addPost = addPost, addInPre = addInPre,
+                                    inPost = inPost,
+                                )
+                            }
+                            if (needPlus > 0) {
+                                if (emittedLines > 0) out.append('\n')
+                                out.append(pBuf)
+                                emittedLines += needPlus
+                            }
                         }
-                        rendered.addAll(pairedMinus)
-                        rendered.addAll(pairedPlus)
                     } else {
-                        val takeMinus = minOf(minusHead.size, room)
-                        for (k in 0 until takeMinus) rendered += InteractiveTheme.diffRemove("-${minusHead[k]}")
-                        val takePlus = minOf(plusHead.size, (room - takeMinus).coerceAtLeast(0))
-                        for (k in 0 until takePlus) rendered += InteractiveTheme.diffAdd("+${plusHead[k]}")
+                        val takeMinus = minOf(minusStored, room)
+                        for (k in 0 until takeMinus) {
+                            val off = k shl 1
+                            if (emittedLines > 0) out.append('\n')
+                            out.append(remPre).append('-').append(diffText, sc.minusSpans[off], sc.minusSpans[off + 1]).append(remPost)
+                            emittedLines++
+                        }
+                        val takePlus = minOf(plusStored, (room - takeMinus).coerceAtLeast(0))
+                        for (k in 0 until takePlus) {
+                            val off = k shl 1
+                            if (emittedLines > 0) out.append('\n')
+                            out.append(addPre).append('+').append(diffText, sc.plusSpans[off], sc.plusSpans[off + 1]).append(addPost)
+                            emittedLines++
+                        }
                     }
                 }
-                end > start && diffText[start] == '+' -> {
-                    rendered += InteractiveTheme.diffAdd(diffText.substring(start, end))
+                c0 == '+' -> {
+                    if (emittedLines > 0) out.append('\n')
+                    out.append(addPre).append(diffText, start, end).append(addPost)
+                    emittedLines++
                     totalLines++
-                    advanceLine()
+                    if (curNextPos < 0) {
+                        finished = true
+                    } else {
+                        pos = curNextPos
+                        curStart = pos
+                        val nl = diffText.indexOf('\n', pos)
+                        val rawEnd = if (nl < 0) len else nl
+                        curEnd = if (rawEnd > pos && diffText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+                        curNextPos = if (nl < 0) -1 else nl + 1
+                    }
                 }
                 else -> {
-                    rendered += InteractiveTheme.dim(diffText.substring(start, end))
+                    if (emittedLines > 0) out.append('\n')
+                    out.append(dimPre).append(diffText, start, end).append(dimPost)
+                    emittedLines++
                     totalLines++
-                    advanceLine()
+                    if (curNextPos < 0) {
+                        finished = true
+                    } else {
+                        pos = curNextPos
+                        curStart = pos
+                        val nl = diffText.indexOf('\n', pos)
+                        val rawEnd = if (nl < 0) len else nl
+                        curEnd = if (rawEnd > pos && diffText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+                        curNextPos = if (nl < 0) -1 else nl + 1
+                    }
                 }
             }
         }
-        return if (maxLines != null && totalLines > maxLines) {
-            rendered.joinToString("\n") + "\n" +
-                InteractiveTheme.dim("… (+${totalLines - maxLines} more diff lines; press Ctrl+O to expand)")
-        } else {
-            rendered.joinToString("\n")
+        if (maxLines != null && totalLines > maxLines) {
+            out.append('\n').append(dimPre)
+                .append("… (+").append(totalLines - maxLines)
+                .append(" more diff lines; press Ctrl+O to expand)")
+                .append(dimPost)
+        }
+        return out.toString()
+    }
+
+    private class DiffWordScratch {
+        val oldSpans: IntArray = IntArray(320)
+        val newSpans: IntArray = IntArray(320)
+        val oldHashes: IntArray = IntArray(160)
+        val newHashes: IntArray = IntArray(160)
+        val oldKeep: BooleanArray = BooleanArray(160)
+        val newKeep: BooleanArray = BooleanArray(160)
+        var dp: IntArray = IntArray(0)
+        var minusSpans: IntArray = IntArray(64)
+        var plusSpans: IntArray = IntArray(64)
+        val plusBuf: StringBuilder = StringBuilder(256)
+
+        fun ensureDp(size: Int): IntArray {
+            if (dp.size < size) {
+                dp = IntArray(maxOf(size, dp.size * 2))
+            }
+            return dp
+        }
+
+        fun ensureMinusCapacity(count: Int) {
+            val need = count shl 1
+            if (minusSpans.size < need) minusSpans = minusSpans.copyOf(maxOf(need, minusSpans.size * 2))
+        }
+
+        fun ensurePlusCapacity(count: Int) {
+            val need = count shl 1
+            if (plusSpans.size < need) plusSpans = plusSpans.copyOf(maxOf(need, plusSpans.size * 2))
         }
     }
 
     /**
-     * Computes a token-level LCS diff between an old line and a new line, stripping identical
-     * prefix/suffix tokens first and using a single flat 1D DP buffer.
+     * Computes a zero-String-token LCS diff between an old line and a new line using packed
+     * `IntArray` token offsets, 32-bit FNV-1a token hashes, `String.regionMatches`, prefix/suffix
+     * trimming, and a reusable flat 1D DP buffer.
      */
     internal fun highlightWordDiffPair(oldLine: String, newLine: String): Pair<String, String> {
-        val oldTokens = tokenizeDiffWords(oldLine)
-        val newTokens = tokenizeDiffWords(newLine)
-        if (oldTokens.size > 160 || newTokens.size > 160) {
-            return InteractiveTheme.diffRemove("-$oldLine") to InteractiveTheme.diffAdd("+$newLine")
+        val pal = InteractiveTheme.current
+        val addPre = pal.diffAddFg
+        val addPost = if (addPre.isEmpty()) "" else "\u001B[39m"
+        val remPre = pal.diffRemoveFg
+        val remPost = if (remPre.isEmpty()) "" else "\u001B[39m"
+        val addInPre = "${pal.diffAddHighlightBg}${pal.diffAddFg}\u001B[1m"
+        val remInPre = "${pal.diffRemoveHighlightBg}${pal.diffRemoveFg}\u001B[1m"
+        val inPost = "\u001B[22m\u001B[0m"
+        val minusSb = StringBuilder(oldLine.length + 128)
+        val plusSb = StringBuilder(newLine.length + 128)
+        appendHighlightedWordDiffPair(
+            scratch = DiffWordScratch(),
+            oldText = oldLine, oldStart = 0, oldEnd = oldLine.length,
+            newText = newLine, newStart = 0, newEnd = newLine.length,
+            minusOut = minusSb,
+            plusOut = plusSb,
+            newlineBeforePlus = false,
+            remPre = remPre, remPost = remPost, remInPre = remInPre,
+            addPre = addPre, addPost = addPost, addInPre = addInPre,
+            inPost = inPost,
+        )
+        return minusSb.toString() to plusSb.toString()
+    }
+
+    private fun appendHighlightedWordDiffPair(
+        scratch: DiffWordScratch,
+        oldText: String,
+        oldStart: Int,
+        oldEnd: Int,
+        newText: String,
+        newStart: Int,
+        newEnd: Int,
+        minusOut: StringBuilder?,
+        plusOut: StringBuilder?,
+        newlineBeforePlus: Boolean,
+        remPre: String,
+        remPost: String,
+        remInPre: String,
+        addPre: String,
+        addPost: String,
+        addInPre: String,
+        inPost: String,
+    ) {
+        val m = tokenizeDiffWordSpansInto(oldText, oldStart, oldEnd, 160, scratch.oldSpans, scratch.oldHashes)
+        val n = if (m >= 0) {
+            tokenizeDiffWordSpansInto(newText, newStart, newEnd, 160, scratch.newSpans, scratch.newHashes)
+        } else -1
+
+        if (m < 0 || n < 0) {
+            minusOut?.append(remPre)?.append('-')?.append(oldText, oldStart, oldEnd)?.append(remPost)
+            if (plusOut != null) {
+                if (newlineBeforePlus) plusOut.append('\n')
+                plusOut.append(addPre).append('+').append(newText, newStart, newEnd).append(addPost)
+            }
+            return
         }
 
-        val m = oldTokens.size
-        val n = newTokens.size
-        val oldKeep = BooleanArray(m)
-        val newKeep = BooleanArray(n)
+        val oldSpans = scratch.oldSpans
+        val newSpans = scratch.newSpans
+        val oldHashes = scratch.oldHashes
+        val newHashes = scratch.newHashes
+        val oldKeep = scratch.oldKeep
+        val newKeep = scratch.newKeep
+        for (i in 0 until m) oldKeep[i] = false
+        for (i in 0 until n) newKeep[i] = false
 
         var prefix = 0
-        while (prefix < m && prefix < n && oldTokens[prefix] == newTokens[prefix]) {
+        while (prefix < m && prefix < n &&
+            oldHashes[prefix] == newHashes[prefix] &&
+            tokenSpanEquals(oldText, oldSpans, prefix, newText, newSpans, prefix)
+        ) {
             oldKeep[prefix] = true
             newKeep[prefix] = true
             prefix++
         }
         var suffix = 0
         while (suffix < m - prefix && suffix < n - prefix &&
-            oldTokens[m - 1 - suffix] == newTokens[n - 1 - suffix]
+            oldHashes[m - 1 - suffix] == newHashes[n - 1 - suffix] &&
+            tokenSpanEquals(oldText, oldSpans, m - 1 - suffix, newText, newSpans, n - 1 - suffix)
         ) {
             oldKeep[m - 1 - suffix] = true
             newKeep[n - 1 - suffix] = true
@@ -577,25 +788,41 @@ public object ToolRenderers {
         val nMid = n - prefix - suffix
         if (mMid > 0 && nMid > 0) {
             val cols = nMid + 1
-            val dp = IntArray((mMid + 1) * cols)
+            val dpSize = (mMid + 1) * cols
+            val dp = scratch.ensureDp(dpSize)
+            // Zero the bottom sentinel row and right sentinel column only (every other cell is overwritten).
+            val lastRowOff = mMid * cols
+            for (b in 0..nMid) dp[lastRowOff + b] = 0
+            for (a in 0 until mMid) dp[a * cols + nMid] = 0
+
             for (a in mMid - 1 downTo 0) {
-                val oldTok = oldTokens[prefix + a]
+                val aTok = prefix + a
+                val aHash = oldHashes[aTok]
                 val rowOff = a * cols
                 val nextRowOff = (a + 1) * cols
                 for (b in nMid - 1 downTo 0) {
-                    dp[rowOff + b] = if (oldTok == newTokens[prefix + b]) {
+                    val bTok = prefix + b
+                    dp[rowOff + b] = if (aHash == newHashes[bTok] &&
+                        tokenSpanEquals(oldText, oldSpans, aTok, newText, newSpans, bTok)
+                    ) {
                         dp[nextRowOff + b + 1] + 1
                     } else {
-                        maxOf(dp[nextRowOff + b], dp[rowOff + b + 1])
+                        val down = dp[nextRowOff + b]
+                        val right = dp[rowOff + b + 1]
+                        if (down >= right) down else right
                     }
                 }
             }
             var a = 0
             var b = 0
             while (a < mMid && b < nMid) {
-                if (oldTokens[prefix + a] == newTokens[prefix + b]) {
-                    oldKeep[prefix + a] = true
-                    newKeep[prefix + b] = true
+                val aTok = prefix + a
+                val bTok = prefix + b
+                if (oldHashes[aTok] == newHashes[bTok] &&
+                    tokenSpanEquals(oldText, oldSpans, aTok, newText, newSpans, bTok)
+                ) {
+                    oldKeep[aTok] = true
+                    newKeep[bTok] = true
                     a++
                     b++
                 } else if (dp[(a + 1) * cols + b] >= dp[a * cols + b + 1]) {
@@ -606,74 +833,150 @@ public object ToolRenderers {
             }
         }
 
-        val minusSb = StringBuilder(oldLine.length + 32)
-        appendCoalescedDiffRuns(
-            sb = minusSb,
-            prefix = "-",
-            tokens = oldTokens,
-            keep = oldKeep,
-            baseStyle = InteractiveTheme::diffRemove,
-            inlineStyle = InteractiveTheme::diffRemoveInline,
-        )
-        val plusSb = StringBuilder(newLine.length + 32)
-        appendCoalescedDiffRuns(
-            sb = plusSb,
-            prefix = "+",
-            tokens = newTokens,
-            keep = newKeep,
-            baseStyle = InteractiveTheme::diffAdd,
-            inlineStyle = InteractiveTheme::diffAddInline,
-        )
-        return minusSb.toString() to plusSb.toString()
+        if (minusOut != null) {
+            appendCoalescedDiffRunsDirect(
+                sb = minusOut,
+                prefixChar = '-',
+                text = oldText,
+                spans = oldSpans,
+                count = m,
+                keep = oldKeep,
+                basePre = remPre,
+                basePost = remPost,
+                inlinePre = remInPre,
+                inlinePost = inPost,
+            )
+        }
+        if (plusOut != null) {
+            if (newlineBeforePlus) plusOut.append('\n')
+            appendCoalescedDiffRunsDirect(
+                sb = plusOut,
+                prefixChar = '+',
+                text = newText,
+                spans = newSpans,
+                count = n,
+                keep = newKeep,
+                basePre = addPre,
+                basePost = addPost,
+                inlinePre = addInPre,
+                inlinePost = inPost,
+            )
+        }
     }
 
-    private fun appendCoalescedDiffRuns(
+    private fun tokenSpanEquals(
+        a: String,
+        aSpans: IntArray,
+        aIdx: Int,
+        b: String,
+        bSpans: IntArray,
+        bIdx: Int,
+    ): Boolean {
+        val aOff = aIdx shl 1
+        val aS = aSpans[aOff]
+        val aLen = aSpans[aOff + 1] - aS
+        val bOff = bIdx shl 1
+        val bS = bSpans[bOff]
+        if (aLen != bSpans[bOff + 1] - bS) return false
+        return a.regionMatches(aS, b, bS, aLen)
+    }
+
+    private fun appendCoalescedDiffRunsDirect(
         sb: StringBuilder,
-        prefix: String,
-        tokens: List<String>,
+        prefixChar: Char,
+        text: String,
+        spans: IntArray,
+        count: Int,
         keep: BooleanArray,
-        baseStyle: (String) -> String,
-        inlineStyle: (String) -> String,
+        basePre: String,
+        basePost: String,
+        inlinePre: String,
+        inlinePost: String,
     ) {
-        if (tokens.isEmpty()) {
-            sb.append(baseStyle(prefix))
+        if (count == 0) {
+            sb.append(basePre).append(prefixChar).append(basePost)
             return
         }
-        val runBuf = StringBuilder(64)
         var i = 0
+        var prependPrefix = false
         if (keep[0]) {
-            runBuf.append(prefix)
+            prependPrefix = true
         } else {
-            sb.append(baseStyle(prefix))
+            sb.append(basePre).append(prefixChar).append(basePost)
         }
-        while (i < tokens.size) {
+        while (i < count) {
             val isKept = keep[i]
-            while (i < tokens.size && keep[i] == isKept) {
-                runBuf.append(tokens[i])
+            val runStartChar = spans[i shl 1]
+            var runEndChar = spans[(i shl 1) + 1]
+            i++
+            while (i < count && keep[i] == isKept) {
+                runEndChar = spans[(i shl 1) + 1]
                 i++
             }
-            val seg = runBuf.toString()
-            runBuf.clear()
-            sb.append(if (isKept) baseStyle(seg) else inlineStyle(seg))
+            if (isKept) {
+                sb.append(basePre)
+                if (prependPrefix) {
+                    prependPrefix = false
+                    sb.append(prefixChar)
+                }
+                sb.append(text, runStartChar, runEndChar).append(basePost)
+            } else {
+                sb.append(inlinePre)
+                if (prependPrefix) {
+                    prependPrefix = false
+                    sb.append(prefixChar)
+                }
+                sb.append(text, runStartChar, runEndChar).append(inlinePost)
+            }
         }
     }
 
-    private fun tokenizeDiffWords(line: String): List<String> {
-        if (line.isEmpty()) return emptyList()
-        val tokens = ArrayList<String>(16)
-        var i = 0
-        val len = line.length
-        while (i < len) {
-            val start = i
-            val c = line[i]
+    /** Packs `(start, end)` token spans and 32-bit FNV-1a hashes into caller-owned arrays; returns `-1` if > [maxTokens]. */
+    private fun tokenizeDiffWordSpansInto(
+        text: String,
+        startPos: Int,
+        endPos: Int,
+        maxTokens: Int,
+        outSpans: IntArray,
+        outHashes: IntArray,
+    ): Int {
+        if (startPos >= endPos) return 0
+        var count = 0
+        var i = startPos
+        while (i < endPos) {
+            if (count >= maxTokens) return -1
+            val tokStart = i
+            val c = text[i]
+            var h = -2128831035 // 0x811C9DC5 FNV-1a 32-bit offset basis
             when {
-                c.isWhitespace() -> while (i < len && line[i].isWhitespace()) i++
-                c.isLetterOrDigit() || c == '_' -> while (i < len && (line[i].isLetterOrDigit() || line[i] == '_')) i++
-                else -> i++
+                c == ' ' || c == '\t' || c.isWhitespace() -> {
+                    while (i < endPos) {
+                        val ch = text[i]
+                        if (ch != ' ' && ch != '\t' && !ch.isWhitespace()) break
+                        h = (h xor ch.code) * 16777619
+                        i++
+                    }
+                }
+                (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_' || c.isLetterOrDigit() -> {
+                    while (i < endPos) {
+                        val ch = text[i]
+                        if (!((ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '_' || ch.isLetterOrDigit())) break
+                        h = (h xor ch.code) * 16777619
+                        i++
+                    }
+                }
+                else -> {
+                    h = (h xor c.code) * 16777619
+                    i++
+                }
             }
-            tokens += line.substring(start, i)
+            val off = count shl 1
+            outSpans[off] = tokStart
+            outSpans[off + 1] = i
+            outHashes[count] = h
+            count++
         }
-        return tokens
+        return count
     }
 
     private fun formatShellHeaderTarget(args: JsonObject): String {
@@ -781,13 +1084,13 @@ public object ToolRenderers {
             if (maxShow == null || out.size < maxShow) {
                 out.add(text.substring(pos, trimEnd))
             } else {
-                // Count remaining newlines in O(1) space with zero String allocations
-                var p = if (nl < 0) len else nl + 1
+                // Count remaining newlines in O(1) space using SIMD indexOf('\n')
                 if (nl >= 0) {
                     total++
-                    while (p < len) {
-                        if (text[p] == '\n') total++
-                        p++
+                    var nextNl = text.indexOf('\n', nl + 1)
+                    while (nextNl >= 0) {
+                        total++
+                        nextNl = text.indexOf('\n', nextNl + 1)
                     }
                 }
                 break
@@ -824,10 +1127,11 @@ public object ToolRenderers {
         }
         var totalLines = linesFound
         if (sliceStart > 0) {
-            var p = 0
-            while (p < sliceStart - 1) {
-                if (text[p] == '\n') totalLines++
-                p++
+            val limit = sliceStart - 1
+            var nl = text.indexOf('\n', 0)
+            while (nl in 0 until limit) {
+                totalLines++
+                nl = text.indexOf('\n', nl + 1)
             }
             totalLines++ // line ending at sliceStart - 1
         }

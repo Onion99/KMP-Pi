@@ -310,9 +310,8 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         modelRegistry.setApiKey(apiKeyTargetProvider, cliApiKey)
     }
 
-    val hasStoredThinking = sessionManager.getBranch().any { it is dev.pi.coding.session.ThinkingLevelChangeEntry }
     val resolvedThinking = options.thinkingLevel
-        ?: if (hasStoredThinking) {
+        ?: if (restored.hasThinkingLevelChange) {
             ThinkingLevel.entries.firstOrNull { it.name.equals(restored.thinkingLevel, ignoreCase = true) }
         } else {
             null
@@ -544,6 +543,8 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         includePromptTemplates = options.includePromptTemplates,
         customSystemPrompt = options.systemPrompt,
         appendSystemPrompt = options.appendSystemPrompt,
+        forwardedMcpServers = forwardedMcpSpecs,
+        cliDebugLogSink = debugSink,
         extensionRegistry = extensionRegistry,
         modelFallbackMessage = modelFallbackMessage,
         onDispose = {

@@ -670,6 +670,8 @@ private class JsStdioLineProcess private constructor(
 ) : StdioLineProcess {
     private val lineQueue = ArrayDeque<String>()
     private var nextLineWaiter: CompletableDeferred<Unit>? = null
+    private var activeDebugLogSink: ((String, String) -> Unit)? = options.debugLogSink
+    private var overflowError: CliLineOverflowException? = null
     private var stdoutPaused = false
     private var stdoutEnded = false
     private var stdinBroken = false
@@ -677,7 +679,11 @@ private class JsStdioLineProcess private constructor(
     private var alive = true
 
     override val isAlive: Boolean
-        get() = !closed && alive
+        get() = !closed && overflowError == null && alive
+
+    override fun setDebugLogSink(sink: ((direction: String, line: String) -> Unit)?) {
+        activeDebugLogSink = sink
+    }
 
     private fun wakeReader() {
         val w = nextLineWaiter ?: return
@@ -686,13 +692,22 @@ private class JsStdioLineProcess private constructor(
     }
 
     internal fun onStdoutLine(line: String) {
-        if (closed) return
-        options.debugLogSink?.invoke("<-", line)
+        if (closed || overflowError != null) return
+        activeDebugLogSink?.invoke("<-", line)
         lineQueue.addLast(line)
         wakeReader()
         if (!stdoutPaused && lineQueue.size >= STDOUT_HIGH_WATER_LINES) {
             stdoutPaused = true
             runCatching { child.stdout?.pause() }
+        }
+    }
+
+    internal fun onLineOverflow(err: CliLineOverflowException) {
+        if (overflowError == null) {
+            overflowError = err
+            stdoutEnded = true
+            runCatching { child.stdout?.pause() }
+            wakeReader()
         }
     }
 
@@ -717,6 +732,7 @@ private class JsStdioLineProcess private constructor(
                 }
                 return line
             }
+            overflowError?.let { throw it }
             if (stdoutEnded || closed) return null
             val waiter = CompletableDeferred<Unit>()
             nextLineWaiter = waiter
@@ -733,7 +749,7 @@ private class JsStdioLineProcess private constructor(
             stdinBroken = true
             throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
         }
-        options.debugLogSink?.invoke("->", line)
+        activeDebugLogSink?.invoke("->", line)
         val ok: Boolean = try {
             stdin.write(line + "\n", "utf8").unsafeCast<Boolean>()
         } catch (t: Throwable) {
@@ -823,12 +839,16 @@ private class JsStdioLineProcess private constructor(
 
             val spawned = cp.spawn(launch.executable, launch.args.toTypedArray(), spawnOpts)
             val exitDeferred = CompletableDeferred<Int>()
+            val maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536)
             var holder: JsStdioLineProcess? = null
             val reader = NdjsonLineReader(
-                maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536),
+                maxLineChars = maxLineChars,
                 maxStderrChars = options.maxStderrBytes.coerceAtLeast(1_024),
                 onLine = { line ->
                     holder?.onStdoutLine(line)
+                },
+                onOverflowLine = { dropped ->
+                    holder?.onLineOverflow(CliLineOverflowException(maxLineChars, dropped))
                 },
             )
             val proc = JsStdioLineProcess(spawned, options, reader, exitDeferred)

@@ -20,6 +20,9 @@ public class FakeStdioLineProcess(
     private val stderrBuf = StringBuilder()
 
     @Volatile
+    private var activeDebugLogSink: ((String, String) -> Unit)? = options.debugLogSink
+
+    @Volatile
     private var alive = true
 
     @Volatile
@@ -31,8 +34,12 @@ public class FakeStdioLineProcess(
     override val isAlive: Boolean
         get() = alive
 
+    override fun setDebugLogSink(sink: ((direction: String, line: String) -> Unit)?) {
+        activeDebugLogSink = sink
+    }
+
     public fun emitStdout(line: String) {
-        options.debugLogSink?.invoke("<-", line)
+        activeDebugLogSink?.invoke("<-", line)
         stdoutChannel.trySend(line)
     }
 
@@ -50,7 +57,7 @@ public class FakeStdioLineProcess(
 
     override suspend fun writeLine(line: String) {
         if (!alive) throw CliProcessExitedException(if (exitCode.isCompleted) exitCode.await() else null, stderrTail())
-        options.debugLogSink?.invoke("->", line)
+        activeDebugLogSink?.invoke("->", line)
         writtenLines += line
         onStdinLine?.invoke(this, line)
     }

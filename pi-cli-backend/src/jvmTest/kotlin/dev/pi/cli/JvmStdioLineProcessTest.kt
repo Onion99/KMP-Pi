@@ -1,9 +1,16 @@
 package dev.pi.cli
 
+import dev.pi.cli.process.CliLineOverflowException
+import dev.pi.cli.process.JsonRpcStdioClient
 import dev.pi.cli.process.LineProcessOptions
 import dev.pi.cli.process.spawnStdioLineProcess
 import dev.pi.cli.process.unwrapWindowsNpmCmdShim
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -13,6 +20,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -25,7 +33,11 @@ public object Utf8EchoTestSubprocess {
         System.err.println("stderr-banner-ok")
         val line = reader.readLine()
         if (line != null) {
-            writer.println("ECHO:$line")
+            if (line == "OVERFLOW") {
+                writer.println("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"blob\":\"" + "X".repeat(80_000) + "\"}}")
+            } else {
+                writer.println("ECHO:$line")
+            }
         }
     }
 }
@@ -93,6 +105,38 @@ class JvmStdioLineProcessTest {
         } finally {
             proc.close()
             assertFalse(proc.isAlive)
+        }
+    }
+
+    @Test
+    fun oversizedStdoutLineFailsFastWithCliLineOverflowExceptionInsteadOfHangingRpc() = runBlocking {
+        val javaHome = System.getProperty("java.home")
+        val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        val javaBin = File(javaHome, if (isWin) "bin/java.exe" else "bin/java").absolutePath
+        val classpath = System.getProperty("java.class.path")
+
+        val proc = spawnStdioLineProcess(
+            LineProcessOptions(
+                command = javaBin,
+                args = listOf("-Dfile.encoding=UTF-8", "-cp", classpath, Utf8EchoTestSubprocess::class.java.name),
+                maxLineBytes = 131_072, // -> maxLineChars = 65_536 (< 80_000 emitted)
+            ),
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = JsonRpcStdioClient(process = proc, scope = scope, includeJsonRpcVersion = true)
+        try {
+            // Trigger child to emit an 80k-char JSON-RPC response exceeding 65_536 cap
+            val err = withTimeout(5_000L) {
+                assertFailsWith<CliLineOverflowException> {
+                    proc.writeLine("OVERFLOW")
+                    client.request("ping", timeoutMs = 4_000L)
+                }
+            }
+            assertTrue(err.droppedChars > err.maxLineChars)
+            assertFalse(proc.isAlive)
+        } finally {
+            client.close()
+            scope.cancel()
         }
     }
 }

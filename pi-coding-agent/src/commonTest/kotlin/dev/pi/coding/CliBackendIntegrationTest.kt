@@ -13,6 +13,7 @@ import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
+import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
@@ -59,6 +60,8 @@ import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.runtime.ExtensionUiCliApprovalHandler
 import dev.pi.coding.runtime.SessionManagerCliBindingStore
+import dev.pi.coding.runtime.toJsonWireObject
+import dev.pi.coding.runtime.toJsonWireString
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
@@ -930,5 +933,140 @@ class CliBackendIntegrationTest {
         assertNull(session.currentCliBinding(KnownProvider.AGY_CLI))
 
         session.close()
+    }
+
+    @Test
+    fun toJsonWireStringMatchesToJsonWireObjectAcrossAllSessionEvents() {
+        val model = Model("gemini-4-neon", "Gemini", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "")
+        val tc = dev.pi.ai.model.ToolCall("tc-1", "edit", kotlinx.serialization.json.buildJsonObject {
+            put("path", kotlinx.serialization.json.JsonPrimitive("a/b\"c.kt"))
+        })
+        val nonEmptyUsage = dev.pi.ai.model.Usage(input = 100, output = 42, cacheRead = 10, cacheWrite = 5, totalTokens = 142)
+        val asstEmpty = AssistantMessage(
+            content = listOf(TextContent("hi"), tc),
+            api = model.api,
+            provider = model.provider,
+            model = model.id,
+            usage = dev.pi.ai.model.Usage.empty(),
+            stopReason = StopReason.PENDING,
+            timestamp = 1234L,
+        )
+        val asstWithUsage = asstEmpty.copy(usage = nonEmptyUsage, stopReason = StopReason.STOP)
+        val wrappedEmpty = asstEmpty.toAgentMessage()
+        val wrappedUsage = asstWithUsage.toAgentMessage()
+        val trickyText = "Quote:\" Slash:\\ Line1\nLine2\r\nTab:\tCtrl:\u0007 CJK:中文 Emoji:🚀"
+
+        val events = listOf(
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.AgentStart),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.TurnStart),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedEmpty, dev.pi.ai.stream.AssistantMessageEvent.Start(asstEmpty))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedEmpty, dev.pi.ai.stream.AssistantMessageEvent.TextStart(0, asstEmpty))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedEmpty, dev.pi.ai.stream.AssistantMessageEvent.TextDelta(0, trickyText, asstEmpty))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedUsage, dev.pi.ai.stream.AssistantMessageEvent.TextEnd(0, trickyText, asstWithUsage))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedEmpty, dev.pi.ai.stream.AssistantMessageEvent.ThinkingStart(0, asstEmpty))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedEmpty, dev.pi.ai.stream.AssistantMessageEvent.ThinkingDelta(0, trickyText, asstEmpty))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedUsage, dev.pi.ai.stream.AssistantMessageEvent.ThinkingEnd(0, trickyText, asstWithUsage))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedEmpty, dev.pi.ai.stream.AssistantMessageEvent.ToolCallStart(1, asstEmpty))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedEmpty, dev.pi.ai.stream.AssistantMessageEvent.ToolCallDelta(1, "{\"a\":1}", asstEmpty))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedUsage, dev.pi.ai.stream.AssistantMessageEvent.ToolCallEnd(1, tc, asstWithUsage))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedUsage, dev.pi.ai.stream.AssistantMessageEvent.Done(StopReason.STOP, asstWithUsage))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.MessageUpdate(wrappedUsage, dev.pi.ai.stream.AssistantMessageEvent.Error(StopReason.ERROR, asstWithUsage))),
+            dev.pi.coding.runtime.AgentSessionEvent.Agent(dev.pi.agent.AgentEvent.ToolExecutionEnd("tc-1", "edit", dev.pi.agent.AgentToolResult(listOf(TextContent(trickyText)), isError = false), false, 15L)),
+            dev.pi.coding.runtime.AgentSessionEvent.CompactionStart("auto\n\"reason\""),
+            dev.pi.coding.runtime.AgentSessionEvent.CompactionEnd("manual", dev.pi.coding.compaction.CompactionResult("sum", "e1", 999L), aborted = false, errorMessage = null),
+            dev.pi.coding.runtime.AgentSessionEvent.AutoRetryStart(1, 3, 2000L, "err\"429\""),
+            dev.pi.coding.runtime.AgentSessionEvent.AutoRetryEnd(false, 3, "exhausted"),
+            dev.pi.coding.runtime.AgentSessionEvent.TreeNavigated("old-1", "new-2", summarized = true, fromHook = false),
+            dev.pi.coding.runtime.AgentSessionEvent.AgentSettled,
+        )
+        for ((idx, ev) in events.withIndex()) {
+            val expected = ev.toJsonWireObject()
+            val actualStr = ev.toJsonWireString()
+            val actualParsed = PiAiJson.parseToJsonElement(actualStr).jsonObject
+            assertEquals(expected, actualParsed, "Mismatch on event #$idx ($ev):\nactual=$actualStr")
+        }
+    }
+
+    @Test
+    fun sessionManagerLazyLoadPreservesCompactionBranchingBindingsAndTornLines() {
+        val fs = InMemoryFileSystem()
+        val sm = SessionManager.create("/repo", "/repo/.sessions", fs)
+        sm.appendSessionInfo("Lazy Session")
+        sm.appendThinkingLevelChange("high")
+        var branchPointId: String? = null
+        var keptAnchorId: String? = null
+        for (i in 0 until 60) {
+            val uid = sm.appendMessage(UserMessage("user-$i", timestamp = i.toLong()).toAgentMessage())
+            val aid = sm.appendMessage(
+                AssistantMessage(
+                    content = listOf(TextContent("reply-$i")),
+                    api = KnownApi.CLI_AGY,
+                    provider = KnownProvider.AGY_CLI,
+                    model = "gemini-4-neon",
+                    stopReason = StopReason.STOP,
+                    timestamp = i.toLong(),
+                ).toAgentMessage(),
+            )
+            if (i == 10) branchPointId = aid
+            if (i == 52) keptAnchorId = uid
+            if (i % 10 == 0) {
+                val b = dev.pi.cli.session.CliSessionBinding("agy-cli", "agy-acp", "rem-main", "t-$i", aid, "/repo", "gemini-4-neon")
+                sm.appendCustomEntry("pi.cli.binding", PiAiJson.encodeToJsonElement(dev.pi.cli.session.CliSessionBinding.serializer(), b))
+            }
+        }
+        sm.appendCompaction("Compacted turns 0..51", keptAnchorId!!, tokensBefore = 50_000L)
+        val afterUser = sm.appendMessage(UserMessage("after-compaction", timestamp = 999L).toAgentMessage())
+        val finalBinding = dev.pi.cli.session.CliSessionBinding("agy-cli", "agy-acp", "rem-main", "t-final", afterUser, "/repo", "gemini-4-neon")
+        sm.appendCustomEntry("pi.cli.binding", PiAiJson.encodeToJsonElement(dev.pi.cli.session.CliSessionBinding.serializer(), finalBinding))
+        sm.appendLabel(afterUser, "checkpoint")
+        sm.flush()
+
+        val path = sm.getSessionFile()!!
+        // Append a torn line to verify lazy scanner falls back cleanly and isolates it without losing prior entries
+        fs.appendText(path, "{\"type\":\"message\",\"id\":\"torn\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":truncated\n")
+
+        val reopened = SessionManager.open(path, "/repo", "/repo/.sessions", fs)
+        assertEquals("Lazy Session", reopened.getSessionName())
+        assertEquals("checkpoint", reopened.getLabel(afterUser))
+
+        val ctx = reopened.buildSessionContext()
+        assertTrue(ctx.hasThinkingLevelChange)
+        assertEquals("high", ctx.thinkingLevel)
+        assertEquals("agy-cli", ctx.model?.provider)
+        assertEquals("gemini-4-neon", ctx.model?.modelId)
+        // Compaction summary + kept entries (52..59 = 16 messages) + after-compaction user message = 18 messages
+        assertEquals(18, ctx.messages.size)
+
+        val store = dev.pi.coding.runtime.SessionManagerCliBindingStore { reopened }
+        assertEquals("t-final", store.findLatestBindingOnBranch("agy-cli")?.lastTurnId)
+        assertNotNull(reopened.getEntry(branchPointId!!))
+        assertEquals(reopened.getEntries().size, sm.getEntries().size)
+        assertTrue(reopened.getTree().isNotEmpty())
+
+        // Flush rewrites torn line cleanly as opaque JSON and preserves all lazy entries verbatim
+        reopened.flush()
+        val reopened2 = SessionManager.open(path, "/repo", "/repo/.sessions", fs)
+        assertEquals(reopened.getEntries().size, reopened2.getEntries().size)
+        assertEquals(ctx.messages.size, reopened2.buildSessionContext().messages.size)
+    }
+
+    @Test
+    fun editDiffSimdAndToolRenderersZeroStringWordDiffPreserveExactOutputs() {
+        // 1. EditDiff.generateUnifiedDiff edge cases
+        val base = (1..200).joinToString("\n") { "val item_$it = $it" } + "\n"
+        val edited = base.replace("val item_100 = 100", "val item_100 = 999")
+        val diff = dev.pi.coding.tools.generateUnifiedDiff("App.kt", base, edited, contextLines = 3)
+        assertTrue("--- a/App.kt" in diff && "+++ b/App.kt" in diff)
+        assertTrue("@@ -97,7 +97,7 @@" in diff, "Unexpected hunk header:\n$diff")
+        assertTrue("-val item_100 = 100" in diff && "+val item_100 = 999" in diff)
+
+        val sameDiff = dev.pi.coding.tools.generateUnifiedDiff("App.kt", "a\nb\nc", "a\nb\nc", contextLines = 2)
+        assertTrue("@@ -2,2 +2,2 @@" in sameDiff && " b" in sameDiff && " c" in sameDiff)
+
+        // 2. ToolRenderers zero-String word-level inline diff matches expected visible content and highlights changes
+        val colored = ToolRenderers.renderInlineColoredDiff(diff, maxLines = null)
+        val plain = stripAnsi(colored)
+        assertTrue("-val item_100 = 100" in plain && "+val item_100 = 999" in plain)
+        assertTrue("\u001B[" in colored, "Expected ANSI inline highlight sequences")
     }
 }

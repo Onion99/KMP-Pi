@@ -186,6 +186,7 @@ public data class SessionContext(
     val messages: List<AgentMessage>,
     val thinkingLevel: String,
     val model: SessionModelRef?,
+    val hasThinkingLevelChange: Boolean = false,
 )
 
 public data class SessionInfo(

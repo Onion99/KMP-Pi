@@ -87,6 +87,23 @@ public class AgyCliDriver(
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "agy"
         val exe = executableResolver(cmd, null)
             ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
+        val warmStatus = processPool.tryWithIdleResource<AcpConnection, CliProbeStatus>(
+            providerId = providerId,
+            predicate = { _, conn ->
+                conn.isAlive && (!conn.cachedDiscoveredModels.isNullOrEmpty() || conn.prewarmedSession != null || conn.liveSessions.isNotEmpty())
+            },
+            block = { conn ->
+                CliProbeStatus(
+                    providerId = providerId,
+                    state = CliAvailabilityState.READY,
+                    executablePath = exe,
+                    version = conn.serverVersion,
+                    protocol = "agy-acp",
+                    detail = "Warm ACP pool ready",
+                )
+            },
+        )
+        if (warmStatus != null) return warmStatus
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val (ver, login) = coroutineScope {
             val verJob = async {
