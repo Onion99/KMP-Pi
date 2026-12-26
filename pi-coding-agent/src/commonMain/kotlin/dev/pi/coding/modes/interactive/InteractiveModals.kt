@@ -516,7 +516,17 @@ public class ModelSelectorModal(
         var cachedSelectedRow: String? = null
     }
 
-    private val sortedItems: List<IndexedModelItem> = items.sortedWith(
+    private var lastRawItems: List<ModelSelectorItem> = items
+    private var sortedItems: List<IndexedModelItem> = indexItems(items)
+    private var readyItems: List<IndexedModelItem> = sortedItems.filter { it.item.isAvailable }
+    private var readyCount: Int = readyItems.size
+
+    private val queryBuf: SingleLineTextBuffer = SingleLineTextBuffer()
+    private var scope: ModelSelectorScope = ModelSelectorScope.ALL
+    private var filtered: List<IndexedModelItem> = sortedItems
+    private var selectedIndex: Int = sortedItems.indexOfFirst { it.item.isCurrent }.takeIf { it >= 0 } ?: 0
+
+    private fun indexItems(items: List<ModelSelectorItem>): List<IndexedModelItem> = items.sortedWith(
         compareByDescending<ModelSelectorItem> { it.isCurrent }
             .thenByDescending { it.isDefault }
             .thenByDescending { it.isAvailable },
@@ -537,13 +547,38 @@ public class ModelSelectorModal(
         }.lowercase()
         IndexedModelItem(item, searchKey, idPlain, metaPlain)
     }
-    private val readyItems: List<IndexedModelItem> = sortedItems.filter { it.item.isAvailable }
-    private val readyCount: Int = readyItems.size
 
-    private val queryBuf: SingleLineTextBuffer = SingleLineTextBuffer()
-    private var scope: ModelSelectorScope = ModelSelectorScope.ALL
-    private var filtered: List<IndexedModelItem> = sortedItems
-    private var selectedIndex: Int = sortedItems.indexOfFirst { it.item.isCurrent }.takeIf { it >= 0 } ?: 0
+    /**
+     * Replaces the selector's model list in-place (for example when background CLI model
+     * discovery completes while the modal is open), preserving filter query, scope, selection,
+     * and desired effort.
+     */
+    public fun updateItems(items: List<ModelSelectorItem>) {
+        if (items === lastRawItems || items == lastRawItems) return
+        lastRawItems = items
+        val prevSelected = getSelectedItem()?.model
+        sortedItems = indexItems(items)
+        readyItems = sortedItems.filter { it.item.isAvailable }
+        readyCount = readyItems.size
+        cachedEffortLines = null
+        val base = baseItemsForScope()
+        val q = queryBuf.value
+        filtered = if (q.isBlank()) base else fuzzyFilterPrelowered(base, q) { it.searchKey }
+        selectedIndex = when {
+            filtered.isEmpty() -> 0
+            prevSelected != null -> {
+                val kept = filtered.indexOfFirst {
+                    it.item.model.provider.equals(prevSelected.provider, ignoreCase = true) &&
+                        it.item.model.id.equals(prevSelected.id, ignoreCase = true)
+                }
+                if (kept >= 0) kept
+                else filtered.indexOfFirst { it.item.isCurrent }.takeIf { it >= 0 } ?: 0
+            }
+            q.isBlank() -> filtered.indexOfFirst { it.item.isCurrent }.takeIf { it >= 0 } ?: 0
+            else -> 0
+        }
+        invalidate()
+    }
     private var lastVisibleStart: Int = 0
     private var lastVisibleCount: Int = 0
     private var lastEffortStartRow: Int = -1

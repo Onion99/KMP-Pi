@@ -60,3 +60,17 @@ tasks.register<JavaExec>("benchCli") {
         providers.gradleProperty("benchWarmup").getOrElse("2"),
     )
 }
+
+tasks.register<JavaExec>("benchCliDiscovery") {
+    group = "verification"
+    description = "Run vetted JVM benchmarks for dynamic CLI model discovery optimizations"
+    dependsOn("jvmTestClasses")
+    val jvmTestComp = kotlin.jvm().compilations.getByName("test")
+    classpath = files(jvmTestComp.output.allOutputs, jvmTestComp.runtimeDependencyFiles)
+    mainClass.set("dev.pi.cli.CliDiscoveryBenchmark")
+    args = listOf(
+        providers.gradleProperty("benchLabel").getOrElse("run"),
+        providers.gradleProperty("benchRuns").getOrElse("7"),
+        providers.gradleProperty("benchWarmup").getOrElse("2"),
+    )
+}

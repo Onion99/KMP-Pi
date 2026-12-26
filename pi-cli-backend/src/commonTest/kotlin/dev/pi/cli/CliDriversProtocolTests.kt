@@ -10,6 +10,7 @@ import dev.pi.agent.toAgentMessage
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.ThinkingLevel
@@ -20,6 +21,7 @@ import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.config.CliProtocolMode
 import dev.pi.cli.config.SingleCliBackendConfig
+import dev.pi.cli.driver.AcpCliDriver
 import dev.pi.cli.driver.AgyCliDriver
 import dev.pi.cli.driver.ClaudeStreamJsonDriver
 import dev.pi.cli.driver.CliApprovalDecision
@@ -40,10 +42,15 @@ import dev.pi.cli.session.CliSessionBinding
 import dev.pi.cli.session.CliSessionBindingStore
 import dev.pi.cli.session.CliTurnRuntimeContext
 import dev.pi.cli.session.CliTurnRunner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -736,5 +743,422 @@ class CliDriversProtocolTests {
         runJob.join()
         assertEquals(1, undelivered.size, "Rejected live steer must be returned via onUndelivered callback")
         assertEquals(steerMsg, undelivered.first())
+    }
+
+    @Test
+    fun codexClaudeAndAcpDriversDynamicallyDiscoverModelsAndFallbackCleanly() = runTest {
+        // 1. Codex model/list places isDefault=true first, skips hidden, and parses supportedReasoningEfforts
+        val codexDriver = CodexAppServerDriver(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/codex" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                            "model/list" -> emitStdout(
+                                """{"id":$id,"result":{"data":[
+                                    {"id":"gpt-hidden","displayName":"Hidden","hidden":true,"isDefault":false},
+                                    {"id":"gpt-5.6-luna","displayName":"GPT-5.6-Luna","hidden":false,"isDefault":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]},
+                                    {"id":"gpt-6-luna","displayName":"GPT-6-Luna","hidden":false,"isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"},{"reasoningEffort":"max"}]}
+                                ],"nextCursor":null}}""",
+                            )
+                        }
+                    },
+                )
+            },
+        )
+        val codexModels = codexDriver.discoverModels(SingleCliBackendConfig())
+        assertEquals(listOf("gpt-6-luna", "gpt-5.6-luna"), codexModels.map { it.id })
+        assertEquals(
+            listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.XHIGH, ThinkingLevel.MAX),
+            availableThinkingLevels(codexModels[0]),
+        )
+        assertEquals(
+            listOf(ThinkingLevel.LOW, ThinkingLevel.HIGH),
+            availableThinkingLevels(codexModels[1]),
+        )
+
+        // 2. Claude stream-json initialize control_request discovers live models at zero token cost
+        val claudeDriver = ClaudeStreamJsonDriver(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            executableResolver = { _, _ -> "/bin/claude" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        if (obj["type"]?.jsonPrimitive?.contentOrNull == "control_request") {
+                            val reqId = obj["request_id"]!!.jsonPrimitive.content
+                            val sub = obj["request"]!!.jsonObject["subtype"]!!.jsonPrimitive.content
+                            assertEquals("initialize", sub)
+                            emitStdout(
+                                """{"type":"control_response","response":{"subtype":"success","request_id":"$reqId","response":{"models":[
+                                    {"value":"default","resolvedModel":"claude-opus-4-6","displayName":"Opus 4.6","supportsEffort":true,"supportedEffortLevels":["low","medium","high","max"]},
+                                    {"value":"sonnet[1m]","resolvedModel":"claude-sonnet-4-6","displayName":"Sonnet 4.6 (1M)","supportsEffort":true,"supportedEffortLevels":["low","medium","high"]},
+                                    {"value":"haiku","resolvedModel":"claude-haiku-4-5","displayName":"Haiku 4.5","supportsEffort":false}
+                                ]}}}""",
+                            )
+                        }
+                    },
+                )
+            },
+        )
+        val claudeModels = claudeDriver.discoverModels(SingleCliBackendConfig())
+        assertEquals(listOf("claude-opus-4-6", "sonnet[1m]", "haiku"), claudeModels.map { it.id })
+        assertEquals(1_000_000, claudeModels[1].contextWindow)
+        assertEquals(
+            listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.MAX),
+            availableThinkingLevels(claudeModels[0]),
+        )
+        assertFalse(claudeModels[2].reasoning)
+
+        // 3. Generic ACP driver discovers models from configOptions + closes discovery session
+        var closeCalled = false
+        val acpDriver = AcpCliDriver(
+            providerId = "acp-custom",
+            api = KnownApi.CLI_ACP,
+            defaultCommand = "my-acp",
+            defaultLaunchArgs = listOf("acp"),
+            protocolLabel = "acp:custom",
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/my-acp" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}""")
+                            "session/new" -> emitStdout(
+                                """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"disc-1","configOptions":[
+                                    {"id":"model","category":"model","currentValue":"m-beta","options":[{"value":"m-alpha","name":"Alpha"},{"value":"m-beta","name":"Beta"}]},
+                                    {"id":"thought_level","category":"thought_level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}
+                                ]}}""",
+                            )
+                            "session/close" -> {
+                                closeCalled = true
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val acpModels = acpDriver.discoverModels(SingleCliBackendConfig(command = "my-acp"))
+        assertTrue(closeCalled)
+        assertEquals(listOf("m-beta", "m-alpha"), acpModels.map { it.id })
+        assertEquals(
+            listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH),
+            availableThinkingLevels(acpModels[0]),
+        )
+
+        // 4. CliBackendRegistry.syncModelsToRegistry replaces default when discovered and keeps default when empty
+        val failingAgyDriver = object : CliDriver {
+            override val providerId: String = KnownProvider.AGY_CLI
+            override val api: String = KnownApi.CLI_AGY
+            override val capabilities = dev.pi.agent.RuntimeCapabilities(executesToolsExternally = true)
+            override suspend fun probeStatus(config: SingleCliBackendConfig) = CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED)
+            override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> = emptyList()
+            override suspend fun executeTurn(
+                request: CliTurnRequest,
+                emit: dev.pi.agent.AgentEventSink,
+                onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+            ) = CliTurnOutcome(emptyList(), null, "agy")
+            override fun loginCommand(config: SingleCliBackendConfig) = "agy" to listOf("login")
+        }
+        val cliReg = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
+            executableResolver = { cmd, _ -> if (cmd == "agy") null else "/bin/$cmd" },
+            platformSupported = { true },
+            initialDrivers = listOf(codexDriver, claudeDriver, failingAgyDriver),
+        )
+        val modelRegistry = ModelRegistry()
+        val settings = CliBackendsSettings()
+        val byProvider = cliReg.discoverModelsByProvider(settings, forceRefresh = true)
+        val count = cliReg.syncModelsToRegistry(modelRegistry, byProvider, settings)
+        assertEquals(5, count)
+        assertEquals(listOf("gpt-6-luna", "gpt-5.6-luna"), modelRegistry.getAll(KnownProvider.CODEX_CLI).map { it.id })
+        assertEquals(listOf("claude-opus-4-6", "sonnet[1m]", "haiku"), modelRegistry.getAll(KnownProvider.CLAUDE_CLI).map { it.id })
+        assertEquals(listOf("default"), modelRegistry.getAll(KnownProvider.AGY_CLI).map { it.id })
+        cliReg.closeAll()
+        acpDriver.close()
+    }
+
+    @Test
+    fun discoveryCancellationDoesNotPoisonCacheAndAcpUsesAbsoluteCwdAndReusesPrewarmPool() = runTest {
+        // 1. P0-1: Cancelling CodexAppServerDriver.discoverModels and AgyCliDriver.discoverModels
+        //    rethrows CancellationException and never poisons previously cached models.
+        val blockCodex = CompletableDeferred<Unit>()
+        var codexCalls = 0
+        val codexDriver = CodexAppServerDriver(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/codex" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                codexCalls++
+                val isSecondCall = codexCalls >= 2
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                            "model/list" -> {
+                                if (isSecondCall) {
+                                    blockCodex.await()
+                                }
+                                emitStdout("""{"id":$id,"result":{"data":[{"id":"gpt-6-luna","displayName":"GPT-6-Luna","hidden":false,"isDefault":true}],"nextCursor":null}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val agyGate = CompletableDeferred<Unit>()
+        val agyDriver = AgyCliDriver(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/agy" },
+            platformSupported = { true },
+            commandRunner = OneShotCommandRunner { _, _, _, _, _, _ ->
+                agyGate.await()
+                CommandCaptureResult(0, "", "")
+            },
+        )
+        val reg = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
+            executableResolver = { _, _ -> "/bin/cli" },
+            fileFingerprintProvider = { "100|200" },
+            authMetadataFingerprintProvider = { "auth:1" },
+            platformSupported = { true },
+            initialDrivers = listOf(codexDriver, agyDriver),
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        val settings = CliBackendsSettings()
+
+        val initial = reg.discoverModels(KnownProvider.CODEX_CLI, settings, forceRefresh = false)
+        assertEquals(listOf("gpt-6-luna"), initial.map { it.id })
+
+        // Launch forceRefresh and cancel mid-flight
+        var codexCancelled = false
+        val cancelJob = launch {
+            try {
+                reg.discoverModels(KnownProvider.CODEX_CLI, settings, forceRefresh = true)
+            } catch (ce: CancellationException) {
+                codexCancelled = true
+                throw ce
+            }
+        }
+        repeat(5) { yield() }
+        cancelJob.cancel()
+        cancelJob.join()
+        assertTrue(codexCancelled, "CodexAppServerDriver.discoverModels must propagate CancellationException")
+
+        // Cached models must remain intact (not poisoned to emptyList)
+        val afterCancel = reg.discoverModels(KnownProvider.CODEX_CLI, settings, forceRefresh = false)
+        assertEquals(listOf("gpt-6-luna"), afterCancel.map { it.id })
+
+        // AgyCliDriver.discoverModels must also propagate CancellationException
+        var agyCancelled = false
+        val agyJob = launch {
+            try {
+                agyDriver.discoverModels(settings.agy)
+            } catch (ce: CancellationException) {
+                agyCancelled = true
+                throw ce
+            }
+        }
+        repeat(3) { yield() }
+        agyJob.cancel()
+        agyJob.join()
+        assertTrue(agyCancelled, "AgyCliDriver.discoverModels must propagate CancellationException")
+        reg.closeAll()
+
+        // 2. P0-4 + ACP prewarm ProcessKey match: discoverModels sends non-relative cwd AND prewarm
+        //    connection is reused by executeTurn without spawning a second subprocess.
+        var seenDiscoveryCwd: String? = null
+        var acpSpawns = 0
+        val acpPool = CliProcessPool(enableBackgroundReaper = false)
+        val acpDriver = AcpCliDriver(
+            providerId = "acp-test",
+            api = KnownApi.CLI_ACP,
+            defaultCommand = "test-acp",
+            defaultLaunchArgs = listOf("acp"),
+            protocolLabel = "acp:test",
+            processPool = acpPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/test-acp" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                acpSpawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}""")
+                            "session/new" -> {
+                                val cwd = obj["params"]?.jsonObject?.get("cwd")?.jsonPrimitive?.contentOrNull
+                                if (seenDiscoveryCwd == null) seenDiscoveryCwd = cwd
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"s-1","configOptions":[{"id":"model","category":"model","currentValue":"m-1","options":[{"value":"m-1","name":"M1"}]}]}}""")
+                            }
+                            "session/prompt" -> {
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val discModels = acpDriver.discoverModels(SingleCliBackendConfig(command = "test-acp"))
+        assertEquals(listOf("m-1"), discModels.map { it.id })
+        assertNotNull(seenDiscoveryCwd)
+        assertFalse(seenDiscoveryCwd == ".", "ACP discovery must pass an absolute cwd, not '.'")
+
+        acpSpawns = 0
+        val cfg = SingleCliBackendConfig(command = "test-acp", extraEnv = mapOf("FOO" to "bar"))
+        assertTrue(
+            acpDriver.prewarm(
+                cwd = "/workspace",
+                config = cfg,
+                envPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
+                permissionPolicy = CliPermissionPolicy.PLAN,
+                projectTrusted = true,
+            ),
+        )
+        assertEquals(1, acpSpawns)
+        acpDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/workspace",
+                model = discModels.first(),
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("hi").toAgentMessage()),
+                promptText = "hi",
+                permissionPolicy = CliPermissionPolicy.PLAN,
+                envPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
+                backendConfig = cfg,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(1, acpSpawns, "executeTurn must reuse the prewarmed ACP connection (ProcessKey must match)")
+        acpDriver.close()
+        acpPool.closeAll()
+    }
+
+    @Test
+    fun codexWarmPoolReuseSingleFlightIsolationAndZeroSyscallMemHit() = runTest {
+        // 1. Axis 2a: CodexAppServerDriver.discoverModels reuses warm idle pooled connection (0 new spawns)
+        var codexSpawns = 0
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        val codex = CodexAppServerDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/codex" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                codexSpawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                            "model/list" -> emitStdout("""{"id":$id,"result":{"data":[{"id":"gpt-6-luna","displayName":"GPT-6-Luna","hidden":false,"isDefault":true}],"nextCursor":null}}""")
+                        }
+                    },
+                )
+            },
+        )
+        assertTrue(codex.prewarm(cwd = "/repo", config = SingleCliBackendConfig()))
+        assertEquals(1, codexSpawns)
+        val warmModels = codex.discoverModels(SingleCliBackendConfig())
+        assertEquals(listOf("gpt-6-luna"), warmModels.map { it.id })
+        assertEquals(1, codexSpawns, "discoverModels must reuse idle warm Codex connection without spawning")
+        codex.close()
+        pool.closeAll()
+
+        // 2. Axis 2b + Axis 3b: Single-flight coalescing + sibling cancellation isolation + zero-syscall memory hit
+        val gate = CompletableDeferred<Unit>()
+        var driverCalls = 0
+        var fpCalls = 0
+        val sfDriver = object : CliDriver {
+            override val providerId = KnownProvider.CODEX_CLI
+            override val api = KnownApi.CLI_CODEX
+            override val capabilities = dev.pi.agent.RuntimeCapabilities(executesToolsExternally = true)
+            override suspend fun probeStatus(config: SingleCliBackendConfig) =
+                CliProbeStatus(providerId, CliAvailabilityState.NOT_AUTHENTICATED, "/bin/codex")
+            override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+                driverCalls++
+                gate.await()
+                return listOf(Model("gpt-6-luna", "GPT-6-Luna", api, providerId, "", reasoning = true))
+            }
+            override suspend fun executeTurn(request: CliTurnRequest, emit: dev.pi.agent.AgentEventSink, onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit) =
+                CliTurnOutcome(emptyList(), null, "codex")
+            override fun loginCommand(config: SingleCliBackendConfig) = "codex" to listOf("login")
+        }
+        val reg = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
+            executableResolver = { _, _ -> "/bin/codex" },
+            fileFingerprintProvider = { fpCalls++; "1|1" },
+            authMetadataFingerprintProvider = { fpCalls++; "a:1" },
+            platformSupported = { true },
+            initialDrivers = listOf(sfDriver),
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        val settings = CliBackendsSettings()
+
+        val firstWaiter = async { reg.discoverModels(KnownProvider.CODEX_CLI, settings, forceRefresh = false) }
+        val otherWaiters = (0 until 7).map {
+            async { reg.discoverModels(KnownProvider.CODEX_CLI, settings, forceRefresh = false) }
+        }
+        repeat(5) { yield() }
+        // Cancel waiter #1 while 7 sibling waiters remain: shared flight MUST continue for siblings
+        firstWaiter.cancel()
+        gate.complete(Unit)
+        val results = otherWaiters.awaitAll()
+        assertEquals(1, driverCalls, "8 concurrent callers must coalesce into 1 single-flight driver invocation")
+        for (r in results) {
+            assertEquals(listOf("gpt-6-luna"), r.map { it.id })
+        }
+
+        // Subsequent memory-cache hits must perform ZERO fingerprint syscalls
+        val fpBefore = fpCalls
+        repeat(20) {
+            assertEquals(listOf("gpt-6-luna"), reg.discoverModels(KnownProvider.CODEX_CLI, settings, forceRefresh = false).map { it.id })
+        }
+        assertEquals(fpBefore, fpCalls, "Warm memory-cache hits must perform zero fingerprint calls")
+
+        // probeAndDiscoverAll skips discoverModels when probe reports NOT_AUTHENTICATED
+        reg.invalidateCaches()
+        val callsBeforeProbeAndDiscover = driverCalls
+        val (probes, byProvider) = reg.probeAndDiscoverAll(settings, forceRefresh = true)
+        assertEquals(CliAvailabilityState.NOT_AUTHENTICATED, probes[KnownProvider.CODEX_CLI]?.state)
+        assertTrue(byProvider[KnownProvider.CODEX_CLI].orEmpty().isEmpty())
+        assertEquals(callsBeforeProbeAndDiscover, driverCalls, "probeAndDiscoverAll must skip discovery for unauthenticated CLI")
+        reg.closeAll()
     }
 }

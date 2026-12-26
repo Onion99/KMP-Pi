@@ -13,7 +13,9 @@ import dev.pi.ai.model.ModelInputModality
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
+import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.contentText
+import dev.pi.ai.util.createPiLock
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
 import dev.pi.cli.config.CliMcpMode
@@ -41,12 +43,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -146,14 +151,22 @@ public class CodexAppServerDriver(
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val (ver, login) = coroutineScope {
             val verJob = async {
-                runCatching {
+                try {
                     commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
             val loginJob = async {
-                runCatching {
+                try {
                     commandRunner.run(exe, listOf("login", "status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
             verJob.await() to loginJob.await()
         }
@@ -166,13 +179,46 @@ public class CodexAppServerDriver(
         }
     }
 
+    private val teardownLock: PiLock = createPiLock()
+    private val teardownJobs = LinkedHashSet<Job>()
+    private val teardownScope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+
+    private fun launchAsyncTeardown(client: JsonRpcStdioClient, clientScope: CoroutineScope) {
+        val job = teardownScope.launch(start = CoroutineStart.LAZY) {
+            withContext(NonCancellable) {
+                runCatching { client.close(graceMs = 50L, destroyGraceMs = 500L) }
+                clientScope.cancel()
+            }
+        }
+        teardownLock.withLock { teardownJobs.add(job) }
+        job.invokeOnCompletion { teardownLock.withLock { teardownJobs.remove(job) } }
+        job.start()
+    }
+
     override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
         val exe = executableResolver(cmd, null) ?: return emptyList()
+
+        // Fast path: reuse an already-warm idle `codex app-server` connection from the process pool
+        // (~1-5 ms single JSON-RPC round-trip instead of cold-spawning a throwaway subprocess).
+        val warmModels = try {
+            processPool.tryWithIdleResource<CodexAppServerConnection, List<Model>>(
+                providerId = providerId,
+                predicate = { key, _ -> key.configFingerprint.startsWith("$cmd|") },
+                block = { conn -> queryModelList(conn.client) },
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+        if (!warmModels.isNullOrEmpty()) return warmModels
+
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
         var client: JsonRpcStdioClient? = null
+        var handedOff = false
         return try {
             val proc = processFactory.spawn(
                 LineProcessOptions(
@@ -184,57 +230,81 @@ public class CodexAppServerDriver(
             )
             client = JsonRpcStdioClient(process = proc, scope = scope, includeJsonRpcVersion = false)
             initializeHandshake(client)
-
-            val discovered = mutableListOf<Model>()
-            var cursor: String? = null
-            var pages = 0
-            while (pages < 5) {
-                pages++
-                val params = buildJsonObject {
-                    if (cursor != null) put("cursor", cursor)
-                }
-                val res = client.request("model/list", params, timeoutMs = 8_000L) as? JsonObject ?: break
-                val data = res["data"] as? JsonArray ?: break
-                for (el in data) {
-                    val mObj = el as? JsonObject ?: continue
-                    if ((mObj["hidden"] as? JsonPrimitive)?.booleanOrNull == true) continue
-                    val id = mObj.str("id") ?: mObj.str("model") ?: continue
-                    val display = mObj.str("displayName") ?: id
-                    val modalities = (mObj["inputModalities"] as? JsonArray)?.mapNotNull { mod ->
-                        when (mod.jsonPrimitive.contentOrNull?.lowercase()) {
-                            "image" -> ModelInputModality.IMAGE
-                            "text" -> ModelInputModality.TEXT
-                            else -> null
-                        }
-                    }.orEmpty().ifEmpty { listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE) }
-                    val effortMap = parseCodexEffortMap(mObj["supportedReasoningEfforts"] as? JsonArray)
-                    val supportsReasoning = effortMap == null || effortMap.values.any { it != null && it != "none" }
-                    discovered += Model(
-                        id = id,
-                        name = "$display (Codex CLI)",
-                        api = api,
-                        provider = providerId,
-                        baseUrl = "",
-                        reasoning = supportsReasoning,
-                        thinkingLevelMap = effortMap,
-                        input = modalities,
-                        cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-                        contextWindow = 272_000,
-                        maxTokens = 128_000,
-                    )
-                }
-                cursor = res.str("nextCursor")?.takeIf { it.isNotBlank() }
-                if (cursor == null) break
-            }
+            val discovered = queryModelList(client)
+            launchAsyncTeardown(client, scope)
+            handedOff = true
             discovered
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             emptyList()
         } finally {
-            withContext(NonCancellable) {
-                runCatching { client?.close() }
-                scope.cancel()
+            if (!handedOff) {
+                withContext(NonCancellable) {
+                    runCatching { client?.close(graceMs = 50L, destroyGraceMs = 500L) }
+                    scope.cancel()
+                }
             }
         }
+    }
+
+    private suspend fun queryModelList(client: JsonRpcStdioClient): List<Model> {
+        val defaultModels = mutableListOf<Model>()
+        val otherModels = mutableListOf<Model>()
+        val seenIds = HashSet<String>()
+        var cursor: String? = null
+        var pages = 0
+        while (pages < 5) {
+            pages++
+            val params = buildJsonObject {
+                if (cursor != null) put("cursor", cursor)
+            }
+            val res = client.request("model/list", params, timeoutMs = 8_000L) as? JsonObject ?: break
+            val data = res["data"] as? JsonArray ?: break
+            for (el in data) {
+                val mObj = el as? JsonObject ?: continue
+                if ((mObj["hidden"] as? JsonPrimitive)?.booleanOrNull == true) continue
+                val id = mObj.str("id") ?: mObj.str("model") ?: continue
+                if (!seenIds.add(id.lowercase())) continue
+                val display = mObj.str("displayName") ?: id
+                val modalities = (mObj["inputModalities"] as? JsonArray)?.mapNotNull { mod ->
+                    when (mod.jsonPrimitive.contentOrNull?.lowercase()) {
+                        "image" -> ModelInputModality.IMAGE
+                        "text" -> ModelInputModality.TEXT
+                        else -> null
+                    }
+                }.orEmpty().ifEmpty { listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE) }
+                val effortMap = parseCodexEffortMap(mObj["supportedReasoningEfforts"] as? JsonArray)
+                val supportsReasoning = effortMap == null || effortMap.values.any { it != null && it != "none" }
+                val ctxWindow = mObj.intVal("contextWindow")?.takeIf { it > 0 }
+                    ?: mObj.intVal("maxContextWindow")?.takeIf { it > 0 }
+                    ?: 272_000
+                val maxTok = mObj.intVal("maxOutputTokens")?.takeIf { it > 0 }
+                    ?: mObj.intVal("maxTokens")?.takeIf { it > 0 }
+                    ?: 128_000
+                val model = Model(
+                    id = id,
+                    name = "$display (Codex CLI)",
+                    api = api,
+                    provider = providerId,
+                    baseUrl = "",
+                    reasoning = supportsReasoning,
+                    thinkingLevelMap = effortMap,
+                    input = modalities,
+                    cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+                    contextWindow = ctxWindow,
+                    maxTokens = maxTok,
+                )
+                if ((mObj["isDefault"] as? JsonPrimitive)?.booleanOrNull == true) {
+                    defaultModels += model
+                } else {
+                    otherModels += model
+                }
+            }
+            cursor = res.str("nextCursor")?.takeIf { it.isNotBlank() }
+            if (cursor == null) break
+        }
+        return defaultModels + otherModels
     }
 
     override suspend fun executeTurn(
@@ -1045,6 +1115,9 @@ public class CodexAppServerDriver(
 
     override suspend fun close() {
         processPool.invalidateProvider(providerId)
+        val pending = teardownLock.withLock { teardownJobs.toList() }
+        for (j in pending) runCatching { j.join() }
+        teardownScope.cancel()
     }
 
     private suspend fun initializeHandshake(client: JsonRpcStdioClient) {

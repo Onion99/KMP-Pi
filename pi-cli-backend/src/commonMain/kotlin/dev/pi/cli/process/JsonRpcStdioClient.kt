@@ -140,7 +140,7 @@ public class JsonRpcStdioClient(
         sendObject(frame)
     }
 
-    public suspend fun close() {
+    public suspend fun close(graceMs: Long = 500L, destroyGraceMs: Long = 2_000L) {
         val jobsToCancel = stateLock.withLock {
             closed = true
             val err = terminalError ?: CliProcessExitedException(null, process.stderrTail(), "JSON-RPC client closed")
@@ -151,7 +151,7 @@ public class JsonRpcStdioClient(
         for (j in jobsToCancel) j.cancel()
         readerJob.cancel()
         withContext(NonCancellable) {
-            runCatching { process.close() }
+            runCatching { process.close(graceMs = graceMs, destroyGraceMs = destroyGraceMs) }
         }
     }
 

@@ -102,6 +102,10 @@ public expect fun cliFileFingerprint(path: String): String?
 
 public expect fun cliAuthMetadataFingerprint(providerId: String): String
 
+public expect fun cliPathEnvFingerprint(): String
+
+public expect fun cliCurrentWorkingDir(): String
+
 public expect fun cliDefaultDiscoveryCachePath(): String?
 
 public expect fun readCliCacheText(path: String): String?

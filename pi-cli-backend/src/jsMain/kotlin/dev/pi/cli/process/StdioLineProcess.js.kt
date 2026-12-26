@@ -182,6 +182,22 @@ public actual fun cliAuthMetadataFingerprint(providerId: String): String {
     }
 }
 
+public actual fun cliPathEnvFingerprint(): String {
+    if (!isNodeRuntime()) return ""
+    val pathVal = runCatching { js("process.env.PATH || process.env.Path || ''").toString() }.getOrDefault("")
+    val extVal = if (isWindowsNode()) {
+        runCatching { js("process.env.PATHEXT || ''").toString() }.getOrDefault("")
+    } else {
+        ""
+    }
+    return "${pathVal.hashCode()}:${extVal.hashCode()}"
+}
+
+public actual fun cliCurrentWorkingDir(): String {
+    if (!isNodeRuntime()) return "/"
+    return runCatching { js("process.cwd()").toString() }.getOrDefault("/")
+}
+
 public actual fun cliDefaultDiscoveryCachePath(): String? {
     if (!isNodeRuntime()) return null
     val os = requireNode("os") ?: return null

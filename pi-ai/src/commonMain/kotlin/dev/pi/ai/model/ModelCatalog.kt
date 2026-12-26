@@ -317,36 +317,16 @@ public object BuiltInModels {
         ),
     )
 
-    /** Local CLI subscription backends (`codex-cli`, `claude-cli`, `agy-cli`). */
+    /**
+     * Fallback `default` entries for local CLI subscription backends (`codex-cli`, `claude-cli`, `agy-cli`).
+     * Concrete available models are queried dynamically from each local CLI; when dynamic discovery
+     * is unavailable or returns no models, only these `default` fallback entries are exposed.
+     */
     public val cliBackends: List<Model> = listOf(
         // Codex CLI (ChatGPT Plus/Pro/Team subscription via local `codex`)
         Model(
             id = "default",
             name = "Codex CLI (Default)",
-            api = KnownApi.CLI_CODEX,
-            provider = KnownProvider.CODEX_CLI,
-            baseUrl = "",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 272_000,
-            maxTokens = 128_000,
-        ),
-        Model(
-            id = "gpt-5.4",
-            name = "GPT-5.4 (Codex CLI)",
-            api = KnownApi.CLI_CODEX,
-            provider = KnownProvider.CODEX_CLI,
-            baseUrl = "",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 272_000,
-            maxTokens = 128_000,
-        ),
-        Model(
-            id = "gpt-5.3-codex",
-            name = "GPT-5.3 Codex (Codex CLI)",
             api = KnownApi.CLI_CODEX,
             provider = KnownProvider.CODEX_CLI,
             baseUrl = "",
@@ -369,45 +349,7 @@ public object BuiltInModels {
             contextWindow = 200_000,
             maxTokens = 64_000,
         ),
-        Model(
-            id = "claude-opus-4-6",
-            name = "Claude Opus 4.6 (Claude CLI)",
-            api = KnownApi.CLI_CLAUDE,
-            provider = KnownProvider.CLAUDE_CLI,
-            baseUrl = "",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
-        ),
-        Model(
-            id = "claude-sonnet-4-6",
-            name = "Claude Sonnet 4.6 (Claude CLI)",
-            api = KnownApi.CLI_CLAUDE,
-            provider = KnownProvider.CLAUDE_CLI,
-            baseUrl = "",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
-        ),
-        Model(
-            id = "claude-haiku-4-5",
-            name = "Claude Haiku 4.5 (Claude CLI)",
-            api = KnownApi.CLI_CLAUDE,
-            provider = KnownProvider.CLAUDE_CLI,
-            baseUrl = "",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
-        ),
         // Antigravity CLI (Google AI / Workspace subscription via local `agy`)
-        // Uses canonical base model IDs + `thinkingLevelMap` so `/model` effort selection works
-        // identically to `google-ai-ultra` and `openai-codex` (sent via ACP `session/set_config_option`).
         Model(
             id = "default",
             name = "Antigravity CLI (Default)",
@@ -421,85 +363,35 @@ public object BuiltInModels {
             contextWindow = 1_048_576,
             maxTokens = 65_536,
         ),
-        Model(
-            id = "gemini-4-neon",
-            name = "Gemini Neon (AGY CLI)",
-            api = KnownApi.CLI_AGY,
-            provider = KnownProvider.AGY_CLI,
-            baseUrl = "",
-            reasoning = true,
-            thinkingLevelMap = googleUltraGemini4Xhigh,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 1_048_576,
-            maxTokens = 65_536,
-        ),
-        Model(
-            id = "gemini-4-carbon",
-            name = "Gemini Carbon (AGY CLI)",
-            api = KnownApi.CLI_AGY,
-            provider = KnownProvider.AGY_CLI,
-            baseUrl = "",
-            reasoning = true,
-            thinkingLevelMap = googleUltraGemini4,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 1_048_576,
-            maxTokens = 65_536,
-        ),
-        Model(
-            id = "gemini-helium",
-            name = "Gemini Helium (AGY CLI)",
-            api = KnownApi.CLI_AGY,
-            provider = KnownProvider.AGY_CLI,
-            baseUrl = "",
-            reasoning = true,
-            thinkingLevelMap = googleUltraGemini4Xhigh,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 1_048_576,
-            maxTokens = 65_536,
-        ),
-        Model(
-            id = "gemini-4-hydrogen",
-            name = "Gemini Hydrogen (AGY CLI)",
-            api = KnownApi.CLI_AGY,
-            provider = KnownProvider.AGY_CLI,
-            baseUrl = "",
-            reasoning = true,
-            thinkingLevelMap = googleUltraGemini4Xhigh,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 1_048_576,
-            maxTokens = 65_536,
-        ),
-        Model(
-            id = "claude-opus-5-5",
-            name = "Claude Opus 5.5 (AGY CLI)",
-            api = KnownApi.CLI_AGY,
-            provider = KnownProvider.AGY_CLI,
-            baseUrl = "",
-            reasoning = true,
-            thinkingLevelMap = googleUltraGemini4,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
-        ),
-        Model(
-            id = "claude-sonnet-5-5",
-            name = "Claude Sonnet 5.5 (AGY CLI)",
-            api = KnownApi.CLI_AGY,
-            provider = KnownProvider.AGY_CLI,
-            baseUrl = "",
-            reasoning = true,
-            thinkingLevelMap = googleUltraGemini4,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
-        ),
     )
+
+    private val cliDefaultByProvider: Map<String, Model> =
+        cliBackends.associateBy { it.provider.lowercase() }
+
+    /**
+     * Returns the fallback `default` model for a CLI provider (`codex-cli`, `claude-cli`, `agy-cli`,
+     * or `acp-*`), or `null` for non-CLI providers.
+     */
+    public fun cliDefaultModelFor(provider: String, defaultModelId: String = "default"): Model? {
+        val norm = provider.lowercase()
+        cliDefaultByProvider[norm]?.let { base ->
+            return if (defaultModelId.equals(base.id, ignoreCase = true)) base else base.copy(id = defaultModelId)
+        }
+        if (norm == KnownProvider.ACP_CLI || norm.startsWith("acp-")) {
+            val label = norm.removePrefix("acp-").ifBlank { "ACP" }
+            return Model(
+                id = defaultModelId,
+                name = "$label (ACP CLI)",
+                api = KnownApi.CLI_ACP,
+                provider = norm,
+                baseUrl = "",
+                reasoning = true,
+                input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+                cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            )
+        }
+        return null
+    }
 
     public val all: List<Model> = listOf(
         // Anthropic
@@ -882,7 +774,7 @@ public class ModelRegistry(
     private val apiKeyOverrides: MutableMap<String, String> = LinkedHashMap<String, String>().apply {
         for ((k, v) in apiKeyOverrides) put(k.lowercase(), v)
     }
-    private val models = LinkedHashMap<Pair<String, String>, Model>()
+    private val modelsByProvider = LinkedHashMap<String, LinkedHashMap<String, Model>>()
     @Volatile
     private var authAvailabilityChecker: ((String) -> Boolean)? = authAvailabilityChecker
 
@@ -891,18 +783,90 @@ public class ModelRegistry(
     }
 
     public fun register(model: Model) {
+        val normProvider = model.provider.lowercase()
+        val normId = model.id.lowercase()
         lock.withLock {
-            models[model.provider.lowercase() to model.id.lowercase()] = model
+            modelsByProvider.getOrPut(normProvider) { LinkedHashMap() }[normId] = model
+        }
+    }
+
+    /**
+     * Atomically replaces all registered models for [provider] with [newModels], preserving the
+     * provider's original slot position in the catalog order when it was already present.
+     */
+    public fun replaceProviderModels(provider: String, newModels: List<Model>) {
+        replaceProviderModelsIfChanged(provider, newModels)
+    }
+
+    /**
+     * Atomically replaces all registered models for [provider] with [newModels] in `O(|newModels|)`
+     * time while preserving the provider's original catalog slot position. Returns `false` with
+     * zero mutation or allocation when the provider's ordered model list is already structurally
+     * identical.
+     */
+    public fun replaceProviderModelsIfChanged(provider: String, newModels: List<Model>): Boolean {
+        val normProvider = provider.lowercase()
+        return lock.withLock {
+            val existingBucket = modelsByProvider[normProvider]
+            if (existingBucket != null && existingBucket.size == newModels.size) {
+                var same = true
+                val iter = existingBucket.entries.iterator()
+                for (m in newModels) {
+                    if (!iter.hasNext()) {
+                        same = false
+                        break
+                    }
+                    val (existingId, existingModel) = iter.next()
+                    if (existingModel !== m && (
+                        !m.provider.equals(normProvider, ignoreCase = true) ||
+                            existingId != m.id.lowercase() ||
+                            existingModel != m
+                        )
+                    ) {
+                        same = false
+                        break
+                    }
+                }
+                if (same) return@withLock false
+            }
+            if (newModels.isEmpty()) {
+                return@withLock modelsByProvider.remove(normProvider) != null
+            }
+            val targetBucket = existingBucket ?: LinkedHashMap<String, Model>(newModels.size * 2).also {
+                modelsByProvider[normProvider] = it
+            }
+            targetBucket.clear()
+            for (m in newModels) {
+                val p = m.provider.lowercase()
+                if (p == normProvider) {
+                    targetBucket[m.id.lowercase()] = m
+                } else {
+                    modelsByProvider.getOrPut(p) { LinkedHashMap() }[m.id.lowercase()] = m
+                }
+            }
+            if (targetBucket.isEmpty()) {
+                modelsByProvider.remove(normProvider)
+            }
+            true
         }
     }
 
     public fun getAll(provider: String? = null): List<Model> = lock.withLock {
-        if (provider == null) models.values.toList()
-        else models.values.filter { it.provider.equals(provider, ignoreCase = true) }
+        if (provider == null) {
+            var total = 0
+            for (bucket in modelsByProvider.values) total += bucket.size
+            val out = ArrayList<Model>(total)
+            for (bucket in modelsByProvider.values) {
+                out.addAll(bucket.values)
+            }
+            out
+        } else {
+            modelsByProvider[provider.lowercase()]?.values?.toList().orEmpty()
+        }
     }
 
     public fun find(provider: String, modelId: String): Model? = lock.withLock {
-        models[provider.lowercase() to modelId.lowercase()]
+        modelsByProvider[provider.lowercase()]?.get(modelId.lowercase())
     }
 
     /**
@@ -910,11 +874,15 @@ public class ModelRegistry(
      * first registered model for that provider.
      */
     public fun findDefaultForProvider(provider: String): Model? {
-        val preferredId = BuiltInModels.defaultModelIdByProvider[provider.lowercase()]
-        if (preferredId != null) {
-            find(provider, preferredId)?.let { return it }
+        val normProvider = provider.lowercase()
+        val preferredId = BuiltInModels.defaultModelIdByProvider[normProvider]
+        return lock.withLock {
+            val bucket = modelsByProvider[normProvider] ?: return@withLock null
+            if (preferredId != null) {
+                bucket[preferredId.lowercase()]?.let { return@withLock it }
+            }
+            bucket.values.firstOrNull()
         }
-        return getAll(provider).firstOrNull()
     }
 
     /**
@@ -981,20 +949,23 @@ public class ModelRegistry(
         var bareCandidates: List<Model>? = null
         lock.withLock {
             if (providerHint != null) {
-                directFound = models[providerHint.lowercase() to spec.lowercase()]
-                    ?: if (modelId != spec) models[providerHint.lowercase() to modelId.lowercase()] else null
+                val bucket = modelsByProvider[providerHint.lowercase()]
+                directFound = bucket?.get(spec.lowercase())
+                    ?: if (modelId != spec) bucket?.get(modelId.lowercase()) else null
             } else if (provider != null) {
                 // Prefer explicit provider/modelId O(1) lookup first so direct providers (e.g.
                 // anthropic/claude-sonnet-4-5) are never hijacked by slash-bearing IDs on other providers,
                 // then fall back to exact slash-bearing IDs (e.g. meta-llama/llama-3.3-70b).
-                val direct = models[provider.lowercase() to modelId.lowercase()]
+                val direct = modelsByProvider[provider.lowercase()]?.get(modelId.lowercase())
                 if (direct != null) {
                     directFound = direct
                 } else {
-                    bareCandidates = models.values.filter { it.id.equals(spec, ignoreCase = true) }
+                    val specLower = spec.lowercase()
+                    bareCandidates = modelsByProvider.values.mapNotNull { it[specLower] }
                 }
             } else {
-                bareCandidates = models.values.filter { it.id.equals(spec, ignoreCase = true) }
+                val specLower = spec.lowercase()
+                bareCandidates = modelsByProvider.values.mapNotNull { it[specLower] }
             }
         }
         val found = directFound ?: bareCandidates?.let { candidates ->
@@ -1016,14 +987,35 @@ public class ModelRegistry(
         val resolvedApi = apiOverride ?: defaultApiForProvider(resolvedProvider)
         val resolvedBaseUrl = baseUrlOverride ?: defaultBaseUrlForProvider(resolvedProvider) ?: return null
         val isCli = isCliApi(resolvedApi)
+        if (isCli) {
+            val cliTemplate = BuiltInModels.cliDefaultModelFor(resolvedProvider)
+            if (modelId.equals("default", ignoreCase = true) && cliTemplate != null) {
+                return cliTemplate.copy(
+                    api = resolvedApi,
+                    baseUrl = resolvedBaseUrl,
+                )
+            }
+            return Model(
+                id = modelId,
+                name = modelId,
+                api = resolvedApi,
+                provider = resolvedProvider,
+                baseUrl = resolvedBaseUrl,
+                reasoning = true,
+                input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+                cost = ModelCost(),
+                contextWindow = cliTemplate?.contextWindow ?: 128_000,
+                maxTokens = cliTemplate?.maxTokens ?: 16_384,
+            )
+        }
         return Model(
             id = modelId,
             name = modelId,
             api = resolvedApi,
             provider = resolvedProvider,
             baseUrl = resolvedBaseUrl,
-            reasoning = isCli,
-            input = if (isCli) listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE) else listOf(ModelInputModality.TEXT),
+            reasoning = false,
+            input = listOf(ModelInputModality.TEXT),
             cost = ModelCost(),
         )
     }
@@ -1059,13 +1051,20 @@ public class ModelRegistry(
     }
 
     public fun getAvailable(): List<Model> {
-        val snapshot = lock.withLock { models.values.toList() }
-        val providerCache = HashMap<String, Boolean>()
-        return snapshot.filter { model ->
-            providerCache.getOrPut(model.provider.lowercase()) {
-                isProviderAvailable(model.provider)
+        val buckets = lock.withLock {
+            modelsByProvider.entries.map { (p, b) -> p to b.values.toList() }
+        }
+        val out = ArrayList<Model>()
+        for ((providerKey, list) in buckets) {
+            if (list.isEmpty()) continue
+            val sampleProvider = list.first().provider
+            if (isProviderAvailable(sampleProvider)) {
+                out.addAll(list)
+            } else if (providerKey != sampleProvider.lowercase() && isProviderAvailable(providerKey)) {
+                out.addAll(list)
             }
         }
+        return out
     }
 
     private fun defaultApiForProvider(provider: String): String = when (provider.lowercase()) {

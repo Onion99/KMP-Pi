@@ -6,6 +6,7 @@ import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.isCliProvider
 import dev.pi.ai.util.createPiLock
 import dev.pi.coding.compaction.CompactionResult
 import dev.pi.coding.extensions.ExtensionUiContext
@@ -74,6 +75,7 @@ public suspend fun runRpcMode(
     session: AgentSession,
     readLine: suspend () -> String?,
     writeLine: suspend (String) -> Unit,
+    refreshCliModelsOnStart: Boolean = false,
 ): Unit = coroutineScope {
     val writeMutex = Mutex()
     suspend fun emitLine(line: String) = writeMutex.withLock { writeLine(line) }
@@ -89,6 +91,21 @@ public suspend fun runRpcMode(
 
     val activeAsyncJobs = mutableListOf<Job>()
     val abortableCommandJobs = mutableListOf<AbortableRpcCommand>()
+    // Background non-blocking CLI model discovery so RPC answers `get_state` / `prompt` / `set_model`
+    // immediately without stalling startup behind slow/unauthenticated local CLI subprocesses.
+    val cliRefreshJob: Job? = if (refreshCliModelsOnStart && session.cliBackendRegistry != null) {
+        launch {
+            try {
+                session.refreshCliModels(forceRefresh = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Keep cached / fallback `default` CLI models on transient discovery errors.
+            }
+        }
+    } else {
+        null
+    }
 
     try {
         while (true) {
@@ -133,6 +150,7 @@ public suspend fun runRpcMode(
                     cmd = cmdObj,
                     activeAsyncJobs = activeAsyncJobs,
                     abortableCommandJobs = abortableCommandJobs,
+                    cliRefreshJob = cliRefreshJob,
                     emit = ::emitJson,
                 )
             } catch (e: CancellationException) {
@@ -142,11 +160,13 @@ public suspend fun runRpcMode(
             }
         }
         // EOF on stdin: no further `extension_ui_response` can arrive, so cancel pending UI dialogs
-        // before joining active async jobs so a waiting extension dialog never hangs shutdown.
+        // and background CLI discovery before joining active async jobs so shutdown never hangs.
+        cliRefreshJob?.cancel()
         uiBridge.cancelAllPending("RPC input stream closed")
         activeAsyncJobs.forEach { it.join() }
         uiBridge.flushPendingNotifications()
     } finally {
+        cliRefreshJob?.cancel()
         uiBridge.cancelAllPending("RPC mode stopped")
         if (session.uiContext === uiBridge) {
             session.uiContext = previousUiContext
@@ -407,6 +427,7 @@ private suspend fun handleRpcCommand(
     cmd: JsonObject,
     activeAsyncJobs: MutableList<Job>,
     abortableCommandJobs: MutableList<AbortableRpcCommand>,
+    cliRefreshJob: Job? = null,
     emit: suspend (JsonObject) -> Unit,
 ) {
     when (type) {
@@ -527,6 +548,7 @@ private suspend fun handleRpcCommand(
             val modelId = cmd["modelId"]?.jsonPrimitive?.contentOrNull
                 ?: return emit(rpcError(id, type, "Missing 'modelId'"))
             val model = session.modelRegistry.find(provider, modelId)
+                ?: (if (isCliProvider(provider)) session.modelRegistry.resolve(modelId, providerHint = provider) else null)
                 ?: return emit(rpcError(id, type, "Model not found: $provider/$modelId"))
             session.setModel(model)
             emit(rpcSuccess(id, type, PiAiJson.encodeToJsonElement(Model.serializer(), model)))
@@ -541,6 +563,9 @@ private suspend fun handleRpcCommand(
             emit(rpcSuccess(id, type, data))
         }
         "get_available_models" -> {
+            if (cliRefreshJob != null && cliRefreshJob.isActive) {
+                cliRefreshJob.join()
+            }
             val models = session.modelRegistry.getAvailable()
             emit(
                 rpcSuccess(

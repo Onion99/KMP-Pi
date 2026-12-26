@@ -1,6 +1,9 @@
 package dev.pi.cli.driver
 
 import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelCost
+import dev.pi.ai.model.ModelInputModality
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
@@ -230,6 +233,126 @@ public object AcpProtocol {
             ?: (caps["session_capabilities"] as? JsonObject)
             ?: return false
         return sessCaps["fork"] != null
+    }
+
+    public fun supportsCloseSession(initResult: JsonObject?): Boolean {
+        val caps = initResult?.get("agentCapabilities") as? JsonObject ?: return false
+        val sessCaps = (caps["sessionCapabilities"] as? JsonObject)
+            ?: (caps["session_capabilities"] as? JsonObject)
+            ?: return false
+        return sessCaps["close"] != null
+    }
+
+    /**
+     * Extracts available models advertised in an ACP `session/new` (or `session/load`) response.
+     * Prefers `configOptions` (`category == "model"` / `id == "model"` + optional `thought_level`)
+     * and falls back to `models.availableModels`, placing the server's active/default model first.
+     */
+    public fun parseDiscoveredModels(
+        sessionPayload: JsonObject?,
+        providerId: String,
+        api: String,
+        displaySuffix: String,
+    ): List<Model> {
+        if (sessionPayload == null) return emptyList()
+        val configArr = sessionPayload["configOptions"] as? JsonArray
+        var modelCfgObj: JsonObject? = null
+        var thoughtCfgObj: JsonObject? = null
+        if (configArr != null) {
+            for (el in configArr) {
+                val obj = el as? JsonObject ?: continue
+                val id = obj.str("id")?.lowercase()
+                val cat = obj.str("category")?.lowercase()
+                if (modelCfgObj == null && (cat == "model" || id == "model")) {
+                    modelCfgObj = obj
+                }
+                if (thoughtCfgObj == null && (cat == "thought_level" || id == "thought_level")) {
+                    thoughtCfgObj = obj
+                }
+            }
+        }
+
+        val effortMap = parseThoughtConfigOptionMap(thoughtCfgObj)
+        val hasEffort = effortMap == null || effortMap.values.any { it != null && it != "none" && it != "off" }
+
+        val rawEntries = mutableListOf<Pair<String, String>>()
+        var currentId: String? = null
+
+        if (modelCfgObj != null) {
+            currentId = modelCfgObj.str("currentValue")?.takeIf { it.isNotBlank() }
+            val opts = modelCfgObj["options"] as? JsonArray
+            if (opts != null) {
+                for (opt in opts) {
+                    val o = opt as? JsonObject ?: continue
+                    val value = o.str("value")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    val name = o.str("name")?.trim()?.takeIf { it.isNotEmpty() } ?: value
+                    rawEntries += value to name
+                }
+            }
+        }
+
+        if (rawEntries.isEmpty()) {
+            val modelsObj = sessionPayload["models"] as? JsonObject
+            if (modelsObj != null) {
+                currentId = modelsObj.str("currentModelId")?.takeIf { it.isNotBlank() }
+                val avail = modelsObj["availableModels"] as? JsonArray
+                if (avail != null) {
+                    for (item in avail) {
+                        val o = item as? JsonObject ?: continue
+                        val id = (o.str("modelId") ?: o.str("id") ?: o.str("value"))?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                        val name = (o.str("name") ?: o.str("displayName"))?.trim()?.takeIf { it.isNotEmpty() } ?: id
+                        rawEntries += id to name
+                    }
+                }
+            }
+        }
+
+        if (rawEntries.isEmpty()) return emptyList()
+        val seen = HashSet<String>()
+        val firstList = mutableListOf<Model>()
+        val restList = mutableListOf<Model>()
+        for ((id, display) in rawEntries) {
+            if (!seen.add(id.lowercase())) continue
+            val model = Model(
+                id = id,
+                name = "$display ($displaySuffix)",
+                api = api,
+                provider = providerId,
+                baseUrl = "",
+                reasoning = hasEffort,
+                thinkingLevelMap = effortMap,
+                input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+                cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            )
+            if (currentId != null && id.equals(currentId, ignoreCase = true)) {
+                firstList += model
+            } else {
+                restList += model
+            }
+        }
+        return firstList + restList
+    }
+
+    private fun parseThoughtConfigOptionMap(thoughtCfg: JsonObject?): Map<ThinkingLevel, String?>? {
+        val opts = thoughtCfg?.get("options") as? JsonArray ?: return null
+        if (opts.isEmpty()) return null
+        val supported = LinkedHashMap<ThinkingLevel, String>()
+        for (el in opts) {
+            val raw = (el as? JsonObject)?.str("value")?.trim()?.lowercase() ?: continue
+            val level = when (raw) {
+                "off", "none" -> ThinkingLevel.OFF
+                "minimal", "min" -> ThinkingLevel.MINIMAL
+                "low" -> ThinkingLevel.LOW
+                "medium", "med" -> ThinkingLevel.MEDIUM
+                "high" -> ThinkingLevel.HIGH
+                "xhigh", "extra", "extra_high", "xhi" -> ThinkingLevel.XHIGH
+                "max" -> ThinkingLevel.MAX
+                else -> null
+            } ?: continue
+            supported[level] = raw
+        }
+        if (supported.isEmpty()) return null
+        return ThinkingLevel.entries.associateWith { supported[it] }
     }
 
     public suspend fun handleSessionUpdate(

@@ -7,10 +7,14 @@ import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelCost
+import dev.pi.ai.model.ModelInputModality
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
 import dev.pi.cli.config.CliMcpMode
@@ -33,9 +37,17 @@ import dev.pi.cli.process.deleteTempFileQuietly
 import dev.pi.cli.process.isCliProcessSupported
 import dev.pi.cli.process.resolveCliExecutable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -46,6 +58,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -69,7 +82,23 @@ public class ClaudeStreamJsonDriver(
     private val platformSupported: () -> Boolean = ::isCliProcessSupported,
     private val tempFileCreator: (String, String, ByteArray) -> String = ::createPrivateTempFile,
     private val tempFileDeleter: (String) -> Unit = ::deleteTempFileQuietly,
+    backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : CliDriver {
+
+    private val teardownLock: PiLock = createPiLock()
+    private val teardownJobs = LinkedHashSet<Job>()
+    private val teardownScope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+
+    private fun launchAsyncTeardown(proc: StdioLineProcess) {
+        val job = teardownScope.launch(start = CoroutineStart.LAZY) {
+            withContext(NonCancellable) {
+                runCatching { proc.close(graceMs = 50L, destroyGraceMs = 500L) }
+            }
+        }
+        teardownLock.withLock { teardownJobs.add(job) }
+        job.invokeOnCompletion { teardownLock.withLock { teardownJobs.remove(job) } }
+        job.start()
+    }
 
     override val providerId: String = KnownProvider.CLAUDE_CLI
     override val api: String = KnownApi.CLI_CLAUDE
@@ -116,14 +145,22 @@ public class ClaudeStreamJsonDriver(
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val (ver, auth) = coroutineScope {
             val verJob = async {
-                runCatching {
+                try {
                     commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
             val authJob = async {
-                runCatching {
+                try {
                     commandRunner.run(exe, listOf("auth", "status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
             verJob.await() to authJob.await()
         }
@@ -137,6 +174,69 @@ public class ClaudeStreamJsonDriver(
                 CliProbeStatus(providerId, CliAvailabilityState.READY, exe, versionStr, "claude-stream-json", "Installed (auth status unsupported by CLI version)")
             else ->
                 CliProbeStatus(providerId, CliAvailabilityState.NOT_AUTHENTICATED, exe, versionStr, "claude-stream-json", combined.ifBlank { "Run `claude auth login`" })
+        }
+    }
+
+    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+        if (!platformSupported()) return emptyList()
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: "claude"
+        val exe = executableResolver(cmd, null) ?: return emptyList()
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
+        var proc: StdioLineProcess? = null
+        var handedOff = false
+        return try {
+            proc = processFactory.spawn(
+                LineProcessOptions(
+                    command = exe,
+                    args = listOf(
+                        "-p",
+                        "--input-format",
+                        "stream-json",
+                        "--output-format",
+                        "stream-json",
+                        "--verbose",
+                    ) + config.extraArgs,
+                    env = envPlan.overrideEnv,
+                    removeEnvKeys = envPlan.removeKeys,
+                ),
+            )
+            val reqId = "pi_init_models"
+            val initFrame = buildJsonObject {
+                put("type", "control_request")
+                put("request_id", reqId)
+                put("request", buildJsonObject { put("subtype", "initialize") })
+            }
+            proc.writeLine(PiAiJson.encodeToString(JsonObject.serializer(), initFrame))
+            val discovered = withTimeoutOrNull(8_000L) {
+                while (true) {
+                    val line = proc.readLine() ?: return@withTimeoutOrNull emptyList()
+                    val obj = runCatching { PiAiJson.parseToJsonElement(line.trim()) as? JsonObject }.getOrNull() ?: continue
+                    if (obj.str("type") != "control_response") continue
+                    val outerResp = obj["response"] as? JsonObject ?: continue
+                    val respReqId = outerResp.str("request_id")
+                    if (respReqId != null && respReqId != reqId) continue
+                    if (outerResp.str("subtype").equals("error", ignoreCase = true)) {
+                        return@withTimeoutOrNull emptyList()
+                    }
+                    val inner = (outerResp["response"] as? JsonObject) ?: outerResp
+                    return@withTimeoutOrNull parseClaudeInitializeModels(inner)
+                }
+                emptyList()
+            }
+            val models = discovered.orEmpty()
+            launchAsyncTeardown(proc)
+            handedOff = true
+            models
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            if (!handedOff) {
+                withContext(NonCancellable) {
+                    runCatching { proc?.close(graceMs = 50L, destroyGraceMs = 500L) }
+                }
+            }
         }
     }
 
@@ -790,6 +890,106 @@ public class ClaudeStreamJsonDriver(
 
     override suspend fun close() {
         processPool.invalidateProvider(providerId)
+        val pending = teardownLock.withLock { teardownJobs.toList() }
+        for (j in pending) runCatching { j.join() }
+        teardownScope.cancel()
+    }
+
+    public companion object {
+        /**
+         * Parses the `models` array from a Claude Code CLI `stream-json` `initialize` control response.
+         */
+        public fun parseClaudeInitializeModels(payload: JsonObject?): List<Model> {
+            val arr = payload?.get("models") as? JsonArray ?: return emptyList()
+            val nonDefaultValues = HashSet<String>()
+            for (el in arr) {
+                val obj = el as? JsonObject ?: continue
+                val v = (obj["value"] as? JsonPrimitive)?.contentOrNull?.trim()
+                if (!v.isNullOrEmpty() && !v.equals("default", ignoreCase = true)) {
+                    nonDefaultValues += v.lowercase()
+                }
+            }
+            val models = mutableListOf<Model>()
+            val seenIds = HashSet<String>()
+            for (el in arr) {
+                val obj = el as? JsonObject ?: continue
+                val rawValue = (obj["value"] as? JsonPrimitive)?.contentOrNull?.trim()
+                    ?: (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim()
+                val resolvedModel = (obj["resolvedModel"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val effectiveId = when {
+                    rawValue.isNullOrEmpty() -> resolvedModel ?: continue
+                    rawValue.equals("default", ignoreCase = true) -> {
+                        if (resolvedModel != null && resolvedModel.lowercase() !in nonDefaultValues) {
+                            resolvedModel
+                        } else if (nonDefaultValues.isNotEmpty()) {
+                            continue
+                        } else {
+                            rawValue
+                        }
+                    }
+                    else -> rawValue
+                }
+                if (!seenIds.add(effectiveId.lowercase())) continue
+                val rawDisplay = (obj["displayName"] as? JsonPrimitive)?.contentOrNull?.trim()
+                    ?: (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()
+                    ?: effectiveId
+                val effortMap = parseClaudeEffortMap(obj["supportedEffortLevels"] as? JsonArray)
+                val supportsEffort = (obj["supportsEffort"] as? JsonPrimitive)?.booleanOrNull
+                val reasoning = when {
+                    effortMap != null -> effortMap.values.any { it != null && it != "none" && it != "off" }
+                    supportsEffort != null -> supportsEffort
+                    else -> true
+                }
+                val explicitCtx = (obj["contextWindow"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+                val contextWindow = explicitCtx
+                    ?: if (effectiveId.contains("[1m]", ignoreCase = true) || rawDisplay.contains("1M", ignoreCase = true)) {
+                        1_000_000
+                    } else {
+                        200_000
+                    }
+                val maxTokens = (obj["maxTokens"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 } ?: 64_000
+                models += Model(
+                    id = effectiveId,
+                    name = "$rawDisplay (Claude CLI)",
+                    api = KnownApi.CLI_CLAUDE,
+                    provider = KnownProvider.CLAUDE_CLI,
+                    baseUrl = "",
+                    reasoning = reasoning,
+                    thinkingLevelMap = effortMap,
+                    input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+                    cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+                    contextWindow = contextWindow,
+                    maxTokens = maxTokens,
+                )
+            }
+            return models
+        }
+
+        private fun parseClaudeEffortMap(arr: JsonArray?): Map<ThinkingLevel, String?>? {
+            if (arr == null || arr.isEmpty()) return null
+            val supported = LinkedHashMap<ThinkingLevel, String>()
+            for (el in arr) {
+                val raw = when (el) {
+                    is JsonPrimitive -> el.contentOrNull
+                    is JsonObject -> (el["value"] as? JsonPrimitive)?.contentOrNull
+                        ?: (el["level"] as? JsonPrimitive)?.contentOrNull
+                    else -> null
+                }?.trim()?.lowercase() ?: continue
+                val level = when (raw) {
+                    "none", "off" -> ThinkingLevel.OFF
+                    "minimal", "min" -> ThinkingLevel.MINIMAL
+                    "low" -> ThinkingLevel.LOW
+                    "medium", "med" -> ThinkingLevel.MEDIUM
+                    "high" -> ThinkingLevel.HIGH
+                    "xhigh", "extra", "extra_high" -> ThinkingLevel.XHIGH
+                    "max" -> ThinkingLevel.MAX
+                    else -> null
+                } ?: continue
+                supported[level] = raw
+            }
+            if (supported.isEmpty()) return null
+            return ThinkingLevel.entries.associateWith { supported[it] }
+        }
     }
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull

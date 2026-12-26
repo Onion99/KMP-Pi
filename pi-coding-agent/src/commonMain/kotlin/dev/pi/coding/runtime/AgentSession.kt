@@ -30,6 +30,7 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.model.isCliBackend
+import dev.pi.ai.model.isCliProvider
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.config.CliProtocolMode
@@ -325,6 +326,7 @@ public class AgentSession(
     public val cliBackendRegistry: CliBackendRegistry? = null,
     initialCliPermissionOverride: CliPermissionPolicy? = null,
     initialCliProtocolOverride: CliProtocolMode? = null,
+    initialCustomCliModels: List<Model> = emptyList(),
     private val baseTools: List<AgentTool> = agent.tools,
     private var defaultSystemMessage: SystemMessage? = agent.messages.firstOrNull()?.asSystemOrNull(),
     public val projectTrustBlockedMcp: Boolean = false,
@@ -366,17 +368,53 @@ public class AgentSession(
     public fun currentCliBinding(providerId: String = model.provider): CliSessionBinding? =
         SessionManagerCliBindingStore { sessionManager }.findLatestBindingOnBranch(providerId)
 
+    @Volatile
+    private var customCliModels: List<Model> = initialCustomCliModels
+
+    public data class CliModelRefreshResult(
+        val discoveredCount: Int,
+        val changed: Boolean,
+    )
+
     /**
-     * Asynchronously discovers models exposed by enabled local CLI backends and registers them into [modelRegistry].
+     * Asynchronously discovers models exposed by enabled local CLI backends, reconciles them into
+     * [modelRegistry], and reports both total discovered models and whether registry or active model
+     * metadata actually changed.
      */
-    public suspend fun refreshCliModels(forceRefresh: Boolean = false): Int {
-        val reg = cliBackendRegistry ?: return 0
-        val discovered = reg.discoverAllModels(settingsManager.getCliBackendsSettings(), forceRefresh = forceRefresh)
-        for (m in discovered) {
-            modelRegistry.register(m)
+    public suspend fun refreshCliModelsDetailed(forceRefresh: Boolean = false): CliModelRefreshResult {
+        val reg = cliBackendRegistry ?: return CliModelRefreshResult(0, changed = false)
+        val cliSettings = settingsManager.getCliBackendsSettings()
+        val discoveredByProvider = reg.discoverModelsByProvider(cliSettings, forceRefresh = forceRefresh)
+        val syncResult = reg.syncModelsToRegistryWithStatus(
+            registry = modelRegistry,
+            discoveredByProvider = discoveredByProvider,
+            settings = cliSettings,
+            preservedModels = customCliModels,
+        )
+        var changed = syncResult.registryChanged
+        // Upgrade active CLI model metadata in-place (e.g. cold-start placeholder gains thinkingLevelMap/contextWindow).
+        val cur = agent.model
+        if (cur.isCliBackend) {
+            val refreshed = modelRegistry.find(cur.provider, cur.id)
+            if (refreshed != null && refreshed != cur) {
+                agent.model = refreshed
+                changed = true
+                val clamped = clampThinkingLevel(refreshed, agent.thinkingLevel)
+                if (clamped != agent.thinkingLevel) {
+                    agent.thinkingLevel = clamped
+                }
+            }
         }
-        return discovered.size
+        return CliModelRefreshResult(discoveredCount = syncResult.discoveredCount, changed = changed)
     }
+
+    /**
+     * Asynchronously discovers models exposed by enabled local CLI backends and reconciles them into [modelRegistry].
+     * Providers with discovered models replace their fallback `default` entry; providers whose discovery returns
+     * empty retain/restore their `default` fallback.
+     */
+    public suspend fun refreshCliModels(forceRefresh: Boolean = false): Int =
+        refreshCliModelsDetailed(forceRefresh = forceRefresh).discoveredCount
 
     /**
      * Background pre-warms the currently selected CLI backend's warm process connection
@@ -1143,6 +1181,7 @@ public class AgentSession(
             fs = fs,
         )
         ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
+        customCliModels = loadedModels.models.filter { isCliProvider(it.provider) }
         cliBackendRegistry?.invalidateCaches()
         cliBackendRegistry?.syncCustomAcpDrivers(settingsManager.getCliBackendsSettings())
 
@@ -1648,7 +1687,9 @@ public class AgentSession(
         agent.messages = ensureSystemMessage(ctx.messages)
         agent.sessionId = sessionManager.getSessionId()
         ctx.model?.let { ref ->
-            modelRegistry.find(ref.provider, ref.modelId)?.let { agent.model = it }
+            val found = modelRegistry.find(ref.provider, ref.modelId)
+                ?: if (isCliProvider(ref.provider)) modelRegistry.resolve(ref.modelId, providerHint = ref.provider) else null
+            found?.let { agent.model = it }
         }
         if (sessionManager.getBranch().any { it is dev.pi.coding.session.ThinkingLevelChangeEntry }) {
             ThinkingLevel.entries.firstOrNull { it.name.equals(ctx.thinkingLevel, ignoreCase = true) }?.let {

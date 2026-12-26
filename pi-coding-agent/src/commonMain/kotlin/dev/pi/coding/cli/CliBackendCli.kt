@@ -1,5 +1,6 @@
 package dev.pi.coding.cli
 
+import dev.pi.ai.model.Model
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.availableThinkingLevels
@@ -65,28 +66,46 @@ public suspend fun runCliBackendCli(
         "models" -> {
             val targetArg = rest.firstOrNull { !it.startsWith("-") }
             val forceRefresh = "--refresh" in rest || "-r" in rest
-            val models = if (targetArg != null) {
+            if (targetArg != null) {
                 val providerId = resolveCliBackendProviderId(targetArg, settings.customAcp)
                 if (providerId == null) {
                     terminal.stderr("Unknown CLI backend '$targetArg'. Try: codex, claude, agy.\n")
                     return 2
                 }
-                registry.discoverModels(providerId, settings, forceRefresh = forceRefresh)
-            } else {
-                registry.discoverAllModels(settings, forceRefresh = forceRefresh)
-            }
-            if (models.isEmpty()) {
-                terminal.stdout("No dynamic CLI models discovered (built-in `default` fallback models remain available).\n")
+                val models = registry.discoverModels(providerId, settings, forceRefresh = forceRefresh)
+                if (models.isEmpty()) {
+                    val fallback = registry.fallbackDefaultModelFor(providerId, settings)
+                    if (fallback != null) {
+                        printCliModelLine(terminal, fallback, isFallback = true)
+                    } else {
+                        terminal.stdout("No dynamic CLI models discovered for '$providerId'.\n")
+                    }
+                    return 0
+                }
+                for (m in models) {
+                    printCliModelLine(terminal, m, isFallback = false)
+                }
                 return 0
             }
-            for (m in models) {
-                val levels = availableThinkingLevels(m)
-                val effortTag = if (m.reasoning && levels.any { it != ThinkingLevel.OFF }) {
-                    ", effort=${levels.joinToString("|") { it.name.lowercase() }}"
+
+            val discoveredByProvider = registry.discoverModelsByProvider(settings, forceRefresh = forceRefresh)
+            var printed = 0
+            for ((providerId, models) in discoveredByProvider) {
+                if (!settings.configForProvider(providerId).enabled) continue
+                if (models.isNotEmpty()) {
+                    for (m in models) {
+                        printCliModelLine(terminal, m, isFallback = false)
+                        printed++
+                    }
                 } else {
-                    ""
+                    registry.fallbackDefaultModelFor(providerId, settings)?.let { fallback ->
+                        printCliModelLine(terminal, fallback, isFallback = true)
+                        printed++
+                    }
                 }
-                terminal.stdout("${m.provider}/${m.id}\t${m.name} (ctx=${m.contextWindow}$effortTag)\n")
+            }
+            if (printed == 0) {
+                terminal.stdout("No CLI backends enabled.\n")
             }
             0
         }
@@ -120,4 +139,15 @@ public suspend fun runCliBackendCli(
             2
         }
     }
+}
+
+private fun printCliModelLine(terminal: AuthTerminal, m: Model, isFallback: Boolean) {
+    val levels = availableThinkingLevels(m)
+    val effortTag = if (m.reasoning && levels.any { it != ThinkingLevel.OFF }) {
+        ", effort=${levels.joinToString("|") { it.name.lowercase() }}"
+    } else {
+        ""
+    }
+    val fallbackTag = if (isFallback) ", fallback" else ""
+    terminal.stdout("${m.provider}/${m.id}\t${m.name} (ctx=${m.contextWindow}$effortTag$fallbackTag)\n")
 }

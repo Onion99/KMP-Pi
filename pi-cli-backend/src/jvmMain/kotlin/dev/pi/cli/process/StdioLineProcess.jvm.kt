@@ -15,6 +15,7 @@ import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
@@ -270,10 +271,38 @@ public actual fun flushCliDebugLogs() {
 // Axis 1: File & auth metadata fingerprinting (never reads credential bytes) + discovery cache I/O
 // =================================================================================================
 
+private fun readRegularFileStamp(file: File): Pair<Long, Long>? = try {
+    val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+    if (!attrs.isRegularFile) null else attrs.lastModifiedTime().toMillis() to attrs.size()
+} catch (_: Throwable) {
+    null
+}
+
 public actual fun cliFileFingerprint(path: String): String? {
-    val f = File(path)
-    if (!f.exists()) return null
-    return "${f.lastModified()}|${f.length()}"
+    val (mtime, size) = readRegularFileStamp(File(path)) ?: return null
+    return "$mtime|$size"
+}
+
+private fun fnv1a64(text: String): Long {
+    var h = -3750763034362895579L // 0xcbf29ce484222325
+    for (i in 0 until text.length) {
+        h = h xor text[i].code.toLong()
+        h *= 1099511628211L // 0x100000001b3
+    }
+    return h
+}
+
+public actual fun cliPathEnvFingerprint(): String {
+    val env = System.getenv()
+    val pathVal = envLookupIgnoreCase(env, "PATH").orEmpty()
+    val extVal = if (isJvmWindows()) envLookupIgnoreCase(env, "PATHEXT").orEmpty() else ""
+    return "${fnv1a64(pathVal)}:${fnv1a64(extVal)}"
+}
+
+public actual fun cliCurrentWorkingDir(): String {
+    val raw = System.getProperty("user.dir")?.takeIf { it.isNotBlank() }
+    val dir = if (raw != null) File(raw) else File(".")
+    return runCatching { dir.absoluteFile.normalize().path }.getOrDefault(dir.absolutePath)
 }
 
 public actual fun cliAuthMetadataFingerprint(providerId: String): String {
@@ -296,7 +325,8 @@ public actual fun cliAuthMetadataFingerprint(providerId: String): String {
     }
     if (paths.isEmpty()) return ""
     return paths.joinToString(";") { f ->
-        if (f.exists()) "${f.name}:${f.lastModified()}:${f.length()}" else "${f.name}:0"
+        val stamp = readRegularFileStamp(f)
+        if (stamp != null) "${f.name}:${stamp.first}:${stamp.second}" else "${f.name}:0"
     }
 }
 
@@ -324,7 +354,7 @@ public actual fun writeCliCacheText(path: String, text: String) {
     runCatching {
         val target = File(path)
         target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.tmp")
+        val tmp = File(target.parentFile, "${target.name}.${Thread.currentThread().threadId()}.${System.nanoTime()}.tmp")
         tmp.writeText(text, StandardCharsets.UTF_8)
         try {
             Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)

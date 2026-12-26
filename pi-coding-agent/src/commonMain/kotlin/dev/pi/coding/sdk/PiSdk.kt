@@ -43,6 +43,7 @@ import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
+import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.coding.resources.BuildSystemPromptOptions
 import dev.pi.coding.resources.ModelsConfigLoader
 import dev.pi.coding.resources.ProjectTrustStore
@@ -127,8 +128,15 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
     val authManager = options.authManager ?: createCodingAgentAuthManager(agentDir = options.agentDir)
     val cliSettings = settingsManager.getCliBackendsSettings()
+    val customCliModels = loadedModels.models.filter { isCliProvider(it.provider) }
+    val cliDiscoveryCachePath = if (fs === defaultFileSystem()) {
+        fs.resolve(resolveAgentDir(options.agentDir, fs), "cli-discovery-cache.json")
+    } else {
+        null
+    }
     val cliRegistry = options.cliBackendRegistry ?: CliBackendRegistry(
         processPool = CliProcessPool(idleTimeoutMs = cliSettings.idleTimeoutMs),
+        discoveryCachePath = cliDiscoveryCachePath,
     )
     cliRegistry.syncCustomAcpDrivers(cliSettings)
     for ((rawName, cfg) in cliSettings.customAcp) {
@@ -148,6 +156,15 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
                 ),
             )
         }
+    }
+    val cachedCliModels = cliRegistry.getCachedModelsByProviderSync(cliSettings)
+    if (cachedCliModels.isNotEmpty()) {
+        cliRegistry.syncModelsToRegistry(
+            registry = modelRegistry,
+            discoveredByProvider = cachedCliModels,
+            settings = cliSettings,
+            preservedModels = customCliModels,
+        )
     }
     if (!modelRegistry.hasAuthAvailabilityChecker()) {
         modelRegistry.setAuthAvailabilityChecker { prov ->
@@ -224,6 +241,11 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         }
         ?: restored.model?.let { ref ->
             val resolved = modelRegistry.find(ref.provider, ref.modelId)
+                ?: if (isCliProvider(ref.provider)) {
+                    modelRegistry.resolve(ref.modelId, providerHint = ref.provider, baseUrlOverride = baseUrlOverride)
+                } else {
+                    null
+                }
             if (resolved == null) {
                 fallbackWarnings += "Could not restore session model '${ref.provider}/${ref.modelId}'."
             }
@@ -504,6 +526,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         cliBackendRegistry = cliRegistry,
         initialCliPermissionOverride = options.cliPermission,
         initialCliProtocolOverride = options.cliProtocol,
+        initialCustomCliModels = customCliModels,
         baseTools = allTools,
         defaultSystemMessage = leadingSystem,
         projectTrustBlockedMcp = projectTrustBlockedMcp,

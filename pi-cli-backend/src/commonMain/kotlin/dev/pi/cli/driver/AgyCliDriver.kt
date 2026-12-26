@@ -90,14 +90,22 @@ public class AgyCliDriver(
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val (ver, login) = coroutineScope {
             val verJob = async {
-                runCatching {
+                try {
                     commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
             val loginJob = async {
-                runCatching {
+                try {
                     commandRunner.run(exe, listOf("login", "--status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
             verJob.await() to loginJob.await()
         }
@@ -115,9 +123,13 @@ public class AgyCliDriver(
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "agy"
         val exe = executableResolver(cmd, null) ?: return emptyList()
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
-        val res = runCatching {
+        val res = try {
             commandRunner.run(exe, listOf("models"), null, envPlan.overrideEnv, envPlan.removeKeys, 8_000L)
-        }.getOrNull() ?: return emptyList()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            return emptyList()
+        }
         if (res.exitCode != 0) return emptyList()
         return parseAgyModelsOutput(res.stdout)
     }

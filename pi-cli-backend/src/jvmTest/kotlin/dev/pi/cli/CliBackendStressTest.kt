@@ -12,13 +12,21 @@ import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.UserMessage
+import dev.pi.cli.config.CliBackendsSettings
 import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.config.SingleCliBackendConfig
 import dev.pi.cli.driver.AgyCliDriver
 import dev.pi.cli.driver.ClaudeStreamJsonDriver
 import dev.pi.cli.driver.CliApprovalDecision
 import dev.pi.cli.driver.CliApprovalHandler
+import dev.pi.cli.driver.CliAvailabilityState
+import dev.pi.cli.driver.CliDriver
+import dev.pi.cli.driver.CliProbeStatus
+import dev.pi.cli.driver.CliTurnOutcome
 import dev.pi.cli.driver.CliTurnRequest
 import dev.pi.cli.driver.CodexAppServerDriver
+import dev.pi.cli.session.CliBackendRegistry
+import java.nio.file.Files
 import dev.pi.cli.process.CliProcessExitedException
 import dev.pi.cli.process.CliProcessPool
 import dev.pi.cli.process.JsonRpcRemoteException
@@ -654,5 +662,152 @@ class CliBackendStressTest {
             }
         }
         withTimeout(30_000L) { jobs.awaitAll() }
+    }
+
+    @Test
+    fun concurrentDiskCacheWritesPreserveAllProvidersAndNegativeCacheInvalidatesOnAuthOrBinaryChange(): Unit = runBlocking(Dispatchers.Default) {
+        val cacheFile = Files.createTempFile("pi-cli-cache-stress-", ".json").toFile()
+        cacheFile.delete()
+        try {
+            // 1. P0-2: 16 providers completing concurrently must all persist without overwriting each other
+            val customAcpMap = LinkedHashMap<String, dev.pi.cli.config.CustomAcpBackendConfig>()
+            val drivers = (0 until 16).map { i ->
+                val provId = "acp-worker-$i"
+                customAcpMap[provId] = dev.pi.cli.config.CustomAcpBackendConfig(command = "bin-$i", enabled = true)
+                object : CliDriver {
+                    override val providerId = provId
+                    override val api = KnownApi.CLI_ACP
+                    override val capabilities = dev.pi.agent.RuntimeCapabilities(executesToolsExternally = true)
+                    override suspend fun probeStatus(config: SingleCliBackendConfig) =
+                        CliProbeStatus(providerId, CliAvailabilityState.READY, "/bin/bin-$i")
+                    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+                        delay((i % 5) * 2L)
+                        return listOf(Model("model-$i", "Model $i", api, providerId, "", reasoning = true))
+                    }
+                    override suspend fun executeTurn(
+                        request: CliTurnRequest,
+                        emit: dev.pi.agent.AgentEventSink,
+                        onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+                    ) = CliTurnOutcome(emptyList(), null, "acp")
+                    override fun loginCommand(config: SingleCliBackendConfig) = "bin-$i" to listOf("login")
+                }
+            }
+            val settings = CliBackendsSettings(customAcp = customAcpMap)
+            val writerReg = CliBackendRegistry(
+                processPool = CliProcessPool(enableBackgroundReaper = false),
+                discoveryCachePath = cacheFile.absolutePath,
+                executableResolver = { cmd, _ -> "/bin/$cmd" },
+                fileFingerprintProvider = { "100|500" },
+                authMetadataFingerprintProvider = { "auth:1" },
+                pathEnvFingerprintProvider = { "path:v1" },
+                platformSupported = { true },
+                initialDrivers = drivers,
+            )
+            val discovered = writerReg.discoverModelsByProvider(settings, forceRefresh = true)
+            assertEquals(16, discovered.size)
+            writerReg.closeAll()
+
+            // Fresh registry must read all 16 providers from disk with ZERO executableResolver calls (direct-stat fast path)
+            val resolveCalls = AtomicInteger(0)
+            val readerReg = CliBackendRegistry(
+                processPool = CliProcessPool(enableBackgroundReaper = false),
+                discoveryCachePath = cacheFile.absolutePath,
+                executableResolver = { cmd, _ ->
+                    resolveCalls.incrementAndGet()
+                    "/bin/$cmd"
+                },
+                fileFingerprintProvider = { "100|500" },
+                authMetadataFingerprintProvider = { "auth:1" },
+                pathEnvFingerprintProvider = { "path:v1" },
+                platformSupported = { true },
+                initialDrivers = drivers,
+            )
+            val synced = readerReg.getCachedModelsByProviderSync(settings)
+            assertEquals(16, synced.size, "All 16 concurrently written providers must survive in disk cache")
+            assertEquals(0, resolveCalls.get(), "Direct-stat fast path must avoid PATH scans when pathEnvFingerprint matches")
+            readerReg.closeAll()
+
+            // 2. Axis 1b + 3: Negative disk cache avoids re-spawning, and invalidates immediately on auth/binary/PATH change
+            val negFile = Files.createTempFile("pi-cli-neg-inval-", ".json").toFile()
+            negFile.delete()
+            try {
+                var authFp = "cred:0"
+                var binFp = "100|500"
+                var pathFp = "path:v1"
+                var shouldReturnModel = false
+                val spawns = AtomicInteger(0)
+                val negDriver = object : CliDriver {
+                    override val providerId = KnownProvider.CLAUDE_CLI
+                    override val api = KnownApi.CLI_CLAUDE
+                    override val capabilities = dev.pi.agent.RuntimeCapabilities(executesToolsExternally = true)
+                    override suspend fun probeStatus(config: SingleCliBackendConfig) =
+                        CliProbeStatus(providerId, CliAvailabilityState.READY, "/bin/claude")
+                    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+                        spawns.incrementAndGet()
+                        return if (shouldReturnModel) {
+                            listOf(Model("claude-opus-4-6", "Opus 4.6", api, providerId, "", reasoning = true))
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    override suspend fun executeTurn(
+                        request: CliTurnRequest,
+                        emit: dev.pi.agent.AgentEventSink,
+                        onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+                    ) = CliTurnOutcome(emptyList(), null, "claude")
+                    override fun loginCommand(config: SingleCliBackendConfig) = "claude" to listOf("auth", "login")
+                }
+                val baseSettings = CliBackendsSettings()
+
+                fun newReg() = CliBackendRegistry(
+                    processPool = CliProcessPool(enableBackgroundReaper = false),
+                    discoveryCachePath = negFile.absolutePath,
+                    executableResolver = { cmd, _ -> if (cmd == "claude") "/bin/claude" else null },
+                    fileFingerprintProvider = { binFp },
+                    authMetadataFingerprintProvider = { authFp },
+                    pathEnvFingerprintProvider = { pathFp },
+                    platformSupported = { true },
+                    initialDrivers = listOf(negDriver),
+                )
+
+                // Run 1: fails -> persists negative cache
+                val r1 = newReg()
+                assertTrue(r1.discoverModels(KnownProvider.CLAUDE_CLI, baseSettings).isEmpty())
+                assertEquals(1, spawns.get())
+                r1.closeAll()
+
+                // Run 2 (new process): hits negative disk cache -> 0 spawns!
+                val r2 = newReg()
+                assertTrue(r2.discoverModels(KnownProvider.CLAUDE_CLI, baseSettings).isEmpty())
+                assertEquals(1, spawns.get(), "Second process must hit negative disk cache without spawning")
+                r2.closeAll()
+
+                // User logs in -> auth file mtime changes -> instant invalidation!
+                authFp = "cred:2000:512"
+                shouldReturnModel = true
+                val r3 = newReg()
+                val live = r3.discoverModels(KnownProvider.CLAUDE_CLI, baseSettings)
+                assertEquals(listOf("claude-opus-4-6"), live.map { it.id })
+                assertEquals(2, spawns.get(), "Auth metadata change must immediately invalidate negative cache")
+                r3.closeAll()
+
+                // Binary upgrades -> fileFingerprint changes -> instant invalidation!
+                binFp = "200|999"
+                val r4 = newReg()
+                assertEquals(listOf("claude-opus-4-6"), r4.discoverModels(KnownProvider.CLAUDE_CLI, baseSettings).map { it.id })
+                assertEquals(3, spawns.get(), "Binary fingerprint change must immediately invalidate cache")
+                r4.closeAll()
+
+                // PATH changes -> pathEnvFingerprint changes -> instant re-resolution!
+                pathFp = "path:v2"
+                val r5 = newReg()
+                assertTrue(r5.getCachedModelsByProviderSync(baseSettings).containsKey(KnownProvider.CLAUDE_CLI))
+                r5.closeAll()
+            } finally {
+                negFile.delete()
+            }
+        } finally {
+            cacheFile.delete()
+        }
     }
 }

@@ -289,6 +289,13 @@ private suspend fun runAuthLogin(
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, cfg.extraEnv)
         terminal.stdout("Delegating login to `$cmd ${cmdArgs.joinToString(" ")}`...\n")
         val exit = interactiveCommandRunner(cmd, cmdArgs, cwd, envPlan.overrideEnv, envPlan.removeKeys)
+        reg.invalidateCaches(providerId)
+        if (exit == 0) {
+            val discovered = runCatching {
+                reg.discoverModels(providerId, cliSettings, forceRefresh = true)
+            }.getOrDefault(emptyList())
+            reg.syncModelsToRegistry(modelRegistry, mapOf(providerId to discovered), cliSettings)
+        }
         if (exit == 0 && fs != null) {
             val settingsManager = SettingsManager.load(
                 cwd = cwd ?: "",

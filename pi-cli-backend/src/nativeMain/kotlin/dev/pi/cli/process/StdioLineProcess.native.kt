@@ -39,6 +39,10 @@ public actual fun cliFileFingerprint(path: String): String? = null
 
 public actual fun cliAuthMetadataFingerprint(providerId: String): String = ""
 
+public actual fun cliPathEnvFingerprint(): String = ""
+
+public actual fun cliCurrentWorkingDir(): String = "/"
+
 public actual fun cliDefaultDiscoveryCachePath(): String? = null
 
 public actual fun readCliCacheText(path: String): String? = null

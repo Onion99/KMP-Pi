@@ -34,6 +34,7 @@ import dev.pi.coding.modes.runRpcMode
 import dev.pi.coding.platform.currentWorkingDir
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.positionedFiles
+import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.coding.resources.DEFAULT_MAX_IMAGE_READ_BYTES
 import dev.pi.coding.resources.LoadedAttachment
 import dev.pi.coding.resources.ModelsConfigLoader
@@ -101,7 +102,9 @@ public suspend fun runCli(args: List<String>): Int {
             fs = fs,
             includeProjectSettings = false,
         ).getCliBackendsSettings()
-        val cliRegistry = CliBackendRegistry()
+        val cliRegistry = CliBackendRegistry(
+            discoveryCachePath = fs.resolve(resolveAgentDir(subcommandAgentDir, fs), "cli-discovery-cache.json"),
+        )
         return try {
             runAuthCli(
                 args = dispatchArgs.drop(1),
@@ -127,7 +130,9 @@ public suspend fun runCli(args: List<String>): Int {
             fs = fs,
             includeProjectSettings = false,
         ).getCliBackendsSettings()
-        val cliRegistry = CliBackendRegistry()
+        val cliRegistry = CliBackendRegistry(
+            discoveryCachePath = fs.resolve(resolveAgentDir(subcommandAgentDir, fs), "cli-discovery-cache.json"),
+        )
         return try {
             runCliBackendCli(
                 args = dispatchArgs.drop(1),
@@ -189,11 +194,17 @@ public suspend fun runCli(args: List<String>): Int {
             fs = fs,
             includeProjectSettings = false,
         ).getCliBackendsSettings()
-        val cliRegistry = CliBackendRegistry()
+        val cliRegistry = CliBackendRegistry(
+            discoveryCachePath = fs.resolve(resolveAgentDir(parsed.agentDir, fs), "cli-discovery-cache.json"),
+        )
         try {
-            val cliProbes = cliRegistry.probeAll(cliSettings, forceRefresh = false).associateBy { it.providerId.lowercase() }
-            val discoveredCliModels = cliRegistry.discoverAllModels(cliSettings, forceRefresh = false)
-            for (cm in discoveredCliModels) reg.register(cm)
+            val (cliProbes, discoveredByProvider) = cliRegistry.probeAndDiscoverAll(cliSettings, forceRefresh = false)
+            cliRegistry.syncModelsToRegistry(
+                registry = reg,
+                discoveredByProvider = discoveredByProvider,
+                settings = cliSettings,
+                preservedModels = customLoaded.models.filter { isCliProvider(it.provider) },
+            )
             val statusByProvider = LinkedHashMap<String, dev.pi.ai.auth.AuthCheckResult>()
             for (m in reg.getAll()) {
                 if (m.isCliBackend || isCliProvider(m.provider)) {
@@ -411,6 +422,7 @@ public suspend fun runCli(args: List<String>): Int {
                         print('\n')
                         System.out.flush()
                     },
+                    refreshCliModelsOnStart = true,
                 )
                 0
             }

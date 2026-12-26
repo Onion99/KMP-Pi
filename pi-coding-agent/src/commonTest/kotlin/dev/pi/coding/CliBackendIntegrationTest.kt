@@ -44,6 +44,7 @@ import dev.pi.coding.cli.runCliBackendCli
 import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.modes.interactive.ModelSelectorItem
 import dev.pi.coding.modes.interactive.ModelSelectorModal
+import dev.pi.coding.modes.runRpcMode
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
@@ -53,6 +54,9 @@ import dev.pi.coding.runtime.SessionManagerCliBindingStore
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -67,6 +71,7 @@ class CliBackendIntegrationTest {
         override val providerId: String,
         override val api: String,
         val expireFirstResume: Boolean = false,
+        var dynamicModelsProvider: () -> List<Model> = { emptyList() },
     ) : CliDriver {
         val recordedRequests = mutableListOf<CliTurnRequest>()
         var closed = false
@@ -86,6 +91,8 @@ class CliBackendIntegrationTest {
 
         override suspend fun probeStatus(config: SingleCliBackendConfig): CliProbeStatus =
             CliProbeStatus(providerId, CliAvailabilityState.READY, "/usr/bin/$providerId", "1.0.0", "fake-proto", "Logged in")
+
+        override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> = dynamicModelsProvider()
 
         override suspend fun executeTurn(
             request: CliTurnRequest,
@@ -331,12 +338,31 @@ class CliBackendIntegrationTest {
     @Test
     fun modelSelectorSliderMatchesGoogleUltraEffortBehaviorForAgyCliModels() {
         val registry = ModelRegistry()
+        // Before dynamic discovery, CLI providers only expose their `default` fallback
+        assertEquals(listOf("default"), registry.getAll(KnownProvider.AGY_CLI).map { it.id })
+        assertEquals(listOf("default"), registry.getAll(KnownProvider.CODEX_CLI).map { it.id })
+        assertEquals(listOf("default"), registry.getAll(KnownProvider.CLAUDE_CLI).map { it.id })
+
+        val discoveredAgy = dev.pi.cli.driver.AgyCliDriver.parseAgyModelsOutput(
+            """
+            gemini-4-neon-low	Gemini Neon (Low)
+            gemini-4-neon-medium	Gemini Neon (Medium)
+            gemini-4-neon-high	Gemini Neon (High)
+            gemini-4-neon-xhigh	Gemini Neon (XHigh)
+            claude-opus-5-5-low	Claude Opus 5.5 (Low)
+            claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+            claude-opus-5-5-high	Claude Opus 5.5 (High)
+            """.trimIndent(),
+        )
+        registry.replaceProviderModels(KnownProvider.AGY_CLI, discoveredAgy)
+
         val agyNeon = registry.find(KnownProvider.AGY_CLI, "gemini-4-neon")
         val ultraNeon = registry.find(KnownProvider.GOOGLE_AI_ULTRA, "gemini-4-neon")
         val agyClaude = registry.find(KnownProvider.AGY_CLI, "claude-opus-5-5")
         assertNotNull(agyNeon)
         assertNotNull(ultraNeon)
         assertNotNull(agyClaude)
+        assertNull(registry.find(KnownProvider.AGY_CLI, "default"), "Discovered AGY models should replace fallback default")
         assertEquals(availableThinkingLevels(ultraNeon), availableThinkingLevels(agyNeon))
         assertEquals(listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH), availableThinkingLevels(agyClaude))
 
@@ -365,6 +391,90 @@ class CliBackendIntegrationTest {
         modal.handleInput("\r")
         assertEquals(agyNeon.id, appliedModel?.id)
         assertEquals(ThinkingLevel.HIGH, appliedEffort)
+    }
+
+    @Test
+    fun cliDynamicDiscoveryReplacesDefaultAndFallsBackToDefaultWhenUnavailable() = runTest {
+        val fs = InMemoryFileSystem()
+        val codexLive = listOf(
+            Model("gpt-6-luna", "GPT-6-Luna (Codex CLI)", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "", reasoning = true),
+            Model("gpt-5.6-luna", "GPT-5.6-Luna (Codex CLI)", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "", reasoning = true),
+        )
+        var agyAvailableModels = listOf(
+            Model("gemini-4-neon", "Gemini Neon (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true),
+        )
+        val codexDriver = ScriptedCliDriver(KnownProvider.CODEX_CLI, KnownApi.CLI_CODEX) { codexLive }
+        val claudeDriver = ScriptedCliDriver(KnownProvider.CLAUDE_CLI, KnownApi.CLI_CLAUDE) { emptyList() }
+        val agyDriver = ScriptedCliDriver(KnownProvider.AGY_CLI, KnownApi.CLI_AGY) { agyAvailableModels }
+
+        val cliRegistry = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            platformSupported = { true },
+            executableResolver = { cmd, _ -> if (cmd == "claude") null else "/bin/$cmd" },
+            discoveryCachePath = null,
+            initialDrivers = listOf(codexDriver, claudeDriver, agyDriver),
+        )
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                cliBackend = "codex",
+                cliBackendRegistry = cliRegistry,
+                trustProjectConfig = true,
+                sessionManager = SessionManager.inMemory("/repo", fs),
+                fs = fs,
+            ),
+        )
+
+        // Before async discovery, all three CLI providers expose only `default`
+        assertEquals(listOf("default"), session.modelRegistry.getAll(KnownProvider.CODEX_CLI).map { it.id })
+        assertEquals(listOf("default"), session.modelRegistry.getAll(KnownProvider.CLAUDE_CLI).map { it.id })
+        assertEquals(listOf("default"), session.modelRegistry.getAll(KnownProvider.AGY_CLI).map { it.id })
+
+        // Dynamic discovery populates live models for codex & agy while claude falls back to `default`
+        val discoveredCount = session.refreshCliModels(forceRefresh = true)
+        assertEquals(3, discoveredCount)
+        assertEquals(listOf("gpt-6-luna", "gpt-5.6-luna"), session.modelRegistry.getAll(KnownProvider.CODEX_CLI).map { it.id })
+        assertEquals(listOf("default"), session.modelRegistry.getAll(KnownProvider.CLAUDE_CLI).map { it.id })
+        assertEquals(listOf("gemini-4-neon"), session.modelRegistry.getAll(KnownProvider.AGY_CLI).map { it.id })
+
+        // When AGY later fails/returns empty on refresh, stale models are removed and `default` is restored
+        agyAvailableModels = emptyList()
+        val refreshedCount = session.refreshCliModels(forceRefresh = true)
+        assertEquals(2, refreshedCount)
+        assertEquals(listOf("default"), session.modelRegistry.getAll(KnownProvider.AGY_CLI).map { it.id })
+
+        // `pi cli models` prints dynamic models for codex and fallback `default` for claude
+        val out = StringBuilder()
+        val term = object : AuthTerminal {
+            override val isInteractive: Boolean = false
+            override fun stdout(text: String) { out.append(text) }
+            override fun stderr(text: String) { out.append(text) }
+            override suspend fun readLine(prompt: String): String? = null
+            override suspend fun readSecret(prompt: String): String? = null
+            override fun openBrowser(url: String): Boolean = false
+        }
+        assertEquals(0, runCliBackendCli(listOf("models"), cliRegistry, CliBackendsSettings(), term))
+        val output = out.toString()
+        assertTrue("codex-cli/gpt-6-luna" in output)
+        assertTrue("codex-cli/gpt-5.6-luna" in output)
+        assertFalse("codex-cli/default" in output)
+        assertTrue("claude-cli/default" in output && "fallback" in output)
+        assertTrue("agy-cli/default" in output && "fallback" in output)
+
+        // ModelSelectorModal live update preserves filter query and updates list in-place
+        val modal = ModelSelectorModal(
+            items = listOf(ModelSelectorItem(Model("default", "Codex CLI (Default)", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, ""), isCurrent = true, isAvailable = true)),
+            initialEffort = ThinkingLevel.MEDIUM,
+            onApply = { _, _ -> },
+            onCancel = {},
+        )
+        modal.handleInput("6-luna")
+        assertEquals(0, modal.getFilteredCount())
+        modal.updateItems(codexLive.map { ModelSelectorItem(it, isCurrent = false, isAvailable = true) })
+        assertEquals("6-luna", modal.getQuery())
+        assertEquals(2, modal.getFilteredCount())
+
+        session.close()
     }
 
     @Test
@@ -451,5 +561,89 @@ class CliBackendIntegrationTest {
         val planFresh = planCliSessionSync(KnownProvider.CODEX_CLI, "/repo", store, caps)
         assertTrue(planFresh is CliSyncPlan.ColdStart)
         assertTrue(planFresh.handoffMessages.isEmpty())
+    }
+
+    @Test
+    fun rpcModeAnswersGetStateImmediatelyWhileCliDiscoveryRunsAndJoinsOnGetAvailableModels() = runTest {
+        val discoveryGate = CompletableDeferred<Unit>()
+        val gatedCodexDriver = object : CliDriver {
+            override val providerId = KnownProvider.CODEX_CLI
+            override val api = KnownApi.CLI_CODEX
+            override val capabilities = RuntimeCapabilities(executesToolsExternally = true)
+            override suspend fun probeStatus(config: SingleCliBackendConfig) =
+                CliProbeStatus(providerId, CliAvailabilityState.READY, "/bin/codex")
+            override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+                discoveryGate.await()
+                return listOf(Model("gpt-6-luna", "GPT-6-Luna (Codex CLI)", api, providerId, "", reasoning = true))
+            }
+            override suspend fun executeTurn(
+                request: CliTurnRequest,
+                emit: AgentEventSink,
+                onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+            ) = CliTurnOutcome(emptyList(), null, "codex")
+            override fun loginCommand(config: SingleCliBackendConfig) = "codex" to listOf("login")
+        }
+        val fs = InMemoryFileSystem()
+        val cliRegistry = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
+            executableResolver = { cmd, _ -> if (cmd == "codex") "/bin/codex" else null },
+            fileFingerprintProvider = { "1|1" },
+            authMetadataFingerprintProvider = { "a:1" },
+            platformSupported = { true },
+            initialDrivers = listOf(gatedCodexDriver),
+        )
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                cliBackendRegistry = cliRegistry,
+                trustProjectConfig = true,
+                sessionManager = SessionManager.inMemory("/repo", fs),
+                fs = fs,
+            ),
+        )
+        val inCh = Channel<String>(Channel.UNLIMITED)
+        val stateResp = CompletableDeferred<String>()
+        val modelsResp = CompletableDeferred<String>()
+        val rpcJob = launch {
+            runRpcMode(
+                session = session,
+                readLine = { inCh.receiveCatching().getOrNull() },
+                writeLine = { line ->
+                    if (line.contains("\"r-state\"")) stateResp.complete(line)
+                    if (line.contains("\"r-models\"")) modelsResp.complete(line)
+                },
+                refreshCliModelsOnStart = true,
+            )
+        }
+
+        // 1. `get_state` MUST respond immediately BEFORE discoveryGate is released!
+        inCh.send("""{"id":"r-state","type":"get_state"}""")
+        val stateLine = stateResp.await()
+        assertTrue(stateLine.contains("\"success\":true"), "RPC get_state must reply without blocking on CLI discovery")
+        assertFalse(discoveryGate.isCompleted, "CLI discovery should still be in-flight when get_state replied")
+
+        // 2. `get_available_models` awaits the in-flight discovery and returns newly discovered models
+        inCh.send("""{"id":"r-models","type":"get_available_models"}""")
+        discoveryGate.complete(Unit)
+        val modelsLine = modelsResp.await()
+        assertTrue(modelsLine.contains("gpt-6-luna"), "get_available_models must include dynamically discovered CLI models")
+
+        // 3. Detailed refresh reports changed=false on unchanged repeat and changed=true when metadata changes
+        val noopRefresh = session.refreshCliModelsDetailed(forceRefresh = false)
+        assertEquals(1, noopRefresh.discoveredCount)
+        assertFalse(noopRefresh.changed, "Unchanged refresh must report changed=false")
+
+        val reg = ModelRegistry()
+        val m1 = Model("gpt-6-luna", "GPT-6-Luna", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "", reasoning = true, contextWindow = 272_000)
+        val m2 = m1.copy(contextWindow = 400_000)
+        assertTrue(reg.replaceProviderModelsIfChanged(KnownProvider.CODEX_CLI, listOf(m1)))
+        assertFalse(reg.replaceProviderModelsIfChanged(KnownProvider.CODEX_CLI, listOf(m1)))
+        assertTrue(reg.replaceProviderModelsIfChanged(KnownProvider.CODEX_CLI, listOf(m2)))
+        assertEquals(400_000, reg.find(KnownProvider.CODEX_CLI, "gpt-6-luna")?.contextWindow)
+
+        inCh.close()
+        rpcJob.join()
+        session.close()
     }
 }

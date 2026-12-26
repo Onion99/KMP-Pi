@@ -182,6 +182,86 @@ public class CliProcessPool(
         }
     }
 
+    /**
+     * Borrows an alive, currently idle pooled resource for [providerId] matching [predicate]
+     * exclusively under its per-key [KeySlot.slotMutex] and runs [block]. Returns `null`
+     * immediately if no matching idle resource exists (never spawns and never blocks behind an
+     * actively running turn).
+     */
+    public suspend fun <T : PooledCliResource, R : Any> tryWithIdleResource(
+        providerId: String,
+        predicate: (ProcessKey, T) -> Boolean = { _, _ -> true },
+        block: suspend (T) -> R,
+    ): R? {
+        val slot = poolMutex.withLock {
+            if (closed) return@withLock null
+            var best: KeySlot? = null
+            for ((k, s) in slots) {
+                if (!k.providerId.equals(providerId, ignoreCase = true)) continue
+                if (s.activeBorrowers != 0) continue
+                @Suppress("UNCHECKED_CAST")
+                val res = s.resource as? T ?: continue
+                if (!res.isAlive || !predicate(k, res)) continue
+                if (best == null || s.lastUsedMs > best.lastUsedMs) {
+                    best = s
+                }
+            }
+            if (best != null) {
+                best.activeBorrowers++
+                best.lastUsedMs = clockMs()
+            }
+            best
+        } ?: return null
+
+        try {
+            return slot.slotMutex.withLock {
+                @Suppress("UNCHECKED_CAST")
+                val res = slot.resource as? T
+                if (res == null || !res.isAlive || !predicate(slot.key, res)) {
+                    return@withLock null
+                }
+                try {
+                    block(res)
+                } finally {
+                    slot.lastUsedMs = clockMs()
+                    if (!res.isAlive) {
+                        val toClose = poolMutex.withLock {
+                            if (slot.resource === res) {
+                                slot.resource = null
+                                if (slot.activeBorrowers <= 1 && slots[slot.key] === slot) {
+                                    slots.remove(slot.key)
+                                }
+                                res
+                            } else {
+                                null
+                            }
+                        }
+                        if (toClose != null) {
+                            closeResourcesQuietly(listOf(toClose))
+                        }
+                    }
+                }
+            }
+        } finally {
+            var orphanedToClose: PooledCliResource? = null
+            poolMutex.withLock {
+                slot.activeBorrowers = (slot.activeBorrowers - 1).coerceAtLeast(0)
+                slot.lastUsedMs = clockMs()
+                if (slot.activeBorrowers == 0) {
+                    if (closed || slots[slot.key] !== slot) {
+                        orphanedToClose = slot.resource
+                        slot.resource = null
+                    } else if (slot.resource == null) {
+                        slots.remove(slot.key)
+                    }
+                }
+            }
+            orphanedToClose?.let {
+                closeResourcesQuietly(listOf(it))
+            }
+        }
+    }
+
     public suspend fun invalidate(key: ProcessKey) {
         val toClose = poolMutex.withLock {
             val slot = slots.remove(key) ?: return@withLock null

@@ -233,3 +233,17 @@ tasks.register<JavaExec>("benchCliSync") {
         providers.gradleProperty("benchWarmup").getOrElse("2"),
     )
 }
+
+tasks.register<JavaExec>("benchCliDiscoveryE2e") {
+    group = "verification"
+    description = "Run vetted JVM E2E benchmark for RPC CLI discovery startup & ModelSelectorModal updates"
+    dependsOn("jvmTestClasses")
+    val jvmTestComp = kotlin.jvm().compilations.getByName("test")
+    classpath = files(jvmTestComp.output.allOutputs, jvmTestComp.runtimeDependencyFiles)
+    mainClass.set("dev.pi.coding.CliDiscoveryE2eBenchmark")
+    args = listOf(
+        providers.gradleProperty("benchLabel").getOrElse("run"),
+        providers.gradleProperty("benchRuns").getOrElse("7"),
+        providers.gradleProperty("benchWarmup").getOrElse("2"),
+    )
+}

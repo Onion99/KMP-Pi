@@ -5,8 +5,11 @@ import dev.pi.agent.AgentMessage
 import dev.pi.agent.RuntimeCapabilities
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
+import dev.pi.ai.model.Model
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
 import dev.pi.cli.config.CliMcpMode
@@ -22,16 +25,20 @@ import dev.pi.cli.process.LineProcessFactory
 import dev.pi.cli.process.LineProcessOptions
 import dev.pi.cli.process.PooledCliResource
 import dev.pi.cli.process.ProcessKey
+import dev.pi.cli.process.cliCurrentWorkingDir
 import dev.pi.cli.process.isCliProcessSupported
 import dev.pi.cli.process.resolveCliExecutable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
@@ -111,6 +118,108 @@ public open class AcpCliDriver(
         return CliProbeStatus(providerId, CliAvailabilityState.READY, exe, protocol = protocolLabel, detail = "ACP executable found")
     }
 
+    private val teardownLock: PiLock = createPiLock()
+    private val teardownJobs = LinkedHashSet<Job>()
+    private val teardownScope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+
+    private fun launchAsyncTeardown(
+        client: JsonRpcStdioClient,
+        clientScope: CoroutineScope,
+        pendingCloseJob: Job? = null,
+    ) {
+        val job = teardownScope.launch(start = CoroutineStart.LAZY) {
+            withContext(NonCancellable) {
+                if (pendingCloseJob != null) {
+                    runCatching { withTimeoutOrNull(500L) { pendingCloseJob.join() } }
+                }
+                runCatching { client.close(graceMs = 50L, destroyGraceMs = 500L) }
+                clientScope.cancel()
+            }
+        }
+        teardownLock.withLock { teardownJobs.add(job) }
+        job.invokeOnCompletion { teardownLock.withLock { teardownJobs.remove(job) } }
+        job.start()
+    }
+
+    private fun buildPoolFingerprint(
+        cmd: String,
+        launchArgs: List<String>,
+        envPolicy: CliEnvPolicy,
+        permissionPolicy: CliPermissionPolicy,
+        extraEnv: Map<String, String>,
+    ): String {
+        val envSuffix = if (extraEnv.isEmpty()) "" else extraEnv.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }
+        return "$cmd|${launchArgs.joinToString(",")}|$envPolicy|$permissionPolicy|$envSuffix"
+    }
+
+    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+        if (!platformSupported()) return emptyList()
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: defaultCommand
+        val exe = executableResolver(cmd, null) ?: return emptyList()
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
+        val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+        var client: JsonRpcStdioClient? = null
+        var handedOff = false
+        return try {
+            val proc = processFactory.spawn(
+                LineProcessOptions(
+                    command = exe,
+                    args = defaultLaunchArgs + config.extraArgs,
+                    env = envPlan.overrideEnv,
+                    removeEnvKeys = envPlan.removeKeys,
+                ),
+            )
+            client = JsonRpcStdioClient(process = proc, scope = scope, includeJsonRpcVersion = true)
+            val initRes = client.request(
+                "initialize",
+                AcpProtocol.buildInitializeParams("kmp-pi", clientVersion),
+                timeoutMs = 8_000L,
+            ) as? JsonObject
+            val discoveryCwd = cliCurrentWorkingDir()
+            val sessionRes = client.request(
+                "session/new",
+                AcpProtocol.buildSessionNewParams(discoveryCwd, emptyList()),
+                timeoutMs = 8_000L,
+            ) as? JsonObject
+            val sessionId = sessionRes?.str("sessionId")
+            val label = providerId.removePrefix("acp-").ifBlank { protocolLabel }
+            val models = AcpProtocol.parseDiscoveredModels(
+                sessionPayload = sessionRes,
+                providerId = providerId,
+                api = api,
+                displaySuffix = "$label (ACP CLI)",
+            )
+            val closeJob = if (sessionId != null && AcpProtocol.supportsCloseSession(initRes)) {
+                // UNDISPATCHED flushes `session/close` to stdin before returning without stalling on reply.
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    runCatching {
+                        client.request(
+                            "session/close",
+                            buildJsonObject { put("sessionId", sessionId) },
+                            timeoutMs = 1_000L,
+                        )
+                    }
+                }
+            } else {
+                null
+            }
+            launchAsyncTeardown(client, scope, closeJob)
+            handedOff = true
+            models
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            if (!handedOff) {
+                withContext(NonCancellable) {
+                    runCatching { client?.close(graceMs = 50L, destroyGraceMs = 500L) }
+                    scope.cancel()
+                }
+            }
+        }
+    }
+
     protected open fun buildAcpLaunchArgs(request: CliTurnRequest): List<String> =
         defaultLaunchArgs + request.backendConfig.extraArgs
 
@@ -137,7 +246,7 @@ public open class AcpCliDriver(
         val poolKey = ProcessKey(
             providerId = providerId,
             normalizedCwd = request.cwd,
-            configFingerprint = "$cmd|${launchArgs.joinToString(",")}|${request.envPolicy}|${request.permissionPolicy}",
+            configFingerprint = buildPoolFingerprint(cmd, launchArgs, request.envPolicy, request.permissionPolicy, request.backendConfig.extraEnv),
         )
 
         var handshakeFailed = false
@@ -442,7 +551,7 @@ public open class AcpCliDriver(
         val poolKey = ProcessKey(
             providerId = providerId,
             normalizedCwd = cwd,
-            configFingerprint = "$cmd|${launchArgs.joinToString(",")}|$envPolicy|${config.extraEnv.entries.sortedBy { it.key }.joinToString(",")}",
+            configFingerprint = buildPoolFingerprint(cmd, launchArgs, envPolicy, permissionPolicy, config.extraEnv),
         )
         return runCatching {
             processPool.withResource(
@@ -635,6 +744,9 @@ public open class AcpCliDriver(
 
     override suspend fun close() {
         processPool.invalidateProvider(providerId)
+        val pending = teardownLock.withLock { teardownJobs.toList() }
+        for (j in pending) runCatching { j.join() }
+        teardownScope.cancel()
     }
 
     private fun isMissingSessionError(msg: String): Boolean {

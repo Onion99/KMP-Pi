@@ -70,4 +70,31 @@ class ModelDefaultsAndAgentDirTest {
         assertNull(resolveExplicitOrEnvAgentDir(null) { null })
         assertNull(resolveExplicitOrEnvAgentDir(null) { "   " })
     }
+
+    @Test
+    fun builtInCliCatalogOnlyContainsDefaultFallbacksAndReplacePreservesOrder() {
+        val registry = ModelRegistry()
+        for (provider in listOf(KnownProvider.CODEX_CLI, KnownProvider.CLAUDE_CLI, KnownProvider.AGY_CLI)) {
+            val models = registry.getAll(provider)
+            assertEquals(listOf("default"), models.map { it.id }, "Built-in $provider must only ship 'default' fallback")
+        }
+
+        val dynamicA = Model("gpt-6-luna", "GPT-6-Luna (Codex CLI)", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "", reasoning = true)
+        val dynamicB = Model("gpt-5.6-luna", "GPT-5.6-Luna (Codex CLI)", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "", reasoning = true)
+        registry.replaceProviderModels(KnownProvider.CODEX_CLI, listOf(dynamicA, dynamicB))
+
+        assertEquals(listOf("gpt-6-luna", "gpt-5.6-luna"), registry.getAll(KnownProvider.CODEX_CLI).map { it.id })
+        assertNull(registry.find(KnownProvider.CODEX_CLI, "default"))
+        // findDefaultForProvider picks the first dynamically discovered model when default was replaced
+        assertEquals("gpt-6-luna", registry.findDefaultForProvider(KnownProvider.CODEX_CLI)?.id)
+        // Explicit resolve("codex-cli/default") still succeeds with built-in CLI fallback metadata
+        val explicitDefault = registry.resolve("codex-cli/default")
+        assertNotNull(explicitDefault)
+        assertEquals("default", explicitDefault.id)
+        assertEquals("Codex CLI (Default)", explicitDefault.name)
+        assertEquals(272_000, explicitDefault.contextWindow)
+        // Catalog order preserved: codex-cli remains before claude-cli
+        val allProviders = registry.getAll().map { it.provider }
+        assertTrue(allProviders.indexOf(KnownProvider.CODEX_CLI) < allProviders.indexOf(KnownProvider.CLAUDE_CLI))
+    }
 }

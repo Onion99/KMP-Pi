@@ -101,6 +101,7 @@ import dev.pi.tui.util.TerminalColorSupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -208,6 +209,12 @@ public class InteractiveMode(
             isTty = terminal.isTty,
         )
     private var activeOverlay: OverlayHandle? = null
+    private var activeOverlayComponent: Component? = null
+    private var activeModelSelectorModal: ModelSelectorModal? = null
+    @Volatile
+    private var cliModelsDiscoveryJob: Job? = null
+    @Volatile
+    private var cliModelsDiscoveredOnce: Boolean = false
     private var inspectorDrawerOpen: Boolean = false
     private var activePromptJob: Job? = null
     private var activeBashJob: Job? = null
@@ -957,12 +964,25 @@ public class InteractiveMode(
         // Background non-blocking CLI model discovery & warm process pre-warm (populates /model and
         // eliminates first-turn local cold-start handshake without stalling TUI startup).
         if (options.discoverCliModelsOnStart && session.cliBackendRegistry != null) {
-            scope.launch {
-                runCatching { session.refreshCliModels(forceRefresh = false) }
-            }
-            if (session.model.isCliBackend) {
-                scope.launch {
-                    runCatching { session.prewarmActiveCliBackend() }
+            val activeIsCli = session.model.isCliBackend
+            val activeHasOnlyDefaultFallback = activeIsCli &&
+                session.modelRegistry.getAll(session.model.provider).let { it.size == 1 && it[0].id.equals("default", ignoreCase = true) }
+            if (activeHasOnlyDefaultFallback) {
+                // Active CLI backend cache is cold: pre-warm first so discovery borrows the warm
+                // pooled connection instead of spawning two competing subprocesses on startup.
+                launchCliModelDiscovery(forceRefresh = false, prewarmActiveFirst = true)
+            } else {
+                launchCliModelDiscovery(forceRefresh = false)
+                if (activeIsCli) {
+                    scope.launch {
+                        try {
+                            session.prewarmActiveCliBackend()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            // Best-effort warm-up
+                        }
+                    }
                 }
             }
         }
@@ -1000,6 +1020,10 @@ public class InteractiveMode(
         activePasteJob = null
         activeLoginJob?.cancel()
         activeLoginJob = null
+        cliModelsDiscoveryJob?.cancel()
+        cliModelsDiscoveryJob = null
+        activeModelSelectorModal = null
+        activeOverlayComponent = null
         activeUiDialogCancel?.invoke()
         activeUiDialogCancel = null
         val installedUi = installedSessionUiContext
@@ -2772,7 +2796,7 @@ public class InteractiveMode(
                                 addNotice(warn, InteractiveTheme::warning)
                             }
                             if (session.cliBackendRegistry != null) {
-                                scope.launch { runCatching { session.refreshCliModels(forceRefresh = true) } }
+                                launchCliModelDiscovery(forceRefresh = true)
                             }
                         }
                         .onFailure { e ->
@@ -2904,13 +2928,7 @@ public class InteractiveMode(
                 }
             }
             "models", "refresh" -> {
-                scope.launch {
-                    val count = runCatching { session.refreshCliModels(forceRefresh = true) }.getOrDefault(0)
-                    tui.withRenderLock {
-                        showToast("✓ Refreshed CLI models ($count discovered)", InteractiveTheme::success)
-                        renderEventLocked()
-                    }
-                }
+                launchCliModelDiscovery(forceRefresh = true, showToastOnDone = true)
             }
             else -> {
                 addNotice("Usage: /cli [status | models | permission <ask|accept-edits|auto|plan|yolo>]", InteractiveTheme::warning)
@@ -3270,7 +3288,75 @@ public class InteractiveMode(
         showToast(toast, InteractiveTheme::success)
     }
 
-    private fun openModelSelector() {
+    private fun launchCliModelDiscovery(
+        forceRefresh: Boolean = false,
+        showToastOnDone: Boolean = false,
+        prewarmActiveFirst: Boolean = false,
+    ) {
+        if (session.cliBackendRegistry == null) return
+        if (!forceRefresh && cliModelsDiscoveryJob?.isActive == true) return
+        if (forceRefresh) {
+            cliModelsDiscoveryJob?.cancel()
+        }
+        var launchedJob: Job? = null
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (prewarmActiveFirst) {
+                    try {
+                        session.prewarmActiveCliBackend()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Best-effort warm-up before discovery
+                    }
+                }
+                val result = try {
+                    session.refreshCliModelsDetailed(forceRefresh = forceRefresh)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    AgentSession.CliModelRefreshResult(0, changed = false)
+                }
+                cliModelsDiscoveredOnce = true
+                tui.withRenderLock {
+                    if (cliModelsDiscoveryJob === launchedJob) {
+                        cliModelsDiscoveryJob = null
+                    }
+                    val modalOpen = activeModelSelectorModal != null
+                    if (result.changed) {
+                        activeModelSelectorModal?.updateItems(buildModelSelectorItems())
+                        headerContainer.invalidate()
+                        inspectorPanel.invalidate()
+                        footerContainer.invalidate()
+                    }
+                    if (modalOpen) {
+                        // Always refresh overlay frame title so `"syncing CLI… · "` clears immediately.
+                        activeOverlayComponent?.invalidate()
+                    }
+                    if (showToastOnDone) {
+                        val msg = if (result.discoveredCount > 0) {
+                            "✓ Refreshed CLI models (${result.discoveredCount} discovered)"
+                        } else {
+                            "✓ CLI models refreshed (using default fallback)"
+                        }
+                        showToast(msg, InteractiveTheme::success)
+                    }
+                    if (result.changed || modalOpen || showToastOnDone) {
+                        renderEventLocked()
+                    }
+                }
+            } finally {
+                if (cliModelsDiscoveryJob === launchedJob) {
+                    cliModelsDiscoveryJob = null
+                }
+            }
+        }
+        launchedJob = job
+        cliModelsDiscoveryJob = job
+        job.start()
+    }
+
+    private fun buildModelSelectorItems(): List<ModelSelectorItem> {
         val registered = session.modelRegistry.getAll()
         val activeModel = session.model
         val models = buildList {
@@ -3281,16 +3367,12 @@ public class InteractiveMode(
             }
             addAll(registered)
         }
-        if (models.isEmpty()) {
-            addNotice("No models registered.")
-            return
-        }
         val defaultProvider = session.settingsManager.getDefaultProvider()?.let { raw ->
             session.authManager?.resolveProviderId(raw) ?: raw
         }
         val defaultModelSpec = session.settingsManager.getDefaultModel()
         val availabilityByProvider = HashMap<String, Boolean>()
-        val items = models.map { m ->
+        return models.map { m ->
             val available = availabilityByProvider.getOrPut(m.provider.lowercase()) {
                 session.modelRegistry.isProviderAvailable(m.provider)
             }
@@ -3307,6 +3389,14 @@ public class InteractiveMode(
                 isDefault = isDefault,
                 isAvailable = available,
             )
+        }
+    }
+
+    private fun openModelSelector() {
+        val items = buildModelSelectorItems()
+        if (items.isEmpty()) {
+            addNotice("No models registered.")
+            return
         }
         val modal = ModelSelectorModal(
             items = items,
@@ -3332,11 +3422,18 @@ public class InteractiveMode(
             title = "Select Model",
             content = modal,
             titleRightProvider = {
-                InteractiveTheme.muted("current: ${activeModel.id} · ${session.thinkingLevel.name.lowercase()}")
+                val syncing = if (cliModelsDiscoveryJob?.isActive == true) "syncing CLI… · " else ""
+                InteractiveTheme.muted("${syncing}current: ${session.model.id} · ${session.thinkingLevel.name.lowercase()}")
             },
             widthPercent = if (terminal.columns >= 110) 74 else 86,
             maxWidth = 92,
         )
+        activeModelSelectorModal = modal
+        if (options.discoverCliModelsOnStart && session.cliBackendRegistry != null && !cliModelsDiscoveredOnce) {
+            launchCliModelDiscovery(forceRefresh = false)
+            activeOverlayComponent?.invalidate()
+            tui.renderNow()
+        }
     }
 
     private fun openThinkingSelector() {
@@ -4313,6 +4410,7 @@ public class InteractiveMode(
             override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean =
                 box.handleMouse(event, localRow, localCol)
         }
+        activeOverlayComponent = modal
         activeOverlay = tui.showOverlay(
             modal,
             OverlayOptions(widthPercent = widthPercent, maxWidth = maxWidth, anchor = OverlayAnchor.CENTER),
@@ -4328,6 +4426,8 @@ public class InteractiveMode(
         mouseMultiClickActive = false
         val dismiss = activeOverlayDismiss
         activeOverlayDismiss = null
+        activeModelSelectorModal = null
+        activeOverlayComponent = null
         activeOverlay?.hide(triggerRender = false)
         activeOverlay = null
         tui.setFocus(editor)
