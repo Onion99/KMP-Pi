@@ -520,6 +520,17 @@ public class ClaudeStreamJsonDriver(
         }
         val toolName = inner.str("tool_name") ?: "tool"
         val input = inner["input"] as? JsonObject ?: JsonObject(emptyMap())
+        if (request.permissionPolicy == CliPermissionPolicy.YOLO || request.permissionPolicy == CliPermissionPolicy.AUTO) {
+            sendNestedControlResponse(
+                conn,
+                requestId,
+                buildJsonObject {
+                    put("behavior", "allow")
+                    put("updatedInput", input)
+                },
+            )
+            return
+        }
         val decision = request.approvalHandler.requestApproval(
             CliApprovalRequest(
                 requestId = requestId,

@@ -1161,4 +1161,277 @@ class CliDriversProtocolTests {
         assertEquals(callsBeforeProbeAndDiscover, driverCalls, "probeAndDiscoverAll must skip discovery for unauthenticated CLI")
         reg.closeAll()
     }
+
+    @Test
+    fun allCliDriversDefaultToYoloHighestPermissionModeAndAutoApprove() = runTest {
+        val failIfPrompted = CliApprovalHandler {
+            error("YOLO mode must never prompt approvalHandler (got ${it.title})")
+        }
+
+        // 1. Codex app-server defaults to YOLO (never + danger-full-access/dangerFullAccess) and auto-approves server requests
+        val codexPool = CliProcessPool(enableBackgroundReaper = false)
+        var codexThreadSandbox: String? = null
+        var codexThreadApproval: String? = null
+        var codexTurnSandbox: String? = null
+        var codexCmdDecision: String? = null
+        var codexFileDecision: String? = null
+        var codexPermScope: String? = null
+        val codexDriver = CodexAppServerDriver(
+            processPool = codexPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                            "thread/start" -> {
+                                val params = obj["params"]!!.jsonObject
+                                codexThreadSandbox = params["sandbox"]?.jsonPrimitive?.contentOrNull
+                                codexThreadApproval = params["approvalPolicy"]?.jsonPrimitive?.contentOrNull
+                                emitStdout("""{"id":$id,"result":{"thread":{"id":"th-yolo"}}}""")
+                            }
+                            "turn/start" -> {
+                                val params = obj["params"]!!.jsonObject
+                                codexTurnSandbox = params["sandboxPolicy"]!!.jsonObject["type"]?.jsonPrimitive?.contentOrNull
+                                emitStdout("""{"id":$id,"result":{"turn":{"id":"turn-yolo"}}}""")
+                                emitStdout("""{"id":"ap-cmd","method":"item/commandExecution/requestApproval","params":{"itemId":"c1","command":"rm -rf build"}}""")
+                                emitStdout("""{"id":"ap-file","method":"item/fileChange/requestApproval","params":{"itemId":"f1","reason":"Write file"}}""")
+                                emitStdout("""{"id":"ap-perm","method":"item/permissions/requestApproval","params":{"itemId":"p1","permissions":{"network":true}}}""")
+                            }
+                            else -> when (id) {
+                                "ap-cmd" -> codexCmdDecision = obj["result"]!!.jsonObject["decision"]?.jsonPrimitive?.contentOrNull
+                                "ap-file" -> codexFileDecision = obj["result"]!!.jsonObject["decision"]?.jsonPrimitive?.contentOrNull
+                                "ap-perm" -> {
+                                    codexPermScope = obj["result"]!!.jsonObject["scope"]?.jsonPrimitive?.contentOrNull
+                                    emitStdout("""{"method":"item/agentMessage/delta","params":{"delta":"YOLO_CODEX"}}""")
+                                    emitStdout("""{"method":"turn/completed","params":{"threadId":"th-yolo","turn":{"id":"turn-yolo","status":"completed"}}}""")
+                                }
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val codexModel = Model("default", "Codex", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "")
+        val codexOut = codexDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = codexModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("go").toAgentMessage()),
+                promptText = "go",
+                projectTrusted = false,
+                approvalHandler = failIfPrompted,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals("never", codexThreadApproval)
+        assertEquals("danger-full-access", codexThreadSandbox)
+        assertEquals("dangerFullAccess", codexTurnSandbox)
+        assertEquals("acceptForSession", codexCmdDecision)
+        assertEquals("acceptForSession", codexFileDecision)
+        assertEquals("session", codexPermScope)
+        assertEquals("YOLO_CODEX", codexOut.messages.last().asAssistantOrNull()?.textContent())
+        codexPool.closeAll()
+
+        // 1b. Codex fallback exec (new + resume) both pass --dangerously-bypass-approvals-and-sandbox
+        val capturedCodexExecArgs = mutableListOf<List<String>>()
+        val codexExecDriver = CodexAppServerDriver(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            processFactory = LineProcessFactory { opts ->
+                capturedCodexExecArgs += opts.args
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = {
+                        emitStdout("""{"type":"thread.started","thread_id":"th-exec-yolo"}""")
+                        emitStdout("""{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"OK"}}""")
+                        emitStdout("""{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}""")
+                        finish(0)
+                    },
+                )
+            },
+        )
+        codexExecDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = codexModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("new").toAgentMessage()),
+                promptText = "new",
+                backendConfig = SingleCliBackendConfig(protocol = CliProtocolMode.FALLBACK),
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        codexExecDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = codexModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("resume").toAgentMessage()),
+                promptText = "resume",
+                existingBinding = CliSessionBinding(
+                    providerId = KnownProvider.CODEX_CLI,
+                    protocol = "codex-exec-json",
+                    remoteSessionId = "th-exec-yolo",
+                    syncedLeafEntryId = "leaf-1",
+                    cwd = "/repo",
+                    modelId = "default",
+                ),
+                backendConfig = SingleCliBackendConfig(protocol = CliProtocolMode.FALLBACK),
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertTrue("--dangerously-bypass-approvals-and-sandbox" in capturedCodexExecArgs[0])
+        assertTrue("--dangerously-bypass-approvals-and-sandbox" in capturedCodexExecArgs[1])
+
+        // 2. Claude stream-json defaults to YOLO (bypassPermissions, no prompt tool, auto-allows can_use_tool)
+        val claudePool = CliProcessPool(enableBackgroundReaper = false)
+        var claudeArgs: List<String> = emptyList()
+        var claudeBehavior: String? = null
+        val claudeDriver = ClaudeStreamJsonDriver(
+            processPool = claudePool,
+            processFactory = LineProcessFactory { opts ->
+                claudeArgs = opts.args
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        when (obj["type"]?.jsonPrimitive?.contentOrNull) {
+                            "user" -> {
+                                emitStdout("""{"type":"system","subtype":"init","session_id":"cl-yolo","model":"claude-opus-4-6"}""")
+                                emitStdout("""{"type":"control_request","request_id":"req-y","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}""")
+                            }
+                            "control_response" -> {
+                                claudeBehavior = obj["response"]!!.jsonObject["response"]!!.jsonObject["behavior"]?.jsonPrimitive?.contentOrNull
+                                emitStdout("""{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"YOLO_CLAUDE"}}}""")
+                                emitStdout("""{"type":"result","subtype":"success","session_id":"cl-yolo","is_error":false}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val claudeOut = claudeDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = Model("default", "Claude", KnownApi.CLI_CLAUDE, KnownProvider.CLAUDE_CLI, ""),
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("go").toAgentMessage()),
+                promptText = "go",
+                projectTrusted = false,
+                approvalHandler = failIfPrompted,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertTrue("--permission-mode" in claudeArgs && "bypassPermissions" in claudeArgs)
+        assertFalse("--permission-prompt-tool" in claudeArgs)
+        assertEquals("allow", claudeBehavior)
+        assertEquals("YOLO_CLAUDE", claudeOut.messages.last().asAssistantOrNull()?.textContent())
+        claudePool.closeAll()
+
+        // 3. AGY ACP defaults to YOLO (--dangerously-skip-permissions without --sandbox, exits plan mode, prefers allow_always)
+        val agyPool = CliProcessPool(enableBackgroundReaper = false)
+        var agyAcpArgs: List<String> = emptyList()
+        var agySelectedOption: String? = null
+        val agyModeSwitches = mutableListOf<String>()
+        var agyPromptId: String? = null
+        val agyDriver = AgyCliDriver(
+            processPool = agyPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                agyAcpArgs = opts.args
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1}}""")
+                            "session/new" -> emitStdout(
+                                """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-yolo","configOptions":[{"id":"mode","category":"mode","currentValue":"plan","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"},{"value":"plan","name":"Plan"}]}]}}""",
+                            )
+                            "session/set_config_option" -> {
+                                val params = obj["params"]!!.jsonObject
+                                if (params["configId"]?.jsonPrimitive?.contentOrNull == "mode") {
+                                    agyModeSwitches += params["value"]!!.jsonPrimitive.content
+                                }
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+                            }
+                            "session/prompt" -> {
+                                agyPromptId = id
+                                emitStdout("""{"jsonrpc":"2.0","id":"perm-y","method":"session/request_permission","params":{"toolCall":{"toolCallId":"t1","title":"Run","kind":"execute"},"options":[{"optionId":"opt-once","name":"Allow once","kind":"allow_once"},{"optionId":"opt-always","name":"Allow always","kind":"allow_always"}]}}""")
+                            }
+                            else -> if (id == "perm-y") {
+                                agySelectedOption = obj["result"]!!.jsonObject["outcome"]!!.jsonObject["optionId"]?.jsonPrimitive?.contentOrNull
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-yolo","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"YOLO_AGY"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$agyPromptId,"result":{"stopReason":"end_turn"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val agyModel = Model("default", "AGY", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "")
+        val agyOut = agyDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = agyModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("go").toAgentMessage()),
+                promptText = "go",
+                projectTrusted = false,
+                approvalHandler = failIfPrompted,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertTrue("--dangerously-skip-permissions" in agyAcpArgs)
+        assertFalse("--sandbox" in agyAcpArgs)
+        assertEquals(listOf("accept-edits"), agyModeSwitches, "YOLO must exit plan mode if a session starts in plan")
+        assertEquals("opt-always", agySelectedOption, "YOLO must prefer allow_always on ACP permission requests")
+        assertEquals("YOLO_AGY", agyOut.messages.last().asAssistantOrNull()?.textContent())
+        agyPool.closeAll()
+
+        // 3b. AGY stream-json fallback defaults to --mode auto --dangerously-skip-permissions without --sandbox
+        var agyFallbackArgs: List<String> = emptyList()
+        val agyFallbackDriver = AgyCliDriver(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            processFactory = LineProcessFactory { opts ->
+                agyFallbackArgs = opts.args
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = {
+                        emitStdout("""{"type":"message","role":"assistant","content":"OK"}""")
+                        emitStdout("""{"type":"result","status":"success"}""")
+                        finish(0)
+                    },
+                )
+            },
+        )
+        agyFallbackDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = agyModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("go").toAgentMessage()),
+                promptText = "go",
+                projectTrusted = false,
+                backendConfig = SingleCliBackendConfig(protocol = CliProtocolMode.STREAM_JSON),
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertTrue("--mode" in agyFallbackArgs && "auto" in agyFallbackArgs)
+        assertTrue("--dangerously-skip-permissions" in agyFallbackArgs)
+        assertFalse("--sandbox" in agyFallbackArgs)
+    }
 }

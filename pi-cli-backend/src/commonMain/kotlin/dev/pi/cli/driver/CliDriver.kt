@@ -100,7 +100,7 @@ public data class CliTurnRequest(
     val contextPrefix: String? = null,
     val existingBinding: CliSessionBinding? = null,
     val forkFromBinding: CliSessionBinding? = null,
-    val permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.ASK,
+    val permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.YOLO,
     val envPolicy: CliEnvPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
     val mcpMode: CliMcpMode = CliMcpMode.INHERIT,
     val forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
@@ -142,7 +142,7 @@ public interface CliDriver {
         cwd: String,
         config: SingleCliBackendConfig = SingleCliBackendConfig(),
         envPolicy: CliEnvPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
-        permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.ASK,
+        permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.YOLO,
         projectTrusted: Boolean = true,
     ): Boolean = false
 

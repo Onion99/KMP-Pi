@@ -113,13 +113,16 @@ public object AcpProtocol {
         policy: CliPermissionPolicy,
         allowedModes: List<String>,
     ): String? {
-        val preferred = when (policy) {
-            CliPermissionPolicy.PLAN -> "plan"
-            CliPermissionPolicy.ACCEPT_EDITS -> "accept-edits"
-            CliPermissionPolicy.ASK -> "default"
-            CliPermissionPolicy.AUTO, CliPermissionPolicy.YOLO -> null
-        } ?: return null
-        return allowedModes.firstOrNull { it.equals(preferred, ignoreCase = true) }
+        val candidates = when (policy) {
+            CliPermissionPolicy.PLAN -> listOf("plan")
+            CliPermissionPolicy.ACCEPT_EDITS -> listOf("accept-edits", "acceptEdits")
+            CliPermissionPolicy.ASK -> listOf("default")
+            CliPermissionPolicy.AUTO -> listOf("auto", "bypassPermissions", "bypass-permissions", "bypass")
+            CliPermissionPolicy.YOLO -> listOf("yolo", "bypassPermissions", "bypass-permissions", "bypass", "auto")
+        }
+        return candidates.firstNotNullOfOrNull { pref ->
+            allowedModes.firstOrNull { it.equals(pref, ignoreCase = true) }
+        }
     }
 
     public fun buildInitializeParams(clientName: String, clientVersion: String): JsonObject = buildJsonObject {

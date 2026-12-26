@@ -743,7 +743,7 @@ public class CliBackendRegistry(
         providerId: String,
         cwd: String,
         settings: CliBackendsSettings,
-        permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.ASK,
+        permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.YOLO,
         projectTrusted: Boolean = true,
     ): Boolean {
         if (!platformSupported()) return false

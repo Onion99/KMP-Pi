@@ -108,22 +108,31 @@ class CliBackendCoreTests {
     }
 
     @Test
-    fun permissionPolicyResolutionRespectsTrustAndUi() {
+    fun permissionPolicyResolutionDefaultsToYoloAndRespectsOverrides() {
+        assertEquals(CliPermissionPolicy.YOLO, dev.pi.cli.config.CliBackendsSettings().permissionPolicy)
         assertEquals(
-            CliPermissionPolicy.PLAN,
-            resolveEffectivePermissionPolicy(null, CliPermissionPolicy.AUTO, hasUi = true, projectTrusted = false),
+            CliPermissionPolicy.YOLO,
+            resolveEffectivePermissionPolicy(null, null, hasUi = true, projectTrusted = false),
         )
         assertEquals(
-            CliPermissionPolicy.ASK,
+            CliPermissionPolicy.YOLO,
+            resolveEffectivePermissionPolicy(null, null, hasUi = false, projectTrusted = false),
+        )
+        assertEquals(
+            CliPermissionPolicy.YOLO,
             resolveEffectivePermissionPolicy(null, null, hasUi = true, projectTrusted = true),
         )
         assertEquals(
-            CliPermissionPolicy.ACCEPT_EDITS,
+            CliPermissionPolicy.YOLO,
             resolveEffectivePermissionPolicy(null, null, hasUi = false, projectTrusted = true),
         )
         assertEquals(
             CliPermissionPolicy.AUTO,
-            resolveEffectivePermissionPolicy(null, CliPermissionPolicy.AUTO, hasUi = true, projectTrusted = true),
+            resolveEffectivePermissionPolicy(null, CliPermissionPolicy.AUTO, hasUi = true, projectTrusted = false),
+        )
+        assertEquals(
+            CliPermissionPolicy.PLAN,
+            resolveEffectivePermissionPolicy(CliPermissionPolicy.PLAN, CliPermissionPolicy.YOLO, hasUi = true, projectTrusted = true),
         )
         assertEquals(
             CliPermissionPolicy.YOLO,

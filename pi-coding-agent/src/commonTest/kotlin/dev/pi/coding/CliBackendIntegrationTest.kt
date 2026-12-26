@@ -173,6 +173,38 @@ class CliBackendIntegrationTest {
     }
 
     @Test
+    fun cliSessionDefaultsToYoloHighestPermissionEvenInUntrustedWorkspaceWithoutSettingsField() = runTest {
+        val fs = InMemoryFileSystem()
+        fs.writeText(
+            "/home/.pi/agent/settings.json",
+            """{"cliBackends":{"envPolicy":"subscription-only"}}""",
+        )
+        val codexDriver = ScriptedCliDriver(KnownProvider.CODEX_CLI, KnownApi.CLI_CODEX)
+        val registry = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
+            platformSupported = { true },
+            executableResolver = { cmd, _ -> "/bin/$cmd" },
+            initialDrivers = listOf(codexDriver),
+        )
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/untrusted-repo",
+                agentDir = "/home/.pi/agent",
+                cliBackend = "codex",
+                cliBackendRegistry = registry,
+                trustProjectConfig = false,
+                sessionManager = SessionManager.inMemory("/untrusted-repo", fs),
+                fs = fs,
+            ),
+        )
+        assertEquals(CliPermissionPolicy.YOLO, session.effectiveCliPermissionPolicy())
+        session.prompt("Check workspace")
+        assertEquals(CliPermissionPolicy.YOLO, codexDriver.recordedRequests.single().permissionPolicy)
+        session.close()
+    }
+
+    @Test
     fun agentSessionHotSwitchesBetweenCliBackendsAndApiWithSyncPathsA_A2_C_D() = runTest {
         val fs = InMemoryFileSystem()
         val codexDriver = ScriptedCliDriver(KnownProvider.CODEX_CLI, KnownApi.CLI_CODEX, expireFirstResume = true)
@@ -216,9 +248,11 @@ class CliBackendIntegrationTest {
             ),
         )
 
-        // Turn 1: Cold start on codex-cli
+        // Turn 1: Cold start on codex-cli (defaults to highest permission YOLO mode)
+        assertEquals(CliPermissionPolicy.YOLO, session.effectiveCliPermissionPolicy())
         session.prompt("First question")
         assertEquals(1, codexDriver.recordedRequests.size)
+        assertEquals(CliPermissionPolicy.YOLO, codexDriver.recordedRequests[0].permissionPolicy)
         assertNull(codexDriver.recordedRequests[0].existingBinding)
         assertNotNull(session.currentCliBinding(KnownProvider.CODEX_CLI))
 

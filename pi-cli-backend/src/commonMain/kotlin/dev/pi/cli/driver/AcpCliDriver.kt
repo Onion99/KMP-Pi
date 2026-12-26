@@ -422,10 +422,19 @@ public open class AcpCliDriver(
             }
         }
 
-        // 3. Sync ACP session execution mode (`plan` / `accept-edits` / `default`) when supported.
+        // 3. Sync ACP session execution mode (`plan` / `accept-edits` / `default` / `yolo`) when supported.
         val modeOpt = configOptions["mode"]
         if (modeOpt != null) {
-            val targetMode = AcpProtocol.mapPermissionPolicyToAcpMode(request.permissionPolicy, modeOpt.optionValues)
+            val mapped = AcpProtocol.mapPermissionPolicyToAcpMode(request.permissionPolicy, modeOpt.optionValues)
+            val targetMode = mapped ?: if (
+                (request.permissionPolicy == CliPermissionPolicy.YOLO || request.permissionPolicy == CliPermissionPolicy.AUTO) &&
+                modeOpt.currentValue.equals("plan", ignoreCase = true)
+            ) {
+                modeOpt.optionValues.firstOrNull { it.equals("accept-edits", ignoreCase = true) }
+                    ?: modeOpt.optionValues.firstOrNull { it.equals("default", ignoreCase = true) }
+            } else {
+                null
+            }
             if (targetMode != null && !targetMode.equals(modeOpt.currentValue, ignoreCase = true)) {
                 val res = runCatching {
                     conn.client.request(
@@ -695,9 +704,20 @@ public open class AcpCliDriver(
         val policy = sink.request.permissionPolicy
 
         val chosenOptionId: String? = when (policy) {
-            CliPermissionPolicy.AUTO, CliPermissionPolicy.YOLO ->
+            CliPermissionPolicy.YOLO ->
+                options.firstOrNull { it.acpKind == "allow_always" }?.optionId
+                    ?: options.firstOrNull { it.acpKind == "allow_once" }?.optionId
+                    ?: options.firstOrNull {
+                        it.effect == CliApprovalRequest.Effect.ALLOW_SESSION ||
+                            it.effect == CliApprovalRequest.Effect.ALLOW_ONCE
+                    }?.optionId
+            CliPermissionPolicy.AUTO ->
                 options.firstOrNull { it.acpKind == "allow_once" }?.optionId
                     ?: options.firstOrNull { it.acpKind == "allow_always" }?.optionId
+                    ?: options.firstOrNull {
+                        it.effect == CliApprovalRequest.Effect.ALLOW_ONCE ||
+                            it.effect == CliApprovalRequest.Effect.ALLOW_SESSION
+                    }?.optionId
             CliPermissionPolicy.PLAN -> {
                 val toolKind = ((p["toolCall"] as? JsonObject)?.str("kind"))?.lowercase()
                 if (toolKind in setOf("read", "search", "think")) {

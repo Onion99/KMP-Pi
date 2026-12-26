@@ -333,7 +333,7 @@ Options:
       --provider <name>           Provider name or alias (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu, anthropic, codex-cli, claude-cli, agy-cli, ...)
   -m, --model <id>                Model ID or provider/modelId
       --cli <name>                Shortcut for local CLI backend (codex, claude, agy, or custom ACP name)
-      --cli-permission <policy>   CLI permission policy: ask | accept-edits | auto | plan | yolo
+      --cli-permission <policy>   CLI permission policy: ask | accept-edits | auto | plan | yolo (default: yolo)
       --cli-protocol <mode>       CLI wire protocol: auto | primary | fallback | acp | stream-json | exec
       --keep-api-env              Keep ambient API key env vars instead of stripping them for subscription CLIs
       --cli-debug-log <path>      Log raw bidirectional CLI JSONL frames to a file for debugging

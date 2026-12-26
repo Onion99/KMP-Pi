@@ -783,27 +783,33 @@ public class CodexAppServerDriver(
         val p = params ?: JsonObject(emptyMap())
         return when (method) {
             "item/commandExecution/requestApproval" -> {
-                val cmd = p.str("command") ?: p.str("reason") ?: "Execute command"
-                val decision = sink.approvalHandler.requestApproval(
-                    CliApprovalRequest(
-                        requestId = p.str("itemId") ?: "cmd",
-                        providerId = providerId,
-                        kind = CliApprovalRequest.Kind.COMMAND,
-                        title = "Codex requests command approval",
-                        detail = p.str("reason") ?: cmd,
-                        command = cmd,
-                        rawArguments = p,
-                        options = defaultCodexApprovalOptions(),
-                    ),
-                )
+                val decision = when (sink.permissionPolicy) {
+                    CliPermissionPolicy.YOLO -> CliApprovalDecision.AllowForSession()
+                    CliPermissionPolicy.AUTO -> CliApprovalDecision.AllowOnce()
+                    else -> {
+                        val cmd = p.str("command") ?: p.str("reason") ?: "Execute command"
+                        sink.approvalHandler.requestApproval(
+                            CliApprovalRequest(
+                                requestId = p.str("itemId") ?: "cmd",
+                                providerId = providerId,
+                                kind = CliApprovalRequest.Kind.COMMAND,
+                                title = "Codex requests command approval",
+                                detail = p.str("reason") ?: cmd,
+                                command = cmd,
+                                rawArguments = p,
+                                options = defaultCodexApprovalOptions(),
+                            ),
+                        )
+                    }
+                }
                 buildJsonObject { put("decision", mapCodexDecision(decision)) }
             }
             "item/fileChange/requestApproval" -> {
                 val reason = p.str("reason") ?: "Apply file changes"
-                val decision = if (sink.permissionPolicy == CliPermissionPolicy.ACCEPT_EDITS) {
-                    CliApprovalDecision.AllowOnce()
-                } else {
-                    sink.approvalHandler.requestApproval(
+                val decision = when (sink.permissionPolicy) {
+                    CliPermissionPolicy.YOLO -> CliApprovalDecision.AllowForSession()
+                    CliPermissionPolicy.AUTO, CliPermissionPolicy.ACCEPT_EDITS -> CliApprovalDecision.AllowOnce()
+                    else -> sink.approvalHandler.requestApproval(
                         CliApprovalRequest(
                             requestId = p.str("itemId") ?: "file",
                             providerId = providerId,
@@ -819,6 +825,12 @@ public class CodexAppServerDriver(
                 buildJsonObject { put("decision", mapCodexDecision(decision)) }
             }
             "item/permissions/requestApproval" -> {
+                if (sink.permissionPolicy == CliPermissionPolicy.YOLO) {
+                    return buildJsonObject {
+                        put("permissions", p["permissions"] ?: JsonObject(emptyMap()))
+                        put("scope", "session")
+                    }
+                }
                 val decision = sink.approvalHandler.requestApproval(
                     CliApprovalRequest(
                         requestId = p.str("itemId") ?: "perm",
@@ -898,6 +910,9 @@ public class CodexAppServerDriver(
                 if (explicitModel != null) {
                     add("-m")
                     add(explicitModel)
+                }
+                if (request.permissionPolicy == CliPermissionPolicy.YOLO) {
+                    add("--dangerously-bypass-approvals-and-sandbox")
                 }
                 if (effort != null) {
                     add("-c")

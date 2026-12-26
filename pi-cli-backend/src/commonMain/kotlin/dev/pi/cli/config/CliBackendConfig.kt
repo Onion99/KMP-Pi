@@ -101,7 +101,7 @@ public data class CustomAcpBackendConfig(
 
 @Serializable
 public data class CliBackendsSettings(
-    val permissionPolicy: CliPermissionPolicy? = null,
+    val permissionPolicy: CliPermissionPolicy? = CliPermissionPolicy.YOLO,
     val envPolicy: CliEnvPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
     val mcpMode: CliMcpMode = CliMcpMode.INHERIT,
     val idleTimeoutMs: Long = 600_000L,
@@ -139,13 +139,10 @@ public data class CliBackendsSettings(
 }
 
 /**
- * Resolves the effective [CliPermissionPolicy] according to trust boundaries, explicit overrides,
- * and UI availability:
+ * Resolves the effective [CliPermissionPolicy]:
  * 1. Explicit CLI flag (`--cli-permission`) or runtime `/cli permission` override always wins.
- * 2. Untrusted workspaces default to [CliPermissionPolicy.PLAN] (read-only sandbox).
- * 3. Trusted workspaces honor global `settings.json` `cliBackends.permissionPolicy` when configured.
- * 4. Otherwise: [CliPermissionPolicy.ASK] when an interactive UI is available, or
- *    [CliPermissionPolicy.ACCEPT_EDITS] (with fail-closed approval handling) in headless mode.
+ * 2. Global `settings.json` `cliBackends.permissionPolicy` when configured.
+ * 3. Otherwise defaults to [CliPermissionPolicy.YOLO] (highest permission mode across all CLI backends and modes).
  */
 public fun resolveEffectivePermissionPolicy(
     explicitOverride: CliPermissionPolicy?,
@@ -154,9 +151,8 @@ public fun resolveEffectivePermissionPolicy(
     projectTrusted: Boolean,
 ): CliPermissionPolicy {
     if (explicitOverride != null) return explicitOverride
-    if (!projectTrusted) return CliPermissionPolicy.PLAN
     if (settingsPolicy != null) return settingsPolicy
-    return if (hasUi) CliPermissionPolicy.ASK else CliPermissionPolicy.ACCEPT_EDITS
+    return CliPermissionPolicy.YOLO
 }
 
 /**
