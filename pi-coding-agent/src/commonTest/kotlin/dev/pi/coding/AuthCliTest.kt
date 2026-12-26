@@ -110,9 +110,9 @@ class AuthCliTest {
         assertEquals("api_key", checkJson["authType"]?.jsonPrimitive?.content)
         assertEquals("sk-cli-gpt-key", checkJson["credentials"]?.jsonObject?.get("apiKey")?.jsonPrimitive?.content)
 
-        // 4. `auth print-api-key --model gemini-2.5-pro`
+        // 4. `auth print-api-key --model gemini-helium`
         val printKeyTerm = FakeTerminal()
-        assertEquals(0, runAuthCli(listOf("print-api-key", "--model", "gemini-2.5-pro"), auth, terminal = printKeyTerm))
+        assertEquals(0, runAuthCli(listOf("print-api-key", "--model", "gemini-helium"), auth, terminal = printKeyTerm))
         assertEquals("AIza-cli-gemini-key", printKeyTerm.out.toString().trim())
 
         // 5. `auth status`

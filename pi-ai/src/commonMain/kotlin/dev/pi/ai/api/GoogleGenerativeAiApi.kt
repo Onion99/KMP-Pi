@@ -416,22 +416,17 @@ public class GoogleGenerativeAiApi(
                 (options.maxTokens ?: model.maxTokens.takeIf { it > 0 })?.let { put("maxOutputTokens", it) }
                 val reasoning = options.reasoning
                 if (model.reasoning && reasoning != null) {
-                    val isGemini3 = model.id.contains("gemini-3", ignoreCase = true)
+                    val useLevel = usesGoogleThinkingLevel(model)
                     val isGemini25Pro = model.id.contains("2.5-pro", ignoreCase = true)
-                    if (isGemini3) {
+                    if (useLevel) {
                         if (reasoning != ThinkingLevel.OFF) {
-                            val level = when (clampThinkingLevel(model, reasoning)) {
-                                ThinkingLevel.MINIMAL -> "MINIMAL"
-                                ThinkingLevel.LOW -> "LOW"
-                                ThinkingLevel.MEDIUM -> "MEDIUM"
-                                ThinkingLevel.HIGH -> "HIGH"
-                                ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "HIGH"
-                                ThinkingLevel.OFF -> "LOW"
+                            val level = resolveGoogleThinkingLevel(model, reasoning)
+                            if (level != null) {
+                                put("thinkingConfig", buildJsonObject {
+                                    put("includeThoughts", true)
+                                    put("thinkingLevel", level)
+                                })
                             }
-                            put("thinkingConfig", buildJsonObject {
-                                put("includeThoughts", true)
-                                put("thinkingLevel", level)
-                            })
                         }
                     } else if (reasoning != ThinkingLevel.OFF || !isGemini25Pro) {
                         val budget = when (reasoning) {
@@ -598,6 +593,41 @@ private val SAFE_VERTEX_LOCATION_REGEX = Regex("^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61
 private val SAFE_VERTEX_PROJECT_REGEX = Regex("^[a-zA-Z0-9._:-]+$")
 private val SAFE_MODEL_ID_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 private val GEMINI_MAJOR_VERSION_REGEX = Regex("""gemini(?:-live)?-(\d+)""", RegexOption.IGNORE_CASE)
+private val GEMINI_3_LEVEL_REGEX = Regex("""gemini-3(?:\.\d+)?-(?:pro|flash)""", RegexOption.IGNORE_CASE)
+private val GEMMA_4_REGEX = Regex("""gemma-?4""", RegexOption.IGNORE_CASE)
+
+/**
+ * Whether this model uses Gemini's discrete `thinkingLevel` control instead of token-based `thinkingBudget`.
+ * Mirrors TS `usesGoogleThinkingLevel`: checks `compat.thinkingConfig`, then explicit `thinkingLevelMap`,
+ * then model ID (Gemini 3 Pro/Flash, Gemini 4+, Gemini Helium, Gemma 4, rolling flash aliases).
+ */
+internal fun usesGoogleThinkingLevel(model: Model): Boolean {
+    model.compat?.thinkingConfig?.trim()?.takeIf { it.isNotEmpty() }?.let { fmt ->
+        return fmt.equals("level", ignoreCase = true)
+    }
+    if (model.thinkingLevelMap != null) return true
+    val id = model.id.lowercase()
+    if (GEMINI_3_LEVEL_REGEX.containsMatchIn(id) || GEMMA_4_REGEX.containsMatchIn(id)) return true
+    if (id.contains("gemini-helium") || id == "gemini-flash-latest" || id == "gemini-flash-lite-latest") return true
+    val major = GEMINI_MAJOR_VERSION_REGEX.find(id)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    return major >= 4
+}
+
+internal fun resolveGoogleThinkingLevel(model: Model, level: ThinkingLevel): String? {
+    val clamped = clampThinkingLevel(model, level)
+    if (clamped == ThinkingLevel.OFF) return null
+    val mapped = model.thinkingLevelMap?.get(clamped)?.trim()?.takeIf { it.isNotEmpty() }
+    if (mapped != null) return mapped.uppercase()
+    return when (clamped) {
+        ThinkingLevel.MINIMAL -> "MINIMAL"
+        ThinkingLevel.LOW -> "LOW"
+        ThinkingLevel.MEDIUM -> "MEDIUM"
+        ThinkingLevel.HIGH -> "HIGH"
+        ThinkingLevel.XHIGH -> "XHIGH"
+        ThinkingLevel.MAX -> "HIGH"
+        ThinkingLevel.OFF -> null
+    }
+}
 
 /**
  * Gemini 3+ supports multimodal `functionResponse.parts` natively; Gemini 2.x and older require

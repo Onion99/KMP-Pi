@@ -57,7 +57,7 @@ class ModelPersistenceAndAgentDirTest {
             fs.writeText("/agent/settings.json", """{"customKeep":true}""")
 
             val m1 = BuiltInModels.all.first { it.provider == KnownProvider.OPENAI && it.id == "gpt-6.2-sol" }
-            val m2 = BuiltInModels.all.first { it.provider == KnownProvider.ANTHROPIC && it.id == "claude-opus-4-6" }
+            val m2 = BuiltInModels.all.first { it.provider == KnownProvider.ANTHROPIC && it.id == "claude-opus-5-6" }
             val m3 = BuiltInModels.all.first { it.provider == KnownProvider.ZAI && it.id == "glm-5.4" }
             val m4 = BuiltInModels.all.first { it.provider == KnownProvider.GOOGLE_AI_ULTRA && it.id == "gemini-helium" }
 
@@ -109,7 +109,7 @@ class ModelPersistenceAndAgentDirTest {
             // 1. /model modal + Enter persists defaultProvider, defaultModel, and defaultThinkingLevel
             terminal.sendText("/model\r")
             advanceUntilIdle()
-            terminal.sendText("opus-4-6")
+            terminal.sendText("opus-5-6")
             advanceUntilIdle()
             terminal.sendInput("\u001B[C") // MEDIUM -> HIGH
             advanceUntilIdle()
@@ -117,16 +117,16 @@ class ModelPersistenceAndAgentDirTest {
             advanceUntilIdle()
 
             assertEquals(KnownProvider.ANTHROPIC, session.model.provider)
-            assertEquals("claude-opus-4-6", session.model.id)
+            assertEquals("claude-opus-5-6", session.model.id)
             assertEquals(ThinkingLevel.HIGH, session.thinkingLevel)
 
             val afterEnter = SettingsManager.load("/workspace", "/agent", fs)
             assertEquals(KnownProvider.ANTHROPIC, afterEnter.getDefaultProvider())
-            assertEquals("claude-opus-4-6", afterEnter.getDefaultModel())
+            assertEquals("claude-opus-5-6", afterEnter.getDefaultModel())
             assertEquals(ThinkingLevel.HIGH, afterEnter.getDefaultThinkingLevel())
             assertTrue("customKeep" in fs.readText("/agent/settings.json"))
 
-            // Verify a fresh session startup immediately loads anthropic/claude-opus-4-6 without re-selecting
+            // Verify a fresh session startup immediately loads anthropic/claude-opus-5-6 without re-selecting
             val restarted1 = createAgentSession(
                 CreateAgentSessionOptions(
                     cwd = "/workspace",
@@ -146,7 +146,7 @@ class ModelPersistenceAndAgentDirTest {
                 ),
             )
             assertEquals(KnownProvider.ANTHROPIC, restarted1.model.provider)
-            assertEquals("claude-opus-4-6", restarted1.model.id)
+            assertEquals("claude-opus-5-6", restarted1.model.id)
             assertNull(restarted1.modelFallbackMessage)
             restarted1.dispose()
 
@@ -315,7 +315,7 @@ class ModelPersistenceAndAgentDirTest {
         val ultra = BuiltInModels.all.first { it.provider == KnownProvider.GOOGLE_AI_ULTRA && it.id == "gemini-helium" }
         val zai54 = BuiltInModels.all.first { it.provider == KnownProvider.ZAI && it.id == "glm-5.4" }
         val zai53 = BuiltInModels.all.first { it.provider == KnownProvider.ZAI && it.id == "glm-5.3" }
-        val anthropicOpus = BuiltInModels.all.first { it.provider == KnownProvider.ANTHROPIC && it.id == "claude-opus-4-6" }
+        val anthropicOpus = BuiltInModels.all.first { it.provider == KnownProvider.ANTHROPIC && it.id == "claude-opus-5-6" }
         val ollama = Model(
             id = "llama3",
             name = "Llama 3",
@@ -410,7 +410,7 @@ class ModelPersistenceAndAgentDirTest {
         s3.dispose()
 
         // 4. Saved default model with NO auth when another remote provider IS authenticated warns and falls back
-        fs.writeText("/agent4/settings.json", """{"defaultProvider":"anthropic","defaultModel":"claude-opus-4-6"}""")
+        fs.writeText("/agent4/settings.json", """{"defaultProvider":"anthropic","defaultModel":"claude-opus-5-6"}""")
         val s4 = createAgentSession(
             CreateAgentSessionOptions(
                 cwd = "/workspace",
@@ -429,7 +429,7 @@ class ModelPersistenceAndAgentDirTest {
         assertEquals(KnownProvider.ZAI, s4.model.provider)
         assertEquals("glm-5.4", s4.model.id)
         val fallback4 = assertNotNull(s4.modelFallbackMessage)
-        assertTrue("anthropic/claude-opus-4-6" in fallback4)
+        assertTrue("anthropic/claude-opus-5-6" in fallback4)
         assertTrue("no configured auth" in fallback4)
         s4.dispose()
     }
@@ -448,7 +448,7 @@ class ModelPersistenceAndAgentDirTest {
                 apiKey = EnvApiKeyAuthHandler("Z.AI API Key", listOf("PI_TEST_NONEXISTENT_ZAI_KEY")),
             )
             val auth = AuthManager(credentialStore = store, providers = listOf(zaiDef))
-            val unauthModel = BuiltInModels.all.first { it.provider == KnownProvider.ANTHROPIC && it.id == "claude-sonnet-4-5" }
+            val unauthModel = BuiltInModels.all.first { it.provider == KnownProvider.ANTHROPIC && it.id == "claude-sonnet-5-6" }
             val zai54 = BuiltInModels.all.first { it.provider == KnownProvider.ZAI && it.id == "glm-5.4" }
             val zai53 = BuiltInModels.all.first { it.provider == KnownProvider.ZAI && it.id == "glm-5.3" }
             val registry = ModelRegistry(

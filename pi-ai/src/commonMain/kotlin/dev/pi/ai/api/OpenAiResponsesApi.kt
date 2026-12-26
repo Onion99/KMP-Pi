@@ -612,14 +612,8 @@ internal fun buildOpenAiResponsesPayload(
             }
         }
         val reasoning = options.reasoning
-        if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF) {
-            val effort = when (clampThinkingLevel(model, reasoning)) {
-                ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> "low"
-                ThinkingLevel.MEDIUM -> "medium"
-                ThinkingLevel.HIGH -> "high"
-                ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "xhigh"
-                ThinkingLevel.OFF -> null
-            }
+        if (model.reasoning && reasoning != null) {
+            val effort = resolveResponsesReasoningEffort(model, reasoning, codexMode)
             if (effort != null) {
                 put("reasoning", buildJsonObject {
                     put("effort", effort)
@@ -628,6 +622,30 @@ internal fun buildOpenAiResponsesPayload(
             }
         }
         options.samplingParams?.forEach { (k, v) -> put(k, v) }
+    }
+}
+
+internal fun resolveResponsesReasoningEffort(
+    model: Model,
+    level: ThinkingLevel,
+    codexMode: Boolean,
+): String? {
+    if (level == ThinkingLevel.OFF) {
+        return model.thinkingLevelMap?.get(ThinkingLevel.OFF)?.takeIf { it.isNotBlank() }
+    }
+    val clamped = clampThinkingLevel(model, level)
+    val explicitMap = model.thinkingLevelMap
+    if (explicitMap != null && clamped in explicitMap) {
+        return explicitMap[clamped]?.takeIf { it.isNotBlank() }
+    }
+    return when (clamped) {
+        ThinkingLevel.OFF -> null
+        ThinkingLevel.MINIMAL -> if (codexMode) "low" else "minimal"
+        ThinkingLevel.LOW -> "low"
+        ThinkingLevel.MEDIUM -> "medium"
+        ThinkingLevel.HIGH -> "high"
+        ThinkingLevel.XHIGH -> "xhigh"
+        ThinkingLevel.MAX -> "max"
     }
 }
 

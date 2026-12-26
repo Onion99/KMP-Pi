@@ -596,7 +596,24 @@ public class OpenAiSdkCompletionsApi(
                     JsonValue.from(mapOf("type" to "disabled")),
                 )
             }
-        } else if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF && supportsReasoningEffort) {
+        } else if (thinkingFormat == "deepseek" && model.reasoning) {
+            if (reasoning != null && reasoning != ThinkingLevel.OFF) {
+                builder.putAdditionalBodyProperty(
+                    "thinking",
+                    JsonValue.from(mapOf("type" to "enabled")),
+                )
+                if (supportsReasoningEffort) {
+                    resolveCompletionsReasoningEffort(model, reasoning)?.let { effort ->
+                        builder.reasoningEffort(ReasoningEffort.of(effort))
+                    }
+                }
+            } else if (allowsCompletionsThinkingOff(model)) {
+                builder.putAdditionalBodyProperty(
+                    "thinking",
+                    JsonValue.from(mapOf("type" to "disabled")),
+                )
+            }
+        } else if (model.reasoning && reasoning != null && supportsReasoningEffort) {
             resolveCompletionsReasoningEffort(model, reasoning)?.let { effort ->
                 builder.reasoningEffort(ReasoningEffort.of(effort))
             }
@@ -1322,12 +1339,12 @@ public class OpenAiSdkResponsesApi(
         val reasoning = options.reasoning
         if (model.reasoning) {
             builder.addInclude(ResponseIncludable.REASONING_ENCRYPTED_CONTENT)
-            if (reasoning != null && reasoning != ThinkingLevel.OFF) {
-                val effort = mapReasoningEffort(clampThinkingLevel(model, reasoning))
-                if (effort != null) {
+            if (reasoning != null) {
+                val effortStr = resolveResponsesReasoningEffort(model, reasoning, codexMode = false)
+                if (effortStr != null) {
                     builder.reasoning(
                         Reasoning.builder()
-                            .effort(effort)
+                            .effort(ReasoningEffort.of(effortStr))
                             .summary(Reasoning.Summary.AUTO)
                             .build(),
                     )
@@ -1821,16 +1838,6 @@ internal fun acquireOpenAiSdkClient(
         pool.release(lease)
         throw t
     }
-}
-
-private fun mapReasoningEffort(level: ThinkingLevel): ReasoningEffort? = when (level) {
-    ThinkingLevel.OFF -> null
-    ThinkingLevel.MINIMAL -> ReasoningEffort.MINIMAL
-    ThinkingLevel.LOW -> ReasoningEffort.LOW
-    ThinkingLevel.MEDIUM -> ReasoningEffort.MEDIUM
-    ThinkingLevel.HIGH -> ReasoningEffort.HIGH
-    ThinkingLevel.XHIGH -> ReasoningEffort.XHIGH
-    ThinkingLevel.MAX -> ReasoningEffort.MAX
 }
 
 private fun isChatGptDirectSignIn(model: Model, apiKey: String?): Boolean =

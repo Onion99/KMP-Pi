@@ -392,9 +392,17 @@ public class OpenAiCompletionsApi(
                         },
                     )
                 }
-            } else if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF &&
-                supportsReasoningEffort
-            ) {
+            } else if (thinkingFormat == "deepseek" && model.reasoning) {
+                if (reasoning != null && reasoning != ThinkingLevel.OFF) {
+                    put("thinking", buildJsonObject { put("type", "enabled") })
+                    if (supportsReasoningEffort) {
+                        val effort = resolveCompletionsReasoningEffort(model, reasoning)
+                        if (effort != null) put("reasoning_effort", effort)
+                    }
+                } else if (allowsCompletionsThinkingOff(model)) {
+                    put("thinking", buildJsonObject { put("type", "disabled") })
+                }
+            } else if (model.reasoning && reasoning != null && supportsReasoningEffort) {
                 val effort = resolveCompletionsReasoningEffort(model, reasoning)
                 if (effort != null) put("reasoning_effort", effort)
             }
@@ -593,11 +601,19 @@ internal fun resolveCompletionsSupportsReasoningEffort(model: Model): Boolean =
 internal fun resolveZaiToolStream(model: Model): Boolean =
     model.compat?.zaiToolStream ?: false
 
+internal fun allowsCompletionsThinkingOff(model: Model): Boolean {
+    val explicitMap = model.thinkingLevelMap ?: return true
+    return ThinkingLevel.OFF !in explicitMap || explicitMap[ThinkingLevel.OFF] != null
+}
+
 internal fun resolveCompletionsReasoningEffort(model: Model, level: ThinkingLevel): String? {
+    if (level == ThinkingLevel.OFF) {
+        return model.thinkingLevelMap?.get(ThinkingLevel.OFF)?.takeIf { it.isNotBlank() }
+    }
     val clamped = clampThinkingLevel(model, level)
     val explicitMap = model.thinkingLevelMap
     if (explicitMap != null && clamped in explicitMap) {
-        return explicitMap[clamped]
+        return explicitMap[clamped]?.takeIf { it.isNotBlank() }
     }
     return when (clamped) {
         ThinkingLevel.OFF -> null

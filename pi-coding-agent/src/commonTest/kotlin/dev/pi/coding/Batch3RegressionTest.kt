@@ -446,9 +446,10 @@ class Batch3RegressionTest {
         assertTrue(r4["success"]!!.jsonPrimitive.boolean)
         assertTrue("Branch summary text" in r4["data"]!!.jsonObject["summaryText"]!!.jsonPrimitive.content)
 
-        // 3. BuiltInModels catalog parity check (Claude 4.6 supports MAX thinking, xAI Grok-3 present)
-        val sonnet46 = BuiltInModels.all.first { it.id == "claude-sonnet-4-6" }
-        assertTrue(ThinkingLevel.MAX in availableThinkingLevels(sonnet46))
-        assertTrue(BuiltInModels.all.any { it.id == "grok-3" && it.provider == "xai" })
+        // 3. BuiltInModels catalog parity check (Claude 5.6 supports XHIGH/MAX thinking, xAI Grok 4.7 present)
+        val opus56 = BuiltInModels.all.first { it.id == "claude-opus-5-6" }
+        assertTrue(ThinkingLevel.MAX in availableThinkingLevels(opus56))
+        assertTrue(ThinkingLevel.XHIGH in availableThinkingLevels(opus56))
+        assertTrue(BuiltInModels.all.any { it.id == "grok-4.7" && it.provider == "xai" && it.api == KnownApi.OPENAI_RESPONSES })
     }
 }

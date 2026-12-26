@@ -402,6 +402,11 @@ public data class ModelCompat(
     val reasoningField: String? = null,
     val thinkingFormat: String? = null,
     val zaiToolStream: Boolean? = null,
+    val forceAdaptiveThinking: Boolean? = null,
+    val supportsTemperature: Boolean? = null,
+    val thinkingConfig: String? = null,
+    val supportsStore: Boolean? = null,
+    val requiresReasoningContentOnAssistantMessages: Boolean? = null,
 )
 
 @Serializable

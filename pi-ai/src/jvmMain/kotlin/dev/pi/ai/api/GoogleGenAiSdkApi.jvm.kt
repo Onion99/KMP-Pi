@@ -511,24 +511,19 @@ public class GoogleGenAiSdkApi(
 
         val reasoning = options.reasoning
         if (model.reasoning && reasoning != null) {
-            val isGemini3 = model.id.contains("gemini-3", ignoreCase = true)
+            val useLevel = usesGoogleThinkingLevel(model)
             val isGemini25Pro = model.id.contains("2.5-pro", ignoreCase = true)
-            if (isGemini3) {
+            if (useLevel) {
                 if (reasoning != ThinkingLevel.OFF) {
-                    val level = when (clampThinkingLevel(model, reasoning)) {
-                        ThinkingLevel.MINIMAL -> "MINIMAL"
-                        ThinkingLevel.LOW -> "LOW"
-                        ThinkingLevel.MEDIUM -> "MEDIUM"
-                        ThinkingLevel.HIGH -> "HIGH"
-                        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "HIGH"
-                        ThinkingLevel.OFF -> "LOW"
+                    val level = resolveGoogleThinkingLevel(model, reasoning)
+                    if (level != null) {
+                        builder.thinkingConfig(
+                            ThinkingConfig.builder()
+                                .includeThoughts(true)
+                                .thinkingLevel(level)
+                                .build(),
+                        )
                     }
-                    builder.thinkingConfig(
-                        ThinkingConfig.builder()
-                            .includeThoughts(true)
-                            .thinkingLevel(level)
-                            .build(),
-                    )
                 }
             } else if (reasoning != ThinkingLevel.OFF || !isGemini25Pro) {
                 val budget = when (reasoning) {

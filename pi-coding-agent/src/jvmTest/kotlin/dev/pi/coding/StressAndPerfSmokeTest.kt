@@ -703,7 +703,7 @@ class StressAndPerfSmokeTest {
             KnownProvider.ZAI to "glm-5.4",
             KnownProvider.ZAI to "glm-5.3",
             KnownProvider.OPENAI to "gpt-6.2-sol",
-            KnownProvider.ANTHROPIC to "claude-opus-4-6",
+            KnownProvider.ANTHROPIC to "claude-opus-5-6",
             KnownProvider.GOOGLE_AI_ULTRA to "gemini-helium",
         )
         try {

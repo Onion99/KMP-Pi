@@ -665,12 +665,12 @@ class ProvidersMockTest {
 
         // 1) Vertex AI empty baseUrl resolution
         val vertexApi = dev.pi.ai.api.GoogleGenerativeAiApi(dummyClient, this, KnownApi.GOOGLE_VERTEX)
-        val vertexModel = dev.pi.ai.model.BuiltInModels.all.first { it.api == KnownApi.GOOGLE_VERTEX && it.id == "gemini-2.5-pro" }
+        val vertexModel = dev.pi.ai.model.BuiltInModels.all.first { it.api == KnownApi.GOOGLE_VERTEX && it.id == "gemini-4-neon" }
         val regionalUrl = vertexApi.resolveEndpointUrl(vertexModel) { k ->
             mapOf("GOOGLE_CLOUD_PROJECT" to "demo-proj", "GOOGLE_CLOUD_LOCATION" to "europe-west4")[k]
         }
         assertEquals(
-            "https://europe-west4-aiplatform.googleapis.com/v1/projects/demo-proj/locations/europe-west4/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "https://europe-west4-aiplatform.googleapis.com/v1/projects/demo-proj/locations/europe-west4/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse",
             regionalUrl,
         )
         val globalUrl = vertexApi.resolveEndpointUrl(vertexModel) { k ->
@@ -678,9 +678,17 @@ class ProvidersMockTest {
         }
         assertTrue(globalUrl.startsWith("https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/publishers/google/models/"))
 
-        // 2) Gemini 2.5 Pro with ThinkingLevel.OFF omits thinkingConfig (no invalid budget=0)
+        // 2) Gemini 2.5 Pro (custom legacy budget-mode model) with ThinkingLevel.OFF omits thinkingConfig (no invalid budget=0)
+        val legacyGemini25Pro = Model(
+            id = "gemini-2.5-pro",
+            name = "Gemini 2.5 Pro",
+            api = KnownApi.GOOGLE_VERTEX,
+            provider = KnownProvider.GOOGLE_VERTEX,
+            baseUrl = "",
+            reasoning = true,
+        )
         val payloadOff = vertexApi.buildRequestPayload(
-            vertexModel,
+            legacyGemini25Pro,
             dev.pi.ai.model.TranscriptContext(messages = listOf(UserMessage("hi"))),
             SimpleStreamOptions(reasoning = ThinkingLevel.OFF),
         )
@@ -727,7 +735,14 @@ class ProvidersMockTest {
         assertTrue(ThinkingLevel.XHIGH in dev.pi.ai.model.availableThinkingLevels(gpt6))
         assertTrue(ThinkingLevel.MAX in dev.pi.ai.model.availableThinkingLevels(gpt6))
         assertEquals(ThinkingLevel.XHIGH, dev.pi.ai.model.clampThinkingLevel(gpt6, ThinkingLevel.XHIGH))
-        val nonReasoning = dev.pi.ai.model.BuiltInModels.all.first { !it.reasoning }
+        val nonReasoning = Model(
+            id = "custom-plain",
+            name = "Plain",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = false,
+        )
         assertEquals(ThinkingLevel.OFF, dev.pi.ai.model.clampThinkingLevel(nonReasoning, ThinkingLevel.MAX))
     }
 }

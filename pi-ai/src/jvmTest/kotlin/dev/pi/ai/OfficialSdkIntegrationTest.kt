@@ -1070,4 +1070,78 @@ data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_or
             }
         }
     }
+
+    @Test
+    fun officialSdksSupportNewTsPiCatalogModelsDeepSeekV4Grok47AndGeminiHelium() = runBlocking {
+        val capturedBodies = mutableListOf<String>()
+        val completionsSse = listOf(
+            """data: {"id":"cmpl-ds","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-v4-pro","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"ds step"},"finish_reason":null}]}""",
+            """data: {"id":"cmpl-ds","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-v4-pro","choices":[{"index":0,"delta":{"content":"ds ok"},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n\n", postfix = "\n\n")
+        val responsesSse = listOf(
+            """data: {"type":"response.created","response":{"id":"resp_grok","model":"grok-4.7"}}""",
+            """data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}""",
+            """data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"grok ok"}""",
+            """data: {"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"grok ok"}""",
+            """data: {"type":"response.completed","response":{"id":"resp_grok","status":"completed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}""",
+        ).joinToString("\n\n", postfix = "\n\n")
+        val geminiSse = """data: {"responseId":"gem_he","modelVersion":"gemini-helium","candidates":[{"content":{"role":"model","parts":[{"text":"helium ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}""" + "\n\n"
+
+        withLoopbackServer(handler = { path, _, _, body ->
+            capturedBodies += body
+            when {
+                "/chat/completions" in path -> 200 to completionsSse
+                "/responses" in path -> 200 to responsesSse
+                else -> 200 to geminiSse
+            }
+        }) { baseUrl ->
+            val registry = ApiRegistry(scope = this, useOfficialSdks = true)
+            try {
+                // 1. DeepSeek V4 Pro via OpenAI Java SDK
+                val dsPro = dev.pi.ai.model.BuiltInModels.all
+                    .first { it.provider == KnownProvider.DEEPSEEK && it.id == "deepseek-v4-pro" }
+                    .copy(baseUrl = baseUrl)
+                val dsMsg = registry.complete(
+                    dsPro,
+                    Context(messages = listOf(UserMessage("hi"))),
+                    SimpleStreamOptions(apiKey = "ds-key", reasoning = dev.pi.ai.model.ThinkingLevel.MAX),
+                )
+                assertEquals("ds ok", dsMsg.textContent())
+                val dsReq = PiAiJson.parseToJsonElement(capturedBodies[0]).jsonObject
+                assertEquals("enabled", dsReq["thinking"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+                assertEquals("max", dsReq["reasoning_effort"]?.jsonPrimitive?.content)
+
+                // 2. xAI Grok 4.7 via OpenAI Responses SDK
+                val grok47 = dev.pi.ai.model.BuiltInModels.all
+                    .first { it.provider == KnownProvider.XAI && it.id == "grok-4.7" }
+                    .copy(baseUrl = "$baseUrl/v1")
+                val grokMsg = registry.complete(
+                    grok47,
+                    Context(messages = listOf(UserMessage("hi"))),
+                    SimpleStreamOptions(apiKey = "xai-key", reasoning = dev.pi.ai.model.ThinkingLevel.XHIGH),
+                )
+                assertEquals("grok ok", grokMsg.textContent())
+                val grokReq = PiAiJson.parseToJsonElement(capturedBodies[1]).jsonObject
+                assertEquals("xhigh", grokReq["reasoning"]?.jsonObject?.get("effort")?.jsonPrimitive?.content)
+
+                // 3. Google Gemini Helium via Google GenAI SDK sends thinkingLevel = XHIGH
+                val helium = dev.pi.ai.model.BuiltInModels.all
+                    .first { it.provider == KnownProvider.GOOGLE && it.id == "gemini-helium" }
+                    .copy(baseUrl = "$baseUrl/v1beta")
+                val gemMsg = registry.complete(
+                    helium,
+                    Context(messages = listOf(UserMessage("hi"))),
+                    SimpleStreamOptions(apiKey = "gem-key", reasoning = dev.pi.ai.model.ThinkingLevel.XHIGH),
+                )
+                assertEquals("helium ok", gemMsg.textContent())
+                val gemReq = PiAiJson.parseToJsonElement(capturedBodies[2]).jsonObject
+                val gemThinking = gemReq["generationConfig"]?.jsonObject?.get("thinkingConfig")?.jsonObject
+                assertEquals("XHIGH", gemThinking?.get("thinkingLevel")?.jsonPrimitive?.content)
+                assertNull(gemThinking?.get("thinkingBudget"))
+            } finally {
+                registry.close()
+            }
+        }
+    }
 }

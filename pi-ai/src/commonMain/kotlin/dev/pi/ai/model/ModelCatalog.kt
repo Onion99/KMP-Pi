@@ -73,14 +73,27 @@ private fun supportsXhighThinking(model: Model): Boolean {
         model.api == KnownApi.CLI_AGY ||
         id.startsWith("gpt-5") ||
         id.startsWith("gpt-6") ||
-        id.contains("codex")
+        id.contains("codex") ||
+        id.contains("grok-4") ||
+        ((model.api == KnownApi.ANTHROPIC_MESSAGES || model.api == KnownApi.CLI_CLAUDE) && (
+            id.contains("opus-4-7") ||
+                id.contains("opus-4.7") ||
+                id.contains("opus-4-8") ||
+                id.contains("opus-4.8") ||
+                id.contains("opus-5") ||
+                id.contains("sonnet-5") ||
+                id.contains("haiku-5") ||
+                id.contains("fable-5") ||
+                id.contains("mythos-5")
+            ))
 }
 
 private fun supportsMaxThinking(model: Model): Boolean {
     if (!model.reasoning) return false
     val id = model.id.lowercase()
     return ((model.api == KnownApi.ANTHROPIC_MESSAGES || model.api == KnownApi.CLI_CLAUDE) &&
-        (id == "default" || id == "opus" || id == "sonnet" || id.contains("opus-4") || id.contains("sonnet-4-6") || id.contains("opus-4-6"))) ||
+        (id == "default" || id == "opus" || id == "sonnet" || id.contains("opus-4") || id.contains("sonnet-4-6") || id.contains("opus-4-6") ||
+            id.contains("opus-5") || id.contains("sonnet-5") || id.contains("haiku-5") || id.contains("fable-5") || id.contains("mythos-5"))) ||
         (model.api == KnownApi.CLI_CODEX && (id == "default" || id.startsWith("gpt-6") || id.startsWith("gpt-5.6"))) ||
         id.startsWith("gpt-6")
 }
@@ -126,9 +139,75 @@ public fun clampThinkingLevel(model: Model, level: ThinkingLevel): ThinkingLevel
 }
 
 /**
- * Built-in curated catalog of major models across OpenAI, Anthropic, Google, DeepSeek, Groq, and OpenRouter.
+ * Built-in curated catalog aligned with TS Pi: latest 2 generations for the Big Three
+ * (Anthropic, OpenAI, Google; plus Google AI Ultra's fixed 5-model plan), strictly up to
+ * 2 latest models for non-Big-Three providers, and fallback entries for local CLI backends.
  */
 public object BuiltInModels {
+    private val claude55NoOffThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to "xhigh",
+        ThinkingLevel.MAX to "max",
+    )
+
+    private val claude55WithOffThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to "xhigh",
+        ThinkingLevel.MAX to "max",
+    )
+
+    private val claudeFableThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.XHIGH to "xhigh",
+        ThinkingLevel.MAX to "max",
+    )
+
+    private val claude5AdaptiveNoTempCompat: ModelCompat = ModelCompat(
+        forceAdaptiveThinking = true,
+        supportsTemperature = false,
+        supportsMidConvoSystemMessages = true,
+    )
+
+    private val claudeFableCompat: ModelCompat = ModelCompat(
+        forceAdaptiveThinking = true,
+        supportsMidConvoSystemMessages = true,
+    )
+
+    private val openAiGpt6NoOffThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to "xhigh",
+        ThinkingLevel.MAX to "max",
+    )
+
+    private val openAiCodexGpt6ThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to "low",
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to "xhigh",
+        ThinkingLevel.MAX to "max",
+    )
+
+    private val openAiGpt6Compat: ModelCompat = ModelCompat(
+        supportsMidConvoSystemMessages = true,
+    )
+
+    private val googleLevelCompat: ModelCompat = ModelCompat(
+        thinkingConfig = "level",
+    )
+
     private val googleUltraMinimalToXhigh: Map<ThinkingLevel, String?> = mapOf(
         ThinkingLevel.OFF to null,
         ThinkingLevel.MINIMAL to "minimal",
@@ -169,6 +248,72 @@ public object BuiltInModels {
         ThinkingLevel.MAX to null,
     )
 
+    private val deepSeekV4ProThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to null,
+        ThinkingLevel.MEDIUM to null,
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.MAX to "max",
+    )
+
+    private val deepSeekV4FlashThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to null,
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.MAX to "max",
+    )
+
+    private val deepSeekProCompat: ModelCompat = ModelCompat(
+        supportsDeveloperRole = false,
+        maxTokensField = "max_tokens",
+        supportsReasoningEffort = true,
+        reasoningField = "reasoning_content",
+        thinkingFormat = "deepseek",
+        supportsStore = false,
+        requiresReasoningContentOnAssistantMessages = true,
+    )
+
+    private val deepSeekFlashCompat: ModelCompat = deepSeekProCompat.copy(
+        supportsMidConvoSystemMessages = true,
+    )
+
+    private val groqGptOssThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to null,
+        ThinkingLevel.MAX to null,
+    )
+
+    private val groqQwenThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to "none",
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to null,
+        ThinkingLevel.MAX to null,
+    )
+
+    private val groqCompletionsCompat: ModelCompat = ModelCompat(
+        supportsDeveloperRole = false,
+        maxTokensField = "max_tokens",
+        supportsReasoningEffort = true,
+    )
+
+    private val xaiGrok4ThinkingMap: Map<ThinkingLevel, String?> = mapOf(
+        ThinkingLevel.OFF to null,
+        ThinkingLevel.MINIMAL to null,
+        ThinkingLevel.LOW to "low",
+        ThinkingLevel.MEDIUM to "medium",
+        ThinkingLevel.HIGH to "high",
+        ThinkingLevel.XHIGH to "xhigh",
+        ThinkingLevel.MAX to null,
+    )
+
     private val zaiThinkingLevelMap: Map<ThinkingLevel, String?> = mapOf(
         ThinkingLevel.OFF to null,
         ThinkingLevel.MINIMAL to null,
@@ -186,6 +331,7 @@ public object BuiltInModels {
         reasoningField = "reasoning_content",
         thinkingFormat = "zai",
         zaiToolStream = true,
+        supportsStore = false,
     )
 
     private fun zaiCodingPlanCatalog(provider: String, baseUrl: String): List<Model> = listOf(
@@ -213,20 +359,6 @@ public object BuiltInModels {
             thinkingLevelMap = zaiThinkingLevelMap,
             input = listOf(ModelInputModality.TEXT),
             cost = ModelCost(input = 1.4, output = 4.4, cacheRead = 0.26, cacheWrite = 0.0),
-            contextWindow = 1_000_000,
-            maxTokens = 131_072,
-            compat = zaiCompletionsCompat,
-        ),
-        Model(
-            id = "glm-5.3-flash",
-            name = "GLM-5.3-Flash",
-            api = KnownApi.OPENAI_COMPLETIONS,
-            provider = provider,
-            baseUrl = baseUrl,
-            reasoning = true,
-            thinkingLevelMap = zaiThinkingLevelMap,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.15, output = 0.5, cacheRead = 0.03, cacheWrite = 0.0),
             contextWindow = 1_000_000,
             maxTokens = 131_072,
             compat = zaiCompletionsCompat,
@@ -394,68 +526,120 @@ public object BuiltInModels {
     }
 
     public val all: List<Model> = listOf(
-        // Anthropic
+        // Anthropic (latest 2 generations: 5.6 / 5.5, plus Fable 5.2 / 5.1)
         Model(
-            id = "claude-sonnet-4-5",
-            name = "Claude Sonnet 4.5",
+            id = "claude-opus-5-6",
+            name = "Claude Opus 5.6",
             api = KnownApi.ANTHROPIC_MESSAGES,
             provider = KnownProvider.ANTHROPIC,
             baseUrl = "https://api.anthropic.com",
             reasoning = true,
+            thinkingLevelMap = claude55NoOffThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 3.0, output = 15.0, cacheRead = 0.3, cacheWrite = 3.75),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
+            cost = ModelCost(input = 4.0, output = 20.0, cacheRead = 0.2, cacheWrite = 5.0),
+            contextWindow = 1_000_000,
+            maxTokens = 128_000,
+            compat = claude5AdaptiveNoTempCompat,
         ),
         Model(
-            id = "claude-opus-4-1",
-            name = "Claude Opus 4.1",
+            id = "claude-sonnet-5-6",
+            name = "Claude Sonnet 5.6",
             api = KnownApi.ANTHROPIC_MESSAGES,
             provider = KnownProvider.ANTHROPIC,
             baseUrl = "https://api.anthropic.com",
             reasoning = true,
+            thinkingLevelMap = claude55NoOffThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 15.0, output = 75.0, cacheRead = 1.5, cacheWrite = 18.75),
-            contextWindow = 200_000,
-            maxTokens = 32_000,
+            cost = ModelCost(input = 2.0, output = 10.0, cacheRead = 0.1, cacheWrite = 2.5),
+            contextWindow = 1_000_000,
+            maxTokens = 128_000,
+            compat = claude5AdaptiveNoTempCompat,
         ),
         Model(
-            id = "claude-haiku-4-5",
-            name = "Claude Haiku 4.5",
+            id = "claude-opus-5-5",
+            name = "Claude Opus 5.5",
             api = KnownApi.ANTHROPIC_MESSAGES,
             provider = KnownProvider.ANTHROPIC,
             baseUrl = "https://api.anthropic.com",
             reasoning = true,
+            thinkingLevelMap = claude55NoOffThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 1.0, output = 5.0, cacheRead = 0.1, cacheWrite = 1.25),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
+            cost = ModelCost(input = 4.0, output = 20.0, cacheRead = 0.2, cacheWrite = 5.0),
+            contextWindow = 1_000_000,
+            maxTokens = 128_000,
+            compat = claude5AdaptiveNoTempCompat,
         ),
         Model(
-            id = "claude-sonnet-4-6",
-            name = "Claude Sonnet 4.6",
+            id = "claude-sonnet-5-5",
+            name = "Claude Sonnet 5.5",
             api = KnownApi.ANTHROPIC_MESSAGES,
             provider = KnownProvider.ANTHROPIC,
             baseUrl = "https://api.anthropic.com",
             reasoning = true,
+            thinkingLevelMap = claude55NoOffThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 3.0, output = 15.0, cacheRead = 0.3, cacheWrite = 3.75),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
+            cost = ModelCost(input = 2.0, output = 10.0, cacheRead = 0.1, cacheWrite = 2.5),
+            contextWindow = 1_000_000,
+            maxTokens = 128_000,
+            compat = claude5AdaptiveNoTempCompat,
         ),
         Model(
-            id = "claude-opus-4-6",
-            name = "Claude Opus 4.6",
+            id = "claude-haiku-5-5",
+            name = "Claude Haiku 5.5",
             api = KnownApi.ANTHROPIC_MESSAGES,
             provider = KnownProvider.ANTHROPIC,
             baseUrl = "https://api.anthropic.com",
             reasoning = true,
+            thinkingLevelMap = claude55WithOffThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 15.0, output = 75.0, cacheRead = 1.5, cacheWrite = 18.75),
-            contextWindow = 200_000,
-            maxTokens = 64_000,
+            cost = ModelCost(input = 0.1, output = 0.5, cacheRead = 0.01, cacheWrite = 0.125),
+            contextWindow = 1_000_000,
+            maxTokens = 128_000,
+            compat = claude5AdaptiveNoTempCompat,
         ),
-        // OpenAI (Responses API supports both API keys and Sign in with ChatGPT OAuth tokens)
+        Model(
+            id = "claude-fable-5-2",
+            name = "Claude Fable 5.2",
+            api = KnownApi.ANTHROPIC_MESSAGES,
+            provider = KnownProvider.ANTHROPIC,
+            baseUrl = "https://api.anthropic.com",
+            reasoning = true,
+            thinkingLevelMap = claudeFableThinkingMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 8.0, output = 40.0, cacheRead = 0.2, cacheWrite = 10.0),
+            contextWindow = 1_000_000,
+            maxTokens = 128_000,
+            compat = claudeFableCompat,
+        ),
+        Model(
+            id = "claude-fable-5-1",
+            name = "Claude Fable 5.1",
+            api = KnownApi.ANTHROPIC_MESSAGES,
+            provider = KnownProvider.ANTHROPIC,
+            baseUrl = "https://api.anthropic.com",
+            reasoning = true,
+            thinkingLevelMap = claudeFableThinkingMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 10.0, output = 50.0, cacheRead = 0.25, cacheWrite = 12.5),
+            contextWindow = 1_000_000,
+            maxTokens = 128_000,
+            compat = claudeFableCompat,
+        ),
+        // OpenAI (latest 2 generations: 6.3 / 6.2; supports API keys and Sign in with ChatGPT OAuth)
+        Model(
+            id = "gpt-6.3-astra",
+            name = "GPT-6.3 Astra",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            reasoning = true,
+            thinkingLevelMap = openAiGpt6NoOffThinkingMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 8.0, output = 40.0, cacheRead = 0.4, cacheWrite = 10.0),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+            compat = openAiGpt6Compat,
+        ),
         Model(
             id = "gpt-6.2-sol",
             name = "GPT-6.2 Sol",
@@ -463,10 +647,12 @@ public object BuiltInModels {
             provider = KnownProvider.OPENAI,
             baseUrl = "https://api.openai.com/v1",
             reasoning = true,
+            thinkingLevelMap = openAiGpt6NoOffThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
             cost = ModelCost(input = 2.0, output = 10.0, cacheRead = 0.1, cacheWrite = 2.5),
             contextWindow = 272_000,
             maxTokens = 128_000,
+            compat = openAiGpt6Compat,
         ),
         Model(
             id = "gpt-6.2-astra",
@@ -475,96 +661,28 @@ public object BuiltInModels {
             provider = KnownProvider.OPENAI,
             baseUrl = "https://api.openai.com/v1",
             reasoning = true,
+            thinkingLevelMap = openAiGpt6NoOffThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
             cost = ModelCost(input = 8.0, output = 40.0, cacheRead = 0.4, cacheWrite = 10.0),
             contextWindow = 272_000,
             maxTokens = 128_000,
+            compat = openAiGpt6Compat,
         ),
+        // OpenAI Codex (latest 2 generations: 6.3 / 6.2; ChatGPT Plus/Pro OAuth subscription)
         Model(
-            id = "gpt-6-sol",
-            name = "GPT-6 Sol",
-            api = KnownApi.OPENAI_RESPONSES,
-            provider = KnownProvider.OPENAI,
-            baseUrl = "https://api.openai.com/v1",
+            id = "gpt-6.3-astra",
+            name = "GPT-6.3 Astra",
+            api = KnownApi.OPENAI_CODEX_RESPONSES,
+            provider = KnownProvider.OPENAI_CODEX,
+            baseUrl = "https://chatgpt.com/backend-api",
             reasoning = true,
+            thinkingLevelMap = openAiCodexGpt6ThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 2.0, output = 10.0, cacheRead = 0.2, cacheWrite = 2.5),
+            cost = ModelCost(input = 8.0, output = 40.0, cacheRead = 0.4, cacheWrite = 10.0),
             contextWindow = 272_000,
             maxTokens = 128_000,
+            compat = openAiGpt6Compat,
         ),
-        Model(
-            id = "gpt-6-luna",
-            name = "GPT-6 Luna",
-            api = KnownApi.OPENAI_RESPONSES,
-            provider = KnownProvider.OPENAI,
-            baseUrl = "https://api.openai.com/v1",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.1, output = 0.5, cacheRead = 0.01, cacheWrite = 0.125),
-            contextWindow = 272_000,
-            maxTokens = 128_000,
-        ),
-        Model(
-            id = "gpt-5.6-luna",
-            name = "GPT-5.6 Luna",
-            api = KnownApi.OPENAI_RESPONSES,
-            provider = KnownProvider.OPENAI,
-            baseUrl = "https://api.openai.com/v1",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.2, output = 1.2, cacheRead = 0.02, cacheWrite = 0.25),
-            contextWindow = 272_000,
-            maxTokens = 128_000,
-        ),
-        Model(
-            id = "gpt-4.1",
-            name = "GPT-4.1",
-            api = KnownApi.OPENAI_RESPONSES,
-            provider = KnownProvider.OPENAI,
-            baseUrl = "https://api.openai.com/v1",
-            reasoning = false,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 2.0, output = 8.0, cacheRead = 0.5, cacheWrite = 0.0),
-            contextWindow = 1_047_576,
-            maxTokens = 32_768,
-        ),
-        Model(
-            id = "gpt-4.1-mini",
-            name = "GPT-4.1 Mini",
-            api = KnownApi.OPENAI_RESPONSES,
-            provider = KnownProvider.OPENAI,
-            baseUrl = "https://api.openai.com/v1",
-            reasoning = false,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.4, output = 1.6, cacheRead = 0.1, cacheWrite = 0.0),
-            contextWindow = 1_047_576,
-            maxTokens = 32_768,
-        ),
-        Model(
-            id = "gpt-5",
-            name = "GPT-5",
-            api = KnownApi.OPENAI_RESPONSES,
-            provider = KnownProvider.OPENAI,
-            baseUrl = "https://api.openai.com/v1",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 1.25, output = 10.0, cacheRead = 0.125, cacheWrite = 0.0),
-            contextWindow = 400_000,
-            maxTokens = 128_000,
-        ),
-        Model(
-            id = "gpt-5-mini",
-            name = "GPT-5 Mini",
-            api = KnownApi.OPENAI_RESPONSES,
-            provider = KnownProvider.OPENAI,
-            baseUrl = "https://api.openai.com/v1",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.25, output = 2.0, cacheRead = 0.025, cacheWrite = 0.0),
-            contextWindow = 400_000,
-            maxTokens = 128_000,
-        ),
-        // OpenAI Codex (ChatGPT Plus/Pro OAuth subscription)
         Model(
             id = "gpt-6.2-sol",
             name = "GPT-6.2 Sol",
@@ -572,10 +690,12 @@ public object BuiltInModels {
             provider = KnownProvider.OPENAI_CODEX,
             baseUrl = "https://chatgpt.com/backend-api",
             reasoning = true,
+            thinkingLevelMap = openAiCodexGpt6ThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
             cost = ModelCost(input = 2.0, output = 10.0, cacheRead = 0.1, cacheWrite = 2.5),
             contextWindow = 500_000,
             maxTokens = 128_000,
+            compat = openAiGpt6Compat,
         ),
         Model(
             id = "gpt-6.2-astra",
@@ -584,163 +704,239 @@ public object BuiltInModels {
             provider = KnownProvider.OPENAI_CODEX,
             baseUrl = "https://chatgpt.com/backend-api",
             reasoning = true,
+            thinkingLevelMap = openAiCodexGpt6ThinkingMap,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
             cost = ModelCost(input = 8.0, output = 40.0, cacheRead = 0.4, cacheWrite = 10.0),
             contextWindow = 272_000,
             maxTokens = 128_000,
+            compat = openAiGpt6Compat,
         ),
+        // Google Gemini (latest 2 generations: Helium / 4)
         Model(
-            id = "gpt-6-luna",
-            name = "GPT-6 Luna",
-            api = KnownApi.OPENAI_CODEX_RESPONSES,
-            provider = KnownProvider.OPENAI_CODEX,
-            baseUrl = "https://chatgpt.com/backend-api",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.1, output = 0.5, cacheRead = 0.01, cacheWrite = 0.125),
-            contextWindow = 272_000,
-            maxTokens = 128_000,
-        ),
-        Model(
-            id = "gpt-5.6-luna",
-            name = "GPT-5.6 Luna",
-            api = KnownApi.OPENAI_CODEX_RESPONSES,
-            provider = KnownProvider.OPENAI_CODEX,
-            baseUrl = "https://chatgpt.com/backend-api",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.2, output = 1.2, cacheRead = 0.02, cacheWrite = 0.25),
-            contextWindow = 272_000,
-            maxTokens = 128_000,
-        ),
-        Model(
-            id = "o4-mini",
-            name = "o4-mini",
-            api = KnownApi.OPENAI_RESPONSES,
-            provider = KnownProvider.OPENAI,
-            baseUrl = "https://api.openai.com/v1",
-            reasoning = true,
-            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 1.1, output = 4.4, cacheRead = 0.275, cacheWrite = 0.0),
-            contextWindow = 200_000,
-            maxTokens = 100_000,
-            compat = ModelCompat(supportsDeveloperRole = true, maxTokensField = "max_completion_tokens", supportsReasoningEffort = true),
-        ),
-        // Google Gemini
-        Model(
-            id = "gemini-2.5-pro",
-            name = "Gemini 2.5 Pro",
+            id = "gemini-helium",
+            name = "Gemini Helium",
             api = KnownApi.GOOGLE_GENERATIVE_AI,
             provider = KnownProvider.GOOGLE,
             baseUrl = "https://generativelanguage.googleapis.com/v1beta",
             reasoning = true,
+            thinkingLevelMap = googleUltraMinimalToXhigh,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 1.25, output = 10.0, cacheRead = 0.3125, cacheWrite = 0.0),
+            cost = ModelCost(input = 1.5, output = 7.5, cacheRead = 0.075, cacheWrite = 0.0),
             contextWindow = 1_048_576,
             maxTokens = 65_536,
+            compat = googleLevelCompat,
         ),
         Model(
-            id = "gemini-2.5-flash",
-            name = "Gemini 2.5 Flash",
+            id = "gemini-4-neon",
+            name = "Gemini 4 Neon",
             api = KnownApi.GOOGLE_GENERATIVE_AI,
             provider = KnownProvider.GOOGLE,
             baseUrl = "https://generativelanguage.googleapis.com/v1beta",
             reasoning = true,
+            thinkingLevelMap = googleUltraGemini4Xhigh,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.15, output = 0.6, cacheRead = 0.0375, cacheWrite = 0.0),
+            cost = ModelCost(input = 3.0, output = 15.0, cacheRead = 0.15, cacheWrite = 0.0),
             contextWindow = 1_048_576,
             maxTokens = 65_536,
+            compat = googleLevelCompat,
+        ),
+        Model(
+            id = "gemini-4-hydrogen",
+            name = "Gemini 4 Hydrogen",
+            api = KnownApi.GOOGLE_GENERATIVE_AI,
+            provider = KnownProvider.GOOGLE,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            thinkingLevelMap = googleUltraGemini4Xhigh,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 1.5, output = 7.5, cacheRead = 0.075, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+            compat = googleLevelCompat,
+        ),
+        Model(
+            id = "gemini-4-carbon",
+            name = "Gemini 4 Carbon",
+            api = KnownApi.GOOGLE_GENERATIVE_AI,
+            provider = KnownProvider.GOOGLE,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            reasoning = true,
+            thinkingLevelMap = googleUltraGemini4,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 4.0, output = 20.0, cacheRead = 0.2, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+            compat = googleLevelCompat,
         ),
     ) + googleAiUltra + listOf(
-        // Google Vertex AI
+        // Google Vertex AI (latest 2 generations available on Vertex: 4 / 3.8)
         Model(
-            id = "gemini-2.5-pro",
-            name = "Gemini 2.5 Pro (Vertex AI)",
+            id = "gemini-4-neon",
+            name = "Gemini 4 Neon (Vertex AI)",
             api = KnownApi.GOOGLE_VERTEX,
             provider = KnownProvider.GOOGLE_VERTEX,
             baseUrl = "",
             reasoning = true,
+            thinkingLevelMap = googleUltraGemini4Xhigh,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 1.25, output = 10.0, cacheRead = 0.3125, cacheWrite = 0.0),
+            cost = ModelCost(input = 3.0, output = 15.0, cacheRead = 0.15, cacheWrite = 0.0),
             contextWindow = 1_048_576,
             maxTokens = 65_536,
+            compat = googleLevelCompat,
         ),
         Model(
-            id = "gemini-2.5-flash",
-            name = "Gemini 2.5 Flash (Vertex AI)",
+            id = "gemini-4-hydrogen",
+            name = "Gemini 4 Hydrogen (Vertex AI)",
             api = KnownApi.GOOGLE_VERTEX,
             provider = KnownProvider.GOOGLE_VERTEX,
             baseUrl = "",
             reasoning = true,
+            thinkingLevelMap = googleUltraGemini4Xhigh,
             input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-            cost = ModelCost(input = 0.15, output = 0.6, cacheRead = 0.0375, cacheWrite = 0.0),
+            cost = ModelCost(input = 1.5, output = 7.5, cacheRead = 0.075, cacheWrite = 0.0),
             contextWindow = 1_048_576,
             maxTokens = 65_536,
-        ),
-        // DeepSeek
-        Model(
-            id = "deepseek-chat",
-            name = "DeepSeek Chat",
-            api = KnownApi.OPENAI_COMPLETIONS,
-            provider = KnownProvider.DEEPSEEK,
-            baseUrl = "https://api.deepseek.com/v1",
-            reasoning = false,
-            input = listOf(ModelInputModality.TEXT),
-            cost = ModelCost(input = 0.27, output = 1.1, cacheRead = 0.07, cacheWrite = 0.0),
-            contextWindow = 128_000,
-            maxTokens = 8_192,
+            compat = googleLevelCompat,
         ),
         Model(
-            id = "deepseek-reasoner",
-            name = "DeepSeek Reasoner",
-            api = KnownApi.OPENAI_COMPLETIONS,
-            provider = KnownProvider.DEEPSEEK,
-            baseUrl = "https://api.deepseek.com/v1",
+            id = "gemini-4-carbon",
+            name = "Gemini 4 Carbon (Vertex AI)",
+            api = KnownApi.GOOGLE_VERTEX,
+            provider = KnownProvider.GOOGLE_VERTEX,
+            baseUrl = "",
             reasoning = true,
-            input = listOf(ModelInputModality.TEXT),
-            cost = ModelCost(input = 0.55, output = 2.19, cacheRead = 0.14, cacheWrite = 0.0),
-            contextWindow = 128_000,
-            maxTokens = 64_000,
-            compat = ModelCompat(reasoningField = "reasoning_content"),
+            thinkingLevelMap = googleUltraGemini4,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 4.0, output = 20.0, cacheRead = 0.2, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+            compat = googleLevelCompat,
         ),
-        // Groq
         Model(
-            id = "llama-3.3-70b-versatile",
-            name = "Llama 3.3 70B Versatile",
+            id = "gemini-4-argon",
+            name = "Gemini 4 Argon (Vertex AI)",
+            api = KnownApi.GOOGLE_VERTEX,
+            provider = KnownProvider.GOOGLE_VERTEX,
+            baseUrl = "",
+            reasoning = true,
+            thinkingLevelMap = googleUltraGemini4,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 4.0, output = 20.0, cacheRead = 0.2, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+            compat = googleLevelCompat,
+        ),
+        Model(
+            id = "gemini-3.8-flash",
+            name = "Gemini 3.8 Flash (Vertex AI)",
+            api = KnownApi.GOOGLE_VERTEX,
+            provider = KnownProvider.GOOGLE_VERTEX,
+            baseUrl = "",
+            reasoning = true,
+            thinkingLevelMap = googleUltraGemini4,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 1.5, output = 7.5, cacheRead = 0.15, cacheWrite = 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+            compat = googleLevelCompat,
+        ),
+        // DeepSeek (latest 2 models: V4 Pro & V4.1 Flash)
+        Model(
+            id = "deepseek-v4-pro",
+            name = "DeepSeek V4 Pro",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = KnownProvider.DEEPSEEK,
+            baseUrl = "https://api.deepseek.com",
+            reasoning = true,
+            thinkingLevelMap = deepSeekV4ProThinkingMap,
+            input = listOf(ModelInputModality.TEXT),
+            cost = ModelCost(input = 1.32, output = 3.96, cacheRead = 0.044, cacheWrite = 0.0),
+            contextWindow = 1_000_000,
+            maxTokens = 384_000,
+            compat = deepSeekProCompat,
+        ),
+        Model(
+            id = "deepseek-flash",
+            name = "DeepSeek V4.1 Flash",
+            api = KnownApi.OPENAI_COMPLETIONS,
+            provider = KnownProvider.DEEPSEEK,
+            baseUrl = "https://api.deepseek.com",
+            reasoning = true,
+            thinkingLevelMap = deepSeekV4FlashThinkingMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.3, output = 1.2, cacheRead = 0.006, cacheWrite = 0.0),
+            contextWindow = 1_000_000,
+            maxTokens = 384_000,
+            compat = deepSeekFlashCompat,
+        ),
+        // Groq (latest 2 models)
+        Model(
+            id = "openai/gpt-oss-120b",
+            name = "GPT OSS 120B",
             api = KnownApi.OPENAI_COMPLETIONS,
             provider = KnownProvider.GROQ,
             baseUrl = "https://api.groq.com/openai/v1",
-            reasoning = false,
+            reasoning = true,
+            thinkingLevelMap = groqGptOssThinkingMap,
             input = listOf(ModelInputModality.TEXT),
-            cost = ModelCost(input = 0.59, output = 0.79),
-            contextWindow = 128_000,
-            maxTokens = 32_768,
+            cost = ModelCost(input = 0.33, output = 0.71, cacheRead = 0.17, cacheWrite = 0.0),
+            contextWindow = 131_072,
+            maxTokens = 65_536,
+            compat = groqCompletionsCompat,
         ),
-        // xAI
         Model(
-            id = "grok-3",
-            name = "Grok 3",
+            id = "qwen/qwen3.8-27b",
+            name = "Qwen3.8 27B",
             api = KnownApi.OPENAI_COMPLETIONS,
+            provider = KnownProvider.GROQ,
+            baseUrl = "https://api.groq.com/openai/v1",
+            reasoning = true,
+            thinkingLevelMap = groqQwenThinkingMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 0.8, output = 4.0, cacheRead = 0.0, cacheWrite = 0.0),
+            contextWindow = 131_072,
+            maxTokens = 16_384,
+            compat = groqCompletionsCompat,
+        ),
+        // xAI (latest 2 models on OpenAI Responses API)
+        Model(
+            id = "grok-4.7",
+            name = "Grok 4.7",
+            api = KnownApi.OPENAI_RESPONSES,
             provider = KnownProvider.XAI,
             baseUrl = "https://api.x.ai/v1",
             reasoning = true,
-            input = listOf(ModelInputModality.TEXT),
-            cost = ModelCost(input = 3.0, output = 15.0),
-            contextWindow = 131_072,
-            maxTokens = 32_768,
+            thinkingLevelMap = xaiGrok4ThinkingMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 2.0, output = 6.0, cacheRead = 0.5, cacheWrite = 0.0),
+            contextWindow = 500_000,
+            maxTokens = 500_000,
+        ),
+        Model(
+            id = "grok-4.6",
+            name = "Grok 4.6",
+            api = KnownApi.OPENAI_RESPONSES,
+            provider = KnownProvider.XAI,
+            baseUrl = "https://api.x.ai/v1",
+            reasoning = true,
+            thinkingLevelMap = xaiGrok4ThinkingMap,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(input = 2.0, output = 6.0, cacheRead = 0.5, cacheWrite = 0.0),
+            contextWindow = 500_000,
+            maxTokens = 500_000,
         ),
     ) + zai + zaiCodingCn + cliBackends
 
     public val defaultModelIdByProvider: Map<String, String> = linkedMapOf(
-        KnownProvider.ANTHROPIC to "claude-opus-4-6",
+        KnownProvider.ANTHROPIC to "claude-opus-5-6",
         KnownProvider.OPENAI to "gpt-6.2-sol",
         KnownProvider.OPENAI_CODEX to "gpt-6.2-sol",
-        KnownProvider.GOOGLE to "gemini-2.5-pro",
+        KnownProvider.GOOGLE to "gemini-helium",
         KnownProvider.GOOGLE_AI_ULTRA to "gemini-helium",
-        KnownProvider.GOOGLE_VERTEX to "gemini-2.5-pro",
-        KnownProvider.DEEPSEEK to "deepseek-chat",
-        KnownProvider.GROQ to "llama-3.3-70b-versatile",
-        KnownProvider.XAI to "grok-3",
+        KnownProvider.GOOGLE_VERTEX to "gemini-4-neon",
+        KnownProvider.DEEPSEEK to "deepseek-v4-pro",
+        KnownProvider.GROQ to "openai/gpt-oss-120b",
+        KnownProvider.XAI to "grok-4.7",
         KnownProvider.ZAI to "glm-5.4",
         KnownProvider.ZAI_CODING_CN to "glm-5.4",
         KnownProvider.CODEX_CLI to "default",
@@ -1074,6 +1270,7 @@ public class ModelRegistry(
         KnownProvider.GOOGLE -> KnownApi.GOOGLE_GENERATIVE_AI
         KnownProvider.GOOGLE_AI_ULTRA -> KnownApi.GOOGLE_INTERACTIONS
         KnownProvider.GOOGLE_VERTEX -> KnownApi.GOOGLE_VERTEX
+        KnownProvider.XAI -> KnownApi.OPENAI_RESPONSES
         KnownProvider.CODEX_CLI -> KnownApi.CLI_CODEX
         KnownProvider.CLAUDE_CLI -> KnownApi.CLI_CLAUDE
         KnownProvider.AGY_CLI -> KnownApi.CLI_AGY
@@ -1088,7 +1285,7 @@ public class ModelRegistry(
         KnownProvider.GOOGLE -> "https://generativelanguage.googleapis.com/v1beta"
         KnownProvider.GOOGLE_AI_ULTRA -> "https://generativelanguage.googleapis.com/v1beta"
         KnownProvider.GOOGLE_VERTEX -> ""
-        KnownProvider.DEEPSEEK -> "https://api.deepseek.com/v1"
+        KnownProvider.DEEPSEEK -> "https://api.deepseek.com"
         KnownProvider.GROQ -> "https://api.groq.com/openai/v1"
         KnownProvider.OPENROUTER -> "https://openrouter.ai/api/v1"
         KnownProvider.XAI -> "https://api.x.ai/v1"

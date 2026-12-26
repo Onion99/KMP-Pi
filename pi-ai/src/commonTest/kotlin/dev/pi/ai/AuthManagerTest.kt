@@ -536,8 +536,8 @@ class AuthManagerTest {
 
         // 3. BuiltInModels & ModelRegistry prefer authenticated region for bare `glm-5.4`
         val registry = ModelRegistry(authAvailabilityChecker = auth::isProviderConfiguredSync)
-        assertTrue(BuiltInModels.zai.map { it.id }.containsAll(listOf("glm-5.4", "glm-5.3", "glm-5.3-flash")))
-        assertTrue(BuiltInModels.zaiCodingCn.map { it.id }.containsAll(listOf("glm-5.4", "glm-5.3", "glm-5.3-flash")))
+        assertEquals(listOf("glm-5.4", "glm-5.3"), BuiltInModels.zai.map { it.id })
+        assertEquals(listOf("glm-5.4", "glm-5.3"), BuiltInModels.zaiCodingCn.map { it.id })
         val resolvedBare = registry.resolve("glm-5.4")
         assertNotNull(resolvedBare)
         assertEquals(KnownProvider.ZAI_CODING_CN, resolvedBare.provider)

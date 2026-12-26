@@ -386,16 +386,38 @@ public class AnthropicMessagesApi(
         stream.end(finalMsg)
     }
 
-    private fun supportsAdaptiveThinking(modelId: String): Boolean =
-        modelId.contains("claude-sonnet-4-6", ignoreCase = true) ||
-            modelId.contains("claude-opus-4-6", ignoreCase = true)
+    private fun supportsAdaptiveThinking(model: Model): Boolean {
+        if (model.compat?.forceAdaptiveThinking == true) return true
+        val id = model.id.lowercase()
+        return id.contains("opus-4-6") ||
+            id.contains("opus-4.6") ||
+            id.contains("sonnet-4-6") ||
+            id.contains("sonnet-4.6") ||
+            id.contains("opus-4-7") ||
+            id.contains("opus-4.7") ||
+            id.contains("opus-4-8") ||
+            id.contains("opus-4.8") ||
+            id.contains("opus-5") ||
+            id.contains("opus.5") ||
+            id.contains("sonnet-5") ||
+            id.contains("sonnet.5") ||
+            id.contains("haiku-5") ||
+            id.contains("haiku.5") ||
+            id.contains("fable-5") ||
+            id.contains("mythos-5")
+    }
 
-    private fun mapAdaptiveEffort(level: ThinkingLevel): String = when (level) {
-        ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> "low"
-        ThinkingLevel.MEDIUM -> "medium"
-        ThinkingLevel.HIGH -> "high"
-        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "max"
-        ThinkingLevel.OFF -> "low"
+    private fun mapAdaptiveEffort(model: Model, level: ThinkingLevel): String {
+        val mapped = model.thinkingLevelMap?.get(level)
+        if (!mapped.isNullOrBlank()) return mapped
+        return when (level) {
+            ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> "low"
+            ThinkingLevel.MEDIUM -> "medium"
+            ThinkingLevel.HIGH -> "high"
+            ThinkingLevel.XHIGH -> "xhigh"
+            ThinkingLevel.MAX -> "max"
+            ThinkingLevel.OFF -> "low"
+        }
     }
 
     internal fun buildRequestPayload(
@@ -415,15 +437,20 @@ public class AnthropicMessagesApi(
         }
 
         val reasoning = options.reasoning
-        val adaptiveReasoning = if (model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF &&
-            supportsAdaptiveThinking(model.id)
-        ) {
-            reasoning
+        val clampedReasoning = if (model.reasoning && reasoning != null) {
+            clampThinkingLevel(model, reasoning)
         } else {
             null
         }
-        val thinkingBudget = if (adaptiveReasoning == null && model.reasoning && reasoning != null && reasoning != ThinkingLevel.OFF) {
-            when (reasoning) {
+        val adaptiveReasoning = if (model.reasoning && clampedReasoning != null && clampedReasoning != ThinkingLevel.OFF &&
+            supportsAdaptiveThinking(model)
+        ) {
+            clampedReasoning
+        } else {
+            null
+        }
+        val thinkingBudget = if (adaptiveReasoning == null && model.reasoning && clampedReasoning != null && clampedReasoning != ThinkingLevel.OFF) {
+            when (clampedReasoning) {
                 ThinkingLevel.MINIMAL -> options.thinkingBudgets?.minimal ?: 1024
                 ThinkingLevel.LOW -> options.thinkingBudgets?.low ?: 2048
                 ThinkingLevel.MEDIUM -> options.thinkingBudgets?.medium ?: 8192
@@ -451,14 +478,14 @@ public class AnthropicMessagesApi(
                     put("type", "adaptive")
                 })
                 put("output_config", buildJsonObject {
-                    put("effort", mapAdaptiveEffort(clampThinkingLevel(model, adaptiveReasoning)))
+                    put("effort", mapAdaptiveEffort(model, adaptiveReasoning))
                 })
             } else if (thinkingBudget != null) {
                 put("thinking", buildJsonObject {
                     put("type", "enabled")
                     put("budget_tokens", thinkingBudget)
                 })
-            } else {
+            } else if (model.compat?.supportsTemperature != false) {
                 options.temperature?.let { put("temperature", it) }
             }
 

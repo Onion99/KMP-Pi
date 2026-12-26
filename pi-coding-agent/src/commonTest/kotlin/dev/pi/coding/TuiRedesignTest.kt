@@ -631,37 +631,39 @@ class TuiRedesignTest {
             assertEquals(ThinkingLevel.MEDIUM, session.thinkingLevel)
             assertEquals("gpt-6.2-sol", session.model.id)
 
-            // 3. Re-open /model, filter to claude-opus-4-6, adjust Effort with → to HIGH, Enter applies both atomically
+            // 3. Re-open /model, filter to claude-opus-5-6, adjust Effort with → to HIGH, Enter applies both atomically
             terminal.sendText("/model\r")
             advanceUntilIdle()
-            terminal.sendText("opus-4-6")
+            terminal.sendText("opus-5-6")
             advanceUntilIdle()
-            assertTrue("anthropic/claude-opus-4-6" in terminal.plainScreenText())
+            assertTrue("anthropic/claude-opus-5-6" in terminal.plainScreenText())
             terminal.sendInput("\u001B[C") // MEDIUM -> HIGH
             advanceUntilIdle()
             terminal.sendInput("\r")
             advanceUntilIdle()
             assertEquals("anthropic", session.model.provider)
-            assertEquals("claude-opus-4-6", session.model.id)
+            assertEquals("claude-opus-5-6", session.model.id)
             assertEquals(ThinkingLevel.HIGH, session.thinkingLevel)
 
-            // 4. Re-open /model, switch Effort to MAX, press Ctrl+S -> persists to settings.json & preserves custom keys
+            // 4. Re-open /model, switch Effort to MAX (HIGH -> XHIGH -> MAX), press Ctrl+S -> persists to settings.json & preserves custom keys
             terminal.sendText("/model\r")
             advanceUntilIdle()
-            terminal.sendInput("\u001B[C") // HIGH -> MAX
+            terminal.sendInput("\u001B[C") // HIGH -> XHIGH
+            advanceUntilIdle()
+            terminal.sendInput("\u001B[C") // XHIGH -> MAX
             advanceUntilIdle()
             terminal.sendInput("\u0013") // Ctrl+S
             advanceUntilIdle()
             assertEquals(ThinkingLevel.MAX, session.thinkingLevel)
             assertEquals("anthropic", settingsMgr.getDefaultProvider())
-            assertEquals("claude-opus-4-6", settingsMgr.getDefaultModel())
+            assertEquals("claude-opus-5-6", settingsMgr.getDefaultModel())
             assertEquals(ThinkingLevel.MAX, settingsMgr.getDefaultThinkingLevel())
 
             val rawSaved = fs.readText("/agent/settings.json")
             assertTrue("preserve-me" in rawSaved, "saveGlobal must preserve existing unknown user settings keys")
             val reloadedSettings = SettingsManager.load("/workspace", "/agent", fs)
             assertEquals("anthropic", reloadedSettings.getDefaultProvider())
-            assertEquals("claude-opus-4-6", reloadedSettings.getDefaultModel())
+            assertEquals("claude-opus-5-6", reloadedSettings.getDefaultModel())
             assertEquals(ThinkingLevel.MAX, reloadedSettings.getDefaultThinkingLevel())
 
             // 5. Re-open /model -> saved default badge appears & responsive width + theme matrix passes with modal open

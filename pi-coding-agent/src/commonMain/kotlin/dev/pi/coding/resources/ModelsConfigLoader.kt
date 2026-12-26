@@ -35,7 +35,10 @@ private val BUILTIN_PROVIDER_BASE_URLS: Map<String, Set<String>> by lazy {
     map.getOrPut(KnownProvider.ANTHROPIC) { LinkedHashSet() }.add("https://api.anthropic.com")
     map.getOrPut(KnownProvider.GOOGLE) { LinkedHashSet() }.add("https://generativelanguage.googleapis.com/v1beta")
     map.getOrPut(KnownProvider.GOOGLE_VERTEX) { LinkedHashSet() }
-    map.getOrPut(KnownProvider.DEEPSEEK) { LinkedHashSet() }.add("https://api.deepseek.com")
+    map.getOrPut(KnownProvider.DEEPSEEK) { LinkedHashSet() }.apply {
+        add("https://api.deepseek.com")
+        add("https://api.deepseek.com/v1")
+    }
     map.getOrPut(KnownProvider.GROQ) { LinkedHashSet() }.add("https://api.groq.com/openai/v1")
     map.getOrPut(KnownProvider.OPENROUTER) { LinkedHashSet() }.add("https://openrouter.ai/api/v1")
     map.getOrPut(KnownProvider.XAI) { LinkedHashSet() }.add("https://api.x.ai/v1")

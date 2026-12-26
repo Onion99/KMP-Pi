@@ -114,7 +114,7 @@ Configure MCP servers globally (`~/.pi/agent/mcp.json`) or per project (`<cwd>/.
 
 # Run non-interactive print / JSON / RPC modes
 .\gradlew.bat :pi-coding-agent:jvmRun --args="-p --model openai/gpt-6.2-sol 'Summarize README.md'"
-.\gradlew.bat :pi-coding-agent:jvmRun --args="-p --model google/gemini-2.5-pro 'Explain pi-ai architecture'"
+.\gradlew.bat :pi-coding-agent:jvmRun --args="-p --model google/gemini-helium 'Explain pi-ai architecture'"
 .\gradlew.bat :pi-coding-agent:jvmRun --args="--mode json --no-session 'List project files'"
 .\gradlew.bat :pi-coding-agent:jvmRun --args="--mode rpc --no-session"
 ```
