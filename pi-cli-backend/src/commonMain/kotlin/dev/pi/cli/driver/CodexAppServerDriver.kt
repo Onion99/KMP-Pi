@@ -1,0 +1,1086 @@
+package dev.pi.cli.driver
+
+import dev.pi.agent.AgentEventSink
+import dev.pi.agent.AgentMessage
+import dev.pi.agent.RuntimeCapabilities
+import dev.pi.agent.asUserOrNull
+import dev.pi.ai.model.ImageContent
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.KnownProvider
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelCost
+import dev.pi.ai.model.ModelInputModality
+import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.Usage
+import dev.pi.ai.util.contentText
+import dev.pi.cli.config.CliEnvPolicy
+import dev.pi.cli.config.CliEnvSanitizer
+import dev.pi.cli.config.CliMcpMode
+import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.config.CliProtocolMode
+import dev.pi.cli.config.SingleCliBackendConfig
+import dev.pi.cli.normalize.CliEventAssembler
+import dev.pi.cli.process.CliProcessExitedException
+import dev.pi.cli.process.CliProcessPool
+import dev.pi.cli.process.DefaultLineProcessFactory
+import dev.pi.cli.process.DefaultOneShotCommandRunner
+import dev.pi.cli.process.JsonRpcRemoteException
+import dev.pi.cli.process.JsonRpcStdioClient
+import dev.pi.cli.process.LineProcessFactory
+import dev.pi.cli.process.LineProcessOptions
+import dev.pi.cli.process.OneShotCommandRunner
+import dev.pi.cli.process.PooledCliResource
+import dev.pi.cli.process.ProcessKey
+import dev.pi.cli.process.createPrivateTempFile
+import dev.pi.cli.process.deleteTempFileQuietly
+import dev.pi.cli.process.isCliProcessSupported
+import dev.pi.cli.process.resolveCliExecutable
+import dev.pi.cli.session.CliSessionBinding
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
+
+/**
+ * OpenAI Codex CLI backend driver.
+ *
+ * Primary transport: persistent `codex app-server --stdio` JSON-RPC v2 (omits `"jsonrpc"` field,
+ * passes `approvalsReviewer = "user"` so interactive prompts route to Pi, distinguishes kebab-case
+ * `ThreadStartParams.sandbox` vs camelCase `TurnStartParams.sandboxPolicy.type`, supports live
+ * `turn/steer`, `turn/interrupt`, `thread/fork(lastTurnId)`, and `thread/compact/start`).
+ *
+ * Fallback transport: single-turn `codex exec --json` / `codex exec resume --json`.
+ */
+@OptIn(ExperimentalEncodingApi::class)
+public class CodexAppServerDriver(
+    private val processPool: CliProcessPool,
+    private val processFactory: LineProcessFactory = DefaultLineProcessFactory,
+    private val commandRunner: OneShotCommandRunner = DefaultOneShotCommandRunner,
+    private val executableResolver: (String, String?) -> String? = ::resolveCliExecutable,
+    private val platformSupported: () -> Boolean = ::isCliProcessSupported,
+    private val tempFileCreator: (String, String, ByteArray) -> String = ::createPrivateTempFile,
+    private val tempFileDeleter: (String) -> Unit = ::deleteTempFileQuietly,
+    private val clientVersion: String = "0.1.0-kmp",
+    private val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
+) : CliDriver {
+
+    override val providerId: String = KnownProvider.CODEX_CLI
+    override val api: String = KnownApi.CLI_CODEX
+    override val capabilities: RuntimeCapabilities = RuntimeCapabilities(
+        executesToolsExternally = true,
+        managesOwnCompaction = true,
+        managesOwnRetries = true,
+        supportsLiveSteer = true,
+        supportsGracefulInterrupt = true,
+        supportsSessionResume = true,
+        supportsSessionFork = true,
+        supportsTurnLevelFork = true,
+        supportsNativeCompact = true,
+        supportsImages = true,
+        supportsMcpPassthrough = true,
+    )
+
+    private class ActiveTurnSink(
+        val assembler: CliEventAssembler,
+        val approvalHandler: CliApprovalHandler,
+        val permissionPolicy: CliPermissionPolicy,
+        val completed: CompletableDeferred<Pair<StopReason, String?>> = CompletableDeferred(),
+    ) {
+        @Volatile var activeTurnId: String? = null
+        @Volatile var activeThreadId: String? = null
+        @Volatile var resolvedModel: String? = null
+    }
+
+    private class CodexAppServerConnection(
+        val client: JsonRpcStdioClient,
+        val scope: CoroutineScope,
+    ) : PooledCliResource {
+        @Volatile var activeTurn: ActiveTurnSink? = null
+        val loadedThreads: MutableSet<String> = LinkedHashSet()
+        val threadModels: MutableMap<String, String> = LinkedHashMap()
+
+        override val isAlive: Boolean
+            get() = !client.isClosed
+
+        override suspend fun close() {
+            activeTurn = null
+            runCatching { client.close() }
+            scope.cancel()
+        }
+    }
+
+    override suspend fun probeStatus(config: SingleCliBackendConfig): CliProbeStatus {
+        if (!platformSupported()) {
+            return CliProbeStatus(providerId, CliAvailabilityState.UNSUPPORTED_PLATFORM, detail = "Subprocess unsupported on this platform")
+        }
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
+        val exe = executableResolver(cmd, null)
+            ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
+        val ver = runCatching {
+            commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
+        }.getOrNull()
+        val versionStr = ver?.stdout?.trim()?.ifBlank { ver.stderr.trim() }?.lines()?.firstOrNull()
+        val login = runCatching {
+            commandRunner.run(exe, listOf("login", "status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
+        }.getOrNull()
+        val loginOut = (login?.stdout.orEmpty() + " " + login?.stderr.orEmpty()).trim()
+        return when {
+            login == null -> CliProbeStatus(providerId, CliAvailabilityState.ERROR, exe, versionStr, "codex-app-server", "Failed running login status")
+            login.exitCode == 0 -> CliProbeStatus(providerId, CliAvailabilityState.READY, exe, versionStr, "codex-app-server", loginOut.ifBlank { "Logged in" })
+            else -> CliProbeStatus(providerId, CliAvailabilityState.NOT_AUTHENTICATED, exe, versionStr, "codex-app-server", loginOut.ifBlank { "Run `codex login`" })
+        }
+    }
+
+    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+        if (!platformSupported()) return emptyList()
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
+        val exe = executableResolver(cmd, null) ?: return emptyList()
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
+        val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+        var client: JsonRpcStdioClient? = null
+        return try {
+            val proc = processFactory.spawn(
+                LineProcessOptions(
+                    command = exe,
+                    args = listOf("app-server", "--stdio") + config.extraArgs,
+                    env = envPlan.overrideEnv,
+                    removeEnvKeys = envPlan.removeKeys,
+                ),
+            )
+            client = JsonRpcStdioClient(process = proc, scope = scope, includeJsonRpcVersion = false)
+            initializeHandshake(client)
+
+            val discovered = mutableListOf<Model>()
+            var cursor: String? = null
+            var pages = 0
+            while (pages < 5) {
+                pages++
+                val params = buildJsonObject {
+                    if (cursor != null) put("cursor", cursor)
+                }
+                val res = client.request("model/list", params, timeoutMs = 8_000L) as? JsonObject ?: break
+                val data = res["data"] as? JsonArray ?: break
+                for (el in data) {
+                    val mObj = el as? JsonObject ?: continue
+                    val id = mObj.str("id") ?: mObj.str("model") ?: continue
+                    val display = mObj.str("displayName") ?: id
+                    val modalities = (mObj["inputModalities"] as? JsonArray)?.mapNotNull { mod ->
+                        when (mod.jsonPrimitive.contentOrNull?.lowercase()) {
+                            "image" -> ModelInputModality.IMAGE
+                            "text" -> ModelInputModality.TEXT
+                            else -> null
+                        }
+                    }.orEmpty().ifEmpty { listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE) }
+                    discovered += Model(
+                        id = id,
+                        name = "$display (Codex CLI)",
+                        api = api,
+                        provider = providerId,
+                        baseUrl = "",
+                        reasoning = true,
+                        input = modalities,
+                        cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+                        contextWindow = 272_000,
+                        maxTokens = 128_000,
+                    )
+                }
+                cursor = res.str("nextCursor")?.takeIf { it.isNotBlank() }
+                if (cursor == null) break
+            }
+            discovered
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { client?.close() }
+                scope.cancel()
+            }
+        }
+    }
+
+    override suspend fun executeTurn(
+        request: CliTurnRequest,
+        emit: AgentEventSink,
+        onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+    ): CliTurnOutcome {
+        val useFallbackOnly = request.backendConfig.protocol == CliProtocolMode.FALLBACK ||
+            request.backendConfig.protocol == CliProtocolMode.EXEC
+        if (useFallbackOnly) {
+            return executeFallbackExec(request, emit)
+        }
+
+        val tempFiles = mutableListOf<String>()
+        val assembler = CliEventAssembler(
+            model = request.model,
+            thinkingLevel = request.thinkingLevel,
+            vendor = "codex",
+            emit = emit,
+        )
+        val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "codex"
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, request.envPolicy, request.backendConfig.extraEnv)
+        val poolKey = ProcessKey(
+            providerId = providerId,
+            normalizedCwd = request.cwd,
+            configFingerprint = buildFingerprint(cmd, request),
+        )
+
+        var handshakeFailed = false
+        try {
+            return processPool.withResource(
+                key = poolKey,
+                create = {
+                    val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+                    var holder: CodexAppServerConnection? = null
+                    val proc = processFactory.spawn(
+                        LineProcessOptions(
+                            command = cmd,
+                            args = listOf("app-server", "--stdio") + request.backendConfig.extraArgs,
+                            cwd = request.cwd,
+                            env = envPlan.overrideEnv,
+                            removeEnvKeys = envPlan.removeKeys,
+                            debugLogSink = request.debugLogSink,
+                        ),
+                    )
+                    val client = JsonRpcStdioClient(
+                        process = proc,
+                        scope = scope,
+                        includeJsonRpcVersion = false,
+                        onNotification = { method, params ->
+                            holder?.activeTurn?.let { sink ->
+                                handleNotification(method, params as? JsonObject, sink)
+                            }
+                        },
+                        onServerRequest = { _, method, params ->
+                            val sink = holder?.activeTurn
+                                ?: throw JsonRpcRemoteException(-32000, "No active turn for server request $method")
+                            handleServerRequest(method, params as? JsonObject, sink)
+                        },
+                    )
+                    val conn = CodexAppServerConnection(client, scope)
+                    holder = conn
+                    try {
+                        initializeHandshake(client)
+                    } catch (ce: CancellationException) {
+                        withContext(NonCancellable) { runCatching { conn.close() } }
+                        throw ce
+                    } catch (t: Throwable) {
+                        handshakeFailed = true
+                        withContext(NonCancellable) { runCatching { conn.close() } }
+                        throw t
+                    }
+                    conn
+                },
+                block = { conn, reused ->
+                    try {
+                        runAppServerTurn(conn, request, assembler, tempFiles, onLiveSteerSink)
+                    } catch (ex: CliProcessExitedException) {
+                        // Safe retry only if the warm process died before any tool executed and was reused.
+                        if (reused && !assembler.hasStartedAnyTool) {
+                            processPool.invalidate(poolKey)
+                            throw ex
+                        }
+                        val msgs = assembler.finishRun(StopReason.ERROR, ex.message)
+                        CliTurnOutcome(
+                            messages = msgs,
+                            remoteSessionId = request.existingBinding?.remoteSessionId,
+                            protocol = "codex-app-server",
+                            lastTurnId = request.existingBinding?.lastTurnId,
+                        )
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            if (t is CliSessionExpiredException || t is CancellationException) throw t
+            if (handshakeFailed && request.backendConfig.protocol == CliProtocolMode.AUTO && !assembler.hasStartedAnyTool) {
+                return executeFallbackExec(request, emit)
+            }
+            if (!assembler.isFinished) {
+                val msgs = assembler.finishRun(StopReason.ERROR, t.message ?: t.toString())
+                return CliTurnOutcome(
+                    messages = msgs,
+                    remoteSessionId = request.existingBinding?.remoteSessionId,
+                    protocol = "codex-app-server",
+                    lastTurnId = request.existingBinding?.lastTurnId,
+                )
+            }
+            throw t
+        } finally {
+            onLiveSteerSink(null)
+            for (path in tempFiles) tempFileDeleter(path)
+        }
+    }
+
+    private suspend fun runAppServerTurn(
+        conn: CodexAppServerConnection,
+        request: CliTurnRequest,
+        assembler: CliEventAssembler,
+        tempFiles: MutableList<String>,
+        onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+    ): CliTurnOutcome {
+        val sink = ActiveTurnSink(
+            assembler = assembler,
+            approvalHandler = request.approvalHandler,
+            permissionPolicy = request.permissionPolicy,
+        )
+        conn.activeTurn = sink
+
+        val mapping = mapPermissionPolicy(request.permissionPolicy)
+        val explicitModel = request.model.id.takeUnless { it.equals("default", ignoreCase = true) }
+
+        val threadId = try {
+            ensureThread(conn, request, explicitModel, mapping)
+        } catch (re: JsonRpcRemoteException) {
+            val expiredId = request.existingBinding?.remoteSessionId ?: request.forkFromBinding?.remoteSessionId
+            if (expiredId != null && isMissingThreadError(re.remoteMessage)) {
+                throw CliSessionExpiredException(expiredId, re.remoteMessage)
+            }
+            throw re
+        }
+        sink.activeThreadId = threadId
+        conn.loadedThreads += threadId
+        assembler.beginRun(request.initialPrompts)
+
+        val fullPrompt = buildPromptWithPrefix(request.contextPrefix, request.promptText)
+        val inputArray = buildUserInputArray(fullPrompt, request.images, tempFiles)
+        val effort = mapEffort(request.thinkingLevel)
+
+        val turnParams = buildJsonObject {
+            put("threadId", threadId)
+            put("input", inputArray)
+            if (explicitModel != null) put("model", explicitModel)
+            if (effort != null) put("effort", effort)
+            put("cwd", request.cwd)
+            put("approvalPolicy", mapping.approvalPolicy)
+            put("approvalsReviewer", mapping.approvalsReviewer)
+            put("sandboxPolicy", buildJsonObject { put("type", mapping.turnSandboxType) })
+        }
+
+        // Register non-blocking live steer callback backed by `turn/steer`.
+        onLiveSteerSink { steerMsg ->
+            val expectedTurn = sink.activeTurnId ?: return@onLiveSteerSink false
+            val steerText = steerMsg.asUserOrNull()?.let { contentText(it.content) } ?: return@onLiveSteerSink false
+            if (steerText.isBlank()) return@onLiveSteerSink false
+            val steerParams = buildJsonObject {
+                put("threadId", threadId)
+                put("expectedTurnId", expectedTurn)
+                put(
+                    "input",
+                    buildJsonArray {
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", steerText)
+                        })
+                    },
+                )
+            }
+            runCatching { conn.client.request("turn/steer", steerParams, timeoutMs = 5_000L) }.isSuccess
+        }
+
+        try {
+            val startRes = conn.client.request("turn/start", turnParams, timeoutMs = 15_000L) as? JsonObject
+            val turnObj = startRes?.get("turn") as? JsonObject
+            val startedId = turnObj?.str("id") ?: startRes?.str("turnId")
+            if (startedId != null) sink.activeTurnId = startedId
+
+            val (stopReason, errMsg) = sink.completed.await()
+            val msgs = assembler.finishRun(stopReason, errMsg)
+            return CliTurnOutcome(
+                messages = msgs,
+                remoteSessionId = threadId,
+                protocol = "codex-app-server",
+                lastTurnId = sink.activeTurnId,
+                resolvedModel = sink.resolvedModel,
+            )
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                val activeId = sink.activeTurnId
+                val cleanStopped = if (activeId != null && conn.isAlive) {
+                    runCatching {
+                        conn.client.request(
+                            "turn/interrupt",
+                            buildJsonObject {
+                                put("threadId", threadId)
+                                put("turnId", activeId)
+                            },
+                            timeoutMs = 1_500L,
+                        )
+                    }
+                    withTimeoutOrNull(1_500L) { sink.completed.await() } != null
+                } else {
+                    false
+                }
+                if (cleanStopped) {
+                    assembler.finishRun(StopReason.ABORTED, ce.message ?: "Aborted")
+                } else {
+                    runCatching { conn.close() }
+                    if (assembler.hasStarted && !assembler.isFinished) {
+                        assembler.finishRun(StopReason.ABORTED, ce.message ?: "Aborted")
+                    }
+                }
+            }
+            if (assembler.isFinished) {
+                return CliTurnOutcome(
+                    messages = emptyList(),
+                    remoteSessionId = threadId,
+                    protocol = "codex-app-server",
+                    lastTurnId = sink.activeTurnId,
+                    resolvedModel = sink.resolvedModel,
+                )
+            }
+            throw ce
+        } finally {
+            conn.activeTurn = null
+        }
+    }
+
+    private fun recordResolvedModel(conn: CodexAppServerConnection, threadId: String, model: String?) {
+        val clean = model?.takeIf { it.isNotBlank() && !it.equals("default", ignoreCase = true) } ?: return
+        conn.threadModels[threadId] = clean
+        conn.activeTurn?.resolvedModel = clean
+        conn.activeTurn?.assembler?.setResponseModel(clean)
+    }
+
+    private suspend fun ensureThread(
+        conn: CodexAppServerConnection,
+        request: CliTurnRequest,
+        explicitModel: String?,
+        mapping: CodexPolicyMapping,
+    ): String {
+        val existing = request.existingBinding
+        if (existing != null && existing.remoteSessionId.isNotBlank()) {
+            if (existing.remoteSessionId in conn.loadedThreads) {
+                recordResolvedModel(
+                    conn,
+                    existing.remoteSessionId,
+                    explicitModel ?: conn.threadModels[existing.remoteSessionId] ?: existing.modelId,
+                )
+                return existing.remoteSessionId
+            }
+            val resumeParams = buildJsonObject {
+                put("threadId", existing.remoteSessionId)
+                put("cwd", request.cwd)
+                if (explicitModel != null) put("model", explicitModel)
+                put("approvalPolicy", mapping.approvalPolicy)
+                put("approvalsReviewer", mapping.approvalsReviewer)
+                put("sandbox", mapping.threadSandbox)
+            }
+            val res = conn.client.request("thread/resume", resumeParams, timeoutMs = 15_000L) as? JsonObject
+            val threadObj = res?.get("thread") as? JsonObject
+            val resumedId = threadObj?.str("id") ?: existing.remoteSessionId
+            val resolvedModel = res?.str("model") ?: threadObj?.str("model") ?: explicitModel ?: existing.modelId
+            recordResolvedModel(conn, resumedId, resolvedModel)
+            return resumedId
+        }
+
+        val forkBinding = request.forkFromBinding
+        if (forkBinding != null && forkBinding.remoteSessionId.isNotBlank()) {
+            val forkParams = buildJsonObject {
+                put("threadId", forkBinding.remoteSessionId)
+                forkBinding.lastTurnId?.takeIf { it.isNotBlank() }?.let { put("lastTurnId", it) }
+                put("cwd", request.cwd)
+                if (explicitModel != null) put("model", explicitModel)
+                put("approvalPolicy", mapping.approvalPolicy)
+                put("approvalsReviewer", mapping.approvalsReviewer)
+                put("sandbox", mapping.threadSandbox)
+            }
+            val res = conn.client.request("thread/fork", forkParams, timeoutMs = 15_000L) as? JsonObject
+            val threadObj = res?.get("thread") as? JsonObject
+            val forkedId = threadObj?.str("id")
+            if (!forkedId.isNullOrBlank()) {
+                val resolvedModel = res.str("model") ?: threadObj.str("model") ?: explicitModel ?: forkBinding.modelId
+                recordResolvedModel(conn, forkedId, resolvedModel)
+                return forkedId
+            }
+        }
+
+        val devInstructions = buildDeveloperInstructions(request)
+        val startParams = buildJsonObject {
+            put("cwd", request.cwd)
+            if (explicitModel != null) put("model", explicitModel)
+            put("approvalPolicy", mapping.approvalPolicy)
+            put("approvalsReviewer", mapping.approvalsReviewer)
+            put("sandbox", mapping.threadSandbox)
+            if (!devInstructions.isNullOrBlank()) put("developerInstructions", devInstructions)
+            if (request.mcpMode == CliMcpMode.MERGE_PI && request.forwardedMcpServers.isNotEmpty()) {
+                put("config", buildCodexMcpConfigOverride(request.forwardedMcpServers))
+            }
+        }
+        val res = conn.client.request("thread/start", startParams, timeoutMs = 15_000L) as? JsonObject
+        val threadObj = res?.get("thread") as? JsonObject
+        val startedId = threadObj?.str("id")
+            ?: throw IllegalStateException("Codex thread/start response missing thread.id")
+        val resolvedModel = res.str("model") ?: threadObj.str("model") ?: explicitModel
+        recordResolvedModel(conn, startedId, resolvedModel)
+        return startedId
+    }
+
+    private suspend fun handleNotification(method: String, params: JsonObject?, sink: ActiveTurnSink) {
+        if (params == null) return
+        when (method) {
+            "turn/started" -> {
+                val turn = params["turn"] as? JsonObject
+                turn?.str("id")?.let { sink.activeTurnId = it }
+            }
+            "item/reasoning/textDelta", "item/reasoning/summaryTextDelta" -> {
+                params.str("delta")?.let { sink.assembler.onThinkingDelta(it) }
+            }
+            "item/agentMessage/delta" -> {
+                params.str("delta")?.let { sink.assembler.onTextDelta(it) }
+            }
+            "item/started" -> {
+                val item = params["item"] as? JsonObject ?: return
+                val id = item.str("id") ?: return
+                val type = item.str("type") ?: return
+                when (type) {
+                    "commandExecution" -> {
+                        val args = buildJsonObject {
+                            item.str("command")?.let { put("command", it) }
+                            item.str("cwd")?.let { put("cwd", it) }
+                        }
+                        sink.assembler.onToolStart(id, "commandExecution", args)
+                    }
+                    "fileChange" -> {
+                        val args = buildJsonObject {
+                            item["changes"]?.let { put("changes", it) }
+                        }
+                        sink.assembler.onToolStart(id, "fileChange", args)
+                    }
+                    "mcpToolCall" -> {
+                        val args = buildJsonObject {
+                            item.str("server")?.let { put("server", it) }
+                            item.str("tool")?.let { put("tool", it) }
+                            item["arguments"]?.let { put("arguments", it) }
+                        }
+                        sink.assembler.onToolStart(id, "mcpToolCall", args)
+                    }
+                    "webSearch", "imageView", "collabAgentToolCall" -> {
+                        sink.assembler.onToolStart(id, type, item)
+                    }
+                }
+            }
+            "item/commandExecution/outputDelta" -> {
+                val id = params.str("itemId") ?: return
+                sink.assembler.onToolUpdate(id, outputDelta = params.str("delta"))
+            }
+            "item/fileChange/outputDelta" -> {
+                val id = params.str("itemId") ?: return
+                sink.assembler.onToolUpdate(id, outputDelta = params.str("delta"))
+            }
+            "item/fileChange/patchUpdated" -> {
+                val id = params.str("itemId") ?: return
+                val diff = params.str("patch") ?: params.str("diff") ?: params.str("delta")
+                sink.assembler.onToolUpdate(id, diff = diff)
+            }
+            "item/mcpToolCall/progress" -> {
+                val id = params.str("itemId") ?: return
+                sink.assembler.onToolUpdate(id, outputDelta = params.str("message"))
+            }
+            "item/completed" -> {
+                val item = params["item"] as? JsonObject ?: return
+                val id = item.str("id") ?: return
+                val type = item.str("type") ?: return
+                when (type) {
+                    "commandExecution" -> {
+                        val exitCode = item.intVal("exitCode")
+                        val status = item.str("status")
+                        val isErr = status == "failed" || status == "declined" || (exitCode != null && exitCode != 0)
+                        sink.assembler.onToolEnd(
+                            callId = id,
+                            output = item.str("aggregatedOutput"),
+                            isError = isErr,
+                            exitCode = exitCode,
+                        )
+                    }
+                    "fileChange" -> {
+                        val status = item.str("status")
+                        val changes = item["changes"] as? JsonArray
+                        val diffText = changes?.mapNotNull { (it as? JsonObject)?.str("diff") }
+                            ?.filter { it.isNotBlank() }
+                            ?.joinToString("\n")
+                        val summary = changes?.joinToString("\n") { el ->
+                            val c = el as? JsonObject
+                            "${c?.str("kind") ?: "edit"} ${c?.str("path") ?: ""}"
+                        }
+                        sink.assembler.onToolEnd(
+                            callId = id,
+                            output = summary,
+                            isError = status == "failed" || status == "declined",
+                            diff = diffText,
+                        )
+                    }
+                    "mcpToolCall", "webSearch", "imageView", "collabAgentToolCall" -> {
+                        val status = item.str("status")
+                        val out = item["result"]?.toString() ?: item["error"]?.toString() ?: item.str("query")
+                        sink.assembler.onToolEnd(
+                            callId = id,
+                            output = out,
+                            isError = status == "failed" || status == "declined",
+                        )
+                    }
+                }
+            }
+            "thread/tokenUsage/updated" -> {
+                val tokenUsage = params["tokenUsage"] as? JsonObject ?: return
+                val last = tokenUsage["last"] as? JsonObject ?: return
+                val input = last.lng("inputTokens") ?: 0L
+                val cached = last.lng("cachedInputTokens") ?: 0L
+                val cacheWrite = last.lng("cacheWriteInputTokens") ?: 0L
+                val output = last.lng("outputTokens") ?: 0L
+                val reasoning = last.lng("reasoningOutputTokens")
+                val total = last.lng("totalTokens") ?: (input + output)
+                sink.assembler.updateUsage(
+                    Usage(
+                        input = input,
+                        output = output,
+                        cacheRead = cached,
+                        cacheWrite = cacheWrite,
+                        reasoning = reasoning,
+                        totalTokens = total,
+                    ),
+                )
+            }
+            "turn/completed" -> {
+                val turn = params["turn"] as? JsonObject
+                turn?.str("id")?.let { sink.activeTurnId = it }
+                val status = turn?.str("status") ?: "completed"
+                val errObj = turn?.get("error") as? JsonObject
+                val errMsg = errObj?.str("message")
+                val stopReason = when (status) {
+                    "interrupted" -> StopReason.ABORTED
+                    "failed" -> StopReason.ERROR
+                    else -> StopReason.STOP
+                }
+                sink.completed.complete(stopReason to errMsg)
+            }
+            "error" -> {
+                val errObj = params["error"] as? JsonObject
+                val msg = errObj?.str("message") ?: params.str("message") ?: "Codex app-server error"
+                val willRetry = (params["willRetry"] as? JsonPrimitive)?.contentOrNull == "true"
+                if (!willRetry) {
+                    sink.completed.complete(StopReason.ERROR to msg)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleServerRequest(
+        method: String,
+        params: JsonObject?,
+        sink: ActiveTurnSink,
+    ): JsonElement {
+        val p = params ?: JsonObject(emptyMap())
+        return when (method) {
+            "item/commandExecution/requestApproval" -> {
+                val cmd = p.str("command") ?: p.str("reason") ?: "Execute command"
+                val decision = sink.approvalHandler.requestApproval(
+                    CliApprovalRequest(
+                        requestId = p.str("itemId") ?: "cmd",
+                        providerId = providerId,
+                        kind = CliApprovalRequest.Kind.COMMAND,
+                        title = "Codex requests command approval",
+                        detail = p.str("reason") ?: cmd,
+                        command = cmd,
+                        rawArguments = p,
+                        options = defaultCodexApprovalOptions(),
+                    ),
+                )
+                buildJsonObject { put("decision", mapCodexDecision(decision)) }
+            }
+            "item/fileChange/requestApproval" -> {
+                val reason = p.str("reason") ?: "Apply file changes"
+                val decision = if (sink.permissionPolicy == CliPermissionPolicy.ACCEPT_EDITS) {
+                    CliApprovalDecision.AllowOnce()
+                } else {
+                    sink.approvalHandler.requestApproval(
+                        CliApprovalRequest(
+                            requestId = p.str("itemId") ?: "file",
+                            providerId = providerId,
+                            kind = CliApprovalRequest.Kind.FILE_CHANGE,
+                            title = "Codex requests file change approval",
+                            detail = reason,
+                            filePath = p.str("grantRoot"),
+                            rawArguments = p,
+                            options = defaultCodexApprovalOptions(),
+                        ),
+                    )
+                }
+                buildJsonObject { put("decision", mapCodexDecision(decision)) }
+            }
+            "item/permissions/requestApproval" -> {
+                val decision = sink.approvalHandler.requestApproval(
+                    CliApprovalRequest(
+                        requestId = p.str("itemId") ?: "perm",
+                        providerId = providerId,
+                        kind = CliApprovalRequest.Kind.PERMISSION,
+                        title = "Codex requests additional permissions",
+                        detail = p.str("reason") ?: "Additional sandbox permissions",
+                        rawArguments = p,
+                        options = defaultCodexApprovalOptions(),
+                    ),
+                )
+                val granted = decision is CliApprovalDecision.AllowOnce || decision is CliApprovalDecision.AllowForSession
+                buildJsonObject {
+                    put("permissions", if (granted) (p["permissions"] ?: JsonObject(emptyMap())) else JsonObject(emptyMap()))
+                    put("scope", if (decision is CliApprovalDecision.AllowForSession) "session" else "turn")
+                }
+            }
+            "item/tool/requestUserInput" -> {
+                val questions = p["questions"] as? JsonArray ?: JsonArray(emptyList())
+                val summary = questions.joinToString("\n") { q ->
+                    (q as? JsonObject)?.str("question").orEmpty()
+                }.ifBlank { "Codex requests input" }
+                val decision = sink.approvalHandler.requestApproval(
+                    CliApprovalRequest(
+                        requestId = p.str("itemId") ?: "input",
+                        providerId = providerId,
+                        kind = CliApprovalRequest.Kind.USER_INPUT,
+                        title = "Codex asks for input",
+                        detail = summary,
+                        rawArguments = p,
+                    ),
+                )
+                val answersObj = buildJsonObject {
+                    if (decision is CliApprovalDecision.TextAnswer) {
+                        for ((k, v) in decision.answers) {
+                            put(k, buildJsonObject { put("answers", buildJsonArray { add(JsonPrimitive(v)) }) })
+                        }
+                    }
+                }
+                buildJsonObject { put("answers", answersObj) }
+            }
+            else -> throw JsonRpcRemoteException(-32601, "Unsupported Codex server request: $method")
+        }
+    }
+
+    private suspend fun executeFallbackExec(
+        request: CliTurnRequest,
+        emit: AgentEventSink,
+    ): CliTurnOutcome {
+        val tempFiles = mutableListOf<String>()
+        val assembler = CliEventAssembler(
+            model = request.model,
+            thinkingLevel = request.thinkingLevel,
+            vendor = "codex",
+            emit = emit,
+        )
+        assembler.beginRun(request.initialPrompts)
+        val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "codex"
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, request.envPolicy, request.backendConfig.extraEnv)
+        val mapping = mapPermissionPolicy(request.permissionPolicy)
+        val explicitModel = request.model.id.takeUnless { it.equals("default", ignoreCase = true) }
+        val effort = mapEffort(request.thinkingLevel)
+
+        val imagePaths = request.images.mapIndexed { idx, img ->
+            val ext = extensionForMime(img.mimeType)
+            val path = tempFileCreator("pi-codex-img-$idx-", ext, Base64.decode(img.data))
+            tempFiles += path
+            path
+        }
+
+        val existingTid = request.existingBinding?.remoteSessionId?.takeIf { it.isNotBlank() }
+        val args = buildList {
+            add("exec")
+            if (existingTid != null) {
+                add("resume")
+                add("--json")
+                if (explicitModel != null) {
+                    add("-m")
+                    add(explicitModel)
+                }
+                if (effort != null) {
+                    add("-c")
+                    add("model_reasoning_effort=$effort")
+                }
+                for (imgPath in imagePaths) {
+                    add("-i")
+                    add(imgPath)
+                }
+                add("--skip-git-repo-check")
+                if (!request.projectTrusted) add("--ignore-rules")
+                addAll(request.backendConfig.extraArgs)
+                add(existingTid)
+                add("-")
+            } else {
+                add("--json")
+                add("-C")
+                add(request.cwd)
+                if (explicitModel != null) {
+                    add("-m")
+                    add(explicitModel)
+                }
+                add("-s")
+                add(mapping.threadSandbox)
+                if (request.permissionPolicy == CliPermissionPolicy.YOLO) {
+                    add("--dangerously-bypass-approvals-and-sandbox")
+                }
+                if (effort != null) {
+                    add("-c")
+                    add("model_reasoning_effort=$effort")
+                }
+                for (imgPath in imagePaths) {
+                    add("-i")
+                    add(imgPath)
+                }
+                add("--skip-git-repo-check")
+                if (!request.projectTrusted) add("--ignore-rules")
+                addAll(request.backendConfig.extraArgs)
+                add("-")
+            }
+        }
+
+        val proc = processFactory.spawn(
+            LineProcessOptions(
+                command = cmd,
+                args = args,
+                cwd = request.cwd,
+                env = envPlan.overrideEnv,
+                removeEnvKeys = envPlan.removeKeys,
+                debugLogSink = request.debugLogSink,
+            ),
+        )
+        val parser = CodexExecJsonlParser(assembler)
+        try {
+            val fullPrompt = buildPromptWithPrefix(request.contextPrefix, request.promptText)
+            proc.writeLine(fullPrompt)
+            proc.closeStdin()
+            while (true) {
+                val line = proc.readLine() ?: break
+                parser.feedLine(line)
+            }
+            val code = proc.exitCode.await()
+            val stopReason = parser.terminalStopReason ?: if (code == 0) StopReason.STOP else StopReason.ERROR
+            val err = parser.terminalError ?: if (code != 0) {
+                "codex exec exited with code $code: ${proc.stderrTail().trim().takeLast(500)}"
+            } else {
+                null
+            }
+            val msgs = assembler.finishRun(stopReason, err)
+            return CliTurnOutcome(
+                messages = msgs,
+                remoteSessionId = parser.threadId ?: existingTid,
+                protocol = "codex-exec-json",
+            )
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching { proc.close() }
+                assembler.finishRun(StopReason.ABORTED, ce.message ?: "Aborted")
+            }
+            throw ce
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { proc.close() }
+            }
+            for (path in tempFiles) tempFileDeleter(path)
+        }
+    }
+
+    override suspend fun compactSession(
+        binding: CliSessionBinding,
+        cwd: String,
+        config: SingleCliBackendConfig,
+        envPolicy: CliEnvPolicy,
+    ): Boolean {
+        if (binding.remoteSessionId.isBlank()) return false
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, envPolicy, config.extraEnv)
+        val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+        val compacted = CompletableDeferred<Boolean>()
+        var client: JsonRpcStdioClient? = null
+        return try {
+            val proc = processFactory.spawn(
+                LineProcessOptions(
+                    command = cmd,
+                    args = listOf("app-server", "--stdio") + config.extraArgs,
+                    cwd = cwd,
+                    env = envPlan.overrideEnv,
+                    removeEnvKeys = envPlan.removeKeys,
+                ),
+            )
+            client = JsonRpcStdioClient(
+                process = proc,
+                scope = scope,
+                includeJsonRpcVersion = false,
+                onNotification = { method, _ ->
+                    if (method == "thread/compacted") compacted.complete(true)
+                },
+            )
+            initializeHandshake(client)
+            client.request(
+                "thread/resume",
+                buildJsonObject {
+                    put("threadId", binding.remoteSessionId)
+                    put("cwd", cwd)
+                },
+                timeoutMs = 10_000L,
+            )
+            client.request(
+                "thread/compact/start",
+                buildJsonObject { put("threadId", binding.remoteSessionId) },
+                timeoutMs = 15_000L,
+            )
+            withTimeoutOrNull(30_000L) { compacted.await() } == true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { client?.close() }
+                scope.cancel()
+            }
+        }
+    }
+
+    override fun loginCommand(config: SingleCliBackendConfig): Pair<String, List<String>> =
+        (config.command?.takeIf { it.isNotBlank() } ?: "codex") to listOf("login")
+
+    override suspend fun close() {
+        processPool.invalidateProvider(providerId)
+    }
+
+    private suspend fun initializeHandshake(client: JsonRpcStdioClient) {
+        val initParams = buildJsonObject {
+            put(
+                "clientInfo",
+                buildJsonObject {
+                    put("name", "kmp-pi")
+                    put("title", "KMP Pi")
+                    put("version", clientVersion)
+                },
+            )
+        }
+        client.request("initialize", initParams, timeoutMs = 15_000L)
+        client.notify("initialized")
+    }
+
+    private data class CodexPolicyMapping(
+        val approvalPolicy: String,
+        val approvalsReviewer: String,
+        val threadSandbox: String,
+        val turnSandboxType: String,
+    )
+
+    private fun mapPermissionPolicy(policy: CliPermissionPolicy): CodexPolicyMapping = when (policy) {
+        CliPermissionPolicy.ASK -> CodexPolicyMapping("untrusted", "user", "workspace-write", "workspaceWrite")
+        CliPermissionPolicy.ACCEPT_EDITS -> CodexPolicyMapping("on-request", "user", "workspace-write", "workspaceWrite")
+        CliPermissionPolicy.AUTO -> CodexPolicyMapping("never", "user", "workspace-write", "workspaceWrite")
+        CliPermissionPolicy.PLAN -> CodexPolicyMapping("never", "user", "read-only", "readOnly")
+        CliPermissionPolicy.YOLO -> CodexPolicyMapping("never", "user", "danger-full-access", "dangerFullAccess")
+    }
+
+    private fun mapEffort(level: ThinkingLevel): String? = when (level) {
+        ThinkingLevel.OFF -> null
+        ThinkingLevel.MINIMAL -> "minimal"
+        ThinkingLevel.LOW -> "low"
+        ThinkingLevel.MEDIUM -> "medium"
+        ThinkingLevel.HIGH -> "high"
+        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "xhigh"
+    }
+
+    private fun mapCodexDecision(decision: CliApprovalDecision): String = when (decision) {
+        is CliApprovalDecision.AllowOnce -> "accept"
+        is CliApprovalDecision.AllowForSession -> "acceptForSession"
+        is CliApprovalDecision.Deny -> "decline"
+        is CliApprovalDecision.CancelTurn -> "cancel"
+        is CliApprovalDecision.TextAnswer -> "accept"
+    }
+
+    private fun defaultCodexApprovalOptions(): List<CliApprovalRequest.Option> = listOf(
+        CliApprovalRequest.Option("accept", "Allow once", CliApprovalRequest.Effect.ALLOW_ONCE),
+        CliApprovalRequest.Option("acceptForSession", "Allow for session", CliApprovalRequest.Effect.ALLOW_SESSION),
+        CliApprovalRequest.Option("decline", "Deny", CliApprovalRequest.Effect.DENY_CONTINUE),
+        CliApprovalRequest.Option("cancel", "Cancel turn", CliApprovalRequest.Effect.DENY_ABORT),
+    )
+
+    private fun buildUserInputArray(
+        promptText: String,
+        images: List<ImageContent>,
+        tempFiles: MutableList<String>,
+    ): JsonArray = buildJsonArray {
+        add(buildJsonObject {
+            put("type", "text")
+            put("text", promptText)
+        })
+        for ((idx, img) in images.withIndex()) {
+            val path = tempFileCreator("pi-codex-img-$idx-", extensionForMime(img.mimeType), Base64.decode(img.data))
+            tempFiles += path
+            add(buildJsonObject {
+                put("type", "localImage")
+                put("path", path)
+            })
+        }
+    }
+
+    private fun buildDeveloperInstructions(request: CliTurnRequest): String? = buildList {
+        request.explicitSystemPrompt?.takeIf { it.isNotBlank() }?.let { add(it) }
+        for (extra in request.appendSystemPrompt) {
+            if (extra.isNotBlank()) add(extra)
+        }
+    }.joinToString("\n\n").takeIf { it.isNotBlank() }
+
+    private fun buildCodexMcpConfigOverride(servers: List<CliMcpServerSpec>): JsonObject = buildJsonObject {
+        put(
+            "mcp_servers",
+            buildJsonObject {
+                for (srv in servers) {
+                    put(
+                        srv.name,
+                        buildJsonObject {
+                            if (srv.transport == "stdio" && !srv.command.isNullOrBlank()) {
+                                put("command", srv.command)
+                                if (srv.args.isNotEmpty()) put("args", buildJsonArray { srv.args.forEach { add(JsonPrimitive(it)) } })
+                                if (srv.env.isNotEmpty()) put("env", buildJsonObject { srv.env.forEach { (k, v) -> put(k, v) } })
+                            } else if (!srv.url.isNullOrBlank()) {
+                                put("url", srv.url)
+                            }
+                        },
+                    )
+                }
+            },
+        )
+    }
+
+    private fun buildFingerprint(cmd: String, request: CliTurnRequest): String =
+        "$cmd|${request.envPolicy}|${request.backendConfig.extraArgs.joinToString(",")}|${request.backendConfig.extraEnv.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }}"
+
+    private fun buildPromptWithPrefix(prefix: String?, text: String): String =
+        if (prefix.isNullOrBlank()) text else "$prefix\n\n$text"
+
+    private fun isMissingThreadError(message: String): Boolean {
+        val m = message.lowercase()
+        return "not found" in m || "no such thread" in m || "unknown thread" in m || "does not exist" in m
+    }
+
+    private fun extensionForMime(mime: String): String = when (mime.lowercase()) {
+        "image/jpeg", "image/jpg" -> ".jpg"
+        "image/webp" -> ".webp"
+        "image/gif" -> ".gif"
+        else -> ".png"
+    }
+
+    private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+    private fun JsonObject.lng(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+    private fun JsonObject.intVal(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
+}

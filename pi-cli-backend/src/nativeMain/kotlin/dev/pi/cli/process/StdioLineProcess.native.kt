@@ -1,0 +1,40 @@
+package dev.pi.cli.process
+
+public actual fun isCliProcessSupported(): Boolean = false
+
+public actual fun resolveCliExecutable(command: String, cwd: String?): String? = null
+
+public actual suspend fun spawnStdioLineProcess(options: LineProcessOptions): StdioLineProcess {
+    throw UnsupportedOperationException(
+        "Local CLI backend subprocesses ('${options.command}') are not yet enabled on this native target.",
+    )
+}
+
+public actual suspend fun runCliCommandCapture(
+    command: String,
+    args: List<String>,
+    cwd: String?,
+    env: Map<String, String>,
+    removeEnvKeys: Set<String>,
+    timeoutMs: Long,
+): CommandCaptureResult = CommandCaptureResult(
+    exitCode = -1,
+    stdout = "",
+    stderr = "Local CLI backends are not enabled on this native target.",
+)
+
+public actual fun runCliInteractiveInheritTty(
+    command: String,
+    args: List<String>,
+    cwd: String?,
+    env: Map<String, String>,
+    removeEnvKeys: Set<String>,
+): Int = 1
+
+public actual fun appendDebugLogLine(path: String, line: String) {}
+
+public actual fun createPrivateTempFile(prefix: String, suffix: String, bytes: ByteArray): String {
+    throw UnsupportedOperationException("Temp files for CLI backends are not enabled on this native target.")
+}
+
+public actual fun deleteTempFileQuietly(path: String) {}

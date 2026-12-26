@@ -1,0 +1,428 @@
+package dev.pi.cli.driver
+
+import dev.pi.agent.AgentEventSink
+import dev.pi.agent.AgentMessage
+import dev.pi.agent.RuntimeCapabilities
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.KnownProvider
+import dev.pi.ai.model.StopReason
+import dev.pi.cli.config.CliEnvPolicy
+import dev.pi.cli.config.CliEnvSanitizer
+import dev.pi.cli.config.CliMcpMode
+import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.config.SingleCliBackendConfig
+import dev.pi.cli.normalize.CliEventAssembler
+import dev.pi.cli.process.CliProcessExitedException
+import dev.pi.cli.process.CliProcessPool
+import dev.pi.cli.process.DefaultLineProcessFactory
+import dev.pi.cli.process.JsonRpcRemoteException
+import dev.pi.cli.process.JsonRpcStdioClient
+import dev.pi.cli.process.LineProcessFactory
+import dev.pi.cli.process.LineProcessOptions
+import dev.pi.cli.process.PooledCliResource
+import dev.pi.cli.process.ProcessKey
+import dev.pi.cli.process.isCliProcessSupported
+import dev.pi.cli.process.resolveCliExecutable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
+
+/**
+ * Generic Agent Client Protocol (ACP) JSON-RPC 2.0 CLI driver.
+ * Used directly for custom ACP backends (`cliBackends.customAcp`) and extended by [AgyCliDriver].
+ */
+public open class AcpCliDriver(
+    override val providerId: String = KnownProvider.ACP_CLI,
+    override val api: String = KnownApi.CLI_ACP,
+    protected val defaultCommand: String = "acp",
+    protected val defaultLaunchArgs: List<String> = emptyList(),
+    protected val protocolLabel: String = "acp",
+    protected val processPool: CliProcessPool,
+    protected val processFactory: LineProcessFactory = DefaultLineProcessFactory,
+    protected val executableResolver: (String, String?) -> String? = ::resolveCliExecutable,
+    protected val platformSupported: () -> Boolean = ::isCliProcessSupported,
+    protected val clientVersion: String = "0.1.0-kmp",
+    protected val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
+) : CliDriver {
+
+    override val capabilities: RuntimeCapabilities = RuntimeCapabilities(
+        executesToolsExternally = true,
+        managesOwnCompaction = true,
+        managesOwnRetries = true,
+        supportsLiveSteer = false,
+        supportsGracefulInterrupt = true,
+        supportsSessionResume = true,
+        supportsSessionFork = false,
+        supportsTurnLevelFork = false,
+        supportsNativeCompact = false,
+        supportsImages = true,
+        supportsMcpPassthrough = true,
+    )
+
+    protected class ActiveAcpSink(
+        val assembler: CliEventAssembler,
+        val request: CliTurnRequest,
+    )
+
+    protected class AcpConnection(
+        val client: JsonRpcStdioClient,
+        val scope: CoroutineScope,
+        val supportsLoadSession: Boolean,
+    ) : PooledCliResource {
+        @Volatile var activeSink: ActiveAcpSink? = null
+        val liveSessions: MutableSet<String> = LinkedHashSet()
+        val sessionModels: MutableMap<String, String> = LinkedHashMap()
+
+        override val isAlive: Boolean
+            get() = !client.isClosed
+
+        override suspend fun close() {
+            activeSink = null
+            runCatching { client.close() }
+            scope.cancel()
+        }
+    }
+
+    override suspend fun probeStatus(config: SingleCliBackendConfig): CliProbeStatus {
+        if (!platformSupported()) {
+            return CliProbeStatus(providerId, CliAvailabilityState.UNSUPPORTED_PLATFORM, detail = "Subprocess unsupported on this platform")
+        }
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: defaultCommand
+        val exe = executableResolver(cmd, null)
+            ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
+        return CliProbeStatus(providerId, CliAvailabilityState.READY, exe, protocol = protocolLabel, detail = "ACP executable found")
+    }
+
+    protected open fun buildAcpLaunchArgs(request: CliTurnRequest): List<String> =
+        defaultLaunchArgs + request.backendConfig.extraArgs
+
+    override suspend fun executeTurn(
+        request: CliTurnRequest,
+        emit: AgentEventSink,
+        onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+    ): CliTurnOutcome = executeAcpTurn(request, emit)
+
+    protected suspend fun executeAcpTurn(
+        request: CliTurnRequest,
+        emit: AgentEventSink,
+        onHandshakeFailure: (suspend () -> CliTurnOutcome)? = null,
+    ): CliTurnOutcome {
+        val assembler = CliEventAssembler(
+            model = request.model,
+            thinkingLevel = request.thinkingLevel,
+            vendor = providerId.removeSuffix("-cli"),
+            emit = emit,
+        )
+        val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: defaultCommand
+        val launchArgs = buildAcpLaunchArgs(request)
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, request.envPolicy, request.backendConfig.extraEnv)
+        val poolKey = ProcessKey(
+            providerId = providerId,
+            normalizedCwd = request.cwd,
+            configFingerprint = "$cmd|${launchArgs.joinToString(",")}|${request.envPolicy}|${request.permissionPolicy}",
+        )
+
+        var handshakeFailed = false
+        try {
+            return processPool.withResource(
+                key = poolKey,
+                create = {
+                    val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+                    var holder: AcpConnection? = null
+                    val proc = processFactory.spawn(
+                        LineProcessOptions(
+                            command = cmd,
+                            args = launchArgs,
+                            cwd = request.cwd,
+                            env = envPlan.overrideEnv,
+                            removeEnvKeys = envPlan.removeKeys,
+                            debugLogSink = request.debugLogSink,
+                        ),
+                    )
+                    val client = JsonRpcStdioClient(
+                        process = proc,
+                        scope = scope,
+                        includeJsonRpcVersion = true,
+                        onNotification = { method, params ->
+                            if (method == "session/update") {
+                                val sink = holder?.activeSink
+                                val obj = params as? JsonObject
+                                if (sink != null && obj != null) {
+                                    AcpProtocol.handleSessionUpdate(obj, sink.assembler)
+                                }
+                            }
+                        },
+                        onServerRequest = { _, method, params ->
+                            val sink = holder?.activeSink
+                                ?: throw JsonRpcRemoteException(-32000, "No active ACP turn for $method")
+                            handleAcpServerRequest(method, params as? JsonObject, sink)
+                        },
+                    )
+                    val initRes = try {
+                        client.request(
+                            "initialize",
+                            AcpProtocol.buildInitializeParams("kmp-pi", clientVersion),
+                            timeoutMs = 15_000L,
+                        ) as? JsonObject
+                    } catch (ce: CancellationException) {
+                        withContext(NonCancellable) { runCatching { client.close() } }
+                        scope.cancel()
+                        throw ce
+                    } catch (t: Throwable) {
+                        handshakeFailed = true
+                        withContext(NonCancellable) { runCatching { client.close() } }
+                        scope.cancel()
+                        throw t
+                    }
+                    val conn = AcpConnection(
+                        client = client,
+                        scope = scope,
+                        supportsLoadSession = AcpProtocol.supportsLoadSession(initRes),
+                    )
+                    holder = conn
+                    conn
+                },
+                block = { conn, reused ->
+                    try {
+                        runAcpSessionTurn(conn, request, assembler)
+                    } catch (ex: CliProcessExitedException) {
+                        if (reused && !assembler.hasStartedAnyTool) {
+                            processPool.invalidate(poolKey)
+                            throw ex
+                        }
+                        val msgs = assembler.finishRun(StopReason.ERROR, ex.message)
+                        CliTurnOutcome(msgs, request.existingBinding?.remoteSessionId, protocolLabel)
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            if (t is CliSessionExpiredException || t is CancellationException) throw t
+            if (handshakeFailed && onHandshakeFailure != null && !assembler.hasStartedAnyTool) {
+                return onHandshakeFailure()
+            }
+            if (!assembler.isFinished) {
+                val msgs = assembler.finishRun(StopReason.ERROR, t.message ?: t.toString())
+                return CliTurnOutcome(msgs, request.existingBinding?.remoteSessionId, protocolLabel)
+            }
+            throw t
+        }
+    }
+
+    private suspend fun runAcpSessionTurn(
+        conn: AcpConnection,
+        request: CliTurnRequest,
+        assembler: CliEventAssembler,
+    ): CliTurnOutcome {
+        conn.activeSink = ActiveAcpSink(assembler, request)
+
+        val mcpServers = if (request.mcpMode == CliMcpMode.MERGE_PI) request.forwardedMcpServers else emptyList()
+        val (sessionId, sessionCurrentModel) = ensureAcpSession(conn, request, mcpServers)
+        conn.liveSessions += sessionId
+        val explicitModel = request.model.id.takeUnless { it.equals("default", ignoreCase = true) }
+        val effectiveResolvedModel = explicitModel ?: sessionCurrentModel
+        if (effectiveResolvedModel != null) {
+            conn.sessionModels[sessionId] = effectiveResolvedModel
+            assembler.setResponseModel(effectiveResolvedModel)
+        }
+        assembler.beginRun(request.initialPrompts)
+
+        if (explicitModel != null) {
+            runCatching {
+                conn.client.request(
+                    "session/set_model",
+                    buildJsonObject {
+                        put("sessionId", sessionId)
+                        put("modelId", explicitModel)
+                    },
+                    timeoutMs = 5_000L,
+                )
+            }
+        }
+
+        val fullPrompt = buildString {
+            val sysParts = buildList {
+                request.explicitSystemPrompt?.takeIf { it.isNotBlank() }?.let { add(it) }
+                request.appendSystemPrompt.filter { it.isNotBlank() }.forEach { add(it) }
+            }
+            if (sysParts.isNotEmpty() && request.existingBinding == null) {
+                append("<system_instructions>\n")
+                append(sysParts.joinToString("\n\n"))
+                append("\n</system_instructions>\n\n")
+            }
+            if (!request.contextPrefix.isNullOrBlank()) {
+                append(request.contextPrefix)
+                append("\n\n")
+            }
+            append(request.promptText)
+        }
+
+        try {
+            val res = conn.client.request(
+                "session/prompt",
+                AcpProtocol.buildPromptParams(sessionId, fullPrompt, request.images),
+            ) as? JsonObject
+            AcpProtocol.parseUsageFromPayload(res)?.let { assembler.updateUsage(it) }
+            val stopReason = AcpProtocol.mapStopReason(res?.str("stopReason"))
+            val msgs = assembler.finishRun(stopReason, null)
+            return CliTurnOutcome(
+                messages = msgs,
+                remoteSessionId = sessionId,
+                protocol = protocolLabel,
+                resolvedModel = effectiveResolvedModel,
+            )
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                val cleanStopped = if (conn.isAlive) {
+                    runCatching {
+                        conn.client.notify("session/cancel", buildJsonObject { put("sessionId", sessionId) })
+                    }
+                    withTimeoutOrNull(1_500L) {
+                        // Brief grace wait before force-closing process if needed
+                        kotlinx.coroutines.delay(200L)
+                        true
+                    } == true
+                } else {
+                    false
+                }
+                if (cleanStopped && conn.isAlive) {
+                    assembler.finishRun(StopReason.ABORTED, ce.message ?: "Aborted")
+                } else {
+                    runCatching { conn.close() }
+                    if (assembler.hasStarted && !assembler.isFinished) {
+                        assembler.finishRun(StopReason.ABORTED, ce.message ?: "Aborted")
+                    }
+                }
+            }
+            if (assembler.isFinished) {
+                return CliTurnOutcome(emptyList(), sessionId, protocolLabel)
+            }
+            throw ce
+        } finally {
+            conn.activeSink = null
+        }
+    }
+
+    private suspend fun ensureAcpSession(
+        conn: AcpConnection,
+        request: CliTurnRequest,
+        mcpServers: List<CliMcpServerSpec>,
+    ): Pair<String, String?> {
+        val existingId = request.existingBinding?.remoteSessionId?.takeIf { it.isNotBlank() }
+        if (existingId != null) {
+            val fallbackModel = request.existingBinding.modelId.takeUnless { it.equals("default", ignoreCase = true) }
+            if (existingId in conn.liveSessions) return existingId to (conn.sessionModels[existingId] ?: fallbackModel)
+            if (conn.supportsLoadSession) {
+                try {
+                    val loaded = conn.client.request(
+                        "session/load",
+                        AcpProtocol.buildSessionLoadParams(existingId, request.cwd, mcpServers),
+                        timeoutMs = 15_000L,
+                    ) as? JsonObject
+                    val curModel = (loaded?.get("models") as? JsonObject)?.str("currentModelId") ?: fallbackModel
+                    return existingId to curModel
+                } catch (re: JsonRpcRemoteException) {
+                    if (isMissingSessionError(re.remoteMessage)) {
+                        throw CliSessionExpiredException(existingId, re.remoteMessage)
+                    }
+                }
+            } else {
+                // Server does not advertise loadSession; force cold-start handoff in CliTurnRunner.
+                throw CliSessionExpiredException(existingId, "ACP agent does not support session/load")
+            }
+        }
+
+        val res = conn.client.request(
+            "session/new",
+            AcpProtocol.buildSessionNewParams(request.cwd, mcpServers),
+            timeoutMs = 15_000L,
+        ) as? JsonObject
+        val sid = res?.str("sessionId")
+            ?: throw IllegalStateException("ACP session/new response missing sessionId")
+        val curModel = (res["models"] as? JsonObject)?.str("currentModelId")
+        return sid to curModel
+    }
+
+    private suspend fun handleAcpServerRequest(
+        method: String,
+        params: JsonObject?,
+        sink: ActiveAcpSink,
+    ): JsonElement {
+        if (method != "session/request_permission") {
+            throw JsonRpcRemoteException(-32601, "Unsupported ACP client method: $method")
+        }
+        val p = params ?: JsonObject(emptyMap())
+        val (approvalReq, options) = AcpProtocol.parsePermissionRequest(providerId, p)
+        val policy = sink.request.permissionPolicy
+
+        val chosenOptionId: String? = when (policy) {
+            CliPermissionPolicy.AUTO, CliPermissionPolicy.YOLO ->
+                options.firstOrNull { it.acpKind == "allow_once" }?.optionId
+                    ?: options.firstOrNull { it.acpKind == "allow_always" }?.optionId
+            CliPermissionPolicy.PLAN -> {
+                val toolKind = ((p["toolCall"] as? JsonObject)?.str("kind"))?.lowercase()
+                if (toolKind in setOf("read", "search", "think")) {
+                    options.firstOrNull { it.acpKind == "allow_once" }?.optionId
+                } else {
+                    options.firstOrNull { it.acpKind == "reject_once" }?.optionId
+                }
+            }
+            CliPermissionPolicy.ACCEPT_EDITS -> {
+                val toolKind = ((p["toolCall"] as? JsonObject)?.str("kind"))?.lowercase()
+                if (toolKind in setOf("read", "edit", "search", "think")) {
+                    options.firstOrNull { it.acpKind == "allow_once" }?.optionId
+                } else {
+                    resolveViaHandler(sink.request.approvalHandler, approvalReq, options)
+                }
+            }
+            CliPermissionPolicy.ASK -> resolveViaHandler(sink.request.approvalHandler, approvalReq, options)
+        }
+        return AcpProtocol.buildPermissionResponse(chosenOptionId)
+    }
+
+    private suspend fun resolveViaHandler(
+        handler: CliApprovalHandler,
+        request: CliApprovalRequest,
+        options: List<AcpProtocol.ParsedAcpOption>,
+    ): String? {
+        val decision = handler.requestApproval(request)
+        return when (decision) {
+            is CliApprovalDecision.AllowOnce -> decision.optionId
+                ?: options.firstOrNull { it.acpKind == "allow_once" }?.optionId
+                ?: options.firstOrNull { it.effect == CliApprovalRequest.Effect.ALLOW_ONCE }?.optionId
+            is CliApprovalDecision.AllowForSession -> decision.optionId
+                ?: options.firstOrNull { it.acpKind == "allow_always" }?.optionId
+                ?: options.firstOrNull { it.acpKind == "allow_once" }?.optionId
+            is CliApprovalDecision.Deny -> decision.optionId
+                ?: options.firstOrNull { it.acpKind == "reject_once" }?.optionId
+            is CliApprovalDecision.CancelTurn -> null
+            is CliApprovalDecision.TextAnswer -> options.firstOrNull { it.acpKind == "allow_once" }?.optionId
+        }
+    }
+
+    override fun loginCommand(config: SingleCliBackendConfig): Pair<String, List<String>> =
+        (config.command?.takeIf { it.isNotBlank() } ?: defaultCommand) to listOf("login")
+
+    override suspend fun close() {
+        processPool.invalidateProvider(providerId)
+    }
+
+    private fun isMissingSessionError(msg: String): Boolean {
+        val lower = msg.lowercase()
+        return "not found" in lower || "unknown session" in lower || "does not exist" in lower
+    }
+
+    private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+}

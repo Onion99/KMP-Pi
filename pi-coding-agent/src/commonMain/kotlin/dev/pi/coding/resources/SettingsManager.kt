@@ -8,6 +8,7 @@ import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.getEnv
 import kotlin.concurrent.Volatile
 import dev.pi.coding.compaction.CompactionSettings
+import dev.pi.cli.config.CliBackendsSettings
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.resolveAgentDir
@@ -59,14 +60,16 @@ public data class PiSettings(
     val expandTools: Boolean = false,
     val hardwareCursor: Boolean = false,
     val inputFeedback: String = "full",
+    val cliBackends: CliBackendsSettings = CliBackendsSettings(),
 ) {
     internal fun sanitized(): PiSettings {
         val cleanRetry = retry.sanitized()
         val cleanFeedback = normalizeInputFeedbackValue(inputFeedback)
-        return if (cleanRetry === retry && cleanFeedback == inputFeedback) {
+        val cleanCli = cliBackends.sanitized()
+        return if (cleanRetry === retry && cleanFeedback == inputFeedback && cleanCli == cliBackends) {
             this
         } else {
-            copy(retry = cleanRetry, inputFeedback = cleanFeedback)
+            copy(retry = cleanRetry, inputFeedback = cleanFeedback, cliBackends = cleanCli)
         }
     }
 }
@@ -113,6 +116,7 @@ public class SettingsManager private constructor(
     public fun getExpandTools(): Boolean = settings.expandTools
     public fun getHardwareCursor(): Boolean = settings.hardwareCursor
     public fun getInputFeedback(): String = normalizeInputFeedbackValue(settings.inputFeedback)
+    public fun getCliBackendsSettings(): CliBackendsSettings = settings.cliBackends
 
     public fun setTheme(theme: String?) = lock.withLock {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
@@ -192,8 +196,9 @@ public class SettingsManager private constructor(
             null
         }
         val globalParsed = globalJson?.let { decodeSettings(it, gPath, warnings) } ?: PiSettings()
-        val mergedParsed = if (projectJson != null && projectPath != null) {
-            val mergedJson = if (globalJson != null) deepMergeJson(globalJson, projectJson) else projectJson
+        val sanitizedProjectJson = projectJson?.let { stripProtectedProjectSettings(it, projectPath ?: ".pi/settings.json", warnings) }
+        val mergedParsed = if (sanitizedProjectJson != null && projectPath != null) {
+            val mergedJson = if (globalJson != null) deepMergeJson(globalJson, sanitizedProjectJson) else sanitizedProjectJson
             val source = if (globalJson != null) "$gPath + $projectPath" else projectPath
             decodeSettings(mergedJson, source, warnings)
         } else {
@@ -258,8 +263,9 @@ public class SettingsManager private constructor(
             val globalJson = readSettingsJson(globalFile, fs, warnings)
             val projectJson = if (includeProjectSettings) readSettingsJson(projectFile, fs, warnings) else null
             val globalParsed = globalJson?.let { decodeSettings(it, globalFile, warnings) } ?: PiSettings()
-            val mergedParsed = if (projectJson != null) {
-                val mergedJson = if (globalJson != null) deepMergeJson(globalJson, projectJson) else projectJson
+            val sanitizedProjectJson = projectJson?.let { stripProtectedProjectSettings(it, projectFile, warnings) }
+            val mergedParsed = if (sanitizedProjectJson != null) {
+                val mergedJson = if (globalJson != null) deepMergeJson(globalJson, sanitizedProjectJson) else sanitizedProjectJson
                 val source = if (globalJson != null) "$globalFile + $projectFile" else projectFile
                 decodeSettings(mergedJson, source, warnings)
             } else {
@@ -412,7 +418,25 @@ public class SettingsManager private constructor(
                 expandTools = boolOrDefault("expandTools", defaults.expandTools),
                 hardwareCursor = boolOrDefault("hardwareCursor", defaults.hardwareCursor),
                 inputFeedback = stringOrDefault("inputFeedback", defaults.inputFeedback),
+                cliBackends = decodeFieldOrDefault("cliBackends", defaults.cliBackends) { raw ->
+                    PiAiJson.decodeFromJsonElement(CliBackendsSettings.serializer(), raw)
+                },
             ).sanitized()
+        }
+
+        /**
+         * Security redline: project-local `.pi/settings.json` must never override `cliBackends`
+         * (binary commands, extraArgs, extraEnv, permissionPolicy, envPolicy, customAcp),
+         * even when the project workspace is trusted.
+         */
+        private fun stripProtectedProjectSettings(
+            projectJson: JsonObject,
+            projectPath: String,
+            warnings: MutableList<String>,
+        ): JsonObject {
+            if ("cliBackends" !in projectJson) return projectJson
+            warnings += "Ignored project-level 'cliBackends' in $projectPath (CLI backend settings are global-only for security)."
+            return JsonObject(projectJson.filterKeys { it != "cliBackends" })
         }
 
         private fun deepMergeJson(base: JsonObject, override: JsonObject): JsonObject {

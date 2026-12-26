@@ -37,6 +37,10 @@ public object KnownApi {
     public const val GOOGLE_VERTEX: String = "google-vertex"
     public const val GOOGLE_INTERACTIONS: String = "google-interactions"
     public const val FAUX: String = "faux"
+    public const val CLI_CODEX: String = "cli-codex"
+    public const val CLI_CLAUDE: String = "cli-claude"
+    public const val CLI_AGY: String = "cli-agy"
+    public const val CLI_ACP: String = "cli-acp"
 }
 
 public object KnownProvider {
@@ -54,7 +58,29 @@ public object KnownProvider {
     public const val ZAI_CODING_CN: String = "zai-coding-cn"
     public const val OLLAMA: String = "ollama"
     public const val FAUX: String = "faux"
+    public const val CODEX_CLI: String = "codex-cli"
+    public const val CLAUDE_CLI: String = "claude-cli"
+    public const val AGY_CLI: String = "agy-cli"
+    public const val ACP_CLI: String = "acp-cli"
 }
+
+public fun isCliApi(api: String): Boolean =
+    api == KnownApi.CLI_CODEX ||
+        api == KnownApi.CLI_CLAUDE ||
+        api == KnownApi.CLI_AGY ||
+        api == KnownApi.CLI_ACP
+
+public fun isCliProvider(provider: String): Boolean {
+    val norm = provider.lowercase()
+    return norm == KnownProvider.CODEX_CLI ||
+        norm == KnownProvider.CLAUDE_CLI ||
+        norm == KnownProvider.AGY_CLI ||
+        norm == KnownProvider.ACP_CLI ||
+        norm.startsWith("acp-")
+}
+
+public val Model.isCliBackend: Boolean
+    get() = isCliApi(api)
 
 @Serializable
 public enum class StopReason {

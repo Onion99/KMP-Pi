@@ -14,6 +14,7 @@ import kotlin.concurrent.Volatile
 public enum class AuthType {
     @SerialName("api_key") API_KEY,
     @SerialName("oauth") OAUTH,
+    @SerialName("cli_delegated") CLI_DELEGATED,
 }
 
 /**

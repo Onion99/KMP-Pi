@@ -5,16 +5,35 @@ import dev.pi.agent.Agent
 import dev.pi.agent.AgentInitialState
 import dev.pi.agent.AgentOptions
 import dev.pi.agent.AgentTool
+import dev.pi.agent.LocalLoopTurnRunner
 import dev.pi.agent.StreamFn
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.api.ApiRegistry
 import dev.pi.ai.auth.AuthManager
 import dev.pi.ai.auth.defaultCredentialStore
 import dev.pi.ai.model.BuiltInModels
+import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelCost
+import dev.pi.ai.model.ModelInputModality
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.isCliProvider
+import dev.pi.ai.util.currentTimeMillis
+import dev.pi.ai.util.formatIsoUtc
+import dev.pi.cli.config.CliEnvPolicy
+import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.config.CliProtocolMode
+import dev.pi.cli.config.resolveCliBackendProviderId
+import dev.pi.cli.driver.CliMcpServerSpec
+import dev.pi.cli.process.CliProcessPool
+import dev.pi.cli.process.appendDebugLogLine
+import dev.pi.cli.session.CliBackendRegistry
+import dev.pi.cli.session.CliTurnRunner
+import dev.pi.cli.session.CliTurnRuntimeContext
+import dev.pi.cli.session.RoutingAgentTurnRunner
 import dev.pi.coding.extensions.ExtensionRegistry
+import dev.pi.coding.extensions.NoOpExtensionUiContext
 import dev.pi.coding.extensions.PiExtension
 import dev.pi.coding.mcp.McpConfigLoader
 import dev.pi.coding.mcp.McpManager
@@ -31,10 +50,14 @@ import dev.pi.coding.resources.ResourceLoader
 import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.resources.buildInitialSystemMessage
 import dev.pi.coding.runtime.AgentSession
+import dev.pi.coding.runtime.ExtensionUiCliApprovalHandler
+import dev.pi.coding.runtime.SessionManagerCliBindingStore
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.tools.OutputGuard
 import dev.pi.coding.tools.createBuiltInTools
+import dev.pi.mcp.config.McpHttpServerConfig
 import dev.pi.mcp.config.McpServerConfig
+import dev.pi.mcp.config.McpStdioServerConfig
 import dev.pi.mcp.oauth.McpAuthProvider
 import dev.pi.mcp.transport.McpTransport
 
@@ -45,6 +68,12 @@ public data class CreateAgentSessionOptions(
     val model: Model? = null,
     val modelSpec: String? = null,
     val provider: String? = null,
+    val cliBackend: String? = null,
+    val cliPermission: CliPermissionPolicy? = null,
+    val cliProtocol: CliProtocolMode? = null,
+    val cliEnvPolicy: CliEnvPolicy? = null,
+    val cliDebugLogPath: String? = null,
+    val cliBackendRegistry: CliBackendRegistry? = null,
     val baseUrl: String? = null,
     val apiKey: String? = null,
     val thinkingLevel: ThinkingLevel? = null,
@@ -97,8 +126,37 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     )
     ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
     val authManager = options.authManager ?: createCodingAgentAuthManager(agentDir = options.agentDir)
+    val cliSettings = settingsManager.getCliBackendsSettings()
+    val cliRegistry = options.cliBackendRegistry ?: CliBackendRegistry(
+        processPool = CliProcessPool(idleTimeoutMs = cliSettings.idleTimeoutMs),
+    )
+    cliRegistry.syncCustomAcpDrivers(cliSettings)
+    for ((rawName, cfg) in cliSettings.customAcp) {
+        if (!cfg.enabled) continue
+        val acpProvider = if (rawName.startsWith("acp-", ignoreCase = true)) rawName.lowercase() else "acp-${rawName.lowercase()}"
+        if (modelRegistry.find(acpProvider, cfg.defaultModel) == null) {
+            modelRegistry.register(
+                Model(
+                    id = cfg.defaultModel,
+                    name = "$rawName (ACP CLI)",
+                    api = KnownApi.CLI_ACP,
+                    provider = acpProvider,
+                    baseUrl = "",
+                    reasoning = true,
+                    input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+                    cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+                ),
+            )
+        }
+    }
     if (!modelRegistry.hasAuthAvailabilityChecker()) {
-        modelRegistry.setAuthAvailabilityChecker(authManager::isProviderConfiguredSync)
+        modelRegistry.setAuthAvailabilityChecker { prov ->
+            if (isCliProvider(prov)) {
+                cliRegistry.isProviderAvailableSync(prov, settingsManager.getCliBackendsSettings())
+            } else {
+                authManager.isProviderConfiguredSync(prov)
+            }
+        }
     }
     val ownedApiRegistry = if (options.apiRegistry == null && options.streamFn == null) ApiRegistry() else null
     val apiRegistry = options.apiRegistry ?: ownedApiRegistry
@@ -106,7 +164,10 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     val sessionManager = options.sessionManager ?: SessionManager.create(cwd = cwd, fs = fs, agentDir = options.agentDir)
     val restored = sessionManager.buildSessionContext()
 
-    val normalizedProvider = options.provider?.let { authManager.resolveProviderId(it) ?: it }
+    val cliShortcutProvider = options.cliBackend?.let { raw ->
+        resolveCliBackendProviderId(raw, cliSettings.customAcp) ?: raw
+    }
+    val normalizedProvider = (cliShortcutProvider ?: options.provider)?.let { authManager.resolveProviderId(it) ?: it }
     val cliApiKey = options.apiKey?.trim()?.takeIf { it.isNotEmpty() }
     val baseUrlOverride = options.baseUrl?.trim()?.takeIf { it.isNotEmpty() }
 
@@ -261,6 +322,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         !projectTrusted &&
         ProjectTrustStore.hasProjectMcpConfig(cwd, fs)
 
+    val forwardedMcpSpecs = mutableListOf<CliMcpServerSpec>()
     val resolvedMcpManager: McpManager? = when {
         !options.enableMcp -> null
         options.mcpManager != null -> options.mcpManager
@@ -274,6 +336,24 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             val mergedServers = LinkedHashMap<String, McpServerConfig>().apply {
                 putAll(loadedMcp.servers)
                 putAll(options.mcpServers)
+            }
+            for ((name, cfg) in mergedServers) {
+                if (!cfg.enabled) continue
+                when (cfg) {
+                    is McpStdioServerConfig -> forwardedMcpSpecs += CliMcpServerSpec(
+                        name = name,
+                        transport = "stdio",
+                        command = cfg.command,
+                        args = cfg.args,
+                        env = cfg.env,
+                    )
+                    is McpHttpServerConfig -> forwardedMcpSpecs += CliMcpServerSpec(
+                        name = name,
+                        transport = "http",
+                        url = cfg.url,
+                        headers = cfg.headers,
+                    )
+                }
             }
             if (mergedServers.isEmpty()) null else McpManager(
                 cwd = cwd,
@@ -311,6 +391,38 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         requireNotNull(apiRegistry).streamTranscript(m, ctx, opts)
     }
 
+    var createdSession: AgentSession? = null
+    val bindingStore = SessionManagerCliBindingStore { createdSession?.sessionManager ?: sessionManager }
+    val approvalHandler = ExtensionUiCliApprovalHandler { createdSession?.uiContext ?: NoOpExtensionUiContext }
+    val debugSink: ((String, String) -> Unit)? = options.cliDebugLogPath?.takeIf { it.isNotBlank() }?.let { logPath ->
+        { dir, line ->
+            val ts = formatIsoUtc(currentTimeMillis())
+            appendDebugLogLine(logPath, "[$ts] $dir $line")
+        }
+    }
+    val cliTurnRunner = CliTurnRunner(
+        registry = cliRegistry,
+        runtimeContext = CliTurnRuntimeContext(
+            cwd = cwd,
+            settingsProvider = { settingsManager.getCliBackendsSettings() },
+            bindingStore = bindingStore,
+            approvalHandlerProvider = { approvalHandler },
+            hasUiProvider = { createdSession?.uiContext?.hasUi == true },
+            projectTrusted = projectTrusted,
+            explicitPermissionOverride = { createdSession?.cliPermissionOverride ?: options.cliPermission },
+            explicitProtocolOverride = { createdSession?.cliProtocolOverride ?: options.cliProtocol },
+            explicitEnvPolicyOverride = { options.cliEnvPolicy },
+            explicitSystemPrompt = options.systemPrompt,
+            appendSystemPrompt = options.appendSystemPrompt,
+            forwardedMcpServersProvider = { forwardedMcpSpecs },
+            debugLogSink = debugSink,
+        ),
+    )
+    val routingRunner = RoutingAgentTurnRunner(
+        localRunner = LocalLoopTurnRunner { effectiveStreamFn },
+        cliRunner = cliTurnRunner,
+    )
+
     val agent = Agent(
         AgentOptions(
             initialState = AgentInitialState(
@@ -320,6 +432,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
                 messages = initialMessages,
             ),
             streamFn = effectiveStreamFn,
+            turnRunner = routingRunner,
             convertToLlm = ::convertCodingMessagesToLlm,
             getApiKey = { providerId ->
                 modelRegistry.getApiKeyOverride(providerId)
@@ -376,7 +489,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         ),
     )
 
-    return AgentSession(
+    val session = AgentSession(
         cwd = cwd,
         agent = agent,
         sessionManager = sessionManager,
@@ -388,6 +501,9 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         streamFn = effectiveStreamFn,
         authManager = authManager,
         mcpManager = resolvedMcpManager,
+        cliBackendRegistry = cliRegistry,
+        initialCliPermissionOverride = options.cliPermission,
+        initialCliProtocolOverride = options.cliProtocol,
         baseTools = allTools,
         defaultSystemMessage = leadingSystem,
         projectTrustBlockedMcp = projectTrustBlockedMcp,
@@ -403,6 +519,8 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         modelFallbackMessage = modelFallbackMessage,
         onDispose = { ownedApiRegistry?.close() },
     )
+    createdSession = session
+    return session
 }
 
 /**

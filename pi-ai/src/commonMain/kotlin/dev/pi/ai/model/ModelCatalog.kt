@@ -49,7 +49,8 @@ public fun getEnvApiKey(provider: String): String? {
         KnownProvider.ZAI -> listOf("ZAI_API_KEY")
         KnownProvider.ZAI_CODING_CN -> listOf("ZAI_CODING_CN_API_KEY")
         KnownProvider.OLLAMA -> listOf("OLLAMA_API_KEY")
-        else -> listOf("${provider.uppercase().replace('-', '_')}_API_KEY")
+        KnownProvider.CODEX_CLI, KnownProvider.CLAUDE_CLI, KnownProvider.AGY_CLI, KnownProvider.ACP_CLI -> emptyList()
+        else -> if (isCliProvider(provider)) emptyList() else listOf("${provider.uppercase().replace('-', '_')}_API_KEY")
     }
     return envVars.firstNotNullOfOrNull { name -> getEnv(name)?.takeIf { it.isNotBlank() } }
 }
@@ -68,6 +69,8 @@ private fun supportsXhighThinking(model: Model): Boolean {
     if (!model.reasoning) return false
     val id = model.id.lowercase()
     return model.api == KnownApi.OPENAI_CODEX_RESPONSES ||
+        model.api == KnownApi.CLI_CODEX ||
+        model.api == KnownApi.CLI_AGY ||
         id.startsWith("gpt-5") ||
         id.startsWith("gpt-6") ||
         id.contains("codex")
@@ -76,8 +79,9 @@ private fun supportsXhighThinking(model: Model): Boolean {
 private fun supportsMaxThinking(model: Model): Boolean {
     if (!model.reasoning) return false
     val id = model.id.lowercase()
-    return (model.api == KnownApi.ANTHROPIC_MESSAGES &&
-        (id.contains("opus-4") || id.contains("sonnet-4-6") || id.contains("opus-4-6"))) ||
+    return ((model.api == KnownApi.ANTHROPIC_MESSAGES || model.api == KnownApi.CLI_CLAUDE) &&
+        (id == "default" || id == "opus" || id == "sonnet" || id.contains("opus-4") || id.contains("sonnet-4-6") || id.contains("opus-4-6"))) ||
+        model.api == KnownApi.CLI_AGY ||
         id.startsWith("gpt-6")
 }
 
@@ -310,6 +314,145 @@ public object BuiltInModels {
             cost = ModelCost(0.0, 0.0, 0.0, 0.0),
             contextWindow = 1_048_576,
             maxTokens = 65_536,
+        ),
+    )
+
+    /** Local CLI subscription backends (`codex-cli`, `claude-cli`, `agy-cli`). */
+    public val cliBackends: List<Model> = listOf(
+        // Codex CLI (ChatGPT Plus/Pro/Team subscription via local `codex`)
+        Model(
+            id = "default",
+            name = "Codex CLI (Default)",
+            api = KnownApi.CLI_CODEX,
+            provider = KnownProvider.CODEX_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-5.4",
+            name = "GPT-5.4 (Codex CLI)",
+            api = KnownApi.CLI_CODEX,
+            provider = KnownProvider.CODEX_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        Model(
+            id = "gpt-5.3-codex",
+            name = "GPT-5.3 Codex (Codex CLI)",
+            api = KnownApi.CLI_CODEX,
+            provider = KnownProvider.CODEX_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 272_000,
+            maxTokens = 128_000,
+        ),
+        // Claude Code CLI (Claude Pro/Max subscription via local `claude`)
+        Model(
+            id = "default",
+            name = "Claude CLI (Default)",
+            api = KnownApi.CLI_CLAUDE,
+            provider = KnownProvider.CLAUDE_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 200_000,
+            maxTokens = 64_000,
+        ),
+        Model(
+            id = "claude-opus-4-6",
+            name = "Claude Opus 4.6 (Claude CLI)",
+            api = KnownApi.CLI_CLAUDE,
+            provider = KnownProvider.CLAUDE_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 200_000,
+            maxTokens = 64_000,
+        ),
+        Model(
+            id = "claude-sonnet-4-6",
+            name = "Claude Sonnet 4.6 (Claude CLI)",
+            api = KnownApi.CLI_CLAUDE,
+            provider = KnownProvider.CLAUDE_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 200_000,
+            maxTokens = 64_000,
+        ),
+        Model(
+            id = "claude-haiku-4-5",
+            name = "Claude Haiku 4.5 (Claude CLI)",
+            api = KnownApi.CLI_CLAUDE,
+            provider = KnownProvider.CLAUDE_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 200_000,
+            maxTokens = 64_000,
+        ),
+        // Antigravity CLI (Google AI / Workspace subscription via local `agy`)
+        Model(
+            id = "default",
+            name = "Antigravity CLI (Default)",
+            api = KnownApi.CLI_AGY,
+            provider = KnownProvider.AGY_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "gemini-4-neon-high",
+            name = "Gemini Neon High (AGY CLI)",
+            api = KnownApi.CLI_AGY,
+            provider = KnownProvider.AGY_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "gemini-helium-high",
+            name = "Gemini Helium High (AGY CLI)",
+            api = KnownApi.CLI_AGY,
+            provider = KnownProvider.AGY_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 1_048_576,
+            maxTokens = 65_536,
+        ),
+        Model(
+            id = "claude-opus-5-5-high",
+            name = "Claude Opus 5.5 High (AGY CLI)",
+            api = KnownApi.CLI_AGY,
+            provider = KnownProvider.AGY_CLI,
+            baseUrl = "",
+            reasoning = true,
+            input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+            cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+            contextWindow = 200_000,
+            maxTokens = 64_000,
         ),
     )
 
@@ -649,7 +792,7 @@ public object BuiltInModels {
             contextWindow = 131_072,
             maxTokens = 32_768,
         ),
-    ) + zai + zaiCodingCn
+    ) + zai + zaiCodingCn + cliBackends
 
     public val defaultModelIdByProvider: Map<String, String> = linkedMapOf(
         KnownProvider.ANTHROPIC to "claude-opus-4-6",
@@ -663,6 +806,9 @@ public object BuiltInModels {
         KnownProvider.XAI to "grok-3",
         KnownProvider.ZAI to "glm-5.4",
         KnownProvider.ZAI_CODING_CN to "glm-5.4",
+        KnownProvider.CODEX_CLI to "default",
+        KnownProvider.CLAUDE_CLI to "default",
+        KnownProvider.AGY_CLI to "default",
     )
 
     public val unknownModel: Model = Model(
@@ -727,27 +873,36 @@ public class ModelRegistry(
     }
 
     /**
-     * Returns true when at least one non-local/non-mock provider has configured credentials.
+     * Returns true when at least one non-local/non-mock/non-CLI remote provider has configured credentials.
      */
     public fun hasAuthenticatedRemoteProvider(): Boolean =
         getAvailable().any { model ->
             val p = model.provider.lowercase()
-            p != KnownProvider.OLLAMA && p != KnownProvider.FAUX
+            p != KnownProvider.OLLAMA && p != KnownProvider.FAUX && !isCliProvider(p)
         }
 
     /**
      * Picks the preferred initial model from currently available providers, prioritizing
-     * authenticated remote providers over unconditionally-available local/mock providers
-     * (`ollama`, `faux`) and honoring [BuiltInModels.defaultModelIdByProvider].
+     * authenticated remote providers, then available CLI backends, over unconditionally-available
+     * local/mock providers (`ollama`, `faux`) and honoring [BuiltInModels.defaultModelIdByProvider].
      */
     public fun getPreferredAvailableModel(): Model? {
         val available = getAvailable()
         if (available.isEmpty()) return null
         val remote = available.filterNot { model ->
             val p = model.provider.lowercase()
-            p == KnownProvider.OLLAMA || p == KnownProvider.FAUX
+            p == KnownProvider.OLLAMA || p == KnownProvider.FAUX || isCliProvider(p)
         }
-        val candidates = remote.ifEmpty { available }
+        val cliAvailable = if (remote.isEmpty()) {
+            available.filter { isCliProvider(it.provider) }
+        } else {
+            emptyList()
+        }
+        val candidates = when {
+            remote.isNotEmpty() -> remote
+            cliAvailable.isNotEmpty() -> cliAvailable
+            else -> available
+        }
         val firstProvider = candidates.first().provider
         val preferredId = BuiltInModels.defaultModelIdByProvider[firstProvider.lowercase()]
         if (preferredId != null) {
@@ -815,12 +970,16 @@ public class ModelRegistry(
         val resolvedProvider = provider ?: KnownProvider.OPENAI
         val resolvedApi = apiOverride ?: defaultApiForProvider(resolvedProvider)
         val resolvedBaseUrl = baseUrlOverride ?: defaultBaseUrlForProvider(resolvedProvider) ?: return null
+        val isCli = isCliApi(resolvedApi)
         return Model(
             id = modelId,
             name = modelId,
             api = resolvedApi,
             provider = resolvedProvider,
             baseUrl = resolvedBaseUrl,
+            reasoning = isCli,
+            input = if (isCli) listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE) else listOf(ModelInputModality.TEXT),
+            cost = ModelCost(),
         )
     }
 
@@ -871,7 +1030,11 @@ public class ModelRegistry(
         KnownProvider.GOOGLE -> KnownApi.GOOGLE_GENERATIVE_AI
         KnownProvider.GOOGLE_AI_ULTRA -> KnownApi.GOOGLE_INTERACTIONS
         KnownProvider.GOOGLE_VERTEX -> KnownApi.GOOGLE_VERTEX
-        else -> KnownApi.OPENAI_COMPLETIONS
+        KnownProvider.CODEX_CLI -> KnownApi.CLI_CODEX
+        KnownProvider.CLAUDE_CLI -> KnownApi.CLI_CLAUDE
+        KnownProvider.AGY_CLI -> KnownApi.CLI_AGY
+        KnownProvider.ACP_CLI -> KnownApi.CLI_ACP
+        else -> if (provider.lowercase().startsWith("acp-")) KnownApi.CLI_ACP else KnownApi.OPENAI_COMPLETIONS
     }
 
     private fun defaultBaseUrlForProvider(provider: String): String? = when (provider.lowercase()) {
@@ -888,6 +1051,7 @@ public class ModelRegistry(
         KnownProvider.ZAI -> "https://api.z.ai/api/coding/paas/v4"
         KnownProvider.ZAI_CODING_CN -> "https://open.bigmodel.cn/api/coding/paas/v4"
         KnownProvider.OLLAMA -> "http://localhost:11434/v1"
-        else -> null
+        KnownProvider.CODEX_CLI, KnownProvider.CLAUDE_CLI, KnownProvider.AGY_CLI, KnownProvider.ACP_CLI -> ""
+        else -> if (provider.lowercase().startsWith("acp-")) "" else null
     }
 }

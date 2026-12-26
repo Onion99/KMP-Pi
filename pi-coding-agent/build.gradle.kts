@@ -36,6 +36,7 @@ kotlin {
         commonMain.dependencies {
             api(projects.piAgentCore)
             api(projects.piAi)
+            api(projects.piCliBackend)
             api(projects.piSchema)
             api(projects.piMcp)
             api(projects.piTui)

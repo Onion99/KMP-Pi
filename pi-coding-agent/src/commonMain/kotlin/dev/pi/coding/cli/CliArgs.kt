@@ -1,6 +1,8 @@
 package dev.pi.coding.cli
 
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.config.CliProtocolMode
 
 public const val PI_KMP_VERSION: String = "0.1.0-kmp"
 
@@ -18,6 +20,11 @@ public data class CliArgs(
     val demo: Boolean = false,
     val provider: String? = null,
     val model: String? = null,
+    val cliBackend: String? = null,
+    val cliPermission: CliPermissionPolicy? = null,
+    val cliProtocol: CliProtocolMode? = null,
+    val keepApiEnv: Boolean = false,
+    val cliDebugLog: String? = null,
     val baseUrl: String? = null,
     val apiKey: String? = null,
     val thinking: ThinkingLevel? = null,
@@ -61,6 +68,11 @@ public fun parseCliArgs(args: List<String>): CliArgs {
     var demo = false
     var provider: String? = null
     var model: String? = null
+    var cliBackend: String? = null
+    var cliPermission: CliPermissionPolicy? = null
+    var cliProtocol: CliProtocolMode? = null
+    var keepApiEnv = false
+    var cliDebugLog: String? = null
     var baseUrl: String? = null
     var apiKey: String? = null
     var thinking: ThinkingLevel? = null
@@ -152,6 +164,31 @@ public fun parseCliArgs(args: List<String>): CliArgs {
             }
             "--provider" -> provider = requireNext(arg)
             "--model", "-m" -> model = requireNext(arg)
+            "--cli" -> cliBackend = requireNext(arg)
+            "--cli-permission" -> {
+                val raw = requireNext(arg)
+                if (raw != null) {
+                    val parsed = CliPermissionPolicy.parseOrNull(raw)
+                    if (parsed == null) {
+                        errors += """Invalid --cli-permission "$raw". Valid values: ask, accept-edits, auto, plan, yolo"""
+                    } else {
+                        cliPermission = parsed
+                    }
+                }
+            }
+            "--cli-protocol" -> {
+                val raw = requireNext(arg)
+                if (raw != null) {
+                    val parsed = CliProtocolMode.parseOrNull(raw)
+                    if (parsed == null) {
+                        errors += """Invalid --cli-protocol "$raw". Valid values: auto, primary, fallback, acp, stream-json, exec"""
+                    } else {
+                        cliProtocol = parsed
+                    }
+                }
+            }
+            "--keep-api-env" -> keepApiEnv = true
+            "--cli-debug-log" -> cliDebugLog = requireNext(arg)
             "--base-url" -> baseUrl = requireNext(arg)
             "--api-key" -> apiKey = requireNext(arg)
             "--thinking" -> {
@@ -199,6 +236,11 @@ public fun parseCliArgs(args: List<String>): CliArgs {
         demo = demo,
         provider = provider,
         model = model,
+        cliBackend = cliBackend,
+        cliPermission = cliPermission,
+        cliProtocol = cliProtocol,
+        keepApiEnv = keepApiEnv,
+        cliDebugLog = cliDebugLog,
         baseUrl = baseUrl,
         apiKey = apiKey,
         thinking = thinking,
@@ -264,6 +306,7 @@ Usage:
   pi [options] [@file ...] [prompt ...]
   pi auth <login|logout|check|status|print-api-key|print-bearer-token|help>
   pi mcp <add|remove|list|login|logout|help>
+  pi cli <status|models|login|help>
 
 Auth Commands:
   pi auth login [provider]        Log in via OAuth or API key (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu)
@@ -277,13 +320,23 @@ MCP Commands:
   pi mcp list [--json]            Connect and list MCP servers & tools
   pi mcp login/logout <name>      Manage OAuth credentials for an HTTP MCP server
 
+CLI Backend Commands:
+  pi cli status [--json]          Probe local codex, claude, agy, and custom ACP CLIs
+  pi cli models [name]            Discover models exposed by local CLI backends
+  pi cli login <name>             Run vendor login command (codex / claude / agy)
+
 Options:
   -p, --print                     Run in print mode (non-interactive text output)
       --mode <tui|text|json|rpc>  Output/interaction mode (default: tui when interactive, text with prompt)
       --fullscreen                Force alternate-screen fullscreen TUI (default; switch via /settings or Ctrl+K)
       --demo                      Run with offline mock streaming model (no API key required)
-      --provider <name>           Provider name or alias (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu, anthropic, ...)
+      --provider <name>           Provider name or alias (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu, anthropic, codex-cli, claude-cli, agy-cli, ...)
   -m, --model <id>                Model ID or provider/modelId
+      --cli <name>                Shortcut for local CLI backend (codex, claude, agy, or custom ACP name)
+      --cli-permission <policy>   CLI permission policy: ask | accept-edits | auto | plan | yolo
+      --cli-protocol <mode>       CLI wire protocol: auto | primary | fallback | acp | stream-json | exec
+      --keep-api-env              Keep ambient API key env vars instead of stripping them for subscription CLIs
+      --cli-debug-log <path>      Log raw bidirectional CLI JSONL frames to a file for debugging
       --base-url <url>            Override provider API base URL
       --api-key <key>             Override API key (otherwise uses ~/.pi/agent/auth.json or env var)
       --thinking <level>          off | minimal | low | medium | high | xhigh | max

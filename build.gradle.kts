@@ -12,6 +12,7 @@ val allKmpModules = listOf(
     ":pi-schema",
     ":pi-ai",
     ":pi-agent-core",
+    ":pi-cli-backend",
     ":pi-mcp",
     ":pi-tui",
     ":pi-coding-agent",
@@ -51,6 +52,12 @@ tasks.register("testMcp") {
     group = "verification"
     description = "Fast JVM tests for :pi-mcp and :pi-coding-agent MCP integration."
     dependsOn(":pi-mcp:jvmTest", ":pi-coding-agent:jvmTest")
+}
+
+tasks.register("testCli") {
+    group = "verification"
+    description = "Fast JVM tests for :pi-cli-backend and :pi-coding-agent CLI backend integration."
+    dependsOn(":pi-cli-backend:jvmTest", ":pi-coding-agent:jvmTest")
 }
 
 tasks.register("installPi") {

@@ -14,7 +14,13 @@ import dev.pi.ai.auth.OAuthCredential
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.isCliProvider
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.cli.config.CliBackendsSettings
+import dev.pi.cli.config.CliEnvPolicy
+import dev.pi.cli.config.CliEnvSanitizer
+import dev.pi.cli.process.runCliInteractiveInheritTty
+import dev.pi.cli.session.CliBackendRegistry
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.coding.resources.SettingsManager
@@ -86,6 +92,7 @@ Commands:
         zai (glm, z-ai)              Z.AI Global GLM Coding Plan API key (api.z.ai)
         zai-coding-cn (glm-cn, zhipu, bigmodel)  Z.AI China GLM Coding Plan API key (open.bigmodel.cn)
         anthropic, deepseek, groq, openrouter, xai
+        codex-cli, claude-cli, agy-cli           Local subscription CLI backends (delegates to vendor login)
 
   logout [provider]
       Remove saved credentials for a provider from ~/.pi/agent/auth.json.
@@ -114,6 +121,10 @@ public suspend fun runAuthCli(
     cwd: String? = null,
     agentDir: String? = null,
     fs: FileSystem? = null,
+    cliBackendRegistry: CliBackendRegistry? = null,
+    cliSettings: CliBackendsSettings = CliBackendsSettings(),
+    interactiveCommandRunner: (command: String, args: List<String>, cwd: String?, env: Map<String, String>, removeEnvKeys: Set<String>) -> Int =
+        ::runCliInteractiveInheritTty,
 ): Int {
     val subcommand = args.firstOrNull()?.lowercase()
     if (subcommand == null || subcommand == "help" || subcommand == "-h" || subcommand == "--help") {
@@ -130,12 +141,15 @@ public suspend fun runAuthCli(
             cwd = cwd,
             agentDir = agentDir,
             fs = fs,
+            cliBackendRegistry = cliBackendRegistry,
+            cliSettings = cliSettings,
+            interactiveCommandRunner = interactiveCommandRunner,
         )
         "logout" -> runAuthLogout(rest, authManager, terminal)
-        "check" -> runAuthCheck(rest, authManager, modelRegistry, terminal)
+        "check" -> runAuthCheck(rest, authManager, modelRegistry, terminal, cliBackendRegistry, cliSettings)
         "print-api-key" -> runPrintToken(rest, authManager, modelRegistry, terminal, bearerMode = false)
         "print-bearer-token" -> runPrintToken(rest, authManager, modelRegistry, terminal, bearerMode = true)
-        "status" -> runAuthStatus(authManager, terminal)
+        "status" -> runAuthStatus(authManager, terminal, cliBackendRegistry, cliSettings)
         else -> {
             terminal.stderr("Unknown auth command: $subcommand\nRun `pi auth help` for usage.\n")
             2
@@ -151,6 +165,10 @@ private suspend fun runAuthLogin(
     cwd: String? = null,
     agentDir: String? = null,
     fs: FileSystem? = null,
+    cliBackendRegistry: CliBackendRegistry? = null,
+    cliSettings: CliBackendsSettings = CliBackendsSettings(),
+    interactiveCommandRunner: (command: String, args: List<String>, cwd: String?, env: Map<String, String>, removeEnvKeys: Set<String>) -> Int =
+        ::runCliInteractiveInheritTty,
 ): Int {
     var providerArg: String? = null
     var forceApiKey = false
@@ -252,6 +270,46 @@ private suspend fun runAuthLogin(
             terminal.stderr("Error: ${e.message}\n")
             return 2
         }
+    }
+
+    if (isCliProvider(providerId)) {
+        val reg = cliBackendRegistry
+        if (reg == null) {
+            terminal.stderr("CLI backend login is unavailable in this environment.\n")
+            return 1
+        }
+        reg.syncCustomAcpDrivers(cliSettings)
+        val driver = reg.getDriver(providerId)
+        if (driver == null) {
+            terminal.stderr("Unknown CLI backend provider: $providerId\n")
+            return 2
+        }
+        val cfg = cliSettings.configForProvider(providerId)
+        val (cmd, cmdArgs) = driver.loginCommand(cfg)
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, cfg.extraEnv)
+        terminal.stdout("Delegating login to `$cmd ${cmdArgs.joinToString(" ")}`...\n")
+        val exit = interactiveCommandRunner(cmd, cmdArgs, cwd, envPlan.overrideEnv, envPlan.removeKeys)
+        if (exit == 0 && fs != null) {
+            val settingsManager = SettingsManager.load(
+                cwd = cwd ?: "",
+                agentDir = agentDir,
+                fs = fs,
+                includeProjectSettings = false,
+            )
+            val selected = selectPostLoginDefaultModel(
+                loggedProviderId = providerId,
+                savedDefaultProvider = settingsManager.getDefaultProvider(),
+                savedDefaultModel = settingsManager.getDefaultModel(),
+                modelRegistry = modelRegistry,
+                authManager = authManager,
+            )
+            if (selected != null) {
+                settingsManager.setDefaultModel(selected.provider, selected.id)
+                runCatching { settingsManager.saveGlobal() }
+                    .onSuccess { terminal.stdout("Default model set to ${selected.provider}/${selected.id}\n") }
+            }
+        }
+        return exit
     }
 
     val interaction = TerminalAuthInteraction(terminal = terminal, noBrowser = noBrowser)
@@ -384,6 +442,8 @@ private suspend fun runAuthCheck(
     authManager: AuthManager,
     modelRegistry: ModelRegistry,
     terminal: AuthTerminal,
+    cliBackendRegistry: CliBackendRegistry? = null,
+    cliSettings: CliBackendsSettings = CliBackendsSettings(),
 ): Int {
     var providerArg: String? = null
     var modelArg: String? = null
@@ -435,6 +495,22 @@ private suspend fun runAuthCheck(
         if (resolvedProvider == null) {
             terminal.stderr("Error: Could not resolve provider from arguments.\n")
             return 2
+        }
+        if (isCliProvider(resolvedProvider) && cliBackendRegistry != null) {
+            val probe = cliBackendRegistry.probeStatus(resolvedProvider, cliSettings, forceRefresh = true)
+            val check = AuthCheckResult(
+                status = if (probe.isReady) AuthCheckStatus.READY else AuthCheckStatus.NOT_READY,
+                provider = resolvedProvider,
+                reason = if (probe.isReady) null else (probe.detail ?: probe.state.name.lowercase()),
+                authType = if (probe.isReady) AuthType.CLI_DELEGATED else null,
+                source = probe.executablePath ?: probe.protocol,
+            )
+            if (jsonOutput) {
+                terminal.stdout(PiAiJson.encodeToString(checkToJson(check, null, null)) + "\n")
+            } else {
+                terminal.stdout(formatCheckHuman(check, null) + "\n")
+            }
+            return if (check.status == AuthCheckStatus.READY) 0 else 1
         }
         val check = authManager.checkAuth(resolvedProvider, refresh = refresh)
         val storedCred = authManager.credentialStore.read(resolvedProvider)
@@ -563,12 +639,30 @@ private suspend fun runPrintToken(
 private suspend fun runAuthStatus(
     authManager: AuthManager,
     terminal: AuthTerminal,
+    cliBackendRegistry: CliBackendRegistry? = null,
+    cliSettings: CliBackendsSettings = CliBackendsSettings(),
 ): Int {
     terminal.stdout("Provider Authentication Status:\n")
     for (def in authManager.getProviders()) {
         val check = authManager.checkAuth(def.id, refresh = false)
         val storedCred = authManager.credentialStore.read(def.id)
         terminal.stdout("  ${formatCheckHuman(check, storedCred)}\n")
+    }
+    if (cliBackendRegistry != null) {
+        val statuses = cliBackendRegistry.probeAll(cliSettings, forceRefresh = true)
+        if (statuses.isNotEmpty()) {
+            terminal.stdout("\nCLI Backends (subscription):\n")
+            for (st in statuses) {
+                val mark = if (st.isReady) "[OK]" else "[  ]"
+                val detail = buildString {
+                    append(if (st.isReady) "cli_delegated" else st.state.name.lowercase())
+                    st.version?.let { append(" (").append(it).append(")") }
+                    st.executablePath?.let { append(" via ").append(it) }
+                    if (!st.isReady && !st.detail.isNullOrBlank()) append(" — ").append(st.detail)
+                }
+                terminal.stdout("  $mark ${st.providerId.padEnd(16)} $detail\n")
+            }
+        }
     }
     return 0
 }
@@ -651,6 +745,7 @@ private fun checkToJson(
             when (it) {
                 AuthType.API_KEY -> "api_key"
                 AuthType.OAUTH -> "oauth"
+                AuthType.CLI_DELEGATED -> "cli_delegated"
             },
         )
     }

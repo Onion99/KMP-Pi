@@ -199,6 +199,10 @@ public class AuthManager(
             "glm", "z-ai", "z.ai", "zai-coding-plan" -> KnownProvider.ZAI
             "glm-cn", "glm-coding-cn", "zai-cn", "zhipu", "zhipuai", "zhipu-cn", "zhipuai-coding-plan", "bigmodel", "bigmodel-cn" ->
                 KnownProvider.ZAI_CODING_CN
+            "codex-cli", "cli-codex" -> KnownProvider.CODEX_CLI
+            "claude-cli", "cli-claude", "claude-code" -> KnownProvider.CLAUDE_CLI
+            "agy-cli", "cli-agy", "antigravity-cli" -> KnownProvider.AGY_CLI
+            "acp-cli", "cli-acp" -> KnownProvider.ACP_CLI
             else -> providersById.keys.firstOrNull { it.equals(norm, ignoreCase = true) }
         }
     }
@@ -240,6 +244,9 @@ public class AuthManager(
                 ),
             )
             AuthType.API_KEY -> provider.apiKey!!.login(interaction)
+            AuthType.CLI_DELEGATED -> throw IllegalArgumentException(
+                "${provider.name} delegates login to its official CLI.",
+            )
         }
 
         credentialStore.modify(provider.id) { credential }

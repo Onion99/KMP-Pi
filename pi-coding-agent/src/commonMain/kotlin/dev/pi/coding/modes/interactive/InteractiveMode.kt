@@ -24,7 +24,9 @@ import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.isCliBackend
 import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
@@ -122,6 +124,7 @@ public data class InteractiveModeOptions(
     val initialPrompt: String? = null,
     val initialImages: List<ImageContent> = emptyList(),
     val connectMcpOnStart: Boolean = true,
+    val discoverCliModelsOnStart: Boolean = false,
     val showInspector: Boolean = true,
     val showHardwareCursor: Boolean = false,
     val inputFeedback: EditorInputFeedbackMode? = null,
@@ -949,6 +952,13 @@ public class InteractiveMode(
             }
         } else {
             null
+        }
+
+        // Background non-blocking CLI model discovery (populates /model without stalling TUI startup).
+        if (options.discoverCliModelsOnStart && session.cliBackendRegistry != null) {
+            scope.launch {
+                runCatching { session.refreshCliModels(forceRefresh = false) }
+            }
         }
 
         if (!options.initialPrompt.isNullOrBlank() || options.initialImages.isNotEmpty()) {
@@ -2596,9 +2606,20 @@ public class InteractiveMode(
                 }
             }
             "mcp" -> handleMcpSlashCommand(arg)
+            "cli" -> handleCliSlashCommand(arg)
             "tools" -> {
-                val names = session.tools.map { it.name }
-                addNotice("Active tools (${names.size}): ${if (names.isEmpty()) "(none)" else names.joinToString(", ")}")
+                if (session.model.isCliBackend) {
+                    val policy = session.effectiveCliPermissionPolicy().name.lowercase().replace('_', '-')
+                    val binding = session.currentCliBinding()
+                    val bindInfo = binding?.let { " • session=${it.remoteSessionId} (${it.protocol})" }.orEmpty()
+                    addNotice(
+                        "Tools are managed externally by ${session.model.provider} (policy=$policy$bindInfo). " +
+                            "Use `/cli` to inspect backends or change permission policy.",
+                    )
+                } else {
+                    val names = session.tools.map { it.name }
+                    addNotice("Active tools (${names.size}): ${if (names.isEmpty()) "(none)" else names.joinToString(", ")}")
+                }
             }
             "stats" -> {
                 val s = session.getSessionStats()
@@ -2744,6 +2765,9 @@ public class InteractiveMode(
                             for (warn in session.settingsLoadWarnings) {
                                 addNotice(warn, InteractiveTheme::warning)
                             }
+                            if (session.cliBackendRegistry != null) {
+                                scope.launch { runCatching { session.refreshCliModels(forceRefresh = true) } }
+                            }
                         }
                         .onFailure { e ->
                             addNotice("Reload failed: ${e.message}", InteractiveTheme::error)
@@ -2817,6 +2841,75 @@ public class InteractiveMode(
             tui.renderNow()
         }
         return true
+    }
+
+    private fun handleCliSlashCommand(arg: String) {
+        val reg = session.cliBackendRegistry
+        if (reg == null) {
+            addNotice("CLI backends are not enabled in this session.")
+            return
+        }
+        val parts = arg.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
+        when (parts.firstOrNull()?.lowercase()) {
+            null, "status" -> {
+                val policy = session.effectiveCliPermissionPolicy().name.lowercase().replace('_', '-')
+                val binding = if (session.model.isCliBackend) session.currentCliBinding() else null
+                val header = buildString {
+                    append("CLI Backends (active policy: $policy)")
+                    if (binding != null) {
+                        append(" • bound: ${binding.providerId} [${binding.protocol}] id=${binding.remoteSessionId}")
+                    }
+                }
+                addNotice(header)
+                scope.launch {
+                    val statuses = runCatching {
+                        reg.probeAll(session.settingsManager.getCliBackendsSettings(), forceRefresh = true)
+                    }.getOrDefault(emptyList())
+                    tui.withRenderLock {
+                        if (statuses.isEmpty()) {
+                            addNotice("  (no CLI backends registered)")
+                        } else {
+                            val lines = statuses.joinToString("\n") { st ->
+                                val mark = if (st.isReady) "[OK]" else "[  ]"
+                                val ver = st.version?.let { " ($it)" }.orEmpty()
+                                val detail = st.detail?.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
+                                "  $mark ${st.providerId.padEnd(12)} ${st.state.name.lowercase()}$ver$detail"
+                            }
+                            addNotice(lines)
+                        }
+                        renderEventLocked()
+                    }
+                }
+            }
+            "permission", "approval" -> {
+                val raw = parts.getOrNull(1)
+                if (raw == null) {
+                    val cur = session.effectiveCliPermissionPolicy().name.lowercase().replace('_', '-')
+                    addNotice("Current CLI permission policy: $cur. Usage: /cli permission <ask|accept-edits|auto|plan|yolo>")
+                    return
+                }
+                val parsed = CliPermissionPolicy.parseOrNull(raw)
+                if (parsed == null) {
+                    addNotice("Invalid CLI permission policy '$raw'. Valid: ask, accept-edits, auto, plan, yolo", InteractiveTheme::error)
+                } else {
+                    session.cliPermissionOverride = parsed
+                    footerContainer.invalidate()
+                    showToast("✓ CLI permission policy: ${parsed.name.lowercase().replace('_', '-')}", InteractiveTheme::accent)
+                }
+            }
+            "models", "refresh" -> {
+                scope.launch {
+                    val count = runCatching { session.refreshCliModels(forceRefresh = true) }.getOrDefault(0)
+                    tui.withRenderLock {
+                        showToast("✓ Refreshed CLI models ($count discovered)", InteractiveTheme::success)
+                        renderEventLocked()
+                    }
+                }
+            }
+            else -> {
+                addNotice("Usage: /cli [status | models | permission <ask|accept-edits|auto|plan|yolo>]", InteractiveTheme::warning)
+            }
+        }
     }
 
     private fun handleMcpSlashCommand(arg: String) {
@@ -4439,6 +4532,18 @@ public class InteractiveMode(
             SlashCommand("mcp", "Inspect or reconnect MCP servers") { prefix ->
                 listOf("status", "list", "reconnect")
                     .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
+                    .map { AutocompleteItem(it, it) }
+            },
+            SlashCommand("cli", "Inspect local CLI backends or switch permission policy") { prefix ->
+                listOf(
+                    "status",
+                    "models",
+                    "permission ask",
+                    "permission accept-edits",
+                    "permission auto",
+                    "permission plan",
+                    "permission yolo",
+                ).filter { prefix.isBlank() || prefix.lowercase() in it }
                     .map { AutocompleteItem(it, it) }
             },
             SlashCommand("tree", "Browse and switch branches in the session tree") { prefix ->

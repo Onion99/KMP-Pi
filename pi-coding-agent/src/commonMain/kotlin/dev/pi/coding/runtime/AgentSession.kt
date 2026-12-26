@@ -29,7 +29,13 @@ import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.ai.model.clampThinkingLevel
+import dev.pi.ai.model.isCliBackend
 import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.config.CliProtocolMode
+import dev.pi.cli.config.resolveEffectivePermissionPolicy
+import dev.pi.cli.session.CliBackendRegistry
+import dev.pi.cli.session.CliSessionBinding
 import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.createPiLock
@@ -316,6 +322,9 @@ public class AgentSession(
     private val streamFn: StreamFn,
     public val authManager: AuthManager? = null,
     public val mcpManager: McpManager? = null,
+    public val cliBackendRegistry: CliBackendRegistry? = null,
+    initialCliPermissionOverride: CliPermissionPolicy? = null,
+    initialCliProtocolOverride: CliProtocolMode? = null,
     private val baseTools: List<AgentTool> = agent.tools,
     private var defaultSystemMessage: SystemMessage? = agent.messages.firstOrNull()?.asSystemOrNull(),
     public val projectTrustBlockedMcp: Boolean = false,
@@ -340,6 +349,34 @@ public class AgentSession(
      */
     @Volatile
     public var uiContext: ExtensionUiContext = NoOpExtensionUiContext
+
+    @Volatile
+    public var cliPermissionOverride: CliPermissionPolicy? = initialCliPermissionOverride
+
+    @Volatile
+    public var cliProtocolOverride: CliProtocolMode? = initialCliProtocolOverride
+
+    public fun effectiveCliPermissionPolicy(): CliPermissionPolicy = resolveEffectivePermissionPolicy(
+        explicitOverride = cliPermissionOverride,
+        settingsPolicy = settingsManager.getCliBackendsSettings().permissionPolicy,
+        hasUi = uiContext.hasUi,
+        projectTrusted = projectTrusted,
+    )
+
+    public fun currentCliBinding(providerId: String = model.provider): CliSessionBinding? =
+        SessionManagerCliBindingStore { sessionManager }.findLatestBindingOnBranch(providerId)
+
+    /**
+     * Asynchronously discovers models exposed by enabled local CLI backends and registers them into [modelRegistry].
+     */
+    public suspend fun refreshCliModels(forceRefresh: Boolean = false): Int {
+        val reg = cliBackendRegistry ?: return 0
+        val discovered = reg.discoverAllModels(settingsManager.getCliBackendsSettings(), forceRefresh = forceRefresh)
+        for (m in discovered) {
+            modelRegistry.register(m)
+        }
+        return discovered.size
+    }
 
     private val listenerLock: PiLock = createPiLock()
     private val listeners = LinkedHashSet<suspend (AgentSessionEvent) -> Unit>()
@@ -909,6 +946,29 @@ public class AgentSession(
                         .mapNotNull { it.message.asLlmOrNull() },
                 ) ?: defaultSystemMessage
                 Triple(customRes, currentSys, true)
+            } else if (model.isCliBackend) {
+                val reg = cliBackendRegistry
+                val binding = currentCliBinding(model.provider)
+                val cliSettings = settingsManager.getCliBackendsSettings()
+                val nativeCompacted = if (reg != null && binding != null && agent.activeCapabilities.supportsNativeCompact) {
+                    val drv = reg.getDriverForModel(model)
+                    drv?.compactSession(binding, cwd, cliSettings.configForProvider(model.provider), cliSettings.envPolicy) == true
+                } else {
+                    false
+                }
+                val lastId = branchEntries.lastOrNull()?.id ?: ""
+                val tokensBefore = estimateContextTokens(agent.messages)
+                val summaryNote = if (nativeCompacted) {
+                    "Compacted external ${model.provider} session (${binding?.remoteSessionId})."
+                } else {
+                    "Reset external ${model.provider} session boundary; next turn will continue with a fresh bounded handoff."
+                }
+                val cliRes = CompactionResult(
+                    summary = summaryNote,
+                    firstKeptEntryId = lastId,
+                    tokensBefore = tokensBefore,
+                )
+                Triple(cliRes, defaultSystemMessage, false)
             } else {
                 val explicitKey = modelRegistry.getApiKeyOverride(model.provider)
                 val authRes = if (explicitKey == null) authManager?.resolveAuth(model.provider) else null
@@ -1066,6 +1126,8 @@ public class AgentSession(
             fs = fs,
         )
         ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
+        cliBackendRegistry?.invalidateCaches()
+        cliBackendRegistry?.syncCustomAcpDrivers(settingsManager.getCliBackendsSettings())
 
         rebuildActiveSystemPromptLocked()
         ReloadResourcesResult(
@@ -1540,6 +1602,7 @@ public class AgentSession(
     public suspend fun close() {
         try {
             withContext(NonCancellable) {
+                runCatching { agent.close() }
                 runCatching { mcpManager?.closeAll() }
             }
         } finally {
@@ -1598,9 +1661,10 @@ public class AgentSession(
     private suspend fun handlePostRunRecovery() {
         if (sessionLock.withLock { abortRequested }) return
         val last = lastAssistantMessage ?: return
+        val caps = agent.activeCapabilities
 
-        // 1. Overflow auto-compaction + retry
-        if (autoCompactionEnabled && isContextOverflow(last, model.contextWindow)) {
+        // 1. Overflow auto-compaction + retry (skipped when external CLI manages its own compaction)
+        if (!caps.managesOwnCompaction && autoCompactionEnabled && isContextOverflow(last, model.contextWindow)) {
             // Silent overflow on a completed response (StopReason.STOP): compact context for the next turn,
             // but do NOT call agent.continueRun() (cannot continue from a completed assistant response).
             if (last.stopReason == StopReason.STOP) {
@@ -1642,9 +1706,9 @@ public class AgentSession(
             return
         }
 
-        // 2. Transient provider error auto-retry
+        // 2. Transient provider error auto-retry (skipped when external CLI manages its own retries/side effects)
         val retrySettings = settingsManager.getRetrySettings()
-        if (retrySettings.enabled && last.stopReason == StopReason.ERROR && isTransientRetryableError(last.errorMessage)) {
+        if (!caps.managesOwnRetries && retrySettings.enabled && last.stopReason == StopReason.ERROR && isTransientRetryableError(last.errorMessage)) {
             var attempt = 1
             var latestErr = last.errorMessage ?: "Transient error"
             var failedMsg: AssistantMessage = last
@@ -1714,7 +1778,7 @@ public class AgentSession(
 
         // 3. Proactive threshold auto-compaction after successful turn
         val after = lastAssistantMessage
-        if (autoCompactionEnabled && after != null && after.stopReason != StopReason.ERROR && after.stopReason != StopReason.ABORTED) {
+        if (!caps.managesOwnCompaction && autoCompactionEnabled && after != null && after.stopReason != StopReason.ERROR && after.stopReason != StopReason.ABORTED) {
             val tokens = estimateContextTokens(agent.messages)
             if (shouldCompact(tokens, model.contextWindow, settingsManager.getCompactionSettings())) {
                 try {

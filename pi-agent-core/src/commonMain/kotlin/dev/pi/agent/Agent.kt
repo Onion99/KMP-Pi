@@ -89,6 +89,7 @@ public data class AgentOptions(
     val maxRetryDelayMs: Long? = null,
     val toolExecution: ToolExecutionMode = ToolExecutionMode.PARALLEL,
     val samplingParams: Map<String, JsonElement>? = null,
+    val turnRunner: AgentTurnRunner? = null,
 )
 
 private class PendingMessageQueue(initialMode: QueueMode, private val lock: PiLock) {
@@ -155,6 +156,7 @@ public class Agent(options: AgentOptions) {
     public var convertToLlm: suspend (List<AgentMessage>) -> List<Message> = options.convertToLlm
     public var transformContext: (suspend (List<AgentMessage>) -> List<AgentMessage>)? = options.transformContext
     public var streamFn: StreamFn = options.streamFn
+    private val effectiveRunner: AgentTurnRunner = options.turnRunner ?: LocalLoopTurnRunner { this.streamFn }
     public var getApiKey: (suspend (String) -> String?)? = options.getApiKey
     public var resolveAuth: (suspend (String) -> AuthResult?)? = options.resolveAuth
     public var onPayload: (suspend (JsonObject, Model) -> JsonObject?)? = options.onPayload
@@ -215,6 +217,9 @@ public class Agent(options: AgentOptions) {
     public val stateFlow: StateFlow<AgentStateSnapshot> = _stateFlow.asStateFlow()
 
     public val state: AgentStateSnapshot get() = _stateFlow.value
+
+    public val activeCapabilities: RuntimeCapabilities
+        get() = effectiveRunner.capabilitiesFor(_model)
 
     public val systemPrompt: String
         get() = cachedSystemPrompt
@@ -287,6 +292,9 @@ public class Agent(options: AgentOptions) {
     }
 
     public fun steer(message: AgentMessage) {
+        if (runActive && effectiveRunner.tryDeliverLiveSteer(message)) {
+            return
+        }
         steeringQueue.enqueue(message)
     }
 
@@ -319,6 +327,10 @@ public class Agent(options: AgentOptions) {
 
     public suspend fun waitForIdle() {
         stateLock.withLock { idleSignal }?.await()
+    }
+
+    public suspend fun close() {
+        effectiveRunner.close()
     }
 
     public fun reset() {
@@ -357,12 +369,13 @@ public class Agent(options: AgentOptions) {
             Triple(d, createContextSnapshotLocked(), createLoopConfigLocked(skipInitialSteeringPoll = false))
         }
         executeAcquiredLifecycle(done, initialPrompts = messages) {
-            runAgentLoop(
-                prompts = messages,
-                context = ctx,
-                config = cfg,
+            effectiveRunner.run(
+                request = AgentTurnRequest.Prompt(
+                    prompts = messages,
+                    context = ctx,
+                    config = cfg,
+                ),
                 emit = ::processEvent,
-                streamFn = streamFn,
             )
         }
     }
@@ -398,22 +411,22 @@ public class Agent(options: AgentOptions) {
 
         val prompts = promptsToRun
         executeAcquiredLifecycle(done, initialPrompts = prompts) {
-            if (prompts != null) {
-                runAgentLoop(
+            val request = if (prompts != null) {
+                AgentTurnRequest.Prompt(
                     prompts = prompts,
                     context = ctx,
                     config = cfg,
-                    emit = ::processEvent,
-                    streamFn = streamFn,
                 )
             } else {
-                runAgentLoopContinue(
+                AgentTurnRequest.Continue(
                     context = ctx,
                     config = cfg,
-                    emit = ::processEvent,
-                    streamFn = streamFn,
                 )
             }
+            effectiveRunner.run(
+                request = request,
+                emit = ::processEvent,
+            )
         }
     }
 

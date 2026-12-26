@@ -17,6 +17,7 @@ if /i "%~1"=="-h" goto :help
 if /i "%~1"=="--help" goto :help
 if /i "%~1"=="tui" goto :tui
 if /i "%~1"=="mcp" goto :mcp
+if /i "%~1"=="cli" goto :cli
 if /i "%~1"=="jvm" goto :fast_jvm
 if /i "%~1"=="android" goto :android
 if /i "%~1"=="js" goto :js
@@ -44,6 +45,10 @@ exit /b %ERRORLEVEL%
 call "%GRADLEW%" -p "%ROOT%" :pi-mcp:jvmTest :pi-coding-agent:jvmTest --tests "*Mcp*"
 exit /b %ERRORLEVEL%
 
+:cli
+call "%GRADLEW%" -p "%ROOT%" :pi-cli-backend:jvmTest :pi-coding-agent:jvmTest --tests "*Cli*"
+exit /b %ERRORLEVEL%
+
 :android
 call "%GRADLEW%" -p "%ROOT%" testAndroid
 exit /b %ERRORLEVEL%
@@ -69,6 +74,10 @@ if /i "%~2"=="mcp" (
   call "%GRADLEW%" -p "%ROOT%" :pi-mcp:jvmTest -t
   exit /b %ERRORLEVEL%
 )
+if /i "%~2"=="cli" (
+  call "%GRADLEW%" -p "%ROOT%" :pi-cli-backend:jvmTest -t
+  exit /b %ERRORLEVEL%
+)
 call "%GRADLEW%" -p "%ROOT%" testJvm -t
 exit /b %ERRORLEVEL%
 
@@ -87,7 +96,7 @@ if "%~2"=="" (
   echo Usage: pitest -k ^<ClassOrMethodPattern^>
   exit /b 1
 )
-call "%GRADLEW%" -p "%ROOT%" :pi-schema:jvmTest --tests "*%~2*" :pi-ai:jvmTest --tests "*%~2*" :pi-agent-core:jvmTest --tests "*%~2*" :pi-mcp:jvmTest --tests "*%~2*" :pi-tui:jvmTest --tests "*%~2*" :pi-coding-agent:jvmTest --tests "*%~2*"
+call "%GRADLEW%" -p "%ROOT%" :pi-schema:jvmTest --tests "*%~2*" :pi-ai:jvmTest --tests "*%~2*" :pi-agent-core:jvmTest --tests "*%~2*" :pi-cli-backend:jvmTest --tests "*%~2*" :pi-mcp:jvmTest --tests "*%~2*" :pi-tui:jvmTest --tests "*%~2*" :pi-coding-agent:jvmTest --tests "*%~2*"
 exit /b %ERRORLEVEL%
 
 :help
@@ -97,7 +106,8 @@ echo Usage:
 echo   pitest                  Fast JVM tests across all 6 modules
 echo   pitest tui              Run TUI unit + interactive integration tests
 echo   pitest mcp              Run MCP unit + coding-agent integration tests
-echo   pitest watch [tui^|mcp]  Continuous watch mode (auto-reruns on file save)
+echo   pitest cli              Run CLI backend unit + coding-agent integration tests
+echo   pitest watch [tui^|mcp^|cli]  Continuous watch mode (auto-reruns on file save)
 echo   pitest -k ^<pattern^>     Filter JVM tests by class/method pattern
 echo   pitest ^<module^>         Run jvmTest for one module (e.g. pitest pi-ai)
 echo   pitest android^|js^|native Run one target platform across all 6 modules

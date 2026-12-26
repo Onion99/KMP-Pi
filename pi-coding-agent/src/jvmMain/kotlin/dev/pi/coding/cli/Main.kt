@@ -18,8 +18,12 @@ import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.isCliBackend
+import dev.pi.ai.model.isCliProvider
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.currentTimeMillis
+import dev.pi.cli.config.CliEnvPolicy
+import dev.pi.cli.session.CliBackendRegistry
 import dev.pi.coding.mcp.runMcpCli
 import dev.pi.coding.modes.PrintModeOptions
 import dev.pi.coding.modes.PrintOutputMode
@@ -34,6 +38,7 @@ import dev.pi.coding.resources.DEFAULT_MAX_IMAGE_READ_BYTES
 import dev.pi.coding.resources.LoadedAttachment
 import dev.pi.coding.resources.ModelsConfigLoader
 import dev.pi.coding.resources.ProjectTrustStore
+import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.resources.TrustStatus
 import dev.pi.coding.resources.loadMultimodalFile
 import dev.pi.coding.sdk.CreateAgentSessionOptions
@@ -70,10 +75,10 @@ public fun main(args: Array<String>) {
 
 @OptIn(ExperimentalEncodingApi::class)
 public suspend fun runCli(args: List<String>): Int {
-    // Allow leading `--agent-dir <dir>` before `auth` / `mcp` subcommand dispatch
+    // Allow leading `--agent-dir <dir>` before `auth` / `mcp` / `cli` subcommand dispatch
     var subcommandAgentDir: String? = null
     var dispatchArgs = args
-    if (args.size >= 3 && args[0] == "--agent-dir" && (args[2] == "auth" || args[2] == "mcp")) {
+    if (args.size >= 3 && args[0] == "--agent-dir" && (args[2] == "auth" || args[2] == "mcp" || args[2] == "cli")) {
         subcommandAgentDir = args[1]
         dispatchArgs = args.drop(2)
     }
@@ -90,15 +95,50 @@ public suspend fun runCli(args: List<String>): Int {
             fs = fs,
         )
         ModelsConfigLoader.applyTo(reg, customLoaded)
-        return runAuthCli(
-            args = dispatchArgs.drop(1),
-            authManager = authManager,
-            modelRegistry = reg,
-            terminal = JvmAuthTerminal(),
+        val cliSettings = SettingsManager.load(
             cwd = cwd,
             agentDir = subcommandAgentDir,
             fs = fs,
-        )
+            includeProjectSettings = false,
+        ).getCliBackendsSettings()
+        val cliRegistry = CliBackendRegistry()
+        return try {
+            runAuthCli(
+                args = dispatchArgs.drop(1),
+                authManager = authManager,
+                modelRegistry = reg,
+                terminal = JvmAuthTerminal(),
+                cwd = cwd,
+                agentDir = subcommandAgentDir,
+                fs = fs,
+                cliBackendRegistry = cliRegistry,
+                cliSettings = cliSettings,
+            )
+        } finally {
+            cliRegistry.closeAll()
+        }
+    }
+    if (dispatchArgs.firstOrNull() == "cli") {
+        val fs = defaultFileSystem()
+        val cwd = currentWorkingDir()
+        val cliSettings = SettingsManager.load(
+            cwd = cwd,
+            agentDir = subcommandAgentDir,
+            fs = fs,
+            includeProjectSettings = false,
+        ).getCliBackendsSettings()
+        val cliRegistry = CliBackendRegistry()
+        return try {
+            runCliBackendCli(
+                args = dispatchArgs.drop(1),
+                registry = cliRegistry,
+                settings = cliSettings,
+                terminal = JvmAuthTerminal(),
+                cwd = cwd,
+            )
+        } finally {
+            cliRegistry.closeAll()
+        }
     }
     if (dispatchArgs.firstOrNull() == "mcp") {
         return runMcpCli(
@@ -143,15 +183,37 @@ public suspend fun runCli(args: List<String>): Int {
             fs = fs,
         )
         ModelsConfigLoader.applyTo(reg, customLoaded)
-        val statusByProvider = LinkedHashMap<String, dev.pi.ai.auth.AuthCheckResult>()
-        for (m in reg.getAll()) {
-            val check = statusByProvider.getOrPut(m.provider) {
-                effectiveAuthManager.checkAuth(m.provider, refresh = false)
+        val cliSettings = SettingsManager.load(
+            cwd = cwd,
+            agentDir = parsed.agentDir,
+            fs = fs,
+            includeProjectSettings = false,
+        ).getCliBackendsSettings()
+        val cliRegistry = CliBackendRegistry()
+        try {
+            val cliProbes = cliRegistry.probeAll(cliSettings, forceRefresh = false).associateBy { it.providerId.lowercase() }
+            val discoveredCliModels = cliRegistry.discoverAllModels(cliSettings, forceRefresh = false)
+            for (cm in discoveredCliModels) reg.register(cm)
+            val statusByProvider = LinkedHashMap<String, dev.pi.ai.auth.AuthCheckResult>()
+            for (m in reg.getAll()) {
+                if (m.isCliBackend || isCliProvider(m.provider)) {
+                    val probe = cliProbes[m.provider.lowercase()]
+                    val isReady = probe?.isReady == true
+                    val authMark = if (isReady) "*" else " "
+                    val stateLabel = if (isReady) " [cli · sub]" else " [cli · ${probe?.state?.name?.lowercase() ?: "unavailable"}]"
+                    println("[$authMark] ${m.provider}/${m.id} (${m.api}, ctx=${m.contextWindow})$stateLabel")
+                } else {
+                    val check = statusByProvider.getOrPut(m.provider) {
+                        effectiveAuthManager.checkAuth(m.provider, refresh = false)
+                    }
+                    val isReady = check.status == AuthCheckStatus.READY || reg.isProviderAvailable(m.provider)
+                    val authMark = if (isReady) "*" else " "
+                    val authInfo = if (check.status == AuthCheckStatus.READY) " [${check.authType?.name?.lowercase() ?: "ok"}]" else ""
+                    println("[$authMark] ${m.provider}/${m.id} (${m.api}, ctx=${m.contextWindow})$authInfo")
+                }
             }
-            val isReady = check.status == AuthCheckStatus.READY || reg.isProviderAvailable(m.provider)
-            val authMark = if (isReady) "*" else " "
-            val authInfo = if (check.status == AuthCheckStatus.READY) " [${check.authType?.name?.lowercase() ?: "ok"}]" else ""
-            println("[$authMark] ${m.provider}/${m.id} (${m.api}, ctx=${m.contextWindow})$authInfo")
+        } finally {
+            cliRegistry.closeAll()
         }
         return 0
     }
@@ -239,6 +301,11 @@ public suspend fun runCli(args: List<String>): Int {
             model = demoModel,
             provider = parsed.provider,
             modelSpec = parsed.model,
+            cliBackend = parsed.cliBackend,
+            cliPermission = parsed.cliPermission,
+            cliProtocol = parsed.cliProtocol,
+            cliEnvPolicy = if (parsed.keepApiEnv) CliEnvPolicy.INHERIT else null,
+            cliDebugLogPath = parsed.cliDebugLog,
             baseUrl = parsed.baseUrl,
             apiKey = parsed.apiKey,
             thinkingLevel = parsed.thinking,
@@ -324,6 +391,7 @@ public suspend fun runCli(args: List<String>): Int {
                         theme = parsed.theme,
                         initialPrompt = initial,
                         initialImages = fileImages,
+                        discoverCliModelsOnStart = !parsed.demo,
                         showInspector = session.settingsManager.getShowInspector(),
                         showHardwareCursor = session.settingsManager.getHardwareCursor(),
                     ),

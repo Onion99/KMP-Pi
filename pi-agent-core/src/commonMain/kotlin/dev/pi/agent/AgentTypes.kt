@@ -47,6 +47,88 @@ public typealias StreamFn = suspend (Model, TranscriptContext, SimpleStreamOptio
 public typealias AgentEventSink = suspend (AgentEvent) -> Unit
 
 /**
+ * Capability flags advertised by an [AgentTurnRunner] for a given [Model].
+ */
+public data class RuntimeCapabilities(
+    val executesToolsExternally: Boolean = false,
+    val managesOwnCompaction: Boolean = false,
+    val managesOwnRetries: Boolean = false,
+    val supportsLiveSteer: Boolean = false,
+    val supportsGracefulInterrupt: Boolean = false,
+    val supportsSessionResume: Boolean = false,
+    val supportsSessionFork: Boolean = false,
+    val supportsTurnLevelFork: Boolean = false,
+    val supportsNativeCompact: Boolean = false,
+    val supportsImages: Boolean = true,
+    val supportsMcpPassthrough: Boolean = false,
+) {
+    public companion object {
+        public val LOCAL_DEFAULT: RuntimeCapabilities = RuntimeCapabilities()
+    }
+}
+
+public sealed interface AgentTurnRequest {
+    public val context: AgentContext
+    public val config: AgentLoopConfig
+
+    public data class Prompt(
+        val prompts: List<AgentMessage>,
+        override val context: AgentContext,
+        override val config: AgentLoopConfig,
+    ) : AgentTurnRequest
+
+    public data class Continue(
+        override val context: AgentContext,
+        override val config: AgentLoopConfig,
+    ) : AgentTurnRequest
+}
+
+/**
+ * Pluggable turn execution engine used by [Agent].
+ * Defaults to [LocalLoopTurnRunner] running in-process [runAgentLoop] / [runAgentLoopContinue].
+ */
+public interface AgentTurnRunner {
+    public fun capabilitiesFor(model: Model): RuntimeCapabilities = RuntimeCapabilities.LOCAL_DEFAULT
+
+    public suspend fun run(
+        request: AgentTurnRequest,
+        emit: AgentEventSink,
+    ): List<AgentMessage>
+
+    /**
+     * Non-suspending live steering hook invoked from [Agent.steer] while a run is active.
+     * Returns `true` if the runner took ownership of delivering [message] mid-turn;
+     * returns `false` so [Agent] retains [message] in its steering queue for the next turn boundary.
+     */
+    public fun tryDeliverLiveSteer(message: AgentMessage): Boolean = false
+
+    public suspend fun close() {}
+}
+
+public class LocalLoopTurnRunner(
+    private val streamFnProvider: () -> StreamFn,
+) : AgentTurnRunner {
+    override suspend fun run(
+        request: AgentTurnRequest,
+        emit: AgentEventSink,
+    ): List<AgentMessage> = when (request) {
+        is AgentTurnRequest.Prompt -> runAgentLoop(
+            prompts = request.prompts,
+            context = request.context,
+            config = request.config,
+            emit = emit,
+            streamFn = streamFnProvider(),
+        )
+        is AgentTurnRequest.Continue -> runAgentLoopContinue(
+            context = request.context,
+            config = request.config,
+            emit = emit,
+            streamFn = streamFnProvider(),
+        )
+    }
+}
+
+/**
  * Execution mode for multiple tool calls returned in a single assistant message.
  */
 @Serializable

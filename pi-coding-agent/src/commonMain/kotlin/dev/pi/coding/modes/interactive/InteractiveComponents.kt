@@ -3,11 +3,14 @@ package dev.pi.coding.modes.interactive
 import dev.pi.agent.AgentMessage
 import dev.pi.agent.AgentToolResult
 import dev.pi.ai.model.AssistantMessage
+import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingContent
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.isCliBackend
+import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.coding.cli.PI_KMP_VERSION
 import dev.pi.coding.compaction.estimateContextTokens
 import dev.pi.coding.mcp.McpConnectionStatus
@@ -114,6 +117,7 @@ public class HeaderComponent(
     private var cachedToolCount: Int = -1
     private var cachedFollowing: Boolean = true
     private var cachedLinesBelow: Int = 0
+    private var cachedCliBadge: String = ""
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
@@ -1949,6 +1953,13 @@ public class InspectorPanelComponent(
         // MODEL
         section("MODEL")
         rows += truncateToWidth(AnsiColors.bold(InteractiveTheme.primary(model.id)), innerW)
+        if (model.isCliBackend) {
+            val policy = session.effectiveCliPermissionPolicy()
+            val policyTag = formatCliPolicyBadge(model.provider, policy)
+            val bindingId = session.currentCliBinding()?.remoteSessionId?.take(10)
+            val cliMeta = if (bindingId != null) "$policyTag · $bindingId" else policyTag
+            rows += truncateToWidth(InteractiveTheme.accent(cliMeta), innerW)
+        }
         val stageColor = InteractiveTheme.effortColor(thinking)
         val stageText = if (pal.isGrisPalette) {
             "${thinking.name.lowercase()} · ${InteractiveTheme.chapterLabel(thinking)}"
@@ -1971,8 +1982,9 @@ public class InspectorPanelComponent(
             else -> InteractiveTheme.secondary("$pct%")
         }
         rows += InteractiveTheme.progressBar(pct, barW) + "  " + pctStyled
+        val costLabel = if (model.isCliBackend && stats.cost == 0.0) "SUB" else formatCostUsd(stats.cost)
         rows += truncateToWidth(
-            InteractiveTheme.muted("${formatTokenCount(estTokens)} / ${ctxWindow / 1000}k · ${formatCostUsd(stats.cost)}"),
+            InteractiveTheme.muted("${formatTokenCount(estTokens)} / ${ctxWindow / 1000}k · $costLabel"),
             innerW,
         )
         if (!compact && (stats.tokens.input > 0 || stats.tokens.output > 0 || stats.tokens.cacheRead > 0)) {
@@ -1992,7 +2004,8 @@ public class InspectorPanelComponent(
         // TOOLS
         section(if (tools.isEmpty()) "TOOLS" else "TOOLS · ${tools.size}")
         if (tools.isEmpty()) {
-            rows += InteractiveTheme.muted("none yet")
+            val emptyToolText = if (model.isCliBackend) "managed by ${model.provider}" else "none yet"
+            rows += InteractiveTheme.muted(emptyToolText)
         } else {
             val maxTools = if (compact) 3 else 5
             for (t in tools.takeLast(maxTools)) {
@@ -2150,6 +2163,7 @@ public class FooterComponent(
     private var cachedExtStatus: String? = null
     private var cachedFollowing: Boolean = true
     private var cachedLinesBelow: Int = 0
+    private var cachedCliBadge: String = ""
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
@@ -2182,6 +2196,11 @@ public class FooterComponent(
         val toast = toastProvider()
         val extStatus = extensionStatusTextProvider()
         val (following, linesBelow) = scrollInfoProvider()
+        val cliBadge = if (model.isCliBackend) {
+            formatCliPolicyBadge(model.provider, session.effectiveCliPermissionPolicy())
+        } else {
+            ""
+        }
         val themeVer = InteractiveTheme.version
 
         if (
@@ -2200,6 +2219,7 @@ public class FooterComponent(
             cachedExtStatus == extStatus &&
             cachedFollowing == following &&
             cachedLinesBelow == linesBelow &&
+            cachedCliBadge == cliBadge &&
             cachedThemeVersion == themeVer
         ) {
             return cachedLines!!
@@ -2234,10 +2254,11 @@ public class FooterComponent(
                 else -> {
                     val sessionTag = if (width >= 94 && !sessionName.isNullOrBlank()) " · $sessionName" else ""
                     val bar = InteractiveTheme.progressBar(pct, 8)
+                    val costLabel = if (model.isCliBackend && stats.cost == 0.0) "SUB" else formatCostUsd(stats.cost)
                     " " + InteractiveTheme.secondary(truncateToWidth(shortCwd, 22)) +
                         InteractiveTheme.muted("$sessionTag  ") +
                         "$bar $pctStyled" +
-                        InteractiveTheme.muted(" · ${formatCostUsd(stats.cost)}")
+                        InteractiveTheme.muted(" · $costLabel")
                 }
             }
             val toggles = if (width >= 86) {
@@ -2247,11 +2268,12 @@ public class FooterComponent(
             } else {
                 ""
             }
+            val cliSuffix = if (cliBadge.isNotEmpty() && width >= 78) InteractiveTheme.accent(" · $cliBadge") else ""
             val mcpBadge = if (mcpTotal == 0 || width < 104) "" else InteractiveTheme.muted(" · mcp:$mcpConnected/$mcpTotal")
             val modelDisplay = if (width < 92) truncateToWidth(model.id, (width / 4).coerceIn(14, 24)) else model.id
             val right = InteractiveTheme.secondary(modelDisplay) +
                 InteractiveTheme.muted(" · ") + InteractiveTheme.accent(thinking.name.lowercase()) +
-                toggles + mcpBadge + " "
+                cliSuffix + toggles + mcpBadge + " "
             spreadLeftRight(left, right, width)
         }
 
@@ -2274,6 +2296,7 @@ public class FooterComponent(
         cachedExtStatus = extStatus
         cachedFollowing = following
         cachedLinesBelow = linesBelow
+        cachedCliBadge = cliBadge
         cachedThemeVersion = themeVer
         cachedLines = rendered
         return rendered
@@ -2323,4 +2346,19 @@ private fun formatCollapsedTailPreview(raw: String, maxTailLines: Int): String {
     } else {
         cleanTail
     }
+}
+
+internal fun formatCliPolicyBadge(providerId: String, policy: CliPermissionPolicy): String {
+    val label = when (policy) {
+        CliPermissionPolicy.ASK -> "ask"
+        CliPermissionPolicy.ACCEPT_EDITS -> "accept-edits"
+        CliPermissionPolicy.AUTO -> if (providerId.equals(KnownProvider.CLAUDE_CLI, ignoreCase = true)) {
+            "auto(unsandboxed)"
+        } else {
+            "auto"
+        }
+        CliPermissionPolicy.PLAN -> "plan"
+        CliPermissionPolicy.YOLO -> "yolo"
+    }
+    return "cli:$label"
 }

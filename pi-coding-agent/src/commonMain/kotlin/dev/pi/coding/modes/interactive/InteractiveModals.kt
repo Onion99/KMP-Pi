@@ -6,6 +6,7 @@ import dev.pi.ai.model.Model
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.ai.model.clampThinkingLevel
+import dev.pi.ai.model.isCliBackend
 import dev.pi.tui.components.BorderStyle
 import dev.pi.tui.components.Editor
 import dev.pi.tui.components.EditorTheme
@@ -524,9 +525,11 @@ public class ModelSelectorModal(
         val idPlain = "${m.provider}/${m.id}"
         val ctxText = if (m.contextWindow >= 1000) "${m.contextWindow / 1000}k" else ""
         val kindText = if (m.reasoning) "reasoning" else "standard"
-        val metaPlain = if (ctxText.isNotEmpty()) "$ctxText · $kindText" else kindText
-        val searchKey = buildString(idPlain.length + m.name.length + 40) {
+        val cliBadge = if (m.isCliBackend) "[cli] · " else ""
+        val metaPlain = cliBadge + if (ctxText.isNotEmpty()) "$ctxText · $kindText" else kindText
+        val searchKey = buildString(idPlain.length + m.name.length + 56) {
             append(idPlain).append(' ').append(m.name)
+            if (m.isCliBackend) append(" cli subscription")
             if (item.isAvailable) append(" ready")
             if (item.isDefault) append(" default")
             if (item.isCurrent) append(" current")
