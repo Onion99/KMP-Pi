@@ -110,7 +110,7 @@ public suspend fun runRpcMode(
     try {
         while (true) {
             val rawLine = readLine() ?: break
-            val trimmed = rawLine.trim()
+            val trimmed = rawLine.trim { it.isWhitespace() || it == '\uFEFF' }
             if (trimmed.isEmpty()) continue
 
             val cmdObj = try {

@@ -49,6 +49,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -324,6 +325,7 @@ public class CodexAppServerDriver(
             thinkingLevel = request.thinkingLevel,
             vendor = "codex",
             emit = emit,
+            toolResultGuard = request.toolResultGuard,
         )
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "codex"
         val envPlan = CliEnvSanitizer.buildPlan(providerId, request.envPolicy, request.backendConfig.extraEnv)
@@ -429,12 +431,15 @@ public class CodexAppServerDriver(
         tempFiles: MutableList<String>,
         onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
     ): CliTurnOutcome {
+        // Keep activeTurn detached during ensureThread (thread/resume or thread/fork) so replay/stray
+        // notifications cannot fire before assembler.beginRun(initialPrompts) and an exception in
+        // ensureThread can never leak a stale ActiveTurnSink onto the pooled connection.
+        conn.activeTurn = null
         val sink = ActiveTurnSink(
             assembler = assembler,
             approvalHandler = request.approvalHandler,
             permissionPolicy = request.permissionPolicy,
         )
-        conn.activeTurn = sink
 
         val mapping = mapPermissionPolicy(request.permissionPolicy)
         val explicitModel = request.model.id.takeUnless { it.equals("default", ignoreCase = true) }
@@ -450,6 +455,10 @@ public class CodexAppServerDriver(
         }
         sink.activeThreadId = threadId
         conn.loadedThreads += threadId
+        conn.threadModels[threadId]?.let { resolved ->
+            sink.resolvedModel = resolved
+            assembler.setResponseModel(resolved)
+        }
         assembler.beginRun(request.initialPrompts)
 
         val fullPrompt = buildPromptWithPrefix(request.contextPrefix, request.promptText)
@@ -488,6 +497,7 @@ public class CodexAppServerDriver(
             runCatching { conn.client.request("turn/steer", steerParams, timeoutMs = 5_000L) }.isSuccess
         }
 
+        conn.activeTurn = sink
         try {
             val startRes = conn.client.request("turn/start", turnParams, timeoutMs = 15_000L) as? JsonObject
             val turnObj = startRes?.get("turn") as? JsonObject
@@ -628,6 +638,11 @@ public class CodexAppServerDriver(
 
     private suspend fun handleNotification(method: String, params: JsonObject?, sink: ActiveTurnSink) {
         if (params == null) return
+        val notifThreadId = params.str("threadId")
+        val activeThreadId = sink.activeThreadId
+        if (notifThreadId != null && activeThreadId != null && notifThreadId != activeThreadId) {
+            return
+        }
         when (method) {
             "turn/started" -> {
                 val turn = params["turn"] as? JsonObject
@@ -886,6 +901,7 @@ public class CodexAppServerDriver(
             thinkingLevel = request.thinkingLevel,
             vendor = "codex",
             emit = emit,
+            toolResultGuard = request.toolResultGuard,
         )
         assembler.beginRun(request.initialPrompts)
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "codex"
@@ -1131,7 +1147,13 @@ public class CodexAppServerDriver(
     override suspend fun close() {
         processPool.invalidateProvider(providerId)
         val pending = teardownLock.withLock { teardownJobs.toList() }
-        for (j in pending) runCatching { j.join() }
+        if (pending.size > 1) {
+            coroutineScope {
+                pending.map { j -> async { runCatching { j.join() } } }.awaitAll()
+            }
+        } else {
+            for (j in pending) runCatching { j.join() }
+        }
         teardownScope.cancel()
     }
 

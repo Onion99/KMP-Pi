@@ -2,6 +2,7 @@ package dev.pi.cli.session
 
 import dev.pi.agent.AgentEventSink
 import dev.pi.agent.AgentMessage
+import dev.pi.agent.AgentToolResult
 import dev.pi.agent.AgentTurnRequest
 import dev.pi.agent.AgentTurnRunner
 import dev.pi.agent.RuntimeCapabilities
@@ -43,6 +44,7 @@ public data class CliTurnRuntimeContext(
     val appendSystemPrompt: List<String> = emptyList(),
     val forwardedMcpServersProvider: () -> List<CliMcpServerSpec> = { emptyList() },
     val debugLogSink: ((direction: String, line: String) -> Unit)? = null,
+    val toolResultGuard: ((toolName: String, result: AgentToolResult) -> AgentToolResult)? = null,
 )
 
 /**
@@ -132,6 +134,7 @@ public class CliTurnRunner(
             backendConfig = effectiveCfg,
             approvalHandler = runtimeContext.approvalHandlerProvider(),
             debugLogSink = runtimeContext.debugLogSink,
+            toolResultGuard = runtimeContext.toolResultGuard,
         )
 
         val firstRequest = applySyncPlan(baseTurnReq, syncPlan, settings.handoffMaxChars)

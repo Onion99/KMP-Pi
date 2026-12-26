@@ -38,7 +38,48 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
 
-private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
+private val jvmAppendWriterCleaner: java.lang.ref.Cleaner = java.lang.ref.Cleaner.create()
+
+private class JvmChannelAppendWriter(path: Path) : AppendWriter {
+    private class ChannelState(val channel: java.nio.channels.FileChannel) : Runnable {
+        private val closed = AtomicBoolean(false)
+        override fun run() {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { channel.close() }
+            }
+        }
+    }
+
+    private val state: ChannelState
+    private val cleanable: java.lang.ref.Cleaner.Cleanable
+
+    init {
+        path.parent?.let { Files.createDirectories(it) }
+        val ch = java.nio.channels.FileChannel.open(
+            path,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.APPEND,
+            StandardOpenOption.WRITE,
+        )
+        state = ChannelState(ch)
+        cleanable = jvmAppendWriterCleaner.register(this, state)
+    }
+
+    override fun append(content: String) {
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        val bb = java.nio.ByteBuffer.wrap(bytes)
+        while (bb.hasRemaining()) {
+            state.channel.write(bb)
+        }
+    }
+
+    override fun close() {
+        cleanable.clean()
+    }
+}
+
+private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner, PersistentAppendFiles {
+    override fun openAppendWriter(path: String): AppendWriter = JvmChannelAppendWriter(toPath(path))
     override fun stamp(path: String): FileStamp {
         val attrs = Files.readAttributes(toPath(path), BasicFileAttributes::class.java)
         return FileStamp(attrs.size(), attrs.lastModifiedTime().toMillis(), (attrs.fileKey() ?: attrs.creationTime()) to attrs.lastModifiedTime())

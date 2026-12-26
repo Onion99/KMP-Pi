@@ -24,6 +24,19 @@ internal interface DirectoryScanner {
     fun listDirForWalk(path: String): List<DirEntryMeta> = listDirWithMetadata(path)
 }
 
+/**
+ * Optional persistent append handle eliminating per-entry open/close/mkdirs syscalls during high-rate
+ * JSONL appends while writing directly into the OS page cache for immediate reader visibility.
+ */
+internal interface AppendWriter {
+    fun append(content: String)
+    fun close()
+}
+
+internal interface PersistentAppendFiles {
+    fun openAppendWriter(path: String): AppendWriter
+}
+
 internal fun FileSystem.positionedFiles(): PositionedFiles? = when (this) {
     is PositionedFiles -> this
     is InMemoryFileSystem -> positioned
@@ -35,6 +48,8 @@ internal fun FileSystem.directoryScanner(): DirectoryScanner? = when (this) {
     is InMemoryFileSystem -> scanner
     else -> null
 }
+
+internal fun FileSystem.persistentAppendFiles(): PersistentAppendFiles? = this as? PersistentAppendFiles
 
 internal fun FileSystem.needsLineSeparator(path: String): Boolean {
     val reader = positionedFiles() ?: return true

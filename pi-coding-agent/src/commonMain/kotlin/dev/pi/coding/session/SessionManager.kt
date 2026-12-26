@@ -23,6 +23,7 @@ import dev.pi.ai.util.uuidv7
 import dev.pi.coding.messages.BranchSummaryMessage
 import dev.pi.coding.messages.CompactionSummaryMessage
 import dev.pi.coding.messages.CustomAppMessage
+import dev.pi.coding.platform.AppendWriter
 import dev.pi.coding.platform.DirectoryScanner
 import dev.pi.coding.platform.FileStamp
 import dev.pi.coding.platform.FileSystem
@@ -31,6 +32,7 @@ import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.directoryScanner
 import dev.pi.coding.platform.expandHomePath
 import dev.pi.coding.platform.needsLineSeparator
+import dev.pi.coding.platform.persistentAppendFiles
 import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.resolveAgentDir
@@ -64,6 +66,15 @@ public class SessionManager private constructor(
     private val opaqueLines = mutableMapOf<Int, MutableList<String>>()
     private var hasAssistantEntry: Boolean = false
     private var cachedSessionName: String? = null
+    private var appendWriter: AppendWriter? = null
+    private var appendWriterPath: String? = null
+
+    private fun closeAppendWriterLocked() {
+        val w = appendWriter
+        appendWriter = null
+        appendWriterPath = null
+        if (w != null) runCatching { w.close() }
+    }
 
     public fun getCwd(): String = cwd
     public fun getSessionDir(): String = sessionDir
@@ -90,6 +101,7 @@ public class SessionManager private constructor(
 
     public fun newSession(id: String = uuidv7(), parentSession: String? = null): String? = lock.withLock {
         if (dirtyOnDisk) rewriteFile()
+        closeAppendWriterLocked()
         opaqueLines.clear()
         separateFirstAppend = false
         val now = currentTimeMillis()
@@ -418,7 +430,27 @@ public class SessionManager private constructor(
             // An append can fail after writing a prefix. Retry by replacing the complete log.
             dirtyOnDisk = true
             val separator = if (separateFirstAppend) "\n" else ""
-            fs.appendText(file, separator + PiAiJson.encodeToString<FileEntry>(entry) + "\n")
+            val payload = separator + PiAiJson.encodeToString<FileEntry>(entry) + "\n"
+            val persistent = fs.persistentAppendFiles()
+            if (persistent != null) {
+                try {
+                    val writer = if (appendWriter != null && appendWriterPath == file) {
+                        appendWriter!!
+                    } else {
+                        closeAppendWriterLocked()
+                        persistent.openAppendWriter(file).also {
+                            appendWriter = it
+                            appendWriterPath = file
+                        }
+                    }
+                    writer.append(payload)
+                } catch (t: Throwable) {
+                    closeAppendWriterLocked()
+                    throw t
+                }
+            } else {
+                fs.appendText(file, payload)
+            }
             separateFirstAppend = false
             dirtyOnDisk = false
         }
@@ -427,15 +459,23 @@ public class SessionManager private constructor(
     /** Force-flush header and all entries to disk immediately when persistence is enabled and unflushed changes exist. */
     public fun flush() = lock.withLock {
         if (!persist) return@withLock
-        if (flushedToDisk && !dirtyOnDisk) return@withLock
+        if (flushedToDisk && !dirtyOnDisk) {
+            closeAppendWriterLocked()
+            return@withLock
+        }
         rewriteFile()
     }
 
     internal fun flushPending() = lock.withLock {
-        if (persist && (dirtyOnDisk || !flushedToDisk && entries.isNotEmpty())) rewriteFile()
+        if (persist && (dirtyOnDisk || !flushedToDisk && entries.isNotEmpty())) {
+            rewriteFile()
+        } else {
+            closeAppendWriterLocked()
+        }
     }
 
     private fun rewriteFile() {
+        closeAppendWriterLocked()
         val file = sessionFile ?: return
         val hdr = header ?: return
         val sb = StringBuilder()
@@ -451,6 +491,7 @@ public class SessionManager private constructor(
     }
 
     private fun loadFromFile(path: String) {
+        closeAppendWriterLocked()
         entries.clear()
         byId.clear()
         labelsById.clear()

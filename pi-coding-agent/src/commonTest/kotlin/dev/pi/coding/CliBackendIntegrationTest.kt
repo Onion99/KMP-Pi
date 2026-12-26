@@ -3,6 +3,7 @@ package dev.pi.coding
 import dev.pi.agent.AgentEventSink
 import dev.pi.agent.AgentMessage
 import dev.pi.agent.RuntimeCapabilities
+import dev.pi.agent.asToolResultOrNull
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.api.FauxProvider
 import dev.pi.ai.auth.AuthManager
@@ -14,6 +15,7 @@ import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingContent
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
@@ -42,9 +44,15 @@ import dev.pi.coding.cli.parseCliArgs
 import dev.pi.coding.cli.runAuthCli
 import dev.pi.coding.cli.runCliBackendCli
 import dev.pi.coding.extensions.ExtensionUiContext
+import dev.pi.coding.modes.interactive.AssistantMessageComponent
+import dev.pi.coding.modes.interactive.InteractiveTheme
 import dev.pi.coding.modes.interactive.ModelSelectorItem
 import dev.pi.coding.modes.interactive.ModelSelectorModal
+import dev.pi.coding.modes.interactive.PiThemePalettes
+import dev.pi.coding.modes.interactive.ToolBoxState
+import dev.pi.coding.modes.interactive.ToolRenderers
 import dev.pi.coding.modes.runRpcMode
+import dev.pi.tui.util.stripAnsi
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
@@ -58,6 +66,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -210,7 +222,8 @@ class CliBackendIntegrationTest {
         val codexDriver = ScriptedCliDriver(KnownProvider.CODEX_CLI, KnownApi.CLI_CODEX, expireFirstResume = true)
         val agyDriver = ScriptedCliDriver(KnownProvider.AGY_CLI, KnownApi.CLI_AGY)
         val registry = CliBackendRegistry(
-            processPool = CliProcessPool(),
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
             platformSupported = { true },
             executableResolver = { cmd, _ -> "/bin/$cmd" },
             initialDrivers = listOf(codexDriver, agyDriver),
@@ -678,6 +691,244 @@ class CliBackendIntegrationTest {
 
         inCh.close()
         rpcJob.join()
+        session.close()
+    }
+
+    @Test
+    fun agyToolRenderersAndThinkingCueRenderCleanlyAcrossV2Themes() {
+        // 1. Multi-line PowerShell command prefers toolSummary and displays [exit 1] badge
+        val psArgs = kotlinx.serialization.json.buildJsonObject {
+            put("command", kotlinx.serialization.json.JsonPrimitive("\$lib = 'pi-cli\\lib'\nGet-ChildItem \$lib"))
+            put("summary", kotlinx.serialization.json.JsonPrimitive("Inspect SDK HTTP APIs via javap"))
+        }
+        val psDetails = kotlinx.serialization.json.buildJsonObject {
+            put("exitCode", kotlinx.serialization.json.JsonPrimitive(1))
+        }
+        val psHeader = stripAnsi(ToolRenderers.renderHeader("powershell", psArgs, ToolBoxState.ERROR, psDetails))
+        assertTrue("ps>" in psHeader, "PowerShell must render ps> verb: $psHeader")
+        assertTrue("Inspect SDK HTTP APIs via javap" in psHeader, "Multi-line command should show summary: $psHeader")
+        assertTrue("[exit 1]" in psHeader, "Failed command must display [exit 1] badge: $psHeader")
+
+        // 2. read_file metadata header is excluded from line count and line numbering
+        val readOut = "Showing lines 1-2 of 2\npackage demo\nfun main() {}"
+        val readMeta = stripAnsi(
+            ToolRenderers.renderTimelineMeta("read", kotlinx.serialization.json.JsonObject(emptyMap()), readOut, ToolBoxState.SUCCESS, null),
+        )
+        assertEquals("2 lines", readMeta)
+        val readBody = stripAnsi(
+            ToolRenderers.renderBody("read", kotlinx.serialization.json.JsonObject(emptyMap()), readOut, null, expanded = true).orEmpty(),
+        )
+        assertTrue("   1  package demo" in readBody, "File line 1 must be numbered 1 after AGY header:\n$readBody")
+
+        // 3. edit header honors both lowercase `edits` and legacy PascalCase `Edits`
+        val legacyEditArgs = kotlinx.serialization.json.buildJsonObject {
+            put("path", kotlinx.serialization.json.JsonPrimitive("App.kt"))
+            put(
+                "Edits",
+                kotlinx.serialization.json.buildJsonArray {
+                    add(kotlinx.serialization.json.JsonObject(emptyMap()))
+                    add(kotlinx.serialization.json.JsonObject(emptyMap()))
+                },
+            )
+        }
+        val editDetails = kotlinx.serialization.json.buildJsonObject {
+            put("firstChangedLine", kotlinx.serialization.json.JsonPrimitive(42))
+        }
+        val editHeader = stripAnsi(ToolRenderers.renderHeader("edit", legacyEditArgs, ToolBoxState.SUCCESS, editDetails))
+        assertTrue("App.kt:42" in editHeader && "2 edits" in editHeader, "Edit header mismatch: $editHeader")
+
+        // 4. AGY internal coordination tools render compact summaries
+        val planHeader = stripAnsi(
+            ToolRenderers.renderHeader(
+                "plan",
+                kotlinx.serialization.json.buildJsonObject { put("summary", kotlinx.serialization.json.JsonPrimitive("2/4 · Fix ACP")) },
+                ToolBoxState.SUCCESS,
+                null,
+            ),
+        )
+        assertTrue("plan" in planHeader && "2/4 · Fix ACP" in planHeader, "Plan header mismatch: $planHeader")
+
+        // 5. Thinking block displays clear `thinking` cue in v2 themes without banned ornaments
+        val prevPalette = InteractiveTheme.current
+        try {
+            val banned = listOf("◆", "◇", "◈", "✧", "✦", "◦", "╭", "╰", "▎", "┆")
+            val msg = AssistantMessage(
+                content = listOf(ThinkingContent("Checking OkHttp cancellation paths.")),
+                api = KnownApi.CLI_AGY,
+                provider = KnownProvider.AGY_CLI,
+                model = "gemini-4-neon",
+                stopReason = StopReason.TOOL_USE,
+            )
+            for (pal in listOf(PiThemePalettes.GRIS_WATERCOLOR, PiThemePalettes.GRIS_NOCTURNE, PiThemePalettes.GRIS_MONOLITH)) {
+                InteractiveTheme.applyTheme(pal)
+                val rendered = AssistantMessageComponent(msg, showThinking = true).render(100).joinToString("\n") { stripAnsi(it) }
+                assertTrue("thinking" in rendered, "Expected clear thinking cue in ${pal.name}:\n$rendered")
+                assertTrue("Checking OkHttp cancellation paths." in rendered)
+                for (sym in banned) {
+                    assertFalse(sym in rendered, "Banned glyph '$sym' leaked in ${pal.name}:\n$rendered")
+                }
+            }
+        } finally {
+            InteractiveTheme.applyTheme(prevPalette)
+        }
+    }
+
+    @Test
+    fun cliModeExternalToolOutputIsGuardedByOutputGuardAndSpilledToTempFile() = runTest {
+        val fs = InMemoryFileSystem()
+        val bigPayload = "0123456789abcdef\n".repeat(20_000) // ~340 KB (> 100 KB OutputGuard limit)
+        val agyPool = CliProcessPool(enableBackgroundReaper = false)
+        val agyDriver = object : CliDriver {
+            override val providerId = KnownProvider.AGY_CLI
+            override val api = KnownApi.CLI_AGY
+            override val capabilities = RuntimeCapabilities(executesToolsExternally = true)
+            override suspend fun probeStatus(config: SingleCliBackendConfig) =
+                CliProbeStatus(providerId, CliAvailabilityState.READY, "/bin/agy")
+            override suspend fun executeTurn(
+                request: CliTurnRequest,
+                emit: AgentEventSink,
+                onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+            ): CliTurnOutcome {
+                val assembler = CliEventAssembler(
+                    model = request.model,
+                    thinkingLevel = request.thinkingLevel,
+                    vendor = "agy",
+                    emit = emit,
+                    toolResultGuard = request.toolResultGuard,
+                )
+                assembler.beginRun(request.initialPrompts)
+                assembler.onToolStart("huge-read", "read_file", JsonObject(emptyMap()), acpKind = "read", title = "big.log")
+                assembler.onToolEnd("huge-read", output = bigPayload, isError = false)
+                assembler.onTextDelta("Inspected big.log.")
+                val msgs = assembler.finishRun(StopReason.STOP)
+                return CliTurnOutcome(msgs, "agy-guard-1", "agy-acp")
+            }
+            override fun loginCommand(config: SingleCliBackendConfig) = "agy" to listOf("login")
+        }
+        val cliRegistry = CliBackendRegistry(
+            processPool = agyPool,
+            discoveryCachePath = null,
+            executableResolver = { _, _ -> "/bin/agy" },
+            platformSupported = { true },
+            initialDrivers = listOf(agyDriver),
+        )
+        val sm = SessionManager.create("/repo", "/repo/.sessions", fs)
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                cliBackend = "agy",
+                cliBackendRegistry = cliRegistry,
+                trustProjectConfig = true,
+                sessionManager = sm,
+                fs = fs,
+            ),
+        )
+
+        session.prompt("Inspect big.log")
+
+        val toolRes = session.messages.mapNotNull { it.asToolResultOrNull() }.single()
+        val text = (toolRes.content.first() as TextContent).text
+        assertTrue(text.length < 115_000, "Guarded tool output must be truncated near 100 KB, got ${text.length}")
+        assertTrue("[OutputGuard:" in text, "Expected OutputGuard marker in truncated tool output")
+
+        val details = toolRes.details!!.jsonObject
+        assertEquals("true", details["outputGuarded"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("read_file", details["externalTool"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("agy", details["externalVendor"]?.jsonPrimitive?.contentOrNull)
+        val spillPath = details["fullOutputPath"]?.jsonPrimitive?.contentOrNull
+        assertNotNull(spillPath, "Oversized CLI tool output must spill full content to a temp file")
+        assertEquals(bigPayload, fs.readText(spillPath), "Spill file must preserve full unmodified tool output")
+
+        val persistedFile = sm.getSessionFile()!!
+        val persistedSize = fs.readText(persistedFile).length
+        assertTrue(persistedSize < 140_000, "Persisted session JSONL must not bloat with raw 340 KB output (size=$persistedSize)")
+
+        session.close()
+    }
+
+    @Test
+    fun rpcModeAcceptsLeadingUtf8BomOnCommands() = runTest {
+        val fs = InMemoryFileSystem()
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                trustProjectConfig = true,
+                sessionManager = SessionManager.inMemory("/repo", fs),
+                fs = fs,
+            ),
+        )
+        val inCh = Channel<String>(Channel.UNLIMITED)
+        val responses = mutableListOf<String>()
+        val rpcJob = launch {
+            runRpcMode(
+                session = session,
+                readLine = { inCh.receiveCatching().getOrNull() },
+                writeLine = { line -> responses += line },
+                refreshCliModelsOnStart = false,
+            )
+        }
+        inCh.send("\uFEFF{\"id\":\"bom-1\",\"type\":\"get_state\"}")
+        inCh.send("\uFEFF\uFEFF{\"id\":\"bom-2\",\"type\":\"get_state\"}")
+        inCh.close()
+        rpcJob.join()
+
+        assertTrue(responses.any { "\"id\":\"bom-1\"" in it && "\"success\":true" in it && "\"command\":\"get_state\"" in it }, "BOM-prefixed RPC JSON must parse cleanly: $responses")
+        assertTrue(responses.any { "\"id\":\"bom-2\"" in it && "\"success\":true" in it && "\"command\":\"get_state\"" in it }, "Double-BOM-prefixed RPC JSON must parse cleanly: $responses")
+        session.close()
+    }
+
+    @Test
+    fun agentSessionPersistentBindingLookupTracksBranchesSessionResetsAndInspectorPolicyChanges() = runTest {
+        val fs = InMemoryFileSystem()
+        val sm = SessionManager.inMemory("/repo", fs)
+        val agyDriver = ScriptedCliDriver(KnownProvider.AGY_CLI, KnownApi.CLI_AGY)
+        val registry = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
+            platformSupported = { true },
+            executableResolver = { cmd, _ -> "/bin/$cmd" },
+            initialDrivers = listOf(agyDriver),
+        )
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                cliBackend = "agy",
+                cliBackendRegistry = registry,
+                trustProjectConfig = true,
+                sessionManager = sm,
+                fs = fs,
+            ),
+        )
+
+        assertNull(session.currentCliBinding(KnownProvider.AGY_CLI))
+        session.prompt("Turn 1")
+        val firstBinding = session.currentCliBinding(KnownProvider.AGY_CLI)
+        assertNotNull(firstBinding)
+        val firstLeaf = sm.getLeafId()!!
+
+        // Inspector renders CLI policy badge and immediately reflects runtime cliPermissionOverride change
+        val inspector = dev.pi.coding.modes.interactive.InspectorPanelComponent(
+            session = session,
+            showThinkingProvider = { true },
+            expandToolsProvider = { false },
+            recentToolsProvider = { emptyList() },
+        )
+        val renderYolo = inspector.render(40, 26).joinToString("\n") { stripAnsi(it) }
+        assertTrue("yolo" in renderYolo.lowercase(), "Inspector must show initial yolo policy:\n$renderYolo")
+        assertTrue(firstBinding.remoteSessionId.take(10) in renderYolo, "Inspector must show remoteSessionId prefix")
+
+        session.cliPermissionOverride = CliPermissionPolicy.PLAN
+        val renderPlan = inspector.render(40, 26).joinToString("\n") { stripAnsi(it) }
+        assertTrue("plan" in renderPlan.lowercase(), "Inspector cache must invalidate on cliPermissionOverride change:\n$renderPlan")
+
+        // Branching back before binding clears currentCliBinding; jumping back restores it; newSession clears it
+        session.branchToEntry(null)
+        assertNull(session.currentCliBinding(KnownProvider.AGY_CLI))
+        session.branchToEntry(firstLeaf)
+        assertEquals(firstBinding.remoteSessionId, session.currentCliBinding(KnownProvider.AGY_CLI)?.remoteSessionId)
+        session.newSession()
+        assertNull(session.currentCliBinding(KnownProvider.AGY_CLI))
+
         session.close()
     }
 }

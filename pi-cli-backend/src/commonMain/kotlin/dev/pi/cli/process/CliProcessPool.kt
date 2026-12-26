@@ -8,7 +8,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -386,8 +389,12 @@ public class CliProcessPool(
     private suspend fun closeResourcesQuietly(resources: List<PooledCliResource>) {
         if (resources.isEmpty()) return
         withContext(NonCancellable) {
-            for (r in resources) {
-                runCatching { r.close() }
+            if (resources.size == 1) {
+                runCatching { resources[0].close() }
+            } else {
+                coroutineScope {
+                    resources.map { r -> async { runCatching { r.close() } } }.awaitAll()
+                }
             }
         }
     }

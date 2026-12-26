@@ -324,6 +324,7 @@ public class AgentSession(
     public val authManager: AuthManager? = null,
     public val mcpManager: McpManager? = null,
     public val cliBackendRegistry: CliBackendRegistry? = null,
+    cliBindingStore: SessionManagerCliBindingStore? = null,
     initialCliPermissionOverride: CliPermissionPolicy? = null,
     initialCliProtocolOverride: CliProtocolMode? = null,
     initialCustomCliModels: List<Model> = emptyList(),
@@ -365,8 +366,11 @@ public class AgentSession(
         projectTrusted = projectTrusted,
     )
 
+    private val persistentCliBindingStore: SessionManagerCliBindingStore =
+        cliBindingStore ?: SessionManagerCliBindingStore { sessionManager }
+
     public fun currentCliBinding(providerId: String = model.provider): CliSessionBinding? =
-        SessionManagerCliBindingStore { sessionManager }.findLatestBindingOnBranch(providerId)
+        persistentCliBindingStore.findLatestBindingOnBranch(providerId)
 
     @Volatile
     private var customCliModels: List<Model> = initialCustomCliModels

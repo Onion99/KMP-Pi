@@ -192,7 +192,7 @@ public class JsonRpcStdioClient(
         try {
             while (true) {
                 val rawLine = process.readLine() ?: break
-                val trimmed = rawLine.trim()
+                val trimmed = rawLine.trim { it.isWhitespace() || it == '\uFEFF' }
                 if (trimmed.isEmpty()) continue
                 val parsed = runCatching { PiAiJson.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
                 if (parsed == null) {

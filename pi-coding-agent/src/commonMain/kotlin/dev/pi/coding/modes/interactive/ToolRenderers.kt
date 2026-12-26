@@ -23,12 +23,22 @@ public object ToolRenderers {
             raw.substringAfterLast('/').substringAfterLast('\\').ifBlank { raw }
         }
         "bash", "powershell" -> {
-            val cmd = args.str("command")?.replace('\n', ' ')?.trim().orEmpty()
-            if (cmd.length > 24) cmd.take(21) + "..." else cmd
+            val rawCmd = args.str("command").orEmpty()
+            val summary = args.str("summary") ?: args.str("toolSummary")
+            val text = if (!summary.isNullOrBlank() && ('\n' in rawCmd || rawCmd.length > 24)) {
+                summary.replace('\n', ' ').trim()
+            } else {
+                rawCmd.replace('\n', ' ').trim()
+            }
+            if (text.length > 24) text.take(21) + "..." else text
         }
         "grep" -> "/${args.str("pattern").orEmpty()}/"
         "find" -> args.str("pattern") ?: "*"
         "ls" -> args.str("path") ?: "."
+        "plan", "agent", "task" -> {
+            val text = (args.str("summary") ?: toolName).replace('\n', ' ').trim()
+            if (text.length > 24) text.take(21) + "..." else text
+        }
         else -> toolName.removePrefix("mcp__").replace("__", "/")
     }
 
@@ -53,7 +63,12 @@ public object ToolRenderers {
         }
         return when (toolName) {
             "read" -> {
-                val lines = if (outputText.isBlank()) 0 else outputText.count { it == '\n' } + 1
+                val rawLines = if (outputText.isBlank()) 0 else outputText.count { it == '\n' } + 1
+                val lines = if (rawLines > 1 && (outputText.startsWith("Showing lines ") || outputText.startsWith("[Showing lines "))) {
+                    rawLines - 1
+                } else {
+                    rawLines
+                }
                 InteractiveTheme.muted("$lines lines$elapsedSuffix")
             }
             "write" -> {
@@ -134,7 +149,7 @@ public object ToolRenderers {
             }
             "edit" -> {
                 val path = args.str("path") ?: "?"
-                val editCount = (args["edits"] as? JsonArray)?.size ?: 1
+                val editCount = ((args["edits"] as? JsonArray) ?: (args["Edits"] as? JsonArray))?.size ?: 1
                 val firstLine = detailsObj?.int("firstChangedLine")
                 val loc = firstLine?.let { ":$it" }.orEmpty()
                 val plural = if (editCount == 1) "1 edit" else "$editCount edits"
@@ -147,14 +162,20 @@ public object ToolRenderers {
                 "$pendingPrefix${verb("write")} ${pathStyle(path)}  ${InteractiveTheme.muted("$lines lines")}"
             }
             "bash" -> {
-                val cmd = args.str("command")?.replace('\n', ' ')?.let { if (it.length > 72) it.take(69) + "..." else it } ?: ""
+                val cmd = formatShellHeaderTarget(args)
                 val exitBadge = formatExitBadge(detailsObj)
                 "$pendingPrefix${verb("bash")} ${InteractiveTheme.primary(cmd)}$exitBadge"
             }
             "powershell" -> {
-                val cmd = args.str("command")?.replace('\n', ' ')?.let { if (it.length > 72) it.take(69) + "..." else it } ?: ""
+                val cmd = formatShellHeaderTarget(args)
                 val exitBadge = formatExitBadge(detailsObj)
                 "$pendingPrefix${verb("ps>")} ${InteractiveTheme.primary(cmd)}$exitBadge"
+            }
+            "plan", "agent", "task" -> {
+                val summary = args.str("summary")?.replace('\n', ' ')
+                    ?.let { if (it.length > 72) it.take(69) + "..." else it }
+                    ?: compactArgs(args)
+                "$pendingPrefix${verb(toolName)} ${InteractiveTheme.secondary(summary)}"
             }
             "grep" -> {
                 val pat = args.str("pattern") ?: ""
@@ -247,7 +268,7 @@ public object ToolRenderers {
         for (i in lines.indices) {
             if (i > 0) sb.append('\n')
             val line = lines[i]
-            if (line.startsWith("[Showing lines ") || line.startsWith("[More lines remain")) {
+            if (line.startsWith("[Showing lines ") || line.startsWith("Showing lines ") || line.startsWith("[More lines remain")) {
                 sb.append(InteractiveTheme.dim(line))
             } else {
                 val num = InteractiveTheme.muted(lineNum.toString().padStart(gutterWidth) + "  ")
@@ -653,6 +674,18 @@ public object ToolRenderers {
             tokens += line.substring(start, i)
         }
         return tokens
+    }
+
+    private fun formatShellHeaderTarget(args: JsonObject): String {
+        val rawCmd = args.str("command").orEmpty()
+        val summary = args.str("summary") ?: args.str("toolSummary") ?: args.str("description")
+        val preferred = if (!summary.isNullOrBlank() && ('\n' in rawCmd || rawCmd.length > 72)) {
+            summary
+        } else {
+            rawCmd.ifBlank { summary.orEmpty() }
+        }
+        val flat = preferred.replace('\n', ' ').trim()
+        return if (flat.length > 72) flat.take(69) + "..." else flat
     }
 
     private fun formatExitBadge(details: JsonObject?): String {

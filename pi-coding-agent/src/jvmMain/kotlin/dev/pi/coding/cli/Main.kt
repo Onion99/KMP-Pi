@@ -84,8 +84,50 @@ public suspend fun runCli(args: List<String>): Int {
         dispatchArgs = args.drop(2)
     }
 
+    val firstSub = dispatchArgs.firstOrNull()
+    if (firstSub != "auth" && firstSub != "cli" && firstSub != "mcp") {
+        val earlyParsed = parseCliArgs(args)
+        if (earlyParsed.errors.isNotEmpty()) {
+            for (err in earlyParsed.errors) System.err.println("Error: $err")
+            return 1
+        }
+        if (earlyParsed.help) {
+            println(formatCliHelp())
+            return 0
+        }
+        if (earlyParsed.version) {
+            println("pi-kmp $PI_KMP_VERSION")
+            return 0
+        }
+    }
+
+    if (firstSub == "cli") {
+        val fs = defaultFileSystem()
+        val cwd = currentWorkingDir()
+        val cliSettings = SettingsManager.load(
+            cwd = cwd,
+            agentDir = subcommandAgentDir,
+            fs = fs,
+            includeProjectSettings = false,
+        ).getCliBackendsSettings()
+        val cliRegistry = CliBackendRegistry(
+            discoveryCachePath = fs.resolve(resolveAgentDir(subcommandAgentDir, fs), "cli-discovery-cache.json"),
+        )
+        return try {
+            runCliBackendCli(
+                args = dispatchArgs.drop(1),
+                registry = cliRegistry,
+                settings = cliSettings,
+                terminal = JvmAuthTerminal(),
+                cwd = cwd,
+            )
+        } finally {
+            cliRegistry.closeAll()
+        }
+    }
+
     val authManager = createCodingAgentAuthManager(agentDir = subcommandAgentDir)
-    if (dispatchArgs.firstOrNull() == "auth") {
+    if (firstSub == "auth") {
         val fs = defaultFileSystem()
         val cwd = currentWorkingDir()
         val reg = ModelRegistry()
@@ -121,31 +163,7 @@ public suspend fun runCli(args: List<String>): Int {
             cliRegistry.closeAll()
         }
     }
-    if (dispatchArgs.firstOrNull() == "cli") {
-        val fs = defaultFileSystem()
-        val cwd = currentWorkingDir()
-        val cliSettings = SettingsManager.load(
-            cwd = cwd,
-            agentDir = subcommandAgentDir,
-            fs = fs,
-            includeProjectSettings = false,
-        ).getCliBackendsSettings()
-        val cliRegistry = CliBackendRegistry(
-            discoveryCachePath = fs.resolve(resolveAgentDir(subcommandAgentDir, fs), "cli-discovery-cache.json"),
-        )
-        return try {
-            runCliBackendCli(
-                args = dispatchArgs.drop(1),
-                registry = cliRegistry,
-                settings = cliSettings,
-                terminal = JvmAuthTerminal(),
-                cwd = cwd,
-            )
-        } finally {
-            cliRegistry.closeAll()
-        }
-    }
-    if (dispatchArgs.firstOrNull() == "mcp") {
+    if (firstSub == "mcp") {
         return runMcpCli(
             args = dispatchArgs.drop(1),
             cwd = currentWorkingDir(),
@@ -157,18 +175,6 @@ public suspend fun runCli(args: List<String>): Int {
     }
 
     val parsed = parseCliArgs(args)
-    if (parsed.errors.isNotEmpty()) {
-        for (err in parsed.errors) System.err.println("Error: $err")
-        return 1
-    }
-    if (parsed.help) {
-        println(formatCliHelp())
-        return 0
-    }
-    if (parsed.version) {
-        println("pi-kmp $PI_KMP_VERSION")
-        return 0
-    }
 
     val fs = defaultFileSystem()
     val cwd = currentWorkingDir()
@@ -437,7 +443,9 @@ public suspend fun runCli(args: List<String>): Int {
                 val shouldReadPipedStdin = !isInteractiveTty
                 if (shouldReadPipedStdin) {
                     val stdinText = try {
-                        withContext(Dispatchers.IO) { readBoundedStdinText(MAX_PIPED_STDIN_BYTES).trim() }
+                        withContext(Dispatchers.IO) {
+                            readBoundedStdinText(MAX_PIPED_STDIN_BYTES).trim { it.isWhitespace() || it == '\uFEFF' }
+                        }
                     } catch (e: Throwable) {
                         System.err.println("Error reading stdin: ${e.message}")
                         return 1

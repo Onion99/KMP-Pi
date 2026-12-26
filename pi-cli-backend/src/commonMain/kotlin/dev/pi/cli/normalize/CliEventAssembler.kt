@@ -37,6 +37,8 @@ public class CliEventAssembler(
     private val emit: AgentEventSink,
     private val toolUpdateThrottleMs: Long = 16L,
     private val clockMs: () -> Long = ::currentTimeMillis,
+    private val toolResultGuard: ((toolName: String, result: AgentToolResult) -> AgentToolResult)? = null,
+    private val maxToolOutputChars: Int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
 ) {
     private class CopyCreditTextAcc(
         private val immediateThresholdChars: Int = 256,
@@ -124,6 +126,7 @@ public class CliEventAssembler(
         val startMs: Long,
         val outputAcc: CopyCreditTextAcc = CopyCreditTextAcc(),
         var lastDiff: String? = null,
+        var firstChangedLine: Int? = null,
         var lastUpdateEmitMs: Long = Long.MIN_VALUE,
         var updateEmitCount: Int = 0,
     )
@@ -160,6 +163,11 @@ public class CliEventAssembler(
 
     public val isFinished: Boolean
         get() = finished
+
+    public fun isShellTool(callId: String): Boolean {
+        val name = activeTools[callId]?.normalizedName ?: return false
+        return name == "bash" || name == "powershell"
+    }
 
     public suspend fun beginRun(initialPrompts: List<AgentMessage>) {
         if (agentStarted) return
@@ -275,6 +283,7 @@ public class CliEventAssembler(
             rawName = norm.rawToolName,
             args = norm.args,
             startMs = currentTimeMillis(),
+            outputAcc = CopyCreditTextAcc(maxRetainedChars = maxToolOutputChars),
             lastDiff = CliToolNormalizer.extractUnifiedDiff(rawArgs),
         )
         emit(AgentEvent.ToolExecutionStart(toolCallId = callId, toolName = norm.toolName, args = norm.args))
@@ -284,12 +293,14 @@ public class CliEventAssembler(
         callId: String,
         outputDelta: String? = null,
         diff: String? = null,
+        firstChangedLine: Int? = null,
     ) {
         if (finished) return
         val state = activeTools[callId] ?: return
         if (!outputDelta.isNullOrEmpty()) state.outputAcc.append(outputDelta)
         val diffChanged = !diff.isNullOrBlank() && diff != state.lastDiff
         if (diffChanged) state.lastDiff = diff
+        if (firstChangedLine != null) state.firstChangedLine = firstChangedLine
 
         val now = clockMs()
         val shouldEmit = state.updateEmitCount == 0 ||
@@ -305,6 +316,7 @@ public class CliEventAssembler(
             rawToolName = state.rawName,
             vendor = vendor,
             diff = state.lastDiff,
+            firstChangedLine = state.firstChangedLine,
         )
         val partial = AgentToolResult(
             content = listOf(TextContent(previewText)),
@@ -327,6 +339,7 @@ public class CliEventAssembler(
         isError: Boolean = false,
         exitCode: Int? = null,
         diff: String? = null,
+        firstChangedLine: Int? = null,
         extraDetails: JsonObject? = null,
     ) {
         if (finished) return
@@ -341,15 +354,18 @@ public class CliEventAssembler(
             else -> ""
         }
         val finalDiff = diff?.takeIf { it.isNotBlank() } ?: state.lastDiff
+        val finalFirstLine = firstChangedLine ?: state.firstChangedLine
         val details = CliToolNormalizer.buildResultDetails(
             rawToolName = state.rawName,
             vendor = vendor,
             diff = finalDiff,
+            firstChangedLine = finalFirstLine,
             exitCode = exitCode,
             extra = extraDetails,
         )
-        val result = AgentToolResult(
-            content = listOf(TextContent(finalOutput)),
+        val result = guardFinalToolResult(
+            toolName = state.normalizedName,
+            rawOutput = finalOutput,
             details = details,
             isError = isError,
         )
@@ -394,18 +410,38 @@ public class CliEventAssembler(
             emit(AgentEvent.TurnStart)
         }
 
-        // Complete any dangling active tools defensively so ToolExecutionStart/End stay paired.
+        // Preserve a completed final response before draining any stale dangling tools from earlier
+        // steps so the real final AssistantMessage never gets mislabeled TOOL_USE or stripped of usage.
+        var preservedFinalAssistant: AgentMessage? = null
         if (activeTools.isNotEmpty()) {
+            val openOwnsDanglingTool = assistantOpen && activeBlocks.any { it is ToolCall && it.id in activeTools }
+            if (assistantOpen && !openOwnsDanglingTool) {
+                preservedFinalAssistant = closeAssistantMessage(
+                    stopReason = stopReason,
+                    errorMessage = errorMessage,
+                    includeUsage = true,
+                )
+            }
             val dangling = activeTools.keys.toList()
             for (id in dangling) {
                 val st = activeTools.remove(id) ?: continue
                 if (assistantOpen) {
-                    closeAssistantMessage(stopReason = StopReason.TOOL_USE, errorMessage = null, includeUsage = false)
+                    closeAssistantMessage(
+                        stopReason = StopReason.TOOL_USE,
+                        errorMessage = null,
+                        includeUsage = (stopReason == StopReason.STOP),
+                    )
                 }
                 val errText = errorMessage ?: if (stopReason == StopReason.ABORTED) "Aborted" else "Interrupted"
-                val res = AgentToolResult(
-                    content = listOf(TextContent(stateTextOr(st, errText))),
-                    details = CliToolNormalizer.buildResultDetails(st.rawName, vendor, diff = st.lastDiff),
+                val res = guardFinalToolResult(
+                    toolName = st.normalizedName,
+                    rawOutput = stateTextOr(st, errText),
+                    details = CliToolNormalizer.buildResultDetails(
+                        st.rawName,
+                        vendor,
+                        diff = st.lastDiff,
+                        firstChangedLine = st.firstChangedLine,
+                    ),
                     isError = true,
                 )
                 emit(AgentEvent.ToolExecutionEnd(id, st.normalizedName, res, isError = true))
@@ -426,6 +462,7 @@ public class CliEventAssembler(
         }
 
         val finalAssistant: AgentMessage = when {
+            preservedFinalAssistant != null -> preservedFinalAssistant
             assistantOpen -> closeAssistantMessage(stopReason = stopReason, errorMessage = errorMessage, includeUsage = true)
             lastClosedAssistant != null && stepToolResults.isNotEmpty() && stopReason == StopReason.STOP -> {
                 // Close the completed tool step and emit a brief final stop assistant message only if error/abort.
@@ -476,6 +513,50 @@ public class CliEventAssembler(
 
     private fun stateTextOr(st: ActiveToolState, fallback: String): String =
         st.outputAcc.fullText().ifBlank { fallback }
+
+    private fun guardFinalToolResult(
+        toolName: String,
+        rawOutput: String,
+        details: JsonObject,
+        isError: Boolean,
+    ): AgentToolResult {
+        val guard = toolResultGuard
+        if (guard != null) {
+            return guard(
+                toolName,
+                AgentToolResult(
+                    content = listOf(TextContent(rawOutput)),
+                    details = details,
+                    isError = isError,
+                ),
+            )
+        }
+        val bounded = boundDirectOutput(rawOutput, maxToolOutputChars)
+        return AgentToolResult(
+            content = listOf(TextContent(bounded)),
+            details = details,
+            isError = isError,
+        )
+    }
+
+    private fun boundDirectOutput(text: String, maxChars: Int): String {
+        if (maxChars <= 0 || text.length <= maxChars) return text
+        val headLen = (maxChars / 2).coerceAtLeast(1024).coerceAtMost(text.length)
+        val tailLen = (maxChars - headLen).coerceAtLeast(0).coerceAtMost(text.length - headLen)
+        val omitted = (text.length - headLen - tailLen).coerceAtLeast(0)
+        return buildString(headLen + tailLen + 96) {
+            append(text, 0, headLen)
+            append("\n\n[CliEventAssembler: omitted ").append(omitted).append(" chars (exceeded ")
+                .append(maxChars).append(" char retention limit)]\n\n")
+            if (tailLen > 0) {
+                append(text, text.length - tailLen, text.length)
+            }
+        }
+    }
+
+    public companion object {
+        public const val DEFAULT_MAX_TOOL_OUTPUT_CHARS: Int = 4 * 1024 * 1024
+    }
 
     private fun invalidatePartialCache() {
         cachedPartialAsst = null

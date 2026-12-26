@@ -3,6 +3,7 @@ package dev.pi.cli
 import dev.pi.agent.AgentEvent
 import dev.pi.agent.AgentMessage
 import dev.pi.agent.RuntimeCapabilities
+import dev.pi.agent.asAssistantOrNull
 import dev.pi.agent.asToolResultOrNull
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.model.AssistantMessage
@@ -13,6 +14,7 @@ import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolResultMessage
+import dev.pi.ai.model.Usage
 import dev.pi.ai.model.UserMessage
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
@@ -386,5 +388,146 @@ class CliBackendCoreTests {
         assertTrue(finalText.startsWith("line-0\n"))
         assertTrue(finalText.endsWith("line-500\n"))
         assertEquals(501, finalText.lines().count { it.isNotEmpty() })
+    }
+
+    @Test
+    fun eventAssemblerPreservesFinalStopReasonAndUsageEvenWithStaleDanglingTool() = runTest {
+        val events = mutableListOf<AgentEvent>()
+        val model = Model("gemini-4-neon", "Gemini Neon", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "")
+        val asm = CliEventAssembler(
+            model = model,
+            thinkingLevel = ThinkingLevel.HIGH,
+            vendor = "agy",
+            emit = { events += it },
+        )
+        asm.beginRun(listOf(UserMessage("audit").toAgentMessage()))
+        asm.onToolStart("tc-stale", "read_file", buildJsonObject { put("Path", "A.kt") })
+        asm.onToolStart("tc-ok", "read_file", buildJsonObject { put("Path", "B.kt") })
+        asm.onToolEnd("tc-ok", output = "ok")
+        // Next step produces the final response while tc-stale was never ended by a buggy backend
+        asm.onTextDelta("Final comprehensive report.")
+        asm.updateUsage(Usage(input = 500, output = 80, cacheRead = 100, totalTokens = 580))
+
+        val msgs = asm.finishRun(StopReason.STOP)
+        val reportAsst = msgs.mapNotNull { it.asAssistantOrNull() }.firstOrNull { it.textContent() == "Final comprehensive report." }
+        assertNotNull(reportAsst)
+        assertEquals(StopReason.STOP, reportAsst.stopReason, "Final response must keep StopReason.STOP, not TOOL_USE")
+        assertEquals(500L, reportAsst.usage.input, "Final response must preserve token usage")
+        assertEquals(80L, reportAsst.usage.output)
+        assertTrue(events.any { it is AgentEvent.ToolExecutionEnd && it.toolCallId == "tc-stale" })
+    }
+
+    @Test
+    fun computeUnifiedDiffMyersPropertyTestReconstructsNewTextAcrossMultiHunkAndEdgeCases() {
+        fun applyUnifiedDiff(oldText: String, diff: String): String {
+            val normOld = oldText.replace("\r\n", "\n").replace('\r', '\n')
+            if (diff.isEmpty()) return normOld
+            val oldLines = if (normOld.isEmpty()) emptyList() else normOld.split('\n')
+            val out = mutableListOf<String>()
+            var oldCursor = 0
+            val diffLines = diff.split('\n')
+            var i = 0
+            while (i < diffLines.size) {
+                val hdr = diffLines[i++]
+                assertTrue(hdr.startsWith("@@ -"), "Expected hunk header at line ${i - 1}: $hdr")
+                val oldRange = hdr.substringAfter("@@ -").substringBefore(" +")
+                val oldStart = oldRange.substringBefore(',').toInt()
+                val oldCount = oldRange.substringAfter(',').toInt()
+                val targetStartIdx = if (oldStart == 0 && oldCount == 0) 0 else oldStart - 1
+                while (oldCursor < targetStartIdx) {
+                    out += oldLines[oldCursor++]
+                }
+                while (i < diffLines.size && !diffLines[i].startsWith("@@ ")) {
+                    val dl = diffLines[i++]
+                    when (dl.firstOrNull()) {
+                        ' ' -> {
+                            assertEquals(oldLines[oldCursor], dl.substring(1), "Context line mismatch at $oldCursor")
+                            out += oldLines[oldCursor++]
+                        }
+                        '-' -> {
+                            assertEquals(oldLines[oldCursor], dl.substring(1), "Removed line mismatch at $oldCursor")
+                            oldCursor++
+                        }
+                        '+' -> out += dl.substring(1)
+                        else -> error("Unexpected diff prefix: $dl")
+                    }
+                }
+            }
+            while (oldCursor < oldLines.size) {
+                out += oldLines[oldCursor++]
+            }
+            return out.joinToString("\n")
+        }
+
+        // 1. Edge cases: empty, trailing newline, CRLF, pure insert/delete, single-line
+        val edgePairs = listOf(
+            "" to "hello",
+            "hello" to "",
+            "a\n" to "a\nb",
+            "a\nb" to "a\n",
+            "a\n" to "a\nb\n",
+            "a\nb\n" to "a\n",
+            "a\r\nb\r\nc\r\n" to "a\nB\nc\n",
+            "a\nb" to "a\nb\nc",
+            "a\nb\nc" to "a\nb",
+            "a\nc" to "a\nb\nc",
+            "a\nb\nc" to "a\nc",
+            "\n\nX" to "\n\nY",
+            "same\nfile" to "same\nfile",
+        )
+        for ((oldStr, newStr) in edgePairs) {
+            val (diff, firstLine) = CliToolNormalizer.computeUnifiedDiff(oldStr, newStr)
+            val normOld = oldStr.replace("\r\n", "\n").replace('\r', '\n')
+            val normNew = newStr.replace("\r\n", "\n").replace('\r', '\n')
+            if (normOld == normNew) {
+                assertEquals("", diff)
+                assertEquals(null, firstLine)
+            } else {
+                assertNotNull(firstLine)
+                assertEquals(normNew, applyUnifiedDiff(oldStr, diff), "Reconstruction failed for old='$oldStr' new='$newStr'\ndiff:\n$diff")
+            }
+        }
+
+        // 2. Large 2,000-line file with 2 hunks separated by 650 lines (previously collapsed to 1,309-line dump!)
+        val baseLines = (1..2000).map { "    val item_$it = \"val_$it\"" }
+        val bigOld = baseLines.joinToString("\n") + "\n"
+        val bigNewLines = baseLines.toMutableList().apply {
+            this[399] = "    val item_400 = \"UPDATED_400\""
+            this[1049] = "    val item_1050 = \"UPDATED_1050\""
+        }
+        val bigNew = bigNewLines.joinToString("\n") + "\n"
+        val (bigDiff, bigFirstLine) = CliToolNormalizer.computeUnifiedDiff(bigOld, bigNew)
+        assertEquals(400, bigFirstLine)
+        val hunkHeaders = bigDiff.lines().filter { it.startsWith("@@ ") }
+        assertEquals(2, hunkHeaders.size, "650-line gap must emit 2 minimal hunks, not whole-region dump")
+        assertTrue(bigDiff.lines().size <= 22, "Compact 2-hunk diff must stay <=22 lines, got ${bigDiff.lines().size}")
+        assertEquals(bigNew, applyUnifiedDiff(bigOld, bigDiff))
+
+        // 3. Deterministic randomized multi-hunk property test (80 cases)
+        val rng = kotlin.random.Random(20261226)
+        repeat(80) { caseIdx ->
+            val len = rng.nextInt(1, 120)
+            val orig = (0 until len).map { "L$it:${rng.nextInt(1000)}" }.toMutableList()
+            val mod = orig.toMutableList()
+            val edits = rng.nextInt(1, 8)
+            repeat(edits) {
+                if (mod.isEmpty() || rng.nextInt(3) == 0) {
+                    val pos = rng.nextInt(0, mod.size + 1)
+                    mod.add(pos, "INS_${caseIdx}_${rng.nextInt(999)}")
+                } else if (rng.nextInt(2) == 0) {
+                    val pos = rng.nextInt(0, mod.size)
+                    mod.removeAt(pos)
+                } else {
+                    val pos = rng.nextInt(0, mod.size)
+                    mod[pos] = "MOD_${caseIdx}_${rng.nextInt(999)}"
+                }
+            }
+            val trailingOld = if (rng.nextBoolean()) "\n" else ""
+            val trailingNew = if (rng.nextBoolean()) "\n" else ""
+            val o = orig.joinToString("\n") + trailingOld
+            val n = mod.joinToString("\n") + trailingNew
+            val (d, _) = CliToolNormalizer.computeUnifiedDiff(o, n, contextLines = rng.nextInt(0, 4))
+            assertEquals(n, applyUnifiedDiff(o, d), "Randomized case $caseIdx failed to reconstruct")
+        }
     }
 }

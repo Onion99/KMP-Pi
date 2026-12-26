@@ -977,10 +977,23 @@ public class AssistantMessageComponent(
             ) {
                 existingThinking
             } else {
-                val built = ArrayList<String>(if (showThinking) thinkingPreviewLines.size + 4 else 1)
+                val built = ArrayList<String>(if (showThinking) thinkingPreviewLines.size + 5 else 1)
                 val isClassicBoxed = pal.style == PiTuiStyle.CLASSIC_BOXED
-                val indentStr = if (isClassicBoxed) "  " + InteractiveTheme.borderSubtle("┆ ") else " ".repeat(bodyIndent)
+                val isHairline = pal.style == PiTuiStyle.HAIRLINE
+                val indentStr = when {
+                    isClassicBoxed -> "  " + InteractiveTheme.borderSubtle("┆ ")
+                    isHairline -> " ".repeat((bodyIndent - 2).coerceAtLeast(0)) + InteractiveTheme.borderSubtle("▏ ")
+                    else -> " ".repeat(bodyIndent)
+                }
                 if (showThinking) {
+                    if (!isClassicBoxed) {
+                        val eyebrowIndent = if (isHairline) indentStr else " ".repeat(bodyIndent)
+                        built += InteractiveTheme.wrapWithColumnMargins(
+                            InteractiveTheme.fillCanvas(eyebrowIndent + InteractiveTheme.muted("thinking"), colW),
+                            leftM,
+                            rightM,
+                        )
+                    }
                     val innerW = (colW - bodyIndent - 2).coerceAtLeast(8)
                     for (i in thinkingPreviewLines.indices) {
                         val line = thinkingPreviewLines[i].toString()
@@ -1864,6 +1877,8 @@ public class InspectorPanelComponent(
     private var cachedMcpSnaps: List<dev.pi.coding.mcp.McpServerSnapshot>? = null
     private var cachedExtWidgets: List<ExtensionWidgetSnapshot>? = null
     private var cachedExtStatuses: List<ExtensionStatusSnapshot>? = null
+    private var cachedCliPolicy: dev.pi.cli.config.CliPermissionPolicy? = null
+    private var cachedCliBindingId: String? = null
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
 
@@ -1900,6 +1915,8 @@ public class InspectorPanelComponent(
         val mcpSnaps = session.mcpManager?.getSnapshots() ?: EMPTY_MCP_SNAPS
         val extWidgets = extensionWidgetsProvider()
         val extStatuses = extensionStatusesProvider()
+        val cliPolicy = if (model.isCliBackend) session.effectiveCliPermissionPolicy() else null
+        val cliBindingId = if (model.isCliBackend) session.currentCliBinding(model.provider)?.remoteSessionId?.take(10) else null
         val themeVer = InteractiveTheme.version
 
         if (
@@ -1918,6 +1935,8 @@ public class InspectorPanelComponent(
             cachedMcpSnaps === mcpSnaps &&
             cachedExtWidgets === extWidgets &&
             cachedExtStatuses === extStatuses &&
+            cachedCliPolicy == cliPolicy &&
+            cachedCliBindingId == cliBindingId &&
             cachedThemeVersion == themeVer
         ) {
             return cachedLines!!
@@ -1953,11 +1972,9 @@ public class InspectorPanelComponent(
         // MODEL
         section("MODEL")
         rows += truncateToWidth(AnsiColors.bold(InteractiveTheme.primary(model.id)), innerW)
-        if (model.isCliBackend) {
-            val policy = session.effectiveCliPermissionPolicy()
-            val policyTag = formatCliPolicyBadge(model.provider, policy)
-            val bindingId = session.currentCliBinding()?.remoteSessionId?.take(10)
-            val cliMeta = if (bindingId != null) "$policyTag · $bindingId" else policyTag
+        if (model.isCliBackend && cliPolicy != null) {
+            val policyTag = formatCliPolicyBadge(model.provider, cliPolicy)
+            val cliMeta = if (cliBindingId != null) "$policyTag · $cliBindingId" else policyTag
             rows += truncateToWidth(InteractiveTheme.accent(cliMeta), innerW)
         }
         val stageColor = InteractiveTheme.effortColor(thinking)
@@ -2124,6 +2141,8 @@ public class InspectorPanelComponent(
         cachedMcpSnaps = mcpSnaps
         cachedExtWidgets = extWidgets
         cachedExtStatuses = extStatuses
+        cachedCliPolicy = cliPolicy
+        cachedCliBindingId = cliBindingId
         cachedThemeVersion = themeVer
         cachedLines = out
         return out

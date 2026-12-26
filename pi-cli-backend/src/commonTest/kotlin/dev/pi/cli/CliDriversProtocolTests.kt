@@ -6,6 +6,8 @@ import dev.pi.agent.AgentTurnRequest
 import dev.pi.agent.AgentContext
 import dev.pi.agent.AgentLoopConfig
 import dev.pi.agent.asAssistantOrNull
+import dev.pi.agent.asToolResultOrNull
+import dev.pi.agent.asUserOrNull
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
@@ -13,7 +15,9 @@ import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.ToolCall
 import dev.pi.ai.model.UserMessage
 import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.cli.config.CliBackendsSettings
@@ -30,6 +34,7 @@ import dev.pi.cli.driver.CliDriver
 import dev.pi.cli.driver.CliMcpServerSpec
 import dev.pi.cli.driver.CliProbeStatus
 import dev.pi.cli.driver.CliAvailabilityState
+import dev.pi.cli.driver.CliSessionExpiredException
 import dev.pi.cli.driver.CliTurnOutcome
 import dev.pi.cli.driver.CliTurnRequest
 import dev.pi.cli.driver.CodexAppServerDriver
@@ -51,7 +56,10 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -1433,5 +1441,578 @@ class CliDriversProtocolTests {
         assertTrue("--mode" in agyFallbackArgs && "auto" in agyFallbackArgs)
         assertTrue("--dangerously-skip-permissions" in agyFallbackArgs)
         assertFalse("--sandbox" in agyFallbackArgs)
+    }
+
+    @Test
+    fun agyAcpPrefersSessionResumeAndDropsSessionLoadHistoricalReplayWithoutSwallowingPrompt() = runTest {
+        val model = Model("gemini-4-neon", "Gemini Neon (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true)
+        val binding = CliSessionBinding(
+            providerId = KnownProvider.AGY_CLI,
+            protocol = "agy-acp",
+            remoteSessionId = "agy-hist-1",
+            syncedLeafEntryId = "leaf-1",
+            cwd = "/repo",
+            modelId = "gemini-4-neon",
+        )
+
+        // 1. When agent advertises sessionCapabilities.resume, driver MUST call session/resume (not session/load)
+        val resumePool = CliProcessPool(enableBackgroundReaper = false)
+        val resumeMethods = mutableListOf<String>()
+        val resumeDriver = AgyCliDriver(
+            processPool = resumePool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: return@FakeStdioLineProcess
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        resumeMethods += method
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"load":{}}}}}""")
+                            "session/resume" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-hist-1","configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]}}""")
+                            "session/prompt" -> {
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-hist-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"TURN2_RESUME_OK"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn","_meta":{"antigravity":{"turnUsage":{"inputTokens":300,"outputTokens":40,"cachedReadTokens":120,"thoughtTokens":15,"totalTokens":340}}}}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val resumeOut = resumeDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = model,
+                thinkingLevel = ThinkingLevel.HIGH,
+                initialPrompts = listOf(UserMessage("Turn 2 user prompt", timestamp = 20L).toAgentMessage()),
+                promptText = "Turn 2 user prompt",
+                existingBinding = binding,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertTrue("session/resume" in resumeMethods, "Driver must prefer session/resume when advertised")
+        assertFalse("session/load" in resumeMethods, "Driver must not call session/load when session/resume succeeds")
+        assertEquals("Turn 2 user prompt", (resumeOut.messages.first().asUserOrNull()?.content?.first() as? TextContent)?.text)
+        val resumeAsst = resumeOut.messages.last().asAssistantOrNull()!!
+        assertEquals(StopReason.STOP, resumeAsst.stopReason)
+        assertEquals("TURN2_RESUME_OK", resumeAsst.textContent())
+        assertEquals(300L, resumeAsst.usage.input)
+        assertEquals(120L, resumeAsst.usage.cacheRead)
+        resumePool.closeAll()
+
+        // 2. When only session/load is supported and it replays full Turn 1 history BEFORE replying,
+        //    driver must ignore replay notifications so Turn 2 user prompt, tool results, and usage stay clean.
+        val loadPool = CliProcessPool(enableBackgroundReaper = false)
+        val loadEvents = mutableListOf<AgentEvent>()
+        val loadDriver = AgyCliDriver(
+            processPool = loadPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: return@FakeStdioLineProcess
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}""")
+                            "session/load" -> {
+                                // Replay historical Turn 1 notifications BEFORE answering session/load (exact AGY behavior)
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-hist-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Old Turn 1 prompt"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-hist-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Old Turn 1 thinking"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-hist-1","update":{"sessionUpdate":"tool_call","toolCallId":"old-tc-1","name":"read_file","status":"completed","kind":"read","rawInput":{"Path":"old.kt"},"rawOutput":"old content"}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-hist-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Old Turn 1 answer"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-hist-1"}}""")
+                            }
+                            "session/prompt" -> {
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-hist-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fresh Turn 2 answer"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":25,"totalTokens":115}}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val loadOut = loadDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = model,
+                thinkingLevel = ThinkingLevel.HIGH,
+                initialPrompts = listOf(UserMessage("Turn 2 prompt after idle", timestamp = 30L).toAgentMessage()),
+                promptText = "Turn 2 prompt after idle",
+                existingBinding = binding,
+            ),
+            emit = { loadEvents += it },
+            onLiveSteerSink = {},
+        )
+        assertEquals(2, loadOut.messages.size, "Replay must not leak old messages or fake Interrupted tool results: ${loadOut.messages}")
+        assertEquals("Turn 2 prompt after idle", (loadOut.messages[0].asUserOrNull()?.content?.first() as? TextContent)?.text)
+        val loadAsst = loadOut.messages[1].asAssistantOrNull()!!
+        assertEquals("Fresh Turn 2 answer", loadAsst.textContent())
+        assertEquals(StopReason.STOP, loadAsst.stopReason)
+        assertEquals(90L, loadAsst.usage.input)
+        assertTrue(loadEvents.none { it is AgentEvent.ToolExecutionStart && it.toolCallId == "old-tc-1" })
+        loadPool.closeAll()
+    }
+
+    @Test
+    fun agyAcpHandlesInlineCompletedToolCallShellExitCodeRealEditDiffAndInternalTools() = runTest {
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        val oldFile = (1..20).joinToString("\n") { "line $it" }
+        val newFile = (1..20).joinToString("\n") {
+            when (it) {
+                3 -> "line 3 UPDATED"
+                17 -> "line 17 UPDATED"
+                else -> "line $it"
+            }
+        }
+        val oldEsc = PiAiJson.encodeToString(kotlinx.serialization.json.JsonPrimitive.serializer(), kotlinx.serialization.json.JsonPrimitive(oldFile))
+        val newEsc = PiAiJson.encodeToString(kotlinx.serialization.json.JsonPrimitive.serializer(), kotlinx.serialization.json.JsonPrimitive(newFile))
+
+        val events = mutableListOf<AgentEvent>()
+        val driver = AgyCliDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1}}""")
+                            "session/new" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-live-1"}}""")
+                            "session/prompt" -> {
+                                // 1. Fast inline-completed read_file (NO subsequent tool_call_update)
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-live-1","update":{"sessionUpdate":"tool_call","toolCallId":"fast-read-1","name":"read_file","status":"completed","kind":"read","rawInput":{"Path":"F:\\repo\\App.kt","StartLine":1,"EndLine":2},"rawOutput":"Showing lines 1-2 of 2\nline1\nline2"}}}""")
+                                // 2. PowerShell run_command returning status=completed but exit code 1 in output
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-live-1","update":{"sessionUpdate":"tool_call","toolCallId":"ps-fail-1","name":"run_command","status":"in_progress","kind":"execute","rawInput":{"CommandLine":"Get-ChildItem lib -Filter *.jar\njavap Foo","toolSummary":"Inspect SDK classes"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-live-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"ps-fail-1","status":"completed","rawOutput":{"output":"Duration: 1s\nCommand exited with code 1.\n\nCommand output:\nError: class not found"}}}}""")
+                                // 3. edit_file with whole-file oldText/newText + PascalCase Edits/Path
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-live-1","update":{"sessionUpdate":"tool_call","toolCallId":"edit-1","name":"edit_file","status":"completed","kind":"edit","rawInput":{"Path":"F:\\repo\\App.kt","Edits":[{"Target":"line 3","Replacement":"line 3 UPDATED"},{"Target":"line 17","Replacement":"line 17 UPDATED"}]},"content":[{"type":"diff","path":"/F:/repo/App.kt","oldText":$oldEsc,"newText":$newEsc}]}}}""")
+                                // 4. AGY internal coordination tools
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-live-1","update":{"sessionUpdate":"tool_call","toolCallId":"plan-1","name":"update_steps","status":"completed","kind":"other","rawInput":{"steps":[{"status":"done","title":"Read files"},{"status":"in_progress","title":"Fix ACP"}]}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-live-1","update":{"sessionUpdate":"tool_call","toolCallId":"sub-1","name":"invoke_subagent","status":"completed","kind":"other","rawInput":{"TypeName":"research","Role":"TUI Auditor","Prompt":"Audit"}}}}""")
+                                // 5. Final answer + turnUsage
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done."}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn","_meta":{"antigravity":{"turnUsage":{"inputTokens":420,"outputTokens":55,"cachedReadTokens":200,"thoughtTokens":30,"totalTokens":475}}}}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        val model = Model("gemini-4-neon", "Gemini Neon (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true)
+        val out = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = model,
+                thinkingLevel = ThinkingLevel.HIGH,
+                initialPrompts = listOf(UserMessage("Fix bugs", timestamp = 1L).toAgentMessage()),
+                promptText = "Fix bugs",
+            ),
+            emit = { events += it },
+            onLiveSteerSink = {},
+        )
+
+        val toolResults = out.messages.mapNotNull { it.asToolResultOrNull() }.associateBy { it.toolCallId }
+        val toolCalls = out.messages.mapNotNull { it.asAssistantOrNull() }.flatMap { it.content.filterIsInstance<ToolCall>() }.associateBy { it.id }
+
+        // 1. Inline-completed read_file finished immediately without fake Interrupted
+        val readRes = toolResults["fast-read-1"]!!
+        assertFalse(readRes.isError)
+        assertTrue((readRes.content.first() as TextContent).text.contains("line1"))
+        val readKeys = toolCalls["fast-read-1"]!!.arguments.keys
+        assertEquals(readKeys.size, readKeys.map { it.lowercase() }.distinct().size, "No case-duplicate keys: $readKeys")
+
+        // 2. PowerShell failure detected via exit code 1 + summary preserved
+        val psCall = toolCalls["ps-fail-1"]!!
+        assertEquals("powershell", psCall.name)
+        assertEquals("Inspect SDK classes", psCall.arguments["summary"]?.jsonPrimitive?.contentOrNull)
+        val psRes = toolResults["ps-fail-1"]!!
+        assertTrue(psRes.isError, "Non-zero exit code must mark tool result as error")
+        assertEquals(1, psRes.details?.jsonObject?.get("exitCode")?.jsonPrimitive?.intOrNull)
+
+        // 3. Edit produces compact multi-hunk unified diff (+2/-2, NOT +20/-20) and normalized `edits`
+        val editCall = toolCalls["edit-1"]!!
+        assertEquals("edit", editCall.name)
+        assertEquals(2, (editCall.arguments["edits"] as? JsonArray)?.size)
+        assertNull(editCall.arguments["Edits"], "PascalCase Edits must not duplicate lowercase edits")
+        assertNull(editCall.arguments["Path"], "PascalCase Path must not duplicate lowercase path")
+        val editDetails = toolResults["edit-1"]!!.details!!.jsonObject
+        assertEquals(3, editDetails["firstChangedLine"]?.jsonPrimitive?.intOrNull)
+        val diff = editDetails["diff"]!!.jsonPrimitive.content
+        val addedLines = diff.lines().count { it.startsWith("+") && !it.startsWith("+++") }
+        val removedLines = diff.lines().count { it.startsWith("-") && !it.startsWith("---") }
+        assertEquals(2, addedLines, "Real diff should only mark 2 added lines, got:\n$diff")
+        assertEquals(2, removedLines, "Real diff should only mark 2 removed lines, got:\n$diff")
+        assertTrue("@@ -1," in diff && "@@ -14," in diff, "Expected 2 separate hunks, got:\n$diff")
+
+        // 4. Internal AGY coordination tools normalized cleanly
+        assertEquals("plan", toolCalls["plan-1"]!!.name)
+        assertEquals("1/2 · Fix ACP", toolCalls["plan-1"]!!.arguments["summary"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("agent", toolCalls["sub-1"]!!.name)
+        assertEquals("research · TUI Auditor", toolCalls["sub-1"]!!.arguments["summary"]?.jsonPrimitive?.contentOrNull)
+
+        // 5. Final answer keeps StopReason.STOP and real turnUsage
+        val finalAsst = out.messages.last().asAssistantOrNull()!!
+        assertEquals("All done.", finalAsst.textContent())
+        assertEquals(StopReason.STOP, finalAsst.stopReason)
+        assertEquals(420L, finalAsst.usage.input)
+        assertEquals(55L, finalAsst.usage.output)
+        assertEquals(200L, finalAsst.usage.cacheRead)
+        assertEquals(30L, finalAsst.usage.reasoning)
+        assertTrue(toolResults.values.none { (it.content.firstOrNull() as? TextContent)?.text == "Interrupted" })
+        pool.closeAll()
+    }
+
+    @Test
+    fun codexAppServerDetachesActiveTurnDuringEnsureThreadAndFiltersCrossThreadNotifications() = runTest {
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        var spawns = 0
+        val driver = CodexAppServerDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                spawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                            "thread/resume" -> {
+                                val reqTid = obj["params"]?.jsonObject?.get("threadId")?.jsonPrimitive?.contentOrNull
+                                if (reqTid == "expired-thread") {
+                                    emitStdout("""{"id":$id,"error":{"code":-32004,"message":"Thread not found: expired-thread"}}""")
+                                } else {
+                                    // Replay notification emitted while thread/resume is still in flight
+                                    emitStdout("""{"method":"item/agentMessage/delta","params":{"threadId":"$reqTid","delta":"HISTORICAL_REPLAY_NOISE"}}""")
+                                    emitStdout("""{"id":$id,"result":{"thread":{"id":"$reqTid","model":"gpt-6-luna"}}}""")
+                                }
+                            }
+                            "thread/start" -> {
+                                emitStdout("""{"id":$id,"result":{"thread":{"id":"fresh-thread-2","model":"gpt-6-luna"}}}""")
+                            }
+                            "turn/start" -> {
+                                val tid = obj["params"]?.jsonObject?.get("threadId")?.jsonPrimitive?.contentOrNull ?: "t"
+                                // Emit a stray notification from another thread that must be ignored
+                                emitStdout("""{"method":"item/agentMessage/delta","params":{"threadId":"other-thread","delta":"STRAY_OTHER_THREAD"}}""")
+                                emitStdout("""{"method":"turn/started","params":{"threadId":"$tid","turn":{"id":"turn-1"}}}""")
+                                emitStdout("""{"method":"item/agentMessage/delta","params":{"threadId":"$tid","delta":"Clean reply"}}""")
+                                emitStdout("""{"method":"turn/completed","params":{"threadId":"$tid","turn":{"id":"turn-1","status":"completed"}}}""")
+                                emitStdout("""{"id":$id,"result":{"turn":{"id":"turn-1"}}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        val model = Model("gpt-6-luna", "GPT-6-Luna", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "", reasoning = true)
+
+        // 1. Expired thread/resume throws CliSessionExpiredException without leaking activeTurn on pooled conn
+        var expiredCaught = false
+        try {
+            driver.executeTurn(
+                request = CliTurnRequest(
+                    cwd = "/repo",
+                    model = model,
+                    thinkingLevel = ThinkingLevel.MEDIUM,
+                    initialPrompts = listOf(UserMessage("First try", timestamp = 1L).toAgentMessage()),
+                    promptText = "First try",
+                    existingBinding = dev.pi.cli.session.CliSessionBinding(
+                        providerId = KnownProvider.CODEX_CLI,
+                        protocol = "codex-app-server",
+                        remoteSessionId = "expired-thread",
+                        syncedLeafEntryId = "e1",
+                        cwd = "/repo",
+                        modelId = "gpt-6-luna",
+                    ),
+                ),
+                emit = {},
+                onLiveSteerSink = {},
+            )
+        } catch (_: CliSessionExpiredException) {
+            expiredCaught = true
+        }
+        assertTrue(expiredCaught, "Missing thread must throw CliSessionExpiredException")
+
+        // 2. Subsequent cold start reuses the exact same warm pooled process (spawns == 1) and runs cleanly
+        val coldOut = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = model,
+                thinkingLevel = ThinkingLevel.MEDIUM,
+                initialPrompts = listOf(UserMessage("Fresh start", timestamp = 2L).toAgentMessage()),
+                promptText = "Fresh start",
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(1, spawns, "Warm pooled connection must remain reusable after ensureThread failure")
+        assertEquals("fresh-thread-2", coldOut.remoteSessionId)
+        assertEquals("gpt-6-luna", coldOut.resolvedModel)
+        assertEquals(2, coldOut.messages.size, "Must contain initial UserMessage + final AssistantMessage")
+        assertEquals("Clean reply", coldOut.messages.last().asAssistantOrNull()?.textContent())
+
+        // 3. Resume on a new thread emits historical replay during thread/resume: must NOT swallow initialPrompts or leak replay text
+        val resumeOut = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = model,
+                thinkingLevel = ThinkingLevel.MEDIUM,
+                initialPrompts = listOf(UserMessage("Follow-up prompt", timestamp = 3L).toAgentMessage()),
+                promptText = "Follow-up prompt",
+                existingBinding = dev.pi.cli.session.CliSessionBinding(
+                    providerId = KnownProvider.CODEX_CLI,
+                    protocol = "codex-app-server",
+                    remoteSessionId = "live-thread-99",
+                    syncedLeafEntryId = "e2",
+                    cwd = "/repo",
+                    modelId = "gpt-6-luna",
+                ),
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(2, resumeOut.messages.size, "Initial prompt must not be swallowed by thread/resume replay")
+        val finalText = resumeOut.messages.last().asAssistantOrNull()?.textContent().orEmpty()
+        assertEquals("Clean reply", finalText, "Replay noise and cross-thread deltas must be excluded")
+        pool.closeAll()
+    }
+
+    @Test
+    fun cliEventAssemblerAppliesToolResultGuardAndFallbackRetentionCap() = runTest {
+        val model = Model("gemini-4-neon", "Gemini Neon", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true)
+        var guardInvocations = 0
+        val guardedAssembler = dev.pi.cli.normalize.CliEventAssembler(
+            model = model,
+            thinkingLevel = ThinkingLevel.OFF,
+            vendor = "agy",
+            emit = {},
+            toolResultGuard = { toolName, res ->
+                guardInvocations++
+                val text = (res.content.firstOrNull() as? TextContent)?.text.orEmpty()
+                if (text.length > 64) {
+                    res.copy(
+                        content = listOf(TextContent("GUARDED($toolName,len=${text.length})")),
+                        details = kotlinx.serialization.json.buildJsonObject {
+                            (res.details as? JsonObject)?.forEach { (k, v) -> put(k, v) }
+                            put("outputGuarded", kotlinx.serialization.json.JsonPrimitive(true))
+                        },
+                    )
+                } else {
+                    res
+                }
+            },
+        )
+        guardedAssembler.beginRun(emptyList())
+        guardedAssembler.onToolStart("t1", "read_file", JsonObject(emptyMap()))
+        guardedAssembler.onToolEnd("t1", output = "A".repeat(500), isError = false, exitCode = 0)
+        // Also verify dangling tool drained in finishRun goes through toolResultGuard
+        guardedAssembler.onToolStart("t2", "run_command", JsonObject(emptyMap()))
+        guardedAssembler.onToolUpdate("t2", outputDelta = "B".repeat(400))
+        val msgs = guardedAssembler.finishRun(StopReason.STOP)
+
+        assertEquals(2, guardInvocations, "Both completed and dangling tools must pass through toolResultGuard")
+        val results = msgs.mapNotNull { it.asToolResultOrNull() }.associateBy { it.toolCallId }
+        assertEquals("GUARDED(read,len=500)", (results["t1"]!!.content.first() as TextContent).text)
+        assertEquals(true, results["t1"]!!.details?.jsonObject?.get("outputGuarded")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull())
+        assertEquals("read_file", results["t1"]!!.details?.jsonObject?.get("externalTool")?.jsonPrimitive?.contentOrNull)
+        assertEquals("GUARDED(bash,len=400)", (results["t2"]!!.content.first() as TextContent).text)
+
+        // Standalone fallback without external toolResultGuard still enforces maxToolOutputChars on direct output
+        val cappedAssembler = dev.pi.cli.normalize.CliEventAssembler(
+            model = model,
+            thinkingLevel = ThinkingLevel.OFF,
+            vendor = "agy",
+            emit = {},
+            maxToolOutputChars = 2_048,
+        )
+        cappedAssembler.beginRun(emptyList())
+        cappedAssembler.onToolStart("big", "read_file", JsonObject(emptyMap()))
+        cappedAssembler.onToolEnd("big", output = "X".repeat(10_000), isError = false)
+        val cappedMsgs = cappedAssembler.finishRun(StopReason.STOP)
+        val bigText = (cappedMsgs.mapNotNull { it.asToolResultOrNull() }.first().content.first() as TextContent).text
+        assertTrue(bigText.length < 2_500, "Direct output must be bounded by maxToolOutputChars, got ${bigText.length}")
+        assertTrue("omitted" in bigText)
+    }
+
+    @Test
+    fun agyPrewarmClaimsBlankSessionReusesWarmPoolDiscoveryAndClosesUnclaimedSession() = runTest {
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        var spawns = 0
+        var sessionNewCount = 0
+        var sessionCloseCount = 0
+        var oneShotModelCalls = 0
+        val driver = AgyCliDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/agy" },
+            platformSupported = { true },
+            commandRunner = OneShotCommandRunner { _, _, _, _, _, _ ->
+                oneShotModelCalls++
+                CommandCaptureResult(0, "fallback-model\tFallback", "")
+            },
+            processFactory = LineProcessFactory { opts ->
+                spawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}}}}}""")
+                            "session/new" -> {
+                                sessionNewCount++
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"prewarm-sid-$sessionNewCount","configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"claude-opus-4-6","name":"Claude Opus 4.6"}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"},{"value":"xhigh","name":"XHigh"}]}]}}""")
+                            }
+                            "session/close" -> {
+                                sessionCloseCount++
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+                            }
+                            "session/prompt" -> {
+                                val sid = obj["params"]?.jsonObject?.get("sessionId")?.jsonPrimitive?.contentOrNull
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$sid","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reused $sid"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        // 1. Prewarm spawns 1 process and pre-creates 1 blank session with configOptions models
+        assertTrue(driver.prewarm(cwd = "/repo", config = SingleCliBackendConfig()))
+        assertEquals(1, spawns)
+        assertEquals(1, sessionNewCount)
+
+        // 2. discoverModels() borrows warm pool directly: 0 extra spawns, 0 `agy models` invocations
+        val discovered = driver.discoverModels(SingleCliBackendConfig())
+        assertEquals(0, oneShotModelCalls, "discoverModels must reuse prewarmed ACP configOptions without running agy models")
+        assertEquals(1, spawns)
+        assertEquals(listOf("gemini-4-neon", "claude-opus-4-6"), discovered.map { it.id })
+        assertEquals(1_048_576, discovered[0].contextWindow)
+        assertEquals(200_000, discovered[1].contextWindow)
+
+        // 3. Turn 1 claims the prewarmed blank session with 0 additional session/new RPCs!
+        val out = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = discovered[0],
+                thinkingLevel = ThinkingLevel.HIGH,
+                initialPrompts = listOf(UserMessage("hi", timestamp = 1L).toAgentMessage()),
+                promptText = "hi",
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(1, spawns)
+        assertEquals(1, sessionNewCount, "Turn 1 must claim prewarmed session without issuing another session/new")
+        assertEquals("prewarm-sid-1", out.remoteSessionId)
+        assertEquals("Reused prewarm-sid-1", out.messages.last().asAssistantOrNull()?.textContent())
+        driver.close()
+        pool.closeAll()
+
+        // 4. Closing a prewarmed driver whose blank session was NEVER claimed sends session/close cleanly
+        val pool2 = CliProcessPool(enableBackgroundReaper = false)
+        val driver2 = AgyCliDriver(
+            processPool = pool2,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/agy" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}""")
+                            "session/new" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"unclaimed-sid"}}""")
+                            "session/close" -> {
+                                sessionCloseCount++
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        assertTrue(driver2.prewarm(cwd = "/repo", config = SingleCliBackendConfig()))
+        driver2.close()
+        pool2.closeAll()
+        assertEquals(1, sessionCloseCount, "Unclaimed prewarmed session must be closed on connection teardown")
+    }
+
+    @Test
+    fun claudePrewarmReusesWarmPoolForDiscoveryAndFirstTurn() = runTest {
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        var spawns = 0
+        val driver = ClaudeStreamJsonDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/claude" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                spawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        when (obj["type"]?.jsonPrimitive?.contentOrNull) {
+                            "control_request" -> {
+                                val reqId = obj["request_id"]?.jsonPrimitive?.contentOrNull ?: "r"
+                                val sub = obj["request"]?.jsonObject?.get("subtype")?.jsonPrimitive?.contentOrNull
+                                if (sub == "initialize") {
+                                    emitStdout("""{"type":"control_response","response":{"subtype":"success","request_id":"$reqId","response":{"models":[{"value":"claude-opus-4-6","displayName":"Opus 4.6","supportedEffortLevels":["low","medium","high","max"]}]}}}""")
+                                } else {
+                                    emitStdout("""{"type":"control_response","response":{"subtype":"success","request_id":"$reqId","response":{}}}""")
+                                }
+                            }
+                            "user" -> {
+                                emitStdout("""{"type":"system","subtype":"init","session_id":"claude-warm-1","model":"claude-opus-4-6"}""")
+                                emitStdout("""{"type":"assistant","message":{"content":[{"type":"text","text":"Warm Claude reply"}]}}""")
+                                emitStdout("""{"type":"result","subtype":"success","session_id":"claude-warm-1","is_error":false}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        assertTrue(driver.prewarm(cwd = "/repo", config = SingleCliBackendConfig()))
+        assertEquals(1, spawns)
+
+        val models = driver.discoverModels(SingleCliBackendConfig())
+        assertEquals(1, spawns, "Claude discoverModels must reuse prewarmed connection (0 extra spawns)")
+        assertEquals(listOf("claude-opus-4-6"), models.map { it.id })
+
+        val out = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = models.first(),
+                thinkingLevel = ThinkingLevel.HIGH,
+                initialPrompts = listOf(UserMessage("hello", timestamp = 1L).toAgentMessage()),
+                promptText = "hello",
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(1, spawns, "Claude Turn 1 must reuse prewarmed bidirectional process")
+        assertEquals("claude-warm-1", out.remoteSessionId)
+        assertEquals("Warm Claude reply", out.messages.last().asAssistantOrNull()?.textContent())
+        driver.close()
+        pool.closeAll()
     }
 }

@@ -118,10 +118,33 @@ public class AgyCliDriver(
         }
     }
 
+    override fun parseModelsFromAcpSession(sessionPayload: JsonObject?): List<Model> {
+        val raw = AcpProtocol.parseDiscoveredModels(
+            sessionPayload = sessionPayload,
+            providerId = providerId,
+            api = api,
+            displaySuffix = "AGY CLI",
+        )
+        return raw.map { m ->
+            val isClaude = m.id.startsWith("claude", ignoreCase = true)
+            m.copy(
+                contextWindow = if (isClaude) 200_000 else 1_048_576,
+                maxTokens = if (isClaude) 64_000 else 65_536,
+            )
+        }
+    }
+
     override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "agy"
         val exe = executableResolver(cmd, null) ?: return emptyList()
+        // Reuse models already advertised by a prewarmed/idle `agy acp --stdio` process (0 extra spawns,
+        // avoiding ~2.1s cold `agy models` startup when a warm ACP process is already in the pool).
+        val warmModels = processPool.tryWithIdleResource<AcpConnection, List<Model>>(
+            providerId = providerId,
+            block = { conn -> conn.cachedDiscoveredModels.orEmpty() },
+        )?.takeIf { it.isNotEmpty() }
+        if (warmModels != null) return warmModels
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val res = try {
             commandRunner.run(exe, listOf("models"), null, envPlan.overrideEnv, envPlan.removeKeys, 8_000L)
@@ -196,6 +219,7 @@ public class AgyCliDriver(
             thinkingLevel = request.thinkingLevel,
             vendor = "agy",
             emit = emit,
+            toolResultGuard = request.toolResultGuard,
         )
         assembler.beginRun(request.initialPrompts)
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "agy"
@@ -340,7 +364,10 @@ public class AgyCliDriver(
                         val id = obj.str("tool_id") ?: obj.str("id") ?: "agy_tool"
                         val status = obj.str("status")
                         val out = obj.str("output") ?: obj.str("result").orEmpty()
-                        assembler.onToolEnd(id, output = out, isError = status == "error" || status == "failed")
+                        val isShell = assembler.isShellTool(id)
+                        val exitCode = if (isShell) AcpProtocol.extractExitCodeFromShellOutput(out) else null
+                        val failed = status == "error" || status == "failed" || (isShell && exitCode != null && exitCode != 0)
+                        assembler.onToolEnd(id, output = out, isError = failed, exitCode = exitCode)
                     }
                     "result" -> {
                         convId = obj.str("conversation_id") ?: obj.str("session_id") ?: convId

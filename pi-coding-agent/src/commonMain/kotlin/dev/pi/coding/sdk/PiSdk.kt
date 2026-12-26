@@ -175,8 +175,11 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             }
         }
     }
-    val ownedApiRegistry = if (options.apiRegistry == null && options.streamFn == null) ApiRegistry() else null
-    val apiRegistry = options.apiRegistry ?: ownedApiRegistry
+    val ownedApiRegistryLazy: Lazy<ApiRegistry>? = if (options.apiRegistry == null && options.streamFn == null) {
+        lazy { ApiRegistry() }
+    } else {
+        null
+    }
 
     val sessionManager = options.sessionManager ?: SessionManager.create(cwd = cwd, fs = fs, agentDir = options.agentDir)
     val restored = sessionManager.buildSessionContext()
@@ -410,7 +413,8 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     }
 
     val effectiveStreamFn: StreamFn = options.streamFn ?: { m, ctx, opts ->
-        requireNotNull(apiRegistry).streamTranscript(m, ctx, opts)
+        val reg = options.apiRegistry ?: requireNotNull(ownedApiRegistryLazy).value
+        reg.streamTranscript(m, ctx, opts)
     }
 
     var createdSession: AgentSession? = null
@@ -438,6 +442,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             appendSystemPrompt = options.appendSystemPrompt,
             forwardedMcpServersProvider = { forwardedMcpSpecs },
             debugLogSink = debugSink,
+            toolResultGuard = { toolName, result -> OutputGuard.guardResult(toolName, result, fs) },
         ),
     )
     val routingRunner = RoutingAgentTurnRunner(
@@ -524,6 +529,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         authManager = authManager,
         mcpManager = resolvedMcpManager,
         cliBackendRegistry = cliRegistry,
+        cliBindingStore = bindingStore,
         initialCliPermissionOverride = options.cliPermission,
         initialCliProtocolOverride = options.cliProtocol,
         initialCustomCliModels = customCliModels,
@@ -540,7 +546,11 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         appendSystemPrompt = options.appendSystemPrompt,
         extensionRegistry = extensionRegistry,
         modelFallbackMessage = modelFallbackMessage,
-        onDispose = { ownedApiRegistry?.close() },
+        onDispose = {
+            if (ownedApiRegistryLazy?.isInitialized() == true) {
+                ownedApiRegistryLazy.value.close()
+            }
+        },
     )
     createdSession = session
     return session

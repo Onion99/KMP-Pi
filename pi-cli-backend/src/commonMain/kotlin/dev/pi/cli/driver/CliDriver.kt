@@ -2,6 +2,7 @@ package dev.pi.cli.driver
 
 import dev.pi.agent.AgentEventSink
 import dev.pi.agent.AgentMessage
+import dev.pi.agent.AgentToolResult
 import dev.pi.agent.RuntimeCapabilities
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.Model
@@ -108,6 +109,7 @@ public data class CliTurnRequest(
     val backendConfig: SingleCliBackendConfig = SingleCliBackendConfig(),
     val approvalHandler: CliApprovalHandler = CliApprovalHandler { CliApprovalDecision.Deny("No interactive UI") },
     val debugLogSink: ((direction: String, line: String) -> Unit)? = null,
+    val toolResultGuard: ((toolName: String, result: AgentToolResult) -> AgentToolResult)? = null,
 )
 
 public data class CliTurnOutcome(

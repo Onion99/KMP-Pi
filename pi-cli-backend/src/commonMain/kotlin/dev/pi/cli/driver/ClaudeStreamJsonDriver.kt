@@ -45,6 +45,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -121,6 +122,7 @@ public class ClaudeStreamJsonDriver(
         val tempMcpPath: String?,
         @Volatile var currentModelId: String?,
         @Volatile var sessionId: String?,
+        @Volatile var cachedDiscoveredModels: List<Model>? = null,
     ) : PooledCliResource {
         private var reqCounter: Long = 1L
 
@@ -181,6 +183,17 @@ public class ClaudeStreamJsonDriver(
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "claude"
         val exe = executableResolver(cmd, null) ?: return emptyList()
+        // Reuse models already discovered during prewarm on an idle pooled Claude stream-json connection.
+        val warmModels = processPool.tryWithIdleResource<ClaudePersistentConnection, List<Model>>(
+            providerId = providerId,
+            block = { conn ->
+                conn.cachedDiscoveredModels?.takeIf { it.isNotEmpty() }?.let { return@tryWithIdleResource it }
+                val models = queryInitializeModels(conn.process)
+                if (models.isNotEmpty()) conn.cachedDiscoveredModels = models
+                models
+            },
+        )?.takeIf { it.isNotEmpty() }
+        if (warmModels != null) return warmModels
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         var proc: StdioLineProcess? = null
         var handedOff = false
@@ -200,30 +213,7 @@ public class ClaudeStreamJsonDriver(
                     removeEnvKeys = envPlan.removeKeys,
                 ),
             )
-            val reqId = "pi_init_models"
-            val initFrame = buildJsonObject {
-                put("type", "control_request")
-                put("request_id", reqId)
-                put("request", buildJsonObject { put("subtype", "initialize") })
-            }
-            proc.writeLine(PiAiJson.encodeToString(JsonObject.serializer(), initFrame))
-            val discovered = withTimeoutOrNull(8_000L) {
-                while (true) {
-                    val line = proc.readLine() ?: return@withTimeoutOrNull emptyList()
-                    val obj = runCatching { PiAiJson.parseToJsonElement(line.trim()) as? JsonObject }.getOrNull() ?: continue
-                    if (obj.str("type") != "control_response") continue
-                    val outerResp = obj["response"] as? JsonObject ?: continue
-                    val respReqId = outerResp.str("request_id")
-                    if (respReqId != null && respReqId != reqId) continue
-                    if (outerResp.str("subtype").equals("error", ignoreCase = true)) {
-                        return@withTimeoutOrNull emptyList()
-                    }
-                    val inner = (outerResp["response"] as? JsonObject) ?: outerResp
-                    return@withTimeoutOrNull parseClaudeInitializeModels(inner)
-                }
-                emptyList()
-            }
-            val models = discovered.orEmpty()
+            val models = queryInitializeModels(proc)
             launchAsyncTeardown(proc)
             handedOff = true
             models
@@ -240,6 +230,94 @@ public class ClaudeStreamJsonDriver(
         }
     }
 
+    private suspend fun queryInitializeModels(proc: StdioLineProcess): List<Model> {
+        val reqId = "pi_init_models"
+        val initFrame = buildJsonObject {
+            put("type", "control_request")
+            put("request_id", reqId)
+            put("request", buildJsonObject { put("subtype", "initialize") })
+        }
+        proc.writeLine(PiAiJson.encodeToString(JsonObject.serializer(), initFrame))
+        return withTimeoutOrNull(8_000L) {
+            while (true) {
+                val line = proc.readLine() ?: return@withTimeoutOrNull emptyList()
+                val obj = runCatching { PiAiJson.parseToJsonElement(line.trim()) as? JsonObject }.getOrNull() ?: continue
+                if (obj.str("type") != "control_response") continue
+                val outerResp = obj["response"] as? JsonObject ?: continue
+                val respReqId = outerResp.str("request_id")
+                if (respReqId != null && respReqId != reqId) continue
+                if (outerResp.str("subtype").equals("error", ignoreCase = true)) {
+                    return@withTimeoutOrNull emptyList()
+                }
+                val inner = (outerResp["response"] as? JsonObject) ?: outerResp
+                return@withTimeoutOrNull parseClaudeInitializeModels(inner)
+            }
+            emptyList()
+        }.orEmpty()
+    }
+
+    override suspend fun prewarm(
+        cwd: String,
+        config: SingleCliBackendConfig,
+        envPolicy: CliEnvPolicy,
+        permissionPolicy: CliPermissionPolicy,
+        projectTrusted: Boolean,
+    ): Boolean {
+        if (!platformSupported()) return false
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: "claude"
+        if (executableResolver(cmd, cwd) == null) return false
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, envPolicy, config.extraEnv)
+        val probeReq = CliTurnRequest(
+            cwd = cwd,
+            model = Model("default", "Claude CLI", api, providerId, ""),
+            thinkingLevel = ThinkingLevel.OFF,
+            initialPrompts = emptyList(),
+            promptText = "",
+            permissionPolicy = permissionPolicy,
+            envPolicy = envPolicy,
+            projectTrusted = projectTrusted,
+            backendConfig = config,
+        )
+        val poolKey = ProcessKey(
+            providerId = providerId,
+            normalizedCwd = cwd,
+            configFingerprint = buildFingerprint(cmd, probeReq),
+        )
+        return runCatching {
+            processPool.withResource(
+                key = poolKey,
+                reusableIf = { conn -> conn.sessionId == null },
+                create = {
+                    val args = buildLaunchArgs(
+                        request = probeReq,
+                        explicitModel = null,
+                        resumeSessionId = null,
+                        forkSession = false,
+                        bidirectional = true,
+                        mcpTempPath = null,
+                    )
+                    val proc = processFactory.spawn(
+                        LineProcessOptions(
+                            command = cmd,
+                            args = args,
+                            cwd = cwd,
+                            env = envPlan.overrideEnv,
+                            removeEnvKeys = envPlan.removeKeys,
+                        ),
+                    )
+                    ClaudePersistentConnection(proc, tempMcpPath = null, currentModelId = null, sessionId = null)
+                },
+                block = { conn, _ ->
+                    if (conn.isAlive && conn.cachedDiscoveredModels == null) {
+                        val models = runCatching { queryInitializeModels(conn.process) }.getOrDefault(emptyList())
+                        if (models.isNotEmpty()) conn.cachedDiscoveredModels = models
+                    }
+                    conn.isAlive
+                },
+            )
+        }.getOrDefault(false)
+    }
+
     override suspend fun executeTurn(
         request: CliTurnRequest,
         emit: AgentEventSink,
@@ -254,6 +332,7 @@ public class ClaudeStreamJsonDriver(
             thinkingLevel = request.thinkingLevel,
             vendor = "claude",
             emit = emit,
+            toolResultGuard = request.toolResultGuard,
         )
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "claude"
         val envPlan = CliEnvSanitizer.buildPlan(providerId, request.envPolicy, request.backendConfig.extraEnv)
@@ -448,6 +527,7 @@ public class ClaudeStreamJsonDriver(
             thinkingLevel = request.thinkingLevel,
             vendor = "claude",
             emit = emit,
+            toolResultGuard = request.toolResultGuard,
         )
         assembler.beginRun(request.initialPrompts)
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "claude"
@@ -902,7 +982,13 @@ public class ClaudeStreamJsonDriver(
     override suspend fun close() {
         processPool.invalidateProvider(providerId)
         val pending = teardownLock.withLock { teardownJobs.toList() }
-        for (j in pending) runCatching { j.join() }
+        if (pending.size > 1) {
+            coroutineScope {
+                pending.map { j -> async { runCatching { j.join() } } }.awaitAll()
+            }
+        } else {
+            for (j in pending) runCatching { j.join() }
+        }
         teardownScope.cancel()
     }
 

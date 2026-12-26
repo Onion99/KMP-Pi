@@ -9,6 +9,7 @@ import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.normalize.CliEventAssembler
+import dev.pi.cli.normalize.CliToolNormalizer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -167,6 +169,16 @@ public object AcpProtocol {
         put("mcpServers", buildMcpServersArray(mcpServers))
     }
 
+    public fun buildSessionResumeParams(
+        sessionId: String,
+        cwd: String,
+        mcpServers: List<CliMcpServerSpec>,
+    ): JsonObject = buildJsonObject {
+        put("sessionId", sessionId)
+        put("cwd", cwd)
+        put("mcpServers", buildMcpServersArray(mcpServers))
+    }
+
     public fun buildSessionForkParams(
         sessionId: String,
         cwd: String,
@@ -228,6 +240,14 @@ public object AcpProtocol {
         val caps = initResult?.get("agentCapabilities") as? JsonObject ?: return false
         return (caps["loadSession"] as? JsonPrimitive)?.booleanOrNull == true ||
             (caps["load_session"] as? JsonPrimitive)?.booleanOrNull == true
+    }
+
+    public fun supportsResumeSession(initResult: JsonObject?): Boolean {
+        val caps = initResult?.get("agentCapabilities") as? JsonObject ?: return false
+        val sessCaps = (caps["sessionCapabilities"] as? JsonObject)
+            ?: (caps["session_capabilities"] as? JsonObject)
+            ?: return false
+        return sessCaps["resume"] != null
     }
 
     public fun supportsForkSession(initResult: JsonObject?): Boolean {
@@ -378,7 +398,9 @@ public object AcpProtocol {
                 val title = update.str("title")
                 val toolKind = update.str("kind")
                 val rawName = update.str("name") ?: title ?: toolKind ?: "tool"
-                val rawInput = (update["rawInput"] as? JsonObject) ?: JsonObject(emptyMap())
+                val rawInput = (update["rawInput"] as? JsonObject)
+                    ?: (update["args"] as? JsonObject)
+                    ?: JsonObject(emptyMap())
                 assembler.onToolStart(
                     callId = id,
                     rawName = rawName,
@@ -386,22 +408,11 @@ public object AcpProtocol {
                     acpKind = toolKind,
                     title = title,
                 )
+                applyAcpToolStatus(id = id, update = update, assembler = assembler, emitPendingDelta = false)
             }
             "tool_call_update" -> {
                 val id = update.str("toolCallId") ?: update.str("id") ?: return
-                val status = update.str("status")?.lowercase()
-                val diff = extractDiffFromAcpContent(update["content"])
-                val outputText = extractOutputFromAcpUpdate(update)
-                when (status) {
-                    "completed" -> assembler.onToolEnd(callId = id, output = outputText, isError = false, diff = diff)
-                    "failed", "error", "cancelled", "rejected" ->
-                        assembler.onToolEnd(callId = id, output = outputText.ifBlank { status }, isError = true, diff = diff)
-                    else -> {
-                        if (outputText.isNotEmpty() || !diff.isNullOrBlank()) {
-                            assembler.onToolUpdate(callId = id, outputDelta = outputText, diff = diff)
-                        }
-                    }
-                }
+                applyAcpToolStatus(id = id, update = update, assembler = assembler, emitPendingDelta = true)
             }
             "usage_update" -> {
                 parseUsageFromPayload(update)?.let { assembler.updateUsage(it) }
@@ -529,21 +540,108 @@ public object AcpProtocol {
         is JsonArray -> el.mapNotNull(::extractContentText).joinToString("").takeIf { it.isNotEmpty() }
     }
 
-    private fun extractDiffFromAcpContent(el: JsonElement?): String? {
-        val arr = el as? JsonArray ?: return null
+    private suspend fun applyAcpToolStatus(
+        id: String,
+        update: JsonObject,
+        assembler: CliEventAssembler,
+        emitPendingDelta: Boolean,
+    ) {
+        val status = update.str("status")?.lowercase()
+        val (diff, firstChangedLine) = extractDiffFromAcpContent(update["content"])
+        val outputText = extractOutputFromAcpUpdate(update)
+        val isShell = assembler.isShellTool(id)
+        val exitCode = extractExitCodeFromAcpUpdate(update, outputText, isShell)
+        when (status) {
+            "completed" -> {
+                val failedByExit = isShell && exitCode != null && exitCode != 0
+                assembler.onToolEnd(
+                    callId = id,
+                    output = outputText,
+                    isError = failedByExit,
+                    exitCode = exitCode,
+                    diff = diff,
+                    firstChangedLine = firstChangedLine,
+                )
+            }
+            "failed", "error", "cancelled", "rejected" -> {
+                assembler.onToolEnd(
+                    callId = id,
+                    output = outputText.ifBlank { status },
+                    isError = true,
+                    exitCode = exitCode,
+                    diff = diff,
+                    firstChangedLine = firstChangedLine,
+                )
+            }
+            else -> {
+                if (emitPendingDelta && (outputText.isNotEmpty() || !diff.isNullOrBlank())) {
+                    assembler.onToolUpdate(
+                        callId = id,
+                        outputDelta = outputText,
+                        diff = diff,
+                        firstChangedLine = firstChangedLine,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Parses a command exit code from explicit ACP fields or AGY's `run_command` header
+     * (`Command exited with code N.`) before `Command output:`.
+     */
+    public fun extractExitCodeFromShellOutput(outputText: String): Int? {
+        if (outputText.isEmpty()) return null
+        val prefix = "Command exited with code "
+        var pos = 0
+        val len = outputText.length
+        var linesChecked = 0
+        while (pos < len && linesChecked < 10) {
+            val nl = outputText.indexOf('\n', pos)
+            val rawEnd = if (nl < 0) len else nl
+            val end = if (rawEnd > pos && outputText[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+            val line = outputText.substring(pos, end).trim()
+            if (line == "Command output:") break
+            if (line.startsWith(prefix)) {
+                val numPart = line.removePrefix(prefix).trimEnd('.').trim()
+                return numPart.toIntOrNull()
+            }
+            linesChecked++
+            if (nl < 0) break
+            pos = nl + 1
+        }
+        return null
+    }
+
+    private fun extractExitCodeFromAcpUpdate(
+        update: JsonObject,
+        outputText: String,
+        isShell: Boolean,
+    ): Int? {
+        update.int("exitCode")?.let { return it }
+        update.int("exit_code")?.let { return it }
+        (update["rawOutput"] as? JsonObject)?.let { rawOut ->
+            rawOut.int("exitCode")?.let { return it }
+            rawOut.int("exit_code")?.let { return it }
+        }
+        if (isShell) {
+            return extractExitCodeFromShellOutput(outputText)
+        }
+        return null
+    }
+
+    private fun extractDiffFromAcpContent(el: JsonElement?): Pair<String?, Int?> {
+        val arr = el as? JsonArray ?: return null to null
         for (item in arr) {
             val obj = item as? JsonObject ?: continue
             if (obj.str("type") == "diff") {
                 val oldText = obj.str("oldText").orEmpty()
                 val newText = obj.str("newText").orEmpty()
-                val sb = StringBuilder()
-                sb.append("@@ -1 +1 @@\n")
-                if (oldText.isNotEmpty()) for (l in oldText.lines()) sb.append('-').append(l).append('\n')
-                if (newText.isNotEmpty()) for (l in newText.lines()) sb.append('+').append(l).append('\n')
-                return sb.toString().trimEnd()
+                val (diff, firstLine) = CliToolNormalizer.computeUnifiedDiff(oldText, newText)
+                return diff.takeIf { it.isNotBlank() } to firstLine
             }
         }
-        return null
+        return null to null
     }
 
     private fun extractOutputFromAcpUpdate(update: JsonObject): String {
@@ -572,5 +670,6 @@ public object AcpProtocol {
     }
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+    private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
     private fun JsonObject.lng(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
 }

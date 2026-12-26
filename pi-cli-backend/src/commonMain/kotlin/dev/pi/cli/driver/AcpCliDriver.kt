@@ -37,7 +37,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -85,15 +87,27 @@ public open class AcpCliDriver(
     protected class ActiveAcpSink(
         val assembler: CliEventAssembler,
         val request: CliTurnRequest,
+        val sessionId: String,
+    )
+
+    protected data class PrewarmedAcpSession(
+        val sessionId: String,
+        val cwd: String,
+        val currentModel: String?,
+        val configOptions: Map<String, AcpProtocol.AcpConfigOption>,
     )
 
     protected class AcpConnection(
         val client: JsonRpcStdioClient,
         val scope: CoroutineScope,
         val supportsLoadSession: Boolean,
+        val supportsResumeSession: Boolean = false,
         val supportsForkSession: Boolean = false,
+        val supportsCloseSession: Boolean = false,
     ) : PooledCliResource {
         @Volatile var activeSink: ActiveAcpSink? = null
+        @Volatile var prewarmedSession: PrewarmedAcpSession? = null
+        @Volatile var cachedDiscoveredModels: List<Model>? = null
         val liveSessions: MutableSet<String> = LinkedHashSet()
         val sessionModels: MutableMap<String, String> = LinkedHashMap()
         val sessionConfigOptions: MutableMap<String, Map<String, AcpProtocol.AcpConfigOption>> = LinkedHashMap()
@@ -103,6 +117,19 @@ public open class AcpCliDriver(
 
         override suspend fun close() {
             activeSink = null
+            val unclaimed = prewarmedSession
+            prewarmedSession = null
+            if (unclaimed != null && supportsCloseSession && !client.isClosed) {
+                runCatching {
+                    withTimeoutOrNull(400L) {
+                        client.request(
+                            "session/close",
+                            buildJsonObject { put("sessionId", unclaimed.sessionId) },
+                            timeoutMs = 400L,
+                        )
+                    }
+                }
+            }
             runCatching { client.close() }
             scope.cancel()
         }
@@ -152,10 +179,62 @@ public open class AcpCliDriver(
         return "$cmd|${launchArgs.joinToString(",")}|$envPolicy|$permissionPolicy|$envSuffix"
     }
 
+    protected open fun parseModelsFromAcpSession(sessionPayload: JsonObject?): List<Model> {
+        val label = providerId.removePrefix("acp-").ifBlank { protocolLabel }
+        return AcpProtocol.parseDiscoveredModels(
+            sessionPayload = sessionPayload,
+            providerId = providerId,
+            api = api,
+            displaySuffix = "$label (ACP CLI)",
+        )
+    }
+
+    protected suspend fun tryDiscoverModelsFromWarmPool(): List<Model>? =
+        processPool.tryWithIdleResource<AcpConnection, List<Model>>(
+            providerId = providerId,
+            block = { conn ->
+                conn.cachedDiscoveredModels?.takeIf { it.isNotEmpty() }?.let { return@tryWithIdleResource it }
+                val discoveryCwd = cliCurrentWorkingDir()
+                val sessionRes = runCatching {
+                    conn.client.request(
+                        "session/new",
+                        AcpProtocol.buildSessionNewParams(discoveryCwd, emptyList()),
+                        timeoutMs = 8_000L,
+                    ) as? JsonObject
+                }.getOrNull() ?: return@tryWithIdleResource emptyList()
+                val models = parseModelsFromAcpSession(sessionRes)
+                if (models.isNotEmpty()) conn.cachedDiscoveredModels = models
+                val sid = sessionRes.str("sessionId")
+                if (sid != null) {
+                    val parsedCfg = AcpProtocol.parseConfigOptions(sessionRes)
+                    if (conn.prewarmedSession == null && conn.liveSessions.isEmpty()) {
+                        val curModel = (sessionRes["models"] as? JsonObject)?.str("currentModelId")
+                            ?: parsedCfg["model"]?.currentValue
+                        conn.prewarmedSession = PrewarmedAcpSession(
+                            sessionId = sid,
+                            cwd = discoveryCwd,
+                            currentModel = curModel,
+                            configOptions = parsedCfg,
+                        )
+                    } else if (conn.supportsCloseSession) {
+                        runCatching {
+                            conn.client.request(
+                                "session/close",
+                                buildJsonObject { put("sessionId", sid) },
+                                timeoutMs = 1_000L,
+                            )
+                        }
+                    }
+                }
+                models
+            },
+        )?.takeIf { it.isNotEmpty() }
+
     override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: defaultCommand
         val exe = executableResolver(cmd, null) ?: return emptyList()
+        tryDiscoverModelsFromWarmPool()?.let { return it }
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
         var client: JsonRpcStdioClient? = null
@@ -182,13 +261,7 @@ public open class AcpCliDriver(
                 timeoutMs = 8_000L,
             ) as? JsonObject
             val sessionId = sessionRes?.str("sessionId")
-            val label = providerId.removePrefix("acp-").ifBlank { protocolLabel }
-            val models = AcpProtocol.parseDiscoveredModels(
-                sessionPayload = sessionRes,
-                providerId = providerId,
-                api = api,
-                displaySuffix = "$label (ACP CLI)",
-            )
+            val models = parseModelsFromAcpSession(sessionRes)
             val closeJob = if (sessionId != null && AcpProtocol.supportsCloseSession(initRes)) {
                 // UNDISPATCHED flushes `session/close` to stdin before returning without stalling on reply.
                 scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -239,6 +312,7 @@ public open class AcpCliDriver(
             thinkingLevel = request.thinkingLevel,
             vendor = providerId.removeSuffix("-cli"),
             emit = emit,
+            toolResultGuard = request.toolResultGuard,
         )
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: defaultCommand
         val launchArgs = buildAcpLaunchArgs(request)
@@ -275,7 +349,10 @@ public open class AcpCliDriver(
                                 val sink = holder?.activeSink
                                 val obj = params as? JsonObject
                                 if (sink != null && obj != null) {
-                                    AcpProtocol.handleSessionUpdate(obj, sink.assembler)
+                                    val notifSid = obj.str("sessionId")
+                                    if (notifSid == null || notifSid == sink.sessionId) {
+                                        AcpProtocol.handleSessionUpdate(obj, sink.assembler)
+                                    }
                                 }
                             }
                         },
@@ -305,7 +382,9 @@ public open class AcpCliDriver(
                         client = client,
                         scope = scope,
                         supportsLoadSession = AcpProtocol.supportsLoadSession(initRes),
+                        supportsResumeSession = AcpProtocol.supportsResumeSession(initRes),
                         supportsForkSession = AcpProtocol.supportsForkSession(initRes),
+                        supportsCloseSession = AcpProtocol.supportsCloseSession(initRes),
                     )
                     holder = conn
                     conn
@@ -351,7 +430,9 @@ public open class AcpCliDriver(
         request: CliTurnRequest,
         assembler: CliEventAssembler,
     ): CliTurnOutcome {
-        conn.activeSink = ActiveAcpSink(assembler, request)
+        // Keep activeSink detached during ensureAcpSession / config setup so historical replay
+        // notifications from session/load can never pollute the new turn or swallow initialPrompts.
+        conn.activeSink = null
 
         val mcpServers = if (request.mcpMode == CliMcpMode.MERGE_PI) request.forwardedMcpServers else emptyList()
         val (sessionId, sessionCurrentModel) = ensureAcpSession(conn, request, mcpServers)
@@ -482,6 +563,7 @@ public open class AcpCliDriver(
             append(request.promptText)
         }
 
+        conn.activeSink = ActiveAcpSink(assembler, request, sessionId)
         val promptDeferred = conn.scope.async {
             conn.client.request(
                 "session/prompt",
@@ -586,7 +668,10 @@ public open class AcpCliDriver(
                                 val sink = holder?.activeSink
                                 val obj = params as? JsonObject
                                 if (sink != null && obj != null) {
-                                    AcpProtocol.handleSessionUpdate(obj, sink.assembler)
+                                    val notifSid = obj.str("sessionId")
+                                    if (notifSid == null || notifSid == sink.sessionId) {
+                                        AcpProtocol.handleSessionUpdate(obj, sink.assembler)
+                                    }
                                 }
                             }
                         },
@@ -611,10 +696,42 @@ public open class AcpCliDriver(
                         client = client,
                         scope = scope,
                         supportsLoadSession = AcpProtocol.supportsLoadSession(initRes),
+                        supportsResumeSession = AcpProtocol.supportsResumeSession(initRes),
                         supportsForkSession = AcpProtocol.supportsForkSession(initRes),
+                        supportsCloseSession = AcpProtocol.supportsCloseSession(initRes),
                     ).also { holder = it }
                 },
-                block = { conn, _ -> conn.isAlive },
+                block = { conn, _ ->
+                    if (conn.isAlive && conn.prewarmedSession == null && conn.liveSessions.isEmpty()) {
+                        // Pre-create one idle ACP session so Turn 1 claims it in <5ms instead of
+                        // blocking synchronously on ~1s `session/new`, and cache discovered models
+                        // so `discoverModels()` borrows the warm pool with 0 extra subprocess spawns.
+                        val sessionRes = runCatching {
+                            conn.client.request(
+                                "session/new",
+                                AcpProtocol.buildSessionNewParams(cwd, emptyList()),
+                                timeoutMs = 10_000L,
+                            ) as? JsonObject
+                        }.getOrNull()
+                        val sid = sessionRes?.str("sessionId")
+                        if (!sid.isNullOrBlank()) {
+                            val parsedCfg = AcpProtocol.parseConfigOptions(sessionRes)
+                            val curModel = (sessionRes["models"] as? JsonObject)?.str("currentModelId")
+                                ?: parsedCfg["model"]?.currentValue
+                            val discovered = parseModelsFromAcpSession(sessionRes)
+                            if (discovered.isNotEmpty()) {
+                                conn.cachedDiscoveredModels = discovered
+                            }
+                            conn.prewarmedSession = PrewarmedAcpSession(
+                                sessionId = sid,
+                                cwd = cwd,
+                                currentModel = curModel,
+                                configOptions = parsedCfg,
+                            )
+                        }
+                    }
+                    conn.isAlive
+                },
             )
         }.getOrDefault(false)
     }
@@ -628,6 +745,28 @@ public open class AcpCliDriver(
         if (existingId != null) {
             val fallbackModel = request.existingBinding.modelId.takeUnless { it.equals("default", ignoreCase = true) }
             if (existingId in conn.liveSessions) return existingId to (conn.sessionModels[existingId] ?: fallbackModel)
+            if (conn.supportsResumeSession) {
+                try {
+                    val resumed = conn.client.request(
+                        "session/resume",
+                        AcpProtocol.buildSessionResumeParams(existingId, request.cwd, mcpServers),
+                        timeoutMs = 15_000L,
+                    ) as? JsonObject
+                    val parsedCfg = AcpProtocol.parseConfigOptions(resumed)
+                    if (parsedCfg.isNotEmpty()) conn.sessionConfigOptions[existingId] = parsedCfg
+                    val curModel = (resumed?.get("models") as? JsonObject)?.str("currentModelId")
+                        ?: parsedCfg["model"]?.currentValue
+                        ?: fallbackModel
+                    return existingId to curModel
+                } catch (re: JsonRpcRemoteException) {
+                    if (isMissingSessionError(re.remoteMessage)) {
+                        throw CliSessionExpiredException(existingId, re.remoteMessage)
+                    }
+                    if (!conn.supportsLoadSession) {
+                        throw CliSessionExpiredException(existingId, re.remoteMessage)
+                    }
+                }
+            }
             if (conn.supportsLoadSession) {
                 try {
                     val loaded = conn.client.request(
@@ -647,8 +786,8 @@ public open class AcpCliDriver(
                     }
                 }
             } else {
-                // Server does not advertise loadSession; force cold-start handoff in CliTurnRunner.
-                throw CliSessionExpiredException(existingId, "ACP agent does not support session/load")
+                // Server does not advertise resume or loadSession; force cold-start handoff in CliTurnRunner.
+                throw CliSessionExpiredException(existingId, "ACP agent does not support session/resume or session/load")
             }
         }
 
@@ -677,6 +816,18 @@ public open class AcpCliDriver(
             throw CliSessionExpiredException(forkId, "ACP agent does not support session/fork")
         }
 
+        // Claim a prewarmed blank session when starting a fresh session with matching cwd & empty MCP list.
+        if (mcpServers.isEmpty()) {
+            val pre = conn.prewarmedSession
+            if (pre != null && pre.cwd == request.cwd) {
+                conn.prewarmedSession = null
+                if (pre.configOptions.isNotEmpty()) {
+                    conn.sessionConfigOptions[pre.sessionId] = pre.configOptions
+                }
+                return pre.sessionId to pre.currentModel
+            }
+        }
+
         val res = conn.client.request(
             "session/new",
             AcpProtocol.buildSessionNewParams(request.cwd, mcpServers),
@@ -686,6 +837,10 @@ public open class AcpCliDriver(
             ?: throw IllegalStateException("ACP session/new response missing sessionId")
         val parsedCfg = AcpProtocol.parseConfigOptions(res)
         if (parsedCfg.isNotEmpty()) conn.sessionConfigOptions[sid] = parsedCfg
+        if (conn.cachedDiscoveredModels.isNullOrEmpty()) {
+            val discovered = parseModelsFromAcpSession(res)
+            if (discovered.isNotEmpty()) conn.cachedDiscoveredModels = discovered
+        }
         val curModel = (res["models"] as? JsonObject)?.str("currentModelId")
             ?: parsedCfg["model"]?.currentValue
         return sid to curModel
@@ -765,7 +920,13 @@ public open class AcpCliDriver(
     override suspend fun close() {
         processPool.invalidateProvider(providerId)
         val pending = teardownLock.withLock { teardownJobs.toList() }
-        for (j in pending) runCatching { j.join() }
+        if (pending.size > 1) {
+            coroutineScope {
+                pending.map { j -> async { runCatching { j.join() } } }.awaitAll()
+            }
+        } else {
+            for (j in pending) runCatching { j.join() }
+        }
         teardownScope.cancel()
     }
 

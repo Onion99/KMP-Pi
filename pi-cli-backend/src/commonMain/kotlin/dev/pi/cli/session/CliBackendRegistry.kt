@@ -800,8 +800,14 @@ public class CliBackendRegistry(
         }
         for (s in scopesToCancel) s.cancel()
         val drivers = allDrivers()
-        for (d in drivers) {
-            runCatching { d.close() }
+        if (drivers.size > 1) {
+            coroutineScope {
+                drivers.map { d -> async { runCatching { d.close() } } }.awaitAll()
+            }
+        } else {
+            for (d in drivers) {
+                runCatching { d.close() }
+            }
         }
         processPool.closeAll()
         flushDiskCache()
