@@ -6,6 +6,7 @@ import dev.pi.agent.RuntimeCapabilities
 import dev.pi.ai.model.KnownApi
 import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
 import dev.pi.cli.config.CliMcpMode
@@ -29,6 +30,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -56,6 +58,7 @@ public open class AcpCliDriver(
     protected val platformSupported: () -> Boolean = ::isCliProcessSupported,
     protected val clientVersion: String = "0.1.0-kmp",
     protected val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    supportsSessionForkCapability: Boolean = false,
 ) : CliDriver {
 
     override val capabilities: RuntimeCapabilities = RuntimeCapabilities(
@@ -65,7 +68,7 @@ public open class AcpCliDriver(
         supportsLiveSteer = false,
         supportsGracefulInterrupt = true,
         supportsSessionResume = true,
-        supportsSessionFork = false,
+        supportsSessionFork = supportsSessionForkCapability,
         supportsTurnLevelFork = false,
         supportsNativeCompact = false,
         supportsImages = true,
@@ -81,10 +84,12 @@ public open class AcpCliDriver(
         val client: JsonRpcStdioClient,
         val scope: CoroutineScope,
         val supportsLoadSession: Boolean,
+        val supportsForkSession: Boolean = false,
     ) : PooledCliResource {
         @Volatile var activeSink: ActiveAcpSink? = null
         val liveSessions: MutableSet<String> = LinkedHashSet()
         val sessionModels: MutableMap<String, String> = LinkedHashMap()
+        val sessionConfigOptions: MutableMap<String, Map<String, AcpProtocol.AcpConfigOption>> = LinkedHashMap()
 
         override val isAlive: Boolean
             get() = !client.isClosed
@@ -191,6 +196,7 @@ public open class AcpCliDriver(
                         client = client,
                         scope = scope,
                         supportsLoadSession = AcpProtocol.supportsLoadSession(initRes),
+                        supportsForkSession = AcpProtocol.supportsForkSession(initRes),
                     )
                     holder = conn
                     conn
@@ -221,6 +227,16 @@ public open class AcpCliDriver(
         }
     }
 
+    /**
+     * Subclasses (such as [AgyCliDriver]) can normalize legacy effort-suffixed model IDs
+     * (e.g. `gemini-4-neon-xhigh` -> `"gemini-4-neon" to ThinkingLevel.XHIGH`) before issuing
+     * ACP `session/set_config_option` calls.
+     */
+    protected open fun normalizeRequestedModelAndEffort(
+        modelId: String?,
+        requestedLevel: ThinkingLevel,
+    ): Pair<String?, ThinkingLevel?> = modelId to null
+
     private suspend fun runAcpSessionTurn(
         conn: AcpConnection,
         request: CliTurnRequest,
@@ -231,26 +247,105 @@ public open class AcpCliDriver(
         val mcpServers = if (request.mcpMode == CliMcpMode.MERGE_PI) request.forwardedMcpServers else emptyList()
         val (sessionId, sessionCurrentModel) = ensureAcpSession(conn, request, mcpServers)
         conn.liveSessions += sessionId
-        val explicitModel = request.model.id.takeUnless { it.equals("default", ignoreCase = true) }
-        val effectiveResolvedModel = explicitModel ?: sessionCurrentModel
+
+        val rawExplicitModel = request.model.id.takeUnless { it.equals("default", ignoreCase = true) }
+        val (normalizedModel, explicitSuffixEffort) = normalizeRequestedModelAndEffort(rawExplicitModel, request.thinkingLevel)
+        var configOptions = conn.sessionConfigOptions[sessionId].orEmpty()
+
+        // 1. Apply model selection via standard ACP `session/set_config_option` when supported,
+        //    falling back to `session/set_model` for agents that only advertise `models`.
+        if (normalizedModel != null) {
+            val modelOpt = configOptions["model"]
+            if (modelOpt != null) {
+                if (!normalizedModel.equals(modelOpt.currentValue, ignoreCase = true)) {
+                    val res = runCatching {
+                        conn.client.request(
+                            "session/set_config_option",
+                            AcpProtocol.buildSetConfigOptionParams(sessionId, "model", normalizedModel),
+                            timeoutMs = 5_000L,
+                        ) as? JsonObject
+                    }.getOrNull()
+                    val updated = AcpProtocol.parseConfigOptions(res)
+                    if (updated.isNotEmpty()) {
+                        configOptions = updated
+                        conn.sessionConfigOptions[sessionId] = updated
+                    }
+                }
+            } else {
+                runCatching {
+                    conn.client.request(
+                        "session/set_model",
+                        buildJsonObject {
+                            put("sessionId", sessionId)
+                            put("modelId", rawExplicitModel ?: normalizedModel)
+                        },
+                        timeoutMs = 5_000L,
+                    )
+                }
+            }
+        }
+
+        // 2. Apply thinking / reasoning effort via ACP `session/set_config_option(configId="thought_level")`.
+        //    When using `default` model with `OFF` thinking (e.g. headless `--cli agy` without `--thinking`),
+        //    preserve the agent's server default instead of clobbering it down to `low`.
+        val thoughtOpt = configOptions["thought_level"]
+        val desiredEffortLevel: ThinkingLevel? = when {
+            explicitSuffixEffort != null -> explicitSuffixEffort
+            request.thinkingLevel != ThinkingLevel.OFF -> request.thinkingLevel
+            normalizedModel != null && request.model.reasoning -> request.thinkingLevel
+            else -> null
+        }
+        if (thoughtOpt != null && desiredEffortLevel != null) {
+            val targetEffort = AcpProtocol.resolveThoughtLevelValue(desiredEffortLevel, thoughtOpt.optionValues)
+            if (targetEffort != null && !targetEffort.equals(thoughtOpt.currentValue, ignoreCase = true)) {
+                val res = runCatching {
+                    conn.client.request(
+                        "session/set_config_option",
+                        AcpProtocol.buildSetConfigOptionParams(sessionId, "thought_level", targetEffort),
+                        timeoutMs = 5_000L,
+                    ) as? JsonObject
+                }.getOrNull()
+                val updated = AcpProtocol.parseConfigOptions(res)
+                if (updated.isNotEmpty()) {
+                    configOptions = updated
+                    conn.sessionConfigOptions[sessionId] = updated
+                }
+            }
+        }
+
+        // 3. Sync ACP session execution mode (`plan` / `accept-edits` / `default`) when supported.
+        val modeOpt = configOptions["mode"]
+        if (modeOpt != null) {
+            val targetMode = AcpProtocol.mapPermissionPolicyToAcpMode(request.permissionPolicy, modeOpt.optionValues)
+            if (targetMode != null && !targetMode.equals(modeOpt.currentValue, ignoreCase = true)) {
+                val res = runCatching {
+                    conn.client.request(
+                        "session/set_config_option",
+                        AcpProtocol.buildSetConfigOptionParams(sessionId, "mode", targetMode),
+                        timeoutMs = 5_000L,
+                    ) as? JsonObject
+                }.getOrNull()
+                val updated = AcpProtocol.parseConfigOptions(res)
+                if (updated.isNotEmpty()) {
+                    configOptions = updated
+                    conn.sessionConfigOptions[sessionId] = updated
+                }
+            }
+        }
+
+        val activeBaseModel = configOptions["model"]?.currentValue
+        val activeThought = configOptions["thought_level"]?.currentValue
+        val effectiveResolvedModel = when {
+            activeBaseModel != null && activeThought != null -> "$activeBaseModel-$activeThought"
+            activeBaseModel != null -> activeBaseModel
+            normalizedModel != null -> normalizedModel
+            else -> sessionCurrentModel
+        }
         if (effectiveResolvedModel != null) {
             conn.sessionModels[sessionId] = effectiveResolvedModel
             assembler.setResponseModel(effectiveResolvedModel)
         }
         assembler.beginRun(request.initialPrompts)
-
-        if (explicitModel != null) {
-            runCatching {
-                conn.client.request(
-                    "session/set_model",
-                    buildJsonObject {
-                        put("sessionId", sessionId)
-                        put("modelId", explicitModel)
-                    },
-                    timeoutMs = 5_000L,
-                )
-            }
-        }
 
         val fullPrompt = buildString {
             val sysParts = buildList {
@@ -269,11 +364,14 @@ public open class AcpCliDriver(
             append(request.promptText)
         }
 
-        try {
-            val res = conn.client.request(
+        val promptDeferred = conn.scope.async {
+            conn.client.request(
                 "session/prompt",
                 AcpProtocol.buildPromptParams(sessionId, fullPrompt, request.images),
             ) as? JsonObject
+        }
+        try {
+            val res = promptDeferred.await()
             AcpProtocol.parseUsageFromPayload(res)?.let { assembler.updateUsage(it) }
             val stopReason = AcpProtocol.mapStopReason(res?.str("stopReason"))
             val msgs = assembler.finishRun(stopReason, null)
@@ -285,21 +383,23 @@ public open class AcpCliDriver(
             )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
-                val cleanStopped = if (conn.isAlive) {
+                val settledCleanly = if (conn.isAlive) {
                     runCatching {
                         conn.client.notify("session/cancel", buildJsonObject { put("sessionId", sessionId) })
                     }
+                    // Wait for the in-flight `session/prompt` RPC to actually settle so a late response
+                    // can never desync subsequent turns on the pooled connection.
                     withTimeoutOrNull(1_500L) {
-                        // Brief grace wait before force-closing process if needed
-                        kotlinx.coroutines.delay(200L)
+                        runCatching { promptDeferred.await() }
                         true
                     } == true
                 } else {
                     false
                 }
-                if (cleanStopped && conn.isAlive) {
+                if (settledCleanly && conn.isAlive) {
                     assembler.finishRun(StopReason.ABORTED, ce.message ?: "Aborted")
                 } else {
+                    promptDeferred.cancel()
                     runCatching { conn.close() }
                     if (assembler.hasStarted && !assembler.isFinished) {
                         assembler.finishRun(StopReason.ABORTED, ce.message ?: "Aborted")
@@ -313,6 +413,92 @@ public open class AcpCliDriver(
         } finally {
             conn.activeSink = null
         }
+    }
+
+    override suspend fun prewarm(
+        cwd: String,
+        config: SingleCliBackendConfig,
+        envPolicy: CliEnvPolicy,
+        permissionPolicy: CliPermissionPolicy,
+        projectTrusted: Boolean,
+    ): Boolean {
+        if (!platformSupported()) return false
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: defaultCommand
+        if (executableResolver(cmd, cwd) == null) return false
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, envPolicy, config.extraEnv)
+        val launchArgs = buildAcpLaunchArgs(
+            CliTurnRequest(
+                cwd = cwd,
+                model = dev.pi.ai.model.Model("default", providerId, api, providerId, ""),
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = emptyList(),
+                promptText = "",
+                permissionPolicy = permissionPolicy,
+                envPolicy = envPolicy,
+                projectTrusted = projectTrusted,
+                backendConfig = config,
+            ),
+        )
+        val poolKey = ProcessKey(
+            providerId = providerId,
+            normalizedCwd = cwd,
+            configFingerprint = "$cmd|${launchArgs.joinToString(",")}|$envPolicy|${config.extraEnv.entries.sortedBy { it.key }.joinToString(",")}",
+        )
+        return runCatching {
+            processPool.withResource(
+                key = poolKey,
+                create = {
+                    val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+                    var holder: AcpConnection? = null
+                    val proc = processFactory.spawn(
+                        LineProcessOptions(
+                            command = cmd,
+                            args = launchArgs,
+                            cwd = cwd,
+                            env = envPlan.overrideEnv,
+                            removeEnvKeys = envPlan.removeKeys,
+                        ),
+                    )
+                    val client = JsonRpcStdioClient(
+                        process = proc,
+                        scope = scope,
+                        includeJsonRpcVersion = true,
+                        onNotification = { method, params ->
+                            if (method == "session/update") {
+                                val sink = holder?.activeSink
+                                val obj = params as? JsonObject
+                                if (sink != null && obj != null) {
+                                    AcpProtocol.handleSessionUpdate(obj, sink.assembler)
+                                }
+                            }
+                        },
+                        onServerRequest = { _, method, params ->
+                            val sink = holder?.activeSink
+                                ?: throw JsonRpcRemoteException(-32000, "No active ACP turn for $method")
+                            handleAcpServerRequest(method, params as? JsonObject, sink)
+                        },
+                    )
+                    val initRes = try {
+                        client.request(
+                            "initialize",
+                            AcpProtocol.buildInitializeParams("kmp-pi", clientVersion),
+                            timeoutMs = 15_000L,
+                        ) as? JsonObject
+                    } catch (t: Throwable) {
+                        withContext(NonCancellable) { runCatching { client.close() } }
+                        scope.cancel()
+                        throw t
+                    }
+                    AcpConnection(
+                        client = client,
+                        scope = scope,
+                        supportsLoadSession = AcpProtocol.supportsLoadSession(initRes),
+                        supportsForkSession = AcpProtocol.supportsForkSession(initRes),
+                    ).also { holder = it }
+                },
+                block = { conn, _ -> conn.isAlive },
+            )
+        }.getOrDefault(false)
     }
 
     private suspend fun ensureAcpSession(
@@ -331,7 +517,11 @@ public open class AcpCliDriver(
                         AcpProtocol.buildSessionLoadParams(existingId, request.cwd, mcpServers),
                         timeoutMs = 15_000L,
                     ) as? JsonObject
-                    val curModel = (loaded?.get("models") as? JsonObject)?.str("currentModelId") ?: fallbackModel
+                    val parsedCfg = AcpProtocol.parseConfigOptions(loaded)
+                    if (parsedCfg.isNotEmpty()) conn.sessionConfigOptions[existingId] = parsedCfg
+                    val curModel = (loaded?.get("models") as? JsonObject)?.str("currentModelId")
+                        ?: parsedCfg["model"]?.currentValue
+                        ?: fallbackModel
                     return existingId to curModel
                 } catch (re: JsonRpcRemoteException) {
                     if (isMissingSessionError(re.remoteMessage)) {
@@ -344,6 +534,31 @@ public open class AcpCliDriver(
             }
         }
 
+        val forkId = request.forkFromBinding?.remoteSessionId?.takeIf { it.isNotBlank() }
+        if (forkId != null) {
+            if (conn.supportsForkSession) {
+                try {
+                    val forked = conn.client.request(
+                        "session/fork",
+                        AcpProtocol.buildSessionForkParams(forkId, request.cwd, mcpServers),
+                        timeoutMs = 15_000L,
+                    ) as? JsonObject
+                    val forkedSid = forked?.str("sessionId")
+                    if (!forkedSid.isNullOrBlank()) {
+                        val parsedCfg = AcpProtocol.parseConfigOptions(forked)
+                        if (parsedCfg.isNotEmpty()) conn.sessionConfigOptions[forkedSid] = parsedCfg
+                        val curModel = (forked["models"] as? JsonObject)?.str("currentModelId")
+                            ?: parsedCfg["model"]?.currentValue
+                            ?: request.forkFromBinding.modelId.takeUnless { it.equals("default", ignoreCase = true) }
+                        return forkedSid to curModel
+                    }
+                } catch (re: JsonRpcRemoteException) {
+                    throw CliSessionExpiredException(forkId, re.remoteMessage)
+                }
+            }
+            throw CliSessionExpiredException(forkId, "ACP agent does not support session/fork")
+        }
+
         val res = conn.client.request(
             "session/new",
             AcpProtocol.buildSessionNewParams(request.cwd, mcpServers),
@@ -351,7 +566,10 @@ public open class AcpCliDriver(
         ) as? JsonObject
         val sid = res?.str("sessionId")
             ?: throw IllegalStateException("ACP session/new response missing sessionId")
+        val parsedCfg = AcpProtocol.parseConfigOptions(res)
+        if (parsedCfg.isNotEmpty()) conn.sessionConfigOptions[sid] = parsedCfg
         val curModel = (res["models"] as? JsonObject)?.str("currentModelId")
+            ?: parsedCfg["model"]?.currentValue
         return sid to curModel
     }
 

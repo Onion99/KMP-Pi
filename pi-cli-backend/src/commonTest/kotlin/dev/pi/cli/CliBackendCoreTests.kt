@@ -3,6 +3,7 @@ package dev.pi.cli
 import dev.pi.agent.AgentEvent
 import dev.pi.agent.AgentMessage
 import dev.pi.agent.RuntimeCapabilities
+import dev.pi.agent.asToolResultOrNull
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.KnownApi
@@ -10,22 +11,32 @@ import dev.pi.ai.model.KnownProvider
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.ToolResultMessage
 import dev.pi.ai.model.UserMessage
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.config.resolveEffectivePermissionPolicy
+import dev.pi.cli.normalize.CliEventAssembler
 import dev.pi.cli.normalize.CliToolNormalizer
 import dev.pi.cli.process.CliProcessExitedException
+import dev.pi.cli.process.CliProcessPool
 import dev.pi.cli.process.JsonRpcStdioClient
+import dev.pi.cli.process.NdjsonLineReader
+import dev.pi.cli.process.PooledCliResource
+import dev.pi.cli.process.ProcessKey
 import dev.pi.cli.session.CliHandoffBuilder
 import dev.pi.cli.session.CliSessionBinding
 import dev.pi.cli.session.CliSessionBindingStore
 import dev.pi.cli.session.CliSyncPlan
 import dev.pi.cli.session.planCliSessionSync
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -284,5 +295,87 @@ class CliBackendCoreTests {
         assertTrue(handoff.length <= 2_100)
         assertTrue("omitted" in handoff)
         assertTrue("Turn 20" in handoff)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun processPoolBackgroundReaperEvictsIdleResourcesAutomatically() = runTest {
+        var now = 1_000L
+        var closedCount = 0
+        val pool = CliProcessPool(
+            idleTimeoutMs = 100L,
+            clockMs = { now },
+            reaperDispatcher = StandardTestDispatcher(testScheduler),
+            enableBackgroundReaper = true,
+        )
+        val res = object : PooledCliResource {
+            override var isAlive: Boolean = true
+            override suspend fun close() {
+                if (isAlive) {
+                    isAlive = false
+                    closedCount++
+                }
+            }
+        }
+        val key = ProcessKey("codex-cli", "/repo", "fp")
+        pool.withResource(key = key, create = { res }, block = { _, _ -> Unit })
+        assertEquals(1, pool.activeCount())
+        assertEquals(0, closedCount)
+
+        // Advance logical clock + virtual scheduler without calling withResource again
+        now += 250L
+        advanceTimeBy(150L)
+        runCurrent()
+
+        assertEquals(0, pool.activeCount(), "Background reaper must evict idle resources proactively")
+        assertEquals(1, closedCount)
+        pool.closeAll()
+    }
+
+    @Test
+    fun ndjsonCharArrayOverloadAndToolUpdateThrottlingAreLossless() = runTest {
+        // 1. CharArray framing matches String overload including split chunks & overflow
+        val lines = mutableListOf<String>()
+        var overflows = 0
+        val reader = NdjsonLineReader(
+            maxLineChars = 32,
+            onLine = { lines += it },
+            onOverflowLine = { overflows++ },
+        )
+        val raw = "{\"a\":1}\r\n" + "x".repeat(40) + "\n{\"b\":2}\n{\"c\":3}"
+        val chars = raw.toCharArray()
+        reader.feedStdout(chars, 0, 5)
+        reader.feedStdout(chars, 5, chars.size - 5)
+        reader.finishStdout()
+        assertEquals(listOf("{\"a\":1}", "{\"b\":2}", "{\"c\":3}"), lines)
+        assertEquals(1, overflows)
+
+        // 2. Rapid tool updates throttle UI emissions while keeping ToolResultMessage 100% lossless
+        var clock = 1_000L
+        val updates = mutableListOf<AgentEvent.ToolExecutionUpdate>()
+        val model = Model("default", "Codex", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "")
+        val asm = CliEventAssembler(
+            model = model,
+            thinkingLevel = ThinkingLevel.OFF,
+            vendor = "codex",
+            emit = { if (it is AgentEvent.ToolExecutionUpdate) updates += it },
+            toolUpdateThrottleMs = 16L,
+            clockMs = { clock },
+        )
+        asm.beginRun(listOf(UserMessage("build").toAgentMessage()))
+        asm.onToolStart("c1", "commandExecution", buildJsonObject { put("command", "build") })
+        repeat(500) { i ->
+            asm.onToolUpdate("c1", outputDelta = "line-$i\n")
+        }
+        assertEquals(1, updates.size, "500 updates within same ms must coalesce to 1 emission")
+        clock += 20L
+        asm.onToolUpdate("c1", outputDelta = "line-500\n")
+        assertEquals(2, updates.size, "Update after throttle interval must emit")
+        asm.onToolEnd("c1", exitCode = 0)
+        val msgs = asm.finishRun(StopReason.STOP)
+        val finalText = msgs.firstNotNullOf { it.asToolResultOrNull() }.content.first().let { (it as TextContent).text }
+        assertTrue(finalText.startsWith("line-0\n"))
+        assertTrue(finalText.endsWith("line-500\n"))
+        assertEquals(501, finalText.lines().count { it.isNotEmpty() })
     }
 }

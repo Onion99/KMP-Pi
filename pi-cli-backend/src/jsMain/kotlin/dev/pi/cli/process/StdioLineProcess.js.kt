@@ -152,6 +152,65 @@ public actual fun appendDebugLogLine(path: String, line: String) {
     }
 }
 
+public actual fun flushCliDebugLogs() {}
+
+public actual fun cliFileFingerprint(path: String): String? {
+    if (!isNodeRuntime()) return null
+    val fs = requireNode("fs") ?: return null
+    return runCatching {
+        val st = fs.statSync(path)
+        "${st.mtimeMs}|${st.size}"
+    }.getOrNull()
+}
+
+public actual fun cliAuthMetadataFingerprint(providerId: String): String {
+    if (!isNodeRuntime()) return ""
+    val os = requireNode("os") ?: return ""
+    val path = requireNode("path") ?: return ""
+    val home = runCatching { os.homedir().toString() }.getOrNull()?.takeIf { it.isNotBlank() } ?: return ""
+    val rels = when (providerId.lowercase()) {
+        "codex-cli" -> listOf(".codex/auth.json", ".codex/config.toml")
+        "claude-cli" -> listOf(".claude/.credentials.json", ".claude.json")
+        "agy-cli" -> listOf(".gemini/antigravity-cli/oauth_creds.json", ".gemini/oauth_creds.json", ".gemini/antigravity-cli/settings.json")
+        else -> emptyList()
+    }
+    if (rels.isEmpty()) return ""
+    return rels.joinToString(";") { rel ->
+        val full = path.join(home, rel).toString()
+        val fp = cliFileFingerprint(full) ?: "0"
+        "$rel:$fp"
+    }
+}
+
+public actual fun cliDefaultDiscoveryCachePath(): String? {
+    if (!isNodeRuntime()) return null
+    val os = requireNode("os") ?: return null
+    val path = requireNode("path") ?: return null
+    val overrideDir = runCatching { (js("process.env.PI_CODING_AGENT_DIR") as? String)?.trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
+    val base = overrideDir ?: runCatching { path.join(os.homedir(), ".pi", "agent").toString() }.getOrNull() ?: return null
+    return path.join(base, "cli-discovery-cache.json").toString()
+}
+
+public actual fun readCliCacheText(path: String): String? {
+    if (!isNodeRuntime()) return null
+    val fs = requireNode("fs") ?: return null
+    return runCatching {
+        if (fs.existsSync(path) == true) fs.readFileSync(path, "utf8").toString() else null
+    }.getOrNull()
+}
+
+public actual fun writeCliCacheText(path: String, text: String) {
+    if (!isNodeRuntime()) return
+    val fs = requireNode("fs") ?: return
+    val p = requireNode("path") ?: return
+    runCatching {
+        val dir = p.dirname(path)
+        val mkdirOpts: dynamic = js("{ recursive: true }")
+        fs.mkdirSync(dir, mkdirOpts)
+        fs.writeFileSync(path, text, "utf8")
+    }
+}
+
 public actual fun createPrivateTempFile(prefix: String, suffix: String, bytes: ByteArray): String {
     if (!isNodeRuntime()) throw UnsupportedOperationException("Temp files unavailable in browser")
     val fs = requireNode("fs")

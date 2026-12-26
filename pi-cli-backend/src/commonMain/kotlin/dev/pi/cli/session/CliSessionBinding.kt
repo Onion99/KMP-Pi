@@ -52,6 +52,16 @@ public interface CliSessionBindingStore {
 
     /** Persists a new [CliSessionBinding] custom entry on the active branch. */
     public fun appendBinding(binding: CliSessionBinding)
+
+    /**
+     * Optional O(1) indexed fast path for [planCliSessionSync]. Returning `null` falls back to the
+     * generic multi-method scan.
+     */
+    public fun planSyncFast(
+        providerId: String,
+        cwd: String,
+        capabilities: RuntimeCapabilities,
+    ): CliSyncPlan? = null
 }
 
 public sealed interface CliSyncPlan {
@@ -80,6 +90,8 @@ public fun planCliSessionSync(
     store: CliSessionBindingStore,
     capabilities: RuntimeCapabilities,
 ): CliSyncPlan {
+    store.planSyncFast(providerId, cwd, capabilities)?.let { return it }
+
     val latest = store.findLatestBindingOnBranch(providerId)
         ?: return CliSyncPlan.ColdStart(store.getBranchContextMessages())
 

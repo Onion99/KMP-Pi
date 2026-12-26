@@ -102,6 +102,16 @@ public interface AgentTurnRunner {
      */
     public fun tryDeliverLiveSteer(message: AgentMessage): Boolean = false
 
+    /**
+     * Overload with an explicit [onUndelivered] fallback callback so runners that dispatch live
+     * steering asynchronously (e.g. Codex `turn/steer`) can return undelivered messages back to
+     * [Agent]'s steering queue if the active turn rejects or closes before delivery.
+     */
+    public fun tryDeliverLiveSteer(
+        message: AgentMessage,
+        onUndelivered: (AgentMessage) -> Unit,
+    ): Boolean = tryDeliverLiveSteer(message)
+
     public suspend fun close() {}
 }
 

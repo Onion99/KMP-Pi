@@ -943,16 +943,30 @@ public class ModelSelectorModal(
         }
         val levels = availableThinkingLevels(model)
         if (levels.size <= 1) {
-            return listOf(
-                truncateToWidth(
-                    InteractiveTheme.muted("Effort") + "  " + InteractiveTheme.muted("Not supported by this model (off)"),
-                    width,
-                ),
-                truncateToWidth(
-                    InteractiveTheme.muted("        Select a reasoning model to adjust effort"),
-                    width,
-                ),
-            )
+            return if (model.reasoning && levels.size == 1 && levels[0] != ThinkingLevel.OFF) {
+                listOf(
+                    truncateToWidth(
+                        InteractiveTheme.secondary("Effort") + "  " +
+                            InteractiveTheme.muted("Fixed (${levels[0].name.lowercase()})"),
+                        width,
+                    ),
+                    truncateToWidth(
+                        InteractiveTheme.muted("        Reasoning effort is fixed by this model"),
+                        width,
+                    ),
+                )
+            } else {
+                listOf(
+                    truncateToWidth(
+                        InteractiveTheme.muted("Effort") + "  " + InteractiveTheme.muted("Not supported by this model (off)"),
+                        width,
+                    ),
+                    truncateToWidth(
+                        InteractiveTheme.muted("        Select a reasoning model to adjust effort"),
+                        width,
+                    ),
+                )
+            }
         }
 
         val activeIdx = levels.indexOf(effectiveLevel).coerceAtLeast(0)

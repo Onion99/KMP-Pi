@@ -3,6 +3,7 @@ package dev.pi.coding
 import dev.pi.agent.AgentEventSink
 import dev.pi.agent.AgentMessage
 import dev.pi.agent.RuntimeCapabilities
+import dev.pi.agent.toAgentMessage
 import dev.pi.ai.api.FauxProvider
 import dev.pi.ai.auth.AuthManager
 import dev.pi.ai.auth.InMemoryCredentialStore
@@ -13,7 +14,10 @@ import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.cli.config.CliBackendsSettings
 import dev.pi.cli.config.CliPermissionPolicy
@@ -30,16 +34,22 @@ import dev.pi.cli.driver.CliTurnRequest
 import dev.pi.cli.normalize.CliEventAssembler
 import dev.pi.cli.process.CliProcessPool
 import dev.pi.cli.session.CliBackendRegistry
+import dev.pi.cli.session.CliSessionBinding
+import dev.pi.cli.session.CliSyncPlan
+import dev.pi.cli.session.planCliSessionSync
 import dev.pi.coding.cli.AuthTerminal
 import dev.pi.coding.cli.parseCliArgs
 import dev.pi.coding.cli.runAuthCli
 import dev.pi.coding.cli.runCliBackendCli
 import dev.pi.coding.extensions.ExtensionUiContext
+import dev.pi.coding.modes.interactive.ModelSelectorItem
+import dev.pi.coding.modes.interactive.ModelSelectorModal
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.runtime.ExtensionUiCliApprovalHandler
+import dev.pi.coding.runtime.SessionManagerCliBindingStore
 import dev.pi.coding.sdk.CreateAgentSessionOptions
 import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
@@ -316,5 +326,130 @@ class CliBackendIntegrationTest {
         assertEquals(0, authCode)
         assertTrue("cli_delegated" in out.toString())
         assertFalse("\"not_ready\"" in out.toString())
+    }
+
+    @Test
+    fun modelSelectorSliderMatchesGoogleUltraEffortBehaviorForAgyCliModels() {
+        val registry = ModelRegistry()
+        val agyNeon = registry.find(KnownProvider.AGY_CLI, "gemini-4-neon")
+        val ultraNeon = registry.find(KnownProvider.GOOGLE_AI_ULTRA, "gemini-4-neon")
+        val agyClaude = registry.find(KnownProvider.AGY_CLI, "claude-opus-5-5")
+        assertNotNull(agyNeon)
+        assertNotNull(ultraNeon)
+        assertNotNull(agyClaude)
+        assertEquals(availableThinkingLevels(ultraNeon), availableThinkingLevels(agyNeon))
+        assertEquals(listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH), availableThinkingLevels(agyClaude))
+
+        var appliedModel: Model? = null
+        var appliedEffort: ThinkingLevel? = null
+        val modal = ModelSelectorModal(
+            items = listOf(
+                ModelSelectorItem(agyNeon, isCurrent = true, isAvailable = true),
+                ModelSelectorItem(agyClaude, isCurrent = false, isAvailable = true),
+            ),
+            initialEffort = ThinkingLevel.LOW,
+            onApply = { m, e ->
+                appliedModel = m
+                appliedEffort = e
+            },
+            onCancel = {},
+        )
+
+        val rendered = modal.render(90).joinToString("\n")
+        assertFalse("Not supported" in rendered, "AGY model must show interactive effort slider, not unsupported")
+        assertTrue("xhigh" in rendered, "AGY Gemini Neon slider must show xhigh tier")
+
+        // Press Right arrow twice: LOW -> MEDIUM -> HIGH, then Enter
+        modal.handleInput("\u001B[C")
+        modal.handleInput("\u001B[C")
+        modal.handleInput("\r")
+        assertEquals(agyNeon.id, appliedModel?.id)
+        assertEquals(ThinkingLevel.HIGH, appliedEffort)
+    }
+
+    @Test
+    fun sessionManagerCliBindingStoreO1IndexMatchesAllSyncPathsAcrossBranches() {
+        val fs = InMemoryFileSystem()
+        val sm = SessionManager.inMemory("/repo", fs)
+        val store = SessionManagerCliBindingStore { sm }
+        val caps = RuntimeCapabilities(
+            executesToolsExternally = true,
+            supportsSessionResume = true,
+            supportsSessionFork = true,
+            supportsTurnLevelFork = true,
+        )
+
+        // Linear 30-turn branch -> tip subsumption keeps Path A exact resume
+        var midBindingLeaf = ""
+        for (i in 1..30) {
+            sm.appendMessage(UserMessage("u-$i", timestamp = i.toLong()).toAgentMessage())
+            val aId = sm.appendMessage(
+                AssistantMessage(
+                    content = listOf(TextContent("a-$i")),
+                    api = KnownApi.CLI_CODEX,
+                    provider = KnownProvider.CODEX_CLI,
+                    model = "gpt-6-luna",
+                    stopReason = StopReason.STOP,
+                    timestamp = i.toLong(),
+                ).toAgentMessage(),
+            )
+            store.appendBinding(
+                CliSessionBinding(
+                    providerId = KnownProvider.CODEX_CLI,
+                    protocol = "codex-app-server",
+                    remoteSessionId = "th-linear",
+                    lastTurnId = "turn-$i",
+                    syncedLeafEntryId = aId,
+                    cwd = "/repo",
+                    modelId = "gpt-6-luna",
+                ),
+            )
+            if (i == 15) midBindingLeaf = sm.getLeafId()!!
+        }
+
+        val planA = planCliSessionSync(KnownProvider.CODEX_CLI, "/repo", store, caps)
+        assertTrue(planA is CliSyncPlan.ExactResume)
+        assertEquals("turn-30", planA.binding.lastTurnId)
+
+        // Append local !bash message -> Path A2 DeltaResume
+        sm.appendMessage(
+            AgentMessage.Custom(
+                role = "bashExecution",
+                payload = kotlinx.serialization.json.buildJsonObject {
+                    put("command", kotlinx.serialization.json.JsonPrimitive("git status"))
+                    put("output", kotlinx.serialization.json.JsonPrimitive("clean"))
+                },
+                timestamp = 99L,
+            ),
+        )
+        val planA2 = planCliSessionSync(KnownProvider.CODEX_CLI, "/repo", store, caps)
+        assertTrue(planA2 is CliSyncPlan.DeltaResume)
+        assertEquals(1, planA2.deltaMessages.size)
+
+        // Jump back via /tree to turn 15 -> remote session moved ahead to turn 30 -> Path B NativeFork
+        sm.branch(midBindingLeaf)
+        val planB = planCliSessionSync(KnownProvider.CODEX_CLI, "/repo", store, caps)
+        assertTrue(planB is CliSyncPlan.NativeFork)
+        assertEquals("turn-15", planB.binding.lastTurnId)
+
+        // Cross-backend message appended -> Path C ColdStart
+        sm.appendMessage(
+            AssistantMessage(
+                content = listOf(TextContent("from claude")),
+                api = KnownApi.CLI_CLAUDE,
+                provider = KnownProvider.CLAUDE_CLI,
+                model = "claude-sonnet-4-6",
+                stopReason = StopReason.STOP,
+                timestamp = 100L,
+            ).toAgentMessage(),
+        )
+        val planC = planCliSessionSync(KnownProvider.CODEX_CLI, "/repo", store, caps)
+        assertTrue(planC is CliSyncPlan.ColdStart)
+
+        // newSession resets index cleanly
+        sm.newSession()
+        val planFresh = planCliSessionSync(KnownProvider.CODEX_CLI, "/repo", store, caps)
+        assertTrue(planFresh is CliSyncPlan.ColdStart)
+        assertTrue(planFresh.handoffMessages.isEmpty())
     }
 }

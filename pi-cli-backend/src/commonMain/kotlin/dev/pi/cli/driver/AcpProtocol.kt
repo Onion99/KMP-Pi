@@ -2,7 +2,9 @@ package dev.pi.cli.driver
 
 import dev.pi.ai.model.ImageContent
 import dev.pi.ai.model.StopReason
+import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
+import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.normalize.CliEventAssembler
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -20,6 +22,102 @@ import kotlinx.serialization.json.put
  * Standard Agent Client Protocol (ACP) JSON-RPC 2.0 payload builders and `session/update` parser.
  */
 public object AcpProtocol {
+
+    public data class AcpConfigOption(
+        val id: String,
+        val category: String?,
+        val currentValue: String?,
+        val optionValues: List<String>,
+    )
+
+    public fun parseConfigOptions(payload: JsonObject?): Map<String, AcpConfigOption> {
+        val arr = payload?.get("configOptions") as? JsonArray ?: return emptyMap()
+        val out = LinkedHashMap<String, AcpConfigOption>()
+        for (el in arr) {
+            val obj = el as? JsonObject ?: continue
+            val id = obj.str("id")?.takeIf { it.isNotBlank() } ?: continue
+            val category = obj.str("category")?.takeIf { it.isNotBlank() }
+            val currentValue = obj.str("currentValue")?.takeIf { it.isNotBlank() }
+            val values = (obj["options"] as? JsonArray)?.mapNotNull { opt ->
+                (opt as? JsonObject)?.str("value")?.takeIf { it.isNotBlank() }
+            }.orEmpty()
+            out[id] = AcpConfigOption(
+                id = id,
+                category = category,
+                currentValue = currentValue,
+                optionValues = values,
+            )
+        }
+        return out
+    }
+
+    public fun buildSetConfigOptionParams(
+        sessionId: String,
+        configId: String,
+        value: String,
+    ): JsonObject = buildJsonObject {
+        put("sessionId", sessionId)
+        put("configId", configId)
+        put("value", value)
+    }
+
+    private val THOUGHT_ORDER: List<ThinkingLevel> = listOf(
+        ThinkingLevel.OFF,
+        ThinkingLevel.MINIMAL,
+        ThinkingLevel.LOW,
+        ThinkingLevel.MEDIUM,
+        ThinkingLevel.HIGH,
+        ThinkingLevel.XHIGH,
+        ThinkingLevel.MAX,
+    )
+
+    /**
+     * Maps a requested [ThinkingLevel] onto the exact option value advertised by an ACP agent's
+     * `thought_level` config option, clamping cleanly to the nearest supported tier.
+     */
+    public fun resolveThoughtLevelValue(
+        requested: ThinkingLevel,
+        allowedValues: List<String>,
+    ): String? {
+        if (allowedValues.isEmpty()) return null
+        val byLevel = LinkedHashMap<ThinkingLevel, String>()
+        for (raw in allowedValues) {
+            val level = when (raw.trim().lowercase()) {
+                "off", "none" -> ThinkingLevel.OFF
+                "minimal", "min" -> ThinkingLevel.MINIMAL
+                "low" -> ThinkingLevel.LOW
+                "medium", "med" -> ThinkingLevel.MEDIUM
+                "high" -> ThinkingLevel.HIGH
+                "xhigh", "extra", "extra_high", "xhi" -> ThinkingLevel.XHIGH
+                "max" -> ThinkingLevel.MAX
+                else -> null
+            } ?: continue
+            byLevel[level] = raw
+        }
+        if (byLevel.isEmpty()) return null
+        byLevel[requested]?.let { return it }
+        val reqIdx = THOUGHT_ORDER.indexOf(requested).coerceAtLeast(0)
+        for (i in reqIdx until THOUGHT_ORDER.size) {
+            byLevel[THOUGHT_ORDER[i]]?.let { return it }
+        }
+        for (i in reqIdx - 1 downTo 0) {
+            byLevel[THOUGHT_ORDER[i]]?.let { return it }
+        }
+        return byLevel.values.firstOrNull()
+    }
+
+    public fun mapPermissionPolicyToAcpMode(
+        policy: CliPermissionPolicy,
+        allowedModes: List<String>,
+    ): String? {
+        val preferred = when (policy) {
+            CliPermissionPolicy.PLAN -> "plan"
+            CliPermissionPolicy.ACCEPT_EDITS -> "accept-edits"
+            CliPermissionPolicy.ASK -> "default"
+            CliPermissionPolicy.AUTO, CliPermissionPolicy.YOLO -> null
+        } ?: return null
+        return allowedModes.firstOrNull { it.equals(preferred, ignoreCase = true) }
+    }
 
     public fun buildInitializeParams(clientName: String, clientVersion: String): JsonObject = buildJsonObject {
         put("protocolVersion", 1)
@@ -54,6 +152,16 @@ public object AcpProtocol {
     }
 
     public fun buildSessionLoadParams(
+        sessionId: String,
+        cwd: String,
+        mcpServers: List<CliMcpServerSpec>,
+    ): JsonObject = buildJsonObject {
+        put("sessionId", sessionId)
+        put("cwd", cwd)
+        put("mcpServers", buildMcpServersArray(mcpServers))
+    }
+
+    public fun buildSessionForkParams(
         sessionId: String,
         cwd: String,
         mcpServers: List<CliMcpServerSpec>,
@@ -112,7 +220,16 @@ public object AcpProtocol {
 
     public fun supportsLoadSession(initResult: JsonObject?): Boolean {
         val caps = initResult?.get("agentCapabilities") as? JsonObject ?: return false
-        return (caps["loadSession"] as? JsonPrimitive)?.booleanOrNull == true
+        return (caps["loadSession"] as? JsonPrimitive)?.booleanOrNull == true ||
+            (caps["load_session"] as? JsonPrimitive)?.booleanOrNull == true
+    }
+
+    public fun supportsForkSession(initResult: JsonObject?): Boolean {
+        val caps = initResult?.get("agentCapabilities") as? JsonObject ?: return false
+        val sessCaps = (caps["sessionCapabilities"] as? JsonObject)
+            ?: (caps["session_capabilities"] as? JsonObject)
+            ?: return false
+        return sessCaps["fork"] != null
     }
 
     public suspend fun handleSessionUpdate(

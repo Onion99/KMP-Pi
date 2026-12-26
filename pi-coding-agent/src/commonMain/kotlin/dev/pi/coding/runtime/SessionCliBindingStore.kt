@@ -1,6 +1,7 @@
 package dev.pi.coding.runtime
 
 import dev.pi.agent.AgentMessage
+import dev.pi.agent.RuntimeCapabilities
 import dev.pi.agent.asAssistantOrNull
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.util.PiLock
@@ -11,10 +12,12 @@ import dev.pi.cli.driver.CliApprovalRequest
 import dev.pi.cli.session.CLI_SESSION_BINDING_CUSTOM_TYPE
 import dev.pi.cli.session.CliSessionBinding
 import dev.pi.cli.session.CliSessionBindingStore
+import dev.pi.cli.session.CliSyncPlan
 import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.session.BranchSummaryEntry
 import dev.pi.coding.session.CompactionEntry
 import dev.pi.coding.session.CustomEntry
+import dev.pi.coding.session.SessionEntry
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.SessionMessageEntry
 import kotlinx.serialization.json.JsonObject
@@ -23,61 +26,305 @@ import kotlinx.serialization.json.contentOrNull
 
 /**
  * [CliSessionBindingStore] backed by Pi's v3 JSONL [SessionManager].
- * Uses a dynamic provider lambda so session switches (`newSession`, `switchSession`, `fork`) stay live.
+ *
+ * Axis 3 optimization: maintains an incremental O(1)-amortized index over `pi.cli.binding`
+ * entries synced via [SessionManager.getEntryCountAndLastId] + [SessionManager.getEntriesSlice],
+ * and implements [planSyncFast] with backward early-stop traversal via [SessionManager.getEntry]
+ * (Path A executes in O(1) with zero `getBranch()` or `getEntries()` list allocations).
  */
 public class SessionManagerCliBindingStore(
     private val sessionManagerProvider: () -> SessionManager,
 ) : CliSessionBindingStore {
 
+    private data class IndexedBindingRecord(
+        val entryId: String,
+        val binding: CliSessionBinding,
+    )
+
+    private val indexLock: PiLock = createPiLock()
+    private var indexedManager: SessionManager? = null
+    private var indexedSessionId: String = ""
+    private var indexedCount: Int = 0
+    private var indexedLastId: String? = null
+    private val bindingByEntryId = HashMap<String, CliSessionBinding>()
+    private val tipsByRemoteId = HashMap<String, MutableList<IndexedBindingRecord>>()
+
+    private fun ensureIndexSynced(sm: SessionManager) {
+        val (count, lastId) = sm.getEntryCountAndLastId()
+        val sessionId = sm.getSessionId()
+        indexLock.withLock {
+            if (indexedManager === sm && indexedSessionId == sessionId && indexedCount == count && indexedLastId == lastId) {
+                return@withLock
+            }
+            val sameInstance = indexedManager === sm && indexedSessionId == sessionId
+            val (startIdx, slice) = if (sameInstance && count >= indexedCount) {
+                sm.getEntriesSlice(indexedCount, indexedLastId)
+            } else {
+                0 to sm.getEntries()
+            }
+            if (startIdx == 0) {
+                bindingByEntryId.clear()
+                tipsByRemoteId.clear()
+            }
+            for (entry in slice) {
+                indexEntryLocked(sm, entry)
+            }
+            indexedManager = sm
+            indexedSessionId = sessionId
+            indexedCount = count
+            indexedLastId = lastId
+        }
+    }
+
+    /**
+     * Maintains the maximal anti-chain of tips per `remoteSessionId`: whenever a newly appended
+     * binding entry descends from an existing tip of the same `remoteSessionId`, the subsumed
+     * ancestor tip is replaced. Thus `tipsByRemoteId[remoteId]` holds size 1 for linear sessions
+     * of any length, making both Path A and Path B supersession checks strictly O(1).
+     */
+    private fun indexEntryLocked(sm: SessionManager, entry: SessionEntry) {
+        val custom = entry as? CustomEntry ?: return
+        if (custom.customType != CLI_SESSION_BINDING_CUSTOM_TYPE) return
+        val data = custom.data ?: return
+        val parsed = runCatching {
+            PiAiJson.decodeFromJsonElement(CliSessionBinding.serializer(), data)
+        }.getOrNull() ?: return
+        bindingByEntryId[entry.id] = parsed
+        val tips = tipsByRemoteId.getOrPut(parsed.remoteSessionId) { mutableListOf() }
+        if (tips.isNotEmpty()) {
+            // Walk backward from entry.parentId until we hit an existing tip for this remoteSessionId
+            // (or another binding of the same remoteSessionId), subsuming the parent tip in O(turnSize).
+            val tipEntryIds = if (tips.size == 1) null else tips.mapTo(HashSet(tips.size * 2)) { it.entryId }
+            val singleTipId = if (tips.size == 1) tips[0].entryId else null
+            var cur: String? = entry.parentId
+            var steps = 0
+            while (cur != null) {
+                if (singleTipId != null && cur == singleTipId) {
+                    tips.clear()
+                    break
+                }
+                if (tipEntryIds != null && cur in tipEntryIds) {
+                    tips.removeAll { it.entryId == cur }
+                    break
+                }
+                val prevBinding = bindingByEntryId[cur]
+                if (prevBinding != null && prevBinding.remoteSessionId == parsed.remoteSessionId) {
+                    // Ancestor binding already subsumed by another tip on a sibling branch; stop here.
+                    break
+                }
+                cur = sm.getEntry(cur)?.parentId
+                steps++
+                if (steps > 100_000) break
+            }
+        }
+        tips.add(IndexedBindingRecord(entry.id, parsed))
+    }
+
     override fun currentLeafId(): String? = sessionManagerProvider().getLeafId()
 
-    override fun findLatestBindingOnBranch(providerId: String): CliSessionBinding? {
-        val branch = sessionManagerProvider().getBranch()
-        for (i in branch.lastIndex downTo 0) {
-            val entry = branch[i] as? CustomEntry ?: continue
-            if (entry.customType != CLI_SESSION_BINDING_CUSTOM_TYPE) continue
-            val data = entry.data ?: continue
-            val parsed = runCatching {
-                PiAiJson.decodeFromJsonElement(CliSessionBinding.serializer(), data)
-            }.getOrNull() ?: continue
-            if (parsed.providerId.equals(providerId, ignoreCase = true)) {
-                return parsed
+    override fun planSyncFast(
+        providerId: String,
+        cwd: String,
+        capabilities: RuntimeCapabilities,
+    ): CliSyncPlan {
+        val sm = sessionManagerProvider()
+        ensureIndexSynced(sm)
+
+        val leafId = sm.getLeafId()
+            ?: return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+
+        // Single backward walk from leafId via O(1) sm.getEntry(id), stopping immediately at the
+        // first `pi.cli.binding` for `providerId`. Path A stops in 1 step with zero branch allocations.
+        var latestBinding: CliSessionBinding? = null
+        var curId: String? = leafId
+        var seenSteps = 0
+        while (curId != null) {
+            val b = indexLock.withLock { bindingByEntryId[curId] }
+            if (b != null && b.providerId.equals(providerId, ignoreCase = true)) {
+                latestBinding = b
+                break
             }
+            val entry = sm.getEntry(curId) ?: break
+            curId = entry.parentId
+            seenSteps++
+            if (seenSteps > 100_000) break // defensive cycle guard
+        }
+
+        val latest = latestBinding
+            ?: return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+
+        if (latest.cwd != cwd || latest.remoteSessionId.isBlank()) {
+            return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+        }
+
+        // Collect delta messages strictly between `latest.syncedLeafEntryId` and `leafId` in one short
+        // backward walk (0 steps in Path A, <= 16 steps in Path A2).
+        val deltaReversed = ArrayList<AgentMessage>()
+        var crossOrBoundary = false
+        var foundSyncedAnchor = false
+        curId = leafId
+        var walkSteps = 0
+        while (curId != null) {
+            if (curId == latest.syncedLeafEntryId) {
+                foundSyncedAnchor = true
+                break
+            }
+            val entry = sm.getEntry(curId) ?: break
+            when (entry) {
+                is CompactionEntry, is BranchSummaryEntry -> crossOrBoundary = true
+                is SessionMessageEntry -> {
+                    deltaReversed.add(entry.message)
+                    val asst = entry.message.asAssistantOrNull()
+                    if (asst != null && !asst.provider.equals(providerId, ignoreCase = true)) {
+                        crossOrBoundary = true
+                    }
+                }
+                else -> Unit
+            }
+            curId = entry.parentId
+            walkSteps++
+            if (walkSteps > 100_000) break
+        }
+        if (!foundSyncedAnchor) {
+            return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+        }
+
+        val supersededElsewhere = isRemoteSessionSupersededForLatestBindingO1(
+            remoteSessionId = latest.remoteSessionId,
+            bindingSyncedLeafEntryId = latest.syncedLeafEntryId,
+        )
+
+        if (supersededElsewhere) {
+            val canExactFork = capabilities.supportsSessionFork &&
+                (!capabilities.supportsTurnLevelFork || !latest.lastTurnId.isNullOrBlank()) &&
+                deltaReversed.isEmpty()
+            return if (canExactFork) {
+                CliSyncPlan.NativeFork(latest)
+            } else {
+                CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+            }
+        }
+
+        if (deltaReversed.isEmpty()) {
+            return if (capabilities.supportsSessionResume) {
+                CliSyncPlan.ExactResume(latest)
+            } else {
+                CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+            }
+        }
+
+        if (!crossOrBoundary && capabilities.supportsSessionResume && deltaReversed.size <= 16) {
+            deltaReversed.reverse()
+            return CliSyncPlan.DeltaResume(latest, deltaReversed)
+        }
+
+        return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+    }
+
+    /**
+     * Strictly O(1) supersession check when [bindingSyncedLeafEntryId] belongs to the latest binding
+     * on the active branch: by the maximal anti-chain invariant of [tipsByRemoteId], no tip can be
+     * an ancestor of `latest` (it would have been subsumed), and no binding lies below `latest` on
+     * the active branch. Therefore any tip with a different `syncedLeafEntryId` is guaranteed to lie
+     * outside the active branch prefix (either downstream of a `/tree` jump or on a sibling branch).
+     */
+    private fun isRemoteSessionSupersededForLatestBindingO1(
+        remoteSessionId: String,
+        bindingSyncedLeafEntryId: String,
+    ): Boolean = indexLock.withLock {
+        val tips = tipsByRemoteId[remoteSessionId] ?: return@withLock false
+        tips.any { it.binding.syncedLeafEntryId != bindingSyncedLeafEntryId }
+    }
+
+    private fun isRemoteSessionSupersededFast(
+        sm: SessionManager,
+        leafId: String,
+        remoteSessionId: String,
+        bindingSyncedLeafEntryId: String,
+    ): Boolean {
+        val candidates = indexLock.withLock {
+            val tips = tipsByRemoteId[remoteSessionId] ?: return@withLock emptyList()
+            tips.mapNotNull { rec ->
+                rec.binding.syncedLeafEntryId.takeIf { it != bindingSyncedLeafEntryId }
+            }
+        }
+        if (candidates.isEmpty()) return false
+        val remaining = HashSet<String>(candidates.size * 2)
+        remaining.addAll(candidates)
+        var cur: String? = leafId
+        var steps = 0
+        while (cur != null && remaining.isNotEmpty()) {
+            remaining.remove(cur)
+            cur = sm.getEntry(cur)?.parentId
+            steps++
+            if (steps > 100_000) break
+        }
+        return remaining.isNotEmpty()
+    }
+
+    override fun findLatestBindingOnBranch(providerId: String): CliSessionBinding? {
+        val sm = sessionManagerProvider()
+        ensureIndexSynced(sm)
+        var cur = sm.getLeafId()
+        var steps = 0
+        while (cur != null) {
+            val b = indexLock.withLock { bindingByEntryId[cur] }
+            if (b != null && b.providerId.equals(providerId, ignoreCase = true)) {
+                return b
+            }
+            cur = sm.getEntry(cur)?.parentId
+            steps++
+            if (steps > 100_000) break
         }
         return null
     }
 
     override fun messagesSinceEntry(entryId: String): List<AgentMessage>? {
-        val branch = sessionManagerProvider().getBranch()
-        val idx = branch.indexOfFirst { it.id == entryId }
-        if (idx < 0) return null
-        val out = mutableListOf<AgentMessage>()
-        for (i in (idx + 1) until branch.size) {
-            val e = branch[i]
-            if (e is SessionMessageEntry) {
-                out += e.message
+        val sm = sessionManagerProvider()
+        val reversed = ArrayList<AgentMessage>()
+        var cur = sm.getLeafId()
+        var found = false
+        var steps = 0
+        while (cur != null) {
+            if (cur == entryId) {
+                found = true
+                break
             }
+            val entry = sm.getEntry(cur) ?: break
+            if (entry is SessionMessageEntry) {
+                reversed.add(entry.message)
+            }
+            cur = entry.parentId
+            steps++
+            if (steps > 100_000) break
         }
-        return out
+        if (!found) return null
+        reversed.reverse()
+        return reversed
     }
 
     override fun hasCrossBackendOrBoundarySince(entryId: String, providerId: String): Boolean {
-        val branch = sessionManagerProvider().getBranch()
-        val idx = branch.indexOfFirst { it.id == entryId }
-        if (idx < 0) return true
-        for (i in (idx + 1) until branch.size) {
-            when (val e = branch[i]) {
+        val sm = sessionManagerProvider()
+        var cur = sm.getLeafId()
+        var steps = 0
+        while (cur != null) {
+            if (cur == entryId) return false
+            val entry = sm.getEntry(cur) ?: return true
+            when (entry) {
                 is CompactionEntry, is BranchSummaryEntry -> return true
                 is SessionMessageEntry -> {
-                    val asst = e.message.asAssistantOrNull()
+                    val asst = entry.message.asAssistantOrNull()
                     if (asst != null && !asst.provider.equals(providerId, ignoreCase = true)) {
                         return true
                     }
                 }
                 else -> Unit
             }
+            cur = entry.parentId
+            steps++
+            if (steps > 100_000) break
         }
-        return false
+        return true
     }
 
     override fun isRemoteSessionSupersededElsewhere(
@@ -85,30 +332,18 @@ public class SessionManagerCliBindingStore(
         bindingSyncedLeafEntryId: String,
     ): Boolean {
         val sm = sessionManagerProvider()
-        var activeBranchIds: HashSet<String>? = null
-        for (entry in sm.getEntries()) {
-            val custom = entry as? CustomEntry ?: continue
-            if (custom.customType != CLI_SESSION_BINDING_CUSTOM_TYPE) continue
-            val obj = custom.data as? JsonObject ?: continue
-            val entryRemoteId = (obj["remoteSessionId"] as? JsonPrimitive)?.contentOrNull ?: continue
-            if (entryRemoteId != remoteSessionId) continue
-            val entrySyncedLeaf = (obj["syncedLeafEntryId"] as? JsonPrimitive)?.contentOrNull ?: continue
-            if (entrySyncedLeaf == bindingSyncedLeafEntryId) continue
-            // Lazily materialize active branch IDs only if another binding for the same remoteSessionId exists.
-            val branchIds = activeBranchIds ?: sm.getBranch().mapTo(HashSet()) { it.id }.also { activeBranchIds = it }
-            if (entrySyncedLeaf !in branchIds) {
-                return true
-            }
-        }
-        return false
+        ensureIndexSynced(sm)
+        val leafId = sm.getLeafId() ?: return false
+        return isRemoteSessionSupersededFast(sm, leafId, remoteSessionId, bindingSyncedLeafEntryId)
     }
 
     override fun getBranchContextMessages(): List<AgentMessage> =
         sessionManagerProvider().buildSessionContext().messages
 
     override fun appendBinding(binding: CliSessionBinding) {
+        val sm = sessionManagerProvider()
         val encoded = PiAiJson.encodeToJsonElement(CliSessionBinding.serializer(), binding)
-        sessionManagerProvider().appendCustomEntry(CLI_SESSION_BINDING_CUSTOM_TYPE, encoded)
+        sm.appendCustomEntry(CLI_SESSION_BINDING_CUSTOM_TYPE, encoded)
     }
 }
 

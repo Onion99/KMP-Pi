@@ -4,6 +4,7 @@ import dev.pi.agent.AgentEvent
 import dev.pi.agent.AgentMessage
 import dev.pi.agent.RuntimeCapabilities
 import dev.pi.agent.asAssistantOrNull
+import dev.pi.agent.asToolResultOrNull
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.KnownApi
@@ -17,6 +18,7 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
 import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.config.SingleCliBackendConfig
 import dev.pi.cli.driver.AgyCliDriver
 import dev.pi.cli.driver.ClaudeStreamJsonDriver
 import dev.pi.cli.driver.CliApprovalDecision
@@ -30,6 +32,9 @@ import dev.pi.cli.process.JsonRpcStdioClient
 import dev.pi.cli.process.LineProcessFactory
 import dev.pi.cli.process.LineProcessOptions
 import dev.pi.cli.process.NdjsonLineReader
+import dev.pi.cli.process.appendDebugLogLine
+import dev.pi.cli.process.flushCliDebugLogs
+import dev.pi.cli.process.resolveLaunchCommand
 import dev.pi.cli.process.spawnStdioLineProcess
 import dev.pi.cli.session.CliHandoffBuilder
 import dev.pi.cli.session.CliSessionBinding
@@ -53,6 +58,7 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.lang.management.ManagementFactory
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -684,6 +690,146 @@ object CliBackendBenchmark {
                 chk += plan.javaClass.simpleName.length
             }
             WorkMetrics(ops = 50_000L, bytes = 0L, errors = errs, checksum = chk)
+        }
+
+        // 11. Axis 1: resolveLaunchCommand (PATH scan + Windows npm .cmd shim unwrap) x 2,000
+        val ambientEnv = System.getenv()
+        val resolveTarget = if (isWin) "codex" else "sh"
+        bench("axis1_resolve_launch_2k", label, warmup, runs) {
+            var chk = 0L
+            var errs = 0L
+            repeat(2_000) {
+                val cmd = resolveLaunchCommand(resolveTarget, listOf("app-server", "--stdio"), null, ambientEnv)
+                if (cmd.isEmpty()) errs++
+                chk += cmd.first().length
+            }
+            WorkMetrics(ops = 2_000L, bytes = 0L, errors = errs, checksum = chk)
+        }
+
+        // 12. Axis 2: --cli-debug-log 2,000 JSONL lines to real NTFS temp file
+        val dbgLine = """[2026-12-26T03:00:00Z] <- {"jsonrpc":"2.0","method":"session/update","params":{"text":"delta-payload-0123456789-abcdef"}}"""
+        val dbgBytes = (dbgLine.toByteArray(StandardCharsets.UTF_8).size + 1).toLong()
+        bench("axis2_debug_log_2k_lines", label, warmup = 1, runs = runs.coerceAtMost(5)) {
+            val tmpFile = Files.createTempFile("pi-cli-dbg-bench-", ".jsonl").toFile()
+            var errs = 0L
+            var chk = 0L
+            try {
+                repeat(2_000) {
+                    appendDebugLogLine(tmpFile.absolutePath, dbgLine)
+                }
+                flushCliDebugLogs()
+                val actualBytes = tmpFile.length()
+                chk = actualBytes
+                if (actualBytes < 2_000L * 100L) errs++
+            } finally {
+                flushCliDebugLogs()
+                tmpFile.delete()
+            }
+            WorkMetrics(ops = 2_000L, bytes = dbgBytes * 2_000L, errors = errs, checksum = chk)
+        }
+
+        // 13. Axis 4: Tool output flood (20,000 rapid 80-byte output updates) -> event fan-out + lossless final check
+        val floodChunk = "compiling module target x86_64-pc-windows-gnu [ok] 0123456789abcdefghijklmnop\n"
+        bench("axis4_tool_flood_20k_updates", label, warmup, runs) {
+            var updateEvents = 0L
+            var chk = 0L
+            var errs = 0L
+            runBlocking {
+                val asm = CliEventAssembler(
+                    model = benchModel,
+                    thinkingLevel = ThinkingLevel.OFF,
+                    vendor = "codex",
+                    emit = { ev ->
+                        if (ev is AgentEvent.ToolExecutionUpdate) updateEvents++
+                    },
+                )
+                asm.beginRun(listOf(UserMessage("build").toAgentMessage()))
+                asm.onToolStart("call-flood", "commandExecution", buildJsonObject { put("command", "gradle build") })
+                repeat(20_000) {
+                    asm.onToolUpdate("call-flood", outputDelta = floodChunk)
+                }
+                asm.onToolEnd("call-flood", exitCode = 0)
+                val msgs = asm.finishRun(StopReason.STOP)
+                val trText = msgs.firstNotNullOfOrNull {
+                    (it.asToolResultOrNull()?.content?.firstOrNull() as? TextContent)?.text
+                } ?: ""
+                if (trText.length != 20_000 * floodChunk.length) errs++
+                chk = updateEvents * 10_000_000L + trText.length
+            }
+            WorkMetrics(ops = 20_000L, bytes = 20_000L * floodChunk.length, errors = errs, checksum = chk)
+        }
+
+        // 14. Axis 5: Codex compactSession x 20 (with simulated 5ms spawn latency to expose cold-spawn vs warm-pool)
+        bench("axis5_codex_compact_20_ops", label, warmup = 1, runs = runs.coerceAtMost(5)) {
+            var chk = 0L
+            var errs = 0L
+            runBlocking(Dispatchers.Default) {
+                val pool = CliProcessPool()
+                val spawns = AtomicInteger(0)
+                val driver = CodexAppServerDriver(
+                    processPool = pool,
+                    processFactory = LineProcessFactory {
+                        spawns.incrementAndGet()
+                        Thread.sleep(5) // simulated OS process launch overhead
+                        ConcurrentFakeStdioProcess(
+                            onStdinLine = { line ->
+                                val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                                val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                                val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                                when (method) {
+                                    "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                                    "thread/start" -> emitStdout("""{"id":$id,"result":{"thread":{"id":"th-cmp"},"model":"gpt-6-luna"}}""")
+                                    "thread/resume" -> emitStdout("""{"id":$id,"result":{"thread":{"id":"th-cmp"},"model":"gpt-6-luna"}}""")
+                                    "turn/start" -> {
+                                        emitStdout("""{"id":$id,"result":{"turn":{"id":"t-1"}}}""")
+                                        emitStdout("""{"method":"turn/completed","params":{"threadId":"th-cmp","turn":{"id":"t-1","status":"completed"}}}""")
+                                    }
+                                    "thread/compact/start" -> {
+                                        emitStdout("""{"id":$id,"result":{}}""")
+                                        emitStdout("""{"method":"thread/compacted","params":{"threadId":"th-cmp"}}""")
+                                    }
+                                }
+                            },
+                        )
+                    },
+                )
+                try {
+                    // Warm up pool with 1 normal turn
+                    driver.executeTurn(
+                        request = CliTurnRequest(
+                            cwd = "/cmp-repo",
+                            model = benchModel,
+                            thinkingLevel = ThinkingLevel.OFF,
+                            initialPrompts = listOf(UserMessage("init").toAgentMessage()),
+                            promptText = "init",
+                            permissionPolicy = CliPermissionPolicy.PLAN,
+                        ),
+                        emit = {},
+                        onLiveSteerSink = {},
+                    )
+                    val binding = CliSessionBinding(
+                        providerId = KnownProvider.CODEX_CLI,
+                        protocol = "codex-app-server",
+                        remoteSessionId = "th-cmp",
+                        syncedLeafEntryId = "leaf-1",
+                        cwd = "/cmp-repo",
+                        modelId = "gpt-6-luna",
+                    )
+                    repeat(20) {
+                        val ok = driver.compactSession(
+                            binding = binding,
+                            cwd = "/cmp-repo",
+                            config = SingleCliBackendConfig(),
+                            envPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
+                        )
+                        if (!ok) errs++
+                    }
+                    chk = spawns.get().toLong()
+                } finally {
+                    pool.closeAll()
+                }
+            }
+            WorkMetrics(ops = 20L, bytes = 0L, errors = errs, checksum = chk)
         }
     }
 }

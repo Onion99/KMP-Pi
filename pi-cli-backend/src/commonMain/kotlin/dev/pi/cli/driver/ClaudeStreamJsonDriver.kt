@@ -34,6 +34,8 @@ import dev.pi.cli.process.isCliProcessSupported
 import dev.pi.cli.process.resolveCliExecutable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -112,13 +114,20 @@ public class ClaudeStreamJsonDriver(
         val exe = executableResolver(cmd, null)
             ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
-        val ver = runCatching {
-            commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-        }.getOrNull()
+        val (ver, auth) = coroutineScope {
+            val verJob = async {
+                runCatching {
+                    commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
+                }.getOrNull()
+            }
+            val authJob = async {
+                runCatching {
+                    commandRunner.run(exe, listOf("auth", "status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
+                }.getOrNull()
+            }
+            verJob.await() to authJob.await()
+        }
         val versionStr = ver?.stdout?.trim()?.ifBlank { ver.stderr.trim() }?.lines()?.firstOrNull()
-        val auth = runCatching {
-            commandRunner.run(exe, listOf("auth", "status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-        }.getOrNull()
         val combined = (auth?.stdout.orEmpty() + " " + auth?.stderr.orEmpty()).trim()
         return when {
             auth == null -> CliProbeStatus(providerId, CliAvailabilityState.ERROR, exe, versionStr, "claude-stream-json", "Failed checking auth status")

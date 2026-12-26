@@ -96,6 +96,18 @@ public expect fun runCliInteractiveInheritTty(
 
 public expect fun appendDebugLogLine(path: String, line: String)
 
+public expect fun flushCliDebugLogs()
+
+public expect fun cliFileFingerprint(path: String): String?
+
+public expect fun cliAuthMetadataFingerprint(providerId: String): String
+
+public expect fun cliDefaultDiscoveryCachePath(): String?
+
+public expect fun readCliCacheText(path: String): String?
+
+public expect fun writeCliCacheText(path: String, text: String)
+
 public expect fun createPrivateTempFile(prefix: String, suffix: String, bytes: ByteArray): String
 
 public expect fun deleteTempFileQuietly(path: String)

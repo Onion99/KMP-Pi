@@ -1,7 +1,16 @@
 package dev.pi.cli.process
 
 import dev.pi.ai.util.currentTimeMillis
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -35,6 +44,8 @@ public class CliProcessPool(
     private val idleTimeoutMs: Long = 600_000L,
     private val maxEntries: Int = 16,
     private val clockMs: () -> Long = ::currentTimeMillis,
+    reaperDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val enableBackgroundReaper: Boolean = true,
 ) {
     private class KeySlot(
         val key: ProcessKey,
@@ -46,6 +57,8 @@ public class CliProcessPool(
 
     private val poolMutex = Mutex()
     private val slots = LinkedHashMap<ProcessKey, KeySlot>()
+    private val reaperScope = CoroutineScope(SupervisorJob() + reaperDispatcher)
+    private var reaperJob: Job? = null
     @Volatile
     private var closed = false
 
@@ -115,6 +128,7 @@ public class CliProcessPool(
                             if (slots[key] == null) {
                                 slots[key] = slot
                             }
+                            ensureReaperRunningLocked()
                             false
                         }
                     }
@@ -229,7 +243,7 @@ public class CliProcessPool(
     }
 
     public suspend fun closeAll() {
-        val toClose = poolMutex.withLock {
+        val (toClose, jobToCancel) = poolMutex.withLock {
             closed = true
             val victims = mutableListOf<PooledCliResource>()
             for (slot in slots.values) {
@@ -237,9 +251,38 @@ public class CliProcessPool(
                 slot.resource = null
             }
             slots.clear()
-            victims
+            val j = reaperJob
+            reaperJob = null
+            victims to j
         }
+        jobToCancel?.cancel()
+        reaperScope.cancel()
         closeResourcesQuietly(toClose)
+    }
+
+    private fun ensureReaperRunningLocked() {
+        if (!enableBackgroundReaper || closed || idleTimeoutMs <= 0L || idleTimeoutMs == Long.MAX_VALUE) return
+        if (reaperJob?.isActive == true) return
+        val intervalMs = (idleTimeoutMs / 2L).coerceIn(25L, 30_000L)
+        reaperJob = reaperScope.launch {
+            try {
+                while (!closed) {
+                    delay(intervalMs)
+                    evictIdleAndDead()
+                    val shouldStop = poolMutex.withLock {
+                        if (closed || slots.isEmpty()) {
+                            reaperJob = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldStop) break
+                }
+            } catch (_: CancellationException) {
+                // Normal shutdown
+            }
+        }
     }
 
     private fun evictIdleOverCapLocked(

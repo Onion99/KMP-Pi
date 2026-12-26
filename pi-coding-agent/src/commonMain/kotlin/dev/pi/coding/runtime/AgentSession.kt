@@ -378,6 +378,23 @@ public class AgentSession(
         return discovered.size
     }
 
+    /**
+     * Background pre-warms the currently selected CLI backend's warm process connection
+     * so the user's first prompt incurs minimal local cold-start latency.
+     */
+    public suspend fun prewarmActiveCliBackend(): Boolean {
+        val reg = cliBackendRegistry ?: return false
+        val current = model
+        if (!current.isCliBackend) return false
+        return reg.prewarm(
+            providerId = current.provider,
+            cwd = sessionManager.getCwd(),
+            settings = settingsManager.getCliBackendsSettings(),
+            permissionPolicy = effectiveCliPermissionPolicy(),
+            projectTrusted = projectTrusted,
+        )
+    }
+
     private val listenerLock: PiLock = createPiLock()
     private val listeners = LinkedHashSet<suspend (AgentSessionEvent) -> Unit>()
     @Volatile

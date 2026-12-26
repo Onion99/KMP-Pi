@@ -954,10 +954,16 @@ public class InteractiveMode(
             null
         }
 
-        // Background non-blocking CLI model discovery (populates /model without stalling TUI startup).
+        // Background non-blocking CLI model discovery & warm process pre-warm (populates /model and
+        // eliminates first-turn local cold-start handshake without stalling TUI startup).
         if (options.discoverCliModelsOnStart && session.cliBackendRegistry != null) {
             scope.launch {
                 runCatching { session.refreshCliModels(forceRefresh = false) }
+            }
+            if (session.model.isCliBackend) {
+                scope.launch {
+                    runCatching { session.prewarmActiveCliBackend() }
+                }
             }
         }
 

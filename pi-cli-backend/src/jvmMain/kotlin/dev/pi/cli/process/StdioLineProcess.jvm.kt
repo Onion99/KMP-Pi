@@ -1,28 +1,33 @@
 package dev.pi.cli.process
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
-import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.thread
 
 public actual fun isCliProcessSupported(): Boolean = true
 
 public actual fun resolveCliExecutable(command: String, cwd: String?): String? =
-    resolveJvmExecutable(command, cwd, System.getenv())
+    resolveJvmExecutableCached(command, cwd, System.getenv())
 
 public actual suspend fun spawnStdioLineProcess(options: LineProcessOptions): StdioLineProcess =
     withContext(Dispatchers.IO) {
@@ -55,7 +60,7 @@ public actual suspend fun runCliCommandCapture(
     val tOut = thread(start = true, isDaemon = true, name = "pi-cli-cap-out") {
         runCatching {
             InputStreamReader(proc.inputStream, StandardCharsets.UTF_8).use { reader ->
-                val buf = CharArray(4096)
+                val buf = CharArray(8192)
                 while (true) {
                     val n = reader.read(buf)
                     if (n < 0) break
@@ -123,16 +128,212 @@ public actual fun runCliInteractiveInheritTty(
     return proc.waitFor()
 }
 
-private val debugLogLock = Any()
+// =================================================================================================
+// Axis 2: Buffered async batch debug log writer (eliminates per-frame open/write/flush/close syscalls)
+// =================================================================================================
+
+private object AsyncDebugLogManager {
+    private sealed interface LogMsg {
+        data class Line(val text: String) : LogMsg
+        data class FlushAndClose(val latch: CountDownLatch) : LogMsg
+    }
+
+    private class WriterWorker(private val file: File) {
+        private val queue = ArrayBlockingQueue<LogMsg>(16_384)
+        private val closed = AtomicBoolean(false)
+        private val workerThread: Thread = thread(start = true, isDaemon = true, name = "pi-cli-dbg-log") {
+            runLoop()
+        }
+
+        fun enqueue(line: String): Boolean {
+            if (closed.get()) return false
+            val msg = LogMsg.Line(line)
+            if (queue.offer(msg)) return true
+            return runCatching {
+                queue.put(msg)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun flushAndClose() {
+            if (!closed.compareAndSet(false, true)) return
+            val latch = CountDownLatch(1)
+            runCatching { queue.put(LogMsg.FlushAndClose(latch)) }
+            runCatching { latch.await(3_000L, TimeUnit.MILLISECONDS) }
+            runCatching { workerThread.join(1_000L) }
+        }
+
+        private fun runLoop() {
+            var bos: BufferedOutputStream? = null
+            val batch = ArrayList<LogMsg>(512)
+            var dirty = false
+            try {
+                while (true) {
+                    val first = if (dirty) {
+                        queue.poll(200L, TimeUnit.MILLISECONDS)
+                    } else {
+                        queue.poll(2_000L, TimeUnit.MILLISECONDS)
+                    }
+                    if (first == null) {
+                        if (dirty) {
+                            runCatching { bos?.flush() }
+                            dirty = false
+                        }
+                        if (closed.get() && queue.isEmpty()) break
+                        continue
+                    }
+                    batch.clear()
+                    batch.add(first)
+                    queue.drainTo(batch, 511)
+
+                    var stopLatch: CountDownLatch? = null
+                    for (m in batch) {
+                        when (m) {
+                            is LogMsg.Line -> {
+                                if (bos == null) {
+                                    runCatching {
+                                        file.parentFile?.mkdirs()
+                                        bos = BufferedOutputStream(FileOutputStream(file, true), 65_536)
+                                    }
+                                }
+                                bos?.let { out ->
+                                    runCatching {
+                                        out.write(m.text.toByteArray(StandardCharsets.UTF_8))
+                                        out.write('\n'.code)
+                                        dirty = true
+                                    }
+                                }
+                            }
+                            is LogMsg.FlushAndClose -> {
+                                stopLatch = m.latch
+                            }
+                        }
+                    }
+                    if (stopLatch != null) {
+                        runCatching { bos?.flush() }
+                        runCatching { bos?.close() }
+                        bos = null
+                        dirty = false
+                        stopLatch.countDown()
+                        break
+                    }
+                }
+            } finally {
+                runCatching { bos?.flush() }
+                runCatching { bos?.close() }
+            }
+        }
+    }
+
+    private val writers = ConcurrentHashMap<String, WriterWorker>()
+    private val hookRegistered = AtomicBoolean(false)
+
+    private fun ensureShutdownHook() {
+        if (hookRegistered.compareAndSet(false, true)) {
+            runCatching {
+                Runtime.getRuntime().addShutdownHook(
+                    Thread({ flushAndCloseAll() }, "pi-cli-dbg-log-flush"),
+                )
+            }
+        }
+    }
+
+    fun append(path: String, line: String) {
+        ensureShutdownHook()
+        val normKey = File(path).absolutePath
+        var worker = writers.computeIfAbsent(normKey) { WriterWorker(File(it)) }
+        if (!worker.enqueue(line)) {
+            writers.remove(normKey, worker)
+            worker = writers.computeIfAbsent(normKey) { WriterWorker(File(it)) }
+            worker.enqueue(line)
+        }
+    }
+
+    fun flushAndCloseAll() {
+        val snapshot = writers.entries.toList()
+        for ((key, worker) in snapshot) {
+            writers.remove(key, worker)
+            worker.flushAndClose()
+        }
+    }
+}
 
 public actual fun appendDebugLogLine(path: String, line: String) {
-    synchronized(debugLogLock) {
-        runCatching {
-            val file = File(path)
-            file.parentFile?.mkdirs()
-            FileOutputStream(file, true).use { fos ->
-                fos.write((line + "\n").toByteArray(StandardCharsets.UTF_8))
-                fos.flush()
+    AsyncDebugLogManager.append(path, line)
+}
+
+public actual fun flushCliDebugLogs() {
+    AsyncDebugLogManager.flushAndCloseAll()
+}
+
+// =================================================================================================
+// Axis 1: File & auth metadata fingerprinting (never reads credential bytes) + discovery cache I/O
+// =================================================================================================
+
+public actual fun cliFileFingerprint(path: String): String? {
+    val f = File(path)
+    if (!f.exists()) return null
+    return "${f.lastModified()}|${f.length()}"
+}
+
+public actual fun cliAuthMetadataFingerprint(providerId: String): String {
+    val home = System.getProperty("user.home")?.takeIf { it.isNotBlank() } ?: return ""
+    val paths = when (providerId.lowercase()) {
+        "codex-cli" -> listOf(
+            File(home, ".codex/auth.json"),
+            File(home, ".codex/config.toml"),
+        )
+        "claude-cli" -> listOf(
+            File(home, ".claude/.credentials.json"),
+            File(home, ".claude.json"),
+        )
+        "agy-cli" -> listOf(
+            File(home, ".gemini/antigravity-cli/oauth_creds.json"),
+            File(home, ".gemini/oauth_creds.json"),
+            File(home, ".gemini/antigravity-cli/settings.json"),
+        )
+        else -> emptyList()
+    }
+    if (paths.isEmpty()) return ""
+    return paths.joinToString(";") { f ->
+        if (f.exists()) "${f.name}:${f.lastModified()}:${f.length()}" else "${f.name}:0"
+    }
+}
+
+public actual fun cliDefaultDiscoveryCachePath(): String? {
+    val overrideDir = System.getenv("PI_CODING_AGENT_DIR")?.trim()?.takeIf { it.isNotEmpty() }
+    val baseDir = if (overrideDir != null) {
+        File(overrideDir)
+    } else {
+        val home = System.getProperty("user.home")?.takeIf { it.isNotBlank() } ?: return null
+        File(home, ".pi/agent")
+    }
+    return File(baseDir, "cli-discovery-cache.json").absolutePath
+}
+
+public actual fun readCliCacheText(path: String): String? = runCatching {
+    val f = File(path)
+    if (f.isFile && f.length() <= 4L * 1024L * 1024L) {
+        f.readText(StandardCharsets.UTF_8)
+    } else {
+        null
+    }
+}.getOrNull()
+
+public actual fun writeCliCacheText(path: String, text: String) {
+    runCatching {
+        val target = File(path)
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.tmp")
+        tmp.writeText(text, StandardCharsets.UTF_8)
+        try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: Throwable) {
+            try {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: Throwable) {
+                tmp.delete()
+                target.writeText(text, StandardCharsets.UTF_8)
             }
         }
     }
@@ -156,6 +357,10 @@ public actual fun deleteTempFileQuietly(path: String) {
     runCatching { File(path).delete() }
 }
 
+// =================================================================================================
+// Axis 4: Bounded backpressure stdio process, zero-intermediate-String CharArray framing, buffered stdin
+// =================================================================================================
+
 private class JvmStdioLineProcess private constructor(
     private val process: Process,
     private val options: LineProcessOptions,
@@ -165,7 +370,7 @@ private class JvmStdioLineProcess private constructor(
 ) : StdioLineProcess {
     private val writeMutex = Mutex()
     @Volatile
-    private var stdinStream: OutputStream? = process.outputStream
+    private var stdinStream: BufferedOutputStream? = BufferedOutputStream(process.outputStream, 16_384)
     @Volatile
     private var closed = false
 
@@ -180,13 +385,14 @@ private class JvmStdioLineProcess private constructor(
     override suspend fun writeLine(line: String) {
         if (closed) throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
         options.debugLogSink?.invoke("->", line)
-        val bytes = (line + "\n").toByteArray(StandardCharsets.UTF_8)
+        val bytes = line.toByteArray(StandardCharsets.UTF_8)
         writeMutex.withLock {
             if (closed) throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
             val out = stdinStream ?: throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
             withContext(Dispatchers.IO) {
                 try {
                     out.write(bytes)
+                    out.write('\n'.code)
                     out.flush()
                 } catch (t: Throwable) {
                     val code = if (!process.isAlive) runCatching { process.exitValue() }.getOrNull() else null
@@ -209,6 +415,8 @@ private class JvmStdioLineProcess private constructor(
         closed = true
         withContext(NonCancellable + Dispatchers.IO) {
             closeStdin()
+            // Close channel early so any backpressured stdout reader thread unblocks immediately on teardown.
+            linesChannel.close()
             if (process.isAlive) {
                 val eofGrace = graceMs.coerceAtLeast(50L)
                 if (!process.waitFor(eofGrace, TimeUnit.MILLISECONDS)) {
@@ -217,11 +425,12 @@ private class JvmStdioLineProcess private constructor(
             }
             val code = runCatching { process.exitValue() }.getOrDefault(-1)
             exitCode.complete(code)
-            linesChannel.close()
         }
     }
 
     companion object {
+        private const val BOUNDED_LINE_QUEUE_CAPACITY = 512
+
         fun start(options: LineProcessOptions): JvmStdioLineProcess {
             val pb = ProcessBuilder()
             if (!options.cwd.isNullOrBlank()) {
@@ -237,14 +446,17 @@ private class JvmStdioLineProcess private constructor(
             pb.command(launchCmd)
 
             val proc = pb.start()
-            val channel = Channel<String>(capacity = Channel.UNLIMITED)
+            val channel = Channel<String>(capacity = BOUNDED_LINE_QUEUE_CAPACITY)
             val exitDeferred = CompletableDeferred<Int>()
             val reader = NdjsonLineReader(
                 maxLineChars = (options.maxLineBytes / 2).coerceAtLeast(65_536),
                 maxStderrChars = options.maxStderrBytes.coerceAtLeast(1_024),
                 onLine = { line ->
                     options.debugLogSink?.invoke("<-", line)
-                    channel.trySend(line)
+                    val sent = channel.trySend(line)
+                    if (!sent.isSuccess && !sent.isClosed) {
+                        runCatching { runBlocking { channel.send(line) } }
+                    }
                 },
             )
             val instance = JvmStdioLineProcess(proc, options, channel, reader, exitDeferred)
@@ -252,11 +464,11 @@ private class JvmStdioLineProcess private constructor(
             thread(start = true, isDaemon = true, name = "pi-cli-stdout") {
                 try {
                     InputStreamReader(proc.inputStream, StandardCharsets.UTF_8).use { r ->
-                        val buf = CharArray(8192)
+                        val buf = CharArray(32_768)
                         while (true) {
                             val n = r.read(buf)
                             if (n < 0) break
-                            reader.feedStdout(String(buf, 0, n))
+                            reader.feedStdout(buf, 0, n)
                         }
                         reader.finishStdout()
                     }
@@ -333,20 +545,62 @@ private fun destroyProcessTree(process: Process, destroyGraceMs: Long) {
     }
 }
 
+// =================================================================================================
+// Axis 1: Cached PATH + PATHEXT resolution & Windows npm .cmd shim unwrap (30s TTL)
+// =================================================================================================
+
+private const val RESOLVE_CACHE_TTL_MS: Long = 30_000L
+private const val RESOLVE_CACHE_MAX_SIZE: Int = 256
+
+private data class CachedLaunchPrefix(
+    val prefix: List<String>,
+    val expiresAtMs: Long,
+)
+
+private data class CachedExePath(
+    val path: String?,
+    val expiresAtMs: Long,
+)
+
+private val launchPrefixCache = ConcurrentHashMap<String, CachedLaunchPrefix>()
+private val exePathCache = ConcurrentHashMap<String, CachedExePath>()
+
+private fun envLookupIgnoreCase(env: Map<String, String>, key: String): String? =
+    env[key] ?: env.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+
+private fun buildEnvCacheKey(command: String, cwd: String?, env: Map<String, String>): String {
+    val pathHash = envLookupIgnoreCase(env, "PATH")?.hashCode() ?: 0
+    val extHash = if (isJvmWindows()) envLookupIgnoreCase(env, "PATHEXT")?.hashCode() ?: 0 else 0
+    return "$command|${cwd.orEmpty()}|$pathHash|$extHash"
+}
+
+internal fun clearJvmResolveCaches() {
+    launchPrefixCache.clear()
+    exePathCache.clear()
+}
+
 internal fun resolveLaunchCommand(
     command: String,
     args: List<String>,
     cwd: String?,
     env: Map<String, String>,
 ): List<String> {
-    val resolved = resolveJvmExecutable(command, cwd, env) ?: command
-    if (isJvmWindows() && (resolved.endsWith(".cmd", ignoreCase = true) || resolved.endsWith(".bat", ignoreCase = true))) {
-        val unwrapped = unwrapWindowsNpmCmdShim(File(resolved), env)
-        if (unwrapped != null) {
-            return unwrapped + args
+    val now = System.currentTimeMillis()
+    val cacheKey = buildEnvCacheKey(command, cwd, env)
+    launchPrefixCache[cacheKey]?.let { hit ->
+        if (now < hit.expiresAtMs) {
+            return if (args.isEmpty()) hit.prefix else hit.prefix + args
         }
     }
-    return listOf(resolved) + args
+    val resolved = resolveJvmExecutableCached(command, cwd, env) ?: command
+    val prefix = if (isJvmWindows() && (resolved.endsWith(".cmd", ignoreCase = true) || resolved.endsWith(".bat", ignoreCase = true))) {
+        unwrapWindowsNpmCmdShim(File(resolved), env) ?: listOf(resolved)
+    } else {
+        listOf(resolved)
+    }
+    if (launchPrefixCache.size >= RESOLVE_CACHE_MAX_SIZE) launchPrefixCache.clear()
+    launchPrefixCache[cacheKey] = CachedLaunchPrefix(prefix, now + RESOLVE_CACHE_TTL_MS)
+    return if (args.isEmpty()) prefix else prefix + args
 }
 
 private val NPM_SHIM_JS_REGEX = Regex(""""%dp0%\\([^"]+\.(?:m?js|cjs))"""", RegexOption.IGNORE_CASE)
@@ -368,9 +622,26 @@ internal fun unwrapWindowsNpmCmdShim(cmdFile: File, env: Map<String, String>): L
     val siblingNode = File(parent, "node.exe")
     val nodeExe = when {
         siblingNode.isFile -> siblingNode.absolutePath
-        else -> resolveJvmExecutable("node", parent.absolutePath, env) ?: return null
+        else -> resolveJvmExecutableCached("node", parent.absolutePath, env) ?: return null
     }
     return listOf(nodeExe, scriptFile.absolutePath)
+}
+
+internal fun resolveJvmExecutableCached(
+    command: String,
+    cwd: String?,
+    env: Map<String, String>,
+): String? {
+    if (command.isBlank()) return null
+    val now = System.currentTimeMillis()
+    val cacheKey = buildEnvCacheKey(command, cwd, env)
+    exePathCache[cacheKey]?.let { hit ->
+        if (now < hit.expiresAtMs) return hit.path
+    }
+    val resolved = resolveJvmExecutable(command, cwd, env)
+    if (exePathCache.size >= RESOLVE_CACHE_MAX_SIZE) exePathCache.clear()
+    exePathCache[cacheKey] = CachedExePath(resolved, now + RESOLVE_CACHE_TTL_MS)
+    return resolved
 }
 
 internal fun resolveJvmExecutable(
@@ -381,7 +652,7 @@ internal fun resolveJvmExecutable(
     if (command.isBlank()) return null
     val isWin = isJvmWindows()
     val exts = if (isWin) {
-        val pathExtRaw = env.entries.firstOrNull { it.key.equals("PATHEXT", ignoreCase = true) }?.value
+        val pathExtRaw = envLookupIgnoreCase(env, "PATHEXT")
             ?: System.getenv("PATHEXT")
             ?: ".EXE;.CMD;.BAT;.COM"
         pathExtRaw.split(';')
@@ -415,7 +686,7 @@ internal fun resolveJvmExecutable(
         return probeBase(f)
     }
 
-    val pathVal = env.entries.firstOrNull { it.key.equals("PATH", ignoreCase = true) }?.value
+    val pathVal = envLookupIgnoreCase(env, "PATH")
         ?: System.getenv("PATH")
         ?: return null
     for (rawDir in pathVal.split(File.pathSeparatorChar)) {

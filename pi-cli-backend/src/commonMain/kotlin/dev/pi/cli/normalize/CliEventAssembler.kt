@@ -35,41 +35,66 @@ public class CliEventAssembler(
     private val thinkingLevel: ThinkingLevel,
     private val vendor: String,
     private val emit: AgentEventSink,
+    private val toolUpdateThrottleMs: Long = 16L,
+    private val clockMs: () -> Long = ::currentTimeMillis,
 ) {
     private class CopyCreditTextAcc(
         private val immediateThresholdChars: Int = 256,
         private val creditPerChar: Long = 4L,
+        private val maxRetainedChars: Int = 4 * 1024 * 1024,
     ) {
         private val buffer = StringBuilder()
         private var cachedSnapshot: String = ""
         private var lastSnapshotLen: Int = 0
         private var copyCredit: Long = 0L
+        private var truncatedChars: Long = 0L
 
-        val isNotEmpty: Boolean get() = buffer.isNotEmpty()
+        val isNotEmpty: Boolean get() = buffer.isNotEmpty() || truncatedChars > 0L
 
         fun clear() {
             buffer.clear()
             cachedSnapshot = ""
             lastSnapshotLen = 0
             copyCredit = 0L
+            truncatedChars = 0L
         }
 
         fun append(delta: String) {
-            if (delta.isNotEmpty()) {
-                buffer.append(delta)
+            if (delta.isEmpty()) return
+            if (maxRetainedChars > 0 && buffer.length + delta.length > maxRetainedChars) {
+                val overflow = (buffer.length + delta.length) - maxRetainedChars
+                if (overflow >= buffer.length) {
+                    truncatedChars += buffer.length
+                    buffer.clear()
+                    val takeStart = (delta.length - maxRetainedChars).coerceAtLeast(0)
+                    truncatedChars += takeStart
+                    buffer.append(delta, takeStart, delta.length)
+                } else {
+                    truncatedChars += overflow
+                    buffer.deleteRange(0, overflow)
+                    buffer.append(delta)
+                }
+                lastSnapshotLen = -1
                 copyCredit += delta.length.toLong() * creditPerChar
+                return
             }
+            buffer.append(delta)
+            copyCredit += delta.length.toLong() * creditPerChar
         }
 
         /** Amortized O(N) preview snapshot (`<= ~4x` total char copies regardless of delta count). */
         fun previewSnapshot(): Pair<String, Boolean> {
             val len = buffer.length
             if (len == lastSnapshotLen) return cachedSnapshot to false
-            val shouldMaterialize = lastSnapshotLen == 0 ||
+            val shouldMaterialize = lastSnapshotLen <= 0 ||
                 len <= immediateThresholdChars ||
                 copyCredit >= len.toLong()
             if (shouldMaterialize) {
-                cachedSnapshot = buffer.toString()
+                cachedSnapshot = if (truncatedChars > 0L) {
+                    "[...earlier $truncatedChars chars truncated...]\n" + buffer.toString()
+                } else {
+                    buffer.toString()
+                }
                 lastSnapshotLen = len
                 copyCredit = 0L
                 return cachedSnapshot to true
@@ -79,7 +104,11 @@ public class CliEventAssembler(
 
         fun fullText(): String {
             if (buffer.length != lastSnapshotLen) {
-                cachedSnapshot = buffer.toString()
+                cachedSnapshot = if (truncatedChars > 0L) {
+                    "[...earlier $truncatedChars chars truncated...]\n" + buffer.toString()
+                } else {
+                    buffer.toString()
+                }
                 lastSnapshotLen = buffer.length
                 copyCredit = 0L
             }
@@ -95,6 +124,8 @@ public class CliEventAssembler(
         val startMs: Long,
         val outputAcc: CopyCreditTextAcc = CopyCreditTextAcc(),
         var lastDiff: String? = null,
+        var lastUpdateEmitMs: Long = Long.MIN_VALUE,
+        var updateEmitCount: Int = 0,
     )
 
     private val runStartMs = currentTimeMillis()
@@ -257,7 +288,18 @@ public class CliEventAssembler(
         if (finished) return
         val state = activeTools[callId] ?: return
         if (!outputDelta.isNullOrEmpty()) state.outputAcc.append(outputDelta)
-        if (!diff.isNullOrBlank()) state.lastDiff = diff
+        val diffChanged = !diff.isNullOrBlank() && diff != state.lastDiff
+        if (diffChanged) state.lastDiff = diff
+
+        val now = clockMs()
+        val shouldEmit = state.updateEmitCount == 0 ||
+            diffChanged ||
+            toolUpdateThrottleMs <= 0L ||
+            (now - state.lastUpdateEmitMs) >= toolUpdateThrottleMs
+        if (!shouldEmit) return
+
+        state.lastUpdateEmitMs = now
+        state.updateEmitCount++
         val (previewText, _) = state.outputAcc.previewSnapshot()
         val details = CliToolNormalizer.buildResultDetails(
             rawToolName = state.rawName,

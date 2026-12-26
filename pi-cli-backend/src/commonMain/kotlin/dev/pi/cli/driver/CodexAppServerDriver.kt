@@ -44,13 +44,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -119,6 +122,7 @@ public class CodexAppServerDriver(
         val scope: CoroutineScope,
     ) : PooledCliResource {
         @Volatile var activeTurn: ActiveTurnSink? = null
+        @Volatile var compactSignal: CompletableDeferred<Boolean>? = null
         val loadedThreads: MutableSet<String> = LinkedHashSet()
         val threadModels: MutableMap<String, String> = LinkedHashMap()
 
@@ -140,13 +144,20 @@ public class CodexAppServerDriver(
         val exe = executableResolver(cmd, null)
             ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
-        val ver = runCatching {
-            commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-        }.getOrNull()
+        val (ver, login) = coroutineScope {
+            val verJob = async {
+                runCatching {
+                    commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
+                }.getOrNull()
+            }
+            val loginJob = async {
+                runCatching {
+                    commandRunner.run(exe, listOf("login", "status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
+                }.getOrNull()
+            }
+            verJob.await() to loginJob.await()
+        }
         val versionStr = ver?.stdout?.trim()?.ifBlank { ver.stderr.trim() }?.lines()?.firstOrNull()
-        val login = runCatching {
-            commandRunner.run(exe, listOf("login", "status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-        }.getOrNull()
         val loginOut = (login?.stdout.orEmpty() + " " + login?.stderr.orEmpty()).trim()
         return when {
             login == null -> CliProbeStatus(providerId, CliAvailabilityState.ERROR, exe, versionStr, "codex-app-server", "Failed running login status")
@@ -186,6 +197,7 @@ public class CodexAppServerDriver(
                 val data = res["data"] as? JsonArray ?: break
                 for (el in data) {
                     val mObj = el as? JsonObject ?: continue
+                    if ((mObj["hidden"] as? JsonPrimitive)?.booleanOrNull == true) continue
                     val id = mObj.str("id") ?: mObj.str("model") ?: continue
                     val display = mObj.str("displayName") ?: id
                     val modalities = (mObj["inputModalities"] as? JsonArray)?.mapNotNull { mod ->
@@ -195,13 +207,16 @@ public class CodexAppServerDriver(
                             else -> null
                         }
                     }.orEmpty().ifEmpty { listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE) }
+                    val effortMap = parseCodexEffortMap(mObj["supportedReasoningEfforts"] as? JsonArray)
+                    val supportsReasoning = effortMap == null || effortMap.values.any { it != null && it != "none" }
                     discovered += Model(
                         id = id,
                         name = "$display (Codex CLI)",
                         api = api,
                         provider = providerId,
                         baseUrl = "",
-                        reasoning = true,
+                        reasoning = supportsReasoning,
+                        thinkingLevelMap = effortMap,
                         input = modalities,
                         cost = ModelCost(0.0, 0.0, 0.0, 0.0),
                         contextWindow = 272_000,
@@ -270,6 +285,9 @@ public class CodexAppServerDriver(
                         scope = scope,
                         includeJsonRpcVersion = false,
                         onNotification = { method, params ->
+                            if (method == "thread/compacted") {
+                                holder?.compactSignal?.complete(true)
+                            }
                             holder?.activeTurn?.let { sink ->
                                 handleNotification(method, params as? JsonObject, sink)
                             }
@@ -907,50 +925,119 @@ public class CodexAppServerDriver(
         if (binding.remoteSessionId.isBlank()) return false
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
         val envPlan = CliEnvSanitizer.buildPlan(providerId, envPolicy, config.extraEnv)
-        val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
-        val compacted = CompletableDeferred<Boolean>()
-        var client: JsonRpcStdioClient? = null
+        val poolKey = ProcessKey(
+            providerId = providerId,
+            normalizedCwd = cwd,
+            configFingerprint = buildFingerprint(cmd, envPolicy, config.extraArgs, config.extraEnv),
+        )
         return try {
-            val proc = processFactory.spawn(
-                LineProcessOptions(
-                    command = cmd,
-                    args = listOf("app-server", "--stdio") + config.extraArgs,
-                    cwd = cwd,
-                    env = envPlan.overrideEnv,
-                    removeEnvKeys = envPlan.removeKeys,
-                ),
-            )
-            client = JsonRpcStdioClient(
-                process = proc,
-                scope = scope,
-                includeJsonRpcVersion = false,
-                onNotification = { method, _ ->
-                    if (method == "thread/compacted") compacted.complete(true)
+            processPool.withResource(
+                key = poolKey,
+                create = {
+                    spawnAppServerConnection(cmd, cwd, envPlan, config.extraArgs, debugLogSink = null)
+                },
+                block = { conn, _ ->
+                    val compacted = CompletableDeferred<Boolean>()
+                    conn.compactSignal = compacted
+                    try {
+                        if (binding.remoteSessionId !in conn.loadedThreads) {
+                            conn.client.request(
+                                "thread/resume",
+                                buildJsonObject {
+                                    put("threadId", binding.remoteSessionId)
+                                    put("cwd", cwd)
+                                },
+                                timeoutMs = 10_000L,
+                            )
+                            conn.loadedThreads += binding.remoteSessionId
+                        }
+                        conn.client.request(
+                            "thread/compact/start",
+                            buildJsonObject { put("threadId", binding.remoteSessionId) },
+                            timeoutMs = 15_000L,
+                        )
+                        withTimeoutOrNull(30_000L) { compacted.await() } == true
+                    } finally {
+                        if (conn.compactSignal === compacted) conn.compactSignal = null
+                    }
                 },
             )
-            initializeHandshake(client)
-            client.request(
-                "thread/resume",
-                buildJsonObject {
-                    put("threadId", binding.remoteSessionId)
-                    put("cwd", cwd)
-                },
-                timeoutMs = 10_000L,
-            )
-            client.request(
-                "thread/compact/start",
-                buildJsonObject { put("threadId", binding.remoteSessionId) },
-                timeoutMs = 15_000L,
-            )
-            withTimeoutOrNull(30_000L) { compacted.await() } == true
         } catch (_: Throwable) {
             false
-        } finally {
-            withContext(NonCancellable) {
-                runCatching { client?.close() }
-                scope.cancel()
-            }
         }
+    }
+
+    override suspend fun prewarm(
+        cwd: String,
+        config: SingleCliBackendConfig,
+        envPolicy: CliEnvPolicy,
+        permissionPolicy: CliPermissionPolicy,
+        projectTrusted: Boolean,
+    ): Boolean {
+        if (!platformSupported()) return false
+        val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
+        if (executableResolver(cmd, cwd) == null) return false
+        val envPlan = CliEnvSanitizer.buildPlan(providerId, envPolicy, config.extraEnv)
+        val poolKey = ProcessKey(
+            providerId = providerId,
+            normalizedCwd = cwd,
+            configFingerprint = buildFingerprint(cmd, envPolicy, config.extraArgs, config.extraEnv),
+        )
+        return runCatching {
+            processPool.withResource(
+                key = poolKey,
+                create = { spawnAppServerConnection(cmd, cwd, envPlan, config.extraArgs, debugLogSink = null) },
+                block = { conn, _ -> conn.isAlive },
+            )
+        }.getOrDefault(false)
+    }
+
+    private suspend fun spawnAppServerConnection(
+        cmd: String,
+        cwd: String,
+        envPlan: dev.pi.cli.config.SanitizedEnvPlan,
+        extraArgs: List<String>,
+        debugLogSink: ((String, String) -> Unit)?,
+    ): CodexAppServerConnection {
+        val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+        var holder: CodexAppServerConnection? = null
+        val proc = processFactory.spawn(
+            LineProcessOptions(
+                command = cmd,
+                args = listOf("app-server", "--stdio") + extraArgs,
+                cwd = cwd,
+                env = envPlan.overrideEnv,
+                removeEnvKeys = envPlan.removeKeys,
+                debugLogSink = debugLogSink,
+            ),
+        )
+        val client = JsonRpcStdioClient(
+            process = proc,
+            scope = scope,
+            includeJsonRpcVersion = false,
+            onNotification = { method, params ->
+                if (method == "thread/compacted") {
+                    holder?.compactSignal?.complete(true)
+                }
+                holder?.activeTurn?.let { sink ->
+                    handleNotification(method, params as? JsonObject, sink)
+                }
+            },
+            onServerRequest = { _, method, params ->
+                val sink = holder?.activeTurn
+                    ?: throw JsonRpcRemoteException(-32000, "No active turn for server request $method")
+                handleServerRequest(method, params as? JsonObject, sink)
+            },
+        )
+        val conn = CodexAppServerConnection(client, scope)
+        holder = conn
+        try {
+            initializeHandshake(client)
+        } catch (t: Throwable) {
+            withContext(NonCancellable) { runCatching { conn.close() } }
+            throw t
+        }
+        return conn
     }
 
     override fun loginCommand(config: SingleCliBackendConfig): Pair<String, List<String>> =
@@ -996,7 +1083,8 @@ public class CodexAppServerDriver(
         ThinkingLevel.LOW -> "low"
         ThinkingLevel.MEDIUM -> "medium"
         ThinkingLevel.HIGH -> "high"
-        ThinkingLevel.XHIGH, ThinkingLevel.MAX -> "xhigh"
+        ThinkingLevel.XHIGH -> "xhigh"
+        ThinkingLevel.MAX -> "max"
     }
 
     private fun mapCodexDecision(decision: CliApprovalDecision): String = when (decision) {
@@ -1063,7 +1151,15 @@ public class CodexAppServerDriver(
     }
 
     private fun buildFingerprint(cmd: String, request: CliTurnRequest): String =
-        "$cmd|${request.envPolicy}|${request.backendConfig.extraArgs.joinToString(",")}|${request.backendConfig.extraEnv.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }}"
+        buildFingerprint(cmd, request.envPolicy, request.backendConfig.extraArgs, request.backendConfig.extraEnv)
+
+    private fun buildFingerprint(
+        cmd: String,
+        envPolicy: CliEnvPolicy,
+        extraArgs: List<String>,
+        extraEnv: Map<String, String>,
+    ): String =
+        "$cmd|$envPolicy|${extraArgs.joinToString(",")}|${extraEnv.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }}"
 
     private fun buildPromptWithPrefix(prefix: String?, text: String): String =
         if (prefix.isNullOrBlank()) text else "$prefix\n\n$text"
@@ -1078,6 +1174,31 @@ public class CodexAppServerDriver(
         "image/webp" -> ".webp"
         "image/gif" -> ".gif"
         else -> ".png"
+    }
+
+    private fun parseCodexEffortMap(arr: JsonArray?): Map<ThinkingLevel, String?>? {
+        if (arr == null || arr.isEmpty()) return null
+        val supported = LinkedHashMap<ThinkingLevel, String>()
+        for (el in arr) {
+            val raw = when (el) {
+                is JsonObject -> el.str("reasoningEffort")
+                is JsonPrimitive -> el.contentOrNull
+                else -> null
+            }?.trim()?.lowercase() ?: continue
+            val level = when (raw) {
+                "none", "off" -> ThinkingLevel.OFF
+                "minimal" -> ThinkingLevel.MINIMAL
+                "low" -> ThinkingLevel.LOW
+                "medium" -> ThinkingLevel.MEDIUM
+                "high" -> ThinkingLevel.HIGH
+                "xhigh" -> ThinkingLevel.XHIGH
+                "max" -> ThinkingLevel.MAX
+                else -> null
+            } ?: continue
+            supported[level] = raw
+        }
+        if (supported.isEmpty()) return null
+        return ThinkingLevel.entries.associateWith { supported[it] }
     }
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull

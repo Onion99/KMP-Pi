@@ -219,3 +219,17 @@ tasks.register("installPi") {
         println("Installed 'pi' (release $releaseId) and 'pitest' to ${piBin.absolutePath}")
     }
 }
+
+tasks.register<JavaExec>("benchCliSync") {
+    group = "verification"
+    description = "Run vetted JVM benchmark for Axis 3 multi-branch SessionManager CLI binding sync"
+    dependsOn("jvmTestClasses")
+    val jvmTestComp = kotlin.jvm().compilations.getByName("test")
+    classpath = files(jvmTestComp.output.allOutputs, jvmTestComp.runtimeDependencyFiles)
+    mainClass.set("dev.pi.coding.CliSessionSyncBenchmark")
+    args = listOf(
+        providers.gradleProperty("benchLabel").getOrElse("run"),
+        providers.gradleProperty("benchRuns").getOrElse("7"),
+        providers.gradleProperty("benchWarmup").getOrElse("2"),
+    )
+}

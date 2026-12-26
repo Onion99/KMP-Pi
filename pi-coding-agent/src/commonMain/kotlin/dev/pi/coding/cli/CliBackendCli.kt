@@ -1,6 +1,8 @@
 package dev.pi.coding.cli
 
 import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.model.ThinkingLevel
+import dev.pi.ai.model.availableThinkingLevels
 import dev.pi.cli.config.CliBackendsSettings
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
@@ -18,10 +20,10 @@ Usage:
   pi cli <command> [options]
 
 Commands:
-  status [--json]       Probe installation, version, protocol, and login status of local CLI backends
-  models [name]         List dynamically discovered models for a CLI backend (codex | claude | agy)
-  login <name>          Delegate login to the official CLI (codex login / claude auth login / agy login)
-  help                  Show this help message
+  status [--json] [--cached]  Probe installation, version, protocol, and login status of local CLI backends
+  models [name] [--refresh]   List dynamically discovered models for a CLI backend (codex | claude | agy)
+  login <name>                Delegate login to the official CLI (codex login / claude auth login / agy login)
+  help                        Show this help message
 """.trimIndent()
 
 public suspend fun runCliBackendCli(
@@ -42,7 +44,8 @@ public suspend fun runCliBackendCli(
     return when (sub) {
         "status" -> {
             val jsonOut = "--json" in rest
-            val statuses = registry.probeAll(settings, forceRefresh = true)
+            val useCached = "--cached" in rest
+            val statuses = registry.probeAll(settings, forceRefresh = !useCached)
             if (jsonOut) {
                 terminal.stdout(PiAiJson.encodeToString(ListSerializer(CliProbeStatus.serializer()), statuses) + "\n")
             } else {
@@ -61,22 +64,29 @@ public suspend fun runCliBackendCli(
         }
         "models" -> {
             val targetArg = rest.firstOrNull { !it.startsWith("-") }
+            val forceRefresh = "--refresh" in rest || "-r" in rest
             val models = if (targetArg != null) {
                 val providerId = resolveCliBackendProviderId(targetArg, settings.customAcp)
                 if (providerId == null) {
                     terminal.stderr("Unknown CLI backend '$targetArg'. Try: codex, claude, agy.\n")
                     return 2
                 }
-                registry.discoverModels(providerId, settings, forceRefresh = true)
+                registry.discoverModels(providerId, settings, forceRefresh = forceRefresh)
             } else {
-                registry.discoverAllModels(settings, forceRefresh = true)
+                registry.discoverAllModels(settings, forceRefresh = forceRefresh)
             }
             if (models.isEmpty()) {
                 terminal.stdout("No dynamic CLI models discovered (built-in `default` fallback models remain available).\n")
                 return 0
             }
             for (m in models) {
-                terminal.stdout("${m.provider}/${m.id}\t${m.name} (ctx=${m.contextWindow})\n")
+                val levels = availableThinkingLevels(m)
+                val effortTag = if (m.reasoning && levels.any { it != ThinkingLevel.OFF }) {
+                    ", effort=${levels.joinToString("|") { it.name.lowercase() }}"
+                } else {
+                    ""
+                }
+                terminal.stdout("${m.provider}/${m.id}\t${m.name} (ctx=${m.contextWindow}$effortTag)\n")
             }
             0
         }
@@ -101,7 +111,9 @@ public suspend fun runCliBackendCli(
             val (cmd, cmdArgs) = driver.loginCommand(cfg)
             val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, cfg.extraEnv)
             terminal.stdout("Delegating login to `$cmd ${cmdArgs.joinToString(" ")}`...\n")
-            interactiveRunner(cmd, cmdArgs, cwd, envPlan.overrideEnv, envPlan.removeKeys)
+            val exitCode = interactiveRunner(cmd, cmdArgs, cwd, envPlan.overrideEnv, envPlan.removeKeys)
+            registry.invalidateCaches(providerId)
+            exitCode
         }
         else -> {
             terminal.stderr("Unknown cli subcommand: $sub\nRun `pi cli help` for usage.\n")

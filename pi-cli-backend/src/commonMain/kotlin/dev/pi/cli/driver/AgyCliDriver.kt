@@ -11,6 +11,7 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.Usage
+import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliEnvSanitizer
 import dev.pi.cli.config.CliPermissionPolicy
@@ -31,6 +32,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -74,6 +77,7 @@ public class AgyCliDriver(
     platformSupported = platformSupported,
     clientVersion = clientVersion,
     backgroundDispatcher = backgroundDispatcher,
+    supportsSessionForkCapability = true,
 ) {
 
     override suspend fun probeStatus(config: SingleCliBackendConfig): CliProbeStatus {
@@ -84,13 +88,20 @@ public class AgyCliDriver(
         val exe = executableResolver(cmd, null)
             ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
-        val ver = runCatching {
-            commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-        }.getOrNull()
+        val (ver, login) = coroutineScope {
+            val verJob = async {
+                runCatching {
+                    commandRunner.run(exe, listOf("--version"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
+                }.getOrNull()
+            }
+            val loginJob = async {
+                runCatching {
+                    commandRunner.run(exe, listOf("login", "--status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
+                }.getOrNull()
+            }
+            verJob.await() to loginJob.await()
+        }
         val versionStr = ver?.stdout?.trim()?.ifBlank { ver.stderr.trim() }?.lines()?.firstOrNull()
-        val login = runCatching {
-            commandRunner.run(exe, listOf("login", "--status"), null, envPlan.overrideEnv, envPlan.removeKeys, 5_000L)
-        }.getOrNull()
         val detail = (login?.stdout.orEmpty() + " " + login?.stderr.orEmpty()).trim()
         return when {
             login == null -> CliProbeStatus(providerId, CliAvailabilityState.ERROR, exe, versionStr, "agy-acp", "Failed running agy login --status")
@@ -134,6 +145,14 @@ public class AgyCliDriver(
         addAll(request.backendConfig.extraArgs)
     }
 
+    override fun normalizeRequestedModelAndEffort(
+        modelId: String?,
+        requestedLevel: ThinkingLevel,
+    ): Pair<String?, ThinkingLevel?> {
+        if (modelId == null) return null to null
+        return splitEffortSuffix(modelId)
+    }
+
     override suspend fun executeTurn(
         request: CliTurnRequest,
         emit: AgentEventSink,
@@ -169,7 +188,14 @@ public class AgyCliDriver(
         assembler.beginRun(request.initialPrompts)
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "agy"
         val envPlan = CliEnvSanitizer.buildPlan(providerId, request.envPolicy, request.backendConfig.extraEnv)
-        val explicitModel = request.model.id.takeUnless { it.equals("default", ignoreCase = true) }
+        val rawExplicitModel = request.model.id.takeUnless { it.equals("default", ignoreCase = true) }
+        val (explicitModel, suffixEffort) = if (rawExplicitModel != null) {
+            splitEffortSuffix(rawExplicitModel)
+        } else {
+            null to null
+        }
+        val effectiveEffortLevel = suffixEffort
+            ?: if (request.model.reasoning) clampThinkingLevel(request.model, request.thinkingLevel) else null
         val existingConv = request.existingBinding?.remoteSessionId?.takeIf { it.isNotBlank() }
 
         val args = buildList {
@@ -183,9 +209,14 @@ public class AgyCliDriver(
                 add("--model")
                 add(explicitModel)
             }
-            mapAgyEffort(request.thinkingLevel)?.let { eff ->
-                add("--effort")
-                add(eff)
+            val shouldPassEffort = suffixEffort != null ||
+                request.thinkingLevel != ThinkingLevel.OFF ||
+                (explicitModel != null && request.model.reasoning)
+            if (shouldPassEffort && effectiveEffortLevel != null) {
+                mapAgyEffort(effectiveEffortLevel)?.let { eff ->
+                    add("--effort")
+                    add(eff)
+                }
             }
             val agyMode = when (request.permissionPolicy) {
                 CliPermissionPolicy.PLAN -> "plan"
@@ -341,58 +372,96 @@ public class AgyCliDriver(
     }
 
     public companion object {
+        private data class AgyModelGroup(
+            val baseId: String,
+            var displayName: String,
+            val supportedLevels: LinkedHashSet<ThinkingLevel> = LinkedHashSet(),
+        )
+
         /**
-         * Parses `agy models` tab-separated output (`<model_id>\t<display_name>`) into Pi [Model] entries,
-         * inferring [Model.thinkingLevelMap] from `-low`/`-medium`/`-high`/`-xhigh` model ID suffixes.
+         * Splits legacy/raw AGY effort-suffixed model IDs (e.g. `gemini-4-neon-xhigh`,
+         * `claude-opus-5-5-low`) into canonical `(baseModelId, ThinkingLevel?)`.
+         * Non-effort suffixes such as `gemini-pro-orchestrator-neon` remain intact with `null` effort.
+         */
+        public fun splitEffortSuffix(rawId: String): Pair<String, ThinkingLevel?> {
+            val trimmed = rawId.trim()
+            val lower = trimmed.lowercase()
+            val suffixes = listOf(
+                "-xhigh" to ThinkingLevel.XHIGH,
+                "-high" to ThinkingLevel.HIGH,
+                "-medium" to ThinkingLevel.MEDIUM,
+                "-low" to ThinkingLevel.LOW,
+                "-minimal" to ThinkingLevel.MINIMAL,
+                "-max" to ThinkingLevel.MAX,
+            )
+            for ((suffix, level) in suffixes) {
+                if (lower.endsWith(suffix) && trimmed.length > suffix.length) {
+                    return trimmed.substring(0, trimmed.length - suffix.length) to level
+                }
+            }
+            return trimmed to null
+        }
+
+        private fun stripEffortFromDisplayName(display: String): String {
+            val trimmed = display.trim()
+            val parenSuffixes = listOf("(XHigh)", "(Extra)", "(High)", "(Medium)", "(Low)", "(Minimal)", "(Max)")
+            for (tag in parenSuffixes) {
+                if (trimmed.endsWith(tag, ignoreCase = true) && trimmed.length > tag.length) {
+                    return trimmed.substring(0, trimmed.length - tag.length).trimEnd()
+                }
+            }
+            return trimmed
+        }
+
+        /**
+         * Parses `agy models` tab-separated output (`<model_id>\t<display_name>`) and groups
+         * effort-suffixed variants (`-low`/`-medium`/`-high`/`-xhigh`) into canonical base models
+         * with merged [Model.thinkingLevelMap], matching `google-ai-ultra` and ACP `configOptions`.
          */
         public fun parseAgyModelsOutput(stdout: String): List<Model> {
-            val out = mutableListOf<Model>()
+            val groups = LinkedHashMap<String, AgyModelGroup>()
             for (rawLine in stdout.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty() || line.startsWith("Fetching", ignoreCase = true)) continue
                 val parts = line.split('\t')
                 if (parts.size < 2) continue
-                val id = parts[0].trim()
-                val display = parts[1].trim()
-                if (id.isEmpty() || ' ' in id) continue
-                val inferredLevel = inferThinkingLevelFromModelId(id)
-                val levelMap = inferredLevel?.let { lvl ->
-                    mapOf(
-                        ThinkingLevel.OFF to null,
-                        ThinkingLevel.MINIMAL to null,
-                        ThinkingLevel.LOW to if (lvl == ThinkingLevel.LOW) "low" else null,
-                        ThinkingLevel.MEDIUM to if (lvl == ThinkingLevel.MEDIUM) "medium" else null,
-                        ThinkingLevel.HIGH to if (lvl == ThinkingLevel.HIGH) "high" else null,
-                        ThinkingLevel.XHIGH to if (lvl == ThinkingLevel.XHIGH) "xhigh" else null,
-                        ThinkingLevel.MAX to null,
-                    )
+                val rawId = parts[0].trim()
+                val rawDisplay = parts[1].trim()
+                if (rawId.isEmpty() || ' ' in rawId) continue
+
+                val (baseId, suffixLevel) = splitEffortSuffix(rawId)
+                val cleanDisplay = if (suffixLevel != null) stripEffortFromDisplayName(rawDisplay) else rawDisplay
+                val group = groups.getOrPut(baseId.lowercase()) {
+                    AgyModelGroup(baseId = baseId, displayName = cleanDisplay)
                 }
-                val isClaude = id.startsWith("claude", ignoreCase = true)
-                out += Model(
-                    id = id,
-                    name = "$display (AGY CLI)",
+                if (suffixLevel != null) {
+                    group.supportedLevels.add(suffixLevel)
+                }
+            }
+
+            return groups.values.map { group ->
+                val isClaude = group.baseId.startsWith("claude", ignoreCase = true)
+                val hasAdjustableEffort = group.supportedLevels.isNotEmpty()
+                val levelMap = if (hasAdjustableEffort) {
+                    ThinkingLevel.entries.associateWith { lvl ->
+                        if (lvl in group.supportedLevels) lvl.name.lowercase() else null
+                    }
+                } else {
+                    null
+                }
+                Model(
+                    id = group.baseId,
+                    name = "${group.displayName} (AGY CLI)",
                     api = KnownApi.CLI_AGY,
                     provider = KnownProvider.AGY_CLI,
                     baseUrl = "",
-                    reasoning = true,
+                    reasoning = hasAdjustableEffort,
                     thinkingLevelMap = levelMap,
                     input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
                     cost = ModelCost(0.0, 0.0, 0.0, 0.0),
                     contextWindow = if (isClaude) 200_000 else 1_048_576,
                     maxTokens = if (isClaude) 64_000 else 65_536,
                 )
-            }
-            return out
-        }
-
-        private fun inferThinkingLevelFromModelId(id: String): ThinkingLevel? {
-            val lower = id.lowercase()
-            return when {
-                lower.endsWith("-xhigh") -> ThinkingLevel.XHIGH
-                lower.endsWith("-high") -> ThinkingLevel.HIGH
-                lower.endsWith("-medium") -> ThinkingLevel.MEDIUM
-                lower.endsWith("-low") -> ThinkingLevel.LOW
-                else -> null
             }
         }
 

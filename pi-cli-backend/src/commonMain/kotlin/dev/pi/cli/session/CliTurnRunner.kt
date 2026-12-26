@@ -55,8 +55,13 @@ public class CliTurnRunner(
     private val runtimeContext: CliTurnRuntimeContext,
 ) : AgentTurnRunner {
 
+    private data class QueuedLiveSteer(
+        val message: AgentMessage,
+        val onUndelivered: ((AgentMessage) -> Unit)?,
+    )
+
     @Volatile
-    private var activeLiveSteerChannel: Channel<AgentMessage>? = null
+    private var activeLiveSteerChannel: Channel<QueuedLiveSteer>? = null
 
     @Volatile
     private var activeModelSupportsSteer: Boolean = false
@@ -66,10 +71,16 @@ public class CliTurnRunner(
         return driver.capabilities
     }
 
-    override fun tryDeliverLiveSteer(message: AgentMessage): Boolean {
+    override fun tryDeliverLiveSteer(message: AgentMessage): Boolean =
+        tryDeliverLiveSteer(message) { }
+
+    override fun tryDeliverLiveSteer(
+        message: AgentMessage,
+        onUndelivered: (AgentMessage) -> Unit,
+    ): Boolean {
         val ch = activeLiveSteerChannel ?: return false
         if (!activeModelSupportsSteer) return false
-        return ch.trySend(message).isSuccess
+        return ch.trySend(QueuedLiveSteer(message, onUndelivered)).isSuccess
     }
 
     override suspend fun run(
@@ -164,17 +175,22 @@ public class CliTurnRunner(
         turnReq: CliTurnRequest,
         emit: AgentEventSink,
     ) = coroutineScope {
-        val steerCh = if (driver.capabilities.supportsLiveSteer) Channel<AgentMessage>(Channel.UNLIMITED) else null
+        val steerCh = if (driver.capabilities.supportsLiveSteer) Channel<QueuedLiveSteer>(Channel.UNLIMITED) else null
         val sinkHolder = LiveSteerSinkHolder()
 
         val steerJob = if (steerCh != null) {
             activeLiveSteerChannel = steerCh
             activeModelSupportsSteer = true
             launch {
-                for (msg in steerCh) {
+                for (queued in steerCh) {
                     val sink = sinkHolder.sink
-                    if (sink != null) {
-                        runCatching { sink(msg) }
+                    val delivered = if (sink != null) {
+                        runCatching { sink(queued.message) }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (!delivered) {
+                        queued.onUndelivered?.invoke(queued.message)
                     }
                 }
             }
@@ -193,6 +209,13 @@ public class CliTurnRunner(
             activeLiveSteerChannel = null
             steerCh?.close()
             steerJob?.cancel()
+            // Re-enqueue any buffered steer messages that were not yet consumed before turn exit.
+            if (steerCh != null) {
+                while (true) {
+                    val rem = steerCh.tryReceive().getOrNull() ?: break
+                    rem.onUndelivered?.invoke(rem.message)
+                }
+            }
         }
     }
 
@@ -270,6 +293,11 @@ public class RoutingAgentTurnRunner(
 
     override fun tryDeliverLiveSteer(message: AgentMessage): Boolean =
         activeRunner?.tryDeliverLiveSteer(message) == true
+
+    override fun tryDeliverLiveSteer(
+        message: AgentMessage,
+        onUndelivered: (AgentMessage) -> Unit,
+    ): Boolean = activeRunner?.tryDeliverLiveSteer(message, onUndelivered) == true
 
     override suspend fun run(
         request: AgentTurnRequest,

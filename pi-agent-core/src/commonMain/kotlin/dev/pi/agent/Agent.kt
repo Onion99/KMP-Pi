@@ -292,7 +292,7 @@ public class Agent(options: AgentOptions) {
     }
 
     public fun steer(message: AgentMessage) {
-        if (runActive && effectiveRunner.tryDeliverLiveSteer(message)) {
+        if (runActive && effectiveRunner.tryDeliverLiveSteer(message) { undelivered -> steeringQueue.enqueue(undelivered) }) {
             return
         }
         steeringQueue.enqueue(message)

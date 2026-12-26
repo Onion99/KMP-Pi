@@ -2,6 +2,9 @@ package dev.pi.cli
 
 import dev.pi.agent.AgentEvent
 import dev.pi.agent.AgentMessage
+import dev.pi.agent.AgentTurnRequest
+import dev.pi.agent.AgentContext
+import dev.pi.agent.AgentLoopConfig
 import dev.pi.agent.asAssistantOrNull
 import dev.pi.agent.toAgentMessage
 import dev.pi.ai.model.KnownApi
@@ -11,6 +14,9 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.ThinkingLevel
 import dev.pi.ai.model.UserMessage
+import dev.pi.ai.model.availableThinkingLevels
+import dev.pi.cli.config.CliBackendsSettings
+import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.config.CliProtocolMode
 import dev.pi.cli.config.SingleCliBackendConfig
@@ -18,14 +24,24 @@ import dev.pi.cli.driver.AgyCliDriver
 import dev.pi.cli.driver.ClaudeStreamJsonDriver
 import dev.pi.cli.driver.CliApprovalDecision
 import dev.pi.cli.driver.CliApprovalHandler
+import dev.pi.cli.driver.CliDriver
 import dev.pi.cli.driver.CliMcpServerSpec
+import dev.pi.cli.driver.CliProbeStatus
+import dev.pi.cli.driver.CliAvailabilityState
+import dev.pi.cli.driver.CliTurnOutcome
 import dev.pi.cli.driver.CliTurnRequest
 import dev.pi.cli.driver.CodexAppServerDriver
 import dev.pi.cli.process.CliProcessPool
 import dev.pi.cli.process.CommandCaptureResult
 import dev.pi.cli.process.LineProcessFactory
 import dev.pi.cli.process.OneShotCommandRunner
+import dev.pi.cli.session.CliBackendRegistry
 import dev.pi.cli.session.CliSessionBinding
+import dev.pi.cli.session.CliSessionBindingStore
+import dev.pi.cli.session.CliTurnRuntimeContext
+import dev.pi.cli.session.CliTurnRunner
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.contentOrNull
@@ -286,7 +302,17 @@ class CliDriversProtocolTests {
                 if (args == listOf("models")) {
                     CommandCaptureResult(
                         0,
-                        "gemini-4-neon-xhigh\tGemini Neon (XHigh)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+                        """
+                        Fetching available models...
+                        gemini-4-neon-high	Gemini Neon (High)
+                        gemini-4-neon-xhigh	Gemini Neon (XHigh)
+                        gemini-4-neon-medium	Gemini Neon (Medium)
+                        gemini-4-neon-low	Gemini Neon (Low)
+                        gemini-pro-orchestrator-neon	Orchestrator (Neon)
+                        claude-opus-5-5-low	Claude Opus 5.5 (Low)
+                        claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+                        claude-opus-5-5-high	Claude Opus 5.5 (High)
+                        """.trimIndent() + "\n",
                         "",
                     )
                 } else {
@@ -298,11 +324,23 @@ class CliDriversProtocolTests {
         )
 
         val discovered = driver.discoverModels(SingleCliBackendConfig())
-        assertEquals(2, discovered.size)
-        assertEquals("gemini-4-neon-xhigh", discovered[0].id)
+        assertEquals(3, discovered.size)
+        assertEquals("gemini-4-neon", discovered[0].id)
+        assertEquals("Gemini Neon (AGY CLI)", discovered[0].name)
         assertEquals(1_048_576, discovered[0].contextWindow)
-        assertEquals("xhigh", discovered[0].thinkingLevelMap?.get(ThinkingLevel.XHIGH))
-        assertEquals(200_000, discovered[1].contextWindow)
+        assertEquals(
+            listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.XHIGH),
+            availableThinkingLevels(discovered[0]),
+        )
+        assertEquals("gemini-pro-orchestrator-neon", discovered[1].id)
+        assertFalse(discovered[1].reasoning)
+        assertEquals("claude-opus-5-5", discovered[2].id)
+        assertEquals("Claude Opus 5.5 (AGY CLI)", discovered[2].name)
+        assertEquals(200_000, discovered[2].contextWindow)
+        assertEquals(
+            listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH),
+            availableThinkingLevels(discovered[2]),
+        )
 
         val model = Model("gemini-4-neon-high", "Gemini Neon", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true)
         val outcome = driver.executeTurn(
@@ -373,5 +411,330 @@ class CliDriversProtocolTests {
         assertEquals(7L, autoAsst.usage.reasoning)
         pool.closeAll()
         autoPool.closeAll()
+    }
+
+    @Test
+    fun agyAcpAppliesModelThoughtLevelAndModeViaConfigOptionsAndSupportsLegacySuffix() = runTest {
+        val pool = CliProcessPool()
+        val setConfigCalls = mutableListOf<Pair<String, String>>()
+        var curModel = "gemini-4-neon"
+        var curThought = "high"
+        var curMode = "default"
+
+        fun configOptionsJson(): String {
+            val thoughtOpts = if (curModel.startsWith("claude")) {
+                """[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]"""
+            } else {
+                """[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]"""
+            }
+            return """[
+                {"id":"model","category":"model","currentValue":"$curModel","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},
+                {"id":"thought_level","category":"thought_level","currentValue":"$curThought","options":$thoughtOpts},
+                {"id":"mode","category":"mode","currentValue":"$curMode","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"},{"value":"plan","name":"Plan"}]}
+            ]"""
+        }
+
+        val driver = AgyCliDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}""")
+                            "session/new" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-cfg-1","models":{"currentModelId":"$curModel-$curThought"},"configOptions":${configOptionsJson()}}}""")
+                            "session/set_config_option" -> {
+                                val params = obj["params"]!!.jsonObject
+                                val cid = params["configId"]!!.jsonPrimitive.content
+                                val value = params["value"]!!.jsonPrimitive.content
+                                setConfigCalls += cid to value
+                                when (cid) {
+                                    "model" -> curModel = value
+                                    "thought_level" -> curThought = value
+                                    "mode" -> curMode = value
+                                }
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"configOptions":${configOptionsJson()}}}""")
+                            }
+                            "session/prompt" -> {
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-cfg-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        // Turn 1: canonical base model `claude-opus-5-5` with `LOW` effort + `PLAN` permission policy
+        val claudeModel = Model("claude-opus-5-5", "Claude Opus 5.5 (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true)
+        val out1 = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = claudeModel,
+                thinkingLevel = ThinkingLevel.LOW,
+                initialPrompts = listOf(UserMessage("hi", timestamp = 1L).toAgentMessage()),
+                promptText = "hi",
+                permissionPolicy = CliPermissionPolicy.PLAN,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(
+            listOf("model" to "claude-opus-5-5", "thought_level" to "low", "mode" to "plan"),
+            setConfigCalls,
+        )
+        assertEquals("claude-opus-5-5-low", out1.resolvedModel)
+
+        // Turn 2: reuse warm session, switch effort to `MEDIUM` -> only sends `thought_level`!
+        setConfigCalls.clear()
+        val out2 = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = claudeModel,
+                thinkingLevel = ThinkingLevel.MEDIUM,
+                initialPrompts = listOf(UserMessage("next", timestamp = 2L).toAgentMessage()),
+                promptText = "next",
+                existingBinding = CliSessionBinding(
+                    providerId = KnownProvider.AGY_CLI,
+                    protocol = "agy-acp",
+                    remoteSessionId = "agy-cfg-1",
+                    syncedLeafEntryId = "leaf-1",
+                    cwd = "/repo",
+                    modelId = "claude-opus-5-5",
+                ),
+                permissionPolicy = CliPermissionPolicy.PLAN,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(listOf("thought_level" to "medium"), setConfigCalls)
+        assertEquals("claude-opus-5-5-medium", out2.resolvedModel)
+
+        // Turn 3: legacy suffixed model ID `gemini-4-neon-xhigh` auto-splits into base model + xhigh effort
+        setConfigCalls.clear()
+        val legacyModel = Model("gemini-4-neon-xhigh", "Gemini Neon (XHigh)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true)
+        val out3 = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = legacyModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("legacy", timestamp = 3L).toAgentMessage()),
+                promptText = "legacy",
+                existingBinding = CliSessionBinding(
+                    providerId = KnownProvider.AGY_CLI,
+                    protocol = "agy-acp",
+                    remoteSessionId = "agy-cfg-1",
+                    syncedLeafEntryId = "leaf-2",
+                    cwd = "/repo",
+                    modelId = "claude-opus-5-5",
+                ),
+                permissionPolicy = CliPermissionPolicy.PLAN,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals(listOf("model" to "gemini-4-neon", "thought_level" to "xhigh"), setConfigCalls)
+        assertEquals("gemini-4-neon-xhigh", out3.resolvedModel)
+        pool.closeAll()
+    }
+
+    @Test
+    fun codexSendsMaxEffortAndReusesWarmPoolForCompact() = runTest {
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        var spawns = 0
+        var seenEffort: String? = null
+        var compactCalls = 0
+        val driver = CodexAppServerDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                spawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                            "thread/start" -> emitStdout("""{"id":$id,"result":{"thread":{"id":"th-max"},"model":"gpt-6-luna"}}""")
+                            "turn/start" -> {
+                                seenEffort = obj["params"]!!.jsonObject["effort"]?.jsonPrimitive?.contentOrNull
+                                emitStdout("""{"id":$id,"result":{"turn":{"id":"t-max"}}}""")
+                                emitStdout("""{"method":"item/agentMessage/delta","params":{"delta":"MAX_OK"}}""")
+                                emitStdout("""{"method":"turn/completed","params":{"threadId":"th-max","turn":{"id":"t-max","status":"completed"}}}""")
+                            }
+                            "thread/compact/start" -> {
+                                compactCalls++
+                                emitStdout("""{"id":$id,"result":{}}""")
+                                emitStdout("""{"method":"thread/compacted","params":{"threadId":"th-max"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val model = Model("gpt-6-luna", "GPT-6-Luna", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "", reasoning = true)
+        val out = driver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = model,
+                thinkingLevel = ThinkingLevel.MAX,
+                initialPrompts = listOf(UserMessage("hi").toAgentMessage()),
+                promptText = "hi",
+                permissionPolicy = CliPermissionPolicy.PLAN,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertEquals("max", seenEffort, "Codex MAX thinking level must map to wire effort 'max'")
+        assertEquals("th-max", out.remoteSessionId)
+
+        val compacted = driver.compactSession(
+            binding = CliSessionBinding(
+                providerId = KnownProvider.CODEX_CLI,
+                protocol = "codex-app-server",
+                remoteSessionId = "th-max",
+                syncedLeafEntryId = "leaf-1",
+                cwd = "/repo",
+                modelId = "gpt-6-luna",
+            ),
+            cwd = "/repo",
+            config = SingleCliBackendConfig(),
+            envPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
+        )
+        assertTrue(compacted)
+        assertEquals(1, compactCalls)
+        assertEquals(1, spawns, "compactSession must reuse the warm pooled app-server process")
+        pool.closeAll()
+    }
+
+    @Test
+    fun agyAcpNativeSessionForkAndLiveSteerFallbackZeroDrop() = runTest {
+        // 1. AGY ACP native session/fork
+        val pool = CliProcessPool(enableBackgroundReaper = false)
+        var forkCalled = false
+        val agyDriver = AgyCliDriver(
+            processPool = pool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}""")
+                            "session/fork" -> {
+                                forkCalled = true
+                                assertEquals("agy-orig", obj["params"]!!.jsonObject["sessionId"]!!.jsonPrimitive.content)
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-forked","models":{"currentModelId":"gemini-4-neon-high"}}}""")
+                            }
+                            "session/prompt" -> {
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-forked","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"FORKED_OK"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        assertTrue(agyDriver.capabilities.supportsSessionFork)
+        val forkOut = agyDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = Model("default", "AGY", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, ""),
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("branch").toAgentMessage()),
+                promptText = "branch",
+                forkFromBinding = CliSessionBinding(
+                    providerId = KnownProvider.AGY_CLI,
+                    protocol = "agy-acp",
+                    remoteSessionId = "agy-orig",
+                    syncedLeafEntryId = "leaf-1",
+                    cwd = "/repo",
+                    modelId = "gemini-4-neon",
+                ),
+                permissionPolicy = CliPermissionPolicy.PLAN,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertTrue(forkCalled, "AGY ACP driver must invoke native session/fork when forkFromBinding is provided")
+        assertEquals("agy-forked", forkOut.remoteSessionId)
+        pool.closeAll()
+
+        // 2. P0-1: Undelivered live steer must be returned via onUndelivered callback (zero drop)
+        val turnEntered = CompletableDeferred<Unit>()
+        val releaseTurn = CompletableDeferred<Unit>()
+        val rejectingDriver = object : CliDriver {
+            override val providerId: String = KnownProvider.CODEX_CLI
+            override val api: String = KnownApi.CLI_CODEX
+            override val capabilities = dev.pi.agent.RuntimeCapabilities(executesToolsExternally = true, supportsLiveSteer = true)
+            override suspend fun probeStatus(config: SingleCliBackendConfig) = CliProbeStatus(providerId, CliAvailabilityState.READY)
+            override suspend fun executeTurn(
+                request: CliTurnRequest,
+                emit: dev.pi.agent.AgentEventSink,
+                onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+            ): CliTurnOutcome {
+                onLiveSteerSink { false } // simulate activeTurnNotSteerable rejection
+                turnEntered.complete(Unit)
+                releaseTurn.await()
+                return CliTurnOutcome(emptyList(), "th-1", "codex-app-server")
+            }
+            override fun loginCommand(config: SingleCliBackendConfig) = "codex" to listOf("login")
+        }
+        val reg = CliBackendRegistry(
+            processPool = CliProcessPool(enableBackgroundReaper = false),
+            discoveryCachePath = null,
+            initialDrivers = listOf(rejectingDriver),
+        )
+        val emptyStore = object : CliSessionBindingStore {
+            override fun currentLeafId(): String? = null
+            override fun findLatestBindingOnBranch(providerId: String): CliSessionBinding? = null
+            override fun messagesSinceEntry(entryId: String): List<AgentMessage>? = null
+            override fun hasCrossBackendOrBoundarySince(entryId: String, providerId: String): Boolean = false
+            override fun isRemoteSessionSupersededElsewhere(remoteSessionId: String, bindingSyncedLeafEntryId: String): Boolean = false
+            override fun getBranchContextMessages(): List<AgentMessage> = emptyList()
+            override fun appendBinding(binding: CliSessionBinding) = Unit
+        }
+        val runner = CliTurnRunner(
+            registry = reg,
+            runtimeContext = CliTurnRuntimeContext(
+                cwd = "/repo",
+                settingsProvider = { CliBackendsSettings() },
+                bindingStore = emptyStore,
+                approvalHandlerProvider = { CliApprovalHandler { CliApprovalDecision.Deny() } },
+                hasUiProvider = { false },
+                projectTrusted = true,
+                explicitPermissionOverride = { CliPermissionPolicy.PLAN },
+                explicitProtocolOverride = { null },
+                explicitEnvPolicyOverride = { null },
+            ),
+        )
+        val model = Model("default", "Codex", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, "")
+        val undelivered = mutableListOf<AgentMessage>()
+        val runJob = launch {
+            runner.run(
+                AgentTurnRequest.Prompt(
+                    prompts = listOf(UserMessage("hello").toAgentMessage()),
+                    context = AgentContext(messages = mutableListOf()),
+                    config = AgentLoopConfig(model = model),
+                ),
+                emit = {},
+            )
+        }
+        turnEntered.await()
+        val steerMsg = UserMessage("urgent steer").toAgentMessage()
+        assertTrue(runner.tryDeliverLiveSteer(steerMsg) { undelivered += it })
+        releaseTurn.complete(Unit)
+        runJob.join()
+        assertEquals(1, undelivered.size, "Rejected live steer must be returned via onUndelivered callback")
+        assertEquals(steerMsg, undelivered.first())
     }
 }

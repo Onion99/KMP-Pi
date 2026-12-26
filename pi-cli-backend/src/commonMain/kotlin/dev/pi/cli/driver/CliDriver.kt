@@ -138,6 +138,14 @@ public interface CliDriver {
         envPolicy: CliEnvPolicy,
     ): Boolean = false
 
+    public suspend fun prewarm(
+        cwd: String,
+        config: SingleCliBackendConfig = SingleCliBackendConfig(),
+        envPolicy: CliEnvPolicy = CliEnvPolicy.SUBSCRIPTION_ONLY,
+        permissionPolicy: CliPermissionPolicy = CliPermissionPolicy.ASK,
+        projectTrusted: Boolean = true,
+    ): Boolean = false
+
     public fun loginCommand(config: SingleCliBackendConfig): Pair<String, List<String>>
 
     public suspend fun close() {}

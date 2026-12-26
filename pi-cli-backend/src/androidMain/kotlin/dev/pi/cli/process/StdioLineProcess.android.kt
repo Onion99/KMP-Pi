@@ -33,6 +33,18 @@ public actual fun runCliInteractiveInheritTty(
 
 public actual fun appendDebugLogLine(path: String, line: String) {}
 
+public actual fun flushCliDebugLogs() {}
+
+public actual fun cliFileFingerprint(path: String): String? = null
+
+public actual fun cliAuthMetadataFingerprint(providerId: String): String = ""
+
+public actual fun cliDefaultDiscoveryCachePath(): String? = null
+
+public actual fun readCliCacheText(path: String): String? = null
+
+public actual fun writeCliCacheText(path: String, text: String) {}
+
 public actual fun createPrivateTempFile(prefix: String, suffix: String, bytes: ByteArray): String {
     throw UnsupportedOperationException("Temp files for CLI backends are not supported on Android mobile targets.")
 }

@@ -50,6 +50,46 @@ public class NdjsonLineReader(
         }
     }
 
+    /**
+     * Zero-intermediate-String overload for streaming directly from a reusable [CharArray] read buffer.
+     */
+    public fun feedStdout(buf: CharArray, offset: Int, length: Int) {
+        if (length <= 0) return
+        val limit = offset + length
+        var start = offset
+        while (start < limit) {
+            var nl = -1
+            var i = start
+            while (i < limit) {
+                if (buf[i] == '\n') {
+                    nl = i
+                    break
+                }
+                i++
+            }
+            if (nl < 0) {
+                appendCharsToLineBuffer(buf, start, limit)
+                return
+            }
+            if (stdoutBuf.isEmpty() && !droppingCurrentLine) {
+                var end = nl
+                while (end > start && buf[end - 1] == '\r') {
+                    end--
+                }
+                val lineLen = end - start
+                if (lineLen > maxLineChars) {
+                    onOverflowLine?.invoke(nl - start)
+                } else if (lineLen > 0) {
+                    onLine(buf.concatToString(start, end))
+                }
+            } else {
+                appendCharsToLineBuffer(buf, start, nl)
+                flushLine()
+            }
+            start = nl + 1
+        }
+    }
+
     public fun finishStdout() {
         if (stdoutBuf.isNotEmpty() || droppingCurrentLine) {
             flushLine()
@@ -83,6 +123,22 @@ public class NdjsonLineReader(
             return
         }
         stdoutBuf.append(chunk, start, end)
+    }
+
+    private fun appendCharsToLineBuffer(buf: CharArray, start: Int, end: Int) {
+        val partLen = end - start
+        if (partLen <= 0) return
+        if (droppingCurrentLine) {
+            droppedCharCount += partLen
+            return
+        }
+        if (stdoutBuf.length + partLen > maxLineChars) {
+            droppingCurrentLine = true
+            droppedCharCount = stdoutBuf.length + partLen
+            stdoutBuf.clear()
+            return
+        }
+        stdoutBuf.appendRange(buf, start, end)
     }
 
     private fun flushLine() {
