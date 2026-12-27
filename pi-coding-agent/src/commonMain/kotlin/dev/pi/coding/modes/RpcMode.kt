@@ -492,7 +492,7 @@ private class RpcLoopHolder {
         forwardJob?.cancel()
         handle = newHandle
         forwardJob = scope.launch {
-            newHandle.events.collect { ev ->
+            newHandle.eventFlow(replayLifecycle = true).collect { ev ->
                 emitRawLine(ev.toJsonWireString())
             }
         }

@@ -190,6 +190,24 @@ public suspend fun runCli(args: List<String>): Int {
                 cwd = cwd,
                 agentDir = subcommandAgentDir,
                 fs = fs,
+                onRegisterShutdown = { onShutdown ->
+                    val ran = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val hook = Thread({
+                        if (ran.compareAndSet(false, true)) {
+                            runCatching {
+                                runBlocking {
+                                    withTimeoutOrNull(5_000L) { onShutdown() }
+                                }
+                            }
+                        }
+                    }, "pi-loop-shutdown")
+                    runCatching { Runtime.getRuntime().addShutdownHook(hook) }
+                    val unregister: () -> Unit = {
+                        ran.set(true)
+                        runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
+                    }
+                    unregister
+                },
             ),
             writeStdout = { s ->
                 print(s)
@@ -370,13 +388,20 @@ public suspend fun runCli(args: List<String>): Int {
         ),
     )
 
+    val activeLoopHandleRef = java.util.concurrent.atomic.AtomicReference<dev.pi.coding.loop.LoopRunHandle?>(null)
     val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     val shutdownHook = Thread({
         if (closed.compareAndSet(false, true)) {
             runCatching {
                 runBlocking {
                     try {
-                        withTimeoutOrNull(3_000L) { session.close() }
+                        withTimeoutOrNull(5_000L) {
+                            activeLoopHandleRef.get()?.let { h ->
+                                runCatching { h.stop("Interrupted by shutdown signal") }
+                                runCatching { h.awaitCompletion() }
+                            }
+                            session.close()
+                        }
                     } finally {
                         runCatching { session.dispose() }
                     }
@@ -493,7 +518,10 @@ public suspend fun runCli(args: List<String>): Int {
                     if (session.mcpManager != null) {
                         session.connectMcpServers()
                     }
-                    val loopHost = LoopRuntimeHost.fromExistingSession(session)
+                    val loopHost = LoopRuntimeHost.fromExistingSession(
+                        session = session,
+                        supportsPauseControl = false,
+                    )
                     val loopScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
                     return try {
                         val handle = if (!parsed.resumeLoopId.isNullOrBlank()) {
@@ -520,6 +548,7 @@ public suspend fun runCli(args: List<String>): Int {
                                 scope = loopScope,
                             )
                         }
+                        activeLoopHandleRef.set(handle)
                         streamLoopHandleOutput(
                             handle = handle,
                             jsonMode = effectiveMode == CliMode.JSON,
@@ -533,6 +562,7 @@ public suspend fun runCli(args: List<String>): Int {
                             },
                         )
                     } finally {
+                        activeLoopHandleRef.set(null)
                         loopScope.cancel()
                     }
                 }

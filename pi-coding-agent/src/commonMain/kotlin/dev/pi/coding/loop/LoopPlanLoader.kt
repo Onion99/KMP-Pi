@@ -47,7 +47,16 @@ public object LoopPlanLoader {
         if (explicitCandidate != null && fs.exists(explicitCandidate) && fs.isFile(explicitCandidate)) {
             val raw = fs.readText(explicitCandidate).removePrefix("\uFEFF")
             val decoded = PiAiJson.decodeFromString(LoopPlan.serializer(), raw)
-            val isInsideProject = isPathUnder(explicitCandidate, fs.resolve(cwd, ".pi/loops"), fs)
+            val globalLoopsDir = fs.resolve(resolveAgentDir(agentDir, fs), "loops")
+            val realCandidate = fs.realPath(explicitCandidate)
+            val realCwd = fs.realPath(cwd)
+            val realGlobalLoopsDir = fs.realPath(globalLoopsDir)
+            val isGlobalLoop = isPathUnder(explicitCandidate, globalLoopsDir, fs) ||
+                isPathUnder(realCandidate, realGlobalLoopsDir, fs)
+            val isInsideProject = !isGlobalLoop && (
+                isPathUnder(explicitCandidate, cwd, fs) ||
+                    isPathUnder(realCandidate, realCwd, fs)
+                )
             return LoadedLoopPlan(
                 plan = applyOverrides(
                     plan = mergeDiscoveredRoles(decoded, discoveredRoles).copy(sourcePath = explicitCandidate),

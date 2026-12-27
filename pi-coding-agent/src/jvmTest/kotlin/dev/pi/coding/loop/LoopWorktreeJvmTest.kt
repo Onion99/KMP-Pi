@@ -178,4 +178,168 @@ class LoopWorktreeJvmTest {
             runCatching { java.io.File(tempRoot).deleteRecursively() }
         }
     }
+
+    @Test
+    fun exportPatchToBlackboardCapturesCommittedAndUntrackedWithoutDuplicationAndPersistsToLedger(): Unit = runBlocking {
+        val fs = defaultFileSystem()
+        val proc = defaultProcessExecutor()
+        val tempRoot = Files.createTempDirectory("pi-loop-patch-test-").toAbsolutePath().toString()
+        val repoDir = fs.resolve(tempRoot, "repo")
+        val sessionsDir = fs.resolve(tempRoot, "sessions")
+        fs.mkdirs(repoDir)
+        fs.mkdirs(sessionsDir)
+
+        try {
+            assertEquals(0, proc.execute("git init", repoDir).exitCode)
+            fs.writeText(fs.resolve(repoDir, "README.md"), "base line\n")
+            assertEquals(0, proc.execute("git add -A", repoDir).exitCode)
+            assertEquals(
+                0,
+                proc.execute("git -c user.name=test -c user.email=test@local commit -m \"init\"", repoDir).exitCode,
+            )
+
+            var stepRound = 0
+            val faux = FauxProvider { model, ctx, _ ->
+                val hasToolResult = ctx.messages.any { it is ToolResultMessage }
+                if (!hasToolResult) {
+                    stepRound++
+                    if (stepRound == 1) {
+                        AssistantMessage(
+                            content = listOf(
+                                ToolCall(
+                                    id = "patch-w1",
+                                    name = "write",
+                                    arguments = buildJsonObject {
+                                        put("path", "committed.txt")
+                                        put("content", "committed content\n")
+                                    },
+                                ),
+                            ),
+                            api = model.api,
+                            provider = model.provider,
+                            model = model.id,
+                            usage = Usage(input = 30, output = 15, totalTokens = 45),
+                            stopReason = StopReason.TOOL_USE,
+                            timestamp = 1L,
+                        )
+                    } else {
+                        AssistantMessage(
+                            content = listOf(
+                                ToolCall(
+                                    id = "patch-w2",
+                                    name = "write",
+                                    arguments = buildJsonObject {
+                                        put("path", "untracked.txt")
+                                        put("content", "untracked content\n")
+                                    },
+                                ),
+                            ),
+                            api = model.api,
+                            provider = model.provider,
+                            model = model.id,
+                            usage = Usage(input = 30, output = 15, totalTokens = 45),
+                            stopReason = StopReason.TOOL_USE,
+                            timestamp = 2L,
+                        )
+                    }
+                } else {
+                    val verdict = if (stepRound >= 2) "DONE" else "CONTINUE"
+                    AssistantMessage(
+                        content = listOf(TextContent("""<pi_loop_result>{"verdict":"$verdict","summary":"step $stepRound"}</pi_loop_result>""")),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(input = 20, output = 10, totalTokens = 30),
+                        stopReason = StopReason.STOP,
+                        timestamp = 3L,
+                    )
+                }
+            }
+
+            val host = LoopRuntimeHost.create(
+                cwd = repoDir,
+                agentDir = fs.resolve(tempRoot, "agent"),
+                sessionDir = sessionsDir,
+                fs = fs,
+                processExecutor = proc,
+                modelRegistry = ModelRegistry(),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                defaultModel = BuiltInModels.all.first(),
+                trustProjectConfig = true,
+                enableMcp = false,
+                persistSessions = true,
+            )
+
+            // commitEachStep = false on final untracked? Set commitEachStep = true: step 1 commits committed.txt,
+            // step 2 commits untracked.txt; AND let's verify baseCommitSha diff captures both!
+            // Also test commitEachStep = false vs true: first test commitEachStep = true with committed.txt + README edit.
+            val plan = LoopPlan(
+                id = "export-patch-plan",
+                goal = "Export worktree patch",
+                roles = mapOf("writer" to RoleSpec("writer")),
+                root = LoopNode.Parallel(
+                    id = "par",
+                    workspacePolicy = ParallelWorkspacePolicy.GIT_WORKTREE_PER_TRACK,
+                    branches = listOf(
+                        ParallelBranch(
+                            trackId = "track-writer",
+                            workspace = WorkspaceBinding.GitWorktree(
+                                commitEachStep = true,
+                                mergePolicy = WorktreeMergePolicy.EXPORT_PATCH_TO_BLACKBOARD,
+                                cleanupOnSuccess = true,
+                            ),
+                            node = LoopNode.Repeat(
+                                id = "rep",
+                                stopWhen = StopCondition.VerdictEquals("DONE", fromStepId = "work"),
+                                guardrails = LoopGuardrails(maxIterations = 3),
+                                body = LoopNode.Step("work", "writer"),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+
+            val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "wt-patch-1"), scope = this).awaitCompletion()
+            host.close()
+
+            assertEquals(LoopRunStatus.COMPLETED, snap.status)
+            val patch = snap.blackboard["worktree_patch_track-writer"]?.value.orEmpty()
+            assertTrue("committed content" in patch, "Patch must include changes committed on worktree branch, got:\n$patch")
+            assertTrue("untracked content" in patch, "Patch must include step 2 changes, got:\n$patch")
+            // Verify zero duplication of hunks
+            assertEquals(1, Regex("diff --git a/committed\\.txt").findAll(patch).count(), "Must not duplicate diffs:\n$patch")
+
+            // Verify patch was persisted to ledger.jsonl so resume/replay retains it
+            val store = LoopLedgerStore.forRun("wt-patch-1", repoDir, fs = fs, sessionDir = sessionsDir)
+            assertEquals(patch, store.replayState().blackboard["worktree_patch_track-writer"]?.value)
+
+            // Also verify commitEachStep = false captures staged + untracked files without duplication
+            val wm = LoopWorkspaceManager("wt-patch-2", repoDir, fs.resolve(sessionsDir, "loops/wt-patch-2"), fs, proc)
+            val allocated = wm.allocateSingle(
+                trackId = "track-uncommitted",
+                binding = WorkspaceBinding.GitWorktree(
+                    commitEachStep = false,
+                    mergePolicy = WorktreeMergePolicy.EXPORT_PATCH_TO_BLACKBOARD,
+                    cleanupOnSuccess = true,
+                ),
+            )
+            fs.writeText(fs.resolve(allocated.effectiveCwd, "README.md"), "modified staged line\n")
+            assertEquals(0, proc.execute("git add README.md", allocated.effectiveCwd).exitCode)
+            fs.writeText(fs.resolve(allocated.effectiveCwd, "brand_new.txt"), "hello untracked\n")
+            val fin = wm.finalizeWorktree(allocated, succeeded = true)
+            val uncommittedPatch = fin.patchText.orEmpty()
+            assertTrue("modified staged line" in uncommittedPatch, "Must include staged README change:\n$uncommittedPatch")
+            assertEquals(
+                1,
+                Regex("diff --git a/README\\.md").findAll(uncommittedPatch).count(),
+                "Must NOT duplicate staged changes:\n$uncommittedPatch",
+            )
+            assertTrue("hello untracked" in uncommittedPatch, "Must include untracked new file:\n$uncommittedPatch")
+            assertTrue("diff --git a/brand_new.txt b/brand_new.txt" in uncommittedPatch)
+            // Cleanup uncommitted worktree directory cleanly
+            runCatching { proc.execute("git worktree remove --force '${allocated.effectiveCwd.replace("'", "''")}'", repoDir) }
+        } finally {
+            runCatching { java.io.File(tempRoot).deleteRecursively() }
+        }
+    }
 }

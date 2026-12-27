@@ -30,9 +30,12 @@ import dev.pi.coding.session.SessionManager
 import dev.pi.mcp.config.McpHttpServerConfig
 import dev.pi.mcp.config.McpStdioServerConfig
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
 
 private val READ_ONLY_FALLBACK_TOOLS: List<String> = listOf("read", "grep", "find", "ls")
 private val WRITE_TOOL_NAMES: Set<String> = setOf("write", "edit", "bash", "powershell")
@@ -61,8 +64,25 @@ public class LoopRuntimeHost(
     public val projectTrusted: Boolean,
     public val uiContextProvider: () -> ExtensionUiContext = { NoOpExtensionUiContext },
     public val persistSessions: Boolean = true,
+    public val supportsPauseControl: Boolean = true,
     private val ownsSharedResources: Boolean = true,
 ) {
+    private val mcpConnectMutex = Mutex()
+
+    @Volatile
+    private var mcpConnected: Boolean = !ownsSharedResources
+
+    public suspend fun ensureMcpConnected() {
+        val mgr = mcpManager ?: return
+        if (mcpConnected) return
+        mcpConnectMutex.withLock {
+            if (!mcpConnected) {
+                mgr.connectAll()
+                mcpConnected = true
+            }
+        }
+    }
+
     public fun forkCliRegistryForTrack(): CliBackendRegistry =
         cliBackendRegistry.forkForLane(settingsManager.getCliBackendsSettings())
 
@@ -84,6 +104,7 @@ public class LoopRuntimeHost(
             session: AgentSession,
             uiContextProvider: () -> ExtensionUiContext = { session.uiContext },
             persistSessions: Boolean = session.sessionManager.getSessionFile() != null,
+            supportsPauseControl: Boolean = true,
         ): LoopRuntimeHost {
             val cliSettings = session.settingsManager.getCliBackendsSettings()
             val rootCliReg = session.cliBackendRegistry ?: CliBackendRegistry(
@@ -108,6 +129,7 @@ public class LoopRuntimeHost(
                 projectTrusted = session.isProjectTrusted,
                 uiContextProvider = uiContextProvider,
                 persistSessions = persistSessions,
+                supportsPauseControl = supportsPauseControl,
                 ownsSharedResources = false,
             )
         }
@@ -132,6 +154,7 @@ public class LoopRuntimeHost(
             enableMcp: Boolean = true,
             uiContextProvider: () -> ExtensionUiContext = { NoOpExtensionUiContext },
             persistSessions: Boolean = true,
+            supportsPauseControl: Boolean = true,
         ): LoopRuntimeHost {
             val normCwd = fs.normalize(cwd)
             val trusted = trustProjectConfig ?: ProjectTrustStore(agentDir = agentDir, fs = fs).isTrusted(normCwd)
@@ -224,6 +247,7 @@ public class LoopRuntimeHost(
                 projectTrusted = trusted,
                 uiContextProvider = uiContextProvider,
                 persistSessions = persistSessions,
+                supportsPauseControl = supportsPauseControl,
                 ownsSharedResources = true,
             )
         }
@@ -434,7 +458,7 @@ public class TrackSessionManager(
             null
         }
 
-        return createAgentSession(
+        val created = createAgentSession(
             CreateAgentSessionOptions(
                 cwd = effectiveCwd,
                 agentDir = host.agentDir,
@@ -467,6 +491,10 @@ public class TrackSessionManager(
                 processExecutor = host.processExecutor,
             ),
         )
+        if (effectiveEnableMcp && host.mcpManager != null) {
+            created.refreshMcpTools()
+        }
+        return created
     }
 
     private fun stampLoopMeta(

@@ -29,6 +29,11 @@ public data class LoopCliRunConfig(
     val fs: FileSystem = defaultFileSystem(),
     val processExecutor: ProcessExecutor = defaultProcessExecutor(),
     val hostFactory: ((trustProject: Boolean, modelSpec: String?) -> LoopRuntimeHost)? = null,
+    /**
+     * Optional platform shutdown-hook registrar (e.g., JVM `Runtime.addShutdownHook`) invoked while a
+     * loop run is active. Returns an unregister callback invoked when the run exits normally.
+     */
+    val onRegisterShutdown: ((suspend () -> Unit) -> () -> Unit)? = null,
 )
 
 /**
@@ -78,38 +83,32 @@ public suspend fun streamLoopHandleOutput(
     suspend fun out(line: String) = outMutex.withLock { writeStdout(line + "\n") }
     suspend fun err(line: String) = outMutex.withLock { writeStderr(line + "\n") }
 
-    val collector = launch {
-        handle.events.collect { event ->
-            if (jsonMode) {
-                out(event.toJsonWireString())
-            } else {
-                when (event) {
-                    is LoopEvent.RunStarted ->
-                        out("[loop:${event.runId}] started '${event.planName}' goal=${event.goal}")
-                    is LoopEvent.StepStarted ->
-                        out("[loop:${event.trackId}] step=${event.stepId} role=${event.roleId} iter=#${event.iteration} cwd=${event.effectiveCwd}")
-                    is LoopEvent.StepCompleted -> {
-                        val vTag = event.outcome.verifierPassed?.let { if (it) " verifier=PASS" else " verifier=FAIL" }.orEmpty()
-                        val summary = event.outcome.summary.replace('\n', ' ').trim().take(160)
-                        out("[loop:${event.trackId}] done step=${event.stepId} verdict=${event.outcome.verdict}$vTag tokens=+${event.deltaTokens} :: $summary")
-                    }
-                    is LoopEvent.VerifierFinished ->
-                        out("[loop:${event.trackId}] verifier (${event.command}) -> ${if (event.passed) "PASS" else "FAIL"}")
-                    is LoopEvent.Warning ->
-                        err("[loop:warn${event.trackId?.let { ":$it" }.orEmpty()}] ${event.message}")
-                    is LoopEvent.RunCompleted ->
-                        out("[loop:${event.runId}] finished status=${event.status} steps=${event.totalSteps} tokens=${event.totalTokens} reason=${event.reason.orEmpty()}")
-                    else -> Unit
+    handle.eventFlow(replayLifecycle = true).collect { event ->
+        if (jsonMode) {
+            out(event.toJsonWireString())
+        } else {
+            when (event) {
+                is LoopEvent.RunStarted ->
+                    out("[loop:${event.runId}] started '${event.planName}' goal=${event.goal}")
+                is LoopEvent.StepStarted ->
+                    out("[loop:${event.trackId}] step=${event.stepId} role=${event.roleId} iter=#${event.iteration} cwd=${event.effectiveCwd}")
+                is LoopEvent.StepCompleted -> {
+                    val vTag = event.outcome.verifierPassed?.let { if (it) " verifier=PASS" else " verifier=FAIL" }.orEmpty()
+                    val summary = event.outcome.summary.replace('\n', ' ').trim().take(160)
+                    out("[loop:${event.trackId}] done step=${event.stepId} verdict=${event.outcome.verdict}$vTag tokens=+${event.deltaTokens} :: $summary")
                 }
+                is LoopEvent.VerifierFinished ->
+                    out("[loop:${event.trackId}] verifier (${event.command}) -> ${if (event.passed) "PASS" else "FAIL"}")
+                is LoopEvent.Warning ->
+                    err("[loop:warn${event.trackId?.let { ":$it" }.orEmpty()}] ${event.message}")
+                is LoopEvent.RunCompleted ->
+                    out("[loop:${event.runId}] finished status=${event.status} steps=${event.totalSteps} tokens=${event.totalTokens} reason=${event.reason.orEmpty()}")
+                else -> Unit
             }
         }
     }
 
-    val finalSnap = try {
-        handle.awaitCompletion()
-    } finally {
-        collector.cancel()
-    }
+    val finalSnap = handle.awaitCompletion()
 
     if (!jsonMode && finalSnap.status == LoopRunStatus.FAILED && !finalSnap.statusReason.isNullOrBlank()) {
         err("Loop failed: ${finalSnap.statusReason}")
@@ -329,6 +328,10 @@ private suspend fun handleRun(
         writeStdout(PiAiJson.encodeToString(LoopPlan.serializer(), loaded.plan) + "\n")
         return 0
     }
+    if (parsed.startPaused) {
+        writeStderr("Error: --paused is not supported in non-interactive 'pi loop' CLI because no control channel can resume it. Use TUI ('/loop') or '--mode rpc' with 'loop_start' instead.\n")
+        return 1
+    }
 
     val host = config.hostFactory?.invoke(trusted, parsed.modelSpec) ?: LoopRuntimeHost.create(
         cwd = config.cwd,
@@ -337,9 +340,12 @@ private suspend fun handleRun(
         fs = config.fs,
         processExecutor = config.processExecutor,
         trustProjectConfig = trusted,
+        supportsPauseControl = false,
     )
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    var unregisterShutdown: (() -> Unit)? = null
     return try {
+        host.ensureMcpConnected()
         val handle = LoopOrchestrator.start(
             host = host,
             plan = loaded.plan,
@@ -347,10 +353,15 @@ private suspend fun handleRun(
                 runId = parsed.runId ?: LoopStartOptions().runId,
                 loopsRootDir = config.loopsRootDir,
                 fromProjectConfig = loaded.fromProjectConfig,
-                startPaused = parsed.startPaused,
+                startPaused = false,
             ),
             scope = scope,
         )
+        unregisterShutdown = config.onRegisterShutdown?.invoke {
+            runCatching { handle.stop("Interrupted by shutdown signal") }
+            runCatching { handle.awaitCompletion() }
+            runCatching { host.close() }
+        }
         streamLoopHandleOutput(handle, jsonMode = parsed.jsonMode, writeStdout = writeStdout, writeStderr = writeStderr)
     } catch (ce: CancellationException) {
         throw ce
@@ -358,6 +369,7 @@ private suspend fun handleRun(
         writeStderr("Loop execution error: ${t.message ?: t}\n")
         1
     } finally {
+        runCatching { unregisterShutdown?.invoke() }
         scope.cancel()
         host.close()
     }
@@ -375,6 +387,10 @@ private suspend fun handleResume(
         writeStderr("Usage: pi loop resume <runId> [--mode text|json] [--trust-project]\n")
         return 1
     }
+    if (parsed.startPaused) {
+        writeStderr("Error: --paused is not supported in non-interactive 'pi loop resume' CLI because no control channel can resume it. Use TUI ('/loop resume') or '--mode rpc' with 'loop_resume' instead.\n")
+        return 1
+    }
     val trusted = parsed.trustProject
         ?: ProjectTrustStore(agentDir = config.agentDir, fs = config.fs).isTrusted(config.cwd)
     val host = config.hostFactory?.invoke(trusted, parsed.modelSpec) ?: LoopRuntimeHost.create(
@@ -384,16 +400,24 @@ private suspend fun handleResume(
         fs = config.fs,
         processExecutor = config.processExecutor,
         trustProjectConfig = trusted,
+        supportsPauseControl = false,
     )
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    var unregisterShutdown: (() -> Unit)? = null
     return try {
+        host.ensureMcpConnected()
         val handle = LoopOrchestrator.resume(
             host = host,
             runId = runId,
             loopsRootDir = config.loopsRootDir,
-            startPaused = parsed.startPaused,
+            startPaused = false,
             scope = scope,
         )
+        unregisterShutdown = config.onRegisterShutdown?.invoke {
+            runCatching { handle.stop("Interrupted by shutdown signal") }
+            runCatching { handle.awaitCompletion() }
+            runCatching { host.close() }
+        }
         streamLoopHandleOutput(handle, jsonMode = parsed.jsonMode, writeStdout = writeStdout, writeStderr = writeStderr)
     } catch (ce: CancellationException) {
         throw ce
@@ -401,6 +425,7 @@ private suspend fun handleResume(
         writeStderr("Loop resume error: ${t.message ?: t}\n")
         1
     } finally {
+        runCatching { unregisterShutdown?.invoke() }
         scope.cancel()
         host.close()
     }

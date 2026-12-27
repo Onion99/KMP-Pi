@@ -42,6 +42,7 @@ public sealed interface LoopLedgerEntry {
         val effectiveCwd: String,
         val worktreeBranch: String? = null,
         val isWorktree: Boolean = false,
+        val baseCommitSha: String? = null,
     ) : LoopLedgerEntry
 
     @Serializable
@@ -56,6 +57,24 @@ public sealed interface LoopLedgerEntry {
         val roleId: String,
         val iteration: Int,
         val sessionFile: String? = null,
+    ) : LoopLedgerEntry
+
+    @Serializable
+    @SerialName("step_attempt_failed")
+    public data class StepAttemptFailed(
+        override val seq: Long,
+        override val timestampMs: Long,
+        val stepRunId: String,
+        val trackId: String,
+        val nodePath: String,
+        val stepId: String,
+        val roleId: String,
+        val iteration: Int,
+        val attempt: Int,
+        val errorMessage: String? = null,
+        val sessionFile: String? = null,
+        val deltaTokens: Long = 0L,
+        val deltaCostUsd: Double = 0.0,
     ) : LoopLedgerEntry
 
     @Serializable
@@ -77,6 +96,18 @@ public sealed interface LoopLedgerEntry {
         val blackboardWrites: Map<String, String> = emptyMap(),
         val outgoingMails: List<MailboxMessage> = emptyList(),
         val progressFingerprint: String? = null,
+        val countsAsCompleted: Boolean = !outcome.failed,
+    ) : LoopLedgerEntry
+
+    @Serializable
+    @SerialName("blackboard_written")
+    public data class BlackboardWritten(
+        override val seq: Long,
+        override val timestampMs: Long,
+        val trackId: String,
+        val roleId: String,
+        val key: String,
+        val value: String,
     ) : LoopLedgerEntry
 
     @Serializable
@@ -130,6 +161,7 @@ public data class TrackWorkspaceRecord(
     val effectiveCwd: String,
     val worktreeBranch: String? = null,
     val isWorktree: Boolean = false,
+    val baseCommitSha: String? = null,
 )
 
 @Serializable
@@ -161,10 +193,12 @@ public data class LoopReducedState(
     val totalCostUsd: Double = 0.0,
     /** Set of completed nodePath keys (e.g. `track-a/repeat#1/step-code`) for idempotent resume. */
     val completedNodePaths: Set<String> = emptySet(),
+    val completedOutcomesByNodePath: Map<String, StepOutcome> = emptyMap(),
     val inFlightSteps: Map<String, InFlightStepRecord> = emptyMap(),
     val lastSessionFileByTrack: Map<String, String> = emptyMap(),
     val lastSessionFileByTrackRole: Map<String, String> = emptyMap(),
     val lastOutcomeByStepId: Map<String, StepOutcome> = emptyMap(),
+    val lastOutcomeByTrack: Map<String, StepOutcome> = emptyMap(),
     val lastHandoffByTrack: Map<String, HandoffPacket> = emptyMap(),
     val trackWorkspaces: Map<String, TrackWorkspaceRecord> = emptyMap(),
     val blackboard: Map<String, BlackboardEntry> = emptyMap(),
@@ -201,10 +235,12 @@ public object LoopStateReducer {
         var lastMailSeq = 0L
 
         val completedNodePaths = LinkedHashSet<String>()
+        val completedOutcomesByNodePath = LinkedHashMap<String, StepOutcome>()
         val inFlight = LinkedHashMap<String, InFlightStepRecord>()
         val lastSessionByTrack = LinkedHashMap<String, String>()
         val lastSessionByTrackRole = LinkedHashMap<String, String>()
         val lastOutcomeByStep = LinkedHashMap<String, StepOutcome>()
+        val lastOutcomeByTrack = LinkedHashMap<String, StepOutcome>()
         val lastHandoffByTrack = LinkedHashMap<String, HandoffPacket>()
         val workspaces = LinkedHashMap<String, TrackWorkspaceRecord>()
         val blackboard = LinkedHashMap<String, BlackboardEntry>()
@@ -243,6 +279,7 @@ public object LoopStateReducer {
                         effectiveCwd = entry.effectiveCwd,
                         worktreeBranch = entry.worktreeBranch,
                         isWorktree = entry.isWorktree,
+                        baseCommitSha = entry.baseCommitSha,
                     )
                 }
                 is LoopLedgerEntry.StepStarted -> {
@@ -261,13 +298,26 @@ public object LoopStateReducer {
                         lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
                     }
                 }
+                is LoopLedgerEntry.StepAttemptFailed -> {
+                    inFlight.remove(entry.stepRunId)
+                    totalTokens += entry.deltaTokens.coerceAtLeast(0L)
+                    totalCostUsd += entry.deltaCostUsd.coerceAtLeast(0.0)
+                    if (!entry.sessionFile.isNullOrBlank()) {
+                        lastSessionByTrack[entry.trackId] = entry.sessionFile
+                        lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
+                    }
+                }
                 is LoopLedgerEntry.StepCompleted -> {
                     val startedRec = inFlight.remove(entry.stepRunId)
-                    completedNodePaths += entry.nodePath
+                    if (entry.countsAsCompleted) {
+                        completedNodePaths += entry.nodePath
+                        completedOutcomesByNodePath[entry.nodePath] = entry.outcome
+                    }
                     totalSteps++
                     totalTokens += entry.deltaTokens.coerceAtLeast(0L)
                     totalCostUsd += entry.deltaCostUsd.coerceAtLeast(0.0)
                     lastOutcomeByStep[entry.stepId] = entry.outcome
+                    lastOutcomeByTrack[entry.trackId] = entry.outcome
                     if (!entry.sessionFile.isNullOrBlank()) {
                         lastSessionByTrack[entry.trackId] = entry.sessionFile
                         lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
@@ -331,6 +381,17 @@ public object LoopStateReducer {
                     )
                     while (recent.size > MAX_RECENT_STEPS) recent.removeFirst()
                 }
+                is LoopLedgerEntry.BlackboardWritten -> {
+                    val prevVer = blackboard[entry.key]?.version ?: 0L
+                    blackboard[entry.key] = BlackboardEntry(
+                        key = entry.key,
+                        value = entry.value,
+                        version = prevVer + 1L,
+                        updatedByTrack = entry.trackId,
+                        updatedByRole = entry.roleId,
+                        updatedAtMs = entry.timestampMs,
+                    )
+                }
                 is LoopLedgerEntry.DirectiveEnqueued -> {
                     directives[entry.directive.id] = entry.directive
                 }
@@ -362,10 +423,12 @@ public object LoopStateReducer {
             totalTokens = totalTokens,
             totalCostUsd = totalCostUsd,
             completedNodePaths = completedNodePaths,
+            completedOutcomesByNodePath = completedOutcomesByNodePath,
             inFlightSteps = inFlight,
             lastSessionFileByTrack = lastSessionByTrack,
             lastSessionFileByTrackRole = lastSessionByTrackRole,
             lastOutcomeByStepId = lastOutcomeByStep,
+            lastOutcomeByTrack = lastOutcomeByTrack,
             lastHandoffByTrack = lastHandoffByTrack,
             trackWorkspaces = workspaces,
             blackboard = blackboard,

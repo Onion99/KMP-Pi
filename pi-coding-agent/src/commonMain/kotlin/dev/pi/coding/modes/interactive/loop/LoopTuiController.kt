@@ -508,7 +508,7 @@ public class LoopTuiController(
                     onRenderRequested()
                 }
             }
-            handle.events.collect { ev ->
+            handle.eventFlow(replayLifecycle = true).collect { ev ->
                 when (ev) {
                     is LoopEvent.StepStarted -> {
                         onStepComponentAdded(ev.trackId, ev.stepId, ev.roleId, ev.iteration, true, null)

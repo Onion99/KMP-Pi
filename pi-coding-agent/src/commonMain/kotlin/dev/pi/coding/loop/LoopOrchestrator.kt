@@ -14,23 +14,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 import kotlin.math.min
 
@@ -55,6 +60,14 @@ public class LoopRunHandle internal constructor(
     private val job: Job,
 ) {
     public val isActive: Boolean get() = job.isActive
+
+    /**
+     * Reliable ordered event stream that guarantees zero drops of lifecycle events
+     * (including startup replay and terminal [LoopEvent.RunCompleted]) and completes
+     * naturally once all events have been drained after run termination.
+     */
+    public fun eventFlow(replayLifecycle: Boolean = true): Flow<LoopEvent> =
+        orchestrator.eventFlow(replayLifecycle)
 
     public fun activeSessionForTrack(trackId: String): AgentSession? = orchestrator.activeSessionForTrack(trackId)
 
@@ -111,6 +124,7 @@ public class LoopOrchestrator(
     private val controlSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     private val _events = MutableSharedFlow<LoopEvent>(replay = 0, extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val eventHub = LoopEventHub()
     private val _snapshot = MutableStateFlow(
         LoopRunSnapshot(
             runId = runId,
@@ -121,20 +135,34 @@ public class LoopOrchestrator(
         ),
     )
 
-    private val ledgerEntries = mutableListOf<LoopLedgerEntry>()
     private val activeSessionsByTrack = LinkedHashMap<String, AgentSession>()
     private val trackSnapshots = LinkedHashMap<String, TrackSnapshot>()
     private val trackProgressHistory = LinkedHashMap<String, Pair<String, Int>>() // trackId -> (lastFp, streak)
     private val trackConsecutiveFailures = LinkedHashMap<String, Int>()
+    private val stoppedTracks = LinkedHashMap<String, String>() // trackId -> reason
     private val pendingSingleStepGrants = LinkedHashMap<String, Int>() // trackId or "*" -> permits
     private var globalSingleStepPermits: Int = 0
 
     // Live mutable mirrors kept strictly in sync with committed ledger entries under stateLock
+    private var planHash: String = ""
+    private var baseCommitSha: String? = null
+    private var lastLedgerSeq: Long = 0L
+    private var lastUpdatedAtMs: Long = 0L
+    private var currentStatus: LoopRunStatus = LoopRunStatus.PENDING
+    private var currentStatusReason: String? = null
+
     private val completedNodePaths = LinkedHashSet<String>()
+    private val completedOutcomesByNodePath = LinkedHashMap<String, StepOutcome>()
+    private val inFlightSteps = LinkedHashMap<String, InFlightStepRecord>()
     private val previouslyInFlightNodePaths = LinkedHashSet<String>()
     private val lastSessionByTrack = LinkedHashMap<String, String>()
+    private val lastSessionByTrackRole = LinkedHashMap<String, String>()
     private val lastOutcomeByStepId = LinkedHashMap<String, StepOutcome>()
+    private val lastOutcomeByTrack = LinkedHashMap<String, StepOutcome>()
+    private val lastOutcomeByTrackAndStep = LinkedHashMap<Pair<String, String>, StepOutcome>()
+    private var lastGlobalOutcome: StepOutcome? = null
     private val lastHandoffByTrack = LinkedHashMap<String, HandoffPacket>()
+    private val trackWorkspaces = LinkedHashMap<String, TrackWorkspaceRecord>()
     private val blackboard = LinkedHashMap<String, BlackboardEntry>()
     private val mailQueues = LinkedHashMap<String, MutableList<MailboxMessage>>()
     private val closedMailboxes = LinkedHashSet<String>()
@@ -154,7 +182,13 @@ public class LoopOrchestrator(
     private var stopRequested: Boolean = false
 
     @Volatile
+    private var failedRequested: Boolean = false
+
+    @Volatile
     private var stopReason: String? = null
+
+    @Volatile
+    private var exhaustedReason: String? = null
 
     @Volatile
     private var conflictDetected: Boolean = false
@@ -166,6 +200,12 @@ public class LoopOrchestrator(
         fs = host.fs,
         processExecutor = host.processExecutor,
     )
+
+    public fun eventFlow(replayLifecycle: Boolean = true): Flow<LoopEvent> =
+        eventHub.asFlow(replayLifecycle)
+
+    private fun isTrackStopped(trackId: String): Boolean =
+        stopRequested || stateLock.withLock { trackId in stoppedTracks }
 
     public fun activeSessionForTrack(trackId: String): AgentSession? = stateLock.withLock {
         activeSessionsByTrack[trackId]
@@ -228,7 +268,7 @@ public class LoopOrchestrator(
             LoopLedgerEntry.DirectiveEnqueued(seq, now, directive)
         }
         stateLock.withLock {
-            ledgerEntries += entry
+            recordLedgerSeqLocked(entry)
             pendingDirectives[directive.id] = directive
         }
         emitEvent(LoopEvent.DirectiveInjected(runId, directive, entry.timestampMs))
@@ -247,6 +287,34 @@ public class LoopOrchestrator(
         val activeSessions = stateLock.withLock { activeSessionsByTrack.values.toList() }
         for (s in activeSessions) {
             runCatching { s.abort() }
+        }
+    }
+
+    private suspend fun failRun(reason: String) {
+        controlMutex.withLock {
+            failedRequested = true
+            stopRequested = true
+            stopReason = reason
+            paused = false
+            controlSignal.tryEmit(Unit)
+            mailboxSignal.tryEmit("*")
+        }
+        val activeSessions = stateLock.withLock { activeSessionsByTrack.values.toList() }
+        for (s in activeSessions) {
+            runCatching { s.abort() }
+        }
+    }
+
+    private suspend fun stopSingleTrack(trackId: String, reason: String) {
+        stateLock.withLock {
+            stoppedTracks[trackId] = reason
+        }
+        updateTrackStatus(trackId, TrackRunStatus.STOPPED, reason)
+        controlSignal.tryEmit(Unit)
+        mailboxSignal.tryEmit("*")
+        val active = stateLock.withLock { activeSessionsByTrack[trackId] }
+        if (active != null) {
+            runCatching { active.abort() }
         }
     }
 
@@ -269,6 +337,7 @@ public class LoopOrchestrator(
         val rootTrackId = "main"
         var rootSessionManager: TrackSessionManager? = null
         try {
+            host.ensureMcpConnected()
             initializeFromPlanOrResume()
             ensureTrackSnapshot(rootTrackId, plan.name, host.baseCwd, null)
             refreshSnapshot()
@@ -295,14 +364,20 @@ public class LoopOrchestrator(
                 trackSessions = rootSessionManager,
                 iteration = 1,
                 localGuardrails = plan.guardrails,
+                isRootDriving = true,
             )
 
+            val rootStoppedReason = stateLock.withLock { stoppedTracks[rootTrackId] }
             val finalStatus = when {
                 conflictDetected -> LoopRunStatus.PAUSED_CONFLICT
-                stopRequested -> LoopRunStatus.STOPPED
+                failedRequested -> LoopRunStatus.FAILED
+                stopRequested || rootStoppedReason != null || exhaustedReason != null -> LoopRunStatus.STOPPED
                 else -> LoopRunStatus.COMPLETED
             }
-            val finalReason = stopReason ?: if (conflictDetected) "Worktree merge conflict requires manual resolution" else "Completed"
+            val finalReason = stopReason
+                ?: rootStoppedReason
+                ?: exhaustedReason
+                ?: if (conflictDetected) "Worktree merge conflict requires manual resolution" else "Completed"
             recordStatusChange(finalStatus, finalReason)
             emitEvent(
                 LoopEvent.RunCompleted(
@@ -352,6 +427,7 @@ public class LoopOrchestrator(
             withContext(NonCancellable) {
                 rootSessionManager?.closeAll()
                 saveCurrentCheckpoint()
+                eventHub.close()
             }
         }
     }
@@ -361,16 +437,29 @@ public class LoopOrchestrator(
         if (initialReduced != null && initialReduced.runId.isNotEmpty()) {
             // Hydrate live mirrors from reduced ledger state
             stateLock.withLock {
+                planHash = initialReduced.planHash.ifBlank { LoopLedgerStore.computePlanHash(plan) }
+                baseCommitSha = initialReduced.baseCommitSha
+                lastLedgerSeq = initialReduced.lastSeq
                 runStartedAtMs = initialReduced.startedAtMs.takeIf { it > 0L } ?: now
+                lastUpdatedAtMs = initialReduced.updatedAtMs.takeIf { it > 0L } ?: now
+                currentStatus = initialReduced.status
+                currentStatusReason = initialReduced.statusReason
                 totalSteps = initialReduced.totalSteps
                 totalTokens = initialReduced.totalTokens
                 totalCostUsd = initialReduced.totalCostUsd
                 mailSeqCounter = initialReduced.lastMailSeq
                 completedNodePaths.addAll(initialReduced.completedNodePaths)
+                completedOutcomesByNodePath.putAll(initialReduced.completedOutcomesByNodePath)
+                inFlightSteps.putAll(initialReduced.inFlightSteps)
                 previouslyInFlightNodePaths.addAll(initialReduced.inFlightSteps.values.map { it.nodePath })
                 lastSessionByTrack.putAll(initialReduced.lastSessionFileByTrack)
+                lastSessionByTrackRole.putAll(initialReduced.lastSessionFileByTrackRole)
                 lastOutcomeByStepId.putAll(initialReduced.lastOutcomeByStepId)
+                lastOutcomeByTrack.putAll(initialReduced.lastOutcomeByTrack)
+                lastGlobalOutcome = initialReduced.lastOutcomeByTrack.values.lastOrNull()
+                    ?: initialReduced.lastOutcomeByStepId.values.lastOrNull()
                 lastHandoffByTrack.putAll(initialReduced.lastHandoffByTrack)
+                trackWorkspaces.putAll(initialReduced.trackWorkspaces)
                 blackboard.putAll(initialReduced.blackboard)
                 for ((ch, msgs) in initialReduced.unackedMailByChannel) {
                     mailQueues[ch] = msgs.toMutableList()
@@ -384,20 +473,24 @@ public class LoopOrchestrator(
             val nextStatus = if (paused) LoopRunStatus.PAUSED else LoopRunStatus.RUNNING
             recordStatusChange(nextStatus, if (paused) "Resumed paused" else "Resumed")
         } else {
-            val baseSha = workspaceManager.detectHeadCommit(host.baseCwd)
-            val planHash = LoopLedgerStore.computePlanHash(plan)
+            val detectedBaseSha = workspaceManager.detectHeadCommit(host.baseCwd)
+            val computedPlanHash = LoopLedgerStore.computePlanHash(plan)
             store.savePlanEnvelope(
                 PersistedPlanEnvelope(
                     runId = runId,
-                    planHash = planHash,
+                    planHash = computedPlanHash,
                     baseCwd = host.baseCwd,
-                    baseCommitSha = baseSha,
+                    baseCommitSha = detectedBaseSha,
                     createdAtMs = now,
                     plan = plan,
                 ),
             )
             stateLock.withLock {
+                planHash = computedPlanHash
+                baseCommitSha = detectedBaseSha
                 runStartedAtMs = now
+                lastUpdatedAtMs = now
+                currentStatus = LoopRunStatus.RUNNING
                 for ((k, v) in plan.initialBlackboard) {
                     blackboard[k] = BlackboardEntry(
                         key = k,
@@ -410,9 +503,9 @@ public class LoopOrchestrator(
                 }
             }
             val entry = store.append { seq, ts ->
-                LoopLedgerEntry.RunStarted(seq, ts, runId, planHash, plan.goal, host.baseCwd, baseSha)
+                LoopLedgerEntry.RunStarted(seq, ts, runId, computedPlanHash, plan.goal, host.baseCwd, detectedBaseSha)
             }
-            stateLock.withLock { ledgerEntries += entry }
+            stateLock.withLock { recordLedgerSeqLocked(entry) }
             emitEvent(LoopEvent.RunStarted(runId, plan.id, plan.name, plan.goal, entry.timestampMs))
             if (paused) {
                 recordStatusChange(LoopRunStatus.PAUSED, "Started paused")
@@ -431,8 +524,9 @@ public class LoopOrchestrator(
         trackSessions: TrackSessionManager,
         iteration: Int,
         localGuardrails: LoopGuardrails,
+        isRootDriving: Boolean = false,
     ): StepOutcome? {
-        if (stopRequested) return null
+        if (isTrackStopped(trackId)) return null
         return when (node) {
             is LoopNode.Step -> executeStep(
                 step = node,
@@ -449,7 +543,7 @@ public class LoopOrchestrator(
                 var last: StepOutcome? = null
                 val stopSet = node.stopOnVerdicts.map { it.uppercase() }.toSet()
                 for (child in node.steps) {
-                    if (stopRequested) break
+                    if (isTrackStopped(trackId)) break
                     val outcome = executeNode(
                         node = child,
                         nodePath = "$nodePath/${node.id}",
@@ -459,6 +553,7 @@ public class LoopOrchestrator(
                         trackSessions = trackSessions,
                         iteration = iteration,
                         localGuardrails = localGuardrails,
+                        isRootDriving = false,
                     )
                     if (outcome != null) {
                         last = outcome
@@ -471,7 +566,7 @@ public class LoopOrchestrator(
             }
 
             is LoopNode.Branch -> {
-                val selectedKey = evaluateBranchSelector(node.selector)
+                val selectedKey = evaluateBranchSelector(node.selector, trackId)
                 val target = node.cases[selectedKey]
                     ?: node.cases.entries.firstOrNull { it.key.equals(selectedKey, ignoreCase = true) }?.value
                     ?: node.otherwise
@@ -485,6 +580,7 @@ public class LoopOrchestrator(
                         trackSessions = trackSessions,
                         iteration = iteration,
                         localGuardrails = localGuardrails,
+                        isRootDriving = false,
                     )
                 } else {
                     null
@@ -499,14 +595,48 @@ public class LoopOrchestrator(
                 serializedWorkspaceLock = serializedWorkspaceLock,
                 trackSessions = trackSessions,
                 parentGuardrails = localGuardrails,
+                isRootDriving = isRootDriving,
             )
 
             is LoopNode.Parallel -> executeParallel(
                 parallel = node,
                 nodePath = "$nodePath/${node.id}",
                 localGuardrails = localGuardrails,
+                isRootDriving = isRootDriving,
             )
         }
+    }
+
+    private fun hasCompletedUnderPrefix(prefix: String): Boolean = stateLock.withLock {
+        val slashPrefix = "$prefix/"
+        completedNodePaths.any { it == prefix || it.startsWith(slashPrefix) }
+    }
+
+    private suspend fun persistBlackboardWrite(
+        trackId: String,
+        roleId: String,
+        key: String,
+        value: String,
+    ) {
+        val ledgerEntry = store.append { seq, ts ->
+            LoopLedgerEntry.BlackboardWritten(
+                seq = seq,
+                timestampMs = ts,
+                trackId = trackId,
+                roleId = roleId,
+                key = key,
+                value = value,
+            )
+        }
+        val bbEntry = stateLock.withLock {
+            recordLedgerSeqLocked(ledgerEntry)
+            val ver = (blackboard[key]?.version ?: 0L) + 1L
+            BlackboardEntry(key, value, ver, trackId, roleId, ledgerEntry.timestampMs).also {
+                blackboard[key] = it
+            }
+        }
+        emitEvent(LoopEvent.BlackboardUpdated(runId, bbEntry, ledgerEntry.timestampMs))
+        refreshSnapshot()
     }
 
     private suspend fun executeRepeat(
@@ -517,50 +647,86 @@ public class LoopOrchestrator(
         serializedWorkspaceLock: Boolean,
         trackSessions: TrackSessionManager,
         parentGuardrails: LoopGuardrails,
+        isRootDriving: Boolean = false,
     ): StepOutcome? {
         val guardrails = repeat.guardrails ?: parentGuardrails
         var lastOutcome: StepOutcome? = null
         var iter = 0
+        var stopConditionMet = false
+        var exitedByTriggerClosure = false
+        var lastIterationStartedAtMs = 0L
         try {
-            while (!stopRequested && iter < guardrails.maxIterations) {
+            while (!isTrackStopped(trackId) && iter < guardrails.maxIterations) {
                 iter++
                 if (!checkGlobalBudget(trackId)) break
 
-                // Trigger wait before iteration
-                val shouldContinue = awaitTrigger(repeat.trigger, trackId, iter)
-                if (!shouldContinue || stopRequested) break
+                val iterPath = "$nodePath#$iter"
+                val replayingIter = hasCompletedUnderPrefix(iterPath)
 
+                // Trigger wait before iteration (skipped for already-completed replayed iterations)
+                if (!replayingIter) {
+                    val shouldContinue = awaitTrigger(repeat.trigger, trackId, iter, lastIterationStartedAtMs)
+                    if (!shouldContinue) {
+                        exitedByTriggerClosure = true
+                        break
+                    }
+                    if (isTrackStopped(trackId)) break
+                }
+
+                lastIterationStartedAtMs = currentTimeMillis()
                 val bodyOutcome = executeNode(
                     node = repeat.body,
-                    nodePath = "$nodePath#$iter",
+                    nodePath = iterPath,
                     trackId = trackId,
                     workspace = workspace,
                     serializedWorkspaceLock = serializedWorkspaceLock,
                     trackSessions = trackSessions,
                     iteration = iter,
                     localGuardrails = guardrails,
+                    isRootDriving = false,
                 )
                 if (bodyOutcome != null) lastOutcome = bodyOutcome
 
-                if (stopRequested) break
-                if (evaluateStopCondition(repeat.stopWhen, workspace.effectiveCwd)) {
+                if (isTrackStopped(trackId)) break
+                // During resume replay, if iteration iter+1 already has committed steps in the ledger,
+                // iteration iter did not terminate the loop originally — advance directly without re-running external stop commands.
+                if (hasCompletedUnderPrefix("$nodePath#${iter + 1}")) {
+                    continue
+                }
+                if (evaluateStopCondition(repeat.stopWhen, trackId, workspace.effectiveCwd)) {
+                    stopConditionMet = true
                     break
                 }
                 if (!checkGlobalBudget(trackId)) break
+            }
+            if (isRootDriving &&
+                !stopConditionMet &&
+                !exitedByTriggerClosure &&
+                !isTrackStopped(trackId) &&
+                repeat.stopWhen !is StopCondition.Never &&
+                iter >= guardrails.maxIterations
+            ) {
+                val msg = if (trackId == "main") {
+                    "Reached maxIterations (${guardrails.maxIterations}) without meeting stop condition"
+                } else {
+                    "Track '$trackId' reached maxIterations (${guardrails.maxIterations}) without meeting stop condition"
+                }
+                exhaustedReason = msg
+                emitEvent(LoopEvent.Warning(runId, trackId, msg, currentTimeMillis()))
             }
         } finally {
             withContext(NonCancellable) {
                 if (!repeat.emitOnExitSlot.isNullOrBlank()) {
                     val slotKey = repeat.emitOnExitSlot
                     val slotVal = repeat.emitOnExitValue ?: "true"
-                    val now = currentTimeMillis()
-                    val entry = stateLock.withLock {
-                        val ver = (blackboard[slotKey]?.version ?: 0L) + 1L
-                        BlackboardEntry(slotKey, slotVal, ver, trackId, "repeat:${repeat.id}", now).also {
-                            blackboard[slotKey] = it
-                        }
+                    val roleTag = "repeat:${repeat.id}"
+                    val alreadyPersisted = stateLock.withLock {
+                        val existing = blackboard[slotKey]
+                        existing != null && existing.value == slotVal && existing.updatedByRole == roleTag
                     }
-                    emitEvent(LoopEvent.BlackboardUpdated(runId, entry, now))
+                    if (!alreadyPersisted) {
+                        persistBlackboardWrite(trackId, roleTag, slotKey, slotVal)
+                    }
                 }
                 for (ch in repeat.closeMailboxesOnExit) {
                     closeMailboxChannel(ch)
@@ -574,8 +740,9 @@ public class LoopOrchestrator(
         parallel: LoopNode.Parallel,
         nodePath: String,
         localGuardrails: LoopGuardrails,
+        isRootDriving: Boolean = false,
     ): StepOutcome? {
-        val existingWorkspaces = initialReduced?.trackWorkspaces ?: emptyMap()
+        val existingWorkspaces = stateLock.withLock { trackWorkspaces.toMap() }
         val allocated = workspaceManager.allocateParallelWorkspaces(
             branches = parallel.branches,
             policy = parallel.workspacePolicy,
@@ -586,10 +753,17 @@ public class LoopOrchestrator(
         for ((tid, ws) in allocated) {
             val label = parallel.branches.firstOrNull { it.trackId == tid }?.label ?: tid
             ensureTrackSnapshot(tid, label, ws.effectiveCwd, ws.branchName)
-            val entry = store.append { seq, ts ->
-                LoopLedgerEntry.TrackWorkspaceBound(seq, ts, tid, ws.effectiveCwd, ws.branchName, ws.isWorktree)
+            val newRec = TrackWorkspaceRecord(tid, ws.effectiveCwd, ws.branchName, ws.isWorktree, ws.baseCommitSha)
+            val alreadyBound = stateLock.withLock { trackWorkspaces[tid] == newRec }
+            if (!alreadyBound) {
+                val entry = store.append { seq, ts ->
+                    LoopLedgerEntry.TrackWorkspaceBound(seq, ts, tid, ws.effectiveCwd, ws.branchName, ws.isWorktree, ws.baseCommitSha)
+                }
+                stateLock.withLock {
+                    recordLedgerSeqLocked(entry)
+                    trackWorkspaces[tid] = newRec
+                }
             }
-            stateLock.withLock { ledgerEntries += entry }
         }
         refreshSnapshot()
 
@@ -628,16 +802,24 @@ public class LoopOrchestrator(
                                 trackSessions = mgr,
                                 iteration = 1,
                                 localGuardrails = localGuardrails,
+                                isRootDriving = isRootDriving,
                             )
-                            branchSucceeded[branch.trackId] = true
-                            updateTrackStatus(branch.trackId, TrackRunStatus.COMPLETED, out?.verdict)
+                            val wasTrackStopped = stateLock.withLock { branch.trackId in stoppedTracks }
+                            stateLock.withLock { branchSucceeded[branch.trackId] = !wasTrackStopped && !stopRequested }
+                            if (!wasTrackStopped) {
+                                updateTrackStatus(
+                                    branch.trackId,
+                                    if (stopRequested) TrackRunStatus.STOPPED else TrackRunStatus.COMPLETED,
+                                    out?.verdict,
+                                )
+                            }
                             out
                         } catch (ce: CancellationException) {
-                            branchSucceeded[branch.trackId] = false
+                            stateLock.withLock { branchSucceeded[branch.trackId] = false }
                             updateTrackStatus(branch.trackId, TrackRunStatus.STOPPED, "Cancelled")
                             throw ce
                         } catch (t: Throwable) {
-                            branchSucceeded[branch.trackId] = false
+                            stateLock.withLock { branchSucceeded[branch.trackId] = false }
                             updateTrackStatus(branch.trackId, TrackRunStatus.FAILED, t.message)
                             if (parallel.join == JoinPolicy.FAIL_FAST) throw t
                             emitEvent(LoopEvent.Warning(runId, branch.trackId, "Track '${branch.trackId}' failed: ${t.message}", currentTimeMillis()))
@@ -654,14 +836,17 @@ public class LoopOrchestrator(
                         }
                     }
                     JoinPolicy.FIRST_COMPLETE_CANCEL_OTHERS -> {
-                        val winnerOutcome = select<StepOutcome?> {
-                            for ((_, d) in deferreds) {
-                                d.onAwait { it }
+                        val (winnerTrackId, winnerOutcome) = select<Pair<String, StepOutcome?>> {
+                            for ((tid, d) in deferreds) {
+                                d.onAwait { tid to it }
                             }
                         }
                         lastOutcome = winnerOutcome
-                        for ((_, d) in deferreds) {
-                            if (d.isActive) d.cancel()
+                        for ((tid, d) in deferreds) {
+                            if (tid != winnerTrackId && d.isActive) {
+                                stateLock.withLock { activeSessionsByTrack[tid] }?.let { runCatching { it.abort() } }
+                                d.cancel()
+                            }
                         }
                         for ((_, d) in deferreds) {
                             runCatching { d.await() }
@@ -678,17 +863,11 @@ public class LoopOrchestrator(
                 for (branch in parallel.branches) {
                     val ws = allocated[branch.trackId] ?: continue
                     if (ws.isWorktree) {
-                        val fin = workspaceManager.finalizeWorktree(ws, succeeded = branchSucceeded[branch.trackId] == true)
+                        val succeeded = stateLock.withLock { branchSucceeded[branch.trackId] == true }
+                        val fin = workspaceManager.finalizeWorktree(ws, succeeded = succeeded)
                         if (fin.patchText != null) {
-                            val now = currentTimeMillis()
                             val key = "worktree_patch_${branch.trackId}"
-                            val bbEntry = stateLock.withLock {
-                                val ver = (blackboard[key]?.version ?: 0L) + 1L
-                                BlackboardEntry(key, fin.patchText, ver, branch.trackId, "worktree", now).also {
-                                    blackboard[key] = it
-                                }
-                            }
-                            emitEvent(LoopEvent.BlackboardUpdated(runId, bbEntry, now))
+                            persistBlackboardWrite(branch.trackId, "worktree", key, fin.patchText)
                         }
                         if (fin.conflict) {
                             conflictDetected = true
@@ -711,14 +890,27 @@ public class LoopOrchestrator(
         iteration: Int,
         localGuardrails: LoopGuardrails,
     ): StepOutcome? {
-        // Idempotent resume: skip steps already committed in ledger.jsonl
-        val alreadyCompleted = stateLock.withLock { nodePath in completedNodePaths }
-        if (alreadyCompleted) {
-            return stateLock.withLock { lastOutcomeByStepId[step.id] }
+        // Idempotent resume: skip steps already committed in ledger.jsonl, replaying that exact nodePath's historical outcome
+        val replayedOutcome = stateLock.withLock {
+            if (nodePath in completedNodePaths) {
+                val hist = completedOutcomesByNodePath[nodePath] ?: lastOutcomeByStepId[step.id]
+                if (hist != null) {
+                    lastOutcomeByStepId[step.id] = hist
+                    lastOutcomeByTrack[trackId] = hist
+                    lastOutcomeByTrackAndStep[trackId to step.id] = hist
+                    lastGlobalOutcome = hist
+                }
+                true to hist
+            } else {
+                false to null
+            }
+        }
+        if (replayedOutcome.first) {
+            return replayedOutcome.second
         }
 
         awaitPauseOrSingleStep(trackId)
-        if (stopRequested) return null
+        if (isTrackStopped(trackId)) return null
         if (!checkGlobalBudget(trackId)) return null
 
         val role = plan.roles[step.roleId]
@@ -738,7 +930,7 @@ public class LoopOrchestrator(
         var attempt = 0
         var finalOutcome: StepOutcome? = null
 
-        while (attempt < maxAttempts && !stopRequested) {
+        while (attempt < maxAttempts && !isTrackStopped(trackId)) {
             attempt++
             val stepRunId = "sr-${uuidv7().take(12)}"
             val wasInterrupted = stateLock.withLock { previouslyInFlightNodePaths.remove(nodePath) }
@@ -798,7 +990,23 @@ public class LoopOrchestrator(
             val startedEntry = store.append { seq, ts ->
                 LoopLedgerEntry.StepStarted(seq, ts, stepRunId, trackId, nodePath, step.id, role.id, iteration, sessionFile)
             }
-            stateLock.withLock { ledgerEntries += startedEntry }
+            stateLock.withLock {
+                recordLedgerSeqLocked(startedEntry)
+                inFlightSteps[stepRunId] = InFlightStepRecord(
+                    stepRunId = stepRunId,
+                    trackId = trackId,
+                    nodePath = nodePath,
+                    stepId = step.id,
+                    roleId = role.id,
+                    iteration = iteration,
+                    sessionFile = sessionFile,
+                    startedAtMs = startedEntry.timestampMs,
+                )
+                if (!sessionFile.isNullOrBlank()) {
+                    lastSessionByTrack[trackId] = sessionFile
+                    lastSessionByTrackRole["$trackId::${role.id}"] = sessionFile
+                }
+            }
             emitEvent(
                 LoopEvent.StepStarted(
                     runId = runId,
@@ -815,7 +1023,7 @@ public class LoopOrchestrator(
             )
 
             val unsub = session.subscribe { sessEv ->
-                _events.tryEmit(
+                emitSessionEvent(
                     LoopEvent.StepSessionEvent(
                         runId = runId,
                         trackId = trackId,
@@ -868,21 +1076,23 @@ public class LoopOrchestrator(
                 if (!rawOutcome.failed && workspace.isWorktree && workspace.commitEachStep) {
                     workspaceManager.commitWorktreeStepIfDirty(workspace, step.id, iteration, rawOutcome.summary)
                 }
-            } catch (ce: CancellationException) {
-                if (stopRequested) {
+            } catch (te: TimeoutCancellationException) {
+                if (isTrackStopped(trackId)) {
                     runCatching { session.abort() }
-                    throw ce
+                    throw te
                 }
-                // TimeoutCancellationException is a CancellationException subclass
                 runCatching { session.abort() }
-                thrownError = ce
+                thrownError = te
                 rawOutcome = StepOutcome(
                     verdict = "TIMED_OUT",
                     summary = "Step '${step.id}' timed out after ${stepTimeoutMs}ms",
                     failed = true,
-                    errorMessage = ce.message ?: "Timed out after ${stepTimeoutMs}ms",
+                    errorMessage = te.message ?: "Timed out after ${stepTimeoutMs}ms",
                     source = "timeout",
                 )
+            } catch (ce: CancellationException) {
+                runCatching { session.abort() }
+                throw ce
             } catch (t: Throwable) {
                 thrownError = t
                 rawOutcome = StepOutcome(
@@ -907,6 +1117,34 @@ public class LoopOrchestrator(
             if (rawOutcome.failed && attempt < maxAttempts &&
                 (step.onError == StepErrorPolicy.RETRY_THEN_PAUSE || step.onError == StepErrorPolicy.RETRY_THEN_ABORT)
             ) {
+                val retryEntry = store.append { seq, ts ->
+                    LoopLedgerEntry.StepAttemptFailed(
+                        seq = seq,
+                        timestampMs = ts,
+                        stepRunId = stepRunId,
+                        trackId = trackId,
+                        nodePath = nodePath,
+                        stepId = step.id,
+                        roleId = role.id,
+                        iteration = iteration,
+                        attempt = attempt,
+                        errorMessage = rawOutcome.errorMessage,
+                        sessionFile = sessionFile,
+                        deltaTokens = usageDelta.totalTokens,
+                        deltaCostUsd = usageDelta.totalCostUsd,
+                    )
+                }
+                stateLock.withLock {
+                    recordLedgerSeqLocked(retryEntry)
+                    inFlightSteps.remove(stepRunId)
+                    totalTokens += usageDelta.totalTokens
+                    totalCostUsd += usageDelta.totalCostUsd
+                    val prevSnap = trackSnapshots[trackId] ?: TrackSnapshot(trackId, trackId)
+                    trackSnapshots[trackId] = prevSnap.copy(
+                        totalTokens = prevSnap.totalTokens + usageDelta.totalTokens,
+                        totalCostUsd = prevSnap.totalCostUsd + usageDelta.totalCostUsd,
+                    )
+                }
                 val backoffMs = computeBackoffMs(localGuardrails, attempt)
                 emitEvent(
                     LoopEvent.Warning(
@@ -916,7 +1154,7 @@ public class LoopOrchestrator(
                         timestampMs = currentTimeMillis(),
                     ),
                 )
-                delay(backoffMs)
+                awaitInterruptibleDelay(backoffMs, trackId)
                 continue
             }
 
@@ -951,6 +1189,7 @@ public class LoopOrchestrator(
                 latestAckedMailSeq = latestAckedSeq,
                 blackboardVersionSum = bbVersionSum,
             )
+            val countsAsCompleted = !rawOutcome.failed || step.onError == StepErrorPolicy.SKIP_AND_CONTINUE
 
             val completedEntry = store.append { seq, ts ->
                 LoopLedgerEntry.StepCompleted(
@@ -970,6 +1209,7 @@ public class LoopOrchestrator(
                     blackboardWrites = bbWrites,
                     outgoingMails = outgoingMsgs,
                     progressFingerprint = fingerprint,
+                    countsAsCompleted = countsAsCompleted,
                 )
             }
 
@@ -978,21 +1218,29 @@ public class LoopOrchestrator(
                     LoopLedgerEntry.DirectiveConsumed(seq, ts, d.id, stepRunId)
                 }
                 stateLock.withLock {
-                    ledgerEntries += consumedEntry
+                    recordLedgerSeqLocked(consumedEntry)
                     pendingDirectives.remove(d.id)
                 }
             }
 
             val updatedBbEntries = mutableListOf<BlackboardEntry>()
             val (stagnationTriggered, consecutiveFailCount) = stateLock.withLock {
-                ledgerEntries += completedEntry
-                completedNodePaths += nodePath
+                recordLedgerSeqLocked(completedEntry)
+                inFlightSteps.remove(stepRunId)
+                if (countsAsCompleted) {
+                    completedNodePaths += nodePath
+                    completedOutcomesByNodePath[nodePath] = rawOutcome
+                }
                 totalSteps++
                 totalTokens += usageDelta.totalTokens
                 totalCostUsd += usageDelta.totalCostUsd
                 lastOutcomeByStepId[step.id] = rawOutcome
+                lastOutcomeByTrack[trackId] = rawOutcome
+                lastOutcomeByTrackAndStep[trackId to step.id] = rawOutcome
+                lastGlobalOutcome = rawOutcome
                 if (!sessionFile.isNullOrBlank()) {
                     lastSessionByTrack[trackId] = sessionFile
+                    lastSessionByTrackRole["$trackId::${role.id}"] = sessionFile
                 }
                 lastHandoffByTrack[trackId] = HandoffPacket(
                     stepRunId = stepRunId,
@@ -1104,16 +1352,16 @@ public class LoopOrchestrator(
             if (rawOutcome.failed) {
                 val failMsg = rawOutcome.errorMessage ?: thrownError?.message ?: "Step '${step.id}' failed"
                 if (consecutiveFailCount >= localGuardrails.maxConsecutiveFailures) {
-                    stop("Track '$trackId' hit maxConsecutiveFailures ($consecutiveFailCount): $failMsg")
+                    failRun("Track '$trackId' hit maxConsecutiveFailures ($consecutiveFailCount): $failMsg")
                 } else {
                     when (step.onError) {
-                        StepErrorPolicy.RETRY_THEN_ABORT -> stop("Step '${step.id}' failed: $failMsg")
+                        StepErrorPolicy.RETRY_THEN_ABORT -> failRun("Step '${step.id}' failed: $failMsg")
                         StepErrorPolicy.RETRY_THEN_PAUSE, StepErrorPolicy.PAUSE_IMMEDIATELY -> {
                             if (host.uiContextProvider().hasUi) {
                                 pause("Step '${step.id}' failed: $failMsg")
                             } else {
                                 // Headless safety: never hang indefinitely in pause when no interactive UI is attached
-                                stop("Step '${step.id}' failed in headless mode: $failMsg")
+                                failRun("Step '${step.id}' failed in headless mode: $failMsg")
                             }
                         }
                         StepErrorPolicy.SKIP_AND_CONTINUE -> Unit
@@ -1141,32 +1389,62 @@ public class LoopOrchestrator(
                     stop("$msg (headless fail-stop)")
                 }
             }
-            StagnationAction.STOP_TRACK, StagnationAction.STOP_RUN -> stop(msg)
+            StagnationAction.STOP_TRACK -> stopSingleTrack(trackId, msg)
+            StagnationAction.STOP_RUN -> stop(msg)
         }
     }
 
-    private suspend fun awaitTrigger(trigger: TriggerPolicy, trackId: String, iteration: Int): Boolean = when (trigger) {
-        is TriggerPolicy.Immediate -> true
+    private suspend fun awaitTrigger(
+        trigger: TriggerPolicy,
+        trackId: String,
+        iteration: Int,
+        lastIterationStartedAtMs: Long,
+    ): Boolean = when (trigger) {
+        is TriggerPolicy.Immediate -> !isTrackStopped(trackId)
         is TriggerPolicy.Cooldown -> {
-            if (iteration > 1 && trigger.delayMs > 0L) delay(trigger.delayMs)
-            !stopRequested
+            if (iteration > 1 && trigger.delayMs > 0L) {
+                awaitInterruptibleDelay(trigger.delayMs, trackId)
+            }
+            !isTrackStopped(trackId)
         }
         is TriggerPolicy.Interval -> {
-            if (iteration > 1 && trigger.intervalMs > 0L) delay(trigger.intervalMs)
-            !stopRequested
+            if (iteration > 1 && trigger.intervalMs > 0L && lastIterationStartedAtMs > 0L) {
+                val elapsed = (currentTimeMillis() - lastIterationStartedAtMs).coerceAtLeast(0L)
+                val remaining = trigger.intervalMs - elapsed
+                if (remaining > 0L) {
+                    awaitInterruptibleDelay(remaining, trackId)
+                }
+            }
+            !isTrackStopped(trackId)
         }
         is TriggerPolicy.OnMailbox -> {
             if (iteration == 1 && trigger.runFirstImmediately) {
-                true
+                !isTrackStopped(trackId)
             } else {
                 waitForMailboxMessage(trigger.channel, trackId, trigger.idleTimeoutMs)
             }
         }
     }
 
+    private suspend fun awaitInterruptibleDelay(delayMs: Long, trackId: String) {
+        if (delayMs <= 0L || isTrackStopped(trackId)) return
+        val deadline = currentTimeMillis() + delayMs
+        while (!isTrackStopped(trackId)) {
+            val remaining = deadline - currentTimeMillis()
+            if (remaining <= 0L) break
+            withTimeoutOrNull(remaining) {
+                runCatching {
+                    controlSignal.collect {
+                        if (isTrackStopped(trackId)) throw MailboxWakeupSignal()
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun waitForMailboxMessage(channel: String, trackId: String, idleTimeoutMs: Long?): Boolean {
         val deadline = idleTimeoutMs?.let { currentTimeMillis() + it }
-        while (!stopRequested) {
+        while (!isTrackStopped(trackId)) {
             val (hasMsg, isClosed) = stateLock.withLock {
                 val q = mailQueues[channel]
                 (!q.isNullOrEmpty()) to (channel in closedMailboxes)
@@ -1194,13 +1472,13 @@ public class LoopOrchestrator(
         val alreadyClosed = stateLock.withLock { !closedMailboxes.add(channel) }
         if (alreadyClosed) return
         val entry = store.append { seq, ts -> LoopLedgerEntry.MailboxClosed(seq, ts, channel) }
-        stateLock.withLock { ledgerEntries += entry }
+        stateLock.withLock { recordLedgerSeqLocked(entry) }
         emitEvent(LoopEvent.MailboxClosed(runId, channel, entry.timestampMs))
         mailboxSignal.tryEmit(channel)
     }
 
     private suspend fun awaitPauseOrSingleStep(trackId: String) {
-        while (!stopRequested) {
+        while (!isTrackStopped(trackId)) {
             val canProceed = controlMutex.withLock {
                 if (!paused) {
                     true
@@ -1244,9 +1522,21 @@ public class LoopOrchestrator(
             UnattendedApprovalPolicy.AUTO_APPROVE -> true
             UnattendedApprovalPolicy.FAIL_CLOSED -> false
             UnattendedApprovalPolicy.PAUSE_FOR_USER -> {
-                pause("Waiting for approval on step '${step.id}'")
-                awaitPauseOrSingleStep(trackId)
-                !stopRequested
+                if (!host.supportsPauseControl) {
+                    emitEvent(
+                        LoopEvent.Warning(
+                            runId = runId,
+                            trackId = trackId,
+                            message = "Step '${step.id}' requires approval (PAUSE_FOR_USER), but no interactive control channel is attached; failing closed.",
+                            timestampMs = currentTimeMillis(),
+                        ),
+                    )
+                    false
+                } else {
+                    pause("Waiting for approval on step '${step.id}'")
+                    awaitPauseOrSingleStep(trackId)
+                    !isTrackStopped(trackId)
+                }
             }
         }
     }
@@ -1272,14 +1562,18 @@ public class LoopOrchestrator(
         return true
     }
 
-    private suspend fun evaluateStopCondition(cond: StopCondition, effectiveCwd: String): Boolean = when (cond) {
+    private suspend fun evaluateStopCondition(
+        cond: StopCondition,
+        trackId: String,
+        effectiveCwd: String,
+    ): Boolean = when (cond) {
         is StopCondition.Never -> false
         is StopCondition.VerdictEquals -> {
-            val out = lookupOutcome(cond.fromStepId)
+            val out = lookupOutcome(cond.fromStepId, trackId)
             out != null && out.verdict.equals(cond.verdict, ignoreCase = true) && out.verifierPassed != false
         }
         is StopCondition.VerdictIn -> {
-            val out = lookupOutcome(cond.fromStepId)
+            val out = lookupOutcome(cond.fromStepId, trackId)
             out != null && cond.verdicts.any { it.equals(out.verdict, ignoreCase = true) } && out.verifierPassed != false
         }
         is StopCondition.BlackboardEquals -> stateLock.withLock {
@@ -1291,26 +1585,29 @@ public class LoopOrchestrator(
             }.getOrNull()
             res != null && !res.timedOut && !res.cancelled && res.exitCode == 0
         }
-        is StopCondition.AllOf -> cond.conditions.isNotEmpty() && cond.conditions.all { evaluateStopCondition(it, effectiveCwd) }
-        is StopCondition.AnyOf -> cond.conditions.any { evaluateStopCondition(it, effectiveCwd) }
-        is StopCondition.Not -> !evaluateStopCondition(cond.condition, effectiveCwd)
+        is StopCondition.AllOf -> cond.conditions.isNotEmpty() && cond.conditions.all { evaluateStopCondition(it, trackId, effectiveCwd) }
+        is StopCondition.AnyOf -> cond.conditions.any { evaluateStopCondition(it, trackId, effectiveCwd) }
+        is StopCondition.Not -> !evaluateStopCondition(cond.condition, trackId, effectiveCwd)
     }
 
-    private fun evaluateBranchSelector(selector: BranchSelector): String = stateLock.withLock {
+    private fun evaluateBranchSelector(selector: BranchSelector, trackId: String): String = stateLock.withLock {
         when (selector) {
-            is BranchSelector.LastVerdict -> lookupOutcomeLocked(selector.stepId)?.verdict.orEmpty()
+            is BranchSelector.LastVerdict -> lookupOutcomeLocked(selector.stepId, trackId)?.verdict.orEmpty()
             is BranchSelector.BlackboardKey -> blackboard[selector.key]?.value.orEmpty()
-            is BranchSelector.LastVerifierPassed -> (lookupOutcomeLocked(selector.stepId)?.verifierPassed == true).toString()
+            is BranchSelector.LastVerifierPassed -> (lookupOutcomeLocked(selector.stepId, trackId)?.verifierPassed == true).toString()
         }
     }
 
-    private fun lookupOutcome(stepId: String?): StepOutcome? = stateLock.withLock {
-        lookupOutcomeLocked(stepId)
+    private fun lookupOutcome(stepId: String?, trackId: String): StepOutcome? = stateLock.withLock {
+        lookupOutcomeLocked(stepId, trackId)
     }
 
-    private fun lookupOutcomeLocked(stepId: String?): StepOutcome? =
-        if (!stepId.isNullOrBlank()) lastOutcomeByStepId[stepId]
-        else lastOutcomeByStepId.values.lastOrNull()
+    private fun lookupOutcomeLocked(stepId: String?, trackId: String): StepOutcome? =
+        if (!stepId.isNullOrBlank()) {
+            lastOutcomeByTrackAndStep[trackId to stepId] ?: lastOutcomeByStepId[stepId]
+        } else {
+            lastOutcomeByTrack[trackId] ?: lastGlobalOutcome
+        }
 
     private fun computeBackoffMs(guardrails: LoopGuardrails, attempt: Int): Long {
         var ms = guardrails.errorBackoffBaseMs.coerceAtLeast(100L)
@@ -1368,16 +1665,55 @@ public class LoopOrchestrator(
         refreshSnapshot()
     }
 
+    private fun recordLedgerSeqLocked(entry: LoopLedgerEntry) {
+        if (entry.seq > lastLedgerSeq) lastLedgerSeq = entry.seq
+        if (entry.timestampMs > lastUpdatedAtMs) lastUpdatedAtMs = entry.timestampMs
+    }
+
     private suspend fun recordStatusChange(status: LoopRunStatus, reason: String?) {
         val entry = store.append { seq, ts -> LoopLedgerEntry.RunStatusChanged(seq, ts, status, reason) }
-        stateLock.withLock { ledgerEntries += entry }
+        stateLock.withLock {
+            recordLedgerSeqLocked(entry)
+            currentStatus = status
+            currentStatusReason = reason
+        }
         emitEvent(LoopEvent.RunStatusChanged(runId, status, reason, entry.timestampMs))
         refreshSnapshot(status, reason)
     }
 
     private suspend fun saveCurrentCheckpoint() {
-        val snapshotEntries = stateLock.withLock { ledgerEntries.toList() }
-        val reduced = LoopStateReducer.reduce(snapshotEntries, plan.initialBlackboard)
+        val reduced = stateLock.withLock {
+            LoopReducedState(
+                runId = runId,
+                planHash = planHash,
+                goal = plan.goal,
+                baseCwd = host.baseCwd,
+                baseCommitSha = baseCommitSha,
+                lastSeq = lastLedgerSeq,
+                startedAtMs = runStartedAtMs,
+                updatedAtMs = lastUpdatedAtMs,
+                status = currentStatus,
+                statusReason = currentStatusReason,
+                totalSteps = totalSteps,
+                totalTokens = totalTokens,
+                totalCostUsd = totalCostUsd,
+                completedNodePaths = completedNodePaths.toSet(),
+                completedOutcomesByNodePath = completedOutcomesByNodePath.toMap(),
+                inFlightSteps = inFlightSteps.toMap(),
+                lastSessionFileByTrack = lastSessionByTrack.toMap(),
+                lastSessionFileByTrackRole = lastSessionByTrackRole.toMap(),
+                lastOutcomeByStepId = lastOutcomeByStepId.toMap(),
+                lastOutcomeByTrack = lastOutcomeByTrack.toMap(),
+                lastHandoffByTrack = lastHandoffByTrack.toMap(),
+                trackWorkspaces = trackWorkspaces.toMap(),
+                blackboard = blackboard.toMap(),
+                unackedMailByChannel = mailQueues.mapValues { it.value.toList() },
+                closedMailboxes = closedMailboxes.toSet(),
+                pendingDirectives = pendingDirectives.values.toList(),
+                recentSteps = recentSteps.toList(),
+                lastMailSeq = mailSeqCounter,
+            )
+        }
         runCatching { store.saveCheckpoint(reduced) }
     }
 
@@ -1406,7 +1742,127 @@ public class LoopOrchestrator(
     }
 
     private fun emitEvent(event: LoopEvent) {
+        eventHub.publishLifecycle(event)
         _events.tryEmit(event)
+    }
+
+    private fun emitSessionEvent(event: LoopEvent.StepSessionEvent) {
+        eventHub.publishSessionEvent(event)
+        _events.tryEmit(event)
+    }
+
+    private class LoopEventHub {
+        private class Subscriber {
+            val queue = ArrayDeque<LoopEvent>()
+            var sessionEventCount: Int = 0
+            val signal = Channel<Unit>(Channel.CONFLATED)
+        }
+
+        private val lock = createPiLock()
+        private val subscribers = LinkedHashSet<Subscriber>()
+        private val recentLifecycle = ArrayDeque<LoopEvent>()
+        private var closed: Boolean = false
+
+        fun publishLifecycle(event: LoopEvent) {
+            lock.withLock {
+                if (closed) return@withLock
+                recentLifecycle.addLast(event)
+                while (recentLifecycle.size > MAX_REPLAY_LIFECYCLE) recentLifecycle.removeFirst()
+                for (sub in subscribers) {
+                    sub.queue.addLast(event)
+                    sub.signal.trySend(Unit)
+                }
+            }
+        }
+
+        fun publishSessionEvent(event: LoopEvent.StepSessionEvent) {
+            lock.withLock {
+                if (closed) return@withLock
+                for (sub in subscribers) {
+                    if (sub.sessionEventCount >= MAX_BUFFERED_SESSION_EVENTS) {
+                        val idx = sub.queue.indexOfFirst { it is LoopEvent.StepSessionEvent }
+                        if (idx >= 0) {
+                            sub.queue.removeAt(idx)
+                            sub.sessionEventCount--
+                        }
+                    }
+                    sub.queue.addLast(event)
+                    sub.sessionEventCount++
+                    sub.signal.trySend(Unit)
+                }
+            }
+        }
+
+        fun close() {
+            lock.withLock {
+                if (closed) return@withLock
+                closed = true
+                for (sub in subscribers) {
+                    sub.signal.close()
+                }
+            }
+        }
+
+        fun asFlow(replayLifecycle: Boolean): Flow<LoopEvent> = flow {
+            val sub = Subscriber()
+            lock.withLock {
+                if (replayLifecycle) {
+                    for (ev in recentLifecycle) {
+                        sub.queue.addLast(ev)
+                    }
+                }
+                if (!closed) {
+                    subscribers.add(sub)
+                } else {
+                    sub.signal.close()
+                }
+            }
+            try {
+                while (true) {
+                    val batch = lock.withLock {
+                        if (sub.queue.isEmpty()) {
+                            null
+                        } else {
+                            val drained = ArrayList<LoopEvent>(sub.queue.size)
+                            while (sub.queue.isNotEmpty()) {
+                                val ev = sub.queue.removeFirst()
+                                if (ev is LoopEvent.StepSessionEvent) sub.sessionEventCount--
+                                drained += ev
+                            }
+                            drained
+                        }
+                    }
+                    if (batch != null) {
+                        for (ev in batch) emit(ev)
+                        continue
+                    }
+                    val done = lock.withLock { closed && sub.queue.isEmpty() }
+                    if (done) break
+                    val sig = sub.signal.receiveCatching()
+                    if (sig.isClosed) {
+                        val tail = lock.withLock {
+                            val drained = ArrayList<LoopEvent>(sub.queue.size)
+                            while (sub.queue.isNotEmpty()) {
+                                val ev = sub.queue.removeFirst()
+                                if (ev is LoopEvent.StepSessionEvent) sub.sessionEventCount--
+                                drained += ev
+                            }
+                            drained
+                        }
+                        for (ev in tail) emit(ev)
+                        break
+                    }
+                }
+            } finally {
+                lock.withLock { subscribers.remove(sub) }
+                sub.signal.close()
+            }
+        }
+
+        companion object {
+            private const val MAX_REPLAY_LIFECYCLE = 64
+            private const val MAX_BUFFERED_SESSION_EVENTS = 512
+        }
     }
 
     public companion object {

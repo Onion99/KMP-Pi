@@ -13,6 +13,7 @@ public data class AllocatedWorkspace(
     val readOnly: Boolean,
     val isWorktree: Boolean = false,
     val branchName: String? = null,
+    val baseCommitSha: String? = null,
     val mergePolicy: WorktreeMergePolicy = WorktreeMergePolicy.KEEP_BRANCHES,
     val commitEachStep: Boolean = false,
     val cleanupOnSuccess: Boolean = false,
@@ -65,7 +66,6 @@ public class LoopWorkspaceManager(
         existingBindings: Map<String, TrackWorkspaceRecord> = emptyMap(),
     ): Map<String, AllocatedWorkspace> {
         val nonFollow = branches.filter { it.workspace !is WorkspaceBinding.FollowTrack }
-        val follow = branches.filter { it.workspace is WorkspaceBinding.FollowTrack }
 
         for (branch in nonFollow) {
             val effectiveBinding = branch.workspace ?: when (policy) {
@@ -78,17 +78,32 @@ public class LoopWorkspaceManager(
                 existing = existingBindings[branch.trackId],
             )
         }
-        for (branch in follow) {
-            val binding = branch.workspace as WorkspaceBinding.FollowTrack
-            val target = allocatedByTrack[binding.targetTrackId]
-                ?: throw IllegalStateException("FollowTrack '${branch.trackId}' target '${binding.targetTrackId}' not allocated")
-            allocatedByTrack[branch.trackId] = AllocatedWorkspace(
-                trackId = branch.trackId,
-                effectiveCwd = target.effectiveCwd,
-                readOnly = binding.readOnly,
-                isWorktree = false,
-                branchName = target.branchName,
-            )
+        val pendingFollow = branches.filter { it.workspace is WorkspaceBinding.FollowTrack }.toMutableList()
+        while (pendingFollow.isNotEmpty()) {
+            var progressed = false
+            val iter = pendingFollow.iterator()
+            while (iter.hasNext()) {
+                val branch = iter.next()
+                val binding = branch.workspace as WorkspaceBinding.FollowTrack
+                val target = allocatedByTrack[binding.targetTrackId] ?: continue
+                allocatedByTrack[branch.trackId] = AllocatedWorkspace(
+                    trackId = branch.trackId,
+                    effectiveCwd = target.effectiveCwd,
+                    readOnly = binding.readOnly || target.readOnly,
+                    isWorktree = false,
+                    branchName = target.branchName,
+                    baseCommitSha = target.baseCommitSha,
+                )
+                iter.remove()
+                progressed = true
+            }
+            if (!progressed) {
+                val unresolved = pendingFollow.joinToString(", ") { b ->
+                    val target = (b.workspace as WorkspaceBinding.FollowTrack).targetTrackId
+                    "'${b.trackId}' -> '$target'"
+                }
+                throw IllegalStateException("Unresolvable or cyclic FollowTrack workspace bindings: $unresolved")
+            }
         }
         return allocatedByTrack.toMap()
     }
@@ -123,12 +138,20 @@ public class LoopWorkspaceManager(
 
         // Reuse existing worktree on resume if still present on disk
         if (existing != null && existing.isWorktree && fs.exists(existing.effectiveCwd) && fs.isDirectory(existing.effectiveCwd)) {
+            val resumedBaseSha = existing.baseCommitSha ?: runCatching {
+                processExecutor.execute(
+                    "git merge-base HEAD ${shellQuote(binding.baseRef)}",
+                    existing.effectiveCwd,
+                    timeoutMs = 15_000L,
+                ).takeIf { it.exitCode == 0 }?.output?.trim()?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
             return AllocatedWorkspace(
                 trackId = trackId,
                 effectiveCwd = existing.effectiveCwd,
                 readOnly = false,
                 isWorktree = true,
                 branchName = existing.worktreeBranch,
+                baseCommitSha = resumedBaseSha,
                 mergePolicy = binding.mergePolicy,
                 commitEachStep = binding.commitEachStep,
                 cleanupOnSuccess = binding.cleanupOnSuccess,
@@ -175,6 +198,7 @@ public class LoopWorkspaceManager(
             readOnly = false,
             isWorktree = true,
             branchName = branchName,
+            baseCommitSha = baseSha,
             mergePolicy = binding.mergePolicy,
             commitEachStep = binding.commitEachStep,
             cleanupOnSuccess = binding.cleanupOnSuccess,
@@ -231,12 +255,32 @@ public class LoopWorkspaceManager(
         when (workspace.mergePolicy) {
             WorktreeMergePolicy.KEEP_BRANCHES -> Unit
             WorktreeMergePolicy.EXPORT_PATCH_TO_BLACKBOARD -> {
-                val diffRes = processExecutor.execute("git diff HEAD", workspace.effectiveCwd, timeoutMs = 30_000L)
-                val stagedDiff = processExecutor.execute("git diff --cached", workspace.effectiveCwd, timeoutMs = 30_000L)
+                val maxPatchChars = 32_000
+                val diffBase = workspace.baseCommitSha?.takeIf { it.isNotBlank() } ?: "HEAD"
+                // Single diff against baseCommitSha captures committed, staged, and unstaged tracked changes without duplication.
+                val trackedDiff = processExecutor.execute(
+                    "git diff ${shellQuote(diffBase)}",
+                    workspace.effectiveCwd,
+                    timeoutMs = 30_000L,
+                )
+                val untrackedRes = processExecutor.execute(
+                    "git ls-files --others --exclude-standard",
+                    workspace.effectiveCwd,
+                    timeoutMs = 15_000L,
+                )
                 val combined = buildString {
-                    if (stagedDiff.output.isNotBlank()) append(stagedDiff.output)
-                    if (diffRes.output.isNotBlank()) append(diffRes.output)
-                }.take(32_000)
+                    if (trackedDiff.exitCode == 0 && trackedDiff.output.isNotBlank()) {
+                        append(trackedDiff.output)
+                        if (!trackedDiff.output.endsWith("\n")) append('\n')
+                    }
+                    if (untrackedRes.exitCode == 0 && untrackedRes.output.isNotBlank() && length < maxPatchChars) {
+                        for (rawLine in untrackedRes.output.lineSequence()) {
+                            val rel = rawLine.trim()
+                            if (rel.isEmpty() || length >= maxPatchChars) continue
+                            appendUntrackedFileDiff(this, workspace.effectiveCwd, rel, maxPatchChars)
+                        }
+                    }
+                }.take(maxPatchChars)
                 patchText = combined
                 message = "Exported patch (${combined.length} chars) from ${branch.orEmpty()}"
             }
@@ -337,6 +381,36 @@ public class LoopWorkspaceManager(
                 appendLine(diffStat.take(1500))
             }
         }.trim()
+    }
+
+    private fun appendUntrackedFileDiff(
+        out: StringBuilder,
+        cwd: String,
+        relPath: String,
+        maxChars: Int,
+    ) {
+        val fullPath = fs.resolve(cwd, relPath)
+        if (!fs.exists(fullPath) || !fs.isFile(fullPath)) return
+        val bytes = runCatching { fs.readBytes(fullPath) }.getOrNull() ?: return
+        val normRel = relPath.replace('\\', '/')
+        out.append("diff --git a/").append(normRel).append(" b/").append(normRel).append('\n')
+        out.append("new file mode 100644\n")
+        val isBinary = bytes.take(8192).any { it == 0.toByte() }
+        if (isBinary) {
+            out.append("Binary files /dev/null and b/").append(normRel).append(" differ\n")
+            return
+        }
+        val text = bytes.decodeToString()
+        out.append("--- /dev/null\n")
+        out.append("+++ b/").append(normRel).append('\n')
+        if (text.isEmpty()) return
+        val lines = text.split('\n')
+        val effectiveCount = if (text.endsWith('\n')) lines.size - 1 else lines.size
+        out.append("@@ -0,0 +1,").append(effectiveCount.coerceAtLeast(1)).append(" @@\n")
+        for (idx in 0 until effectiveCount) {
+            if (out.length >= maxChars) break
+            out.append('+').append(lines[idx].trimEnd('\r')).append('\n')
+        }
     }
 
     private fun sanitizeSegment(raw: String): String =
