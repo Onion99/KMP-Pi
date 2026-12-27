@@ -32,16 +32,7 @@ public object LoopPresets {
         verifierCommand: String? = null,
         sessionPolicy: SessionPolicy = SessionPolicy.Fresh,
     ): LoopPlan {
-        val stopCondition: StopCondition = if (!verifierCommand.isNullOrBlank()) {
-            StopCondition.AllOf(
-                listOf(
-                    StopCondition.VerdictEquals("DONE", fromStepId = "work"),
-                    StopCondition.CommandExitZero(verifierCommand),
-                ),
-            )
-        } else {
-            StopCondition.VerdictEquals("DONE", fromStepId = "work")
-        }
+        val cleanVerifier = verifierCommand?.trim()?.takeIf { it.isNotEmpty() }
         return LoopPlan(
             id = "self-loop",
             name = "Self Loop",
@@ -57,14 +48,16 @@ public object LoopPresets {
             root = LoopNode.Repeat(
                 id = "main-repeat",
                 trigger = TriggerPolicy.Immediate,
-                stopWhen = stopCondition,
+                stopWhen = StopCondition.VerdictEquals("DONE", fromStepId = "work"),
                 guardrails = LoopGuardrails(maxIterations = maxIterations),
                 body = LoopNode.Step(
                     id = "work",
                     roleId = "worker",
                     promptTemplate = "Advance the goal incrementally. When fully complete, call `loop_handoff` with verdict=\"DONE\" and done=true.",
                     sessionPolicy = sessionPolicy,
-                    verifier = verifierCommand?.takeIf { it.isNotBlank() }?.let { StepVerifierSpec(command = it) },
+                    verifier = cleanVerifier?.let {
+                        StepVerifierSpec(command = it, runOnlyOnVerdicts = listOf("DONE"))
+                    },
                 ),
             ),
             guardrails = LoopGuardrails(maxIterations = maxIterations, maxTotalSteps = maxIterations * 2),
@@ -106,7 +99,11 @@ public object LoopPresets {
                     "Perform the '$rid' stage for the goal and pass clear handoff notes to the next role."
                 },
                 sessionPolicy = SessionPolicy.Fresh,
-                verifier = if (isLast && !verifierCommand.isNullOrBlank()) StepVerifierSpec(command = verifierCommand) else null,
+                verifier = if (isLast && !verifierCommand.isNullOrBlank()) {
+                    StepVerifierSpec(command = verifierCommand.trim(), runOnlyOnVerdicts = listOf("APPROVED", "DONE"))
+                } else {
+                    null
+                },
             )
         }
         return LoopPlan(

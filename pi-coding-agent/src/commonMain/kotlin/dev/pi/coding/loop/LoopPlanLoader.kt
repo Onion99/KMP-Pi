@@ -47,16 +47,7 @@ public object LoopPlanLoader {
         if (explicitCandidate != null && fs.exists(explicitCandidate) && fs.isFile(explicitCandidate)) {
             val raw = fs.readText(explicitCandidate).removePrefix("\uFEFF")
             val decoded = PiAiJson.decodeFromString(LoopPlan.serializer(), raw)
-            val globalLoopsDir = fs.resolve(resolveAgentDir(agentDir, fs), "loops")
-            val realCandidate = fs.realPath(explicitCandidate)
-            val realCwd = fs.realPath(cwd)
-            val realGlobalLoopsDir = fs.realPath(globalLoopsDir)
-            val isGlobalLoop = isPathUnder(explicitCandidate, globalLoopsDir, fs) ||
-                isPathUnder(realCandidate, realGlobalLoopsDir, fs)
-            val isInsideProject = !isGlobalLoop && (
-                isPathUnder(explicitCandidate, cwd, fs) ||
-                    isPathUnder(realCandidate, realCwd, fs)
-                )
+            val isInsideProject = isProjectPlanPath(explicitCandidate, cwd, agentDir, fs)
             return LoadedLoopPlan(
                 plan = applyOverrides(
                     plan = mergeDiscoveredRoles(decoded, discoveredRoles).copy(sourcePath = explicitCandidate),
@@ -302,6 +293,25 @@ public object LoopPlanLoader {
             plan.guardrails
         }
         return plan.copy(goal = nextGoal, guardrails = nextGuardrails)
+    }
+
+    internal fun isProjectPlanPath(
+        candidate: String?,
+        cwd: String,
+        agentDir: String?,
+        fs: FileSystem,
+    ): Boolean {
+        if (candidate.isNullOrBlank()) return false
+        val globalLoopsDir = fs.resolve(resolveAgentDir(agentDir, fs), "loops")
+        val realCandidate = fs.realPath(candidate)
+        val realCwd = fs.realPath(cwd)
+        val realGlobalLoopsDir = fs.realPath(globalLoopsDir)
+        val isGlobalLoop = isPathUnder(candidate, globalLoopsDir, fs) ||
+            isPathUnder(realCandidate, realGlobalLoopsDir, fs)
+        return !isGlobalLoop && (
+            isPathUnder(candidate, cwd, fs) ||
+                isPathUnder(realCandidate, realCwd, fs)
+            )
     }
 
     private fun isPathUnder(candidate: String, dir: String, fs: FileSystem): Boolean {

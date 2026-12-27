@@ -117,6 +117,7 @@ public class LoopOrchestrator(
     private val startPaused: Boolean,
     private val trackUiContextFactory: ((trackId: String, roleId: String) -> ExtensionUiContext)?,
     private val parentScope: CoroutineScope,
+    private val fromProjectConfig: Boolean = false,
 ) {
     private val stateLock: PiLock = createPiLock()
     private val controlMutex = Mutex()
@@ -153,10 +154,12 @@ public class LoopOrchestrator(
 
     private val completedNodePaths = LinkedHashSet<String>()
     private val completedOutcomesByNodePath = LinkedHashMap<String, StepOutcome>()
+    private val branchDecisionsByNodePath = LinkedHashMap<String, String>()
     private val inFlightSteps = LinkedHashMap<String, InFlightStepRecord>()
     private val previouslyInFlightNodePaths = LinkedHashSet<String>()
     private val lastSessionByTrack = LinkedHashMap<String, String>()
     private val lastSessionByTrackRole = LinkedHashMap<String, String>()
+    private val stepCountBySessionFile = LinkedHashMap<String, Int>()
     private val lastOutcomeByStepId = LinkedHashMap<String, StepOutcome>()
     private val lastOutcomeByTrack = LinkedHashMap<String, StepOutcome>()
     private val lastOutcomeByTrackAndStep = LinkedHashMap<Pair<String, String>, StepOutcome>()
@@ -170,6 +173,8 @@ public class LoopOrchestrator(
     private val recentSteps = ArrayDeque<StepExecutionRecord>()
 
     private var runStartedAtMs: Long = 0L
+    private var accumulatedActiveMs: Long = 0L
+    private var activeSegmentStartMs: Long? = null
     private var totalSteps: Int = 0
     private var totalTokens: Long = 0L
     private var totalCostUsd: Double = 0.0
@@ -450,16 +455,32 @@ public class LoopOrchestrator(
                 mailSeqCounter = initialReduced.lastMailSeq
                 completedNodePaths.addAll(initialReduced.completedNodePaths)
                 completedOutcomesByNodePath.putAll(initialReduced.completedOutcomesByNodePath)
+                branchDecisionsByNodePath.putAll(initialReduced.branchDecisionsByNodePath)
                 inFlightSteps.putAll(initialReduced.inFlightSteps)
                 previouslyInFlightNodePaths.addAll(initialReduced.inFlightSteps.values.map { it.nodePath })
                 lastSessionByTrack.putAll(initialReduced.lastSessionFileByTrack)
                 lastSessionByTrackRole.putAll(initialReduced.lastSessionFileByTrackRole)
+                stepCountBySessionFile.putAll(initialReduced.stepCountBySessionFile)
                 lastOutcomeByStepId.putAll(initialReduced.lastOutcomeByStepId)
                 lastOutcomeByTrack.putAll(initialReduced.lastOutcomeByTrack)
+                for ((k, v) in initialReduced.lastOutcomeByTrackAndStep) {
+                    val sep = k.indexOf("::")
+                    if (sep > 0) {
+                        lastOutcomeByTrackAndStep[k.substring(0, sep) to k.substring(sep + 2)] = v
+                    }
+                }
                 lastGlobalOutcome = initialReduced.lastOutcomeByTrack.values.lastOrNull()
                     ?: initialReduced.lastOutcomeByStepId.values.lastOrNull()
                 lastHandoffByTrack.putAll(initialReduced.lastHandoffByTrack)
                 trackWorkspaces.putAll(initialReduced.trackWorkspaces)
+                trackSnapshots.putAll(initialReduced.trackSnapshots)
+                trackConsecutiveFailures.putAll(initialReduced.consecutiveFailuresByTrack)
+                for ((tid, fp) in initialReduced.lastFingerprintByTrack) {
+                    val streak = initialReduced.noProgressStreakByTrack[tid] ?: 1
+                    trackProgressHistory[tid] = fp to streak
+                }
+                accumulatedActiveMs = initialReduced.accumulatedActiveMs
+                activeSegmentStartMs = null
                 blackboard.putAll(initialReduced.blackboard)
                 for ((ch, msgs) in initialReduced.unackedMailByChannel) {
                     mailQueues[ch] = msgs.toMutableList()
@@ -483,6 +504,7 @@ public class LoopOrchestrator(
                     baseCommitSha = detectedBaseSha,
                     createdAtMs = now,
                     plan = plan,
+                    fromProjectConfig = fromProjectConfig,
                 ),
             )
             stateLock.withLock {
@@ -490,6 +512,8 @@ public class LoopOrchestrator(
                 baseCommitSha = detectedBaseSha
                 runStartedAtMs = now
                 lastUpdatedAtMs = now
+                accumulatedActiveMs = 0L
+                activeSegmentStartMs = null
                 currentStatus = LoopRunStatus.RUNNING
                 for ((k, v) in plan.initialBlackboard) {
                     blackboard[k] = BlackboardEntry(
@@ -505,7 +529,10 @@ public class LoopOrchestrator(
             val entry = store.append { seq, ts ->
                 LoopLedgerEntry.RunStarted(seq, ts, runId, computedPlanHash, plan.goal, host.baseCwd, detectedBaseSha)
             }
-            stateLock.withLock { recordLedgerSeqLocked(entry) }
+            stateLock.withLock {
+                recordLedgerSeqLocked(entry)
+                activeSegmentStartMs = entry.timestampMs
+            }
             emitEvent(LoopEvent.RunStarted(runId, plan.id, plan.name, plan.goal, entry.timestampMs))
             if (paused) {
                 recordStatusChange(LoopRunStatus.PAUSED, "Started paused")
@@ -553,7 +580,7 @@ public class LoopOrchestrator(
                         trackSessions = trackSessions,
                         iteration = iteration,
                         localGuardrails = localGuardrails,
-                        isRootDriving = false,
+                        isRootDriving = isRootDriving,
                     )
                     if (outcome != null) {
                         last = outcome
@@ -566,21 +593,54 @@ public class LoopOrchestrator(
             }
 
             is LoopNode.Branch -> {
-                val selectedKey = evaluateBranchSelector(node.selector, trackId)
+                val branchPath = "$nodePath/${node.id}"
+                val recordedKey = stateLock.withLock {
+                    branchDecisionsByNodePath[branchPath] ?: run {
+                        val prefix = "$branchPath["
+                        completedNodePaths.firstNotNullOfOrNull { path ->
+                            if (path.startsWith(prefix)) {
+                                val closeIdx = path.indexOf(']', startIndex = prefix.length)
+                                if (closeIdx > prefix.length) path.substring(prefix.length, closeIdx) else null
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                }
+                val selectedKey = if (recordedKey != null) {
+                    recordedKey
+                } else {
+                    val freshKey = evaluateBranchSelector(node.selector, trackId)
+                    val branchEntry = store.append { seq, ts ->
+                        LoopLedgerEntry.BranchSelected(
+                            seq = seq,
+                            timestampMs = ts,
+                            trackId = trackId,
+                            nodePath = branchPath,
+                            branchId = node.id,
+                            selectedKey = freshKey,
+                        )
+                    }
+                    stateLock.withLock {
+                        recordLedgerSeqLocked(branchEntry)
+                        branchDecisionsByNodePath[branchPath] = freshKey
+                    }
+                    freshKey
+                }
                 val target = node.cases[selectedKey]
                     ?: node.cases.entries.firstOrNull { it.key.equals(selectedKey, ignoreCase = true) }?.value
                     ?: node.otherwise
                 if (target != null) {
                     executeNode(
                         node = target,
-                        nodePath = "$nodePath/${node.id}[$selectedKey]",
+                        nodePath = "$branchPath[$selectedKey]",
                         trackId = trackId,
                         workspace = workspace,
                         serializedWorkspaceLock = serializedWorkspaceLock,
                         trackSessions = trackSessions,
                         iteration = iteration,
                         localGuardrails = localGuardrails,
-                        isRootDriving = false,
+                        isRootDriving = isRootDriving,
                     )
                 } else {
                     null
@@ -609,7 +669,8 @@ public class LoopOrchestrator(
 
     private fun hasCompletedUnderPrefix(prefix: String): Boolean = stateLock.withLock {
         val slashPrefix = "$prefix/"
-        completedNodePaths.any { it == prefix || it.startsWith(slashPrefix) }
+        completedNodePaths.any { it == prefix || it.startsWith(slashPrefix) } ||
+            branchDecisionsByNodePath.keys.any { it == prefix || it.startsWith(slashPrefix) }
     }
 
     private suspend fun persistBlackboardWrite(
@@ -711,7 +772,9 @@ public class LoopOrchestrator(
                 } else {
                     "Track '$trackId' reached maxIterations (${guardrails.maxIterations}) without meeting stop condition"
                 }
-                exhaustedReason = msg
+                if (exhaustedReason == null) {
+                    exhaustedReason = msg
+                }
                 emitEvent(LoopEvent.Warning(runId, trackId, msg, currentTimeMillis()))
             }
         } finally {
@@ -948,6 +1011,10 @@ public class LoopOrchestrator(
                 pendingDirectives.values.filter { it.trackId == null || it.trackId == trackId }
             }
             val prevSessionFile = stateLock.withLock { lastSessionByTrack[trackId] }
+            val prevRoleSessionFile = stateLock.withLock { lastSessionByTrackRole["$trackId::${role.id}"] }
+            val prevRoleSessionSteps = stateLock.withLock {
+                prevRoleSessionFile?.let { stepCountBySessionFile[it] } ?: 0
+            }
             val prevHandoff = stateLock.withLock { lastHandoffByTrack[trackId] }
             val bbSnapshot = stateLock.withLock { blackboard.toMap() }
             val gitSummary = workspaceManager.gitShortSummary(workspace.effectiveCwd)
@@ -960,6 +1027,8 @@ public class LoopOrchestrator(
                 effectiveCwd = workspace.effectiveCwd,
                 forceReadOnly = workspace.readOnly,
                 previousTrackSessionFile = prevSessionFile,
+                previousRoleSessionFile = prevRoleSessionFile,
+                previousRoleSessionSteps = prevRoleSessionSteps,
                 blackboardReader = { stateLock.withLock { blackboard.toMap() } },
             )
             val session = acquired.session
@@ -1241,6 +1310,9 @@ public class LoopOrchestrator(
                 if (!sessionFile.isNullOrBlank()) {
                     lastSessionByTrack[trackId] = sessionFile
                     lastSessionByTrackRole["$trackId::${role.id}"] = sessionFile
+                    if (countsAsCompleted) {
+                        stepCountBySessionFile[sessionFile] = (stepCountBySessionFile[sessionFile] ?: 0) + 1
+                    }
                 }
                 lastHandoffByTrack[trackId] = HandoffPacket(
                     stepRunId = stepRunId,
@@ -1545,11 +1617,13 @@ public class LoopOrchestrator(
         val g = plan.guardrails
         val now = currentTimeMillis()
         val reason: String? = stateLock.withLock {
+            val activeElapsedMs = accumulatedActiveMs +
+                (activeSegmentStartMs?.let { (now - it).coerceAtLeast(0L) } ?: 0L)
             when {
                 totalSteps >= g.maxTotalSteps -> "Reached maxTotalSteps (${g.maxTotalSteps})"
                 g.maxTotalTokens != null && totalTokens >= g.maxTotalTokens -> "Reached maxTotalTokens (${g.maxTotalTokens})"
                 g.maxTotalCostUsd != null && totalCostUsd >= g.maxTotalCostUsd -> "Reached maxTotalCostUsd (${g.maxTotalCostUsd})"
-                g.maxWallClockMs != null && runStartedAtMs > 0L && (now - runStartedAtMs) >= g.maxWallClockMs ->
+                g.maxWallClockMs != null && activeElapsedMs >= g.maxWallClockMs ->
                     "Reached maxWallClockMs (${g.maxWallClockMs}ms)"
                 else -> null
             }
@@ -1619,13 +1693,20 @@ public class LoopOrchestrator(
 
     private fun ensureTrackSnapshot(trackId: String, label: String, cwd: String?, branch: String?) {
         stateLock.withLock {
-            if (trackId !in trackSnapshots) {
+            val existing = trackSnapshots[trackId]
+            if (existing == null) {
                 trackSnapshots[trackId] = TrackSnapshot(
                     trackId = trackId,
                     label = label,
                     status = TrackRunStatus.IDLE,
                     effectiveCwd = cwd,
                     worktreeBranch = branch,
+                )
+            } else {
+                trackSnapshots[trackId] = existing.copy(
+                    label = if (existing.label == trackId && label.isNotBlank()) label else existing.label,
+                    effectiveCwd = existing.effectiveCwd ?: cwd,
+                    worktreeBranch = existing.worktreeBranch ?: branch,
                 )
             }
         }
@@ -1674,6 +1755,14 @@ public class LoopOrchestrator(
         val entry = store.append { seq, ts -> LoopLedgerEntry.RunStatusChanged(seq, ts, status, reason) }
         stateLock.withLock {
             recordLedgerSeqLocked(entry)
+            if (status == LoopRunStatus.RUNNING) {
+                if (activeSegmentStartMs == null) {
+                    activeSegmentStartMs = entry.timestampMs
+                }
+            } else if (activeSegmentStartMs != null) {
+                accumulatedActiveMs += (entry.timestampMs - activeSegmentStartMs!!).coerceAtLeast(0L)
+                activeSegmentStartMs = null
+            }
             currentStatus = status
             currentStatusReason = reason
         }
@@ -1683,6 +1772,8 @@ public class LoopOrchestrator(
 
     private suspend fun saveCurrentCheckpoint() {
         val reduced = stateLock.withLock {
+            val persistedActiveMs = accumulatedActiveMs +
+                (activeSegmentStartMs?.let { (lastUpdatedAtMs - it).coerceAtLeast(0L) } ?: 0L)
             LoopReducedState(
                 runId = runId,
                 planHash = planHash,
@@ -1699,19 +1790,27 @@ public class LoopOrchestrator(
                 totalCostUsd = totalCostUsd,
                 completedNodePaths = completedNodePaths.toSet(),
                 completedOutcomesByNodePath = completedOutcomesByNodePath.toMap(),
+                branchDecisionsByNodePath = branchDecisionsByNodePath.toMap(),
                 inFlightSteps = inFlightSteps.toMap(),
                 lastSessionFileByTrack = lastSessionByTrack.toMap(),
                 lastSessionFileByTrackRole = lastSessionByTrackRole.toMap(),
+                stepCountBySessionFile = stepCountBySessionFile.toMap(),
                 lastOutcomeByStepId = lastOutcomeByStepId.toMap(),
                 lastOutcomeByTrack = lastOutcomeByTrack.toMap(),
+                lastOutcomeByTrackAndStep = lastOutcomeByTrackAndStep.entries.associate { (k, v) -> "${k.first}::${k.second}" to v },
                 lastHandoffByTrack = lastHandoffByTrack.toMap(),
                 trackWorkspaces = trackWorkspaces.toMap(),
+                trackSnapshots = trackSnapshots.toMap(),
+                lastFingerprintByTrack = trackProgressHistory.mapValues { it.value.first },
+                noProgressStreakByTrack = trackProgressHistory.mapValues { it.value.second },
+                consecutiveFailuresByTrack = trackConsecutiveFailures.toMap(),
                 blackboard = blackboard.toMap(),
                 unackedMailByChannel = mailQueues.mapValues { it.value.toList() },
                 closedMailboxes = closedMailboxes.toSet(),
                 pendingDirectives = pendingDirectives.values.toList(),
                 recentSteps = recentSteps.toList(),
                 lastMailSeq = mailSeqCounter,
+                accumulatedActiveMs = persistedActiveMs,
             )
         }
         runCatching { store.saveCheckpoint(reduced) }
@@ -1903,6 +2002,7 @@ public class LoopOrchestrator(
                 startPaused = options.startPaused,
                 trackUiContextFactory = options.trackUiContextFactory,
                 parentScope = scope,
+                fromProjectConfig = options.fromProjectConfig,
             )
             return orch.launch()
         }
@@ -1932,6 +2032,25 @@ public class LoopOrchestrator(
             check(expectedHash == envelope.planHash) {
                 "Persisted plan hash mismatch for run '$runId'"
             }
+            val effectiveFromProjectConfig = envelope.fromProjectConfig ||
+                LoopPlanLoader.isProjectPlanPath(envelope.plan.sourcePath, host.baseCwd, host.agentDir, host.fs)
+            if (effectiveFromProjectConfig && !host.projectTrusted) {
+                throw LoopSecurityException(
+                    "Refusing to resume project loop run '$runId' from untrusted workspace '${host.baseCwd}'. " +
+                        "Trust this project first or pass --trust-project.",
+                )
+            }
+            val validation = LoopPlanValidator.validate(
+                plan = envelope.plan,
+                baseCwd = host.baseCwd,
+                projectTrusted = host.projectTrusted,
+                fromProjectConfig = effectiveFromProjectConfig,
+                fs = host.fs,
+            )
+            if (!validation.isValid) {
+                val summary = validation.errors.joinToString("; ") { "[${it.code}] ${it.path}: ${it.message}" }
+                throw IllegalArgumentException("LoopPlan validation failed on resume: $summary")
+            }
             store.compactCorruptLines()
             val reduced = store.replayState(envelope.plan.initialBlackboard)
             val orch = LoopOrchestrator(
@@ -1943,6 +2062,7 @@ public class LoopOrchestrator(
                 startPaused = startPaused,
                 trackUiContextFactory = trackUiContextFactory,
                 parentScope = scope,
+                fromProjectConfig = effectiveFromProjectConfig,
             )
             return orch.launch()
         }

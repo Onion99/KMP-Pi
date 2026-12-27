@@ -40,7 +40,9 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class LoopP0RegressionTest {
@@ -789,5 +791,497 @@ class LoopP0RegressionTest {
         assertEquals("/repo/sub-a", allocated.getValue("track-c").effectiveCwd)
         assertTrue(allocated.getValue("track-b").readOnly)
         assertTrue(allocated.getValue("track-c").readOnly, "Chained FollowTrack must propagate readOnly from upstream target")
+    }
+
+    @Test
+    fun resumeReplaysPersistedBranchSelectionWithoutDriftingOnMutatedBlackboard() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val plan = LoopPlan(
+            id = "branch-resume-stability",
+            goal = "Preserve historical Branch(BlackboardKey) routing across crash resume",
+            roles = mapOf(
+                "midi" to RoleSpec("midi"),
+                "critic" to RoleSpec("critic", readOnly = true),
+            ),
+            initialBlackboard = mapOf("stage_gate_midi" to "SKIP"),
+            root = LoopNode.Repeat(
+                id = "outer",
+                stopWhen = StopCondition.VerdictEquals("DONE", fromStepId = "critic-step"),
+                guardrails = LoopGuardrails(maxIterations = 4, noProgressLimit = 0),
+                body = LoopNode.Sequence(
+                    id = "cycle",
+                    steps = listOf(
+                        LoopNode.Branch(
+                            id = "gate-midi",
+                            selector = BranchSelector.BlackboardKey("stage_gate_midi"),
+                            cases = mapOf(
+                                "RUN" to LoopNode.Step(
+                                    id = "midi-step",
+                                    roleId = "midi",
+                                    onError = StepErrorPolicy.RETRY_THEN_ABORT,
+                                    maxStepRetries = 0,
+                                ),
+                            ),
+                            otherwise = null,
+                        ),
+                        LoopNode.Step(
+                            id = "critic-step",
+                            roleId = "critic",
+                        ),
+                    ),
+                ),
+            ),
+            guardrails = LoopGuardrails(maxIterations = 4, maxTotalSteps = 20, noProgressLimit = 0),
+        )
+
+        // Wave 1:
+        // - Outer #1: stage_gate_midi == SKIP (midi-step skipped), critic-step sets stage_gate_midi = RUN and returns REVISE_MIDI
+        // - Outer #2: stage_gate_midi == RUN -> midi-step fails mid-flight (simulating crash/abort)
+        val wave1Executed = mutableListOf<String>()
+        val wave1Faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val step = Regex("""<loop_step[^>]*step="([^"]+)"""").find(prompt)?.groupValues?.get(1).orEmpty()
+            val iter = Regex("""<loop_step[^>]*iteration="(\d+)"""").find(prompt)?.groupValues?.get(1).orEmpty()
+            wave1Executed += "$step#$iter"
+            if (step == "critic-step") {
+                AssistantMessage(
+                    content = listOf(
+                        TextContent(
+                            """<pi_loop_result>{"verdict":"REVISE_MIDI","summary":"enable midi in round 2","blackboardWrites":{"stage_gate_midi":"RUN"}}</pi_loop_result>""",
+                        ),
+                    ),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(input = 20, output = 10, totalTokens = 30),
+                    stopReason = StopReason.STOP,
+                    timestamp = 1L,
+                )
+            } else {
+                AssistantMessage(
+                    content = emptyList(),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(input = 10, output = 0, totalTokens = 10),
+                    stopReason = StopReason.ERROR,
+                    errorMessage = "Wave 1 crash during midi#2",
+                    timestamp = 2L,
+                )
+            }
+        }
+        val host1 = testHost(fs, wave1Faux)
+        val snap1 = LoopOrchestrator.start(host1, plan, LoopStartOptions(runId = "p0-branch-resume-1"), scope = this).awaitCompletion()
+        host1.close()
+        assertEquals(LoopRunStatus.FAILED, snap1.status)
+        assertEquals(listOf("critic-step#1", "midi-step#2"), wave1Executed)
+
+        // Wave 2 (resume): blackboard now has stage_gate_midi == RUN,
+        // but Outer #1 MUST replay its recorded SKIP decision and NEVER run midi-step#1!
+        val wave2Executed = mutableListOf<String>()
+        val wave2Faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val step = Regex("""<loop_step[^>]*step="([^"]+)"""").find(prompt)?.groupValues?.get(1).orEmpty()
+            val iter = Regex("""<loop_step[^>]*iteration="(\d+)"""").find(prompt)?.groupValues?.get(1).orEmpty()
+            wave2Executed += "$step#$iter"
+            val verdict = if (step == "critic-step") "DONE" else "MIDI_READY"
+            AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"$verdict","summary":"$step#$iter ok"}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 20, output = 10, totalTokens = 30),
+                stopReason = StopReason.STOP,
+                timestamp = 3L,
+            )
+        }
+        val host2 = testHost(fs, wave2Faux)
+        val snap2 = LoopOrchestrator.resume(host2, "p0-branch-resume-1", scope = this).awaitCompletion()
+        host2.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap2.status)
+        assertEquals(
+            listOf("midi-step#2", "critic-step#2"),
+            wave2Executed,
+            "Resume must replay Outer #1 gate-midi as SKIP and only run remaining Outer #2 steps",
+        )
+        val store = LoopLedgerStore.forRun("p0-branch-resume-1", "/repo", fs = fs, sessionDir = "/sessions")
+        val replayed = store.replayState(plan.initialBlackboard)
+        assertEquals("SKIP", replayed.branchDecisionsByNodePath["root/outer#1/cycle/gate-midi"])
+        assertEquals("RUN", replayed.branchDecisionsByNodePath["root/outer#2/cycle/gate-midi"])
+        val cp = PiAiJson.decodeFromString(LoopReducedState.serializer(), fs.readText(store.checkpointFilePath).trim())
+        assertEquals(replayed.branchDecisionsByNodePath, cp.branchDecisionsByNodePath)
+    }
+
+    @Test
+    fun resumeEnforcesProjectTrustAndPlanValidation() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val faux = FauxProvider { model, _, _ ->
+            AssistantMessage(
+                content = emptyList(),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 10, output = 0, totalTokens = 10),
+                stopReason = StopReason.ERROR,
+                errorMessage = "Simulated failure",
+                timestamp = 1L,
+            )
+        }
+        val projectPlan = LoopPlan(
+            id = "proj-ci",
+            goal = "Run project loop",
+            roles = mapOf("w" to RoleSpec("w", cliPermission = CliPermissionPolicy.YOLO)),
+            root = LoopNode.Step(
+                id = "s1",
+                roleId = "w",
+                verifier = StepVerifierSpec("echo verify"),
+                onError = StepErrorPolicy.RETRY_THEN_ABORT,
+                maxStepRetries = 0,
+            ),
+            sourcePath = "/repo/.pi/loops/proj-ci.json",
+        )
+
+        // Start while trusted -> fails on step 1
+        val trustedHost = testHost(fs, faux)
+        val snap1 = LoopOrchestrator.start(
+            trustedHost,
+            projectPlan,
+            LoopStartOptions(runId = "p0-trust-resume-1", fromProjectConfig = true),
+            scope = this,
+        ).awaitCompletion()
+        trustedHost.close()
+        assertEquals(LoopRunStatus.FAILED, snap1.status)
+
+        // Resume when workspace is NO LONGER trusted -> MUST fail closed with LoopSecurityException
+        val untrustedHost = LoopRuntimeHost.create(
+            cwd = "/repo",
+            agentDir = "/agent",
+            sessionDir = "/sessions",
+            fs = fs,
+            processExecutor = noopProc,
+            modelRegistry = ModelRegistry(),
+            streamFn = { m, c, o -> faux.stream(m, c, o) },
+            defaultModel = BuiltInModels.all.first(),
+            trustProjectConfig = false,
+            enableMcp = false,
+            persistSessions = true,
+        )
+        try {
+            assertFailsWith<LoopSecurityException> {
+                LoopOrchestrator.resume(untrustedHost, "p0-trust-resume-1", scope = this)
+            }
+
+            // Legacy plan.json without persisted fromProjectConfig flag but with sourcePath under cwd must also fail closed
+            val legacyStore = LoopLedgerStore.forRun("p0-trust-legacy", "/repo", fs = fs, sessionDir = "/sessions")
+            val legacyHash = LoopLedgerStore.computePlanHash(projectPlan)
+            legacyStore.savePlanEnvelope(
+                PersistedPlanEnvelope("p0-trust-legacy", legacyHash, "/repo", null, 100L, projectPlan, fromProjectConfig = false),
+            )
+            assertFailsWith<LoopSecurityException> {
+                LoopOrchestrator.resume(untrustedHost, "p0-trust-legacy", scope = this)
+            }
+
+            // Invalid persisted plan (even with matching recomputed hash) must be rejected by LoopPlanValidator on resume
+            val invalidPlan = LoopPlan(
+                id = "broken-plan",
+                roles = mapOf("w" to RoleSpec("w")),
+                root = LoopNode.Step("s1", roleId = "missing-role"),
+            )
+            val invalidStore = LoopLedgerStore.forRun("p0-invalid-resume", "/repo", fs = fs, sessionDir = "/sessions")
+            invalidStore.savePlanEnvelope(
+                PersistedPlanEnvelope("p0-invalid-resume", LoopLedgerStore.computePlanHash(invalidPlan), "/repo", null, 100L, invalidPlan),
+            )
+            assertFailsWith<IllegalArgumentException> {
+                LoopOrchestrator.resume(untrustedHost, "p0-invalid-resume", scope = this)
+            }
+        } finally {
+            untrustedHost.close()
+        }
+    }
+
+    @Test
+    fun compositeSequenceRootExhaustingMaxIterationsReportsStoppedNotCompleted() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        var workCount = 0
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val step = Regex("""<loop_step[^>]*step="([^"]+)"""").find(prompt)?.groupValues?.get(1).orEmpty()
+            val verdict = if (step == "init") {
+                "DONE"
+            } else {
+                workCount++
+                "CONTINUE"
+            }
+            AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"$verdict","summary":"$step #$workCount"}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 15, output = 5, totalTokens = 20),
+                stopReason = StopReason.STOP,
+                timestamp = workCount.toLong(),
+            )
+        }
+        val compositePlan = LoopPlan(
+            id = "seq-then-repeat",
+            goal = "Sequence root with driving repeat",
+            roles = mapOf("w" to RoleSpec("w")),
+            root = LoopNode.Sequence(
+                id = "top-seq",
+                steps = listOf(
+                    LoopNode.Step("init", "w"),
+                    LoopNode.Repeat(
+                        id = "main-loop",
+                        stopWhen = StopCondition.VerdictEquals("DONE", fromStepId = "work"),
+                        guardrails = LoopGuardrails(maxIterations = 2, noProgressLimit = 0),
+                        body = LoopNode.Step("work", "w"),
+                    ),
+                ),
+            ),
+            guardrails = LoopGuardrails(maxIterations = 2, maxTotalSteps = 10, noProgressLimit = 0),
+        )
+
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.start(host, compositePlan, LoopStartOptions(runId = "p0-seq-exhaust-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(2, workCount)
+        assertEquals(LoopRunStatus.STOPPED, snap.status, "Top-level Repeat inside Sequence root exhausting maxIterations must report STOPPED")
+        assertTrue(snap.statusReason?.contains("maxIterations") == true, "Expected exhaustion reason, got: ${snap.statusReason}")
+    }
+
+    @Test
+    fun resumeTracksActiveWallClockNotOfflineTimeAndHydratesTrackStatsAndStagnation() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val plan = LoopPlan(
+            id = "resume-active-clock-and-stagnation",
+            goal = "Resume active clock and per-track state",
+            roles = mapOf("w" to RoleSpec("w", readOnly = true)),
+            root = LoopNode.Repeat(
+                id = "rep",
+                stopWhen = StopCondition.VerdictEquals("DONE", fromStepId = "s1"),
+                guardrails = LoopGuardrails(
+                    maxIterations = 5,
+                    maxWallClockMs = 60_000L,
+                    noProgressLimit = 2,
+                    onStagnation = StagnationAction.STOP_RUN,
+                ),
+                body = LoopNode.Step("s1", "w"),
+            ),
+            guardrails = LoopGuardrails(
+                maxIterations = 5,
+                maxTotalSteps = 10,
+                maxWallClockMs = 60_000L,
+                noProgressLimit = 2,
+                onStagnation = StagnationAction.STOP_RUN,
+            ),
+        )
+
+        val wm = LoopWorkspaceManager("p0-clock-1", "/repo", "/sessions/loops/p0-clock-1", fs, noopProc)
+        val step1Outcome = StepOutcome(verdict = "CONTINUE", summary = "identical output")
+        val step1Fp = wm.computeProgressFingerprint("/repo", isReadOnly = true, outcome = step1Outcome, latestAckedMailSeq = 0L, blackboardVersionSum = 0L)
+
+        // Seed a ledger from epoch ~1000ms (decades before currentTimeMillis()) with only 500ms of active runtime
+        val store = LoopLedgerStore.forRun("p0-clock-1", "/repo", fs = fs, sessionDir = "/sessions")
+        val hash = LoopLedgerStore.computePlanHash(plan)
+        store.savePlanEnvelope(PersistedPlanEnvelope("p0-clock-1", hash, "/repo", null, 1_000L, plan))
+        store.append { seq, _ -> LoopLedgerEntry.RunStarted(seq, 1_000L, "p0-clock-1", hash, plan.goal, "/repo", null) }
+        store.append { seq, _ -> LoopLedgerEntry.StepStarted(seq, 1_100L, "sr-1", "main", "root/rep#1/s1", "s1", "w", 1) }
+        store.append { seq, _ ->
+            LoopLedgerEntry.StepCompleted(
+                seq = seq,
+                timestampMs = 1_400L,
+                stepRunId = "sr-1",
+                trackId = "main",
+                nodePath = "root/rep#1/s1",
+                stepId = "s1",
+                roleId = "w",
+                iteration = 1,
+                outcome = step1Outcome,
+                deltaTokens = 120L,
+                deltaCostUsd = 0.01,
+                progressFingerprint = step1Fp,
+            )
+        }
+        store.append { seq, _ -> LoopLedgerEntry.RunStatusChanged(seq, 1_500L, LoopRunStatus.STOPPED, "Paused/stopped") }
+
+        var resumedCalls = 0
+        val faux = FauxProvider { model, _, _ ->
+            resumedCalls++
+            // Returns identical summary -> should trigger stagnation on this very step (streak 1 -> 2 == noProgressLimit)!
+            AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"CONTINUE","summary":"identical output"}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 20, output = 10, totalTokens = 30),
+                stopReason = StopReason.STOP,
+                timestamp = 2L,
+            )
+        }
+
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.resume(host, "p0-clock-1", scope = this).awaitCompletion()
+        host.close()
+
+        // 1. Must NOT fail immediately with maxWallClockMs due to old runStartedAtMs
+        assertEquals(1, resumedCalls, "Must execute step #2 instead of falsely tripping maxWallClockMs on offline duration")
+        assertEquals(LoopRunStatus.STOPPED, snap.status)
+        assertTrue(
+            snap.statusReason?.contains("no progress") == true,
+            "Expected stagnation to trigger on step #2 via restored streak, got: ${snap.statusReason}",
+        )
+        // 2. Per-track snapshot must carry pre-resume + post-resume totals
+        val mainTrack = snap.tracks["main"]
+        assertEquals(2, mainTrack?.completedSteps)
+        assertEquals(150L, mainTrack?.totalTokens)
+        assertEquals(2, mainTrack?.noProgressStreak)
+    }
+
+    @Test
+    fun resumeReopensPersistedReuseRoleSessionWithAccurateDeltaAccountingAndRollover() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val plan = LoopPlan(
+            id = "reuse-role-resume",
+            goal = "Reopen ReuseRole session across process restart",
+            roles = mapOf("w" to RoleSpec("w")),
+            root = LoopNode.Repeat(
+                id = "rep",
+                stopWhen = StopCondition.VerdictEquals("DONE", fromStepId = "work"),
+                guardrails = LoopGuardrails(maxIterations = 6, noProgressLimit = 0),
+                body = LoopNode.Step(
+                    id = "work",
+                    roleId = "w",
+                    sessionPolicy = SessionPolicy.ReuseRole(maxStepsPerSession = 3),
+                    onError = StepErrorPolicy.RETRY_THEN_ABORT,
+                    maxStepRetries = 0,
+                ),
+            ),
+            guardrails = LoopGuardrails(maxIterations = 6, maxTotalSteps = 10, noProgressLimit = 0),
+        )
+
+        // Wave 1: Step 1 succeeds (100 tokens, writes marker), Step 2 fails (crash/restart)
+        var wave1Step = 0
+        val wave1Faux = FauxProvider { model, _, _ ->
+            wave1Step++
+            if (wave1Step == 1) {
+                AssistantMessage(
+                    content = listOf(TextContent("""SECRET_FROM_STEP_1 <pi_loop_result>{"verdict":"CONTINUE","summary":"step 1 done"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(input = 70, output = 30, totalTokens = 100),
+                    stopReason = StopReason.STOP,
+                    timestamp = 1L,
+                )
+            } else {
+                AssistantMessage(
+                    content = emptyList(),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(input = 10, output = 0, totalTokens = 10),
+                    stopReason = StopReason.ERROR,
+                    errorMessage = "Crash on step 2",
+                    timestamp = 2L,
+                )
+            }
+        }
+        val host1 = testHost(fs, wave1Faux)
+        val snap1 = LoopOrchestrator.start(host1, plan, LoopStartOptions(runId = "p0-reuse-resume-1"), scope = this).awaitCompletion()
+        host1.close()
+        assertEquals(LoopRunStatus.FAILED, snap1.status)
+        val step1SessionFile = snap1.recentSteps.first().sessionFile
+        assertTrue(!step1SessionFile.isNullOrBlank())
+
+        // Wave 2 (fresh LoopRuntimeHost & TrackSessionManager):
+        // - Step 2 (iter 2) & Step 3 (iter 3) must REOPEN step1SessionFile and see SECRET_FROM_STEP_1 in conversation context!
+        // - Step 4 (iter 4) hits maxStepsPerSession=3 -> rolls over to a NEW session file without SECRET_FROM_STEP_1!
+        val sawMarkerByCall = mutableListOf<Boolean>()
+        var wave2Call = 0
+        val wave2Faux = FauxProvider { model, ctx, _ ->
+            wave2Call++
+            val allHistory = ctx.messages.joinToString("\n") { m ->
+                when (m) {
+                    is AssistantMessage -> m.content.filterIsInstance<TextContent>().joinToString(" ") { it.text }
+                    is UserMessage -> contentText(m.content)
+                    else -> ""
+                }
+            }
+            sawMarkerByCall += ("SECRET_FROM_STEP_1" in allHistory)
+            val verdict = if (wave2Call >= 3) "DONE" else "CONTINUE"
+            AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"$verdict","summary":"wave2 call $wave2Call"}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 40, output = 10, totalTokens = 50),
+                stopReason = StopReason.STOP,
+                timestamp = (10 + wave2Call).toLong(),
+            )
+        }
+        val host2 = testHost(fs, wave2Faux)
+        val snap2 = LoopOrchestrator.resume(host2, "p0-reuse-resume-1", scope = this).awaitCompletion()
+        host2.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap2.status)
+        assertEquals(listOf(true, true, false), sawMarkerByCall, "Steps 2-3 must reuse reopened session context; Step 4 must roll over at maxStepsPerSession=3")
+        // Verify session file continuity and rollover
+        val step2Rec = snap2.recentSteps.last { it.nodePath == "root/rep#2/work" }
+        val step3Rec = snap2.recentSteps.last { it.nodePath == "root/rep#3/work" }
+        val step4Rec = snap2.recentSteps.last { it.nodePath == "root/rep#4/work" }
+        assertEquals(step1SessionFile, step2Rec.sessionFile)
+        assertEquals(step1SessionFile, step3Rec.sessionFile)
+        assertNotEquals(step1SessionFile, step4Rec.sessionFile)
+        // Verify delta token accounting did NOT double-count Step 1's 100 tokens!
+        assertEquals(50L, step2Rec.deltaTokens, "Reopened ReuseRole session must compute deltaTokens from prior stats baseline")
+        assertEquals(50L, step3Rec.deltaTokens)
+        assertEquals(50L, step4Rec.deltaTokens)
+    }
+
+    @Test
+    fun selfLoopVerifierRunsOnceOnDoneAndSkipsIntermediateContinueSteps() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        var verifyCalls = 0
+        val proc = object : ProcessExecutor {
+            override suspend fun execute(
+                command: String,
+                cwd: String,
+                timeoutMs: Long?,
+                onOutputChunk: suspend (String) -> Unit,
+            ): ProcessResult = when {
+                command.startsWith("git ") -> ProcessResult("", exitCode = 1)
+                command == "run-tests" -> {
+                    verifyCalls++
+                    if (verifyCalls == 1) ProcessResult("Failed test #1", exitCode = 1)
+                    else ProcessResult("All green", exitCode = 0)
+                }
+                else -> ProcessResult("", exitCode = 0)
+            }
+        }
+        var round = 0
+        val faux = FauxProvider { model, _, _ ->
+            round++
+            val verdict = if (round == 1) "CONTINUE" else "DONE"
+            AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"$verdict","summary":"round $round"}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 20, output = 10, totalTokens = 30),
+                stopReason = StopReason.STOP,
+                timestamp = round.toLong(),
+            )
+        }
+
+        val host = testHost(fs, faux, processExecutor = proc)
+        val plan = LoopPresets.selfLoop(goal = "Verify without duplicate execution", maxIterations = 5, verifierCommand = "run-tests")
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-verifier-once-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertEquals(3, round, "Round 1 CONTINUE, Round 2 DONE(vetoed -> REVISE), Round 3 DONE(verified PASS)")
+        assertEquals(2, verifyCalls, "Verifier must skip CONTINUE round and run ONCE (not twice!) on each DONE round")
     }
 }

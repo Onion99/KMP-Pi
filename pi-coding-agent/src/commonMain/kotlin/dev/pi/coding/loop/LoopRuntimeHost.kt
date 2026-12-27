@@ -300,13 +300,48 @@ public class TrackSessionManager(
         effectiveCwd: String,
         forceReadOnly: Boolean,
         previousTrackSessionFile: String?,
+        previousRoleSessionFile: String? = null,
+        previousRoleSessionSteps: Int = 0,
         blackboardReader: () -> Map<String, BlackboardEntry>,
     ): AcquiredStepSession {
         val isReadOnly = role.readOnly || forceReadOnly
         val poolKey = "${role.id}::$effectiveCwd::$isReadOnly"
 
         if (step.sessionPolicy is SessionPolicy.ReuseRole) {
-            val existing = reusePool[poolKey]
+            var existing = reusePool[poolKey]
+            if (existing == null &&
+                !previousRoleSessionFile.isNullOrBlank() &&
+                host.persistSessions &&
+                host.fs.exists(previousRoleSessionFile) &&
+                host.fs.isFile(previousRoleSessionFile)
+            ) {
+                val reopenedSm = runCatching {
+                    SessionManager.open(previousRoleSessionFile, effectiveCwd, trackSessionsDir, host.fs)
+                }.getOrNull()
+                if (reopenedSm != null) {
+                    val reopenedExt = LoopSessionExtension(
+                        readOnly = isReadOnly,
+                        blackboardReader = blackboardReader,
+                    ).also { it.resetForStep(stepRunId, blackboardReader) }
+                    val reopenedSession = createStepSession(
+                        role = role,
+                        effectiveCwd = effectiveCwd,
+                        isReadOnly = isReadOnly,
+                        parentSession = previousTrackSessionFile,
+                        extensions = listOf(reopenedExt),
+                        existingSessionManager = reopenedSm,
+                    )
+                    val priorStats = reopenedSession.getSessionStats()
+                    existing = PooledSlot(
+                        session = reopenedSession,
+                        extension = reopenedExt,
+                        stepsOnCurrentSession = previousRoleSessionSteps.coerceAtLeast(0),
+                        lastTokens = priorStats.tokens.total,
+                        lastCostUsd = priorStats.cost,
+                    )
+                    reusePool[poolKey] = existing
+                }
+            }
             if (existing != null) {
                 val policy = step.sessionPolicy
                 val hitMaxSteps = policy.maxStepsPerSession != null &&
@@ -413,8 +448,9 @@ public class TrackSessionManager(
         isReadOnly: Boolean,
         parentSession: String?,
         extensions: List<PiExtension>,
+        existingSessionManager: SessionManager? = null,
     ): AgentSession {
-        val sm = if (host.persistSessions) {
+        val sm = existingSessionManager ?: if (host.persistSessions) {
             SessionManager.create(
                 cwd = effectiveCwd,
                 sessionDir = trackSessionsDir,

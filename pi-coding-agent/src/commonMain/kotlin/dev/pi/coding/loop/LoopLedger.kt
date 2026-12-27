@@ -111,6 +111,17 @@ public sealed interface LoopLedgerEntry {
     ) : LoopLedgerEntry
 
     @Serializable
+    @SerialName("branch_selected")
+    public data class BranchSelected(
+        override val seq: Long,
+        override val timestampMs: Long,
+        val trackId: String,
+        val nodePath: String,
+        val branchId: String,
+        val selectedKey: String,
+    ) : LoopLedgerEntry
+
+    @Serializable
     @SerialName("directive_enqueued")
     public data class DirectiveEnqueued(
         override val seq: Long,
@@ -153,6 +164,7 @@ public data class PersistedPlanEnvelope(
     val baseCommitSha: String? = null,
     val createdAtMs: Long,
     val plan: LoopPlan,
+    val fromProjectConfig: Boolean = false,
 )
 
 @Serializable
@@ -194,19 +206,27 @@ public data class LoopReducedState(
     /** Set of completed nodePath keys (e.g. `track-a/repeat#1/step-code`) for idempotent resume. */
     val completedNodePaths: Set<String> = emptySet(),
     val completedOutcomesByNodePath: Map<String, StepOutcome> = emptyMap(),
+    val branchDecisionsByNodePath: Map<String, String> = emptyMap(),
     val inFlightSteps: Map<String, InFlightStepRecord> = emptyMap(),
     val lastSessionFileByTrack: Map<String, String> = emptyMap(),
     val lastSessionFileByTrackRole: Map<String, String> = emptyMap(),
+    val stepCountBySessionFile: Map<String, Int> = emptyMap(),
     val lastOutcomeByStepId: Map<String, StepOutcome> = emptyMap(),
     val lastOutcomeByTrack: Map<String, StepOutcome> = emptyMap(),
+    val lastOutcomeByTrackAndStep: Map<String, StepOutcome> = emptyMap(),
     val lastHandoffByTrack: Map<String, HandoffPacket> = emptyMap(),
     val trackWorkspaces: Map<String, TrackWorkspaceRecord> = emptyMap(),
+    val trackSnapshots: Map<String, TrackSnapshot> = emptyMap(),
+    val lastFingerprintByTrack: Map<String, String> = emptyMap(),
+    val noProgressStreakByTrack: Map<String, Int> = emptyMap(),
+    val consecutiveFailuresByTrack: Map<String, Int> = emptyMap(),
     val blackboard: Map<String, BlackboardEntry> = emptyMap(),
     val unackedMailByChannel: Map<String, List<MailboxMessage>> = emptyMap(),
     val closedMailboxes: Set<String> = emptySet(),
     val pendingDirectives: List<LoopDirective> = emptyList(),
     val recentSteps: List<StepExecutionRecord> = emptyList(),
     val lastMailSeq: Long = 0L,
+    val accumulatedActiveMs: Long = 0L,
 )
 
 /**
@@ -233,16 +253,26 @@ public object LoopStateReducer {
         var totalTokens = 0L
         var totalCostUsd = 0.0
         var lastMailSeq = 0L
+        var activeSegmentStartMs: Long? = null
+        var lastActiveEventMs = 0L
+        var accumulatedActiveMs = 0L
 
         val completedNodePaths = LinkedHashSet<String>()
         val completedOutcomesByNodePath = LinkedHashMap<String, StepOutcome>()
+        val branchDecisionsByNodePath = LinkedHashMap<String, String>()
         val inFlight = LinkedHashMap<String, InFlightStepRecord>()
         val lastSessionByTrack = LinkedHashMap<String, String>()
         val lastSessionByTrackRole = LinkedHashMap<String, String>()
+        val stepCountBySessionFile = LinkedHashMap<String, Int>()
         val lastOutcomeByStep = LinkedHashMap<String, StepOutcome>()
         val lastOutcomeByTrack = LinkedHashMap<String, StepOutcome>()
+        val lastOutcomeByTrackAndStep = LinkedHashMap<String, StepOutcome>()
         val lastHandoffByTrack = LinkedHashMap<String, HandoffPacket>()
         val workspaces = LinkedHashMap<String, TrackWorkspaceRecord>()
+        val trackSnapshots = LinkedHashMap<String, TrackSnapshot>()
+        val lastFingerprintByTrack = LinkedHashMap<String, String>()
+        val noProgressStreakByTrack = LinkedHashMap<String, Int>()
+        val consecutiveFailuresByTrack = LinkedHashMap<String, Int>()
         val blackboard = LinkedHashMap<String, BlackboardEntry>()
         val mailQueues = LinkedHashMap<String, MutableList<MailboxMessage>>()
         val closedMailboxes = LinkedHashSet<String>()
@@ -263,6 +293,9 @@ public object LoopStateReducer {
         for (entry in entries) {
             if (entry.seq > lastSeq) lastSeq = entry.seq
             if (entry.timestampMs > updatedAtMs) updatedAtMs = entry.timestampMs
+            if (activeSegmentStartMs != null && entry.timestampMs > lastActiveEventMs) {
+                lastActiveEventMs = entry.timestampMs
+            }
             when (entry) {
                 is LoopLedgerEntry.RunStarted -> {
                     runId = entry.runId
@@ -272,6 +305,8 @@ public object LoopStateReducer {
                     baseCommitSha = entry.baseCommitSha
                     startedAtMs = entry.timestampMs
                     status = LoopRunStatus.RUNNING
+                    activeSegmentStartMs = entry.timestampMs
+                    lastActiveEventMs = entry.timestampMs
                 }
                 is LoopLedgerEntry.TrackWorkspaceBound -> {
                     workspaces[entry.trackId] = TrackWorkspaceRecord(
@@ -281,6 +316,14 @@ public object LoopStateReducer {
                         isWorktree = entry.isWorktree,
                         baseCommitSha = entry.baseCommitSha,
                     )
+                    val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(entry.trackId, entry.trackId)
+                    trackSnapshots[entry.trackId] = prevSnap.copy(
+                        effectiveCwd = entry.effectiveCwd,
+                        worktreeBranch = entry.worktreeBranch,
+                    )
+                }
+                is LoopLedgerEntry.BranchSelected -> {
+                    branchDecisionsByNodePath[entry.nodePath] = entry.selectedKey
                 }
                 is LoopLedgerEntry.StepStarted -> {
                     inFlight[entry.stepRunId] = InFlightStepRecord(
@@ -297,15 +340,40 @@ public object LoopStateReducer {
                         lastSessionByTrack[entry.trackId] = entry.sessionFile
                         lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
                     }
+                    val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
+                        trackId = entry.trackId,
+                        label = entry.trackId,
+                        effectiveCwd = workspaces[entry.trackId]?.effectiveCwd,
+                        worktreeBranch = workspaces[entry.trackId]?.worktreeBranch,
+                    )
+                    trackSnapshots[entry.trackId] = prevSnap.copy(
+                        status = TrackRunStatus.RUNNING,
+                        activeRoleId = entry.roleId,
+                        activeStepId = entry.stepId,
+                        activeNodePath = entry.nodePath,
+                        iteration = entry.iteration,
+                    )
                 }
                 is LoopLedgerEntry.StepAttemptFailed -> {
                     inFlight.remove(entry.stepRunId)
-                    totalTokens += entry.deltaTokens.coerceAtLeast(0L)
-                    totalCostUsd += entry.deltaCostUsd.coerceAtLeast(0.0)
+                    val dTok = entry.deltaTokens.coerceAtLeast(0L)
+                    val dCost = entry.deltaCostUsd.coerceAtLeast(0.0)
+                    totalTokens += dTok
+                    totalCostUsd += dCost
                     if (!entry.sessionFile.isNullOrBlank()) {
                         lastSessionByTrack[entry.trackId] = entry.sessionFile
                         lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
                     }
+                    val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
+                        trackId = entry.trackId,
+                        label = entry.trackId,
+                        effectiveCwd = workspaces[entry.trackId]?.effectiveCwd,
+                        worktreeBranch = workspaces[entry.trackId]?.worktreeBranch,
+                    )
+                    trackSnapshots[entry.trackId] = prevSnap.copy(
+                        totalTokens = prevSnap.totalTokens + dTok,
+                        totalCostUsd = prevSnap.totalCostUsd + dCost,
+                    )
                 }
                 is LoopLedgerEntry.StepCompleted -> {
                     val startedRec = inFlight.remove(entry.stepRunId)
@@ -313,14 +381,20 @@ public object LoopStateReducer {
                         completedNodePaths += entry.nodePath
                         completedOutcomesByNodePath[entry.nodePath] = entry.outcome
                     }
+                    val dTok = entry.deltaTokens.coerceAtLeast(0L)
+                    val dCost = entry.deltaCostUsd.coerceAtLeast(0.0)
                     totalSteps++
-                    totalTokens += entry.deltaTokens.coerceAtLeast(0L)
-                    totalCostUsd += entry.deltaCostUsd.coerceAtLeast(0.0)
+                    totalTokens += dTok
+                    totalCostUsd += dCost
                     lastOutcomeByStep[entry.stepId] = entry.outcome
                     lastOutcomeByTrack[entry.trackId] = entry.outcome
+                    lastOutcomeByTrackAndStep["${entry.trackId}::${entry.stepId}"] = entry.outcome
                     if (!entry.sessionFile.isNullOrBlank()) {
                         lastSessionByTrack[entry.trackId] = entry.sessionFile
                         lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
+                        if (entry.countsAsCompleted) {
+                            stepCountBySessionFile[entry.sessionFile] = (stepCountBySessionFile[entry.sessionFile] ?: 0) + 1
+                        }
                     }
                     lastHandoffByTrack[entry.trackId] = HandoffPacket(
                         stepRunId = entry.stepRunId,
@@ -335,6 +409,46 @@ public object LoopStateReducer {
                         verifierOutput = entry.outcome.verifierOutput,
                         sessionFile = entry.sessionFile,
                         timestampMs = entry.timestampMs,
+                    )
+                    val failCount = if (entry.outcome.failed) {
+                        val next = (consecutiveFailuresByTrack[entry.trackId] ?: 0) + 1
+                        consecutiveFailuresByTrack[entry.trackId] = next
+                        next
+                    } else {
+                        consecutiveFailuresByTrack[entry.trackId] = 0
+                        0
+                    }
+                    val nextStreak = if (!entry.progressFingerprint.isNullOrBlank()) {
+                        val prevFp = lastFingerprintByTrack[entry.trackId]
+                        val streak = if (prevFp != null && prevFp == entry.progressFingerprint) {
+                            (noProgressStreakByTrack[entry.trackId] ?: 0) + 1
+                        } else {
+                            1
+                        }
+                        lastFingerprintByTrack[entry.trackId] = entry.progressFingerprint
+                        noProgressStreakByTrack[entry.trackId] = streak
+                        streak
+                    } else {
+                        noProgressStreakByTrack[entry.trackId] ?: 0
+                    }
+                    val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
+                        trackId = entry.trackId,
+                        label = entry.trackId,
+                        effectiveCwd = workspaces[entry.trackId]?.effectiveCwd,
+                        worktreeBranch = workspaces[entry.trackId]?.worktreeBranch,
+                    )
+                    trackSnapshots[entry.trackId] = prevSnap.copy(
+                        activeRoleId = entry.roleId,
+                        activeStepId = entry.stepId,
+                        activeNodePath = entry.nodePath,
+                        iteration = entry.iteration,
+                        completedSteps = prevSnap.completedSteps + 1,
+                        consecutiveFailures = failCount,
+                        noProgressStreak = nextStreak,
+                        lastVerdict = entry.outcome.verdict,
+                        lastSummary = entry.outcome.summary.take(240),
+                        totalTokens = prevSnap.totalTokens + dTok,
+                        totalCostUsd = prevSnap.totalCostUsd + dCost,
                     )
                     // Two-phase mailbox ack: remove acked mail IDs only upon StepCompleted commit
                     if (entry.ackedMailIds.isNotEmpty()) {
@@ -404,8 +518,20 @@ public object LoopStateReducer {
                 is LoopLedgerEntry.RunStatusChanged -> {
                     status = entry.status
                     statusReason = entry.reason
+                    if (entry.status == LoopRunStatus.RUNNING) {
+                        if (activeSegmentStartMs == null) {
+                            activeSegmentStartMs = entry.timestampMs
+                            lastActiveEventMs = entry.timestampMs
+                        }
+                    } else if (activeSegmentStartMs != null) {
+                        accumulatedActiveMs += (entry.timestampMs - activeSegmentStartMs).coerceAtLeast(0L)
+                        activeSegmentStartMs = null
+                    }
                 }
             }
+        }
+        if (activeSegmentStartMs != null) {
+            accumulatedActiveMs += (lastActiveEventMs - activeSegmentStartMs).coerceAtLeast(0L)
         }
 
         return LoopReducedState(
@@ -424,19 +550,27 @@ public object LoopStateReducer {
             totalCostUsd = totalCostUsd,
             completedNodePaths = completedNodePaths,
             completedOutcomesByNodePath = completedOutcomesByNodePath,
+            branchDecisionsByNodePath = branchDecisionsByNodePath,
             inFlightSteps = inFlight,
             lastSessionFileByTrack = lastSessionByTrack,
             lastSessionFileByTrackRole = lastSessionByTrackRole,
+            stepCountBySessionFile = stepCountBySessionFile,
             lastOutcomeByStepId = lastOutcomeByStep,
             lastOutcomeByTrack = lastOutcomeByTrack,
+            lastOutcomeByTrackAndStep = lastOutcomeByTrackAndStep,
             lastHandoffByTrack = lastHandoffByTrack,
             trackWorkspaces = workspaces,
+            trackSnapshots = trackSnapshots,
+            lastFingerprintByTrack = lastFingerprintByTrack,
+            noProgressStreakByTrack = noProgressStreakByTrack,
+            consecutiveFailuresByTrack = consecutiveFailuresByTrack,
             blackboard = blackboard,
             unackedMailByChannel = mailQueues.mapValues { it.value.toList() },
             closedMailboxes = closedMailboxes,
             pendingDirectives = directives.values.toList(),
             recentSteps = recent.toList(),
             lastMailSeq = lastMailSeq,
+            accumulatedActiveMs = accumulatedActiveMs,
         )
     }
 }
