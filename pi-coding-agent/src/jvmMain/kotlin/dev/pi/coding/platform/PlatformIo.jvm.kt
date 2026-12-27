@@ -165,14 +165,54 @@ private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner, Per
                 StandardOpenOption.WRITE,
                 StandardOpenOption.TRUNCATE_EXISTING,
             )
-            try {
-                Files.move(tmp, p, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING)
-            }
+            moveWithWindowsRetry(tmp, p)
         } finally {
             runCatching { Files.deleteIfExists(tmp) }
         }
+    }
+
+    override fun writeAtomicText(path: String, content: String) {
+        val p = toPath(path)
+        p.parent?.let { Files.createDirectories(it) }
+        val tmp = p.resolveSibling("${p.fileName}.${shortHexId(6)}.tmp")
+        try {
+            Files.writeString(
+                tmp,
+                content,
+                StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+            )
+            moveWithWindowsRetry(tmp, p)
+        } finally {
+            runCatching { Files.deleteIfExists(tmp) }
+        }
+    }
+
+    override fun delete(path: String): Boolean {
+        val p = toPath(path)
+        return Files.deleteIfExists(p)
+    }
+
+    private fun moveWithWindowsRetry(tmp: Path, target: Path) {
+        var lastError: Throwable? = null
+        val maxAttempts = if (isWindowsPlatform()) 4 else 1
+        for (attempt in 0 until maxAttempts) {
+            try {
+                try {
+                    Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+                }
+                return
+            } catch (t: Throwable) {
+                lastError = t
+                if (attempt + 1 < maxAttempts) {
+                    runCatching { Thread.sleep(25L * (attempt + 1)) }
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Failed to move $tmp to $target")
     }
 
     override fun writeBytes(path: String, bytes: ByteArray) {

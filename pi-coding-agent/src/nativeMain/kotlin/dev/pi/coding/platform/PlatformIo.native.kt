@@ -492,6 +492,25 @@ private class PosixFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
         }
     }
 
+    override fun writeAtomicText(path: String, content: String) {
+        val p = expandHome(path)
+        parent(p)?.let { mkdirs(it) }
+        val tmp = "$p.${shortHexId(6)}.tmp"
+        try {
+            writeBytes(tmp, content.encodeToByteArray())
+            check(nativeRename(tmp, p)) { "Cannot replace file: $path" }
+        } catch (t: Throwable) {
+            nativeRemove(tmp)
+            throw t
+        }
+    }
+
+    override fun delete(path: String): Boolean {
+        val p = expandHome(path)
+        if (!exists(p)) return false
+        return nativeRemove(p)
+    }
+
     override fun writeBytes(path: String, bytes: ByteArray) {
         val p = expandHome(path)
         parent(p)?.let { mkdirs(it) }

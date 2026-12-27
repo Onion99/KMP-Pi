@@ -44,12 +44,23 @@ public interface PooledCliResource {
  * - Closes all live resources cleanly on [closeAll] (including resources racing with shutdown).
  */
 public class CliProcessPool(
-    private val idleTimeoutMs: Long = 600_000L,
-    private val maxEntries: Int = 16,
+    public val idleTimeoutMs: Long = 600_000L,
+    public val maxEntries: Int = 16,
     private val clockMs: () -> Long = ::currentTimeMillis,
-    reaperDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val reaperDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val enableBackgroundReaper: Boolean = true,
 ) {
+    /**
+     * Creates a fresh, independent [CliProcessPool] sharing configuration parameters
+     * so concurrent loop lanes never contend on a shared [KeySlot.slotMutex] or evict each other's processes.
+     */
+    public fun newPeerPool(): CliProcessPool = CliProcessPool(
+        idleTimeoutMs = idleTimeoutMs,
+        maxEntries = maxEntries,
+        clockMs = clockMs,
+        reaperDispatcher = reaperDispatcher,
+        enableBackgroundReaper = enableBackgroundReaper,
+    )
     private class KeySlot(
         val key: ProcessKey,
         val slotMutex: Mutex = Mutex(),

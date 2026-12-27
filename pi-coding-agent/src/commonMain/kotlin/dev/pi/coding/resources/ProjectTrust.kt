@@ -197,6 +197,17 @@ public class ProjectTrustStore(
         }
 
         /**
+         * Returns true when `<cwd>/.pi/loops` contains any JSON loop plan definition.
+         */
+        public fun hasProjectLoopConfig(cwd: String, fs: FileSystem = defaultFileSystem()): Boolean {
+            val loopsDir = fs.resolve(cwd, ".pi/loops")
+            if (!fs.exists(loopsDir) || !fs.isDirectory(loopsDir)) return false
+            return runCatching {
+                fs.listDir(loopsDir).any { !it.isDirectory && it.name.endsWith(".json", ignoreCase = true) }
+            }.getOrDefault(false)
+        }
+
+        /**
          * Lists project-local `.pi/` config files present in [cwd] that require workspace trust.
          */
         public fun detectProjectConfigFiles(cwd: String, fs: FileSystem = defaultFileSystem()): List<String> = buildList {
@@ -205,6 +216,7 @@ public class ProjectTrustStore(
             if (fs.exists(modelsPath) && fs.isFile(modelsPath)) add(".pi/models.json")
             val settingsPath = fs.resolve(cwd, ".pi/settings.json")
             if (fs.exists(settingsPath) && fs.isFile(settingsPath)) add(".pi/settings.json")
+            if (hasProjectLoopConfig(cwd, fs)) add(".pi/loops/*.json")
         }
     }
 }

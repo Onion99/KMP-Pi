@@ -541,12 +541,16 @@ public class AgentSession(
     private val includePromptTemplates: Boolean = true,
     private val customSystemPrompt: String? = null,
     private val appendSystemPrompt: List<String> = emptyList(),
-    private val forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
+    public val forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
     private val cliDebugLogSink: ((direction: String, line: String) -> Unit)? = null,
     public val extensionRegistry: ExtensionRegistry = ExtensionRegistry.EMPTY,
     public val modelFallbackMessage: String? = null,
+    private val ownsMcpManager: Boolean = true,
+    private val ownsCliBackendRegistry: Boolean = true,
     private val onDispose: () -> Unit = {},
 ) {
+    internal val turnStreamFn: StreamFn get() = streamFn
+    public val isProjectTrusted: Boolean get() = projectTrusted
     public val settingsLoadWarnings: List<String> get() = settingsManager.loadWarnings
     public var resources: LoadedResources = resources
         private set
@@ -1871,11 +1875,18 @@ public class AgentSession(
         }
     }
 
+    /**
+     * Read-only estimate of total context tokens currently held in [agent.messages].
+     */
+    public fun currentContextTokenEstimate(): Long = estimateContextTokens(agent.messages)
+
     public suspend fun close() {
         try {
             withContext(NonCancellable) {
                 runCatching { agent.close() }
-                runCatching { mcpManager?.closeAll() }
+                if (ownsMcpManager) {
+                    runCatching { mcpManager?.closeAll() }
+                }
             }
         } finally {
             dispose()

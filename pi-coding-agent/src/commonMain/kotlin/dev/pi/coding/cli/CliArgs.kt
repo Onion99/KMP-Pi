@@ -52,6 +52,8 @@ public data class CliArgs(
     val listModels: Boolean = false,
     val help: Boolean = false,
     val version: Boolean = false,
+    val loopSpec: String? = null,
+    val resumeLoopId: String? = null,
     val messages: List<String> = emptyList(),
     val fileArgs: List<String> = emptyList(),
     val errors: List<String> = emptyList(),
@@ -100,6 +102,8 @@ public fun parseCliArgs(args: List<String>): CliArgs {
     var listModels = false
     var help = false
     var version = false
+    var loopSpec: String? = null
+    var resumeLoopId: String? = null
     val messages = mutableListOf<String>()
     val fileArgs = mutableListOf<String>()
     val errors = mutableListOf<String>()
@@ -216,6 +220,8 @@ public fun parseCliArgs(args: List<String>): CliArgs {
             "--session" -> session = requireNext(arg)
             "--session-dir" -> sessionDir = requireNext(arg)
             "-n", "--name" -> name = requireNext(arg)
+            "--loop" -> loopSpec = requireNext(arg)
+            "--resume-loop" -> resumeLoopId = requireNext(arg)
             else -> {
                 if (arg.startsWith("-")) {
                     errors += "Unknown option: $arg"
@@ -268,6 +274,8 @@ public fun parseCliArgs(args: List<String>): CliArgs {
         listModels = listModels,
         help = help,
         version = version,
+        loopSpec = loopSpec,
+        resumeLoopId = resumeLoopId,
         messages = messages,
         fileArgs = fileArgs,
         errors = errors,
@@ -307,6 +315,7 @@ Usage:
   pi auth <login|logout|check|status|print-api-key|print-bearer-token|help>
   pi mcp <add|remove|list|login|logout|help>
   pi cli <status|models|login|help>
+  pi loop <run|self|ring|phased|parallel|fork-join|resume|status|list|validate|help>
 
 Auth Commands:
   pi auth login [provider]        Log in via OAuth or API key (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu)
@@ -362,6 +371,8 @@ Options:
   -np, --no-prompt-templates      Disable prompt template discovery
   -nc, --no-context-files         Disable AGENTS.md / CLAUDE.md discovery
       --list-models               List built-in models and auth status
+      --loop <preset|plan.json>   Launch directly into Loop Mode with the given preset or JSON plan
+      --resume-loop <runId>       Resume a persisted Loop Mode run by ID
   -v, --version                   Print version and exit
   -h, --help                      Show this help message
 """.trimIndent()

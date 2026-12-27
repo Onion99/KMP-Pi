@@ -57,6 +57,12 @@ import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
 import dev.pi.coding.runtime.NavigateTreeOptions
 import dev.pi.coding.runtime.PromptOptions
+import dev.pi.coding.loop.LoopPlanLoader
+import dev.pi.coding.loop.LoopPresets
+import dev.pi.coding.loop.StepExecutionRecord
+import dev.pi.coding.modes.interactive.loop.LoopStepDividerComponent
+import dev.pi.coding.modes.interactive.loop.LoopStepSummaryCardComponent
+import dev.pi.coding.modes.interactive.loop.LoopTuiController
 import dev.pi.coding.sdk.selectPostLoginDefaultModel
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.SessionMessageEntry
@@ -133,6 +139,8 @@ public data class InteractiveModeOptions(
     val clipboardRead: suspend () -> ClipboardPayload? = ::readClipboard,
     val externalEditor: suspend (String) -> String? = { current -> openExternalEditor(current) },
     val nowMs: () -> Long = ::currentTimeMillis,
+    val initialLoopSpec: String? = null,
+    val initialResumeLoopId: String? = null,
 )
 
 internal fun resolveEffectiveInputFeedbackMode(
@@ -314,9 +322,57 @@ public class InteractiveMode(
     private var extensionStatusesSnap: List<ExtensionStatusSnapshot> = emptyList()
     private var extensionStatusBarText: String? = null
 
+    private val loopExpandedDividers = ArrayDeque<LoopStepDividerComponent>()
+
+    public val loopController: LoopTuiController = LoopTuiController(
+        hostSession = session,
+        scope = scope,
+        uiContextProvider = { session.uiContext },
+        onNotice = { msg, isWarn, isErr ->
+            tui.withRenderLock {
+                val style: (String) -> String = when {
+                    isErr -> InteractiveTheme::error
+                    isWarn -> InteractiveTheme::warning
+                    else -> InteractiveTheme::muted
+                }
+                addNotice(msg, style)
+                renderEventLocked()
+            }
+        },
+        onToast = { msg ->
+            tui.withRenderLock {
+                showToast(msg, InteractiveTheme::accent)
+                renderEventLocked()
+            }
+        },
+        onStepComponentAdded = { trackId, stepId, roleId, iteration, isStart, record ->
+            tui.withRenderLock {
+                if (isStart) {
+                    val div = LoopStepDividerComponent(trackId, roleId, stepId, iteration)
+                    addChat(div)
+                    loopExpandedDividers.addLast(div)
+                    while (loopExpandedDividers.size > LoopTuiController.MAX_EXPANDED_STEPS) {
+                        val oldDiv = loopExpandedDividers.removeFirst()
+                        updateChat(oldDiv) { collapse() }
+                    }
+                } else if (record != null) {
+                    val card = LoopStepSummaryCardComponent(record)
+                    addChat(card)
+                }
+                renderEventLocked()
+            }
+        },
+        onRenderRequested = {
+            tui.withRenderLock {
+                renderEventLocked()
+            }
+        },
+    )
+
     private val welcomeBanner = WelcomeBannerComponent(
         session = session,
         isSplitActive = { isSplitActive(terminal.columns) },
+        sessionProvider = { loopController.activeSessionForChrome() },
     )
 
     private val extensionWidgetsHud = ExtensionWidgetsHudComponent(
@@ -330,6 +386,9 @@ public class InteractiveMode(
         recentToolsProvider = { snapshotInspectorTools() },
         extensionWidgetsProvider = { extensionWidgetsSnap },
         extensionStatusesProvider = { extensionStatusesSnap },
+        sessionProvider = { loopController.activeSessionForChrome() },
+        loopSnapshotProvider = { loopController.currentSnapshot() },
+        focusedLoopTrackProvider = { loopController.focusedTrack() },
     )
 
     public val editor: Editor = Editor(
@@ -450,6 +509,7 @@ public class InteractiveMode(
                 isSplitActive = { isSplitActive(terminal.columns) },
                 toolCountProvider = { toolOrder.size },
                 scrollInfoProvider = { scrollStatus() },
+                sessionProvider = { loopController.activeSessionForChrome() },
             ),
         )
         footerContainer.addChild(
@@ -460,6 +520,8 @@ public class InteractiveMode(
                 toastProvider = { activeToast },
                 scrollInfoProvider = { scrollStatus() },
                 extensionStatusTextProvider = { extensionStatusBarText },
+                sessionProvider = { loopController.activeSessionForChrome() },
+                loopHudProvider = { loopController.compactHudLine() },
             ),
         )
         editor.setAutocompleteProvider(createAutocompleteProvider())
@@ -536,6 +598,7 @@ public class InteractiveMode(
             scrollView = scroll
             val leftPane = VStack().apply {
                 add(headerContainer, grow = 0.0, shrink = 0.0)
+                add(loopController.laneBarComponent, grow = 0.0, shrink = 0.0)
                 add(scroll, basis = 0, grow = 1.0, minSize = 3)
             }
             val workspaceRow = HStack(gap = 0).apply {
@@ -577,6 +640,7 @@ public class InteractiveMode(
                 chatContainer.addChild(comp)
             }
             tui.addChild(headerContainer)
+            tui.addChild(loopController.laneBarComponent)
             tui.addChild(welcomeBanner)
             tui.addChild(chatContainer)
             tui.addChild(Spacer(1))
@@ -987,7 +1051,16 @@ public class InteractiveMode(
             }
         }
 
-        if (!options.initialPrompt.isNullOrBlank() || options.initialImages.isNotEmpty()) {
+        if (!options.initialResumeLoopId.isNullOrBlank()) {
+            mcpConnectJob?.join()
+            loopController.resumeRun(options.initialResumeLoopId)
+        } else if (!options.initialLoopSpec.isNullOrBlank()) {
+            mcpConnectJob?.join()
+            loopController.startFromSpec(
+                spec = options.initialLoopSpec,
+                goal = options.initialPrompt.orEmpty(),
+            )
+        } else if (!options.initialPrompt.isNullOrBlank() || options.initialImages.isNotEmpty()) {
             mcpConnectJob?.join()
             tui.withRenderLock {
                 handleEditorSubmit(options.initialPrompt.orEmpty(), options.initialImages)
@@ -1007,6 +1080,7 @@ public class InteractiveMode(
 
     private fun shutdown() {
         editor.resetInputFeedback()
+        loopController.shutdown()
         spinnerJob?.cancel()
         spinnerJob = null
         toastJob?.cancel()
@@ -1724,7 +1798,35 @@ public class InteractiveMode(
             } else {
                 null
             }
-            // Esc: close overlay -> close autocomplete -> cancel !bash / /tree -> abort session (streaming/retry/compaction)
+            // Alt+0..9 / Alt+P: Loop Mode multi-lane focus & pause/resume shortcuts
+            "alt+0" -> if (activeOverlay == null && loopController.currentSnapshot() != null) {
+                loopController.focusOverview()
+                addNotice(loopController.overviewComponent.render((terminal.columns - 4).coerceAtLeast(40)).joinToString("\n"))
+                tui.renderNow()
+                InputListenerResult(consume = true)
+            } else {
+                null
+            }
+            "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9" ->
+                if (activeOverlay == null && loopController.currentSnapshot() != null) {
+                    val idx = key.removePrefix("alt+").toIntOrNull()
+                    if (idx != null && loopController.focusTrackByIndex(idx)) {
+                        tui.renderNow()
+                        InputListenerResult(consume = true)
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            "alt+p" -> if (activeOverlay == null && loopController.isLoopRunningOrPaused()) {
+                loopController.togglePauseResume()
+                tui.renderNow()
+                InputListenerResult(consume = true)
+            } else {
+                null
+            }
+            // Esc: close overlay -> close autocomplete -> cancel !bash / /tree -> graduated loop pause/stop -> abort session
             "escape" -> when {
                 activeOverlay != null -> {
                     // Let filterable modals clear non-empty filter query first via their own handler
@@ -1746,6 +1848,14 @@ public class InteractiveMode(
                     startActivityLocked("Cancelling branch summary...", isWarning = true)
                     tui.renderNow()
                     InputListenerResult(consume = true)
+                }
+                loopController.isLoopRunningOrPaused() -> {
+                    if (loopController.handleEscapeKey()) {
+                        tui.renderNow()
+                        InputListenerResult(consume = true)
+                    } else {
+                        null
+                    }
                 }
                 session.isBusy -> {
                     scope.launch { session.abort() }
@@ -2452,6 +2562,11 @@ public class InteractiveMode(
             if (handleSlashCommand(rawTrimmed)) return
         }
 
+        // 2.5 Route plain text into active Loop Mode (steer while running, queued note while paused)
+        if (!draft.hasAttachments && images.isEmpty() && loopController.isLoopRunningOrPaused()) {
+            if (loopController.routeEditorInput(text)) return
+        }
+
         // 3. Block gracefully while compacting or summarizing a branch (restore draft & pending attachments)
         if (session.isCompacting || activeTreeJob?.isActive == true) {
             editor.setText(rawInput)
@@ -2570,6 +2685,7 @@ public class InteractiveMode(
                       /name <title>        Rename current session
                       /compact [hint]      Compact conversation context
                       /new, /clear         Start a fresh session and clear transcript
+                      /loop [cmd]          Autonomous multi-session & multi-role loop orchestration (Alt+0..9, Alt+P)
                       /quit, /exit         Exit interactive mode
                       !cmd / !!cmd         Run shell command (Esc cancels; !! excludes from context)
                       Ctrl+O / Ctrl+T      Expand/collapse tools · Show/fold thinking
@@ -2582,6 +2698,13 @@ public class InteractiveMode(
                 )
             }
             "palette", "p" -> openCommandPalette()
+            "loop" -> {
+                if (arg.isBlank() && !loopController.isLoopRunningOrPaused()) {
+                    openLoopLauncherModal()
+                } else {
+                    loopController.handleSlashCommand(arg)
+                }
+            }
             "inspector" -> {
                 if (tui.mode != TuiMode.FULLSCREEN) {
                     showToast("Inspector rail is available in fullscreen TUI mode (/settings).", InteractiveTheme::warning)
@@ -2994,6 +3117,48 @@ public class InteractiveMode(
         }
     }
 
+    private fun openLoopLauncherModal() {
+        val templates = LoopPlanLoader.listAvailableTemplates(
+            cwd = session.cwd,
+            agentDir = session.agentDir,
+            projectTrusted = session.isProjectTrusted,
+            fs = session.fs,
+        )
+        val items = templates.map { t ->
+            SelectItem(value = t.id, label = t.name, description = t.description)
+        }
+        val modal = FilterableSelectModal(
+            items = items,
+            maxVisible = 10,
+            keybindings = keybindings,
+            placeholder = "Select loop preset or template...",
+            onSelect = { item ->
+                closeOverlay()
+                val goalModal = TextInputModal(
+                    prompt = "Goal for loop '${item.value}' (Enter to launch):",
+                    placeholder = "Describe the task to iterate on...",
+                    onSubmit = { goal ->
+                        closeOverlay()
+                        loopController.startFromSpec(spec = item.value, goal = goal.trim().ifBlank { "Advance workspace task" })
+                        tui.renderNow()
+                    },
+                    onCancel = {
+                        closeOverlay()
+                        tui.renderNow()
+                    },
+                )
+                showModalComponent("Loop Goal — ${item.label}", goalModal, widthPercent = 70, maxWidth = 84)
+                tui.renderNow()
+            },
+            onCancel = {
+                closeOverlay()
+                tui.renderNow()
+            },
+            maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 10) },
+        )
+        showModalComponent("Start Loop Mode", modal)
+    }
+
     private fun openCommandPalette() {
         val entries = ArrayList<PaletteEntry>(64)
 
@@ -3125,6 +3290,43 @@ public class InteractiveMode(
             keywords = "summarize compact tokens",
             onExecute = { handleSlashCommand("/compact") },
         )
+
+        // 1.5 Loop Mode Operations
+        if (loopController.isLoopRunningOrPaused()) {
+            entries += PaletteEntry(
+                category = PaletteCategory.LOOP,
+                label = "Loop: Pause / Resume",
+                meta = "Alt+P",
+                keywords = "loop pause resume continue",
+                onExecute = { loopController.togglePauseResume() },
+            )
+            entries += PaletteEntry(
+                category = PaletteCategory.LOOP,
+                label = "Loop: Single Step",
+                meta = "/loop step",
+                keywords = "loop step once debug",
+                onExecute = { loopController.handleSlashCommand("step") },
+            )
+            entries += PaletteEntry(
+                category = PaletteCategory.LOOP,
+                label = "Loop: Stop Active Run",
+                meta = "/loop stop",
+                keywords = "loop stop abort cancel",
+                onExecute = { loopController.handleSlashCommand("stop") },
+            )
+        } else {
+            for (preset in LoopPresets.catalog) {
+                entries += PaletteEntry(
+                    category = PaletteCategory.LOOP,
+                    label = "Loop: ${preset.name}",
+                    meta = "/loop ${preset.id}",
+                    keywords = "loop ${preset.id} ${preset.description}",
+                    onExecute = {
+                        loopController.startFromSpec(preset.id, goal = "Advance workspace task")
+                    },
+                )
+            }
+        }
 
         // 2. Session Operations
         entries += PaletteEntry(
@@ -4621,6 +4823,30 @@ public class InteractiveMode(
 
     private fun createAutocompleteProvider(): CombinedAutocompleteProvider {
         val commands = listOf(
+            SlashCommand("loop", "Manage autonomous multi-session & multi-role loops") { prefix ->
+                listOf(
+                    "self",
+                    "ring",
+                    "phased",
+                    "parallel",
+                    "parallel-worktree",
+                    "fork-join",
+                    "run",
+                    "resume",
+                    "status",
+                    "list",
+                    "pause",
+                    "continue",
+                    "step",
+                    "steer",
+                    "note",
+                    "focus",
+                    "stop",
+                    "clear",
+                    "help",
+                ).filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
+                    .map { AutocompleteItem(it, it) }
+            },
             SlashCommand("palette", "Open unified Command Palette (Ctrl+K)"),
             SlashCommand("inspector", "Toggle wide-screen Inspector side rail (Ctrl+B)"),
             SlashCommand("help", "Show available commands and shortcuts"),

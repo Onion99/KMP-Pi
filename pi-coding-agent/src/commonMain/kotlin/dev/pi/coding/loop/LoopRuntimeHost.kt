@@ -1,0 +1,493 @@
+package dev.pi.coding.loop
+
+import dev.pi.agent.StreamFn
+import dev.pi.ai.api.ApiRegistry
+import dev.pi.ai.auth.AuthManager
+import dev.pi.ai.model.Model
+import dev.pi.ai.model.ModelRegistry
+import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.driver.CliMcpServerSpec
+import dev.pi.cli.process.CliProcessPool
+import dev.pi.cli.session.CliBackendRegistry
+import dev.pi.coding.extensions.ExtensionUiContext
+import dev.pi.coding.extensions.NoOpExtensionUiContext
+import dev.pi.coding.extensions.PiExtension
+import dev.pi.coding.mcp.McpConfigLoader
+import dev.pi.coding.mcp.McpManager
+import dev.pi.coding.platform.FileSystem
+import dev.pi.coding.platform.ProcessExecutor
+import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.defaultProcessExecutor
+import dev.pi.coding.platform.resolveAgentDir
+import dev.pi.coding.resources.ModelsConfigLoader
+import dev.pi.coding.resources.ProjectTrustStore
+import dev.pi.coding.resources.SettingsManager
+import dev.pi.coding.runtime.AgentSession
+import dev.pi.coding.sdk.CreateAgentSessionOptions
+import dev.pi.coding.sdk.createAgentSession
+import dev.pi.coding.sdk.createCodingAgentAuthManager
+import dev.pi.coding.session.SessionManager
+import dev.pi.mcp.config.McpHttpServerConfig
+import dev.pi.mcp.config.McpStdioServerConfig
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+private val READ_ONLY_FALLBACK_TOOLS: List<String> = listOf("read", "grep", "find", "ls")
+private val WRITE_TOOL_NAMES: Set<String> = setOf("write", "edit", "bash", "powershell")
+
+/**
+ * Shared long-lived runtime chassis for a loop execution.
+ * Owns (or borrows without owning, when launched inside InteractiveMode) heavy singletons:
+ * [SettingsManager], frozen [ModelRegistry], [AuthManager], [ApiRegistry]/[StreamFn],
+ * root [CliBackendRegistry], and [McpManager] + [forwardedMcpServers].
+ */
+public class LoopRuntimeHost(
+    public val baseCwd: String,
+    public val agentDir: String?,
+    public val sessionDir: String?,
+    public val fs: FileSystem,
+    public val processExecutor: ProcessExecutor,
+    public val settingsManager: SettingsManager,
+    public val modelRegistry: ModelRegistry,
+    public val authManager: AuthManager?,
+    public val apiRegistry: ApiRegistry?,
+    public val streamFn: StreamFn?,
+    public val mcpManager: McpManager?,
+    public val forwardedMcpServers: List<CliMcpServerSpec>,
+    public val cliBackendRegistry: CliBackendRegistry,
+    public val defaultModel: Model?,
+    public val projectTrusted: Boolean,
+    public val uiContextProvider: () -> ExtensionUiContext = { NoOpExtensionUiContext },
+    public val persistSessions: Boolean = true,
+    private val ownsSharedResources: Boolean = true,
+) {
+    public fun forkCliRegistryForTrack(): CliBackendRegistry =
+        cliBackendRegistry.forkForLane(settingsManager.getCliBackendsSettings())
+
+    public suspend fun close() {
+        if (!ownsSharedResources) return
+        withContext(NonCancellable) {
+            runCatching { cliBackendRegistry.closeAll() }
+            runCatching { mcpManager?.closeAll() }
+            runCatching { apiRegistry?.close() }
+        }
+    }
+
+    public companion object {
+        /**
+         * Borrows all heavy infrastructure from an existing [AgentSession] (e.g. TUI host session)
+         * with zero cold-start penalty and without taking ownership of host-managed resources.
+         */
+        public fun fromExistingSession(
+            session: AgentSession,
+            uiContextProvider: () -> ExtensionUiContext = { session.uiContext },
+            persistSessions: Boolean = session.sessionManager.getSessionFile() != null,
+        ): LoopRuntimeHost {
+            val cliSettings = session.settingsManager.getCliBackendsSettings()
+            val rootCliReg = session.cliBackendRegistry ?: CliBackendRegistry(
+                processPool = CliProcessPool(idleTimeoutMs = cliSettings.idleTimeoutMs),
+                discoveryCachePath = null,
+            )
+            return LoopRuntimeHost(
+                baseCwd = session.cwd,
+                agentDir = session.agentDir,
+                sessionDir = session.sessionManager.getSessionDir(),
+                fs = session.fs,
+                processExecutor = session.processExecutor,
+                settingsManager = session.settingsManager,
+                modelRegistry = session.modelRegistry,
+                authManager = session.authManager,
+                apiRegistry = null,
+                streamFn = session.turnStreamFn,
+                mcpManager = session.mcpManager,
+                forwardedMcpServers = session.forwardedMcpServers,
+                cliBackendRegistry = rootCliReg,
+                defaultModel = session.model,
+                projectTrusted = session.isProjectTrusted,
+                uiContextProvider = uiContextProvider,
+                persistSessions = persistSessions,
+                ownsSharedResources = false,
+            )
+        }
+
+        /**
+         * Creates a standalone [LoopRuntimeHost] (for CLI `pi loop`, RPC, or tests), initializing
+         * the shared [ModelRegistry] once up front so concurrent lanes never mutate it concurrently.
+         */
+        public fun create(
+            cwd: String,
+            agentDir: String? = null,
+            sessionDir: String? = null,
+            fs: FileSystem = defaultFileSystem(),
+            processExecutor: ProcessExecutor = defaultProcessExecutor(),
+            settingsManager: SettingsManager? = null,
+            modelRegistry: ModelRegistry? = null,
+            authManager: AuthManager? = null,
+            apiRegistry: ApiRegistry? = null,
+            streamFn: StreamFn? = null,
+            defaultModel: Model? = null,
+            trustProjectConfig: Boolean? = null,
+            enableMcp: Boolean = true,
+            uiContextProvider: () -> ExtensionUiContext = { NoOpExtensionUiContext },
+            persistSessions: Boolean = true,
+        ): LoopRuntimeHost {
+            val normCwd = fs.normalize(cwd)
+            val trusted = trustProjectConfig ?: ProjectTrustStore(agentDir = agentDir, fs = fs).isTrusted(normCwd)
+            val settings = settingsManager ?: SettingsManager.load(
+                cwd = normCwd,
+                agentDir = agentDir,
+                fs = fs,
+                includeProjectSettings = trusted,
+            )
+            val registry = modelRegistry ?: ModelRegistry()
+            if (modelRegistry == null) {
+                val loaded = ModelsConfigLoader.load(
+                    cwd = normCwd,
+                    agentDir = agentDir,
+                    includeProjectConfig = trusted,
+                    fs = fs,
+                )
+                ModelsConfigLoader.applyTo(registry, loaded)
+            }
+            val auth = authManager ?: createCodingAgentAuthManager(agentDir = agentDir)
+            val cliSettings = settings.getCliBackendsSettings()
+            val discoveryPath = if (fs === defaultFileSystem()) {
+                fs.resolve(resolveAgentDir(agentDir, fs), "cli-discovery-cache.json")
+            } else {
+                null
+            }
+            val cliReg = CliBackendRegistry(
+                processPool = CliProcessPool(idleTimeoutMs = cliSettings.idleTimeoutMs),
+                discoveryCachePath = discoveryPath,
+            )
+            cliReg.syncCustomAcpDrivers(cliSettings)
+            val cachedCliModels = cliReg.getCachedModelsByProviderSync(cliSettings)
+            if (cachedCliModels.isNotEmpty() && modelRegistry == null) {
+                cliReg.syncModelsToRegistry(registry, cachedCliModels, cliSettings)
+            }
+
+            val forwardedSpecs = mutableListOf<CliMcpServerSpec>()
+            val mcpMgr: McpManager? = if (enableMcp) {
+                val loadedMcp = McpConfigLoader.load(
+                    cwd = normCwd,
+                    agentDir = agentDir,
+                    fs = fs,
+                    includeProjectConfig = trusted,
+                )
+                for ((name, cfg) in loadedMcp.servers) {
+                    if (!cfg.enabled) continue
+                    when (cfg) {
+                        is McpStdioServerConfig -> forwardedSpecs += CliMcpServerSpec(
+                            name = name,
+                            transport = "stdio",
+                            command = cfg.command,
+                            args = cfg.args,
+                            env = cfg.env,
+                        )
+                        is McpHttpServerConfig -> forwardedSpecs += CliMcpServerSpec(
+                            name = name,
+                            transport = "http",
+                            url = cfg.url,
+                            headers = cfg.headers,
+                        )
+                    }
+                }
+                if (loadedMcp.servers.isEmpty()) null else McpManager(
+                    cwd = normCwd,
+                    initialServers = loadedMcp.servers,
+                    authManager = auth,
+                    oauthStateStore = McpManager.defaultOAuthStore(agentDir, fs),
+                    fs = fs,
+                )
+            } else {
+                null
+            }
+
+            val ownedApi = if (apiRegistry == null && streamFn == null) ApiRegistry() else null
+            return LoopRuntimeHost(
+                baseCwd = normCwd,
+                agentDir = agentDir,
+                sessionDir = sessionDir,
+                fs = fs,
+                processExecutor = processExecutor,
+                settingsManager = settings,
+                modelRegistry = registry,
+                authManager = auth,
+                apiRegistry = apiRegistry ?: ownedApi,
+                streamFn = streamFn,
+                mcpManager = mcpMgr,
+                forwardedMcpServers = forwardedSpecs,
+                cliBackendRegistry = cliReg,
+                defaultModel = defaultModel,
+                projectTrusted = trusted,
+                uiContextProvider = uiContextProvider,
+                persistSessions = persistSessions,
+                ownsSharedResources = true,
+            )
+        }
+    }
+}
+
+public data class SessionUsageSnapshot(
+    val totalTokens: Long,
+    val totalCostUsd: Double,
+)
+
+/**
+ * Per-track session lifecycle manager holding dedicated [CliBackendRegistry] (with isolated
+ * [CliProcessPool]) and pooled [AgentSession] slots for [SessionPolicy.ReuseRole].
+ */
+public class TrackSessionManager(
+    public val trackId: String,
+    private val host: LoopRuntimeHost,
+    public val trackCliRegistry: CliBackendRegistry,
+    private val trackSessionsDir: String,
+    private val roleBaseUiContext: (roleId: String) -> ExtensionUiContext = { host.uiContextProvider() },
+) {
+    private data class PooledSlot(
+        val session: AgentSession,
+        val extension: LoopSessionExtension,
+        var stepsOnCurrentSession: Int = 0,
+        var lastTokens: Long = 0L,
+        var lastCostUsd: Double = 0.0,
+    )
+
+    private val reusePool = LinkedHashMap<String, PooledSlot>()
+
+    public data class AcquiredStepSession(
+        val session: AgentSession,
+        val extension: LoopSessionExtension,
+        val isEphemeral: Boolean,
+        val baselineTokens: Long,
+        val baselineCostUsd: Double,
+    )
+
+    /**
+     * Resolves or creates an [AgentSession] for [role], enforcing runtime read-only isolation
+     * and non-mutating shared infrastructure reuse.
+     */
+    public suspend fun acquireForStep(
+        runId: String,
+        stepRunId: String,
+        step: LoopNode.Step,
+        role: RoleSpec,
+        effectiveCwd: String,
+        forceReadOnly: Boolean,
+        previousTrackSessionFile: String?,
+        blackboardReader: () -> Map<String, BlackboardEntry>,
+    ): AcquiredStepSession {
+        val isReadOnly = role.readOnly || forceReadOnly
+        val poolKey = "${role.id}::$effectiveCwd::$isReadOnly"
+
+        if (step.sessionPolicy is SessionPolicy.ReuseRole) {
+            val existing = reusePool[poolKey]
+            if (existing != null) {
+                val policy = step.sessionPolicy
+                val hitMaxSteps = policy.maxStepsPerSession != null &&
+                    existing.stepsOnCurrentSession >= policy.maxStepsPerSession
+                val ctxWindow = existing.session.model.contextWindow.coerceAtLeast(1)
+                val ratio = existing.session.currentContextTokenEstimate().toDouble() / ctxWindow.toDouble()
+                val hitRatio = policy.maxContextRatio != null && ratio >= policy.maxContextRatio
+
+                if (hitMaxSteps || hitRatio) {
+                    val prevFile = existing.session.sessionManager.getSessionFile() ?: previousTrackSessionFile
+                    existing.session.newSession(parentSession = prevFile)
+                    existing.stepsOnCurrentSession = 0
+                    existing.lastTokens = 0L
+                    existing.lastCostUsd = 0.0
+                }
+                existing.stepsOnCurrentSession++
+                existing.extension.resetForStep(stepRunId, blackboardReader)
+                existing.session.uiContext = roleBaseUiContext(role.id)
+                stampLoopMeta(existing.session, runId, trackId, stepRunId, step.id, role.id)
+                return AcquiredStepSession(
+                    session = existing.session,
+                    extension = existing.extension,
+                    isEphemeral = false,
+                    baselineTokens = existing.lastTokens,
+                    baselineCostUsd = existing.lastCostUsd,
+                )
+            }
+        }
+
+        val extension = LoopSessionExtension(
+            readOnly = isReadOnly,
+            blackboardReader = blackboardReader,
+        ).also { it.resetForStep(stepRunId, blackboardReader) }
+
+        val session = createStepSession(
+            role = role,
+            effectiveCwd = effectiveCwd,
+            isReadOnly = isReadOnly,
+            parentSession = previousTrackSessionFile,
+            extensions = listOf(extension),
+        )
+        session.uiContext = roleBaseUiContext(role.id)
+        stampLoopMeta(session, runId, trackId, stepRunId, step.id, role.id)
+
+        if (step.sessionPolicy is SessionPolicy.ReuseRole) {
+            reusePool[poolKey] = PooledSlot(session = session, extension = extension, stepsOnCurrentSession = 1)
+            return AcquiredStepSession(
+                session = session,
+                extension = extension,
+                isEphemeral = false,
+                baselineTokens = 0L,
+                baselineCostUsd = 0.0,
+            )
+        }
+        return AcquiredStepSession(
+            session = session,
+            extension = extension,
+            isEphemeral = true,
+            baselineTokens = 0L,
+            baselineCostUsd = 0.0,
+        )
+    }
+
+    public suspend fun releaseAfterStep(
+        acquired: AcquiredStepSession,
+        step: LoopNode.Step,
+        role: RoleSpec,
+        effectiveCwd: String,
+        forceReadOnly: Boolean,
+    ): SessionUsageSnapshot {
+        val stats = acquired.session.getSessionStats()
+        val deltaTokens = (stats.tokens.total - acquired.baselineTokens).coerceAtLeast(0L)
+        val deltaCost = (stats.cost - acquired.baselineCostUsd).coerceAtLeast(0.0)
+
+        if (acquired.isEphemeral) {
+            runCatching { acquired.session.sessionManager.flush() }
+            runCatching { acquired.session.close() }
+        } else {
+            val isReadOnly = role.readOnly || forceReadOnly
+            val poolKey = "${role.id}::$effectiveCwd::$isReadOnly"
+            reusePool[poolKey]?.let { slot ->
+                slot.lastTokens = stats.tokens.total
+                slot.lastCostUsd = stats.cost
+            }
+            runCatching { acquired.session.sessionManager.flush() }
+        }
+        return SessionUsageSnapshot(totalTokens = deltaTokens, totalCostUsd = deltaCost)
+    }
+
+    public suspend fun closeAll() {
+        withContext(NonCancellable) {
+            for (slot in reusePool.values) {
+                runCatching { slot.session.sessionManager.flush() }
+                runCatching { slot.session.close() }
+            }
+            reusePool.clear()
+            runCatching { trackCliRegistry.closeAll() }
+        }
+    }
+
+    private fun createStepSession(
+        role: RoleSpec,
+        effectiveCwd: String,
+        isReadOnly: Boolean,
+        parentSession: String?,
+        extensions: List<PiExtension>,
+    ): AgentSession {
+        val sm = if (host.persistSessions) {
+            SessionManager.create(
+                cwd = effectiveCwd,
+                sessionDir = trackSessionsDir,
+                fs = host.fs,
+                agentDir = host.agentDir,
+            ).apply {
+                if (!parentSession.isNullOrBlank()) {
+                    newSession(parentSession = parentSession)
+                }
+            }
+        } else {
+            SessionManager.inMemory(effectiveCwd)
+        }
+
+        // Runtime-enforced read-only isolation: strip write tools, disable MCP unless explicitly enabled,
+        // and force CLI backend permission to PLAN (never trusting ambient YOLO default).
+        val effectiveNoTools = role.noTools
+        val effectiveTools: List<String>? = if (effectiveNoTools) {
+            emptyList()
+        } else if (isReadOnly) {
+            val configured = role.toolNames ?: READ_ONLY_FALLBACK_TOOLS
+            configured.filterNot { it.lowercase() in WRITE_TOOL_NAMES }
+        } else {
+            role.toolNames
+        }
+        val effectiveEnableMcp = if (isReadOnly) {
+            false
+        } else {
+            role.enableMcp ?: (host.mcpManager != null)
+        }
+        val effectiveCliPermission = when {
+            isReadOnly -> CliPermissionPolicy.PLAN
+            role.cliPermission != null -> role.cliPermission
+            !host.projectTrusted -> CliPermissionPolicy.ASK
+            else -> null
+        }
+
+        val explicitModel = if (role.modelSpec == null && role.provider == null && role.cliBackend == null) {
+            host.defaultModel
+        } else {
+            null
+        }
+
+        return createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = effectiveCwd,
+                agentDir = host.agentDir,
+                model = explicitModel,
+                modelSpec = role.modelSpec,
+                provider = role.provider,
+                cliBackend = role.cliBackend,
+                cliPermission = effectiveCliPermission,
+                cliBackendRegistry = trackCliRegistry,
+                ownsCliBackendRegistry = false,
+                thinkingLevel = role.thinkingLevel,
+                systemPrompt = role.systemPrompt,
+                appendSystemPrompt = role.appendSystemPrompt,
+                toolNames = effectiveTools,
+                noTools = effectiveNoTools,
+                extensions = extensions,
+                sessionManager = sm,
+                settingsManager = host.settingsManager,
+                modelRegistry = host.modelRegistry,
+                skipModelRegistryMutation = true,
+                authManager = host.authManager,
+                apiRegistry = host.apiRegistry,
+                streamFn = host.streamFn,
+                enableMcp = effectiveEnableMcp,
+                trustProjectConfig = host.projectTrusted,
+                mcpManager = if (effectiveEnableMcp) host.mcpManager else null,
+                ownsMcpManager = false,
+                forwardedMcpServers = if (effectiveEnableMcp) host.forwardedMcpServers else emptyList(),
+                fs = host.fs,
+                processExecutor = host.processExecutor,
+            ),
+        )
+    }
+
+    private fun stampLoopMeta(
+        session: AgentSession,
+        runId: String,
+        trackId: String,
+        stepRunId: String,
+        stepId: String,
+        roleId: String,
+    ) {
+        runCatching {
+            session.appendCustomEntry(
+                customType = "pi.loop.meta",
+                data = buildJsonObject {
+                    put("runId", runId)
+                    put("trackId", trackId)
+                    put("stepRunId", stepRunId)
+                    put("stepId", stepId)
+                    put("roleId", roleId)
+                },
+            )
+        }
+    }
+}

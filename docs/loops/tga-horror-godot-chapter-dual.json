@@ -1,0 +1,235 @@
+{
+  "version": 1,
+  "id": "tga-horror-godot-chapter-dual",
+  "name": "TGA 心理恐怖 Godot 4 双轨并行章节量产循环（生产主轨 || 实时感官审计轨）",
+  "description": "适用于已通过垂直切片并纳入 Git 管理的 Godot 4 工程：生产主轨在独立 Git Worktree 中按章节循环推进（剧情 -> 逻辑 -> 美术UI -> MIDI -> 合流），只读感官审校轨通过 FollowTrack 零延迟透视同一 Worktree 并由 OnMailbox 事件驱动异步审计，实时回传整改票据到 fix_queue。",
+  "goal": "在已完成的 Act 1 垂直切片与世界观宪章基础上，以双轨并行自循环模式高质量量产下一章节（如 Act 2 ~ Finale）：每推进一个制作环节即触发独立感官审计轨异步评审，确保新章节的规则语义陷阱、一室一机制悲剧隐喻、Gorogoa/FRAMED/Monument Valley 视窗拓扑、Ghost Trick 死前4分钟因果链、逆转裁判式矛盾指认、零HUD剪影视觉与不对称节拍/真空静默 MIDI 保持 TGA 级水准，并实现全作伏笔回收与心理递进升级。",
+  "initialBlackboard": {
+    "target_act": "act2",
+    "creative_redlines": "1.严禁照搬《地狱公寓》原剧情；2.严禁廉价跳脸尖叫；3.零传统HUD；4.新章节必须拥有专属的《艾迪芬奇》式微交互悲剧隐喻并升级主核心文法；5.每个章节必须有至少1次更深层的认知/规则反转与1.5-3s真空静默设计。"
+  },
+  "guardrails": {
+    "maxIterations": 16,
+    "maxTotalSteps": 120,
+    "stepTimeoutMs": 900000,
+    "maxConsecutiveFailures": 3,
+    "errorBackoffBaseMs": 2000,
+    "errorBackoffMaxMs": 60000,
+    "noProgressLimit": 3,
+    "onStagnation": "PAUSE",
+    "unattendedApproval": "FAIL_CLOSED"
+  },
+  "roles": {
+    "horror-director": {
+      "id": "horror-director",
+      "description": "总导演与章节叙事架构师：编写新章节剧本、规则真值表、伏笔回收与心理感官时间轴",
+      "readOnly": false,
+      "enableMcp": false,
+      "thinkingLevel": "xhigh",
+      "systemPrompt": "你是 TGA 级心理恐怖游戏总导演兼叙事架构师。你在现有世界观宪章（design/00_vision_and_pillars.md、01_rule_grammar.md、02_sensory_escalation_curve.md）之上设计新章节，确保伏笔前后咬合、规则复杂度与心理压迫层层加码、且绝不照搬《地狱公寓》原剧情或使用廉价跳脸。优先消化来自 fix_queue 邮箱的审计意见，产出新版 script_and_puzzles.md、puzzle_truth_table.json 与 sensory_beat_sheet.json。"
+    },
+    "godot-architect": {
+      "id": "godot-architect",
+      "description": "Godot 4 玩法主程与声画集成工程师：实现新章节机制、可解性校验与声画合流",
+      "readOnly": false,
+      "enableMcp": true,
+      "thinkingLevel": "high",
+      "systemPrompt": "你是 Godot 4.3+ 首席架构师。根据新章节的 puzzle_truth_table.json 与 fix_queue 反馈实现数据驱动逻辑、本幕专属微交互手感、场景合流与 tools/verify_godot_loop.py 扩展校验。严禁 Godot 3 语法与硬编码死锁。"
+    },
+    "art-ui-director": {
+      "id": "art-ui-director",
+      "description": "视觉指导、Diegetic UI 与图像/Shader 生成专家",
+      "readOnly": false,
+      "enableMcp": true,
+      "thinkingLevel": "high",
+      "systemPrompt": "你是恐怖游戏美术指导与技术美术。保持 Inside/Limbo 剪影负空间、Gorogoa 精确边缘对齐与零 HUD 沉浸。优先使用已挂载生图 MCP 并做色板/锚点对齐，无外部 MCP 时用 Python 精细绘图管线 + Godot 4 .gdshader 产出高质感资产。严禁纯色占位。优先处理 fix_queue 中的视觉/UI 整改单。"
+    },
+    "midi-sound-designer": {
+      "id": "midi-sound-designer",
+      "description": "心理恐怖 MIDI 作曲家与交互式声景设计师",
+      "readOnly": false,
+      "enableMcp": true,
+      "thinkingLevel": "high",
+      "systemPrompt": "你是心理恐怖游戏作曲家与声音架构师。在主旋律动机（Leitmotif）基础上进行调式扭曲、节拍错位（7/8、15/16）、工业与环境微音景叠加、以及高潮前 1.5~3 秒绝对真空静默，输出合法二进制 SMF Type-1 .mid、可播放 WAV/OGG 分层 Stems 与 AdaptiveMidiDirector 联动配置。优先处理 fix_queue 中的声画整改单。"
+    },
+    "continuous-sensory-critic": {
+      "id": "continuous-sensory-critic",
+      "description": "只读实时感官与逻辑审计轨：在独立泳道通过 FollowTrack 实时审阅生产主轨的每步改动并异步派发整改票据",
+      "readOnly": true,
+      "cliPermission": "plan",
+      "thinkingLevel": "xhigh",
+      "toolNames": ["read", "grep", "find", "ls"],
+      "systemPrompt": "你是驻场 TGA 级只读感官与逻辑审校官，运行在独立并行审计轨上（硬只读，绝不改文件）。每当 review_queue 收到生产主轨的阶段提交，你必须立刻审阅对应的真实文件与 git diff，重点捕获：1) 剧情/规则与既有世界观或真值表的矛盾、月光逻辑或《地狱公寓》原剧情雷同；2) GDScript 4 潜在死锁/状态漂移；3) 美术占位敷衍、Gorogoa 对齐漂移或破坏沉浸的传统 HUD；4) MIDI 平庸循环、缺失真空静默或跳脸噪音。将短小精悍、带具体文件路径与整改动作的票据发回 fix_queue（若本轮无可阻断缺陷则明确回复 PASS 并说明亮点，避免制造噪音）。"
+    }
+  },
+  "root": {
+    "type": "parallel",
+    "id": "chapter-dual-parallel",
+    "join": "WAIT_ALL",
+    "workspacePolicy": "GIT_WORKTREE_PER_TRACK",
+    "branches": [
+      {
+        "trackId": "track-studio-builder",
+        "label": "章节四环节生产主轨",
+        "workspace": {
+          "type": "git_worktree",
+          "baseRef": "HEAD",
+          "branchPrefix": "pi-horror-chapter",
+          "commitEachStep": true,
+          "mergePolicy": "KEEP_BRANCHES",
+          "cleanupOnSuccess": false
+        },
+        "node": {
+          "type": "repeat",
+          "id": "builder-chapter-repeat",
+          "trigger": { "type": "immediate" },
+          "stopWhen": {
+            "type": "verdict_equals",
+            "verdict": "CHAPTER_GOLD",
+            "fromStepId": "chapter-sync-step"
+          },
+          "guardrails": {
+            "maxIterations": 6,
+            "maxTotalSteps": 40,
+            "stepTimeoutMs": 900000,
+            "maxConsecutiveFailures": 3,
+            "noProgressLimit": 3,
+            "onStagnation": "PAUSE",
+            "unattendedApproval": "FAIL_CLOSED"
+          },
+          "emitOnExitSlot": "chapter_builder_finished",
+          "emitOnExitValue": "true",
+          "closeMailboxesOnExit": ["review_queue"],
+          "body": {
+            "type": "sequence",
+            "id": "chapter-five-step-cycle",
+            "steps": [
+              {
+                "type": "step",
+                "id": "chapter-narrative-step",
+                "roleId": "horror-director",
+                "sessionPolicy": { "type": "fresh" },
+                "readSlots": ["target_act", "creative_redlines", "open_audit_tickets"],
+                "writeSlot": "chapter_narrative_state",
+                "consumeMailbox": "fix_narrative",
+                "publishToMailbox": "review_queue",
+                "promptTemplate": "【章节循环 · 环节 1 剧情】检查黑板 open_audit_tickets 与 <mailbox_messages>（fix_narrative）中的审计意见，创建或深化 target_act 的 script_and_puzzles.md、puzzle_truth_table.json 与 sensory_beat_sheet.json。在 loop_handoff 中将改动文件与核心推理链简要发往 review_queue，返回 verdict=\"CONTINUE\"。"
+              },
+              {
+                "type": "step",
+                "id": "chapter-logic-step",
+                "roleId": "godot-architect",
+                "sessionPolicy": { "type": "fresh" },
+                "readSlots": ["target_act", "chapter_narrative_state", "open_audit_tickets"],
+                "writeSlot": "chapter_logic_state",
+                "consumeMailbox": "fix_logic",
+                "publishToMailbox": "review_queue",
+                "verifier": {
+                  "command": "python tools/verify_godot_loop.py --stage logic",
+                  "timeoutMs": 120000,
+                  "maxOutputChars": 8000
+                },
+                "promptTemplate": "【章节循环 · 环节 2 逻辑】先处理 open_audit_tickets 与 fix_logic 中与代码/解谜相关的票据，再按最新 puzzle_truth_table.json 实现或修复 target_act 的 Godot 4 玩法与专属微交互手感，通过 logic 级验证后将检查点摘要发往 review_queue，返回 verdict=\"CONTINUE\"。"
+              },
+              {
+                "type": "step",
+                "id": "chapter-art-ui-step",
+                "roleId": "art-ui-director",
+                "sessionPolicy": { "type": "fresh" },
+                "readSlots": ["target_act", "chapter_narrative_state", "chapter_logic_state", "open_audit_tickets"],
+                "writeSlot": "chapter_art_state",
+                "consumeMailbox": "fix_art",
+                "publishToMailbox": "review_queue",
+                "verifier": {
+                  "command": "python tools/verify_godot_loop.py --stage art",
+                  "timeoutMs": 120000,
+                  "maxOutputChars": 6000
+                },
+                "promptTemplate": "【章节循环 · 环节 3 美术与 Diegetic UI】先处理 open_audit_tickets 与 fix_art 中的视觉/UI 票据，再产出或升级 target_act 的分层图幅、Gorogoa 对齐锚点、Shader 与零 HUD 界面，通过 art 级验证后发往 review_queue，返回 verdict=\"CONTINUE\"。"
+              },
+              {
+                "type": "step",
+                "id": "chapter-midi-audio-step",
+                "roleId": "midi-sound-designer",
+                "sessionPolicy": { "type": "fresh" },
+                "readSlots": ["target_act", "chapter_narrative_state", "chapter_logic_state", "open_audit_tickets"],
+                "writeSlot": "chapter_audio_state",
+                "consumeMailbox": "fix_audio",
+                "publishToMailbox": "review_queue",
+                "verifier": {
+                  "command": "python tools/verify_godot_loop.py --stage midi",
+                  "timeoutMs": 120000,
+                  "maxOutputChars": 6000
+                },
+                "promptTemplate": "【章节循环 · 环节 4 MIDI 与声景】先处理 open_audit_tickets 与 fix_audio 中的音乐/声效票据，再创作或优化 target_act 的 SMF Type-1 MIDI、真空静默标记、WAV/OGG 动态分轨与 AdaptiveMidiDirector 联动，通过 midi 级验证后发往 review_queue，返回 verdict=\"CONTINUE\"。"
+              },
+              {
+                "type": "step",
+                "id": "chapter-sync-step",
+                "roleId": "godot-architect",
+                "sessionPolicy": { "type": "fresh" },
+                "readSlots": ["target_act", "chapter_art_state", "chapter_audio_state", "open_audit_tickets", "chapter_audit_verdict"],
+                "writeSlot": "chapter_sync_state",
+                "consumeMailbox": "fix_queue",
+                "publishToMailbox": "review_queue",
+                "verifier": {
+                  "command": "python tools/verify_godot_loop.py --stage full",
+                  "timeoutMs": 120000,
+                  "maxOutputChars": 8000
+                },
+                "promptTemplate": "【章节循环 · 合流与总检】处理 fix_queue 剩余整合票据，将 target_act 的剧情、逻辑、美术/Shader 与 MIDI/音频完整集成并跑通全量验证。检查黑板 chapter_audit_verdict 与 open_audit_tickets：若实时审计轨已给出 PASS 且无未解决严重缺陷、full 校验通过，则返回 verdict=\"CHAPTER_GOLD\" 结束本章量产；否则返回 verdict=\"CONTINUE\" 并把最新合流状态发往 review_queue 进入下一轮打磨。"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "trackId": "track-sensory-critic",
+        "label": "实时感官审计轨",
+        "workspace": {
+          "type": "follow_track",
+          "targetTrackId": "track-studio-builder",
+          "readOnly": true
+        },
+        "node": {
+          "type": "repeat",
+          "id": "critic-on-mailbox-repeat",
+          "trigger": {
+            "type": "on_mailbox",
+            "channel": "review_queue",
+            "runFirstImmediately": false
+          },
+          "stopWhen": {
+            "type": "verdict_equals",
+            "verdict": "DONE",
+            "fromStepId": "continuous-audit-step"
+          },
+          "guardrails": {
+            "maxIterations": 40,
+            "maxTotalSteps": 45,
+            "stepTimeoutMs": 600000,
+            "maxConsecutiveFailures": 3,
+            "noProgressLimit": 6,
+            "onStagnation": "CONTINUE",
+            "unattendedApproval": "FAIL_CLOSED"
+          },
+          "body": {
+            "type": "step",
+            "id": "continuous-audit-step",
+            "roleId": "continuous-sensory-critic",
+            "sessionPolicy": {
+              "type": "reuse_role",
+              "maxStepsPerSession": 6,
+              "maxContextRatio": 0.72
+            },
+            "readSlots": ["target_act", "creative_redlines", "open_audit_tickets"],
+            "writeSlot": "open_audit_tickets",
+            "consumeMailbox": "review_queue",
+            "publishToMailbox": "fix_queue",
+            "promptTemplate": "审阅 <mailbox_messages>（review_queue）报送的最新阶段产物，直接查看当前 FollowTrack 工作区内的对应文件与 git diff，按 TGA 恐怖五维标准审计：\n- 若存在红线违背、月光逻辑、占位敷衍、静默缺失或声画脱节：在 summary 中更新精炼的当前未决缺陷列表（自动写入 open_audit_tickets），在 blackboard_writes 中设 chapter_audit_verdict=\"NEEDS_FIX\"，并按缺陷归属用 mail_channel 精准投递至 fix_narrative / fix_logic / fix_art / fix_audio / fix_queue，返回 verdict=\"CONTINUE\"；\n- 若当前提交质量达到 TGA 级且无阻断问题：在 summary 中写明“PASS（无未决严重缺陷）”与亮点，在 blackboard_writes 中设 chapter_audit_verdict=\"PASS\"，并回复 fix_queue，返回 verdict=\"CONTINUE\"（等待下一阶段提交或主轨关闭 review_queue 后自然退出）。"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -209,6 +209,41 @@ public class CliBackendRegistry(
     public fun allDrivers(): List<CliDriver> = lock.withLock { driversByProvider.values.toList() }
 
     /**
+     * Creates an isolated lane-scoped [CliBackendRegistry] with its own dedicated [CliProcessPool],
+     * reusing discovery configuration, factories, custom ACP drivers, and warm in-memory discovery caches.
+     * Closing the forked registry releases only that lane's subprocess pool without affecting the parent or sibling lanes.
+     */
+    public fun forkForLane(settings: CliBackendsSettings? = null): CliBackendRegistry {
+        val forked = CliBackendRegistry(
+            processPool = processPool.newPeerPool(),
+            processFactory = processFactory,
+            commandRunner = commandRunner,
+            executableResolver = executableResolver,
+            platformSupported = platformSupported,
+            clockMs = clockMs,
+            probeCacheTtlMs = probeCacheTtlMs,
+            modelsCacheTtlMs = modelsCacheTtlMs,
+            discoveryCachePath = discoveryCachePath,
+            fileFingerprintProvider = fileFingerprintProvider,
+            authMetadataFingerprintProvider = authMetadataFingerprintProvider,
+            pathEnvFingerprintProvider = pathEnvFingerprintProvider,
+            backgroundDispatcher = backgroundDispatcher,
+        )
+        if (settings != null) {
+            forked.syncCustomAcpDrivers(settings)
+        }
+        val (probesCopy, modelsCopy, exeCopy) = lock.withLock {
+            Triple(probeCache.toMap(), modelsCache.toMap(), exeSyncCache.toMap())
+        }
+        forked.lock.withLock {
+            forked.probeCache.putAll(probesCopy)
+            forked.modelsCache.putAll(modelsCopy)
+            forked.exeSyncCache.putAll(exeCopy)
+        }
+        return forked
+    }
+
+    /**
      * Fast non-blocking availability check suitable for `ModelRegistry.setAuthAvailabilityChecker`
      * without stalling cold startup. Uses cached probe status when present or fast PATH lookup.
      */

@@ -55,6 +55,7 @@ public data class CliTurnRuntimeContext(
 public class CliTurnRunner(
     public val registry: CliBackendRegistry,
     private val runtimeContext: CliTurnRuntimeContext,
+    private val ownsRegistry: Boolean = true,
 ) : AgentTurnRunner {
 
     private data class QueuedLiveSteer(
@@ -223,7 +224,9 @@ public class CliTurnRunner(
     }
 
     override suspend fun close() {
-        registry.closeAll()
+        if (ownsRegistry) {
+            registry.closeAll()
+        }
     }
 
     private fun applySyncPlan(

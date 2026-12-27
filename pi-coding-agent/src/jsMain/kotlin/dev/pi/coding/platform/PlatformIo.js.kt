@@ -271,6 +271,35 @@ private class NodeFileSystem : FileSystem, PositionedFiles, DirectoryScanner, Pe
         }
     }
 
+    override fun writeAtomicText(path: String, content: String) {
+        val p = expandHome(path)
+        val dir = pathMod.dirname(p).toString()
+        fs.mkdirSync(dir, js("{ recursive: true }"))
+        val tmp = "$p.${shortHexId(6)}.tmp"
+        try {
+            fs.writeFileSync(tmp, content, js("{ encoding: 'utf8', flag: 'wx' }"))
+            fs.renameSync(tmp, p)
+        } catch (t: Throwable) {
+            runCatching { fs.unlinkSync(tmp) }
+            throw t
+        }
+    }
+
+    override fun delete(path: String): Boolean {
+        val p = expandHome(path)
+        if (!exists(p)) return false
+        return try {
+            if (isDirectory(p)) {
+                fs.rmdirSync(p)
+            } else {
+                fs.unlinkSync(p)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     override fun writeBytes(path: String, bytes: ByteArray) {
         val p = expandHome(path)
         val dir = pathMod.dirname(p).toString()

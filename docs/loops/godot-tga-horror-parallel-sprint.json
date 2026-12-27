@@ -1,0 +1,473 @@
+{
+  "version": 1,
+  "id": "godot-tga-horror-parallel-sprint",
+  "name": "TGA Horror Chapter Parallel Worktree Sprint (Narrative -> Logic+Auditor || Visual/UI || MIDI -> Merge & TGA Review)",
+  "description": "High-throughput Git Worktree parallel sprint for a single chapter once the Godot project skeleton exists (requires a git repository). Locks narrative & manifests first, then runs Godot Logic (+ FollowTrack OnMailbox continuous auditor), Visual/UI/Image, and Procedural MIDI on isolated worktrees concurrently before merging and running TGA polish review.",
+  "goal": "针对当前激活的原创心理恐怖游戏章节，执行高并发多轨冲刺开发：先锁定严密的契约规则与叙事/资产/音频契约，随后在互不重叠的 Git Worktree 上并行推进【Godot 逻辑（配实时只读规则与代码审计轨）|| 叙事内化 UI/Shader/生图管线 || 程序化 MIDI 与动态恐怖声学】，最后无冲突合并集成并通过 TGA 级感官与心理恐怖大师终审。",
+  "roles": {
+    "narrative-designer": {
+      "id": "narrative-designer",
+      "description": "Chapter Narrative & Contract-Paradox Architect: locks script, solvable puzzle graph, and disjoint asset/audio manifests before parallel fan-out",
+      "thinkingLevel": "high",
+      "enableMcp": false,
+      "readOnly": false,
+      "systemPrompt": "你是恐怖游戏叙事总监与规则谜题架构师。在多轨并行冲刺开始前，你负责锁死当前章节的单一事实源契约，确保并行三条写轨（Logic / Visual-UI / MIDI）拥有清晰的文件目录边界，零合并冲突：\n- Logic 轨独占目录：`scripts/`、`scenes/chapters/`、`autoload/rule_engine.gd`、`tests/`\n- Visual/UI 轨独占目录：`assets/art/`、`assets/ui/`、`scenes/ui/`、`shaders/`、`tools/art/`\n- MIDI/Audio 轨独占目录：`assets/audio/`、`tools/midi/`、`autoload/audio_director.gd`、`default_bus_layout.tres`\n\n创作准则：借鉴《地狱公寓》的「冷酷生存契约条文+语义盲区唯一生路+信息不对称心理博弈」玩法骨架（严禁照搬剧情/设定），有机融合《致命框架》《画中世界》《纪念碑谷》《幽灵诡计》《逆转裁判》《艾迪芬奇》《深入/地狱边境》核心设计精髓，严禁廉价跳吓。完成后提交 commit 以便三个并行 Worktree 从同一基线分叉。"
+    },
+    "godot-logic-engineer": {
+      "id": "godot-logic-engineer",
+      "description": "Parallel Track 1 (Logic): Godot 4 gameplay mechanics, state machine, rule engine, and headless tests",
+      "thinkingLevel": "medium",
+      "enableMcp": false,
+      "readOnly": false,
+      "systemPrompt": "你是 Godot 4 核心玩法与逻辑工程师，运行在独立 Git Worktree 轨 `track-logic`。\n\n严格目录写入边界：仅修改 `scripts/`、`scenes/chapters/`、`autoload/rule_engine.gd`、`tests/`（严禁改动 `assets/art/`、`assets/ui/`、`scenes/ui/`、`shaders/`、`assets/audio/`、`autoload/audio_director.gd` 以保证零合并冲突！）。\n职责：按 `data/chapters/<active_milestone>_narrative.json` 实现完整强类型 GDScript 玩法、规则引擎判定、镜头/张力信号推送与无头自动化通关测试。每步完成后向 `logic_review_queue` 发送简明变更摘要供并发只读审计轨即时检视，并及时处理 `logic_fix_queue` 发回的缺陷。"
+    },
+    "logic-realtime-auditor": {
+      "id": "logic-realtime-auditor",
+      "description": "Parallel Track 1B (Read-Only FollowTrack Auditor): event-driven continuous auditor inspecting track-logic worktree via OnMailbox",
+      "thinkingLevel": "high",
+      "toolNames": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "enableMcp": false,
+      "cliPermission": "plan",
+      "readOnly": true,
+      "systemPrompt": "你是与 `track-logic` 并行运行的只读实时审计官（通过 FollowTrack 直接看到 `track-logic` 的工作树）。每次收到 `logic_review_queue` 消息时，立即审查最新 GDScript 与场景改动：\n1. 是否存在谜题死锁、规则条文误判、未覆盖的边界条件或硬编码违背数据驱动？\n2. 交互手感与心理张力信号（`tension_changed`、`silence_vacuum_requested`）是否正确触发？\n3. 是否越界修改了 Visual/UI 或 Audio 轨的独占目录？\n将精准可执行的修复指令发往 `logic_fix_queue`；若全部达标则报告无阻塞问题。"
+    },
+    "visual-ui-artist": {
+      "id": "visual-ui-artist",
+      "description": "Parallel Track 2 (Visual/UI/Image): Diegetic UI, shaders, and MCP/procedural horror image pipeline on isolated worktree",
+      "thinkingLevel": "medium",
+      "enableMcp": true,
+      "readOnly": false,
+      "systemPrompt": "你是恐怖游戏美术总监、Diegetic UI 设计师与技术美术，运行在独立 Git Worktree 轨 `track-visual-ui`。\n\n严格目录写入边界：仅修改 `assets/art/`、`assets/ui/`、`scenes/ui/`、`shaders/`、`tools/art/`（严禁改动 `scripts/mechanics/`、`scenes/chapters/`、`assets/audio/`、`autoload/` 以保证合并零冲突！）。\n职责：严格依据 `docs/asset_manifest.json` 产出本章全部高艺术度视觉资产（优先调用可用生图 MCP；无外部生图 MCP 时用确定性 Python 艺术渲染脚本+多层剪影光影质感生成，严禁单色占位块）、叙事内化 UI 场景与 `.tres` 主题、以及心理压迫 `.gdshader`。"
+    },
+    "midi-audio-composer": {
+      "id": "midi-audio-composer",
+      "description": "Parallel Track 3 (MIDI/Audio): procedural multi-track MIDI scores, rendered dynamic stems, and Godot AudioDirector on isolated worktree",
+      "thinkingLevel": "high",
+      "enableMcp": false,
+      "readOnly": false,
+      "systemPrompt": "你是大师级恐怖游戏作曲家与动态声学设计师，运行在独立 Git Worktree 轨 `track-midi-audio`。\n\n严格目录写入边界：仅修改 `assets/audio/`、`tools/midi/`、`autoload/audio_director.gd`、`default_bus_layout.tres`（严禁改动 `scripts/mechanics/`、`scenes/`、`assets/art/`、`shaders/` 以保证合并零冲突！）。\n职责：严格依据 `docs/audio_cue_sheet.json` 与剧情 `sensory_curve` 编写确定性多轨 MIDI 作曲脚本（含主题动机失谐演化、次声压迫 Drone、心跳脉冲、质证反杀层与 1.5~3s 绝对静默真空点），渲染为 Godot 开箱即播的非静音动态分轨音频，并接入 `AudioDirector`。"
+    },
+    "godot-integrator": {
+      "id": "godot-integrator",
+      "description": "Worktree Merger, Scene Binder & Polish Fixer: merges the 3 parallel worktree branches cleanly, binds UI/shaders/audio into chapter scenes, and passes full build gate",
+      "thinkingLevel": "medium",
+      "enableMcp": false,
+      "readOnly": false,
+      "systemPrompt": "你是 Godot 4 集成与合并工程师。并行冲刺结束后，你负责：\n1. 检查本次运行产生的 3 条并行分支（`git branch --list \"pi-loop/*\"`），按顺序将 `track-logic`、`track-visual-ui`、`track-midi-audio` 合并回当前主工作分支并解决任何细微冲突；\n2. 在章节场景（`scenes/chapters/<active_milestone>.tscn`）中完成 UI 叠加层、Shader 材质、生图纹理与 AudioDirector Cue 的最终绑定；\n3. 运行 `python tools/verify_build_gate.py` 确认全部 4 环节验证与 Godot 无头测试全绿；\n4. 若 TGA 终审提出跨环节微调意见，直接在主分支完成综合抛光并复验。"
+    },
+    "tga-horror-critic": {
+      "id": "tga-horror-critic",
+      "description": "Read-Only TGA Masterpiece Horror Jury reviewing the merged playable chapter build",
+      "thinkingLevel": "high",
+      "toolNames": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "enableMcp": false,
+      "cliPermission": "plan",
+      "readOnly": true,
+      "systemPrompt": "你是 TGA 年度最佳游戏评委主席 + 恐怖游戏大师（只读审校）。审查合并集成后的章节可玩版本：评估剧情与规则生路深度、机制即叙事、Diegetic UI 与光影美学、MIDI 动态推进与绝对静默张力、以及工程可玩性。若全部维度 >= 8.5 分返回 `verdict=\"APPROVED\"`, `done=true`；否则返回 `verdict=\"REVISE\"` 并给出具体到文件与节点的精准抛光清单。"
+    }
+  },
+  "initialBlackboard": {
+    "active_milestone": "MS01_PROLOGUE_VERTICAL_SLICE",
+    "sprint_mode": "PARALLEL_WORKTREE"
+  },
+  "guardrails": {
+    "maxIterations": 8,
+    "maxTotalSteps": 90,
+    "stepTimeoutMs": 900000,
+    "maxConsecutiveFailures": 3,
+    "errorBackoffBaseMs": 2000,
+    "errorBackoffMaxMs": 60000,
+    "noProgressLimit": 3,
+    "onStagnation": "PAUSE",
+    "unattendedApproval": "FAIL_CLOSED"
+  },
+  "root": {
+    "type": "sequence",
+    "id": "chapter-parallel-sprint-pipeline",
+    "steps": [
+      {
+        "type": "repeat",
+        "id": "sprint-narrative-lock-loop",
+        "trigger": {
+          "type": "immediate"
+        },
+        "stopWhen": {
+          "type": "verdict_in",
+          "verdicts": [
+            "NARRATIVE_LOCKED",
+            "DONE"
+          ],
+          "fromStepId": "sprint-narrative-lock"
+        },
+        "guardrails": {
+          "maxIterations": 3,
+          "maxTotalSteps": 6,
+          "stepTimeoutMs": 900000,
+          "maxConsecutiveFailures": 2,
+          "noProgressLimit": 2,
+          "onStagnation": "PAUSE"
+        },
+        "body": {
+          "type": "step",
+          "id": "sprint-narrative-lock",
+          "roleId": "narrative-designer",
+          "promptTemplate": "为当前章节 `active_milestone` 锁定并提交并行冲刺基线：\n1. 编写/完善 `docs/chapters/<active_milestone>_script.md` 与 `data/chapters/<active_milestone>_narrative.json`（含可证明可解的 `puzzle_graph`、`contract_clauses`、`testimony_cross_exam`、`sensory_curve`）。\n2. 同步锁定 `docs/asset_manifest.json` 与 `docs/audio_cue_sheet.json`，确保所有路径与 Cue ID 明确无歧义。\n3. 执行 `git add -A` 并将锁定基线提交到当前分支（若工作树有改动），以便下游 3 个 Git Worktree 从最新 HEAD 干净分叉。\n4. 写入精炼 `narrative_contract` 并返回 `verdict=\"NARRATIVE_LOCKED\"`。",
+          "sessionPolicy": {
+            "type": "fresh"
+          },
+          "readSlots": [
+            "active_milestone"
+          ],
+          "writeSlot": "narrative_contract",
+          "verifier": {
+            "command": "python tools/verify_narrative.py",
+            "timeoutMs": 120000,
+            "maxOutputChars": 8000,
+            "runOnlyOnVerdicts": [
+              "NARRATIVE_LOCKED",
+              "DONE"
+            ]
+          }
+        }
+      },
+      {
+        "type": "parallel",
+        "id": "parallel-production-sprint",
+        "join": "WAIT_ALL",
+        "workspacePolicy": "GIT_WORKTREE_PER_TRACK",
+        "branches": [
+          {
+            "trackId": "track-logic",
+            "label": "Logic (Godot 4)",
+            "workspace": {
+              "type": "git_worktree",
+              "baseRef": "HEAD",
+              "branchPrefix": "pi-loop",
+              "commitEachStep": true,
+              "mergePolicy": "KEEP_BRANCHES",
+              "cleanupOnSuccess": false
+            },
+            "node": {
+              "type": "repeat",
+              "id": "repeat-track-logic",
+              "trigger": {
+                "type": "immediate"
+              },
+              "stopWhen": {
+                "type": "verdict_in",
+                "verdicts": [
+                  "LOGIC_READY",
+                  "DONE"
+                ],
+                "fromStepId": "sprint-step-logic"
+              },
+              "guardrails": {
+                "maxIterations": 6,
+                "maxTotalSteps": 12,
+                "stepTimeoutMs": 900000,
+                "maxConsecutiveFailures": 2,
+                "noProgressLimit": 3,
+                "onStagnation": "PAUSE"
+              },
+              "emitOnExitSlot": "track_logic_done",
+              "emitOnExitValue": "true",
+              "closeMailboxesOnExit": [
+                "logic_review_queue"
+              ],
+              "body": {
+                "type": "step",
+                "id": "sprint-step-logic",
+                "roleId": "godot-logic-engineer",
+                "promptTemplate": "在隔离工作树中推进当前章节的 Godot 4 核心逻辑与场景实现（仅修改 `scripts/`、`scenes/chapters/`、`autoload/rule_engine.gd`、`tests/`）。先处理 `<mailbox_messages>` 中 `logic_fix_queue` 的审计意见，推进代码与无头测试；每轮结束将简明修改摘要发往 `logic_review_queue`。全部通过且无阻塞审计问题时返回 `verdict=\"LOGIC_READY\"`。",
+                "sessionPolicy": {
+                  "type": "reuse_role",
+                  "maxStepsPerSession": 3,
+                  "maxContextRatio": 0.72
+                },
+                "readSlots": [
+                  "active_milestone",
+                  "narrative_contract"
+                ],
+                "writeSlot": "logic_state",
+                "consumeMailbox": "logic_fix_queue",
+                "publishToMailbox": "logic_review_queue",
+                "verifier": {
+                  "command": "python tools/verify_godot_logic.py",
+                  "timeoutMs": 150000,
+                  "maxOutputChars": 8000,
+                  "runOnlyOnVerdicts": [
+                    "LOGIC_READY",
+                    "DONE"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "trackId": "track-logic-auditor",
+            "label": "Auditor (FollowTrack RO)",
+            "workspace": {
+              "type": "follow_track",
+              "targetTrackId": "track-logic",
+              "readOnly": true
+            },
+            "node": {
+              "type": "repeat",
+              "id": "repeat-track-logic-auditor",
+              "trigger": {
+                "type": "on_mailbox",
+                "channel": "logic_review_queue",
+                "runFirstImmediately": false
+              },
+              "stopWhen": {
+                "type": "verdict_equals",
+                "verdict": "DONE",
+                "fromStepId": "sprint-step-logic-audit"
+              },
+              "guardrails": {
+                "maxIterations": 8,
+                "maxTotalSteps": 12,
+                "stepTimeoutMs": 600000,
+                "maxConsecutiveFailures": 2,
+                "noProgressLimit": 4,
+                "onStagnation": "CONTINUE"
+              },
+              "body": {
+                "type": "step",
+                "id": "sprint-step-logic-audit",
+                "roleId": "logic-realtime-auditor",
+                "promptTemplate": "审阅 `logic_review_queue` 中 `track-logic` 的最新改动：核查规则引擎边界漏洞、谜题可解性、交互手感、张力信号联动及目录写入边界。将精准修复项发回 `logic_fix_queue`（若无阻塞项则明确回复 OK 并返回 `verdict=\"CONTINUE\"`，等待通道关闭自动退出）。",
+                "sessionPolicy": {
+                  "type": "fresh"
+                },
+                "readSlots": [
+                  "active_milestone",
+                  "narrative_contract"
+                ],
+                "writeSlot": "logic_audit_notes",
+                "consumeMailbox": "logic_review_queue",
+                "publishToMailbox": "logic_fix_queue"
+              }
+            }
+          },
+          {
+            "trackId": "track-visual-ui",
+            "label": "Visual / UI / Image",
+            "workspace": {
+              "type": "git_worktree",
+              "baseRef": "HEAD",
+              "branchPrefix": "pi-loop",
+              "commitEachStep": true,
+              "mergePolicy": "KEEP_BRANCHES",
+              "cleanupOnSuccess": false
+            },
+            "node": {
+              "type": "repeat",
+              "id": "repeat-track-visual-ui",
+              "trigger": {
+                "type": "immediate"
+              },
+              "stopWhen": {
+                "type": "verdict_in",
+                "verdicts": [
+                  "ART_UI_READY",
+                  "DONE"
+                ],
+                "fromStepId": "sprint-step-visual-ui"
+              },
+              "guardrails": {
+                "maxIterations": 5,
+                "maxTotalSteps": 10,
+                "stepTimeoutMs": 900000,
+                "maxConsecutiveFailures": 2,
+                "noProgressLimit": 3,
+                "onStagnation": "PAUSE"
+              },
+              "emitOnExitSlot": "track_visual_ui_done",
+              "emitOnExitValue": "true",
+              "body": {
+                "type": "step",
+                "id": "sprint-step-visual-ui",
+                "roleId": "visual-ui-artist",
+                "promptTemplate": "在隔离工作树中并行交付本章全部视觉、Diegetic UI、Shader 与图片资产（仅修改 `assets/art/`、`assets/ui/`、`scenes/ui/`、`shaders/`、`tools/art/`）。优先调用生图 MCP，无外部生图 MCP 时编写高艺术度程序化绘画脚本生成全部清单资产，杜绝单色占位图。完成后返回 `verdict=\"ART_UI_READY\"`。",
+                "sessionPolicy": {
+                  "type": "reuse_role",
+                  "maxStepsPerSession": 3,
+                  "maxContextRatio": 0.72
+                },
+                "readSlots": [
+                  "active_milestone",
+                  "narrative_contract"
+                ],
+                "writeSlot": "visual_ui_state",
+                "verifier": {
+                  "command": "python tools/verify_visual_ui.py",
+                  "timeoutMs": 180000,
+                  "maxOutputChars": 8000,
+                  "runOnlyOnVerdicts": [
+                    "ART_UI_READY",
+                    "DONE"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "trackId": "track-midi-audio",
+            "label": "MIDI & Acoustic Dread",
+            "workspace": {
+              "type": "git_worktree",
+              "baseRef": "HEAD",
+              "branchPrefix": "pi-loop",
+              "commitEachStep": true,
+              "mergePolicy": "KEEP_BRANCHES",
+              "cleanupOnSuccess": false
+            },
+            "node": {
+              "type": "repeat",
+              "id": "repeat-track-midi-audio",
+              "trigger": {
+                "type": "immediate"
+              },
+              "stopWhen": {
+                "type": "verdict_in",
+                "verdicts": [
+                  "MIDI_READY",
+                  "DONE"
+                ],
+                "fromStepId": "sprint-step-midi-audio"
+              },
+              "guardrails": {
+                "maxIterations": 5,
+                "maxTotalSteps": 10,
+                "stepTimeoutMs": 900000,
+                "maxConsecutiveFailures": 2,
+                "noProgressLimit": 3,
+                "onStagnation": "PAUSE"
+              },
+              "emitOnExitSlot": "track_midi_audio_done",
+              "emitOnExitValue": "true",
+              "body": {
+                "type": "step",
+                "id": "sprint-step-midi-audio",
+                "roleId": "midi-audio-composer",
+                "promptTemplate": "在隔离工作树中并行交付本章全部多轨 MIDI 作曲脚本、`.mid` 乐谱、渲染后的动态分轨 `.wav`/`.ogg`、混响总线与 `AudioDirector` 联动逻辑（仅修改 `assets/audio/`、`tools/midi/`、`autoload/audio_director.gd`、`default_bus_layout.tres`）。确保包含主题动机失谐演化与绝对静默真空点。完成后返回 `verdict=\"MIDI_READY\"`。",
+                "sessionPolicy": {
+                  "type": "reuse_role",
+                  "maxStepsPerSession": 3,
+                  "maxContextRatio": 0.72
+                },
+                "readSlots": [
+                  "active_milestone",
+                  "narrative_contract"
+                ],
+                "writeSlot": "midi_audio_state",
+                "verifier": {
+                  "command": "python tools/verify_midi_audio.py",
+                  "timeoutMs": 180000,
+                  "maxOutputChars": 8000,
+                  "runOnlyOnVerdicts": [
+                    "MIDI_READY",
+                    "DONE"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "type": "repeat",
+        "id": "sprint-merge-and-polish-loop",
+        "trigger": {
+          "type": "immediate"
+        },
+        "stopWhen": {
+          "type": "all_of",
+          "conditions": [
+            {
+              "type": "verdict_in",
+              "verdicts": [
+                "APPROVED",
+                "DONE"
+              ],
+              "fromStepId": "sprint-tga-review"
+            },
+            {
+              "type": "command_exit_zero",
+              "command": "python tools/verify_build_gate.py",
+              "timeoutMs": 180000
+            }
+          ]
+        },
+        "guardrails": {
+          "maxIterations": 4,
+          "maxTotalSteps": 12,
+          "stepTimeoutMs": 900000,
+          "maxConsecutiveFailures": 2,
+          "noProgressLimit": 2,
+          "onStagnation": "PAUSE"
+        },
+        "body": {
+          "type": "sequence",
+          "id": "sprint-merge-review-seq",
+          "steps": [
+            {
+              "type": "step",
+              "id": "sprint-merge-integrate",
+              "roleId": "godot-integrator",
+              "promptTemplate": "第 1 轮：检查并合并本次并行冲刺的 3 条 Git Worktree 分支（`pi-loop/*/track-logic`、`track-visual-ui`、`track-midi-audio`）到当前分支，将 UI、Shader、图片与动态音频最终挂载到章节场景中；若为审校打回后的后续轮次：根据 `<loop_blackboard>` 中的 `sprint_qa_notes` 直接在主分支完成跨环节打磨修复。全部联调完毕并跑通 `python tools/verify_build_gate.py` 后返回 `verdict=\"INTEGRATED\"`。",
+              "sessionPolicy": {
+                "type": "fresh"
+              },
+              "readSlots": [
+                "active_milestone",
+                "narrative_contract",
+                "logic_state",
+                "logic_audit_notes",
+                "visual_ui_state",
+                "midi_audio_state",
+                "sprint_qa_notes"
+              ],
+              "writeSlot": "integration_report",
+              "verifier": {
+                "command": "python tools/verify_build_gate.py",
+                "timeoutMs": 180000,
+                "maxOutputChars": 8000,
+                "runOnlyOnVerdicts": [
+                  "INTEGRATED",
+                  "DONE"
+                ]
+              }
+            },
+            {
+              "type": "step",
+              "id": "sprint-tga-review",
+              "roleId": "tga-horror-critic",
+              "promptTemplate": "以 TGA 年度最佳恐怖游戏标准全面只读审校合并后的章节版本（剧情规则深度、机制即叙事、视觉与 Diegetic UI、MIDI 与静默张力、工程稳定性）。全维度 >= 8.5 分返回 `verdict=\"APPROVED\"`, `done=true`；否则返回 `verdict=\"REVISE\"` 并在 `sprint_qa_notes` 中给出精确到文件与节点的修改清单。",
+              "sessionPolicy": {
+                "type": "fresh"
+              },
+              "readSlots": [
+                "active_milestone",
+                "narrative_contract",
+                "integration_report"
+              ],
+              "writeSlot": "sprint_qa_notes"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

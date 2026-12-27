@@ -24,6 +24,13 @@ import dev.pi.ai.util.contentText
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.cli.config.CliEnvPolicy
 import dev.pi.cli.session.CliBackendRegistry
+import dev.pi.coding.loop.LoopCliRunConfig
+import dev.pi.coding.loop.LoopOrchestrator
+import dev.pi.coding.loop.LoopPlanLoader
+import dev.pi.coding.loop.LoopRuntimeHost
+import dev.pi.coding.loop.LoopStartOptions
+import dev.pi.coding.loop.runLoopCli
+import dev.pi.coding.loop.streamLoopHandleOutput
 import dev.pi.coding.mcp.runMcpCli
 import dev.pi.coding.modes.PrintModeOptions
 import dev.pi.coding.modes.PrintOutputMode
@@ -53,6 +60,7 @@ import dev.pi.tui.core.isJvmInteractiveTty
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -76,16 +84,16 @@ public fun main(args: Array<String>) {
 
 @OptIn(ExperimentalEncodingApi::class)
 public suspend fun runCli(args: List<String>): Int {
-    // Allow leading `--agent-dir <dir>` before `auth` / `mcp` / `cli` subcommand dispatch
+    // Allow leading `--agent-dir <dir>` before `auth` / `mcp` / `cli` / `loop` subcommand dispatch
     var subcommandAgentDir: String? = null
     var dispatchArgs = args
-    if (args.size >= 3 && args[0] == "--agent-dir" && (args[2] == "auth" || args[2] == "mcp" || args[2] == "cli")) {
+    if (args.size >= 3 && args[0] == "--agent-dir" && (args[2] == "auth" || args[2] == "mcp" || args[2] == "cli" || args[2] == "loop")) {
         subcommandAgentDir = args[1]
         dispatchArgs = args.drop(2)
     }
 
     val firstSub = dispatchArgs.firstOrNull()
-    if (firstSub != "auth" && firstSub != "cli" && firstSub != "mcp") {
+    if (firstSub != "auth" && firstSub != "cli" && firstSub != "mcp" && firstSub != "loop") {
         val earlyParsed = parseCliArgs(args)
         if (earlyParsed.errors.isNotEmpty()) {
             for (err in earlyParsed.errors) System.err.println("Error: $err")
@@ -171,6 +179,26 @@ public suspend fun runCli(args: List<String>): Int {
             fs = defaultFileSystem(),
             authManager = authManager,
             terminal = JvmAuthTerminal(),
+        )
+    }
+    if (firstSub == "loop") {
+        val fs = defaultFileSystem()
+        val cwd = currentWorkingDir()
+        return runLoopCli(
+            args = dispatchArgs.drop(1),
+            config = LoopCliRunConfig(
+                cwd = cwd,
+                agentDir = subcommandAgentDir,
+                fs = fs,
+            ),
+            writeStdout = { s ->
+                print(s)
+                System.out.flush()
+            },
+            writeStderr = { s ->
+                System.err.print(s)
+                System.err.flush()
+            },
         )
     }
 
@@ -411,6 +439,8 @@ public suspend fun runCli(args: List<String>): Int {
                         discoverCliModelsOnStart = !parsed.demo,
                         showInspector = session.settingsManager.getShowInspector(),
                         showHardwareCursor = session.settingsManager.getHardwareCursor(),
+                        initialLoopSpec = parsed.loopSpec,
+                        initialResumeLoopId = parsed.resumeLoopId,
                     ),
                 )
                 interactive.run()
@@ -457,6 +487,53 @@ public suspend fun runCli(args: List<String>): Int {
                         } else {
                             promptList[0] = "$stdinText\n\n${promptList[0]}"
                         }
+                    }
+                }
+                if (!parsed.loopSpec.isNullOrBlank() || !parsed.resumeLoopId.isNullOrBlank()) {
+                    if (session.mcpManager != null) {
+                        session.connectMcpServers()
+                    }
+                    val loopHost = LoopRuntimeHost.fromExistingSession(session)
+                    val loopScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+                    return try {
+                        val handle = if (!parsed.resumeLoopId.isNullOrBlank()) {
+                            LoopOrchestrator.resume(
+                                host = loopHost,
+                                runId = parsed.resumeLoopId,
+                                scope = loopScope,
+                            )
+                        } else {
+                            val goal = promptList.joinToString("\n").ifBlank { filePrefix }
+                            val loaded = LoopPlanLoader.resolve(
+                                spec = parsed.loopSpec!!,
+                                goal = goal,
+                                cwd = cwd,
+                                agentDir = parsed.agentDir,
+                                projectTrusted = session.isProjectTrusted,
+                                defaultModelSpec = parsed.model,
+                                fs = fs,
+                            )
+                            LoopOrchestrator.start(
+                                host = loopHost,
+                                plan = loaded.plan,
+                                options = LoopStartOptions(fromProjectConfig = loaded.fromProjectConfig),
+                                scope = loopScope,
+                            )
+                        }
+                        streamLoopHandleOutput(
+                            handle = handle,
+                            jsonMode = effectiveMode == CliMode.JSON,
+                            writeStdout = { s ->
+                                print(s)
+                                System.out.flush()
+                            },
+                            writeStderr = { s ->
+                                System.err.print(s)
+                                System.err.flush()
+                            },
+                        )
+                    } finally {
+                        loopScope.cancel()
                     }
                 }
                 if (promptList.isEmpty() && filePrefix.isEmpty() && fileImages.isEmpty()) {

@@ -1,0 +1,174 @@
+package dev.pi.coding.loop
+
+import dev.pi.ai.model.PiAiJson
+import dev.pi.coding.runtime.AgentSessionEvent
+import dev.pi.coding.runtime.toJsonWireString
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+@Serializable
+public sealed interface LoopEvent {
+    public val runId: String
+    public val timestampMs: Long
+
+    @Serializable
+    @SerialName("loop_run_started")
+    public data class RunStarted(
+        override val runId: String,
+        val planId: String,
+        val planName: String,
+        val goal: String,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_run_status")
+    public data class RunStatusChanged(
+        override val runId: String,
+        val status: LoopRunStatus,
+        val reason: String? = null,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_track_status")
+    public data class TrackStatusChanged(
+        override val runId: String,
+        val trackId: String,
+        val status: TrackRunStatus,
+        val message: String? = null,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_step_started")
+    public data class StepStarted(
+        override val runId: String,
+        val stepRunId: String,
+        val trackId: String,
+        val nodePath: String,
+        val stepId: String,
+        val roleId: String,
+        val iteration: Int,
+        val sessionFile: String? = null,
+        val effectiveCwd: String,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_step_completed")
+    public data class StepCompleted(
+        override val runId: String,
+        val stepRunId: String,
+        val trackId: String,
+        val nodePath: String,
+        val stepId: String,
+        val roleId: String,
+        val iteration: Int,
+        val outcome: StepOutcome,
+        val deltaTokens: Long,
+        val deltaCostUsd: Double,
+        val sessionFile: String? = null,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_verifier_finished")
+    public data class VerifierFinished(
+        override val runId: String,
+        val trackId: String,
+        val stepId: String,
+        val command: String,
+        val passed: Boolean,
+        val outputTail: String,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_blackboard_updated")
+    public data class BlackboardUpdated(
+        override val runId: String,
+        val entry: BlackboardEntry,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_mailbox_posted")
+    public data class MailboxPosted(
+        override val runId: String,
+        val message: MailboxMessage,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_mailbox_closed")
+    public data class MailboxClosed(
+        override val runId: String,
+        val channel: String,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_directive_injected")
+    public data class DirectiveInjected(
+        override val runId: String,
+        val directive: LoopDirective,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_warning")
+    public data class Warning(
+        override val runId: String,
+        val trackId: String? = null,
+        val message: String,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
+    @SerialName("loop_run_completed")
+    public data class RunCompleted(
+        override val runId: String,
+        val status: LoopRunStatus,
+        val reason: String? = null,
+        val totalSteps: Int,
+        val totalTokens: Long,
+        val totalCostUsd: Double,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    /**
+     * In-process forwarded AgentSessionEvent for TUI/NDJSON/RPC streaming without double-escaping JSON.
+     */
+    public data class StepSessionEvent(
+        override val runId: String,
+        val trackId: String,
+        val stepId: String,
+        val roleId: String,
+        val sessionEvent: AgentSessionEvent,
+        override val timestampMs: Long,
+    ) : LoopEvent
+}
+
+/**
+ * Serializes a [LoopEvent] into a single-line NDJSON object without double-escaping nested session events.
+ */
+public fun LoopEvent.toJsonWireString(): String = when (this) {
+    is LoopEvent.StepSessionEvent -> {
+        val rawInner = sessionEvent.toJsonWireString()
+        val runIdJson = PiAiJson.encodeToString(JsonPrimitive(runId))
+        val trackIdJson = PiAiJson.encodeToString(JsonPrimitive(trackId))
+        val stepIdJson = PiAiJson.encodeToString(JsonPrimitive(stepId))
+        val roleIdJson = PiAiJson.encodeToString(JsonPrimitive(roleId))
+        """{"type":"loop_step_session_event","runId":$runIdJson,"trackId":$trackIdJson,"stepId":$stepIdJson,"roleId":$roleIdJson,"timestampMs":$timestampMs,"event":$rawInner}"""
+    }
+    else -> PiAiJson.encodeToString(LoopEvent.serializer(), this)
+}
+
+public fun LoopEvent.toJsonWireObject(): JsonObject =
+    PiAiJson.parseToJsonElement(toJsonWireString()) as JsonObject

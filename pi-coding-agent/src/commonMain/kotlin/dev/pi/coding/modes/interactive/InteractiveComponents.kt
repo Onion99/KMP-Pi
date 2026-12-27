@@ -13,6 +13,9 @@ import dev.pi.ai.model.isCliBackend
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.coding.cli.PI_KMP_VERSION
 import dev.pi.coding.compaction.estimateContextTokens
+import dev.pi.coding.loop.LoopRunSnapshot
+import dev.pi.coding.loop.LoopRunStatus
+import dev.pi.coding.loop.TrackRunStatus
 import dev.pi.coding.mcp.McpConnectionStatus
 import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.platform.userHomeDir
@@ -104,8 +107,10 @@ public class HeaderComponent(
     private val isSplitActive: () -> Boolean = { false },
     private val toolCountProvider: () -> Int = { 0 },
     private val scrollInfoProvider: () -> Pair<Boolean, Int> = { true to 0 },
+    private val sessionProvider: () -> AgentSession = { session },
 ) : Component {
     private val shortCwd: String = compactWorkspacePath(session.cwd)
+    private var cachedSessionRef: AgentSession? = null
     private var cachedMessagesRef: List<AgentMessage>? = null
     private var cachedEstTokens: Long = 0L
     private var cachedWidth: Int = -1
@@ -127,17 +132,18 @@ public class HeaderComponent(
     }
 
     override fun render(width: Int): List<String> {
-        val (mcpConnected, mcpTotal) = session.mcpManager?.getStatusCounts() ?: (0 to 0)
-        val model = session.model
-        val thinking = session.thinkingLevel
+        val activeSession = sessionProvider()
+        val (mcpConnected, mcpTotal) = activeSession.mcpManager?.getStatusCounts() ?: (0 to 0)
+        val model = activeSession.model
+        val thinking = activeSession.thinkingLevel
         val split = isSplitActive()
         val toolCount = toolCountProvider()
         val (following, linesBelow) = scrollInfoProvider()
         val themeVer = InteractiveTheme.version
         val style = InteractiveTheme.current.style
-        val msgs = session.messages
+        val msgs = activeSession.messages
         val estTokens = if (style == PiTuiStyle.MONOLITH) {
-            if (msgs !== cachedMessagesRef) {
+            if (msgs !== cachedMessagesRef || activeSession !== cachedSessionRef) {
                 estimateContextTokens(msgs).also {
                     cachedMessagesRef = msgs
                     cachedEstTokens = it
@@ -151,6 +157,7 @@ public class HeaderComponent(
 
         if (
             cachedLines != null &&
+            cachedSessionRef === activeSession &&
             cachedWidth == width &&
             cachedModel == model &&
             cachedThinking == thinking &&
@@ -165,6 +172,7 @@ public class HeaderComponent(
         ) {
             return cachedLines!!
         }
+        cachedSessionRef = activeSession
 
         val stageColor = InteractiveTheme.effortColor(thinking)
         val stageRgb = InteractiveTheme.chapterRgb(thinking)
@@ -305,8 +313,10 @@ public class HeaderComponent(
 public class WelcomeBannerComponent(
     private val session: AgentSession,
     private val isSplitActive: () -> Boolean = { false },
+    private val sessionProvider: () -> AgentSession = { session },
 ) : Component {
     private val shortCwd: String = compactWorkspacePath(session.cwd)
+    private var cachedSessionRef: AgentSession? = null
     private var visible: Boolean = true
     private var cachedWidth: Int = -1
     private var cachedModel: Model? = null
@@ -329,12 +339,14 @@ public class WelcomeBannerComponent(
 
     override fun render(width: Int): List<String> {
         if (!visible) return emptyList()
-        val model = session.model
-        val thinking = session.thinkingLevel
+        val activeSession = sessionProvider()
+        val model = activeSession.model
+        val thinking = activeSession.thinkingLevel
         val split = isSplitActive()
         val themeVer = InteractiveTheme.version
         if (
             cachedLines != null &&
+            cachedSessionRef === activeSession &&
             cachedWidth == width &&
             cachedModel == model &&
             cachedThinking == thinking &&
@@ -343,6 +355,7 @@ public class WelcomeBannerComponent(
         ) {
             return cachedLines!!
         }
+        cachedSessionRef = activeSession
 
         val blank = InteractiveTheme.canvasBlank(width)
         val stageRgb = InteractiveTheme.chapterRgb(thinking)
@@ -1867,8 +1880,14 @@ public class InspectorPanelComponent(
     private val recentToolsProvider: () -> List<InspectorToolEntry>,
     private val extensionWidgetsProvider: () -> List<ExtensionWidgetSnapshot> = { emptyList() },
     private val extensionStatusesProvider: () -> List<ExtensionStatusSnapshot> = { emptyList() },
+    private val sessionProvider: () -> AgentSession = { session },
+    private val loopSnapshotProvider: () -> LoopRunSnapshot? = { null },
+    private val focusedLoopTrackProvider: () -> String? = { null },
 ) : SizedComponent {
     private val shortCwd: String = compactWorkspacePath(session.cwd)
+    private var cachedSessionRef: AgentSession? = null
+    private var cachedLoopSnap: LoopRunSnapshot? = null
+    private var cachedFocusedTrack: String? = null
     private var cachedMessagesRef: List<AgentMessage>? = null
     private var cachedStats: SessionStats? = null
     private var cachedEstTokens: Long = 0L
@@ -1899,10 +1918,13 @@ public class InspectorPanelComponent(
     override fun render(width: Int): List<String> = render(width, 26)
 
     override fun render(width: Int, height: Int): List<String> {
-        val msgs = session.messages
-        val messagesChanged = msgs !== cachedMessagesRef
-        val stats = session.getSessionStats()
-        val statsChanged = stats !== cachedStats
+        val activeSession = sessionProvider()
+        val loopSnap = loopSnapshotProvider()
+        val focusedTrack = focusedLoopTrackProvider()
+        val msgs = activeSession.messages
+        val messagesChanged = msgs !== cachedMessagesRef || activeSession !== cachedSessionRef
+        val stats = activeSession.getSessionStats()
+        val statsChanged = stats !== cachedStats || activeSession !== cachedSessionRef
         val estTokens: Long = if (messagesChanged || cachedStats == null) {
             estimateContextTokens(msgs).also {
                 cachedMessagesRef = msgs
@@ -1913,24 +1935,27 @@ public class InspectorPanelComponent(
         }
         if (statsChanged) cachedStats = stats
 
-        val model = session.model
-        val thinking = session.thinkingLevel
-        val sessionName = session.sessionName
+        val model = activeSession.model
+        val thinking = activeSession.thinkingLevel
+        val sessionName = activeSession.sessionName
         val showThinking = showThinkingProvider()
         val expandTools = expandToolsProvider()
         val tools = recentToolsProvider()
-        val pendingQueueCount = session.pendingMessageCount
-        val mcpSnaps = session.mcpManager?.getSnapshots() ?: EMPTY_MCP_SNAPS
+        val pendingQueueCount = activeSession.pendingMessageCount
+        val mcpSnaps = activeSession.mcpManager?.getSnapshots() ?: EMPTY_MCP_SNAPS
         val extWidgets = extensionWidgetsProvider()
         val extStatuses = extensionStatusesProvider()
-        val cliPolicy = if (model.isCliBackend) session.effectiveCliPermissionPolicy() else null
-        val cliBindingId = if (model.isCliBackend) session.currentCliBinding(model.provider)?.remoteSessionId?.take(10) else null
+        val cliPolicy = if (model.isCliBackend) activeSession.effectiveCliPermissionPolicy() else null
+        val cliBindingId = if (model.isCliBackend) activeSession.currentCliBinding(model.provider)?.remoteSessionId?.take(10) else null
         val themeVer = InteractiveTheme.version
 
         if (
             !messagesChanged &&
             !statsChanged &&
             cachedLines != null &&
+            cachedSessionRef === activeSession &&
+            cachedLoopSnap === loopSnap &&
+            cachedFocusedTrack == focusedTrack &&
             cachedWidth == width &&
             cachedHeight == height &&
             cachedModel == model &&
@@ -2048,6 +2073,48 @@ public class InspectorPanelComponent(
             }
         }
 
+        // LOOP ORCHESTRATOR HUD (zero overhead when idle)
+        if (loopSnap != null) {
+            section("LOOP")
+            val statusStyled = when (loopSnap.status) {
+                LoopRunStatus.RUNNING -> InteractiveTheme.success("● RUNNING")
+                LoopRunStatus.PAUSED, LoopRunStatus.PAUSED_CONFLICT -> InteractiveTheme.warning("‖ ${loopSnap.status.name}")
+                LoopRunStatus.COMPLETED -> InteractiveTheme.accent("✓ COMPLETED")
+                LoopRunStatus.FAILED -> InteractiveTheme.error("✗ FAILED")
+                else -> InteractiveTheme.muted(loopSnap.status.name)
+            }
+            rows += truncateToWidth("$statusStyled " + InteractiveTheme.muted("· ${loopSnap.totalSteps} steps"), innerW)
+            val tokLabel = if (loopSnap.totalTokens >= 1_000L) "${loopSnap.totalTokens / 1_000L}k tok" else "${loopSnap.totalTokens} tok"
+            rows += truncateToWidth(
+                InteractiveTheme.secondary(loopSnap.planName) + InteractiveTheme.muted(" · $tokLabel"),
+                innerW,
+            )
+            if (loopSnap.tracks.isNotEmpty()) {
+                for ((idx, tr) in loopSnap.tracks.values.take(if (compact) 3 else 5).withIndex()) {
+                    val isFocused = focusedTrack == tr.trackId
+                    val prefix = if (isFocused) InteractiveTheme.accent("▸") else InteractiveTheme.muted(" ")
+                    val icon = when (tr.status) {
+                        TrackRunStatus.RUNNING -> InteractiveTheme.success("●")
+                        TrackRunStatus.WAITING -> InteractiveTheme.warning("◌")
+                        TrackRunStatus.PAUSED -> InteractiveTheme.warning("‖")
+                        TrackRunStatus.COMPLETED -> InteractiveTheme.accent("✓")
+                        TrackRunStatus.FAILED -> InteractiveTheme.error("✗")
+                        else -> InteractiveTheme.muted("·")
+                    }
+                    val detail = tr.activeRoleId?.let { "$it#${tr.iteration}" } ?: tr.lastVerdict.orEmpty()
+                    rows += truncateToWidth(
+                        "$prefix${idx + 1}:$icon ${InteractiveTheme.primary(tr.label)} ${InteractiveTheme.muted(detail)}",
+                        innerW,
+                    )
+                }
+            }
+            if (loopSnap.mailboxDepths.values.any { it > 0 }) {
+                val mbSummary = loopSnap.mailboxDepths.entries.filter { it.value > 0 }
+                    .joinToString(" ") { "${it.key}:${it.value}" }
+                rows += truncateToWidth(InteractiveTheme.muted("mail: $mbSummary"), innerW)
+            }
+        }
+
         // MCP
         section("MCP")
         if (mcpSnaps.isEmpty()) {
@@ -2137,6 +2204,9 @@ public class InspectorPanelComponent(
             out += railCell + InteractiveTheme.fillSurface(content, panelW, bgInsp)
         }
 
+        cachedSessionRef = activeSession
+        cachedLoopSnap = loopSnap
+        cachedFocusedTrack = focusedTrack
         cachedWidth = width
         cachedHeight = height
         cachedModel = model
@@ -2172,8 +2242,12 @@ public class FooterComponent(
     private val toastProvider: () -> String? = { null },
     private val scrollInfoProvider: () -> Pair<Boolean, Int> = { true to 0 },
     private val extensionStatusTextProvider: () -> String? = { null },
+    private val sessionProvider: () -> AgentSession = { session },
+    private val loopHudProvider: () -> String? = { null },
 ) : Component {
     private val shortCwd: String = compactWorkspacePath(session.cwd)
+    private var cachedSessionRef: AgentSession? = null
+    private var cachedLoopHud: String? = null
     private var cachedMessagesRef: List<AgentMessage>? = null
     private var cachedStats: SessionStats? = null
     private var cachedEstTokens: Long = 0L
@@ -2200,10 +2274,12 @@ public class FooterComponent(
     }
 
     override fun render(width: Int): List<String> {
-        val msgs = session.messages
-        val messagesChanged = msgs !== cachedMessagesRef
-        val stats = session.getSessionStats()
-        val statsChanged = stats !== cachedStats
+        val activeSession = sessionProvider()
+        val loopHud = loopHudProvider()
+        val msgs = activeSession.messages
+        val messagesChanged = msgs !== cachedMessagesRef || activeSession !== cachedSessionRef
+        val stats = activeSession.getSessionStats()
+        val statsChanged = stats !== cachedStats || activeSession !== cachedSessionRef
         val estTokens: Long = if (messagesChanged || cachedStats == null) {
             estimateContextTokens(msgs).also {
                 cachedMessagesRef = msgs
@@ -2214,17 +2290,17 @@ public class FooterComponent(
         }
         if (statsChanged) cachedStats = stats
 
-        val model = session.model
-        val thinking = session.thinkingLevel
-        val sessionName = session.sessionName
-        val (mcpConnected, mcpTotal) = session.mcpManager?.getStatusCounts() ?: (0 to 0)
+        val model = activeSession.model
+        val thinking = activeSession.thinkingLevel
+        val sessionName = activeSession.sessionName
+        val (mcpConnected, mcpTotal) = activeSession.mcpManager?.getStatusCounts() ?: (0 to 0)
         val showThinking = showThinkingProvider()
         val expandTools = expandToolsProvider()
         val toast = toastProvider()
-        val extStatus = extensionStatusTextProvider()
+        val extStatus = loopHud ?: extensionStatusTextProvider()
         val (following, linesBelow) = scrollInfoProvider()
         val cliBadge = if (model.isCliBackend) {
-            formatCliPolicyBadge(model.provider, session.effectiveCliPermissionPolicy())
+            formatCliPolicyBadge(model.provider, activeSession.effectiveCliPermissionPolicy())
         } else {
             ""
         }
@@ -2234,6 +2310,8 @@ public class FooterComponent(
             !messagesChanged &&
             !statsChanged &&
             cachedLines != null &&
+            cachedSessionRef === activeSession &&
+            cachedLoopHud == loopHud &&
             cachedWidth == width &&
             cachedModel == model &&
             cachedThinkingLevel == thinking &&
@@ -2311,6 +2389,8 @@ public class FooterComponent(
                 InteractiveTheme.fillCanvas(line, width)
             },
         )
+        cachedSessionRef = activeSession
+        cachedLoopHud = loopHud
         cachedWidth = width
         cachedModel = model
         cachedThinkingLevel = thinking

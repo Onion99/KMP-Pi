@@ -75,6 +75,7 @@ public data class CreateAgentSessionOptions(
     val cliEnvPolicy: CliEnvPolicy? = null,
     val cliDebugLogPath: String? = null,
     val cliBackendRegistry: CliBackendRegistry? = null,
+    val ownsCliBackendRegistry: Boolean? = null,
     val baseUrl: String? = null,
     val apiKey: String? = null,
     val thinkingLevel: ThinkingLevel? = null,
@@ -87,6 +88,7 @@ public data class CreateAgentSessionOptions(
     val sessionManager: SessionManager? = null,
     val settingsManager: SettingsManager? = null,
     val modelRegistry: ModelRegistry? = null,
+    val skipModelRegistryMutation: Boolean = false,
     val authManager: AuthManager? = null,
     val apiRegistry: ApiRegistry? = null,
     val streamFn: StreamFn? = null,
@@ -96,6 +98,8 @@ public data class CreateAgentSessionOptions(
     val enableMcp: Boolean = true,
     val trustProjectConfig: Boolean? = null,
     val mcpManager: McpManager? = null,
+    val ownsMcpManager: Boolean? = null,
+    val forwardedMcpServers: List<CliMcpServerSpec>? = null,
     val mcpServers: Map<String, McpServerConfig> = emptyMap(),
     val mcpTransportFactory: ((name: String, config: McpServerConfig, authProvider: McpAuthProvider?) -> McpTransport)? = null,
     val fs: FileSystem = defaultFileSystem(),
@@ -118,60 +122,67 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         includeProjectSettings = projectTrusted,
     )
     val modelRegistry = options.modelRegistry ?: ModelRegistry()
-    val loadedModels = ModelsConfigLoader.load(
-        cwd = cwd,
-        agentDir = options.agentDir,
-        explicitPath = options.modelsConfigPath,
-        includeProjectConfig = projectTrusted,
-        fs = fs,
-    )
-    ModelsConfigLoader.applyTo(modelRegistry, loadedModels)
+    val mutateModelRegistry = !options.skipModelRegistryMutation
+    val loadedModels = if (mutateModelRegistry) {
+        ModelsConfigLoader.load(
+            cwd = cwd,
+            agentDir = options.agentDir,
+            explicitPath = options.modelsConfigPath,
+            includeProjectConfig = projectTrusted,
+            fs = fs,
+        ).also { ModelsConfigLoader.applyTo(modelRegistry, it) }
+    } else {
+        null
+    }
     val authManager = options.authManager ?: createCodingAgentAuthManager(agentDir = options.agentDir)
     val cliSettings = settingsManager.getCliBackendsSettings()
-    val customCliModels = loadedModels.models.filter { isCliProvider(it.provider) }
+    val customCliModels = loadedModels?.models?.filter { isCliProvider(it.provider) } ?: emptyList()
     val cliDiscoveryCachePath = if (fs === defaultFileSystem()) {
         fs.resolve(resolveAgentDir(options.agentDir, fs), "cli-discovery-cache.json")
     } else {
         null
     }
+    val ownsCliBackendRegistry = options.ownsCliBackendRegistry ?: true
     val cliRegistry = options.cliBackendRegistry ?: CliBackendRegistry(
         processPool = CliProcessPool(idleTimeoutMs = cliSettings.idleTimeoutMs),
         discoveryCachePath = cliDiscoveryCachePath,
     )
     cliRegistry.syncCustomAcpDrivers(cliSettings)
-    for ((rawName, cfg) in cliSettings.customAcp) {
-        if (!cfg.enabled) continue
-        val acpProvider = if (rawName.startsWith("acp-", ignoreCase = true)) rawName.lowercase() else "acp-${rawName.lowercase()}"
-        if (modelRegistry.find(acpProvider, cfg.defaultModel) == null) {
-            modelRegistry.register(
-                Model(
-                    id = cfg.defaultModel,
-                    name = "$rawName (ACP CLI)",
-                    api = KnownApi.CLI_ACP,
-                    provider = acpProvider,
-                    baseUrl = "",
-                    reasoning = true,
-                    input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
-                    cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-                ),
+    if (mutateModelRegistry) {
+        for ((rawName, cfg) in cliSettings.customAcp) {
+            if (!cfg.enabled) continue
+            val acpProvider = if (rawName.startsWith("acp-", ignoreCase = true)) rawName.lowercase() else "acp-${rawName.lowercase()}"
+            if (modelRegistry.find(acpProvider, cfg.defaultModel) == null) {
+                modelRegistry.register(
+                    Model(
+                        id = cfg.defaultModel,
+                        name = "$rawName (ACP CLI)",
+                        api = KnownApi.CLI_ACP,
+                        provider = acpProvider,
+                        baseUrl = "",
+                        reasoning = true,
+                        input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
+                        cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+                    ),
+                )
+            }
+        }
+        val cachedCliModels = cliRegistry.getCachedModelsByProviderSync(cliSettings)
+        if (cachedCliModels.isNotEmpty()) {
+            cliRegistry.syncModelsToRegistry(
+                registry = modelRegistry,
+                discoveredByProvider = cachedCliModels,
+                settings = cliSettings,
+                preservedModels = customCliModels,
             )
         }
-    }
-    val cachedCliModels = cliRegistry.getCachedModelsByProviderSync(cliSettings)
-    if (cachedCliModels.isNotEmpty()) {
-        cliRegistry.syncModelsToRegistry(
-            registry = modelRegistry,
-            discoveredByProvider = cachedCliModels,
-            settings = cliSettings,
-            preservedModels = customCliModels,
-        )
-    }
-    if (!modelRegistry.hasAuthAvailabilityChecker()) {
-        modelRegistry.setAuthAvailabilityChecker { prov ->
-            if (isCliProvider(prov)) {
-                cliRegistry.isProviderAvailableSync(prov, settingsManager.getCliBackendsSettings())
-            } else {
-                authManager.isProviderConfiguredSync(prov)
+        if (!modelRegistry.hasAuthAvailabilityChecker()) {
+            modelRegistry.setAuthAvailabilityChecker { prov ->
+                if (isCliProvider(prov)) {
+                    cliRegistry.isProviderAvailableSync(prov, settingsManager.getCliBackendsSettings())
+                } else {
+                    authManager.isProviderConfiguredSync(prov)
+                }
             }
         }
     }
@@ -346,10 +357,16 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         !projectTrusted &&
         ProjectTrustStore.hasProjectMcpConfig(cwd, fs)
 
+    val ownsMcpManager = options.ownsMcpManager ?: true
     val forwardedMcpSpecs = mutableListOf<CliMcpServerSpec>()
     val resolvedMcpManager: McpManager? = when {
         !options.enableMcp -> null
-        options.mcpManager != null -> options.mcpManager
+        options.mcpManager != null -> {
+            if (options.forwardedMcpServers != null) {
+                forwardedMcpSpecs += options.forwardedMcpServers
+            }
+            options.mcpManager
+        }
         else -> {
             val loadedMcp = McpConfigLoader.load(
                 cwd = cwd,
@@ -361,22 +378,26 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
                 putAll(loadedMcp.servers)
                 putAll(options.mcpServers)
             }
-            for ((name, cfg) in mergedServers) {
-                if (!cfg.enabled) continue
-                when (cfg) {
-                    is McpStdioServerConfig -> forwardedMcpSpecs += CliMcpServerSpec(
-                        name = name,
-                        transport = "stdio",
-                        command = cfg.command,
-                        args = cfg.args,
-                        env = cfg.env,
-                    )
-                    is McpHttpServerConfig -> forwardedMcpSpecs += CliMcpServerSpec(
-                        name = name,
-                        transport = "http",
-                        url = cfg.url,
-                        headers = cfg.headers,
-                    )
+            if (options.forwardedMcpServers != null) {
+                forwardedMcpSpecs += options.forwardedMcpServers
+            } else {
+                for ((name, cfg) in mergedServers) {
+                    if (!cfg.enabled) continue
+                    when (cfg) {
+                        is McpStdioServerConfig -> forwardedMcpSpecs += CliMcpServerSpec(
+                            name = name,
+                            transport = "stdio",
+                            command = cfg.command,
+                            args = cfg.args,
+                            env = cfg.env,
+                        )
+                        is McpHttpServerConfig -> forwardedMcpSpecs += CliMcpServerSpec(
+                            name = name,
+                            transport = "http",
+                            url = cfg.url,
+                            headers = cfg.headers,
+                        )
+                    }
                 }
             }
             if (mergedServers.isEmpty()) null else McpManager(
@@ -443,6 +464,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             debugLogSink = debugSink,
             toolResultGuard = { toolName, result -> OutputGuard.guardResult(toolName, result, fs) },
         ),
+        ownsRegistry = ownsCliBackendRegistry,
     )
     val routingRunner = RoutingAgentTurnRunner(
         localRunner = LocalLoopTurnRunner { effectiveStreamFn },
@@ -547,6 +569,8 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         cliDebugLogSink = debugSink,
         extensionRegistry = extensionRegistry,
         modelFallbackMessage = modelFallbackMessage,
+        ownsMcpManager = ownsMcpManager,
+        ownsCliBackendRegistry = ownsCliBackendRegistry,
         onDispose = {
             if (ownedApiRegistryLazy?.isInitialized() == true) {
                 ownedApiRegistryLazy.value.close()

@@ -186,6 +186,7 @@ public class FilterableSelectModal(
 public enum class PaletteCategory(public val label: String) {
     MODEL("MODEL"),
     ACTION("ACTION"),
+    LOOP("LOOP"),
     THEME("THEME"),
     SESSION("SESSION"),
     COMMAND("CMD"),
@@ -435,6 +436,7 @@ public class CommandPaletteComponent(
                     val catStyled = when (item.category) {
                         PaletteCategory.MODEL -> InteractiveTheme.accent(catText)
                         PaletteCategory.ACTION -> InteractiveTheme.toolBadge(catText)
+                        PaletteCategory.LOOP -> InteractiveTheme.accentBold(catText)
                         PaletteCategory.THEME -> InteractiveTheme.warning(catText)
                         PaletteCategory.SESSION -> InteractiveTheme.success(catText)
                         PaletteCategory.COMMAND -> InteractiveTheme.secondary(catText)

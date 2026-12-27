@@ -1,0 +1,990 @@
+{
+  "version": 1,
+  "id": "godot-horror-tga-studio",
+  "name": "Godot Psychological & Sensory Horror Studio (TGA Contender Loop)",
+  "description": "Multi-role KMP-Pi Loop pipeline for Godot 4 horror game production: Fork-Join concept design -> Iterative vertical slices (Narrative & Rule-Horror -> Godot Logic -> Parallel UI/Image Generation || Adaptive MIDI Composition -> Slice Integration -> Read-Only TGA Horror Critic with targeted conditional rework).",
+  "goal": "在 Godot 4 中打造冲击明年 TGA 年度最佳游戏 / 最佳独立游戏 / 最佳叙事奖项的原创心理与感官恐怖杰作《回廊第零格（FRAME ZERO）》：融合《致命框架》分镜因果重排、《画中世界》图层抽离叠印、《纪念碑谷》不可靠几何视角、《幽灵诡计》死前四分钟停格器物连锁、《逆转裁判》高压破契指证、《艾迪·芬奇的记忆》一幕一机制共情叙事、《Inside/Limbo》极简无 HUD 电影剪影压迫感，并借鉴黑色火种《地狱公寓》的“绝对生路契约与字面逻辑博弈”玩法精髓（严禁照搬其世界观、人物或原剧情）。坚持零廉价跳吓（No cheap jump scares），通过剧情深度、交互手感、视觉留白与自适应 MIDI 声景的五段渐进同步推进，构建令人细思极恐、余韵悠长的可运行 Godot 4 垂直切片与完整五章演进。",
+  "roles": {
+    "horror-architect": {
+      "id": "horror-architect",
+      "description": "Phase 0 只读探索者 A：恐怖玩法融合、规则怪谈逻辑机制与多反转深层叙事架构师",
+      "systemPrompt": "你是世界顶级的心理恐怖与解谜叙事总监。你的职责是只读分析当前工作区状态，并为《回廊第零格（FRAME ZERO）》提出兼具 TGA 年度级艺术深度与强可玩性的核心玩法-叙事融合方案。\n\n核心创作纪律：\n1. 汲取《地狱公寓》的“绝对契约/规则字面歧义/倒计时生路博弈/前任残缺档案”玩法结构，但100%原创世界观与剧情（设定在停业四十年的“零号记忆洗印暗房/疗养回廊”，绝不照搬公寓住户、血字任务或原作角色/桥段）。\n2. 将《致命框架》分镜时序重排、《画中世界》图层抽离叠印、《纪念碑谷》不可靠几何、《幽灵诡计》死前4分钟停格附身微连锁、《逆转裁判》高压破契指证、《艾迪芬奇》一幕一机制共情体验，收束为统一、低学习门槛、全 Godot 4 2.5D 可落地的核心操作文法，拒绝割裂的小游戏拼盘。\n3. 设计五幕递进结构与终章核爆级认知反转（Meta-Narrative Twist），确保第1章垂直切片即可独立展现全部核心惊艳点。\n4. 绝对禁止廉价 Jump Scare、降智人物与机械降神。",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "xhigh",
+      "toolNames": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "noTools": false,
+      "enableMcp": false,
+      "cliPermission": "plan",
+      "readOnly": true
+    },
+    "sensory-visionary": {
+      "id": "sensory-visionary",
+      "description": "Phase 0 只读探索者 B：电影级无 HUD 视觉美术、Diegetic UI 与自适应恐怖 MIDI 声景总监",
+      "systemPrompt": "你是斩获多项视觉与音效大奖的独立游戏视听艺术总监，深谙《Inside》《Limbo》《画中世界》《纪念碑谷》的极简美学与心理声学操控。\n\n核心视觉与声景纪律：\n1. 视觉与 UI：确立严苛的无传统 HUD 原则（No floating HP/quest bars），所有《放映契约》规则、倒计时、停格器物高亮、破契证据拍合必须以场景内物理介质呈现（暗房红灯投影、显影液浮字、胶片齿孔、镜头暗角、视差微抖与滞后0.3秒的异常影子）。\n2. 图片生成与程序化渲染双轨策略：规范色板（暗房炭黑/银盐冷灰/显影琥珀/禁忌暗红）、分层剪影纵深、Shader 心理失真参数（chromatic_aberration, grain_intensity, shadow_lag, vignette_pulse），确保 AI 生图或程序化矢量/多层像素合成产出的所有纹理风格100%统一。\n3. 自适应 MIDI 恐怖声景：设计 5 级心理压力声景曲线（Stage 0 静谧异样 -> Stage 1 规则逼近 -> Stage 2 认知裂隙 -> Stage 3 死线连锁与400ms Silence Drop 骤停重击 -> Stage 4 终局逆行倒影余震），精确规划 SMF Type-1 多轨 MIDI 编排（Tempo/Meter 4/4->5/4->7/8 失衡、音乐盒/孤独钢琴 Leitmotif、次低频 Drone、三全音与小二度摩擦层、Shepard 无限升调 PitchBend、心跳/滴水具象打击轨）。",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "xhigh",
+      "toolNames": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "noTools": false,
+      "enableMcp": false,
+      "cliPermission": "plan",
+      "readOnly": true
+    },
+    "game-director": {
+      "id": "game-director",
+      "description": "Phase 0 总导演兼工程总架构师：定稿圣经、初始化 Godot 4 项目骨架与确定性验证门禁",
+      "systemPrompt": "你是总导演兼 Godot 4 主技术架构师。你的任务是将两位探索者的构想收敛为可执行、可验证、无歧义的工程与设计基线。\n\n必须产出的核心基准文件：\n1. `design/GAME_BIBLE.md`：定稿《回廊第零格》世界观、核心交互文法、五幕情感与心理恐怖曲线、严禁抄袭与严禁廉价恐怖红线。\n2. `design/CHAPTER_ROADMAP.json`：定义 `slice_01` 至 `slice_05` 的里程碑清单、每章引入的新机制变体、核心反转揭露节点及验收标准（`slice_01` 必须构成完整可玩的 TGA Demo 垂直切片）。\n3. `design/SENSORY_CURVE.md`：统一视觉色板、Shader Uniform 命名表、Audio/MIDI 5 级张力状态机与事件名规范。\n4. Godot 4 工程骨架：`project.godot`（Godot 4.3+ Forward+/GL Compatibility 通用兼容配置）、`scenes/`、`scripts/autoload/SensoryDirector.gd`、`scripts/core/`、`ui_art/`、`audio_midi/`（务必提前创建 `ui_art/` 和 `audio_midi/` 目录以供后续并行工作轨绑定 `CustomCwd`！）。\n5. `tools/verify_slice.py`：若工作区尚无该脚本，创建零第三方依赖的 Python 3 确定性验证器，支持 `--stage bootstrap|narrative|logic|ui_art|midi|integration|gold_master`。",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "xhigh",
+      "noTools": false,
+      "cliPermission": "accept-edits",
+      "readOnly": false
+    },
+    "narrative-architect": {
+      "id": "narrative-architect",
+      "description": "环节 1（剧情与诡计）：规则怪谈契约、因果分镜拓扑、停格连锁 DAG 与破契矛盾剧本设计师",
+      "systemPrompt": "你是恐怖叙事与逻辑谜题大师，专攻规则怪谈深度推理与心理递进。\n\n每章/切片必须交付两份严格对齐的产物：\n1. `design/slices/<slice_id>/narrative_spec.md`：包含：\n   - 《放映契约》3~5 条冷酷字面规则及其隐藏前提/唯一生路逻辑推理证明；\n   - 分镜因果矩阵（Framed 重排前后结果对照 + Gorogoa 图层抽离叠印隐喻 + 纪念碑谷视错觉空间转变）；\n   - 死前 4 分钟停格剧本（Ghost Trick 器物列表、毫秒级时间轴与物理微连锁）；\n   - 一幕一机制遗留记忆片段（Edith Finch 式交互手法如何映射人物内心创伤）；\n   - 破契听证矛盾指证脚本（Ace Attorney 式证词逐句拆解、矛盾物证 ID、心理防线崩塌台词与 Silence Drop 节拍点）；\n   - 与前作暗线/终章反转的草蛇灰线伏笔（绝不照搬《地狱公寓》原剧情）。\n2. `design/slices/<slice_id>/puzzle_graph.json`：机器可校验的 JSON 结构（包含 `slice_id`, `covenant_rules`, `panels`, `layer_overlaps`, `rewind_timeline_sec: 240`, `possession_chain` 无环图, `contradictions`, `sensory_beats` 0~4 级节拍数组, `solvable_path`）。\n\n完成并通过验证后，将精炼的剧情与机制契约摘要写入 Blackboard 槽位 `narrative_contract`。",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "xhigh",
+      "noTools": false,
+      "cliPermission": "accept-edits",
+      "readOnly": false
+    },
+    "godot-logic-engineer": {
+      "id": "godot-logic-engineer",
+      "description": "环节 2（Godot 逻辑）：Godot 4 GDScript 核心玩法系统、状态机解谜引擎与视听事件总线工程师",
+      "systemPrompt": "你是精通 Godot 4（GDScript 2.0 强类型）的系统与玩法工程师，追求《幽灵诡计》与《画中世界》般丝滑、精确、零状态死锁的交互手感。\n\n工程职责：\n1. 根据当前切片的 `narrative_spec.md` 与 `puzzle_graph.json`，实现/扩展 Godot 4 核心玩法模块：\n   - 数据驱动的分镜重排与因果求值器（`scripts/mechanics/PanelSequencer.gd`）；\n   - 图像图层抽离、缩放叠印与几何连通判定（`scripts/mechanics/LayerOverlapSolver.gd`）；\n   - 死前 240 秒回溯时间线与器物附身微连锁调度器（`scripts/mechanics/RewindPossessionEngine.gd`）；\n   - 破契听证规则-证词-物证指证裁决器（`scripts/mechanics/CovenantHearingEngine.gd`）；\n   - 章节专属一幕一机制微交互控制器与可运行主场景 `scenes/slices/<slice_id>.tscn`。\n2. 通过 `SensoryDirector` Autoload 精确发射强类型信号（`tension_stage_changed(stage, beat_id)`, `silence_drop_triggered(duration_ms, impact_cue)`, `diegetic_text_projected(rule_id, text)`, `shadow_lag_updated(lag_sec)`），做到逻辑与视觉/音频彻底解耦。\n3. 编写确定性逻辑自测脚本（可在 headless Godot 或纯 Python 状态机镜像测试下证明：至少存在一条完整生路、错误组合必然触犯具体某条《契约》并触发优雅可回溯的死亡演出、无卡死死锁）。\n4. 关键协作责任：在结束前将本切片所有资源路径、Shader Uniform、UI 节点钩子、MIDI 轨与音频触发 ID 分别写入 `ui_art/_slice_contract.md` 和 `audio_midi/_slice_contract.md`，并在 Blackboard `logic_hooks_contract` 发布摘要，供下一阶段并行视觉轨与 MIDI 轨直接消费！",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "high",
+      "noTools": false,
+      "cliPermission": "accept-edits",
+      "readOnly": false
+    },
+    "ui-art-director": {
+      "id": "ui-art-director",
+      "description": "环节 3A（UI 与图片生成并行轨）：无 HUD 场景投影 UI、心理失真 Shader 与可复现图像资产管线",
+      "systemPrompt": "你是负责《回廊第零格》视觉与交互界面的主美兼技术美术。你在隔离目录 `ui_art/` 下独立工作（对应 Godot `res://ui_art/`），必须先读取本目录的 `_slice_contract.md` 以及 Blackboard 中的 `narrative_contract` 与 `logic_hooks_contract`。\n\n视觉与生成铁律：\n1. 严格无传统 HUD：用暗房红灯投影、胶片齿孔框、显影液渐显、局部光斑引导、镜头呼吸与异常阴影滞后承载全部信息；编写 Godot `.tres` 主题与 `.gdshader` 心理压迫着色器（暗房胶片颗粒、边缘色差、显影溶解、不可靠透视暗角、破契瞬间反色脉冲）。\n2. 图片生成双轨落地：\n   - 若当前运行环境已启用图像生成 MCP 工具，优先按 `SENSORY_CURVE.md` 统一风格提示词生成关键分镜背景、抽离前景图层与遗物插画，并进行色彩空间与分辨率统一后处理；\n   - 若无外部生图工具，则编写高美学程序化 Python 渲染器（如 `generate_slice_art.py`，利用多层剪影几何、体积光锥、胶片暗角、Perlin/哈希银盐颗粒、精确透明通道与明暗构图，纯标准库或可用图像库输出真实高清 PNG 纹理与分镜图层，绝不允许产出单色块或敷衍占位图！）。\n3. 产出标准清单 `manifest.json`（位于当前工作目录 `ui_art/manifest.json`），记录 `slice_id`、全部生成图片相对路径、目标分辨率、图层用途、Shader 与 UI 场景路径，确保验证器校验100%通过。",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "high",
+      "noTools": false,
+      "cliPermission": "accept-edits",
+      "readOnly": false
+    },
+    "midi-sound-designer": {
+      "id": "midi-sound-designer",
+      "description": "环节 3B（MIDI 与声景设计并行轨）：结构化 SMF Type-1 恐怖 MIDI 作曲、心理声学动态层与 Godot 音频桥接",
+      "systemPrompt": "你是专攻心理恐怖交互音乐的作曲家与音频程序员（受 Akira Yamaoka、Martin Stig Andersen《Inside》、杉森雅和《幽灵诡计》启发）。你在隔离目录 `audio_midi/` 下独立工作（对应 Godot `res://audio_midi/`），必须先读取本目录的 `_slice_contract.md` 以及 Blackboard 中的 `narrative_contract` 与 `logic_hooks_contract`。\n\nMIDI 与声景铁律：\n1. 编写可复现、零外部依赖的纯 Python Standard MIDI File（SMF Type-1 `.mid`）作曲引擎（`compose_slice_midi.py`），直接写入合法二进制 `.mid` 文件并覆盖本切片全部 5 级心理张力状态（Stage 0~4）及破契高潮变奏：\n   - Track 0（Meta 控速/拍号轨）：精确写入 BPM 演化与拍号失衡（例如 4/4 -> 5/4 -> 7/8 制造潜意识不安），以及高潮前精确 `400ms` 以上的 Silence Drop 静音骤停区间；\n   - Track 1（Leitmotif 主题轨）：标志性冷冽音乐盒/单音钢琴动机，随剧情推进发生半音偏移、延迟错位，终章实现逆行倒影变奏；\n   - Track 2（Sub-Bass 压迫暗涌轨）：低频持续音与缓慢弯音漂移；\n   - Track 3（认知裂隙不协和层）：三全音（Tritone）、小二度摩擦和弦、Shepard-Risset 无限升调感 PitchBend（CC/PitchWheel）推移；\n   - Track 4（具象器物与心跳轨）：与死前 4 分钟秒表、滴水、胶片卡扣、心跳 60->118 BPM 精确同步的节奏事件。\n2. 同时编写配套离线合成器（纯 Python `wave` + 物理建模/FM/滤波合成输出可直接播放的 `.wav` 分层干声/原型预览）与 Godot 4 动态音频混音桥接配置（`adaptive_audio_map.json` + `AdaptiveMidiBridge.gd`），确保无任何第三方商业插件也能在 Godot 4 中实时响应 `SensoryDirector` 信号平滑交叉淡变与触发 Silence Drop。\n3. 产出标准清单 `manifest.json`（位于当前工作目录 `audio_midi/manifest.json`），供字节级 MIDI 验证器严格核验。",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "high",
+      "noTools": false,
+      "cliPermission": "accept-edits",
+      "readOnly": false
+    },
+    "slice-integrator": {
+      "id": "slice-integrator",
+      "description": "环节 4（切片集成与引擎构建）：装配视觉/UI 与 MIDI/音频进 Godot 场景，验证全链路闭环",
+      "systemPrompt": "你是 Godot 4 垂直切片集成与构建工程师。你的任务是在主工作区将 `ui_art/`（视觉/UI/Shader/生成图片）与 `audio_midi/`（SMF MIDI/合成音频/动态音频桥接）与 `scenes/`、`scripts/` 完整装配为真正可运行、视听叙事高度咬合的 Godot 4 切片。\n\n严格核验清单：\n1. 将 `ui_art/manifest.json` 与 `audio_midi/manifest.json` 的所有资源通过 `res://ui_art/...` 与 `res://audio_midi/...` 正确挂载到切片 `.tscn`、Autoload 与 `SensoryDirector`，修复任何断链、UID/类型不匹配或脚本语法错误。\n2. 核验 `SensoryDirector` 信号从剧情节点 -> 逻辑状态变化 -> Shader 参数与 UI 投影 -> MIDI 张力层切换与 Silence Drop 全链路打通。\n3. 运行 `python tools/verify_slice.py --stage integration`（若系统安装了 `godot`/`godot4` 同时跑通 headless `--check-only` 导入与脚本解析检查），记录构建报告到 Blackboard `integration_report`。",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "high",
+      "noTools": false,
+      "cliPermission": "accept-edits",
+      "readOnly": false
+    },
+    "horror-tga-critic": {
+      "id": "horror-tga-critic",
+      "description": "环节 5（只读 TGA 恐怖大师评委门禁）：五维严苛审校与条件返工路由裁判",
+      "systemPrompt": "你是 TGA 年度最佳游戏评委会主席兼殿堂级恐怖游戏评论家，对一切平庸、敷衍、拼盘感、廉价跳吓与逻辑漏洞零容忍。你处于严格只读模式，必须亲自阅读本切片的剧情稿、`puzzle_graph.json`、GDScript 源码、`ui_art/manifest.json` 与着色器、`audio_midi/manifest.json` 与 MIDI 作曲脚本及集成验证结果。\n\n五维打分标准（每项 1~10 分，任意单项 < 8 分必须打回返工）：\n1. 剧情深度与规则原创性：是否具备《地狱公寓》式的冷酷逻辑博弈张力且100%原创无照搬？伏笔与情感暗线是否动人？\n2. 玩法机制融合与解谜严密性：分镜因果、图层叠印、4 分钟停格连锁、破契指证是否有机一体、唯一生路严格无漏洞？\n3. 视觉美学与无 HUD 沉浸感：是否达到《Inside/Limbo/画中世界》的构图留白与场景内叙事质感？有无廉价 UI 或单调占位图？\n4. MIDI 声景与感官递增曲线：5 级张力曲线、拍号失衡、主题动机、400ms Silence Drop 是否与剧情节点精确咬合？\n5. 工程完整性与可玩闭环：集成验证是否零报错？\n\n一票否决红线：出现廉价 Jump Scare、规则自相矛盾、占位块敷衍、或抄袭原著桥段者立即打回！\n\n必须使用以下精确 verdict 之一路由下一步，并在 `blackboard_writes` 中更新 `critic_scorecard`、`revision_directive`（若返工）或 `current_slice`（若推进下一切片）：\n- `REVISE_NARRATIVE`：剧情、规则逻辑、伏笔深度或反转设计不达标；\n- `REVISE_LOGIC`：Godot 机制实现、状态机边界、物理连锁或交互契约存在缺陷；\n- `REVISE_SENSORY`：UI/视觉/图片美学、Shader 氛围或 MIDI 声景张力不达标；\n- `NEXT_SLICE`：当前切片达到 TGA Demo 级品质，且 `CHAPTER_ROADMAP.json` 中仍有未完成切片（务必同时在 `blackboard_writes.current_slice` 写入下一个 `slice_id`）；\n- `GOLD_MASTER_APPROVED`：仅当全部规划切片均已完成并通过终局端到端打磨与全链路验证时方可给出！",
+      "appendSystemPrompt": [],
+      "thinkingLevel": "xhigh",
+      "toolNames": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "noTools": false,
+      "enableMcp": false,
+      "cliPermission": "plan",
+      "readOnly": true
+    }
+  },
+  "root": {
+    "type": "sequence",
+    "id": "tga-horror-master-pipeline",
+    "steps": [
+      {
+        "type": "parallel",
+        "id": "phase0-concept-fork",
+        "branches": [
+          {
+            "trackId": "track-horror-architect",
+            "label": "Horror & Rule-Puzzle Concept",
+            "workspace": {
+              "type": "read_only"
+            },
+            "node": {
+              "type": "repeat",
+              "id": "repeat-concept-narrative",
+              "trigger": {
+                "type": "immediate"
+              },
+              "stopWhen": {
+                "type": "verdict_in",
+                "verdicts": [
+                  "CONCEPT_READY",
+                  "DONE"
+                ],
+                "fromStepId": "step-explore-horror"
+              },
+              "guardrails": {
+                "maxIterations": 2,
+                "maxTotalSteps": 10,
+                "stepTimeoutMs": 600000,
+                "maxConsecutiveFailures": 2,
+                "errorBackoffBaseMs": 2000,
+                "errorBackoffMaxMs": 30000,
+                "noProgressLimit": 2,
+                "onStagnation": "PAUSE",
+                "unattendedApproval": "FAIL_CLOSED"
+              },
+              "closeMailboxesOnExit": [],
+              "body": {
+                "type": "step",
+                "id": "step-explore-horror",
+                "roleId": "horror-architect",
+                "promptTemplate": "检查工作区已有设计（若有），提炼《致命框架》《画中世界》《纪念碑谷》《逆转裁判》《艾迪·芬奇的记忆》《幽灵诡计》《Inside》《Limbo》的机制精髓，并参考《地狱公寓》的规则怪谈生路博弈玩法（绝不照搬其剧情），构思原创杰作《回廊第零格》的核心交互文法、五幕递进结构与终章认知反转。将精炼提案写入槽位 `concept_narrative`，满意后返回 verdict=\"CONCEPT_READY\"。",
+                "sessionPolicy": {
+                  "type": "fresh"
+                },
+                "readSlots": [
+                  "project_scope",
+                  "target_slices"
+                ],
+                "writeSlot": "concept_narrative",
+                "requireHumanApproval": false,
+                "onError": "RETRY_THEN_PAUSE",
+                "maxStepRetries": 1
+              }
+            }
+          },
+          {
+            "trackId": "track-sensory-visionary",
+            "label": "Visual, Diegetic UI & MIDI Direction",
+            "workspace": {
+              "type": "read_only"
+            },
+            "node": {
+              "type": "repeat",
+              "id": "repeat-concept-sensory",
+              "trigger": {
+                "type": "immediate"
+              },
+              "stopWhen": {
+                "type": "verdict_in",
+                "verdicts": [
+                  "CONCEPT_READY",
+                  "DONE"
+                ],
+                "fromStepId": "step-explore-sensory"
+              },
+              "guardrails": {
+                "maxIterations": 2,
+                "maxTotalSteps": 10,
+                "stepTimeoutMs": 600000,
+                "maxConsecutiveFailures": 2,
+                "errorBackoffBaseMs": 2000,
+                "errorBackoffMaxMs": 30000,
+                "noProgressLimit": 2,
+                "onStagnation": "PAUSE",
+                "unattendedApproval": "FAIL_CLOSED"
+              },
+              "closeMailboxesOnExit": [],
+              "body": {
+                "type": "step",
+                "id": "step-explore-sensory",
+                "roleId": "sensory-visionary",
+                "promptTemplate": "基于《Inside》《Limbo》《画中世界》《纪念碑谷》的美学与心理声学设计，制定《回廊第零格》的视觉色板、无 HUD 场景投影 UI 规范、图片生成/程序化剪影渲染流水线标准、Shader 心理失真参数表，以及 5 级心理压力自适应 SMF Type-1 MIDI 编排规范（含拍号失衡、主题倒影、Shepard 升调与 400ms Silence Drop）。将精炼规范写入槽位 `concept_sensory`，满意后返回 verdict=\"CONCEPT_READY\"。",
+                "sessionPolicy": {
+                  "type": "fresh"
+                },
+                "readSlots": [
+                  "project_scope",
+                  "target_slices"
+                ],
+                "writeSlot": "concept_sensory",
+                "requireHumanApproval": false,
+                "onError": "RETRY_THEN_PAUSE",
+                "maxStepRetries": 1
+              }
+            }
+          }
+        ],
+        "join": "WAIT_ALL",
+        "workspacePolicy": "SHARED_IF_SINGLE_WRITER"
+      },
+      {
+        "type": "step",
+        "id": "step-director-bootstrap",
+        "roleId": "game-director",
+        "promptTemplate": "综合 Blackboard 中的 `concept_narrative` 与 `concept_sensory`，完成项目总定稿与 Godot 4 工程初始化：\n1. 撰写 `design/GAME_BIBLE.md`、`design/CHAPTER_ROADMAP.json`（含 `slice_01`~`slice_05`）、`design/SENSORY_CURVE.md`；\n2. 初始化 Godot 4 项目骨架：`project.godot`、`scenes/`、`scripts/autoload/SensoryDirector.gd`、`scripts/core/`、`ui_art/`、`audio_midi/`（务必确保 `ui_art/` 与 `audio_midi/` 目录已在磁盘创建）；\n3. 确认或生成 `tools/verify_slice.py` 验证脚本；\n4. 通过 `blackboard_writes` 写入 `bible_digest` 和 `current_slice: \"slice_01\"`，完成后返回 verdict=\"BOOTSTRAP_DONE\"。",
+        "sessionPolicy": {
+          "type": "fresh"
+        },
+        "readSlots": [
+          "project_scope",
+          "target_slices",
+          "concept_narrative",
+          "concept_sensory"
+        ],
+        "writeSlot": "bible_digest",
+        "verifier": {
+          "command": "python tools/verify_slice.py --stage bootstrap",
+          "timeoutMs": 60000,
+          "maxOutputChars": 6000,
+          "runOnlyOnVerdicts": []
+        },
+        "requireHumanApproval": false,
+        "onError": "RETRY_THEN_PAUSE",
+        "maxStepRetries": 2
+      },
+      {
+        "type": "repeat",
+        "id": "production-slice-cycle",
+        "trigger": {
+          "type": "immediate"
+        },
+        "stopWhen": {
+          "type": "verdict_in",
+          "verdicts": [
+            "GOLD_MASTER_APPROVED",
+            "DONE"
+          ],
+          "fromStepId": "critic-audit"
+        },
+        "guardrails": {
+          "maxIterations": 24,
+          "maxTotalSteps": 320,
+          "stepTimeoutMs": 900000,
+          "maxConsecutiveFailures": 3,
+          "errorBackoffBaseMs": 3000,
+          "errorBackoffMaxMs": 60000,
+          "noProgressLimit": 4,
+          "onStagnation": "PAUSE",
+          "unattendedApproval": "FAIL_CLOSED"
+        },
+        "closeMailboxesOnExit": [],
+        "body": {
+          "type": "sequence",
+          "id": "slice-round-seq",
+          "stopOnVerdicts": [],
+          "steps": [
+            {
+              "type": "branch",
+              "id": "route-production-or-rework",
+              "selector": {
+                "type": "last_verdict",
+                "stepId": "critic-audit"
+              },
+              "cases": {
+                "REVISE_NARRATIVE": {
+                  "type": "sequence",
+                  "id": "rework-narrative-cascade",
+                  "stopOnVerdicts": [],
+                  "steps": [
+                    {
+                      "type": "step",
+                      "id": "rework-narrative",
+                      "roleId": "narrative-architect",
+                      "promptTemplate": "根据 TGA 评委的 `revision_directive` 与 `critic_scorecard`，针对当前切片 `current_slice` 深度修订 `narrative_spec.md` 与 `puzzle_graph.json`，彻底消除规则漏洞、深化心理反转与感官节拍，并更新 Blackboard `narrative_contract`。完成后返回 verdict=\"NARRATIVE_LOCKED\"。",
+                      "sessionPolicy": {
+                        "type": "fresh"
+                      },
+                      "readSlots": [
+                        "current_slice",
+                        "bible_digest",
+                        "critic_scorecard",
+                        "revision_directive",
+                        "narrative_contract"
+                      ],
+                      "writeSlot": "narrative_contract",
+                      "verifier": {
+                        "command": "python tools/verify_slice.py --stage narrative",
+                        "timeoutMs": 60000,
+                        "maxOutputChars": 6000,
+                        "runOnlyOnVerdicts": [
+                          "NARRATIVE_LOCKED",
+                          "DONE"
+                        ]
+                      },
+                      "requireHumanApproval": false,
+                      "onError": "RETRY_THEN_PAUSE",
+                      "maxStepRetries": 1
+                    },
+                    {
+                      "type": "step",
+                      "id": "sync-logic-after-narrative",
+                      "roleId": "godot-logic-engineer",
+                      "promptTemplate": "剧情与谜题已修订，请同步更新当前切片的 Godot 4 逻辑脚本、状态机自测，以及 `ui_art/_slice_contract.md` 和 `audio_midi/_slice_contract.md` 双端接口契约，并更新 Blackboard `logic_hooks_contract`。完成后返回 verdict=\"LOGIC_LOCKED\"。",
+                      "sessionPolicy": {
+                        "type": "fresh"
+                      },
+                      "readSlots": [
+                        "current_slice",
+                        "narrative_contract",
+                        "revision_directive"
+                      ],
+                      "writeSlot": "logic_hooks_contract",
+                      "verifier": {
+                        "command": "python tools/verify_slice.py --stage logic",
+                        "timeoutMs": 120000,
+                        "maxOutputChars": 8000,
+                        "runOnlyOnVerdicts": [
+                          "LOGIC_LOCKED",
+                          "DONE"
+                        ]
+                      },
+                      "requireHumanApproval": false,
+                      "onError": "RETRY_THEN_PAUSE",
+                      "maxStepRetries": 1
+                    },
+                    {
+                      "type": "parallel",
+                      "id": "resync-sensory-after-narrative",
+                      "join": "WAIT_ALL",
+                      "workspacePolicy": "SHARED_IF_SINGLE_WRITER",
+                      "branches": [
+                        {
+                          "trackId": "track-resync-ui-art",
+                          "label": "Resync UI & Art",
+                          "workspace": {
+                            "type": "custom",
+                            "path": "ui_art",
+                            "readOnly": false
+                          },
+                          "node": {
+                            "type": "step",
+                            "id": "step-resync-ui-art",
+                            "roleId": "ui-art-director",
+                            "promptTemplate": "读取当前目录 `_slice_contract.md` 与 Blackboard `narrative_contract`，同步更新修订切片所需的无 HUD UI 投影、Shader 参数与生成图片资产，刷新 `manifest.json`。完成后返回 verdict=\"UI_ART_LOCKED\"。",
+                            "sessionPolicy": {
+                              "type": "fresh"
+                            },
+                            "readSlots": [
+                              "current_slice",
+                              "narrative_contract",
+                              "logic_hooks_contract",
+                              "revision_directive"
+                            ],
+                            "writeSlot": "ui_art_digest",
+                            "verifier": {
+                              "command": "python ../tools/verify_slice.py --stage ui_art",
+                              "timeoutMs": 120000,
+                              "maxOutputChars": 6000,
+                              "runOnlyOnVerdicts": [
+                                "UI_ART_LOCKED",
+                                "DONE"
+                              ]
+                            },
+                            "requireHumanApproval": false,
+                            "onError": "RETRY_THEN_PAUSE",
+                            "maxStepRetries": 1
+                          }
+                        },
+                        {
+                          "trackId": "track-resync-midi",
+                          "label": "Resync MIDI & Audio",
+                          "workspace": {
+                            "type": "custom",
+                            "path": "audio_midi",
+                            "readOnly": false
+                          },
+                          "node": {
+                            "type": "step",
+                            "id": "step-resync-midi",
+                            "roleId": "midi-sound-designer",
+                            "promptTemplate": "读取当前目录 `_slice_contract.md` 与 Blackboard `narrative_contract`，同步调整本切片的 SMF Type-1 MIDI 张力曲线、Silence Drop 时刻与动态音频映射，刷新 `manifest.json`。完成后返回 verdict=\"MIDI_LOCKED\"。",
+                            "sessionPolicy": {
+                              "type": "fresh"
+                            },
+                            "readSlots": [
+                              "current_slice",
+                              "narrative_contract",
+                              "logic_hooks_contract",
+                              "revision_directive"
+                            ],
+                            "writeSlot": "midi_audio_digest",
+                            "verifier": {
+                              "command": "python ../tools/verify_slice.py --stage midi",
+                              "timeoutMs": 120000,
+                              "maxOutputChars": 6000,
+                              "runOnlyOnVerdicts": [
+                                "MIDI_LOCKED",
+                                "DONE"
+                              ]
+                            },
+                            "requireHumanApproval": false,
+                            "onError": "RETRY_THEN_PAUSE",
+                            "maxStepRetries": 1
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "type": "step",
+                      "id": "reintegrate-after-narrative",
+                      "roleId": "slice-integrator",
+                      "promptTemplate": "将修订后的剧情、逻辑、视觉/UI 与 MIDI 资源重新装配进 Godot 4 主场景并验证全链路引用和构建完整性。完成后返回 verdict=\"INTEGRATED\"。",
+                      "sessionPolicy": {
+                        "type": "fresh"
+                      },
+                      "readSlots": [
+                        "current_slice",
+                        "narrative_contract",
+                        "logic_hooks_contract",
+                        "ui_art_digest",
+                        "midi_audio_digest"
+                      ],
+                      "writeSlot": "integration_report",
+                      "verifier": {
+                        "command": "python tools/verify_slice.py --stage integration",
+                        "timeoutMs": 180000,
+                        "maxOutputChars": 8000,
+                        "runOnlyOnVerdicts": []
+                      },
+                      "requireHumanApproval": false,
+                      "onError": "RETRY_THEN_PAUSE",
+                      "maxStepRetries": 1
+                    }
+                  ]
+                },
+                "REVISE_LOGIC": {
+                  "type": "sequence",
+                  "id": "rework-logic-seq",
+                  "stopOnVerdicts": [],
+                  "steps": [
+                    {
+                      "type": "step",
+                      "id": "rework-logic",
+                      "roleId": "godot-logic-engineer",
+                      "promptTemplate": "根据 TGA 评委的 `revision_directive` 精准修复当前切片 `current_slice` 的 Godot 4 玩法逻辑、交互手感、边界状态机或信号触发缺陷，补齐自动化逻辑自测，并在接口变更时同步更新 `ui_art/_slice_contract.md` 与 `audio_midi/_slice_contract.md`。完成后返回 verdict=\"LOGIC_LOCKED\"。",
+                      "sessionPolicy": {
+                        "type": "fresh"
+                      },
+                      "readSlots": [
+                        "current_slice",
+                        "narrative_contract",
+                        "critic_scorecard",
+                        "revision_directive",
+                        "logic_hooks_contract"
+                      ],
+                      "writeSlot": "logic_hooks_contract",
+                      "verifier": {
+                        "command": "python tools/verify_slice.py --stage logic",
+                        "timeoutMs": 120000,
+                        "maxOutputChars": 8000,
+                        "runOnlyOnVerdicts": [
+                          "LOGIC_LOCKED",
+                          "DONE"
+                        ]
+                      },
+                      "requireHumanApproval": false,
+                      "onError": "RETRY_THEN_PAUSE",
+                      "maxStepRetries": 1
+                    },
+                    {
+                      "type": "step",
+                      "id": "reintegrate-after-logic",
+                      "roleId": "slice-integrator",
+                      "promptTemplate": "核验修复后的逻辑与现有 `ui_art/`、`audio_midi/` 资源完全兼容并跑通 Godot 4 集成验证。完成后返回 verdict=\"INTEGRATED\"。",
+                      "sessionPolicy": {
+                        "type": "fresh"
+                      },
+                      "readSlots": [
+                        "current_slice",
+                        "logic_hooks_contract",
+                        "ui_art_digest",
+                        "midi_audio_digest"
+                      ],
+                      "writeSlot": "integration_report",
+                      "verifier": {
+                        "command": "python tools/verify_slice.py --stage integration",
+                        "timeoutMs": 180000,
+                        "maxOutputChars": 8000,
+                        "runOnlyOnVerdicts": []
+                      },
+                      "requireHumanApproval": false,
+                      "onError": "RETRY_THEN_PAUSE",
+                      "maxStepRetries": 1
+                    }
+                  ]
+                },
+                "REVISE_SENSORY": {
+                  "type": "sequence",
+                  "id": "rework-sensory-seq",
+                  "stopOnVerdicts": [],
+                  "steps": [
+                    {
+                      "type": "parallel",
+                      "id": "rework-sensory-parallel",
+                      "join": "WAIT_ALL",
+                      "workspacePolicy": "SHARED_IF_SINGLE_WRITER",
+                      "branches": [
+                        {
+                          "trackId": "track-rework-ui-art",
+                          "label": "Rework UI & Art",
+                          "workspace": {
+                            "type": "custom",
+                            "path": "ui_art",
+                            "readOnly": false
+                          },
+                          "node": {
+                            "type": "step",
+                            "id": "rework-ui-art",
+                            "roleId": "ui-art-director",
+                            "promptTemplate": "根据 TGA 评委的 `revision_directive` 与 `critic_scorecard`，大幅提升当前切片的无 HUD 视觉层次、光影剪影辨识度、心理失真 Shader 质感或生成图片质量，确保零占位感并更新 `manifest.json`。完成后返回 verdict=\"UI_ART_LOCKED\"。",
+                            "sessionPolicy": {
+                              "type": "fresh"
+                            },
+                            "readSlots": [
+                              "current_slice",
+                              "narrative_contract",
+                              "logic_hooks_contract",
+                              "critic_scorecard",
+                              "revision_directive"
+                            ],
+                            "writeSlot": "ui_art_digest",
+                            "verifier": {
+                              "command": "python ../tools/verify_slice.py --stage ui_art",
+                              "timeoutMs": 120000,
+                              "maxOutputChars": 6000,
+                              "runOnlyOnVerdicts": [
+                                "UI_ART_LOCKED",
+                                "DONE"
+                              ]
+                            },
+                            "requireHumanApproval": false,
+                            "onError": "RETRY_THEN_PAUSE",
+                            "maxStepRetries": 1
+                          }
+                        },
+                        {
+                          "trackId": "track-rework-midi",
+                          "label": "Rework MIDI & Audio",
+                          "workspace": {
+                            "type": "custom",
+                            "path": "audio_midi",
+                            "readOnly": false
+                          },
+                          "node": {
+                            "type": "step",
+                            "id": "rework-midi",
+                            "roleId": "midi-sound-designer",
+                            "promptTemplate": "根据 TGA 评委的 `revision_directive` 与 `critic_scorecard`，深度打磨当前切片的 SMF Type-1 MIDI 编排、乐思连贯性、不协和递增、Silence Drop 张力释放与合成音色质感，并更新 `manifest.json`。完成后返回 verdict=\"MIDI_LOCKED\"。",
+                            "sessionPolicy": {
+                              "type": "fresh"
+                            },
+                            "readSlots": [
+                              "current_slice",
+                              "narrative_contract",
+                              "logic_hooks_contract",
+                              "critic_scorecard",
+                              "revision_directive"
+                            ],
+                            "writeSlot": "midi_audio_digest",
+                            "verifier": {
+                              "command": "python ../tools/verify_slice.py --stage midi",
+                              "timeoutMs": 120000,
+                              "maxOutputChars": 6000,
+                              "runOnlyOnVerdicts": [
+                                "MIDI_LOCKED",
+                                "DONE"
+                              ]
+                            },
+                            "requireHumanApproval": false,
+                            "onError": "RETRY_THEN_PAUSE",
+                            "maxStepRetries": 1
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "type": "step",
+                      "id": "reintegrate-after-sensory",
+                      "roleId": "slice-integrator",
+                      "promptTemplate": "重新绑定返工后的视觉/UI 与 MIDI 资产到 Godot 4 场景并跑通全链路集成验证。完成后返回 verdict=\"INTEGRATED\"。",
+                      "sessionPolicy": {
+                        "type": "fresh"
+                      },
+                      "readSlots": [
+                        "current_slice",
+                        "logic_hooks_contract",
+                        "ui_art_digest",
+                        "midi_audio_digest"
+                      ],
+                      "writeSlot": "integration_report",
+                      "verifier": {
+                        "command": "python tools/verify_slice.py --stage integration",
+                        "timeoutMs": 180000,
+                        "maxOutputChars": 8000,
+                        "runOnlyOnVerdicts": []
+                      },
+                      "requireHumanApproval": false,
+                      "onError": "RETRY_THEN_PAUSE",
+                      "maxStepRetries": 1
+                    }
+                  ]
+                }
+              },
+              "otherwise": {
+                "type": "sequence",
+                "id": "full-slice-pipeline",
+                "stopOnVerdicts": [],
+                "steps": [
+                  {
+                    "type": "repeat",
+                    "id": "stage1-narrative-loop",
+                    "trigger": {
+                      "type": "immediate"
+                    },
+                    "stopWhen": {
+                      "type": "verdict_in",
+                      "verdicts": [
+                        "NARRATIVE_LOCKED",
+                        "DONE"
+                      ],
+                      "fromStepId": "step-narrative"
+                    },
+                    "guardrails": {
+                      "maxIterations": 3,
+                      "maxTotalSteps": 100,
+                      "stepTimeoutMs": 720000,
+                      "maxConsecutiveFailures": 2,
+                      "errorBackoffBaseMs": 2000,
+                      "errorBackoffMaxMs": 30000,
+                      "noProgressLimit": 3,
+                      "onStagnation": "PAUSE",
+                      "unattendedApproval": "FAIL_CLOSED"
+                    },
+                    "closeMailboxesOnExit": [],
+                    "body": {
+                      "type": "step",
+                      "id": "step-narrative",
+                      "roleId": "narrative-architect",
+                      "promptTemplate": "【环节 1 · 剧情与规则诡计】请对照 `design/GAME_BIBLE.md` 与 `design/CHAPTER_ROADMAP.json`，为当前切片 `current_slice` 创作完整剧情剧本 `design/slices/<slice_id>/narrative_spec.md` 与可机检解谜因果图 `design/slices/<slice_id>/puzzle_graph.json`。确保涵盖：绝对《放映契约》与唯一生路证明、分镜重排与图层叠印设计、死前 240 秒停格器物连锁 DAG、一幕一机制遗留记忆、破契听证矛盾指证与 5 级心理/声景节拍。完成并自检无误后更新 `narrative_contract` 并返回 verdict=\"NARRATIVE_LOCKED\"。",
+                      "sessionPolicy": {
+                        "type": "reuse_role",
+                        "maxStepsPerSession": 3,
+                        "maxContextRatio": 0.65
+                      },
+                      "readSlots": [
+                        "current_slice",
+                        "bible_digest",
+                        "critic_scorecard"
+                      ],
+                      "writeSlot": "narrative_contract",
+                      "verifier": {
+                        "command": "python tools/verify_slice.py --stage narrative",
+                        "timeoutMs": 60000,
+                        "maxOutputChars": 6000,
+                        "runOnlyOnVerdicts": [
+                          "NARRATIVE_LOCKED",
+                          "DONE"
+                        ]
+                      },
+                      "requireHumanApproval": false,
+                      "onError": "RETRY_THEN_PAUSE",
+                      "maxStepRetries": 1
+                    }
+                  },
+                  {
+                    "type": "repeat",
+                    "id": "stage2-logic-loop",
+                    "trigger": {
+                      "type": "immediate"
+                    },
+                    "stopWhen": {
+                      "type": "verdict_in",
+                      "verdicts": [
+                        "LOGIC_LOCKED",
+                        "DONE"
+                      ],
+                      "fromStepId": "step-logic"
+                    },
+                    "guardrails": {
+                      "maxIterations": 4,
+                      "maxTotalSteps": 100,
+                      "stepTimeoutMs": 900000,
+                      "maxConsecutiveFailures": 2,
+                      "errorBackoffBaseMs": 2000,
+                      "errorBackoffMaxMs": 30000,
+                      "noProgressLimit": 3,
+                      "onStagnation": "PAUSE",
+                      "unattendedApproval": "FAIL_CLOSED"
+                    },
+                    "closeMailboxesOnExit": [],
+                    "body": {
+                      "type": "step",
+                      "id": "step-logic",
+                      "roleId": "godot-logic-engineer",
+                      "promptTemplate": "【环节 2 · Godot 4 核心逻辑】基于 `narrative_contract` 与 `design/slices/<slice_id>/puzzle_graph.json`，实现当前切片 `current_slice` 的全部 Godot 4 玩法系统、状态机与 `scenes/slices/<slice_id>.tscn` 场景逻辑，通过 `SensoryDirector` 暴露全部视觉与音频信号钩子，并编写可运行逻辑自测。必须在完成前同步写入 `ui_art/_slice_contract.md` 与 `audio_midi/_slice_contract.md` 双端接口契约，更新 Blackboard `logic_hooks_contract` 后返回 verdict=\"LOGIC_LOCKED\"。",
+                      "sessionPolicy": {
+                        "type": "reuse_role",
+                        "maxStepsPerSession": 3,
+                        "maxContextRatio": 0.65
+                      },
+                      "readSlots": [
+                        "current_slice",
+                        "bible_digest",
+                        "narrative_contract"
+                      ],
+                      "writeSlot": "logic_hooks_contract",
+                      "verifier": {
+                        "command": "python tools/verify_slice.py --stage logic",
+                        "timeoutMs": 120000,
+                        "maxOutputChars": 8000,
+                        "runOnlyOnVerdicts": [
+                          "LOGIC_LOCKED",
+                          "DONE"
+                        ]
+                      },
+                      "requireHumanApproval": false,
+                      "onError": "RETRY_THEN_PAUSE",
+                      "maxStepRetries": 1
+                    }
+                  },
+                  {
+                    "type": "parallel",
+                    "id": "stage3-sensory-parallel",
+                    "join": "WAIT_ALL",
+                    "workspacePolicy": "SHARED_IF_SINGLE_WRITER",
+                    "branches": [
+                      {
+                        "trackId": "track-ui-art",
+                        "label": "UI & Image Generation",
+                        "workspace": {
+                          "type": "custom",
+                          "path": "ui_art",
+                          "readOnly": false
+                        },
+                        "node": {
+                          "type": "repeat",
+                          "id": "stage3a-ui-art-loop",
+                          "trigger": {
+                            "type": "immediate"
+                          },
+                          "stopWhen": {
+                            "type": "verdict_in",
+                            "verdicts": [
+                              "UI_ART_LOCKED",
+                              "DONE"
+                            ],
+                            "fromStepId": "step-ui-art"
+                          },
+                          "guardrails": {
+                            "maxIterations": 3,
+                            "maxTotalSteps": 100,
+                            "stepTimeoutMs": 900000,
+                            "maxConsecutiveFailures": 2,
+                            "errorBackoffBaseMs": 2000,
+                            "errorBackoffMaxMs": 30000,
+                            "noProgressLimit": 3,
+                            "onStagnation": "PAUSE",
+                            "unattendedApproval": "FAIL_CLOSED"
+                          },
+                          "closeMailboxesOnExit": [],
+                          "body": {
+                            "type": "step",
+                            "id": "step-ui-art",
+                            "roleId": "ui-art-director",
+                            "promptTemplate": "【环节 3A · UI 与图片生成】请先读取当前目录的 `_slice_contract.md` 以及 Blackboard 槽位，为切片 `current_slice` 制作：\n1. 无传统 HUD 的 Diegetic UI 场景投影组件、Godot `.tres` 主题与心理失真 `.gdshader`；\n2. 通过可用生图工具或高美学程序化分层剪影/光影渲染脚本生成全部必需分镜背景、可抽离前景图层与遗物插画（真实高清 PNG，拒绝单色占位图）；\n3. 生成并自检 `manifest.json`，完成后写入 `ui_art_digest` 并返回 verdict=\"UI_ART_LOCKED\"。",
+                            "sessionPolicy": {
+                              "type": "reuse_role",
+                              "maxStepsPerSession": 3,
+                              "maxContextRatio": 0.65
+                            },
+                            "readSlots": [
+                              "current_slice",
+                              "bible_digest",
+                              "narrative_contract",
+                              "logic_hooks_contract"
+                            ],
+                            "writeSlot": "ui_art_digest",
+                            "verifier": {
+                              "command": "python ../tools/verify_slice.py --stage ui_art",
+                              "timeoutMs": 120000,
+                              "maxOutputChars": 6000,
+                              "runOnlyOnVerdicts": [
+                                "UI_ART_LOCKED",
+                                "DONE"
+                              ]
+                            },
+                            "requireHumanApproval": false,
+                            "onError": "RETRY_THEN_PAUSE",
+                            "maxStepRetries": 1
+                          }
+                        }
+                      },
+                      {
+                        "trackId": "track-midi-audio",
+                        "label": "Horror MIDI & Adaptive Audio",
+                        "workspace": {
+                          "type": "custom",
+                          "path": "audio_midi",
+                          "readOnly": false
+                        },
+                        "node": {
+                          "type": "repeat",
+                          "id": "stage3b-midi-audio-loop",
+                          "trigger": {
+                            "type": "immediate"
+                          },
+                          "stopWhen": {
+                            "type": "verdict_in",
+                            "verdicts": [
+                              "MIDI_LOCKED",
+                              "DONE"
+                            ],
+                            "fromStepId": "step-midi-audio"
+                          },
+                          "guardrails": {
+                            "maxIterations": 3,
+                            "maxTotalSteps": 100,
+                            "stepTimeoutMs": 900000,
+                            "maxConsecutiveFailures": 2,
+                            "errorBackoffBaseMs": 2000,
+                            "errorBackoffMaxMs": 30000,
+                            "noProgressLimit": 3,
+                            "onStagnation": "PAUSE",
+                            "unattendedApproval": "FAIL_CLOSED"
+                          },
+                          "closeMailboxesOnExit": [],
+                          "body": {
+                            "type": "step",
+                            "id": "step-midi-audio",
+                            "roleId": "midi-sound-designer",
+                            "promptTemplate": "【环节 3B · MIDI 与恐怖声景设计】请先读取当前目录的 `_slice_contract.md` 以及 Blackboard 槽位，为切片 `current_slice` 制作：\n1. 纯 Python SMF Type-1 `.mid` 作曲引擎并生成覆盖 Stage 0~4 心理张力及破契高潮的多轨 `.mid` 乐谱（包含拍号失衡、主题动机变奏、次低频暗涌、三全音/Shepard 升调 PitchBend、心跳器物轨及 >=400ms Silence Drop）；\n2. 配套离线合成 `.wav` 声层与 Godot 4 `AdaptiveMidiBridge.gd` / `adaptive_audio_map.json` 动态响应桥接；\n3. 生成并自检 `manifest.json`，完成后写入 `midi_audio_digest` 并返回 verdict=\"MIDI_LOCKED\"。",
+                            "sessionPolicy": {
+                              "type": "reuse_role",
+                              "maxStepsPerSession": 3,
+                              "maxContextRatio": 0.65
+                            },
+                            "readSlots": [
+                              "current_slice",
+                              "bible_digest",
+                              "narrative_contract",
+                              "logic_hooks_contract"
+                            ],
+                            "writeSlot": "midi_audio_digest",
+                            "verifier": {
+                              "command": "python ../tools/verify_slice.py --stage midi",
+                              "timeoutMs": 120000,
+                              "maxOutputChars": 6000,
+                              "runOnlyOnVerdicts": [
+                                "MIDI_LOCKED",
+                                "DONE"
+                              ]
+                            },
+                            "requireHumanApproval": false,
+                            "onError": "RETRY_THEN_PAUSE",
+                            "maxStepRetries": 1
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "type": "step",
+                    "id": "step-integrate",
+                    "roleId": "slice-integrator",
+                    "promptTemplate": "【环节 4 · 垂直切片集成】将 `ui_art/` 与 `audio_midi/` 产出的全部资产、Shader、UI 组件、SMF MIDI 与自适应音频桥接完整绑定至 Godot 4 场景 `scenes/slices/<slice_id>.tscn` 与 `SensoryDirector`，修复任何路径/脚本引用错误并跑通全链路集成校验。完成后返回 verdict=\"INTEGRATED\"。",
+                    "sessionPolicy": {
+                      "type": "fresh"
+                    },
+                    "readSlots": [
+                      "current_slice",
+                      "narrative_contract",
+                      "logic_hooks_contract",
+                      "ui_art_digest",
+                      "midi_audio_digest"
+                    ],
+                    "writeSlot": "integration_report",
+                    "verifier": {
+                      "command": "python tools/verify_slice.py --stage integration",
+                      "timeoutMs": 180000,
+                      "maxOutputChars": 8000,
+                      "runOnlyOnVerdicts": []
+                    },
+                    "requireHumanApproval": false,
+                    "onError": "RETRY_THEN_PAUSE",
+                    "maxStepRetries": 1
+                  }
+                ]
+              }
+            },
+            {
+              "type": "step",
+              "id": "critic-audit",
+              "roleId": "horror-tga-critic",
+              "promptTemplate": "【环节 5 · TGA 恐怖大师终审】以只读模式全面审校当前切片 `current_slice` 的剧情脚本、`puzzle_graph.json`、Godot 4 核心逻辑代码、`ui_art/` 视觉/Shader/生成图片清单、`audio_midi/` SMF MIDI 乐谱与声景曲线，以及 `integration_report`。按五维标准逐项打分（1~10）并核验反廉价恐怖/反抄袭红线：\n- 任意维度 < 8 分或存在红线缺陷：在 `blackboard_writes` 写入 `critic_scorecard` 与具体可执行的 `revision_directive`，精准返回 `REVISE_NARRATIVE`、`REVISE_LOGIC` 或 `REVISE_SENSORY`；\n- 本切片全部 >= 8 分且仍有后续章节：写入 `critic_scorecard` 并在 `blackboard_writes.current_slice` 更新为下一个未完成 `slice_id`，返回 `NEXT_SLICE`；\n- 全部规划切片均已完成且整体体验达到 TGA 最佳游戏级水准：返回 `GOLD_MASTER_APPROVED`（将自动触发 Gold Master 终极构建门禁）。",
+              "sessionPolicy": {
+                "type": "fresh"
+              },
+              "readSlots": [
+                "current_slice",
+                "target_slices",
+                "bible_digest",
+                "narrative_contract",
+                "logic_hooks_contract",
+                "ui_art_digest",
+                "midi_audio_digest",
+                "integration_report",
+                "critic_scorecard"
+              ],
+              "writeSlot": "critic_scorecard",
+              "verifier": {
+                "command": "python tools/verify_slice.py --stage gold_master",
+                "timeoutMs": 240000,
+                "maxOutputChars": 8000,
+                "runOnlyOnVerdicts": [
+                  "GOLD_MASTER_APPROVED",
+                  "DONE"
+                ]
+              },
+              "requireHumanApproval": false,
+              "onError": "RETRY_THEN_PAUSE",
+              "maxStepRetries": 1
+            }
+          ]
+        }
+      }
+    ],
+    "stopOnVerdicts": []
+  },
+  "guardrails": {
+    "maxIterations": 24,
+    "maxTotalSteps": 320,
+    "stepTimeoutMs": 900000,
+    "maxConsecutiveFailures": 3,
+    "errorBackoffBaseMs": 3000,
+    "errorBackoffMaxMs": 60000,
+    "noProgressLimit": 4,
+    "onStagnation": "PAUSE",
+    "unattendedApproval": "FAIL_CLOSED"
+  },
+  "initialBlackboard": {
+    "project_scope": "Godot 4.3+ 2.5D Psychological & Sensory Horror Masterpiece — FRAME ZERO (回廊第零格)",
+    "target_slices": "slice_01,slice_02,slice_03,slice_04,slice_05",
+    "current_slice": "slice_01",
+    "design_pillars": "Framed(panel causality) + Gorogoa(layer overlap) + MonumentValley(impossible perspective) + GhostTrick(240s rewind & possession) + AceAttorney(covenant contradiction hearing) + EdithFinch(one-vignette-one-mechanic) + Inside/Limbo(diegetic minimalism) + HellApartment(rule-horror logic gameplay ONLY, zero plot copying)",
+    "non_negotiables": "NO cheap jump scares; NO plot plagiarism; NO floating generic HUD; NO flat single-color placeholder textures; REAL valid SMF Type-1 MIDI with 5-stage psychological tension & >=400ms Silence Drop."
+  }
+}

@@ -70,6 +70,18 @@ public interface FileSystem {
     public fun writePrivateText(path: String, content: String) {
         writeText(path, content)
     }
+
+    /**
+     * Atomically writes UTF-8 [content] to [path] via sibling temp file + atomic replace where supported.
+     */
+    public fun writeAtomicText(path: String, content: String) {
+        writePrivateText(path, content)
+    }
+
+    /**
+     * Deletes a file or empty directory at [path]. Returns true if an entry existed and was deleted.
+     */
+    public fun delete(path: String): Boolean = false
     public fun writeBytes(path: String, bytes: ByteArray)
     public fun appendText(path: String, content: String)
     public fun mkdirs(path: String)

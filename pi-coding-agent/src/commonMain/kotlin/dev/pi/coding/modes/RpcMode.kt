@@ -12,6 +12,16 @@ import dev.pi.ai.util.createPiLock
 import dev.pi.coding.compaction.CompactionResult
 import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.extensions.ExtensionUiNotifyLevel
+import dev.pi.coding.loop.DirectiveMode
+import dev.pi.coding.loop.LoopLedgerStore
+import dev.pi.coding.loop.LoopOrchestrator
+import dev.pi.coding.loop.LoopPlan
+import dev.pi.coding.loop.LoopPlanLoader
+import dev.pi.coding.loop.LoopRunHandle
+import dev.pi.coding.loop.LoopRunSnapshot
+import dev.pi.coding.loop.LoopRuntimeHost
+import dev.pi.coding.loop.LoopStartOptions
+import dev.pi.coding.loop.toJsonWireString
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.NavigateTreeOptions
 import dev.pi.coding.runtime.NavigateTreeResult
@@ -93,6 +103,7 @@ public suspend fun runRpcMode(
 
     val activeAsyncJobs = mutableListOf<Job>()
     val abortableCommandJobs = mutableListOf<AbortableRpcCommand>()
+    val loopState = RpcLoopHolder()
     // Background non-blocking CLI pre-warm & model discovery so RPC answers `get_state` / `prompt` / `set_model`
     // immediately without stalling startup, pre-warms active CLI backends (eliminating ~1.2s AGY cold start),
     // and lets `refreshCliModels` borrow the warm pooled connection instead of spawning a second subprocess.
@@ -171,7 +182,9 @@ public suspend fun runRpcMode(
                     activeAsyncJobs = activeAsyncJobs,
                     abortableCommandJobs = abortableCommandJobs,
                     cliRefreshJob = cliRefreshJob,
+                    loopHolder = loopState,
                     emit = ::emitJson,
+                    emitRawLine = ::emitLine,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -187,6 +200,7 @@ public suspend fun runRpcMode(
         uiBridge.flushPendingNotifications()
     } finally {
         cliRefreshJob?.cancel()
+        runCatching { loopState.stopAndClear("RPC mode stopped") }
         uiBridge.cancelAllPending("RPC mode stopped")
         if (session.uiContext === uiBridge) {
             session.uiContext = previousUiContext
@@ -459,6 +473,43 @@ private class AbortableRpcCommand {
     var job: Job? = null
 }
 
+private class RpcLoopHolder {
+    private val mutex = Mutex()
+    @Volatile
+    var handle: LoopRunHandle? = null
+    @Volatile
+    var forwardJob: Job? = null
+
+    suspend fun attach(
+        newHandle: LoopRunHandle,
+        scope: CoroutineScope,
+        emitRawLine: suspend (String) -> Unit,
+    ) = mutex.withLock {
+        val prev = handle
+        if (prev != null && prev.isActive) {
+            throw IllegalStateException("A loop run '${prev.runId}' is already active; stop it first.")
+        }
+        forwardJob?.cancel()
+        handle = newHandle
+        forwardJob = scope.launch {
+            newHandle.events.collect { ev ->
+                emitRawLine(ev.toJsonWireString())
+            }
+        }
+    }
+
+    suspend fun stopAndClear(reason: String) = mutex.withLock {
+        val cur = handle
+        if (cur != null && cur.isActive) {
+            runCatching { cur.stop(reason) }
+            runCatching { cur.awaitCompletion() }
+        }
+        forwardJob?.cancel()
+        forwardJob = null
+        handle = null
+    }
+}
+
 private suspend fun handleRpcCommand(
     scope: CoroutineScope,
     session: AgentSession,
@@ -468,7 +519,9 @@ private suspend fun handleRpcCommand(
     activeAsyncJobs: MutableList<Job>,
     abortableCommandJobs: MutableList<AbortableRpcCommand>,
     cliRefreshJob: Job? = null,
+    loopHolder: RpcLoopHolder,
     emit: suspend (JsonObject) -> Unit,
+    emitRawLine: suspend (String) -> Unit,
 ) {
     when (type) {
         "prompt" -> {
@@ -917,6 +970,153 @@ private suspend fun handleRpcCommand(
             cmdHandle.job = job
             activeAsyncJobs += job
             abortableCommandJobs += cmdHandle
+        }
+        "loop_start" -> {
+            val planElem = cmd["plan"]
+            val spec = cmd["spec"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val goal = cmd["goal"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val maxIter = cmd["maxIterations"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            val verifier = cmd["verifier"]?.jsonPrimitive?.contentOrNull
+            val startPaused = cmd["startPaused"]?.jsonPrimitive?.booleanOrNull ?: false
+            val explicitRunId = cmd["runId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+
+            val (plan, fromProject) = when {
+                planElem != null && planElem !is JsonNull -> {
+                    PiAiJson.decodeFromJsonElement(LoopPlan.serializer(), planElem) to false
+                }
+                spec != null -> {
+                    val loaded = LoopPlanLoader.resolve(
+                        spec = spec,
+                        goal = goal,
+                        cwd = session.cwd,
+                        agentDir = session.agentDir,
+                        projectTrusted = session.isProjectTrusted,
+                        maxIterationsOverride = maxIter,
+                        verifierCommandOverride = verifier,
+                        fs = session.fs,
+                    )
+                    loaded.plan to loaded.fromProjectConfig
+                }
+                else -> return emit(rpcError(id, type, "Missing 'plan' or 'spec'"))
+            }
+
+            val host = LoopRuntimeHost.fromExistingSession(session)
+            val options = LoopStartOptions(
+                runId = explicitRunId ?: LoopStartOptions().runId,
+                fromProjectConfig = fromProject,
+                startPaused = startPaused,
+            )
+            val handle = LoopOrchestrator.start(host = host, plan = plan, options = options, scope = scope)
+            loopHolder.attach(handle, scope, emitRawLine)
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put("runId", handle.runId)
+                        put("planId", plan.id)
+                        put("status", handle.snapshot.value.status.name)
+                    },
+                ),
+            )
+        }
+        "loop_resume" -> {
+            val runId = cmd["runId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val current = loopHolder.handle
+            if (runId == null && current != null && current.isActive) {
+                current.resume()
+                emit(rpcSuccess(id, type, buildJsonObject { put("runId", current.runId) }))
+            } else if (runId != null) {
+                val startPaused = cmd["startPaused"]?.jsonPrimitive?.booleanOrNull ?: false
+                val host = LoopRuntimeHost.fromExistingSession(session)
+                val handle = LoopOrchestrator.resume(
+                    host = host,
+                    runId = runId,
+                    startPaused = startPaused,
+                    scope = scope,
+                )
+                loopHolder.attach(handle, scope, emitRawLine)
+                emit(rpcSuccess(id, type, buildJsonObject { put("runId", handle.runId) }))
+            } else {
+                emit(rpcError(id, type, "No active paused loop and no 'runId' provided"))
+            }
+        }
+        "loop_pause" -> {
+            val handle = loopHolder.handle ?: return emit(rpcError(id, type, "No active loop"))
+            val reason = cmd["reason"]?.jsonPrimitive?.contentOrNull ?: "Paused via RPC"
+            handle.pause(reason)
+            emit(rpcSuccess(id, type, buildJsonObject { put("runId", handle.runId) }))
+        }
+        "loop_step_once" -> {
+            val handle = loopHolder.handle ?: return emit(rpcError(id, type, "No active loop"))
+            val trackId = cmd["trackId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            handle.stepOnce(trackId)
+            emit(rpcSuccess(id, type, buildJsonObject { put("runId", handle.runId) }))
+        }
+        "loop_steer", "loop_inject" -> {
+            val handle = loopHolder.handle ?: return emit(rpcError(id, type, "No active loop"))
+            val text = (cmd["text"] ?: cmd["message"])?.jsonPrimitive?.contentOrNull
+                ?: return emit(rpcError(id, type, "Missing 'text' or 'message'"))
+            val trackId = cmd["trackId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val modeRaw = cmd["mode"]?.jsonPrimitive?.contentOrNull?.lowercase()
+            val mode = if (modeRaw == "steer_now" || modeRaw == "steer") DirectiveMode.STEER_NOW else DirectiveMode.NEXT_STEP_NOTE
+            val directive = handle.injectDirective(text, trackId, mode)
+            emit(rpcSuccess(id, type, buildJsonObject { put("directiveId", directive.id) }))
+        }
+        "loop_stop" -> {
+            val handle = loopHolder.handle ?: return emit(rpcError(id, type, "No active loop"))
+            val reason = cmd["reason"]?.jsonPrimitive?.contentOrNull ?: "Stopped via RPC"
+            val runId = handle.runId
+            handle.stop(reason)
+            emit(rpcSuccess(id, type, buildJsonObject { put("runId", runId) }))
+        }
+        "loop_get_state" -> {
+            val handle = loopHolder.handle
+            if (handle != null) {
+                emit(
+                    rpcSuccess(
+                        id,
+                        type,
+                        PiAiJson.encodeToJsonElement(LoopRunSnapshot.serializer(), handle.snapshot.value),
+                    ),
+                )
+            } else {
+                emit(rpcSuccess(id, type, buildJsonObject { put("active", false) }))
+            }
+        }
+        "loop_list" -> {
+            val runs = LoopLedgerStore.listRuns(
+                cwd = session.cwd,
+                fs = session.fs,
+                agentDir = session.agentDir,
+                sessionDir = session.sessionManager.getSessionDir(),
+            )
+            emit(
+                rpcSuccess(
+                    id,
+                    type,
+                    buildJsonObject {
+                        put(
+                            "runs",
+                            buildJsonArray {
+                                for (r in runs) {
+                                    add(
+                                        buildJsonObject {
+                                            put("runId", r.runId)
+                                            put("planId", r.planId)
+                                            put("planName", r.planName)
+                                            put("goal", r.goal)
+                                            put("status", r.status.name)
+                                            put("totalSteps", r.totalSteps)
+                                            put("updatedAtMs", r.updatedAtMs)
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    },
+                ),
+            )
         }
         else -> emit(rpcError(id, type, "Unknown command: $type"))
     }

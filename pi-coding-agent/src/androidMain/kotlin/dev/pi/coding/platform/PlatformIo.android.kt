@@ -113,6 +113,23 @@ private class AndroidFileSystem : FileSystem, PositionedFiles, DirectoryScanner 
         }
     }
 
+    override fun writeAtomicText(path: String, content: String) {
+        val f = toFile(path)
+        f.parentFile?.mkdirs()
+        val tmp = File(f.parentFile, "${f.name}.${shortHexId(6)}.tmp")
+        try {
+            tmp.writeText(content, StandardCharsets.UTF_8)
+            check(tmp.renameTo(f)) { "Cannot replace file: $path" }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
+    }
+
+    override fun delete(path: String): Boolean {
+        val f = toFile(path)
+        return f.exists() && f.delete()
+    }
+
     override fun writeBytes(path: String, bytes: ByteArray) {
         val f = toFile(path)
         f.parentFile?.mkdirs()

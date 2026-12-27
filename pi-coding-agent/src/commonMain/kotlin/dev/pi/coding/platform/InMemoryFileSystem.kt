@@ -1,39 +1,46 @@
 package dev.pi.coding.platform
 
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 
 /**
  * Pure KMP in-memory [FileSystem] for fast unit testing and sandboxed environments.
+ * Thread-safe via [PiLock] so concurrent multi-lane loop tests can safely share an instance.
  */
 public class InMemoryFileSystem(
     private val rootDir: String = "/workspace",
 ) : FileSystem {
     private class FileNode(var bytes: ByteArray, var length: Int, var modifiedMs: Long, val identity: Any = Any())
 
+    private val lock: PiLock = createPiLock()
     private val files = LinkedHashMap<String, FileNode>()
     internal val positioned = object : PositionedFiles {
-        override fun stamp(path: String): FileStamp {
+        override fun stamp(path: String): FileStamp = lock.withLock {
             val node = files.getValue(cleanPath(path))
-            return FileStamp(node.length.toLong(), node.modifiedMs, node.identity)
+            FileStamp(node.length.toLong(), node.modifiedMs, node.identity)
         }
 
         override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
-            val node = files.getValue(cleanPath(path))
-            var pos = offset.coerceAtMost(node.length.toLong()).toInt()
-            while (pos < node.length) {
-                val n = minOf(buffer.size, node.length - pos)
-                node.bytes.copyInto(buffer, 0, pos, pos + n)
+            val snapshot = lock.withLock {
+                val node = files.getValue(cleanPath(path))
+                node.bytes.copyOf(node.length)
+            }
+            var pos = offset.coerceAtMost(snapshot.size.toLong()).toInt()
+            while (pos < snapshot.size) {
+                val n = minOf(buffer.size, snapshot.size - pos)
+                snapshot.copyInto(buffer, 0, pos, pos + n)
                 if (!consume(n)) break
                 pos += n
             }
         }
     }
     internal val scanner = object : DirectoryScanner {
-        override fun listDirWithMetadata(path: String): List<DirEntryMeta> {
+        override fun listDirWithMetadata(path: String): List<DirEntryMeta> = lock.withLock {
             val p = cleanPath(path)
-            if (p !in dirs) return emptyList()
-            val children = childrenByDir[p] ?: return emptyList()
-            if (children.isEmpty()) return emptyList()
+            if (p !in dirs) return@withLock emptyList()
+            val children = childrenByDir[p] ?: return@withLock emptyList()
+            if (children.isEmpty()) return@withLock emptyList()
             val prefix = if (p == "/") "/" else "$p/"
             val out = ArrayList<DirEntryMeta>(children.size)
             for ((name, isDir) in children) {
@@ -58,7 +65,7 @@ public class InMemoryFileSystem(
                     )
                 }
             }
-            return out
+            out
         }
     }
     private val dirs = LinkedHashSet<String>()
@@ -72,19 +79,19 @@ public class InMemoryFileSystem(
         mkdirs(rootDir)
     }
 
-    override fun exists(path: String): Boolean {
+    override fun exists(path: String): Boolean = lock.withLock {
         val p = cleanPath(path)
-        return p in files || p in dirs
+        p in files || p in dirs
     }
 
-    override fun isDirectory(path: String): Boolean = cleanPath(path) in dirs
+    override fun isDirectory(path: String): Boolean = lock.withLock { cleanPath(path) in dirs }
 
-    override fun isFile(path: String): Boolean = cleanPath(path) in files
+    override fun isFile(path: String): Boolean = lock.withLock { cleanPath(path) in files }
 
-    override fun readText(path: String): String {
+    override fun readText(path: String): String = lock.withLock {
         val p = cleanPath(path)
         val node = files[p] ?: throw IllegalStateException("File not found: $path")
-        return node.bytes.decodeToString(0, node.length)
+        node.bytes.decodeToString(0, node.length)
     }
 
     override fun forEachLine(path: String, action: (String) -> Boolean) {
@@ -97,10 +104,12 @@ public class InMemoryFileSystem(
         maxLineBytes: Int,
         action: (line: String, exceededLimit: Boolean) -> Boolean,
     ): Int {
-        val p = cleanPath(path)
-        val node = files[p] ?: throw IllegalStateException("File not found: $path")
-        val bytes = node.bytes
-        val totalLen = node.length
+        val snapshot = lock.withLock {
+            val p = cleanPath(path)
+            val node = files[p] ?: throw IllegalStateException("File not found: $path")
+            node.bytes.copyOf(node.length)
+        }
+        val totalLen = snapshot.size
         val skip = skipLines.coerceAtLeast(0)
         val limit = maxLineBytes.coerceAtLeast(1)
         var lineIdx = 0
@@ -108,7 +117,7 @@ public class InMemoryFileSystem(
         while (pos < totalLen) {
             var i = pos
             while (i < totalLen) {
-                val b = bytes[i]
+                val b = snapshot[i]
                 if (b == 10.toByte() || b == 13.toByte()) break
                 i++
             }
@@ -119,12 +128,12 @@ public class InMemoryFileSystem(
                 if (byteLen > limit) {
                     if (!action("", true)) return lineIdx
                 } else {
-                    val line = if (byteLen == 0) "" else bytes.decodeToString(pos, lineEnd)
+                    val line = if (byteLen == 0) "" else snapshot.decodeToString(pos, lineEnd)
                     if (!action(line, false)) return lineIdx
                 }
             }
             if (i >= totalLen) break
-            if (bytes[i] == 13.toByte() && i + 1 < totalLen && bytes[i + 1] == 10.toByte()) {
+            if (snapshot[i] == 13.toByte() && i + 1 < totalLen && snapshot[i + 1] == 10.toByte()) {
                 pos = i + 2
             } else {
                 pos = i + 1
@@ -133,13 +142,13 @@ public class InMemoryFileSystem(
         return lineIdx
     }
 
-    override fun readBytes(path: String): ByteArray {
+    override fun readBytes(path: String): ByteArray = lock.withLock {
         val p = cleanPath(path)
         val node = files[p] ?: throw IllegalStateException("File not found: $path")
-        return node.bytes.copyOf(node.length)
+        node.bytes.copyOf(node.length)
     }
 
-    override fun writeText(path: String, content: String) {
+    override fun writeText(path: String, content: String): Unit = lock.withLock {
         val p = cleanPath(path)
         ensureParents(p)
         val encoded = content.encodeToByteArray()
@@ -147,14 +156,36 @@ public class InMemoryFileSystem(
         indexFile(p)
     }
 
-    override fun writeBytes(path: String, bytes: ByteArray) {
+    override fun writeAtomicText(path: String, content: String) {
+        writeText(path, content)
+    }
+
+    override fun delete(path: String): Boolean = lock.withLock {
+        val p = cleanPath(path)
+        if (p == "/") return@withLock false
+        if (files.remove(p) != null) {
+            unindexEntry(p)
+            return@withLock true
+        }
+        if (p in dirs) {
+            val children = childrenByDir[p]
+            if (!children.isNullOrEmpty()) return@withLock false
+            dirs.remove(p)
+            childrenByDir.remove(p)
+            unindexEntry(p)
+            return@withLock true
+        }
+        false
+    }
+
+    override fun writeBytes(path: String, bytes: ByteArray): Unit = lock.withLock {
         val p = cleanPath(path)
         ensureParents(p)
         files[p] = FileNode(bytes.copyOf(), bytes.size, currentTimeMillis())
         indexFile(p)
     }
 
-    override fun appendText(path: String, content: String) {
+    override fun appendText(path: String, content: String): Unit = lock.withLock {
         val p = cleanPath(path)
         ensureParents(p)
         val extra = content.encodeToByteArray()
@@ -179,9 +210,9 @@ public class InMemoryFileSystem(
         }
     }
 
-    override fun mkdirs(path: String) {
+    override fun mkdirs(path: String): Unit = lock.withLock {
         val p = cleanPath(path)
-        if (p in dirs) return
+        if (p in dirs) return@withLock
         var parentDir = "/"
         var cur = ""
         for (part in p.split('/')) {
@@ -195,26 +226,27 @@ public class InMemoryFileSystem(
         }
     }
 
-    override fun listDir(path: String): List<DirEntry> {
+    override fun listDir(path: String): List<DirEntry> = lock.withLock {
         val p = cleanPath(path)
-        if (p !in dirs) return emptyList()
-        val children = childrenByDir[p] ?: return emptyList()
-        if (children.isEmpty()) return emptyList()
+        if (p !in dirs) return@withLock emptyList()
+        val children = childrenByDir[p] ?: return@withLock emptyList()
+        if (children.isEmpty()) return@withLock emptyList()
         val prefix = if (p == "/") "/" else "$p/"
         val out = ArrayList<DirEntry>(children.size)
         for ((name, isDir) in children) {
             out.add(DirEntry(name = name, path = "$prefix$name", isDirectory = isDir))
         }
-        return out
+        out
     }
 
-    override fun fileSize(path: String): Long {
+    override fun fileSize(path: String): Long = lock.withLock {
         val p = cleanPath(path)
-        return files[p]?.length?.toLong() ?: throw IllegalStateException("File not found: $path")
+        files[p]?.length?.toLong() ?: throw IllegalStateException("File not found: $path")
     }
 
-    override fun lastModifiedMs(path: String): Long =
+    override fun lastModifiedMs(path: String): Long = lock.withLock {
         files[cleanPath(path)]?.modifiedMs ?: 0L
+    }
 
     private fun indexFile(cleanFilePath: String) {
         val slash = cleanFilePath.lastIndexOf('/')
@@ -222,6 +254,15 @@ public class InMemoryFileSystem(
         val name = cleanFilePath.substring(slash + 1)
         if (name.isNotEmpty()) {
             childrenByDir.getOrPut(parentDir) { LinkedHashMap() }[name] = false
+        }
+    }
+
+    private fun unindexEntry(cleanPathValue: String) {
+        val slash = cleanPathValue.lastIndexOf('/')
+        val parentDir = if (slash <= 0) "/" else cleanPathValue.substring(0, slash)
+        val name = cleanPathValue.substring(slash + 1)
+        if (name.isNotEmpty()) {
+            childrenByDir[parentDir]?.remove(name)
         }
     }
 
@@ -246,7 +287,7 @@ public class InMemoryFileSystem(
     override fun createTempFile(prefix: String, suffix: String): String {
         val safePrefix = sanitizeTempFileComponent(prefix, "pi-")
         val safeSuffix = sanitizeTempFileComponent(suffix, ".tmp", allowLeadingDot = true)
-        val p = cleanPath("/tmp/$safePrefix${++tempCounter}$safeSuffix")
+        val p = lock.withLock { cleanPath("/tmp/$safePrefix${++tempCounter}$safeSuffix") }
         writeText(p, "")
         return p
     }
