@@ -1284,4 +1284,238 @@ class LoopP0RegressionTest {
         assertEquals(3, round, "Round 1 CONTINUE, Round 2 DONE(vetoed -> REVISE), Round 3 DONE(verified PASS)")
         assertEquals(2, verifyCalls, "Verifier must skip CONTINUE round and run ONCE (not twice!) on each DONE round")
     }
+
+    @Test
+    fun promptBudgetPreservesLoopContractAndHumanNotesUnderOversizedInputs() {
+        val plan = LoopPresets.selfLoop(goal = "G".repeat(20_000))
+        val step = (plan.root as LoopNode.Repeat).body as LoopNode.Step
+        val role = plan.roles.getValue("worker")
+        val handoff = HandoffPacket("sr-1", "main", "work", "worker", 1, "CONTINUE", "H".repeat(6_000), verifierPassed = false, verifierOutput = "V".repeat(4_000), timestampMs = 1L)
+        val bb = (1..8).associate { i -> "k$i" to BlackboardEntry("k$i", "B".repeat(1_000), 1L, "main", "worker", 1L) }
+        val assembled = LoopPromptAssembler.assembleStepPrompt(
+            plan = plan,
+            step = step,
+            role = role,
+            trackId = "main",
+            iteration = 2,
+            previousHandoff = handoff,
+            blackboard = bb,
+            peekedMails = emptyList(),
+            pendingDirectives = listOf(LoopDirective("d1", null, "CRITICAL_HUMAN_NOTE_MUST_STAY", DirectiveMode.NEXT_STEP_NOTE, 1L)),
+            gitSummary = "M src/File.kt\n".repeat(400),
+            executesToolsExternally = false,
+            isReadOnly = false,
+            handoffFilePath = null,
+        )
+        assertTrue(assembled.text.length <= 16_000, "Prompt must stay bounded <= 16000 chars, got ${assembled.text.length}")
+        assertTrue("<loop_contract>" in assembled.text && "</loop_contract>" in assembled.text, "<loop_contract> must never be truncated")
+        assertTrue("CRITICAL_HUMAN_NOTE_MUST_STAY" in assembled.text, "<human_notes> must never be truncated")
+        assertTrue("<loop_step " in assembled.text && "</loop_step>" in assembled.text)
+    }
+
+    @Test
+    fun mailboxOverflowOnlyAcksDeliveredMessagesAndDrainsRemainderInNextStep() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val seenMarkers = mutableSetOf<String>()
+        var prodCalls = 0
+        var consCalls = 0
+
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val isProducer = """<loop_step[^>]*role="prod"""".toRegex().containsMatchIn(prompt)
+            if (isProducer) {
+                prodCalls++
+                val body = "MAIL_ITEM_$prodCalls:" + "x".repeat(650)
+                val verdict = if (prodCalls >= 10) "DONE" else "CONTINUE"
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"$verdict","summary":"sent $prodCalls","mailChannel":"q","mailMessage":"$body"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = prodCalls.toLong(),
+                )
+            } else {
+                consCalls++
+                for (i in 1..10) {
+                    if ("MAIL_ITEM_$i:" in prompt) seenMarkers += "MAIL_ITEM_$i"
+                }
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"CONTINUE","summary":"batch #$consCalls"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = (100 + consCalls).toLong(),
+                )
+            }
+        }
+
+        val plan = LoopPlan(
+            id = "mailbox-partial-ack",
+            goal = "Drain all 10 oversized mailbox messages without silent loss",
+            roles = mapOf("prod" to RoleSpec("prod", readOnly = true), "cons" to RoleSpec("cons", readOnly = true)),
+            root = LoopNode.Sequence(
+                id = "seq",
+                steps = listOf(
+                    LoopNode.Repeat(
+                        id = "prod-rep",
+                        stopWhen = StopCondition.VerdictEquals("DONE", "p-step"),
+                        guardrails = LoopGuardrails(maxIterations = 12, noProgressLimit = 0),
+                        closeMailboxesOnExit = listOf("q"),
+                        body = LoopNode.Step("p-step", "prod", publishToMailbox = "q"),
+                    ),
+                    LoopNode.Repeat(
+                        id = "cons-rep",
+                        trigger = TriggerPolicy.OnMailbox("q", runFirstImmediately = false),
+                        stopWhen = StopCondition.Never,
+                        guardrails = LoopGuardrails(maxIterations = 15, noProgressLimit = 0),
+                        body = LoopNode.Step("c-step", "cons", consumeMailbox = "q"),
+                    ),
+                ),
+            ),
+            guardrails = LoopGuardrails(maxTotalSteps = 50, noProgressLimit = 0),
+        )
+
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-mail-drain-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertTrue(consCalls >= 2, "Oversized 7KB queue must span multiple consumer batches, got $consCalls")
+        assertEquals(10, seenMarkers.size, "Consumer must receive all 10/10 messages with zero silent loss; saw=$seenMarkers")
+        assertEquals(0, snap.mailboxDepths["q"] ?: 0)
+    }
+
+    @Test
+    fun firstCompleteCancelOthersIgnoresFailedBranchAndLetsHealthyBranchWin() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        var healthyFinished = false
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            if ("""<loop_step[^>]*track="bad-a"""".toRegex().containsMatchIn(prompt)) {
+                throw RuntimeException("Fast branch failure")
+            }
+            delay(120)
+            healthyFinished = true
+            AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"healthy branch won"}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(15, 5, totalTokens = 20),
+                stopReason = StopReason.STOP,
+                timestamp = 1L,
+            )
+        }
+        val plan = LoopPlan(
+            id = "first-complete-healthy",
+            goal = "Healthy branch must win over fast-failing sibling",
+            roles = mapOf("ra" to RoleSpec("ra", readOnly = true), "rb" to RoleSpec("rb", readOnly = true)),
+            root = LoopNode.Parallel(
+                id = "par",
+                join = JoinPolicy.FIRST_COMPLETE_CANCEL_OTHERS,
+                branches = listOf(
+                    ParallelBranch("bad-a", "Bad A", LoopNode.Step("sa", "ra", onError = StepErrorPolicy.SKIP_AND_CONTINUE, maxStepRetries = 0), WorkspaceBinding.ReadOnlyCwd),
+                    ParallelBranch("good-b", "Good B", LoopNode.Step("sb", "rb"), WorkspaceBinding.ReadOnlyCwd),
+                ),
+            ),
+        )
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-first-win-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertTrue(healthyFinished, "Failed sibling must not cancel healthy branch in FIRST_COMPLETE_CANCEL_OTHERS")
+        assertEquals(TrackRunStatus.FAILED, snap.tracks["bad-a"]?.status)
+        assertEquals(TrackRunStatus.COMPLETED, snap.tracks["good-b"]?.status)
+    }
+
+    @Test
+    fun globalTokenBudgetStopsStepRetriesImmediately() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        var attempts = 0
+        val faux = FauxProvider { model, _, _ ->
+            attempts++
+            AssistantMessage(
+                content = emptyList(),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(500, 0, totalTokens = 500),
+                stopReason = StopReason.ERROR,
+                errorMessage = "Fail #$attempts",
+                timestamp = attempts.toLong(),
+            )
+        }
+        val plan = LoopPlan(
+            id = "retry-budget-guard",
+            goal = "Respect maxTotalTokens inside retry loop",
+            roles = mapOf("w" to RoleSpec("w")),
+            root = LoopNode.Step("s1", "w", onError = StepErrorPolicy.RETRY_THEN_ABORT, maxStepRetries = 5),
+            guardrails = LoopGuardrails(maxTotalTokens = 600L, errorBackoffBaseMs = 10L, errorBackoffMaxMs = 20L),
+        )
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-retry-budget-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.STOPPED, snap.status)
+        assertEquals(2, attempts, "Should stop immediately after hitting maxTotalTokens=600 on attempt 2 (1000 tokens), not run all 6 attempts")
+        assertEquals(1000L, snap.totalTokens)
+    }
+
+    @Test
+    fun failedStepPreservesPendingDirectivesForResume() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        var wave = 1
+        var sawDirectiveOnResume = false
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            if (wave == 1) {
+                AssistantMessage(
+                    content = emptyList(),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 0, totalTokens = 10),
+                    stopReason = StopReason.ERROR,
+                    errorMessage = "Transient step error",
+                    timestamp = 1L,
+                )
+            } else {
+                sawDirectiveOnResume = "KEEP_ME_ACROSS_FAILURE" in prompt
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"applied note"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 2L,
+                )
+            }
+        }
+        val plan = LoopPlan(
+            id = "directive-fail-durability",
+            goal = "Preserve directives across failed steps",
+            roles = mapOf("w" to RoleSpec("w")),
+            root = LoopNode.Step("s1", "w", onError = StepErrorPolicy.RETRY_THEN_ABORT, maxStepRetries = 0),
+        )
+        val host1 = testHost(fs, faux)
+        val h1 = LoopOrchestrator.start(host1, plan, LoopStartOptions(runId = "p0-dir-fail-1", startPaused = true), scope = this)
+        h1.injectDirective("KEEP_ME_ACROSS_FAILURE", mode = DirectiveMode.NEXT_STEP_NOTE)
+        h1.resume()
+        assertEquals(LoopRunStatus.FAILED, h1.awaitCompletion().status)
+        host1.close()
+
+        wave = 2
+        val host2 = testHost(fs, faux)
+        val snap2 = LoopOrchestrator.resume(host2, "p0-dir-fail-1", scope = this).awaitCompletion()
+        host2.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap2.status)
+        assertTrue(sawDirectiveOnResume, "Pending directive must NOT be consumed when the step fails")
+    }
 }

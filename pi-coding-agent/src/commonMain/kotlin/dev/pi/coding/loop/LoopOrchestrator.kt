@@ -40,7 +40,7 @@ import kotlin.concurrent.Volatile
 import kotlin.math.min
 
 public data class LoopStartOptions(
-    val runId: String = "loop-${uuidv7().take(12)}",
+    val runId: String = "loop-${uuidv7()}",
     val loopsRootDir: String? = null,
     val fromProjectConfig: Boolean = false,
     val startPaused: Boolean = false,
@@ -253,7 +253,7 @@ public class LoopOrchestrator(
         mode: DirectiveMode = DirectiveMode.NEXT_STEP_NOTE,
     ): LoopDirective {
         val directive = LoopDirective(
-            id = "dir-${uuidv7().take(12)}",
+            id = "dir-${uuidv7()}",
             trackId = trackId,
             text = text,
             mode = mode,
@@ -868,11 +868,16 @@ public class LoopOrchestrator(
                                 isRootDriving = isRootDriving,
                             )
                             val wasTrackStopped = stateLock.withLock { branch.trackId in stoppedTracks }
-                            stateLock.withLock { branchSucceeded[branch.trackId] = !wasTrackStopped && !stopRequested }
+                            val succeeded = !wasTrackStopped && !stopRequested && out?.failed != true
+                            stateLock.withLock { branchSucceeded[branch.trackId] = succeeded }
                             if (!wasTrackStopped) {
                                 updateTrackStatus(
                                     branch.trackId,
-                                    if (stopRequested) TrackRunStatus.STOPPED else TrackRunStatus.COMPLETED,
+                                    when {
+                                        stopRequested -> TrackRunStatus.STOPPED
+                                        out?.failed == true -> TrackRunStatus.FAILED
+                                        else -> TrackRunStatus.COMPLETED
+                                    },
                                     out?.verdict,
                                 )
                             }
@@ -899,20 +904,36 @@ public class LoopOrchestrator(
                         }
                     }
                     JoinPolicy.FIRST_COMPLETE_CANCEL_OTHERS -> {
-                        val (winnerTrackId, winnerOutcome) = select<Pair<String, StepOutcome?>> {
-                            for ((tid, d) in deferreds) {
-                                d.onAwait { tid to it }
+                        val remaining = deferreds.toMutableList()
+                        var winnerTrackId: String? = null
+                        while (remaining.isNotEmpty()) {
+                            val (finishedTid, finishedOut) = select<Pair<String, StepOutcome?>> {
+                                for ((tid, d) in remaining) {
+                                    d.onAwait { tid to it }
+                                }
+                            }
+                            remaining.removeAll { it.first == finishedTid }
+                            val isValidWinner = stateLock.withLock { branchSucceeded[finishedTid] == true } &&
+                                (finishedOut == null || !finishedOut.failed)
+                            if (isValidWinner) {
+                                winnerTrackId = finishedTid
+                                lastOutcome = finishedOut
+                                break
+                            }
+                            if (finishedOut != null && lastOutcome == null) {
+                                lastOutcome = finishedOut
                             }
                         }
-                        lastOutcome = winnerOutcome
-                        for ((tid, d) in deferreds) {
-                            if (tid != winnerTrackId && d.isActive) {
-                                stateLock.withLock { activeSessionsByTrack[tid] }?.let { runCatching { it.abort() } }
-                                d.cancel()
+                        if (winnerTrackId != null) {
+                            for ((tid, d) in remaining) {
+                                if (d.isActive) {
+                                    stateLock.withLock { activeSessionsByTrack[tid] }?.let { runCatching { it.abort() } }
+                                    d.cancel()
+                                }
                             }
-                        }
-                        for ((_, d) in deferreds) {
-                            runCatching { d.await() }
+                            for ((_, d) in remaining) {
+                                runCatching { d.await() }
+                            }
                         }
                     }
                 }
@@ -994,8 +1015,9 @@ public class LoopOrchestrator(
         var finalOutcome: StepOutcome? = null
 
         while (attempt < maxAttempts && !isTrackStopped(trackId)) {
+            if (attempt > 0 && !checkGlobalBudget(trackId)) break
             attempt++
-            val stepRunId = "sr-${uuidv7().take(12)}"
+            val stepRunId = "sr-${uuidv7()}"
             val wasInterrupted = stateLock.withLock { previouslyInFlightNodePaths.remove(nodePath) }
             val isReadOnly = role.readOnly || workspace.readOnly
 
@@ -1036,7 +1058,7 @@ public class LoopOrchestrator(
             val executesExternal = session.agent.activeCapabilities.executesToolsExternally
             val handoffPath = if (executesExternal && !isReadOnly) store.handoffFilePath(stepRunId) else null
 
-            val promptText = LoopPromptAssembler.buildStepPrompt(
+            val assembledPrompt = LoopPromptAssembler.assembleStepPrompt(
                 plan = plan,
                 step = step,
                 role = role,
@@ -1052,6 +1074,9 @@ public class LoopOrchestrator(
                 handoffFilePath = handoffPath,
                 wasInterruptedPreviously = wasInterrupted,
             )
+            val promptText = assembledPrompt.text
+            val deliveredMailIdSet = assembledPrompt.deliveredMailIds.toHashSet()
+            val deliveredMails = if (deliveredMailIdSet.isEmpty()) emptyList() else peekedMails.filter { it.id in deliveredMailIdSet }
 
             stateLock.withLock { activeSessionsByTrack[trackId] = session }
             updateTrackStepStart(trackId, role.id, step.id, nodePath, iteration, workspace.effectiveCwd, workspace.branchName)
@@ -1214,6 +1239,9 @@ public class LoopOrchestrator(
                         totalCostUsd = prevSnap.totalCostUsd + usageDelta.totalCostUsd,
                     )
                 }
+                if (!checkGlobalBudget(trackId)) {
+                    break
+                }
                 val backoffMs = computeBackoffMs(localGuardrails, attempt)
                 emitEvent(
                     LoopEvent.Warning(
@@ -1227,15 +1255,15 @@ public class LoopOrchestrator(
                 continue
             }
 
-            // Commit StepCompleted atomically (acknowledging peeked mails & publishing outgoing mails/blackboard)
+            // Commit StepCompleted atomically (acknowledging ONLY mails actually delivered into prompt & publishing outgoing mails/blackboard)
             val now = currentTimeMillis()
-            val ackedIds = if (!rawOutcome.failed) peekedMails.map { it.id } else emptyList()
-            val latestAckedSeq = peekedMails.maxOfOrNull { it.seq } ?: 0L
+            val ackedIds = if (!rawOutcome.failed) deliveredMails.map { it.id } else emptyList()
+            val latestAckedSeq = deliveredMails.maxOfOrNull { it.seq } ?: 0L
             val outgoingMsgs = if (!rawOutcome.failed) {
                 stateLock.withLock {
                     rawOutcome.outgoingMails.map { om ->
                         MailboxMessage(
-                            id = "mail-${uuidv7().take(12)}",
+                            id = "mail-${uuidv7()}",
                             seq = ++mailSeqCounter,
                             channel = om.channel,
                             fromTrackId = trackId,
@@ -1282,13 +1310,15 @@ public class LoopOrchestrator(
                 )
             }
 
-            for (d in directivesForStep) {
-                val consumedEntry = store.append { seq, ts ->
-                    LoopLedgerEntry.DirectiveConsumed(seq, ts, d.id, stepRunId)
-                }
-                stateLock.withLock {
-                    recordLedgerSeqLocked(consumedEntry)
-                    pendingDirectives.remove(d.id)
+            if (!rawOutcome.failed) {
+                for (d in directivesForStep) {
+                    val consumedEntry = store.append { seq, ts ->
+                        LoopLedgerEntry.DirectiveConsumed(seq, ts, d.id, stepRunId)
+                    }
+                    stateLock.withLock {
+                        recordLedgerSeqLocked(consumedEntry)
+                        pendingDirectives.remove(d.id)
+                    }
                 }
             }
 

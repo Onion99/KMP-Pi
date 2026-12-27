@@ -1,12 +1,28 @@
 package dev.pi.coding.loop
 
 /**
+ * Result of assembling a step prompt, pairing the bounded prompt text with the exact
+ * [deliveredMailIds] that actually fit inside the prompt budget (so overflow messages
+ * remain unacked in the mailbox for subsequent iterations instead of being silently lost).
+ */
+public data class AssembledStepPrompt(
+    val text: String,
+    val deliveredMailIds: List<String>,
+)
+
+/**
  * Assembles bounded, deterministic initial prompts for each loop step while adapting the
  * reporting contract to local models (`loop_handoff` tool), writable external CLIs (handoff file / tag),
  * and read-only external CLIs (`<pi_loop_result>` trailing JSON tag).
+ *
+ * Strictly preserves `<loop_step>`, `<human_notes>`, and `<loop_contract>` under [MAX_TOTAL_PROMPT_CHARS]
+ * by allocating remaining character budget to lower-priority context blocks instead of blind tail truncation.
  */
 public object LoopPromptAssembler {
     private const val MAX_TOTAL_PROMPT_CHARS: Int = 16_000
+    private const val MAX_GOAL_CHARS: Int = 6_000
+    private const val MAX_STEP_TEMPLATE_CHARS: Int = 4_000
+    private const val MAX_HUMAN_NOTES_CHARS: Int = 2_000
     private const val MAX_HANDOFF_CHARS: Int = 4_000
     private const val MAX_BLACKBOARD_CHARS: Int = 3_500
     private const val MAX_MAILBOX_CHARS: Int = 3_500
@@ -27,107 +43,239 @@ public object LoopPromptAssembler {
         isReadOnly: Boolean,
         handoffFilePath: String?,
         wasInterruptedPreviously: Boolean = false,
-    ): String {
-        val sb = StringBuilder(2048)
+    ): String = assembleStepPrompt(
+        plan = plan,
+        step = step,
+        role = role,
+        trackId = trackId,
+        iteration = iteration,
+        previousHandoff = previousHandoff,
+        blackboard = blackboard,
+        peekedMails = peekedMails,
+        pendingDirectives = pendingDirectives,
+        gitSummary = gitSummary,
+        executesToolsExternally = executesToolsExternally,
+        isReadOnly = isReadOnly,
+        handoffFilePath = handoffFilePath,
+        wasInterruptedPreviously = wasInterruptedPreviously,
+    ).text
 
-        sb.appendLine("<loop_goal>")
-        sb.appendLine(plan.goal.ifBlank { plan.description.ifBlank { plan.name } })
-        sb.appendLine("</loop_goal>")
-        sb.appendLine()
+    public fun assembleStepPrompt(
+        plan: LoopPlan,
+        step: LoopNode.Step,
+        role: RoleSpec,
+        trackId: String,
+        iteration: Int,
+        previousHandoff: HandoffPacket?,
+        blackboard: Map<String, BlackboardEntry>,
+        peekedMails: List<MailboxMessage>,
+        pendingDirectives: List<LoopDirective>,
+        gitSummary: String?,
+        executesToolsExternally: Boolean,
+        isReadOnly: Boolean,
+        handoffFilePath: String?,
+        wasInterruptedPreviously: Boolean = false,
+    ): AssembledStepPrompt {
+        // 1. Always-preserved reserved blocks: <loop_step>, <human_notes>, <loop_contract>
+        val stepSection = buildString(512) {
+            appendLine("<loop_step track=\"$trackId\" step=\"${step.id}\" role=\"${role.id}\" iteration=\"$iteration\">")
+            if (step.promptTemplate.isNotBlank()) {
+                appendLine(trimWithEllipsis(step.promptTemplate.trim(), MAX_STEP_TEMPLATE_CHARS))
+            } else {
+                appendLine("Continue making concrete progress toward <loop_goal> as role '${role.id}'.")
+            }
+            if (wasInterruptedPreviously) {
+                appendLine("NOTE: The previous attempt for this step was interrupted mid-flight. Inspect workspace state first and continue idempotently.")
+            }
+            append("</loop_step>")
+        }
 
-        sb.appendLine("<loop_step track=\"$trackId\" step=\"${step.id}\" role=\"${role.id}\" iteration=\"$iteration\">")
-        if (step.promptTemplate.isNotBlank()) {
-            sb.appendLine(step.promptTemplate.trim())
+        val humanNotesSection = if (pendingDirectives.isNotEmpty()) {
+            buildString(256) {
+                appendLine("<human_notes>")
+                var used = 0
+                for (d in pendingDirectives) {
+                    val line = "- ${d.text}"
+                    if (used > 0 && used + line.length > MAX_HUMAN_NOTES_CHARS) {
+                        appendLine("- ...(additional notes trimmed)")
+                        break
+                    }
+                    val bounded = if (line.length > MAX_HUMAN_NOTES_CHARS) trimWithEllipsis(line, MAX_HUMAN_NOTES_CHARS) else line
+                    appendLine(bounded)
+                    used += bounded.length + 1
+                }
+                append("</human_notes>")
+            }
         } else {
-            sb.appendLine("Continue making concrete progress toward <loop_goal> as role '${role.id}'.")
-        }
-        if (wasInterruptedPreviously) {
-            sb.appendLine("NOTE: The previous attempt for this step was interrupted mid-flight. Inspect workspace state first and continue idempotently.")
-        }
-        sb.appendLine("</loop_step>")
-
-        if (previousHandoff != null) {
-            sb.appendLine()
-            sb.appendLine("<previous_handoff from_step=\"${previousHandoff.stepId}\" role=\"${previousHandoff.roleId}\" verdict=\"${previousHandoff.verdict}\">")
-            sb.appendLine(previousHandoff.summary.take(MAX_HANDOFF_CHARS))
-            if (!previousHandoff.nextFocus.isNullOrBlank()) {
-                sb.appendLine("Next focus: ${previousHandoff.nextFocus}")
-            }
-            if (previousHandoff.verifierPassed == false && !previousHandoff.verifierOutput.isNullOrBlank()) {
-                sb.appendLine("Previous verification FAILED:")
-                sb.appendLine(previousHandoff.verifierOutput.take(2_000))
-            }
-            sb.appendLine("</previous_handoff>")
+            null
         }
 
+        val contractSection = buildString(512) {
+            appendLine("<loop_contract>")
+            if (!executesToolsExternally && !role.noTools) {
+                appendLine("When finished with this iteration, call the `loop_handoff` tool with `verdict`, `summary`, and `done`.")
+            } else if (executesToolsExternally && !isReadOnly && !handoffFilePath.isNullOrBlank()) {
+                appendLine("When finished with this iteration, either write JSON to `$handoffFilePath` or end your final message with:")
+                appendLine("""<pi_loop_result>{"verdict":"CONTINUE|DONE|APPROVED|REVISE","summary":"...","done":false}</pi_loop_result>""")
+            } else {
+                appendLine("When finished with this iteration, end your final message with a single JSON block:")
+                appendLine("""<pi_loop_result>{"verdict":"CONTINUE|DONE|APPROVED|REVISE","summary":"...","done":false}</pi_loop_result>""")
+            }
+            if (!step.publishToMailbox.isNullOrBlank()) {
+                appendLine("To message the downstream track on channel '${step.publishToMailbox}', set `mail_channel`/`mail_message` or summarize clearly.")
+            }
+            append("</loop_contract>")
+        }
+
+        val reservedCost = stepSection.length +
+            (humanNotesSection?.let { it.length + 2 } ?: 0) +
+            contractSection.length + 16 // separator margin
+        var remaining = (MAX_TOTAL_PROMPT_CHARS - reservedCost).coerceAtLeast(512)
+
+        // 2. <loop_goal> (bounded so an oversized goal can never crowd out context or contract)
+        val rawGoal = plan.goal.ifBlank { plan.description.ifBlank { plan.name } }
+        val goalCap = minOf(MAX_GOAL_CHARS, (remaining - 64).coerceAtLeast(256))
+        val goalSection = buildString(minOf(rawGoal.length, goalCap) + 32) {
+            appendLine("<loop_goal>")
+            appendLine(trimWithEllipsis(rawGoal, goalCap))
+            append("</loop_goal>")
+        }
+        remaining = (remaining - goalSection.length - 2).coerceAtLeast(0)
+
+        // 3. <mailbox_messages> (priority over stale context; records exact deliveredMailIds to prevent silent loss!)
+        val deliveredMailIds = mutableListOf<String>()
+        val mailboxSection = if (peekedMails.isNotEmpty() && remaining > 96) {
+            val mailBudget = minOf(MAX_MAILBOX_CHARS, (remaining - 80).coerceAtLeast(128))
+            val sb = StringBuilder(minOf(mailBudget + 128, 4096))
+            sb.appendLine("<mailbox_messages channel=\"${step.consumeMailbox.orEmpty()}\">")
+            var used = 0
+            for (m in peekedMails) {
+                val rawLine = "- [seq=${m.seq} from=${m.fromTrackId}/${m.fromRoleId}] ${m.body}"
+                if (deliveredMailIds.isEmpty()) {
+                    // Always deliver at least 1 message (truncated if oversized) so a huge message never deadlocks the queue
+                    val firstLine = if (rawLine.length > mailBudget) trimWithEllipsis(rawLine, mailBudget) else rawLine
+                    sb.appendLine(firstLine)
+                    used += firstLine.length + 1
+                    deliveredMailIds += m.id
+                } else {
+                    if (used + rawLine.length + 1 > mailBudget) break
+                    sb.appendLine(rawLine)
+                    used += rawLine.length + 1
+                    deliveredMailIds += m.id
+                }
+            }
+            val deferred = peekedMails.size - deliveredMailIds.size
+            if (deferred > 0) {
+                sb.appendLine("... ($deferred additional queued message(s) deferred to next step)")
+            }
+            sb.append("</mailbox_messages>")
+            val built = sb.toString()
+            remaining = (remaining - built.length - 2).coerceAtLeast(0)
+            built
+        } else {
+            null
+        }
+
+        // 4. <previous_handoff> (preserves verifier failure output when space is tight)
+        val handoffSection = if (previousHandoff != null && remaining > 128) {
+            val handoffBudget = minOf(MAX_HANDOFF_CHARS, (remaining - 96).coerceAtLeast(128))
+            val verifierText = if (previousHandoff.verifierPassed == false && !previousHandoff.verifierOutput.isNullOrBlank()) {
+                trimWithEllipsis(previousHandoff.verifierOutput, minOf(2_000, handoffBudget / 2 + 256))
+            } else {
+                null
+            }
+            val focusText = previousHandoff.nextFocus?.takeIf { it.isNotBlank() }
+                ?.let { trimWithEllipsis(it, minOf(500, handoffBudget / 4 + 64)) }
+            val extraUsed = (verifierText?.length ?: 0) + (focusText?.length ?: 0) + 48
+            val summaryBudget = (handoffBudget - extraUsed).coerceAtLeast(64)
+            val built = buildString(minOf(handoffBudget + 128, 4096)) {
+                appendLine("<previous_handoff from_step=\"${previousHandoff.stepId}\" role=\"${previousHandoff.roleId}\" verdict=\"${previousHandoff.verdict}\">")
+                appendLine(trimWithEllipsis(previousHandoff.summary, summaryBudget))
+                if (focusText != null) {
+                    appendLine("Next focus: $focusText")
+                }
+                if (verifierText != null) {
+                    appendLine("Previous verification FAILED:")
+                    appendLine(verifierText)
+                }
+                append("</previous_handoff>")
+            }
+            remaining = (remaining - built.length - 2).coerceAtLeast(0)
+            built
+        } else {
+            null
+        }
+
+        // 5. <loop_blackboard>
         val relevantSlots = if (step.readSlots.isNotEmpty()) {
             step.readSlots.mapNotNull { blackboard[it] }
         } else {
             blackboard.values.take(8)
         }
-        if (relevantSlots.isNotEmpty()) {
-            sb.appendLine()
+        val blackboardSection = if (relevantSlots.isNotEmpty() && remaining > 96) {
+            val bbBudget = minOf(MAX_BLACKBOARD_CHARS, (remaining - 64).coerceAtLeast(96))
+            val sb = StringBuilder(minOf(bbBudget + 96, 4096))
             sb.appendLine("<loop_blackboard>")
             var used = 0
+            var included = 0
             for (entry in relevantSlots) {
                 val line = "- ${entry.key} (v${entry.version}, by ${entry.updatedByTrack}/${entry.updatedByRole}): ${entry.value}"
-                if (used + line.length > MAX_BLACKBOARD_CHARS) break
+                if (included == 0 && line.length > bbBudget) {
+                    sb.appendLine(trimWithEllipsis(line, bbBudget))
+                    included++
+                    break
+                }
+                if (used + line.length + 1 > bbBudget) break
                 sb.appendLine(line)
                 used += line.length + 1
+                included++
             }
-            sb.appendLine("</loop_blackboard>")
-        }
-
-        if (peekedMails.isNotEmpty()) {
-            sb.appendLine()
-            sb.appendLine("<mailbox_messages channel=\"${step.consumeMailbox.orEmpty()}\">")
-            var used = 0
-            for (m in peekedMails) {
-                val line = "- [seq=${m.seq} from=${m.fromTrackId}/${m.fromRoleId}] ${m.body}"
-                if (used + line.length > MAX_MAILBOX_CHARS) break
-                sb.appendLine(line)
-                used += line.length + 1
+            if (included > 0) {
+                sb.append("</loop_blackboard>")
+                val built = sb.toString()
+                remaining = (remaining - built.length - 2).coerceAtLeast(0)
+                built
+            } else {
+                null
             }
-            sb.appendLine("</mailbox_messages>")
-        }
-
-        if (pendingDirectives.isNotEmpty()) {
-            sb.appendLine()
-            sb.appendLine("<human_notes>")
-            for (d in pendingDirectives) {
-                sb.appendLine("- ${d.text}")
-            }
-            sb.appendLine("</human_notes>")
-        }
-
-        if (!gitSummary.isNullOrBlank()) {
-            sb.appendLine()
-            sb.appendLine("<workspace_state>")
-            sb.appendLine(gitSummary.take(MAX_GIT_SUMMARY_CHARS))
-            sb.appendLine("</workspace_state>")
-        }
-
-        sb.appendLine()
-        sb.appendLine("<loop_contract>")
-        if (!executesToolsExternally && !role.noTools) {
-            sb.appendLine("When finished with this iteration, call the `loop_handoff` tool with `verdict`, `summary`, and `done`.")
-        } else if (executesToolsExternally && !isReadOnly && !handoffFilePath.isNullOrBlank()) {
-            sb.appendLine("When finished with this iteration, either write JSON to `$handoffFilePath` or end your final message with:")
-            sb.appendLine("""<pi_loop_result>{"verdict":"CONTINUE|DONE|APPROVED|REVISE","summary":"...","done":false}</pi_loop_result>""")
         } else {
-            sb.appendLine("When finished with this iteration, end your final message with a single JSON block:")
-            sb.appendLine("""<pi_loop_result>{"verdict":"CONTINUE|DONE|APPROVED|REVISE","summary":"...","done":false}</pi_loop_result>""")
+            null
         }
-        if (!step.publishToMailbox.isNullOrBlank()) {
-            sb.appendLine("To message the downstream track on channel '${step.publishToMailbox}', set `mail_channel`/`mail_message` or summarize clearly.")
-        }
-        sb.appendLine("</loop_contract>")
 
-        val assembled = sb.toString()
-        return if (assembled.length > MAX_TOTAL_PROMPT_CHARS) {
-            assembled.take(MAX_TOTAL_PROMPT_CHARS - 32) + "\n...(prompt budget trimmed)"
+        // 6. <workspace_state>
+        val gitSection = if (!gitSummary.isNullOrBlank() && remaining > 96) {
+            val gitBudget = minOf(MAX_GIT_SUMMARY_CHARS, (remaining - 48).coerceAtLeast(64))
+            val built = buildString(minOf(gitBudget + 64, 2048)) {
+                appendLine("<workspace_state>")
+                appendLine(trimWithEllipsis(gitSummary, gitBudget))
+                append("</workspace_state>")
+            }
+            remaining = (remaining - built.length - 2).coerceAtLeast(0)
+            built
         } else {
-            assembled
+            null
         }
+
+        val sections = buildList {
+            add(goalSection)
+            add(stepSection)
+            handoffSection?.let { add(it) }
+            blackboardSection?.let { add(it) }
+            mailboxSection?.let { add(it) }
+            humanNotesSection?.let { add(it) }
+            gitSection?.let { add(it) }
+            add(contractSection)
+        }
+        val assembled = sections.joinToString("\n\n") + "\n"
+        return AssembledStepPrompt(
+            text = assembled,
+            deliveredMailIds = deliveredMailIds,
+        )
+    }
+
+    private fun trimWithEllipsis(text: String, maxChars: Int): String {
+        if (text.length <= maxChars) return text
+        if (maxChars <= 16) return text.take(maxChars.coerceAtLeast(0))
+        return text.take(maxChars - 14) + "...(trimmed)"
     }
 }

@@ -8,6 +8,8 @@ import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.Usage
+import dev.pi.ai.model.UserMessage
+import dev.pi.ai.util.contentText
 import dev.pi.coding.cli.parseCliArgs
 import dev.pi.coding.modes.runRpcMode
 import dev.pi.coding.platform.InMemoryFileSystem
@@ -18,6 +20,7 @@ import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -206,6 +209,102 @@ class LoopCliAndRpcTest {
         val listResp = PiAiJson.parseToJsonElement(readUntil { "\"id\":\"5\"" in it }).jsonObject
         assertEquals(true, listResp["success"]?.jsonPrimitive?.booleanOrNull)
         assertTrue("rpc-loop-1" in listResp.toString())
+
+        inCh.close()
+        rpcJob.join()
+        session.close()
+    }
+
+    @Test
+    fun rpcRejectsConcurrentLoopStartWithoutSpawningOrphanAndAllowsImmediateRestartAfterStop() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        var rogueExecutions = 0
+        var restartExecutions = 0
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            if ("ROGUE_ORPHAN_GOAL" in prompt) rogueExecutions++
+            if ("CLEAN_RESTART_GOAL" in prompt) {
+                restartExecutions++
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"restarted cleanly"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 2L,
+                )
+            } else {
+                delay(120)
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"CONTINUE","summary":"still running"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 1L,
+                )
+            }
+        }
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                agentDir = "/agent",
+                model = BuiltInModels.all.first(),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                sessionManager = SessionManager.create("/repo", sessionDir = "/sessions", fs = fs),
+                fs = fs,
+                processExecutor = noopProc,
+                enableMcp = false,
+                trustProjectConfig = true,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+            ),
+        )
+        val inCh = Channel<String>(Channel.UNLIMITED)
+        val outCh = Channel<String>(Channel.UNLIMITED)
+        val rpcJob = launch(Dispatchers.Default) {
+            runRpcMode(
+                session = session,
+                readLine = { inCh.receiveCatching().getOrNull() },
+                writeLine = { line -> outCh.send(line) },
+            )
+        }
+        suspend fun readUntil(predicate: (String) -> Boolean): String = withContext(Dispatchers.Default) {
+            withTimeout(10_000L) {
+                while (true) {
+                    val line = outCh.receive()
+                    if (predicate(line)) return@withTimeout line
+                }
+                @Suppress("UNREACHABLE_CODE")
+                ""
+            }
+        }
+
+        // 1. Start active run #1
+        inCh.send("""{"id":"1","type":"loop_start","spec":"self","goal":"ACTIVE_RUN_1","runId":"rpc-race-1"}""")
+        val r1 = PiAiJson.parseToJsonElement(readUntil { "\"id\":\"1\"" in it }).jsonObject
+        assertEquals(true, r1["success"]?.jsonPrimitive?.booleanOrNull)
+
+        // 2. Concurrent loop_start must fail AND MUST NOT launch an orphaned rogue orchestrator!
+        inCh.send("""{"id":"2","type":"loop_start","spec":"self","goal":"ROGUE_ORPHAN_GOAL","runId":"rpc-rogue-2"}""")
+        val r2 = PiAiJson.parseToJsonElement(readUntil { "\"id\":\"2\"" in it }).jsonObject
+        assertEquals(false, r2["success"]?.jsonPrimitive?.booleanOrNull)
+        withContext(Dispatchers.Default) { delay(200) }
+        assertEquals(0, rogueExecutions, "Rejected loop_start must never spawn an orphaned LoopOrchestrator")
+
+        // 3. Back-to-back loop_stop -> immediate loop_start must succeed deterministically (no race!)
+        inCh.send("""{"id":"3","type":"loop_stop"}""")
+        val r3 = PiAiJson.parseToJsonElement(readUntil { "\"id\":\"3\"" in it }).jsonObject
+        assertEquals(true, r3["success"]?.jsonPrimitive?.booleanOrNull)
+
+        inCh.send("""{"id":"4","type":"loop_start","spec":"self","goal":"CLEAN_RESTART_GOAL","runId":"rpc-restart-3"}""")
+        val r4 = PiAiJson.parseToJsonElement(readUntil { "\"id\":\"4\"" in it }).jsonObject
+        assertEquals(true, r4["success"]?.jsonPrimitive?.booleanOrNull, "Immediate loop_start after loop_stop must succeed: $r4")
+        readUntil { "\"type\":\"loop_run_completed\"" in it && "\"rpc-restart-3\"" in it }
+        assertEquals(1, restartExecutions)
 
         inCh.close()
         rpcJob.join()

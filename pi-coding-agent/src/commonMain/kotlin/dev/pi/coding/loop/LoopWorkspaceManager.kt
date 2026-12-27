@@ -172,22 +172,61 @@ public class LoopWorkspaceManager(
         require(LoopPlanValidator.isSafeGitRef(baseSha)) { "Resolved unsafe base ref '$baseSha'" }
 
         val safeTrack = sanitizeSegment(trackId)
-        val shortRun = sanitizeSegment(runId).take(12)
-        val branchName = "${binding.branchPrefix}/$shortRun/$safeTrack"
+        val shortRun = sanitizeSegment(runId).let { if (it.length > 16) it.takeLast(12) else it }
+        val baseBranchName = "${binding.branchPrefix}/$shortRun/$safeTrack"
         // Place worktrees under <runDir>/worktrees/ (outside target git repo so git status & grep stay clean)
         val worktreesParent = fs.resolve(runDir, "worktrees")
         fs.mkdirs(worktreesParent)
-        val worktreeDir = fs.resolve(worktreesParent, safeTrack)
+        var branchName = baseBranchName
+        var worktreeDir = fs.resolve(worktreesParent, safeTrack)
 
         val cmd = "git worktree add -b ${shellQuote(branchName)} ${shellQuote(worktreeDir)} ${shellQuote(baseSha)}"
         val addRes = processExecutor.execute(cmd, baseCwd, timeoutMs = 60_000L)
         if (addRes.exitCode != 0) {
-            // Idempotent fallback: if branch already exists, try attaching directly
-            val fallbackCmd = "git worktree add ${shellQuote(worktreeDir)} ${shellQuote(branchName)}"
-            val fallbackRes = processExecutor.execute(fallbackCmd, baseCwd, timeoutMs = 60_000L)
-            if (fallbackRes.exitCode != 0) {
+            // If branch already exists from an earlier finished round in a Repeat loop:
+            // - If already merged into baseSha (ancestor), cleanly reset it onto fresh baseSha (`-B`).
+            // - Otherwise (e.g. unmerged kept branch), allocate a unique suffixed branch/dir so we never
+            //   overwrite prior work or silently check out a stale diverged branch.
+            val isMergedAncestor = runCatching {
+                processExecutor.execute(
+                    "git merge-base --is-ancestor ${shellQuote(branchName)} ${shellQuote(baseSha)}",
+                    baseCwd,
+                    timeoutMs = 15_000L,
+                ).exitCode == 0
+            }.getOrDefault(false)
+            val recoveredRes = if (isMergedAncestor && !fs.exists(worktreeDir)) {
+                processExecutor.execute(
+                    "git worktree add -B ${shellQuote(branchName)} ${shellQuote(worktreeDir)} ${shellQuote(baseSha)}",
+                    baseCwd,
+                    timeoutMs = 60_000L,
+                )
+            } else {
+                var suffix = 2
+                var createdRes = addRes
+                while (suffix <= 64) {
+                    val candBranch = "$baseBranchName-r$suffix"
+                    val candDir = fs.resolve(worktreesParent, "$safeTrack-r$suffix")
+                    if (!fs.exists(candDir)) {
+                        val res = processExecutor.execute(
+                            "git worktree add -b ${shellQuote(candBranch)} ${shellQuote(candDir)} ${shellQuote(baseSha)}",
+                            baseCwd,
+                            timeoutMs = 60_000L,
+                        )
+                        if (res.exitCode == 0) {
+                            branchName = candBranch
+                            worktreeDir = candDir
+                            createdRes = res
+                            break
+                        }
+                        createdRes = res
+                    }
+                    suffix++
+                }
+                createdRes
+            }
+            if (recoveredRes.exitCode != 0) {
                 throw IllegalStateException(
-                    "Failed to create git worktree for track '$trackId': ${addRes.output.trim()} / ${fallbackRes.output.trim()}",
+                    "Failed to create git worktree for track '$trackId': ${addRes.output.trim()} / ${recoveredRes.output.trim()}",
                 )
             }
         }
@@ -206,15 +245,17 @@ public class LoopWorkspaceManager(
     }
 
     /**
-     * Commits pending changes inside a worktree after a step when [AllocatedWorkspace.commitEachStep] is enabled.
+     * Commits pending changes inside a worktree after a step when [AllocatedWorkspace.commitEachStep] is enabled
+     * (or unconditionally before a fast-forward merge when [force] is true).
      */
     public suspend fun commitWorktreeStepIfDirty(
         workspace: AllocatedWorkspace,
         stepId: String,
         iteration: Int,
         summary: String,
+        force: Boolean = false,
     ): Boolean {
-        if (!workspace.isWorktree || !workspace.commitEachStep) return false
+        if (!workspace.isWorktree || (!workspace.commitEachStep && !force)) return false
         val status = processExecutor.execute("git status --porcelain", workspace.effectiveCwd, timeoutMs = 15_000L)
         if (status.exitCode != 0 || status.output.isBlank()) return false
 
@@ -286,20 +327,31 @@ public class LoopWorkspaceManager(
             }
             WorktreeMergePolicy.FAST_FORWARD_IF_CLEAN -> {
                 if (succeeded && !branch.isNullOrBlank()) {
-                    // Commit any uncommitted tracked work if commitEachStep was enabled
-                    commitWorktreeStepIfDirty(workspace, "final", 0, "final state")
-                    val mergeRes = processExecutor.execute(
-                        "git merge --ff-only ${shellQuote(branch)}",
-                        baseCwd,
-                        timeoutMs = 30_000L,
-                    )
-                    if (mergeRes.exitCode == 0) {
-                        merged = true
-                        message = "Fast-forward merged branch $branch into $baseCwd"
-                    } else {
-                        runCatching { processExecutor.execute("git merge --abort", baseCwd, timeoutMs = 15_000L) }
-                        conflict = true
-                        message = "Could not fast-forward merge branch $branch: ${mergeRes.output.trim().take(300)}"
+                    // Always snapshot any uncommitted changes inside the worktree before fast-forwarding,
+                    // even if commitEachStep was false, so edits are never silently abandoned.
+                    val preDirty = processExecutor.execute("git status --porcelain", workspace.effectiveCwd, timeoutMs = 15_000L)
+                    if (preDirty.exitCode == 0 && preDirty.output.isNotBlank()) {
+                        val committed = commitWorktreeStepIfDirty(workspace, "final", 0, "final worktree snapshot", force = true)
+                        val postDirty = processExecutor.execute("git status --porcelain", workspace.effectiveCwd, timeoutMs = 15_000L)
+                        if (!committed || postDirty.exitCode != 0 || postDirty.output.isNotBlank()) {
+                            conflict = true
+                            message = "Failed to commit uncommitted worktree changes on branch $branch before fast-forward merge"
+                        }
+                    }
+                    if (!conflict) {
+                        val mergeRes = processExecutor.execute(
+                            "git merge --ff-only ${shellQuote(branch)}",
+                            baseCwd,
+                            timeoutMs = 30_000L,
+                        )
+                        if (mergeRes.exitCode == 0) {
+                            merged = true
+                            message = "Fast-forward merged branch $branch into $baseCwd"
+                        } else {
+                            runCatching { processExecutor.execute("git merge --abort", baseCwd, timeoutMs = 15_000L) }
+                            conflict = true
+                            message = "Could not fast-forward merge branch $branch: ${mergeRes.output.trim().take(300)}"
+                        }
                     }
                 }
             }
@@ -309,6 +361,11 @@ public class LoopWorkspaceManager(
             val dirty = processExecutor.execute("git status --porcelain", workspace.effectiveCwd, timeoutMs = 10_000L)
             if (dirty.exitCode == 0 && dirty.output.isBlank()) {
                 removeWorktreeWithRetry(workspace.effectiveCwd)
+                if (merged && !branch.isNullOrBlank()) {
+                    runCatching {
+                        processExecutor.execute("git branch -d ${shellQuote(branch)}", baseCwd, timeoutMs = 15_000L)
+                    }
+                }
             }
         }
 

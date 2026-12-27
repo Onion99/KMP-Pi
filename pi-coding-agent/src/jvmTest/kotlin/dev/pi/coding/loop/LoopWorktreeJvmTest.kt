@@ -342,4 +342,196 @@ class LoopWorktreeJvmTest {
             runCatching { java.io.File(tempRoot).deleteRecursively() }
         }
     }
+
+    @Test
+    fun fastForwardMergeCommitsUncommittedWorktreeChangesAndRepeatUsesFreshBaseHead(): Unit = runBlocking {
+        val fs = defaultFileSystem()
+        val proc = defaultProcessExecutor()
+        val tempRoot = Files.createTempDirectory("pi-loop-wt-ff-repeat-").toAbsolutePath().toString()
+        val repoDir = fs.resolve(tempRoot, "repo")
+        val sessionsDir = fs.resolve(tempRoot, "sessions")
+        fs.mkdirs(repoDir)
+        fs.mkdirs(sessionsDir)
+
+        try {
+            assertEquals(0, proc.execute("git init", repoDir).exitCode)
+            fs.writeText(fs.resolve(repoDir, "README.md"), "base\n")
+            assertEquals(0, proc.execute("git add -A", repoDir).exitCode)
+            assertEquals(
+                0,
+                proc.execute("git -c user.name=test -c user.email=test@local commit -m \"init\"", repoDir).exitCode,
+            )
+
+            // 1. commitEachStep = false + FAST_FORWARD_IF_CLEAN must still commit & merge uncommitted edits (no silent drop!)
+            val fauxSingle = FauxProvider { model, ctx, _ ->
+                if (ctx.messages.none { it is ToolResultMessage }) {
+                    AssistantMessage(
+                        content = listOf(
+                            ToolCall("w-uncomm", "write", buildJsonObject { put("path", "uncommitted_work.txt"); put("content", "must survive\n") }),
+                        ),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(20, 10, totalTokens = 30),
+                        stopReason = StopReason.TOOL_USE,
+                        timestamp = 1L,
+                    )
+                } else {
+                    AssistantMessage(
+                        content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"wrote file"}</pi_loop_result>""")),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(20, 10, totalTokens = 30),
+                        stopReason = StopReason.STOP,
+                        timestamp = 2L,
+                    )
+                }
+            }
+            val host1 = LoopRuntimeHost.create(
+                cwd = repoDir,
+                agentDir = fs.resolve(tempRoot, "agent"),
+                sessionDir = sessionsDir,
+                fs = fs,
+                processExecutor = proc,
+                modelRegistry = ModelRegistry(),
+                streamFn = { m, c, o -> fauxSingle.stream(m, c, o) },
+                defaultModel = BuiltInModels.all.first(),
+                trustProjectConfig = true,
+                enableMcp = false,
+                persistSessions = false,
+            )
+            val plan1 = LoopPlan(
+                id = "wt-ff-uncommitted",
+                goal = "Fast-forward uncommitted worktree",
+                roles = mapOf("w" to RoleSpec("w")),
+                root = LoopNode.Parallel(
+                    id = "par",
+                    workspacePolicy = ParallelWorkspacePolicy.GIT_WORKTREE_PER_TRACK,
+                    branches = listOf(
+                        ParallelBranch(
+                            trackId = "t1",
+                            workspace = WorkspaceBinding.GitWorktree(
+                                commitEachStep = false,
+                                mergePolicy = WorktreeMergePolicy.FAST_FORWARD_IF_CLEAN,
+                                cleanupOnSuccess = true,
+                            ),
+                            node = LoopNode.Step("s1", "w"),
+                        ),
+                    ),
+                ),
+            )
+            val snap1 = LoopOrchestrator.start(host1, plan1, LoopStartOptions("wt-ff-1"), scope = this).awaitCompletion()
+            host1.close()
+            assertEquals(LoopRunStatus.COMPLETED, snap1.status)
+            assertTrue(fs.exists(fs.resolve(repoDir, "uncommitted_work.txt")), "Uncommitted worktree file must be committed and FF-merged into base repo")
+            assertEquals("must survive", fs.readText(fs.resolve(repoDir, "uncommitted_work.txt")).trim())
+
+            // 2. Repeat wrapping Sequence(Parallel(GitWorktree), main-repo advance step) across 2 rounds!
+            // Between round 1 and round 2, base repo HEAD advances via a Sequence step before round 2 allocates its worktree.
+            var wtRound = 0
+            var mainAdvanceCalls = 0
+            val fauxRepeat = FauxProvider { model, ctx, _ ->
+                val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+                val isAdvanceStep = """<loop_step[^>]*step="advance-main"""".toRegex().containsMatchIn(prompt)
+                if (isAdvanceStep) {
+                    mainAdvanceCalls++
+                    if (mainAdvanceCalls == 1) {
+                        fs.writeText(fs.resolve(repoDir, "between_rounds.txt"), "advanced\n")
+                        assertEquals(0, proc.execute("git add -A", repoDir).exitCode)
+                        assertEquals(
+                            0,
+                            proc.execute("git -c user.name=test -c user.email=test@local commit -m \"between\"", repoDir).exitCode,
+                        )
+                    }
+                    AssistantMessage(
+                        content = listOf(TextContent("""<pi_loop_result>{"verdict":"CONTINUE","summary":"advanced main #$mainAdvanceCalls"}</pi_loop_result>""")),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(10, 5, totalTokens = 15),
+                        stopReason = StopReason.STOP,
+                        timestamp = (20 + mainAdvanceCalls).toLong(),
+                    )
+                } else if (ctx.messages.none { it is ToolResultMessage }) {
+                    wtRound++
+                    AssistantMessage(
+                        content = listOf(
+                            ToolCall("w-r$wtRound", "write", buildJsonObject { put("path", "round_$wtRound.txt"); put("content", "round $wtRound\n") }),
+                        ),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(20, 10, totalTokens = 30),
+                        stopReason = StopReason.TOOL_USE,
+                        timestamp = wtRound.toLong(),
+                    )
+                } else {
+                    AssistantMessage(
+                        content = listOf(TextContent("""<pi_loop_result>{"verdict":"CONTINUE","summary":"round $wtRound done"}</pi_loop_result>""")),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(20, 10, totalTokens = 30),
+                        stopReason = StopReason.STOP,
+                        timestamp = (10 + wtRound).toLong(),
+                    )
+                }
+            }
+            val host2 = LoopRuntimeHost.create(
+                cwd = repoDir,
+                agentDir = fs.resolve(tempRoot, "agent"),
+                sessionDir = sessionsDir,
+                fs = fs,
+                processExecutor = proc,
+                modelRegistry = ModelRegistry(),
+                streamFn = { m, c, o -> fauxRepeat.stream(m, c, o) },
+                defaultModel = BuiltInModels.all.first(),
+                trustProjectConfig = true,
+                enableMcp = false,
+                persistSessions = false,
+            )
+            val plan2 = LoopPlan(
+                id = "wt-repeat-fresh-head",
+                goal = "Repeat around Parallel(GitWorktree) + main-repo advance",
+                roles = mapOf("w" to RoleSpec("w")),
+                root = LoopNode.Repeat(
+                    id = "outer",
+                    stopWhen = StopCondition.Never,
+                    guardrails = LoopGuardrails(maxIterations = 2, noProgressLimit = 0),
+                    body = LoopNode.Sequence(
+                        id = "round-seq",
+                        steps = listOf(
+                            LoopNode.Parallel(
+                                id = "par",
+                                workspacePolicy = ParallelWorkspacePolicy.GIT_WORKTREE_PER_TRACK,
+                                branches = listOf(
+                                    ParallelBranch(
+                                        trackId = "t1",
+                                        workspace = WorkspaceBinding.GitWorktree(
+                                            commitEachStep = true,
+                                            mergePolicy = WorktreeMergePolicy.FAST_FORWARD_IF_CLEAN,
+                                            cleanupOnSuccess = true,
+                                        ),
+                                        node = LoopNode.Step("s1", "w"),
+                                    ),
+                                ),
+                            ),
+                            LoopNode.Step("advance-main", "w"),
+                        ),
+                    ),
+                ),
+                guardrails = LoopGuardrails(maxIterations = 2, noProgressLimit = 0),
+            )
+            val snap2 = LoopOrchestrator.start(host2, plan2, LoopStartOptions("wt-repeat-1"), scope = this).awaitCompletion()
+            host2.close()
+
+            assertEquals(LoopRunStatus.COMPLETED, snap2.status, "Round 2 must branch from fresh HEAD without stale branch conflict, reason=${snap2.statusReason}")
+            assertTrue(fs.exists(fs.resolve(repoDir, "round_1.txt")))
+            assertTrue(fs.exists(fs.resolve(repoDir, "between_rounds.txt")))
+            assertTrue(fs.exists(fs.resolve(repoDir, "round_2.txt")))
+        } finally {
+            runCatching { java.io.File(tempRoot).deleteRecursively() }
+        }
+    }
 }

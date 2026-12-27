@@ -480,22 +480,48 @@ private class RpcLoopHolder {
     @Volatile
     var forwardJob: Job? = null
 
-    suspend fun attach(
-        newHandle: LoopRunHandle,
+    /**
+     * Checks single-active-run exclusivity under [mutex] BEFORE invoking [factory] so a rejected
+     * `loop_start` / `loop_resume` can never launch an orphaned rogue [LoopOrchestrator].
+     */
+    suspend fun startLocked(
         scope: CoroutineScope,
         emitRawLine: suspend (String) -> Unit,
-    ) = mutex.withLock {
+        factory: suspend () -> LoopRunHandle,
+    ): LoopRunHandle = mutex.withLock {
         val prev = handle
         if (prev != null && prev.isActive) {
             throw IllegalStateException("A loop run '${prev.runId}' is already active; stop it first.")
         }
         forwardJob?.cancel()
+        val newHandle = factory()
         handle = newHandle
         forwardJob = scope.launch {
             newHandle.eventFlow(replayLifecycle = true).collect { ev ->
                 emitRawLine(ev.toJsonWireString())
             }
         }
+        newHandle
+    }
+
+    /**
+     * Stops the active loop and awaits its teardown + event-stream drain so an immediate subsequent
+     * `loop_start` never races against a still-terminating run, while keeping the final snapshot readable.
+     */
+    suspend fun stopActive(reason: String): String? = mutex.withLock {
+        val cur = handle ?: return@withLock null
+        val runId = cur.runId
+        if (cur.isActive) {
+            runCatching { cur.stop(reason) }
+            runCatching { cur.awaitCompletion() }
+        }
+        val fj = forwardJob
+        if (fj != null) {
+            val drained = withTimeoutOrNull(5_000L) { runCatching { fj.join() } }
+            if (drained == null) fj.cancel()
+        }
+        forwardJob = null
+        runId
     }
 
     suspend fun stopAndClear(reason: String) = mutex.withLock {
@@ -1006,8 +1032,9 @@ private suspend fun handleRpcCommand(
                 fromProjectConfig = fromProject,
                 startPaused = startPaused,
             )
-            val handle = LoopOrchestrator.start(host = host, plan = plan, options = options, scope = scope)
-            loopHolder.attach(handle, scope, emitRawLine)
+            val handle = loopHolder.startLocked(scope, emitRawLine) {
+                LoopOrchestrator.start(host = host, plan = plan, options = options, scope = scope)
+            }
             emit(
                 rpcSuccess(
                     id,
@@ -1029,13 +1056,14 @@ private suspend fun handleRpcCommand(
             } else if (runId != null) {
                 val startPaused = cmd["startPaused"]?.jsonPrimitive?.booleanOrNull ?: false
                 val host = LoopRuntimeHost.fromExistingSession(session)
-                val handle = LoopOrchestrator.resume(
-                    host = host,
-                    runId = runId,
-                    startPaused = startPaused,
-                    scope = scope,
-                )
-                loopHolder.attach(handle, scope, emitRawLine)
+                val handle = loopHolder.startLocked(scope, emitRawLine) {
+                    LoopOrchestrator.resume(
+                        host = host,
+                        runId = runId,
+                        startPaused = startPaused,
+                        scope = scope,
+                    )
+                }
                 emit(rpcSuccess(id, type, buildJsonObject { put("runId", handle.runId) }))
             } else {
                 emit(rpcError(id, type, "No active paused loop and no 'runId' provided"))
@@ -1064,10 +1092,9 @@ private suspend fun handleRpcCommand(
             emit(rpcSuccess(id, type, buildJsonObject { put("directiveId", directive.id) }))
         }
         "loop_stop" -> {
-            val handle = loopHolder.handle ?: return emit(rpcError(id, type, "No active loop"))
             val reason = cmd["reason"]?.jsonPrimitive?.contentOrNull ?: "Stopped via RPC"
-            val runId = handle.runId
-            handle.stop(reason)
+            val runId = loopHolder.stopActive(reason)
+                ?: return emit(rpcError(id, type, "No active loop"))
             emit(rpcSuccess(id, type, buildJsonObject { put("runId", runId) }))
         }
         "loop_get_state" -> {
