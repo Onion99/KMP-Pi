@@ -1,7 +1,10 @@
 package dev.pi.coding.loop
 
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
+import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.platform.isWindowsPlatform
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -17,6 +20,7 @@ public data class AllocatedWorkspace(
     val mergePolicy: WorktreeMergePolicy = WorktreeMergePolicy.KEEP_BRANCHES,
     val commitEachStep: Boolean = false,
     val cleanupOnSuccess: Boolean = false,
+    val repoCwd: String? = null,
 )
 
 public data class WorktreeFinalizationResult(
@@ -40,18 +44,138 @@ public class LoopWorkspaceManager(
     private val processExecutor: ProcessExecutor,
 ) {
     private val serializeWriteMutex = Mutex()
-    private val allocatedByTrack = LinkedHashMap<String, AllocatedWorkspace>()
+    private val worktreeAllocMutex = Mutex()
+    private val gitCacheLock: PiLock = createPiLock()
+    private val cachedSummaryByCwd = LinkedHashMap<String, String>()
+
+    private data class ParsedGitStatus(
+        val headOid: String,
+        val branchHead: String?,
+        val porcelainBody: String,
+        val shortSummary: String,
+    )
+
+    private suspend fun execGit(
+        cwd: String,
+        timeoutMs: Long,
+        vararg args: String,
+    ): ProcessResult = processExecutor.executeDirect("git", args.toList(), cwd, timeoutMs = timeoutMs)
+
+    /**
+     * O(depth) filesystem check (~0.02 ms) verifying whether [cwd] or any ancestor contains a `.git`
+     * directory or worktree gitfile, eliminating pointless subprocess spawns on non-git workspaces.
+     */
+    private fun hasGitMarker(cwd: String): Boolean {
+        var cur: String? = runCatching { fs.normalize(cwd) }.getOrDefault(cwd)
+        var hops = 0
+        while (cur != null && hops++ < 64) {
+            if (fs.exists(fs.resolve(cur, ".git"))) return true
+            val parent = fs.parent(cur)
+            if (parent == cur) break
+            cur = parent
+        }
+        return false
+    }
+
+    private fun parsePorcelainV2(raw: String): ParsedGitStatus {
+        var headOid = ""
+        var branchHead: String? = null
+        val entryLines = StringBuilder()
+        val shortLines = StringBuilder()
+        var shortLineCount = 0
+
+        for (line in raw.lineSequence()) {
+            if (line.isEmpty()) continue
+            when {
+                line.startsWith("# branch.oid ") -> {
+                    val oid = line.substring("# branch.oid ".length).trim()
+                    if (oid != "(initial)") headOid = oid
+                }
+                line.startsWith("# branch.head ") -> {
+                    branchHead = line.substring("# branch.head ".length).trim()
+                }
+                line.startsWith("#") -> Unit
+                else -> {
+                    if (entryLines.isNotEmpty()) entryLines.append('\n')
+                    entryLines.append(line)
+                    if (shortLineCount < 40 && shortLines.length < 1500) {
+                        val formatted = formatPorcelainV2ShortLine(line)
+                        if (formatted.isNotEmpty()) {
+                            if (shortLines.isNotEmpty()) shortLines.append('\n')
+                            shortLines.append(formatted)
+                            shortLineCount++
+                        }
+                    }
+                }
+            }
+        }
+        val summary = if (entryLines.isEmpty()) {
+            "Clean working tree."
+        } else {
+            buildString {
+                if (!branchHead.isNullOrBlank()) {
+                    append("branch: ").append(branchHead)
+                    if (headOid.isNotEmpty()) append(" (").append(headOid.take(10)).append(')')
+                    appendLine()
+                }
+                appendLine("git status --short:")
+                append(shortLines.toString().take(1500))
+            }.trim()
+        }
+        return ParsedGitStatus(
+            headOid = headOid,
+            branchHead = branchHead,
+            porcelainBody = entryLines.toString(),
+            shortSummary = summary,
+        )
+    }
+
+    private fun formatPorcelainV2ShortLine(line: String): String = when {
+        line.startsWith("? ") -> "?? " + line.substring(2)
+        line.startsWith("! ") -> "!! " + line.substring(2)
+        line.startsWith("1 ") -> {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            val xy = line.substring(2, 4)
+            var spaces = 0
+            var pathStart = -1
+            for (i in 2 until line.length) {
+                if (line[i] == ' ') {
+                    spaces++
+                    if (spaces == 7) {
+                        pathStart = i + 1
+                        break
+                    }
+                }
+            }
+            if (pathStart in 1 until line.length) "$xy ${line.substring(pathStart)}" else line
+        }
+        line.startsWith("2 ") -> {
+            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>
+            val xy = line.substring(2, 4)
+            var spaces = 0
+            var pathStart = -1
+            for (i in 2 until line.length) {
+                if (line[i] == ' ') {
+                    spaces++
+                    if (spaces == 8) {
+                        pathStart = i + 1
+                        break
+                    }
+                }
+            }
+            if (pathStart in 1 until line.length) "$xy ${line.substring(pathStart).replace('\t', ' ')}" else line
+        }
+        line.startsWith("u ") -> "UU " + line.substringAfterLast(' ')
+        else -> line
+    }
 
     public suspend fun <T> withWriteLockIfNeeded(serialized: Boolean, block: suspend () -> T): T =
         if (serialized) serializeWriteMutex.withLock { block() } else block()
 
     public suspend fun detectHeadCommit(cwd: String = baseCwd): String? {
-        val check = runCatching {
-            processExecutor.execute("git rev-parse --is-inside-work-tree", cwd, timeoutMs = 10_000L)
-        }.getOrNull() ?: return null
-        if (check.exitCode != 0 || !check.output.trim().equals("true", ignoreCase = true)) return null
+        if (!hasGitMarker(cwd)) return null
         val rev = runCatching {
-            processExecutor.execute("git rev-parse HEAD", cwd, timeoutMs = 10_000L)
+            execGit(cwd, 10_000L, "rev-parse", "HEAD")
         }.getOrNull() ?: return null
         return if (rev.exitCode == 0) rev.output.trim().takeIf { it.isNotEmpty() } else null
     }
@@ -59,23 +183,34 @@ public class LoopWorkspaceManager(
     /**
      * Allocates workspaces for all parallel branches, resolving non-[WorkspaceBinding.FollowTrack]
      * branches first so read-only auditor tracks can bind directly to their target writer's worktree.
+     *
+     * Allocation state is strictly scoped to this [branches] invocation (thread-safe for nested parallels)
+     * and inherits [parentWorkspace] anchoring and read-only containment when nested inside a parent track.
      */
     public suspend fun allocateParallelWorkspaces(
         branches: List<ParallelBranch>,
         policy: ParallelWorkspacePolicy,
         existingBindings: Map<String, TrackWorkspaceRecord> = emptyMap(),
+        parentWorkspace: AllocatedWorkspace? = null,
     ): Map<String, AllocatedWorkspace> {
+        val effectiveBase = parentWorkspace?.effectiveCwd ?: baseCwd
+        val parentReadOnly = parentWorkspace?.readOnly == true
+        val allocated = LinkedHashMap<String, AllocatedWorkspace>(branches.size)
         val nonFollow = branches.filter { it.workspace !is WorkspaceBinding.FollowTrack }
 
         for (branch in nonFollow) {
-            val effectiveBinding = branch.workspace ?: when (policy) {
-                ParallelWorkspacePolicy.GIT_WORKTREE_PER_TRACK -> WorkspaceBinding.GitWorktree()
+            val effectiveBinding = branch.workspace ?: when {
+                parentReadOnly -> WorkspaceBinding.ReadOnlyCwd
+                policy == ParallelWorkspacePolicy.GIT_WORKTREE_PER_TRACK -> WorkspaceBinding.GitWorktree()
                 else -> WorkspaceBinding.SharedCwd
             }
-            allocatedByTrack[branch.trackId] = allocateSingle(
+            allocated[branch.trackId] = allocateSingle(
                 trackId = branch.trackId,
                 binding = effectiveBinding,
                 existing = existingBindings[branch.trackId],
+                anchorCwd = effectiveBase,
+                forceReadOnly = parentReadOnly,
+                siblingWorkspaces = allocated,
             )
         }
         val pendingFollow = branches.filter { it.workspace is WorkspaceBinding.FollowTrack }.toMutableList()
@@ -85,11 +220,11 @@ public class LoopWorkspaceManager(
             while (iter.hasNext()) {
                 val branch = iter.next()
                 val binding = branch.workspace as WorkspaceBinding.FollowTrack
-                val target = allocatedByTrack[binding.targetTrackId] ?: continue
-                allocatedByTrack[branch.trackId] = AllocatedWorkspace(
+                val target = allocated[binding.targetTrackId] ?: continue
+                allocated[branch.trackId] = AllocatedWorkspace(
                     trackId = branch.trackId,
                     effectiveCwd = target.effectiveCwd,
-                    readOnly = binding.readOnly || target.readOnly,
+                    readOnly = parentReadOnly || binding.readOnly || target.readOnly,
                     isWorktree = false,
                     branchName = target.branchName,
                     baseCommitSha = target.baseCommitSha,
@@ -105,47 +240,60 @@ public class LoopWorkspaceManager(
                 throw IllegalStateException("Unresolvable or cyclic FollowTrack workspace bindings: $unresolved")
             }
         }
-        return allocatedByTrack.toMap()
+        return allocated
     }
 
     public suspend fun allocateSingle(
         trackId: String,
         binding: WorkspaceBinding,
         existing: TrackWorkspaceRecord? = null,
+        anchorCwd: String = baseCwd,
+        forceReadOnly: Boolean = false,
+        siblingWorkspaces: Map<String, AllocatedWorkspace> = emptyMap(),
     ): AllocatedWorkspace = when (binding) {
-        is WorkspaceBinding.SharedCwd -> AllocatedWorkspace(trackId, baseCwd, readOnly = false)
-        is WorkspaceBinding.ReadOnlyCwd -> AllocatedWorkspace(trackId, baseCwd, readOnly = true)
+        is WorkspaceBinding.SharedCwd -> AllocatedWorkspace(trackId, anchorCwd, readOnly = forceReadOnly)
+        is WorkspaceBinding.ReadOnlyCwd -> AllocatedWorkspace(trackId, anchorCwd, readOnly = true)
         is WorkspaceBinding.CustomCwd -> AllocatedWorkspace(
             trackId = trackId,
-            effectiveCwd = fs.resolve(baseCwd, binding.path),
-            readOnly = binding.readOnly,
+            effectiveCwd = fs.resolve(anchorCwd, binding.path),
+            readOnly = forceReadOnly || binding.readOnly,
         )
         is WorkspaceBinding.FollowTrack -> {
-            val target = allocatedByTrack[binding.targetTrackId]
-                ?: AllocatedWorkspace(trackId, baseCwd, readOnly = binding.readOnly)
-            AllocatedWorkspace(trackId, target.effectiveCwd, readOnly = binding.readOnly, branchName = target.branchName)
+            val target = siblingWorkspaces[binding.targetTrackId]
+                ?: AllocatedWorkspace(trackId, anchorCwd, readOnly = forceReadOnly || binding.readOnly)
+            AllocatedWorkspace(
+                trackId = trackId,
+                effectiveCwd = target.effectiveCwd,
+                readOnly = forceReadOnly || binding.readOnly || target.readOnly,
+                branchName = target.branchName,
+                baseCommitSha = target.baseCommitSha,
+            )
         }
-        is WorkspaceBinding.GitWorktree -> allocateGitWorktree(trackId, binding, existing)
+        is WorkspaceBinding.GitWorktree -> {
+            if (forceReadOnly) {
+                AllocatedWorkspace(trackId, anchorCwd, readOnly = true)
+            } else {
+                allocateGitWorktree(trackId, binding, existing, anchorCwd)
+            }
+        }
     }
 
     private suspend fun allocateGitWorktree(
         trackId: String,
         binding: WorkspaceBinding.GitWorktree,
         existing: TrackWorkspaceRecord?,
-    ): AllocatedWorkspace {
+        repoCwd: String = baseCwd,
+    ): AllocatedWorkspace = worktreeAllocMutex.withLock {
         require(LoopPlanValidator.isSafeGitRef(binding.baseRef)) { "Unsafe git baseRef: ${binding.baseRef}" }
         require(LoopPlanValidator.isSafeGitRef(binding.branchPrefix)) { "Unsafe git branchPrefix: ${binding.branchPrefix}" }
 
         // Reuse existing worktree on resume if still present on disk
         if (existing != null && existing.isWorktree && fs.exists(existing.effectiveCwd) && fs.isDirectory(existing.effectiveCwd)) {
             val resumedBaseSha = existing.baseCommitSha ?: runCatching {
-                processExecutor.execute(
-                    "git merge-base HEAD ${shellQuote(binding.baseRef)}",
-                    existing.effectiveCwd,
-                    timeoutMs = 15_000L,
-                ).takeIf { it.exitCode == 0 }?.output?.trim()?.takeIf { it.isNotEmpty() }
+                execGit(existing.effectiveCwd, 15_000L, "merge-base", "HEAD", binding.baseRef)
+                    .takeIf { it.exitCode == 0 }?.output?.trim()?.takeIf { it.isNotEmpty() }
             }.getOrNull()
-            return AllocatedWorkspace(
+            return@withLock AllocatedWorkspace(
                 trackId = trackId,
                 effectiveCwd = existing.effectiveCwd,
                 readOnly = false,
@@ -155,19 +303,16 @@ public class LoopWorkspaceManager(
                 mergePolicy = binding.mergePolicy,
                 commitEachStep = binding.commitEachStep,
                 cleanupOnSuccess = binding.cleanupOnSuccess,
+                repoCwd = repoCwd,
             )
         }
 
-        val insideGit = processExecutor.execute("git rev-parse --is-inside-work-tree", baseCwd, timeoutMs = 15_000L)
+        val insideGit = execGit(repoCwd, 15_000L, "rev-parse", "--is-inside-work-tree")
         if (insideGit.exitCode != 0 || !insideGit.output.trim().equals("true", ignoreCase = true)) {
-            throw IllegalStateException("GitWorktree requested for track '$trackId', but '$baseCwd' is not a git repository")
+            throw IllegalStateException("GitWorktree requested for track '$trackId', but '$repoCwd' is not a git repository")
         }
 
-        val resolvedBase = processExecutor.execute(
-            "git rev-parse ${shellQuote(binding.baseRef)}",
-            baseCwd,
-            timeoutMs = 15_000L,
-        )
+        val resolvedBase = execGit(repoCwd, 15_000L, "rev-parse", binding.baseRef)
         val baseSha = if (resolvedBase.exitCode == 0) resolvedBase.output.trim() else binding.baseRef
         require(LoopPlanValidator.isSafeGitRef(baseSha)) { "Resolved unsafe base ref '$baseSha'" }
 
@@ -178,40 +323,23 @@ public class LoopWorkspaceManager(
         val worktreesParent = fs.resolve(runDir, "worktrees")
         fs.mkdirs(worktreesParent)
         var branchName = baseBranchName
-        var worktreeDir = fs.resolve(worktreesParent, safeTrack)
+        var worktreeDir = resolveSafeWorktreeDir(worktreesParent, safeTrack)
 
-        val cmd = "git worktree add -b ${shellQuote(branchName)} ${shellQuote(worktreeDir)} ${shellQuote(baseSha)}"
-        val addRes = processExecutor.execute(cmd, baseCwd, timeoutMs = 60_000L)
+        val addRes = execGit(repoCwd, 60_000L, "worktree", "add", "-b", branchName, worktreeDir, baseSha)
         if (addRes.exitCode != 0) {
-            // If branch already exists from an earlier finished round in a Repeat loop:
-            // - If already merged into baseSha (ancestor), cleanly reset it onto fresh baseSha (`-B`).
-            // - Otherwise (e.g. unmerged kept branch), allocate a unique suffixed branch/dir so we never
-            //   overwrite prior work or silently check out a stale diverged branch.
             val isMergedAncestor = runCatching {
-                processExecutor.execute(
-                    "git merge-base --is-ancestor ${shellQuote(branchName)} ${shellQuote(baseSha)}",
-                    baseCwd,
-                    timeoutMs = 15_000L,
-                ).exitCode == 0
+                execGit(repoCwd, 15_000L, "merge-base", "--is-ancestor", branchName, baseSha).exitCode == 0
             }.getOrDefault(false)
             val recoveredRes = if (isMergedAncestor && !fs.exists(worktreeDir)) {
-                processExecutor.execute(
-                    "git worktree add -B ${shellQuote(branchName)} ${shellQuote(worktreeDir)} ${shellQuote(baseSha)}",
-                    baseCwd,
-                    timeoutMs = 60_000L,
-                )
+                execGit(repoCwd, 60_000L, "worktree", "add", "-B", branchName, worktreeDir, baseSha)
             } else {
                 var suffix = 2
                 var createdRes = addRes
                 while (suffix <= 64) {
                     val candBranch = "$baseBranchName-r$suffix"
-                    val candDir = fs.resolve(worktreesParent, "$safeTrack-r$suffix")
+                    val candDir = resolveSafeWorktreeDir(worktreesParent, "$safeTrack-r$suffix")
                     if (!fs.exists(candDir)) {
-                        val res = processExecutor.execute(
-                            "git worktree add -b ${shellQuote(candBranch)} ${shellQuote(candDir)} ${shellQuote(baseSha)}",
-                            baseCwd,
-                            timeoutMs = 60_000L,
-                        )
+                        val res = execGit(repoCwd, 60_000L, "worktree", "add", "-b", candBranch, candDir, baseSha)
                         if (res.exitCode == 0) {
                             branchName = candBranch
                             worktreeDir = candDir
@@ -231,7 +359,7 @@ public class LoopWorkspaceManager(
             }
         }
 
-        return AllocatedWorkspace(
+        AllocatedWorkspace(
             trackId = trackId,
             effectiveCwd = worktreeDir,
             readOnly = false,
@@ -241,6 +369,7 @@ public class LoopWorkspaceManager(
             mergePolicy = binding.mergePolicy,
             commitEachStep = binding.commitEachStep,
             cleanupOnSuccess = binding.cleanupOnSuccess,
+            repoCwd = repoCwd,
         )
     }
 
@@ -256,10 +385,10 @@ public class LoopWorkspaceManager(
         force: Boolean = false,
     ): Boolean {
         if (!workspace.isWorktree || (!workspace.commitEachStep && !force)) return false
-        val status = processExecutor.execute("git status --porcelain", workspace.effectiveCwd, timeoutMs = 15_000L)
+        val status = execGit(workspace.effectiveCwd, 15_000L, "status", "--porcelain")
         if (status.exitCode != 0 || status.output.isBlank()) return false
 
-        val addRes = processExecutor.execute("git add -A", workspace.effectiveCwd, timeoutMs = 30_000L)
+        val addRes = execGit(workspace.effectiveCwd, 30_000L, "add", "-A")
         if (addRes.exitCode != 0) return false
 
         val cleanSummary = summary.replace('\n', ' ').replace('\r', ' ').trim().take(72).ifEmpty { "step update" }
@@ -267,9 +396,13 @@ public class LoopWorkspaceManager(
         val msgFile = fs.resolve(runDir, "commit-msg-${sanitizeSegment(workspace.trackId)}.txt")
         fs.writeAtomicText(msgFile, msg)
         return try {
-            val commitCmd =
-                "git -c user.name=pi-loop -c user.email=pi-loop@local commit -F ${shellQuote(msgFile)}"
-            val commitRes = processExecutor.execute(commitCmd, workspace.effectiveCwd, timeoutMs = 30_000L)
+            val commitRes = execGit(
+                workspace.effectiveCwd,
+                30_000L,
+                "-c", "user.name=pi-loop",
+                "-c", "user.email=pi-loop@local",
+                "commit", "-F", msgFile,
+            )
             commitRes.exitCode == 0
         } finally {
             runCatching { fs.delete(msgFile) }
@@ -287,6 +420,7 @@ public class LoopWorkspaceManager(
         if (!workspace.isWorktree) {
             return WorktreeFinalizationResult(workspace.trackId, null, message = "non-worktree")
         }
+        val targetRepoCwd = workspace.repoCwd ?: baseCwd
         val branch = workspace.branchName
         var patchText: String? = null
         var merged = false
@@ -299,16 +433,8 @@ public class LoopWorkspaceManager(
                 val maxPatchChars = 32_000
                 val diffBase = workspace.baseCommitSha?.takeIf { it.isNotBlank() } ?: "HEAD"
                 // Single diff against baseCommitSha captures committed, staged, and unstaged tracked changes without duplication.
-                val trackedDiff = processExecutor.execute(
-                    "git diff ${shellQuote(diffBase)}",
-                    workspace.effectiveCwd,
-                    timeoutMs = 30_000L,
-                )
-                val untrackedRes = processExecutor.execute(
-                    "git ls-files --others --exclude-standard",
-                    workspace.effectiveCwd,
-                    timeoutMs = 15_000L,
-                )
+                val trackedDiff = execGit(workspace.effectiveCwd, 30_000L, "diff", diffBase)
+                val untrackedRes = execGit(workspace.effectiveCwd, 15_000L, "ls-files", "--others", "--exclude-standard")
                 val combined = buildString {
                     if (trackedDiff.exitCode == 0 && trackedDiff.output.isNotBlank()) {
                         append(trackedDiff.output)
@@ -327,28 +453,22 @@ public class LoopWorkspaceManager(
             }
             WorktreeMergePolicy.FAST_FORWARD_IF_CLEAN -> {
                 if (succeeded && !branch.isNullOrBlank()) {
-                    // Always snapshot any uncommitted changes inside the worktree before fast-forwarding,
-                    // even if commitEachStep was false, so edits are never silently abandoned.
-                    val preDirty = processExecutor.execute("git status --porcelain", workspace.effectiveCwd, timeoutMs = 15_000L)
+                    val preDirty = execGit(workspace.effectiveCwd, 15_000L, "status", "--porcelain")
                     if (preDirty.exitCode == 0 && preDirty.output.isNotBlank()) {
                         val committed = commitWorktreeStepIfDirty(workspace, "final", 0, "final worktree snapshot", force = true)
-                        val postDirty = processExecutor.execute("git status --porcelain", workspace.effectiveCwd, timeoutMs = 15_000L)
+                        val postDirty = execGit(workspace.effectiveCwd, 15_000L, "status", "--porcelain")
                         if (!committed || postDirty.exitCode != 0 || postDirty.output.isNotBlank()) {
                             conflict = true
                             message = "Failed to commit uncommitted worktree changes on branch $branch before fast-forward merge"
                         }
                     }
                     if (!conflict) {
-                        val mergeRes = processExecutor.execute(
-                            "git merge --ff-only ${shellQuote(branch)}",
-                            baseCwd,
-                            timeoutMs = 30_000L,
-                        )
+                        val mergeRes = execGit(targetRepoCwd, 30_000L, "merge", "--ff-only", branch)
                         if (mergeRes.exitCode == 0) {
                             merged = true
-                            message = "Fast-forward merged branch $branch into $baseCwd"
+                            message = "Fast-forward merged branch $branch into $targetRepoCwd"
                         } else {
-                            runCatching { processExecutor.execute("git merge --abort", baseCwd, timeoutMs = 15_000L) }
+                            runCatching { execGit(targetRepoCwd, 15_000L, "merge", "--abort") }
                             conflict = true
                             message = "Could not fast-forward merge branch $branch: ${mergeRes.output.trim().take(300)}"
                         }
@@ -358,13 +478,11 @@ public class LoopWorkspaceManager(
         }
 
         if (succeeded && workspace.cleanupOnSuccess && !conflict) {
-            val dirty = processExecutor.execute("git status --porcelain", workspace.effectiveCwd, timeoutMs = 10_000L)
+            val dirty = execGit(workspace.effectiveCwd, 10_000L, "status", "--porcelain")
             if (dirty.exitCode == 0 && dirty.output.isBlank()) {
-                removeWorktreeWithRetry(workspace.effectiveCwd)
+                removeWorktreeWithRetry(workspace.effectiveCwd, targetRepoCwd)
                 if (merged && !branch.isNullOrBlank()) {
-                    runCatching {
-                        processExecutor.execute("git branch -d ${shellQuote(branch)}", baseCwd, timeoutMs = 15_000L)
-                    }
+                    runCatching { execGit(targetRepoCwd, 15_000L, "branch", "-d", branch) }
                 }
             }
         }
@@ -379,15 +497,52 @@ public class LoopWorkspaceManager(
         )
     }
 
-    private suspend fun removeWorktreeWithRetry(worktreeDir: String) {
+    private suspend fun removeWorktreeWithRetry(worktreeDir: String, repoCwd: String = baseCwd) {
         val attempts = if (isWindowsPlatform()) 3 else 1
         for (i in 0 until attempts) {
             val res = runCatching {
-                processExecutor.execute("git worktree remove --force ${shellQuote(worktreeDir)}", baseCwd, timeoutMs = 30_000L)
+                execGit(repoCwd, 30_000L, "worktree", "remove", "--force", worktreeDir)
             }.getOrNull()
             if (res?.exitCode == 0) return
             if (i + 1 < attempts) delay(250L * (i + 1))
         }
+    }
+
+    /**
+     * Collects git HEAD + porcelain snapshot in a single direct `git status --porcelain=v2 --branch`
+     * invocation (zero shell wrapper) and refreshes the cached pre-step summary for the next step.
+     */
+    public suspend fun collectGitProgressSnapshot(
+        effectiveCwd: String,
+        isReadOnly: Boolean,
+    ): Pair<String, String> {
+        if (isReadOnly || !hasGitMarker(effectiveCwd)) return "" to ""
+        val statusRes = runCatching {
+            execGit(effectiveCwd, 5_000L, "status", "--porcelain=v2", "--branch")
+        }.getOrNull() ?: return "" to ""
+        if (statusRes.exitCode != 0) return "" to ""
+        val parsed = parsePorcelainV2(statusRes.output)
+        gitCacheLock.withLock {
+            cachedSummaryByCwd[effectiveCwd] = parsed.shortSummary
+        }
+        return parsed.headOid to parsed.porcelainBody
+    }
+
+    public fun computeProgressFingerprintFromSnapshot(
+        isReadOnly: Boolean,
+        gitHead: String,
+        gitPorcelain: String,
+        outcome: StepOutcome,
+        latestAckedMailSeq: Long,
+        blackboardVersionSum: Long,
+    ): String {
+        val normalizedSummary = outcome.summary.trim().lowercase().replace(Regex("\\s+"), " ").take(512)
+        val raw = if (isReadOnly) {
+            "ro|${outcome.verdict}|$normalizedSummary|$latestAckedMailSeq|$blackboardVersionSum"
+        } else {
+            "rw|$gitHead|$gitPorcelain|${outcome.verdict}|$normalizedSummary|$blackboardVersionSum"
+        }
+        return LoopLedgerStore.sha256Hex(raw)
     }
 
     /**
@@ -401,43 +556,39 @@ public class LoopWorkspaceManager(
         latestAckedMailSeq: Long,
         blackboardVersionSum: Long,
     ): String {
-        val normalizedSummary = outcome.summary.trim().lowercase().replace(Regex("\\s+"), " ").take(512)
-        val raw = if (isReadOnly) {
-            "ro|${outcome.verdict}|$normalizedSummary|$latestAckedMailSeq|$blackboardVersionSum"
-        } else {
-            val head = runCatching {
-                processExecutor.execute("git rev-parse HEAD", effectiveCwd, timeoutMs = 5_000L)
-                    .takeIf { it.exitCode == 0 }?.output?.trim().orEmpty()
-            }.getOrDefault("")
-            val porcelain = runCatching {
-                processExecutor.execute("git status --porcelain", effectiveCwd, timeoutMs = 5_000L)
-                    .takeIf { it.exitCode == 0 }?.output?.trim().orEmpty()
-            }.getOrDefault("")
-            "rw|$head|$porcelain|${outcome.verdict}|$normalizedSummary|$blackboardVersionSum"
-        }
-        return LoopLedgerStore.sha256Hex(raw)
+        val (head, porcelain) = collectGitProgressSnapshot(effectiveCwd, isReadOnly)
+        return computeProgressFingerprintFromSnapshot(
+            isReadOnly = isReadOnly,
+            gitHead = head,
+            gitPorcelain = porcelain,
+            outcome = outcome,
+            latestAckedMailSeq = latestAckedMailSeq,
+            blackboardVersionSum = blackboardVersionSum,
+        )
     }
 
-    public suspend fun gitShortSummary(effectiveCwd: String): String? {
+    /**
+     * Returns a concise git workspace summary using a single direct `git status --porcelain=v2 --branch`
+     * invocation (or returns cached post-step summary when [preferCached] is true and fresh).
+     */
+    public suspend fun gitShortSummary(
+        effectiveCwd: String,
+        preferCached: Boolean = false,
+    ): String? {
+        if (preferCached) {
+            val cached = gitCacheLock.withLock { cachedSummaryByCwd[effectiveCwd] }
+            if (cached != null) return cached
+        }
+        if (!hasGitMarker(effectiveCwd)) return null
         val status = runCatching {
-            processExecutor.execute("git status --short", effectiveCwd, timeoutMs = 5_000L)
+            execGit(effectiveCwd, 5_000L, "status", "--porcelain=v2", "--branch")
         }.getOrNull() ?: return null
         if (status.exitCode != 0) return null
-        val diffStat = runCatching {
-            processExecutor.execute("git diff --stat", effectiveCwd, timeoutMs = 5_000L)
-        }.getOrNull()?.takeIf { it.exitCode == 0 }?.output?.trim().orEmpty()
-        val s = status.output.trim()
-        if (s.isEmpty() && diffStat.isEmpty()) return "Clean working tree."
-        return buildString {
-            if (s.isNotEmpty()) {
-                appendLine("git status --short:")
-                appendLine(s.take(1500))
-            }
-            if (diffStat.isNotEmpty()) {
-                appendLine("git diff --stat:")
-                appendLine(diffStat.take(1500))
-            }
-        }.trim()
+        val parsed = parsePorcelainV2(status.output)
+        gitCacheLock.withLock {
+            cachedSummaryByCwd[effectiveCwd] = parsed.shortSummary
+        }
+        return parsed.shortSummary
     }
 
     private fun appendUntrackedFileDiff(
@@ -470,14 +621,22 @@ public class LoopWorkspaceManager(
         }
     }
 
-    private fun sanitizeSegment(raw: String): String =
-        raw.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_').ifEmpty { "track" }
-
-    private fun shellQuote(arg: String): String {
-        if (isWindowsPlatform()) {
-            // PowerShell single-quoted literal passes paths/refs verbatim to native git.exe
-            return "'" + arg.replace("'", "''") + "'"
+    private fun resolveSafeWorktreeDir(worktreesParent: String, segment: String): String {
+        val resolved = fs.resolve(worktreesParent, segment)
+        val normParent = fs.normalize(worktreesParent).replace('\\', '/').trimEnd('/').lowercase()
+        val normResolved = fs.normalize(resolved).replace('\\', '/').trimEnd('/').lowercase()
+        val prefix = if (normParent.isEmpty()) "/" else "$normParent/"
+        require(normResolved != normParent && normResolved.startsWith(prefix)) {
+            "Resolved worktree path escapes worktrees directory for segment '$segment'"
         }
-        return "'" + arg.replace("'", "'\"'\"'") + "'"
+        return resolved
+    }
+
+    private fun sanitizeSegment(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .replace(Regex("\\.{2,}"), "_")
+            .trim('_', '.')
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "track" else cleaned
     }
 }

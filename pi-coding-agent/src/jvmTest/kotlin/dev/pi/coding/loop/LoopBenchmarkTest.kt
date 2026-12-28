@@ -17,13 +17,19 @@ import dev.pi.cli.process.CliProcessPool
 import dev.pi.cli.process.PooledCliResource
 import dev.pi.cli.process.ProcessKey
 import dev.pi.cli.session.CliBackendRegistry
+import dev.pi.coding.platform.AppendWriter
 import dev.pi.coding.platform.DirEntry
+import dev.pi.coding.platform.FileStamp
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.InMemoryFileSystem
+import dev.pi.coding.platform.PersistentAppendFiles
+import dev.pi.coding.platform.PositionedFiles
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
+import dev.pi.coding.platform.persistentAppendFiles
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.runtime.AgentSessionEvent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -84,10 +90,17 @@ class LoopBenchmarkTest {
     }
 
     /**
-     * Delegating [FileSystem] that counts real `readBytes` / `appendText` / `writeAtomicText` calls
-     * and total bytes read so Axis 1 write-amplification is proven directly, not guessed.
+     * Delegating [FileSystem] that also forwards [PositionedFiles] and [PersistentAppendFiles] while
+     * counting EVERY `readBytes` / `readChunks` / `appendText` / `AppendWriter.append` / `writeAtomicText`
+     * call and total bytes read so Axis 1 I/O is measured directly with zero blind spots.
      */
-    private class CountingFileSystem(private val delegate: FileSystem) : FileSystem by delegate {
+    private class CountingFileSystem(private val delegate: FileSystem) :
+        FileSystem by delegate,
+        PositionedFiles,
+        PersistentAppendFiles {
+        private val posDelegate: PositionedFiles? = delegate.positionedFiles()
+        private val appendDelegate: PersistentAppendFiles? = delegate.persistentAppendFiles()
+
         val readBytesCalls = AtomicLong(0L)
         val readBytesTotal = AtomicLong(0L)
         val appendTextCalls = AtomicLong(0L)
@@ -100,6 +113,40 @@ class LoopBenchmarkTest {
             appendTextCalls.set(0L)
             writeAtomicCalls.set(0L)
             forEachLineCalls.set(0L)
+        }
+
+        override fun stamp(path: String): FileStamp =
+            posDelegate?.stamp(path) ?: FileStamp(delegate.fileSize(path), delegate.lastModifiedMs(path))
+
+        override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
+            val pos = posDelegate ?: run {
+                val all = readBytes(path)
+                val start = offset.toInt().coerceAtLeast(0)
+                if (start < all.size) {
+                    val len = minOf(buffer.size, all.size - start)
+                    all.copyInto(buffer, 0, start, start + len)
+                    consume(len)
+                }
+                return
+            }
+            pos.readChunks(path, offset, buffer) { n ->
+                readBytesCalls.incrementAndGet()
+                readBytesTotal.addAndGet(n.toLong())
+                consume(n)
+            }
+        }
+
+        override fun openAppendWriter(path: String): AppendWriter {
+            val inner = appendDelegate?.openAppendWriter(path)
+            return object : AppendWriter {
+                override fun append(content: String) {
+                    appendTextCalls.incrementAndGet()
+                    if (inner != null) inner.append(content) else delegate.appendText(path, content)
+                }
+                override fun close() {
+                    inner?.close()
+                }
+            }
         }
 
         override fun readBytes(path: String): ByteArray {
@@ -182,7 +229,7 @@ class LoopBenchmarkTest {
 
         val out = buildString {
             appendLine("========================================================================================================================")
-            appendLine("LOOP MODE BASELINE BENCHMARK REPORT (BEFORE PERF OPTIMIZATION)")
+            appendLine("LOOP MODE OPTIMIZED BENCHMARK REPORT (AFTER PERF OPTIMIZATION)")
             appendLine("Host: $os | Cores: $cores | JVM: $jvm")
             appendLine("------------------------------------------------------------------------------------------------------------------------")
             for (s in report) {
@@ -209,10 +256,11 @@ class LoopBenchmarkTest {
         wireEvents: Int,
     ): List<BenchStats> = listOf(
         benchAxis1aLedgerAppendAndCheckpoint(warmupRuns, measureRuns, ledgerSteps),
-        benchAxis1bListRunsAndResumeReplay(warmupRuns, measureRuns, listRunCount, listStepsPerRun),
+        benchAxis1bListRunsColdMeta(warmupRuns, measureRuns, listRunCount, listStepsPerRun),
+        benchAxis1bListRunsWarmStamp(warmupRuns, measureRuns, listRunCount, listStepsPerRun),
         benchAxis2GitPerStepSubprocessOverhead(warmupRuns, measureRuns, gitSteps),
         benchAxis3aFreshStepSessionCreationWithSkills(warmupRuns, measureRuns, freshSteps, skillCount),
-        benchAxis3bCliProcessPoolRoleThrashing(warmupRuns, measureRuns, rounds = 10),
+        benchAxis3bCliProcessPoolRoleThrashing(warmupRuns, measureRuns, rounds = 100),
         benchAxis4aIdlePollingEventStorm(warmupRuns, measureRuns, idleWaitMs),
         benchAxis4bNdjsonWireSerializationAndFlush(warmupRuns, measureRuns, wireEvents),
     )
@@ -272,24 +320,29 @@ class LoopBenchmarkTest {
                     completed += path
                     recent.addLast(StepExecutionRecord(stepRunId, "main", path, "work", "worker", i, outcome.verdict, outcome.summary, false, startedAtMs = i.toLong(), finishedAtMs = i.toLong()))
                     while (recent.size > 50) recent.removeFirst()
-                    store.saveCheckpoint(
-                        LoopReducedState(
+                    store.saveCheckpointIfDue(
+                        state = LoopReducedState(
                             runId = "run-$runIdx",
                             planHash = planHash,
                             goal = plan.goal,
                             baseCwd = tempRoot,
                             lastSeq = (i * 2 + 1).toLong(),
-                            status = LoopRunStatus.RUNNING,
+                            status = if (i == steps) LoopRunStatus.COMPLETED else LoopRunStatus.RUNNING,
                             totalSteps = i,
                             totalTokens = i * 120L,
                             completedNodePaths = completed.toSet(),
                             recentSteps = recent.toList(),
                         ),
+                        planId = plan.id,
+                        planName = plan.name,
+                        force = (i == steps),
                     )
                 }
+                store.close()
                 val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
                 val fileSize = rawFs.fileSize(store.ledgerFilePath)
                 if (fileSize <= 0L) errors++
+                if (store.replayState().totalSteps != steps) errors++
                 if (runIdx >= warmupRuns) {
                     samples += elapsedMs
                     lastReadMb = fs.readBytesTotal.get() / (1024.0 * 1024.0)
@@ -319,11 +372,41 @@ class LoopBenchmarkTest {
         )
     }
 
-    private suspend fun benchAxis1bListRunsAndResumeReplay(
+    private suspend fun benchAxis1bListRunsColdMeta(
         warmupRuns: Int,
         measureRuns: Int,
         runCount: Int,
         stepsPerRun: Int,
+    ): BenchStats = runAxis1bListRuns(
+        warmupRuns = warmupRuns,
+        measureRuns = measureRuns,
+        runCount = runCount,
+        stepsPerRun = stepsPerRun,
+        clearCacheEachRun = true,
+        label = "Axis1b-cold: listRuns meta (${runCount}x${stepsPerRun}st)",
+    )
+
+    private suspend fun benchAxis1bListRunsWarmStamp(
+        warmupRuns: Int,
+        measureRuns: Int,
+        runCount: Int,
+        stepsPerRun: Int,
+    ): BenchStats = runAxis1bListRuns(
+        warmupRuns = warmupRuns,
+        measureRuns = measureRuns,
+        runCount = runCount,
+        stepsPerRun = stepsPerRun,
+        clearCacheEachRun = false,
+        label = "Axis1b-warm: listRuns stamp (${runCount}x${stepsPerRun}st)",
+    )
+
+    private suspend fun runAxis1bListRuns(
+        warmupRuns: Int,
+        measureRuns: Int,
+        runCount: Int,
+        stepsPerRun: Int,
+        clearCacheEachRun: Boolean,
+        label: String,
     ): BenchStats {
         val tempRoot = Files.createTempDirectory("pi-bench-axis1b-").toAbsolutePath().toString()
         val fs = defaultFileSystem()
@@ -342,7 +425,6 @@ class LoopBenchmarkTest {
                 val runId = "hist-run-$r"
                 val store = LoopLedgerStore(fs.resolve(loopsRoot, runId), fs)
                 store.savePlanEnvelope(PersistedPlanEnvelope(runId, planHash, tempRoot, null, r.toLong(), plan))
-                // Seed realistic ledger.jsonl once directly
                 val sb = StringBuilder(stepsPerRun * 512)
                 var seq = 1L
                 sb.appendLine(PiAiJson.encodeToString(LoopLedgerEntry.serializer(), LoopLedgerEntry.RunStarted(seq++, 100L, runId, planHash, plan.goal, tempRoot, null)))
@@ -370,29 +452,47 @@ class LoopBenchmarkTest {
                 }
                 sb.appendLine(PiAiJson.encodeToString(LoopLedgerEntry.serializer(), LoopLedgerEntry.RunStatusChanged(seq, 500L + r, LoopRunStatus.COMPLETED, "Completed")))
                 fs.writeText(store.ledgerFilePath, sb.toString())
-                totalBytes += fs.fileSize(store.ledgerFilePath)
+                val ledgerLen = fs.fileSize(store.ledgerFilePath)
+                totalBytes += ledgerLen
+                // Real runs write compact meta.json alongside checkpoint on completion
+                store.writeMetaSync(
+                    LoopRunMeta(
+                        runId = runId,
+                        planId = plan.id,
+                        planName = plan.name,
+                        goal = plan.goal,
+                        status = LoopRunStatus.COMPLETED,
+                        totalSteps = stepsPerRun,
+                        updatedAtMs = 500L + r,
+                        ledgerByteOffset = ledgerLen,
+                    ),
+                )
             }
             totalLedgerMb = totalBytes / (1024.0 * 1024.0)
 
             for (i in 0 until (warmupRuns + measureRuns)) {
+                if (clearCacheEachRun) {
+                    LoopLedgerStore.clearRunSummaryCache()
+                }
                 val t0 = System.nanoTime()
                 val listed = LoopLedgerStore.listRuns(cwd = tempRoot, fs = fs, loopsRootDir = loopsRoot)
                 val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
-                if (listed.size != runCount) errors++
+                if (listed.size != runCount || listed.any { it.totalSteps != stepsPerRun }) errors++
                 if (i >= warmupRuns) {
                     samples += elapsedMs
                     lastListed = listed.size
                 }
             }
         } finally {
+            LoopLedgerStore.clearRunSummaryCache()
             runCatching { File(tempRoot).deleteRecursively() }
         }
 
         return BenchStats(
-            name = "Axis1b: listRuns (${runCount}x${stepsPerRun}st)",
+            name = label,
             unit = "ms",
             samples = samples,
-            workSummary = String.format(Locale.US, "runs=%d, totalLedger=%.2fMB replayed", lastListed, totalLedgerMb),
+            workSummary = String.format(Locale.US, "runs=%d, totalLedger=%.2fMB on disk", lastListed, totalLedgerMb),
             errors = errors,
         )
     }
@@ -430,6 +530,16 @@ class LoopBenchmarkTest {
                     spawnCounter.incrementAndGet()
                     return proc.execute(command, cwd, timeoutMs, onOutputChunk)
                 }
+
+                override suspend fun executeDirect(
+                    binary: String,
+                    args: List<String>,
+                    cwd: String,
+                    timeoutMs: Long?,
+                ): ProcessResult {
+                    spawnCounter.incrementAndGet()
+                    return proc.executeDirect(binary, args, cwd, timeoutMs)
+                }
             }
             val wm = LoopWorkspaceManager("bench-git", repoDir, runDir, fs, countingProc)
             val outcome = StepOutcome(verdict = "CONTINUE", summary = "modified file")
@@ -439,7 +549,7 @@ class LoopBenchmarkTest {
                 val t0 = System.nanoTime()
                 for (s in 1..steps) {
                     fs.writeText(fs.resolve(repoDir, "README.md"), "hello git step $runIdx-$s\n")
-                    val summary = wm.gitShortSummary(repoDir)
+                    val summary = wm.gitShortSummary(repoDir, preferCached = (s > 1))
                     val fp = wm.computeProgressFingerprint(repoDir, isReadOnly = false, outcome = outcome, latestAckedMailSeq = 0L, blackboardVersionSum = s.toLong())
                     if (summary.isNullOrBlank() || fp.length != 64) errors++
                 }
@@ -457,7 +567,7 @@ class LoopBenchmarkTest {
             name = "Axis2: Git bookkeeping per step (real git)",
             unit = "ms/step",
             samples = samples,
-            workSummary = "spawns=$spawnsPerStep/step (via default ProcessExecutor shell), steps=$steps",
+            workSummary = "spawns=$spawnsPerStep/step (direct git --porcelain=v2, 0 shell), steps=$steps",
             errors = errors,
         )
     }
@@ -531,11 +641,12 @@ class LoopBenchmarkTest {
 
             try {
                 for (runIdx in 0 until (warmupRuns + measureRuns)) {
+                    val seenSessionIds = HashSet<String>(steps)
                     val t0 = System.nanoTime()
                     for (i in 1..steps) {
                         val acq = mgr.acquireForStep("bench-fresh", "sr-$i", step, role, repoDir, false, null) { emptyMap() }
                         val sk = acq.session.resources.skills.size
-                        if (sk < skillCount) errors++
+                        if (sk < skillCount || !seenSessionIds.add(acq.session.sessionId)) errors++
                         loadedSkills = sk
                         mgr.releaseAfterStep(acq, step, role, repoDir, false)
                     }
@@ -572,7 +683,12 @@ class LoopBenchmarkTest {
         var errors = 0
 
         for (runIdx in 0 until (warmupRuns + measureRuns)) {
-            val pool = CliProcessPool(enableBackgroundReaper = false)
+            val rootRegistry = CliBackendRegistry(
+                processPool = CliProcessPool(enableBackgroundReaper = false),
+                discoveryCachePath = null,
+            )
+            val laneRegistry = rootRegistry.forkForLane(CliBackendsSettings())
+            val pool = laneRegistry.processPool
             val spawns = AtomicInteger(0)
             val evictions = AtomicInteger(0)
             val coderKey = ProcessKey("agy-cli", "/repo", "fp-permission-YOLO")
@@ -612,7 +728,8 @@ class LoopBenchmarkTest {
                     if (cOk != "coder-$r" || rOk != "reviewer-$r") errors++
                 }
             } finally {
-                pool.closeAll()
+                laneRegistry.closeAll()
+                rootRegistry.closeAll()
             }
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
             if (runIdx >= warmupRuns) {
@@ -627,7 +744,7 @@ class LoopBenchmarkTest {
             name = "Axis3b: Ring CLI pool spawns ($rounds rnds)",
             unit = "spawns",
             samples = samples,
-            workSummary = "20 steps -> spawns=$lastSpawns (optimal=2), evictions=$lastEvictions",
+            workSummary = "${rounds * 2} steps -> spawns=$lastSpawns (optimal=2), runtimeEvictions=${(lastEvictions - lastSpawns).coerceAtLeast(0)}",
             errors = errors,
         )
     }
@@ -753,10 +870,12 @@ class LoopBenchmarkTest {
         )
 
         val tempFile = Files.createTempFile("pi-bench-ndjson-", ".jsonl").toFile()
+        val wirePrefix = buildStepSessionWirePrefix("loop-bench-1234", "track-coder", "step-implement", "coder")
         try {
             for (runIdx in 0 until (warmupRuns + measureRuns)) {
                 val t0 = System.nanoTime()
-                java.io.FileOutputStream(tempFile, false).use { sink ->
+                java.io.BufferedOutputStream(java.io.FileOutputStream(tempFile, false), 32_768).use { sink ->
+                    var buffered = 0
                     for (i in 1..eventCount) {
                         val ev = LoopEvent.StepSessionEvent(
                             runId = "loop-bench-1234",
@@ -765,15 +884,26 @@ class LoopBenchmarkTest {
                             roleId = "coder",
                             sessionEvent = innerEvent,
                             timestampMs = 1_700_000_000_000L + i,
-                        )
-                        val wire = ev.toJsonWireString() + "\n"
-                        sink.write(wire.toByteArray(StandardCharsets.UTF_8))
-                        sink.flush()
+                        ).also { it.preEscapedPrefix = wirePrefix }
+                        val wire = ev.toJsonWireString()
+                        val bytes = wire.toByteArray(StandardCharsets.UTF_8)
+                        sink.write(bytes)
+                        sink.write('\n'.code)
+                        buffered += bytes.size + 1
+                        if (buffered >= 8_192) {
+                            sink.flush()
+                            buffered = 0
+                        }
                     }
+                    sink.flush()
                 }
                 val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
                 val writtenBytes = tempFile.length()
                 if (writtenBytes <= 0L) errors++
+                if (runIdx == warmupRuns) {
+                    val firstLine = tempFile.bufferedReader(StandardCharsets.UTF_8).use { it.readLine() }
+                    if (firstLine == null || runCatching { PiAiJson.parseToJsonElement(firstLine) }.isFailure) errors++
+                }
                 if (runIdx >= warmupRuns) {
                     samples += elapsedMs
                     lastBytes = writtenBytes

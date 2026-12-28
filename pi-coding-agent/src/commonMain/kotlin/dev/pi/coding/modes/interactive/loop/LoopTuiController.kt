@@ -1,5 +1,9 @@
 package dev.pi.coding.modes.interactive.loop
 
+import dev.pi.agent.AgentEvent
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.extensions.ExtensionUiNotifyLevel
 import dev.pi.coding.loop.DirectiveMode
@@ -15,12 +19,18 @@ import dev.pi.coding.loop.LoopRuntimeHost
 import dev.pi.coding.loop.LoopStartOptions
 import dev.pi.coding.loop.StepExecutionRecord
 import dev.pi.coding.runtime.AgentSession
+import dev.pi.coding.runtime.AgentSessionEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
 
 private const val MAX_EXPANDED_LOOP_STEPS: Int = 3
+private const val MAX_FOLDED_TRACK_STEPS: Int = 24
+private const val MAX_LIVE_TEXT_CHARS: Int = 8_000
+private const val MAX_LIVE_THINKING_CHARS: Int = 2_000
+private const val MAX_LIVE_TOOLS_PER_STEP: Int = 24
+private const val MAX_COMPLETED_TEXT_TAIL_CHARS: Int = 1_200
 
 /**
  * Bridges [LoopOrchestrator] with [dev.pi.coding.modes.interactive.InteractiveMode]:
@@ -53,6 +63,9 @@ public class LoopTuiController(
     @Volatile
     private var escPauseArmed: Boolean = false
 
+    private val trackViewLock: PiLock = createPiLock()
+    private val trackBuffers = LinkedHashMap<String, TrackViewBuffer>()
+
     public val laneBarComponent: LoopLaneBarComponent = LoopLaneBarComponent(
         snapshotProvider = { lastSnapshot },
         focusedTrackProvider = { focusedTrackId },
@@ -61,6 +74,23 @@ public class LoopTuiController(
     public val overviewComponent: LoopOverviewComponent = LoopOverviewComponent(
         snapshotProvider = { lastSnapshot },
     )
+
+    public val trackViewportComponent: LoopTrackViewportComponent = LoopTrackViewportComponent(
+        snapshotProvider = { lastSnapshot },
+        focusedTrackProvider = { focusedTrackId },
+        trackViewProvider = { tid -> trackViewSnapshot(tid) },
+    )
+
+    public val activeViewportComponent: LoopActiveViewportComponent = LoopActiveViewportComponent(
+        snapshotProvider = { lastSnapshot },
+        focusedTrackProvider = { focusedTrackId },
+        overviewComponent = overviewComponent,
+        trackViewportComponent = trackViewportComponent,
+    )
+
+    public fun trackViewSnapshot(trackId: String): TrackViewSnapshot? = trackViewLock.withLock {
+        trackBuffers[trackId]?.toSnapshot()
+    }
 
     public fun isLoopRunningOrPaused(): Boolean {
         val h = activeHandle ?: return false
@@ -186,7 +216,7 @@ public class LoopTuiController(
     public fun focusOverview() {
         focusedTrackId = null
         laneBarComponent.invalidate()
-        overviewComponent.invalidate()
+        activeViewportComponent.invalidate()
         onRenderRequested()
     }
 
@@ -195,6 +225,7 @@ public class LoopTuiController(
         val target = tracks.getOrNull(oneBasedIndex - 1) ?: return false
         focusedTrackId = target
         laneBarComponent.invalidate()
+        activeViewportComponent.invalidate()
         onToast("Focused loop track #$oneBasedIndex ($target)")
         onRenderRequested()
         return true
@@ -214,6 +245,7 @@ public class LoopTuiController(
             ?: return false
         focusedTrackId = match
         laneBarComponent.invalidate()
+        activeViewportComponent.invalidate()
         onToast("Focused loop track '$match'")
         onRenderRequested()
         return true
@@ -427,8 +459,9 @@ public class LoopTuiController(
                     activeHandle = null
                     lastSnapshot = null
                     focusedTrackId = null
+                    trackViewLock.withLock { trackBuffers.clear() }
                     laneBarComponent.invalidate()
-                    overviewComponent.invalidate()
+                    activeViewportComponent.invalidate()
                     onRenderRequested()
                 }
             }
@@ -495,8 +528,9 @@ public class LoopTuiController(
         lastSnapshot = handle.snapshot.value
         escPauseArmed = false
         focusedTrackId = null // Start in Overview so multi-lane progress is immediately visible
+        trackViewLock.withLock { trackBuffers.clear() }
         laneBarComponent.invalidate()
-        overviewComponent.invalidate()
+        activeViewportComponent.invalidate()
         onRenderRequested()
 
         collectorJob = scope.launch {
@@ -504,15 +538,30 @@ public class LoopTuiController(
                 handle.snapshot.collect { snap ->
                     lastSnapshot = snap
                     laneBarComponent.invalidate()
-                    overviewComponent.invalidate()
+                    activeViewportComponent.invalidate()
                     onRenderRequested()
                 }
             }
             handle.eventFlow(replayLifecycle = true).collect { ev ->
                 when (ev) {
                     is LoopEvent.StepStarted -> {
+                        trackViewLock.withLock {
+                            trackBuffers.getOrPut(ev.trackId) { TrackViewBuffer(ev.trackId) }
+                                .onStepStarted(ev.stepId, ev.roleId, ev.iteration)
+                        }
+                        activeViewportComponent.invalidate()
                         onStepComponentAdded(ev.trackId, ev.stepId, ev.roleId, ev.iteration, true, null)
                         onRenderRequested()
+                    }
+                    is LoopEvent.StepSessionEvent -> {
+                        val updated = trackViewLock.withLock {
+                            trackBuffers.getOrPut(ev.trackId) { TrackViewBuffer(ev.trackId) }
+                                .onSessionEvent(ev.stepId, ev.roleId, ev.sessionEvent)
+                        }
+                        if (updated && focusedTrackId == ev.trackId) {
+                            trackViewportComponent.invalidate()
+                            onRenderRequested()
+                        }
                     }
                     is LoopEvent.StepCompleted -> {
                         val rec = StepExecutionRecord(
@@ -532,6 +581,11 @@ public class LoopTuiController(
                             startedAtMs = ev.timestampMs,
                             finishedAtMs = ev.timestampMs,
                         )
+                        trackViewLock.withLock {
+                            trackBuffers.getOrPut(ev.trackId) { TrackViewBuffer(ev.trackId) }
+                                .onStepCompleted(rec)
+                        }
+                        activeViewportComponent.invalidate()
                         onStepComponentAdded(ev.trackId, ev.stepId, ev.roleId, ev.iteration, false, rec)
                         onRenderRequested()
                     }
@@ -540,6 +594,7 @@ public class LoopTuiController(
                     }
                     is LoopEvent.RunCompleted -> {
                         escPauseArmed = false
+                        activeViewportComponent.invalidate()
                         onNotice(
                             "Loop ${ev.runId} finished: ${ev.status} (${ev.totalSteps} steps, ${ev.totalTokens} tokens)" +
                                 (ev.reason?.let { " — $it" }.orEmpty()),
@@ -553,8 +608,134 @@ public class LoopTuiController(
         }
     }
 
+    /**
+     * Bounded per-track streaming transcript buffer retaining live text/thinking/tool deltas,
+     * the latest [MAX_EXPANDED_LOOP_STEPS] detailed steps, and [MAX_FOLDED_TRACK_STEPS] folded cards.
+     */
+    private class TrackViewBuffer(private val trackId: String) {
+        private var activeStepId: String? = null
+        private var activeRoleId: String? = null
+        private var activeIteration: Int = 0
+        private val liveText = StringBuilder()
+        private val liveThinking = StringBuilder()
+        private val liveTools = ArrayDeque<TrackToolEntry>()
+        private val expandedSteps = ArrayDeque<TrackCompletedStepView>()
+        private val foldedSteps = ArrayDeque<StepExecutionRecord>()
+        private var droppedFoldedCount: Int = 0
+        private var version: Long = 0L
+
+        fun onStepStarted(stepId: String, roleId: String, iteration: Int) {
+            activeStepId = stepId
+            activeRoleId = roleId
+            activeIteration = iteration
+            liveText.clear()
+            liveThinking.clear()
+            liveTools.clear()
+            version++
+        }
+
+        fun onSessionEvent(stepId: String, roleId: String, event: AgentSessionEvent): Boolean {
+            if (activeStepId == null) {
+                activeStepId = stepId
+                activeRoleId = roleId
+            }
+            val agentEv = (event as? AgentSessionEvent.Agent)?.event ?: return false
+            return when (agentEv) {
+                is AgentEvent.MessageUpdate -> when (val ae = agentEv.assistantMessageEvent) {
+                    is AssistantMessageEvent.TextDelta -> {
+                        appendBounded(liveText, ae.delta, MAX_LIVE_TEXT_CHARS)
+                        version++
+                        true
+                    }
+                    is AssistantMessageEvent.ThinkingDelta -> {
+                        appendBounded(liveThinking, ae.delta, MAX_LIVE_THINKING_CHARS)
+                        version++
+                        true
+                    }
+                    else -> false
+                }
+                is AgentEvent.ToolExecutionStart -> {
+                    val idx = liveTools.indexOfFirst { it.toolCallId == agentEv.toolCallId }
+                    val entry = TrackToolEntry(agentEv.toolCallId, agentEv.toolName, running = true, isError = false)
+                    if (idx >= 0) {
+                        liveTools[idx] = entry
+                    } else {
+                        liveTools.addLast(entry)
+                        while (liveTools.size > MAX_LIVE_TOOLS_PER_STEP) liveTools.removeFirst()
+                    }
+                    version++
+                    true
+                }
+                is AgentEvent.ToolExecutionEnd -> {
+                    val idx = liveTools.indexOfFirst { it.toolCallId == agentEv.toolCallId }
+                    val entry = TrackToolEntry(agentEv.toolCallId, agentEv.toolName, running = false, isError = agentEv.isError)
+                    if (idx >= 0) {
+                        liveTools[idx] = entry
+                    } else {
+                        liveTools.addLast(entry)
+                        while (liveTools.size > MAX_LIVE_TOOLS_PER_STEP) liveTools.removeFirst()
+                    }
+                    version++
+                    true
+                }
+                else -> false
+            }
+        }
+
+        fun onStepCompleted(record: StepExecutionRecord) {
+            val tail = liveText.toString().trim().let {
+                if (it.length > MAX_COMPLETED_TEXT_TAIL_CHARS) "…" + it.takeLast(MAX_COMPLETED_TEXT_TAIL_CHARS - 1) else it
+            }
+            expandedSteps.addLast(
+                TrackCompletedStepView(
+                    record = record,
+                    tools = liveTools.toList(),
+                    textTail = tail,
+                ),
+            )
+            while (expandedSteps.size > MAX_EXPANDED_LOOP_STEPS) {
+                val demoted = expandedSteps.removeFirst()
+                foldedSteps.addLast(demoted.record)
+                while (foldedSteps.size > MAX_FOLDED_TRACK_STEPS) {
+                    foldedSteps.removeFirst()
+                    droppedFoldedCount++
+                }
+            }
+            activeStepId = null
+            activeRoleId = null
+            activeIteration = record.iteration
+            liveText.clear()
+            liveThinking.clear()
+            liveTools.clear()
+            version++
+        }
+
+        fun toSnapshot(): TrackViewSnapshot = TrackViewSnapshot(
+            trackId = trackId,
+            activeStepId = activeStepId,
+            activeRoleId = activeRoleId,
+            activeIteration = activeIteration,
+            liveText = liveText.toString(),
+            liveThinking = liveThinking.toString(),
+            liveTools = liveTools.toList(),
+            expandedSteps = expandedSteps.toList(),
+            foldedSteps = foldedSteps.toList(),
+            droppedFoldedCount = droppedFoldedCount,
+            version = version,
+        )
+
+        private fun appendBounded(sb: StringBuilder, delta: String, cap: Int) {
+            if (delta.isEmpty()) return
+            sb.append(delta)
+            if (sb.length > cap) {
+                sb.deleteRange(0, sb.length - cap)
+            }
+        }
+    }
+
     public companion object {
         public const val MAX_EXPANDED_STEPS: Int = MAX_EXPANDED_LOOP_STEPS
+        public const val MAX_FOLDED_STEPS: Int = MAX_FOLDED_TRACK_STEPS
     }
 }
 

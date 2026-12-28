@@ -126,6 +126,34 @@ public interface ProcessExecutor {
     ): ProcessResult
 
     /**
+     * Executes [binary] with explicit [args] directly without spawning an intermediate OS shell
+     * (`powershell.exe` / `/bin/sh`) where supported, eliminating shell startup latency and quoting hazards.
+     */
+    public suspend fun executeDirect(
+        binary: String,
+        args: List<String>,
+        cwd: String,
+        timeoutMs: Long? = null,
+    ): ProcessResult {
+        val cmd = buildString {
+            append(binary)
+            for (arg in args) {
+                append(' ')
+                if (arg.isEmpty() || arg.any { it.isWhitespace() || it == '\'' || it == '"' || it == ';' || it == '$' }) {
+                    if (isWindowsPlatform()) {
+                        append('\'').append(arg.replace("'", "''")).append('\'')
+                    } else {
+                        append('\'').append(arg.replace("'", "'\"'\"'")).append('\'')
+                    }
+                } else {
+                    append(arg)
+                }
+            }
+        }
+        return execute(cmd, cwd, timeoutMs)
+    }
+
+    /**
      * Executes [command] while keeping at most ~[maxTailBytes] in memory and streaming full output
      * directly to a spill file created by [createSpillFile] if output grows larger than [maxTailBytes].
      */

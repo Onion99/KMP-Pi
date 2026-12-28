@@ -9,6 +9,33 @@ import dev.pi.tui.core.Component
 import dev.pi.tui.util.AnsiColors
 import dev.pi.tui.util.truncateToWidth
 
+public data class TrackToolEntry(
+    val toolCallId: String,
+    val toolName: String,
+    val running: Boolean,
+    val isError: Boolean = false,
+)
+
+public data class TrackCompletedStepView(
+    val record: StepExecutionRecord,
+    val tools: List<TrackToolEntry>,
+    val textTail: String,
+)
+
+public data class TrackViewSnapshot(
+    val trackId: String,
+    val activeStepId: String? = null,
+    val activeRoleId: String? = null,
+    val activeIteration: Int = 0,
+    val liveText: String = "",
+    val liveThinking: String = "",
+    val liveTools: List<TrackToolEntry> = emptyList(),
+    val expandedSteps: List<TrackCompletedStepView> = emptyList(),
+    val foldedSteps: List<StepExecutionRecord> = emptyList(),
+    val droppedFoldedCount: Int = 0,
+    val version: Long = 0L,
+)
+
 /**
  * Single-line multi-lane tab bar displayed directly beneath the header while Loop Mode is active.
  * Renders zero lines when no loop is active so normal single-session layout has zero overhead.
@@ -234,5 +261,171 @@ public class LoopOverviewComponent(
         cachedThemeVer = themeVer
         cachedLines = lines
         return lines
+    }
+}
+
+/**
+ * Live per-track viewport rendered when the user focuses a specific track (`Alt+1..9` / `/loop focus`),
+ * displaying folded older cards, the active sliding window of recent steps (K=3), and live streaming
+ * text/tool activity from [dev.pi.coding.loop.LoopEvent.StepSessionEvent].
+ */
+public class LoopTrackViewportComponent(
+    private val snapshotProvider: () -> LoopRunSnapshot?,
+    private val focusedTrackProvider: () -> String?,
+    private val trackViewProvider: (trackId: String) -> TrackViewSnapshot?,
+) : Component {
+    private var cachedSnap: LoopRunSnapshot? = null
+    private var cachedTrackId: String? = null
+    private var cachedViewVer: Long = -1L
+    private var cachedWidth: Int = -1
+    private var cachedThemeVer: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    override fun invalidate() {
+        cachedWidth = -1
+        cachedLines = null
+    }
+
+    override fun render(width: Int): List<String> {
+        val snap = snapshotProvider() ?: return emptyList()
+        val trackId = focusedTrackProvider() ?: return emptyList()
+        val view = trackViewProvider(trackId)
+        val viewVer = view?.version ?: -1L
+        val themeVer = InteractiveTheme.version
+        if (cachedLines != null &&
+            cachedSnap === snap &&
+            cachedTrackId == trackId &&
+            cachedViewVer == viewVer &&
+            cachedWidth == width &&
+            cachedThemeVer == themeVer
+        ) {
+            return cachedLines!!
+        }
+
+        val trackSnap = snap.tracks[trackId]
+        val lines = mutableListOf<String>()
+        val safeW = width.coerceAtLeast(16)
+        fun addRow(text: String) {
+            lines += InteractiveTheme.fillCanvas(truncateToWidth("  $text", safeW), width)
+        }
+
+        val label = trackSnap?.label ?: trackId
+        val statusTag = trackSnap?.status?.name ?: "IDLE"
+        val wtTag = trackSnap?.worktreeBranch?.let { " · wt:$it" }.orEmpty()
+        addRow(
+            AnsiColors.bold(InteractiveTheme.primary("Track [$label] ($trackId)")) +
+                InteractiveTheme.muted("  ·  $statusTag  ·  iter=#${trackSnap?.iteration ?: 0}  ·  steps=${trackSnap?.completedSteps ?: 0}$wtTag"),
+        )
+        trackSnap?.statusMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+            addRow(InteractiveTheme.secondary("Status: $msg"))
+        }
+        addRow("")
+
+        if (view != null) {
+            if (view.droppedFoldedCount > 0) {
+                addRow(InteractiveTheme.muted("... +${view.droppedFoldedCount} earlier step(s) archived in ledger.jsonl"))
+            }
+            for (rec in view.foldedSteps) {
+                val icon = when {
+                    rec.failed -> InteractiveTheme.error("✗")
+                    rec.verifierPassed == false -> InteractiveTheme.warning("!")
+                    rec.verdict.equals("DONE", true) || rec.verdict.equals("APPROVED", true) -> InteractiveTheme.success("✓")
+                    else -> InteractiveTheme.accent("•")
+                }
+                val sum = rec.summary.replace('\n', ' ').trim().take(80)
+                addRow("$icon ${InteractiveTheme.secondary("${rec.roleId}/${rec.stepId}#${rec.iteration}")} ${InteractiveTheme.primary(rec.verdict)} ${InteractiveTheme.muted("(+${rec.deltaTokens} tok) :: $sum")}")
+            }
+            if (view.foldedSteps.isNotEmpty() || view.droppedFoldedCount > 0) {
+                addRow("")
+            }
+            for (exp in view.expandedSteps) {
+                val rec = exp.record
+                addRow(InteractiveTheme.accent("─ [${rec.trackId} · ${rec.roleId} · ${rec.stepId} #${rec.iteration} -> ${rec.verdict}]"))
+                if (exp.tools.isNotEmpty()) {
+                    val toolSummary = exp.tools.takeLast(8).joinToString("  ") { t ->
+                        val mark = if (t.isError) "✗" else "✓"
+                        "$mark${t.toolName}"
+                    }
+                    addRow(InteractiveTheme.muted("  tools: $toolSummary"))
+                }
+                val body = exp.textTail.ifBlank { rec.summary }
+                for (rawLine in body.lineSequence().take(6)) {
+                    val trimmed = rawLine.trimEnd()
+                    if (trimmed.isNotEmpty()) {
+                        addRow(InteractiveTheme.secondary("  $trimmed"))
+                    }
+                }
+            }
+            if (view.activeStepId != null) {
+                if (view.expandedSteps.isNotEmpty()) addRow("")
+                addRow(
+                    AnsiColors.bold(
+                        InteractiveTheme.success(
+                            "● LIVE [${view.trackId} · ${view.activeRoleId.orEmpty()} · ${view.activeStepId} #${view.activeIteration}]",
+                        ),
+                    ),
+                )
+                if (view.liveTools.isNotEmpty()) {
+                    val toolLine = view.liveTools.takeLast(8).joinToString("  ") { t ->
+                        val badge = when {
+                            t.running -> InteractiveTheme.accent("●${t.toolName}")
+                            t.isError -> InteractiveTheme.error("✗${t.toolName}")
+                            else -> InteractiveTheme.success("✓${t.toolName}")
+                        }
+                        badge
+                    }
+                    addRow("  tools: $toolLine")
+                }
+                if (view.liveThinking.isNotBlank() && view.liveText.isBlank()) {
+                    val tailThink = view.liveThinking.lineSequence().toList().takeLast(3)
+                    for (tl in tailThink) {
+                        addRow(InteractiveTheme.muted("  [thinking] ${tl.trimEnd()}"))
+                    }
+                }
+                if (view.liveText.isNotBlank()) {
+                    val textLines = view.liveText.lineSequence().toList().takeLast(14)
+                    for (tl in textLines) {
+                        addRow("  ${tl.trimEnd()}")
+                    }
+                } else if (view.liveTools.isEmpty() && view.liveThinking.isBlank()) {
+                    addRow(InteractiveTheme.muted("  Waiting for model output..."))
+                }
+            }
+        } else {
+            addRow(InteractiveTheme.muted("No steps recorded on track '$trackId' yet."))
+        }
+
+        cachedSnap = snap
+        cachedTrackId = trackId
+        cachedViewVer = viewVer
+        cachedWidth = width
+        cachedThemeVer = themeVer
+        cachedLines = lines
+        return lines
+    }
+}
+
+/**
+ * Reactive Loop Mode main viewport switching seamlessly between live `0: Overview` and
+ * per-track streaming [LoopTrackViewportComponent]. Renders zero lines when no loop is active.
+ */
+public class LoopActiveViewportComponent(
+    private val snapshotProvider: () -> LoopRunSnapshot?,
+    private val focusedTrackProvider: () -> String?,
+    private val overviewComponent: LoopOverviewComponent,
+    private val trackViewportComponent: LoopTrackViewportComponent,
+) : Component {
+    override fun invalidate() {
+        overviewComponent.invalidate()
+        trackViewportComponent.invalidate()
+    }
+
+    override fun render(width: Int): List<String> {
+        if (snapshotProvider() == null) return emptyList()
+        return if (focusedTrackProvider() == null) {
+            overviewComponent.render(width)
+        } else {
+            trackViewportComponent.render(width)
+        }
     }
 }

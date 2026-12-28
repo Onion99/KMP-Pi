@@ -83,7 +83,7 @@ public suspend fun streamLoopHandleOutput(
     suspend fun out(line: String) = outMutex.withLock { writeStdout(line + "\n") }
     suspend fun err(line: String) = outMutex.withLock { writeStderr(line + "\n") }
 
-    handle.eventFlow(replayLifecycle = true).collect { event ->
+    handle.eventFlow(replayLifecycle = true, includeSessionEvents = jsonMode).collect { event ->
         if (jsonMode) {
             out(event.toJsonWireString())
         } else {
@@ -206,14 +206,19 @@ private suspend fun handleStatus(
         writeStderr("Usage: pi loop status <runId> [--json]\n")
         return 1
     }
-    val store = LoopLedgerStore.forRun(
-        runId = runId,
-        cwd = config.cwd,
-        fs = config.fs,
-        agentDir = config.agentDir,
-        sessionDir = config.sessionDir,
-        loopsRootDir = config.loopsRootDir,
-    )
+    val store = try {
+        LoopLedgerStore.forRun(
+            runId = runId,
+            cwd = config.cwd,
+            fs = config.fs,
+            agentDir = config.agentDir,
+            sessionDir = config.sessionDir,
+            loopsRootDir = config.loopsRootDir,
+        )
+    } catch (t: IllegalArgumentException) {
+        writeStderr("Invalid loop runId '$runId': ${t.message}\n")
+        return 1
+    }
     val env = store.loadPlanEnvelope()
     if (env == null) {
         writeStderr("Loop run '$runId' not found at ${store.planFilePath}\n")

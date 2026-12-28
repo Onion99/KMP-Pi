@@ -45,8 +45,8 @@ public object LoopPlanValidator {
         if (plan.version != CURRENT_LOOP_PLAN_VERSION) {
             issues += error("UNSUPPORTED_VERSION", "plan.version", "Unsupported plan version ${plan.version}; expected $CURRENT_LOOP_PLAN_VERSION")
         }
-        if (plan.id.isBlank() || !SAFE_ID_REGEX.matches(plan.id)) {
-            issues += error("INVALID_PLAN_ID", "plan.id", "Plan id '${plan.id}' must match ${SAFE_ID_REGEX.pattern}")
+        if (plan.id.isBlank() || !isSafeId(plan.id)) {
+            issues += error("INVALID_PLAN_ID", "plan.id", "Plan id '${plan.id}' must be a safe identifier matching ${SAFE_ID_REGEX.pattern} without path traversal segments")
         }
         if (plan.roles.isEmpty()) {
             issues += error("NO_ROLES", "plan.roles", "Plan must declare at least one role")
@@ -70,6 +70,17 @@ public object LoopPlanValidator {
                         "Untrusted project loop config cannot escalate role '${role.id}' to ${role.cliPermission}",
                     )
                 }
+                if (!role.readOnly && !role.noTools) {
+                    val configuredTools = role.toolNames ?: listOf("read", "bash", "edit", "write")
+                    val dangerousTools = configuredTools.filter { it.lowercase() in WRITE_TOOL_NAMES }
+                    if (dangerousTools.isNotEmpty()) {
+                        issues += error(
+                            "UNTRUSTED_WRITE_TOOLS",
+                            "$rolePath.toolNames",
+                            "Untrusted project loop config cannot grant write/shell tools ($dangerousTools) to role '${role.id}'; trust this project first or mark role readOnly=true",
+                        )
+                    }
+                }
             }
             if (role.readOnly && role.toolNames != null && role.toolNames.any { it.lowercase() in WRITE_TOOL_NAMES }) {
                 issues += warning(
@@ -86,9 +97,12 @@ public object LoopPlanValidator {
             path = "root",
             plan = plan,
             baseCwd = baseCwd,
+            anchorCwd = baseCwd,
+            enclosingReadOnly = false,
             projectTrusted = projectTrusted,
             fromProjectConfig = fromProjectConfig,
             seenNodeIds = seenNodeIds,
+            ancestorTrackIds = emptySet(),
             fs = fs,
             issues = issues,
         )
@@ -101,14 +115,17 @@ public object LoopPlanValidator {
         path: String,
         plan: LoopPlan,
         baseCwd: String,
+        anchorCwd: String,
+        enclosingReadOnly: Boolean,
         projectTrusted: Boolean,
         fromProjectConfig: Boolean,
         seenNodeIds: MutableSet<String>,
+        ancestorTrackIds: Set<String>,
         fs: FileSystem,
         issues: MutableList<LoopValidationIssue>,
     ) {
-        if (node.id.isBlank() || !SAFE_ID_REGEX.matches(node.id)) {
-            issues += error("INVALID_NODE_ID", "$path.id", "Node id '${node.id}' must match ${SAFE_ID_REGEX.pattern}")
+        if (node.id.isBlank() || !isSafeId(node.id)) {
+            issues += error("INVALID_NODE_ID", "$path.id", "Node id '${node.id}' must be a safe identifier matching ${SAFE_ID_REGEX.pattern} without path traversal segments")
         } else if (!seenNodeIds.add(node.id)) {
             issues += error("DUPLICATE_NODE_ID", "$path.id", "Duplicate node id '${node.id}'")
         }
@@ -158,7 +175,7 @@ public object LoopPlanValidator {
                     issues += error("EMPTY_SEQUENCE", "$path.steps", "Sequence '${node.id}' must contain at least one child node")
                 }
                 for ((idx, child) in node.steps.withIndex()) {
-                    validateNode(child, "$path.steps[$idx]", plan, baseCwd, projectTrusted, fromProjectConfig, seenNodeIds, fs, issues)
+                    validateNode(child, "$path.steps[$idx]", plan, baseCwd, anchorCwd, enclosingReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, issues)
                 }
             }
 
@@ -166,7 +183,7 @@ public object LoopPlanValidator {
                 node.guardrails?.let { validateGuardrails(it, "$path.guardrails", issues) }
                 validateTrigger(node.trigger, "$path.trigger", issues)
                 validateStopCondition(node.stopWhen, "$path.stopWhen", projectTrusted, fromProjectConfig, issues)
-                validateNode(node.body, "$path.body", plan, baseCwd, projectTrusted, fromProjectConfig, seenNodeIds, fs, issues)
+                validateNode(node.body, "$path.body", plan, baseCwd, anchorCwd, enclosingReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, issues)
             }
 
             is LoopNode.Branch -> {
@@ -174,10 +191,10 @@ public object LoopPlanValidator {
                     issues += error("EMPTY_BRANCH", path, "Branch '${node.id}' must have at least one case or otherwise")
                 }
                 for ((k, child) in node.cases) {
-                    validateNode(child, "$path.cases[$k]", plan, baseCwd, projectTrusted, fromProjectConfig, seenNodeIds, fs, issues)
+                    validateNode(child, "$path.cases[$k]", plan, baseCwd, anchorCwd, enclosingReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, issues)
                 }
                 node.otherwise?.let {
-                    validateNode(it, "$path.otherwise", plan, baseCwd, projectTrusted, fromProjectConfig, seenNodeIds, fs, issues)
+                    validateNode(it, "$path.otherwise", plan, baseCwd, anchorCwd, enclosingReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, issues)
                 }
             }
 
@@ -188,22 +205,54 @@ public object LoopPlanValidator {
                 val trackIds = LinkedHashSet<String>()
                 for ((idx, branch) in node.branches.withIndex()) {
                     val bPath = "$path.branches[$idx]"
-                    if (branch.trackId.isBlank() || !SAFE_ID_REGEX.matches(branch.trackId)) {
-                        issues += error("INVALID_TRACK_ID", "$bPath.trackId", "Track id '${branch.trackId}' must match ${SAFE_ID_REGEX.pattern}")
+                    if (branch.trackId.isBlank() || !isSafeId(branch.trackId)) {
+                        issues += error("INVALID_TRACK_ID", "$bPath.trackId", "Track id '${branch.trackId}' must be a safe identifier matching ${SAFE_ID_REGEX.pattern} without path traversal segments")
+                    } else if (branch.trackId in ancestorTrackIds) {
+                        issues += error("NESTED_DUPLICATE_TRACK_ID", "$bPath.trackId", "Nested parallel branch cannot reuse enclosing trackId '${branch.trackId}'")
                     } else if (!trackIds.add(branch.trackId)) {
                         issues += error("DUPLICATE_TRACK_ID", "$bPath.trackId", "Duplicate trackId '${branch.trackId}' in parallel '${node.id}'")
                     }
-                    validateWorkspaceBinding(branch.workspace, "$bPath.workspace", issues)
-                    validateNode(branch.node, "$bPath.node", plan, baseCwd, projectTrusted, fromProjectConfig, seenNodeIds, fs, issues)
+                    validateWorkspaceBinding(
+                        binding = branch.workspace,
+                        path = "$bPath.workspace",
+                        baseCwd = baseCwd,
+                        anchorCwd = anchorCwd,
+                        projectTrusted = projectTrusted,
+                        fromProjectConfig = fromProjectConfig,
+                        fs = fs,
+                        issues = issues,
+                    )
+                    val (childAnchor, childReadOnly) = resolveBranchStaticContext(branch.workspace, anchorCwd, enclosingReadOnly, fs)
+                    validateNode(branch.node, "$bPath.node", plan, baseCwd, childAnchor, childReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds + branch.trackId, fs, issues)
                 }
-                validateParallelWorkspaces(node, path, plan, baseCwd, trackIds, fs, issues)
+                validateParallelWorkspaces(node, path, plan, anchorCwd, enclosingReadOnly, trackIds, fs, issues)
             }
         }
+    }
+
+    private fun resolveBranchStaticContext(
+        binding: WorkspaceBinding?,
+        anchorCwd: String,
+        enclosingReadOnly: Boolean,
+        fs: FileSystem,
+    ): Pair<String, Boolean> = when (binding) {
+        is WorkspaceBinding.ReadOnlyCwd -> anchorCwd to true
+        is WorkspaceBinding.CustomCwd -> {
+            val nextCwd = if (binding.path.isBlank()) anchorCwd else fs.resolve(anchorCwd, binding.path)
+            nextCwd to (enclosingReadOnly || binding.readOnly)
+        }
+        is WorkspaceBinding.FollowTrack -> anchorCwd to (enclosingReadOnly || binding.readOnly)
+        else -> anchorCwd to enclosingReadOnly
     }
 
     private fun validateWorkspaceBinding(
         binding: WorkspaceBinding?,
         path: String,
+        baseCwd: String,
+        anchorCwd: String,
+        projectTrusted: Boolean,
+        fromProjectConfig: Boolean,
+        fs: FileSystem,
         issues: MutableList<LoopValidationIssue>,
     ) {
         when (binding) {
@@ -218,6 +267,21 @@ public object LoopPlanValidator {
             is WorkspaceBinding.CustomCwd -> {
                 if (binding.path.isBlank()) {
                     issues += error("EMPTY_CUSTOM_CWD", "$path.path", "CustomCwd path cannot be blank")
+                } else if (fromProjectConfig && !projectTrusted) {
+                    val resolved = fs.resolve(anchorCwd, binding.path)
+                    val normBase = normalizeKey(fs.normalize(baseCwd))
+                    val normTarget = normalizeKey(resolved)
+                    val realBase = normalizeKey(fs.realPath(baseCwd))
+                    val realTarget = normalizeKey(fs.realPath(resolved))
+                    val insideNorm = normTarget == normBase || normTarget.startsWith("$normBase/")
+                    val insideReal = realTarget == realBase || realTarget.startsWith("$realBase/")
+                    if (!insideNorm || !insideReal) {
+                        issues += error(
+                            "UNTRUSTED_CUSTOM_CWD_ESCAPE",
+                            "$path.path",
+                            "Untrusted project loop config cannot escape workspace '$baseCwd' via CustomCwd '${binding.path}'",
+                        )
+                    }
                 }
             }
             is WorkspaceBinding.FollowTrack -> {
@@ -233,7 +297,8 @@ public object LoopPlanValidator {
         parallel: LoopNode.Parallel,
         path: String,
         plan: LoopPlan,
-        baseCwd: String,
+        anchorCwd: String,
+        enclosingReadOnly: Boolean,
         trackIds: Set<String>,
         fs: FileSystem,
         issues: MutableList<LoopValidationIssue>,
@@ -273,13 +338,13 @@ public object LoopPlanValidator {
         }
 
         // Write conflict detection across branches
-        val normalizedBase = normalizeKey(fs.normalize(baseCwd))
+        val normalizedBase = normalizeKey(fs.normalize(anchorCwd))
         val writersOnPath = mutableListOf<Pair<String, String>>() // trackId to normalizedPath
 
         for (branch in parallel.branches) {
             val branchCanWrite = branchHasWriterRole(branch.node, plan)
             val ws = branch.workspace
-            val effectiveReadOnly = when (ws) {
+            val effectiveReadOnly = enclosingReadOnly || when (ws) {
                 is WorkspaceBinding.ReadOnlyCwd -> true
                 is WorkspaceBinding.CustomCwd -> ws.readOnly
                 is WorkspaceBinding.FollowTrack -> ws.readOnly
@@ -290,7 +355,7 @@ public object LoopPlanValidator {
             when (ws) {
                 is WorkspaceBinding.GitWorktree -> Unit // isolated worktree per track
                 is WorkspaceBinding.CustomCwd -> {
-                    val target = normalizeKey(fs.resolve(baseCwd, ws.path))
+                    val target = normalizeKey(fs.resolve(anchorCwd, ws.path))
                     writersOnPath += branch.trackId to target
                 }
                 is WorkspaceBinding.FollowTrack -> {
@@ -419,6 +484,13 @@ public object LoopPlanValidator {
         if (g.noProgressLimit < 0) {
             issues += error("INVALID_GUARDRAIL", "$path.noProgressLimit", "noProgressLimit must be >= 0")
         }
+    }
+
+    public fun isSafeId(id: String): Boolean {
+        if (id.isBlank() || id.length > 128) return false
+        if (id == "." || id == ".." || ".." in id) return false
+        if (id.startsWith('.') || id.endsWith('.')) return false
+        return SAFE_ID_REGEX.matches(id)
     }
 
     public fun isSafeGitRef(ref: String): Boolean {

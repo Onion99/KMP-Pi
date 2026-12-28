@@ -184,40 +184,55 @@ public suspend fun runCli(args: List<String>): Int {
     if (firstSub == "loop") {
         val fs = defaultFileSystem()
         val cwd = currentWorkingDir()
-        return runLoopCli(
-            args = dispatchArgs.drop(1),
-            config = LoopCliRunConfig(
-                cwd = cwd,
-                agentDir = subcommandAgentDir,
-                fs = fs,
-                onRegisterShutdown = { onShutdown ->
-                    val ran = java.util.concurrent.atomic.AtomicBoolean(false)
-                    val hook = Thread({
-                        if (ran.compareAndSet(false, true)) {
-                            runCatching {
-                                runBlocking {
-                                    withTimeoutOrNull(5_000L) { onShutdown() }
+        val stdoutBuf = java.io.BufferedOutputStream(System.out, 32_768)
+        var lastFlushNs = System.nanoTime()
+        var bufferedBytes = 0
+        return try {
+            runLoopCli(
+                args = dispatchArgs.drop(1),
+                config = LoopCliRunConfig(
+                    cwd = cwd,
+                    agentDir = subcommandAgentDir,
+                    fs = fs,
+                    onRegisterShutdown = { onShutdown ->
+                        val ran = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val hook = Thread({
+                            if (ran.compareAndSet(false, true)) {
+                                runCatching {
+                                    runBlocking {
+                                        withTimeoutOrNull(5_000L) { onShutdown() }
+                                    }
                                 }
                             }
+                        }, "pi-loop-shutdown")
+                        runCatching { Runtime.getRuntime().addShutdownHook(hook) }
+                        val unregister: () -> Unit = {
+                            ran.set(true)
+                            runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
                         }
-                    }, "pi-loop-shutdown")
-                    runCatching { Runtime.getRuntime().addShutdownHook(hook) }
-                    val unregister: () -> Unit = {
-                        ran.set(true)
-                        runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
+                        unregister
+                    },
+                ),
+                writeStdout = { s ->
+                    val bytes = s.toByteArray(StandardCharsets.UTF_8)
+                    stdoutBuf.write(bytes)
+                    bufferedBytes += bytes.size
+                    val nowNs = System.nanoTime()
+                    val isSessionDelta = s.startsWith("{\"type\":\"loop_step_session_event\"")
+                    if (!isSessionDelta || bufferedBytes >= 8_192 || (nowNs - lastFlushNs) >= 8_000_000L) {
+                        stdoutBuf.flush()
+                        bufferedBytes = 0
+                        lastFlushNs = nowNs
                     }
-                    unregister
                 },
-            ),
-            writeStdout = { s ->
-                print(s)
-                System.out.flush()
-            },
-            writeStderr = { s ->
-                System.err.print(s)
-                System.err.flush()
-            },
-        )
+                writeStderr = { s ->
+                    System.err.print(s)
+                    System.err.flush()
+                },
+            )
+        } finally {
+            runCatching { stdoutBuf.flush() }
+        }
     }
 
     val parsed = parseCliArgs(args)
@@ -549,18 +564,33 @@ public suspend fun runCli(args: List<String>): Int {
                             )
                         }
                         activeLoopHandleRef.set(handle)
-                        streamLoopHandleOutput(
-                            handle = handle,
-                            jsonMode = effectiveMode == CliMode.JSON,
-                            writeStdout = { s ->
-                                print(s)
-                                System.out.flush()
-                            },
-                            writeStderr = { s ->
-                                System.err.print(s)
-                                System.err.flush()
-                            },
-                        )
+                        val loopOutBuf = java.io.BufferedOutputStream(System.out, 32_768)
+                        var loopLastFlushNs = System.nanoTime()
+                        var loopBufferedBytes = 0
+                        try {
+                            streamLoopHandleOutput(
+                                handle = handle,
+                                jsonMode = effectiveMode == CliMode.JSON,
+                                writeStdout = { s ->
+                                    val bytes = s.toByteArray(StandardCharsets.UTF_8)
+                                    loopOutBuf.write(bytes)
+                                    loopBufferedBytes += bytes.size
+                                    val nowNs = System.nanoTime()
+                                    val isSessionDelta = s.startsWith("{\"type\":\"loop_step_session_event\"")
+                                    if (!isSessionDelta || loopBufferedBytes >= 8_192 || (nowNs - loopLastFlushNs) >= 8_000_000L) {
+                                        loopOutBuf.flush()
+                                        loopBufferedBytes = 0
+                                        loopLastFlushNs = nowNs
+                                    }
+                                },
+                                writeStderr = { s ->
+                                    System.err.print(s)
+                                    System.err.flush()
+                                },
+                            )
+                        } finally {
+                            runCatching { loopOutBuf.flush() }
+                        }
                     } finally {
                         activeLoopHandleRef.set(null)
                         loopScope.cancel()

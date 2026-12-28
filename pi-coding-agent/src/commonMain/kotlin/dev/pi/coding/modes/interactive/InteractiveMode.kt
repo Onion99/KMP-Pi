@@ -60,8 +60,6 @@ import dev.pi.coding.runtime.PromptOptions
 import dev.pi.coding.loop.LoopPlanLoader
 import dev.pi.coding.loop.LoopPresets
 import dev.pi.coding.loop.StepExecutionRecord
-import dev.pi.coding.modes.interactive.loop.LoopStepDividerComponent
-import dev.pi.coding.modes.interactive.loop.LoopStepSummaryCardComponent
 import dev.pi.coding.modes.interactive.loop.LoopTuiController
 import dev.pi.coding.sdk.selectPostLoginDefaultModel
 import dev.pi.coding.session.SessionManager
@@ -322,8 +320,6 @@ public class InteractiveMode(
     private var extensionStatusesSnap: List<ExtensionStatusSnapshot> = emptyList()
     private var extensionStatusBarText: String? = null
 
-    private val loopExpandedDividers = ArrayDeque<LoopStepDividerComponent>()
-
     public val loopController: LoopTuiController = LoopTuiController(
         hostSession = session,
         scope = scope,
@@ -345,20 +341,9 @@ public class InteractiveMode(
                 renderEventLocked()
             }
         },
-        onStepComponentAdded = { trackId, stepId, roleId, iteration, isStart, record ->
+        onStepComponentAdded = { _, _, _, _, _, _ ->
             tui.withRenderLock {
-                if (isStart) {
-                    val div = LoopStepDividerComponent(trackId, roleId, stepId, iteration)
-                    addChat(div)
-                    loopExpandedDividers.addLast(div)
-                    while (loopExpandedDividers.size > LoopTuiController.MAX_EXPANDED_STEPS) {
-                        val oldDiv = loopExpandedDividers.removeFirst()
-                        updateChat(oldDiv) { collapse() }
-                    }
-                } else if (record != null) {
-                    val card = LoopStepSummaryCardComponent(record)
-                    addChat(card)
-                }
+                welcomeBanner.setVisible(false)
                 renderEventLocked()
             }
         },
@@ -574,6 +559,7 @@ public class InteractiveMode(
             val doc = Container().apply {
                 addChild(welcomeBanner)
                 addChild(history)
+                addChild(loopController.activeViewportComponent)
             }
             val scroll = ScrollView(
                 child = doc,
@@ -643,6 +629,7 @@ public class InteractiveMode(
             tui.addChild(loopController.laneBarComponent)
             tui.addChild(welcomeBanner)
             tui.addChild(chatContainer)
+            tui.addChild(loopController.activeViewportComponent)
             tui.addChild(Spacer(1))
             tui.addChild(extensionWidgetsHud)
             tui.addChild(editor)
@@ -1801,7 +1788,6 @@ public class InteractiveMode(
             // Alt+0..9 / Alt+P: Loop Mode multi-lane focus & pause/resume shortcuts
             "alt+0" -> if (activeOverlay == null && loopController.currentSnapshot() != null) {
                 loopController.focusOverview()
-                addNotice(loopController.overviewComponent.render((terminal.columns - 4).coerceAtLeast(40)).joinToString("\n"))
                 tui.renderNow()
                 InputListenerResult(consume = true)
             } else {

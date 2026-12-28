@@ -45,6 +45,7 @@ import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
 import dev.pi.coding.platform.resolveAgentDir
 import dev.pi.coding.resources.BuildSystemPromptOptions
+import dev.pi.coding.resources.LoadedResources
 import dev.pi.coding.resources.ModelsConfigLoader
 import dev.pi.coding.resources.ProjectTrustStore
 import dev.pi.coding.resources.ResourceLoader
@@ -95,6 +96,7 @@ public data class CreateAgentSessionOptions(
     val includeContextFiles: Boolean = true,
     val includeSkills: Boolean = true,
     val includePromptTemplates: Boolean = true,
+    val preloadedResources: LoadedResources? = null,
     val enableMcp: Boolean = true,
     val trustProjectConfig: Boolean? = null,
     val mcpManager: McpManager? = null,
@@ -329,7 +331,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         }
         ?: settingsManager.getDefaultThinkingLevel()
 
-    val resources = ResourceLoader.load(
+    val resources = options.preloadedResources ?: ResourceLoader.load(
         cwd = cwd,
         agentDir = options.agentDir,
         includeContextFiles = options.includeContextFiles,

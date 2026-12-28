@@ -49,17 +49,21 @@ public class CliProcessPool(
     private val clockMs: () -> Long = ::currentTimeMillis,
     private val reaperDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val enableBackgroundReaper: Boolean = true,
+    public val evictSiblingFingerprints: Boolean = true,
 ) {
     /**
      * Creates a fresh, independent [CliProcessPool] sharing configuration parameters
      * so concurrent loop lanes never contend on a shared [KeySlot.slotMutex] or evict each other's processes.
      */
-    public fun newPeerPool(): CliProcessPool = CliProcessPool(
+    public fun newPeerPool(
+        evictSiblingFingerprints: Boolean = this.evictSiblingFingerprints,
+    ): CliProcessPool = CliProcessPool(
         idleTimeoutMs = idleTimeoutMs,
         maxEntries = maxEntries,
         clockMs = clockMs,
         reaperDispatcher = reaperDispatcher,
         enableBackgroundReaper = enableBackgroundReaper,
+        evictSiblingFingerprints = evictSiblingFingerprints,
     )
     private class KeySlot(
         val key: ProcessKey,
@@ -87,16 +91,20 @@ public class CliProcessPool(
         val staleToClose = mutableListOf<PooledCliResource>()
         val slot = poolMutex.withLock {
             check(!closed) { "CliProcessPool is closed" }
-            // Evict idle sibling slots for the same providerId + cwd whose config fingerprint changed.
-            val iter = slots.entries.iterator()
-            while (iter.hasNext()) {
-                val e = iter.next()
-                val k = e.key
-                val s = e.value
-                if (k != key && k.providerId == key.providerId && k.normalizedCwd == key.normalizedCwd && s.activeBorrowers == 0) {
-                    s.resource?.let { staleToClose += it }
-                    s.resource = null
-                    iter.remove()
+            // In single-session mode, evict idle sibling slots for the same providerId + cwd whose config
+            // fingerprint changed. Loop lanes disable sibling eviction so alternating multi-role pipelines
+            // (e.g. coder/YOLO <-> reviewer/PLAN) keep each role's warm CLI subprocess alive under LRU cap.
+            if (evictSiblingFingerprints) {
+                val iter = slots.entries.iterator()
+                while (iter.hasNext()) {
+                    val e = iter.next()
+                    val k = e.key
+                    val s = e.value
+                    if (k != key && k.providerId == key.providerId && k.normalizedCwd == key.normalizedCwd && s.activeBorrowers == 0) {
+                        s.resource?.let { staleToClose += it }
+                        s.resource = null
+                        iter.remove()
+                    }
                 }
             }
             val existing = slots[key]

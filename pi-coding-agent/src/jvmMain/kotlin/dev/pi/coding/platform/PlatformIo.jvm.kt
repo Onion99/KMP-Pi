@@ -511,12 +511,26 @@ private class JvmProcessExecutor : ProcessExecutor {
         timeoutMs: Long?,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = runProcess(
-        command = command,
+        cmdList = resolveJvmShellCommand(command, ShellKind.AUTO),
         cwd = cwd,
         timeoutMs = timeoutMs,
         maxTailBytes = null,
         createSpillFile = null,
         onOutputChunk = onOutputChunk,
+    )
+
+    override suspend fun executeDirect(
+        binary: String,
+        args: List<String>,
+        cwd: String,
+        timeoutMs: Long?,
+    ): ProcessResult = runProcess(
+        cmdList = listOf(binary) + args,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = null,
+        createSpillFile = null,
+        onOutputChunk = {},
     )
 
     override suspend fun executeWithSpill(
@@ -528,27 +542,24 @@ private class JvmProcessExecutor : ProcessExecutor {
         shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = runProcess(
-        command = command,
+        cmdList = resolveJvmShellCommand(command, shell),
         cwd = cwd,
         timeoutMs = timeoutMs,
         maxTailBytes = maxTailBytes,
         createSpillFile = createSpillFile,
-        shell = shell,
         onOutputChunk = onOutputChunk,
     )
 
     private suspend fun runProcess(
-        command: String,
+        cmdList: List<String>,
         cwd: String,
         timeoutMs: Long?,
         maxTailBytes: Int?,
         createSpillFile: (() -> String)?,
-        shell: ShellKind = ShellKind.AUTO,
         onOutputChunk: suspend (String) -> Unit,
     ): ProcessResult = withContext(Dispatchers.IO) {
         coroutineScope {
             ensureActive()
-            val cmdList = resolveJvmShellCommand(command, shell)
 
             val builder = ProcessBuilder(cmdList)
                 .directory(File(cwd))

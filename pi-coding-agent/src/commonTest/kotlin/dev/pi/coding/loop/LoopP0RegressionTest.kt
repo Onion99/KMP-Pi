@@ -1518,4 +1518,452 @@ class LoopP0RegressionTest {
         assertEquals(LoopRunStatus.COMPLETED, snap2.status)
         assertTrue(sawDirectiveOnResume, "Pending directive must NOT be consumed when the step fails")
     }
+
+    @Test
+    fun firstCompleteCancelOthersCancelsWaitingMailboxAndDelayBranchesImmediatelyWithoutLivelock() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        var waitingEvents = 0
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            if ("""track="fast-win"""" in prompt) {
+                delay(40)
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"fast winner"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 1L,
+                )
+            } else {
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"CONTINUE","summary":"enter interval sleep"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 2L,
+                )
+            }
+        }
+        val plan = LoopPlan(
+            id = "p0-cancel-waiters",
+            goal = "Cancel waiting mailbox & interval tracks cleanly",
+            roles = mapOf(
+                "fast" to RoleSpec("fast", readOnly = true),
+                "waiter" to RoleSpec("waiter", readOnly = true),
+                "sleeper" to RoleSpec("sleeper", readOnly = true),
+            ),
+            root = LoopNode.Parallel(
+                id = "par-race",
+                join = JoinPolicy.FIRST_COMPLETE_CANCEL_OTHERS,
+                branches = listOf(
+                    ParallelBranch("fast-win", "Fast", LoopNode.Step("s-fast", "fast"), WorkspaceBinding.ReadOnlyCwd),
+                    ParallelBranch(
+                        "wait-mail",
+                        "WaitMail",
+                        LoopNode.Repeat(
+                            id = "rep-mail",
+                            trigger = TriggerPolicy.OnMailbox("never_produced", runFirstImmediately = false),
+                            stopWhen = StopCondition.Never,
+                            body = LoopNode.Step("s-mail", "waiter", consumeMailbox = "never_produced"),
+                        ),
+                        WorkspaceBinding.ReadOnlyCwd,
+                    ),
+                    ParallelBranch(
+                        "sleep-interval",
+                        "Sleeper",
+                        LoopNode.Repeat(
+                            id = "rep-sleep",
+                            trigger = TriggerPolicy.Interval(60_000L),
+                            stopWhen = StopCondition.VerdictEquals("DONE", "s-sleep"),
+                            guardrails = LoopGuardrails(maxIterations = 5, noProgressLimit = 0),
+                            body = LoopNode.Step("s-sleep", "sleeper"),
+                        ),
+                        WorkspaceBinding.ReadOnlyCwd,
+                    ),
+                ),
+            ),
+        )
+        val host = testHost(fs, faux)
+        val snap = withContext(Dispatchers.Default) {
+            withTimeout(5_000L) {
+                val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-cancel-1"), scope = this)
+                handle.eventFlow(replayLifecycle = true).collect { ev ->
+                    if (ev is LoopEvent.TrackStatusChanged && ev.trackId == "wait-mail" && ev.status == TrackRunStatus.WAITING) {
+                        waitingEvents++
+                    }
+                }
+                handle.awaitCompletion()
+            }
+        }
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertEquals(TrackRunStatus.COMPLETED, snap.tracks["fast-win"]?.status)
+        assertEquals(TrackRunStatus.STOPPED, snap.tracks["wait-mail"]?.status)
+        assertEquals(TrackRunStatus.STOPPED, snap.tracks["sleep-interval"]?.status)
+        assertTrue(waitingEvents <= 1, "Zero-poll edge-triggered WAITING must emit at most 1 event, got $waitingEvents")
+    }
+
+    @Test
+    fun rejectsPathTraversalInRunIdTrackIdNodeIdAndUntrustedCustomCwdOrWriteTools() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+
+        // 1. runId path traversal must be blocked at store entry
+        for (badRunId in listOf("..", ".", "../escape", "a/b", "a\\b", "foo..bar", ".hidden", "trail.")) {
+            assertFailsWith<IllegalArgumentException>("Expected rejection for runId='$badRunId'") {
+                LoopLedgerStore.forRun(badRunId, "/repo", fs = fs, sessionDir = "/sessions")
+            }
+        }
+
+        // CLI status with traversal runId must return exit code 1 cleanly
+        val cliErr = StringBuilder()
+        val cliCode = runLoopCli(
+            args = listOf("status", "../../escape"),
+            config = LoopCliRunConfig(cwd = "/repo", agentDir = "/agent", sessionDir = "/sessions", fs = fs, processExecutor = noopProc),
+            writeStdout = {},
+            writeStderr = { cliErr.append(it) },
+        )
+        assertEquals(1, cliCode)
+        assertTrue("Invalid" in cliErr.toString() || "unsafe" in cliErr.toString())
+
+        // 2. trackId/nodeId/planId ".." must be rejected by LoopPlanValidator
+        val dotDotPlan = LoopPlan(
+            id = "..",
+            roles = mapOf("r" to RoleSpec("r", readOnly = true)),
+            root = LoopNode.Parallel(
+                id = "par",
+                branches = listOf(
+                    ParallelBranch("..", "Evil", LoopNode.Step("..", "r"), WorkspaceBinding.ReadOnlyCwd),
+                ),
+            ),
+        )
+        val dotRes = LoopPlanValidator.validate(dotDotPlan, "/repo", projectTrusted = true, fs = fs)
+        assertFalse(dotRes.isValid)
+        val dotCodes = dotRes.errors.map { it.code }.toSet()
+        assertTrue("INVALID_PLAN_ID" in dotCodes)
+        assertTrue("INVALID_TRACK_ID" in dotCodes)
+        assertTrue("INVALID_NODE_ID" in dotCodes)
+
+        // 3. Untrusted project plan with CustomCwd escape or writable role must fail closed
+        val escapePlan = LoopPlan(
+            id = "escape-plan",
+            roles = mapOf(
+                "ro" to RoleSpec("ro", readOnly = true),
+                "writer" to RoleSpec("writer", readOnly = false),
+            ),
+            root = LoopNode.Parallel(
+                id = "par",
+                branches = listOf(
+                    ParallelBranch("t1", "RO", LoopNode.Step("s1", "ro"), WorkspaceBinding.CustomCwd("../../etc", readOnly = true)),
+                    ParallelBranch("t2", "W", LoopNode.Step("s2", "writer"), WorkspaceBinding.SharedCwd),
+                ),
+            ),
+        )
+        val escRes = LoopPlanValidator.validate(escapePlan, "/repo", projectTrusted = false, fromProjectConfig = true, fs = fs)
+        assertFalse(escRes.isValid)
+        val escCodes = escRes.errors.map { it.code }.toSet()
+        assertTrue("UNTRUSTED_CUSTOM_CWD_ESCAPE" in escCodes, "Must reject CustomCwd escaping baseCwd: $escCodes")
+        assertTrue("UNTRUSTED_WRITE_TOOLS" in escCodes, "Must reject untrusted project write/shell tools: $escCodes")
+
+        // 4. Untrusted project plan that stays strictly read-only inside baseCwd passes validation
+        val safeReadOnlyProjectPlan = LoopPlan(
+            id = "safe-ro",
+            roles = mapOf("ro" to RoleSpec("ro", readOnly = true)),
+            root = LoopNode.Parallel(
+                id = "par",
+                branches = listOf(
+                    ParallelBranch("t1", "RO", LoopNode.Step("s1", "ro"), WorkspaceBinding.CustomCwd("sub", readOnly = true)),
+                ),
+            ),
+        )
+        val safeRes = LoopPlanValidator.validate(safeReadOnlyProjectPlan, "/repo", projectTrusted = false, fromProjectConfig = true, fs = fs)
+        assertTrue(safeRes.isValid, "Read-only untrusted plan inside baseCwd should validate: ${safeRes.errors}")
+    }
+
+    @Test
+    fun concurrentParallelCommitsPreserveLedgerSeqOrderCheckpointParityAndAtomicDirectiveConsumption() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val lock = createPiLock()
+        val counters = LinkedHashMap<String, Int>()
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val trackId = Regex("""<loop_step[^>]*track="([^"]+)"""").find(prompt)?.groupValues?.get(1).orEmpty()
+            val n = lock.withLock {
+                val next = (counters[trackId] ?: 0) + 1
+                counters[trackId] = next
+                next
+            }
+            val verdict = if (n >= 8) "DONE" else "CONTINUE"
+            AssistantMessage(
+                content = listOf(
+                    TextContent(
+                        """<pi_loop_result>{"verdict":"$verdict","summary":"$trackId#$n","blackboardWrites":{"shared_key":"$trackId#$n"}}</pi_loop_result>""",
+                    ),
+                ),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(10, 5, totalTokens = 15),
+                stopReason = StopReason.STOP,
+                timestamp = n.toLong(),
+            )
+        }
+        val plan = LoopPlan(
+            id = "p0-atomic-commit",
+            goal = "Strict seq-ordered parallel commits and atomic directive consumption",
+            roles = (1..4).associate { i -> "r$i" to RoleSpec("r$i", readOnly = true) },
+            root = LoopNode.Parallel(
+                id = "par",
+                branches = (1..4).map { i ->
+                    ParallelBranch(
+                        trackId = "t$i",
+                        workspace = WorkspaceBinding.ReadOnlyCwd,
+                        node = LoopNode.Repeat(
+                            id = "rep-$i",
+                            stopWhen = StopCondition.VerdictEquals("DONE", "s$i"),
+                            guardrails = LoopGuardrails(maxIterations = 10, noProgressLimit = 0),
+                            body = LoopNode.Step("s$i", "r$i"),
+                        ),
+                    )
+                },
+            ),
+            guardrails = LoopGuardrails(maxTotalSteps = 60, noProgressLimit = 0),
+        )
+
+        val host = testHost(fs, faux)
+        val snap = withContext(Dispatchers.Default) {
+            val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-atomic-1", startPaused = true), scope = this)
+            handle.injectDirective("APPLY_ATOMIC_DIR", trackId = "t1", mode = DirectiveMode.NEXT_STEP_NOTE)
+            handle.resume()
+            handle.awaitCompletion()
+        }
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        val store = LoopLedgerStore.forRun("p0-atomic-1", "/repo", fs = fs, sessionDir = "/sessions")
+        val entries = store.readEntries()
+        val replayed = store.replayState(plan.initialBlackboard)
+        val checkpoint = PiAiJson.decodeFromString(LoopReducedState.serializer(), fs.readText(store.checkpointFilePath).trim())
+
+        // Strict live == checkpoint == ledger replay parity on contested shared blackboard key
+        assertEquals(32L, replayed.blackboard["shared_key"]?.version)
+        assertEquals(replayed.blackboard["shared_key"]?.value, snap.blackboard["shared_key"]?.value)
+        assertEquals(replayed.blackboard["shared_key"]?.value, checkpoint.blackboard["shared_key"]?.value)
+        assertEquals(replayed.lastSeq, checkpoint.lastSeq)
+        assertEquals(replayed.completedNodePaths, checkpoint.completedNodePaths)
+        assertTrue(replayed.pendingDirectives.isEmpty(), "Directive must be consumed atomically")
+        assertTrue(
+            entries.filterIsInstance<LoopLedgerEntry.StepCompleted>().any { it.consumedDirectiveIds.isNotEmpty() },
+            "StepCompleted must persist consumedDirectiveIds atomically",
+        )
+        assertTrue(
+            entries.none { it is LoopLedgerEntry.DirectiveConsumed },
+            "New runs should commit consumedDirectiveIds inside StepCompleted instead of a separate racy entry",
+        )
+    }
+
+    @Test
+    fun nestedParallelInheritsParentReadOnlyAndCustomCwdAndRejectsDuplicateAncestorTrackId() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val toolsSeenByTrack = LinkedHashMap<String, List<String>>()
+        val cwdsSeenByTrack = LinkedHashMap<String, String>()
+        val lock = createPiLock()
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val trackId = Regex("""<loop_step[^>]*track="([^"]+)"""").find(prompt)?.groupValues?.get(1).orEmpty()
+            val tools = ctx.messages.filterIsInstance<SystemMessage>().flatMap { it.toolsAdded.orEmpty() }.map { it.name }
+            lock.withLock { toolsSeenByTrack[trackId] = tools }
+            AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"nested $trackId"}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(10, 5, totalTokens = 15),
+                stopReason = StopReason.STOP,
+                timestamp = 1L,
+            )
+        }
+
+        // Validator must reject nested parallel reusing ancestor trackId
+        val dupNested = LoopPlan(
+            id = "dup-nested",
+            roles = mapOf("w" to RoleSpec("w", readOnly = true)),
+            root = LoopNode.Parallel(
+                id = "outer",
+                branches = listOf(
+                    ParallelBranch(
+                        trackId = "same-track",
+                        workspace = WorkspaceBinding.ReadOnlyCwd,
+                        node = LoopNode.Parallel(
+                            id = "inner",
+                            branches = listOf(
+                                ParallelBranch("same-track", "Inner", LoopNode.Step("s1", "w"), WorkspaceBinding.ReadOnlyCwd),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val dupVal = LoopPlanValidator.validate(dupNested, "/repo", fs = fs)
+        assertFalse(dupVal.isValid)
+        assertTrue(dupVal.errors.any { it.code == "NESTED_DUPLICATE_TRACK_ID" })
+
+        // Valid nested parallel inside a read-only CustomCwd("sub-ro", readOnly=true) parent branch:
+        // Inner branches specify writable roles + SharedCwd, yet MUST inherit parent's /repo/sub-ro AND readOnly=true!
+        val nestedPlan = LoopPlan(
+            id = "nested-inherit",
+            goal = "Nested parallel inherits parent workspace and readOnly",
+            roles = mapOf(
+                "w1" to RoleSpec("w1", readOnly = false),
+                "w2" to RoleSpec("w2", readOnly = false),
+            ),
+            root = LoopNode.Parallel(
+                id = "outer",
+                branches = listOf(
+                    ParallelBranch(
+                        trackId = "outer-ro",
+                        workspace = WorkspaceBinding.CustomCwd("sub-ro", readOnly = true),
+                        node = LoopNode.Parallel(
+                            id = "inner",
+                            branches = listOf(
+                                ParallelBranch("inner-a", "A", LoopNode.Step("sa", "w1"), WorkspaceBinding.SharedCwd),
+                                ParallelBranch("inner-b", "B", LoopNode.Step("sb", "w2"), WorkspaceBinding.CustomCwd("leaf", readOnly = false)),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val host = testHost(fs, faux)
+        val snap = withContext(Dispatchers.Default) {
+            val handle = LoopOrchestrator.start(host, nestedPlan, LoopStartOptions(runId = "p0-nested-1"), scope = this)
+            handle.eventFlow(replayLifecycle = true).collect { ev ->
+                if (ev is LoopEvent.StepStarted) {
+                    lock.withLock { cwdsSeenByTrack[ev.trackId] = ev.effectiveCwd }
+                }
+            }
+            handle.awaitCompletion()
+        }
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertEquals("/repo/sub-ro", cwdsSeenByTrack["inner-a"], "Inner SharedCwd must stay anchored to parent CustomCwd")
+        assertEquals("/repo/sub-ro/leaf", cwdsSeenByTrack["inner-b"], "Inner CustomCwd must resolve relative to parent CustomCwd")
+        for (tid in listOf("inner-a", "inner-b")) {
+            val tools = toolsSeenByTrack[tid].orEmpty()
+            assertFalse("write" in tools, "Nested track $tid must inherit parent readOnly (got $tools)")
+            assertFalse("edit" in tools, "Nested track $tid must inherit parent readOnly (got $tools)")
+            assertFalse("bash" in tools, "Nested track $tid must inherit parent readOnly (got $tools)")
+        }
+    }
+
+    @Test
+    fun incrementalCheckpointTailReplayMatchesFullByteZeroLedgerReplayAfterMidRunCrash() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val store = LoopLedgerStore.forRun("p0-tail-replay-1", "/repo", fs = fs, sessionDir = "/sessions")
+        val plan = LoopPresets.selfLoop("Tail replay parity", maxIterations = 25)
+        val planHash = LoopLedgerStore.computePlanHash(plan)
+        store.savePlanEnvelope(PersistedPlanEnvelope("p0-tail-replay-1", planHash, "/repo", null, 100L, plan))
+        store.append { seq, ts -> LoopLedgerEntry.RunStarted(seq, ts, "p0-tail-replay-1", planHash, plan.goal, "/repo", null) }
+
+        val machine = LoopStateMachine(plan.initialBlackboard)
+        for (i in 1..10) {
+            val s = store.append { seq, ts -> LoopLedgerEntry.StepStarted(seq, ts, "sr-$i", "main", "root/main-repeat#$i/work", "work", "worker", i) }
+            machine.apply(s)
+            val c = store.append { seq, ts ->
+                LoopLedgerEntry.StepCompleted(
+                    seq = seq,
+                    timestampMs = ts,
+                    stepRunId = "sr-$i",
+                    trackId = "main",
+                    nodePath = "root/main-repeat#$i/work",
+                    stepId = "work",
+                    roleId = "worker",
+                    iteration = i,
+                    outcome = StepOutcome(verdict = "CONTINUE", summary = "step $i", blackboardWrites = mapOf("k" to "v$i")),
+                    deltaTokens = 40L,
+                    blackboardWrites = mapOf("k" to "v$i"),
+                )
+            }
+            machine.apply(c)
+        }
+        // Persist checkpoint at step 10
+        store.saveCheckpoint(machine.toReducedState(), planId = plan.id, planName = plan.name)
+
+        // Append 5 MORE steps after checkpoint + a truncated crash line (simulating power loss after step 15!)
+        for (i in 11..15) {
+            store.append { seq, ts -> LoopLedgerEntry.StepStarted(seq, ts, "sr-$i", "main", "root/main-repeat#$i/work", "work", "worker", i) }
+            store.append { seq, ts ->
+                LoopLedgerEntry.StepCompleted(
+                    seq = seq,
+                    timestampMs = ts,
+                    stepRunId = "sr-$i",
+                    trackId = "main",
+                    nodePath = "root/main-repeat#$i/work",
+                    stepId = "work",
+                    roleId = "worker",
+                    iteration = i,
+                    outcome = StepOutcome(verdict = "CONTINUE", summary = "step $i", blackboardWrites = mapOf("k" to "v$i")),
+                    deltaTokens = 40L,
+                    blackboardWrites = mapOf("k" to "v$i"),
+                )
+            }
+        }
+        store.close()
+        fs.appendText(store.ledgerFilePath, """{"type":"step_started","seq":999,"trunc""")
+
+        val compacted = store.compactCorruptLines()
+        assertEquals(1, compacted)
+
+        val viaCheckpointTail = store.replayState(plan.initialBlackboard, useCheckpoint = true)
+        val viaFullLedger = store.replayState(plan.initialBlackboard, useCheckpoint = false)
+
+        assertEquals(15, viaFullLedger.totalSteps)
+        assertEquals(viaFullLedger.totalSteps, viaCheckpointTail.totalSteps)
+        assertEquals(viaFullLedger.totalTokens, viaCheckpointTail.totalTokens)
+        assertEquals(viaFullLedger.lastSeq, viaCheckpointTail.lastSeq)
+        assertEquals(viaFullLedger.completedNodePaths, viaCheckpointTail.completedNodePaths)
+        assertEquals(viaFullLedger.blackboard["k"]?.value, viaCheckpointTail.blackboard["k"]?.value)
+        assertEquals(viaFullLedger.blackboard["k"]?.version, viaCheckpointTail.blackboard["k"]?.version)
+    }
+
+    @Test
+    fun freshSessionWarmShellReuseStillIsolatesSessionIdAndHistoryBetweenSteps() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val seenHistorySizes = mutableListOf<Int>()
+        val seenSessionFiles = mutableListOf<String>()
+        var round = 0
+        val faux = FauxProvider { model, ctx, _ ->
+            round++
+            seenHistorySizes += ctx.messages.size
+            val verdict = if (round >= 4) "DONE" else "CONTINUE"
+            AssistantMessage(
+                content = listOf(TextContent("""SECRET_ROUND_$round <pi_loop_result>{"verdict":"$verdict","summary":"r$round"}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 30, output = 10, totalTokens = 40),
+                stopReason = StopReason.STOP,
+                timestamp = round.toLong(),
+            )
+        }
+        val host = testHost(fs, faux)
+        val plan = LoopPresets.selfLoop("Verify Fresh shell isolation", maxIterations = 6)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-fresh-iso-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertEquals(4, snap.totalSteps)
+        assertEquals(160L, snap.totalTokens, "Fresh steps must bill exact delta tokens without accumulation")
+        // Every Fresh step must start with exactly 2 messages (system + current step prompt) — zero carryover!
+        assertEquals(listOf(2, 2, 2, 2), seenHistorySizes, "Fresh warm shell must carry zero history between steps")
+        for (rec in snap.recentSteps) {
+            rec.sessionFile?.let { seenSessionFiles += it }
+        }
+        assertEquals(4, seenSessionFiles.distinct().size, "Every Fresh step must produce a distinct persisted session file")
+    }
 }

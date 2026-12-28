@@ -6,8 +6,11 @@ import dev.pi.ai.model.BuiltInModels
 import dev.pi.ai.model.StopReason
 import dev.pi.ai.model.TextContent
 import dev.pi.ai.model.Usage
+import dev.pi.ai.stream.AssistantMessageEvent
+import dev.pi.ai.stream.AssistantMessageEventStream
 import dev.pi.coding.modes.interactive.InteractiveMode
 import dev.pi.coding.modes.interactive.InteractiveModeOptions
+import dev.pi.coding.modes.interactive.loop.LoopTuiController
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
@@ -16,7 +19,11 @@ import dev.pi.coding.sdk.createAgentSession
 import dev.pi.coding.session.SessionManager
 import dev.pi.tui.core.TuiMode
 import dev.pi.tui.core.VirtualTerminal
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -185,5 +192,127 @@ class LoopTuiIntegrationTest {
         interactive.requestExit(0)
         uiJob.join()
         session.close()
+    }
+
+    @Test
+    fun focusedTrackViewportRendersLiveStreamingDeltasAndBoundsCompletedStepHistory() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val producerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val releaseStep1 = CompletableDeferred<Unit>()
+        var stepNum = 0
+
+        val streamFn: dev.pi.agent.StreamFn = { model, _, _ ->
+            stepNum++
+            val curStep = stepNum
+            val verdict = if (curStep >= 6) "DONE" else "CONTINUE"
+            val finalText = if (curStep == 1) {
+                "LIVE_STREAM_TOKEN_ALPHA <pi_loop_result>{\"verdict\":\"$verdict\",\"summary\":\"step $curStep\"}</pi_loop_result>"
+            } else {
+                "<pi_loop_result>{\"verdict\":\"$verdict\",\"summary\":\"step $curStep\"}</pi_loop_result>"
+            }
+            val msg = AssistantMessage(
+                content = listOf(TextContent(finalText)),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 20, output = 10, totalTokens = 30),
+                stopReason = StopReason.STOP,
+                timestamp = curStep.toLong(),
+            )
+            val stream = AssistantMessageEventStream()
+            val job = producerScope.launch {
+                stream.send(AssistantMessageEvent.Start(msg))
+                stream.send(AssistantMessageEvent.TextStart(0, msg))
+                if (curStep == 1) {
+                    stream.send(AssistantMessageEvent.TextDelta(0, "LIVE_STREAM_TOKEN_ALPHA ", msg))
+                    releaseStep1.await()
+                } else {
+                    stream.send(AssistantMessageEvent.TextDelta(0, "step-$curStep ", msg))
+                }
+                stream.send(AssistantMessageEvent.TextEnd(0, finalText, msg))
+                stream.send(AssistantMessageEvent.Done(StopReason.STOP, msg))
+            }
+            stream.attachJob(job)
+            stream
+        }
+
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                agentDir = "/agent",
+                model = BuiltInModels.all.first(),
+                streamFn = streamFn,
+                sessionManager = SessionManager.create("/repo", sessionDir = "/sessions", fs = fs),
+                fs = fs,
+                processExecutor = noopProc,
+                enableMcp = false,
+                trustProjectConfig = true,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+            ),
+        )
+
+        val terminal = VirtualTerminal(columns = 128, rows = 36)
+        val interactive = InteractiveMode(
+            session = session,
+            terminal = terminal,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                connectMcpOnStart = false,
+                discoverCliModelsOnStart = false,
+                showInspector = true,
+                initialLoopSpec = "self",
+                initialPrompt = "Verify live track streaming viewport",
+            ),
+        )
+
+        val uiJob = launch(Dispatchers.Default) { interactive.run() }
+
+        try {
+            withContext(Dispatchers.Default) {
+                // Wait until step 1's live streaming delta arrives in TrackViewBuffer
+                withTimeout(10_000L) {
+                    while (interactive.loopController.trackViewSnapshot("main")?.liveText?.contains("LIVE_STREAM_TOKEN_ALPHA") != true) {
+                        delay(15)
+                    }
+                }
+                // Switch focus to Track 1 and verify live streaming text appears on the real rendered screen!
+                assertTrue(interactive.loopController.focusTrackByIndex(1))
+                interactive.tui.withRenderLock { interactive.tui.renderNow(force = true) }
+                val liveScreen = terminal.plainScreenText()
+                assertTrue(
+                    "LIVE_STREAM_TOKEN_ALPHA" in liveScreen,
+                    "Focused track viewport must render live streaming StepSessionEvent deltas:\n$liveScreen",
+                )
+
+                // Release step 1 and let all 6 steps complete
+                releaseStep1.complete(Unit)
+                withTimeout(10_000L) {
+                    while (interactive.loopController.currentSnapshot()?.status != LoopRunStatus.COMPLETED) {
+                        delay(20)
+                    }
+                }
+                delay(50)
+
+                // Verify TrackViewBuffer strictly bounds expanded steps to K=3 and folds earlier steps cleanly
+                val finalView = interactive.loopController.trackViewSnapshot("main")
+                assertTrue(finalView != null, "Expected track view snapshot for main")
+                assertEquals(LoopTuiController.MAX_EXPANDED_STEPS, finalView.expandedSteps.size)
+                assertEquals(3, finalView.foldedSteps.size)
+
+                // Switch back to Overview (0) and verify live Overview renders in-place
+                interactive.loopController.focusOverview()
+                interactive.tui.withRenderLock { interactive.tui.renderNow(force = true) }
+                val overviewScreen = terminal.plainScreenText()
+                assertTrue("Loop Overview" in overviewScreen, "Overview viewport must render live:\n$overviewScreen")
+            }
+        } finally {
+            releaseStep1.complete(Unit)
+            interactive.requestExit(0)
+            uiJob.join()
+            session.close()
+            producerScope.cancel()
+        }
     }
 }

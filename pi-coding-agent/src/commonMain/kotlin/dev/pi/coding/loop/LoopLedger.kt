@@ -1,10 +1,17 @@
 package dev.pi.coding.loop
 
 import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.sha256PureKotlin
+import dev.pi.coding.platform.AppendWriter
+import dev.pi.coding.platform.FileStamp
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
+import dev.pi.coding.platform.needsLineSeparator
+import dev.pi.coding.platform.persistentAppendFiles
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.session.SessionManager
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -43,6 +50,7 @@ public sealed interface LoopLedgerEntry {
         val worktreeBranch: String? = null,
         val isWorktree: Boolean = false,
         val baseCommitSha: String? = null,
+        val nodePath: String? = null,
     ) : LoopLedgerEntry
 
     @Serializable
@@ -93,6 +101,7 @@ public sealed interface LoopLedgerEntry {
         val deltaTokens: Long = 0L,
         val deltaCostUsd: Double = 0.0,
         val ackedMailIds: List<String> = emptyList(),
+        val consumedDirectiveIds: List<String> = emptyList(),
         val blackboardWrites: Map<String, String> = emptyMap(),
         val outgoingMails: List<MailboxMessage> = emptyList(),
         val progressFingerprint: String? = null,
@@ -174,6 +183,7 @@ public data class TrackWorkspaceRecord(
     val worktreeBranch: String? = null,
     val isWorktree: Boolean = false,
     val baseCommitSha: String? = null,
+    val nodePath: String? = null,
 )
 
 @Serializable
@@ -216,6 +226,7 @@ public data class LoopReducedState(
     val lastOutcomeByTrackAndStep: Map<String, StepOutcome> = emptyMap(),
     val lastHandoffByTrack: Map<String, HandoffPacket> = emptyMap(),
     val trackWorkspaces: Map<String, TrackWorkspaceRecord> = emptyMap(),
+    val trackWorkspacesByNodePath: Map<String, TrackWorkspaceRecord> = emptyMap(),
     val trackSnapshots: Map<String, TrackSnapshot> = emptyMap(),
     val lastFingerprintByTrack: Map<String, String> = emptyMap(),
     val noProgressStreakByTrack: Map<String, Int> = emptyMap(),
@@ -227,58 +238,92 @@ public data class LoopReducedState(
     val recentSteps: List<StepExecutionRecord> = emptyList(),
     val lastMailSeq: Long = 0L,
     val accumulatedActiveMs: Long = 0L,
+    val ledgerByteOffset: Long = 0L,
+)
+
+@Serializable
+public data class LoopRunMeta(
+    val runId: String,
+    val planId: String,
+    val planName: String,
+    val goal: String,
+    val status: LoopRunStatus,
+    val totalSteps: Int,
+    val updatedAtMs: Long,
+    val ledgerByteOffset: Long = 0L,
 )
 
 /**
- * Pure deterministic reducer reconstructing full loop runtime state from [LoopLedgerEntry] records.
+ * Single deterministic incremental state machine shared by BOTH offline ledger replay
+ * ([LoopStateReducer.reduce]) and live [LoopOrchestrator] commits, eliminating live-vs-ledger drift.
  */
-public object LoopStateReducer {
-    private const val MAX_RECENT_STEPS: Int = 50
+public class LoopStateMachine(
+    initialBlackboard: Map<String, String> = emptyMap(),
+) {
+    public var runId: String = ""
+        private set
+    public var planHash: String = ""
+        private set
+    public var goal: String = ""
+        private set
+    public var baseCwd: String = ""
+        private set
+    public var baseCommitSha: String? = null
+        private set
+    public var lastSeq: Long = 0L
+        private set
+    public var startedAtMs: Long = 0L
+        private set
+    public var updatedAtMs: Long = 0L
+        private set
+    public var status: LoopRunStatus = LoopRunStatus.PENDING
+        private set
+    public var statusReason: String? = null
+        private set
+    public var totalSteps: Int = 0
+        private set
+    public var totalTokens: Long = 0L
+        private set
+    public var totalCostUsd: Double = 0.0
+        private set
+    public var lastMailSeq: Long = 0L
+        private set
+    public var baseAccumulatedActiveMs: Long = 0L
+        private set
+    public var activeSegmentStartMs: Long? = null
+        private set
+    private var lastActiveEventMs: Long = 0L
 
-    public fun reduce(
-        entries: List<LoopLedgerEntry>,
-        initialBlackboard: Map<String, String> = emptyMap(),
-    ): LoopReducedState {
-        var runId = ""
-        var planHash = ""
-        var goal = ""
-        var baseCwd = ""
-        var baseCommitSha: String? = null
-        var lastSeq = 0L
-        var startedAtMs = 0L
-        var updatedAtMs = 0L
-        var status = LoopRunStatus.PENDING
-        var statusReason: String? = null
-        var totalSteps = 0
-        var totalTokens = 0L
-        var totalCostUsd = 0.0
-        var lastMailSeq = 0L
-        var activeSegmentStartMs: Long? = null
-        var lastActiveEventMs = 0L
-        var accumulatedActiveMs = 0L
+    public val completedNodePaths: LinkedHashSet<String> = LinkedHashSet()
+    public val completedOutcomesByNodePath: LinkedHashMap<String, StepOutcome> = LinkedHashMap()
+    public val branchDecisionsByNodePath: LinkedHashMap<String, String> = LinkedHashMap()
+    public val inFlightSteps: LinkedHashMap<String, InFlightStepRecord> = LinkedHashMap()
+    public val lastSessionByTrack: LinkedHashMap<String, String> = LinkedHashMap()
+    public val lastSessionByTrackRole: LinkedHashMap<String, String> = LinkedHashMap()
+    public val stepCountBySessionFile: LinkedHashMap<String, Int> = LinkedHashMap()
+    public val lastOutcomeByStepId: LinkedHashMap<String, StepOutcome> = LinkedHashMap()
+    public val lastOutcomeByTrack: LinkedHashMap<String, StepOutcome> = LinkedHashMap()
+    public val lastOutcomeByTrackAndStep: LinkedHashMap<Pair<String, String>, StepOutcome> = LinkedHashMap()
+    public var lastGlobalOutcome: StepOutcome? = null
+        private set
+    public val lastHandoffByTrack: LinkedHashMap<String, HandoffPacket> = LinkedHashMap()
+    public val trackWorkspaces: LinkedHashMap<String, TrackWorkspaceRecord> = LinkedHashMap()
+    public val trackWorkspacesByNodePath: LinkedHashMap<String, TrackWorkspaceRecord> = LinkedHashMap()
+    public val trackSnapshots: LinkedHashMap<String, TrackSnapshot> = LinkedHashMap()
+    public val lastFingerprintByTrack: LinkedHashMap<String, String> = LinkedHashMap()
+    public val noProgressStreakByTrack: LinkedHashMap<String, Int> = LinkedHashMap()
+    public val consecutiveFailuresByTrack: LinkedHashMap<String, Int> = LinkedHashMap()
+    public val blackboard: LinkedHashMap<String, BlackboardEntry> = LinkedHashMap()
+    public val mailQueues: LinkedHashMap<String, MutableList<MailboxMessage>> = LinkedHashMap()
+    public val closedMailboxes: LinkedHashSet<String> = LinkedHashSet()
+    public val pendingDirectives: LinkedHashMap<String, LoopDirective> = LinkedHashMap()
+    public val recentSteps: ArrayDeque<StepExecutionRecord> = ArrayDeque()
 
-        val completedNodePaths = LinkedHashSet<String>()
-        val completedOutcomesByNodePath = LinkedHashMap<String, StepOutcome>()
-        val branchDecisionsByNodePath = LinkedHashMap<String, String>()
-        val inFlight = LinkedHashMap<String, InFlightStepRecord>()
-        val lastSessionByTrack = LinkedHashMap<String, String>()
-        val lastSessionByTrackRole = LinkedHashMap<String, String>()
-        val stepCountBySessionFile = LinkedHashMap<String, Int>()
-        val lastOutcomeByStep = LinkedHashMap<String, StepOutcome>()
-        val lastOutcomeByTrack = LinkedHashMap<String, StepOutcome>()
-        val lastOutcomeByTrackAndStep = LinkedHashMap<String, StepOutcome>()
-        val lastHandoffByTrack = LinkedHashMap<String, HandoffPacket>()
-        val workspaces = LinkedHashMap<String, TrackWorkspaceRecord>()
-        val trackSnapshots = LinkedHashMap<String, TrackSnapshot>()
-        val lastFingerprintByTrack = LinkedHashMap<String, String>()
-        val noProgressStreakByTrack = LinkedHashMap<String, Int>()
-        val consecutiveFailuresByTrack = LinkedHashMap<String, Int>()
-        val blackboard = LinkedHashMap<String, BlackboardEntry>()
-        val mailQueues = LinkedHashMap<String, MutableList<MailboxMessage>>()
-        val closedMailboxes = LinkedHashSet<String>()
-        val directives = LinkedHashMap<String, LoopDirective>()
-        val recent = ArrayDeque<StepExecutionRecord>()
+    init {
+        seedInitialBlackboard(initialBlackboard, 0L)
+    }
 
+    public fun seedInitialBlackboard(initialBlackboard: Map<String, String>, timestampMs: Long = 0L) {
         for ((k, v) in initialBlackboard) {
             blackboard[k] = BlackboardEntry(
                 key = k,
@@ -286,254 +331,422 @@ public object LoopStateReducer {
                 version = 1L,
                 updatedByTrack = "init",
                 updatedByRole = "init",
-                updatedAtMs = 0L,
+                updatedAtMs = timestampMs,
             )
         }
+    }
 
-        for (entry in entries) {
-            if (entry.seq > lastSeq) lastSeq = entry.seq
-            if (entry.timestampMs > updatedAtMs) updatedAtMs = entry.timestampMs
-            if (activeSegmentStartMs != null && entry.timestampMs > lastActiveEventMs) {
+    public fun seedMetadata(
+        runId: String,
+        planHash: String,
+        goal: String,
+        baseCwd: String,
+        baseCommitSha: String?,
+        startedAtMs: Long,
+    ) {
+        this.runId = runId
+        this.planHash = planHash
+        this.goal = goal
+        this.baseCwd = baseCwd
+        this.baseCommitSha = baseCommitSha
+        this.startedAtMs = startedAtMs
+        this.updatedAtMs = startedAtMs
+        this.status = LoopRunStatus.RUNNING
+    }
+
+    public fun hydrate(
+        reduced: LoopReducedState,
+        fallbackPlanHash: String,
+        nowMs: Long,
+        resumeActiveSegment: Boolean = false,
+    ) {
+        runId = reduced.runId
+        planHash = reduced.planHash.ifBlank { fallbackPlanHash }
+        goal = reduced.goal
+        baseCwd = reduced.baseCwd
+        baseCommitSha = reduced.baseCommitSha
+        lastSeq = reduced.lastSeq
+        startedAtMs = reduced.startedAtMs.takeIf { it > 0L } ?: nowMs
+        updatedAtMs = reduced.updatedAtMs.takeIf { it > 0L } ?: nowMs
+        status = reduced.status
+        statusReason = reduced.statusReason
+        totalSteps = reduced.totalSteps
+        totalTokens = reduced.totalTokens
+        totalCostUsd = reduced.totalCostUsd
+        lastMailSeq = reduced.lastMailSeq
+        baseAccumulatedActiveMs = reduced.accumulatedActiveMs
+        activeSegmentStartMs = if (resumeActiveSegment && reduced.status == LoopRunStatus.RUNNING && updatedAtMs > 0L) {
+            updatedAtMs
+        } else {
+            null
+        }
+        lastActiveEventMs = updatedAtMs
+
+        completedNodePaths.clear()
+        completedNodePaths.addAll(reduced.completedNodePaths)
+        completedOutcomesByNodePath.clear()
+        completedOutcomesByNodePath.putAll(reduced.completedOutcomesByNodePath)
+        branchDecisionsByNodePath.clear()
+        branchDecisionsByNodePath.putAll(reduced.branchDecisionsByNodePath)
+        inFlightSteps.clear()
+        inFlightSteps.putAll(reduced.inFlightSteps)
+        lastSessionByTrack.clear()
+        lastSessionByTrack.putAll(reduced.lastSessionFileByTrack)
+        lastSessionByTrackRole.clear()
+        lastSessionByTrackRole.putAll(reduced.lastSessionFileByTrackRole)
+        stepCountBySessionFile.clear()
+        stepCountBySessionFile.putAll(reduced.stepCountBySessionFile)
+        lastOutcomeByStepId.clear()
+        lastOutcomeByStepId.putAll(reduced.lastOutcomeByStepId)
+        lastOutcomeByTrack.clear()
+        lastOutcomeByTrack.putAll(reduced.lastOutcomeByTrack)
+        lastOutcomeByTrackAndStep.clear()
+        for ((k, v) in reduced.lastOutcomeByTrackAndStep) {
+            val sep = k.indexOf("::")
+            if (sep > 0) {
+                lastOutcomeByTrackAndStep[k.substring(0, sep) to k.substring(sep + 2)] = v
+            }
+        }
+        lastGlobalOutcome = reduced.lastOutcomeByTrack.values.lastOrNull()
+            ?: reduced.lastOutcomeByStepId.values.lastOrNull()
+        lastHandoffByTrack.clear()
+        lastHandoffByTrack.putAll(reduced.lastHandoffByTrack)
+        trackWorkspaces.clear()
+        trackWorkspaces.putAll(reduced.trackWorkspaces)
+        trackWorkspacesByNodePath.clear()
+        trackWorkspacesByNodePath.putAll(reduced.trackWorkspacesByNodePath)
+        for (ws in reduced.trackWorkspaces.values) {
+            val np = ws.nodePath
+            if (!np.isNullOrBlank()) {
+                val scopedKey = "$np::${ws.trackId}"
+                if (scopedKey !in trackWorkspacesByNodePath) {
+                    trackWorkspacesByNodePath[scopedKey] = ws
+                }
+            }
+        }
+        trackSnapshots.clear()
+        trackSnapshots.putAll(reduced.trackSnapshots)
+        lastFingerprintByTrack.clear()
+        lastFingerprintByTrack.putAll(reduced.lastFingerprintByTrack)
+        noProgressStreakByTrack.clear()
+        noProgressStreakByTrack.putAll(reduced.noProgressStreakByTrack)
+        consecutiveFailuresByTrack.clear()
+        consecutiveFailuresByTrack.putAll(reduced.consecutiveFailuresByTrack)
+        blackboard.clear()
+        blackboard.putAll(reduced.blackboard)
+        mailQueues.clear()
+        for ((ch, msgs) in reduced.unackedMailByChannel) {
+            mailQueues[ch] = msgs.toMutableList()
+        }
+        closedMailboxes.clear()
+        closedMailboxes.addAll(reduced.closedMailboxes)
+        pendingDirectives.clear()
+        for (d in reduced.pendingDirectives) {
+            pendingDirectives[d.id] = d
+        }
+        recentSteps.clear()
+        recentSteps.addAll(reduced.recentSteps)
+    }
+
+    public fun allocateMailSeq(): Long = ++lastMailSeq
+
+    public fun blackboardVersionSum(): Long = blackboard.values.sumOf { it.version }
+
+    public fun activeElapsedMs(nowMs: Long): Long =
+        baseAccumulatedActiveMs + (activeSegmentStartMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L)
+
+    public fun replayCompletedNodePathOutcome(
+        nodePath: String,
+        trackId: String,
+        stepId: String,
+    ): Pair<Boolean, StepOutcome?> {
+        if (nodePath !in completedNodePaths) return false to null
+        val hist = completedOutcomesByNodePath[nodePath] ?: lastOutcomeByStepId[stepId]
+        if (hist != null) {
+            lastOutcomeByStepId[stepId] = hist
+            lastOutcomeByTrack[trackId] = hist
+            lastOutcomeByTrackAndStep[trackId to stepId] = hist
+            lastGlobalOutcome = hist
+        }
+        return true to hist
+    }
+
+    public fun lookupOutcome(stepId: String?, trackId: String): StepOutcome? =
+        if (!stepId.isNullOrBlank()) {
+            lastOutcomeByTrackAndStep[trackId to stepId] ?: lastOutcomeByStepId[stepId]
+        } else {
+            lastOutcomeByTrack[trackId] ?: lastGlobalOutcome
+        }
+
+    /**
+     * Applies one committed [LoopLedgerEntry] deterministically. Returns any updated [BlackboardEntry]
+     * values produced by this entry (in commit order).
+     */
+    public fun apply(entry: LoopLedgerEntry): List<BlackboardEntry> {
+        if (entry.seq > lastSeq) lastSeq = entry.seq
+        if (entry.timestampMs > updatedAtMs) updatedAtMs = entry.timestampMs
+        if (activeSegmentStartMs != null && entry.timestampMs > lastActiveEventMs) {
+            lastActiveEventMs = entry.timestampMs
+        }
+        val updatedBlackboard = mutableListOf<BlackboardEntry>()
+        when (entry) {
+            is LoopLedgerEntry.RunStarted -> {
+                runId = entry.runId
+                planHash = entry.planHash
+                goal = entry.goal
+                baseCwd = entry.baseCwd
+                baseCommitSha = entry.baseCommitSha
+                startedAtMs = entry.timestampMs
+                status = LoopRunStatus.RUNNING
+                activeSegmentStartMs = entry.timestampMs
                 lastActiveEventMs = entry.timestampMs
             }
-            when (entry) {
-                is LoopLedgerEntry.RunStarted -> {
-                    runId = entry.runId
-                    planHash = entry.planHash
-                    goal = entry.goal
-                    baseCwd = entry.baseCwd
-                    baseCommitSha = entry.baseCommitSha
-                    startedAtMs = entry.timestampMs
-                    status = LoopRunStatus.RUNNING
-                    activeSegmentStartMs = entry.timestampMs
-                    lastActiveEventMs = entry.timestampMs
+            is LoopLedgerEntry.TrackWorkspaceBound -> {
+                val rec = TrackWorkspaceRecord(
+                    trackId = entry.trackId,
+                    effectiveCwd = entry.effectiveCwd,
+                    worktreeBranch = entry.worktreeBranch,
+                    isWorktree = entry.isWorktree,
+                    baseCommitSha = entry.baseCommitSha,
+                    nodePath = entry.nodePath,
+                )
+                trackWorkspaces[entry.trackId] = rec
+                if (!entry.nodePath.isNullOrBlank()) {
+                    trackWorkspacesByNodePath["${entry.nodePath}::${entry.trackId}"] = rec
                 }
-                is LoopLedgerEntry.TrackWorkspaceBound -> {
-                    workspaces[entry.trackId] = TrackWorkspaceRecord(
-                        trackId = entry.trackId,
-                        effectiveCwd = entry.effectiveCwd,
-                        worktreeBranch = entry.worktreeBranch,
-                        isWorktree = entry.isWorktree,
-                        baseCommitSha = entry.baseCommitSha,
+                val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(entry.trackId, entry.trackId)
+                trackSnapshots[entry.trackId] = prevSnap.copy(
+                    effectiveCwd = entry.effectiveCwd,
+                    worktreeBranch = entry.worktreeBranch,
+                )
+            }
+            is LoopLedgerEntry.BranchSelected -> {
+                branchDecisionsByNodePath[entry.nodePath] = entry.selectedKey
+            }
+            is LoopLedgerEntry.StepStarted -> {
+                inFlightSteps[entry.stepRunId] = InFlightStepRecord(
+                    stepRunId = entry.stepRunId,
+                    trackId = entry.trackId,
+                    nodePath = entry.nodePath,
+                    stepId = entry.stepId,
+                    roleId = entry.roleId,
+                    iteration = entry.iteration,
+                    sessionFile = entry.sessionFile,
+                    startedAtMs = entry.timestampMs,
+                )
+                if (!entry.sessionFile.isNullOrBlank()) {
+                    lastSessionByTrack[entry.trackId] = entry.sessionFile
+                    lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
+                }
+                val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
+                    trackId = entry.trackId,
+                    label = entry.trackId,
+                    effectiveCwd = trackWorkspaces[entry.trackId]?.effectiveCwd,
+                    worktreeBranch = trackWorkspaces[entry.trackId]?.worktreeBranch,
+                )
+                trackSnapshots[entry.trackId] = prevSnap.copy(
+                    status = TrackRunStatus.RUNNING,
+                    activeRoleId = entry.roleId,
+                    activeStepId = entry.stepId,
+                    activeNodePath = entry.nodePath,
+                    iteration = entry.iteration,
+                )
+            }
+            is LoopLedgerEntry.StepAttemptFailed -> {
+                inFlightSteps.remove(entry.stepRunId)
+                val dTok = entry.deltaTokens.coerceAtLeast(0L)
+                val dCost = entry.deltaCostUsd.coerceAtLeast(0.0)
+                totalTokens += dTok
+                totalCostUsd += dCost
+                if (!entry.sessionFile.isNullOrBlank()) {
+                    lastSessionByTrack[entry.trackId] = entry.sessionFile
+                    lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
+                }
+                val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
+                    trackId = entry.trackId,
+                    label = entry.trackId,
+                    effectiveCwd = trackWorkspaces[entry.trackId]?.effectiveCwd,
+                    worktreeBranch = trackWorkspaces[entry.trackId]?.worktreeBranch,
+                )
+                trackSnapshots[entry.trackId] = prevSnap.copy(
+                    totalTokens = prevSnap.totalTokens + dTok,
+                    totalCostUsd = prevSnap.totalCostUsd + dCost,
+                )
+            }
+            is LoopLedgerEntry.StepCompleted -> {
+                val startedRec = inFlightSteps.remove(entry.stepRunId)
+                if (entry.countsAsCompleted) {
+                    completedNodePaths += entry.nodePath
+                    completedOutcomesByNodePath[entry.nodePath] = StepOutcome(
+                        verdict = entry.outcome.verdict,
+                        summary = "",
+                        done = entry.outcome.done,
+                        source = entry.outcome.source,
+                        failed = entry.outcome.failed,
+                        verifierPassed = entry.outcome.verifierPassed,
                     )
-                    val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(entry.trackId, entry.trackId)
-                    trackSnapshots[entry.trackId] = prevSnap.copy(
-                        effectiveCwd = entry.effectiveCwd,
-                        worktreeBranch = entry.worktreeBranch,
+                }
+                val dTok = entry.deltaTokens.coerceAtLeast(0L)
+                val dCost = entry.deltaCostUsd.coerceAtLeast(0.0)
+                totalSteps++
+                totalTokens += dTok
+                totalCostUsd += dCost
+                lastOutcomeByStepId[entry.stepId] = entry.outcome
+                lastOutcomeByTrack[entry.trackId] = entry.outcome
+                lastOutcomeByTrackAndStep[entry.trackId to entry.stepId] = entry.outcome
+                lastGlobalOutcome = entry.outcome
+                if (!entry.sessionFile.isNullOrBlank()) {
+                    lastSessionByTrack[entry.trackId] = entry.sessionFile
+                    lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
+                    if (entry.countsAsCompleted) {
+                        stepCountBySessionFile[entry.sessionFile] = (stepCountBySessionFile[entry.sessionFile] ?: 0) + 1
+                    }
+                }
+                lastHandoffByTrack[entry.trackId] = HandoffPacket(
+                    stepRunId = entry.stepRunId,
+                    trackId = entry.trackId,
+                    stepId = entry.stepId,
+                    roleId = entry.roleId,
+                    iteration = entry.iteration,
+                    verdict = entry.outcome.verdict,
+                    summary = entry.outcome.summary,
+                    nextFocus = entry.outcome.nextFocus,
+                    verifierPassed = entry.outcome.verifierPassed,
+                    verifierOutput = entry.outcome.verifierOutput,
+                    sessionFile = entry.sessionFile,
+                    timestampMs = entry.timestampMs,
+                )
+                val failCount = if (entry.outcome.failed) {
+                    val next = (consecutiveFailuresByTrack[entry.trackId] ?: 0) + 1
+                    consecutiveFailuresByTrack[entry.trackId] = next
+                    next
+                } else {
+                    consecutiveFailuresByTrack[entry.trackId] = 0
+                    0
+                }
+                val nextStreak = if (!entry.progressFingerprint.isNullOrBlank()) {
+                    val prevFp = lastFingerprintByTrack[entry.trackId]
+                    val streak = if (prevFp != null && prevFp == entry.progressFingerprint) {
+                        (noProgressStreakByTrack[entry.trackId] ?: 0) + 1
+                    } else {
+                        1
+                    }
+                    lastFingerprintByTrack[entry.trackId] = entry.progressFingerprint
+                    noProgressStreakByTrack[entry.trackId] = streak
+                    streak
+                } else {
+                    noProgressStreakByTrack[entry.trackId] ?: 0
+                }
+                val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
+                    trackId = entry.trackId,
+                    label = entry.trackId,
+                    effectiveCwd = trackWorkspaces[entry.trackId]?.effectiveCwd,
+                    worktreeBranch = trackWorkspaces[entry.trackId]?.worktreeBranch,
+                )
+                trackSnapshots[entry.trackId] = prevSnap.copy(
+                    activeRoleId = entry.roleId,
+                    activeStepId = entry.stepId,
+                    activeNodePath = entry.nodePath,
+                    iteration = entry.iteration,
+                    completedSteps = prevSnap.completedSteps + 1,
+                    consecutiveFailures = failCount,
+                    noProgressStreak = nextStreak,
+                    lastVerdict = entry.outcome.verdict,
+                    lastSummary = entry.outcome.summary.take(240),
+                    totalTokens = prevSnap.totalTokens + dTok,
+                    totalCostUsd = prevSnap.totalCostUsd + dCost,
+                )
+                if (entry.ackedMailIds.isNotEmpty()) {
+                    val ackSet = entry.ackedMailIds.toHashSet()
+                    for (q in mailQueues.values) {
+                        q.removeAll { it.id in ackSet }
+                    }
+                }
+                if (entry.consumedDirectiveIds.isNotEmpty()) {
+                    for (did in entry.consumedDirectiveIds) {
+                        pendingDirectives.remove(did)
+                    }
+                }
+                for ((bk, bv) in entry.blackboardWrites) {
+                    val prevVer = blackboard[bk]?.version ?: 0L
+                    val bbe = BlackboardEntry(
+                        key = bk,
+                        value = bv,
+                        version = prevVer + 1L,
+                        updatedByTrack = entry.trackId,
+                        updatedByRole = entry.roleId,
+                        updatedAtMs = entry.timestampMs,
                     )
+                    blackboard[bk] = bbe
+                    updatedBlackboard += bbe
                 }
-                is LoopLedgerEntry.BranchSelected -> {
-                    branchDecisionsByNodePath[entry.nodePath] = entry.selectedKey
+                for (mail in entry.outgoingMails) {
+                    if (mail.seq > lastMailSeq) lastMailSeq = mail.seq
+                    mailQueues.getOrPut(mail.channel) { mutableListOf() }.add(mail)
                 }
-                is LoopLedgerEntry.StepStarted -> {
-                    inFlight[entry.stepRunId] = InFlightStepRecord(
+                recentSteps.addLast(
+                    StepExecutionRecord(
                         stepRunId = entry.stepRunId,
                         trackId = entry.trackId,
                         nodePath = entry.nodePath,
                         stepId = entry.stepId,
                         roleId = entry.roleId,
                         iteration = entry.iteration,
-                        sessionFile = entry.sessionFile,
-                        startedAtMs = entry.timestampMs,
-                    )
-                    if (!entry.sessionFile.isNullOrBlank()) {
-                        lastSessionByTrack[entry.trackId] = entry.sessionFile
-                        lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
-                    }
-                    val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
-                        trackId = entry.trackId,
-                        label = entry.trackId,
-                        effectiveCwd = workspaces[entry.trackId]?.effectiveCwd,
-                        worktreeBranch = workspaces[entry.trackId]?.worktreeBranch,
-                    )
-                    trackSnapshots[entry.trackId] = prevSnap.copy(
-                        status = TrackRunStatus.RUNNING,
-                        activeRoleId = entry.roleId,
-                        activeStepId = entry.stepId,
-                        activeNodePath = entry.nodePath,
-                        iteration = entry.iteration,
-                    )
-                }
-                is LoopLedgerEntry.StepAttemptFailed -> {
-                    inFlight.remove(entry.stepRunId)
-                    val dTok = entry.deltaTokens.coerceAtLeast(0L)
-                    val dCost = entry.deltaCostUsd.coerceAtLeast(0.0)
-                    totalTokens += dTok
-                    totalCostUsd += dCost
-                    if (!entry.sessionFile.isNullOrBlank()) {
-                        lastSessionByTrack[entry.trackId] = entry.sessionFile
-                        lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
-                    }
-                    val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
-                        trackId = entry.trackId,
-                        label = entry.trackId,
-                        effectiveCwd = workspaces[entry.trackId]?.effectiveCwd,
-                        worktreeBranch = workspaces[entry.trackId]?.worktreeBranch,
-                    )
-                    trackSnapshots[entry.trackId] = prevSnap.copy(
-                        totalTokens = prevSnap.totalTokens + dTok,
-                        totalCostUsd = prevSnap.totalCostUsd + dCost,
-                    )
-                }
-                is LoopLedgerEntry.StepCompleted -> {
-                    val startedRec = inFlight.remove(entry.stepRunId)
-                    if (entry.countsAsCompleted) {
-                        completedNodePaths += entry.nodePath
-                        completedOutcomesByNodePath[entry.nodePath] = entry.outcome
-                    }
-                    val dTok = entry.deltaTokens.coerceAtLeast(0L)
-                    val dCost = entry.deltaCostUsd.coerceAtLeast(0.0)
-                    totalSteps++
-                    totalTokens += dTok
-                    totalCostUsd += dCost
-                    lastOutcomeByStep[entry.stepId] = entry.outcome
-                    lastOutcomeByTrack[entry.trackId] = entry.outcome
-                    lastOutcomeByTrackAndStep["${entry.trackId}::${entry.stepId}"] = entry.outcome
-                    if (!entry.sessionFile.isNullOrBlank()) {
-                        lastSessionByTrack[entry.trackId] = entry.sessionFile
-                        lastSessionByTrackRole["${entry.trackId}::${entry.roleId}"] = entry.sessionFile
-                        if (entry.countsAsCompleted) {
-                            stepCountBySessionFile[entry.sessionFile] = (stepCountBySessionFile[entry.sessionFile] ?: 0) + 1
-                        }
-                    }
-                    lastHandoffByTrack[entry.trackId] = HandoffPacket(
-                        stepRunId = entry.stepRunId,
-                        trackId = entry.trackId,
-                        stepId = entry.stepId,
-                        roleId = entry.roleId,
-                        iteration = entry.iteration,
                         verdict = entry.outcome.verdict,
                         summary = entry.outcome.summary,
-                        nextFocus = entry.outcome.nextFocus,
+                        failed = entry.outcome.failed,
                         verifierPassed = entry.outcome.verifierPassed,
-                        verifierOutput = entry.outcome.verifierOutput,
                         sessionFile = entry.sessionFile,
-                        timestampMs = entry.timestampMs,
-                    )
-                    val failCount = if (entry.outcome.failed) {
-                        val next = (consecutiveFailuresByTrack[entry.trackId] ?: 0) + 1
-                        consecutiveFailuresByTrack[entry.trackId] = next
-                        next
-                    } else {
-                        consecutiveFailuresByTrack[entry.trackId] = 0
-                        0
+                        deltaTokens = entry.deltaTokens,
+                        deltaCostUsd = entry.deltaCostUsd,
+                        startedAtMs = startedRec?.startedAtMs ?: entry.timestampMs,
+                        finishedAtMs = entry.timestampMs,
+                    ),
+                )
+                while (recentSteps.size > MAX_RECENT_STEPS) recentSteps.removeFirst()
+            }
+            is LoopLedgerEntry.BlackboardWritten -> {
+                val prevVer = blackboard[entry.key]?.version ?: 0L
+                val bbe = BlackboardEntry(
+                    key = entry.key,
+                    value = entry.value,
+                    version = prevVer + 1L,
+                    updatedByTrack = entry.trackId,
+                    updatedByRole = entry.roleId,
+                    updatedAtMs = entry.timestampMs,
+                )
+                blackboard[entry.key] = bbe
+                updatedBlackboard += bbe
+            }
+            is LoopLedgerEntry.DirectiveEnqueued -> {
+                pendingDirectives[entry.directive.id] = entry.directive
+            }
+            is LoopLedgerEntry.DirectiveConsumed -> {
+                pendingDirectives.remove(entry.directiveId)
+            }
+            is LoopLedgerEntry.MailboxClosed -> {
+                closedMailboxes += entry.channel
+            }
+            is LoopLedgerEntry.RunStatusChanged -> {
+                status = entry.status
+                statusReason = entry.reason
+                if (entry.status == LoopRunStatus.RUNNING) {
+                    if (activeSegmentStartMs == null) {
+                        activeSegmentStartMs = entry.timestampMs
+                        lastActiveEventMs = entry.timestampMs
                     }
-                    val nextStreak = if (!entry.progressFingerprint.isNullOrBlank()) {
-                        val prevFp = lastFingerprintByTrack[entry.trackId]
-                        val streak = if (prevFp != null && prevFp == entry.progressFingerprint) {
-                            (noProgressStreakByTrack[entry.trackId] ?: 0) + 1
-                        } else {
-                            1
-                        }
-                        lastFingerprintByTrack[entry.trackId] = entry.progressFingerprint
-                        noProgressStreakByTrack[entry.trackId] = streak
-                        streak
-                    } else {
-                        noProgressStreakByTrack[entry.trackId] ?: 0
-                    }
-                    val prevSnap = trackSnapshots[entry.trackId] ?: TrackSnapshot(
-                        trackId = entry.trackId,
-                        label = entry.trackId,
-                        effectiveCwd = workspaces[entry.trackId]?.effectiveCwd,
-                        worktreeBranch = workspaces[entry.trackId]?.worktreeBranch,
-                    )
-                    trackSnapshots[entry.trackId] = prevSnap.copy(
-                        activeRoleId = entry.roleId,
-                        activeStepId = entry.stepId,
-                        activeNodePath = entry.nodePath,
-                        iteration = entry.iteration,
-                        completedSteps = prevSnap.completedSteps + 1,
-                        consecutiveFailures = failCount,
-                        noProgressStreak = nextStreak,
-                        lastVerdict = entry.outcome.verdict,
-                        lastSummary = entry.outcome.summary.take(240),
-                        totalTokens = prevSnap.totalTokens + dTok,
-                        totalCostUsd = prevSnap.totalCostUsd + dCost,
-                    )
-                    // Two-phase mailbox ack: remove acked mail IDs only upon StepCompleted commit
-                    if (entry.ackedMailIds.isNotEmpty()) {
-                        val ackSet = entry.ackedMailIds.toHashSet()
-                        for (q in mailQueues.values) {
-                            q.removeAll { it.id in ackSet }
-                        }
-                    }
-                    // Commit blackboard writes
-                    for ((bk, bv) in entry.blackboardWrites) {
-                        val prevVer = blackboard[bk]?.version ?: 0L
-                        blackboard[bk] = BlackboardEntry(
-                            key = bk,
-                            value = bv,
-                            version = prevVer + 1L,
-                            updatedByTrack = entry.trackId,
-                            updatedByRole = entry.roleId,
-                            updatedAtMs = entry.timestampMs,
-                        )
-                    }
-                    // Commit outgoing mails atomically with StepCompleted
-                    for (mail in entry.outgoingMails) {
-                        if (mail.seq > lastMailSeq) lastMailSeq = mail.seq
-                        mailQueues.getOrPut(mail.channel) { mutableListOf() }.add(mail)
-                    }
-                    recent.addLast(
-                        StepExecutionRecord(
-                            stepRunId = entry.stepRunId,
-                            trackId = entry.trackId,
-                            nodePath = entry.nodePath,
-                            stepId = entry.stepId,
-                            roleId = entry.roleId,
-                            iteration = entry.iteration,
-                            verdict = entry.outcome.verdict,
-                            summary = entry.outcome.summary,
-                            failed = entry.outcome.failed,
-                            verifierPassed = entry.outcome.verifierPassed,
-                            sessionFile = entry.sessionFile,
-                            deltaTokens = entry.deltaTokens,
-                            deltaCostUsd = entry.deltaCostUsd,
-                            startedAtMs = startedRec?.startedAtMs ?: entry.timestampMs,
-                            finishedAtMs = entry.timestampMs,
-                        ),
-                    )
-                    while (recent.size > MAX_RECENT_STEPS) recent.removeFirst()
-                }
-                is LoopLedgerEntry.BlackboardWritten -> {
-                    val prevVer = blackboard[entry.key]?.version ?: 0L
-                    blackboard[entry.key] = BlackboardEntry(
-                        key = entry.key,
-                        value = entry.value,
-                        version = prevVer + 1L,
-                        updatedByTrack = entry.trackId,
-                        updatedByRole = entry.roleId,
-                        updatedAtMs = entry.timestampMs,
-                    )
-                }
-                is LoopLedgerEntry.DirectiveEnqueued -> {
-                    directives[entry.directive.id] = entry.directive
-                }
-                is LoopLedgerEntry.DirectiveConsumed -> {
-                    directives.remove(entry.directiveId)
-                }
-                is LoopLedgerEntry.MailboxClosed -> {
-                    closedMailboxes += entry.channel
-                }
-                is LoopLedgerEntry.RunStatusChanged -> {
-                    status = entry.status
-                    statusReason = entry.reason
-                    if (entry.status == LoopRunStatus.RUNNING) {
-                        if (activeSegmentStartMs == null) {
-                            activeSegmentStartMs = entry.timestampMs
-                            lastActiveEventMs = entry.timestampMs
-                        }
-                    } else if (activeSegmentStartMs != null) {
-                        accumulatedActiveMs += (entry.timestampMs - activeSegmentStartMs).coerceAtLeast(0L)
-                        activeSegmentStartMs = null
-                    }
+                } else if (activeSegmentStartMs != null) {
+                    baseAccumulatedActiveMs += (entry.timestampMs - activeSegmentStartMs!!).coerceAtLeast(0L)
+                    activeSegmentStartMs = null
                 }
             }
         }
-        if (activeSegmentStartMs != null) {
-            accumulatedActiveMs += (lastActiveEventMs - activeSegmentStartMs).coerceAtLeast(0L)
-        }
+        return updatedBlackboard
+    }
 
+    public fun toReducedState(ledgerByteOffset: Long = 0L): LoopReducedState {
+        val persistedActiveMs = baseAccumulatedActiveMs +
+            (activeSegmentStartMs?.let { (lastActiveEventMs - it).coerceAtLeast(0L) } ?: 0L)
         return LoopReducedState(
             runId = runId,
             planHash = planHash,
@@ -548,30 +761,52 @@ public object LoopStateReducer {
             totalSteps = totalSteps,
             totalTokens = totalTokens,
             totalCostUsd = totalCostUsd,
-            completedNodePaths = completedNodePaths,
-            completedOutcomesByNodePath = completedOutcomesByNodePath,
-            branchDecisionsByNodePath = branchDecisionsByNodePath,
-            inFlightSteps = inFlight,
-            lastSessionFileByTrack = lastSessionByTrack,
-            lastSessionFileByTrackRole = lastSessionByTrackRole,
-            stepCountBySessionFile = stepCountBySessionFile,
-            lastOutcomeByStepId = lastOutcomeByStep,
-            lastOutcomeByTrack = lastOutcomeByTrack,
-            lastOutcomeByTrackAndStep = lastOutcomeByTrackAndStep,
-            lastHandoffByTrack = lastHandoffByTrack,
-            trackWorkspaces = workspaces,
-            trackSnapshots = trackSnapshots,
-            lastFingerprintByTrack = lastFingerprintByTrack,
-            noProgressStreakByTrack = noProgressStreakByTrack,
-            consecutiveFailuresByTrack = consecutiveFailuresByTrack,
-            blackboard = blackboard,
+            completedNodePaths = completedNodePaths.toSet(),
+            completedOutcomesByNodePath = completedOutcomesByNodePath.toMap(),
+            branchDecisionsByNodePath = branchDecisionsByNodePath.toMap(),
+            inFlightSteps = inFlightSteps.toMap(),
+            lastSessionFileByTrack = lastSessionByTrack.toMap(),
+            lastSessionFileByTrackRole = lastSessionByTrackRole.toMap(),
+            stepCountBySessionFile = stepCountBySessionFile.toMap(),
+            lastOutcomeByStepId = lastOutcomeByStepId.toMap(),
+            lastOutcomeByTrack = lastOutcomeByTrack.toMap(),
+            lastOutcomeByTrackAndStep = lastOutcomeByTrackAndStep.entries.associate { (k, v) -> "${k.first}::${k.second}" to v },
+            lastHandoffByTrack = lastHandoffByTrack.toMap(),
+            trackWorkspaces = trackWorkspaces.toMap(),
+            trackWorkspacesByNodePath = trackWorkspacesByNodePath.toMap(),
+            trackSnapshots = trackSnapshots.toMap(),
+            lastFingerprintByTrack = lastFingerprintByTrack.toMap(),
+            noProgressStreakByTrack = noProgressStreakByTrack.toMap(),
+            consecutiveFailuresByTrack = consecutiveFailuresByTrack.toMap(),
+            blackboard = blackboard.toMap(),
             unackedMailByChannel = mailQueues.mapValues { it.value.toList() },
-            closedMailboxes = closedMailboxes,
-            pendingDirectives = directives.values.toList(),
-            recentSteps = recent.toList(),
+            closedMailboxes = closedMailboxes.toSet(),
+            pendingDirectives = pendingDirectives.values.toList(),
+            recentSteps = recentSteps.toList(),
             lastMailSeq = lastMailSeq,
-            accumulatedActiveMs = accumulatedActiveMs,
+            accumulatedActiveMs = persistedActiveMs,
+            ledgerByteOffset = ledgerByteOffset,
         )
+    }
+
+    public companion object {
+        private const val MAX_RECENT_STEPS: Int = 50
+    }
+}
+
+/**
+ * Pure deterministic reducer reconstructing full loop runtime state from [LoopLedgerEntry] records.
+ */
+public object LoopStateReducer {
+    public fun reduce(
+        entries: List<LoopLedgerEntry>,
+        initialBlackboard: Map<String, String> = emptyMap(),
+    ): LoopReducedState {
+        val machine = LoopStateMachine(initialBlackboard)
+        for (entry in entries) {
+            machine.apply(entry)
+        }
+        return machine.toReducedState()
     }
 }
 
@@ -596,19 +831,73 @@ public class LoopLedgerStore(
 ) {
     private val writeMutex = Mutex()
     private var nextSeq: Long = 1L
+    private var dirEnsured: Boolean = false
+    private var newlineVerified: Boolean = false
+    private var appendWriter: AppendWriter? = null
+    private var trackedLedgerBytes: Long = -1L
+    private var lastCheckpointStep: Int = -1
+    private var lastCheckpointAtMs: Long = 0L
+    private var metaWrittenOnce: Boolean = false
 
     public val planFilePath: String = fs.resolve(runDir, "plan.json")
     public val ledgerFilePath: String = fs.resolve(runDir, "ledger.jsonl")
     public val checkpointFilePath: String = fs.resolve(runDir, "checkpoint.json")
+    public val metaFilePath: String = fs.resolve(runDir, "meta.json")
     public val handoffsDirPath: String = fs.resolve(runDir, "handoffs")
 
     public fun initializeSeq(lastSeq: Long) {
         nextSeq = (lastSeq + 1L).coerceAtLeast(1L)
     }
 
+    public suspend fun close() {
+        writeMutex.withLock {
+            closeAppendWriterLocked()
+        }
+    }
+
+    private fun closeAppendWriterLocked() {
+        appendWriter?.let { w -> runCatching { w.close() } }
+        appendWriter = null
+    }
+
+    private fun ensureRunDirLocked() {
+        if (!dirEnsured) {
+            fs.mkdirs(runDir)
+            dirEnsured = true
+        }
+    }
+
+    private fun resolveLedgerBytesLocked(): Long {
+        if (trackedLedgerBytes >= 0L) return trackedLedgerBytes
+        val sz = if (fs.exists(ledgerFilePath) && fs.isFile(ledgerFilePath)) {
+            runCatching { fs.fileSize(ledgerFilePath) }.getOrDefault(0L)
+        } else {
+            0L
+        }
+        trackedLedgerBytes = sz
+        return sz
+    }
+
+    private fun writeRawAppendLocked(content: String) {
+        val persistent = fs.persistentAppendFiles()
+        if (persistent != null) {
+            val writer = appendWriter ?: persistent.openAppendWriter(ledgerFilePath).also { appendWriter = it }
+            try {
+                writer.append(content)
+            } catch (t: Throwable) {
+                closeAppendWriterLocked()
+                throw t
+            }
+        } else {
+            fs.appendText(ledgerFilePath, content)
+        }
+        val prev = if (trackedLedgerBytes < 0L) 0L else trackedLedgerBytes
+        trackedLedgerBytes = prev + content.encodeToByteArray().size.toLong()
+    }
+
     public suspend fun savePlanEnvelope(envelope: PersistedPlanEnvelope) {
         writeMutex.withLock {
-            fs.mkdirs(runDir)
+            ensureRunDirLocked()
             fs.mkdirs(handoffsDirPath)
             val json = PiAiJson.encodeToString(PersistedPlanEnvelope.serializer(), envelope)
             fs.writeAtomicText(planFilePath, json + "\n")
@@ -622,30 +911,125 @@ public class LoopLedgerStore(
         return runCatching { PiAiJson.decodeFromString(PersistedPlanEnvelope.serializer(), text) }.getOrNull()
     }
 
+    public fun loadCheckpoint(): LoopReducedState? {
+        if (!fs.exists(checkpointFilePath) || !fs.isFile(checkpointFilePath)) return null
+        val text = runCatching { fs.readText(checkpointFilePath).removePrefix("\uFEFF").trim() }.getOrNull().orEmpty()
+        if (text.isEmpty()) return null
+        return runCatching { PiAiJson.decodeFromString(LoopReducedState.serializer(), text) }.getOrNull()
+    }
+
+    public fun loadMeta(): LoopRunMeta? {
+        if (!fs.exists(metaFilePath) || !fs.isFile(metaFilePath)) return null
+        val text = runCatching { fs.readText(metaFilePath).removePrefix("\uFEFF").trim() }.getOrNull().orEmpty()
+        if (text.isEmpty()) return null
+        return runCatching { PiAiJson.decodeFromString(LoopRunMeta.serializer(), text) }.getOrNull()
+    }
+
+    internal fun writeMetaSync(meta: LoopRunMeta) {
+        runCatching {
+            val json = PiAiJson.encodeToString(LoopRunMeta.serializer(), meta) + "\n"
+            fs.writeAtomicText(metaFilePath, json)
+        }
+    }
+
     public suspend fun append(factory: (seq: Long, nowMs: Long) -> LoopLedgerEntry): LoopLedgerEntry =
         writeMutex.withLock {
-            fs.mkdirs(runDir)
-            if (fs.exists(ledgerFilePath) && fs.isFile(ledgerFilePath)) {
-                val existingSize = runCatching { fs.fileSize(ledgerFilePath) }.getOrDefault(0L)
-                if (existingSize > 0L) {
-                    val existing = runCatching { fs.readBytes(ledgerFilePath) }.getOrNull()
-                    if (existing != null && existing.isNotEmpty() && existing.last() != '\n'.code.toByte()) {
-                        fs.appendText(ledgerFilePath, "\n")
+            ensureRunDirLocked()
+            val needsCheck = if (!newlineVerified) {
+                true
+            } else if (appendWriter == null && trackedLedgerBytes >= 0L) {
+                // Cheap size-equality guard for in-memory / non-persistent filesystems if edited externally
+                val actualSize = runCatching { fs.fileSize(ledgerFilePath) }.getOrDefault(trackedLedgerBytes)
+                actualSize != trackedLedgerBytes
+            } else {
+                false
+            }
+            if (needsCheck) {
+                if (fs.exists(ledgerFilePath) && fs.isFile(ledgerFilePath)) {
+                    val existingSize = runCatching { fs.fileSize(ledgerFilePath) }.getOrDefault(0L)
+                    trackedLedgerBytes = existingSize
+                    if (existingSize > 0L) {
+                        val needsSep = if (fs.positionedFiles() != null) {
+                            runCatching { fs.needsLineSeparator(ledgerFilePath) }.getOrDefault(false)
+                        } else {
+                            val existing = runCatching { fs.readBytes(ledgerFilePath) }.getOrNull()
+                            existing != null && existing.isNotEmpty() && existing.last() != '\n'.code.toByte()
+                        }
+                        if (needsSep) {
+                            writeRawAppendLocked("\n")
+                        }
                     }
+                } else {
+                    trackedLedgerBytes = 0L
                 }
+                newlineVerified = true
             }
             val entry = factory(nextSeq++, currentTimeMillis())
             val line = PiAiJson.encodeToString(LoopLedgerEntry.serializer(), entry) + "\n"
-            fs.appendText(ledgerFilePath, line)
+            writeRawAppendLocked(line)
             entry
         }
 
-    public suspend fun saveCheckpoint(state: LoopReducedState) {
+    public suspend fun saveCheckpoint(
+        state: LoopReducedState,
+        planId: String? = null,
+        planName: String? = null,
+    ) {
         writeMutex.withLock {
-            fs.mkdirs(runDir)
-            val json = PiAiJson.encodeToString(LoopReducedState.serializer(), state) + "\n"
-            fs.writeAtomicText(checkpointFilePath, json)
+            saveCheckpointLocked(state, planId, planName, writeMeta = true)
         }
+    }
+
+    /**
+     * Persists `checkpoint.json` (and compact `meta.json` on initial/forced flush) only when [force] is true
+     * or at least [minStepInterval] steps / [minElapsedMs] ms have elapsed since the previous checkpoint,
+     * eliminating redundant per-step NTFS atomic rewrites while preserving full `ledger.jsonl` durability.
+     */
+    public suspend fun saveCheckpointIfDue(
+        state: LoopReducedState,
+        planId: String? = null,
+        planName: String? = null,
+        minStepInterval: Int = 50,
+        minElapsedMs: Long = 10_000L,
+        force: Boolean = false,
+    ): Boolean = writeMutex.withLock {
+        val now = currentTimeMillis()
+        val due = force ||
+            lastCheckpointStep < 0 ||
+            (state.totalSteps - lastCheckpointStep) >= minStepInterval ||
+            (now - lastCheckpointAtMs) >= minElapsedMs
+        if (!due) return@withLock false
+        saveCheckpointLocked(state, planId, planName, writeMeta = force || !metaWrittenOnce)
+        true
+    }
+
+    private fun saveCheckpointLocked(
+        state: LoopReducedState,
+        planId: String?,
+        planName: String?,
+        writeMeta: Boolean,
+    ) {
+        ensureRunDirLocked()
+        val offset = resolveLedgerBytesLocked()
+        val stamped = if (state.ledgerByteOffset == offset) state else state.copy(ledgerByteOffset = offset)
+        val json = PiAiJson.encodeToString(LoopReducedState.serializer(), stamped) + "\n"
+        fs.writeAtomicText(checkpointFilePath, json)
+        if (writeMeta && !planId.isNullOrBlank()) {
+            val meta = LoopRunMeta(
+                runId = stamped.runId,
+                planId = planId,
+                planName = planName ?: planId,
+                goal = stamped.goal,
+                status = stamped.status,
+                totalSteps = stamped.totalSteps,
+                updatedAtMs = stamped.updatedAtMs.takeIf { it > 0L } ?: stamped.startedAtMs,
+                ledgerByteOffset = offset,
+            )
+            fs.writeAtomicText(metaFilePath, PiAiJson.encodeToString(LoopRunMeta.serializer(), meta) + "\n")
+            metaWrittenOnce = true
+        }
+        lastCheckpointStep = stamped.totalSteps
+        lastCheckpointAtMs = currentTimeMillis()
     }
 
     /**
@@ -669,11 +1053,91 @@ public class LoopLedgerStore(
         return out
     }
 
+    private fun readTailEntries(offset: Long): Pair<List<LoopLedgerEntry>, Boolean> {
+        val positioned = fs.positionedFiles() ?: return emptyList<LoopLedgerEntry>() to false
+        val out = mutableListOf<LoopLedgerEntry>()
+        val buf = ByteArray(16 * 1024)
+        var carry = ByteArray(0)
+        var sawCorrupt = false
+
+        fun parseLineBytes(bytes: ByteArray, start: Int, end: Int) {
+            var e = end
+            while (e > start && bytes[e - 1] == '\r'.code.toByte()) e--
+            if (e <= start) return
+            val line = bytes.decodeToString(start, e)
+            if (line.isBlank()) return
+            val parsed = runCatching {
+                PiAiJson.decodeFromString(LoopLedgerEntry.serializer(), line)
+            }.getOrNull()
+            if (parsed != null) {
+                out += parsed
+            } else {
+                sawCorrupt = true
+            }
+        }
+
+        positioned.readChunks(ledgerFilePath, offset, buf) { n ->
+            var segStart = 0
+            for (i in 0 until n) {
+                if (buf[i] == '\n'.code.toByte()) {
+                    if (carry.isNotEmpty()) {
+                        val combined = ByteArray(carry.size + (i - segStart))
+                        carry.copyInto(combined, 0)
+                        buf.copyInto(combined, carry.size, segStart, i)
+                        parseLineBytes(combined, 0, combined.size)
+                        carry = ByteArray(0)
+                    } else {
+                        parseLineBytes(buf, segStart, i)
+                    }
+                    segStart = i + 1
+                }
+            }
+            if (segStart < n) {
+                val rem = n - segStart
+                val next = ByteArray(carry.size + rem)
+                carry.copyInto(next, 0)
+                buf.copyInto(next, carry.size, segStart, n)
+                carry = next
+            }
+            true
+        }
+        if (carry.isNotEmpty()) {
+            parseLineBytes(carry, 0, carry.size)
+        }
+        return out to !sawCorrupt
+    }
+
     /**
      * Atomically rewrites `ledger.jsonl` with only valid parsed entries to clean any truncated crash tail.
+     * Uses O(1) checkpoint offset + tail verification when possible to avoid scanning clean ledgers.
      */
     public suspend fun compactCorruptLines(): Int = writeMutex.withLock {
+        closeAppendWriterLocked()
         if (!fs.exists(ledgerFilePath) || !fs.isFile(ledgerFilePath)) return@withLock 0
+        val currentSize = runCatching { fs.fileSize(ledgerFilePath) }.getOrDefault(0L)
+        if (currentSize == 0L) {
+            trackedLedgerBytes = 0L
+            newlineVerified = true
+            return@withLock 0
+        }
+        val cp = loadCheckpoint()
+        if (cp != null && cp.ledgerByteOffset > 0L && cp.ledgerByteOffset <= currentSize && fs.positionedFiles() != null) {
+            val endsClean = !runCatching { fs.needsLineSeparator(ledgerFilePath) }.getOrDefault(true)
+            if (endsClean) {
+                if (currentSize == cp.ledgerByteOffset) {
+                    trackedLedgerBytes = currentSize
+                    newlineVerified = true
+                    return@withLock 0
+                }
+                val (_, tailAllValid) = readTailEntries(cp.ledgerByteOffset)
+                if (tailAllValid) {
+                    trackedLedgerBytes = currentSize
+                    newlineVerified = true
+                    return@withLock 0
+                }
+            }
+        }
+
         var totalNonBlank = 0
         val valid = mutableListOf<String>()
         fs.forEachLine(ledgerFilePath) { line ->
@@ -690,21 +1154,84 @@ public class LoopLedgerStore(
         if (dropped > 0) {
             val content = if (valid.isEmpty()) "" else valid.joinToString("\n") + "\n"
             fs.writeAtomicText(ledgerFilePath, content)
+            trackedLedgerBytes = content.encodeToByteArray().size.toLong()
+        } else {
+            trackedLedgerBytes = currentSize
         }
+        newlineVerified = false
         dropped
     }
 
-    public fun replayState(initialBlackboard: Map<String, String> = emptyMap()): LoopReducedState {
+    /**
+     * Reconstructs current state using `checkpoint.json` + O(delta) tail replay when valid,
+     * falling back to full `ledger.jsonl` replay when [useCheckpoint] is false or no checkpoint matches.
+     */
+    public fun replayState(
+        initialBlackboard: Map<String, String> = emptyMap(),
+        useCheckpoint: Boolean = true,
+    ): LoopReducedState {
+        newlineVerified = false
+        val ledgerExists = fs.exists(ledgerFilePath) && fs.isFile(ledgerFilePath)
+        val currentSize = if (ledgerExists) runCatching { fs.fileSize(ledgerFilePath) }.getOrDefault(-1L) else 0L
+
+        if (useCheckpoint && ledgerExists && currentSize >= 0L) {
+            val cp = loadCheckpoint()
+            if (cp != null && cp.runId.isNotEmpty() && cp.ledgerByteOffset > 0L && currentSize >= cp.ledgerByteOffset) {
+                if (currentSize == cp.ledgerByteOffset) {
+                    initializeSeq(cp.lastSeq)
+                    trackedLedgerBytes = currentSize
+                    return cp
+                }
+                if (fs.positionedFiles() != null) {
+                    val (tailEntries, _) = readTailEntries(cp.ledgerByteOffset)
+                    val machine = LoopStateMachine(initialBlackboard)
+                    machine.hydrate(
+                        cp,
+                        fallbackPlanHash = cp.planHash,
+                        nowMs = cp.updatedAtMs,
+                        resumeActiveSegment = true,
+                    )
+                    for (entry in tailEntries) {
+                        machine.apply(entry)
+                    }
+                    val reduced = machine.toReducedState(ledgerByteOffset = currentSize)
+                    initializeSeq(reduced.lastSeq)
+                    trackedLedgerBytes = currentSize
+                    return reduced
+                }
+            }
+        }
+
         val entries = readEntries()
-        val reduced = LoopStateReducer.reduce(entries, initialBlackboard)
+        val reduced = LoopStateReducer.reduce(entries, initialBlackboard).let {
+            if (currentSize >= 0L) it.copy(ledgerByteOffset = currentSize) else it
+        }
         initializeSeq(reduced.lastSeq)
+        if (currentSize >= 0L) trackedLedgerBytes = currentSize
         return reduced
     }
 
-    public fun handoffFilePath(stepRunId: String): String =
-        fs.resolve(handoffsDirPath, "$stepRunId.json")
+    public fun handoffFilePath(stepRunId: String): String {
+        require(LoopPlanValidator.isSafeId(stepRunId)) { "Invalid or unsafe stepRunId '$stepRunId'" }
+        return fs.resolve(handoffsDirPath, "$stepRunId.json")
+    }
+
+    private data class CachedRunSummary(
+        val planStamp: FileStamp?,
+        val ledgerStamp: FileStamp?,
+        val metaStamp: FileStamp?,
+        val summary: LoopRunSummary,
+    )
 
     public companion object {
+        private val summaryCacheLock: PiLock = createPiLock()
+        private val summaryCache = LinkedHashMap<String, CachedRunSummary>()
+        private const val MAX_SUMMARY_CACHE_ENTRIES: Int = 256
+
+        internal fun clearRunSummaryCache() {
+            summaryCacheLock.withLock { summaryCache.clear() }
+        }
+
         public fun defaultLoopsRootDir(
             cwd: String,
             fs: FileSystem = defaultFileSystem(),
@@ -723,8 +1250,16 @@ public class LoopLedgerStore(
             sessionDir: String? = null,
             loopsRootDir: String? = null,
         ): LoopLedgerStore {
+            require(LoopPlanValidator.isSafeId(runId)) { "Invalid or unsafe runId '$runId'" }
             val root = loopsRootDir ?: defaultLoopsRootDir(cwd = cwd, fs = fs, agentDir = agentDir, sessionDir = sessionDir)
-            return LoopLedgerStore(runDir = fs.resolve(root, runId), fs = fs)
+            val resolved = fs.resolve(root, runId)
+            val normRoot = fs.normalize(root).replace('\\', '/').trimEnd('/').lowercase()
+            val normResolved = fs.normalize(resolved).replace('\\', '/').trimEnd('/').lowercase()
+            val rootPrefix = if (normRoot.isEmpty()) "/" else "$normRoot/"
+            require(normResolved != normRoot && normResolved.startsWith(rootPrefix)) {
+                "Resolved runDir escapes loops root for runId '$runId'"
+            }
+            return LoopLedgerStore(runDir = resolved, fs = fs)
         }
 
         public fun listRuns(
@@ -737,21 +1272,118 @@ public class LoopLedgerStore(
             val root = loopsRootDir ?: defaultLoopsRootDir(cwd = cwd, fs = fs, agentDir = agentDir, sessionDir = sessionDir)
             if (!fs.exists(root) || !fs.isDirectory(root)) return emptyList()
             val dirs = runCatching { fs.listDir(root) }.getOrDefault(emptyList()).filter { it.isDirectory }
-            val summaries = mutableListOf<LoopRunSummary>()
+            val positioned = fs.positionedFiles()
+            val summaries = ArrayList<LoopRunSummary>(dirs.size)
+
             for (d in dirs) {
                 val store = LoopLedgerStore(d.path, fs)
-                val env = store.loadPlanEnvelope() ?: continue
-                val state = store.replayState(env.plan.initialBlackboard)
-                summaries += LoopRunSummary(
-                    runId = env.runId,
-                    planId = env.plan.id,
-                    planName = env.plan.name,
-                    goal = state.goal.ifBlank { env.plan.goal },
-                    status = state.status,
-                    totalSteps = state.totalSteps,
-                    updatedAtMs = state.updatedAtMs.takeIf { it > 0L } ?: env.createdAtMs,
-                    runDir = d.path,
-                )
+                val ledgerStamp = positioned?.let { runCatching { it.stamp(store.ledgerFilePath) }.getOrNull() }
+                val metaStamp = positioned?.let { runCatching { it.stamp(store.metaFilePath) }.getOrNull() }
+                val planStamp = if (positioned != null && metaStamp == null) {
+                    runCatching { positioned.stamp(store.planFilePath) }.getOrNull()
+                } else {
+                    null
+                }
+
+                if (positioned != null && (metaStamp != null || planStamp != null)) {
+                    val cached = summaryCacheLock.withLock { summaryCache[d.path] }
+                    if (cached != null &&
+                        cached.ledgerStamp == ledgerStamp &&
+                        cached.metaStamp == metaStamp &&
+                        (metaStamp != null || cached.planStamp == planStamp)
+                    ) {
+                        summaries += cached.summary
+                        continue
+                    }
+                }
+
+                val ledgerSize = ledgerStamp?.size ?: if (fs.exists(store.ledgerFilePath) && fs.isFile(store.ledgerFilePath)) {
+                    runCatching { fs.fileSize(store.ledgerFilePath) }.getOrDefault(0L)
+                } else {
+                    0L
+                }
+
+                // O(1) cold-process fast path: read tiny meta.json (~250B) directly when present & current
+                val meta = if (positioned != null) {
+                    if (metaStamp != null) {
+                        runCatching {
+                            PiAiJson.decodeFromString(LoopRunMeta.serializer(), fs.readText(store.metaFilePath).removePrefix("\uFEFF").trim())
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                } else {
+                    store.loadMeta()
+                }
+
+                var updatedMetaStamp = metaStamp
+                val summary: LoopRunSummary = if (
+                    meta != null &&
+                    meta.runId.isNotEmpty() &&
+                    (meta.ledgerByteOffset == ledgerSize || (ledgerSize == 0L && meta.ledgerByteOffset == 0L))
+                ) {
+                    LoopRunSummary(
+                        runId = meta.runId,
+                        planId = meta.planId,
+                        planName = meta.planName,
+                        goal = meta.goal,
+                        status = meta.status,
+                        totalSteps = meta.totalSteps,
+                        updatedAtMs = meta.updatedAtMs,
+                        runDir = d.path,
+                    )
+                } else {
+                    val env = store.loadPlanEnvelope() ?: continue
+                    val state = store.replayState(env.plan.initialBlackboard)
+                    val computed = LoopRunSummary(
+                        runId = env.runId,
+                        planId = env.plan.id,
+                        planName = env.plan.name,
+                        goal = state.goal.ifBlank { env.plan.goal },
+                        status = state.status,
+                        totalSteps = state.totalSteps,
+                        updatedAtMs = state.updatedAtMs.takeIf { it > 0L } ?: env.createdAtMs,
+                        runDir = d.path,
+                    )
+                    // Lazily backfill meta.json ONLY for terminal legacy/crashed runs so active writers are never raced
+                    val isTerminal = computed.status == LoopRunStatus.COMPLETED ||
+                        computed.status == LoopRunStatus.STOPPED ||
+                        computed.status == LoopRunStatus.FAILED
+                    if (isTerminal && ledgerSize > 0L) {
+                        store.writeMetaSync(
+                            LoopRunMeta(
+                                runId = computed.runId,
+                                planId = computed.planId,
+                                planName = computed.planName,
+                                goal = computed.goal,
+                                status = computed.status,
+                                totalSteps = computed.totalSteps,
+                                updatedAtMs = computed.updatedAtMs,
+                                ledgerByteOffset = ledgerSize,
+                            ),
+                        )
+                        if (positioned != null) {
+                            updatedMetaStamp = runCatching { positioned.stamp(store.metaFilePath) }.getOrNull()
+                        }
+                    }
+                    computed
+                }
+
+                summaries += summary
+                if (positioned != null) {
+                    summaryCacheLock.withLock {
+                        summaryCache[d.path] = CachedRunSummary(
+                            planStamp = planStamp,
+                            ledgerStamp = ledgerStamp,
+                            metaStamp = updatedMetaStamp,
+                            summary = summary,
+                        )
+                        if (summaryCache.size > MAX_SUMMARY_CACHE_ENTRIES) {
+                            val firstKey = summaryCache.keys.firstOrNull()
+                            if (firstKey != null) summaryCache.remove(firstKey)
+                        }
+                    }
+                }
             }
             return summaries.sortedByDescending { it.updatedAtMs }
         }

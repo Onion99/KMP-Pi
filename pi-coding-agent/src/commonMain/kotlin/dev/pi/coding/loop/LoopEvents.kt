@@ -5,11 +5,7 @@ import dev.pi.coding.runtime.AgentSessionEvent
 import dev.pi.coding.runtime.toJsonWireString
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 @Serializable
 public sealed interface LoopEvent {
@@ -152,8 +148,65 @@ public sealed interface LoopEvent {
         val roleId: String,
         val sessionEvent: AgentSessionEvent,
         override val timestampMs: Long,
-    ) : LoopEvent
+    ) : LoopEvent {
+        internal var preEscapedPrefix: String? = null
+    }
 }
+
+internal fun buildStepSessionWirePrefix(
+    runId: String,
+    trackId: String,
+    stepId: String,
+    roleId: String,
+): String = buildString(96 + runId.length + trackId.length + stepId.length + roleId.length) {
+    append("{\"type\":\"loop_step_session_event\",\"runId\":")
+    appendJsonEscaped(this, runId)
+    append(",\"trackId\":")
+    appendJsonEscaped(this, trackId)
+    append(",\"stepId\":")
+    appendJsonEscaped(this, stepId)
+    append(",\"roleId\":")
+    appendJsonEscaped(this, roleId)
+    append(",\"timestampMs\":")
+}
+
+private fun appendJsonEscaped(sb: StringBuilder, value: String) {
+    sb.append('"')
+    var lastCopied = 0
+    val len = value.length
+    for (i in 0 until len) {
+        val c = value[i]
+        val esc = when (c) {
+            '"' -> "\\\""
+            '\\' -> "\\\\"
+            '\b' -> "\\b"
+            '\u000C' -> "\\f"
+            '\n' -> "\\n"
+            '\r' -> "\\r"
+            '\t' -> "\\t"
+            else -> if (c.code < 0x20) {
+                if (i > lastCopied) sb.append(value, lastCopied, i)
+                sb.append("\\u00")
+                val code = c.code
+                sb.append(HEX_LOWER[(code ushr 4) and 0xF])
+                sb.append(HEX_LOWER[code and 0xF])
+                lastCopied = i + 1
+                null
+            } else {
+                null
+            }
+        }
+        if (esc != null) {
+            if (i > lastCopied) sb.append(value, lastCopied, i)
+            sb.append(esc)
+            lastCopied = i + 1
+        }
+    }
+    if (lastCopied < len) sb.append(value, lastCopied, len)
+    sb.append('"')
+}
+
+private val HEX_LOWER: CharArray = "0123456789abcdef".toCharArray()
 
 /**
  * Serializes a [LoopEvent] into a single-line NDJSON object without double-escaping nested session events.
@@ -161,11 +214,32 @@ public sealed interface LoopEvent {
 public fun LoopEvent.toJsonWireString(): String = when (this) {
     is LoopEvent.StepSessionEvent -> {
         val rawInner = sessionEvent.toJsonWireString()
-        val runIdJson = PiAiJson.encodeToString(JsonPrimitive(runId))
-        val trackIdJson = PiAiJson.encodeToString(JsonPrimitive(trackId))
-        val stepIdJson = PiAiJson.encodeToString(JsonPrimitive(stepId))
-        val roleIdJson = PiAiJson.encodeToString(JsonPrimitive(roleId))
-        """{"type":"loop_step_session_event","runId":$runIdJson,"trackId":$trackIdJson,"stepId":$stepIdJson,"roleId":$roleIdJson,"timestampMs":$timestampMs,"event":$rawInner}"""
+        val prefix = preEscapedPrefix
+        if (prefix != null) {
+            buildString(prefix.length + 32 + rawInner.length) {
+                append(prefix)
+                append(timestampMs)
+                append(",\"event\":")
+                append(rawInner)
+                append('}')
+            }
+        } else {
+            buildString(128 + runId.length + trackId.length + stepId.length + roleId.length + rawInner.length) {
+                append("{\"type\":\"loop_step_session_event\",\"runId\":")
+                appendJsonEscaped(this, runId)
+                append(",\"trackId\":")
+                appendJsonEscaped(this, trackId)
+                append(",\"stepId\":")
+                appendJsonEscaped(this, stepId)
+                append(",\"roleId\":")
+                appendJsonEscaped(this, roleId)
+                append(",\"timestampMs\":")
+                append(timestampMs)
+                append(",\"event\":")
+                append(rawInner)
+                append('}')
+            }
+        }
     }
     else -> PiAiJson.encodeToString(LoopEvent.serializer(), this)
 }

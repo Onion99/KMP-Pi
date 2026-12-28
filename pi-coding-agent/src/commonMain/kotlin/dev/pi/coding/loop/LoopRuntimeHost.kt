@@ -5,6 +5,8 @@ import dev.pi.ai.api.ApiRegistry
 import dev.pi.ai.auth.AuthManager
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
+import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.createPiLock
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.driver.CliMcpServerSpec
 import dev.pi.cli.process.CliProcessPool
@@ -19,8 +21,10 @@ import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.defaultProcessExecutor
 import dev.pi.coding.platform.resolveAgentDir
+import dev.pi.coding.resources.LoadedResources
 import dev.pi.coding.resources.ModelsConfigLoader
 import dev.pi.coding.resources.ProjectTrustStore
+import dev.pi.coding.resources.ResourceLoader
 import dev.pi.coding.resources.SettingsManager
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.sdk.CreateAgentSessionOptions
@@ -68,9 +72,32 @@ public class LoopRuntimeHost(
     private val ownsSharedResources: Boolean = true,
 ) {
     private val mcpConnectMutex = Mutex()
+    private val resourcesCacheLock: PiLock = createPiLock()
+    private val resourcesCache = LinkedHashMap<String, LoadedResources>()
 
     @Volatile
     private var mcpConnected: Boolean = !ownsSharedResources
+
+    /**
+     * Loads workspace context files (`AGENTS.md`/`CLAUDE.md`) and skills (`SKILL.md`) once per
+     * normalized [cwd] and reuses the immutable snapshot across all steps in the loop run.
+     */
+    public fun getOrLoadResources(cwd: String): LoadedResources {
+        val norm = fs.normalize(cwd)
+        val cached = resourcesCacheLock.withLock { resourcesCache[norm] }
+        if (cached != null) return cached
+        val loaded = ResourceLoader.load(
+            cwd = norm,
+            agentDir = agentDir,
+            includeContextFiles = true,
+            includeSkills = true,
+            includePromptTemplates = false,
+            fs = fs,
+        )
+        return resourcesCacheLock.withLock {
+            resourcesCache.getOrPut(norm) { loaded }
+        }
+    }
 
     public suspend fun ensureMcpConnected() {
         val mgr = mcpManager ?: return
@@ -279,6 +306,7 @@ public class TrackSessionManager(
     )
 
     private val reusePool = LinkedHashMap<String, PooledSlot>()
+    private val freshShellPool = LinkedHashMap<String, PooledSlot>()
 
     public data class AcquiredStepSession(
         val session: AgentSession,
@@ -291,6 +319,10 @@ public class TrackSessionManager(
     /**
      * Resolves or creates an [AgentSession] for [role], enforcing runtime read-only isolation
      * and non-mutating shared infrastructure reuse.
+     *
+     * For [SessionPolicy.Fresh], reuses a warm role-scoped session shell via [AgentSession.newSession]
+     * (creating a brand-new SessionManager file, clean message history, and zero prior context carryover)
+     * so repeated fresh steps avoid rebuilding tools, extensions, and system prompts from scratch.
      */
     public suspend fun acquireForStep(
         runId: String,
@@ -369,6 +401,23 @@ public class TrackSessionManager(
                     baselineCostUsd = existing.lastCostUsd,
                 )
             }
+        } else {
+            // SessionPolicy.Fresh warm-shell fast path: cleanly start a brand-new SessionManager + empty
+            // message history via newSession() without rescanning skills or rebuilding tools/system prompt.
+            val warmShell = freshShellPool[poolKey]
+            if (warmShell != null && !warmShell.session.isBusy) {
+                warmShell.session.newSession(parentSession = previousTrackSessionFile)
+                warmShell.extension.resetForStep(stepRunId, blackboardReader)
+                warmShell.session.uiContext = roleBaseUiContext(role.id)
+                stampLoopMeta(warmShell.session, runId, trackId, stepRunId, step.id, role.id)
+                return AcquiredStepSession(
+                    session = warmShell.session,
+                    extension = warmShell.extension,
+                    isEphemeral = false,
+                    baselineTokens = 0L,
+                    baselineCostUsd = 0.0,
+                )
+            }
         }
 
         val extension = LoopSessionExtension(
@@ -388,6 +437,16 @@ public class TrackSessionManager(
 
         if (step.sessionPolicy is SessionPolicy.ReuseRole) {
             reusePool[poolKey] = PooledSlot(session = session, extension = extension, stepsOnCurrentSession = 1)
+            return AcquiredStepSession(
+                session = session,
+                extension = extension,
+                isEphemeral = false,
+                baselineTokens = 0L,
+                baselineCostUsd = 0.0,
+            )
+        }
+        if (freshShellPool[poolKey] == null) {
+            freshShellPool[poolKey] = PooledSlot(session = session, extension = extension, stepsOnCurrentSession = 1)
             return AcquiredStepSession(
                 session = session,
                 extension = extension,
@@ -420,11 +479,13 @@ public class TrackSessionManager(
             runCatching { acquired.session.sessionManager.flush() }
             runCatching { acquired.session.close() }
         } else {
-            val isReadOnly = role.readOnly || forceReadOnly
-            val poolKey = "${role.id}::$effectiveCwd::$isReadOnly"
-            reusePool[poolKey]?.let { slot ->
-                slot.lastTokens = stats.tokens.total
-                slot.lastCostUsd = stats.cost
+            if (step.sessionPolicy is SessionPolicy.ReuseRole) {
+                val isReadOnly = role.readOnly || forceReadOnly
+                val poolKey = "${role.id}::$effectiveCwd::$isReadOnly"
+                reusePool[poolKey]?.let { slot ->
+                    slot.lastTokens = stats.tokens.total
+                    slot.lastCostUsd = stats.cost
+                }
             }
             runCatching { acquired.session.sessionManager.flush() }
         }
@@ -438,6 +499,11 @@ public class TrackSessionManager(
                 runCatching { slot.session.close() }
             }
             reusePool.clear()
+            for (slot in freshShellPool.values) {
+                runCatching { slot.session.sessionManager.flush() }
+                runCatching { slot.session.close() }
+            }
+            freshShellPool.clear()
             runCatching { trackCliRegistry.closeAll() }
         }
     }
@@ -518,6 +584,8 @@ public class TrackSessionManager(
                 authManager = host.authManager,
                 apiRegistry = host.apiRegistry,
                 streamFn = host.streamFn,
+                includePromptTemplates = false,
+                preloadedResources = host.getOrLoadResources(effectiveCwd),
                 enableMcp = effectiveEnableMcp,
                 trustProjectConfig = host.projectTrusted,
                 mcpManager = if (effectiveEnableMcp) host.mcpManager else null,
@@ -527,7 +595,7 @@ public class TrackSessionManager(
                 processExecutor = host.processExecutor,
             ),
         )
-        if (effectiveEnableMcp && host.mcpManager != null) {
+        if (effectiveEnableMcp && host.mcpManager != null && host.mcpManager.buildAgentTools().isNotEmpty()) {
             created.refreshMcpTools()
         }
         return created

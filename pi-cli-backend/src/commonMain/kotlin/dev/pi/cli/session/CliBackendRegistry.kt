@@ -215,7 +215,7 @@ public class CliBackendRegistry(
      */
     public fun forkForLane(settings: CliBackendsSettings? = null): CliBackendRegistry {
         val forked = CliBackendRegistry(
-            processPool = processPool.newPeerPool(),
+            processPool = processPool.newPeerPool(evictSiblingFingerprints = false),
             processFactory = processFactory,
             commandRunner = commandRunner,
             executableResolver = executableResolver,
