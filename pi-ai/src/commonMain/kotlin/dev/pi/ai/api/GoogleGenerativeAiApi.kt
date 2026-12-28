@@ -105,6 +105,7 @@ public class GoogleGenerativeAiApi(
         var activeAcc: StreamingTextAccumulator? = null
         var callCounter = 0
         var latestUsage: Usage? = null
+        var sawFinishReason = false
         val seenToolCallIds = HashSet<String>()
 
         suspend fun emitStartIfNeeded() {
@@ -267,7 +268,8 @@ public class GoogleGenerativeAiApi(
                 }
             }
 
-            candidate?.get("finishReason")?.jsonPrimitive?.contentOrNull?.let { fr ->
+            candidate?.get("finishReason")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { fr ->
+                sawFinishReason = true
                 var mapped = mapGoogleFinishReason(fr)
                 if (mapped == StopReason.STOP && blocks.any { it is ToolCall }) {
                     mapped = StopReason.TOOL_USE
@@ -299,7 +301,9 @@ public class GoogleGenerativeAiApi(
         emitStartIfNeeded()
         closeActiveBlock()
 
+        val prematureEof = !sawFinishReason && output.stopReason == StopReason.PENDING
         val finalReason = when {
+            prematureEof -> StopReason.ERROR
             output.stopReason != StopReason.PENDING -> output.stopReason
             blocks.any { it is ToolCall } -> StopReason.TOOL_USE
             else -> StopReason.STOP
@@ -308,10 +312,12 @@ public class GoogleGenerativeAiApi(
             content = blocks.toList(),
             usage = latestUsage ?: output.usage,
             stopReason = finalReason,
-            errorMessage = if (finalReason == StopReason.ERROR && output.errorMessage == null) {
-                "Google API terminated with finishReason=${output.rawStopReason ?: "ERROR"}"
-            } else {
-                output.errorMessage
+            errorMessage = when {
+                prematureEof && output.errorMessage == null ->
+                    "Google API stream ended prematurely before completion (missing finishReason)"
+                finalReason == StopReason.ERROR && output.errorMessage == null ->
+                    "Google API terminated with finishReason=${output.rawStopReason ?: "ERROR"}"
+                else -> output.errorMessage
             },
         )
         if (finalReason == StopReason.ERROR) {

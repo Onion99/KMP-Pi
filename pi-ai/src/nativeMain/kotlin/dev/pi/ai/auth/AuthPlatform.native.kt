@@ -34,6 +34,8 @@ internal expect fun nativeWriteSecretFile(path: String, bytes: ByteArray)
 internal expect fun nativeAtomicReplaceFile(from: String, to: String): Boolean
 internal expect fun nativeIsRegularFile(path: String): Boolean
 internal expect fun nativeFileStatStamp(path: String): Pair<Long, Long>?
+internal expect fun nativeReadFileTextOrNull(path: String): String?
+internal expect fun nativeRemoveFile(path: String)
 internal expect suspend fun startNativeOAuthCallbackServer(
     providerName: String,
     host: String,
@@ -299,7 +301,7 @@ public class NativeFileCredentialStore(
                 throw IllegalStateException("Failed to atomically replace credentials file: $authPath")
             }
         } catch (t: Throwable) {
-            remove(tmp)
+            nativeRemoveFile(tmp)
             throw t
         }
         val stamp = nativeFileStatStamp(authPath)
@@ -343,42 +345,8 @@ private fun ensureParentDirs(filePath: String) {
     }
 }
 
-private fun readNativeTextOrNull(path: String): String? {
-    val fp = fopen(path, "rb") ?: return null
-    return try {
-        val chunks = mutableListOf<ByteArray>()
-        var total = 0
-        val buf = ByteArray(4096)
-        buf.usePinned { pinned ->
-            while (true) {
-                val n = fread(pinned.addressOf(0), 1u, buf.size.convert(), fp).toInt()
-                if (n <= 0) break
-                chunks += buf.copyOf(n)
-                total += n
-            }
-        }
-        val combined = ByteArray(total)
-        var pos = 0
-        for (chunk in chunks) {
-            chunk.copyInto(combined, pos)
-            pos += chunk.size
-        }
-        combined.decodeToString()
-    } finally {
-        fclose(fp)
-    }
-}
+private fun readNativeTextOrNull(path: String): String? = nativeReadFileTextOrNull(path)
 
 private fun writeNativeText(path: String, text: String) {
-    val bytes = text.encodeToByteArray()
-    val fp = fopen(path, "wb") ?: throw IllegalStateException("Cannot open file for writing: $path")
-    try {
-        if (bytes.isNotEmpty()) {
-            bytes.usePinned { pinned ->
-                fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp)
-            }
-        }
-    } finally {
-        fclose(fp)
-    }
+    nativeWriteSecretFile(path, text.encodeToByteArray())
 }

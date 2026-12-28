@@ -441,16 +441,22 @@ private class JvmStdioLineProcess private constructor(
         activeDebugLogSink?.invoke("->", line)
         val bytes = line.toByteArray(StandardCharsets.UTF_8)
         writeMutex.withLock {
-            if (closed) throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
-            val out = stdinStream ?: throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
-            withContext(Dispatchers.IO) {
-                try {
-                    out.write(bytes)
-                    out.write('\n'.code)
-                    out.flush()
-                } catch (t: Throwable) {
-                    val code = if (!process.isAlive) runCatching { process.exitValue() }.getOrNull() else null
-                    throw CliProcessExitedException(code, reader.stderrTail(), "Failed writing CLI stdin: ${t.message}")
+            try {
+                if (closed) throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
+                val out = stdinStream ?: throw CliProcessExitedException(null, reader.stderrTail(), "CLI stdin is closed")
+                withContext(Dispatchers.IO) {
+                    try {
+                        out.write(bytes)
+                        out.write('\n'.code)
+                        out.flush()
+                    } catch (t: Throwable) {
+                        val code = if (!process.isAlive) runCatching { process.exitValue() }.getOrNull() else null
+                        throw CliProcessExitedException(code, reader.stderrTail(), "Failed writing CLI stdin: ${t.message}")
+                    }
+                }
+            } finally {
+                if (closed) {
+                    closeStdin()
                 }
             }
         }
@@ -468,14 +474,34 @@ private class JvmStdioLineProcess private constructor(
         if (closed && !process.isAlive) return
         closed = true
         withContext(NonCancellable + Dispatchers.IO) {
-            closeStdin()
+            // Only close stdin before destroying the process when no writeLine() is currently blocked
+            // inside BufferedOutputStream.write()/flush() on a full OS pipe; otherwise close() -> flush()
+            // would deadlock on the stream lock before destroyProcessTree() can break the pipe.
+            var sentGracefulEof = false
+            if (writeMutex.tryLock()) {
+                try {
+                    closeStdin()
+                    sentGracefulEof = true
+                } finally {
+                    writeMutex.unlock()
+                }
+            }
             // Close channel early so any backpressured stdout reader thread unblocks immediately on teardown.
             linesChannel.close()
             if (process.isAlive) {
-                val eofGrace = graceMs.coerceAtLeast(50L)
-                if (!process.waitFor(eofGrace, TimeUnit.MILLISECONDS)) {
+                val exitedGracefully = if (sentGracefulEof) {
+                    val eofGrace = graceMs.coerceAtLeast(50L)
+                    process.waitFor(eofGrace, TimeUnit.MILLISECONDS)
+                } else {
+                    false
+                }
+                if (!exitedGracefully) {
                     destroyProcessTree(process, destroyGraceMs = destroyGraceMs.coerceAtLeast(100L))
                 }
+            }
+            // Process is now dead so any blocked pipe write has unblocked with EPIPE/broken pipe.
+            writeMutex.withLock {
+                closeStdin()
             }
             val code = runCatching { process.exitValue() }.getOrDefault(-1)
             exitCode.complete(code)

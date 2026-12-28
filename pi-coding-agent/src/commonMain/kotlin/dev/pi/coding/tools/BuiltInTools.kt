@@ -490,6 +490,12 @@ public class EditTool(
             if (!fs.exists(absPath) || fs.isDirectory(absPath)) {
                 throw IllegalArgumentException("Could not edit file: $rawPath (not found or is a directory)")
             }
+            val sizeBytes = fs.fileSize(absPath)
+            if (sizeBytes > MAX_EDIT_FILE_BYTES) {
+                throw IllegalArgumentException(
+                    "File too large to edit in-memory: $rawPath ($sizeBytes bytes exceeds limit of $MAX_EDIT_FILE_BYTES bytes)",
+                )
+            }
             val raw = fs.readText(absPath)
             val (bom, content) = splitBom(raw)
             val normalized = normalizeToLF(content)
@@ -500,7 +506,7 @@ public class EditTool(
             } else {
                 applyReplacementsToOriginal(content, applied.replacements)
             }
-            fs.writeText(absPath, finalContent)
+            fs.writeAtomicText(absPath, finalContent)
 
             AgentToolResult(
                 content = listOf(TextContent("Successfully replaced ${edits.size} block(s) in $rawPath.\n\n${applied.diff}")),
@@ -510,6 +516,10 @@ public class EditTool(
                 },
             )
         }
+    }
+
+    public companion object {
+        public const val MAX_EDIT_FILE_BYTES: Long = 16L * 1024L * 1024L
     }
 }
 

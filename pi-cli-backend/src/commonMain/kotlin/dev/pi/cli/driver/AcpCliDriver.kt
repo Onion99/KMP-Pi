@@ -710,9 +710,6 @@ public open class AcpCliDriver(
                     }
                 }
             }
-            if (assembler.isFinished) {
-                return CliTurnOutcome(emptyList(), sessionId, protocolLabel)
-            }
             throw ce
         } finally {
             conn.activeSink = null

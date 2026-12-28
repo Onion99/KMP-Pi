@@ -50,8 +50,22 @@ public class AndroidStdioTransport(
                 env.putAll(options.env)
 
                 val proc = pb.start()
+                if (closed) {
+                    destroyAndroidProcess(proc)
+                    runCatching { proc.outputStream.close() }
+                    throw McpConnectionClosedError("StdioTransport closed during start")
+                }
                 process = proc
                 stdinStream = proc.outputStream
+                if (closed) {
+                    val p = process
+                    process = null
+                    val out = stdinStream
+                    stdinStream = null
+                    runCatching { out?.close() }
+                    if (p != null) destroyAndroidProcess(p)
+                    throw McpConnectionClosedError("StdioTransport closed during start")
+                }
 
                 thread(start = true, isDaemon = true, name = "pi-mcp-android-stdout") {
                     try {
@@ -108,44 +122,57 @@ public class AndroidStdioTransport(
     }
 
     override suspend fun close() {
-        if (closed && process == null && stdinStream == null) return
         closed = true
-        val proc = process
-        process = null
         withContext(NonCancellable + Dispatchers.IO) {
-            // Avoid synchronized BufferedOutputStream.close() deadlock when send() is blocked on a full pipe.
-            var sentGracefulEof = false
-            if (writeMutex.tryLock()) {
-                try {
-                    val out = stdinStream
-                    stdinStream = null
-                    runCatching { out?.close() }
-                    sentGracefulEof = true
-                } finally {
-                    writeMutex.unlock()
+            closeActiveProcess()
+            startMutex.withLock {
+                if (process != null || stdinStream != null) {
+                    closeActiveProcess()
                 }
-            }
-            if (proc != null && isProcessAliveCompat(proc)) {
-                val exitedGracefully = if (sentGracefulEof) {
-                    waitForProcessExitCompat(proc, minOf(500L, options.closeTimeoutMs))
-                } else {
-                    false
-                }
-                if (!exitedGracefully) {
-                    proc.destroy()
-                    if (!waitForProcessExitCompat(proc, options.closeTimeoutMs)) {
-                        destroyForciblyCompat(proc)
-                        waitForProcessExitCompat(proc, 500L)
-                    }
-                }
-            }
-            writeMutex.withLock {
-                val out = stdinStream
-                stdinStream = null
-                runCatching { out?.close() }
             }
         }
         emitClose()
+    }
+
+    private suspend fun closeActiveProcess() {
+        val proc = process
+        process = null
+        if (proc == null && stdinStream == null) return
+        // Avoid synchronized BufferedOutputStream.close() deadlock when send() is blocked on a full pipe.
+        var sentGracefulEof = false
+        if (writeMutex.tryLock()) {
+            try {
+                val out = stdinStream
+                stdinStream = null
+                runCatching { out?.close() }
+                sentGracefulEof = true
+            } finally {
+                writeMutex.unlock()
+            }
+        }
+        if (proc != null && isProcessAliveCompat(proc)) {
+            val exitedGracefully = if (sentGracefulEof) {
+                waitForProcessExitCompat(proc, minOf(500L, options.closeTimeoutMs))
+            } else {
+                false
+            }
+            if (!exitedGracefully) {
+                destroyAndroidProcess(proc)
+            }
+        }
+        writeMutex.withLock {
+            val out = stdinStream
+            stdinStream = null
+            runCatching { out?.close() }
+        }
+    }
+
+    private fun destroyAndroidProcess(proc: Process) {
+        runCatching { proc.destroy() }
+        if (!waitForProcessExitCompat(proc, options.closeTimeoutMs)) {
+            destroyForciblyCompat(proc)
+            waitForProcessExitCompat(proc, 500L)
+        }
     }
 
     private fun isProcessAliveCompat(proc: Process): Boolean = try {

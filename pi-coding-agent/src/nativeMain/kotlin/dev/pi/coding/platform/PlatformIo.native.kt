@@ -173,6 +173,7 @@ internal class NativeUtf8StreamDecoder {
 internal class NativeOutputSpillBuffer(
     private val maxTailBytes: Int?,
     private val createSpillFile: (() -> String)?,
+    private val maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
 ) {
     private val unboundedOutput = if (maxTailBytes == null) StringBuilder() else null
     private val tailChunks = if (maxTailBytes != null) ArrayDeque<String>() else null
@@ -183,6 +184,36 @@ internal class NativeOutputSpillBuffer(
     private var totalNewlines = 0
     private var spillPath: String? = null
     private var spillFp: CPointer<FILE>? = null
+    private var spillBytesWritten = 0L
+    private var spillCapped = false
+    private val effectiveMaxSpill = maxSpillBytes.coerceAtLeast(0L)
+
+    private fun writeBounded(fp: CPointer<FILE>, bytes: ByteArray) {
+        if (spillCapped) return
+        val remaining = effectiveMaxSpill - spillBytesWritten
+        if (remaining <= 0L) {
+            capAndCloseSpill(fp)
+            return
+        }
+        val toWrite = minOf(bytes.size.toLong(), remaining).toInt()
+        if (toWrite > 0) {
+            val slice = if (toWrite == bytes.size) bytes else bytes.copyOf(toWrite)
+            writeBytesToFp(fp, slice)
+            spillBytesWritten += toWrite.toLong()
+        }
+        if (toWrite < bytes.size || spillBytesWritten >= effectiveMaxSpill) {
+            capAndCloseSpill(fp)
+        }
+    }
+
+    private fun capAndCloseSpill(fp: CPointer<FILE>) {
+        spillCapped = true
+        val notice = "\n... [spill truncated at $effectiveMaxSpill bytes]\n".encodeToByteArray()
+        writeBytesToFp(fp, notice)
+        fflush(fp)
+        fclose(fp)
+        spillFp = null
+    }
 
     fun recordChunk(chunk: String) {
         if (chunk.isEmpty()) return
@@ -197,17 +228,19 @@ internal class NativeOutputSpillBuffer(
         totalBytes += bytes.size.toLong()
         val fp = spillFp
         if (fp != null) {
-            writeBytesToFp(fp, bytes)
-        } else if (maxTailBytes != null && totalBytes > maxTailBytes.toLong() && createSpillFile != null) {
+            writeBounded(fp, bytes)
+        } else if (!spillCapped && maxTailBytes != null && totalBytes > maxTailBytes.toLong() && createSpillFile != null && effectiveMaxSpill > 0L) {
             val path = createSpillFile()
             val opened = nativeOpenFile(path, "wb")
             if (opened != null) {
                 spillPath = path
                 spillFp = opened
+                registerSpillFileForCleanup(path) { old -> nativeRemove(old) }
                 for (prev in tailChunks!!) {
-                    writeBytesToFp(opened, prev.encodeToByteArray())
+                    val active = spillFp ?: break
+                    writeBounded(active, prev.encodeToByteArray())
                 }
-                writeBytesToFp(opened, bytes)
+                spillFp?.let { writeBounded(it, bytes) }
             }
         }
         tailChunks!!.addLast(chunk)

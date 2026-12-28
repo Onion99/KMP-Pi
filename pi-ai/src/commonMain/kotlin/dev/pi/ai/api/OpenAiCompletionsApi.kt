@@ -89,6 +89,7 @@ public class OpenAiCompletionsApi(
         val blocks = mutableListOf<ContentBlock>()
         var output = initial
         var started = false
+        var sawFinishReason = false
         var activeBlockType: String? = null // "text" | "thinking"
         var activeBlockIndex = -1
         var activeTextAcc: StreamingTextAccumulator? = null
@@ -281,7 +282,8 @@ public class OpenAiCompletionsApi(
                 }
             }
 
-            choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { reason ->
+            choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { reason ->
+                sawFinishReason = true
                 output = output.copy(
                     rawStopReason = reason,
                     stopReason = mapOpenAiFinishReason(reason),
@@ -306,7 +308,9 @@ public class OpenAiCompletionsApi(
             stream.send(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, finalCall, output))
         }
 
+        val prematureEof = !sawFinishReason && output.stopReason == StopReason.PENDING
         val resolvedStopReason = when {
+            prematureEof -> StopReason.ERROR
             output.stopReason != StopReason.PENDING -> output.stopReason
             blocks.any { it is ToolCall } -> StopReason.TOOL_USE
             else -> StopReason.STOP
@@ -314,10 +318,12 @@ public class OpenAiCompletionsApi(
         val finalMsg = output.copy(
             content = blocks.toList(),
             stopReason = resolvedStopReason,
-            errorMessage = if (resolvedStopReason == StopReason.ERROR && output.errorMessage == null) {
-                "OpenAI stream terminated with finish_reason=${output.rawStopReason ?: "error"}"
-            } else {
-                output.errorMessage
+            errorMessage = when {
+                prematureEof && output.errorMessage == null ->
+                    "OpenAI stream ended prematurely before completion (missing finish_reason)"
+                resolvedStopReason == StopReason.ERROR && output.errorMessage == null ->
+                    "OpenAI stream terminated with finish_reason=${output.rawStopReason ?: "error"}"
+                else -> output.errorMessage
             },
         )
         if (resolvedStopReason == StopReason.ERROR) {
@@ -473,8 +479,10 @@ public class OpenAiCompletionsApi(
                     val toolCalls = msg.toolCalls()
                     val thinkingBlocks = msg.content.filterIsInstance<ThinkingContent>().filter { it.thinking.isNotEmpty() }
                     val compatReasoningField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
+                    val requiresReasoningField = model.compat?.requiresReasoningContentOnAssistantMessages == true
                     val replayReasoningField = compatReasoningField
                         ?: thinkingBlocks.firstNotNullOfOrNull { it.thinkingSignature?.takeIf { s -> s in DEFAULT_REASONING_KEYS } }
+                        ?: if (requiresReasoningField) "reasoning_content" else null
                     out += buildJsonObject {
                         put("role", "assistant")
                         if (text.isNotEmpty() || toolCalls.isEmpty()) {
@@ -483,6 +491,8 @@ public class OpenAiCompletionsApi(
                         if (thinkingBlocks.isNotEmpty() && replayReasoningField != null) {
                             val combinedThinking = thinkingBlocks.joinToString("\n\n") { sanitizeSurrogates(it.thinking) }
                             put(replayReasoningField, combinedThinking)
+                        } else if (requiresReasoningField && replayReasoningField != null) {
+                            put(replayReasoningField, "")
                         }
                         if (toolCalls.isNotEmpty()) {
                             put("tool_calls", buildJsonArray {

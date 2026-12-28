@@ -1,0 +1,63 @@
+package dev.pi.tui
+
+import dev.pi.tui.components.Text
+import dev.pi.tui.core.TUI
+import dev.pi.tui.core.TuiMode
+import dev.pi.tui.core.VirtualTerminal
+import dev.pi.tui.input.BRACKETED_PASTE_START
+import dev.pi.tui.input.StdinBuffer
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class AuditFixTuiTest {
+
+    @Test
+    fun unclosedBracketedPasteAllowsCtrlCEscapeAndBoundsMemory() {
+        // 1. Ctrl+C escapes an unclosed bracketed paste immediately
+        val dataTokens = mutableListOf<String>()
+        val pastes = mutableListOf<String>()
+        val buf = StdinBuffer(
+            onData = { dataTokens += it },
+            onPaste = { pastes += it },
+            maxPasteChars = 64,
+        )
+        buf.process("${BRACKETED_PASTE_START}partial pasted text without end")
+        assertTrue(buf.isInPaste)
+        buf.process("\u0003x")
+        assertFalse(buf.isInPaste, "Ctrl+C must terminate unclosed bracketed paste")
+        assertEquals(listOf("\u0003", "x"), dataTokens)
+        assertTrue(pastes.isEmpty())
+
+        // 2. Exceeding maxPasteChars bounds buffer and exits paste mode instead of OOM/wedging
+        buf.process(BRACKETED_PASTE_START + "a".repeat(128))
+        assertFalse(buf.isInPaste, "Paste exceeding maxPasteChars must abort paste mode")
+        assertEquals(1, pastes.size)
+        assertTrue(pastes.first().length <= 64)
+        buf.process("z")
+        assertEquals("z", dataTokens.last())
+    }
+
+    @Test
+    fun regularModeFullRedrawDoesNotEmitEsc3JClearingScrollback() {
+        val term = VirtualTerminal(columns = 60, rows = 8)
+        val tui = TUI(term, mode = TuiMode.REGULAR)
+        val top = Text((1..14).joinToString("\n") { "line-$it" })
+        tui.addChild(top)
+        tui.start()
+        tui.renderNow()
+        term.clearWrites()
+
+        // Resize triggers force redraw in REGULAR mode
+        term.resize(70, 8)
+        // Above-viewport change also triggers force redraw in REGULAR mode
+        top.setText((1..14).joinToString("\n") { "updated-$it" })
+        tui.renderNow()
+        tui.stop()
+
+        val allOutput = term.writes.joinToString("")
+        assertTrue("\u001B[2J\u001B[H" in allOutput, "Expected visible-screen clear + cursor home")
+        assertFalse("\u001B[3J" in allOutput, "REGULAR mode must never emit ESC[3J and wipe user scrollback")
+    }
+}

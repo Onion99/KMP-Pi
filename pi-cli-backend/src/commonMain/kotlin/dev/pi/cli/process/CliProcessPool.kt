@@ -167,39 +167,77 @@ public class CliProcessPool(
                     val now = clockMs()
                     slot.lastUsedMs = now
                     if (!res.isAlive) {
-                        val toClose = poolMutex.withLock {
-                            if (slot.resource === res) {
-                                slot.resource = null
-                                if (slot.activeBorrowers <= 1 && slots[key] === slot) {
-                                    slots.remove(key)
+                        withContext(NonCancellable) {
+                            val toClose = poolMutex.withLock {
+                                if (slot.resource === res) {
+                                    slot.resource = null
+                                    if (slot.activeBorrowers <= 1 && slots[key] === slot) {
+                                        slots.remove(key)
+                                    }
+                                    res
+                                } else {
+                                    null
                                 }
-                                res
-                            } else {
-                                null
                             }
-                        }
-                        if (toClose != null) {
-                            closeResourcesQuietly(listOf(toClose))
+                            if (toClose != null) {
+                                closeResourcesQuietly(listOf(toClose))
+                            }
                         }
                     }
                 }
             }
         } finally {
-            var orphanedToClose: PooledCliResource? = null
-            poolMutex.withLock {
-                slot.activeBorrowers = (slot.activeBorrowers - 1).coerceAtLeast(0)
-                slot.lastUsedMs = clockMs()
-                if (slot.activeBorrowers == 0) {
-                    if (closed || slots[key] !== slot) {
-                        orphanedToClose = slot.resource
-                        slot.resource = null
-                    } else if (slot.resource == null) {
-                        slots.remove(key)
+            var toClose: MutableList<PooledCliResource>? = null
+            if (poolMutex.tryLock()) {
+                try {
+                    slot.activeBorrowers = (slot.activeBorrowers - 1).coerceAtLeast(0)
+                    slot.lastUsedMs = clockMs()
+                    if (slot.activeBorrowers == 0) {
+                        if (closed || slots[key] !== slot) {
+                            slot.resource?.let { resToClose ->
+                                toClose = mutableListOf(resToClose)
+                            }
+                            slot.resource = null
+                        } else if (slot.resource == null) {
+                            slots.remove(key)
+                        }
+                        if (!closed && slots.size > maxEntries) {
+                            val list = toClose ?: mutableListOf<PooledCliResource>().also { toClose = it }
+                            evictIdleOverCapLocked(list, maxAllowed = maxEntries)
+                        }
+                    }
+                } finally {
+                    poolMutex.unlock()
+                }
+                toClose?.takeIf { it.isNotEmpty() }?.let { victims ->
+                    withContext(NonCancellable) {
+                        closeResourcesQuietly(victims)
                     }
                 }
-            }
-            orphanedToClose?.let {
-                closeResourcesQuietly(listOf(it))
+            } else {
+                withContext(NonCancellable) {
+                    poolMutex.withLock {
+                        slot.activeBorrowers = (slot.activeBorrowers - 1).coerceAtLeast(0)
+                        slot.lastUsedMs = clockMs()
+                        if (slot.activeBorrowers == 0) {
+                            if (closed || slots[key] !== slot) {
+                                slot.resource?.let { resToClose ->
+                                    toClose = mutableListOf(resToClose)
+                                }
+                                slot.resource = null
+                            } else if (slot.resource == null) {
+                                slots.remove(key)
+                            }
+                            if (!closed && slots.size > maxEntries) {
+                                val list = toClose ?: mutableListOf<PooledCliResource>().also { toClose = it }
+                                evictIdleOverCapLocked(list, maxAllowed = maxEntries)
+                            }
+                        }
+                    }
+                    toClose?.takeIf { it.isNotEmpty() }?.let {
+                        closeResourcesQuietly(it)
+                    }
+                }
             }
         }
     }
@@ -247,39 +285,65 @@ public class CliProcessPool(
                 } finally {
                     slot.lastUsedMs = clockMs()
                     if (!res.isAlive) {
-                        val toClose = poolMutex.withLock {
-                            if (slot.resource === res) {
-                                slot.resource = null
-                                if (slot.activeBorrowers <= 1 && slots[slot.key] === slot) {
-                                    slots.remove(slot.key)
+                        withContext(NonCancellable) {
+                            val toClose = poolMutex.withLock {
+                                if (slot.resource === res) {
+                                    slot.resource = null
+                                    if (slot.activeBorrowers <= 1 && slots[slot.key] === slot) {
+                                        slots.remove(slot.key)
+                                    }
+                                    res
+                                } else {
+                                    null
                                 }
-                                res
-                            } else {
-                                null
                             }
-                        }
-                        if (toClose != null) {
-                            closeResourcesQuietly(listOf(toClose))
+                            if (toClose != null) {
+                                closeResourcesQuietly(listOf(toClose))
+                            }
                         }
                     }
                 }
             }
         } finally {
             var orphanedToClose: PooledCliResource? = null
-            poolMutex.withLock {
-                slot.activeBorrowers = (slot.activeBorrowers - 1).coerceAtLeast(0)
-                slot.lastUsedMs = clockMs()
-                if (slot.activeBorrowers == 0) {
-                    if (closed || slots[slot.key] !== slot) {
-                        orphanedToClose = slot.resource
-                        slot.resource = null
-                    } else if (slot.resource == null) {
-                        slots.remove(slot.key)
+            if (poolMutex.tryLock()) {
+                try {
+                    slot.activeBorrowers = (slot.activeBorrowers - 1).coerceAtLeast(0)
+                    slot.lastUsedMs = clockMs()
+                    if (slot.activeBorrowers == 0) {
+                        if (closed || slots[slot.key] !== slot) {
+                            orphanedToClose = slot.resource
+                            slot.resource = null
+                        } else if (slot.resource == null) {
+                            slots.remove(slot.key)
+                        }
+                    }
+                } finally {
+                    poolMutex.unlock()
+                }
+                orphanedToClose?.let { orphan ->
+                    withContext(NonCancellable) {
+                        closeResourcesQuietly(listOf(orphan))
                     }
                 }
-            }
-            orphanedToClose?.let {
-                closeResourcesQuietly(listOf(it))
+            } else {
+                withContext(NonCancellable) {
+                    poolMutex.withLock {
+                        slot.activeBorrowers = (slot.activeBorrowers - 1).coerceAtLeast(0)
+                        slot.lastUsedMs = clockMs()
+                        if (slot.activeBorrowers == 0) {
+                            if (closed || slots[slot.key] !== slot) {
+                                orphanedToClose = slot.resource
+                                slot.resource = null
+                            } else if (slot.resource == null) {
+                                slots.remove(slot.key)
+                            }
+                        }
+                    }
+                    orphanedToClose?.let {
+                        closeResourcesQuietly(listOf(it))
+                    }
+                }
             }
         }
     }

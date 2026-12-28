@@ -147,6 +147,7 @@ public class LoopOrchestrator(
 
     // Ephemeral runtime-only state (guarded by stateLock)
     private val activeSessionsByTrack = LinkedHashMap<String, AgentSession>()
+    private val liveSteeredDirectivesByTrack = LinkedHashMap<String, MutableList<String>>()
     private val previouslyInFlightNodePaths = LinkedHashSet<String>()
     private val stoppedTracks = LinkedHashMap<String, String>() // trackId -> reason
     private val pendingSingleStepGrants = LinkedHashMap<String, Int>() // trackId -> permits
@@ -286,18 +287,27 @@ public class LoopOrchestrator(
             mode = mode,
             timestampMs = currentTimeMillis(),
         )
-        if (mode == DirectiveMode.STEER_NOW) {
-            val active = stateLock.withLock {
-                if (trackId != null) activeSessionsByTrack[trackId] else activeSessionsByTrack.values.firstOrNull()
-            }
-            if (active != null && active.isBusy) {
-                active.steer(text)
-                emitEvent(LoopEvent.DirectiveInjected(runId, directive, directive.timestampMs))
-                return directive
-            }
-        }
+        // Always persist directives (including STEER_NOW) to the ledger before live steering so
+        // crash/retry/resume never loses operator instructions and the ledger stays authoritative.
         val (entry, _) = commitEntry { seq, now ->
             LoopLedgerEntry.DirectiveEnqueued(seq, now, directive)
+        }
+        if (mode == DirectiveMode.STEER_NOW) {
+            val liveTarget = stateLock.withLock {
+                val candidate = if (trackId != null) {
+                    activeSessionsByTrack[trackId]?.let { trackId to it }
+                } else {
+                    activeSessionsByTrack.entries.firstOrNull { it.value.isBusy }?.let { it.key to it.value }
+                }
+                candidate?.takeIf { it.second.isBusy }
+            }
+            if (liveTarget != null) {
+                val (liveTrackId, active) = liveTarget
+                active.steer(text)
+                stateLock.withLock {
+                    liveSteeredDirectivesByTrack.getOrPut(liveTrackId) { mutableListOf() }.add(directive.id)
+                }
+            }
         }
         emitEvent(LoopEvent.DirectiveInjected(runId, directive, entry.timestampMs))
         refreshSnapshot()
@@ -842,6 +852,7 @@ public class LoopOrchestrator(
         }
 
         val branchSucceeded = LinkedHashMap<String, Boolean>()
+        val branchThrownErrors = LinkedHashMap<String, String>()
         var lastOutcome: StepOutcome? = null
 
         try {
@@ -883,7 +894,10 @@ public class LoopOrchestrator(
                             updateTrackStatus(branch.trackId, TrackRunStatus.STOPPED, "Cancelled")
                             throw ce
                         } catch (t: Throwable) {
-                            stateLock.withLock { branchSucceeded[branch.trackId] = false }
+                            stateLock.withLock {
+                                branchSucceeded[branch.trackId] = false
+                                branchThrownErrors[branch.trackId] = t.message ?: t.toString()
+                            }
                             updateTrackStatus(branch.trackId, TrackRunStatus.FAILED, t.message)
                             if (parallel.join == JoinPolicy.FAIL_FAST) throw t
                             emitEvent(LoopEvent.Warning(runId, branch.trackId, "Track '${branch.trackId}' failed: ${t.message}", currentTimeMillis()))
@@ -932,6 +946,15 @@ public class LoopOrchestrator(
                             }
                         }
                     }
+                }
+                val allBranchesThrew = stateLock.withLock {
+                    parallel.branches.isNotEmpty() && branchThrownErrors.size == parallel.branches.size
+                }
+                if (allBranchesThrew && !stopRequested && !failedRequested) {
+                    val summary = stateLock.withLock {
+                        branchThrownErrors.entries.joinToString("; ") { (tid, msg) -> "$tid: $msg" }
+                    }
+                    failRun("All parallel branches failed: $summary")
                 }
             }
         } finally {
@@ -1221,7 +1244,18 @@ public class LoopOrchestrator(
             // Commit StepCompleted atomically (acknowledging ONLY delivered mails, consuming directives,
             // and publishing outgoing mails/blackboard in strict ledger seq order)
             val ackedIds = if (!rawOutcome.failed) deliveredMails.map { it.id } else emptyList()
-            val consumedDirIds = if (!rawOutcome.failed) directivesForStep.map { it.id } else emptyList()
+            val liveSteeredIds = stateLock.withLock {
+                liveSteeredDirectivesByTrack.remove(trackId).orEmpty()
+            }
+            val consumedDirIds = if (!rawOutcome.failed) {
+                if (liveSteeredIds.isEmpty()) {
+                    directivesForStep.map { it.id }
+                } else {
+                    (directivesForStep.map { it.id } + liveSteeredIds).distinct()
+                }
+            } else {
+                emptyList()
+            }
             val latestAckedSeq = deliveredMails.maxOfOrNull { it.seq } ?: 0L
             val bbWrites = if (!rawOutcome.failed) rawOutcome.blackboardWrites else emptyMap()
             val countsAsCompleted = !rawOutcome.failed || step.onError == StepErrorPolicy.SKIP_AND_CONTINUE
@@ -1658,14 +1692,26 @@ public class LoopOrchestrator(
     }
 
     private suspend fun saveCurrentCheckpoint(force: Boolean = false) {
-        val reduced = stateLock.withLock { state.toReducedState() }
+        if (!force) {
+            val steps = stateLock.withLock { state.totalSteps }
+            if (!store.isCheckpointDue(steps)) return
+        }
         runCatching {
-            store.saveCheckpointIfDue(
-                state = reduced,
-                planId = plan.id,
-                planName = plan.name,
-                force = force,
-            )
+            // Snapshot reduced state and ledger byte offset under ledgerCommitMutex so concurrent
+            // track commits can never stamp a newer ledgerByteOffset onto a stale reduced snapshot.
+            ledgerCommitMutex.withLock {
+                val offset = store.currentTrackedLedgerBytes()
+                val reduced = stateLock.withLock {
+                    state.toReducedState(ledgerByteOffset = offset.coerceAtLeast(0L))
+                }
+                store.saveCheckpointIfDue(
+                    state = reduced,
+                    planId = plan.id,
+                    planName = plan.name,
+                    force = force,
+                    preserveStateOffset = offset >= 0L,
+                )
+            }
         }
     }
 

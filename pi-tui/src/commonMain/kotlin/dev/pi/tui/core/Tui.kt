@@ -2524,7 +2524,9 @@ public class TUI(
             val sb = StringBuilder()
             sb.append("\u001B[?2026h")
             if (!firstRender) {
-                sb.append("\u001B[2J\u001B[H\u001B[3J")
+                // Clear visible viewport and home cursor without ESC[3J so user's pre-existing
+                // terminal scrollback history is preserved across resizes and Ctrl+O redraws.
+                sb.append("\u001B[2J\u001B[H")
             }
             for (i in newLines.indices) {
                 if (i > 0) sb.append("\r\n")

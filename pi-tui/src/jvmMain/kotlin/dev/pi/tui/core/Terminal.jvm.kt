@@ -655,13 +655,26 @@ public class JvmProcessTerminal(
                 }
                 val buf = winWriteCharBuf
                 while (offset < len) {
-                    val count = minOf(buf.size, len - offset)
+                    var count = minOf(buf.size, len - offset)
+                    // Never split a UTF-16 surrogate pair across WriteConsoleW chunk boundaries.
+                    if (count > 1 && offset + count < len &&
+                        data[offset + count - 1].isHighSurrogate() &&
+                        data[offset + count].isLowSurrogate()
+                    ) {
+                        count--
+                    }
                     data.toCharArray(buf, 0, offset, offset + count)
+                    winWrittenCount[0] = 0
                     if (Kernel32.WriteConsoleW(hOut, buf, count, winWrittenCount, 0L) == 0) {
                         directWinWriteEnabled = false
                         break
                     }
-                    offset += count
+                    val written = winWrittenCount[0]
+                    if (written <= 0) {
+                        directWinWriteEnabled = false
+                        break
+                    }
+                    offset += minOf(written, count)
                 }
                 if (offset >= len) return
                 val rem = data.substring(offset)

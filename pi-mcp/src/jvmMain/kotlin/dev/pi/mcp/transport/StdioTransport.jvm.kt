@@ -56,8 +56,22 @@ public class JvmStdioTransport(
                 pb.command(listOf(resolvedCommand) + options.args)
 
                 val proc = pb.start()
+                if (closed) {
+                    destroyJvmProcessTree(proc)
+                    runCatching { proc.outputStream.close() }
+                    throw McpConnectionClosedError("StdioTransport closed during start")
+                }
                 process = proc
                 stdinStream = proc.outputStream
+                if (closed) {
+                    val p = process
+                    process = null
+                    val out = stdinStream
+                    stdinStream = null
+                    runCatching { out?.close() }
+                    if (p != null) destroyJvmProcessTree(p)
+                    throw McpConnectionClosedError("StdioTransport closed during start")
+                }
 
                 thread(start = true, isDaemon = true, name = "pi-mcp-stdout") {
                     try {
@@ -114,50 +128,64 @@ public class JvmStdioTransport(
     }
 
     override suspend fun close() {
-        if (closed && process == null && stdinStream == null) return
         closed = true
-        val proc = process
-        process = null
         withContext(NonCancellable + Dispatchers.IO) {
-            // Only close stdin before destroying the child when no send() is currently blocked in
-            // BufferedOutputStream.write(); calling synchronized BufferedOutputStream.close() while
-            // write() holds its monitor on a full OS pipe would deadlock before proc.destroy() runs.
-            var sentGracefulEof = false
-            if (writeMutex.tryLock()) {
-                try {
-                    val out = stdinStream
-                    stdinStream = null
-                    runCatching { out?.close() }
-                    sentGracefulEof = true
-                } finally {
-                    writeMutex.unlock()
+            closeActiveProcess()
+            // Synchronize with any concurrent start() that may still be launching the child process.
+            startMutex.withLock {
+                if (process != null || stdinStream != null) {
+                    closeActiveProcess()
                 }
-            }
-            if (proc != null && proc.isAlive) {
-                val exitedGracefully = if (sentGracefulEof) {
-                    val grace = minOf(500L, options.closeTimeoutMs)
-                    proc.waitFor(grace, TimeUnit.MILLISECONDS)
-                } else {
-                    false
-                }
-                if (!exitedGracefully) {
-                    runCatching { proc.toHandle().descendants().forEach { it.destroy() } }
-                    proc.destroy()
-                    if (!proc.waitFor(options.closeTimeoutMs, TimeUnit.MILLISECONDS)) {
-                        runCatching { proc.toHandle().descendants().forEach { it.destroyForcibly() } }
-                        proc.destroyForcibly()
-                        runCatching { proc.waitFor(500L, TimeUnit.MILLISECONDS) }
-                    }
-                }
-            }
-            // Once the child process is dead, any blocked write() unblocks with EPIPE/broken pipe.
-            writeMutex.withLock {
-                val out = stdinStream
-                stdinStream = null
-                runCatching { out?.close() }
             }
         }
         emitClose()
+    }
+
+    private suspend fun closeActiveProcess() {
+        val proc = process
+        process = null
+        if (proc == null && stdinStream == null) return
+        // Only close stdin before destroying the child when no send() is currently blocked in
+        // BufferedOutputStream.write(); calling synchronized BufferedOutputStream.close() while
+        // write() holds its monitor on a full OS pipe would deadlock before proc.destroy() runs.
+        var sentGracefulEof = false
+        if (writeMutex.tryLock()) {
+            try {
+                val out = stdinStream
+                stdinStream = null
+                runCatching { out?.close() }
+                sentGracefulEof = true
+            } finally {
+                writeMutex.unlock()
+            }
+        }
+        if (proc != null && proc.isAlive) {
+            val exitedGracefully = if (sentGracefulEof) {
+                val grace = minOf(500L, options.closeTimeoutMs)
+                proc.waitFor(grace, TimeUnit.MILLISECONDS)
+            } else {
+                false
+            }
+            if (!exitedGracefully) {
+                destroyJvmProcessTree(proc)
+            }
+        }
+        // Once the child process is dead, any blocked write() unblocks with EPIPE/broken pipe.
+        writeMutex.withLock {
+            val out = stdinStream
+            stdinStream = null
+            runCatching { out?.close() }
+        }
+    }
+
+    private fun destroyJvmProcessTree(proc: Process) {
+        runCatching { proc.toHandle().descendants().forEach { it.destroy() } }
+        runCatching { proc.destroy() }
+        if (!runCatching { proc.waitFor(options.closeTimeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
+            runCatching { proc.toHandle().descendants().forEach { it.destroyForcibly() } }
+            runCatching { proc.destroyForcibly() }
+            runCatching { proc.waitFor(500L, TimeUnit.MILLISECONDS) }
+        }
     }
 }
 

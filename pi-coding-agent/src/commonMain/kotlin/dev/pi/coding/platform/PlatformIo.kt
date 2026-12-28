@@ -156,6 +156,7 @@ public interface ProcessExecutor {
     /**
      * Executes [command] while keeping at most ~[maxTailBytes] in memory and streaming full output
      * directly to a spill file created by [createSpillFile] if output grows larger than [maxTailBytes].
+     * Spill disk writes are bounded by [DEFAULT_MAX_SPILL_BYTES] to prevent unbounded disk exhaustion.
      */
     public suspend fun executeWithSpill(
         command: String,
@@ -166,6 +167,49 @@ public interface ProcessExecutor {
         shell: ShellKind = ShellKind.AUTO,
         onOutputChunk: suspend (String) -> Unit = {},
     ): ProcessResult = execute(command, cwd, timeoutMs, onOutputChunk)
+
+    public suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        maxSpillBytes: Long,
+        onOutputChunk: suspend (String) -> Unit = {},
+    ): ProcessResult = executeWithSpill(command, cwd, timeoutMs, maxTailBytes, createSpillFile, shell, onOutputChunk)
+}
+
+public const val DEFAULT_MAX_SPILL_BYTES: Long = 16L * 1024L * 1024L
+
+internal const val MAX_RETAINED_SPILL_FILES: Int = 32
+
+private val retainedSpillFilesLock = dev.pi.ai.util.createPiLock()
+private val retainedSpillFiles = ArrayDeque<String>()
+
+/**
+ * Registers a newly created process spill file and evicts the oldest files beyond
+ * [MAX_RETAINED_SPILL_FILES] so long-running sessions cannot leak unbounded temp files.
+ */
+internal fun registerSpillFileForCleanup(path: String, deleteFile: (String) -> Unit) {
+    var evicted: List<String>? = null
+    retainedSpillFilesLock.withLock {
+        retainedSpillFiles.addLast(path)
+        if (retainedSpillFiles.size > MAX_RETAINED_SPILL_FILES) {
+            val drop = mutableListOf<String>()
+            while (retainedSpillFiles.size > MAX_RETAINED_SPILL_FILES) {
+                drop += retainedSpillFiles.removeFirst()
+            }
+            evicted = drop
+        }
+    }
+    evicted?.forEach { old -> runCatching { deleteFile(old) } }
+}
+
+internal fun drainRetainedSpillFiles(): List<String> = retainedSpillFilesLock.withLock {
+    val all = retainedSpillFiles.toList()
+    retainedSpillFiles.clear()
+    all
 }
 
 public data class NativeSearchResult(

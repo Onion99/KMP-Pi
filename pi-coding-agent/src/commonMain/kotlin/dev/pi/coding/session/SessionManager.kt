@@ -62,6 +62,7 @@ public class SessionManager private constructor(
         val messageRole: String? = null,
         val rawLine: String? = null,
         var decoded: SessionEntry? = null,
+        var invalid: Boolean = false,
     )
 
     private val lock: PiLock = createPiLock()
@@ -101,10 +102,20 @@ public class SessionManager private constructor(
         decoded = entry,
     )
 
-    private fun decodeSlotLocked(slot: EntrySlot): SessionEntry {
+    private fun decodeSlotOrNullLocked(slot: EntrySlot): SessionEntry? {
         slot.decoded?.let { return it }
-        val raw = requireNotNull(slot.rawLine) { "Lazy slot ${slot.id} missing rawLine" }
-        val parsed = PiAiJson.decodeFromString(FileEntry.serializer(), raw) as SessionEntry
+        if (slot.invalid) return null
+        val raw = slot.rawLine ?: run {
+            slot.invalid = true
+            return null
+        }
+        val parsed = runCatching {
+            PiAiJson.decodeFromString(FileEntry.serializer(), raw) as? SessionEntry
+        }.getOrNull()
+        if (parsed == null) {
+            slot.invalid = true
+            return null
+        }
         slot.decoded = parsed
         return parsed
     }
@@ -124,7 +135,7 @@ public class SessionManager private constructor(
     public fun getLeafId(): String? = lock.withLock { leafId }
     public fun getEntries(): List<SessionEntry> = lock.withLock {
         val out = ArrayList<SessionEntry>(slots.size)
-        for (slot in slots) out.add(decodeSlotLocked(slot))
+        for (slot in slots) decodeSlotOrNullLocked(slot)?.let(out::add)
         out
     }
     internal fun getEntryCountAndLastId(): Pair<Int, String?> = lock.withLock {
@@ -137,7 +148,7 @@ public class SessionManager private constructor(
         val canIncrement = fromIndex in 1..sz && expectedPrevId != null && slots[fromIndex - 1].id == expectedPrevId
         val start = if (canIncrement) fromIndex else 0
         val out = ArrayList<SessionEntry>(sz - start)
-        for (i in start until sz) out.add(decodeSlotLocked(slots[i]))
+        for (i in start until sz) decodeSlotOrNullLocked(slots[i])?.let(out::add)
         start to out
     }
     internal fun getCustomEntriesSlice(
@@ -153,14 +164,14 @@ public class SessionManager private constructor(
         for (i in start until sz) {
             val slot = slots[i]
             if (slot.type == "custom" && slot.customType == customType) {
-                val entry = decodeSlotLocked(slot) as? CustomEntry
+                val entry = decodeSlotOrNullLocked(slot) as? CustomEntry
                 if (entry != null) out.add(entry)
             }
         }
         start to out
     }
     internal fun getEntryParentId(id: String): String? = lock.withLock { slotById[id]?.parentId }
-    public fun getEntry(id: String): SessionEntry? = lock.withLock { slotById[id]?.let { decodeSlotLocked(it) } }
+    public fun getEntry(id: String): SessionEntry? = lock.withLock { slotById[id]?.let { decodeSlotOrNullLocked(it) } }
     public fun getLabel(id: String): String? = lock.withLock { labelsById[id]?.first }
 
     public fun getSessionName(): String? = lock.withLock { cachedSessionName }
@@ -413,7 +424,7 @@ public class SessionManager private constructor(
         var current = fromId?.let { slotById[it] }
         val visited = HashSet<String>()
         while (current != null && visited.add(current.id)) {
-            result.addFirst(decodeSlotLocked(current))
+            decodeSlotOrNullLocked(current)?.let(result::addFirst)
             current = current.parentId?.let { slotById[it] }
         }
         result.toList()
@@ -427,7 +438,7 @@ public class SessionManager private constructor(
         }
         val roots = slots.filter { it.parentId == null || it.parentId !in slotById }
         val visited = HashSet<String>(slots.size * 2)
-        val built = HashMap<String, SessionTreeNode>(slots.size * 2)
+        val built = HashMap<String, List<SessionTreeNode>>(slots.size * 2)
         val stack = ArrayDeque<Pair<EntrySlot, Boolean>>()
 
         for (i in roots.lastIndex downTo 0) {
@@ -451,16 +462,23 @@ public class SessionManager private constructor(
                 }
             } else {
                 val lbl = labelsById[slot.id]
-                val kidNodes = childrenMap[slot.id].orEmpty().mapNotNull { built[it.id] }
-                built[slot.id] = SessionTreeNode(
-                    entry = decodeSlotLocked(slot),
-                    children = kidNodes,
-                    label = lbl?.first,
-                    labelTimestamp = lbl?.second,
-                )
+                val kidNodes = childrenMap[slot.id].orEmpty().flatMap { built[it.id].orEmpty() }
+                val decodedEntry = decodeSlotOrNullLocked(slot)
+                built[slot.id] = if (decodedEntry != null) {
+                    listOf(
+                        SessionTreeNode(
+                            entry = decodedEntry,
+                            children = kidNodes,
+                            label = lbl?.first,
+                            labelTimestamp = lbl?.second,
+                        ),
+                    )
+                } else {
+                    kidNodes
+                }
             }
         }
-        roots.mapNotNull { built[it.id] }
+        roots.flatMap { built[it.id].orEmpty() }
     }
 
     /** Reconstruct model-visible [SessionContext] from root to [targetLeafId], decoding only active entries. */
@@ -492,12 +510,12 @@ public class SessionManager private constructor(
             val slot = branch[idx]
             when (slot.type) {
                 "thinking_level_change" -> {
-                    val e = decodeSlotLocked(slot) as ThinkingLevelChangeEntry
+                    val e = decodeSlotOrNullLocked(slot) as? ThinkingLevelChangeEntry ?: continue
                     thinkingLevel = e.thinkingLevel
                     hasThinkingLevelChange = true
                 }
                 "model_change" -> {
-                    val e = decodeSlotLocked(slot) as ModelChangeEntry
+                    val e = decodeSlotOrNullLocked(slot) as? ModelChangeEntry ?: continue
                     model = SessionModelRef(e.provider, e.modelId)
                 }
                 "message" -> {
@@ -505,15 +523,19 @@ public class SessionManager private constructor(
                         firstAssistantSlotIdx = idx
                     }
                 }
-                "compaction" -> lastCompactionIdx = idx
+                "compaction" -> {
+                    if (decodeSlotOrNullLocked(slot) is CompactionEntry) {
+                        lastCompactionIdx = idx
+                    }
+                }
                 "context_edit" -> {
-                    val e = decodeSlotLocked(slot) as ContextEditEntry
+                    val e = decodeSlotOrNullLocked(slot) as? ContextEditEntry ?: continue
                     contextEdits[e.targetId] = e
                 }
             }
         }
         if (model == null && firstAssistantSlotIdx >= 0) {
-            val e = decodeSlotLocked(branch[firstAssistantSlotIdx]) as? SessionMessageEntry
+            val e = decodeSlotOrNullLocked(branch[firstAssistantSlotIdx]) as? SessionMessageEntry
             e?.message?.asAssistantOrNull()?.let { asst ->
                 model = SessionModelRef(asst.provider, asst.model)
             }
@@ -525,7 +547,7 @@ public class SessionManager private constructor(
             if (slot.type != "message" && slot.type != "branch_summary" && slot.type != "custom_message") return
             val edit = contextEdits[slot.id]
             if (edit != null && edit.replacement == null) return
-            val entry = decodeSlotLocked(slot)
+            val entry = decodeSlotOrNullLocked(slot) ?: return
             when (entry) {
                 is SessionMessageEntry -> {
                     val msg = if (edit?.replacement != null) {
@@ -552,36 +574,38 @@ public class SessionManager private constructor(
         }
 
         if (lastCompactionIdx >= 0) {
-            val compaction = decodeSlotLocked(branch[lastCompactionIdx]) as CompactionEntry
-            val boundarySys = compaction.systemMessage ?: run {
-                val sysMsgs = ArrayList<dev.pi.ai.model.Message>(2)
-                for (i in 0 until lastCompactionIdx) {
-                    val s = branch[i]
-                    if (s.type == "message" && s.messageRole == "system") {
-                        val entry = decodeSlotLocked(s) as? SessionMessageEntry
-                        entry?.message?.asLlmOrNull()?.let { sysMsgs += it }
+            val compaction = decodeSlotOrNullLocked(branch[lastCompactionIdx]) as? CompactionEntry
+            if (compaction != null) {
+                val boundarySys = compaction.systemMessage ?: run {
+                    val sysMsgs = ArrayList<dev.pi.ai.model.Message>(2)
+                    for (i in 0 until lastCompactionIdx) {
+                        val s = branch[i]
+                        if (s.type == "message" && s.messageRole == "system") {
+                            val entry = decodeSlotOrNullLocked(s) as? SessionMessageEntry
+                            entry?.message?.asLlmOrNull()?.let { sysMsgs += it }
+                        }
+                    }
+                    getCurrentSystemMessage(sysMsgs)
+                }
+                if (boundarySys != null) {
+                    messages += boundarySys.toAgentMessage()
+                }
+                messages += CompactionSummaryMessage(
+                    summary = compaction.summary,
+                    tokensBefore = compaction.tokensBefore,
+                ).toAgentMessage()
+
+                val keptStartIdx = branch.indexOfFirst { it.id == compaction.firstKeptEntryId }
+                if (keptStartIdx in 0 until lastCompactionIdx) {
+                    for (i in keptStartIdx until lastCompactionIdx) {
+                        val s = branch[i]
+                        if (s.type == "message" && s.messageRole == "system") continue
+                        appendSlotMessages(s)
                     }
                 }
-                getCurrentSystemMessage(sysMsgs)
-            }
-            if (boundarySys != null) {
-                messages += boundarySys.toAgentMessage()
-            }
-            messages += CompactionSummaryMessage(
-                summary = compaction.summary,
-                tokensBefore = compaction.tokensBefore,
-            ).toAgentMessage()
-
-            val keptStartIdx = branch.indexOfFirst { it.id == compaction.firstKeptEntryId }
-            if (keptStartIdx in 0 until lastCompactionIdx) {
-                for (i in keptStartIdx until lastCompactionIdx) {
-                    val s = branch[i]
-                    if (s.type == "message" && s.messageRole == "system") continue
-                    appendSlotMessages(s)
+                for (i in (lastCompactionIdx + 1) until branch.size) {
+                    appendSlotMessages(branch[i])
                 }
-            }
-            for (i in (lastCompactionIdx + 1) until branch.size) {
-                appendSlotMessages(branch[i])
             }
         } else {
             for (s in branch) {
@@ -685,7 +709,9 @@ public class SessionManager private constructor(
                 if (raw != null && slot.decoded == null) {
                     sb.appendLine(raw)
                 } else {
-                    sb.appendLine(PiAiJson.encodeToString<FileEntry>(decodeSlotLocked(slot)))
+                    decodeSlotOrNullLocked(slot)?.let { decodedEntry ->
+                        sb.appendLine(PiAiJson.encodeToString<FileEntry>(decodedEntry))
+                    }
                 }
             }
         }
@@ -921,8 +947,18 @@ public class SessionManager private constructor(
             var hasTimestamp = false
             var customType: String? = null
             var messageRole: String? = null
-            var hasMessageContentOrPayload = false
+            var hasValidContent = false
+            var hasPayload = false
+            var hasMsgApi = false
+            var hasMsgProvider = false
+            var hasMsgModel = false
+            var hasMsgStopReason = false
+            var hasMsgToolCallId = false
+            var hasMsgToolName = false
             var hasUsageObj = false
+            var hasUsageKind = false
+            var hasUsageProvider = false
+            var hasUsageModel = false
 
             var first = true
             while (true) {
@@ -945,21 +981,35 @@ public class SessionManager private constructor(
                         if (!readStringSpan() || strEscaped || strEnd == strStart) return null
                         id = rawLine.substring(strStart, strEnd)
                     } else if (!skipValue(0)) return null
-                    4 -> if (spanEqExact(kStart, "type")) {
-                        if (!readStringSpan() || strEscaped) return null
-                        entryType = when (strEnd - strStart) {
-                            7 -> if (spanEqExact(strStart, "message")) "message" else return null
-                            6 -> if (spanEqExact(strStart, "custom")) "custom" else return null
-                            5 -> if (spanEqExact(strStart, "usage")) "usage" else return null
-                            else -> return null
+                    4 -> when {
+                        spanEqExact(kStart, "type") -> {
+                            if (!readStringSpan() || strEscaped) return null
+                            entryType = when (strEnd - strStart) {
+                                7 -> if (spanEqExact(strStart, "message")) "message" else return null
+                                6 -> if (spanEqExact(strStart, "custom")) "custom" else return null
+                                5 -> if (spanEqExact(strStart, "usage")) "usage" else return null
+                                else -> return null
+                            }
                         }
-                    } else if (!skipValue(0)) return null
-                    5 -> if (spanEqExact(kStart, "usage")) {
-                        skipWs()
-                        if (pos >= len || rawLine[pos] != '{') return null
-                        if (!skipValue(0)) return null
-                        hasUsageObj = true
-                    } else if (!skipValue(0)) return null
+                        spanEqExact(kStart, "kind") -> {
+                            if (!readStringSpan() || strEnd == strStart) return null
+                            hasUsageKind = true
+                        }
+                        else -> if (!skipValue(0)) return null
+                    }
+                    5 -> when {
+                        spanEqExact(kStart, "usage") -> {
+                            skipWs()
+                            if (pos >= len || rawLine[pos] != '{') return null
+                            if (!skipValue(0)) return null
+                            hasUsageObj = true
+                        }
+                        spanEqExact(kStart, "model") -> {
+                            if (!readStringSpan() || strEnd == strStart) return null
+                            hasUsageModel = true
+                        }
+                        else -> if (!skipValue(0)) return null
+                    }
                     7 -> if (spanEqExact(kStart, "message")) {
                         skipWs()
                         if (pos >= len || rawLine[pos] != '{') return null
@@ -990,27 +1040,62 @@ public class SessionManager private constructor(
                                     spanEq(strStart, strEnd, "system") -> "system"
                                     else -> rawLine.substring(strStart, strEnd)
                                 }
-                            } else {
-                                if (!mkEsc && mkLen == 7 && (spanEqExact(mkStart, "content") || spanEqExact(mkStart, "payload"))) {
-                                    hasMessageContentOrPayload = true
+                            } else if (!mkEsc && mkLen == 7 && spanEqExact(mkStart, "content")) {
+                                skipWs()
+                                if (pos >= len) return null
+                                val c = rawLine[pos]
+                                if (c == '[' || c == '"') {
+                                    hasValidContent = true
+                                } else {
+                                    return null
                                 }
+                                if (!skipValue(1)) return null
+                            } else if (!mkEsc && mkLen == 7 && spanEqExact(mkStart, "payload")) {
+                                hasPayload = true
+                                if (!skipValue(1)) return null
+                            } else if (!mkEsc && mkLen == 3 && spanEqExact(mkStart, "api")) {
+                                if (!readStringSpan()) return null
+                                hasMsgApi = true
+                            } else if (!mkEsc && mkLen == 8 && spanEqExact(mkStart, "provider")) {
+                                if (!readStringSpan()) return null
+                                hasMsgProvider = true
+                            } else if (!mkEsc && mkLen == 5 && spanEqExact(mkStart, "model")) {
+                                if (!readStringSpan()) return null
+                                hasMsgModel = true
+                            } else if (!mkEsc && mkLen == 10 && spanEqExact(mkStart, "stopReason")) {
+                                if (!readStringSpan()) return null
+                                hasMsgStopReason = true
+                            } else if (!mkEsc && mkLen == 10 && spanEqExact(mkStart, "toolCallId")) {
+                                if (!readStringSpan()) return null
+                                hasMsgToolCallId = true
+                            } else if (!mkEsc && mkLen == 8 && spanEqExact(mkStart, "toolName")) {
+                                if (!readStringSpan()) return null
+                                hasMsgToolName = true
+                            } else {
                                 if (!skipValue(1)) return null
                             }
                         }
                     } else if (!skipValue(0)) return null
-                    8 -> if (spanEqExact(kStart, "parentId")) {
-                        skipWs()
-                        if (pos + 4 <= len && rawLine.regionMatches(pos, "null", 0, 4)) {
-                            pos += 4
-                            parentId = null
-                            hasParentId = true
-                        } else if (readStringSpan() && !strEscaped) {
-                            parentId = rawLine.substring(strStart, strEnd)
-                            hasParentId = true
-                        } else {
-                            return null
+                    8 -> when {
+                        spanEqExact(kStart, "parentId") -> {
+                            skipWs()
+                            if (pos + 4 <= len && rawLine.regionMatches(pos, "null", 0, 4)) {
+                                pos += 4
+                                parentId = null
+                                hasParentId = true
+                            } else if (readStringSpan() && !strEscaped) {
+                                parentId = rawLine.substring(strStart, strEnd)
+                                hasParentId = true
+                            } else {
+                                return null
+                            }
                         }
-                    } else if (!skipValue(0)) return null
+                        spanEqExact(kStart, "provider") -> {
+                            if (!readStringSpan() || strEnd == strStart) return null
+                            hasUsageProvider = true
+                        }
+                        else -> if (!skipValue(0)) return null
+                    }
                     9 -> if (spanEqExact(kStart, "timestamp")) {
                         if (!readStringSpan() || strEnd == strStart) return null
                         hasTimestamp = true
@@ -1029,15 +1114,22 @@ public class SessionManager private constructor(
             if (!hasParentId || !hasTimestamp) return null
             return when (type) {
                 "message" -> {
-                    if (messageRole == null || !hasMessageContentOrPayload) return null
-                    EntrySlot(entryId, parentId, type, messageRole = messageRole, rawLine = rawLine)
+                    val role = messageRole ?: return null
+                    val schemaOk = when (role) {
+                        "user", "system" -> hasValidContent
+                        "assistant" -> hasValidContent && hasMsgApi && hasMsgProvider && hasMsgModel && hasMsgStopReason
+                        "toolResult" -> hasValidContent && hasMsgToolCallId && hasMsgToolName
+                        else -> hasPayload || hasValidContent
+                    }
+                    if (!schemaOk) return null
+                    EntrySlot(entryId, parentId, type, messageRole = role, rawLine = rawLine)
                 }
                 "custom" -> {
                     if (customType == null) return null
                     EntrySlot(entryId, parentId, type, customType = customType, rawLine = rawLine)
                 }
                 "usage" -> {
-                    if (!hasUsageObj) return null
+                    if (!hasUsageObj || !hasUsageKind || !hasUsageProvider || !hasUsageModel) return null
                     EntrySlot(entryId, parentId, type, rawLine = rawLine)
                 }
                 else -> null

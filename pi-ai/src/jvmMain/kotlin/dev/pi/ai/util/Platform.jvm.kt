@@ -135,7 +135,7 @@ private fun parseHttpProxy(rawUrl: String?): Proxy? {
     return Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(host, port))
 }
 
-private fun buildEnvProxySelector(): ProxySelector? {
+internal fun buildEnvProxySelector(): ProxySelector? {
     val httpsProxy = parseHttpProxy(getEnv("HTTPS_PROXY") ?: getEnv("https_proxy"))
     val httpProxy = parseHttpProxy(getEnv("HTTP_PROXY") ?: getEnv("http_proxy"))
     if (httpsProxy == null && httpProxy == null) return null

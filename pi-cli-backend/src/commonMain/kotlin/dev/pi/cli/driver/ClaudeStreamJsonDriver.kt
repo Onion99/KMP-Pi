@@ -580,9 +580,6 @@ public class ClaudeStreamJsonDriver(
                     }
                 }
             }
-            if (assembler.isFinished) {
-                return CliTurnOutcome(emptyList(), conn.sessionId, "claude-stream-json")
-            }
             throw ce
         }
     }

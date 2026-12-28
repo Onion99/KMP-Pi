@@ -61,6 +61,7 @@ import dev.pi.ai.util.IdentityCache
 import dev.pi.ai.util.ProviderHttpException
 import dev.pi.ai.util.StreamingTextAccumulator
 import dev.pi.ai.util.StreamingToolJsonAccumulator
+import dev.pi.ai.util.buildEnvProxySelector
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.getCurrentSystemPrompt
@@ -79,9 +80,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -130,6 +133,7 @@ public class OpenAiSdkCompletionsApi(
                 withCancelableOkHttpStream(
                     maxRetries = (options.maxRetries ?: 2).coerceAtLeast(0),
                     maxRetryDelayMs = options.maxRetryDelayMs ?: 60_000L,
+                    headerTimeoutMs = options.timeoutMs?.takeIf { it > 0L },
                     translateOpenError = ::translateOpenAiServiceException,
                     open = {
                         binding.client.chat().completions().createStreaming(params, binding.requestOptions)
@@ -162,7 +166,9 @@ public class OpenAiSdkCompletionsApi(
             stream.send(AssistantMessageEvent.ToolCallEnd(acc.contentIndex, tc, state.output))
         }
 
+        val prematureEof = !state.sawFinishReason && state.output.stopReason == StopReason.PENDING
         val finalReason = when {
+            prematureEof -> StopReason.ERROR
             state.output.stopReason != StopReason.PENDING -> state.output.stopReason
             state.toolCallsByIndex.isNotEmpty() -> StopReason.TOOL_USE
             else -> StopReason.STOP
@@ -170,10 +176,12 @@ public class OpenAiSdkCompletionsApi(
         val finalMsg = state.output.copy(
             content = state.blocks.toList(),
             stopReason = finalReason,
-            errorMessage = if (finalReason == StopReason.ERROR && state.output.errorMessage == null) {
-                "OpenAI stream terminated with finish_reason=${state.output.rawStopReason ?: "error"}"
-            } else {
-                state.output.errorMessage
+            errorMessage = when {
+                prematureEof && state.output.errorMessage == null ->
+                    "OpenAI stream ended prematurely before completion (missing finish_reason)"
+                finalReason == StopReason.ERROR && state.output.errorMessage == null ->
+                    "OpenAI stream terminated with finish_reason=${state.output.rawStopReason ?: "error"}"
+                else -> state.output.errorMessage
             },
         )
         if (finalReason == StopReason.ERROR) {
@@ -191,6 +199,7 @@ public class OpenAiSdkCompletionsApi(
         val blocks: MutableList<ContentBlock> = mutableListOf()
         val toolCallsByIndex: LinkedHashMap<Int, ToolCallAccHolder> = LinkedHashMap()
         var started: Boolean = false
+        var sawFinishReason: Boolean = false
         var activeBlockType: String? = null
         var activeBlockIndex: Int = -1
         var activeAcc: StreamingTextAccumulator? = null
@@ -309,8 +318,14 @@ public class OpenAiSdkCompletionsApi(
         if (!tcDeltas.isNullOrEmpty()) {
             state.closeActiveBlock()
             for (tc in tcDeltas) {
-                val tcIdx = tc.index().orElse(0L).toInt()
+                val explicitIndex = if (tc.index().isPresent) tc.index().get().toInt() else null
                 val tcId = tc.id().orElse(null)
+                val tcIdx = when {
+                    explicitIndex != null -> explicitIndex
+                    !tcId.isNullOrEmpty() -> state.toolCallsByIndex.entries.firstOrNull { it.value.id == tcId }?.key
+                        ?: generateSequence(0) { it + 1 }.first { it !in state.toolCallsByIndex }
+                    else -> state.toolCallsByIndex.keys.lastOrNull() ?: 0
+                }
                 val fn = tc.function().orElse(null)
                 val fnName = fn?.name()?.orElse(null)
                 val fnArgs = fn?.arguments()?.orElse(null)
@@ -344,6 +359,9 @@ public class OpenAiSdkCompletionsApi(
 
         choice.finishReason().orElse(null)?.let { fr ->
             val raw = fr.asString()
+            if (raw.isNotBlank()) {
+                state.sawFinishReason = true
+            }
             val mapped = when (raw) {
                 "stop" -> StopReason.STOP
                 "length" -> StopReason.LENGTH
@@ -455,11 +473,16 @@ public class OpenAiSdkCompletionsApi(
                         assistantBuilder.content(sanitizeSurrogates(text))
                     }
                     val thinkingBlocks = msg.content.filterIsInstance<ThinkingContent>().filter { it.thinking.isNotEmpty() }
-                    val replayField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
+                    val compatReasoningField = model.compat?.reasoningField?.takeIf { it.isNotBlank() }
+                    val requiresReasoningField = model.compat?.requiresReasoningContentOnAssistantMessages == true
+                    val replayField = compatReasoningField
                         ?: thinkingBlocks.firstNotNullOfOrNull { it.thinkingSignature?.takeIf { s -> s in DEFAULT_SDK_REASONING_KEYS } }
+                        ?: if (requiresReasoningField) "reasoning_content" else null
                     if (thinkingBlocks.isNotEmpty() && replayField != null) {
                         val combined = thinkingBlocks.joinToString("\n\n") { sanitizeSurrogates(it.thinking) }
                         assistantBuilder.putAdditionalProperty(replayField, JsonValue.from(combined))
+                    } else if (requiresReasoningField && replayField != null) {
+                        assistantBuilder.putAdditionalProperty(replayField, JsonValue.from(""))
                     }
                     for (tc in toolCalls) {
                         assistantBuilder.addToolCall(
@@ -696,6 +719,7 @@ public class OpenAiSdkResponsesApi(
                 withCancelableOkHttpStream(
                     maxRetries = (options.maxRetries ?: 2).coerceAtLeast(0),
                     maxRetryDelayMs = options.maxRetryDelayMs ?: 60_000L,
+                    headerTimeoutMs = options.timeoutMs?.takeIf { it > 0L },
                     translateOpenError = ::translateOpenAiServiceException,
                     open = {
                         binding.client.responses().createStreaming(params, binding.requestOptions)
@@ -1498,6 +1522,9 @@ internal class InFlightOkHttpCanceller {
     private var cancelled = false
     private var currentCall: okhttp3.Call? = null
     private var openResource: AutoCloseable? = null
+    @Volatile
+    var lastErrorResponseHeaders: Map<String, String> = emptyMap()
+        private set
 
     fun attachCall(call: okhttp3.Call) {
         val shouldCancel = synchronized(lock) {
@@ -1507,6 +1534,21 @@ internal class InFlightOkHttpCanceller {
         if (shouldCancel) {
             runCatching { call.cancel() }
         }
+    }
+
+    fun recordErrorResponseHeaders(headers: okhttp3.Headers) {
+        val map = LinkedHashMap<String, String>()
+        for (i in 0 until headers.size) {
+            val k = headers.name(i).lowercase()
+            if (k == "retry-after" || k == "retry-after-ms" || k == "x-should-retry") {
+                map[k] = headers.value(i)
+            }
+        }
+        lastErrorResponseHeaders = map
+    }
+
+    fun clearErrorResponseHeaders() {
+        lastErrorResponseHeaders = emptyMap()
     }
 
     fun attachResource(resource: AutoCloseable): Boolean {
@@ -1523,6 +1565,11 @@ internal class InFlightOkHttpCanceller {
             return false
         }
         return true
+    }
+
+    fun cancelCurrentCallOnly() {
+        val callToCancel = synchronized(lock) { currentCall }
+        callToCancel?.let { runCatching { it.cancel() } }
     }
 
     fun cancel() {
@@ -1543,8 +1590,13 @@ internal val activeOkHttpCanceller: ThreadLocal<InFlightOkHttpCanceller> = Threa
 
 internal val okHttpCancellationInterceptor: okhttp3.Interceptor = okhttp3.Interceptor { chain ->
     val call = chain.call()
-    activeOkHttpCanceller.get()?.attachCall(call)
-    chain.proceed(chain.request())
+    val canceller = activeOkHttpCanceller.get()
+    canceller?.attachCall(call)
+    val resp = chain.proceed(chain.request())
+    if (!resp.isSuccessful && canceller != null) {
+        canceller.recordErrorResponseHeaders(resp.headers)
+    }
+    resp
 }
 
 internal fun translateOpenAiServiceException(t: Throwable): Throwable {
@@ -1578,6 +1630,7 @@ internal fun translateOpenAiServiceException(t: Throwable): Throwable {
 internal suspend fun <T : AutoCloseable, R> withCancelableOkHttpStream(
     maxRetries: Int = 0,
     maxRetryDelayMs: Long = 60_000L,
+    headerTimeoutMs: Long? = null,
     translateOpenError: (Throwable) -> Throwable = { it },
     open: () -> T,
     block: suspend CoroutineScope.(T) -> R,
@@ -1593,17 +1646,40 @@ internal suspend fun <T : AutoCloseable, R> withCancelableOkHttpStream(
             }
         }
     }
+    val effectiveHeaderTimeout = headerTimeoutMs?.takeIf { it > 0L }
     val resource: T = try {
         withProviderRetry(maxRetries = maxRetries, maxRetryDelayMs = maxRetryDelayMs) {
             ensureActive()
+            canceller.clearErrorResponseHeaders()
+            val attemptHeadersReceived = java.util.concurrent.atomic.AtomicBoolean(false)
+            val attemptTimedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+            val headerTimer: Job? = if (effectiveHeaderTimeout != null) {
+                launch(Dispatchers.Default) {
+                    delay(effectiveHeaderTimeout)
+                    if (!attemptHeadersReceived.get()) {
+                        attemptTimedOut.set(true)
+                        canceller.cancelCurrentCallOnly()
+                    }
+                }
+            } else {
+                null
+            }
             val prev = activeOkHttpCanceller.get()
             activeOkHttpCanceller.set(canceller)
             try {
-                open()
+                val opened = open()
+                attemptHeadersReceived.set(true)
+                headerTimer?.cancel()
+                opened
             } catch (t: Throwable) {
+                headerTimer?.cancel()
                 currentCoroutineContext().ensureActive()
+                if (attemptTimedOut.get()) {
+                    throw IllegalStateException("Request timed out after ${effectiveHeaderTimeout}ms")
+                }
                 throw translateOpenError(t)
             } finally {
+                headerTimer?.cancel()
                 if (prev == null) activeOkHttpCanceller.remove() else activeOkHttpCanceller.set(prev)
             }
         }
@@ -1791,7 +1867,6 @@ internal fun acquireOpenAiSdkClient(
     }
     val effectiveBaseUrl = model.baseUrl.trimEnd('/')
     val effectiveKey = apiKey ?: "placeholder"
-    val timeoutMs = options.timeoutMs?.takeIf { it > 0L } ?: DEFAULT_OPENAI_SDK_TIMEOUT.toMillis()
     val bearerToken = if (authHeader != null && authHeader.startsWith("Bearer ", ignoreCase = true)) {
         authHeader.substring(7).trim()
     } else if (authHeader == null) {
@@ -1803,11 +1878,18 @@ internal fun acquireOpenAiSdkClient(
         baseUrl = effectiveBaseUrl,
     )
     val lease = pool.acquire(cacheKey) {
-        val builder = OpenAIOkHttpClient.builder()
-            .maxRetries(0)
-            .timeout(DEFAULT_OPENAI_SDK_TIMEOUT)
-            .apiKey("placeholder")
+        val okHttpBuilder = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(Duration.ZERO)
+            .readTimeout(Duration.ZERO)
+            .writeTimeout(Duration.ZERO)
+            .callTimeout(Duration.ZERO)
             .addInterceptor(okHttpCancellationInterceptor)
+        buildEnvProxySelector()?.let { okHttpBuilder.proxySelector(it) }
+        val builder = OpenAIOkHttpClient.builder()
+            .okHttpClient(okHttpBuilder.build())
+            .maxRetries(0)
+            .timeout(Duration.ZERO)
+            .apiKey("placeholder")
         if (effectiveBaseUrl.isNotBlank()) {
             builder.baseUrl(effectiveBaseUrl)
         }
@@ -1826,8 +1908,10 @@ internal fun acquireOpenAiSdkClient(
                 b.putHeader("Authorization", authHeader!!)
             }
         }
+        // Header-only timeouts are enforced by withCancelableOkHttpStream so healthy long streams
+        // are never aborted by OkHttp's total-request callTimeout.
         val requestOptions = RequestOptions.builder()
-            .timeout(Duration.ofMillis(timeoutMs))
+            .timeout(Duration.ZERO)
             .build()
         return OpenAiSdkRequestBinding(
             lease = lease,

@@ -269,19 +269,57 @@ public class MingwStdioTransport(
                         jobHandle = null
                     }
                 }
+                if (closed) {
+                    if (jobHandle != null) {
+                        TerminateJobObject(jobHandle, 1u)
+                        CloseHandle(jobHandle)
+                    }
+                    pi.hProcess?.let {
+                        TerminateProcess(it, 1u)
+                        WaitForSingleObject(it, 1_000u)
+                        CloseHandle(it)
+                    }
+                    pi.hThread?.let { CloseHandle(it) }
+                    stdinWrite.value?.let { CloseHandle(it) }
+                    stdoutRead.value?.let { CloseHandle(it) }
+                    stderrRead.value?.let { CloseHandle(it) }
+                    throw McpConnectionClosedError("StdioTransport closed during start")
+                }
                 ResumeThread(pi.hThread)
 
                 val stdoutHandle = stdoutRead.value!!
                 val stderrHandle = stderrRead.value!!
                 val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-                handleLock.withLock {
-                    hProcess = pi.hProcess
-                    hThread = pi.hThread
-                    hJob = jobHandle
-                    hStdinWrite = stdinWrite.value
-                    hStdoutRead = stdoutHandle
-                    hStderrRead = stderrHandle
-                    scope = readerScope
+                val abortedDuringStart = handleLock.withLock {
+                    if (closed) {
+                        true
+                    } else {
+                        hProcess = pi.hProcess
+                        hThread = pi.hThread
+                        hJob = jobHandle
+                        hStdinWrite = stdinWrite.value
+                        hStdoutRead = stdoutHandle
+                        hStderrRead = stderrHandle
+                        scope = readerScope
+                        false
+                    }
+                }
+                if (abortedDuringStart) {
+                    readerScope.cancel()
+                    if (jobHandle != null) {
+                        TerminateJobObject(jobHandle, 1u)
+                        CloseHandle(jobHandle)
+                    }
+                    pi.hProcess?.let {
+                        TerminateProcess(it, 1u)
+                        WaitForSingleObject(it, 1_000u)
+                        CloseHandle(it)
+                    }
+                    pi.hThread?.let { CloseHandle(it) }
+                    stdinWrite.value?.let { CloseHandle(it) }
+                    CloseHandle(stdoutHandle)
+                    CloseHandle(stderrHandle)
+                    throw McpConnectionClosedError("StdioTransport closed during start")
                 }
                 val errJob = readerScope.launch {
                     runBlockingPipeReadLoop(handle = stderrHandle, isStdout = false)
@@ -409,75 +447,84 @@ public class MingwStdioTransport(
     }
 
     override suspend fun close() {
-        if (closed && !hasOpenResources()) return
         closed = true
         withContext(NonCancellable + Dispatchers.IO) {
-            // Only close hStdinWrite while holding writeMutex so we never race with an in-flight
-            // WriteFile (Win32 HANDLE-reuse UB). If send() is blocked on a full pipe, terminating the
-            // child/job closes the pipe's read end immediately, unblocking WriteFile with ERROR_BROKEN_PIPE.
-            var sentGracefulEof = false
-            if (writeMutex.tryLock()) {
-                try {
-                    closeHandleOnce({ hStdinWrite }, { hStdinWrite = it })
-                    sentGracefulEof = true
-                } finally {
-                    writeMutex.unlock()
+            closeActiveResources()
+            startMutex.withLock {
+                if (hasOpenResources()) {
+                    closeActiveResources()
                 }
             }
-
-            val procH = takeHandle({ hProcess }, { hProcess = it })
-            val jobH = takeHandle({ hJob }, { hJob = it })
-            if (procH != null) {
-                val exitedGracefully = if (sentGracefulEof) {
-                    val graceMs = minOf(500L, options.closeTimeoutMs).coerceAtLeast(0L)
-                    WaitForSingleObject(procH, graceMs.toUInt()) == WAIT_OBJECT_0.convert<UInt>()
-                } else {
-                    false
-                }
-                if (!exitedGracefully) {
-                    if (jobH != null) TerminateJobObject(jobH, 1u)
-                    TerminateProcess(procH, 1u)
-                    WaitForSingleObject(procH, 1_000u)
-                }
-            }
-            // Close the KILL_ON_JOB_CLOSE job object before joining pipe readers so any orphaned
-            // grandchild still holding stdout/stderr handles is terminated immediately.
-            if (jobH != null) {
-                CloseHandle(jobH)
-            }
-            // Wait for any blocked WriteFile to exit (pipe is broken now) and close stdin cleanly.
-            writeMutex.withLock {
-                closeHandleOnce({ hStdinWrite }, { hStdinWrite = it })
-            }
-
-            val rj = readerJob
-            readerJob = null
-            val ej = stderrJob
-            stderrJob = null
-            rj?.cancel()
-            ej?.cancel()
-            withTimeoutOrNull(1_000L) {
-                runCatching { rj?.join() }
-                runCatching { ej?.join() }
-            }
-            val scopeToCancel = handleLock.withLock {
-                val s = scope
-                scope = null
-                s
-            }
-            scopeToCancel?.cancel()
-
-            // Only close pipe read handles once their reader coroutines have exited ReadFile (avoid Win32 handle-reuse UB).
-            if (rj == null || rj.isCompleted) {
-                closeHandleOnce({ hStdoutRead }, { hStdoutRead = it })
-            }
-            if (ej == null || ej.isCompleted) {
-                closeHandleOnce({ hStderrRead }, { hStderrRead = it })
-            }
-            closeHandleOnce({ hThread }, { hThread = it })
-            if (procH != null) CloseHandle(procH)
         }
         emitClose()
+    }
+
+    private suspend fun closeActiveResources() {
+        if (!hasOpenResources()) return
+        // Only close hStdinWrite while holding writeMutex so we never race with an in-flight
+        // WriteFile (Win32 HANDLE-reuse UB). If send() is blocked on a full pipe, terminating the
+        // child/job closes the pipe's read end immediately, unblocking WriteFile with ERROR_BROKEN_PIPE.
+        var sentGracefulEof = false
+        if (writeMutex.tryLock()) {
+            try {
+                closeHandleOnce({ hStdinWrite }, { hStdinWrite = it })
+                sentGracefulEof = true
+            } finally {
+                writeMutex.unlock()
+            }
+        }
+
+        val procH = takeHandle({ hProcess }, { hProcess = it })
+        val jobH = takeHandle({ hJob }, { hJob = it })
+        if (procH != null) {
+            val exitedGracefully = if (sentGracefulEof) {
+                val graceMs = minOf(500L, options.closeTimeoutMs).coerceAtLeast(0L)
+                WaitForSingleObject(procH, graceMs.toUInt()) == WAIT_OBJECT_0.convert<UInt>()
+            } else {
+                false
+            }
+            if (!exitedGracefully) {
+                if (jobH != null) TerminateJobObject(jobH, 1u)
+                TerminateProcess(procH, 1u)
+                WaitForSingleObject(procH, 1_000u)
+            }
+        }
+        // Close the KILL_ON_JOB_CLOSE job object before joining pipe readers so any orphaned
+        // grandchild still holding stdout/stderr handles is terminated immediately.
+        if (jobH != null) {
+            CloseHandle(jobH)
+        }
+        // Wait for any blocked WriteFile to exit (pipe is broken now) and close stdin cleanly.
+        writeMutex.withLock {
+            closeHandleOnce({ hStdinWrite }, { hStdinWrite = it })
+        }
+
+        val rj = readerJob
+        readerJob = null
+        val ej = stderrJob
+        stderrJob = null
+        rj?.cancel()
+        ej?.cancel()
+        withTimeoutOrNull(1_000L) {
+            runCatching { rj?.join() }
+            runCatching { ej?.join() }
+        }
+        val scopeToCancel = handleLock.withLock {
+            val s = scope
+            scope = null
+            s
+        }
+        scopeToCancel?.cancel()
+
+        // Only close pipe read handles once their reader coroutines have exited ReadFile (avoid Win32 handle-reuse UB).
+        if (rj == null || rj.isCompleted) {
+            closeHandleOnce({ hStdoutRead }, { hStdoutRead = it })
+        }
+        if (ej == null || ej.isCompleted) {
+            closeHandleOnce({ hStderrRead }, { hStderrRead = it })
+        }
+        closeHandleOnce({ hThread }, { hThread = it })
+        if (procH != null) CloseHandle(procH)
     }
 }
 

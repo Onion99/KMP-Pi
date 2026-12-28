@@ -504,6 +504,24 @@ private fun streamUtf8LinesBounded(
     return lineIdx
 }
 
+private val jvmSpillShutdownHookRegistered = AtomicBoolean(false)
+
+private fun ensureJvmSpillShutdownHookRegistered() {
+    if (!jvmSpillShutdownHookRegistered.compareAndSet(false, true)) return
+    runCatching {
+        Runtime.getRuntime().addShutdownHook(
+            Thread(
+                {
+                    for (path in drainRetainedSpillFiles()) {
+                        runCatching { File(path).delete() }
+                    }
+                },
+                "pi-spill-cleanup",
+            ),
+        )
+    }
+}
+
 private class JvmProcessExecutor : ProcessExecutor {
     override suspend fun execute(
         command: String,
@@ -548,6 +566,26 @@ private class JvmProcessExecutor : ProcessExecutor {
         maxTailBytes = maxTailBytes,
         createSpillFile = createSpillFile,
         onOutputChunk = onOutputChunk,
+        maxSpillBytes = DEFAULT_MAX_SPILL_BYTES,
+    )
+
+    override suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        maxSpillBytes: Long,
+        onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runProcess(
+        cmdList = resolveJvmShellCommand(command, shell),
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        onOutputChunk = onOutputChunk,
+        maxSpillBytes = maxSpillBytes,
     )
 
     private suspend fun runProcess(
@@ -557,6 +595,7 @@ private class JvmProcessExecutor : ProcessExecutor {
         maxTailBytes: Int?,
         createSpillFile: (() -> String)?,
         onOutputChunk: suspend (String) -> Unit,
+        maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
     ): ProcessResult = withContext(Dispatchers.IO) {
         coroutineScope {
             ensureActive()
@@ -577,6 +616,38 @@ private class JvmProcessExecutor : ProcessExecutor {
             var totalNewlines = 0
             var spillPath: String? = null
             var spillOut: BufferedOutputStream? = null
+            var spillBytesWritten = 0L
+            var spillCapped = false
+            val effectiveMaxSpill = maxSpillBytes.coerceAtLeast(0L)
+
+            fun writeBoundedSpill(out: BufferedOutputStream, data: ByteArray) {
+                if (spillCapped) return
+                val remaining = effectiveMaxSpill - spillBytesWritten
+                if (remaining <= 0L) {
+                    spillCapped = true
+                    runCatching {
+                        out.write("\n... [spill truncated at $effectiveMaxSpill bytes]\n".toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                        out.close()
+                    }
+                    spillOut = null
+                    return
+                }
+                val toWrite = minOf(data.size.toLong(), remaining).toInt()
+                if (toWrite > 0) {
+                    out.write(data, 0, toWrite)
+                    spillBytesWritten += toWrite.toLong()
+                }
+                if (toWrite < data.size || spillBytesWritten >= effectiveMaxSpill) {
+                    spillCapped = true
+                    runCatching {
+                        out.write("\n... [spill truncated at $effectiveMaxSpill bytes]\n".toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                        out.close()
+                    }
+                    spillOut = null
+                }
+            }
 
             val finished = AtomicBoolean(false)
             val timedOut = AtomicBoolean(false)
@@ -598,17 +669,21 @@ private class JvmProcessExecutor : ProcessExecutor {
                 }
                 val bytes = chunk.toByteArray(StandardCharsets.UTF_8)
                 totalBytes += bytes.size.toLong()
-                if (spillOut != null) {
-                    spillOut!!.write(bytes)
-                } else if (maxTailBytes != null && totalBytes > maxTailBytes.toLong() && createSpillFile != null) {
+                val currentOut = spillOut
+                if (currentOut != null) {
+                    writeBoundedSpill(currentOut, bytes)
+                } else if (!spillCapped && maxTailBytes != null && totalBytes > maxTailBytes.toLong() && createSpillFile != null && effectiveMaxSpill > 0L) {
                     val path = createSpillFile()
                     spillPath = path
+                    ensureJvmSpillShutdownHookRegistered()
+                    registerSpillFileForCleanup(path) { p -> runCatching { File(p).delete() } }
                     val out = BufferedOutputStream(FileOutputStream(File(path)), 32768)
                     spillOut = out
                     for (prev in tailChunks!!) {
-                        out.write(prev.toByteArray(StandardCharsets.UTF_8))
+                        val active = spillOut ?: break
+                        writeBoundedSpill(active, prev.toByteArray(StandardCharsets.UTF_8))
                     }
-                    out.write(bytes)
+                    spillOut?.let { writeBoundedSpill(it, bytes) }
                 }
                 tailChunks!!.addLast(chunk)
                 tailChunkBytes!!.addLast(bytes.size)

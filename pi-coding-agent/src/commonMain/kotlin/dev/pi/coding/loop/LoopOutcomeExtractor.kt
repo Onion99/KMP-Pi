@@ -11,6 +11,7 @@ import dev.pi.coding.extensions.PiExtension
 import dev.pi.coding.extensions.PiExtensionApi
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -306,6 +307,8 @@ public object LoopOutcomeExtractor {
                 timeoutMs = verifier.timeoutMs,
                 maxTailBytes = verifier.maxOutputChars.coerceAtLeast(1024),
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             return outcome.copy(
                 verdict = if (outcome.verdict.equals("DONE", true) || outcome.verdict.equals("APPROVED", true)) "REVISE" else outcome.verdict,

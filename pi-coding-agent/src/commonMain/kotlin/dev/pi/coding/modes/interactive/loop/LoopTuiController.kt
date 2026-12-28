@@ -22,7 +22,10 @@ import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 
 private const val MAX_EXPANDED_LOOP_STEPS: Int = 3
@@ -519,6 +522,25 @@ public class LoopTuiController(
         collectorJob = null
         if (h != null && h.isActive) {
             scope.launch { runCatching { h.stop("InteractiveMode exited") } }
+        }
+    }
+
+    /**
+     * Suspends until the active loop run stops and finishes its NonCancellable teardown
+     * (child process shutdown, worktree cleanup, final checkpoint), bounded by [timeoutMs].
+     */
+    public suspend fun shutdownAndAwait(timeoutMs: Long = 5_000L) {
+        val h = activeHandle
+        collectorJob?.cancel()
+        collectorJob = null
+        if (h != null && h.isActive) {
+            withContext(NonCancellable) {
+                withTimeoutOrNull(timeoutMs) {
+                    runCatching { h.stop("InteractiveMode exited") }
+                    runCatching { h.awaitCompletion() }
+                }
+            }
+            lastSnapshot = h.snapshot.value
         }
     }
 

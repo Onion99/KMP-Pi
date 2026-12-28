@@ -6,8 +6,10 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.UByteVar
 import kotlinx.cinterop.UIntVar
+import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
@@ -16,6 +18,7 @@ import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
+import kotlinx.cinterop.wcstr
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -35,28 +38,32 @@ import platform.posix.S_IFREG
 import platform.posix.WSADATA
 import platform.posix.WSAGetLastError
 import platform.posix.WSAStartup
+import platform.posix._wfopen
 import platform.posix.accept
 import platform.posix.bind
 import platform.posix.closesocket
 import platform.posix.fclose
-import platform.posix.fopen
+import platform.posix.fread
 import platform.posix.fwrite
-import platform.posix.getenv
 import platform.posix.getsockname
 import platform.posix.listen
-import platform.posix.mkdir
 import platform.posix.recv
 import platform.posix.send
 import platform.posix.sockaddr
 import platform.posix.sockaddr_in
 import platform.posix.socket
-import platform.posix.stat
 import platform.windows.CRYPT_SILENT
 import platform.windows.CRYPT_VERIFYCONTEXT
+import platform.windows.CreateDirectoryW
 import platform.windows.CryptAcquireContextW
 import platform.windows.CryptGenRandom
 import platform.windows.CryptReleaseContext
+import platform.windows.DeleteFileW
+import platform.windows.FILE_ATTRIBUTE_DIRECTORY
 import platform.windows.FIONBIO
+import platform.windows.GET_FILEEX_INFO_LEVELS
+import platform.windows.GetEnvironmentVariableW
+import platform.windows.GetFileAttributesExW
 import platform.windows.HCRYPTPROVVar
 import platform.windows.MOVEFILE_REPLACE_EXISTING
 import platform.windows.MOVEFILE_WRITE_THROUGH
@@ -64,6 +71,7 @@ import platform.windows.MoveFileExW
 import platform.windows.PROV_RSA_FULL
 import platform.windows.SW_SHOWNORMAL
 import platform.windows.ShellExecuteW
+import platform.windows.WIN32_FILE_ATTRIBUTE_DATA
 import platform.windows.ioctlsocket
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
@@ -99,11 +107,19 @@ internal actual fun nativeSecureRandomBytes(size: Int): ByteArray {
     return out
 }
 
-internal actual fun nativeMkdir(path: String): Boolean = mkdir(path) == 0
+private fun getWin32AuthEnv(name: String): String? = memScoped {
+    val cap = 32768
+    val buf = allocArray<UShortVar>(cap)
+    val len = GetEnvironmentVariableW(name, buf, cap.convert()).toInt()
+    if (len in 1 until cap) buf.toKString() else null
+}
+
+internal actual fun nativeMkdir(path: String): Boolean =
+    CreateDirectoryW(path, null) != 0
 
 internal actual fun nativeHomeDir(): String =
-    getenv("USERPROFILE")?.toKString()?.takeIf { it.isNotBlank() }
-        ?: getenv("HOME")?.toKString()?.takeIf { it.isNotBlank() }
+    getWin32AuthEnv("USERPROFILE")?.takeIf { it.isNotBlank() }
+        ?: getWin32AuthEnv("HOME")?.takeIf { it.isNotBlank() }
         ?: "."
 
 internal actual val nativePathSeparator: Char = '\\'
@@ -122,12 +138,18 @@ internal actual fun nativeAtomicReplaceFile(from: String, to: String): Boolean =
     MoveFileExW(from, to, (MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH).convert()) != 0
 
 internal actual fun nativeIsRegularFile(path: String): Boolean = memScoped {
-    val st = alloc<stat>()
-    stat(path, st.ptr) == 0 && (st.st_mode.toInt() and S_IFMT) == S_IFREG
+    val data = alloc<WIN32_FILE_ATTRIBUTE_DATA>()
+    if (GetFileAttributesExW(path, GET_FILEEX_INFO_LEVELS.GetFileExInfoStandard, data.ptr) == 0) {
+        false
+    } else {
+        (data.dwFileAttributes and FILE_ATTRIBUTE_DIRECTORY.convert()) == 0u
+    }
 }
 
 internal actual fun nativeWriteSecretFile(path: String, bytes: ByteArray) {
-    val fp = fopen(path, "wb") ?: throw IllegalStateException("Cannot open secret file for writing: $path")
+    val fp = memScoped {
+        _wfopen(path.wcstr.ptr, "wb".wcstr.ptr)
+    } ?: throw IllegalStateException("Cannot open secret file for writing: $path")
     try {
         if (bytes.isNotEmpty()) {
             bytes.usePinned { pinned ->
@@ -143,9 +165,44 @@ internal actual fun nativeWriteSecretFile(path: String, bytes: ByteArray) {
 }
 
 internal actual fun nativeFileStatStamp(path: String): Pair<Long, Long>? = memScoped {
-    val st = alloc<stat>()
-    if (stat(path, st.ptr) != 0) null
-    else st.st_mtime to st.st_size.toLong()
+    val data = alloc<WIN32_FILE_ATTRIBUTE_DATA>()
+    if (GetFileAttributesExW(path, GET_FILEEX_INFO_LEVELS.GetFileExInfoStandard, data.ptr) == 0) {
+        null
+    } else {
+        val mtimeTicks = ((data.ftLastWriteTime.dwHighDateTime.toULong() shl 32) or data.ftLastWriteTime.dwLowDateTime.toULong()).toLong()
+        val size64 = ((data.nFileSizeHigh.toULong() shl 32) or data.nFileSizeLow.toULong()).toLong()
+        mtimeTicks to size64
+    }
+}
+
+internal actual fun nativeReadFileTextOrNull(path: String): String? {
+    val fp = memScoped { _wfopen(path.wcstr.ptr, "rb".wcstr.ptr) } ?: return null
+    return try {
+        val chunks = mutableListOf<ByteArray>()
+        var total = 0
+        val buf = ByteArray(4096)
+        buf.usePinned { pinned ->
+            while (true) {
+                val n = fread(pinned.addressOf(0), 1u, buf.size.convert(), fp).toInt()
+                if (n <= 0) break
+                chunks += buf.copyOf(n)
+                total += n
+            }
+        }
+        val combined = ByteArray(total)
+        var pos = 0
+        for (chunk in chunks) {
+            chunk.copyInto(combined, pos)
+            pos += chunk.size
+        }
+        combined.decodeToString()
+    } finally {
+        fclose(fp)
+    }
+}
+
+internal actual fun nativeRemoveFile(path: String) {
+    DeleteFileW(path)
 }
 
 private const val WSAEWOULDBLOCK_CODE: Int = 10035

@@ -2,6 +2,7 @@ package dev.pi.ai.api
 
 import com.google.auth.oauth2.GoogleCredentials
 import com.google.genai.Client
+import com.google.genai.errors.ApiException
 import com.google.genai.types.ClientOptions
 import com.google.genai.types.Content
 import com.google.genai.types.FinishReason
@@ -14,6 +15,7 @@ import com.google.genai.types.FunctionResponseBlob
 import com.google.genai.types.FunctionResponsePart
 import com.google.genai.types.GenerateContentConfig
 import com.google.genai.types.HttpOptions
+import com.google.genai.types.HttpRetryOptions
 import com.google.genai.types.Part
 import com.google.genai.types.ThinkingConfig
 import com.google.genai.types.ToolConfig
@@ -40,7 +42,9 @@ import dev.pi.ai.model.clampThinkingLevel
 import dev.pi.ai.stream.AssistantMessageEvent
 import dev.pi.ai.stream.AssistantMessageEventStream
 import dev.pi.ai.util.IdentityCache
+import dev.pi.ai.util.ProviderHttpException
 import dev.pi.ai.util.StreamingTextAccumulator
+import dev.pi.ai.util.buildEnvProxySelector
 import dev.pi.ai.util.collapseSystemMessages
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.currentTimeMillis
@@ -48,6 +52,8 @@ import dev.pi.ai.util.getCurrentSystemPrompt
 import dev.pi.ai.util.getCurrentTools
 import dev.pi.ai.util.getEnv
 import dev.pi.ai.util.normalizeSafeToolCallId
+import dev.pi.ai.util.parseRetryAfterHeaders
+import dev.pi.ai.util.parseShouldRetryHeader
 import dev.pi.ai.util.rewriteConstAsEnumForGemini
 import dev.pi.ai.util.sanitizeSurrogates
 import dev.pi.ai.util.transformMessages
@@ -98,6 +104,7 @@ public class GoogleGenAiSdkApi(
         var activeAcc: StreamingTextAccumulator? = null
         var callCounter = 0
         var latestUsage: Usage? = null
+        var sawFinishReason = false
         val seenToolCallIds = HashSet<String>()
 
         suspend fun emitStartIfNeeded() {
@@ -130,6 +137,10 @@ public class GoogleGenAiSdkApi(
             val lease = acquireGoogleGenAiClient(model, options)
             try {
                 withCancelableOkHttpStream(
+                    maxRetries = (options.maxRetries ?: 2).coerceAtLeast(0),
+                    maxRetryDelayMs = options.maxRetryDelayMs ?: 60_000L,
+                    headerTimeoutMs = options.timeoutMs?.takeIf { it > 0L },
+                    translateOpenError = ::translateGoogleGenAiException,
                     open = { lease.client.models.generateContentStream(model.id, contents, config) },
                 ) { responseStream ->
                     for (chunk in responseStream) {
@@ -275,11 +286,15 @@ public class GoogleGenAiSdkApi(
                             }
 
                             candidate?.finishReason()?.ifPresent { fr ->
+                                val rawFr = fr.toString()
+                                if (rawFr.isNotBlank()) {
+                                    sawFinishReason = true
+                                }
                                 var mapped = mapFinishReason(fr)
                                 if (mapped == StopReason.STOP && blocks.any { it is ToolCall }) {
                                     mapped = StopReason.TOOL_USE
                                 }
-                                output = output.copy(rawStopReason = fr.toString(), stopReason = mapped, usage = latestUsage ?: output.usage)
+                                output = output.copy(rawStopReason = rawFr, stopReason = mapped, usage = latestUsage ?: output.usage)
                             }
 
                             chunk.usageMetadata().ifPresent { um ->
@@ -309,15 +324,19 @@ public class GoogleGenAiSdkApi(
         emitStartIfNeeded()
         closeActiveBlock()
 
+        val prematureEof = !sawFinishReason && output.stopReason == StopReason.PENDING
         val finalReason = when {
+            prematureEof -> StopReason.ERROR
             output.stopReason != StopReason.PENDING -> output.stopReason
             blocks.any { it is ToolCall } -> StopReason.TOOL_USE
             else -> StopReason.STOP
         }
-        val errMsg = if (finalReason == StopReason.ERROR && output.errorMessage == null) {
-            "Google GenAI stream terminated with finishReason=${output.rawStopReason ?: "ERROR"}"
-        } else {
-            output.errorMessage
+        val errMsg = when {
+            prematureEof && output.errorMessage == null ->
+                "Google GenAI stream ended prematurely before completion (missing finishReason)"
+            finalReason == StopReason.ERROR && output.errorMessage == null ->
+                "Google GenAI stream terminated with finishReason=${output.rawStopReason ?: "ERROR"}"
+            else -> output.errorMessage
         }
         val finalMsg = output.copy(
             content = blocks.toList(),
@@ -375,8 +394,10 @@ public class GoogleGenAiSdkApi(
                         "Vertex AI requires GOOGLE_CLOUD_API_KEY or GOOGLE_CLOUD_PROJECT + GOOGLE_CLOUD_LOCATION. Run `pi auth login google-vertex`.",
                     )
                 }
-                credsPath = env["GOOGLE_APPLICATION_CREDENTIALS"]?.takeIf { it.isNotBlank() }
-                    ?: getEnv("GOOGLE_APPLICATION_CREDENTIALS")?.takeIf { it.isNotBlank() }
+                credsPath = (
+                    env["GOOGLE_APPLICATION_CREDENTIALS"]?.takeIf { it.isNotBlank() }
+                        ?: getEnv("GOOGLE_APPLICATION_CREDENTIALS")?.takeIf { it.isNotBlank() }
+                    )?.let(::expandGoogleCredsHomePath)
             }
         } else {
             val effectiveHeaders = mergeRequestHeaders(
@@ -406,23 +427,29 @@ public class GoogleGenAiSdkApi(
         )
 
         return clientPool.acquire(key) {
-            val cancelableHttpClient = okhttp3.OkHttpClient.Builder()
+            val httpBuilder = okhttp3.OkHttpClient.Builder()
                 .connectTimeout(java.time.Duration.ZERO)
                 .readTimeout(java.time.Duration.ZERO)
                 .writeTimeout(java.time.Duration.ZERO)
+                .callTimeout(java.time.Duration.ZERO)
                 .addInterceptor(okHttpCancellationInterceptor)
-                .build()
+            buildEnvProxySelector()?.let { httpBuilder.proxySelector(it) }
+            val cancelableHttpClient = httpBuilder.build()
             val builder = Client.builder()
                 .clientOptions(
                     ClientOptions.builder()
                         .customHttpClient(cancelableHttpClient)
                         .build(),
                 )
+            // Disable the SDK's hardcoded 5-attempt synchronous Thread.sleep retry interceptor so
+            // retries respect options.maxRetries/maxRetryDelayMs/Retry-After via cancellable withProviderRetry.
+            val httpOptionsBuilder = HttpOptions.builder()
+                .retryOptions(HttpRetryOptions.builder().attempts(1).build())
             if (rootBase != null) {
-                val httpOptionsBuilder = HttpOptions.builder().baseUrl(rootBase)
+                httpOptionsBuilder.baseUrl(rootBase)
                 if (version != null) httpOptionsBuilder.apiVersion(version)
-                builder.httpOptions(httpOptionsBuilder.build())
             }
+            builder.httpOptions(httpOptionsBuilder.build())
             if (isVertex) {
                 builder.vertexAI(true)
                 if (effectiveKey != null) {
@@ -543,19 +570,16 @@ public class GoogleGenAiSdkApi(
             }
         }
 
-        // Apply per-request headers and timeout on GenerateContentConfig so varying headers/timeouts
-        // never thrash the pooled SDK Client or its OkHttp connection pool.
+        // Apply per-request headers on GenerateContentConfig so varying headers never thrash the
+        // pooled SDK Client. Header-only timeouts are enforced by withCancelableOkHttpStream rather
+        // than HttpOptions.timeout() (which sets a full-stream readTimeout + X-Server-Timeout header).
         val mergedHeaders = mergeRequestHeaders(
             defaults = emptyMap(),
             modelHeaders = model.headers,
             optionHeaders = options.headers,
         )
-        val timeoutMs = options.timeoutMs?.takeIf { it > 0L }?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt()
-        if (mergedHeaders.isNotEmpty() || timeoutMs != null) {
-            val reqHttp = HttpOptions.builder()
-            if (mergedHeaders.isNotEmpty()) reqHttp.headers(mergedHeaders)
-            if (timeoutMs != null) reqHttp.timeout(timeoutMs)
-            builder.httpOptions(reqHttp.build())
+        if (mergedHeaders.isNotEmpty()) {
+            builder.httpOptions(HttpOptions.builder().headers(mergedHeaders).build())
         }
 
         return builder.build()
@@ -744,4 +768,30 @@ public class GoogleGenAiSdkApi(
             }
         }
     }
+}
+
+internal fun expandGoogleCredsHomePath(path: String): String {
+    val home = System.getProperty("user.home")?.takeIf { it.isNotBlank() } ?: return path
+    val sep = java.io.File.separator
+    return when {
+        path == "~" -> home
+        path.startsWith("~/") || path.startsWith("~\\") -> home.trimEnd('/', '\\') + sep + path.substring(2)
+        else -> path
+    }
+}
+
+private fun translateGoogleGenAiException(t: Throwable): Throwable {
+    val apiEx = t as? ApiException ?: return t
+    val status = apiEx.code()
+    if (status <= 0) return t
+    val hdrs = activeOkHttpCanceller.get()?.lastErrorResponseHeaders.orEmpty()
+    val retryAfterMs = parseRetryAfterHeaders(hdrs)
+    val shouldRetry = parseShouldRetryHeader(hdrs)
+    return ProviderHttpException(
+        statusCode = status,
+        responseBody = apiEx.message ?: "",
+        retryAfterMs = retryAfterMs,
+        message = apiEx.message ?: "Google GenAI API error ($status)",
+        shouldRetryOverride = shouldRetry,
+    )
 }

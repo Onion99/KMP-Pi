@@ -445,6 +445,7 @@ private suspend fun runLoop(
             val toolResults = mutableListOf<ToolResultMessage>()
             hasMoreToolCalls = false
             var cancelledDuringTools = false
+            var localCancelDuringTools: CancellationException? = null
             if (toolCalls.isNotEmpty()) {
                 val batch = if (assistantMsg.stopReason == StopReason.LENGTH) {
                     failToolCallsFromTruncatedMessage(toolCalls, emit)
@@ -453,6 +454,7 @@ private suspend fun runLoop(
                 }
                 toolResults.addAll(batch.messages)
                 cancelledDuringTools = batch.cancelled
+                localCancelDuringTools = batch.localCancelException
                 hasMoreToolCalls = !batch.terminate && !batch.cancelled
                 for (tr in batch.messages) {
                     val agentTr = tr.toAgentMessage()
@@ -474,6 +476,7 @@ private suspend fun runLoop(
                     emit(AgentEvent.TurnEnd(assistantAgentMsg, toolResults.toList()))
                     emit(AgentEvent.AgentEnd(newMessages.snapshot))
                 }
+                localCancelDuringTools?.let { throw it }
                 return
             }
 
@@ -759,6 +762,7 @@ private data class ExecutedToolCallBatch(
     val messages: List<ToolResultMessage>,
     val terminate: Boolean,
     val cancelled: Boolean = false,
+    val localCancelException: CancellationException? = null,
 )
 
 private suspend fun failToolCallsFromTruncatedMessage(
@@ -802,15 +806,30 @@ private suspend fun executeToolCalls(
     val allOutcomes = mutableListOf<AgentToolCallOutcome>()
     val allMessages = mutableListOf<ToolResultMessage>()
     var anyCancelled = false
+    var firstLocalCancel: CancellationException? = null
 
     var i = 0
     while (i < toolCalls.size) {
         val tc = toolCalls[i]
+        if (anyCancelled) {
+            withContext(NonCancellable) { emit(AgentEvent.ToolExecutionStart(tc.id, tc.name, tc.arguments)) }
+            val outcome = AgentToolCallOutcome(tc, createErrorToolResult("Operation aborted"), isError = true)
+            withContext(NonCancellable) {
+                emitToolExecutionEnd(outcome, emit)
+                val tr = createToolResultMessage(outcome)
+                emitToolResultMessage(tr, emit)
+                allMessages += tr
+            }
+            allOutcomes += outcome
+            i++
+            continue
+        }
         val isSeq = toolsByName[tc.name]?.executionMode == ToolExecutionMode.SEQUENTIAL
         if (isSeq) {
             val batch = executeToolCallsSequential(currentContext, assistantMessage, listOf(tc), toolsByName, config, emit)
             allMessages.addAll(batch.messages)
             if (batch.cancelled) anyCancelled = true
+            if (firstLocalCancel == null && batch.localCancelException != null) firstLocalCancel = batch.localCancelException
             if (batch.terminate) {
                 allOutcomes += batch.messages.map { tr ->
                     AgentToolCallOutcome(tc, AgentToolResult(tr.content, tr.details, isError = tr.isError, terminate = true), tr.isError)
@@ -834,6 +853,7 @@ private suspend fun executeToolCalls(
             }
             allMessages.addAll(batch.messages)
             if (batch.cancelled) anyCancelled = true
+            if (firstLocalCancel == null && batch.localCancelException != null) firstLocalCancel = batch.localCancelException
             for (idx in slice.indices) {
                 val tr = batch.messages[idx]
                 allOutcomes += AgentToolCallOutcome(
@@ -849,6 +869,7 @@ private suspend fun executeToolCalls(
         messages = allMessages,
         terminate = shouldTerminateToolBatch(allOutcomes),
         cancelled = anyCancelled || !currentCoroutineContext().isActive,
+        localCancelException = firstLocalCancel,
     )
 }
 
@@ -863,10 +884,11 @@ private suspend fun executeToolCallsSequential(
     val finalizedCalls = mutableListOf<AgentToolCallOutcome>()
     val messages = mutableListOf<ToolResultMessage>()
     var cancelled = false
+    var localCancel: CancellationException? = null
 
     for (tc in toolCalls) {
         withContext(NonCancellable) { emit(AgentEvent.ToolExecutionStart(tc.id, tc.name, tc.arguments)) }
-        if (!currentCoroutineContext().isActive) {
+        if (cancelled || !currentCoroutineContext().isActive) {
             cancelled = true
             val outcome = AgentToolCallOutcome(tc, createErrorToolResult("Operation aborted"), isError = true)
             withContext(NonCancellable) {
@@ -895,22 +917,16 @@ private suspend fun executeToolCallsSequential(
                     try {
                         finalizeExecutedToolCall(currentContext, assistantMessage, prep, executed, config.afterToolCall)
                     } catch (ce: CancellationException) {
-                        val abortedOutcome = AgentToolCallOutcome(
+                        cancelled = true
+                        if (localCancel == null && currentCoroutineContext().isActive) {
+                            localCancel = ce
+                        }
+                        AgentToolCallOutcome(
                             toolCall = tc,
                             result = AgentToolResult(content = listOf(TextContent("Tool execution aborted")), isError = true),
                             isError = true,
                             durationMs = executed.durationMs,
                         )
-                        if (currentCoroutineContext().isActive) {
-                            withContext(NonCancellable) {
-                                emitToolExecutionEnd(abortedOutcome, emit)
-                                val tr = createToolResultMessage(abortedOutcome)
-                                emitToolResultMessage(tr, emit)
-                            }
-                            throw ce
-                        }
-                        cancelled = true
-                        abortedOutcome
                     }
                 }
             }
@@ -928,6 +944,7 @@ private suspend fun executeToolCallsSequential(
         messages = messages,
         terminate = shouldTerminateToolBatch(finalizedCalls),
         cancelled = cancelled || !currentCoroutineContext().isActive,
+        localCancelException = localCancel,
     )
 }
 

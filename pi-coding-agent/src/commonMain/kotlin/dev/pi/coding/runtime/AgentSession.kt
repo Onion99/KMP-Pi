@@ -1338,7 +1338,14 @@ public class AgentSession(
         excludeFromContext: Boolean = false,
         onOutputChunk: suspend (String) -> Unit = {},
     ): ProcessResult {
-        val op = sessionLock.withLock { operation() }
+        val op = sessionLock.withLock {
+            if (!excludeFromContext) {
+                check(!isStreaming && !promptRunning && activePrompts == 0) {
+                    "Cannot execute context-included bash while a prompt is active; wait for idle or set excludeFromContext=true"
+                }
+            }
+            operation()
+        }
         val res = processExecutor.executeWithSpill(
             command = command,
             cwd = cwd,
@@ -1364,10 +1371,27 @@ public class AgentSession(
             excludeFromContext = excludeFromContext,
             timestamp = currentTimeMillis(),
         ).toAgentMessage()
-        sessionLock.withLock {
-            if (isCurrent(op)) {
-                sessionManager.appendMessage(bashMsg)
-                agent.appendMessage(bashMsg)
+        // Never interleave a BashExecutionMessage into sessionManager/agent.history while a prompt
+        // turn is streaming (would split AssistantMessage(toolCalls) from its ToolResultMessage).
+        while (true) {
+            val needWaitIdle = sessionLock.withLock {
+                if (!isCurrent(op)) {
+                    false
+                } else if (isStreaming || promptRunning || activePrompts > 0) {
+                    true
+                } else {
+                    sessionManager.appendMessage(bashMsg)
+                    agent.appendMessage(bashMsg)
+                    false
+                }
+            }
+            if (!needWaitIdle) break
+            agent.waitForIdle()
+            val stillRunningPrompt = sessionLock.withLock {
+                isCurrent(op) && (isStreaming || promptRunning || activePrompts > 0)
+            }
+            if (stillRunningPrompt) {
+                delay(10L)
             }
         }
         return res.copy(

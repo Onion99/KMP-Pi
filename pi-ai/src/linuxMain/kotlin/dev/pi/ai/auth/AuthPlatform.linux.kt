@@ -64,6 +64,7 @@ import platform.posix.open
 import platform.posix.poll
 import platform.posix.pollfd
 import platform.posix.read
+import platform.posix.remove
 import platform.posix.rename
 import platform.posix.setsockopt
 import platform.posix.sockaddr
@@ -138,6 +139,36 @@ internal actual fun nativeFileStatStamp(path: String): Pair<Long, Long>? = memSc
     val st = alloc<stat>()
     if (stat(path, st.ptr) != 0) null
     else (st.st_mtim.tv_sec * 1_000_000_000L + st.st_mtim.tv_nsec) to st.st_size
+}
+
+internal actual fun nativeReadFileTextOrNull(path: String): String? {
+    val fp = fopen(path, "rb") ?: return null
+    return try {
+        val chunks = mutableListOf<ByteArray>()
+        var total = 0
+        val buf = ByteArray(4096)
+        buf.usePinned { pinned ->
+            while (true) {
+                val n = fread(pinned.addressOf(0), 1u, buf.size.convert(), fp).toInt()
+                if (n <= 0) break
+                chunks += buf.copyOf(n)
+                total += n
+            }
+        }
+        val combined = ByteArray(total)
+        var pos = 0
+        for (chunk in chunks) {
+            chunk.copyInto(combined, pos)
+            pos += chunk.size
+        }
+        combined.decodeToString()
+    } finally {
+        fclose(fp)
+    }
+}
+
+internal actual fun nativeRemoveFile(path: String) {
+    remove(path)
 }
 
 private class LinuxClosedFlag {

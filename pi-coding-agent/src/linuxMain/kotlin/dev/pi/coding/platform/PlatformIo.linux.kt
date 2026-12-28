@@ -6,6 +6,7 @@ import dev.pi.ai.util.currentTimeMillis
 import dev.pi.coding.resources.decodeFileUri
 import dev.pi.coding.resources.detectImageMimeTypeFromBytes
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -16,9 +17,11 @@ import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.get
+import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
@@ -50,6 +53,7 @@ import platform.posix.O_WRONLY
 import platform.posix.POLLERR
 import platform.posix.POLLHUP
 import platform.posix.POLLIN
+import platform.posix.RTLD_LAZY
 import platform.posix.SIGKILL
 import platform.posix.STDERR_FILENO
 import platform.posix.STDIN_FILENO
@@ -60,11 +64,14 @@ import platform.posix.S_IFREG
 import platform.posix.WNOHANG
 import platform.posix.X_OK
 import platform.posix._exit
+import platform.posix.__environ
 import platform.posix.access
 import platform.posix.chdir
 import platform.posix.chmod
 import platform.posix.close
 import platform.posix.closedir
+import platform.posix.dlopen
+import platform.posix.dlsym
 import platform.posix.dup2
 import platform.posix.errno
 import platform.posix.execvp
@@ -180,34 +187,89 @@ internal actual fun nativeRename(from: String, to: String): Boolean = rename(fro
 
 internal actual fun nativeRemove(path: String): Boolean = remove(path) == 0
 
+private typealias CodingLinuxChdirFn = CPointer<CFunction<(CPointer<ByteVar>?) -> Int>>
+private typealias CodingLinuxExecveFn = CPointer<CFunction<(CPointer<ByteVar>?, CPointer<CPointerVar<ByteVar>>?, CPointer<CPointerVar<ByteVar>>?) -> Int>>
+
+private val codingLinuxForkSyscallLock = dev.pi.ai.util.createPiLock()
+private var cachedCodingLinuxChdirFn: CodingLinuxChdirFn? = null
+private var cachedCodingLinuxExecveFn: CodingLinuxExecveFn? = null
+
+private fun resolveCodingLinuxForkSyscalls(): Pair<CodingLinuxChdirFn, CodingLinuxExecveFn> {
+    val existingChdir = cachedCodingLinuxChdirFn
+    val existingExecve = cachedCodingLinuxExecveFn
+    if (existingChdir != null && existingExecve != null) return existingChdir to existingExecve
+    return codingLinuxForkSyscallLock.withLock {
+        val c = cachedCodingLinuxChdirFn ?: run {
+            val h = dlopen(null, RTLD_LAZY)
+            (dlsym(h, "chdir") ?: throw IllegalStateException("dlsym(chdir) failed"))
+                .reinterpret<CFunction<(CPointer<ByteVar>?) -> Int>>()
+                .also { cachedCodingLinuxChdirFn = it }
+        }
+        val e = cachedCodingLinuxExecveFn ?: run {
+            val h = dlopen(null, RTLD_LAZY)
+            (dlsym(h, "execve") ?: throw IllegalStateException("dlsym(execve) failed"))
+                .reinterpret<CFunction<(CPointer<ByteVar>?, CPointer<CPointerVar<ByteVar>>?, CPointer<CPointerVar<ByteVar>>?) -> Int>>()
+                .also { cachedCodingLinuxExecveFn = it }
+        }
+        c to e
+    }
+}
+
+private fun resolveLinuxExecPathBeforeFork(cmd: String): String? {
+    if (cmd.isEmpty()) return null
+    if ('/' in cmd) return if (access(cmd, X_OK) == 0) cmd else null
+    val pathEnv = getenv("PATH")?.toKString().orEmpty()
+    for (dir in pathEnv.split(':')) {
+        val base = dir.ifEmpty { "." }.trimEnd('/')
+        val candidate = "$base/$cmd"
+        if (access(candidate, X_OK) == 0) return candidate
+    }
+    return null
+}
+
+private fun openDevNullCloExec(flags: Int): Int {
+    val fd = open("/dev/null", flags)
+    if (fd >= 0) {
+        val cur = fcntl(fd, F_GETFD, 0)
+        if (cur >= 0) fcntl(fd, F_SETFD, cur or FD_CLOEXEC)
+    }
+    return fd
+}
+
 private fun tryLinuxClipboardCommand(args: List<String>, bytes: ByteArray): Boolean = memScoped {
+    val resolvedExec = resolveLinuxExecPathBeforeFork(args[0]) ?: return false
     val inPipe = allocArray<IntVar>(2)
     if (pipe(inPipe) != 0) return false
     val readFd = inPipe[0]
     val writeFd = inPipe[1]
+    val devNullW = openDevNullCloExec(O_WRONLY)
     val argv = allocArray<CPointerVar<ByteVar>>(args.size + 1)
     for (i in args.indices) argv[i] = args[i].cstr.ptr
     argv[args.size] = null
+    val execPtr = resolvedExec.cstr.getPointer(this)
+    val (_, execveFn) = resolveCodingLinuxForkSyscalls()
+    val envp = __environ
 
     val pid = fork()
     if (pid < 0) {
+        if (devNullW >= 0) close(devNullW)
         close(readFd)
         close(writeFd)
         return false
     }
     if (pid == 0) {
         dup2(readFd, STDIN_FILENO)
-        val devNull = open("/dev/null", O_WRONLY)
-        if (devNull >= 0) {
-            dup2(devNull, STDOUT_FILENO)
-            dup2(devNull, STDERR_FILENO)
-            if (devNull != STDOUT_FILENO && devNull != STDERR_FILENO) close(devNull)
+        if (devNullW >= 0) {
+            dup2(devNullW, STDOUT_FILENO)
+            dup2(devNullW, STDERR_FILENO)
+            if (devNullW > STDERR_FILENO) close(devNullW)
         }
         close(readFd)
         close(writeFd)
-        execvp(args[0], argv)
+        execveFn(execPtr, argv, envp)
         _exit(127)
     }
+    if (devNullW >= 0) close(devNullW)
     close(readFd)
     if (bytes.isNotEmpty()) {
         bytes.usePinned { pinned ->
@@ -245,37 +307,45 @@ internal actual fun nativeCopyToClipboard(text: String): Boolean {
 }
 
 private fun readLinuxClipboardCommandBytes(args: List<String>, maxBytes: Int = 20 * 1024 * 1024): ByteArray? = memScoped {
+    val resolvedExec = resolveLinuxExecPathBeforeFork(args[0]) ?: return null
     val outPipe = allocArray<IntVar>(2)
     if (pipe(outPipe) != 0) return null
     val readFd = outPipe[0]
     val writeFd = outPipe[1]
+    val devNullIn = openDevNullCloExec(O_RDONLY)
+    val devNullErr = openDevNullCloExec(O_WRONLY)
     val argv = allocArray<CPointerVar<ByteVar>>(args.size + 1)
     for (i in args.indices) argv[i] = args[i].cstr.ptr
     argv[args.size] = null
+    val execPtr = resolvedExec.cstr.getPointer(this)
+    val (_, execveFn) = resolveCodingLinuxForkSyscalls()
+    val envp = __environ
 
     val pid = fork()
     if (pid < 0) {
+        if (devNullIn >= 0) close(devNullIn)
+        if (devNullErr >= 0) close(devNullErr)
         close(readFd)
         close(writeFd)
         return null
     }
     if (pid == 0) {
-        val devNullIn = open("/dev/null", O_RDONLY)
         if (devNullIn >= 0) {
             dup2(devNullIn, STDIN_FILENO)
-            if (devNullIn != STDIN_FILENO) close(devNullIn)
+            if (devNullIn > STDERR_FILENO) close(devNullIn)
         }
         dup2(writeFd, STDOUT_FILENO)
-        val devNullErr = open("/dev/null", O_WRONLY)
         if (devNullErr >= 0) {
             dup2(devNullErr, STDERR_FILENO)
-            if (devNullErr != STDERR_FILENO) close(devNullErr)
+            if (devNullErr > STDERR_FILENO) close(devNullErr)
         }
         close(readFd)
         close(writeFd)
-        execvp(args[0], argv)
+        execveFn(execPtr, argv, envp)
         _exit(127)
     }
+    if (devNullIn >= 0) close(devNullIn)
+    if (devNullErr >= 0) close(devNullErr)
     close(writeFd)
 
     val chunks = ArrayList<ByteArray>()
@@ -386,13 +456,18 @@ internal actual suspend fun nativeOpenExternalEditor(initialText: String, extens
             fs.writeText(tmpPath, initialText)
             val cmdParts = prepareExternalEditorCommand(editorRaw, tmpPath)
             val exitStatus = memScoped {
+                val resolvedExec = resolveLinuxExecPathBeforeFork(cmdParts[0])
+                    ?: throw ExternalEditorException("Could not start editor '${cmdParts.first()}'")
                 val argv = allocArray<CPointerVar<ByteVar>>(cmdParts.size + 1)
                 for (i in cmdParts.indices) argv[i] = cmdParts[i].cstr.ptr
                 argv[cmdParts.size] = null
+                val execPtr = resolvedExec.cstr.getPointer(this)
+                val (_, execveFn) = resolveCodingLinuxForkSyscalls()
+                val envp = __environ
                 val pid = fork()
                 if (pid < 0) throw ExternalEditorException("fork() failed launching '${cmdParts.first()}'")
                 if (pid == 0) {
-                    execvp(cmdParts[0], argv)
+                    execveFn(execPtr, argv, envp)
                     _exit(127)
                 }
                 val status = alloc<IntVar>()
@@ -489,6 +564,27 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         createSpillFile = createSpillFile,
         shell = shell,
         onOutputChunk = onOutputChunk,
+        maxSpillBytes = DEFAULT_MAX_SPILL_BYTES,
+    )
+
+    override suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        maxSpillBytes: Long,
+        onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runLinuxProcess(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        shell = shell,
+        onOutputChunk = onOutputChunk,
+        maxSpillBytes = maxSpillBytes,
     )
 
     private suspend fun runLinuxProcess(
@@ -499,6 +595,7 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         createSpillFile: (() -> String)?,
         shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
+        maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
     ): ProcessResult = withContext(Dispatchers.IO) {
         memScoped {
             val outPipe = allocArray<IntVar>(2)
@@ -515,40 +612,51 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
 
             val shellArgs = resolveLinuxShellArgs(command, shell)
             val cmd = shellArgs[0]
+            val resolvedExec = resolveLinuxExecPathBeforeFork(cmd)
+            if (resolvedExec == null) {
+                close(readFd)
+                close(writeFd)
+                return@withContext ProcessResult(output = "Shell executable not found: $cmd", exitCode = 127)
+            }
+            val devNull = openDevNullCloExec(O_RDONLY)
             val argv = allocArray<CPointerVar<ByteVar>>(shellArgs.size + 1)
             for (i in shellArgs.indices) argv[i] = shellArgs[i].cstr.ptr
             argv[shellArgs.size] = null
-            val cwdStr = cwd.takeIf { it.isNotBlank() }
+            val cwdPtr = cwd.takeIf { it.isNotBlank() }?.cstr?.getPointer(this)
+            val execPtr = resolvedExec.cstr.getPointer(this)
+            val (chdirFn, execveFn) = resolveCodingLinuxForkSyscalls()
+            val envp = __environ
 
             val pid = fork()
             if (pid < 0) {
+                if (devNull >= 0) close(devNull)
                 close(readFd)
                 close(writeFd)
                 return@withContext ProcessResult(output = "fork() failed", exitCode = 1)
             }
             if (pid == 0) {
                 setsid()
-                val devNull = open("/dev/null", O_RDONLY)
                 if (devNull >= 0) {
                     dup2(devNull, STDIN_FILENO)
-                    if (devNull != STDIN_FILENO) close(devNull)
+                    if (devNull > STDERR_FILENO) close(devNull)
                 }
                 dup2(writeFd, STDOUT_FILENO)
                 dup2(writeFd, STDERR_FILENO)
                 close(readFd)
                 close(writeFd)
-                if (cwdStr != null && chdir(cwdStr) != 0) {
+                if (cwdPtr != null && chdirFn(cwdPtr) != 0) {
                     _exit(126)
                 }
-                execvp(cmd, argv)
+                execveFn(execPtr, argv, envp)
                 _exit(127)
             }
 
+            if (devNull >= 0) close(devNull)
             close(writeFd)
             val flags = fcntl(readFd, F_GETFL, 0)
             if (flags >= 0) fcntl(readFd, F_SETFL, flags or O_NONBLOCK)
 
-            val spill = NativeOutputSpillBuffer(maxTailBytes, createSpillFile)
+            val spill = NativeOutputSpillBuffer(maxTailBytes, createSpillFile, maxSpillBytes)
             val decoder = NativeUtf8StreamDecoder()
             val buf = ByteArray(8192)
             val pfd = alloc<pollfd>()
@@ -734,14 +842,29 @@ private suspend fun executeLinuxSearchBinary(
             add(binary)
             addAll(args)
         }
+        val resolvedExec = resolveLinuxExecPathBeforeFork(binary)
+        if (resolvedExec == null) {
+            close(readFd)
+            close(writeFd)
+            close(errReadFd)
+            close(errWriteFd)
+            return@withContext null
+        }
+        val devNullR = openDevNullCloExec(O_RDONLY)
+        val devNullW = openDevNullCloExec(O_WRONLY)
         val argv = allocArray<CPointerVar<ByteVar>>(fullArgs.size + 1)
         for (i in fullArgs.indices) argv[i] = fullArgs[i].cstr.ptr
         argv[fullArgs.size] = null
-        val cwdStr = cwd.takeIf { it.isNotBlank() }
+        val cwdPtr = cwd.takeIf { it.isNotBlank() }?.cstr?.getPointer(this)
+        val execPtr = resolvedExec.cstr.getPointer(this)
+        val (chdirFn, execveFn) = resolveCodingLinuxForkSyscalls()
+        val envp = __environ
         val childErrVar = alloc<IntVar>()
 
         val pid = fork()
         if (pid < 0) {
+            if (devNullR >= 0) close(devNullR)
+            if (devNullW >= 0) close(devNullW)
             close(readFd)
             close(writeFd)
             close(errReadFd)
@@ -750,18 +873,16 @@ private suspend fun executeLinuxSearchBinary(
         }
         if (pid == 0) {
             setsid()
-            val devNullR = open("/dev/null", O_RDONLY)
             if (devNullR >= 0) {
                 if (devNullR != STDIN_FILENO) {
                     dup2(devNullR, STDIN_FILENO)
-                    close(devNullR)
+                    if (devNullR > STDERR_FILENO) close(devNullR)
                 }
             }
-            val devNullW = open("/dev/null", O_WRONLY)
             if (devNullW >= 0) {
                 if (devNullW != STDERR_FILENO) {
                     dup2(devNullW, STDERR_FILENO)
-                    close(devNullW)
+                    if (devNullW > STDERR_FILENO) close(devNullW)
                 }
             }
             if (writeFd != STDOUT_FILENO) {
@@ -770,18 +891,20 @@ private suspend fun executeLinuxSearchBinary(
             }
             if (readFd > 2) close(readFd)
             if (errReadFd > 2) close(errReadFd)
-            if (cwdStr != null && chdir(cwdStr) != 0) {
+            if (cwdPtr != null && chdirFn(cwdPtr) != 0) {
                 childErrVar.value = errno
                 write(errWriteFd, childErrVar.ptr, 4.convert())
                 close(errWriteFd)
                 _exit(126)
             }
-            execvp(binary, argv)
+            execveFn(execPtr, argv, envp)
             childErrVar.value = errno
             write(errWriteFd, childErrVar.ptr, 4.convert())
             close(errWriteFd)
             _exit(127)
         }
+        if (devNullR >= 0) close(devNullR)
+        if (devNullW >= 0) close(devNullW)
 
         close(writeFd)
         close(errWriteFd)

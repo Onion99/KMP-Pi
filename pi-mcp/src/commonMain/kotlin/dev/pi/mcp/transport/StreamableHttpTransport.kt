@@ -663,6 +663,11 @@ public class StreamableHttpTransport(
             if (ownsClient) {
                 runCatching { httpClient.close() }
             }
+            options.authProvider?.let { provider ->
+                withContext(NonCancellable) {
+                    runCatching { provider.settled() }
+                }
+            }
             emitClose()
         }
     }

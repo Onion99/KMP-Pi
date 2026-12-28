@@ -8,6 +8,8 @@ import dev.pi.mcp.protocol.JsonRpcMessage
 import dev.pi.mcp.protocol.McpConnectionClosedError
 import dev.pi.mcp.protocol.encodeJsonRpcMessageToString
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CFunction
+import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
@@ -17,8 +19,10 @@ import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.get
+import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
@@ -43,6 +47,9 @@ import platform.posix.FD_CLOEXEC
 import platform.posix.F_GETFD
 import platform.posix.F_GETFL
 import platform.posix.F_SETFD
+import platform.posix.RTLD_LAZY
+import platform.posix.dlopen
+import platform.posix.dlsym
 import platform.posix.F_SETFL
 import platform.posix.O_NONBLOCK
 import platform.posix.POLLERR
@@ -196,7 +203,9 @@ public class LinuxStdioTransport(
                 envp[envList.size] = null
 
                 val resolvedExecPath = resolvePosixExecPath(cmd, mergedEnv["PATH"])
-                val cwdStr = options.cwd?.takeIf { it.isNotBlank() }
+                val execPtr = resolvedExecPath.cstr.getPointer(this)
+                val cwdPtr = options.cwd?.takeIf { it.isNotBlank() }?.cstr?.getPointer(this)
+                val (chdirFn, execveFn) = resolveMcpLinuxForkSyscalls()
 
                 val stdinPipe = allocArray<IntVar>(2)
                 val stdoutPipe = allocArray<IntVar>(2)
@@ -270,10 +279,10 @@ public class LinuxStdioTransport(
                         if (errWrite > STDERR_FILENO) close(errWrite)
                         close(wakeRead)
                         close(wakeWrite)
-                        if (cwdStr != null && chdir(cwdStr) != 0) {
+                        if (cwdPtr != null && chdirFn(cwdPtr) != 0) {
                             _exit(126)
                         }
-                        execve(resolvedExecPath, argv, envp)
+                        execveFn(execPtr, argv, envp)
                         _exit(127)
                     }
 
@@ -294,15 +303,40 @@ public class LinuxStdioTransport(
                 setNonBlocking(outRead)
                 setNonBlocking(errRead)
 
+                if (closed) {
+                    close(inWrite)
+                    close(outRead)
+                    close(errRead)
+                    close(wakeRead)
+                    close(wakeWrite)
+                    terminatePosixProcessGroup(pid, options.closeTimeoutMs)
+                    throw McpConnectionClosedError("StdioTransport closed during start")
+                }
+
                 val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-                fdLock.withLock {
-                    childPid = pid
-                    stdinWriteFd = inWrite
-                    stdoutReadFd = outRead
-                    stderrReadFd = errRead
-                    wakeReadFd = wakeRead
-                    wakeWriteFd = wakeWrite
-                    scope = readerScope
+                val abortedDuringStart = fdLock.withLock {
+                    if (closed) {
+                        true
+                    } else {
+                        childPid = pid
+                        stdinWriteFd = inWrite
+                        stdoutReadFd = outRead
+                        stderrReadFd = errRead
+                        wakeReadFd = wakeRead
+                        wakeWriteFd = wakeWrite
+                        scope = readerScope
+                        false
+                    }
+                }
+                if (abortedDuringStart) {
+                    readerScope.cancel()
+                    close(inWrite)
+                    close(outRead)
+                    close(errRead)
+                    close(wakeRead)
+                    close(wakeWrite)
+                    terminatePosixProcessGroup(pid, options.closeTimeoutMs)
+                    throw McpConnectionClosedError("StdioTransport closed during start")
                 }
                 readerJob = readerScope.launch {
                     runReadLoop(pid = pid, outFd = outRead, errFd = errRead, wakeFd = wakeRead, ownScope = readerScope)
@@ -503,50 +537,60 @@ public class LinuxStdioTransport(
     }
 
     override suspend fun close() {
-        if (closed && !hasOpenResources()) return
         closed = true
         withContext(NonCancellable + Dispatchers.IO) {
-            // Only close stdinWriteFd while holding writeMutex so we never race with an in-flight write()
-            // and risk POSIX FD-reuse corruption. If writeMutex is busy, killing the child breaks the pipe
-            // (EPIPE) and unblocks send(), after which writeMutex.withLock closes stdinWriteFd cleanly.
-            if (writeMutex.tryLock()) {
-                try {
-                    closeFdOnce({ stdinWriteFd }, { stdinWriteFd = it })
-                } finally {
-                    writeMutex.unlock()
+            closeActiveResources()
+            // Synchronize with any concurrent start() that may still be finishing fork() so no child leaks.
+            startMutex.withLock {
+                if (hasOpenResources()) {
+                    closeActiveResources()
                 }
             }
-            signalWakePipe()
-
-            val pid = fdLock.withLock {
-                val p = childPid
-                childPid = -1
-                p
-            }
-            if (pid > 0) {
-                terminatePosixProcessGroup(pid, options.closeTimeoutMs)
-            }
-            writeMutex.withLock {
-                closeFdOnce({ stdinWriteFd }, { stdinWriteFd = it })
-            }
-
-            val rj = readerJob
-            readerJob = null
-            rj?.cancel()
-            runCatching { rj?.join() }
-            val scopeToCancel = fdLock.withLock {
-                val s = scope
-                scope = null
-                s
-            }
-            scopeToCancel?.cancel()
-
-            closeFdOnce({ wakeWriteFd }, { wakeWriteFd = it })
-            closeFdOnce({ wakeReadFd }, { wakeReadFd = it })
-            closeFdOnce({ stdoutReadFd }, { stdoutReadFd = it })
-            closeFdOnce({ stderrReadFd }, { stderrReadFd = it })
         }
         emitClose()
+    }
+
+    private suspend fun closeActiveResources() {
+        if (!hasOpenResources()) return
+        // Only close stdinWriteFd while holding writeMutex so we never race with an in-flight write()
+        // and risk POSIX FD-reuse corruption. If writeMutex is busy, killing the child breaks the pipe
+        // (EPIPE) and unblocks send(), after which writeMutex.withLock closes stdinWriteFd cleanly.
+        if (writeMutex.tryLock()) {
+            try {
+                closeFdOnce({ stdinWriteFd }, { stdinWriteFd = it })
+            } finally {
+                writeMutex.unlock()
+            }
+        }
+        signalWakePipe()
+
+        val pid = fdLock.withLock {
+            val p = childPid
+            childPid = -1
+            p
+        }
+        if (pid > 0) {
+            terminatePosixProcessGroup(pid, options.closeTimeoutMs)
+        }
+        writeMutex.withLock {
+            closeFdOnce({ stdinWriteFd }, { stdinWriteFd = it })
+        }
+
+        val rj = readerJob
+        readerJob = null
+        rj?.cancel()
+        runCatching { rj?.join() }
+        val scopeToCancel = fdLock.withLock {
+            val s = scope
+            scope = null
+            s
+        }
+        scopeToCancel?.cancel()
+
+        closeFdOnce({ wakeWriteFd }, { wakeWriteFd = it })
+        closeFdOnce({ wakeReadFd }, { wakeReadFd = it })
+        closeFdOnce({ stdoutReadFd }, { stdoutReadFd = it })
+        closeFdOnce({ stderrReadFd }, { stderrReadFd = it })
     }
 }
 
@@ -565,6 +609,34 @@ private fun setNonBlocking(fd: Int) {
     val flags = fcntl(fd, F_GETFL, 0)
     if (flags >= 0) {
         fcntl(fd, F_SETFL, flags or O_NONBLOCK)
+    }
+}
+
+private typealias McpLinuxChdirFn = CPointer<CFunction<(CPointer<ByteVar>?) -> Int>>
+private typealias McpLinuxExecveFn = CPointer<CFunction<(CPointer<ByteVar>?, CPointer<CPointerVar<ByteVar>>?, CPointer<CPointerVar<ByteVar>>?) -> Int>>
+
+private val mcpLinuxForkSyscallLock = createPiLock()
+private var cachedMcpLinuxChdirFn: McpLinuxChdirFn? = null
+private var cachedMcpLinuxExecveFn: McpLinuxExecveFn? = null
+
+private fun resolveMcpLinuxForkSyscalls(): Pair<McpLinuxChdirFn, McpLinuxExecveFn> {
+    val existingChdir = cachedMcpLinuxChdirFn
+    val existingExecve = cachedMcpLinuxExecveFn
+    if (existingChdir != null && existingExecve != null) return existingChdir to existingExecve
+    return mcpLinuxForkSyscallLock.withLock {
+        val c = cachedMcpLinuxChdirFn ?: run {
+            val h = dlopen(null, RTLD_LAZY)
+            (dlsym(h, "chdir") ?: throw IllegalStateException("dlsym(chdir) failed"))
+                .reinterpret<CFunction<(CPointer<ByteVar>?) -> Int>>()
+                .also { cachedMcpLinuxChdirFn = it }
+        }
+        val e = cachedMcpLinuxExecveFn ?: run {
+            val h = dlopen(null, RTLD_LAZY)
+            (dlsym(h, "execve") ?: throw IllegalStateException("dlsym(execve) failed"))
+                .reinterpret<CFunction<(CPointer<ByteVar>?, CPointer<CPointerVar<ByteVar>>?, CPointer<CPointerVar<ByteVar>>?) -> Int>>()
+                .also { cachedMcpLinuxExecveFn = it }
+        }
+        c to e
     }
 }
 

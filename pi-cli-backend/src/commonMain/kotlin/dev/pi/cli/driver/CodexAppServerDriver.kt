@@ -139,7 +139,13 @@ public class CodexAppServerDriver(
             get() = !client.isClosed
 
         override suspend fun close() {
+            val turn = activeTurn
             activeTurn = null
+            val compact = compactSignal
+            compactSignal = null
+            val err = client.terminalFailure ?: CliProcessExitedException(null, "", "Codex app-server connection closed")
+            turn?.completed?.completeExceptionally(err)
+            compact?.complete(false)
             runCatching { client.close() }
             scope.cancel()
         }
@@ -408,6 +414,10 @@ public class CodexAppServerDriver(
                                 }
                                 true
                             },
+                            onClose = { err ->
+                                holder?.activeTurn?.completed?.completeExceptionally(err)
+                                holder?.compactSignal?.complete(false)
+                            },
                         )
                         val conn = CodexAppServerConnection(client, scope)
                         holder = conn
@@ -555,6 +565,9 @@ public class CodexAppServerDriver(
             val turnObj = startRes?.get("turn") as? JsonObject
             val startedId = turnObj?.str("id") ?: startRes?.str("turnId")
             if (startedId != null) sink.activeTurnId = startedId
+            if (conn.client.isClosed) {
+                throw conn.client.terminalFailure ?: CliProcessExitedException(null, "", "Codex app-server exited during turn")
+            }
 
             val (stopReason, errMsg) = sink.completed.await()
             val msgs = assembler.finishRun(stopReason, errMsg)
@@ -591,15 +604,6 @@ public class CodexAppServerDriver(
                         assembler.finishRun(StopReason.ABORTED, ce.message ?: "Aborted")
                     }
                 }
-            }
-            if (assembler.isFinished) {
-                return CliTurnOutcome(
-                    messages = emptyList(),
-                    remoteSessionId = threadId,
-                    protocol = "codex-app-server",
-                    lastTurnId = sink.activeTurnId,
-                    resolvedModel = sink.resolvedModel,
-                )
             }
             throw ce
         } finally {
@@ -1209,6 +1213,10 @@ public class CodexAppServerDriver(
                     else -> Unit
                 }
                 true
+            },
+            onClose = { err ->
+                holder?.activeTurn?.completed?.completeExceptionally(err)
+                holder?.compactSignal?.complete(false)
             },
         )
         val conn = CodexAppServerConnection(client, scope)

@@ -4,6 +4,7 @@ import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.createPiLock
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.ProcessExecutor
+import dev.pi.coding.platform.positionedFiles
 import dev.pi.coding.platform.ProcessResult
 import dev.pi.coding.platform.isWindowsPlatform
 import kotlinx.coroutines.delay
@@ -599,11 +600,51 @@ public class LoopWorkspaceManager(
     ) {
         val fullPath = fs.resolve(cwd, relPath)
         if (!fs.exists(fullPath) || !fs.isFile(fullPath)) return
-        val bytes = runCatching { fs.readBytes(fullPath) }.getOrNull() ?: return
         val normRel = relPath.replace('\\', '/')
+        val remainingChars = (maxChars - out.length).coerceAtLeast(0)
+        if (remainingChars <= 0) return
+        val maxReadBytes = minOf(maxOf(remainingChars.toLong() * 4L, 8_192L), 256L * 1024L).toInt()
+        val fileSize = runCatching { fs.fileSize(fullPath) }.getOrDefault(-1L)
+        val posFiles = fs.positionedFiles()
+        val (bytes, truncatedFile) = if (posFiles != null) {
+            val acc = ByteArray(if (fileSize in 0L..maxReadBytes.toLong()) fileSize.toInt() else maxReadBytes)
+            val chunkBuf = ByteArray(minOf(16_384, maxReadBytes.coerceAtLeast(1)))
+            var filled = 0
+            runCatching {
+                posFiles.readChunks(fullPath, 0L, chunkBuf) { len ->
+                    val take = minOf(len, acc.size - filled)
+                    if (take > 0) {
+                        chunkBuf.copyInto(acc, filled, 0, take)
+                        filled += take
+                    }
+                    filled < acc.size
+                }
+            }.getOrNull() ?: return
+            val slice = if (filled == acc.size) acc else acc.copyOf(filled)
+            slice to (fileSize > filled.toLong())
+        } else {
+            if (fileSize > maxReadBytes.toLong()) {
+                out.append("diff --git a/").append(normRel).append(" b/").append(normRel).append('\n')
+                out.append("new file mode 100644\n")
+                out.append("--- /dev/null\n")
+                out.append("+++ b/").append(normRel).append('\n')
+                out.append("@@ -0,0 +1,1 @@\n")
+                out.append("+[untracked file too large to inline: ").append(fileSize).append(" bytes]\n")
+                return
+            }
+            val all = runCatching { fs.readBytes(fullPath) }.getOrNull() ?: return
+            if (all.size > maxReadBytes) all.copyOf(maxReadBytes) to true else all to false
+        }
         out.append("diff --git a/").append(normRel).append(" b/").append(normRel).append('\n')
         out.append("new file mode 100644\n")
-        val isBinary = bytes.take(8192).any { it == 0.toByte() }
+        val checkLen = minOf(bytes.size, 8192)
+        var isBinary = false
+        for (i in 0 until checkLen) {
+            if (bytes[i] == 0.toByte()) {
+                isBinary = true
+                break
+            }
+        }
         if (isBinary) {
             out.append("Binary files /dev/null and b/").append(normRel).append(" differ\n")
             return
@@ -618,6 +659,9 @@ public class LoopWorkspaceManager(
         for (idx in 0 until effectiveCount) {
             if (out.length >= maxChars) break
             out.append('+').append(lines[idx].trimEnd('\r')).append('\n')
+        }
+        if (truncatedFile && out.length < maxChars) {
+            out.append("+... [truncated untracked file: ").append(fileSize).append(" bytes total]\n")
         }
     }
 

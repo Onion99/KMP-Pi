@@ -9,6 +9,7 @@ public class StdinBuffer(
     private val onData: (String) -> Unit = {},
     private val onPaste: (String) -> Unit = {},
     private val coalescePrintable: Boolean = false,
+    private val maxPasteChars: Int = MAX_BRACKETED_PASTE_LENGTH,
 ) {
     private val buffer = StringBuilder()
     private var readPos = 0
@@ -98,8 +99,21 @@ public class StdinBuffer(
         while (remaining() > 0) {
             if (inPaste) {
                 val endIdx = indexOfInBuffer(BRACKETED_PASTE_END, readPos)
+                val ctrlCIdx = indexOfCharInBuffer('\u0003', readPos, if (endIdx >= 0) endIdx else buffer.length)
+                if (ctrlCIdx >= 0) {
+                    // Escape hatch: unclosed bracketed paste must never swallow Ctrl+C or wedge terminal input.
+                    pasteBuffer.clear()
+                    inPaste = false
+                    consume(ctrlCIdx - readPos + 1)
+                    onData("\u0003")
+                    continue
+                }
                 if (endIdx >= 0) {
-                    pasteBuffer.append(buffer, readPos, endIdx)
+                    val tailRoom = (maxPasteChars - pasteBuffer.length).coerceAtLeast(0)
+                    val appendLen = minOf(endIdx - readPos, tailRoom)
+                    if (appendLen > 0) {
+                        pasteBuffer.append(buffer, readPos, readPos + appendLen)
+                    }
                     consume((endIdx - readPos) + BRACKETED_PASTE_END.length)
                     val pasted = pasteBuffer.toString()
                     pasteBuffer.clear()
@@ -111,6 +125,18 @@ public class StdinBuffer(
                 val rem = remaining()
                 if (rem > keepTail) {
                     val safeLen = rem - keepTail
+                    val room = maxPasteChars - pasteBuffer.length
+                    if (safeLen > room) {
+                        if (room > 0) {
+                            pasteBuffer.append(buffer, readPos, readPos + room)
+                        }
+                        consume(safeLen)
+                        val pasted = pasteBuffer.toString()
+                        pasteBuffer.clear()
+                        inPaste = false
+                        onPaste(pasted)
+                        continue
+                    }
                     pasteBuffer.append(buffer, readPos, readPos + safeLen)
                     consume(safeLen)
                 }
@@ -307,9 +333,17 @@ public class StdinBuffer(
         return -1
     }
 
+    private fun indexOfCharInBuffer(target: Char, from: Int, toExclusive: Int): Int {
+        for (i in from until toExclusive) {
+            if (buffer[i] == target) return i
+        }
+        return -1
+    }
+
     private companion object {
         private const val MAX_CSI_SEQUENCE_LENGTH: Int = 256
         private const val MAX_STRING_SEQUENCE_LENGTH: Int = 4096
         private const val MAX_COALESCED_RUN_LENGTH: Int = 4096
+        internal const val MAX_BRACKETED_PASTE_LENGTH: Int = 2 * 1024 * 1024
     }
 }

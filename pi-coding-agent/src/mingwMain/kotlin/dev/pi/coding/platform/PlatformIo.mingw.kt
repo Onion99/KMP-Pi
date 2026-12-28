@@ -545,6 +545,27 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         createSpillFile = createSpillFile,
         shell = shell,
         onOutputChunk = onOutputChunk,
+        maxSpillBytes = DEFAULT_MAX_SPILL_BYTES,
+    )
+
+    override suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        maxSpillBytes: Long,
+        onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runWin32Process(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        shell = shell,
+        onOutputChunk = onOutputChunk,
+        maxSpillBytes = maxSpillBytes,
     )
 
     private suspend fun runWin32Process(
@@ -555,6 +576,7 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         createSpillFile: (() -> String)?,
         shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
+        maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
     ): ProcessResult = withContext(Dispatchers.IO) {
         memScoped {
             val sa = alloc<SECURITY_ATTRIBUTES>().apply {
@@ -633,7 +655,7 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
                 TerminateProcess(pi.hProcess, 1u)
             }
 
-            val spill = NativeOutputSpillBuffer(maxTailBytes, createSpillFile)
+            val spill = NativeOutputSpillBuffer(maxTailBytes, createSpillFile, maxSpillBytes)
             val decoder = NativeUtf8StreamDecoder()
             val buf = ByteArray(8192)
             val avail = alloc<DWORDVar>()

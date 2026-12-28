@@ -429,6 +429,27 @@ private class NodeProcessExecutor : ProcessExecutor {
         createSpillFile = createSpillFile,
         shellKind = shell,
         onOutputChunk = onOutputChunk,
+        maxSpillBytes = DEFAULT_MAX_SPILL_BYTES,
+    )
+
+    override suspend fun executeWithSpill(
+        command: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int,
+        createSpillFile: (() -> String)?,
+        shell: ShellKind,
+        maxSpillBytes: Long,
+        onOutputChunk: suspend (String) -> Unit,
+    ): ProcessResult = runNodeProcess(
+        command = command,
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        shellKind = shell,
+        onOutputChunk = onOutputChunk,
+        maxSpillBytes = maxSpillBytes,
     )
 
     private suspend fun runNodeProcess(
@@ -439,6 +460,7 @@ private class NodeProcessExecutor : ProcessExecutor {
         createSpillFile: (() -> String)?,
         shellKind: ShellKind = ShellKind.AUTO,
         onOutputChunk: suspend (String) -> Unit,
+        maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
     ): ProcessResult = coroutineScope {
         val cp = requireNode("child_process")
             ?: return@coroutineScope ProcessResult(output = "child_process unavailable", exitCode = 1)
@@ -474,11 +496,38 @@ private class NodeProcessExecutor : ProcessExecutor {
         var totalNewlines = 0
         var spillPath: String? = null
         var spillFd: dynamic = null
+        var spillBytesWritten = 0L
+        var spillCapped = false
+        val effectiveMaxSpill = maxSpillBytes.coerceAtLeast(0L)
         val chunkChannel = Channel<String>(Channel.UNLIMITED)
         var pendingPreviewBytes = 0
         var streamPaused = false
         val maxPreviewBufferBytes = 256 * 1024
         val done = CompletableDeferred<Int?>()
+
+        fun writeBoundedJsSpill(fd: dynamic, chunk: String, chunkByteLen: Int) {
+            if (spillCapped) return
+            val remaining = effectiveMaxSpill - spillBytesWritten
+            if (remaining <= 0L) {
+                spillCapped = true
+                runCatching { fs.writeSync(fd, "\n... [spill truncated at $effectiveMaxSpill bytes]\n") }
+                runCatching { fs.closeSync(fd) }
+                spillFd = null
+                return
+            }
+            if (chunkByteLen.toLong() <= remaining) {
+                runCatching { fs.writeSync(fd, chunk) }
+                spillBytesWritten += chunkByteLen.toLong()
+            } else {
+                val slice = chunk.encodeToByteArray().copyOf(remaining.toInt()).decodeToString()
+                runCatching { fs.writeSync(fd, slice) }
+                spillBytesWritten += remaining
+                spillCapped = true
+                runCatching { fs.writeSync(fd, "\n... [spill truncated at $effectiveMaxSpill bytes]\n") }
+                runCatching { fs.closeSync(fd) }
+                spillFd = null
+            }
+        }
 
         fun recordChunk(text: String, rawByteLen: Int = -1) {
             if (text.isEmpty()) return
@@ -492,16 +541,20 @@ private class NodeProcessExecutor : ProcessExecutor {
             val byteLen = if (rawByteLen >= 0) rawByteLen else text.encodeToByteArray().size
             totalBytes += byteLen.toLong()
             if (spillFd != null) {
-                runCatching { fs.writeSync(spillFd, text) }
-            } else if (fs != null && maxTailBytes != null && totalBytes > maxTailBytes.toLong() && createSpillFile != null) {
+                writeBoundedJsSpill(spillFd, text, byteLen)
+            } else if (!spillCapped && fs != null && maxTailBytes != null && totalBytes > maxTailBytes.toLong() && createSpillFile != null && effectiveMaxSpill > 0L) {
                 val path = createSpillFile()
                 spillPath = path
+                registerSpillFileForCleanup(path) { old -> runCatching { fs.unlinkSync(old) } }
                 spillFd = runCatching { fs.openSync(path, "w") }.getOrNull()
                 if (spillFd != null) {
                     for (prev in tailChunks!!) {
-                        runCatching { fs.writeSync(spillFd, prev) }
+                        val activeFd = spillFd ?: break
+                        writeBoundedJsSpill(activeFd, prev, prev.encodeToByteArray().size)
                     }
-                    runCatching { fs.writeSync(spillFd, text) }
+                    if (spillFd != null) {
+                        writeBoundedJsSpill(spillFd, text, byteLen)
+                    }
                 }
             }
             tailChunks!!.addLast(text)

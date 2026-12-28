@@ -837,6 +837,8 @@ public class LoopLedgerStore(
     private var trackedLedgerBytes: Long = -1L
     private var lastCheckpointStep: Int = -1
     private var lastCheckpointAtMs: Long = 0L
+    private var lastCheckpointSeq: Long = -1L
+    private var lastCheckpointOffset: Long = -1L
     private var metaWrittenOnce: Boolean = false
 
     public val planFilePath: String = fs.resolve(runDir, "plan.json")
@@ -847,6 +849,19 @@ public class LoopLedgerStore(
 
     public fun initializeSeq(lastSeq: Long) {
         nextSeq = (lastSeq + 1L).coerceAtLeast(1L)
+    }
+
+    public fun currentTrackedLedgerBytes(): Long = trackedLedgerBytes
+
+    public fun isCheckpointDue(
+        totalSteps: Int,
+        minStepInterval: Int = 50,
+        minElapsedMs: Long = 10_000L,
+    ): Boolean {
+        val lastStep = lastCheckpointStep
+        if (lastStep < 0) return true
+        if ((totalSteps - lastStep) >= minStepInterval) return true
+        return (currentTimeMillis() - lastCheckpointAtMs) >= minElapsedMs
     }
 
     public suspend fun close() {
@@ -992,6 +1007,7 @@ public class LoopLedgerStore(
         minStepInterval: Int = 50,
         minElapsedMs: Long = 10_000L,
         force: Boolean = false,
+        preserveStateOffset: Boolean = false,
     ): Boolean = writeMutex.withLock {
         val now = currentTimeMillis()
         val due = force ||
@@ -999,7 +1015,13 @@ public class LoopLedgerStore(
             (state.totalSteps - lastCheckpointStep) >= minStepInterval ||
             (now - lastCheckpointAtMs) >= minElapsedMs
         if (!due) return@withLock false
-        saveCheckpointLocked(state, planId, planName, writeMeta = force || !metaWrittenOnce)
+        saveCheckpointLocked(
+            state = state,
+            planId = planId,
+            planName = planName,
+            writeMeta = force || !metaWrittenOnce,
+            preserveStateOffset = preserveStateOffset,
+        )
         true
     }
 
@@ -1008,9 +1030,18 @@ public class LoopLedgerStore(
         planId: String?,
         planName: String?,
         writeMeta: Boolean,
+        preserveStateOffset: Boolean = false,
     ) {
         ensureRunDirLocked()
-        val offset = resolveLedgerBytesLocked()
+        val offset = if (preserveStateOffset && state.ledgerByteOffset >= 0L) {
+            state.ledgerByteOffset
+        } else {
+            resolveLedgerBytesLocked()
+        }
+        // Monotonicity guard: never overwrite a newer checkpoint with an older seq/offset snapshot.
+        if (state.lastSeq < lastCheckpointSeq || offset < lastCheckpointOffset) {
+            return
+        }
         val stamped = if (state.ledgerByteOffset == offset) state else state.copy(ledgerByteOffset = offset)
         val json = PiAiJson.encodeToString(LoopReducedState.serializer(), stamped) + "\n"
         fs.writeAtomicText(checkpointFilePath, json)
@@ -1029,6 +1060,8 @@ public class LoopLedgerStore(
             metaWrittenOnce = true
         }
         lastCheckpointStep = stamped.totalSteps
+        lastCheckpointSeq = stamped.lastSeq
+        lastCheckpointOffset = offset
         lastCheckpointAtMs = currentTimeMillis()
     }
 

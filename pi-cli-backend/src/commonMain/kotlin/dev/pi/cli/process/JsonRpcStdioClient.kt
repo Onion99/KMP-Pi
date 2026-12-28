@@ -76,12 +76,14 @@ public class JsonRpcStdioClient(
     },
     private val onNonJsonLine: ((String) -> Unit)? = null,
     private val onRawLineFastPath: (suspend (trimmedLine: String) -> Boolean)? = null,
+    private val onClose: ((Throwable) -> Unit)? = null,
 ) {
     private val writeMutex = Mutex()
     private val stateLock: PiLock = createPiLock()
     private var nextId: Long = 1L
     private val pending = LinkedHashMap<String, CompletableDeferred<JsonElement>>()
     private val serverRequestJobs = LinkedHashSet<Job>()
+    private var closeNotified = false
     @Volatile
     private var closed = false
     @Volatile
@@ -93,6 +95,9 @@ public class JsonRpcStdioClient(
 
     public val isClosed: Boolean
         get() = closed || !process.isAlive
+
+    public val terminalFailure: Throwable?
+        get() = terminalError
 
     public fun setDebugLogSink(sink: ((direction: String, line: String) -> Unit)?) {
         process.setDebugLogSink(sink)
@@ -146,13 +151,19 @@ public class JsonRpcStdioClient(
     }
 
     public suspend fun close(graceMs: Long = 500L, destroyGraceMs: Long = 2_000L) {
+        var notifyErr: Throwable? = null
         val jobsToCancel = stateLock.withLock {
             closed = true
             val err = terminalError ?: CliProcessExitedException(null, process.stderrTail(), "JSON-RPC client closed")
             terminalError = err
             failAllPendingLocked(err)
+            if (!closeNotified) {
+                closeNotified = true
+                notifyErr = err
+            }
             serverRequestJobs.toList().also { serverRequestJobs.clear() }
         }
+        notifyErr?.let { err -> runCatching { onClose?.invoke(err) } }
         for (j in jobsToCancel) j.cancel()
         readerJob.cancel()
         withContext(NonCancellable) {
@@ -225,11 +236,18 @@ public class JsonRpcStdioClient(
                 if (process.exitCode.isCompleted) process.exitCode.await() else null
             }.getOrNull()
             val err = readFailure ?: CliProcessExitedException(code, process.stderrTail())
+            var notifyErr: Throwable? = null
             stateLock.withLock {
                 closed = true
                 if (terminalError == null) terminalError = err
-                failAllPendingLocked(terminalError ?: err)
+                val terminal = terminalError ?: err
+                failAllPendingLocked(terminal)
+                if (!closeNotified) {
+                    closeNotified = true
+                    notifyErr = terminal
+                }
             }
+            notifyErr?.let { terminal -> runCatching { onClose?.invoke(terminal) } }
         }
     }
 

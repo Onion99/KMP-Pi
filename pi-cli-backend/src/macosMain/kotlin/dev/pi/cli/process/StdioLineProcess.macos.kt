@@ -6,6 +6,8 @@ import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CFunction
+import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
@@ -15,8 +17,10 @@ import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.get
+import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
@@ -43,6 +47,9 @@ import platform.posix.FD_CLOEXEC
 import platform.posix.F_GETFD
 import platform.posix.F_SETFD
 import platform.posix.O_APPEND
+import platform.posix.RTLD_LAZY
+import platform.posix.dlopen
+import platform.posix.dlsym
 import platform.posix.O_CREAT
 import platform.posix.O_RDONLY
 import platform.posix.O_TRUNC
@@ -187,17 +194,47 @@ internal actual fun nativeRunCliInteractiveInheritTty(
     val envp = allocArray<CPointerVar<ByteVar>>(envList.size + 1)
     for (i in envList.indices) envp[i] = "${envList[i].key}=${envList[i].value}".cstr.ptr
     envp[envList.size] = null
-    val cwdStr = cwd?.takeIf { it.isNotBlank() }
+    val cwdPtr = cwd?.takeIf { it.isNotBlank() }?.cstr?.getPointer(this)
+    val execPtr = resolved.cstr.getPointer(this)
+    val (chdirFn, execveFn) = resolveMacForkSyscalls()
 
     val pid = fork()
     if (pid < 0) return 1
     if (pid == 0) {
         signal(SIGPIPE, SIG_DFL)
-        if (cwdStr != null && chdir(cwdStr) != 0) _exit(126)
-        execve(resolved, argv, envp)
+        if (cwdPtr != null && chdirFn(cwdPtr) != 0) _exit(126)
+        execveFn(execPtr, argv, envp)
         _exit(127)
     }
     waitMacPidBlocking(pid)
+}
+
+private typealias MacPosixChdirFn = CPointer<CFunction<(CPointer<ByteVar>?) -> Int>>
+private typealias MacPosixExecveFn = CPointer<CFunction<(CPointer<ByteVar>?, CPointer<CPointerVar<ByteVar>>?, CPointer<CPointerVar<ByteVar>>?) -> Int>>
+
+private val macForkSyscallLock = createPiLock()
+private var cachedMacChdirFn: MacPosixChdirFn? = null
+private var cachedMacExecveFn: MacPosixExecveFn? = null
+
+private fun resolveMacForkSyscalls(): Pair<MacPosixChdirFn, MacPosixExecveFn> {
+    val existingChdir = cachedMacChdirFn
+    val existingExecve = cachedMacExecveFn
+    if (existingChdir != null && existingExecve != null) return existingChdir to existingExecve
+    return macForkSyscallLock.withLock {
+        val c = cachedMacChdirFn ?: run {
+            val h = dlopen(null, RTLD_LAZY)
+            (dlsym(h, "chdir") ?: throw IllegalStateException("dlsym(chdir) failed"))
+                .reinterpret<CFunction<(CPointer<ByteVar>?) -> Int>>()
+                .also { cachedMacChdirFn = it }
+        }
+        val e = cachedMacExecveFn ?: run {
+            val h = dlopen(null, RTLD_LAZY)
+            (dlsym(h, "execve") ?: throw IllegalStateException("dlsym(execve) failed"))
+                .reinterpret<CFunction<(CPointer<ByteVar>?, CPointer<CPointerVar<ByteVar>>?, CPointer<CPointerVar<ByteVar>>?) -> Int>>()
+                .also { cachedMacExecveFn = it }
+        }
+        c to e
+    }
 }
 
 private object MacDebugLogManager {
@@ -376,7 +413,9 @@ private fun launchMacPipedProcess(
     val envp = allocArray<CPointerVar<ByteVar>>(envList.size + 1)
     for (i in envList.indices) envp[i] = "${envList[i].key}=${envList[i].value}".cstr.ptr
     envp[envList.size] = null
-    val cwdStr = cwd?.takeIf { it.isNotBlank() }
+    val cwdPtr = cwd?.takeIf { it.isNotBlank() }?.cstr?.getPointer(this)
+    val execPtr = resolved.cstr.getPointer(this)
+    val (chdirFn, execveFn) = resolveMacForkSyscalls()
 
     val stdinPipe = allocArray<IntVar>(2)
     val stdoutPipe = allocArray<IntVar>(2)
@@ -412,8 +451,8 @@ private fun launchMacPipedProcess(
             close(stdinPipe[0]); close(stdinPipe[1])
             close(stdoutPipe[0]); close(stdoutPipe[1])
             close(stderrPipe[0]); close(stderrPipe[1])
-            if (cwdStr != null && chdir(cwdStr) != 0) _exit(126)
-            execve(resolved, argv, envp)
+            if (cwdPtr != null && chdirFn(cwdPtr) != 0) _exit(126)
+            execveFn(execPtr, argv, envp)
             _exit(127)
         }
         close(stdinPipe[0])
