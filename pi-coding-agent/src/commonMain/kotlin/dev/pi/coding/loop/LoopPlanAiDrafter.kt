@@ -857,14 +857,19 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
             )
         }
 
-        // Fail-closed clamp on YOLO / AUTO permissions
-        if (next.cliPermission == CliPermissionPolicy.YOLO || next.cliPermission == CliPermissionPolicy.AUTO) {
+        // Fail-closed clamp on YOLO / AUTO permissions (and ACCEPT_EDITS on untrusted projects)
+        if (!projectTrusted) {
+            if (next.cliPermission == CliPermissionPolicy.YOLO ||
+                next.cliPermission == CliPermissionPolicy.AUTO ||
+                next.cliPermission == CliPermissionPolicy.ACCEPT_EDITS
+            ) {
+                warnings += "Clamped role '${next.id}' cliPermission from ${next.cliPermission} to PLAN (untrusted project)"
+                next = next.copy(cliPermission = CliPermissionPolicy.PLAN)
+            }
+        } else if (next.cliPermission == CliPermissionPolicy.YOLO || next.cliPermission == CliPermissionPolicy.AUTO) {
             val clamped = if (next.readOnly) CliPermissionPolicy.PLAN else CliPermissionPolicy.ACCEPT_EDITS
             warnings += "Clamped role '${next.id}' cliPermission from ${next.cliPermission} to $clamped"
             next = next.copy(cliPermission = clamped)
-        }
-        if (!projectTrusted && next.cliPermission == CliPermissionPolicy.YOLO) {
-            next = next.copy(cliPermission = CliPermissionPolicy.PLAN)
         }
 
         // Validate modelSpec against registered models when known

@@ -114,6 +114,30 @@ public class Markdown(
     private var trailParaTailAligned: Boolean = false
     private var trailParaCommittedRendered: ArrayList<String> = ArrayList()
 
+    // Line-level incremental cache for a streaming trailing blockquote block (turns O(N^2) into O(N))
+    private var trailQuoteWidth: Int = -1
+    private var trailQuoteBgFn: ((String) -> String)? = null
+    private var trailQuoteCommittedLen: Int = 0
+    private var trailQuoteOpen: Boolean = false
+    private var trailQuoteTailAligned: Boolean = false
+    private var trailQuoteSourceBlock: String = ""
+    private var trailQuoteCommittedRendered: ArrayList<String> = ArrayList()
+
+    // Row-level incremental cache for a streaming trailing pipe table block (turns O(N^2) into O(N))
+    private var trailTableWidth: Int = -1
+    private var trailTableBgFn: ((String) -> String)? = null
+    private var trailTableCommittedLen: Int = 0
+    private var trailTableOpen: Boolean = false
+    private var trailTableTailAligned: Boolean = false
+    private var trailTableSourceBlock: String = ""
+    private var trailTableColCount: Int = 0
+    private var trailTableNaturalWidths: IntArray = IntArray(0)
+    private var trailTableColWidths: IntArray = IntArray(0)
+    private var trailTableStyledRows: ArrayList<List<String>> = ArrayList()
+    private var trailTableCommittedRendered: ArrayList<String> = ArrayList()
+    private var trailTableMidBorder: String = ""
+    private var trailTableBottomBorder: String = ""
+
     public fun setText(newText: String) {
         lock.withLock {
             val cur = materializedText
@@ -164,7 +188,35 @@ public class Markdown(
             clearTrailFenceCache()
             clearTrailListCache()
             clearTrailParaCache()
+            clearTrailQuoteCache()
+            clearTrailTableCache()
         }
+    }
+
+    private fun clearTrailQuoteCache() {
+        trailQuoteWidth = -1
+        trailQuoteBgFn = null
+        trailQuoteCommittedLen = 0
+        trailQuoteOpen = false
+        trailQuoteTailAligned = false
+        trailQuoteSourceBlock = ""
+        trailQuoteCommittedRendered = ArrayList()
+    }
+
+    private fun clearTrailTableCache() {
+        trailTableWidth = -1
+        trailTableBgFn = null
+        trailTableCommittedLen = 0
+        trailTableOpen = false
+        trailTableTailAligned = false
+        trailTableSourceBlock = ""
+        trailTableColCount = 0
+        trailTableNaturalWidths = IntArray(0)
+        trailTableColWidths = IntArray(0)
+        trailTableStyledRows = ArrayList()
+        trailTableCommittedRendered = ArrayList()
+        trailTableMidBorder = ""
+        trailTableBottomBorder = ""
     }
 
     private fun clearTrailParaCache() {
@@ -238,6 +290,10 @@ public class Markdown(
                     tryAdvanceOpenFenceInTail(innerW, width, pad, currentBgFn)
                 trailListOpen && trailListWidth == width && trailListBgFn === currentBgFn ->
                     tryAdvanceOpenListInTail(innerW, width, pad, currentBgFn)
+                trailQuoteOpen && trailQuoteWidth == width && trailQuoteBgFn === currentBgFn ->
+                    tryAdvanceOpenQuoteInTail(innerW, width, pad, currentBgFn)
+                trailTableOpen && trailTableWidth == width && trailTableBgFn === currentBgFn ->
+                    tryAdvanceOpenTableInTail(innerW, width, pad, currentBgFn)
                 trailParaOpen && trailParaWidth == width && trailParaBgFn === currentBgFn ->
                     tryAdvanceOpenParagraphInTail(innerW, width, pad, currentBgFn)
                 else -> null
@@ -271,6 +327,8 @@ public class Markdown(
                 clearTrailFenceCache()
                 clearTrailListCache()
                 clearTrailParaCache()
+                clearTrailQuoteCache()
+                clearTrailTableCache()
                 emptyList()
             } else {
                 if (tailBlocks.size > 1) {
@@ -285,6 +343,12 @@ public class Markdown(
                                 ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
                         } else if (i == 0 && trailListTailAligned) {
                             tryRenderTrailingListBlock(blk, innerW, width, pad, currentBgFn, prefixVerified = true)
+                                ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
+                        } else if (i == 0 && trailQuoteTailAligned) {
+                            tryRenderTrailingQuoteBlock(blk, innerW, width, pad, currentBgFn, prefixVerified = true)
+                                ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
+                        } else if (i == 0 && trailTableTailAligned) {
+                            tryRenderTrailingTableBlock(blk, innerW, width, pad, currentBgFn, prefixVerified = true)
                                 ?: renderAndPadBlock(blk, innerW, width, pad, currentBgFn)
                         } else if (i == 0 && trailParaTailAligned) {
                             tryRenderTrailingParagraphBlock(blk, innerW, width, pad, currentBgFn, prefixVerified = true, tailAligned = false)
@@ -312,9 +376,13 @@ public class Markdown(
                     clearTrailFenceCache()
                     clearTrailListCache()
                     clearTrailParaCache()
+                    clearTrailQuoteCache()
+                    clearTrailTableCache()
                     val activeRaw = tailBlocks.last()
                     val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
                         ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
+                        ?: tryRenderTrailingQuoteBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
+                        ?: tryRenderTrailingTableBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
                         ?: tryRenderTrailingParagraphBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
                         ?: renderAndPadBlock(activeRaw, innerW, width, pad, currentBgFn)
                     cachedBlockRaw.add(activeRaw)
@@ -328,14 +396,18 @@ public class Markdown(
                         clearTrailFenceCache()
                         clearTrailListCache()
                         clearTrailParaCache()
+                        clearTrailQuoteCache()
+                        clearTrailTableCache()
                     }
                     if (cachedBlockRaw.isNotEmpty() && cachedBlockRaw.last().isNotEmpty() && activeRaw == cachedBlockRaw.last()) {
                         cachedBlockRendered.last()
                     } else {
                         val prefixVerified = (cachedBlockRaw.isNotEmpty() && startOfActive == 0) &&
-                            (trailFenceTailAligned || trailListTailAligned || trailParaTailAligned || cachedBlockRaw.last().isNotEmpty())
+                            (trailFenceTailAligned || trailListTailAligned || trailQuoteTailAligned || trailTableTailAligned || trailParaTailAligned || cachedBlockRaw.last().isNotEmpty())
                         val activeRendered = tryRenderTrailingFencedBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                             ?: tryRenderTrailingListBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
+                            ?: tryRenderTrailingQuoteBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
+                            ?: tryRenderTrailingTableBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                             ?: tryRenderTrailingParagraphBlock(activeRaw, innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                             ?: renderAndPadBlock(activeRaw, innerW, width, pad, currentBgFn)
                         if (cachedBlockRaw.isEmpty()) {
@@ -387,6 +459,8 @@ public class Markdown(
             clearTrailFenceCache()
             clearTrailListCache()
             clearTrailParaCache()
+            clearTrailQuoteCache()
+            clearTrailTableCache()
         }
         val nextBlockRaw = ArrayList<String>(allBlocks.size)
         val nextBlockRendered = ArrayList<List<String>>(allBlocks.size)
@@ -403,6 +477,8 @@ public class Markdown(
                     allBlocks[idx].startsWith(cachedBlockRaw[idx])
                 tryRenderTrailingFencedBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                     ?: tryRenderTrailingListBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
+                    ?: tryRenderTrailingQuoteBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
+                    ?: tryRenderTrailingTableBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified, tailAligned = true)
                     ?: tryRenderTrailingParagraphBlock(allBlocks[idx], innerW, width, pad, currentBgFn, prefixVerified = false, tailAligned = true)
                     ?: renderAndPadBlock(allBlocks[idx], innerW, width, pad, currentBgFn)
             } else {
@@ -751,6 +827,12 @@ public class Markdown(
         if (trailListCommittedLen > 0 || trailListOpen || trailListTailAligned) {
             clearTrailListCache()
         }
+        if (trailQuoteCommittedLen > 0 || trailQuoteOpen || trailQuoteTailAligned) {
+            clearTrailQuoteCache()
+        }
+        if (trailTableCommittedLen > 0 || trailTableOpen || trailTableTailAligned) {
+            clearTrailTableCache()
+        }
         if (trailParaOpen || trailParaTailAligned || trailParaCommittedRendered.isNotEmpty()) {
             clearTrailParaCache()
         }
@@ -885,6 +967,12 @@ public class Markdown(
 
         if (trailFenceCommittedLen > 0 || trailFenceOpen || trailFenceTailAligned) {
             clearTrailFenceCache()
+        }
+        if (trailQuoteCommittedLen > 0 || trailQuoteOpen || trailQuoteTailAligned) {
+            clearTrailQuoteCache()
+        }
+        if (trailTableCommittedLen > 0 || trailTableOpen || trailTableTailAligned) {
+            clearTrailTableCache()
         }
         if (trailParaOpen || trailParaTailAligned || trailParaCommittedRendered.isNotEmpty()) {
             clearTrailParaCache()
@@ -1126,6 +1214,8 @@ public class Markdown(
 
         if (trailFenceCommittedLen > 0 || trailFenceOpen || trailFenceTailAligned) clearTrailFenceCache()
         if (trailListCommittedLen > 0 || trailListOpen || trailListTailAligned) clearTrailListCache()
+        if (trailQuoteCommittedLen > 0 || trailQuoteOpen || trailQuoteTailAligned) clearTrailQuoteCache()
+        if (trailTableCommittedLen > 0 || trailTableOpen || trailTableTailAligned) clearTrailTableCache()
 
         trailParaWidth = width
         trailParaBgFn = bgFn
@@ -1473,6 +1563,631 @@ public class Markdown(
             }
         }
         return TrackedInlineResult(sb.toString(), sArr, rArr, cnt)
+    }
+
+    /**
+     * Checks whether [input] contains any unclosed inline syntax token that could match across a
+     * subsequent newline in a multi-line blockquote.
+     */
+    private fun hasUnclosedInlineMarker(input: String): Boolean {
+        val len = input.length
+        var hasSyntax = false
+        for (idx in 0 until len) {
+            val ch = input[idx]
+            if (ch == '`' || ch == '[' || ch == '*' || ch == '~') {
+                hasSyntax = true
+                break
+            }
+        }
+        if (!hasSyntax) return false
+        var cachedCloseBracket = -2
+        var cachedCloseParen = -2
+        var i = 0
+        while (i < len) {
+            when {
+                input[i] == '`' -> {
+                    val close = input.indexOf('`', i + 1)
+                    if (close > i) i = close + 1 else return true
+                }
+                input[i] == '[' -> {
+                    if (cachedCloseBracket != -1) {
+                        if (cachedCloseBracket <= i) cachedCloseBracket = input.indexOf(']', i + 1)
+                        val cb = cachedCloseBracket
+                        if (cb > i && cb + 1 < len && input[cb + 1] == '(' && cachedCloseParen != -1) {
+                            if (cachedCloseParen <= cb + 1) cachedCloseParen = input.indexOf(')', cb + 2)
+                            val cp = cachedCloseParen
+                            if (cp > cb + 1) {
+                                i = cp + 1
+                                continue
+                            }
+                        }
+                    }
+                    return true
+                }
+                input.startsWith("**", i) -> {
+                    val close = input.indexOf("**", i + 2)
+                    if (close > i + 1) i = close + 2 else return true
+                }
+                input.startsWith("~~", i) -> {
+                    val close = input.indexOf("~~", i + 2)
+                    if (close > i + 1) i = close + 2 else return true
+                }
+                input[i] == '*' &&
+                    (i == 0 || input[i - 1] != '*') &&
+                    i + 1 < len &&
+                    !input[i + 1].isWhitespace() -> {
+                    val close = findClosingSingleStar(input, i + 1)
+                    if (close > i + 1) i = close + 1 else return true
+                }
+                else -> i++
+            }
+        }
+        return false
+    }
+
+    private fun renderSingleQuoteLine(rawLine: String, innerW: Int): List<String>? {
+        val trimmedStart = rawLine.trimStart()
+        if (!trimmedStart.startsWith(">")) return null
+        val content = trimmedStart.removePrefix(">").removePrefix(" ")
+        if (hasUnclosedInlineMarker(content)) return null
+        val bar = theme.quoteBorder("│ ")
+        val inner = renderInline(content)
+        val wrapped = wrapTextWithAnsi(inner, (innerW - 2).coerceAtLeast(4))
+        val out = ArrayList<String>(wrapped.size)
+        for (wl in wrapped) {
+            out.add(bar + theme.quote(wl))
+        }
+        return out
+    }
+
+    /**
+     * Strictly O(delta) zero-copy advance for an active trailing blockquote inside [normalizedTail].
+     */
+    private fun tryAdvanceOpenQuoteInTail(
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ): List<String>? {
+        val len = normalizedTail.length
+        if (trailQuoteCommittedLen <= 0 || trailQuoteCommittedLen > len) {
+            trailQuoteOpen = false
+            return null
+        }
+        var pos = trailQuoteCommittedLen
+        var newCommittedEnd = trailQuoteCommittedLen
+        var trailingActiveLines: List<String>? = null
+
+        while (pos < len) {
+            val nl = indexOfChar(normalizedTail, '\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            var nonWs = pos
+            while (nonWs < lineEnd && normalizedTail[nonWs].isWhitespace()) nonWs++
+            if (nonWs == lineEnd) {
+                if (nl < 0) {
+                    trailQuoteCommittedLen = newCommittedEnd
+                    return TrailingListLinesView(trailQuoteCommittedRendered, trailQuoteCommittedRendered.size, null)
+                }
+                trailQuoteCommittedLen = newCommittedEnd
+                trailQuoteOpen = false
+                return null
+            }
+            val rawLine = normalizedTail.substring(pos, lineEnd)
+            val renderedLine = renderSingleQuoteLine(rawLine, innerW)
+            if (renderedLine == null) {
+                clearTrailQuoteCache()
+                return null
+            }
+            if (nl >= 0) {
+                for (rl in renderedLine) {
+                    trailQuoteCommittedRendered.add(padStyledLine(rl, width, pad, bgFn))
+                }
+                newCommittedEnd = nl + 1
+                pos = nl + 1
+            } else {
+                val active = ArrayList<String>(renderedLine.size)
+                for (rl in renderedLine) {
+                    active.add(padStyledLine(rl, width, pad, bgFn))
+                }
+                trailingActiveLines = active
+                break
+            }
+        }
+
+        trailQuoteCommittedLen = newCommittedEnd
+        return TrailingListLinesView(
+            committed = trailQuoteCommittedRendered,
+            committedSize = trailQuoteCommittedRendered.size,
+            active = trailingActiveLines,
+        )
+    }
+
+    /**
+     * Incremental line-cached renderer for a trailing blockquote block (turns O(N^2) into O(N)).
+     */
+    private fun tryRenderTrailingQuoteBlock(
+        block: String,
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+        prefixVerified: Boolean,
+        tailAligned: Boolean = false,
+    ): List<String>? {
+        val len = block.length
+        if (len == 0) {
+            clearTrailQuoteCache()
+            return null
+        }
+        var firstNonWs = 0
+        while (firstNonWs < len && block[firstNonWs].isWhitespace()) firstNonWs++
+        if (firstNonWs >= len || block[firstNonWs] != '>') {
+            clearTrailQuoteCache()
+            return null
+        }
+
+        if (trailFenceCommittedLen > 0 || trailFenceOpen || trailFenceTailAligned) clearTrailFenceCache()
+        if (trailListCommittedLen > 0 || trailListOpen || trailListTailAligned) clearTrailListCache()
+        if (trailTableCommittedLen > 0 || trailTableOpen || trailTableTailAligned) clearTrailTableCache()
+        if (trailParaOpen || trailParaTailAligned || trailParaCommittedRendered.isNotEmpty()) clearTrailParaCache()
+
+        if (
+            prefixVerified &&
+            trailQuoteTailAligned &&
+            trailQuoteWidth == width &&
+            trailQuoteBgFn === bgFn &&
+            trailQuoteCommittedLen > 0 &&
+            len == trailQuoteCommittedLen - 1 &&
+            trailQuoteCommittedLen <= normalizedTail.length &&
+            normalizedTail[trailQuoteCommittedLen - 1] == '\n'
+        ) {
+            trailQuoteOpen = false
+            return TrailingListLinesView(
+                committed = ArrayList(trailQuoteCommittedRendered),
+                committedSize = trailQuoteCommittedRendered.size,
+                active = null,
+            )
+        }
+
+        val canExtend = trailQuoteWidth == width &&
+            trailQuoteBgFn === bgFn &&
+            trailQuoteCommittedLen > 0 &&
+            len >= trailQuoteCommittedLen &&
+            (prefixVerified || (trailQuoteSourceBlock.length >= trailQuoteCommittedLen && block.regionMatches(0, trailQuoteSourceBlock, 0, trailQuoteCommittedLen)))
+
+        if (!canExtend) {
+            trailQuoteWidth = width
+            trailQuoteBgFn = bgFn
+            trailQuoteCommittedLen = 0
+            trailQuoteOpen = false
+            trailQuoteTailAligned = false
+            trailQuoteSourceBlock = ""
+            trailQuoteCommittedRendered = ArrayList(32)
+        }
+
+        var pos = trailQuoteCommittedLen
+        var newCommittedEnd = trailQuoteCommittedLen
+        var trailingActiveLines: List<String>? = null
+
+        while (pos < len) {
+            val nl = block.indexOf('\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            val rawLine = block.substring(pos, lineEnd)
+            val renderedLine = renderSingleQuoteLine(rawLine, innerW)
+            if (renderedLine == null) {
+                clearTrailQuoteCache()
+                return null
+            }
+            if (nl >= 0) {
+                for (rl in renderedLine) {
+                    trailQuoteCommittedRendered.add(padStyledLine(rl, width, pad, bgFn))
+                }
+                newCommittedEnd = nl + 1
+                pos = nl + 1
+            } else {
+                val active = ArrayList<String>(renderedLine.size)
+                for (rl in renderedLine) {
+                    active.add(padStyledLine(rl, width, pad, bgFn))
+                }
+                trailingActiveLines = active
+                break
+            }
+        }
+
+        if (newCommittedEnd > trailQuoteCommittedLen) {
+            trailQuoteCommittedLen = newCommittedEnd
+            trailQuoteSourceBlock = block
+        }
+        trailQuoteOpen = tailAligned && trailQuoteCommittedLen > 0
+        trailQuoteTailAligned = tailAligned && trailQuoteCommittedLen > 0
+
+        return TrailingListLinesView(
+            committed = trailQuoteCommittedRendered,
+            committedSize = trailQuoteCommittedRendered.size,
+            active = trailingActiveLines,
+        )
+    }
+
+    private fun formatTableBorderPadded(
+        colWidths: IntArray,
+        left: String,
+        mid: String,
+        right: String,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ): String {
+        val raw = theme.tableBorder(left + colWidths.joinToString(mid) { "─".repeat(it + 2) } + right)
+        return padStyledLine(raw, width, pad, bgFn)
+    }
+
+    private fun formatTableRowPadded(
+        row: List<String>,
+        colWidths: IntArray,
+        colCount: Int,
+        vBar: String,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+        dst: MutableList<String>,
+    ) {
+        val wrappedCols = Array<List<String>>(colCount) { c ->
+            wrapTextWithAnsi(row[c], colWidths[c])
+        }
+        var rowHeight = 1
+        for (c in 0 until colCount) {
+            if (wrappedCols[c].size > rowHeight) rowHeight = wrappedCols[c].size
+        }
+        for (h in 0 until rowHeight) {
+            val sb = StringBuilder(vBar)
+            for (c in 0 until colCount) {
+                val cellLine = wrappedCols[c].getOrElse(h) { "" }
+                val fitted = truncateToWidth(cellLine, colWidths[c], pad = true)
+                sb.append(' ').append(fitted).append(SEGMENT_RESET).append(' ').append(vBar)
+            }
+            dst.add(padStyledLine(sb.toString(), width, pad, bgFn))
+        }
+    }
+
+    private fun rebuildTableCommittedRendered(
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ) {
+        val colCount = trailTableColCount
+        val overhead = colCount * 3 + 1
+        val avail = (innerW - overhead).coerceAtLeast(colCount)
+        val colWidths = fitTableColumnWidths(trailTableNaturalWidths, avail)
+        trailTableColWidths = colWidths
+        val topBorder = formatTableBorderPadded(colWidths, "┌", "┬", "┐", width, pad, bgFn)
+        trailTableMidBorder = formatTableBorderPadded(colWidths, "├", "┼", "┤", width, pad, bgFn)
+        trailTableBottomBorder = formatTableBorderPadded(colWidths, "└", "┴", "┘", width, pad, bgFn)
+        val vBar = theme.tableBorder("│")
+        val rendered = ArrayList<String>(trailTableStyledRows.size + 4)
+        rendered.add(topBorder)
+        val rowCount = trailTableStyledRows.size
+        for (rIdx in 0 until rowCount) {
+            formatTableRowPadded(trailTableStyledRows[rIdx], colWidths, colCount, vBar, width, pad, bgFn, rendered)
+            if (rIdx == 0 && rowCount > 1) {
+                rendered.add(trailTableMidBorder)
+            }
+        }
+        trailTableCommittedRendered = rendered
+    }
+
+    private fun commitTableDataRow(
+        rawLine: String,
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ): Boolean {
+        val cells = splitTableRow(rawLine)
+        if (cells.size > trailTableColCount) {
+            val newCols = cells.size
+            if (innerW < newCols * 4 + 1) return false
+            val oldCols = trailTableColCount
+            val grownNat = IntArray(newCols) { c -> if (c < oldCols) trailTableNaturalWidths[c] else 1 }
+            for (rIdx in trailTableStyledRows.indices) {
+                val oldRow = trailTableStyledRows[rIdx]
+                trailTableStyledRows[rIdx] = List(newCols) { c ->
+                    if (c < oldRow.size) oldRow[c] else if (rIdx == 0) theme.tableHeader("") else ""
+                }
+            }
+            val styled = List(newCols) { c -> renderInline(cells.getOrElse(c) { "" }) }
+            for (c in 0 until newCols) {
+                val w = visibleWidth(styled[c]).coerceAtLeast(1)
+                if (w > grownNat[c]) grownNat[c] = w
+            }
+            trailTableColCount = newCols
+            trailTableNaturalWidths = grownNat
+            trailTableStyledRows.add(styled)
+            rebuildTableCommittedRendered(innerW, width, pad, bgFn)
+            return true
+        }
+
+        val colCount = trailTableColCount
+        val styled = List(colCount) { c -> renderInline(cells.getOrElse(c) { "" }) }
+        var natChanged = false
+        for (c in 0 until colCount) {
+            val w = visibleWidth(styled[c]).coerceAtLeast(1)
+            if (w > trailTableNaturalWidths[c]) {
+                trailTableNaturalWidths[c] = w
+                natChanged = true
+            }
+        }
+        val wasSingleRow = trailTableStyledRows.size == 1
+        trailTableStyledRows.add(styled)
+        if (natChanged) {
+            val avail = (innerW - (colCount * 3 + 1)).coerceAtLeast(colCount)
+            val newColWidths = fitTableColumnWidths(trailTableNaturalWidths, avail)
+            if (!newColWidths.contentEquals(trailTableColWidths)) {
+                rebuildTableCommittedRendered(innerW, width, pad, bgFn)
+                return true
+            }
+        }
+        if (wasSingleRow) {
+            trailTableCommittedRendered.add(trailTableMidBorder)
+        }
+        val vBar = theme.tableBorder("│")
+        formatTableRowPadded(styled, trailTableColWidths, colCount, vBar, width, pad, bgFn, trailTableCommittedRendered)
+        return true
+    }
+
+    private fun renderActiveTableRow(
+        rawLine: String,
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ): List<String>? {
+        val cells = splitTableRow(rawLine)
+        val colCount = trailTableColCount
+        if (cells.size > colCount) return null
+        val styled = List(colCount) { c -> renderInline(cells.getOrElse(c) { "" }) }
+        var natChanged = false
+        for (c in 0 until colCount) {
+            val w = visibleWidth(styled[c]).coerceAtLeast(1)
+            if (w > trailTableNaturalWidths[c]) {
+                natChanged = true
+                break
+            }
+        }
+        if (natChanged) {
+            val tmpNat = trailTableNaturalWidths.copyOf()
+            for (c in 0 until colCount) {
+                val w = visibleWidth(styled[c]).coerceAtLeast(1)
+                if (w > tmpNat[c]) tmpNat[c] = w
+            }
+            val avail = (innerW - (colCount * 3 + 1)).coerceAtLeast(colCount)
+            val tmpColWidths = fitTableColumnWidths(tmpNat, avail)
+            if (!tmpColWidths.contentEquals(trailTableColWidths)) {
+                return null
+            }
+        }
+        val active = ArrayList<String>(2)
+        if (trailTableStyledRows.size == 1) {
+            active.add(trailTableMidBorder)
+        }
+        val vBar = theme.tableBorder("│")
+        formatTableRowPadded(styled, trailTableColWidths, colCount, vBar, width, pad, bgFn, active)
+        return active
+    }
+
+    /**
+     * Strictly O(delta) zero-copy advance for an active trailing pipe table inside [normalizedTail].
+     * Appends new rows in O(1) when column widths remain stable and only re-wraps committed rows
+     * on the O(log N) frames where a column's natural width expands.
+     */
+    private fun tryAdvanceOpenTableInTail(
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+    ): List<String>? {
+        val len = normalizedTail.length
+        if (trailTableCommittedLen <= 0 || trailTableCommittedLen > len || trailTableColCount <= 0) {
+            trailTableOpen = false
+            return null
+        }
+
+        var pos = trailTableCommittedLen
+        var newCommittedEnd = trailTableCommittedLen
+        var trailingActiveLines: List<String>? = null
+
+        while (pos < len) {
+            val nl = indexOfChar(normalizedTail, '\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            var nonWs = pos
+            while (nonWs < lineEnd && normalizedTail[nonWs].isWhitespace()) nonWs++
+            if (nonWs == lineEnd) {
+                if (nl < 0) {
+                    trailTableCommittedLen = newCommittedEnd
+                    return TrailingTableLinesView(trailTableCommittedRendered, trailTableCommittedRendered.size, null, trailTableBottomBorder)
+                }
+                trailTableCommittedLen = newCommittedEnd
+                trailTableOpen = false
+                return null
+            }
+            val rawLine = normalizedTail.substring(pos, lineEnd)
+            if ('|' !in rawLine) {
+                trailTableCommittedLen = newCommittedEnd
+                trailTableOpen = false
+                return null
+            }
+            if (nl >= 0) {
+                if (!commitTableDataRow(rawLine, innerW, width, pad, bgFn)) {
+                    clearTrailTableCache()
+                    return null
+                }
+                newCommittedEnd = nl + 1
+                pos = nl + 1
+            } else {
+                val active = renderActiveTableRow(rawLine, innerW, width, pad, bgFn)
+                if (active == null) {
+                    trailTableCommittedLen = newCommittedEnd
+                    return null
+                }
+                trailingActiveLines = active
+                break
+            }
+        }
+
+        trailTableCommittedLen = newCommittedEnd
+        return TrailingTableLinesView(
+            committed = trailTableCommittedRendered,
+            committedSize = trailTableCommittedRendered.size,
+            active = trailingActiveLines,
+            bottomBorder = trailTableBottomBorder,
+        )
+    }
+
+    /**
+     * Incremental row-cached renderer for a trailing pipe table block.
+     */
+    private fun tryRenderTrailingTableBlock(
+        block: String,
+        innerW: Int,
+        width: Int,
+        pad: String,
+        bgFn: ((String) -> String)?,
+        prefixVerified: Boolean,
+        tailAligned: Boolean = false,
+    ): List<String>? {
+        val len = block.length
+        if (len == 0) {
+            clearTrailTableCache()
+            return null
+        }
+        val nl0 = block.indexOf('\n')
+        if (nl0 < 0) {
+            clearTrailTableCache()
+            return null
+        }
+        val headerLine = block.substring(0, nl0)
+        val trimmedHeader = headerLine.trim()
+        if (trimmedHeader.isEmpty() || '|' !in trimmedHeader ||
+            extractOpeningFence(trimmedHeader, 0, trimmedHeader.length) != null ||
+            isHrFast(trimmedHeader) || parseHeadingFast(trimmedHeader) != null ||
+            trimmedHeader.startsWith(">") || parseUlLineFast(headerLine) != null ||
+            parseOlLineFast(headerLine) != null
+        ) {
+            clearTrailTableCache()
+            return null
+        }
+        val nl1 = block.indexOf('\n', nl0 + 1)
+        val sepEnd = if (nl1 < 0) len else nl1
+        val sepLine = block.substring(nl0 + 1, sepEnd)
+        if (!isTableSeparator(sepLine)) {
+            clearTrailTableCache()
+            return null
+        }
+
+        if (trailFenceCommittedLen > 0 || trailFenceOpen || trailFenceTailAligned) clearTrailFenceCache()
+        if (trailListCommittedLen > 0 || trailListOpen || trailListTailAligned) clearTrailListCache()
+        if (trailQuoteCommittedLen > 0 || trailQuoteOpen || trailQuoteTailAligned) clearTrailQuoteCache()
+        if (trailParaOpen || trailParaTailAligned || trailParaCommittedRendered.isNotEmpty()) clearTrailParaCache()
+
+        // Exact finalized-table hit when splitTopLevelBlocksFrom trimmed the single trailing '\n'
+        // immediately before a blank line that closed the table.
+        if (
+            prefixVerified &&
+            trailTableTailAligned &&
+            trailTableWidth == width &&
+            trailTableBgFn === bgFn &&
+            trailTableCommittedLen > 0 &&
+            len == trailTableCommittedLen - 1 &&
+            trailTableCommittedLen <= normalizedTail.length &&
+            normalizedTail[trailTableCommittedLen - 1] == '\n'
+        ) {
+            trailTableOpen = false
+            return TrailingTableLinesView(
+                committed = ArrayList(trailTableCommittedRendered),
+                committedSize = trailTableCommittedRendered.size,
+                active = null,
+                bottomBorder = trailTableBottomBorder,
+            )
+        }
+
+        if (nl1 < 0) {
+            // Separator row has not ended with '\n' yet; defer incremental caching until separator terminates.
+            clearTrailTableCache()
+            return null
+        }
+
+        val canExtend = trailTableWidth == width &&
+            trailTableBgFn === bgFn &&
+            trailTableCommittedLen > 0 &&
+            trailTableColCount > 0 &&
+            len >= trailTableCommittedLen &&
+            (prefixVerified || (trailTableSourceBlock.length >= trailTableCommittedLen && block.regionMatches(0, trailTableSourceBlock, 0, trailTableCommittedLen)))
+
+        if (!canExtend) {
+            val headerCells = splitTableRow(headerLine)
+            val colCount = headerCells.size
+            if (colCount == 0 || innerW < colCount * 4 + 1) {
+                clearTrailTableCache()
+                return null
+            }
+            val styledHeader = List(colCount) { c -> theme.tableHeader(renderInline(headerCells[c])) }
+            val natWidths = IntArray(colCount) { c -> visibleWidth(styledHeader[c]).coerceAtLeast(1) }
+            trailTableWidth = width
+            trailTableBgFn = bgFn
+            trailTableColCount = colCount
+            trailTableNaturalWidths = natWidths
+            trailTableStyledRows = ArrayList<List<String>>(32).apply { add(styledHeader) }
+            rebuildTableCommittedRendered(innerW, width, pad, bgFn)
+            trailTableCommittedLen = nl1 + 1
+            trailTableSourceBlock = block
+            trailTableOpen = false
+            trailTableTailAligned = false
+        }
+
+        var pos = trailTableCommittedLen
+        var newCommittedEnd = trailTableCommittedLen
+        var trailingActiveLines: List<String>? = null
+
+        while (pos < len) {
+            val nl = block.indexOf('\n', pos)
+            val lineEnd = if (nl < 0) len else nl
+            val rawLine = block.substring(pos, lineEnd)
+            if ('|' !in rawLine || rawLine.trim().isEmpty()) {
+                clearTrailTableCache()
+                return null
+            }
+            if (nl >= 0) {
+                if (!commitTableDataRow(rawLine, innerW, width, pad, bgFn)) {
+                    clearTrailTableCache()
+                    return null
+                }
+                newCommittedEnd = nl + 1
+                pos = nl + 1
+            } else {
+                val active = renderActiveTableRow(rawLine, innerW, width, pad, bgFn)
+                if (active == null) {
+                    // Partial active row widened a column or added a column: keep committed state intact
+                    // and fall back cleanly for this frame.
+                    return null
+                }
+                trailingActiveLines = active
+                break
+            }
+        }
+
+        if (newCommittedEnd > trailTableCommittedLen) {
+            trailTableCommittedLen = newCommittedEnd
+            trailTableSourceBlock = block
+        }
+        trailTableOpen = tailAligned && trailTableCommittedLen > 0
+        trailTableTailAligned = tailAligned && trailTableCommittedLen > 0
+
+        return TrailingTableLinesView(
+            committed = trailTableCommittedRendered,
+            committedSize = trailTableCommittedRendered.size,
+            active = trailingActiveLines,
+            bottomBorder = trailTableBottomBorder,
+        )
     }
 
     private fun renderSingleListItemLine(line: String, width: Int): List<String>? {
@@ -2133,6 +2848,25 @@ private class TrailingListLinesView(
     override fun get(index: Int): String {
         if (index < 0 || index >= size) throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
         return if (index < committedSize) committed[index] else active!![index - committedSize]
+    }
+}
+
+private class TrailingTableLinesView(
+    private val committed: ArrayList<String>,
+    private val committedSize: Int,
+    private val active: List<String>?,
+    private val bottomBorder: String,
+) : AbstractList<String>() {
+    private val activeSize: Int = active?.size ?: 0
+    override val size: Int = committedSize + activeSize + 1
+
+    override fun get(index: Int): String {
+        if (index < 0 || index >= size) throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
+        return when {
+            index < committedSize -> committed[index]
+            index < committedSize + activeSize -> active!![index - committedSize]
+            else -> bottomBorder
+        }
     }
 }
 

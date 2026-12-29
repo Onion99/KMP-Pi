@@ -371,9 +371,10 @@ public class JvmProcessTerminal(
                                             if (next == NonBlockingReader.READ_EXPIRED) {
                                                 if (!stdinBuffer.isInPaste) {
                                                     stdinBuffer.flushIncompleteSequence()
-                                                    break
                                                 }
-                                                next = reader.read()
+                                                // Exit batch so onBatchEndHook runs instead of freezing TUI renders
+                                                // if an incomplete bracketed paste pauses mid-stream.
+                                                break
                                             }
                                         } else {
                                             next = reader.read()

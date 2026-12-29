@@ -28,6 +28,8 @@ import dev.pi.ai.util.parseRetryAfterHeaders
 import dev.pi.ai.util.parseShouldRetryHeader
 import dev.pi.ai.util.withProviderRetry
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpRedirect
+import io.ktor.client.plugins.pluginOrNull
 import io.ktor.client.request.headers
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
@@ -110,6 +112,23 @@ private class SseHeaderTimeoutState {
     var headerTimedOut: Boolean = false
 }
 
+private fun isSafeProviderHeaderToken(name: String): Boolean {
+    if (name.isEmpty()) return false
+    for (i in 0 until name.length) {
+        val c = name[i]
+        if (c.code <= 0x20 || c.code >= 0x7F || c == ':' || c == '\r' || c == '\n') return false
+    }
+    return true
+}
+
+private fun isSafeProviderHeaderValue(value: String): Boolean {
+    for (i in 0 until value.length) {
+        val c = value[i]
+        if (c == '\r' || c == '\n' || c == '\u0000') return false
+    }
+    return true
+}
+
 /**
  * Shared Ktor SSE POST helper used by HTTP-based provider adapters.
  */
@@ -122,10 +141,18 @@ internal suspend fun executeSsePost(
     options: StreamOptions,
     onEvent: suspend (ServerSentEvent) -> Unit,
 ) {
+    for ((k, v) in requestHeaders) {
+        require(isSafeProviderHeaderToken(k) && isSafeProviderHeaderValue(v)) {
+            "Invalid HTTP header name or value containing control characters"
+        }
+    }
     val finalPayload = options.onPayload?.invoke(payload, model) ?: payload
     val bodyText = PiAiJson.encodeToString(finalPayload)
     val timeoutMs = options.timeoutMs?.takeIf { it > 0L }
+    val wrapNoRedirect = httpClient.pluginOrNull(HttpRedirect) != null
+    val safeClient = if (wrapNoRedirect) HttpClient(httpClient.engine) { followRedirects = false } else httpClient
 
+    try {
     withProviderRetry(
         maxRetries = options.maxRetries ?: 2,
         maxRetryDelayMs = options.maxRetryDelayMs ?: 60_000L,
@@ -134,7 +161,7 @@ internal suspend fun executeSsePost(
         coroutineScope {
             var headerTimer: Job? = null
             val requestJob = launch(start = CoroutineStart.LAZY) {
-                httpClient.preparePost(url) {
+                safeClient.preparePost(url) {
                     if (requestHeaders.keys.none { it.equals("content-type", ignoreCase = true) }) {
                         contentType(ContentType.Application.Json)
                     }
@@ -204,6 +231,9 @@ internal suspend fun executeSsePost(
             currentCoroutineContext().ensureActive()
             throw IllegalStateException("Request timed out after ${timeoutMs}ms")
         }
+    }
+    } finally {
+        if (wrapNoRedirect) runCatching { safeClient.close() }
     }
 }
 

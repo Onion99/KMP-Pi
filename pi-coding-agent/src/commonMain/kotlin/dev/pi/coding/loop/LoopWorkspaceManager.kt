@@ -46,7 +46,9 @@ public class LoopWorkspaceManager(
 ) {
     private val serializeWriteMutex = Mutex()
     private val worktreeAllocMutex = Mutex()
+    private val finalizeWorktreeMutex = Mutex()
     private val gitCacheLock: PiLock = createPiLock()
+    private var commitMsgSeq: Long = 0L
     private val cachedSummaryByCwd = LinkedHashMap<String, String>()
 
     private data class ParsedGitStatus(
@@ -290,10 +292,19 @@ public class LoopWorkspaceManager(
 
         // Reuse existing worktree on resume if still present on disk
         if (existing != null && existing.isWorktree && fs.exists(existing.effectiveCwd) && fs.isDirectory(existing.effectiveCwd)) {
+            existing.worktreeBranch?.takeIf { it.isNotBlank() }?.let { br ->
+                require(LoopPlanValidator.isSafeGitRef(br)) { "Unsafe resumed git worktreeBranch: $br" }
+            }
+            existing.baseCommitSha?.takeIf { it.isNotBlank() }?.let { sha ->
+                require(LoopPlanValidator.isSafeGitRef(sha)) { "Unsafe resumed git baseCommitSha: $sha" }
+            }
             val resumedBaseSha = existing.baseCommitSha ?: runCatching {
                 execGit(existing.effectiveCwd, 15_000L, "merge-base", "HEAD", binding.baseRef)
                     .takeIf { it.exitCode == 0 }?.output?.trim()?.takeIf { it.isNotEmpty() }
             }.getOrNull()
+            resumedBaseSha?.let { sha ->
+                require(LoopPlanValidator.isSafeGitRef(sha)) { "Resolved unsafe resumed baseCommitSha: $sha" }
+            }
             return@withLock AllocatedWorkspace(
                 trackId = trackId,
                 effectiveCwd = existing.effectiveCwd,
@@ -394,7 +405,8 @@ public class LoopWorkspaceManager(
 
         val cleanSummary = summary.replace('\n', ' ').replace('\r', ' ').trim().take(72).ifEmpty { "step update" }
         val msg = "pi-loop(${workspace.trackId}/$stepId#$iteration): $cleanSummary\n"
-        val msgFile = fs.resolve(runDir, "commit-msg-${sanitizeSegment(workspace.trackId)}.txt")
+        val seqId = gitCacheLock.withLock { ++commitMsgSeq }
+        val msgFile = fs.resolve(runDir, "commit-msg-${sanitizeSegment(workspace.trackId)}-$seqId.txt")
         fs.writeAtomicText(msgFile, msg)
         return try {
             val commitRes = execGit(
@@ -417,12 +429,18 @@ public class LoopWorkspaceManager(
     public suspend fun finalizeWorktree(
         workspace: AllocatedWorkspace,
         succeeded: Boolean,
-    ): WorktreeFinalizationResult {
+    ): WorktreeFinalizationResult = finalizeWorktreeMutex.withLock {
         if (!workspace.isWorktree) {
-            return WorktreeFinalizationResult(workspace.trackId, null, message = "non-worktree")
+            return@withLock WorktreeFinalizationResult(workspace.trackId, null, message = "non-worktree")
         }
         val targetRepoCwd = workspace.repoCwd ?: baseCwd
         val branch = workspace.branchName
+        if (!branch.isNullOrBlank()) {
+            require(LoopPlanValidator.isSafeGitRef(branch)) { "Unsafe git worktree branch name: $branch" }
+        }
+        workspace.baseCommitSha?.takeIf { it.isNotBlank() }?.let { sha ->
+            require(LoopPlanValidator.isSafeGitRef(sha)) { "Unsafe git baseCommitSha: $sha" }
+        }
         var patchText: String? = null
         var merged = false
         var conflict = false
@@ -488,7 +506,7 @@ public class LoopWorkspaceManager(
             }
         }
 
-        return WorktreeFinalizationResult(
+        return@withLock WorktreeFinalizationResult(
             trackId = workspace.trackId,
             branchName = branch,
             merged = merged,

@@ -798,6 +798,8 @@ public class LoopTuiController(
         private val foldedSteps = ArrayDeque<StepExecutionRecord>()
         private var droppedFoldedCount: Int = 0
         private var version: Long = 0L
+        private var cachedSnapshot: TrackViewSnapshot? = null
+        private var cachedSnapshotVersion: Long = -1L
 
         fun onStepStarted(stepId: String, roleId: String, iteration: Int) {
             activeStepId = stepId
@@ -869,7 +871,7 @@ public class LoopTuiController(
         }
 
         fun onStepCompleted(record: StepExecutionRecord) {
-            val tail = liveText.toString().trim().let {
+            val tail = tailSlice(liveText, MAX_LIVE_TEXT_CHARS).trim().let {
                 if (it.length > MAX_COMPLETED_TEXT_TAIL_CHARS) "…" + it.takeLast(MAX_COMPLETED_TEXT_TAIL_CHARS - 1) else it
             }
             expandedSteps.addLast(
@@ -898,25 +900,36 @@ public class LoopTuiController(
             version++
         }
 
-        fun toSnapshot(): TrackViewSnapshot = TrackViewSnapshot(
-            trackId = trackId,
-            activeStepId = activeStepId,
-            activeRoleId = activeRoleId,
-            activeIteration = activeIteration,
-            activeDebugSnapshot = activeDebugSnapshot,
-            liveText = liveText.toString(),
-            liveThinking = liveThinking.toString(),
-            liveTools = liveTools.toList(),
-            expandedSteps = expandedSteps.toList(),
-            foldedSteps = foldedSteps.toList(),
-            droppedFoldedCount = droppedFoldedCount,
-            version = version,
-        )
+        fun toSnapshot(): TrackViewSnapshot {
+            val cur = cachedSnapshot
+            if (cur != null && cachedSnapshotVersion == version) return cur
+            val snap = TrackViewSnapshot(
+                trackId = trackId,
+                activeStepId = activeStepId,
+                activeRoleId = activeRoleId,
+                activeIteration = activeIteration,
+                activeDebugSnapshot = activeDebugSnapshot,
+                liveText = tailSlice(liveText, MAX_LIVE_TEXT_CHARS),
+                liveThinking = tailSlice(liveThinking, MAX_LIVE_THINKING_CHARS),
+                liveTools = liveTools.toList(),
+                expandedSteps = expandedSteps.toList(),
+                foldedSteps = foldedSteps.toList(),
+                droppedFoldedCount = droppedFoldedCount,
+                version = version,
+            )
+            cachedSnapshot = snap
+            cachedSnapshotVersion = version
+            return snap
+        }
+
+        private fun tailSlice(sb: StringBuilder, cap: Int): String =
+            if (sb.length <= cap) sb.toString() else sb.substring(sb.length - cap)
 
         private fun appendBounded(sb: StringBuilder, delta: String, cap: Int) {
             if (delta.isEmpty()) return
             sb.append(delta)
-            if (sb.length > cap) {
+            // Amortized 2x slack compaction: avoids O(cap) memmove on every streaming token delta.
+            if (sb.length >= cap * 2) {
                 sb.deleteRange(0, sb.length - cap)
             }
         }

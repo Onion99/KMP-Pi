@@ -42,6 +42,9 @@ public class CodexExecJsonlParser(
     private val rawTextCursors = HashMap<String, RawStringCursor>()
     private val rawReasoningCursors = HashMap<String, RawStringCursor>()
     private val rawToolOutputCursors = HashMap<String, RawStringCursor>()
+    private val fastEmittedToolOutputIds = HashSet<String>()
+    private val fastEmittedTextIds = HashSet<String>()
+    private val fastEmittedReasoningIds = HashSet<String>()
     private val startedTools = HashSet<String>()
 
     /**
@@ -177,7 +180,7 @@ public class CodexExecJsonlParser(
                                     else -> rawTextCursors[curId] ?: rawReasoningCursors[curId]
                                 }
                             }
-                        }
+                        } ?: findKeyOrderJumpCursor(line, pStart, end, isAggKey, itemType)
                         val qEnd = if (jumpCursor != null && jumpCursor.rawLen > 0 &&
                             pStart + jumpCursor.rawLen < end &&
                             rawExtendsCursorAtOffset(line, pStart, jumpCursor)
@@ -271,6 +274,7 @@ public class CodexExecJsonlParser(
                     }
                     rawToolOutputCursors.remove(resolvedId)
                     seenToolOutputByItem.remove(resolvedId)
+                    fastEmittedToolOutputIds.remove(resolvedId)
                     val isErr = statusVal == "failed" || (sawExitCode && exitCodeVal != null && exitCodeVal != 0)
                     assembler.onToolEnd(callId = resolvedId, output = agg, isError = isErr, exitCode = exitCodeVal)
                     return true
@@ -282,9 +286,10 @@ public class CodexExecJsonlParser(
                 if (payloadStart < 0 || payloadEnd <= payloadStart) return true
                 val rawLen = payloadEnd - payloadStart
                 val cursor = rawToolOutputCursors[resolvedId]
-                if (cursor == null && seenToolOutputByItem[resolvedId] == null) {
+                if (cursor == null && seenToolOutputByItem[resolvedId] == null && resolvedId !in fastEmittedToolOutputIds) {
                     val decoded = unescapeJsonSlice(line, payloadStart, payloadEnd)
                     rawToolOutputCursors[resolvedId] = createRawCursor(line, payloadStart, payloadEnd)
+                    fastEmittedToolOutputIds.add(resolvedId)
                     assembler.onToolUpdate(callId = resolvedId, outputDelta = decoded)
                     return true
                 }
@@ -296,7 +301,7 @@ public class CodexExecJsonlParser(
                     }
                     return true
                 }
-                // Non-monotonic rewrite: fall back cleanly
+                // Non-monotonic rewrite: fall back cleanly (keep fastEmittedToolOutputIds so handleItem uses replaceOutput=true)
                 rawToolOutputCursors.remove(resolvedId)
                 return false
             }
@@ -304,13 +309,15 @@ public class CodexExecJsonlParser(
                 val isReasoning = resolvedType == "reasoning"
                 val cursorMap = if (isReasoning) rawReasoningCursors else rawTextCursors
                 val seenMap = if (isReasoning) seenReasoningByItem else seenTextByItem
+                val fastEmittedSet = if (isReasoning) fastEmittedReasoningIds else fastEmittedTextIds
                 if (payloadStart >= 0 && payloadEnd > payloadStart) {
                     val rawLen = payloadEnd - payloadStart
                     val cursor = cursorMap[resolvedId]
-                    if (cursor == null && seenMap[resolvedId] == null) {
+                    if (cursor == null && seenMap[resolvedId] == null && resolvedId !in fastEmittedSet) {
                         val decoded = unescapeJsonSlice(line, payloadStart, payloadEnd)
                         if (evType != "item.completed") {
                             cursorMap[resolvedId] = createRawCursor(line, payloadStart, payloadEnd)
+                            if (decoded.isNotEmpty()) fastEmittedSet.add(resolvedId)
                         }
                         if (decoded.isNotEmpty()) {
                             if (isReasoning) assembler.onThinkingDelta(decoded) else assembler.onTextDelta(decoded)
@@ -318,6 +325,7 @@ public class CodexExecJsonlParser(
                         if (evType == "item.completed") {
                             cursorMap.remove(resolvedId)
                             seenMap.remove(resolvedId)
+                            fastEmittedSet.remove(resolvedId)
                         }
                         return true
                     }
@@ -325,12 +333,14 @@ public class CodexExecJsonlParser(
                         if (rawLen > cursor.rawLen) {
                             val delta = unescapeJsonSlice(line, payloadStart + cursor.rawLen, payloadEnd)
                             if (delta.isNotEmpty()) {
+                                fastEmittedSet.add(resolvedId)
                                 if (isReasoning) assembler.onThinkingDelta(delta) else assembler.onTextDelta(delta)
                             }
                         }
                         if (evType == "item.completed") {
                             cursorMap.remove(resolvedId)
                             seenMap.remove(resolvedId)
+                            fastEmittedSet.remove(resolvedId)
                         } else {
                             updateRawCursor(cursor, line, payloadStart, payloadEnd)
                         }
@@ -342,10 +352,35 @@ public class CodexExecJsonlParser(
                 if (evType == "item.completed") {
                     cursorMap.remove(resolvedId)
                     seenMap.remove(resolvedId)
+                    fastEmittedSet.remove(resolvedId)
                 }
                 return true
             }
             else -> return false
+        }
+    }
+
+    private fun findKeyOrderJumpCursor(
+        line: String,
+        pStart: Int,
+        end: Int,
+        isAggKey: Boolean,
+        itemType: String?,
+    ): RawStringCursor? {
+        fun probe(map: HashMap<String, RawStringCursor>): RawStringCursor? {
+            if (map.isEmpty()) return null
+            for (cand in map.values) {
+                if (cand.rawLen > 0 && pStart + cand.rawLen < end && rawExtendsCursorAtOffset(line, pStart, cand)) {
+                    return cand
+                }
+            }
+            return null
+        }
+        if (isAggKey) return probe(rawToolOutputCursors)
+        return when (itemType) {
+            "agent_message" -> probe(rawTextCursors)
+            "reasoning" -> probe(rawReasoningCursors)
+            else -> probe(rawTextCursors) ?: probe(rawReasoningCursors)
         }
     }
 
@@ -410,6 +445,7 @@ public class CodexExecJsonlParser(
                 if (eventType == "item.completed") {
                     seenReasoningByItem.remove(id)
                     rawReasoningCursors.remove(id)
+                    fastEmittedReasoningIds.remove(id)
                 }
             }
             "agent_message" -> {
@@ -425,6 +461,7 @@ public class CodexExecJsonlParser(
                 if (eventType == "item.completed") {
                     seenTextByItem.remove(id)
                     rawTextCursors.remove(id)
+                    fastEmittedTextIds.remove(id)
                 }
             }
             "command_execution" -> {
@@ -437,10 +474,11 @@ public class CodexExecJsonlParser(
                 val agg = item.str("aggregated_output").orEmpty()
                 if (eventType == "item.updated" && agg.isNotEmpty()) {
                     val prev = seenToolOutputByItem[id]
-                    if (prev == null) {
+                    val wasFastEmitted = fastEmittedToolOutputIds.remove(id)
+                    if (prev == null && !wasFastEmitted) {
                         seenToolOutputByItem[id] = agg
                         assembler.onToolUpdate(callId = id, outputDelta = agg)
-                    } else if (agg.length > prev.length && extendsPrevious(agg, prev)) {
+                    } else if (prev != null && agg.length > prev.length && extendsPrevious(agg, prev)) {
                         val delta = agg.substring(prev.length)
                         seenToolOutputByItem[id] = agg
                         assembler.onToolUpdate(callId = id, outputDelta = delta)
@@ -451,6 +489,7 @@ public class CodexExecJsonlParser(
                 } else if (eventType == "item.completed") {
                     seenToolOutputByItem.remove(id)
                     rawToolOutputCursors.remove(id)
+                    fastEmittedToolOutputIds.remove(id)
                     val exitCode = item.intVal("exit_code")
                     val status = item.str("status")
                     val isErr = status == "failed" || (exitCode != null && exitCode != 0)

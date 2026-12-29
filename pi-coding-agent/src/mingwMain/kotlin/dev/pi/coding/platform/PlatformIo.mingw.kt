@@ -86,6 +86,7 @@ import platform.windows.OpenClipboard
 import platform.windows.PROCESS_INFORMATION
 import platform.windows.PeekNamedPipe
 import platform.windows.ReadFile
+import platform.windows.RemoveDirectoryW
 import platform.windows.ResumeThread
 import platform.windows.SECURITY_ATTRIBUTES
 import platform.windows.STARTF_USESTDHANDLES
@@ -242,7 +243,8 @@ internal actual fun nativeListDir(path: String): List<DirEntry> =
 internal actual fun nativeRename(from: String, to: String): Boolean =
     MoveFileExW(from, to, (MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH).convert()) != 0
 
-internal actual fun nativeRemove(path: String): Boolean = DeleteFileW(path) != 0
+internal actual fun nativeRemove(path: String): Boolean =
+    DeleteFileW(path) != 0 || RemoveDirectoryW(path) != 0
 
 internal actual fun nativeWritePrivateBytes(path: String, bytes: ByteArray) {
     val fp = nativeOpenFile(path, "wb") ?: throw IllegalStateException("Cannot write private file: $path")
@@ -398,13 +400,21 @@ private suspend fun readWin32ClipboardImageViaPowerShell(): ClipboardImage? {
     val fs = defaultFileSystem()
     val tmpPng = runCatching { fs.createTempFile("pi-clip-", ".png") }.getOrNull() ?: return null
     return try {
-        val escaped = tmpPng.replace("'", "''")
+        val pathB64 = encodeBase64Std(tmpPng.encodeToByteArray())
         val innerScript =
             "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; " +
                 "if ([System.Windows.Forms.Clipboard]::ContainsImage()) { " +
+                "\$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('$pathB64')); " +
                 "\$img = [System.Windows.Forms.Clipboard]::GetImage(); " +
-                "if (\$img) { \$img.Save('$escaped', [System.Drawing.Imaging.ImageFormat]::Png) } }"
-        val cmd = "& powershell.exe -NoProfile -NonInteractive -Sta -Command \"${innerScript.replace("\"", "`\"")}\""
+                "if (\$img) { try { \$img.Save(\$p, [System.Drawing.Imaging.ImageFormat]::Png) } finally { \$img.Dispose() } } }"
+        val utf16Le = ByteArray(innerScript.length * 2)
+        for (i in innerScript.indices) {
+            val code = innerScript[i].code
+            utf16Le[i * 2] = (code and 0xFF).toByte()
+            utf16Le[i * 2 + 1] = ((code ushr 8) and 0xFF).toByte()
+        }
+        val encodedCmd = encodeBase64Std(utf16Le)
+        val cmd = "& powershell.exe -NoProfile -NonInteractive -Sta -EncodedCommand $encodedCmd"
         defaultProcessExecutor().executeWithSpill(
             command = cmd,
             cwd = currentWorkingDir(),
@@ -424,6 +434,26 @@ private suspend fun readWin32ClipboardImageViaPowerShell(): ClipboardImage? {
     } finally {
         runCatching { nativeRemove(tmpPng) }
     }
+}
+
+private const val B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+private fun encodeBase64Std(bytes: ByteArray): String {
+    if (bytes.isEmpty()) return ""
+    val sb = StringBuilder(((bytes.size + 2) / 3) * 4)
+    var i = 0
+    while (i < bytes.size) {
+        val b0 = bytes[i++].toInt() and 0xFF
+        val has1 = i < bytes.size
+        val b1 = if (has1) bytes[i++].toInt() and 0xFF else 0
+        val has2 = i < bytes.size
+        val b2 = if (has2) bytes[i++].toInt() and 0xFF else 0
+        sb.append(B64_ALPHABET[b0 ushr 2])
+        sb.append(B64_ALPHABET[((b0 and 0x03) shl 4) or (b1 ushr 4)])
+        sb.append(if (has1) B64_ALPHABET[((b1 and 0x0F) shl 2) or (b2 ushr 6)] else '=')
+        sb.append(if (has2) B64_ALPHABET[b2 and 0x3F] else '=')
+    }
+    return sb.toString()
 }
 
 private val cachedWinGitBash: String? by lazy { detectWin32GitBash() }

@@ -347,6 +347,13 @@ public open class Editor(
 
     public fun getCursorPosition(): Pair<Int, Int> = stateLock.withLock { cursorLine to cursorCol }
 
+    /** O(1) lock-guarded slice of the active line up to the cursor (never allocates full document text). */
+    public fun getCurrentLineTextBeforeCursor(): String = stateLock.withLock {
+        val line = lines.getOrNull(cursorLine) ?: return@withLock ""
+        val end = cursorCol.coerceIn(0, line.length)
+        if (end == line.length) line else line.substring(0, end)
+    }
+
     public fun firstLine(): String = stateLock.withLock { lines.firstOrNull().orEmpty() }
 
     public fun isEmpty(): Boolean = stateLock.withLock { lines.size == 1 && lines[0].isEmpty() }

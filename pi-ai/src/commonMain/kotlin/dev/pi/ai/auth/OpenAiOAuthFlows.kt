@@ -589,7 +589,7 @@ private suspend fun postForm(
             }
             val text = readBoundedAuthBody(resp.bodyAsChannel(), MAX_OAUTH_RESPONSE_BYTES)
             if (!resp.status.isSuccess()) {
-                throw IllegalStateException("OpenAI OAuth token request failed ($status): $text")
+                throw IllegalStateException("OpenAI OAuth token request failed ($status): ${sanitizeOAuthErrorText(text)}")
             }
             PiAiJson.parseToJsonElement(text).jsonObject
         }

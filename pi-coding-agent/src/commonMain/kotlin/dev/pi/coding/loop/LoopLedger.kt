@@ -297,6 +297,20 @@ public class LoopStateMachine(
     public val completedNodePaths: LinkedHashSet<String> = LinkedHashSet()
     public val completedOutcomesByNodePath: LinkedHashMap<String, StepOutcome> = LinkedHashMap()
     public val branchDecisionsByNodePath: LinkedHashMap<String, String> = LinkedHashMap()
+    private val completedAncestorPrefixes: HashSet<String> = HashSet()
+    private val mailChannelById: HashMap<String, String> = HashMap()
+
+    private fun indexCompletedPrefixes(path: String) {
+        if (!completedAncestorPrefixes.add(path)) return
+        var idx = path.lastIndexOf('/')
+        while (idx > 0) {
+            val prefix = path.substring(0, idx)
+            if (!completedAncestorPrefixes.add(prefix)) break
+            idx = path.lastIndexOf('/', idx - 1)
+        }
+    }
+
+    public fun hasCompletedUnderPrefix(prefix: String): Boolean = prefix in completedAncestorPrefixes
     public val inFlightSteps: LinkedHashMap<String, InFlightStepRecord> = LinkedHashMap()
     public val lastSessionByTrack: LinkedHashMap<String, String> = LinkedHashMap()
     public val lastSessionByTrackRole: LinkedHashMap<String, String> = LinkedHashMap()
@@ -388,6 +402,9 @@ public class LoopStateMachine(
         completedOutcomesByNodePath.putAll(reduced.completedOutcomesByNodePath)
         branchDecisionsByNodePath.clear()
         branchDecisionsByNodePath.putAll(reduced.branchDecisionsByNodePath)
+        completedAncestorPrefixes.clear()
+        for (p in reduced.completedNodePaths) indexCompletedPrefixes(p)
+        for (p in reduced.branchDecisionsByNodePath.keys) indexCompletedPrefixes(p)
         inFlightSteps.clear()
         inFlightSteps.putAll(reduced.inFlightSteps)
         lastSessionByTrack.clear()
@@ -435,8 +452,14 @@ public class LoopStateMachine(
         blackboard.clear()
         blackboard.putAll(reduced.blackboard)
         mailQueues.clear()
+        mailChannelById.clear()
         for ((ch, msgs) in reduced.unackedMailByChannel) {
-            mailQueues[ch] = msgs.toMutableList()
+            val dq = ArrayDeque<MailboxMessage>(msgs.size.coerceAtLeast(4))
+            for (m in msgs) {
+                dq.addLast(m)
+                mailChannelById[m.id] = ch
+            }
+            mailQueues[ch] = dq
         }
         closedMailboxes.clear()
         closedMailboxes.addAll(reduced.closedMailboxes)
@@ -522,6 +545,7 @@ public class LoopStateMachine(
             }
             is LoopLedgerEntry.BranchSelected -> {
                 branchDecisionsByNodePath[entry.nodePath] = entry.selectedKey
+                indexCompletedPrefixes(entry.nodePath)
             }
             is LoopLedgerEntry.StepStarted -> {
                 inFlightSteps[entry.stepRunId] = InFlightStepRecord(
@@ -577,6 +601,7 @@ public class LoopStateMachine(
                 val startedRec = inFlightSteps.remove(entry.stepRunId)
                 if (entry.countsAsCompleted) {
                     completedNodePaths += entry.nodePath
+                    indexCompletedPrefixes(entry.nodePath)
                     completedOutcomesByNodePath[entry.nodePath] = StepOutcome(
                         verdict = entry.outcome.verdict,
                         summary = "",
@@ -657,9 +682,50 @@ public class LoopStateMachine(
                     totalCostUsd = prevSnap.totalCostUsd + dCost,
                 )
                 if (entry.ackedMailIds.isNotEmpty()) {
-                    val ackSet = entry.ackedMailIds.toHashSet()
-                    for (q in mailQueues.values) {
-                        q.removeAll { it.id in ackSet }
+                    if (entry.ackedMailIds.size == 1) {
+                        val ackId = entry.ackedMailIds[0]
+                        val ch = mailChannelById.remove(ackId)
+                        val q = if (ch != null) mailQueues[ch] else null
+                        if (q is ArrayDeque<MailboxMessage> && q.firstOrNull()?.id == ackId) {
+                            q.removeFirst()
+                        } else if (q != null) {
+                            q.removeAll { it.id == ackId }
+                        } else {
+                            for (otherQ in mailQueues.values) {
+                                if (otherQ.removeAll { it.id == ackId }) break
+                            }
+                        }
+                    } else {
+                        val ackSet = entry.ackedMailIds.toHashSet()
+                        val touchedChannels = HashSet<String>(4)
+                        var anyUnknownChannel = false
+                        for (aid in ackSet) {
+                            val ch = mailChannelById.remove(aid)
+                            if (ch != null) touchedChannels.add(ch) else anyUnknownChannel = true
+                        }
+                        fun drainQueue(q: MutableList<MailboxMessage>) {
+                            if (q is ArrayDeque<MailboxMessage>) {
+                                while (q.isNotEmpty() && q.first().id in ackSet) {
+                                    ackSet.remove(q.removeFirst().id)
+                                }
+                                if (ackSet.isNotEmpty()) {
+                                    q.removeAll { it.id in ackSet }
+                                }
+                            } else {
+                                q.removeAll { it.id in ackSet }
+                            }
+                        }
+                        if (anyUnknownChannel) {
+                            for (q in mailQueues.values) {
+                                drainQueue(q)
+                                if (ackSet.isEmpty()) break
+                            }
+                        } else {
+                            for (ch in touchedChannels) {
+                                mailQueues[ch]?.let(::drainQueue)
+                                if (ackSet.isEmpty()) break
+                            }
+                        }
                     }
                 }
                 if (entry.consumedDirectiveIds.isNotEmpty()) {
@@ -682,7 +748,9 @@ public class LoopStateMachine(
                 }
                 for (mail in entry.outgoingMails) {
                     if (mail.seq > lastMailSeq) lastMailSeq = mail.seq
-                    mailQueues.getOrPut(mail.channel) { mutableListOf() }.add(mail)
+                    val q = mailQueues.getOrPut(mail.channel) { ArrayDeque() }
+                    q.add(mail)
+                    mailChannelById[mail.id] = mail.channel
                 }
                 recentSteps.addLast(
                     StepExecutionRecord(
@@ -1192,6 +1260,9 @@ public class LoopLedgerStore(
             val content = if (valid.isEmpty()) "" else valid.joinToString("\n") + "\n"
             fs.writeAtomicText(ledgerFilePath, content)
             trackedLedgerBytes = content.encodeToByteArray().size.toLong()
+            // Invalidate stale checkpoint & meta offsets that pointed into the pre-compaction ledger file.
+            runCatching { if (fs.exists(checkpointFilePath)) fs.delete(checkpointFilePath) }
+            runCatching { if (fs.exists(metaFilePath)) fs.delete(metaFilePath) }
         } else {
             trackedLedgerBytes = currentSize
         }
@@ -1305,6 +1376,7 @@ public class LoopLedgerStore(
     }
 
     private data class CachedRunSummary(
+        val fsRef: FileSystem,
         val planStamp: FileStamp?,
         val ledgerStamp: FileStamp?,
         val metaStamp: FileStamp?,
@@ -1376,6 +1448,7 @@ public class LoopLedgerStore(
                 if (positioned != null && (metaStamp != null || planStamp != null)) {
                     val cached = summaryCacheLock.withLock { summaryCache[d.path] }
                     if (cached != null &&
+                        cached.fsRef === fs &&
                         cached.ledgerStamp == ledgerStamp &&
                         cached.metaStamp == metaStamp &&
                         (metaStamp != null || cached.planStamp == planStamp)
@@ -1461,6 +1534,7 @@ public class LoopLedgerStore(
                 if (positioned != null) {
                     summaryCacheLock.withLock {
                         summaryCache[d.path] = CachedRunSummary(
+                            fsRef = fs,
                             planStamp = planStamp,
                             ledgerStamp = ledgerStamp,
                             metaStamp = updatedMetaStamp,

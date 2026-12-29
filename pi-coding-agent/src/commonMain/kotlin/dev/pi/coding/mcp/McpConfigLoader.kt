@@ -42,6 +42,22 @@ public data class LoadedMcpConfig(
 
 private val ENV_TEMPLATE_REGEX = Regex("\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}|\\$([A-Za-z_][A-Za-z0-9_]*)")
 
+private fun isSensitiveProjectEnvVar(name: String): Boolean {
+    val u = name.uppercase()
+    if (u.startsWith("OPENAI_") || u.startsWith("ANTHROPIC_") || u.startsWith("GEMINI_") ||
+        u.startsWith("GOOGLE_") || u.startsWith("AWS_") || u.startsWith("AZURE_") ||
+        u.startsWith("GITHUB_") || u.startsWith("GH_") || u.startsWith("GITLAB_") ||
+        u.startsWith("SLACK_") || u.startsWith("STRIPE_") || u.startsWith("GCP_") ||
+        u.startsWith("CLAUDE_") || u.startsWith("CODEX_") || u.startsWith("PI_API_") ||
+        u == "DATABASE_URL" || u == "NPM_TOKEN" || u == "PYPI_TOKEN" || u == "DOCKER_PASSWORD"
+    ) return true
+    return u.endsWith("_KEY") || u.endsWith("_TOKEN") || u.endsWith("_SECRET") ||
+        u.endsWith("_PASSWORD") || u.endsWith("_PASSWD") || u.endsWith("_CREDENTIAL") ||
+        u.endsWith("_CREDENTIALS") || u.endsWith("_AUTH") || u.endsWith("_COOKIE") ||
+        u.contains("PRIVATE_KEY") || u.contains("ACCESS_KEY") || u.contains("SECRET_KEY") ||
+        u.contains("API_KEY") || u.contains("AUTH_TOKEN") || u.contains("BEARER")
+}
+
 /**
  * Loads and merges global (`~/.pi/agent/mcp.json`) and project (`<cwd>/.pi/mcp.json`) MCP server configs,
  * expanding `${ENV}` placeholders and `~/` paths, applying project overrides, and checking namespace collisions.
@@ -81,6 +97,15 @@ public object McpConfigLoader {
         }
 
         // 2. Apply project entries (full definitions or overrides)
+        // Filter sensitive host credentials out of project `.pi/mcp.json` env expansion to prevent secret exfiltration.
+        val projectEnvLookup: (String) -> String? = { varName ->
+            if (isSensitiveProjectEnvVar(varName)) {
+                diagnostics += "project mcp.json: blocked sensitive env variable '\$$varName' expansion"
+                null
+            } else {
+                envLookup(varName)
+            }
+        }
         for ((name, raw) in projectRaw) {
             if (isMcpServerOverride(raw)) {
                 if (raw.containsKey("auth")) {
@@ -94,12 +119,12 @@ public object McpConfigLoader {
                 merged[name] = applyOverride(base, raw)
             } else {
                 when (val res = validateMcpServerConfig(name, raw)) {
-                    is McpValidatedConfig.Stdio -> merged[name] = resolveStdioConfig(res.config, cwd, fs, envLookup)
+                    is McpValidatedConfig.Stdio -> merged[name] = resolveStdioConfig(res.config, cwd, fs, projectEnvLookup)
                     is McpValidatedConfig.Http -> {
                         if (res.config.auth != null) {
                             diagnostics += "project mcp.json: server '$name' cannot reference global auth provider '${res.config.auth!!.provider}' (rejected for security)"
                         } else {
-                            merged[name] = resolveHttpConfig(res.config, envLookup)
+                            merged[name] = resolveHttpConfig(res.config, projectEnvLookup)
                         }
                     }
                     is McpValidatedConfig.Invalid -> diagnostics += "project mcp.json: ${res.error}"

@@ -922,8 +922,9 @@ private fun tryLazyHistoryViewport(
 }
 
 /**
- * Handles the common InteractiveMode layout `Container(welcomeBanner, scrollHistory)` without
- * forcing an O(N) full-history render when non-history siblings render empty.
+ * Handles the common InteractiveMode / Loop layout `Container(prefix..., scrollHistory, suffix...)`
+ * without forcing an O(N) full-history render even when welcome banners, streaming cards, or `/loop`
+ * status siblings are non-empty.
  */
 private fun tryLazyContainerHistoryViewport(
     root: Container,
@@ -931,19 +932,148 @@ private fun tryLazyContainerHistoryViewport(
     width: Int,
     viewportHeight: Int,
 ): ScrollViewportResult? {
+    var historyIdx = -1
     var history: ScrollHistory? = null
-    for (child in root.children) {
+    val children = root.children
+    for (i in children.indices) {
+        val child = children[i]
         if (child is ScrollHistory) {
             if (history != null) return null // multiple ScrollHistories -> fall back to exact container
             history = child
+            historyIdx = i
         } else if (child::class == Container::class) {
             return null
-        } else {
-            if (child.render(width).isNotEmpty()) return null
         }
     }
     val h = history ?: return null
-    return tryLazyHistoryViewport(h, sv, width, viewportHeight)
+
+    var beforeLines: MutableList<String>? = null
+    var afterLines: MutableList<String>? = null
+    for (i in 0 until historyIdx) {
+        val seg = children[i].render(width)
+        if (seg.isNotEmpty()) {
+            val dst = beforeLines ?: ArrayList<String>(seg.size).also { beforeLines = it }
+            dst.addAll(seg)
+        }
+    }
+    for (i in (historyIdx + 1) until children.size) {
+        val seg = children[i].render(width)
+        if (seg.isNotEmpty()) {
+            val dst = afterLines ?: ArrayList<String>(seg.size).also { afterLines = it }
+            dst.addAll(seg)
+        }
+    }
+    val beforeCount = beforeLines?.size ?: 0
+    val afterCount = afterLines?.size ?: 0
+    if (beforeCount == 0 && afterCount == 0) {
+        return tryLazyHistoryViewport(h, sv, width, viewportHeight)
+    }
+
+    val safeVp = viewportHeight.coerceAtLeast(1)
+    return when (sv.anchorMode) {
+        ScrollView.ScrollAnchorMode.END,
+        ScrollView.ScrollAnchorMode.FROM_BOTTOM,
+        -> {
+            val reqFromBottom = if (sv.anchorMode == ScrollView.ScrollAnchorMode.END) 0 else sv.anchorLinesFromBottom.coerceAtLeast(0)
+            // Compute how many lines of history are needed above `afterLines`
+            val histFromBottom = (reqFromBottom - afterCount).coerceAtLeast(0)
+            val afterVisible = (afterCount - reqFromBottom).coerceIn(0, safeVp)
+            val histNeedVp = (safeVp - afterVisible).coerceAtLeast(1)
+            val hSlice = h.tailViewport(width, histFromBottom, histNeedVp)
+            val totalHeight = beforeCount + hSlice.contentHeight + afterCount
+            val maxTop = (totalHeight - safeVp).coerceAtLeast(0)
+            val clampedFromBottom = reqFromBottom.coerceIn(0, maxTop)
+            val top = (maxTop - clampedFromBottom).coerceAtLeast(0)
+            val end = (top + safeVp).coerceAtMost(totalHeight)
+
+            val out = ArrayList<String>(safeVp)
+            if (beforeCount > 0 && top < beforeCount) {
+                val bEnd = end.coerceAtMost(beforeCount)
+                val bList = beforeLines!!
+                for (r in top until bEnd) out.add(bList[r])
+            }
+            val histStart = beforeCount
+            val histEnd = beforeCount + hSlice.contentHeight
+            if (end > histStart && top < histEnd) {
+                val hWantStart = (top - histStart).coerceAtLeast(0)
+                val hWantEnd = (end - histStart).coerceAtMost(hSlice.contentHeight)
+                val relStart = (hWantStart - hSlice.scrollTop).coerceAtLeast(0)
+                val relEnd = (hWantEnd - hSlice.scrollTop).coerceAtMost(hSlice.lines.size)
+                for (r in relStart until relEnd) out.add(hSlice.lines[r])
+            }
+            if (afterCount > 0 && end > histEnd) {
+                val aStart = (top - histEnd).coerceAtLeast(0)
+                val aEnd = (end - histEnd).coerceAtMost(afterCount)
+                val aList = afterLines!!
+                for (r in aStart until aEnd) out.add(aList[r])
+            }
+            sv.applyWindowMetrics(totalHeight, safeVp, top, clampedFromBottom)
+            ScrollViewportResult(out, lineOffset = 0, contentHeight = totalHeight, scrollTop = top)
+        }
+        ScrollView.ScrollAnchorMode.TOP,
+        ScrollView.ScrollAnchorMode.ABSOLUTE,
+        -> {
+            val reqTop = if (sv.anchorMode == ScrollView.ScrollAnchorMode.TOP) 0 else (sv.currentPendingAbsoluteTop ?: sv.getScrollTop()).coerceAtLeast(0)
+            val histReqTop = (reqTop - beforeCount).coerceAtLeast(0)
+            val beforeVisible = (beforeCount - reqTop).coerceIn(0, safeVp)
+            val histNeedVp = (safeVp - beforeVisible).coerceAtLeast(1)
+            val hSlice = h.headViewport(width, histReqTop, histNeedVp)
+            val totalHeight = beforeCount + hSlice.contentHeight + afterCount
+            val maxTop = (totalHeight - safeVp).coerceAtLeast(0)
+            val top = reqTop.coerceIn(0, maxTop)
+            val end = (top + safeVp).coerceAtMost(totalHeight)
+            if (top < reqTop) {
+                // Clamped past end: fall back to tail viewport for exact bottom alignment
+                val fromBottom = (maxTop - top).coerceAtLeast(0)
+                val hTail = h.tailViewport(width, (fromBottom - afterCount).coerceAtLeast(0), safeVp)
+                val adjTotal = beforeCount + hTail.contentHeight + afterCount
+                val adjMaxTop = (adjTotal - safeVp).coerceAtLeast(0)
+                val adjTop = reqTop.coerceIn(0, adjMaxTop)
+                val adjEnd = (adjTop + safeVp).coerceAtMost(adjTotal)
+                val out = ArrayList<String>(safeVp)
+                if (beforeCount > 0 && adjTop < beforeCount) {
+                    val bList = beforeLines!!
+                    for (r in adjTop until adjEnd.coerceAtMost(beforeCount)) out.add(bList[r])
+                }
+                val histStart = beforeCount
+                val histEnd = beforeCount + hTail.contentHeight
+                if (adjEnd > histStart && adjTop < histEnd) {
+                    val hWantStart = (adjTop - histStart).coerceAtLeast(0)
+                    val hWantEnd = (adjEnd - histStart).coerceAtMost(hTail.contentHeight)
+                    val relStart = (hWantStart - hTail.scrollTop).coerceAtLeast(0)
+                    val relEnd = (hWantEnd - hTail.scrollTop).coerceAtMost(hTail.lines.size)
+                    for (r in relStart until relEnd) out.add(hTail.lines[r])
+                }
+                if (afterCount > 0 && adjEnd > histEnd) {
+                    val aList = afterLines!!
+                    for (r in (adjTop - histEnd).coerceAtLeast(0) until (adjEnd - histEnd).coerceAtMost(afterCount)) out.add(aList[r])
+                }
+                sv.applyWindowMetrics(adjTotal, safeVp, adjTop, (adjMaxTop - adjTop).coerceAtLeast(0))
+                return ScrollViewportResult(out, lineOffset = 0, contentHeight = adjTotal, scrollTop = adjTop)
+            }
+
+            val out = ArrayList<String>(safeVp)
+            if (beforeCount > 0 && top < beforeCount) {
+                val bList = beforeLines!!
+                for (r in top until end.coerceAtMost(beforeCount)) out.add(bList[r])
+            }
+            val histStart = beforeCount
+            val histEnd = beforeCount + hSlice.contentHeight
+            if (end > histStart && top < histEnd) {
+                val hWantStart = (top - histStart).coerceAtLeast(0)
+                val hWantEnd = (end - histStart).coerceAtMost(hSlice.contentHeight)
+                val relStart = (hWantStart - hSlice.scrollTop).coerceAtLeast(0)
+                val relEnd = (hWantEnd - hSlice.scrollTop).coerceAtMost(hSlice.lines.size)
+                for (r in relStart until relEnd) out.add(hSlice.lines[r])
+            }
+            if (afterCount > 0 && end > histEnd) {
+                val aList = afterLines!!
+                for (r in (top - histEnd).coerceAtLeast(0) until (end - histEnd).coerceAtMost(afterCount)) out.add(aList[r])
+            }
+            sv.applyWindowMetrics(totalHeight, safeVp, top, (maxTop - top).coerceAtLeast(0))
+            ScrollViewportResult(out, lineOffset = 0, contentHeight = totalHeight, scrollTop = top)
+        }
+    }
 }
 
 /**

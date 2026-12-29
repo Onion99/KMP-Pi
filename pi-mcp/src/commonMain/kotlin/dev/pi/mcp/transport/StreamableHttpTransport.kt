@@ -26,6 +26,8 @@ import dev.pi.mcp.protocol.parseJsonRpcMessage
 import dev.pi.mcp.protocol.standardRequestHeaders
 import dev.pi.mcp.protocol.utf8ByteLength
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpRedirect
+import io.ktor.client.plugins.pluginOrNull
 import io.ktor.client.request.delete
 import io.ktor.client.request.headers
 import io.ktor.client.request.prepareGet
@@ -125,7 +127,12 @@ public class StreamableHttpTransport(
 
     private val ownsClient: Boolean = options.httpClient == null
     private val ownedBaseClient: HttpClient? = if (ownsClient) createDefaultHttpClient() else null
-    private val httpClient: HttpClient = options.httpClient ?: HttpClient(ownedBaseClient!!.engine) { followRedirects = false }
+    private val wrappedExternalClient: Boolean = options.httpClient != null && options.httpClient.pluginOrNull(HttpRedirect) != null
+    private val httpClient: HttpClient = when {
+        ownsClient -> HttpClient(ownedBaseClient!!.engine) { followRedirects = false }
+        wrappedExternalClient -> HttpClient(options.httpClient!!.engine) { followRedirects = false }
+        else -> options.httpClient!!
+    }
     private val transportJob = SupervisorJob(options.scope.coroutineContext[Job])
     private val scope = CoroutineScope(options.scope.coroutineContext + transportJob)
 
@@ -238,7 +245,7 @@ public class StreamableHttpTransport(
             }
 
             if (protocolVersion != STATELESS_PROTOCOL_VERSION) {
-                response.headers["Mcp-Session-Id"]?.takeIf { it.isNotBlank() }?.let {
+                response.headers["Mcp-Session-Id"]?.takeIf { it.isNotBlank() && isSafeHttpHeaderValue(it) }?.let {
                     sessionId = it
                 }
             }
@@ -419,7 +426,7 @@ public class StreamableHttpTransport(
         }
 
         fun handleEvent(ev: dev.pi.ai.util.ServerSentEvent) {
-            ev.id?.let { lastEventId = it }
+            ev.id?.takeIf { isSafeHttpHeaderValue(it) }?.let { lastEventId = it }
             ev.retryMs?.let { if (it >= 0L) serverRetryMs = it }
             if (ev.event != null && ev.event != "message") return
             val data = ev.data.trim()
@@ -556,10 +563,17 @@ public class StreamableHttpTransport(
                                 remove(k)
                                 append(k, v)
                             }
-                            sessionId?.let { remove("Mcp-Session-Id"); append("Mcp-Session-Id", it) }
-                            protocolVersion?.let { remove("MCP-Protocol-Version"); append("MCP-Protocol-Version", it) }
-                            lastEventId?.let { remove("Last-Event-ID"); append("Last-Event-ID", it) }
+                            sessionId?.takeIf { isSafeHttpHeaderValue(it) }?.let {
+                                remove("Mcp-Session-Id"); append("Mcp-Session-Id", it)
+                            }
+                            protocolVersion?.takeIf { isSafeHttpHeaderValue(it) }?.let {
+                                remove("MCP-Protocol-Version"); append("MCP-Protocol-Version", it)
+                            }
+                            lastEventId?.takeIf { isSafeHttpHeaderValue(it) }?.let {
+                                remove("Last-Event-ID"); append("Last-Event-ID", it)
+                            }
                             if (!token.isNullOrBlank()) {
+                                require(isSafeHttpHeaderValue(token)) { "Invalid Bearer token containing control characters" }
                                 remove("Authorization")
                                 append("Authorization", "Bearer $token")
                             }
@@ -645,16 +659,20 @@ public class StreamableHttpTransport(
                             httpClient.delete(options.url) {
                                 headers {
                                     options.headers.forEach { (k, v) ->
-                                        remove(k)
-                                        append(k, v)
+                                        if (isSafeHttpHeaderToken(k) && isSafeHttpHeaderValue(v)) {
+                                            remove(k)
+                                            append(k, v)
+                                        }
                                     }
-                                    remove("Mcp-Session-Id")
-                                    append("Mcp-Session-Id", activeSession)
-                                    protocolVersion?.let {
+                                    if (isSafeHttpHeaderValue(activeSession)) {
+                                        remove("Mcp-Session-Id")
+                                        append("Mcp-Session-Id", activeSession)
+                                    }
+                                    protocolVersion?.takeIf { isSafeHttpHeaderValue(it) }?.let {
                                         remove("MCP-Protocol-Version")
                                         append("MCP-Protocol-Version", it)
                                     }
-                                    lastToken?.takeIf { it.isNotBlank() }?.let {
+                                    lastToken?.takeIf { it.isNotBlank() && isSafeHttpHeaderValue(it) }?.let {
                                         remove("Authorization")
                                         append("Authorization", "Bearer $it")
                                     }
@@ -666,7 +684,7 @@ public class StreamableHttpTransport(
             }
         } finally {
             transportJob.cancel()
-            if (ownsClient) {
+            if (ownsClient || wrappedExternalClient) {
                 runCatching { httpClient.close() }
                 runCatching { ownedBaseClient?.close() }
             }

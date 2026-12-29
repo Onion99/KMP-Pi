@@ -142,17 +142,16 @@ public class HeaderComponent(
         val themeVer = InteractiveTheme.version
         val style = InteractiveTheme.current.style
         val msgs = activeSession.messages
+        val prevEstTokens = cachedEstTokens
+        val msgsChanged = msgs !== cachedMessagesRef || activeSession !== cachedSessionRef
         val estTokens = if (style == PiTuiStyle.MONOLITH) {
-            if (msgs !== cachedMessagesRef || activeSession !== cachedSessionRef) {
-                estimateContextTokens(msgs).also {
-                    cachedMessagesRef = msgs
-                    cachedEstTokens = it
-                }
+            if (msgsChanged) {
+                estimateContextTokens(msgs)
             } else {
-                cachedEstTokens
+                prevEstTokens
             }
         } else {
-            cachedEstTokens
+            prevEstTokens
         }
 
         if (
@@ -168,11 +167,15 @@ public class HeaderComponent(
             cachedFollowing == following &&
             cachedLinesBelow == linesBelow &&
             cachedThemeVersion == themeVer &&
-            (style != PiTuiStyle.MONOLITH || msgs === cachedMessagesRef)
+            (style != PiTuiStyle.MONOLITH || (!msgsChanged && estTokens == prevEstTokens))
         ) {
             return cachedLines!!
         }
         cachedSessionRef = activeSession
+        if (style == PiTuiStyle.MONOLITH) {
+            cachedMessagesRef = msgs
+            cachedEstTokens = estTokens
+        }
 
         val stageColor = InteractiveTheme.effortColor(thinking)
         val stageRgb = InteractiveTheme.chapterRgb(thinking)

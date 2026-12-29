@@ -562,9 +562,9 @@ class LoopStudioTest {
         // Custom global coder card preserved!
         assertTrue("coder" in outcome.reusedExistingRoleIds)
         assertEquals("Always write unit tests first.", outcome.plan.roles["coder"]?.systemPrompt)
-        // Worker had fake model cleared and AUTO permission clamped!
+        // Worker had fake model cleared and AUTO permission clamped to PLAN on untrusted project!
         assertNull(outcome.plan.roles["worker"]?.modelSpec)
-        assertEquals(CliPermissionPolicy.ACCEPT_EDITS, outcome.plan.roles["worker"]?.cliPermission)
+        assertEquals(CliPermissionPolicy.PLAN, outcome.plan.roles["worker"]?.cliPermission)
         // Auditor had write/bash tools stripped and cliPermission clamped to PLAN!
         val auditor = assertNotNull(outcome.plan.roles["auditor"])
         assertTrue(auditor.readOnly)

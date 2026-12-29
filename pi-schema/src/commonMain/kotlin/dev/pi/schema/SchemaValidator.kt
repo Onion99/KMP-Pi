@@ -175,30 +175,47 @@ private class ValidateMemo(
 }
 
 private class CoercionState {
+    companion object {
+        const val STAGE_NODE: Int = 1
+        const val STAGE_REF: Int = 2
+        const val STAGE_UNION_ANY: Int = 4
+        const val STAGE_UNION_ONE: Int = 8
+        const val STAGE_ALLOF: Int = 16
+        const val STAGE_OBJ: Int = 32
+        const val STAGE_ARR_WRAP: Int = 64
+    }
+
     private var activeConvert: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>? = null
     private var activeCoerce: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>? = null
     private var activeDrop: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>? = null
     private var dropAnyOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
     private var dropOneOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var dropAnyOfReqMemo: HashMap<CompiledNode, IdentityMap<JsonElement, HashMap<Set<String>, JsonElement>>>? = null
+    private var dropOneOfReqMemo: HashMap<CompiledNode, IdentityMap<JsonElement, HashMap<Set<String>, JsonElement>>>? = null
     private var dropNodeMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
     private var dropNodeReqMemo: HashMap<CompiledNode, IdentityMap<JsonElement, HashMap<Set<String>, JsonElement>>>? = null
-    private var convertUnionMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
-    private var convertNodeMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var convertUnionAnyMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var convertUnionOneMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var convertAllOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var convertObjMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var convertRefSibMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
     private var coerceAnyOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
     private var coerceOneOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
-    private var coerceNodeMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var coerceAllOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var coerceObjMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var coerceRefSibMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
 
     /** Incremented whenever a cycle cut fires so results depending on a cycle cut are never memoized. */
     var cuts: Int = 0
 
-    fun enterDrop(node: CompiledNode, value: JsonElement): Boolean {
+    fun enterDrop(node: CompiledNode, value: JsonElement, stage: Int): Boolean {
         val map = activeDrop ?: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>(4).also { activeDrop = it }
-        val entered = enter(map, node, value)
+        val entered = enter(map, node, value, stage)
         if (!entered) cuts++
         return entered
     }
-    fun leaveDrop(node: CompiledNode, value: JsonElement) {
-        activeDrop?.let { leave(it, node, value) }
+    fun leaveDrop(node: CompiledNode, value: JsonElement, stage: Int) {
+        activeDrop?.let { leave(it, node, value, stage) }
     }
 
     fun lookupDropNode(node: CompiledNode, value: JsonElement, extraRequired: Set<String> = emptySet()): JsonElement? =
@@ -221,60 +238,111 @@ private class CoercionState {
         }
     }
 
-    fun lookupDropUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement): JsonElement? =
-        (if (isOneOf) dropOneOfMemo else dropAnyOfMemo)?.get(node)?.get(value)
-
-    fun storeDropUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement, result: JsonElement) {
-        val map = if (isOneOf) {
-            dropOneOfMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { dropOneOfMemo = it }
+    fun lookupDropUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement, extraRequired: Set<String>): JsonElement? =
+        if (extraRequired.isEmpty()) {
+            (if (isOneOf) dropOneOfMemo else dropAnyOfMemo)?.get(node)?.get(value)
         } else {
-            dropAnyOfMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { dropAnyOfMemo = it }
+            (if (isOneOf) dropOneOfReqMemo else dropAnyOfReqMemo)?.get(node)?.get(value)?.get(extraRequired)
         }
-        map.getOrPut(node) { IdentityMap() }[value] = result
+
+    fun storeDropUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement, extraRequired: Set<String>, result: JsonElement) {
+        if (extraRequired.isEmpty()) {
+            val map = if (isOneOf) {
+                dropOneOfMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { dropOneOfMemo = it }
+            } else {
+                dropAnyOfMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { dropAnyOfMemo = it }
+            }
+            map.getOrPut(node) { IdentityMap() }[value] = result
+        } else {
+            val map = if (isOneOf) {
+                dropOneOfReqMemo
+                    ?: HashMap<CompiledNode, IdentityMap<JsonElement, HashMap<Set<String>, JsonElement>>>(4).also { dropOneOfReqMemo = it }
+            } else {
+                dropAnyOfReqMemo
+                    ?: HashMap<CompiledNode, IdentityMap<JsonElement, HashMap<Set<String>, JsonElement>>>(4).also { dropAnyOfReqMemo = it }
+            }
+            val byVal = map.getOrPut(node) { IdentityMap() }
+            val byReq = byVal[value] ?: HashMap<Set<String>, JsonElement>(2).also { byVal[value] = it }
+            byReq[extraRequired] = result
+        }
     }
 
-    fun enterConvert(node: CompiledNode, value: JsonElement): Boolean {
+    fun enterConvert(node: CompiledNode, value: JsonElement, stage: Int): Boolean {
         val map = activeConvert ?: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>(4).also { activeConvert = it }
-        val entered = enter(map, node, value)
+        val entered = enter(map, node, value, stage)
         if (!entered) cuts++
         return entered
     }
-    fun leaveConvert(node: CompiledNode, value: JsonElement) {
-        activeConvert?.let { leave(it, node, value) }
+    fun leaveConvert(node: CompiledNode, value: JsonElement, stage: Int) {
+        activeConvert?.let { leave(it, node, value, stage) }
     }
 
-    fun lookupConvertNode(node: CompiledNode, value: JsonElement): JsonElement? =
-        convertNodeMemo?.get(node)?.get(value)
+    fun lookupConvertAllOf(node: CompiledNode, value: JsonElement): JsonElement? =
+        convertAllOfMemo?.get(node)?.get(value)
 
-    fun storeConvertNode(node: CompiledNode, value: JsonElement, result: JsonElement) {
-        val map = convertNodeMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { convertNodeMemo = it }
+    fun storeConvertAllOf(node: CompiledNode, value: JsonElement, result: JsonElement) {
+        val map = convertAllOfMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { convertAllOfMemo = it }
         map.getOrPut(node) { IdentityMap() }[value] = result
     }
 
-    fun enterCoerce(node: CompiledNode, value: JsonElement): Boolean {
+    fun lookupConvertObj(node: CompiledNode, value: JsonElement): JsonElement? =
+        convertObjMemo?.get(node)?.get(value)
+
+    fun storeConvertObj(node: CompiledNode, value: JsonElement, result: JsonElement) {
+        val map = convertObjMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { convertObjMemo = it }
+        map.getOrPut(node) { IdentityMap() }[value] = result
+    }
+
+    fun lookupConvertRefSib(node: CompiledNode, value: JsonElement): JsonElement? =
+        convertRefSibMemo?.get(node)?.get(value)
+
+    fun storeConvertRefSib(node: CompiledNode, value: JsonElement, result: JsonElement) {
+        val map = convertRefSibMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { convertRefSibMemo = it }
+        map.getOrPut(node) { IdentityMap() }[value] = result
+    }
+
+    fun enterCoerce(node: CompiledNode, value: JsonElement, stage: Int): Boolean {
         val map = activeCoerce ?: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>(4).also { activeCoerce = it }
-        val entered = enter(map, node, value)
+        val entered = enter(map, node, value, stage)
         if (!entered) cuts++
         return entered
     }
-    fun leaveCoerce(node: CompiledNode, value: JsonElement) {
-        activeCoerce?.let { leave(it, node, value) }
+    fun leaveCoerce(node: CompiledNode, value: JsonElement, stage: Int) {
+        activeCoerce?.let { leave(it, node, value, stage) }
     }
 
-    fun lookupCoerceNode(node: CompiledNode, value: JsonElement): JsonElement? =
-        coerceNodeMemo?.get(node)?.get(value)
+    fun lookupCoerceAllOf(node: CompiledNode, value: JsonElement): JsonElement? =
+        coerceAllOfMemo?.get(node)?.get(value)
 
-    fun storeCoerceNode(node: CompiledNode, value: JsonElement, result: JsonElement) {
-        val map = coerceNodeMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { coerceNodeMemo = it }
+    fun storeCoerceAllOf(node: CompiledNode, value: JsonElement, result: JsonElement) {
+        val map = coerceAllOfMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { coerceAllOfMemo = it }
         map.getOrPut(node) { IdentityMap() }[value] = result
     }
 
-    fun lookupConvertUnion(node: CompiledNode, value: JsonElement): JsonElement? =
-        convertUnionMemo?.get(node)?.get(value)
+    fun lookupCoerceObj(node: CompiledNode, value: JsonElement): JsonElement? =
+        coerceObjMemo?.get(node)?.get(value)
 
-    fun storeConvertUnion(node: CompiledNode, value: JsonElement, result: JsonElement) {
-        val map = convertUnionMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also {
-            convertUnionMemo = it
+    fun storeCoerceObj(node: CompiledNode, value: JsonElement, result: JsonElement) {
+        val map = coerceObjMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { coerceObjMemo = it }
+        map.getOrPut(node) { IdentityMap() }[value] = result
+    }
+
+    fun lookupCoerceRefSib(node: CompiledNode, value: JsonElement): JsonElement? =
+        coerceRefSibMemo?.get(node)?.get(value)
+
+    fun storeCoerceRefSib(node: CompiledNode, value: JsonElement, result: JsonElement) {
+        val map = coerceRefSibMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { coerceRefSibMemo = it }
+        map.getOrPut(node) { IdentityMap() }[value] = result
+    }
+
+    fun lookupConvertUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement): JsonElement? =
+        (if (isOneOf) convertUnionOneMemo else convertUnionAnyMemo)?.get(node)?.get(value)
+
+    fun storeConvertUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement, result: JsonElement) {
+        val map = if (isOneOf) {
+            convertUnionOneMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { convertUnionOneMemo = it }
+        } else {
+            convertUnionAnyMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { convertUnionAnyMemo = it }
         }
         map.getOrPut(node) { IdentityMap() }[value] = result
     }
@@ -295,15 +363,19 @@ private class CoercionState {
         table: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>,
         node: CompiledNode,
         value: JsonElement,
+        stage: Int,
     ): Boolean {
         val idMap = table.getOrPut(node) { IdentityMap() }
-        if ((idMap[value] ?: 0) > 0) return false
-        idMap[value] = 1
+        val mask = idMap[value] ?: 0
+        if ((mask and stage) != 0) return false
+        idMap[value] = mask or stage
         return true
     }
 
-    private fun leave(table: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>, node: CompiledNode, value: JsonElement) {
-        table[node]?.set(value, 0)
+    private fun leave(table: HashMap<CompiledNode, IdentityMap<JsonElement, Int>>, node: CompiledNode, value: JsonElement, stage: Int) {
+        val idMap = table[node] ?: return
+        val mask = idMap[value] ?: return
+        idMap[value] = mask and stage.inv()
     }
 }
 
@@ -1069,7 +1141,9 @@ public class SchemaValidator internal constructor(
                 }
                 coerceColor[node] = 1
                 fExpanded[top] = true
-                if (node.anyOf != null || node.oneOf != null || node.allOf != null || hasPropOverlap(node)) fFlag[top] = true
+                if (node.anyOf != null || node.oneOf != null || node.allOf != null || hasPropOverlap(node) ||
+                    (node.ref != null && node.hasSiblingKeywordsBesidesRef)
+                ) fFlag[top] = true
                 node.resolvedRef?.let { pushFrame(it, top) }
                 node.prefixItems?.let { list -> for (i in 0 until list.size) pushFrame(list[i], top) }
                 node.restItems?.let { pushFrame(it, top) }
@@ -1128,7 +1202,10 @@ public class SchemaValidator internal constructor(
                 }
                 checkColor[node] = 1
                 fExpanded[top] = true
-                if (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null || hasPropOverlap(node)) {
+                if (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null || hasPropOverlap(node) ||
+                    (node.contains != null && (node.restItems != null || node.prefixItems != null)) ||
+                    (node.ref != null && node.hasSiblingKeywordsBesidesRef)
+                ) {
                     checkAnyCombinator = true
                     fFlag[top] = true
                 }
@@ -1845,7 +1922,9 @@ public class SchemaValidator internal constructor(
         checkMemo: CheckMemo? = null,
     ): Boolean {
         if (checkMemo != null &&
-            (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null || hasPropOverlap(node)) &&
+            (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null || hasPropOverlap(node) ||
+                (node.contains != null && (node.restItems != null || node.prefixItems != null)) ||
+                (node.ref != null && node.hasSiblingKeywordsBesidesRef)) &&
             (activeRefsOnValue.isEmpty() || !node.mayReachCycle)
         ) {
             checkMemo.lookup(node, value, strictInteger)?.let { return it }
@@ -2725,10 +2804,10 @@ public class SchemaValidator internal constructor(
             }
         }
 
-        val canMemoAllOfDrop = state != null && (allOf != null || hasPropOverlap(node))
+        val canMemoAllOfDrop = state != null && (allOf != null || hasPropOverlap(node) || (ref != null && hasSiblings))
         if (canMemoAllOfDrop) {
             state.lookupDropNode(node, cur, extraRequired)?.let { return it }
-            if (!state.enterDrop(node, cur)) return cur
+            if (!state.enterDrop(node, cur, CoercionState.STAGE_NODE)) return cur
         }
         val origDropVal = cur
         val dropCutsBefore = state?.cuts ?: 0
@@ -2739,11 +2818,11 @@ public class SchemaValidator internal constructor(
                     cur = dropOptionalNulls(cur, target, null, effectiveRequired)
                 } else {
                     val enterVal = cur
-                    if (!state.enterDrop(node, enterVal)) return cur
+                    if (!state.enterDrop(node, enterVal, CoercionState.STAGE_REF)) return cur
                     cur = try {
                         dropOptionalNulls(cur, target, state, effectiveRequired)
                     } finally {
-                        state.leaveDrop(node, enterVal)
+                        state.leaveDrop(node, enterVal, CoercionState.STAGE_REF)
                     }
                 }
                 if (!hasSiblings) {
@@ -2856,7 +2935,7 @@ public class SchemaValidator internal constructor(
             if (canMemoAllOfDrop && state.cuts == dropCutsBefore) state.storeDropNode(node, origDropVal, result, extraRequired)
             return result
         } finally {
-            if (canMemoAllOfDrop) state.leaveDrop(node, origDropVal)
+            if (canMemoAllOfDrop) state.leaveDrop(node, origDropVal, CoercionState.STAGE_NODE)
         }
     }
 
@@ -2890,9 +2969,9 @@ public class SchemaValidator internal constructor(
         extraRequired: Set<String>,
     ): JsonElement {
         if (branches == null) return value
-        val canMemo = state != null && extraRequired.isEmpty()
-        if (canMemo) {
-            state.lookupDropUnion(node, isOneOf, value)?.let { return it }
+        val unionStage = if (isOneOf) CoercionState.STAGE_UNION_ONE else CoercionState.STAGE_UNION_ANY
+        if (state != null) {
+            state.lookupDropUnion(node, isOneOf, value, extraRequired)?.let { return it }
         }
         val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = true)
         if (taggedCandidates != null) {
@@ -2901,34 +2980,34 @@ public class SchemaValidator internal constructor(
                 if (state == null) {
                     return dropOptionalNulls(value, branch, null, extraRequired)
                 }
-                if (!state.enterDrop(node, value)) return value
+                if (!state.enterDrop(node, value, unionStage)) return value
                 val cutsBefore = state.cuts
                 return try {
                     val res = dropOptionalNulls(value, branch, state, extraRequired)
-                    if (canMemo && state.cuts == cutsBefore) state.storeDropUnion(node, isOneOf, value, res)
+                    if (state.cuts == cutsBefore) state.storeDropUnion(node, isOneOf, value, extraRequired, res)
                     res
                 } finally {
-                    state.leaveDrop(node, value)
+                    state.leaveDrop(node, value, unionStage)
                 }
             }
-            if (canMemo) state.storeDropUnion(node, isOneOf, value, value)
+            state?.storeDropUnion(node, isOneOf, value, extraRequired, value)
             return value
         }
         // Untagged union: only adopt a branch's optional-null drop if it makes the object pass the union
-        if (state != null && !state.enterDrop(node, value)) return value
+        if (state != null && !state.enterDrop(node, value, unionStage)) return value
         val cutsBefore = state?.cuts ?: 0
         return try {
             for (branch in branches) {
                 val candidate = dropOptionalNulls(value, branch, state, extraRequired)
                 if (candidate !== value && passes(branch, candidate) && passes(node, candidate)) {
-                    if (canMemo && state.cuts == cutsBefore) state.storeDropUnion(node, isOneOf, value, candidate)
+                    if (state != null && state.cuts == cutsBefore) state.storeDropUnion(node, isOneOf, value, extraRequired, candidate)
                     return candidate
                 }
             }
-            if (canMemo && state.cuts == cutsBefore) state.storeDropUnion(node, isOneOf, value, value)
+            if (state != null && state.cuts == cutsBefore) state.storeDropUnion(node, isOneOf, value, extraRequired, value)
             value
         } finally {
-            state?.leaveDrop(node, value)
+            state?.leaveDrop(node, value, unionStage)
         }
     }
 
@@ -2943,17 +3022,36 @@ public class SchemaValidator internal constructor(
 
         var cur = value
         val ref = node.ref
+        if (ref != null && node.hasSiblingKeywordsBesidesRef && state != null) {
+            state.lookupConvertRefSib(node, cur)?.let { return it }
+            if (!state.enterConvert(node, cur, CoercionState.STAGE_NODE)) return cur
+            val origRefVal = cur
+            val cutsBefore = state.cuts
+            return try {
+                val res = convertRefAndBody(node, origRefVal, state)
+                if (state.cuts == cutsBefore) state.storeConvertRefSib(node, origRefVal, res)
+                res
+            } finally {
+                state.leaveConvert(node, origRefVal, CoercionState.STAGE_NODE)
+            }
+        }
+        return convertRefAndBody(node, cur, state)
+    }
+
+    private fun convertRefAndBody(node: CompiledNode, initialCur: JsonElement, state: CoercionState?): JsonElement {
+        var cur = initialCur
+        val ref = node.ref
         if (ref != null) {
             val target = node.resolvedRef ?: resolveCompiledRef(ref) ?: return cur
             cur = if (state == null) {
                 convert(target, cur, null)
             } else {
                 val enterVal = cur
-                if (!state.enterConvert(node, enterVal)) return cur
+                if (!state.enterConvert(node, enterVal, CoercionState.STAGE_REF)) return cur
                 try {
                     convert(target, cur, state)
                 } finally {
-                    state.leaveConvert(node, enterVal)
+                    state.leaveConvert(node, enterVal, CoercionState.STAGE_REF)
                 }
             }
             if (!node.hasSiblingKeywordsBesidesRef) return cur
@@ -3019,8 +3117,8 @@ public class SchemaValidator internal constructor(
         }
         node.allOf?.let { members ->
             if (state != null) {
-                state.lookupConvertNode(node, cur)?.let { return it }
-                if (!state.enterConvert(node, cur)) return cur
+                state.lookupConvertAllOf(node, cur)?.let { return it }
+                if (!state.enterConvert(node, cur, CoercionState.STAGE_ALLOF)) return cur
                 val cutsBefore = state.cuts
                 return try {
                     var next = cur
@@ -3035,10 +3133,10 @@ public class SchemaValidator internal constructor(
                         next = convert(member, next, state)
                     }
                     val res = convertObjectMembersIfDeclared(node, next, state)
-                    if (state.cuts == cutsBefore) state.storeConvertNode(node, cur, res)
+                    if (state.cuts == cutsBefore) state.storeConvertAllOf(node, cur, res)
                     res
                 } finally {
-                    state.leaveConvert(node, cur)
+                    state.leaveConvert(node, cur, CoercionState.STAGE_ALLOF)
                 }
             }
             var next = cur
@@ -3149,8 +3247,9 @@ public class SchemaValidator internal constructor(
             }
             return convertObjectMembersIfDeclared(node, value, null)
         }
-        state.lookupConvertUnion(node, value)?.let { return it }
-        if (!state.enterConvert(node, value)) return value
+        val unionStage = if (isOneOf) CoercionState.STAGE_UNION_ONE else CoercionState.STAGE_UNION_ANY
+        state.lookupConvertUnion(node, isOneOf, value)?.let { return it }
+        if (!state.enterConvert(node, value, unionStage)) return value
         val cutsBefore = state.cuts
         return try {
             val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = true)
@@ -3158,7 +3257,7 @@ public class SchemaValidator internal constructor(
             for (branch in searchBranches) {
                 if (passes(branch, value)) {
                     val res = convertObjectMembersIfDeclared(node, value, state)
-                    if (state.cuts == cutsBefore) state.storeConvertUnion(node, value, res)
+                    if (state.cuts == cutsBefore) state.storeConvertUnion(node, isOneOf, value, res)
                     return res
                 }
             }
@@ -3173,15 +3272,15 @@ public class SchemaValidator internal constructor(
                     passes(branch, candidate)
                 }
                 if (matched) {
-                    if (state.cuts == cutsBefore) state.storeConvertUnion(node, value, candidate)
+                    if (state.cuts == cutsBefore) state.storeConvertUnion(node, isOneOf, value, candidate)
                     return candidate
                 }
             }
             val fallback = convertObjectMembersIfDeclared(node, value, state)
-            if (state.cuts == cutsBefore) state.storeConvertUnion(node, value, fallback)
+            if (state.cuts == cutsBefore) state.storeConvertUnion(node, isOneOf, value, fallback)
             fallback
         } finally {
-            state.leaveConvert(node, value)
+            state.leaveConvert(node, value, unionStage)
         }
     }
 
@@ -3261,12 +3360,12 @@ public class SchemaValidator internal constructor(
             val wrapped = if (itemNode != null) convert(itemNode, value, null) else value
             return JsonArray(listOf(wrapped))
         }
-        if (!state.enterConvert(node, value)) return value
+        if (!state.enterConvert(node, value, CoercionState.STAGE_ARR_WRAP)) return value
         return try {
             val wrapped = if (itemNode != null) convert(itemNode, value, state) else value
             JsonArray(listOf(wrapped))
         } finally {
-            state.leaveConvert(node, value)
+            state.leaveConvert(node, value, CoercionState.STAGE_ARR_WRAP)
         }
     }
 
@@ -3282,8 +3381,8 @@ public class SchemaValidator internal constructor(
         if (props == null && patProps == null && addl == null) return value
         val memoOverlap = state != null && hasPropOverlap(node)
         if (memoOverlap) {
-            state.lookupConvertNode(node, value)?.let { return it }
-            if (!state.enterConvert(node, value)) return value
+            state.lookupConvertObj(node, value)?.let { return it }
+            if (!state.enterConvert(node, value, CoercionState.STAGE_OBJ)) return value
         }
         val cutsBefore = state?.cuts ?: 0
         try {
@@ -3351,10 +3450,10 @@ public class SchemaValidator internal constructor(
             idx++
         }
         val res = if (out != null) JsonObject(out) else value
-        if (memoOverlap && state.cuts == cutsBefore) state.storeConvertNode(node, value, res)
+        if (memoOverlap && state.cuts == cutsBefore) state.storeConvertObj(node, value, res)
         return res
         } finally {
-            if (memoOverlap) state.leaveConvert(node, value)
+            if (memoOverlap) state.leaveConvert(node, value, CoercionState.STAGE_OBJ)
         }
     }
 
@@ -3372,17 +3471,40 @@ public class SchemaValidator internal constructor(
         if (node.boolSchema != null) return value
         var next = value
         val ref = node.ref
+        if (ref != null && node.hasSiblingKeywordsBesidesRef && state != null) {
+            state.lookupCoerceRefSib(node, next)?.let { return it }
+            if (!state.enterCoerce(node, next, CoercionState.STAGE_NODE)) return next
+            val origRefVal = next
+            val cutsBefore = state.cuts
+            return try {
+                val res = coerceTypesRefAndBody(origRefVal, node, state)
+                if (state.cuts == cutsBefore) state.storeCoerceRefSib(node, origRefVal, res)
+                res
+            } finally {
+                state.leaveCoerce(node, origRefVal, CoercionState.STAGE_NODE)
+            }
+        }
+        return coerceTypesRefAndBody(next, node, state)
+    }
+
+    private fun coerceTypesRefAndBody(
+        initialNext: JsonElement,
+        node: CompiledNode,
+        state: CoercionState?,
+    ): JsonElement {
+        var next = initialNext
+        val ref = node.ref
         if (ref != null) {
             val target = node.resolvedRef ?: resolveCompiledRef(ref) ?: return next
             next = if (state == null) {
                 coerceTypes(next, target, null)
             } else {
                 val enterVal = next
-                if (!state.enterCoerce(node, enterVal)) return next
+                if (!state.enterCoerce(node, enterVal, CoercionState.STAGE_REF)) return next
                 try {
                     coerceTypes(next, target, state)
                 } finally {
-                    state.leaveCoerce(node, enterVal)
+                    state.leaveCoerce(node, enterVal, CoercionState.STAGE_REF)
                 }
             }
             if (!node.hasSiblingKeywordsBesidesRef) return next
@@ -3390,9 +3512,9 @@ public class SchemaValidator internal constructor(
         val allOf = node.allOf
         if (allOf != null) {
             if (state != null) {
-                state.lookupCoerceNode(node, next)?.let { next = it } ?: run {
+                state.lookupCoerceAllOf(node, next)?.let { next = it } ?: run {
                     val enterVal = next
-                    if (state.enterCoerce(node, enterVal)) {
+                    if (state.enterCoerce(node, enterVal, CoercionState.STAGE_ALLOF)) {
                         val cutsBefore = state.cuts
                         try {
                             var curNext = enterVal
@@ -3406,10 +3528,10 @@ public class SchemaValidator internal constructor(
                                 if (seenAllOf != null && !seenAllOf.add(dedupKey)) continue
                                 curNext = coerceTypes(curNext, member, state)
                             }
-                            if (state.cuts == cutsBefore) state.storeCoerceNode(node, enterVal, curNext)
+                            if (state.cuts == cutsBefore) state.storeCoerceAllOf(node, enterVal, curNext)
                             next = curNext
                         } finally {
-                            state.leaveCoerce(node, enterVal)
+                            state.leaveCoerce(node, enterVal, CoercionState.STAGE_ALLOF)
                         }
                     }
                 }
@@ -3462,8 +3584,9 @@ public class SchemaValidator internal constructor(
             }
             return value
         }
+        val unionStage = if (isOneOf) CoercionState.STAGE_UNION_ONE else CoercionState.STAGE_UNION_ANY
         state.lookupCoerceUnion(node, isOneOf, value)?.let { return it }
-        if (!state.enterCoerce(node, value)) return value
+        if (!state.enterCoerce(node, value, unionStage)) return value
         val cutsBefore = state.cuts
         return try {
             val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = false)
@@ -3484,7 +3607,7 @@ public class SchemaValidator internal constructor(
             if (state.cuts == cutsBefore) state.storeCoerceUnion(node, isOneOf, value, value)
             value
         } finally {
-            state.leaveCoerce(node, value)
+            state.leaveCoerce(node, value, unionStage)
         }
     }
 
@@ -3499,8 +3622,8 @@ public class SchemaValidator internal constructor(
         if (props == null && patProps == null && addl == null) return value
         val memoOverlap = state != null && hasPropOverlap(node)
         if (memoOverlap) {
-            (state.lookupCoerceNode(node, value) as? JsonObject)?.let { return it }
-            if (!state.enterCoerce(node, value)) return value
+            (state.lookupCoerceObj(node, value) as? JsonObject)?.let { return it }
+            if (!state.enterCoerce(node, value, CoercionState.STAGE_OBJ)) return value
         }
         val cutsBefore = state?.cuts ?: 0
         try {
@@ -3536,10 +3659,10 @@ public class SchemaValidator internal constructor(
                 idx++
             }
             val res = if (out != null) JsonObject(out) else value
-            if (memoOverlap && state.cuts == cutsBefore) state.storeCoerceNode(node, value, res)
+            if (memoOverlap && state.cuts == cutsBefore) state.storeCoerceObj(node, value, res)
             return res
         } finally {
-            if (memoOverlap) state.leaveCoerce(node, value)
+            if (memoOverlap) state.leaveCoerce(node, value, CoercionState.STAGE_OBJ)
         }
     }
 

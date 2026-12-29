@@ -1455,18 +1455,21 @@ public class GrepTool(
                     }
                 }
                 totalScanned += n.toLong()
-                readBuf.copyInto(winBuf, destinationOffset = carry, startIndex = 0, endIndex = n)
-                val validLen = carry + n
-                if (matcher.contains(winBuf, validLen)) {
-                    foundMatch = true
+                if (!foundMatch) {
+                    readBuf.copyInto(winBuf, destinationOffset = carry, startIndex = 0, endIndex = n)
+                    val validLen = carry + n
+                    if (matcher.contains(winBuf, validLen)) {
+                        foundMatch = true
+                        if (totalScanned >= 8192L) return@readChunks false
+                    } else if (overlap > 0) {
+                        val keep = minOf(overlap, validLen)
+                        winBuf.copyInto(winBuf, destinationOffset = 0, startIndex = validLen - keep, endIndex = validLen)
+                        carry = keep
+                    } else {
+                        carry = 0
+                    }
+                } else if (totalScanned >= 8192L) {
                     return@readChunks false
-                }
-                if (overlap > 0) {
-                    val keep = minOf(overlap, validLen)
-                    winBuf.copyInto(winBuf, destinationOffset = 0, startIndex = validLen - keep, endIndex = validLen)
-                    carry = keep
-                } else {
-                    carry = 0
                 }
                 true
             }

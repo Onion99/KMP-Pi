@@ -906,6 +906,8 @@ internal fun unwrapMingwNpmCmdShim(
     } else {
         resolveMingwExecutableCached("node", parentDir, env, inheritEnv) ?: return null
     }
+    val nodeLower = nodeExe.trimEnd('.', ' ').lowercase()
+    if (nodeLower.endsWith(".cmd") || nodeLower.endsWith(".bat")) return null
     return listOf(nodeExe, scriptPath)
 }
 

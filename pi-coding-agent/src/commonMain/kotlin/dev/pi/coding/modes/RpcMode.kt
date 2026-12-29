@@ -199,13 +199,15 @@ public suspend fun runRpcMode(
         activeAsyncJobs.forEach { it.join() }
         uiBridge.flushPendingNotifications()
     } finally {
-        cliRefreshJob?.cancel()
-        runCatching { loopState.stopAndClear("RPC mode stopped") }
-        uiBridge.cancelAllPending("RPC mode stopped")
-        if (session.uiContext === uiBridge) {
-            session.uiContext = previousUiContext
+        withContext(NonCancellable) {
+            cliRefreshJob?.cancel()
+            uiBridge.cancelAllPending("RPC mode stopped")
+            runCatching { loopState.stopAndClear("RPC mode stopped") }
+            if (session.uiContext === uiBridge) {
+                session.uiContext = previousUiContext
+            }
+            unsub()
         }
-        unsub()
     }
 }
 

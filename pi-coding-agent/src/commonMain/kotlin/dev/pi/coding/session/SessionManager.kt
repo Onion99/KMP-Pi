@@ -61,6 +61,7 @@ public class SessionManager private constructor(
         val customType: String? = null,
         val messageRole: String? = null,
         val rawLine: String? = null,
+        val statsFastPathSafe: Boolean = false,
         var decoded: SessionEntry? = null,
         var invalid: Boolean = false,
     )
@@ -196,10 +197,16 @@ public class SessionManager private constructor(
             if (slot.invalid) continue
             when (slot.type) {
                 "message" -> when (slot.messageRole) {
-                    "user" -> onUser()
+                    "user" -> {
+                        if (slot.statsFastPathSafe) {
+                            onUser()
+                        } else {
+                            decodeSlotOrNullLocked(slot)?.let(onDecodedEntry)
+                        }
+                    }
                     "toolResult" -> {
                         val raw = slot.rawLine
-                        if (raw != null && !raw.contains("\"usage\"")) {
+                        if (slot.statsFastPathSafe && raw != null && !raw.contains("\"usage\"")) {
                             onToolResultNoUsage()
                         } else {
                             decodeSlotOrNullLocked(slot)?.let(onDecodedEntry)
@@ -527,6 +534,7 @@ public class SessionManager private constructor(
                 customType = src.customType,
                 messageRole = src.messageRole,
                 rawLine = src.rawLine,
+                statsFastPathSafe = src.statsFastPathSafe,
                 decoded = src.decoded,
                 invalid = src.invalid,
             )
@@ -1070,6 +1078,76 @@ public class SessionManager private constructor(
             }
         }
 
+        private fun scanSimpleContentArrayValid(): Boolean {
+            if (pos >= len || line[pos] != '[') return false
+            pos++
+            var first = true
+            while (true) {
+                skipWs()
+                if (pos < len && line[pos] == ']') { pos++; return true }
+                if (!first) {
+                    if (pos >= len || line[pos] != ',') return false
+                    pos++
+                }
+                first = false
+                skipWs()
+                if (pos >= len || line[pos] != '{') return false
+                pos++
+                var blockType: String? = null
+                var hasText = false
+                var hasImageData = false
+                var hasImageMime = false
+                var bFirst = true
+                while (true) {
+                    skipWs()
+                    if (pos < len && line[pos] == '}') { pos++; break }
+                    if (!bFirst) {
+                        if (pos >= len || line[pos] != ',') return false
+                        pos++
+                    }
+                    bFirst = false
+                    if (!readStringSpan() || strEscaped) return false
+                    val bkStart = strStart
+                    val bkEnd = strEnd
+                    skipWs()
+                    if (pos >= len || line[pos] != ':') return false
+                    pos++
+                    when (bkEnd - bkStart) {
+                        4 -> when {
+                            spanEqExact(bkStart, "type") -> {
+                                if (!readStringSpan() || strEscaped) return false
+                                blockType = when {
+                                    spanEq(strStart, strEnd, "text") -> "text"
+                                    spanEq(strStart, strEnd, "image") -> "image"
+                                    else -> return false
+                                }
+                            }
+                            spanEqExact(bkStart, "text") -> {
+                                if (!readStringSpan()) return false
+                                hasText = true
+                            }
+                            spanEqExact(bkStart, "data") -> {
+                                if (!readStringSpan()) return false
+                                hasImageData = true
+                            }
+                            else -> if (!skipValue(2)) return false
+                        }
+                        8 -> if (spanEqExact(bkStart, "mimeType")) {
+                            if (!readStringSpan()) return false
+                            hasImageMime = true
+                        } else if (!skipValue(2)) return false
+                        else -> if (!skipValue(2)) return false
+                    }
+                }
+                val okBlock = when (blockType) {
+                    "text" -> hasText
+                    "image" -> hasImageData && hasImageMime
+                    else -> false
+                }
+                if (!okBlock) return false
+            }
+        }
+
         fun scan(rawLine: String): EntrySlot? {
             line = rawLine
             len = rawLine.length
@@ -1086,6 +1164,10 @@ public class SessionManager private constructor(
             var customType: String? = null
             var messageRole: String? = null
             var hasValidContent = false
+            var contentIsString = false
+            var contentBlocksStrictlyValid = false
+            var msgTimestampValid = true
+            var msgIsErrorValid = true
             var hasPayload = false
             var hasMsgApi = false
             var hasMsgProvider = false
@@ -1182,12 +1264,39 @@ public class SessionManager private constructor(
                                 skipWs()
                                 if (pos >= len) return null
                                 val c = rawLine[pos]
-                                if (c == '[' || c == '"') {
+                                if (c == '"') {
                                     hasValidContent = true
+                                    contentIsString = true
+                                    if (!readStringSpan()) return null
+                                } else if (c == '[') {
+                                    hasValidContent = true
+                                    val savedPos = pos
+                                    if (scanSimpleContentArrayValid()) {
+                                        contentBlocksStrictlyValid = true
+                                    } else {
+                                        pos = savedPos
+                                        if (!skipValue(1)) return null
+                                    }
                                 } else {
                                     return null
                                 }
+                            } else if (!mkEsc && mkLen == 9 && spanEqExact(mkStart, "timestamp")) {
+                                skipWs()
+                                val tsStart = pos
                                 if (!skipValue(1)) return null
+                                if (tsStart >= pos || (rawLine[tsStart] != '-' && rawLine[tsStart] !in '0'..'9')) {
+                                    msgTimestampValid = false
+                                }
+                            } else if (!mkEsc && mkLen == 7 && spanEqExact(mkStart, "isError")) {
+                                skipWs()
+                                val errStart = pos
+                                if (!skipValue(1)) return null
+                                val bLen = pos - errStart
+                                if (!((bLen == 4 && rawLine.regionMatches(errStart, "true", 0, 4)) ||
+                                        (bLen == 5 && rawLine.regionMatches(errStart, "false", 0, 5)))
+                                ) {
+                                    msgIsErrorValid = false
+                                }
                             } else if (!mkEsc && mkLen == 7 && spanEqExact(mkStart, "payload")) {
                                 hasPayload = true
                                 if (!skipValue(1)) return null
@@ -1260,7 +1369,12 @@ public class SessionManager private constructor(
                         else -> hasPayload || hasValidContent
                     }
                     if (!schemaOk) return null
-                    EntrySlot(entryId, parentId, type, messageRole = role, rawLine = rawLine)
+                    val statsSafe = msgTimestampValid && msgIsErrorValid && when (role) {
+                        "user" -> contentIsString || contentBlocksStrictlyValid
+                        "toolResult" -> !contentIsString && contentBlocksStrictlyValid
+                        else -> false
+                    }
+                    EntrySlot(entryId, parentId, type, messageRole = role, rawLine = rawLine, statsFastPathSafe = statsSafe)
                 }
                 "custom" -> {
                     if (customType == null) return null

@@ -1005,7 +1005,11 @@ public class TUI(
             terminal.start(
                 onInput = { handleTerminalInput(it) },
                 onResize = {
-                    renderNow(force = true)
+                    if (terminal is VirtualTerminal) {
+                        renderNow(force = true)
+                    } else {
+                        requestInteractiveRender(force = true)
+                    }
                 },
             )
         } catch (t: Throwable) {
@@ -1358,8 +1362,9 @@ public class TUI(
 
         // Standard full-line path for overlays, active text selection, or complex overlapping rows.
         val rawLines: List<String> = if (useSegmentFastPath) {
-            // Segment fast path bailed out due to a complex overlapping row -> materialize remaining rows.
-            val mat = layoutFrame.lines as MutableList<String>
+            // Segment fast path bailed out due to a complex overlapping row -> copy off scratchCanvas so
+            // previousSourceLines / prevFsRawLines never alias mutable LayoutFrameCache.scratchCanvas.
+            val mat = ArrayList(layoutFrame.lines)
             fullscreenLayoutCache.materializeRows(height, width, mat)
             mat
         } else {
@@ -2266,7 +2271,6 @@ public class TUI(
             baseRegularLines.isNotEmpty() &&
             width == previousWidth &&
             height == previousHeight &&
-            baseShowHardwareCursor == previousShowHardwareCursor &&
             colorSupport == previousColorSupport &&
             previousChildSegments.isNotEmpty()
 

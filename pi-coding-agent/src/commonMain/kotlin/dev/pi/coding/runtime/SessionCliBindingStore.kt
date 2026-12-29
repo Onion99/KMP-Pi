@@ -133,14 +133,34 @@ public class SessionManagerCliBindingStore(
         val leafId = sm.getLeafId()
             ?: return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
 
+        // O(1) short-circuit when session has zero CLI bindings (or none for `providerId`):
+        // avoids walking thousands of parent pointers & acquiring indexLock on every entry.
+        val matchingBindings: Map<String, CliSessionBinding> = indexLock.withLock {
+            if (bindingByEntryId.isEmpty()) {
+                emptyMap()
+            } else {
+                var map: HashMap<String, CliSessionBinding>? = null
+                for ((eid, b) in bindingByEntryId) {
+                    if (b.providerId.equals(providerId, ignoreCase = true)) {
+                        val m = map ?: HashMap<String, CliSessionBinding>(4).also { map = it }
+                        m[eid] = b
+                    }
+                }
+                map ?: emptyMap()
+            }
+        }
+        if (matchingBindings.isEmpty()) {
+            return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+        }
+
         // Single backward walk from leafId via O(1) sm.getEntryParentId(id), stopping immediately at
         // the first `pi.cli.binding` for `providerId` without decoding unrelated lazy message slots.
         var latestBinding: CliSessionBinding? = null
         var curId: String? = leafId
         var seenSteps = 0
         while (curId != null) {
-            val b = indexLock.withLock { bindingByEntryId[curId] }
-            if (b != null && b.providerId.equals(providerId, ignoreCase = true)) {
+            val b = matchingBindings[curId]
+            if (b != null) {
                 latestBinding = b
                 break
             }

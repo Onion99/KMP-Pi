@@ -786,7 +786,9 @@ public object ToolRenderers {
 
         val mMid = m - prefix - suffix
         val nMid = n - prefix - suffix
-        if (mMid > 0 && nMid > 0) {
+        // Bound LCS DP cell budget so expanded Ctrl+O diffs on wide/minified lines never freeze UI;
+        // common prefix/suffix tokens are already preserved above in O(M+N).
+        if (mMid > 0 && nMid > 0 && mMid.toLong() * nMid.toLong() <= 4_096L) {
             val cols = nMid + 1
             val dpSize = (mMid + 1) * cols
             val dp = scratch.ensureDp(dpSize)

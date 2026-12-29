@@ -141,27 +141,36 @@ private object AsyncDebugLogManager {
 
     private class WriterWorker(private val file: File) {
         private val queue = ArrayBlockingQueue<LogMsg>(16_384)
-        private val closed = AtomicBoolean(false)
+        private val stateLock = Any()
+        @Volatile
+        private var closed = false
         private val workerThread: Thread = thread(start = true, isDaemon = true, name = "pi-cli-dbg-log") {
             runLoop()
         }
 
         fun enqueue(line: String): Boolean {
-            if (closed.get()) return false
+            if (closed) return false
             val msg = LogMsg.Line(line)
-            if (queue.offer(msg)) return !closed.get()
-            while (!closed.get()) {
+            synchronized(stateLock) {
+                if (closed) return false
+                if (queue.offer(msg)) return true
+            }
+            while (!closed) {
                 val offered = runCatching { queue.offer(msg, 20L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-                if (offered) return !closed.get()
+                if (offered) return true
             }
             return false
         }
 
         fun flushAndClose() {
-            if (!closed.compareAndSet(false, true)) return
             val latch = CountDownLatch(1)
             val sentinel = LogMsg.FlushAndClose(latch)
-            var queued = queue.offer(sentinel)
+            var queued = false
+            synchronized(stateLock) {
+                if (closed) return
+                closed = true
+                queued = queue.offer(sentinel)
+            }
             val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_000L)
             while (!queued && workerThread.isAlive && System.nanoTime() < deadlineNs) {
                 queued = runCatching { queue.offer(sentinel, 20L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
@@ -188,7 +197,7 @@ private object AsyncDebugLogManager {
                             runCatching { bos?.flush() }
                             dirty = false
                         }
-                        if (closed.get() && queue.isEmpty()) break
+                        if (closed && queue.isEmpty()) break
                         continue
                     }
                     batch.clear()
@@ -235,6 +244,7 @@ private object AsyncDebugLogManager {
     }
 
     private val writers = ConcurrentHashMap<String, WriterWorker>()
+    private val canonicalPathCache = ConcurrentHashMap<String, String>()
     private val hookRegistered = AtomicBoolean(false)
 
     private fun ensureShutdownHook() {
@@ -247,8 +257,13 @@ private object AsyncDebugLogManager {
         }
     }
 
-    private fun canonicalPathKey(path: String): String =
-        runCatching { File(path).canonicalFile.path }.getOrElse { File(path).absolutePath }
+    private fun canonicalPathKey(path: String): String {
+        canonicalPathCache[path]?.let { return it }
+        val resolved = runCatching { File(path).canonicalFile.path }.getOrElse { File(path).absolutePath }
+        if (canonicalPathCache.size > 2048) canonicalPathCache.clear()
+        canonicalPathCache[path] = resolved
+        return resolved
+    }
 
     fun append(path: String, line: String) {
         ensureShutdownHook()
@@ -262,12 +277,14 @@ private object AsyncDebugLogManager {
     }
 
     fun close(path: String) {
-        val normKey = canonicalPathKey(path)
+        val normKey = canonicalPathCache.remove(path)
+            ?: runCatching { File(path).canonicalFile.path }.getOrElse { File(path).absolutePath }
         val worker = writers.remove(normKey) ?: return
         worker.flushAndClose()
     }
 
     fun flushAndCloseAll() {
+        canonicalPathCache.clear()
         val snapshot = writers.entries.toList()
         for ((key, worker) in snapshot) {
             writers.remove(key, worker)

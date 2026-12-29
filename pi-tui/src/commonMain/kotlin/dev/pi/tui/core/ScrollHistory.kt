@@ -240,7 +240,7 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         if (entries.isEmpty()) {
             return ViewportSlice(emptyList(), contentHeight = 0, scrollTop = 0, linesFromBottom = 0)
         }
-        if (entries.size <= LAZY_ENTRY_THRESHOLD || exactValid) {
+        if (entries.size <= LAZY_ENTRY_THRESHOLD || (exactValid && dirtyFrom >= entries.size)) {
             val all = scrollLines(width)
             val total = all.size
             val maxTop = (total - safeVp).coerceAtLeast(0)
@@ -335,7 +335,7 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         if (entries.isEmpty()) {
             return ViewportSlice(emptyList(), contentHeight = 0, scrollTop = 0, linesFromBottom = 0)
         }
-        if (entries.size <= LAZY_ENTRY_THRESHOLD || exactValid) {
+        if (entries.size <= LAZY_ENTRY_THRESHOLD || (exactValid && dirtyFrom >= entries.size)) {
             val all = scrollLines(width)
             val total = all.size
             val maxTop = (total - safeVp).coerceAtLeast(0)

@@ -671,9 +671,7 @@ public class LoopOrchestrator(
     }
 
     private fun hasCompletedUnderPrefix(prefix: String): Boolean = stateLock.withLock {
-        val slashPrefix = "$prefix/"
-        state.completedNodePaths.any { it == prefix || it.startsWith(slashPrefix) } ||
-            state.branchDecisionsByNodePath.keys.any { it == prefix || it.startsWith(slashPrefix) }
+        state.hasCompletedUnderPrefix(prefix)
     }
 
     private suspend fun persistBlackboardWrite(

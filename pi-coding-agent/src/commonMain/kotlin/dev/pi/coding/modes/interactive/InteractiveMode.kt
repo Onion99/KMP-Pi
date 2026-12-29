@@ -5504,7 +5504,8 @@ public class InteractiveMode(
                         cachedThemeNames = loaded
                         cachedThemeNamesAtMs = currentTimeMillis()
                     }
-                    if (editor.isAutocompleteOpen()) {
+                    val beforeCursor = editor.getCurrentLineTextBeforeCursor()
+                    if (editor.isAutocompleteOpen() || beforeCursor.trimStart().startsWith("/theme ")) {
                         editor.triggerAutocomplete(force = false)
                         tui.requestRender()
                     }
@@ -5550,7 +5551,9 @@ public class InteractiveMode(
                         cachedFileCandidates = scanned
                         cachedFileCandidatesAtMs = currentTimeMillis()
                     }
-                    if (editor.isAutocompleteOpen() || '@' in editor.getText()) {
+                    val beforeCursor = editor.getCurrentLineTextBeforeCursor()
+                    val activeToken = beforeCursor.substringAfterLast(' ').substringAfterLast('\t')
+                    if (editor.isAutocompleteOpen() || activeToken.startsWith("@")) {
                         editor.triggerAutocomplete(force = false)
                         tui.requestRender()
                     }
@@ -5559,6 +5562,13 @@ public class InteractiveMode(
         }
         return snapshot
     }
+
+    private class WalkDirEntry(
+        val path: String,
+        val canonicalPath: String,
+        val prefix: String,
+        val depth: Int,
+    )
 
     private fun scanWorkspaceFileCandidates(checkCoroutineActive: (() -> Unit)? = null): List<String> {
         val out = ArrayList<String>(128)
@@ -5572,11 +5582,15 @@ public class InteractiveMode(
                 else -> null
             }
         }
-        val queue = ArrayDeque<Triple<String, String, Int>>()
-        queue.addLast(Triple(session.cwd, "", 0))
+        val queue = ArrayDeque<WalkDirEntry>()
+        queue.addLast(WalkDirEntry(session.cwd, rootReal, "", 0))
         while (queue.isNotEmpty() && out.size < MAX_FILE_CANDIDATES && modeJob.isActive) {
             checkCoroutineActive?.invoke()
-            val (dirPath, prefix, depth) = queue.removeFirst()
+            val curDir = queue.removeFirst()
+            val dirPath = curDir.path
+            val canonicalDir = curDir.canonicalPath
+            val prefix = curDir.prefix
+            val depth = curDir.depth
             if (scanner != null) {
                 val entries = runCatching { scanner.listDirForWalk(dirPath) }.getOrDefault(emptyList())
                 for (entry in entries) {
@@ -5590,10 +5604,10 @@ public class InteractiveMode(
                             val dirKey = if (entry.isSymbolicLink) {
                                 runCatching { session.fs.realPath(entry.path) }.getOrDefault(entry.path)
                             } else {
-                                entry.path
+                                session.fs.resolve(canonicalDir, name)
                             }
                             if (visitedDirs.add(dirKey)) {
-                                queue.addLast(Triple(entry.path, relDir, depth + 1))
+                                queue.addLast(WalkDirEntry(entry.path, dirKey, relDir, depth + 1))
                             }
                         }
                     } else {
@@ -5612,7 +5626,7 @@ public class InteractiveMode(
                         if (depth + 1 < MAX_FILE_CANDIDATE_DEPTH) {
                             val realSub = runCatching { session.fs.realPath(entry.path) }.getOrDefault(entry.path)
                             if (visitedDirs.add(realSub)) {
-                                queue.addLast(Triple(entry.path, relDir, depth + 1))
+                                queue.addLast(WalkDirEntry(entry.path, realSub, relDir, depth + 1))
                             }
                         }
                     } else {

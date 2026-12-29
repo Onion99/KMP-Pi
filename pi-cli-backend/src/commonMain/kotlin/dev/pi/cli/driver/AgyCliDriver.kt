@@ -351,6 +351,7 @@ public class AgyCliDriver(
         var terminalErr: String? = null
         val startedStepTools = HashSet<String>()
         val seenStepToolOutput = HashMap<String, String>()
+        val fastEmittedStepToolIds = HashSet<String>()
         val rawStepToolRawLen = HashMap<String, Int>()
         val rawStepToolHead = HashMap<String, String>()
         val rawStepToolTail = HashMap<String, String>()
@@ -393,9 +394,11 @@ public class AgyCliDriver(
                         line = line,
                         startedStepTools = startedStepTools,
                         seenStepToolOutput = seenStepToolOutput,
+                        fastEmittedStepToolIds = fastEmittedStepToolIds,
                         rawLenById = rawStepToolRawLen,
                         headById = rawStepToolHead,
                         tailById = rawStepToolTail,
+                        onConversationId = { cid -> convId = cid },
                         assembler = assembler,
                     )
                 ) {
@@ -448,6 +451,7 @@ public class AgyCliDriver(
                                     when (state) {
                                         "DONE", "COMPLETED", "ERROR", "FAILED", "CANCELLED", "CANCELED" -> {
                                             seenStepToolOutput.remove(id)
+                                            fastEmittedStepToolIds.remove(id)
                                             rawStepToolRawLen.remove(id)
                                             rawStepToolHead.remove(id)
                                             rawStepToolTail.remove(id)
@@ -467,10 +471,11 @@ public class AgyCliDriver(
                                                 // Seed raw cursor from current raw line if possible so subsequent RUNNING frames skip DOM parsing
                                                 seedAgyRawCursorIfPresent(line, id, rawStepToolRawLen, rawStepToolHead, rawStepToolTail)
                                                 val prev = seenStepToolOutput[id]
-                                                if (prev == null) {
+                                                val wasFastEmitted = fastEmittedStepToolIds.remove(id)
+                                                if (prev == null && !wasFastEmitted) {
                                                     seenStepToolOutput[id] = out
                                                     assembler.onToolUpdate(callId = id, outputDelta = out)
-                                                } else if (out.length > prev.length &&
+                                                } else if (prev != null && out.length > prev.length &&
                                                     (prev.length <= 128 && out.startsWith(prev) ||
                                                         prev.length > 128 && out.regionMatches(0, prev, 0, 64) &&
                                                         out.regionMatches(prev.length - 64, prev, prev.length - 64, 64))
@@ -729,6 +734,7 @@ public class AgyCliDriver(
             val isRunningState: Boolean,
             val payloadStart: Int,
             val payloadEnd: Int,
+            val conversationId: String? = null,
         )
 
         private fun parseAgyRawToolStep(
@@ -749,6 +755,7 @@ public class AgyCliDriver(
             var isRunningState = true
             var stepIdx: Int? = null
             var stepToolId: String? = null
+            var stepConversationId: String? = null
             var sawToolInfo = false
             var toolCallId: String? = null
             var toolInfoId: String? = null
@@ -758,6 +765,29 @@ public class AgyCliDriver(
             var resultEnd = -1
 
             fun resolveCurrentId(): String? = toolCallId ?: toolInfoId ?: stepToolId
+            fun probeJumpLen(pStart: Int): Int {
+                if (rawLenById == null || headById == null || tailById == null || rawLenById.isEmpty()) return -1
+                val curId = resolveCurrentId()
+                if (curId != null) {
+                    val prevLen = rawLenById[curId] ?: return -1
+                    val head = headById[curId] ?: return -1
+                    val tail = tailById[curId] ?: return -1
+                    if (prevLen > 0 && pStart + prevLen < end &&
+                        line.regionMatches(pStart, head, 0, head.length) &&
+                        line.regionMatches(pStart + prevLen - tail.length, tail, 0, tail.length)
+                    ) return prevLen
+                    return -1
+                }
+                for ((cid, prevLen) in rawLenById) {
+                    val head = headById[cid] ?: continue
+                    val tail = tailById[cid] ?: continue
+                    if (prevLen > 0 && pStart + prevLen < end &&
+                        line.regionMatches(pStart, head, 0, head.length) &&
+                        line.regionMatches(pStart + prevLen - tail.length, tail, 0, tail.length)
+                    ) return prevLen
+                }
+                return -1
+            }
 
             var pos = skipJsonWs(line, start + 1, end)
             if (pos >= end || line[pos] == '}') return null
@@ -820,17 +850,10 @@ public class AgyCliDriver(
                                 val isResultKey = tkLen == 6 && line.regionMatches(tkStart, "result", 0, 6)
                                 if ((isOutputKey || isResultKey) && line[tvStart] == '"') {
                                     val pStart = tvStart + 1
-                                    val curId = resolveCurrentId()
-                                    val prevLen = if (curId != null && rawLenById != null) rawLenById[curId] else null
-                                    val head = if (curId != null && headById != null) headById[curId] else null
-                                    val tail = if (curId != null && tailById != null) tailById[curId] else null
-                                    val qEnd = if (prevLen != null && prevLen > 0 && head != null && tail != null &&
-                                        pStart + prevLen < end &&
-                                        line.regionMatches(pStart, head, 0, head.length) &&
-                                        line.regionMatches(pStart + prevLen - tail.length, tail, 0, tail.length)
-                                    ) {
+                                    val jumpLen = probeJumpLen(pStart)
+                                    val qEnd = if (jumpLen > 0) {
                                         // O(1) jump over already-seen prefix; scan ONLY the new delta!
-                                        findRawJsonStringEnd(line, pStart + prevLen, end)
+                                        findRawJsonStringEnd(line, pStart + jumpLen, end)
                                     } else {
                                         findRawJsonStringEnd(line, pStart, end)
                                     }
@@ -889,6 +912,9 @@ public class AgyCliDriver(
                                 skLen == 7 && line.regionMatches(skStart, "tool_id", 0, 7) && line[svStart] == '"' -> {
                                     stepToolId = unescapeJsonSlice(line, svStart + 1, svEnd - 1)
                                 }
+                                skLen == 15 && line.regionMatches(skStart, "conversation_id", 0, 15) && line[svStart] == '"' -> {
+                                    stepConversationId = unescapeJsonSlice(line, svStart + 1, svEnd - 1)
+                                }
                             }
                         }
 
@@ -928,7 +954,13 @@ public class AgyCliDriver(
             val pStart = if (outputStart >= 0) outputStart else resultStart
             val pEnd = if (outputStart >= 0) outputEnd else resultEnd
             if (pStart < 0 || pEnd < pStart) return null
-            return AgyRawToolStep(id = id, isRunningState = true, payloadStart = pStart, payloadEnd = pEnd)
+            return AgyRawToolStep(
+                id = id,
+                isRunningState = true,
+                payloadStart = pStart,
+                payloadEnd = pEnd,
+                conversationId = stepConversationId,
+            )
         }
 
         private fun seedAgyRawCursorIfPresent(
@@ -952,9 +984,11 @@ public class AgyCliDriver(
             line: String,
             startedStepTools: HashSet<String>,
             seenStepToolOutput: HashMap<String, String>,
+            fastEmittedStepToolIds: HashSet<String>,
             rawLenById: HashMap<String, Int>,
             headById: HashMap<String, String>,
             tailById: HashMap<String, String>,
+            onConversationId: (String) -> Unit,
             assembler: CliEventAssembler,
         ): Boolean {
             val parsed = parseAgyRawToolStep(
@@ -989,6 +1023,7 @@ public class AgyCliDriver(
                     return false
                 }
             }
+            parsed.conversationId?.let(onConversationId)
             if (rawLen > prevRawLen) {
                 val delta = unescapeJsonSlice(line, pStart + prevRawLen, pEnd)
                 val anchor = minOf(64, rawLen)
@@ -998,6 +1033,7 @@ public class AgyCliDriver(
                 }
                 tailById[id] = line.substring(pEnd - anchor, pEnd)
                 seenStepToolOutput.remove(id)
+                fastEmittedStepToolIds.add(id)
                 if (delta.isNotEmpty()) {
                     assembler.onToolUpdate(callId = id, outputDelta = delta)
                 }
