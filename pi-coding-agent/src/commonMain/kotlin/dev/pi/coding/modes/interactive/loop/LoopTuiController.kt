@@ -12,6 +12,7 @@ import dev.pi.coding.loop.LoopLedgerStore
 import dev.pi.coding.loop.LoopOrchestrator
 import dev.pi.coding.loop.LoopPlan
 import dev.pi.coding.loop.LoopPlanLoader
+import dev.pi.coding.loop.LoopRoleStore
 import dev.pi.coding.loop.LoopRunHandle
 import dev.pi.coding.loop.LoopRunSnapshot
 import dev.pi.coding.loop.LoopRunStatus
@@ -318,6 +319,10 @@ public class LoopTuiController(
             onNotice(
                 """
                 Loop Mode commands:
+                  /loop                             Open Role-First Loop Studio (一句话 AI 起草 + 角色/蓝图编排)
+                  /loop draft <一句话描述>           Open Loop Studio and AI-draft a complete Role-mapped LoopPlan
+                  /loop studio [preset|plan.json]   Open Loop Studio preloaded with a template or saved JSON plan
+                  /loop roles                       List discovered reusable Role cards (.pi/agents & ~/.pi/agent/agents)
                   /loop self <goal>                 Start fresh-session self-loop (Ralph Loop)
                   /loop ring [goal]                 Start multi-role ring (planner -> coder -> reviewer)
                   /loop phased <goal>               Start nested phased self-loop ((dev* -> qa*)*)
@@ -344,6 +349,23 @@ public class LoopTuiController(
         val rest = parts.getOrNull(1)?.trim().orEmpty()
 
         when (sub) {
+            "roles" -> {
+                val roles = LoopRoleStore.discoverAll(
+                    cwd = hostSession.cwd,
+                    agentDir = hostSession.agentDir,
+                    projectTrusted = hostSession.isProjectTrusted,
+                    fs = hostSession.fs,
+                )
+                val body = buildString {
+                    appendLine("Available Loop Roles (${roles.size}):")
+                    for (r in roles) {
+                        val perm = if (r.spec.readOnly) "RO" else "RW"
+                        val model = r.spec.modelSpec ?: "default"
+                        appendLine("  - ${r.spec.id} [$perm · ${r.source.name.lowercase()} · $model]: ${r.spec.description}")
+                    }
+                }.trimEnd()
+                onNotice(body, false, false)
+            }
             "self", "ralph", "ring", "phased", "parallel", "parallel-worktree", "fork-join" -> {
                 val goal = rest.ifBlank { "Advance current workspace task" }
                 startFromSpec(spec = sub, goal = goal)

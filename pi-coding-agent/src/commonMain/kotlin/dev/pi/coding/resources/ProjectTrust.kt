@@ -208,6 +208,17 @@ public class ProjectTrustStore(
         }
 
         /**
+         * Returns true when `<cwd>/.pi/agents` contains any Markdown role card definition.
+         */
+        public fun hasProjectAgentRoles(cwd: String, fs: FileSystem = defaultFileSystem()): Boolean {
+            val agentsDir = fs.resolve(cwd, ".pi/agents")
+            if (!fs.exists(agentsDir) || !fs.isDirectory(agentsDir)) return false
+            return runCatching {
+                fs.listDir(agentsDir).any { !it.isDirectory && it.name.endsWith(".md", ignoreCase = true) }
+            }.getOrDefault(false)
+        }
+
+        /**
          * Lists project-local `.pi/` config files present in [cwd] that require workspace trust.
          */
         public fun detectProjectConfigFiles(cwd: String, fs: FileSystem = defaultFileSystem()): List<String> = buildList {
@@ -217,6 +228,7 @@ public class ProjectTrustStore(
             val settingsPath = fs.resolve(cwd, ".pi/settings.json")
             if (fs.exists(settingsPath) && fs.isFile(settingsPath)) add(".pi/settings.json")
             if (hasProjectLoopConfig(cwd, fs)) add(".pi/loops/*.json")
+            if (hasProjectAgentRoles(cwd, fs)) add(".pi/agents/*.md")
         }
     }
 }

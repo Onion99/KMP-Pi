@@ -31,7 +31,9 @@ public object LoopPresets {
         maxIterations: Int = 20,
         verifierCommand: String? = null,
         sessionPolicy: SessionPolicy = SessionPolicy.Fresh,
+        roleId: String = "worker",
     ): LoopPlan {
+        val cleanRoleId = roleId.trim().ifEmpty { "worker" }
         val cleanVerifier = verifierCommand?.trim()?.takeIf { it.isNotEmpty() }
         return LoopPlan(
             id = "self-loop",
@@ -39,8 +41,8 @@ public object LoopPresets {
             description = "Single-role fresh-session autonomous loop",
             goal = goal,
             roles = mapOf(
-                "worker" to RoleSpec(
-                    id = "worker",
+                cleanRoleId to RoleSpec(
+                    id = cleanRoleId,
                     description = "Autonomous implementation worker",
                     modelSpec = modelSpec,
                 ),
@@ -52,7 +54,7 @@ public object LoopPresets {
                 guardrails = LoopGuardrails(maxIterations = maxIterations),
                 body = LoopNode.Step(
                     id = "work",
-                    roleId = "worker",
+                    roleId = cleanRoleId,
                     promptTemplate = "Advance the goal incrementally. When fully complete, call `loop_handoff` with verdict=\"DONE\" and done=true.",
                     sessionPolicy = sessionPolicy,
                     verifier = cleanVerifier?.let {

@@ -1,12 +1,9 @@
 package dev.pi.coding.loop
 
 import dev.pi.ai.model.PiAiJson
-import dev.pi.ai.model.ThinkingLevel
-import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.coding.platform.FileSystem
 import dev.pi.coding.platform.defaultFileSystem
 import dev.pi.coding.platform.resolveAgentDir
-import dev.pi.coding.resources.parseFrontmatter
 
 public class LoopSecurityException(message: String) : IllegalStateException(message)
 
@@ -137,6 +134,7 @@ public object LoopPlanLoader {
                 modelSpec = defaultModelSpec,
                 maxIterations = maxIterations ?: 20,
                 verifierCommand = verifierCommand,
+                roleId = argList.firstOrNull() ?: "worker",
             )
             "ring", "pipeline" -> LoopPresets.ringPipeline(
                 goal = goal,
@@ -202,28 +200,9 @@ public object LoopPlanLoader {
                 .sortedBy { it.name }
             for (entry in entries) {
                 val text = runCatching { fs.readText(entry.path) }.getOrNull() ?: continue
-                val (meta, body) = parseFrontmatter(text)
-                val id = meta["name"]?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: entry.name.removeSuffix(".md").removeSuffix(".MD")
-                val tools = meta["tools"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
-                    ?.takeIf { it.isNotEmpty() }
-                val thinking = meta["thinking"]?.trim()?.let { rawT ->
-                    ThinkingLevel.entries.firstOrNull { it.name.equals(rawT, ignoreCase = true) }
-                }
-                val cliPerm = meta["cliPermission"]?.trim()?.let { CliPermissionPolicy.parseOrNull(it) }
-                val readOnly = meta["readOnly"]?.trim()?.equals("true", ignoreCase = true) == true
-                out[id] = RoleSpec(
-                    id = id,
-                    description = meta["description"].orEmpty().trim(),
-                    systemPrompt = body.trim().takeIf { it.isNotEmpty() },
-                    modelSpec = meta["model"]?.trim()?.takeIf { it.isNotEmpty() },
-                    provider = meta["provider"]?.trim()?.takeIf { it.isNotEmpty() },
-                    cliBackend = meta["cliBackend"]?.trim()?.takeIf { it.isNotEmpty() },
-                    thinkingLevel = thinking,
-                    toolNames = tools,
-                    cliPermission = cliPerm,
-                    readOnly = readOnly,
-                )
+                val fallbackId = entry.name.removeSuffix(".md").removeSuffix(".MD")
+                val spec = LoopRoleStore.parseRoleMarkdown(text = text, fallbackId = fallbackId)
+                out[spec.id] = spec
             }
         }
         return out
@@ -273,11 +252,14 @@ public object LoopPlanLoader {
             merged[roleId] = existing.copy(
                 description = existing.description.ifBlank { card.description },
                 systemPrompt = existing.systemPrompt ?: card.systemPrompt,
+                appendSystemPrompt = existing.appendSystemPrompt.ifEmpty { card.appendSystemPrompt },
                 modelSpec = existing.modelSpec ?: card.modelSpec,
                 provider = existing.provider ?: card.provider,
                 cliBackend = existing.cliBackend ?: card.cliBackend,
                 thinkingLevel = existing.thinkingLevel ?: card.thinkingLevel,
                 toolNames = existing.toolNames ?: card.toolNames,
+                noTools = existing.noTools || card.noTools,
+                enableMcp = existing.enableMcp ?: card.enableMcp,
                 cliPermission = existing.cliPermission ?: card.cliPermission,
                 readOnly = existing.readOnly || card.readOnly,
             )

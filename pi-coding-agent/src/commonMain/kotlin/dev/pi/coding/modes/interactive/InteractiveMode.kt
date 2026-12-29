@@ -57,10 +57,21 @@ import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
 import dev.pi.coding.runtime.NavigateTreeOptions
 import dev.pi.coding.runtime.PromptOptions
+import dev.pi.coding.loop.LoopAiDraftRequest
+import dev.pi.coding.loop.LoopPlanAiDrafter
 import dev.pi.coding.loop.LoopPlanLoader
 import dev.pi.coding.loop.LoopPresets
+import dev.pi.coding.loop.LoopRoleStore
+import dev.pi.coding.loop.LoopStudioDraft
+import dev.pi.coding.loop.RoleEntry
+import dev.pi.coding.loop.RoleSource
 import dev.pi.coding.loop.StepExecutionRecord
+import dev.pi.coding.modes.interactive.loop.LoopNodeEditorModal
+import dev.pi.coding.modes.interactive.loop.LoopRoleEditorModal
+import dev.pi.coding.modes.interactive.loop.LoopStudioModal
 import dev.pi.coding.modes.interactive.loop.LoopTuiController
+import dev.pi.coding.modes.interactive.loop.RoleSaveScope
+import dev.pi.coding.modes.interactive.loop.StudioFocus
 import dev.pi.coding.sdk.selectPostLoginDefaultModel
 import dev.pi.coding.session.SessionManager
 import dev.pi.coding.session.SessionMessageEntry
@@ -228,6 +239,7 @@ public class InteractiveMode(
     private var activeBashJob: Job? = null
     private var activeTreeJob: Job? = null
     private var activeLoginJob: Job? = null
+    private var activeLoopAiDraftJob: Job? = null
     private var activeUiDialogCancel: (() -> Unit)? = null
     private var activeOverlayDismiss: (() -> Unit)? = null
     private val uiDialogMutex: Mutex = Mutex()
@@ -2690,10 +2702,20 @@ public class InteractiveMode(
             }
             "palette", "p" -> openCommandPalette()
             "loop" -> {
-                if (arg.isBlank() && !loopController.isLoopRunningOrPaused()) {
-                    openLoopLauncherModal()
-                } else {
-                    loopController.handleSlashCommand(arg)
+                val trimmedArg = arg.trim()
+                val argParts = trimmedArg.split(Regex("\\s+"), limit = 2)
+                val subCmd = argParts.firstOrNull().orEmpty().lowercase()
+                val subRest = argParts.getOrNull(1)?.trim().orEmpty()
+                when {
+                    trimmedArg.isEmpty() && !loopController.isLoopRunningOrPaused() -> openLoopStudioModal()
+                    subCmd == "studio" -> {
+                        val spec = subRest.takeIf { it.isNotBlank() }
+                        openLoopStudioModal(initialSpec = spec)
+                    }
+                    subCmd == "draft" -> {
+                        openLoopStudioModal(initialAiDraftPrompt = subRest.ifBlank { null })
+                    }
+                    else -> loopController.handleSlashCommand(arg)
                 }
             }
             "inspector" -> {
@@ -3108,46 +3130,522 @@ public class InteractiveMode(
         }
     }
 
-    private fun openLoopLauncherModal() {
-        val templates = LoopPlanLoader.listAvailableTemplates(
+    private fun openLoopStudioModal(
+        initialSpec: String? = null,
+        initialGoal: String = "",
+        initialAiDraftPrompt: String? = null,
+    ) {
+        val discoveredRoles = LoopRoleStore.discoverAll(
             cwd = session.cwd,
             agentDir = session.agentDir,
             projectTrusted = session.isProjectTrusted,
             fs = session.fs,
         )
-        val items = templates.map { t ->
-            SelectItem(value = t.id, label = t.name, description = t.description)
+        val initialDraft = if (!initialSpec.isNullOrBlank()) {
+            runCatching {
+                val loaded = LoopPlanLoader.resolve(
+                    spec = initialSpec,
+                    goal = initialGoal,
+                    cwd = session.cwd,
+                    agentDir = session.agentDir,
+                    projectTrusted = session.isProjectTrusted,
+                    defaultModelSpec = "${session.model.provider}/${session.model.id}",
+                    fs = session.fs,
+                )
+                LoopStudioDraft.fromPlan(
+                    plan = loaded.plan,
+                    discoveredRoles = discoveredRoles,
+                    fromProjectConfig = loaded.fromProjectConfig,
+                )
+            }.getOrElse { err ->
+                showToast("载入模板 '$initialSpec' 失败：${err.message}", InteractiveTheme::warning)
+                LoopStudioDraft.defaultStarter(discoveredRoles, initialGoal)
+            }
+        } else {
+            LoopStudioDraft.defaultStarter(discoveredRoles, initialGoal)
         }
-        val modal = FilterableSelectModal(
-            items = items,
-            maxVisible = 10,
+
+        lateinit var studioModal: LoopStudioModal
+
+        fun showStudio() {
+            showModalComponent(
+                title = "Loop Studio · Role-First 蓝图工作台",
+                content = studioModal,
+                widthPercent = 94,
+                maxWidth = 128,
+                titleRightProvider = { studioModal.titleRightText() },
+            )
+            tui.renderNow()
+        }
+
+        fun cancelAiDraftJob(notifyModal: Boolean) {
+            val job = activeLoopAiDraftJob
+            activeLoopAiDraftJob = null
+            job?.cancel()
+            if (notifyModal && studioModal.isAiDrafting()) {
+                studioModal.onAiDraftCancelled()
+                tui.renderNow()
+            }
+        }
+
+        fun launchAiDraft(prompt: String, currentDraft: LoopStudioDraft) {
+            cancelAiDraftJob(notifyModal = false)
+            val workspaceEntries = LoopPlanAiDrafter.collectWorkspaceEntries(session.cwd, session.fs)
+            val availableModels = LoopPlanAiDrafter.collectAvailableModelSpecs(session)
+            val defaultModelSpec = "${session.model.provider}/${session.model.id}"
+            val completer = LoopPlanAiDrafter.completerForSession(session)
+
+            var lastRenderAt = 0L
+            val job = scope.launch {
+                try {
+                    val outcome = LoopPlanAiDrafter.draft(
+                        request = LoopAiDraftRequest(
+                            prompt = prompt,
+                            availableRoles = currentDraft.orderedRolesForDisplay(),
+                            availableModels = availableModels,
+                            defaultModelSpec = defaultModelSpec,
+                            workspaceEntries = workspaceEntries,
+                            currentPlan = currentDraft.toLoopPlan(pruneUnusedRoles = true),
+                            cwd = session.cwd,
+                            projectTrusted = session.isProjectTrusted,
+                            fs = session.fs,
+                            onProgress = { progress ->
+                                tui.withRenderLock {
+                                    studioModal.updateAiDraftProgress(progress)
+                                }
+                                val now = currentTimeMillis()
+                                if (now - lastRenderAt >= 80L) {
+                                    lastRenderAt = now
+                                    tui.renderNow()
+                                }
+                            },
+                        ),
+                        completer = completer,
+                    )
+                    tui.withRenderLock {
+                        studioModal.onAiDraftCompleted(
+                            plan = outcome.plan,
+                            prompt = prompt,
+                            aiGeneratedRoleIds = outcome.aiGeneratedRoleIds,
+                            repaired = outcome.repaired,
+                            warnings = outcome.warnings,
+                        )
+                    }
+                    tui.renderNow()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Throwable) {
+                    tui.withRenderLock {
+                        studioModal.onAiDraftFailed(e.message ?: e::class.simpleName.orEmpty())
+                    }
+                    tui.renderNow()
+                } finally {
+                    activeLoopAiDraftJob = null
+                }
+            }
+            activeLoopAiDraftJob = job
+        }
+
+        fun openMultilineEditor(
+            title: String,
+            prompt: String,
+            initial: String,
+            onDone: (String) -> Unit,
+            onReturnTo: () -> Unit,
+        ) {
+            val modal = MultilineEditorModal(
+                prompt = prompt,
+                initialValue = initial,
+                maxVisibleRowsProvider = { (terminal.rows - 10).coerceIn(6, 18) },
+                keybindings = keybindings,
+                scope = scope,
+                onSubmit = { text ->
+                    closeOverlay()
+                    onDone(text)
+                    onReturnTo()
+                },
+                onCancel = {
+                    closeOverlay()
+                    onReturnTo()
+                },
+            )
+            showModalComponent(title, modal, widthPercent = 86, maxWidth = 104)
+            tui.renderNow()
+        }
+
+        fun openRoleEditor(entry: RoleEntry?, isNew: Boolean, onDone: (RoleEntry) -> Unit) {
+            lateinit var roleModal: LoopRoleEditorModal
+            fun showRoleModal() {
+                val title = if (isNew) "新建 Loop Role" else "编辑 Loop Role · @${entry?.spec?.id.orEmpty()}"
+                showModalComponent(title, roleModal, widthPercent = 80, maxWidth = 96)
+                tui.renderNow()
+            }
+            roleModal = LoopRoleEditorModal(
+                initialEntry = entry,
+                isNew = isNew,
+                projectTrusted = session.isProjectTrusted,
+                keybindings = keybindings,
+                onPickModel = { currentModel, apply ->
+                    val allModels = session.modelRegistry.getAll()
+                    val items = buildList {
+                        add(SelectItem("", "(继承会话默认模型)", "Follow active session model"))
+                        for (m in allModels) {
+                            val spec = "${m.provider}/${m.id}"
+                            add(SelectItem(spec, spec, m.name))
+                        }
+                    }
+                    val picker = FilterableSelectModal(
+                        items = items,
+                        maxVisible = 10,
+                        keybindings = keybindings,
+                        placeholder = "搜索模型 (当前: ${currentModel ?: "default"})...",
+                        onSelect = { item ->
+                            closeOverlay()
+                            apply(item.value.takeIf { it.isNotBlank() })
+                            showRoleModal()
+                        },
+                        onCancel = {
+                            closeOverlay()
+                            showRoleModal()
+                        },
+                        maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 12) },
+                    )
+                    closeOverlay()
+                    showModalComponent("为 Role 选择模型", picker, widthPercent = 76, maxWidth = 90)
+                    tui.renderNow()
+                },
+                onEditSystemPrompt = { currentPrompt, apply ->
+                    closeOverlay()
+                    openMultilineEditor(
+                        title = "编辑 Role System Prompt",
+                        prompt = "编写完整角色系统指令（Ctrl+S 保存，Esc 返回）：",
+                        initial = currentPrompt,
+                        onDone = apply,
+                        onReturnTo = ::showRoleModal,
+                    )
+                },
+                onSave = { res ->
+                    closeOverlay()
+                    val persistedEntry = when (res.saveScope) {
+                        RoleSaveScope.INLINE -> RoleEntry(spec = res.spec, source = RoleSource.PLAN_INLINE)
+                        RoleSaveScope.GLOBAL -> runCatching {
+                            val path = LoopRoleStore.saveRole(
+                                spec = res.spec,
+                                toProject = false,
+                                cwd = session.cwd,
+                                agentDir = session.agentDir,
+                                projectTrusted = session.isProjectTrusted,
+                                fs = session.fs,
+                            )
+                            RoleEntry(spec = res.spec, source = RoleSource.GLOBAL, sourcePath = path)
+                        }.getOrElse { err ->
+                            showToast("保存全局 Role 失败：${err.message}", InteractiveTheme::error)
+                            RoleEntry(spec = res.spec, source = RoleSource.PLAN_INLINE)
+                        }
+                        RoleSaveScope.PROJECT -> runCatching {
+                            val path = LoopRoleStore.saveRole(
+                                spec = res.spec,
+                                toProject = true,
+                                cwd = session.cwd,
+                                agentDir = session.agentDir,
+                                projectTrusted = session.isProjectTrusted,
+                                fs = session.fs,
+                            )
+                            RoleEntry(spec = res.spec, source = RoleSource.PROJECT, sourcePath = path)
+                        }.getOrElse { err ->
+                            showToast("保存项目 Role 失败：${err.message}", InteractiveTheme::error)
+                            RoleEntry(spec = res.spec, source = RoleSource.PLAN_INLINE)
+                        }
+                    }
+                    onDone(persistedEntry)
+                    showStudio()
+                },
+                onCancel = {
+                    closeOverlay()
+                    showStudio()
+                },
+            )
+            closeOverlay()
+            showRoleModal()
+        }
+
+        studioModal = LoopStudioModal(
+            initialDraft = initialDraft,
+            cwd = session.cwd,
+            projectTrusted = session.isProjectTrusted,
+            fs = session.fs,
             keybindings = keybindings,
-            placeholder = "Select loop preset or template...",
-            onSelect = { item ->
+            viewportHeightProvider = { (terminal.rows - 4).coerceIn(16, 40) },
+            onRequestAiDraft = { prompt, currentDraft ->
+                launchAiDraft(prompt, currentDraft)
+            },
+            onCancelAiDraft = {
+                cancelAiDraftJob(notifyModal = true)
+            },
+            onExpandAiDraftPrompt = { current, apply ->
                 closeOverlay()
-                val goalModal = TextInputModal(
-                    prompt = "Goal for loop '${item.value}' (Enter to launch):",
-                    placeholder = "Describe the task to iterate on...",
-                    onSubmit = { goal ->
+                openMultilineEditor(
+                    title = "✦ 多行展开 · AI 起草需求",
+                    prompt = "详细描述角色分工、循环阶段、验证命令或返工规则（Ctrl+S 立即生成，Esc 返回）：",
+                    initial = current,
+                    onDone = apply,
+                    onReturnTo = ::showStudio,
+                )
+            },
+            onCreateRole = { onDone ->
+                openRoleEditor(entry = null, isNew = true, onDone = onDone)
+            },
+            onEditRole = { entry, onDone ->
+                openRoleEditor(entry = entry, isNew = false, onDone = onDone)
+            },
+            onDeleteRole = { entry, onDone ->
+                if (entry.source == RoleSource.PROJECT || entry.source == RoleSource.GLOBAL) {
+                    runCatching {
+                        LoopRoleStore.deleteRole(
+                            roleId = entry.spec.id,
+                            fromProject = entry.source == RoleSource.PROJECT,
+                            cwd = session.cwd,
+                            agentDir = session.agentDir,
+                            projectTrusted = session.isProjectTrusted,
+                            fs = session.fs,
+                        )
+                    }.onFailure { err ->
+                        showToast("删除角色卡失败：${err.message}", InteractiveTheme::warning)
+                    }
+                }
+                onDone(true)
+            },
+            onBatchSaveAiRoles = { aiRoles, onDone ->
+                val scopeItems = buildList {
+                    add(SelectItem("global", "保存到全局角色库 (~/.pi/agent/agents/*.md)", "跨项目复用全部 ${aiRoles.size} 个 AI 角色"))
+                    if (session.isProjectTrusted) {
+                        add(SelectItem("project", "保存到本项目角色库 (.pi/agents/*.md)", "随仓库共享全部 ${aiRoles.size} 个 AI 角色"))
+                    }
+                }
+                val picker = FilterableSelectModal(
+                    items = scopeItems,
+                    maxVisible = 5,
+                    keybindings = keybindings,
+                    placeholder = "选择批量保存 ${aiRoles.size} 个 AI 角色的目标位置...",
+                    onSelect = { item ->
                         closeOverlay()
-                        loopController.startFromSpec(spec = item.value, goal = goal.trim().ifBlank { "Advance workspace task" })
+                        val toProject = item.value == "project"
+                        runCatching {
+                            val specs = aiRoles.map { it.spec }
+                            val paths = LoopRoleStore.saveRolesBatch(
+                                specs = specs,
+                                toProject = toProject,
+                                cwd = session.cwd,
+                                agentDir = session.agentDir,
+                                projectTrusted = session.isProjectTrusted,
+                                fs = session.fs,
+                            )
+                            val pathMap = specs.mapIndexed { idx, s -> s.id to (paths.getOrNull(idx) ?: "") }.toMap()
+                            val src = if (toProject) RoleSource.PROJECT else RoleSource.GLOBAL
+                            onDone(src, pathMap)
+                            showToast("✓ 已批量保存 ${paths.size} 个 AI 角色", InteractiveTheme::success)
+                        }.onFailure { err ->
+                            showToast("批量保存失败：${err.message}", InteractiveTheme::error)
+                        }
+                        showStudio()
+                    },
+                    onCancel = {
+                        closeOverlay()
+                        showStudio()
+                    },
+                )
+                closeOverlay()
+                showModalComponent("批量保存 AI 角色 (${aiRoles.size}个)", picker, widthPercent = 72, maxWidth = 88)
+                tui.renderNow()
+            },
+            onEditNode = { node, roles, onDone ->
+                lateinit var nodeModal: LoopNodeEditorModal
+                fun showNodeModal() {
+                    showModalComponent("编辑节点 · ${node.id}", nodeModal, widthPercent = 82, maxWidth = 98)
+                    tui.renderNow()
+                }
+                nodeModal = LoopNodeEditorModal(
+                    initialNode = node,
+                    availableRoles = roles,
+                    keybindings = keybindings,
+                    onEditPromptMultiline = { currentPrompt, apply ->
+                        closeOverlay()
+                        openMultilineEditor(
+                            title = "编辑步骤 Prompt 模板 · ${node.id}",
+                            prompt = "编写该步骤执行指令（Ctrl+S 保存，Esc 返回）：",
+                            initial = currentPrompt,
+                            onDone = apply,
+                            onReturnTo = ::showNodeModal,
+                        )
+                    },
+                    onSave = { updated ->
+                        closeOverlay()
+                        onDone(updated)
+                        showStudio()
+                    },
+                    onCancel = {
+                        closeOverlay()
+                        showStudio()
+                    },
+                )
+                closeOverlay()
+                showNodeModal()
+            },
+            onOpenTemplatePicker = { onLoaded ->
+                val templates = LoopPlanLoader.listAvailableTemplates(
+                    cwd = session.cwd,
+                    agentDir = session.agentDir,
+                    projectTrusted = session.isProjectTrusted,
+                    fs = session.fs,
+                )
+                val items = templates.map { t -> SelectItem(t.id, t.name, t.description) }
+                val picker = FilterableSelectModal(
+                    items = items,
+                    maxVisible = 10,
+                    keybindings = keybindings,
+                    placeholder = "选择已有模板或已保存蓝图 JSON...",
+                    onSelect = { item ->
+                        closeOverlay()
+                        runCatching {
+                            val loaded = LoopPlanLoader.resolve(
+                                spec = item.value,
+                                goal = studioModal.currentDraft().goal,
+                                cwd = session.cwd,
+                                agentDir = session.agentDir,
+                                projectTrusted = session.isProjectTrusted,
+                                defaultModelSpec = "${session.model.provider}/${session.model.id}",
+                                fs = session.fs,
+                            )
+                            val latestRoles = LoopRoleStore.discoverAll(
+                                cwd = session.cwd,
+                                agentDir = session.agentDir,
+                                projectTrusted = session.isProjectTrusted,
+                                fs = session.fs,
+                            )
+                            onLoaded(
+                                LoopStudioDraft.fromPlan(
+                                    plan = loaded.plan,
+                                    discoveredRoles = latestRoles,
+                                    fromProjectConfig = loaded.fromProjectConfig,
+                                ),
+                            )
+                        }.onFailure { err ->
+                            showToast("载入失败：${err.message}", InteractiveTheme::error)
+                        }
+                        showStudio()
+                    },
+                    onCancel = {
+                        closeOverlay()
+                        showStudio()
+                    },
+                    maxVisibleProvider = { (terminal.rows - 10).coerceIn(3, 12) },
+                )
+                closeOverlay()
+                showModalComponent("载入 Loop 模板 / 蓝图", picker, widthPercent = 76, maxWidth = 92)
+                tui.renderNow()
+            },
+            onOpenNarrowAiDraftInput = { initPrompt, onSubmit ->
+                val inputModal = TextInputModal(
+                    prompt = "✦ 一句话起草 LoopPlan（自动生成完整 Role 与蓝图映射）：",
+                    placeholder = "如：定制godot循环开发蓝图",
+                    initialValue = initPrompt,
+                    keybindings = keybindings,
+                    onSubmit = { text ->
+                        closeOverlay()
+                        showStudio()
+                        onSubmit(text)
+                    },
+                    onCancel = {
+                        closeOverlay()
+                        showStudio()
+                    },
+                )
+                closeOverlay()
+                showModalComponent("✦ 一句话 AI 起草", inputModal, widthPercent = 82, maxWidth = 90)
+                tui.renderNow()
+            },
+            onSavePlan = { currentDraft, onSaved ->
+                val idModal = TextInputModal(
+                    prompt = "保存蓝图 ID（将写入 loops/<id>.json）：",
+                    placeholder = "如 godot-slice-studio",
+                    initialValue = currentDraft.planId,
+                    keybindings = keybindings,
+                    onSubmit = { rawId ->
+                        val cleanId = LoopStudioDraft.sanitizeIdSegment(rawId, currentDraft.planId)
+                        closeOverlay()
+                        val scopeItems = buildList {
+                            add(SelectItem("global", "保存到全局蓝图 (~/.pi/agent/loops/$cleanId.json)", "跨项目可用"))
+                            if (session.isProjectTrusted) {
+                                add(SelectItem("project", "保存到本项目蓝图 (.pi/loops/$cleanId.json)", "团队共享"))
+                            }
+                        }
+                        val scopePicker = FilterableSelectModal(
+                            items = scopeItems,
+                            maxVisible = 4,
+                            keybindings = keybindings,
+                            placeholder = "选择蓝图保存位置...",
+                            onSelect = { item ->
+                                closeOverlay()
+                                val toProject = item.value == "project"
+                                val planToSave = currentDraft.copy(planId = cleanId).toLoopPlan(pruneUnusedRoles = true)
+                                runCatching {
+                                    val path = LoopRoleStore.savePlanJson(
+                                        plan = planToSave,
+                                        toProject = toProject,
+                                        cwd = session.cwd,
+                                        agentDir = session.agentDir,
+                                        projectTrusted = session.isProjectTrusted,
+                                        fs = session.fs,
+                                    )
+                                    onSaved(path)
+                                    showToast("✓ 已保存蓝图 → $path", InteractiveTheme::success)
+                                }.onFailure { err ->
+                                    showToast("保存蓝图失败：${err.message}", InteractiveTheme::error)
+                                }
+                                showStudio()
+                            },
+                            onCancel = {
+                                closeOverlay()
+                                showStudio()
+                            },
+                        )
+                        showModalComponent("选择蓝图保存位置", scopePicker, widthPercent = 72, maxWidth = 86)
                         tui.renderNow()
                     },
                     onCancel = {
                         closeOverlay()
-                        tui.renderNow()
+                        showStudio()
                     },
                 )
-                showModalComponent("Loop Goal — ${item.label}", goalModal, widthPercent = 70, maxWidth = 84)
+                closeOverlay()
+                showModalComponent("保存 LoopPlan JSON", idModal, widthPercent = 70, maxWidth = 84)
                 tui.renderNow()
             },
-            onCancel = {
+            onLaunch = { plan ->
+                cancelAiDraftJob(notifyModal = false)
+                closeOverlay()
+                loopController.startPlan(plan)
+                tui.renderNow()
+            },
+            onClose = {
+                cancelAiDraftJob(notifyModal = false)
                 closeOverlay()
                 tui.renderNow()
             },
-            maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 10) },
         )
-        showModalComponent("Start Loop Mode", modal)
+
+        showStudio()
+
+        // If invoked via `/loop draft <sentence>`, trigger AI drafting immediately!
+        val autoPrompt = initialAiDraftPrompt?.trim()?.takeIf { it.isNotEmpty() }
+        if (autoPrompt != null) {
+            studioModal.setAiDraftingStarted(autoPrompt)
+            tui.renderNow()
+            launchAiDraft(autoPrompt, studioModal.currentDraft())
+        } else if (initialSpec != null) {
+            studioModal.setFocusForTest(StudioFocus.STEPS)
+            tui.renderNow()
+        }
     }
 
     private fun openCommandPalette() {
@@ -3306,14 +3804,28 @@ public class InteractiveMode(
                 onExecute = { loopController.handleSlashCommand("stop") },
             )
         } else {
+            entries += PaletteEntry(
+                category = PaletteCategory.LOOP,
+                label = "Loop: Open Role-First Loop Studio (AI 起草 / 角色与蓝图编排)",
+                meta = "/loop",
+                keywords = "loop studio role step blueprint ai draft orchestrate",
+                onExecute = { openLoopStudioModal() },
+            )
+            entries += PaletteEntry(
+                category = PaletteCategory.LOOP,
+                label = "Loop: 一句话 AI 起草蓝图 (自动生成完整 Role 映射)",
+                meta = "/loop draft",
+                keywords = "loop ai draft generate blueprint godot roles",
+                onExecute = { openLoopStudioModal() },
+            )
             for (preset in LoopPresets.catalog) {
                 entries += PaletteEntry(
                     category = PaletteCategory.LOOP,
-                    label = "Loop: ${preset.name}",
-                    meta = "/loop ${preset.id}",
-                    keywords = "loop ${preset.id} ${preset.description}",
+                    label = "Loop Studio: ${preset.name}",
+                    meta = "/loop studio ${preset.id}",
+                    keywords = "loop studio ${preset.id} ${preset.description}",
                     onExecute = {
-                        loopController.startFromSpec(preset.id, goal = "Advance workspace task")
+                        openLoopStudioModal(initialSpec = preset.id)
                     },
                 )
             }
@@ -4595,6 +5107,12 @@ public class InteractiveMode(
                     syncBoxStyleForTheme()
                     box.invalidate()
                     cachedThemeVersion = themeVer
+                } else if (titleRightProvider != null) {
+                    val latestRight = titleRightProvider.invoke()
+                    if (latestRight != box.titleRight) {
+                        box.titleRight = latestRight
+                        box.invalidate()
+                    }
                 }
                 return box.render(width)
             }
@@ -4814,8 +5332,11 @@ public class InteractiveMode(
 
     private fun createAutocompleteProvider(): CombinedAutocompleteProvider {
         val commands = listOf(
-            SlashCommand("loop", "Manage autonomous multi-session & multi-role loops") { prefix ->
+            SlashCommand("loop", "Open Role-First Loop Studio or manage autonomous loops") { prefix ->
                 listOf(
+                    "studio",
+                    "draft",
+                    "roles",
                     "self",
                     "ring",
                     "phased",
