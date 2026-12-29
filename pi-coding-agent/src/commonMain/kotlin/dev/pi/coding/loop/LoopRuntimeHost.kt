@@ -308,28 +308,48 @@ public class TrackSessionManager(
         private var activeTarget: Pair<String, String>? = null // path to stepTag
 
         @Volatile
+        private var closed: Boolean = false
+
+        @Volatile
         private var preparedDir: String? = null
 
         fun activate(path: String?, stepTag: String) {
-            activeTarget = if (path.isNullOrBlank()) null else (path to stepTag)
+            lock.withLock {
+                if (closed) return@withLock
+                activeTarget = if (path.isNullOrBlank()) null else (path to stepTag)
+            }
         }
 
         fun deactivate() {
-            activeTarget = null
+            lock.withLock {
+                activeTarget = null
+            }
         }
 
-        fun activeSinkOrNull(): ((String, String) -> Unit)? = if (activeTarget != null) sink else null
+        fun closeAndDeactivate() {
+            lock.withLock {
+                closed = true
+                activeTarget = null
+            }
+        }
+
+        fun activeSinkOrNull(): ((String, String) -> Unit)? = if (!closed && activeTarget != null) sink else null
 
         private val sink: (String, String) -> Unit = { dir, line ->
-            val target = activeTarget
+            val target = lock.withLock { if (closed) null else activeTarget }
             if (target != null) {
                 val (path, stepTag) = target
                 val ts = formatIsoUtc(currentTimeMillis())
                 val formatted = "[$ts] [$stepTag] $dir $line"
                 if (fs === defaultFileSystem()) {
-                    appendDebugLogLine(path, formatted)
+                    lock.withLock {
+                        if (!closed && activeTarget != null) {
+                            appendDebugLogLine(path, formatted)
+                        }
+                    }
                 } else {
                     lock.withLock {
+                        if (closed || activeTarget == null) return@withLock
                         val slash = maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
                         if (slash > 0) {
                             val dirPath = path.substring(0, slash)
@@ -620,13 +640,13 @@ public class TrackSessionManager(
     public suspend fun closeAll() {
         withContext(NonCancellable) {
             for (slot in reusePool.values) {
-                slot.cliDebugSink.deactivate()
+                slot.cliDebugSink.closeAndDeactivate()
                 runCatching { slot.session.sessionManager.flush() }
                 runCatching { slot.session.close() }
             }
             reusePool.clear()
             for (slot in freshShellPool.values) {
-                slot.cliDebugSink.deactivate()
+                slot.cliDebugSink.closeAndDeactivate()
                 runCatching { slot.session.sessionManager.flush() }
                 runCatching { slot.session.close() }
             }

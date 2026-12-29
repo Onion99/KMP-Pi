@@ -181,6 +181,7 @@ private class CoercionState {
     private var dropAnyOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
     private var dropOneOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
     private var dropNodeMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
+    private var dropNodeReqMemo: HashMap<CompiledNode, IdentityMap<JsonElement, HashMap<Set<String>, JsonElement>>>? = null
     private var convertUnionMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
     private var convertNodeMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
     private var coerceAnyOfMemo: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>? = null
@@ -200,12 +201,24 @@ private class CoercionState {
         activeDrop?.let { leave(it, node, value) }
     }
 
-    fun lookupDropNode(node: CompiledNode, value: JsonElement): JsonElement? =
-        dropNodeMemo?.get(node)?.get(value)
+    fun lookupDropNode(node: CompiledNode, value: JsonElement, extraRequired: Set<String> = emptySet()): JsonElement? =
+        if (extraRequired.isEmpty()) {
+            dropNodeMemo?.get(node)?.get(value)
+        } else {
+            dropNodeReqMemo?.get(node)?.get(value)?.get(extraRequired)
+        }
 
-    fun storeDropNode(node: CompiledNode, value: JsonElement, result: JsonElement) {
-        val map = dropNodeMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { dropNodeMemo = it }
-        map.getOrPut(node) { IdentityMap() }[value] = result
+    fun storeDropNode(node: CompiledNode, value: JsonElement, result: JsonElement, extraRequired: Set<String> = emptySet()) {
+        if (extraRequired.isEmpty()) {
+            val map = dropNodeMemo ?: HashMap<CompiledNode, IdentityMap<JsonElement, JsonElement>>(4).also { dropNodeMemo = it }
+            map.getOrPut(node) { IdentityMap() }[value] = result
+        } else {
+            val map = dropNodeReqMemo
+                ?: HashMap<CompiledNode, IdentityMap<JsonElement, HashMap<Set<String>, JsonElement>>>(4).also { dropNodeReqMemo = it }
+            val byVal = map.getOrPut(node) { IdentityMap() }
+            val byReq = byVal[value] ?: HashMap<Set<String>, JsonElement>(2).also { byVal[value] = it }
+            byReq[extraRequired] = result
+        }
     }
 
     fun lookupDropUnion(node: CompiledNode, isOneOf: Boolean, value: JsonElement): JsonElement? =
@@ -1056,7 +1069,7 @@ public class SchemaValidator internal constructor(
                 }
                 coerceColor[node] = 1
                 fExpanded[top] = true
-                if (node.anyOf != null || node.oneOf != null || node.allOf != null) fFlag[top] = true
+                if (node.anyOf != null || node.oneOf != null || node.allOf != null || hasPropOverlap(node)) fFlag[top] = true
                 node.resolvedRef?.let { pushFrame(it, top) }
                 node.prefixItems?.let { list -> for (i in 0 until list.size) pushFrame(list[i], top) }
                 node.restItems?.let { pushFrame(it, top) }
@@ -1115,7 +1128,7 @@ public class SchemaValidator internal constructor(
                 }
                 checkColor[node] = 1
                 fExpanded[top] = true
-                if (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null) {
+                if (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null || hasPropOverlap(node)) {
                     checkAnyCombinator = true
                     fFlag[top] = true
                 }
@@ -1137,15 +1150,55 @@ public class SchemaValidator internal constructor(
             } else {
                 val p = fParent[top]
                 val c = fFlag[top]
-                val cyc = fCycle[top]
                 fNode[top] = null
                 sp--
                 checkColor[node] = 2
                 checkHasCombinator[node] = c
-                checkCanReachCycle[node] = cyc
-                node.mayReachCycle = cyc
                 if (c && p >= 0) fFlag[p] = true
-                if (cyc && p >= 0) fCycle[p] = true
+            }
+        }
+
+        // Pass 3: Exact same-value cycle reachability (never leaks across child edges like properties/items).
+        val svColor = HashMap<CompiledNode, Int>(checkColor.size * 2)
+        val svCanReachCycle = HashMap<CompiledNode, Boolean>(checkColor.size * 2)
+        for (startNode in checkColor.keys) {
+            if (svColor.containsKey(startNode)) continue
+            sp = 0
+            pushFrame(startNode, -1)
+            while (sp > 0) {
+                val top = sp - 1
+                val node = fNode[top]!!
+                if (!fExpanded[top]) {
+                    val st = svColor[node]
+                    if (st != null) {
+                        val p = fParent[top]
+                        fNode[top] = null
+                        sp--
+                        if (st == 1 || svCanReachCycle[node] == true) {
+                            if (p >= 0) fCycle[p] = true
+                        }
+                        continue
+                    }
+                    svColor[node] = 1
+                    fExpanded[top] = true
+                    node.resolvedRef?.let { pushFrame(it, top) }
+                    node.allOf?.let { list -> for (i in 0 until list.size) pushFrame(list[i], top) }
+                    node.anyOf?.let { list -> for (i in 0 until list.size) pushFrame(list[i], top) }
+                    node.oneOf?.let { list -> for (i in 0 until list.size) pushFrame(list[i], top) }
+                    node.not?.let { pushFrame(it, top) }
+                    node.ifNode?.let { pushFrame(it, top) }
+                    node.thenNode?.let { pushFrame(it, top) }
+                    node.elseNode?.let { pushFrame(it, top) }
+                } else {
+                    val p = fParent[top]
+                    val cyc = fCycle[top]
+                    fNode[top] = null
+                    sp--
+                    svColor[node] = 2
+                    svCanReachCycle[node] = cyc
+                    node.mayReachCycle = cyc
+                    if (cyc && p >= 0) fCycle[p] = true
+                }
             }
         }
 
@@ -1153,6 +1206,11 @@ public class SchemaValidator internal constructor(
             needsCoercionState = coerceCycle || coerceSharedCombinator,
             needsCheckMemo = checkSharedCombinator || (checkCycle && checkAnyCombinator),
         )
+    }
+
+    private fun hasPropOverlap(node: CompiledNode): Boolean {
+        val pat = node.patternProperties ?: return false
+        return node.properties != null || pat.size > 1
     }
 
     private fun linkResolvedRefs(
@@ -1787,7 +1845,7 @@ public class SchemaValidator internal constructor(
         checkMemo: CheckMemo? = null,
     ): Boolean {
         if (checkMemo != null &&
-            (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null) &&
+            (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null || hasPropOverlap(node)) &&
             (activeRefsOnValue.isEmpty() || !node.mayReachCycle)
         ) {
             checkMemo.lookup(node, value, strictInteger)?.let { return it }
@@ -2667,9 +2725,9 @@ public class SchemaValidator internal constructor(
             }
         }
 
-        val canMemoAllOfDrop = state != null && allOf != null && extraRequired.isEmpty()
+        val canMemoAllOfDrop = state != null && (allOf != null || hasPropOverlap(node))
         if (canMemoAllOfDrop) {
-            state.lookupDropNode(node, cur)?.let { return it }
+            state.lookupDropNode(node, cur, extraRequired)?.let { return it }
             if (!state.enterDrop(node, cur)) return cur
         }
         val origDropVal = cur
@@ -2689,7 +2747,7 @@ public class SchemaValidator internal constructor(
                     }
                 }
                 if (!hasSiblings) {
-                    if (canMemoAllOfDrop && state.cuts == dropCutsBefore) state.storeDropNode(node, origDropVal, cur)
+                    if (canMemoAllOfDrop && state.cuts == dropCutsBefore) state.storeDropNode(node, origDropVal, cur, extraRequired)
                     return cur
                 }
             }
@@ -2795,7 +2853,7 @@ public class SchemaValidator internal constructor(
                 }
                 else -> cur
             }
-            if (canMemoAllOfDrop && state.cuts == dropCutsBefore) state.storeDropNode(node, origDropVal, result)
+            if (canMemoAllOfDrop && state.cuts == dropCutsBefore) state.storeDropNode(node, origDropVal, result, extraRequired)
             return result
         } finally {
             if (canMemoAllOfDrop) state.leaveDrop(node, origDropVal)
@@ -3222,6 +3280,13 @@ public class SchemaValidator internal constructor(
         val patProps = node.patternProperties
         val addl = node.additionalPropertiesNode
         if (props == null && patProps == null && addl == null) return value
+        val memoOverlap = state != null && hasPropOverlap(node)
+        if (memoOverlap) {
+            state.lookupConvertNode(node, value)?.let { return it }
+            if (!state.enterConvert(node, value)) return value
+        }
+        val cutsBefore = state?.cuts ?: 0
+        try {
 
         // Zero-iterator fast path when only fixed `properties` exist (common in tagged unions & allOf bases):
         // check declared keys first and only copy/iterate `value` if a property actually changes!
@@ -3285,7 +3350,12 @@ public class SchemaValidator internal constructor(
             }
             idx++
         }
-        return if (out != null) JsonObject(out) else value
+        val res = if (out != null) JsonObject(out) else value
+        if (memoOverlap && state.cuts == cutsBefore) state.storeConvertNode(node, value, res)
+        return res
+        } finally {
+            if (memoOverlap) state.leaveConvert(node, value)
+        }
     }
 
     private fun coerceTypes(
@@ -3427,39 +3497,50 @@ public class SchemaValidator internal constructor(
         val patProps = node.patternProperties
         val addl = node.additionalPropertiesNode
         if (props == null && patProps == null && addl == null) return value
-
-        var out: LinkedHashMap<String, JsonElement>? = null
-        var idx = 0
-        for ((key, v) in value) {
-            var next = v
-            var matched = false
-            if (props != null) {
-                val propNode = props[key]
-                if (propNode != null) {
-                    matched = true
-                    next = coerceTypes(next, propNode, state)
-                }
-            }
-            if (patProps != null) {
-                for ((regex, ps) in patProps) {
-                    if (regex.containsMatchIn(key)) {
+        val memoOverlap = state != null && hasPropOverlap(node)
+        if (memoOverlap) {
+            (state.lookupCoerceNode(node, value) as? JsonObject)?.let { return it }
+            if (!state.enterCoerce(node, value)) return value
+        }
+        val cutsBefore = state?.cuts ?: 0
+        try {
+            var out: LinkedHashMap<String, JsonElement>? = null
+            var idx = 0
+            for ((key, v) in value) {
+                var next = v
+                var matched = false
+                if (props != null) {
+                    val propNode = props[key]
+                    if (propNode != null) {
                         matched = true
-                        next = coerceTypes(next, ps, state)
+                        next = coerceTypes(next, propNode, state)
                     }
                 }
+                if (patProps != null) {
+                    for ((regex, ps) in patProps) {
+                        if (regex.containsMatchIn(key)) {
+                            matched = true
+                            next = coerceTypes(next, ps, state)
+                        }
+                    }
+                }
+                if (!matched && addl != null) {
+                    next = coerceTypes(next, addl, state)
+                }
+                if (out != null) {
+                    out[key] = next
+                } else if (next !== v) {
+                    out = copyPrefixEntries(value, idx)
+                    out[key] = next
+                }
+                idx++
             }
-            if (!matched && addl != null) {
-                next = coerceTypes(next, addl, state)
-            }
-            if (out != null) {
-                out[key] = next
-            } else if (next !== v) {
-                out = copyPrefixEntries(value, idx)
-                out[key] = next
-            }
-            idx++
+            val res = if (out != null) JsonObject(out) else value
+            if (memoOverlap && state.cuts == cutsBefore) state.storeCoerceNode(node, value, res)
+            return res
+        } finally {
+            if (memoOverlap) state.leaveCoerce(node, value)
         }
-        return if (out != null) JsonObject(out) else value
     }
 
     private fun coerceArrayItems(
@@ -4229,7 +4310,7 @@ private fun doubleFitsLong(d: Double): Boolean =
 
 private fun tryToInteger(value: JsonElement): JsonPrimitive? {
     val num = tryToNumber(value) ?: return null
-    num.longOrNull?.let { return JsonPrimitive(it) }
+    if (num.longOrNull != null) return num
     val d = num.doubleOrNull ?: return null
     val t = truncate(d)
     if (!doubleFitsLong(t)) return null

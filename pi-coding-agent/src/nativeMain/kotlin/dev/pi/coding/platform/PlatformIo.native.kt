@@ -10,6 +10,9 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.usePinned
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import platform.posix.FILE
 import platform.posix.fclose
 import platform.posix.fflush
@@ -290,7 +293,46 @@ internal class NativeOutputSpillBuffer(
     }
 }
 
-private class PosixFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
+private class PosixAppendWriter(
+    private val displayPath: String,
+    fp: CPointer<FILE>,
+) : AppendWriter {
+    private val lock = createPiLock()
+    private var handle: CPointer<FILE>? = fp
+
+    override fun append(content: String) {
+        if (content.isEmpty()) return
+        val bytes = content.encodeToByteArray()
+        lock.withLock {
+            val fp = handle ?: throw IllegalStateException("AppendWriter is closed: $displayPath")
+            bytes.usePinned { pinned ->
+                check(fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp).toInt() == bytes.size) {
+                    "Short write: $displayPath"
+                }
+            }
+            check(fflush(fp) == 0) { "Failed to flush file: $displayPath" }
+        }
+    }
+
+    override fun close() {
+        lock.withLock {
+            val fp = handle
+            handle = null
+            if (fp != null) {
+                fflush(fp)
+                fclose(fp)
+            }
+        }
+    }
+}
+
+private class PosixFileSystem : FileSystem, PositionedFiles, DirectoryScanner, PersistentAppendFiles {
+    override fun openAppendWriter(path: String): AppendWriter {
+        val p = expandHome(path)
+        parent(p)?.let { mkdirs(it) }
+        val fp = nativeOpenFile(p, "ab") ?: throw IllegalStateException("Cannot append file: $path")
+        return PosixAppendWriter(path, fp)
+    }
     override fun stamp(path: String): FileStamp {
         val stat = nativePathInfo(expandHome(path))
         return FileStamp(stat.size, stat.modifiedMs)
@@ -581,6 +623,7 @@ private class PosixFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
 
     override fun mkdirs(path: String) {
         val norm = normalizePath(expandHome(path))
+        if (nativePathInfo(norm).isDirectory) return
         val slashNorm = norm.replace('\\', '/')
         val segments = slashNorm.split('/').filter { it.isNotEmpty() }
         var cur = if (slashNorm.startsWith("/")) "/" else ""
@@ -725,6 +768,8 @@ public actual fun currentWorkingDir(): String = nativeCurrentWorkingDir()
 public actual fun userHomeDir(): String = nativeUserHomeDir()
 
 public actual fun isWindowsPlatform(): Boolean = nativeIsWindows()
+
+internal actual fun ioDispatcher(): CoroutineDispatcher = Dispatchers.IO
 
 public actual fun copyToClipboard(text: String): Boolean = nativeCopyToClipboard(text)
 

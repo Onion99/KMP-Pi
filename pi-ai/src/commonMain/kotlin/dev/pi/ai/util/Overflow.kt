@@ -13,7 +13,6 @@ private val PAT_PROMPT_TOO_LONG_EXCEEDED_CTX = Regex("prompt too long; exceeded 
 private val PAT_PROMPT_HAS_CONFIGURED_CTX = Regex("prompt has [\\d,]+ tokens?, but the configured context size is [\\d,]+ tokens?")
 private val PAT_MAX_PROMPT_LEN_IS = Regex("maximum prompt length is [\\d,]+")
 private val PAT_EXCEEDS_MAX_ALLOWED_INPUT = Regex("exceeds (?:the )?maximum allowed input length of [\\d,]+ tokens?")
-private val PAT_INPUT_TOKEN_COUNT_EXCEEDS = Regex("input token count.*exceeds the maximum")
 private val PAT_DECODED_BODY_EXCEEDS = Regex("decoded body exceeds \\d+ bytes")
 private val PAT_EXCEEDS_LIMIT_OF = Regex("exceeds the limit of [\\d,]+")
 private val PAT_HTTP_413 = Regex("^(?:[\\w -]+ api error \\(413\\):|413(?:\\s|:|$))")
@@ -30,6 +29,25 @@ private fun hasWordBoundedToken(lower: String, token: String): Boolean {
         val afterOk = end >= lower.length || !isWordChar(lower[end])
         if (beforeOk && afterOk) return true
         pos = lower.indexOf(token, pos + 1)
+    }
+    return false
+}
+
+/** Linear O(N) exact equivalent of `Regex("input token count.*exceeds the maximum")` (same-line). */
+private fun hasInputTokenCountExceedsLine(lower: String): Boolean {
+    val len = lower.length
+    var lineStart = 0
+    while (lineStart < len) {
+        var lineEnd = lineStart
+        while (lineEnd < len && lower[lineEnd] != '\n' && lower[lineEnd] != '\r') lineEnd++
+        if (lineEnd > lineStart) {
+            val line = if (lineStart == 0 && lineEnd == len) lower else lower.substring(lineStart, lineEnd)
+            val idx = line.indexOf("input token count")
+            if (idx >= 0 && line.indexOf("exceeds the maximum", startIndex = idx + "input token count".length) >= 0) {
+                return true
+            }
+        }
+        lineStart = lineEnd + 1
     }
     return false
 }
@@ -89,7 +107,7 @@ private fun matchesOverflowErrorMessage(err: String, provider: String): Boolean 
             "too many tokens" in lower ||
             "token limit exceeded" in lower
         ) return true
-        if ("input token count" in lower && hasExceeds && PAT_INPUT_TOKEN_COUNT_EXCEEDS.containsMatchIn(lower)) return true
+        if ("input token count" in lower && hasExceeds && hasInputTokenCountExceedsLine(lower)) return true
     }
 
     if ("too long" in lower) {

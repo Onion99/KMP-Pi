@@ -195,6 +195,13 @@ public fun validateMcpServerConfig(
             }
             val headers = parseStringMap(raw["headers"], "$name.headers")
                 ?: return McpValidatedConfig.Invalid("HTTP server '$name' headers must be a string map")
+            for ((hk, hv) in headers) {
+                if (hk.isBlank() || hk.any { it == '\r' || it == '\n' || it == '\u0000' || it == ':' || it.isWhitespace() } ||
+                    hv.any { it == '\r' || it == '\n' || it == '\u0000' }
+                ) {
+                    return McpValidatedConfig.Invalid("HTTP server '$name' contains invalid header '$hk'")
+                }
+            }
             val oauth = parseOAuthConfig(raw["oauth"], name)
                 .getOrElse { return McpValidatedConfig.Invalid(it.message ?: "Invalid oauth config") }
             val auth = ((raw["auth"] as? JsonObject)?.get("provider") as? JsonPrimitive)?.contentOrNull

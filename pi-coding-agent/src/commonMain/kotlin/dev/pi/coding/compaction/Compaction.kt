@@ -599,29 +599,7 @@ public fun collectEntriesForBranchSummary(
     if (oldLeafId == null) {
         return CollectBranchEntriesResult(entries = emptyList(), commonAncestorId = null)
     }
-    val oldBranch = sessionManager.getBranch(oldLeafId)
-    val oldPathIds = HashSet<String>(oldBranch.size * 2)
-    for (e in oldBranch) oldPathIds.add(e.id)
-
-    val newBranch = if (newLeafId == null) emptyList() else sessionManager.getBranch(newLeafId)
-    var commonAncestorId: String? = null
-    for (i in newBranch.lastIndex downTo 0) {
-        val id = newBranch[i].id
-        if (id in oldPathIds) {
-            commonAncestorId = id
-            break
-        }
-    }
-
-    val collected = ArrayList<SessionEntry>()
-    var cursor: String? = oldLeafId
-    val visited = HashSet<String>()
-    while (cursor != null && cursor != commonAncestorId && visited.add(cursor)) {
-        val entry = sessionManager.getEntry(cursor) ?: break
-        collected.add(entry)
-        cursor = entry.parentId
-    }
-    collected.reverse()
+    val (commonAncestorId, collected) = sessionManager.collectBranchEntriesBackToCommonAncestor(oldLeafId, newLeafId)
     return CollectBranchEntriesResult(entries = collected, commonAncestorId = commonAncestorId)
 }
 

@@ -132,16 +132,43 @@ public class McpManager(
 
     private class CompiledToolExposure(
         val exact: Map<String, McpExposure>,
-        val globs: List<Pair<Regex, McpExposure>>,
+        val globs: List<Pair<String, McpExposure>>,
         val fallback: McpExposure,
     ) {
         fun resolve(toolName: String): McpExposure {
             exact[toolName]?.let { return it }
             for (i in globs.indices) {
-                val (regex, exp) = globs[i]
-                if (regex.matches(toolName)) return exp
+                val (pattern, exp) = globs[i]
+                if (wildcardStarMatches(pattern, toolName)) return exp
             }
             return fallback
+        }
+
+        /** Linear-time O(N*M) wildcard matcher supporting `*`, immune to regex catastrophic backtracking. */
+        private fun wildcardStarMatches(pattern: String, text: String): Boolean {
+            var pi = 0
+            var ti = 0
+            var starIdx = -1
+            var matchIdx = 0
+            val pLen = pattern.length
+            val tLen = text.length
+            while (ti < tLen) {
+                if (pi < pLen && pattern[pi] == '*') {
+                    starIdx = pi++
+                    matchIdx = ti
+                } else if (pi < pLen && pattern[pi] == text[ti]) {
+                    pi++
+                    ti++
+                } else if (starIdx >= 0) {
+                    pi = starIdx + 1
+                    matchIdx++
+                    ti = matchIdx
+                } else {
+                    return false
+                }
+            }
+            while (pi < pLen && pattern[pi] == '*') pi++
+            return pi == pLen
         }
     }
 
@@ -800,11 +827,10 @@ public class McpManager(
 
     private fun compileToolExposure(cfg: McpServerConfig): CompiledToolExposure {
         val exact = HashMap<String, McpExposure>()
-        val globs = ArrayList<Pair<Regex, McpExposure>>()
+        val globs = ArrayList<Pair<String, McpExposure>>()
         for ((pattern, exp) in cfg.toolExposure) {
             if ('*' in pattern) {
-                val regex = Regex("^" + pattern.split('*').joinToString(".*") { Regex.escape(it) } + "$")
-                globs.add(regex to exp)
+                globs.add(pattern to exp)
             } else {
                 exact[pattern] = exp
             }

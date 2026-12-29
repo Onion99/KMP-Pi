@@ -78,9 +78,9 @@ public data class StreamableHttpTransportOptions(
  * instances without exposing Ktor types to higher-level modules.
  */
 public class McpSharedHttpClient {
-    internal val client: HttpClient = createDefaultHttpClient()
-    private val oauthClientLazy = lazy { HttpClient(client.engine) { followRedirects = false } }
-    internal val oauthClient: HttpClient get() = oauthClientLazy.value
+    private val baseClient: HttpClient = createDefaultHttpClient()
+    internal val client: HttpClient = HttpClient(baseClient.engine) { followRedirects = false }
+    internal val oauthClient: HttpClient get() = client
 
     public fun createTransport(
         url: String,
@@ -109,10 +109,8 @@ public class McpSharedHttpClient {
     )
 
     public fun close() {
-        if (oauthClientLazy.isInitialized()) {
-            runCatching { oauthClientLazy.value.close() }
-        }
-        client.close()
+        runCatching { client.close() }
+        runCatching { baseClient.close() }
     }
 }
 
@@ -126,7 +124,8 @@ public class StreamableHttpTransport(
     override val sendsHeaders: Boolean = true
 
     private val ownsClient: Boolean = options.httpClient == null
-    private val httpClient: HttpClient = options.httpClient ?: createDefaultHttpClient()
+    private val ownedBaseClient: HttpClient? = if (ownsClient) createDefaultHttpClient() else null
+    private val httpClient: HttpClient = options.httpClient ?: HttpClient(ownedBaseClient!!.engine) { followRedirects = false }
     private val transportJob = SupervisorJob(options.scope.coroutineContext[Job])
     private val scope = CoroutineScope(options.scope.coroutineContext + transportJob)
 
@@ -199,10 +198,14 @@ public class StreamableHttpTransport(
             headers {
                 append("Accept", "application/json, text/event-stream")
                 extraHeaders.forEach { (k, v) ->
+                    require(isSafeHttpHeaderToken(k) && isSafeHttpHeaderValue(v)) {
+                        "Invalid HTTP header name or value containing control characters"
+                    }
                     remove(k)
                     append(k, v)
                 }
                 if (!token.isNullOrBlank()) {
+                    require(isSafeHttpHeaderValue(token)) { "Invalid Bearer token containing control characters" }
                     remove("Authorization")
                     append("Authorization", "Bearer $token")
                 }
@@ -547,6 +550,9 @@ public class StreamableHttpTransport(
                         headers {
                             append("Accept", "text/event-stream")
                             options.headers.forEach { (k, v) ->
+                                require(isSafeHttpHeaderToken(k) && isSafeHttpHeaderValue(v)) {
+                                    "Invalid HTTP header name or value containing control characters"
+                                }
                                 remove(k)
                                 append(k, v)
                             }
@@ -662,6 +668,7 @@ public class StreamableHttpTransport(
             transportJob.cancel()
             if (ownsClient) {
                 runCatching { httpClient.close() }
+                runCatching { ownedBaseClient?.close() }
             }
             options.authProvider?.let { provider ->
                 withContext(NonCancellable) {
@@ -672,3 +679,9 @@ public class StreamableHttpTransport(
         }
     }
 }
+
+private fun isSafeHttpHeaderToken(name: String): Boolean =
+    name.isNotBlank() && name.none { it == '\r' || it == '\n' || it == '\u0000' || it == ':' || it.isWhitespace() }
+
+private fun isSafeHttpHeaderValue(value: String): Boolean =
+    value.none { it == '\r' || it == '\n' || it == '\u0000' }

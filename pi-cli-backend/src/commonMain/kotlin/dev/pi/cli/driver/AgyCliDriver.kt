@@ -351,6 +351,9 @@ public class AgyCliDriver(
         var terminalErr: String? = null
         val startedStepTools = HashSet<String>()
         val seenStepToolOutput = HashMap<String, String>()
+        val rawStepToolRawLen = HashMap<String, Int>()
+        val rawStepToolHead = HashMap<String, String>()
+        val rawStepToolTail = HashMap<String, String>()
         try {
             val promptBody = buildString {
                 val sysParts = buildList {
@@ -385,6 +388,19 @@ public class AgyCliDriver(
 
             while (true) {
                 val line = proc.readLine() ?: break
+                // Zero-DOM fast path for repeated cumulative RUNNING tool step_updates already started:
+                if (startedStepTools.isNotEmpty() && tryFastAgyRunningToolUpdate(
+                        line = line,
+                        startedStepTools = startedStepTools,
+                        seenStepToolOutput = seenStepToolOutput,
+                        rawLenById = rawStepToolRawLen,
+                        headById = rawStepToolHead,
+                        tailById = rawStepToolTail,
+                        assembler = assembler,
+                    )
+                ) {
+                    continue
+                }
                 val obj = runCatching { PiAiJson.parseToJsonElement(line.trim()) as? JsonObject }.getOrNull() ?: continue
                 val eventKind = obj.str("event")
                 if (eventKind != null) {
@@ -432,6 +448,9 @@ public class AgyCliDriver(
                                     when (state) {
                                         "DONE", "COMPLETED", "ERROR", "FAILED", "CANCELLED", "CANCELED" -> {
                                             seenStepToolOutput.remove(id)
+                                            rawStepToolRawLen.remove(id)
+                                            rawStepToolHead.remove(id)
+                                            rawStepToolTail.remove(id)
                                             val isShell = assembler.isShellTool(id)
                                             val exitCode = if (isShell) AcpProtocol.extractExitCodeFromShellOutput(out) else null
                                             val failed = state == "ERROR" || state == "FAILED" || state == "CANCELLED" || state == "CANCELED" ||
@@ -445,6 +464,8 @@ public class AgyCliDriver(
                                         }
                                         else -> {
                                             if (out.isNotEmpty()) {
+                                                // Seed raw cursor from current raw line if possible so subsequent RUNNING frames skip DOM parsing
+                                                seedAgyRawCursorIfPresent(line, id, rawStepToolRawLen, rawStepToolHead, rawStepToolTail)
                                                 val prev = seenStepToolOutput[id]
                                                 if (prev == null) {
                                                     seenStepToolOutput[id] = out
@@ -702,5 +723,286 @@ public class AgyCliDriver(
 
         private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
         private fun JsonObject.lng(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+
+        private data class AgyRawToolStep(
+            val id: String,
+            val isRunningState: Boolean,
+            val payloadStart: Int,
+            val payloadEnd: Int,
+        )
+
+        private fun parseAgyRawToolStep(
+            line: String,
+            fallbackSize: Int,
+            rawLenById: HashMap<String, Int>? = null,
+            headById: HashMap<String, String>? = null,
+            tailById: HashMap<String, String>? = null,
+        ): AgyRawToolStep? {
+            val start = skipJsonWs(line, 0, line.length)
+            var end = line.length
+            while (end > start && isJsonWs(line[end - 1])) end--
+            if (start >= end || line[start] != '{') return null
+
+            var isStepUpdateEvent = false
+            var sawStepObj = false
+            var isToolType = false
+            var isRunningState = true
+            var stepIdx: Int? = null
+            var stepToolId: String? = null
+            var sawToolInfo = false
+            var toolCallId: String? = null
+            var toolInfoId: String? = null
+            var outputStart = -1
+            var outputEnd = -1
+            var resultStart = -1
+            var resultEnd = -1
+
+            fun resolveCurrentId(): String? = toolCallId ?: toolInfoId ?: stepToolId
+
+            var pos = skipJsonWs(line, start + 1, end)
+            if (pos >= end || line[pos] == '}') return null
+            while (pos < end) {
+                if (line[pos] != '"') return null
+                val kStart = pos + 1
+                val kEnd = findRawJsonStringEnd(line, kStart, end)
+                if (kEnd < 0) return null
+                val kLen = kEnd - kStart
+                val colon = skipJsonWs(line, kEnd + 1, end)
+                if (colon >= end || line[colon] != ':') return null
+                val vStart = skipJsonWs(line, colon + 1, end)
+                if (vStart >= end) return null
+
+                val vEnd: Int
+                if (kLen == 5 && line.regionMatches(kStart, "event", 0, 5)) {
+                    if (line[vStart] != '"') return null
+                    val qEnd = findRawJsonStringEnd(line, vStart + 1, end)
+                    if (qEnd < 0) return null
+                    vEnd = qEnd + 1
+                    val vLen = qEnd - (vStart + 1)
+                    if (vLen != 11 || !line.regionMatches(vStart + 1, "step_update", 0, 11)) return null
+                    isStepUpdateEvent = true
+                } else if (kLen == 11 && line.regionMatches(kStart, "step_update", 0, 11)) {
+                    if (line[vStart] != '{') return null
+                    sawStepObj = true
+                    var spos = skipJsonWs(line, vStart + 1, end)
+                    if (spos >= end || line[spos] == '}') return null
+                    var stepClosedAt = -1
+                    while (spos < end) {
+                        if (line[spos] != '"') return null
+                        val skStart = spos + 1
+                        val skEnd = findRawJsonStringEnd(line, skStart, end)
+                        if (skEnd < 0) return null
+                        val skLen = skEnd - skStart
+                        val scolon = skipJsonWs(line, skEnd + 1, end)
+                        if (scolon >= end || line[scolon] != ':') return null
+                        val svStart = skipJsonWs(line, scolon + 1, end)
+                        if (svStart >= end) return null
+
+                        val svEnd: Int
+                        if (skLen == 9 && line.regionMatches(skStart, "tool_info", 0, 9) && line[svStart] == '{') {
+                            sawToolInfo = true
+                            var tpos = skipJsonWs(line, svStart + 1, end)
+                            if (tpos >= end || line[tpos] == '}') return null
+                            var toolClosedAt = -1
+                            while (tpos < end) {
+                                if (line[tpos] != '"') return null
+                                val tkStart = tpos + 1
+                                val tkEnd = findRawJsonStringEnd(line, tkStart, end)
+                                if (tkEnd < 0) return null
+                                val tkLen = tkEnd - tkStart
+                                val tcolon = skipJsonWs(line, tkEnd + 1, end)
+                                if (tcolon >= end || line[tcolon] != ':') return null
+                                val tvStart = skipJsonWs(line, tcolon + 1, end)
+                                if (tvStart >= end) return null
+
+                                val tvEnd: Int
+                                val isOutputKey = tkLen == 6 && line.regionMatches(tkStart, "output", 0, 6)
+                                val isResultKey = tkLen == 6 && line.regionMatches(tkStart, "result", 0, 6)
+                                if ((isOutputKey || isResultKey) && line[tvStart] == '"') {
+                                    val pStart = tvStart + 1
+                                    val curId = resolveCurrentId()
+                                    val prevLen = if (curId != null && rawLenById != null) rawLenById[curId] else null
+                                    val head = if (curId != null && headById != null) headById[curId] else null
+                                    val tail = if (curId != null && tailById != null) tailById[curId] else null
+                                    val qEnd = if (prevLen != null && prevLen > 0 && head != null && tail != null &&
+                                        pStart + prevLen < end &&
+                                        line.regionMatches(pStart, head, 0, head.length) &&
+                                        line.regionMatches(pStart + prevLen - tail.length, tail, 0, tail.length)
+                                    ) {
+                                        // O(1) jump over already-seen prefix; scan ONLY the new delta!
+                                        findRawJsonStringEnd(line, pStart + prevLen, end)
+                                    } else {
+                                        findRawJsonStringEnd(line, pStart, end)
+                                    }
+                                    if (qEnd < 0) return null
+                                    if (isOutputKey) {
+                                        outputStart = pStart
+                                        outputEnd = qEnd
+                                    } else {
+                                        resultStart = pStart
+                                        resultEnd = qEnd
+                                    }
+                                    tvEnd = qEnd + 1
+                                } else {
+                                    tvEnd = skipJsonValue(line, tvStart, end)
+                                    if (tvEnd < 0) return null
+                                    when {
+                                        tkLen == 12 && line.regionMatches(tkStart, "tool_call_id", 0, 12) && line[tvStart] == '"' -> {
+                                            toolCallId = unescapeJsonSlice(line, tvStart + 1, tvEnd - 1)
+                                        }
+                                        tkLen == 2 && line.regionMatches(tkStart, "id", 0, 2) && line[tvStart] == '"' -> {
+                                            toolInfoId = unescapeJsonSlice(line, tvStart + 1, tvEnd - 1)
+                                        }
+                                    }
+                                }
+
+                                tpos = skipJsonWs(line, tvEnd, end)
+                                if (tpos >= end) return null
+                                when (line[tpos]) {
+                                    ',' -> tpos = skipJsonWs(line, tpos + 1, end)
+                                    '}' -> {
+                                        toolClosedAt = tpos + 1
+                                        break
+                                    }
+                                    else -> return null
+                                }
+                            }
+                            if (toolClosedAt < 0) return null
+                            svEnd = toolClosedAt
+                        } else {
+                            svEnd = skipJsonValue(line, svStart, end)
+                            if (svEnd < 0) return null
+                            when {
+                                skLen == 9 && line.regionMatches(skStart, "step_type", 0, 9) && line[svStart] == '"' -> {
+                                    val vLen = (svEnd - 1) - (svStart + 1)
+                                    if (vLen != 4 || !line.regionMatches(svStart + 1, "tool", 0, 4, ignoreCase = true)) return null
+                                    isToolType = true
+                                }
+                                skLen == 5 && line.regionMatches(skStart, "state", 0, 5) && line[svStart] == '"' -> {
+                                    val st = unescapeJsonSlice(line, svStart + 1, svEnd - 1).uppercase()
+                                    isRunningState = st != "DONE" && st != "COMPLETED" && st != "ERROR" &&
+                                        st != "FAILED" && st != "CANCELLED" && st != "CANCELED"
+                                }
+                                skLen == 10 && line.regionMatches(skStart, "step_index", 0, 10) -> {
+                                    stepIdx = line.substring(svStart, svEnd).trim().toIntOrNull()
+                                }
+                                skLen == 7 && line.regionMatches(skStart, "tool_id", 0, 7) && line[svStart] == '"' -> {
+                                    stepToolId = unescapeJsonSlice(line, svStart + 1, svEnd - 1)
+                                }
+                            }
+                        }
+
+                        spos = skipJsonWs(line, svEnd, end)
+                        if (spos >= end) return null
+                        when (line[spos]) {
+                            ',' -> spos = skipJsonWs(line, spos + 1, end)
+                            '}' -> {
+                                stepClosedAt = spos + 1
+                                break
+                            }
+                            else -> return null
+                        }
+                    }
+                    if (stepClosedAt < 0) return null
+                    vEnd = stepClosedAt
+                } else {
+                    vEnd = skipJsonValue(line, vStart, end)
+                    if (vEnd < 0) return null
+                }
+
+                pos = skipJsonWs(line, vEnd, end)
+                if (pos >= end) return null
+                when (line[pos]) {
+                    ',' -> pos = skipJsonWs(line, pos + 1, end)
+                    '}' -> {
+                        pos = skipJsonWs(line, pos + 1, end)
+                        if (pos != end) return null
+                        break
+                    }
+                    else -> return null
+                }
+            }
+            if (!isStepUpdateEvent || !sawStepObj || !isToolType || !isRunningState || !sawToolInfo) return null
+
+            val id = toolCallId ?: toolInfoId ?: stepToolId ?: "agy_step_${stepIdx ?: fallbackSize}"
+            val pStart = if (outputStart >= 0) outputStart else resultStart
+            val pEnd = if (outputStart >= 0) outputEnd else resultEnd
+            if (pStart < 0 || pEnd < pStart) return null
+            return AgyRawToolStep(id = id, isRunningState = true, payloadStart = pStart, payloadEnd = pEnd)
+        }
+
+        private fun seedAgyRawCursorIfPresent(
+            line: String,
+            id: String,
+            rawLenById: HashMap<String, Int>,
+            headById: HashMap<String, String>,
+            tailById: HashMap<String, String>,
+        ) {
+            val parsed = parseAgyRawToolStep(line, fallbackSize = 0) ?: return
+            if (parsed.id != id) return
+            val rawLen = parsed.payloadEnd - parsed.payloadStart
+            if (rawLen <= 0) return
+            val anchor = minOf(64, rawLen)
+            rawLenById[id] = rawLen
+            headById[id] = line.substring(parsed.payloadStart, parsed.payloadStart + anchor)
+            tailById[id] = line.substring(parsed.payloadEnd - anchor, parsed.payloadEnd)
+        }
+
+        private suspend fun tryFastAgyRunningToolUpdate(
+            line: String,
+            startedStepTools: HashSet<String>,
+            seenStepToolOutput: HashMap<String, String>,
+            rawLenById: HashMap<String, Int>,
+            headById: HashMap<String, String>,
+            tailById: HashMap<String, String>,
+            assembler: CliEventAssembler,
+        ): Boolean {
+            val parsed = parseAgyRawToolStep(
+                line = line,
+                fallbackSize = startedStepTools.size,
+                rawLenById = rawLenById,
+                headById = headById,
+                tailById = tailById,
+            ) ?: return false
+            val id = parsed.id
+            if (id !in startedStepTools) return false
+            val prevRawLen = rawLenById[id] ?: return false
+            val head = headById[id] ?: return false
+            val tail = tailById[id] ?: return false
+
+            val pStart = parsed.payloadStart
+            val pEnd = parsed.payloadEnd
+            val rawLen = pEnd - pStart
+            if (rawLen < prevRawLen) {
+                rawLenById.remove(id)
+                headById.remove(id)
+                tailById.remove(id)
+                return false
+            }
+            if (prevRawLen > 0) {
+                val matchesPrefix = line.regionMatches(pStart, head, 0, head.length) &&
+                    line.regionMatches(pStart + prevRawLen - tail.length, tail, 0, tail.length)
+                if (!matchesPrefix) {
+                    rawLenById.remove(id)
+                    headById.remove(id)
+                    tailById.remove(id)
+                    return false
+                }
+            }
+            if (rawLen > prevRawLen) {
+                val delta = unescapeJsonSlice(line, pStart + prevRawLen, pEnd)
+                val anchor = minOf(64, rawLen)
+                rawLenById[id] = rawLen
+                if (head.length < anchor) {
+                    headById[id] = line.substring(pStart, pStart + anchor)
+                }
+                tailById[id] = line.substring(pEnd - anchor, pEnd)
+                seenStepToolOutput.remove(id)
+                if (delta.isNotEmpty()) {
+                    assembler.onToolUpdate(callId = id, outputDelta = delta)
+                }
+            }
+            return true
+        }
     }
 }

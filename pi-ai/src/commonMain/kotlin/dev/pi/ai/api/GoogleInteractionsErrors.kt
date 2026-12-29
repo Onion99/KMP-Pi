@@ -1,6 +1,7 @@
 package dev.pi.ai.api
 
 import dev.pi.ai.model.PiAiJson
+import dev.pi.ai.util.hasReachedAllowanceLimitLine
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -42,7 +43,6 @@ private const val GOOGLE_ULTRA_SIGN_IN_AGAIN_HINT = "Please sign in again."
 // Google sends a short default Retry-After (such as 30 s) when it has no reset time; only longer values are a reset.
 private const val MIN_RESET_SECONDS = 300.0
 
-private val ALLOWANCE_MESSAGE_REGEX = Regex("reached (?:your monthly|today's) .*?(?:allowance|limit)", RegexOption.IGNORE_CASE)
 private val SANITIZED_LIMIT_REGEX = Regex(
     "rate limit exceeded(?: for model \\S+)? \\((?:limit: (\\d+) )?(?:tokens|requests|usage|allowance) per (?:month|day)\\)",
     RegexOption.IGNORE_CASE,
@@ -100,7 +100,7 @@ private fun classifyGoogleRateLimit(
     val retryAfterHeader = headers.entries.firstOrNull { it.key.equals("retry-after", ignoreCase = true) }?.value
     val retryAfter = retryAfterHeader?.trim()?.toDoubleOrNull()
     val wait = retryAfter?.takeIf { it.isFinite() && it >= 0.0 }
-    val allowanceMessage = ALLOWANCE_MESSAGE_REGEX.containsMatchIn(error.message)
+    val allowanceMessage = hasReachedAllowanceLimitLine(error.message)
     val sanitized = SANITIZED_LIMIT_REGEX.find(error.message)
     val upgradeOnly = "Please upgrade your tier" in error.message &&
         "Please retry in" !in error.message &&

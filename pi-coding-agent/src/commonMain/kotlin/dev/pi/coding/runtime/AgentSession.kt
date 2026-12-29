@@ -1510,9 +1510,13 @@ public class AgentSession(
         val effectiveInstructions = hookRes?.customInstructions ?: options.customInstructions
         val hookSummary = hookRes?.customSummary
 
-        val collected = sessionLock.withLock {
-            checkCurrent(op)
-            collectEntriesForBranchSummary(op.manager, oldLeafId, targetId)
+        val collected = if (hookSummary == null && effectiveSummarize) {
+            sessionLock.withLock {
+                checkCurrent(op)
+                collectEntriesForBranchSummary(op.manager, oldLeafId, targetId)
+            }
+        } else {
+            dev.pi.coding.compaction.CollectBranchEntriesResult(entries = emptyList(), commonAncestorId = null)
         }
 
         var summaryText: String? = null
@@ -1682,85 +1686,87 @@ public class AgentSession(
             ) {
                 return@withLock cached
             }
-            val (startIdx, slice) = sessionManager.getEntriesSlice(
+            sessionManager.accumulateStatsSlice(
                 fromIndex = if (statsSessionRev == curRev) statsEntryCount else 0,
                 expectedPrevId = if (statsSessionRev == curRev) statsLastEntryId else null,
-            )
-            if (startIdx == 0) {
-                statsUserCount = 0
-                statsAssistantCount = 0
-                statsToolCallCount = 0
-                statsToolResultCount = 0
-                statsInTok = 0L
-                statsOutTok = 0L
-                statsCacheRead = 0L
-                statsCacheWrite = 0L
-                statsTotalCost = 0.0
-            }
-            for (i in slice.indices) {
-                when (val entry = slice[i]) {
-                    is dev.pi.coding.session.SessionMessageEntry -> {
-                        val msg = entry.message
-                        when (msg.role) {
-                            "user" -> statsUserCount++
-                            "assistant" -> {
-                                statsAssistantCount++
-                                val asst = msg.asAssistantOrNull()
-                                if (asst != null) {
-                                    for (b in asst.content) {
-                                        if (b is ToolCall) statsToolCallCount++
+                onReset = {
+                    statsUserCount = 0
+                    statsAssistantCount = 0
+                    statsToolCallCount = 0
+                    statsToolResultCount = 0
+                    statsInTok = 0L
+                    statsOutTok = 0L
+                    statsCacheRead = 0L
+                    statsCacheWrite = 0L
+                    statsTotalCost = 0.0
+                },
+                onUser = { statsUserCount++ },
+                onToolResultNoUsage = { statsToolResultCount++ },
+                onDecodedEntry = { entry ->
+                    when (entry) {
+                        is dev.pi.coding.session.SessionMessageEntry -> {
+                            val msg = entry.message
+                            when (msg.role) {
+                                "user" -> statsUserCount++
+                                "assistant" -> {
+                                    statsAssistantCount++
+                                    val asst = msg.asAssistantOrNull()
+                                    if (asst != null) {
+                                        for (b in asst.content) {
+                                            if (b is ToolCall) statsToolCallCount++
+                                        }
+                                        statsInTok += asst.usage.input
+                                        statsOutTok += asst.usage.output
+                                        statsCacheRead += asst.usage.cacheRead
+                                        statsCacheWrite += asst.usage.cacheWrite
+                                        statsTotalCost += asst.usage.cost.total
                                     }
-                                    statsInTok += asst.usage.input
-                                    statsOutTok += asst.usage.output
-                                    statsCacheRead += asst.usage.cacheRead
-                                    statsCacheWrite += asst.usage.cacheWrite
-                                    statsTotalCost += asst.usage.cost.total
                                 }
-                            }
-                            "toolResult" -> {
-                                statsToolResultCount++
-                                val trUsage = msg.asToolResultOrNull()?.usage
-                                if (trUsage != null) {
-                                    statsInTok += trUsage.input
-                                    statsOutTok += trUsage.output
-                                    statsCacheRead += trUsage.cacheRead
-                                    statsCacheWrite += trUsage.cacheWrite
-                                    statsTotalCost += trUsage.cost.total
+                                "toolResult" -> {
+                                    statsToolResultCount++
+                                    val trUsage = msg.asToolResultOrNull()?.usage
+                                    if (trUsage != null) {
+                                        statsInTok += trUsage.input
+                                        statsOutTok += trUsage.output
+                                        statsCacheRead += trUsage.cacheRead
+                                        statsCacheWrite += trUsage.cacheWrite
+                                        statsTotalCost += trUsage.cost.total
+                                    }
                                 }
                             }
                         }
-                    }
-                    is dev.pi.coding.session.UsageEntry -> {
-                        val u = entry.usage
-                        statsInTok += u.input
-                        statsOutTok += u.output
-                        statsCacheRead += u.cacheRead
-                        statsCacheWrite += u.cacheWrite
-                        statsTotalCost += u.cost.total
-                    }
-                    is dev.pi.coding.session.CompactionEntry -> {
-                        val u = entry.usage
-                        if (u != null) {
+                        is dev.pi.coding.session.UsageEntry -> {
+                            val u = entry.usage
                             statsInTok += u.input
                             statsOutTok += u.output
                             statsCacheRead += u.cacheRead
                             statsCacheWrite += u.cacheWrite
                             statsTotalCost += u.cost.total
                         }
-                    }
-                    is dev.pi.coding.session.BranchSummaryEntry -> {
-                        val u = entry.usage
-                        if (u != null) {
-                            statsInTok += u.input
-                            statsOutTok += u.output
-                            statsCacheRead += u.cacheRead
-                            statsCacheWrite += u.cacheWrite
-                            statsTotalCost += u.cost.total
+                        is dev.pi.coding.session.CompactionEntry -> {
+                            val u = entry.usage
+                            if (u != null) {
+                                statsInTok += u.input
+                                statsOutTok += u.output
+                                statsCacheRead += u.cacheRead
+                                statsCacheWrite += u.cacheWrite
+                                statsTotalCost += u.cost.total
+                            }
                         }
+                        is dev.pi.coding.session.BranchSummaryEntry -> {
+                            val u = entry.usage
+                            if (u != null) {
+                                statsInTok += u.input
+                                statsOutTok += u.output
+                                statsCacheRead += u.cacheRead
+                                statsCacheWrite += u.cacheWrite
+                                statsTotalCost += u.cost.total
+                            }
+                        }
+                        else -> Unit
                     }
-                    else -> Unit
-                }
-            }
+                },
+            )
             statsEntryCount = entryCount
             statsLastEntryId = lastId
             statsSessionRev = curRev
@@ -1942,7 +1948,7 @@ public class AgentSession(
                 ?: if (isCliProvider(ref.provider)) modelRegistry.resolve(ref.modelId, providerHint = ref.provider) else null
             found?.let { agent.model = it }
         }
-        if (sessionManager.getBranch().any { it is dev.pi.coding.session.ThinkingLevelChangeEntry }) {
+        if (sessionManager.hasEntryTypeOnBranch("thinking_level_change")) {
             ThinkingLevel.entries.firstOrNull { it.name.equals(ctx.thinkingLevel, ignoreCase = true) }?.let {
                 agent.thinkingLevel = clampThinkingLevel(agent.model, it)
             }

@@ -616,6 +616,11 @@ private suspend fun executeMacOsSearchBinary(
     onChunk: (String, Int) -> Boolean,
 ): Int? = withContext(Dispatchers.IO) {
     if (NativeSearchBinaryCache.isKnownMissing(binary)) return@withContext null
+    val resolvedExec = resolveMacExecPathBeforeFork(binary)
+    if (resolvedExec == null) {
+        NativeSearchBinaryCache.markMissing(binary)
+        return@withContext null
+    }
     memScoped {
         val outPipe = allocArray<IntVar>(2)
         if (pipe(outPipe) != 0) return@withContext null
@@ -650,14 +655,6 @@ private suspend fun executeMacOsSearchBinary(
         val fullArgs = buildList(args.size + 1) {
             add(binary)
             addAll(args)
-        }
-        val resolvedExec = resolveMacExecPathBeforeFork(binary)
-        if (resolvedExec == null) {
-            close(readFd)
-            close(writeFd)
-            close(errReadFd)
-            close(errWriteFd)
-            return@withContext null
         }
         val devNullR = openMacDevNullCloExec(O_RDONLY)
         val devNullW = openMacDevNullCloExec(O_WRONLY)

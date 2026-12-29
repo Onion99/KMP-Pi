@@ -37,12 +37,43 @@ private val NON_RETRYABLE_PROVIDER_LIMIT_ERROR_REGEX = Regex(
         "subscription_sharing_usage_limit_exceeded",
         "subscription_sharing_workplace_individual_usage_limit_exceeded",
         """"code"\s*:\s*"?1308(?![0-9])""",
-        "reached (?:your monthly|today's) .*?(?:allowance|limit)",
         "Monthly Google AI Ultra allowance reached",
         "is not available on the Google AI Ultra plan",
     ).joinToString("|"),
     RegexOption.IGNORE_CASE,
 )
+
+/**
+ * Linear O(N) exact equivalent of `Regex("reached (?:your monthly|today's) .*?(?:allowance|limit)", IGNORE_CASE)`
+ * (without DOT_MATCHES_ALL), immune to quadratic backtracking on repeated prefixes.
+ */
+internal fun hasReachedAllowanceLimitLine(text: String): Boolean {
+    val len = text.length
+    var lineStart = 0
+    while (lineStart < len) {
+        var lineEnd = lineStart
+        while (lineEnd < len && text[lineEnd] != '\n' && text[lineEnd] != '\r') lineEnd++
+        if (lineEnd > lineStart) {
+            val line = if (lineStart == 0 && lineEnd == len) text else text.substring(lineStart, lineEnd)
+            val idxMonthly = line.indexOf("reached your monthly ", ignoreCase = true)
+            val idxToday = line.indexOf("reached today's ", ignoreCase = true)
+            val afterPrefix = when {
+                idxMonthly >= 0 && (idxToday < 0 || idxMonthly <= idxToday) -> idxMonthly + "reached your monthly ".length
+                idxToday >= 0 -> idxToday + "reached today's ".length
+                else -> -1
+            }
+            if (afterPrefix >= 0) {
+                if (line.indexOf("allowance", startIndex = afterPrefix, ignoreCase = true) >= 0 ||
+                    line.indexOf("limit", startIndex = afterPrefix, ignoreCase = true) >= 0
+                ) {
+                    return true
+                }
+            }
+        }
+        lineStart = lineEnd + 1
+    }
+    return false
+}
 
 private val TRANSIENT_PROVIDER_ERROR_SUBSTRINGS = listOf(
     "429",
@@ -69,6 +100,7 @@ private val TRANSIENT_PROVIDER_ERROR_SUBSTRINGS = listOf(
  */
 public fun isRetryableProviderErrorMessage(errorMessage: String?): Boolean {
     if (errorMessage.isNullOrBlank()) return false
+    if (hasReachedAllowanceLimitLine(errorMessage)) return false
     if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_REGEX.containsMatchIn(errorMessage)) return false
     val lower = errorMessage.lowercase()
     return TRANSIENT_PROVIDER_ERROR_SUBSTRINGS.any { it in lower }

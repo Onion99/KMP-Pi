@@ -810,6 +810,8 @@ public actual fun userHomeDir(): String = System.getProperty("user.home") ?: "."
 public actual fun isWindowsPlatform(): Boolean =
     System.getProperty("os.name").orEmpty().lowercase().contains("win")
 
+internal actual fun ioDispatcher(): kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
+
 private val cachedGitBashPath: String? by lazy { detectWindowsGitBash() }
 private val cachedPwshExecutable: String by lazy { detectPowerShellExecutable() }
 

@@ -764,20 +764,25 @@ public class GrepTool(
             tryRipgrep(targetPath, pattern, glob, ignoreCase, literal, context, limit)?.let { return it }
         }
 
+        // Promote literal-only regex patterns (when literal=false, the default) to the raw-byte
+        // ByteNeedleMatcher & substring fast path, preserving exact regex semantics.
+        val promotedLiteral: String? = if (literal) pattern else extractExactLiteralFromRegex(pattern)
+        val effectiveLiteral = promotedLiteral != null
+        val effectivePattern = promotedLiteral ?: pattern
         val regexOptions = if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
-        val lineRegex = if (literal) null else Regex(pattern, regexOptions)
-        val prefilterRegex = if (literal) null else Regex(pattern, regexOptions + RegexOption.MULTILINE)
+        val lineRegex = if (effectiveLiteral) null else Regex(pattern, regexOptions)
+        val prefilterRegex = if (effectiveLiteral) null else Regex(pattern, regexOptions + RegexOption.MULTILINE)
         val globMatcher = glob?.let(::compileGlobMatcher)
         val walkHint = glob?.let(::extractGlobWalkHint)
         val positioned = fs.positionedFiles()
         // Raw UTF-8 byte prefilter for literal searches (exact UTF-8 bytes for case-sensitive,
         // ASCII-lowercased bytes for ASCII case-insensitive): skips UTF-8 decoding & String alloc on non-matching files.
-        val rawLiteralNeedle: ByteArray? = if (literal && positioned != null && pattern.isNotEmpty()) {
+        val rawLiteralNeedle: ByteArray? = if (effectiveLiteral && positioned != null && effectivePattern.isNotEmpty()) {
             if (!ignoreCase) {
-                pattern.encodeToByteArray()
-            } else if (pattern.all { it.code < 0x80 }) {
-                ByteArray(pattern.length) { idx ->
-                    val c = pattern[idx].code
+                effectivePattern.encodeToByteArray()
+            } else if (effectivePattern.all { it.code < 0x80 }) {
+                ByteArray(effectivePattern.length) { idx ->
+                    val c = effectivePattern[idx].code
                     (if (c in 'A'.code..'Z'.code) c + 32 else c).toByte()
                 }
             } else {
@@ -819,8 +824,8 @@ public class GrepTool(
                         absFile = cand.absPath,
                         relFile = cand.relPath,
                         fileSize = cand.size,
-                        pattern = pattern,
-                        literal = literal,
+                        pattern = effectivePattern,
+                        literal = effectiveLiteral,
                         ignoreCase = ignoreCase,
                         lineRegex = lineRegex,
                         prefilterRegex = prefilterRegex,
@@ -852,8 +857,8 @@ public class GrepTool(
                                         absFile = cand.absPath,
                                         relFile = cand.relPath,
                                         fileSize = cand.size,
-                                        pattern = pattern,
-                                        literal = literal,
+                                        pattern = effectivePattern,
+                                        literal = effectiveLiteral,
                                         ignoreCase = ignoreCase,
                                         lineRegex = lineRegex,
                                         prefilterRegex = prefilterRegex,
@@ -1050,11 +1055,17 @@ public class GrepTool(
         scratchHolder: Array<ByteArray>? = null,
     ): FileScanResult {
         if (fileSize > GREP_STREAM_THRESHOLD_BYTES) {
+            var binaryChecked = false
             if (positioned != null && rawNeedleMatcher != null && scratchHolder != null) {
                 val mayMatch = streamingRawBytesPrefilter(positioned, absFile, rawNeedleMatcher, scratchHolder)
                 if (mayMatch == false) return EMPTY_FILE_SCAN
+                if (mayMatch == true) binaryChecked = true
             }
-            return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit, positioned)
+            return scanFileStreaming(
+                absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit,
+                positioned = positioned,
+                binaryAlreadyChecked = binaryChecked,
+            )
         }
         val rawContent: String = if (positioned != null && rawNeedleMatcher != null && scratchHolder != null) {
             when (
@@ -1070,7 +1081,11 @@ public class GrepTool(
                 RAW_PREFILTER_TOO_LARGE -> {
                     val mayMatch = streamingRawBytesPrefilter(positioned, absFile, rawNeedleMatcher, scratchHolder)
                     if (mayMatch == false) return EMPTY_FILE_SCAN
-                    return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit, positioned)
+                    return scanFileStreaming(
+                        absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit,
+                        positioned = positioned,
+                        binaryAlreadyChecked = (mayMatch == true),
+                    )
                 }
                 else -> return EMPTY_FILE_SCAN
             }
@@ -1225,6 +1240,41 @@ public class GrepTool(
         return FileScanResult(out, matches)
     }
 
+    private fun extractExactLiteralFromRegex(pattern: String): String? {
+        if (pattern.isEmpty()) return ""
+        var sb: StringBuilder? = null
+        var i = 0
+        val len = pattern.length
+        while (i < len) {
+            val ch = pattern[i]
+            when (ch) {
+                '.', '^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\r', '\n' -> return null
+                '\\' -> {
+                    if (i + 1 >= len) return null
+                    val next = pattern[i + 1]
+                    // Only unescape literal punctuation; reject character classes (\d, \w, \s), anchors (\b, \A),
+                    // backreferences (\1), unicode/hex escapes, and control sequences (\n, \r, \t).
+                    val isSafeEscapedLiteral = when (next) {
+                        '.', '^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\\', '/', '-', ':', '_', ' ' -> true
+                        else -> false
+                    }
+                    if (!isSafeEscapedLiteral) return null
+                    if (sb == null) {
+                        sb = StringBuilder(len)
+                        sb.append(pattern, 0, i)
+                    }
+                    sb.append(next)
+                    i += 2
+                }
+                else -> {
+                    sb?.append(ch)
+                    i++
+                }
+            }
+        }
+        return sb?.toString() ?: pattern
+    }
+
     private fun scanFileStreaming(
         absFile: String,
         relFile: String,
@@ -1235,8 +1285,9 @@ public class GrepTool(
         context: Int,
         remainingLimit: Int,
         positioned: PositionedFiles? = null,
+        binaryAlreadyChecked: Boolean = false,
     ): FileScanResult {
-        if (positioned != null) {
+        if (positioned != null && !binaryAlreadyChecked) {
             val binaryProbe = ByteArray(8192)
             var probed = 0
             var isBinary = false
@@ -1261,7 +1312,7 @@ public class GrepTool(
         var afterRemaining = 0
         var lastEmittedLine = -1
         var lineNumber = 0
-        var binaryPrefixCheckedChars = if (positioned != null) 8192 else 0
+        var binaryPrefixCheckedChars = if (positioned != null || binaryAlreadyChecked) 8192 else 0
 
         runCatching {
             fs.forEachLine(absFile) { line ->

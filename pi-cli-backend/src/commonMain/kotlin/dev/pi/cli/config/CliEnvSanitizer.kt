@@ -31,6 +31,7 @@ public object CliEnvSanitizer {
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "GOOGLE_CLOUD_API_KEY",
+        "GOOGLE_VERTEX_API_KEY",
         "GOOGLE_GENAI_USE_VERTEXAI",
     )
 

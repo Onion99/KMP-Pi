@@ -36,8 +36,14 @@ public class ProjectTrustStore(
     private val fs: FileSystem = defaultFileSystem(),
     private val caseInsensitivePaths: Boolean = isWindowsPlatform(),
 ) {
+    private data class CachedTrustIndex(
+        val data: PersistedTrustFile,
+        val trustedKeys: List<String>,
+        val untrustedKeys: List<String>,
+    )
+
     private val cacheLock: PiLock = createPiLock()
-    private var cachedData: PersistedTrustFile? = null
+    private var cachedIndex: CachedTrustIndex? = null
     private var cachedStamp: FileStamp? = null
 
     public val trustFilePath: String = run {
@@ -47,17 +53,15 @@ public class ProjectTrustStore(
 
     public fun getStatus(cwd: String): TrustStatus {
         val target = canonicalKey(cwd) ?: return TrustStatus.UNDECIDED
-        val data = readFile()
+        val idx = readTrustIndex()
         var bestTrustedLen = -1
-        for (entry in data.trusted) {
-            val key = canonicalKey(entry) ?: continue
+        for (key in idx.trustedKeys) {
             if (isAncestorOrSame(key, target) && key.length > bestTrustedLen) {
                 bestTrustedLen = key.length
             }
         }
         var bestUntrustedLen = -1
-        for (entry in data.untrusted) {
-            val key = canonicalKey(entry) ?: continue
+        for (key in idx.untrustedKeys) {
             if (isAncestorOrSame(key, target) && key.length > bestUntrustedLen) {
                 bestUntrustedLen = key.length
             }
@@ -103,15 +107,21 @@ public class ProjectTrustStore(
         }
     }
 
-    private fun readFile(): PersistedTrustFile = cacheLock.withLock {
+    private fun buildTrustIndex(data: PersistedTrustFile): CachedTrustIndex = CachedTrustIndex(
+        data = data,
+        trustedKeys = data.trusted.mapNotNull { canonicalKey(it) },
+        untrustedKeys = data.untrusted.mapNotNull { canonicalKey(it) },
+    )
+
+    private fun readTrustIndex(): CachedTrustIndex = cacheLock.withLock {
         val exists = fs.exists(trustFilePath) && fs.isFile(trustFilePath)
         if (!exists) {
-            cachedData = null
+            cachedIndex = null
             cachedStamp = null
-            return@withLock PersistedTrustFile()
+            return@withLock CachedTrustIndex(PersistedTrustFile(), emptyList(), emptyList())
         }
         val stamp = runCatching { fs.positionedFiles()?.stamp(trustFilePath) }.getOrNull()
-        val existing = cachedData
+        val existing = cachedIndex
         if (existing != null && stamp != null && stamp == cachedStamp) {
             return@withLock existing
         }
@@ -122,14 +132,15 @@ public class ProjectTrustStore(
             runCatching { PiAiJson.decodeFromString(PersistedTrustFile.serializer(), text) }
                 .getOrDefault(PersistedTrustFile())
         }
+        val built = buildTrustIndex(parsed)
         if (stamp != null) {
-            cachedData = parsed
+            cachedIndex = built
             cachedStamp = stamp
         } else {
-            cachedData = null
+            cachedIndex = null
             cachedStamp = null
         }
-        parsed
+        built
     }
 
     private fun readFileStrict(): PersistedTrustFile {
@@ -148,10 +159,10 @@ public class ProjectTrustStore(
         fs.writePrivateText(trustFilePath, json)
         val stamp = runCatching { fs.positionedFiles()?.stamp(trustFilePath) }.getOrNull()
         if (stamp != null) {
-            cachedData = data
+            cachedIndex = buildTrustIndex(data)
             cachedStamp = stamp
         } else {
-            cachedData = null
+            cachedIndex = null
             cachedStamp = null
         }
     }

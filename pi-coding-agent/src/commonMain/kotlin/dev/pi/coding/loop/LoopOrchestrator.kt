@@ -391,6 +391,7 @@ public class LoopOrchestrator(
     private suspend fun executeRun() {
         val rootTrackId = "main"
         var rootSessionManager: TrackSessionManager? = null
+        var terminalEvent: LoopEvent.RunCompleted? = null
         try {
             host.ensureMcpConnected()
             initializeFromPlanOrResume()
@@ -436,17 +437,14 @@ public class LoopOrchestrator(
             val (stepsDone, tokensDone, costDone) = stateLock.withLock {
                 Triple(state.totalSteps, state.totalTokens, state.totalCostUsd)
             }
-            recordStatusChange(finalStatus, finalReason)
-            emitEvent(
-                LoopEvent.RunCompleted(
-                    runId = runId,
-                    status = finalStatus,
-                    reason = finalReason,
-                    totalSteps = stepsDone,
-                    totalTokens = tokensDone,
-                    totalCostUsd = costDone,
-                    timestampMs = currentTimeMillis(),
-                ),
+            terminalEvent = LoopEvent.RunCompleted(
+                runId = runId,
+                status = finalStatus,
+                reason = finalReason,
+                totalSteps = stepsDone,
+                totalTokens = tokensDone,
+                totalCostUsd = costDone,
+                timestampMs = currentTimeMillis(),
             )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
@@ -454,17 +452,14 @@ public class LoopOrchestrator(
                 val (stepsDone, tokensDone, costDone) = stateLock.withLock {
                     Triple(state.totalSteps, state.totalTokens, state.totalCostUsd)
                 }
-                recordStatusChange(LoopRunStatus.STOPPED, reason)
-                emitEvent(
-                    LoopEvent.RunCompleted(
-                        runId = runId,
-                        status = LoopRunStatus.STOPPED,
-                        reason = reason,
-                        totalSteps = stepsDone,
-                        totalTokens = tokensDone,
-                        totalCostUsd = costDone,
-                        timestampMs = currentTimeMillis(),
-                    ),
+                terminalEvent = LoopEvent.RunCompleted(
+                    runId = runId,
+                    status = LoopRunStatus.STOPPED,
+                    reason = reason,
+                    totalSteps = stepsDone,
+                    totalTokens = tokensDone,
+                    totalCostUsd = costDone,
+                    timestampMs = currentTimeMillis(),
                 )
             }
             throw ce
@@ -474,22 +469,25 @@ public class LoopOrchestrator(
                 val (stepsDone, tokensDone, costDone) = stateLock.withLock {
                     Triple(state.totalSteps, state.totalTokens, state.totalCostUsd)
                 }
-                recordStatusChange(LoopRunStatus.FAILED, msg)
-                emitEvent(
-                    LoopEvent.RunCompleted(
-                        runId = runId,
-                        status = LoopRunStatus.FAILED,
-                        reason = msg,
-                        totalSteps = stepsDone,
-                        totalTokens = tokensDone,
-                        totalCostUsd = costDone,
-                        timestampMs = currentTimeMillis(),
-                    ),
+                terminalEvent = LoopEvent.RunCompleted(
+                    runId = runId,
+                    status = LoopRunStatus.FAILED,
+                    reason = msg,
+                    totalSteps = stepsDone,
+                    totalTokens = tokensDone,
+                    totalCostUsd = costDone,
+                    timestampMs = currentTimeMillis(),
                 )
             }
         } finally {
             withContext(NonCancellable) {
+                val doneEv = terminalEvent
+                // Atomically persist terminal status, flip runTerminated, flush checkpoint, and close handles
+                // under controlMutex BEFORE emitting RunCompleted so listeners cannot race post-completion mutations.
                 controlMutex.withLock {
+                    if (doneEv != null) {
+                        runCatching { recordStatusChange(doneEv.status, doneEv.reason) }
+                    }
                     stateLock.withLock {
                         runTerminated = true
                         paused = false
@@ -500,6 +498,9 @@ public class LoopOrchestrator(
                     saveCurrentCheckpoint(force = true)
                     runCatching { closeCliDebugLog(store.debugCliWireLogPath) }
                     runCatching { store.close() }
+                }
+                if (doneEv != null) {
+                    emitEvent(doneEv)
                 }
                 eventHub.close()
             }
@@ -1169,7 +1170,17 @@ public class LoopOrchestrator(
             }
 
             val stepWirePrefix = buildStepSessionWirePrefix(runId, trackId, step.id, role.id)
+            val capturedLastAssistantRef = object {
+                @Volatile
+                var value: dev.pi.ai.model.AssistantMessage? = null
+            }
             val unsub = session.subscribe { sessEv ->
+                if (sessEv is dev.pi.coding.runtime.AgentSessionEvent.Agent) {
+                    val aev = sessEv.event
+                    if (aev is dev.pi.agent.AgentEvent.MessageEnd) {
+                        aev.message.asAssistantOrNull()?.let { capturedLastAssistantRef.value = it }
+                    }
+                }
                 if (!hasSessionEventListeners()) return@subscribe
                 emitSessionEvent(
                     LoopEvent.StepSessionEvent(
@@ -1184,24 +1195,31 @@ public class LoopOrchestrator(
             }
 
             var rawOutcome: StepOutcome
+            var serializedGitSnapshot: Pair<String, String>? = null
             var usageDelta = SessionUsageSnapshot(0L, 0.0)
             var thrownError: Throwable? = null
 
             try {
-                rawOutcome = workspaceManager.withWriteLockIfNeeded(serializedWorkspaceLock && !isReadOnly) {
-                    val prePromptMsgCount = session.messages.size
+                val holdWriteLock = serializedWorkspaceLock && !isReadOnly
+                rawOutcome = workspaceManager.withWriteLockIfNeeded(holdWriteLock) {
+                    capturedLastAssistantRef.value = null
+                    val preMsgs = session.messages
+                    val prePromptMsgCount = preMsgs.size
+                    val prePromptLastAssistant = preMsgs.lastOrNull { it.asAssistantOrNull() != null }?.asAssistantOrNull()
                     withTimeout(stepTimeoutMs) {
                         // Pull-based await: prompt() returns AFTER finally { promptRunning = false; activePrompts-- }
                         session.prompt(promptText)
                     }
-                    val allMsgs = session.messages
-                    val newStart = prePromptMsgCount.coerceAtMost(allMsgs.size)
-                    var lastAssistant: dev.pi.ai.model.AssistantMessage? = null
-                    for (idx in allMsgs.lastIndex downTo newStart) {
-                        val candidate = allMsgs[idx].asAssistantOrNull()
-                        if (candidate != null) {
-                            lastAssistant = candidate
-                            break
+                    var lastAssistant: dev.pi.ai.model.AssistantMessage? = capturedLastAssistantRef.value
+                    if (lastAssistant == null) {
+                        val allMsgs = session.messages
+                        val newStart = if (allMsgs.size > prePromptMsgCount) prePromptMsgCount else 0
+                        for (idx in allMsgs.lastIndex downTo newStart) {
+                            val candidate = allMsgs[idx].asAssistantOrNull()
+                            if (candidate != null && candidate !== prePromptLastAssistant) {
+                                lastAssistant = candidate
+                                break
+                            }
                         }
                     }
                     val capturedSignal = acquired.extension.consumeCapturedSignal()
@@ -1243,6 +1261,12 @@ public class LoopOrchestrator(
                     }
                     if (!extracted.failed && workspace.isWorktree && workspace.commitEachStep) {
                         workspaceManager.commitWorktreeStepIfDirty(workspace, step.id, iteration, extracted.summary)
+                    }
+                    if (holdWriteLock) {
+                        serializedGitSnapshot = workspaceManager.collectGitProgressSnapshot(
+                            effectiveCwd = workspace.effectiveCwd,
+                            isReadOnly = isReadOnly,
+                        )
                     }
                     extracted
                 }
@@ -1321,7 +1345,7 @@ public class LoopOrchestrator(
             }
 
             // Collect git snapshot outside commit mutex so subprocess I/O never stalls sibling commits
-            val (gitHead, gitPorcelain) = workspaceManager.collectGitProgressSnapshot(
+            val (gitHead, gitPorcelain) = serializedGitSnapshot ?: workspaceManager.collectGitProgressSnapshot(
                 effectiveCwd = workspace.effectiveCwd,
                 isReadOnly = isReadOnly,
             )

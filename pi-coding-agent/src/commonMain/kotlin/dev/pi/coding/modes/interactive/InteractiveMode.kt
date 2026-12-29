@@ -258,11 +258,19 @@ public class InteractiveMode(
     private val exitSignal = CompletableDeferred<Int>()
     private var keybindings: KeybindingsManager = KeybindingsLoader.load(session.agentDir, session.fs)
 
-    // Short-TTL workspace file index for recursive `@file` autocomplete (coalesced & cycle-safe)
+    // Short-TTL workspace file index for recursive `@file` autocomplete (offloaded to IO, single-flight & cycle-safe)
     private val fileCandidatesLock = createPiLock()
     private var cachedFileCandidates: List<String> = emptyList()
     @Volatile
     private var cachedFileCandidatesAtMs: Long = 0L
+    private var fileCandidatesRefreshing: Boolean = false
+
+    // Short-TTL `/theme` autocomplete cache (offloaded to IO so typing `/theme ` never blocks Dispatchers.Default)
+    private val themeNamesLock = createPiLock()
+    private var cachedThemeNames: List<String> = PiThemePalettes.BUILT_IN.keys.toList()
+    @Volatile
+    private var cachedThemeNamesAtMs: Long = 0L
+    private var themeNamesRefreshing: Boolean = false
 
     // Live activity spinner + elapsed timer state (supports parallel tool execution cleanly)
     private data class ActiveToolRun(
@@ -4554,9 +4562,7 @@ public class InteractiveMode(
     }
 
     private fun openForkSelector() {
-        val userEntries = session.sessionManager.getBranch()
-            .filterIsInstance<SessionMessageEntry>()
-            .filter { it.message.role == "user" }
+        val userEntries = session.sessionManager.getUserEntriesOnBranch()
         if (userEntries.isEmpty()) {
             addNotice("No user messages in current branch to fork from.", InteractiveTheme::warning)
             return
@@ -5438,7 +5444,7 @@ public class InteractiveMode(
             SlashCommand("resume", "Resume a recent session"),
             SlashCommand("settings", "Configure theme, inspector, compaction, retry, and queue modes"),
             SlashCommand("theme", "Switch active color theme") { prefix ->
-                ThemeLoader.listAvailableNames(session.agentDir, session.fs)
+                getAvailableThemeNamesForAutocomplete()
                     .filter { prefix.isBlank() || it.lowercase().startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it) }
             },
@@ -5475,41 +5481,147 @@ public class InteractiveMode(
         )
     }
 
-    private fun getWorkspaceFileCandidates(): List<String> = fileCandidatesLock.withLock {
+    private fun getAvailableThemeNamesForAutocomplete(): List<String> {
         val now = currentTimeMillis()
-        if (cachedFileCandidatesAtMs > 0L && now - cachedFileCandidatesAtMs < FILE_CANDIDATES_TTL_MS) {
-            return@withLock cachedFileCandidates
+        if (session.fs is dev.pi.coding.platform.InMemoryFileSystem) {
+            return ThemeLoader.listAvailableNames(session.agentDir, session.fs)
         }
+        val (snapshot, shouldRefresh) = themeNamesLock.withLock {
+            val fresh = cachedThemeNamesAtMs > 0L && now - cachedThemeNamesAtMs < FILE_CANDIDATES_TTL_MS
+            val start = !fresh && !themeNamesRefreshing && modeJob.isActive
+            if (start) themeNamesRefreshing = true
+            cachedThemeNames to start
+        }
+        if (shouldRefresh) {
+            scope.launch(dev.pi.coding.platform.ioDispatcher()) {
+                val loaded = try {
+                    runCatching { ThemeLoader.listAvailableNames(session.agentDir, session.fs) }.getOrNull()
+                } finally {
+                    themeNamesLock.withLock { themeNamesRefreshing = false }
+                }
+                if (loaded != null && modeJob.isActive) {
+                    themeNamesLock.withLock {
+                        cachedThemeNames = loaded
+                        cachedThemeNamesAtMs = currentTimeMillis()
+                    }
+                    if (editor.isAutocompleteOpen()) {
+                        editor.triggerAutocomplete(force = false)
+                        tui.requestRender()
+                    }
+                }
+            }
+        }
+        return snapshot
+    }
+
+    private fun getWorkspaceFileCandidates(): List<String> {
+        val now = currentTimeMillis()
+        if (session.fs is dev.pi.coding.platform.InMemoryFileSystem) {
+            return fileCandidatesLock.withLock {
+                if (cachedFileCandidatesAtMs > 0L && now - cachedFileCandidatesAtMs < FILE_CANDIDATES_TTL_MS) {
+                    return@withLock cachedFileCandidates
+                }
+                val scanned = scanWorkspaceFileCandidates()
+                cachedFileCandidates = scanned
+                cachedFileCandidatesAtMs = now
+                scanned
+            }
+        }
+        val (snapshot, shouldRefresh) = fileCandidatesLock.withLock {
+            val fresh = cachedFileCandidatesAtMs > 0L && now - cachedFileCandidatesAtMs < FILE_CANDIDATES_TTL_MS
+            val start = !fresh && !fileCandidatesRefreshing && modeJob.isActive
+            if (start) fileCandidatesRefreshing = true
+            cachedFileCandidates to start
+        }
+        if (shouldRefresh) {
+            scope.launch(dev.pi.coding.platform.ioDispatcher()) {
+                val activeJob = coroutineContext[Job]
+                val scanned = try {
+                    scanWorkspaceFileCandidates(checkCoroutineActive = {
+                        if (activeJob?.isActive == false) throw CancellationException()
+                    })
+                } catch (_: CancellationException) {
+                    null
+                } finally {
+                    fileCandidatesLock.withLock { fileCandidatesRefreshing = false }
+                }
+                if (scanned != null && modeJob.isActive) {
+                    fileCandidatesLock.withLock {
+                        cachedFileCandidates = scanned
+                        cachedFileCandidatesAtMs = currentTimeMillis()
+                    }
+                    if (editor.isAutocompleteOpen() || '@' in editor.getText()) {
+                        editor.triggerAutocomplete(force = false)
+                        tui.requestRender()
+                    }
+                }
+            }
+        }
+        return snapshot
+    }
+
+    private fun scanWorkspaceFileCandidates(checkCoroutineActive: (() -> Unit)? = null): List<String> {
         val out = ArrayList<String>(128)
         val visitedDirs = HashSet<String>(64)
         val rootReal = runCatching { session.fs.realPath(session.cwd) }.getOrDefault(session.cwd)
         visitedDirs.add(rootReal)
+        val scanner = session.fs.let { fs ->
+            when (fs) {
+                is dev.pi.coding.platform.DirectoryScanner -> fs
+                is dev.pi.coding.platform.InMemoryFileSystem -> fs.scanner
+                else -> null
+            }
+        }
         val queue = ArrayDeque<Triple<String, String, Int>>()
         queue.addLast(Triple(session.cwd, "", 0))
         while (queue.isNotEmpty() && out.size < MAX_FILE_CANDIDATES && modeJob.isActive) {
+            checkCoroutineActive?.invoke()
             val (dirPath, prefix, depth) = queue.removeFirst()
-            val entries = runCatching { session.fs.listDir(dirPath) }.getOrDefault(emptyList())
-            for (entry in entries) {
-                if (out.size >= MAX_FILE_CANDIDATES) break
-                val name = entry.name
-                if (entry.isDirectory) {
-                    if (name in AUTOCOMPLETE_IGNORED_DIRS) continue
-                    val relDir = if (prefix.isEmpty()) "$name/" else "$prefix$name/"
-                    out.add(relDir)
-                    if (depth + 1 < MAX_FILE_CANDIDATE_DEPTH) {
-                        val realSub = runCatching { session.fs.realPath(entry.path) }.getOrDefault(entry.path)
-                        if (visitedDirs.add(realSub)) {
-                            queue.addLast(Triple(entry.path, relDir, depth + 1))
+            if (scanner != null) {
+                val entries = runCatching { scanner.listDirForWalk(dirPath) }.getOrDefault(emptyList())
+                for (entry in entries) {
+                    if (out.size >= MAX_FILE_CANDIDATES) break
+                    val name = entry.name
+                    if (entry.isDirectory) {
+                        if (name in AUTOCOMPLETE_IGNORED_DIRS) continue
+                        val relDir = if (prefix.isEmpty()) "$name/" else "$prefix$name/"
+                        out.add(relDir)
+                        if (depth + 1 < MAX_FILE_CANDIDATE_DEPTH) {
+                            val dirKey = if (entry.isSymbolicLink) {
+                                runCatching { session.fs.realPath(entry.path) }.getOrDefault(entry.path)
+                            } else {
+                                entry.path
+                            }
+                            if (visitedDirs.add(dirKey)) {
+                                queue.addLast(Triple(entry.path, relDir, depth + 1))
+                            }
                         }
+                    } else {
+                        out.add(if (prefix.isEmpty()) name else "$prefix$name")
                     }
-                } else {
-                    out.add(if (prefix.isEmpty()) name else "$prefix$name")
+                }
+            } else {
+                val entries = runCatching { session.fs.listDir(dirPath) }.getOrDefault(emptyList())
+                for (entry in entries) {
+                    if (out.size >= MAX_FILE_CANDIDATES) break
+                    val name = entry.name
+                    if (entry.isDirectory) {
+                        if (name in AUTOCOMPLETE_IGNORED_DIRS) continue
+                        val relDir = if (prefix.isEmpty()) "$name/" else "$prefix$name/"
+                        out.add(relDir)
+                        if (depth + 1 < MAX_FILE_CANDIDATE_DEPTH) {
+                            val realSub = runCatching { session.fs.realPath(entry.path) }.getOrDefault(entry.path)
+                            if (visitedDirs.add(realSub)) {
+                                queue.addLast(Triple(entry.path, relDir, depth + 1))
+                            }
+                        }
+                    } else {
+                        out.add(if (prefix.isEmpty()) name else "$prefix$name")
+                    }
                 }
             }
         }
-        cachedFileCandidates = out
-        cachedFileCandidatesAtMs = now
-        out
+        return out
     }
 
     public companion object {

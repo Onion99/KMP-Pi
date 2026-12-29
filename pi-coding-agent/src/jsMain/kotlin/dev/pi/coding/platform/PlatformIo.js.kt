@@ -755,6 +755,8 @@ public actual fun isWindowsPlatform(): Boolean {
     return runCatching { js("process.platform").toString() == "win32" }.getOrDefault(false)
 }
 
+internal actual fun ioDispatcher(): kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.Default
+
 public actual fun copyToClipboard(text: String): Boolean {
     if (!isNodeEnv()) return false
     val cp = requireNode("child_process") ?: return false

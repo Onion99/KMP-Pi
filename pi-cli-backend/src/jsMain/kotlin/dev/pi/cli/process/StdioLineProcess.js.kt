@@ -176,7 +176,13 @@ internal fun unwrapWindowsNpmCmdShim(
             }
         }
     }
+    if (isJsWindowsBatchFilePath(nodeExe)) return null
     return nodeExe to listOf(scriptPath)
+}
+
+private fun isJsWindowsBatchFilePath(path: String): Boolean {
+    val normalized = path.trimEnd('.', ' ')
+    return normalized.endsWith(".cmd", ignoreCase = true) || normalized.endsWith(".bat", ignoreCase = true)
 }
 
 internal fun quoteWindowsCmdArgsSafe(cmd: String, args: List<String>): String {
@@ -185,8 +191,8 @@ internal fun quoteWindowsCmdArgsSafe(cmd: String, args: List<String>): String {
         addAll(args)
     }
     val inner = all.joinToString(" ") { arg ->
-        if ('\r' in arg || '\n' in arg) {
-            throw IllegalArgumentException("Windows .cmd/.bat argument cannot contain CR/LF")
+        if ('\r' in arg || '\n' in arg || '\u0000' in arg) {
+            throw IllegalArgumentException("Windows .cmd/.bat argument cannot contain CR/LF/NUL")
         }
         if ('"' in arg || '%' in arg) {
             throw IllegalArgumentException(
@@ -230,7 +236,7 @@ internal fun resolveNodeLaunchCommand(
         cached
     } else {
         val resolved = resolveCliExecutableWithEnv(command, cwd, pathEnv, pathExtEnv) ?: command
-        val computed = if (isWindowsNode() && (resolved.endsWith(".cmd", ignoreCase = true) || resolved.endsWith(".bat", ignoreCase = true))) {
+        val computed = if (isWindowsNode() && isJsWindowsBatchFilePath(resolved)) {
             val unwrapped = unwrapWindowsNpmCmdShim(resolved, pathEnv, pathExtEnv)
             if (unwrapped != null) {
                 CachedLaunchPrefix(unwrapped.first, unwrapped.second, isNonShimWindowsBatch = false, expiresAtMs = now + RESOLVE_CACHE_TTL_MS)

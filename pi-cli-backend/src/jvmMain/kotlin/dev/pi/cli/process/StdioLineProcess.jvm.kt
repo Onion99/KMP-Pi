@@ -149,18 +149,26 @@ private object AsyncDebugLogManager {
         fun enqueue(line: String): Boolean {
             if (closed.get()) return false
             val msg = LogMsg.Line(line)
-            if (queue.offer(msg)) return true
-            return runCatching {
-                queue.put(msg)
-                true
-            }.getOrDefault(false)
+            if (queue.offer(msg)) return !closed.get()
+            while (!closed.get()) {
+                val offered = runCatching { queue.offer(msg, 20L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                if (offered) return !closed.get()
+            }
+            return false
         }
 
         fun flushAndClose() {
             if (!closed.compareAndSet(false, true)) return
             val latch = CountDownLatch(1)
-            runCatching { queue.put(LogMsg.FlushAndClose(latch)) }
-            runCatching { latch.await(3_000L, TimeUnit.MILLISECONDS) }
+            val sentinel = LogMsg.FlushAndClose(latch)
+            var queued = queue.offer(sentinel)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_000L)
+            while (!queued && workerThread.isAlive && System.nanoTime() < deadlineNs) {
+                queued = runCatching { queue.offer(sentinel, 20L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            }
+            if (queued) {
+                runCatching { latch.await(3_000L, TimeUnit.MILLISECONDS) }
+            }
             runCatching { workerThread.join(1_000L) }
         }
 
@@ -239,9 +247,12 @@ private object AsyncDebugLogManager {
         }
     }
 
+    private fun canonicalPathKey(path: String): String =
+        runCatching { File(path).canonicalFile.path }.getOrElse { File(path).absolutePath }
+
     fun append(path: String, line: String) {
         ensureShutdownHook()
-        val normKey = File(path).absolutePath
+        val normKey = canonicalPathKey(path)
         var worker = writers.computeIfAbsent(normKey) { WriterWorker(File(it)) }
         if (!worker.enqueue(line)) {
             writers.remove(normKey, worker)
@@ -251,7 +262,7 @@ private object AsyncDebugLogManager {
     }
 
     fun close(path: String) {
-        val normKey = File(path).absolutePath
+        val normKey = canonicalPathKey(path)
         val worker = writers.remove(normKey) ?: return
         worker.flushAndClose()
     }
@@ -717,8 +728,8 @@ internal fun resolveLaunchCommand(
         launchPrefixCache[cacheKey] = CachedLaunchPrefix(computed, now + RESOLVE_CACHE_TTL_MS)
         computed
     }
-    if (isJvmWindows() && prefix.size == 1 && isWindowsBatchFilePath(prefix[0])) {
-        rejectUnsafeWindowsBatchArgs(prefix[0], args)
+    if (isJvmWindows() && prefix.isNotEmpty() && isWindowsBatchFilePath(prefix[0])) {
+        rejectUnsafeWindowsBatchArgs(prefix[0], prefix + args)
     }
     return if (args.isEmpty()) prefix else prefix + args
 }
@@ -744,6 +755,7 @@ internal fun unwrapWindowsNpmCmdShim(cmdFile: File, env: Map<String, String>): L
         siblingNode.isFile -> siblingNode.absolutePath
         else -> resolveJvmExecutableCached("node", parent.absolutePath, env) ?: return null
     }
+    if (isWindowsBatchFilePath(nodeExe)) return null
     return listOf(nodeExe, scriptFile.absolutePath)
 }
 

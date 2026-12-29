@@ -29,7 +29,33 @@ public object AndroidCodingHooks {
     public var clipboardReader: (suspend () -> ClipboardPayload?)? = null
 }
 
-private class AndroidFileSystem : FileSystem, PositionedFiles, DirectoryScanner {
+private class AndroidAppendWriter(file: File) : AppendWriter {
+    private val lock = dev.pi.ai.util.createPiLock()
+    private var out: FileOutputStream? = run {
+        file.parentFile?.mkdirs()
+        FileOutputStream(file, true)
+    }
+
+    override fun append(content: String) {
+        if (content.isEmpty()) return
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        lock.withLock {
+            val stream = out ?: throw IllegalStateException("AppendWriter is closed")
+            stream.write(bytes)
+        }
+    }
+
+    override fun close() {
+        lock.withLock {
+            val stream = out
+            out = null
+            if (stream != null) runCatching { stream.close() }
+        }
+    }
+}
+
+private class AndroidFileSystem : FileSystem, PositionedFiles, DirectoryScanner, PersistentAppendFiles {
+    override fun openAppendWriter(path: String): AppendWriter = AndroidAppendWriter(toFile(path))
     override fun stamp(path: String): FileStamp {
         val file = toFile(path)
         val stat = android.system.Os.stat(file.absolutePath)
@@ -617,6 +643,8 @@ public actual fun userHomeDir(): String =
 
 public actual fun isWindowsPlatform(): Boolean =
     System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
+internal actual fun ioDispatcher(): kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
 
 public actual fun copyToClipboard(text: String): Boolean =
     AndroidCodingHooks.clipboardWriter?.invoke(text) ?: false

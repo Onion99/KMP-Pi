@@ -225,6 +225,7 @@ private fun unwrapMcpWindowsNpmCmdShim(cmdFile: File, env: Map<String, String>):
         siblingNode.isFile -> siblingNode.absolutePath
         else -> resolveJvmStdioCommand("node", parent.absolutePath, env).takeIf { File(it).isFile } ?: return null
     }
+    if (isWindowsBatchFilePath(nodeExe)) return null
     return listOf(nodeExe, scriptFile.absolutePath)
 }
 
@@ -236,14 +237,15 @@ internal fun resolveJvmStdioLaunchCommand(
 ): List<String> {
     val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
     val resolved = resolveJvmStdioCommand(command, cwd, env)
-    if (isWin && isWindowsBatchFilePath(resolved)) {
-        val unwrapped = unwrapMcpWindowsNpmCmdShim(File(resolved), env)
-        if (unwrapped != null) {
-            return if (args.isEmpty()) unwrapped else unwrapped + args
-        }
-        rejectUnsafeWindowsBatchArgs(resolved, args)
+    val prefix = if (isWin && isWindowsBatchFilePath(resolved)) {
+        unwrapMcpWindowsNpmCmdShim(File(resolved), env) ?: listOf(resolved)
+    } else {
+        listOf(resolved)
     }
-    return if (args.isEmpty()) listOf(resolved) else listOf(resolved) + args
+    if (isWin && prefix.isNotEmpty() && isWindowsBatchFilePath(prefix[0])) {
+        rejectUnsafeWindowsBatchArgs(prefix[0], prefix + args)
+    }
+    return if (args.isEmpty()) prefix else prefix + args
 }
 
 internal fun resolveJvmStdioCommand(

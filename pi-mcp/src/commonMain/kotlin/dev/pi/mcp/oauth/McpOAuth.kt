@@ -477,11 +477,32 @@ private fun parseCanonicalIpv6(bracketedHost: String): IntArray? {
 
 private fun extractEmbeddedIpv4FromIpv6(h: IntArray): Long? {
     val prefixZero5 = h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0
-    if (!prefixZero5) return null
-    val isMapped = h[5] == 0xFFFF
-    val isCompat = h[5] == 0 && (h[6] != 0 || h[7] > 1)
-    if (!isMapped && !isCompat) return null
-    return ((h[6].toLong() and 0xFFFFL) shl 16) or (h[7].toLong() and 0xFFFFL)
+    if (prefixZero5) {
+        val isMapped = h[5] == 0xFFFF
+        val isCompat = h[5] == 0 && (h[6] != 0 || h[7] > 1)
+        if (isMapped || isCompat) {
+            return ((h[6].toLong() and 0xFFFFL) shl 16) or (h[7].toLong() and 0xFFFFL)
+        }
+    }
+    // IPv4-translated addresses (RFC 2765): ::ffff:0:0:0/96
+    if (h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0xFFFF && h[5] == 0) {
+        return ((h[6].toLong() and 0xFFFFL) shl 16) or (h[7].toLong() and 0xFFFFL)
+    }
+    // Well-known NAT64 prefix (RFC 6052): 64:ff9b::/96
+    if (h[0] == 0x0064 && h[1] == 0xFF9B && h[2] == 0 && h[3] == 0 && h[4] == 0 && h[5] == 0) {
+        return ((h[6].toLong() and 0xFFFFL) shl 16) or (h[7].toLong() and 0xFFFFL)
+    }
+    // 6to4 prefix (RFC 3056): 2002::/16 (embedded IPv4 in bits 16..47)
+    if (h[0] == 0x2002) {
+        return ((h[1].toLong() and 0xFFFFL) shl 16) or (h[2].toLong() and 0xFFFFL)
+    }
+    // Teredo prefix (RFC 4380): 2001:0000::/32 (obfuscated client IPv4 in last 32 bits)
+    if (h[0] == 0x2001 && h[1] == 0x0000) {
+        val hi = (h[6] xor 0xFFFF).toLong() and 0xFFFFL
+        val lo = (h[7] xor 0xFFFF).toLong() and 0xFFFFL
+        return (hi shl 16) or lo
+    }
+    return null
 }
 
 private fun isLoopbackIpv4(addr: Long): Boolean = (addr ushr 24) == 127L
@@ -517,6 +538,7 @@ private fun isBlockedMetadataOrUnspecifiedHost(host: String): Boolean {
         val isUnspecified = h.all { it == 0 }
         if (isUnspecified) return true
         if ((h[0] and 0xFFC0) == 0xFE80) return true // fe80::/10 link-local
+        if (h[0] == 0x0064 && h[1] == 0xFF9B && h[2] == 0x0001) return true // 64:ff9b:1::/48 local-use NAT64
         if (h[0] == 0xFD00 && h[1] == 0x0EC2 && h[2] == 0 && h[3] == 0 &&
             h[4] == 0 && h[5] == 0 && h[6] == 0 && h[7] == 0x0254
         ) return true // fd00:ec2::254 AWS IMDSv2 IPv6

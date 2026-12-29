@@ -135,19 +135,24 @@ public interface ProcessExecutor {
         cwd: String,
         timeoutMs: Long? = null,
     ): ProcessResult {
+        require(binary.isNotBlank() && '\u0000' !in binary && '\n' !in binary && '\r' !in binary) {
+            "Invalid executable name for executeDirect"
+        }
+        val win = isWindowsPlatform()
+        fun quoteToken(tok: String): String {
+            require('\u0000' !in tok) { "NUL byte not permitted in executeDirect arguments" }
+            return if (win) {
+                "'" + tok.replace("'", "''") + "'"
+            } else {
+                "'" + tok.replace("'", "'\"'\"'") + "'"
+            }
+        }
         val cmd = buildString {
-            append(binary)
+            if (win) append("& ")
+            append(quoteToken(binary))
             for (arg in args) {
                 append(' ')
-                if (arg.isEmpty() || arg.any { it.isWhitespace() || it == '\'' || it == '"' || it == ';' || it == '$' }) {
-                    if (isWindowsPlatform()) {
-                        append('\'').append(arg.replace("'", "''")).append('\'')
-                    } else {
-                        append('\'').append(arg.replace("'", "'\"'\"'")).append('\'')
-                    }
-                } else {
-                    append(arg)
-                }
+                append(quoteToken(arg))
             }
         }
         return execute(cmd, cwd, timeoutMs)
@@ -249,6 +254,8 @@ public expect fun currentWorkingDir(): String
 public expect fun userHomeDir(): String
 
 public expect fun isWindowsPlatform(): Boolean
+
+internal expect fun ioDispatcher(): kotlinx.coroutines.CoroutineDispatcher
 
 /**
  * Expands a leading `~`, `~/`, or `~\` path against [homeDir] and normalizes via [fs].

@@ -170,6 +170,119 @@ public class SessionManager private constructor(
         }
         start to out
     }
+    internal fun accumulateStatsSlice(
+        fromIndex: Int,
+        expectedPrevId: String?,
+        onReset: () -> Unit,
+        onUser: () -> Unit,
+        onToolResultNoUsage: () -> Unit,
+        onDecodedEntry: (SessionEntry) -> Unit,
+    ): Int = lock.withLock {
+        val sz = slots.size
+        if (sz == 0) {
+            onReset()
+            return@withLock 0
+        }
+        val canIncrement = fromIndex in 1..sz && expectedPrevId != null && slots[fromIndex - 1].id == expectedPrevId
+        val start = if (canIncrement) fromIndex else 0
+        if (start == 0) onReset()
+        for (i in start until sz) {
+            val slot = slots[i]
+            val already = slot.decoded
+            if (already != null) {
+                onDecodedEntry(already)
+                continue
+            }
+            if (slot.invalid) continue
+            when (slot.type) {
+                "message" -> when (slot.messageRole) {
+                    "user" -> onUser()
+                    "toolResult" -> {
+                        val raw = slot.rawLine
+                        if (raw != null && !raw.contains("\"usage\"")) {
+                            onToolResultNoUsage()
+                        } else {
+                            decodeSlotOrNullLocked(slot)?.let(onDecodedEntry)
+                        }
+                    }
+                    "assistant" -> decodeSlotOrNullLocked(slot)?.let(onDecodedEntry)
+                    else -> decodeSlotOrNullLocked(slot)?.let(onDecodedEntry)
+                }
+                "usage" -> decodeSlotOrNullLocked(slot)?.let(onDecodedEntry)
+                "compaction", "branch_summary" -> {
+                    val raw = slot.rawLine
+                    if (raw == null || raw.contains("\"usage\"")) {
+                        decodeSlotOrNullLocked(slot)?.let(onDecodedEntry)
+                    }
+                }
+                // Other entry types (custom, label, model_change, thinking_level_change, session_info, etc.)
+                // do not affect session message/token/cost statistics; leave them lazy!
+            }
+        }
+        start
+    }
+
+    internal fun hasEntryTypeOnBranch(type: String, fromId: String? = leafId): Boolean = lock.withLock {
+        var current = fromId?.let { slotById[it] }
+        val visited = HashSet<String>()
+        while (current != null && visited.add(current.id)) {
+            if (!current.invalid && current.type == type) return@withLock true
+            current = current.parentId?.let { slotById[it] }
+        }
+        false
+    }
+
+    internal fun getUserEntriesOnBranch(fromId: String? = leafId): List<SessionMessageEntry> = lock.withLock {
+        val result = ArrayDeque<SessionMessageEntry>()
+        var current = fromId?.let { slotById[it] }
+        val visited = HashSet<String>()
+        while (current != null && visited.add(current.id)) {
+            if (!current.invalid && current.type == "message" && current.messageRole == "user") {
+                val decoded = decodeSlotOrNullLocked(current) as? SessionMessageEntry
+                if (decoded != null && decoded.message.role == "user") {
+                    result.addFirst(decoded)
+                }
+            }
+            current = current.parentId?.let { slotById[it] }
+        }
+        result.toList()
+    }
+
+    internal fun collectBranchEntriesBackToCommonAncestor(
+        oldLeafId: String,
+        newLeafId: String?,
+    ): Pair<String?, List<SessionEntry>> = lock.withLock {
+        val oldPathIds = HashSet<String>()
+        var cursor: EntrySlot? = slotById[oldLeafId]
+        while (cursor != null && oldPathIds.add(cursor.id)) {
+            cursor = cursor.parentId?.let { slotById[it] }
+        }
+
+        var commonAncestorId: String? = null
+        if (newLeafId != null) {
+            val visitedNew = HashSet<String>()
+            var newCursor: EntrySlot? = slotById[newLeafId]
+            while (newCursor != null && visitedNew.add(newCursor.id)) {
+                if (newCursor.id in oldPathIds) {
+                    commonAncestorId = newCursor.id
+                    break
+                }
+                newCursor = newCursor.parentId?.let { slotById[it] }
+            }
+        }
+
+        val collected = ArrayList<SessionEntry>()
+        val visited = HashSet<String>()
+        var walk: EntrySlot? = slotById[oldLeafId]
+        while (walk != null && walk.id != commonAncestorId && visited.add(walk.id)) {
+            val entry = decodeSlotOrNullLocked(walk) ?: break
+            collected.add(entry)
+            walk = walk.parentId?.let { slotById[it] }
+        }
+        collected.reverse()
+        commonAncestorId to collected
+    }
+
     internal fun getEntryParentId(id: String): String? = lock.withLock { slotById[id]?.parentId }
     public fun getEntry(id: String): SessionEntry? = lock.withLock { slotById[id]?.let { decodeSlotOrNullLocked(it) } }
     public fun getLabel(id: String): String? = lock.withLock { labelsById[id]?.first }
@@ -395,22 +508,47 @@ public class SessionManager private constructor(
 
     /** Create a new branched session file containing entries from root up to [leafEntryId]. */
     public fun createBranchedSession(leafEntryId: String): SessionManager = lock.withLock {
-        val path = getBranch(leafEntryId)
+        val pathSlots = ArrayDeque<EntrySlot>()
+        var current = slotById[leafEntryId]
+        val visited = HashSet<String>()
+        while (current != null && visited.add(current.id)) {
+            if (!current.invalid) {
+                pathSlots.addFirst(current)
+            }
+            current = current.parentId?.let { slotById[it] }
+        }
         val child = SessionManager(cwd, sessionDir, null, persist, fs)
         child.newSession(parentSession = sessionFile)
-        for (entry in path) {
-            val s = child.slotForDecoded(entry)
-            child.slots += s
-            child.slotById[entry.id] = s
-            if (entry is LabelEntry) {
-                if (entry.label != null) child.labelsById[entry.targetId] = entry.label to entry.timestamp
-                else child.labelsById.remove(entry.targetId)
-            } else if (entry is SessionInfoEntry) {
-                child.cachedSessionName = entry.name
-            } else if (entry is SessionMessageEntry && entry.message.role == "assistant") {
-                child.hasAssistantEntry = true
+        for (src in pathSlots) {
+            val copied = EntrySlot(
+                id = src.id,
+                parentId = src.parentId,
+                type = src.type,
+                customType = src.customType,
+                messageRole = src.messageRole,
+                rawLine = src.rawLine,
+                decoded = src.decoded,
+                invalid = src.invalid,
+            )
+            child.slots += copied
+            child.slotById[copied.id] = copied
+            when (copied.type) {
+                "label" -> {
+                    val entry = decodeSlotOrNullLocked(copied) as? LabelEntry
+                    if (entry != null) {
+                        if (entry.label != null) child.labelsById[entry.targetId] = entry.label to entry.timestamp
+                        else child.labelsById.remove(entry.targetId)
+                    }
+                }
+                "session_info" -> {
+                    val entry = decodeSlotOrNullLocked(copied) as? SessionInfoEntry
+                    if (entry != null) child.cachedSessionName = entry.name
+                }
+                "message" -> {
+                    if (copied.messageRole == "assistant") child.hasAssistantEntry = true
+                }
             }
-            child.leafId = entry.id
+            child.leafId = copied.id
         }
         if (persist && child.slots.isNotEmpty()) {
             child.rewriteFile()
@@ -1283,7 +1421,9 @@ public class SessionManager private constructor(
 
         private val sessionInfoCacheLock: PiLock = createPiLock()
         private val defaultFsSessionInfoCache = LinkedHashMap<String, CachedSessionInfo>()
+        private var defaultFsSessionInfoCacheChars: Int = 0
         private const val MAX_SESSION_INFO_CACHE = 512
+        private const val MAX_SINGLE_CACHED_SESSION_INFO_CHARS = 256 * 1024
         // A stable snapshot of one large directory prevents sequential scans from evicting
         // the very next lookup. Bound both the entry count and retained preview text.
         private var lastDirectoryIndex: Map<String, CachedSessionInfo> = emptyMap()
@@ -1298,6 +1438,7 @@ public class SessionManager private constructor(
         internal fun clearSessionInfoCacheForTesting() {
             sessionInfoCacheLock.withLock {
                 defaultFsSessionInfoCache.clear()
+                defaultFsSessionInfoCacheChars = 0
                 lastDirectoryIndex = emptyMap()
             }
         }
@@ -1384,9 +1525,13 @@ public class SessionManager private constructor(
                 var hadStaleInMemory = prevDirRecord != null
                 val cached = prevDirRecord?.takeIf { it.stamp == stamp } ?: sessionInfoCacheLock.withLock {
                     val existing = defaultFsSessionInfoCache.remove(path)
-                    if (existing != null) hadStaleInMemory = true
+                    if (existing != null) {
+                        defaultFsSessionInfoCacheChars = (defaultFsSessionInfoCacheChars - existing.characters).coerceAtLeast(0)
+                        hadStaleInMemory = true
+                    }
                     existing?.takeIf { it.stamp == stamp }?.also {
                         defaultFsSessionInfoCache[path] = it
+                        defaultFsSessionInfoCacheChars += it.characters
                     }
                 }
                 val record = if (cached != null) {
@@ -1429,13 +1574,22 @@ public class SessionManager private constructor(
                 resultFileNames.add(fileName)
                 resultStamps.add(stamp)
                 val cost = record.characters
-                if (cached == null && cost <= MAX_INDEX_CHARS / MAX_SESSION_INFO_CACHE) {
+                if (cached == null && cost <= MAX_SINGLE_CACHED_SESSION_INFO_CHARS) {
                     sessionInfoCacheLock.withLock {
-                        defaultFsSessionInfoCache.remove(path)
-                        if (defaultFsSessionInfoCache.size >= MAX_SESSION_INFO_CACHE) {
-                            defaultFsSessionInfoCache.remove(defaultFsSessionInfoCache.keys.first())
+                        defaultFsSessionInfoCache.remove(path)?.let { prev ->
+                            defaultFsSessionInfoCacheChars = (defaultFsSessionInfoCacheChars - prev.characters).coerceAtLeast(0)
+                        }
+                        while (defaultFsSessionInfoCache.isNotEmpty() &&
+                            (defaultFsSessionInfoCache.size >= MAX_SESSION_INFO_CACHE ||
+                                defaultFsSessionInfoCacheChars + cost > MAX_INDEX_CHARS)
+                        ) {
+                            val oldestKey = defaultFsSessionInfoCache.keys.first()
+                            defaultFsSessionInfoCache.remove(oldestKey)?.let { evicted ->
+                                defaultFsSessionInfoCacheChars = (defaultFsSessionInfoCacheChars - evicted.characters).coerceAtLeast(0)
+                            }
                         }
                         defaultFsSessionInfoCache[path] = record
+                        defaultFsSessionInfoCacheChars += cost
                     }
                 }
                 if (next != null && next.size < MAX_INDEX_ENTRIES && cost <= budget) {
