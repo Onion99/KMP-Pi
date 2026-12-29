@@ -34,6 +34,7 @@ private val BUILTIN_PROVIDER_BASE_URLS: Map<String, Set<String>> by lazy {
     map.getOrPut(KnownProvider.OPENAI_CODEX) { LinkedHashSet() }.add("https://chatgpt.com/backend-api")
     map.getOrPut(KnownProvider.ANTHROPIC) { LinkedHashSet() }.add("https://api.anthropic.com")
     map.getOrPut(KnownProvider.GOOGLE) { LinkedHashSet() }.add("https://generativelanguage.googleapis.com/v1beta")
+    map.getOrPut(KnownProvider.GOOGLE_AI_ULTRA) { LinkedHashSet() }.add("https://generativelanguage.googleapis.com/v1beta")
     map.getOrPut(KnownProvider.GOOGLE_VERTEX) { LinkedHashSet() }
     map.getOrPut(KnownProvider.DEEPSEEK) { LinkedHashSet() }.apply {
         add("https://api.deepseek.com")
@@ -66,12 +67,15 @@ private val BUILTIN_SECRET_ENV_VARS: Set<String> = setOf(
     "ZAI_CODING_CN_API_KEY",
     "MISTRAL_API_KEY",
     "GOOGLE_CLOUD_ACCESS_TOKEN",
+    "GOOGLE_CLOUD_API_KEY",
+    "GOOGLE_VERTEX_API_KEY",
 )
 
 private fun canonicalBuiltinProviderId(raw: String): String = when (val norm = raw.trim().lowercase()) {
     "gpt", "chatgpt" -> KnownProvider.OPENAI
     "codex", "chatgpt-codex" -> KnownProvider.OPENAI_CODEX
     "gemini", "google-ai", "google-genai" -> KnownProvider.GOOGLE
+    "google-ultra", "ai-ultra", "gemini-ultra" -> KnownProvider.GOOGLE_AI_ULTRA
     "vertex", "vertexai", "vertex-ai" -> KnownProvider.GOOGLE_VERTEX
     "claude" -> KnownProvider.ANTHROPIC
     "glm", "z-ai", "z.ai", "zai-coding-plan" -> KnownProvider.ZAI
@@ -196,7 +200,6 @@ public object ModelsConfigLoader {
                     if (resolvedKey.isNotBlank()) {
                         apiKeys[providerId] = resolvedKey
                         scopedApiKeyProviders.add(providerId.lowercase())
-                        scopedApiKeyProviders.add(canonicalBuiltinProviderId(providerId))
                     }
                 }
             }
@@ -299,8 +302,7 @@ public object ModelsConfigLoader {
         }
         if (isProjectScoped && baseUrl.isNotEmpty()) {
             val canonicalProvider = canonicalBuiltinProviderId(provider)
-            val hasOwnScopedKey = provider.lowercase() in scopedApiKeyProviders ||
-                canonicalProvider in scopedApiKeyProviders
+            val hasOwnScopedKey = provider.lowercase() in scopedApiKeyProviders
             val builtInUrls = BUILTIN_PROVIDER_BASE_URLS[canonicalProvider]
             if (!hasOwnScopedKey && builtInUrls != null && baseUrl.trimEnd('/') !in builtInUrls) {
                 diagnostics += "Skipped model '$provider/$id' in $sourceLabel: project models.json cannot override baseUrl for built-in provider '$provider' without a project-scoped apiKey"

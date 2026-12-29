@@ -13,12 +13,13 @@ public class NdjsonLineReader(
     private val onLine: (String) -> Unit,
     private val onOverflowLine: ((Int) -> Unit)? = null,
 ) {
-    private val stdoutBuf = StringBuilder(4096)
+    private var stdoutBuf = StringBuilder(4096)
     private var droppingCurrentLine = false
     private var droppedCharCount = 0
 
     private val stderrLock: PiLock = createPiLock()
     private val stderrBuf = StringBuilder(2048)
+    private var stderrHead: Int = 0
 
     public fun feedStdout(chunk: String) {
         if (chunk.isEmpty()) return
@@ -99,15 +100,36 @@ public class NdjsonLineReader(
     public fun feedStderr(chunk: String) {
         if (chunk.isEmpty()) return
         stderrLock.withLock {
+            if (maxStderrChars <= 0) return@withLock
+            if (chunk.length >= maxStderrChars) {
+                stderrBuf.clear()
+                stderrHead = 0
+                stderrBuf.append(chunk, chunk.length - maxStderrChars, chunk.length)
+                return@withLock
+            }
             stderrBuf.append(chunk)
-            if (stderrBuf.length > maxStderrChars) {
-                val excess = stderrBuf.length - maxStderrChars
-                stderrBuf.deleteRange(0, excess)
+            val active = stderrBuf.length - stderrHead
+            if (active > maxStderrChars) {
+                stderrHead = stderrBuf.length - maxStderrChars
+                if (stderrHead >= maxStderrChars) {
+                    stderrBuf.deleteRange(0, stderrHead)
+                    stderrHead = 0
+                }
             }
         }
     }
 
-    public fun stderrTail(): String = stderrLock.withLock { stderrBuf.toString() }
+    public fun stderrTail(): String = stderrLock.withLock {
+        if (stderrHead == 0) stderrBuf.toString() else stderrBuf.substring(stderrHead, stderrBuf.length)
+    }
+
+    private fun clearAndShrinkStdoutBuf() {
+        if (stdoutBuf.length > STDOUT_SHRINK_THRESHOLD_CHARS) {
+            stdoutBuf = StringBuilder(4096)
+        } else {
+            stdoutBuf.clear()
+        }
+    }
 
     private fun appendRangeToLineBuffer(chunk: String, start: Int, end: Int) {
         val partLen = end - start
@@ -119,7 +141,7 @@ public class NdjsonLineReader(
         if (stdoutBuf.length + partLen > maxLineChars) {
             droppingCurrentLine = true
             droppedCharCount = stdoutBuf.length + partLen
-            stdoutBuf.clear()
+            clearAndShrinkStdoutBuf()
             onOverflowLine?.invoke(droppedCharCount)
             return
         }
@@ -136,7 +158,7 @@ public class NdjsonLineReader(
         if (stdoutBuf.length + partLen > maxLineChars) {
             droppingCurrentLine = true
             droppedCharCount = stdoutBuf.length + partLen
-            stdoutBuf.clear()
+            clearAndShrinkStdoutBuf()
             onOverflowLine?.invoke(droppedCharCount)
             return
         }
@@ -154,9 +176,13 @@ public class NdjsonLineReader(
             end--
         }
         val line = stdoutBuf.substring(0, end)
-        stdoutBuf.clear()
+        clearAndShrinkStdoutBuf()
         if (line.isNotEmpty()) {
             onLine(line)
         }
+    }
+
+    private companion object {
+        const val STDOUT_SHRINK_THRESHOLD_CHARS: Int = 64 * 1024
     }
 }

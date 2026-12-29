@@ -360,29 +360,173 @@ private fun parseAndValidateUrlHost(url: String): ParsedUrlHost? {
     return ParsedUrlHost(scheme = scheme, host = host, port = port)
 }
 
+private fun parseIpv4Part(part: String): Long? {
+    if (part.isEmpty()) return null
+    return when {
+        part.startsWith("0x") -> {
+            val digits = part.substring(2)
+            if (digits.isEmpty() || digits.length > 8) return null
+            digits.toLongOrNull(16)
+        }
+        part.length > 1 && part[0] == '0' -> {
+            if (part.length > 12 || !part.all { it in '0'..'7' }) return null
+            part.toLongOrNull(8)
+        }
+        else -> {
+            if (part.length > 10 || !part.all { it in '0'..'9' }) return null
+            part.toLongOrNull(10)
+        }
+    }
+}
+
+private enum class NumericIpv4Parse {
+    NOT_IPV4,
+    INVALID_IPV4,
+    VALID,
+}
+
+private data class ParsedIpv4(
+    val kind: NumericIpv4Parse,
+    val addr: Long = 0L,
+)
+
+/**
+ * Parses WHATWG / POSIX `inet_aton` IPv4 host representations (dotted quad, 1/2/3-part shorthand,
+ * octal, hex, decimal integer) into a canonical 32-bit unsigned IPv4 address.
+ */
+private fun parseCanonicalIpv4(host: String): ParsedIpv4 {
+    val clean = host.trimEnd('.')
+    if (clean.isEmpty() || clean.startsWith("[")) return ParsedIpv4(NumericIpv4Parse.NOT_IPV4)
+    val parts = clean.split('.')
+    if (parts.size > 4 || parts.any { it.isEmpty() }) return ParsedIpv4(NumericIpv4Parse.NOT_IPV4)
+    val lastVal = parseIpv4Part(parts.last()) ?: return ParsedIpv4(NumericIpv4Parse.NOT_IPV4)
+    val nums = LongArray(parts.size)
+    for (i in 0 until parts.lastIndex) {
+        val v = parseIpv4Part(parts[i]) ?: return ParsedIpv4(NumericIpv4Parse.INVALID_IPV4)
+        if (v !in 0L..255L) return ParsedIpv4(NumericIpv4Parse.INVALID_IPV4)
+        nums[i] = v
+    }
+    val maxLast = when (parts.size) {
+        1 -> 0xFFFF_FFFFL
+        2 -> 0x00FF_FFFFL
+        3 -> 0x0000_FFFFL
+        else -> 0xFFL
+    }
+    if (lastVal !in 0L..maxLast) return ParsedIpv4(NumericIpv4Parse.INVALID_IPV4)
+    val addr = when (parts.size) {
+        1 -> lastVal
+        2 -> (nums[0] shl 24) or lastVal
+        3 -> (nums[0] shl 24) or (nums[1] shl 16) or lastVal
+        else -> (nums[0] shl 24) or (nums[1] shl 16) or (nums[2] shl 8) or lastVal
+    }
+    return ParsedIpv4(NumericIpv4Parse.VALID, addr)
+}
+
+/**
+ * Parses a bracketed IPv6 literal (with optional `%zone` and optional embedded IPv4 tail) into
+ * 8 canonical 16-bit hextets, returning `null` if malformed.
+ */
+private fun parseCanonicalIpv6(bracketedHost: String): IntArray? {
+    if (!bracketedHost.startsWith("[") || !bracketedHost.endsWith("]")) return null
+    val rawInner = bracketedHost.substring(1, bracketedHost.length - 1).substringBefore('%')
+    if (rawInner.isEmpty()) return null
+    val doubleColon = rawInner.indexOf("::")
+    if (doubleColon >= 0 && rawInner.indexOf("::", doubleColon + 2) >= 0) return null
+
+    fun parseHextetSequence(seq: String, out: MutableList<Int>, allowIpv4Tail: Boolean): Boolean {
+        if (seq.isEmpty()) return true
+        val parts = seq.split(':')
+        for (idx in parts.indices) {
+            val part = parts[idx]
+            if (part.isEmpty()) return false
+            if ('.' in part) {
+                if (!allowIpv4Tail || idx != parts.lastIndex) return false
+                val ipv4 = parseCanonicalIpv4(part)
+                if (ipv4.kind != NumericIpv4Parse.VALID) return false
+                out.add(((ipv4.addr ushr 16) and 0xFFFFL).toInt())
+                out.add((ipv4.addr and 0xFFFFL).toInt())
+            } else {
+                if (part.length > 4) return false
+                val v = part.toIntOrNull(16) ?: return false
+                if (v !in 0..0xFFFF) return false
+                out.add(v)
+            }
+        }
+        return true
+    }
+
+    val left = ArrayList<Int>(8)
+    val right = ArrayList<Int>(8)
+    if (doubleColon >= 0) {
+        val leftStr = rawInner.substring(0, doubleColon)
+        val rightStr = rawInner.substring(doubleColon + 2)
+        if (!parseHextetSequence(leftStr, left, allowIpv4Tail = rightStr.isEmpty())) return null
+        if (!parseHextetSequence(rightStr, right, allowIpv4Tail = true)) return null
+        if (left.size + right.size >= 8) return null
+        val out = IntArray(8)
+        for (i in left.indices) out[i] = left[i]
+        val rightStart = 8 - right.size
+        for (i in right.indices) out[rightStart + i] = right[i]
+        return out
+    } else {
+        if (!parseHextetSequence(rawInner, left, allowIpv4Tail = true)) return null
+        if (left.size != 8) return null
+        return IntArray(8) { left[it] }
+    }
+}
+
+private fun extractEmbeddedIpv4FromIpv6(h: IntArray): Long? {
+    val prefixZero5 = h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0
+    if (!prefixZero5) return null
+    val isMapped = h[5] == 0xFFFF
+    val isCompat = h[5] == 0 && (h[6] != 0 || h[7] > 1)
+    if (!isMapped && !isCompat) return null
+    return ((h[6].toLong() and 0xFFFFL) shl 16) or (h[7].toLong() and 0xFFFFL)
+}
+
+private fun isLoopbackIpv4(addr: Long): Boolean = (addr ushr 24) == 127L
+
+private fun isBlockedIpv4(addr: Long): Boolean {
+    val firstOctet = addr ushr 24
+    if (firstOctet == 0L) return true // 0.0.0.0/8 unspecified
+    if ((addr ushr 16) == 0xA9FEL) return true // 169.254.0.0/16 link-local / cloud metadata
+    if (addr == 0x6464_64C8L) return true // 100.100.100.200 Alibaba Cloud metadata
+    return false
+}
+
 private fun isLoopbackHost(host: String): Boolean {
     val normalized = host.trimEnd('.')
     if (normalized == "localhost" || normalized.endsWith(".localhost")) return true
-    if (normalized == "127.0.0.1" || normalized == "[::1]" || normalized == "[0:0:0:0:0:0:0:1]") return true
-    if (normalized.startsWith("127.") && normalized.count { it == '.' } == 3) return true
-    if (normalized.startsWith("[::ffff:127.") || normalized.startsWith("[::ffff:7f")) return true
-    return false
+    if (normalized.startsWith("[")) {
+        val h = parseCanonicalIpv6(normalized) ?: return false
+        val isV6Loopback = h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 &&
+            h[4] == 0 && h[5] == 0 && h[6] == 0 && h[7] == 1
+        if (isV6Loopback) return true
+        val embedded = extractEmbeddedIpv4FromIpv6(h) ?: return false
+        return isLoopbackIpv4(embedded)
+    }
+    val ipv4 = parseCanonicalIpv4(normalized)
+    return ipv4.kind == NumericIpv4Parse.VALID && isLoopbackIpv4(ipv4.addr)
 }
 
 private fun isBlockedMetadataOrUnspecifiedHost(host: String): Boolean {
     val normalized = host.trimEnd('.')
-    if (normalized == "0.0.0.0" || normalized == "[::]" || normalized == "[0:0:0:0:0:0:0:0]" ||
-        normalized == "[::ffff:0.0.0.0]" || normalized == "[::ffff:0:0]" || normalized == "[::ffff:0000:0000]"
-    ) return true
-    if (normalized == "metadata.google.internal" || normalized == "metadata.goog" ||
-        normalized == "100.100.100.200" || normalized == "[fd00:ec2::254]"
-    ) return true
-    if (normalized.startsWith("169.254.") || normalized.startsWith("[::ffff:169.254.") ||
-        normalized.startsWith("[::ffff:a9fe:")
-    ) return true
-    if (normalized.startsWith("[fe80:") || normalized.startsWith("[fe8") || normalized.startsWith("[fe9") ||
-        normalized.startsWith("[fea") || normalized.startsWith("[feb")
-    ) return true
+    if (normalized == "metadata.google.internal" || normalized == "metadata.goog") return true
+    if (normalized.startsWith("[")) {
+        val h = parseCanonicalIpv6(normalized) ?: return true // fail closed on malformed IPv6 literal
+        val isUnspecified = h.all { it == 0 }
+        if (isUnspecified) return true
+        if ((h[0] and 0xFFC0) == 0xFE80) return true // fe80::/10 link-local
+        if (h[0] == 0xFD00 && h[1] == 0x0EC2 && h[2] == 0 && h[3] == 0 &&
+            h[4] == 0 && h[5] == 0 && h[6] == 0 && h[7] == 0x0254
+        ) return true // fd00:ec2::254 AWS IMDSv2 IPv6
+        val embedded = extractEmbeddedIpv4FromIpv6(h)
+        if (embedded != null && isBlockedIpv4(embedded)) return true
+        return false
+    }
+    val ipv4 = parseCanonicalIpv4(normalized)
+    if (ipv4.kind == NumericIpv4Parse.INVALID_IPV4) return true
+    if (ipv4.kind == NumericIpv4Parse.VALID) return isBlockedIpv4(ipv4.addr)
     return false
 }
 
@@ -737,11 +881,12 @@ public suspend fun registerOAuthClient(
     clientName: String = "Pi KMP",
     httpClient: HttpClient,
     timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
+    allowLoopback: Boolean = isLoopbackUrl(metadata.issuer),
 ): OAuthClientInfo {
     val effectiveTimeout = normalizeOAuthTimeoutMs(timeoutMs)
     val regUrl = metadata.registrationEndpoint
         ?: throw IllegalStateException("Authorization server does not support dynamic client registration")
-    require(isHttpsOrLoopback(regUrl)) { "Refusing insecure registration endpoint: $regUrl" }
+    require(isAllowedOAuthEndpoint(regUrl, allowLoopback = allowLoopback)) { "Refusing insecure registration endpoint: $regUrl" }
     require(isValidOAuthRedirectUri(redirectUri)) { "Invalid OAuth redirect_uri: $redirectUri" }
 
     val payload = buildJsonObject {
@@ -784,7 +929,8 @@ public fun buildAuthorizationUrl(
     resource: String,
     scope: String? = null,
 ): String {
-    require(isHttpsOrLoopback(metadata.authorizationEndpoint)) {
+    val allowLoopback = isLoopbackUrl(resource)
+    require(isAllowedOAuthEndpoint(metadata.authorizationEndpoint, allowLoopback = allowLoopback)) {
         "Refusing insecure authorization endpoint: ${metadata.authorizationEndpoint}"
     }
     require(isValidOAuthRedirectUri(redirectUri)) {
@@ -843,7 +989,8 @@ public suspend fun exchangeOAuthCode(
     httpClient: HttpClient,
     timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): OAuthTokens {
-    require(isHttpsOrLoopback(metadata.tokenEndpoint)) {
+    val allowLoopback = isLoopbackUrl(resource)
+    require(isAllowedOAuthEndpoint(metadata.tokenEndpoint, allowLoopback = allowLoopback)) {
         "Refusing insecure token endpoint: ${metadata.tokenEndpoint}"
     }
     require(isValidOAuthRedirectUri(redirectUri)) {
@@ -883,7 +1030,8 @@ public suspend fun refreshOAuthTokens(
     httpClient: HttpClient,
     timeoutMs: Long = DEFAULT_OAUTH_HTTP_TIMEOUT_MS,
 ): OAuthTokens {
-    require(isHttpsOrLoopback(metadata.tokenEndpoint)) {
+    val allowLoopback = isLoopbackUrl(resource)
+    require(isAllowedOAuthEndpoint(metadata.tokenEndpoint, allowLoopback = allowLoopback)) {
         "Refusing insecure token endpoint: ${metadata.tokenEndpoint}"
     }
     val useBasic = shouldUseClientSecretBasic(metadata, clientInfo)

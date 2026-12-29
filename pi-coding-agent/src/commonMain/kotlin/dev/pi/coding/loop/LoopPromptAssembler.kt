@@ -19,7 +19,7 @@ public data class AssembledStepPrompt(
  * by allocating remaining character budget to lower-priority context blocks instead of blind tail truncation.
  */
 public object LoopPromptAssembler {
-    private const val MAX_TOTAL_PROMPT_CHARS: Int = 16_000
+    public const val MAX_TOTAL_PROMPT_CHARS: Int = 16_000
     private const val MAX_GOAL_CHARS: Int = 6_000
     private const val MAX_STEP_TEMPLATE_CHARS: Int = 4_000
     private const val MAX_HUMAN_NOTES_CHARS: Int = 2_000

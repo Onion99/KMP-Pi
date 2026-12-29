@@ -110,7 +110,27 @@ public data class CompileOptions(
  * Common JSON Schema string format validators.
  */
 public object StandardFormats {
-    private val emailRegex = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
+    /**
+     * Single-pass linear O(N) equivalent of `^[^\s@]+@[^\s@]+\.[^\s@]+$` with zero regex backtracking.
+     */
+    private fun isValidEmailLinear(value: String): Boolean {
+        val len = value.length
+        if (len < 5) return false // shortest valid: a@b.c
+        var atIndex = -1
+        var hasInnerDomainDot = false
+        for (i in 0 until len) {
+            val ch = value[i]
+            if (ch.isWhitespace()) return false
+            if (ch == '@') {
+                if (atIndex >= 0 || i == 0) return false
+                atIndex = i
+            } else if (ch == '.' && atIndex >= 0 && i > atIndex + 1 && i < len - 1) {
+                hasInnerDomainDot = true
+            }
+        }
+        return atIndex > 0 && hasInnerDomainDot
+    }
+
     private val uuidRegex = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
     private val dateRegex = Regex("^\\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])$")
     private val dateTimeRegex = Regex(
@@ -125,7 +145,7 @@ public object StandardFormats {
     )
 
     public val all: Map<String, FormatCheck> = mapOf(
-        "email" to { emailRegex.matches(it) },
+        "email" to ::isValidEmailLinear,
         "uuid" to { uuidRegex.matches(it) },
         "date" to { dateRegex.matches(it) },
         "date-time" to { dateTimeRegex.matches(it) },

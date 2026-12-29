@@ -767,7 +767,8 @@ public class GrepTool(
         val regexOptions = if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
         val lineRegex = if (literal) null else Regex(pattern, regexOptions)
         val prefilterRegex = if (literal) null else Regex(pattern, regexOptions + RegexOption.MULTILINE)
-        val globRegex = glob?.let(::globToRegex)
+        val globMatcher = glob?.let(::compileGlobMatcher)
+        val walkHint = glob?.let(::extractGlobWalkHint)
         val positioned = fs.positionedFiles()
         // Raw UTF-8 byte prefilter for literal searches (exact UTF-8 bytes for case-sensitive,
         // ASCII-lowercased bytes for ASCII case-insensitive): skips UTF-8 decoding & String alloc on non-matching files.
@@ -786,8 +787,9 @@ public class GrepTool(
             null
         }
         val rawAsciiIgnoreCase = ignoreCase && rawLiteralNeedle != null
+        val rawNeedleMatcher = rawLiteralNeedle?.let { ByteNeedleMatcher(it, rawAsciiIgnoreCase) }
         // Lazily allocated per-worker scratch buffers reused across all 64-file batches
-        val workerHolders: Array<Array<ByteArray>?>? = if (rawLiteralNeedle != null) {
+        val workerHolders: Array<Array<ByteArray>?>? = if (rawNeedleMatcher != null) {
             arrayOfNulls(GREP_PARALLEL_WORKERS)
         } else {
             null
@@ -825,8 +827,7 @@ public class GrepTool(
                         context = context,
                         remainingLimit = remaining,
                         positioned = positioned,
-                        rawLiteralNeedle = rawLiteralNeedle,
-                        rawAsciiIgnoreCase = rawAsciiIgnoreCase,
+                        rawNeedleMatcher = rawNeedleMatcher,
                         scratchHolder = holder,
                     ),
                 )
@@ -859,8 +860,7 @@ public class GrepTool(
                                         context = context,
                                         remainingLimit = remaining,
                                         positioned = positioned,
-                                        rawLiteralNeedle = rawLiteralNeedle,
-                                        rawAsciiIgnoreCase = rawAsciiIgnoreCase,
+                                        rawNeedleMatcher = rawNeedleMatcher,
                                         scratchHolder = holder,
                                     ),
                                 )
@@ -909,8 +909,8 @@ public class GrepTool(
         }
 
         // Stream candidates in small parallel batches and terminate directory walk immediately when limit is hit
-        walkFiles(fs, targetPath) { absFile, relFile, knownSize ->
-            if (globRegex != null && !globRegex.matches(relFile) && !globRegex.matches(fs.fileName(absFile))) {
+        walkFiles(fs, targetPath, walkHint) { absFile, relFile, knownSize ->
+            if (globMatcher != null && !globMatcher.matches(relFile) && !globMatcher.matches(fs.fileName(absFile))) {
                 return@walkFiles true
             }
             val size = if (knownSize >= 0L) knownSize else runCatching { fs.fileSize(absFile) }.getOrDefault(0L)
@@ -1046,27 +1046,31 @@ public class GrepTool(
         context: Int,
         remainingLimit: Int,
         positioned: PositionedFiles? = null,
-        rawLiteralNeedle: ByteArray? = null,
-        rawAsciiIgnoreCase: Boolean = false,
+        rawNeedleMatcher: ByteNeedleMatcher? = null,
         scratchHolder: Array<ByteArray>? = null,
     ): FileScanResult {
         if (fileSize > GREP_STREAM_THRESHOLD_BYTES) {
-            return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit)
+            if (positioned != null && rawNeedleMatcher != null && scratchHolder != null) {
+                val mayMatch = streamingRawBytesPrefilter(positioned, absFile, rawNeedleMatcher, scratchHolder)
+                if (mayMatch == false) return EMPTY_FILE_SCAN
+            }
+            return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit, positioned)
         }
-        val rawContent: String = if (positioned != null && rawLiteralNeedle != null && scratchHolder != null) {
+        val rawContent: String = if (positioned != null && rawNeedleMatcher != null && scratchHolder != null) {
             when (
                 val loaded = readRawBytesAndPrefilter(
                     positioned = positioned,
                     absFile = absFile,
                     hintSize = fileSize,
-                    needle = rawLiteralNeedle,
-                    asciiIgnoreCase = rawAsciiIgnoreCase,
+                    matcher = rawNeedleMatcher,
                     scratchHolder = scratchHolder,
                 )
             ) {
                 is String -> loaded
                 RAW_PREFILTER_TOO_LARGE -> {
-                    return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit)
+                    val mayMatch = streamingRawBytesPrefilter(positioned, absFile, rawNeedleMatcher, scratchHolder)
+                    if (mayMatch == false) return EMPTY_FILE_SCAN
+                    return scanFileStreaming(absFile, relFile, pattern, literal, ignoreCase, lineRegex, context, remainingLimit, positioned)
                 }
                 else -> return EMPTY_FILE_SCAN
             }
@@ -1230,21 +1234,42 @@ public class GrepTool(
         lineRegex: Regex?,
         context: Int,
         remainingLimit: Int,
+        positioned: PositionedFiles? = null,
     ): FileScanResult {
+        if (positioned != null) {
+            val binaryProbe = ByteArray(8192)
+            var probed = 0
+            var isBinary = false
+            runCatching {
+                positioned.readChunks(absFile, 0L, binaryProbe) { n ->
+                    val limitCheck = minOf(n, 8192 - probed)
+                    for (i in 0 until limitCheck) {
+                        if (binaryProbe[i] == 0.toByte()) {
+                            isBinary = true
+                            return@readChunks false
+                        }
+                    }
+                    probed += limitCheck
+                    probed < 8192
+                }
+            }
+            if (isBinary) return EMPTY_FILE_SCAN
+        }
         val out = mutableListOf<GrepEntry>()
         var matches = 0
         val beforeWindow = if (context > 0) ArrayDeque<Pair<Int, String>>(context + 1) else null
         var afterRemaining = 0
         var lastEmittedLine = -1
         var lineNumber = 0
-        var checkedBinary = false
+        var binaryPrefixCheckedChars = if (positioned != null) 8192 else 0
 
         runCatching {
             fs.forEachLine(absFile) { line ->
                 lineNumber++
-                if (!checkedBinary) {
-                    checkedBinary = true
-                    if (hasBinaryNulPrefix(line)) return@forEachLine false
+                if (binaryPrefixCheckedChars < 8192) {
+                    val remain = 8192 - binaryPrefixCheckedChars
+                    if (hasBinaryNulPrefix(line, remain)) return@forEachLine false
+                    binaryPrefixCheckedChars += line.length + 1
                 }
                 val matched = if (literal) {
                     line.indexOf(pattern, ignoreCase = ignoreCase) >= 0
@@ -1296,8 +1321,7 @@ public class GrepTool(
         positioned: PositionedFiles,
         absFile: String,
         hintSize: Long,
-        needle: ByteArray,
-        asciiIgnoreCase: Boolean,
+        matcher: ByteNeedleMatcher,
         scratchHolder: Array<ByteArray>,
     ): Any? {
         val maxCap = GREP_STREAM_THRESHOLD_BYTES.toInt()
@@ -1338,55 +1362,229 @@ public class GrepTool(
         for (i in 0 until nulLimit) {
             if (accBuf[i] == 0.toByte()) return RAW_PREFILTER_NO_MATCH
         }
-        if (!containsRawBytes(accBuf, total, needle, asciiIgnoreCase)) {
+        if (!matcher.contains(accBuf, total)) {
             return RAW_PREFILTER_NO_MATCH
         }
         return accBuf.decodeToString(0, total)
     }
 
-    private fun containsRawBytes(
-        haystack: ByteArray,
-        hayLen: Int,
-        needle: ByteArray,
-        asciiIgnoreCase: Boolean,
-    ): Boolean {
-        val nLen = needle.size
-        if (nLen == 0) return true
-        if (nLen > hayLen) return false
-        val limit = hayLen - nLen
-        if (!asciiIgnoreCase) {
-            val first = needle[0]
-            val last = needle[nLen - 1]
-            val lastOff = nLen - 1
-            var i = 0
-            while (i <= limit) {
-                if (haystack[i] == first && haystack[i + lastOff] == last) {
-                    var j = 1
-                    while (j < lastOff && haystack[i + j] == needle[j]) j++
-                    if (j >= lastOff) return true
+    /**
+     * Streams a large (>256 KB) file in fixed raw chunks with needle-1 overlap so non-matching or
+     * binary files are rejected without UTF-8 decoding or per-line String allocation.
+     * Returns `true` if a match was found (caller proceeds to line scan), `false` if definitively
+     * no match or binary, or `null` if an I/O error occurred (caller falls back).
+     */
+    private fun streamingRawBytesPrefilter(
+        positioned: PositionedFiles,
+        absFile: String,
+        matcher: ByteNeedleMatcher,
+        scratchHolder: Array<ByteArray>,
+    ): Boolean? {
+        val readBuf = scratchHolder[0]
+        val overlap = (matcher.length - 1).coerceAtLeast(0)
+        val neededWindow = overlap + readBuf.size
+        var winBuf = scratchHolder[1]
+        if (winBuf.size < neededWindow) {
+            winBuf = ByteArray(neededWindow)
+            scratchHolder[1] = winBuf
+        }
+        var carry = 0
+        var totalScanned = 0L
+        var foundBinary = false
+        var foundMatch = false
+        try {
+            positioned.readChunks(absFile, 0L, readBuf) { n ->
+                if (totalScanned < 8192L) {
+                    val nulEnd = minOf(n.toLong(), 8192L - totalScanned).toInt()
+                    for (i in 0 until nulEnd) {
+                        if (readBuf[i] == 0.toByte()) {
+                            foundBinary = true
+                            return@readChunks false
+                        }
+                    }
                 }
-                i++
+                totalScanned += n.toLong()
+                readBuf.copyInto(winBuf, destinationOffset = carry, startIndex = 0, endIndex = n)
+                val validLen = carry + n
+                if (matcher.contains(winBuf, validLen)) {
+                    foundMatch = true
+                    return@readChunks false
+                }
+                if (overlap > 0) {
+                    val keep = minOf(overlap, validLen)
+                    winBuf.copyInto(winBuf, destinationOffset = 0, startIndex = validLen - keep, endIndex = validLen)
+                    carry = keep
+                } else {
+                    carry = 0
+                }
+                true
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        if (foundBinary) return false
+        return foundMatch
+    }
+
+    /**
+     * Linear-time raw byte substring matcher: Boyer-Moore-Horspool with a mismatch-guard byte
+     * for high-throughput skipping on typical text and an automatic KMP fallback guaranteeing
+     * strict O(N) worst-case time on periodic adversarial needles.
+     */
+    private class ByteNeedleMatcher(
+        private val needle: ByteArray,
+        private val asciiIgnoreCase: Boolean,
+    ) {
+        val length: Int get() = needle.size
+        private val shift = IntArray(256) { needle.size }
+        private val guardIdx: Int
+        private val lps: IntArray by lazy(LazyThreadSafetyMode.PUBLICATION) { buildKmpLps() }
+
+        init {
+            val nLen = needle.size
+            for (k in 0 until nLen - 1) {
+                val dist = nLen - 1 - k
+                val b = needle[k].toInt() and 0xFF
+                shift[b] = dist
+                if (asciiIgnoreCase && b in 'a'.code..'z'.code) {
+                    shift[b - 32] = dist
+                }
+            }
+            var g = 0
+            if (nLen >= 2) {
+                val lastB = needle[nLen - 1]
+                for (k in nLen - 2 downTo 0) {
+                    if (needle[k] != lastB) {
+                        g = k
+                        break
+                    }
+                }
+            }
+            guardIdx = g
+        }
+
+        private fun buildKmpLps(): IntArray {
+            val nLen = needle.size
+            val table = IntArray(nLen)
+            var len = 0
+            var i = 1
+            while (i < nLen) {
+                if (needle[i] == needle[len]) {
+                    len++
+                    table[i] = len
+                    i++
+                } else if (len != 0) {
+                    len = table[len - 1]
+                } else {
+                    table[i] = 0
+                    i++
+                }
+            }
+            return table
+        }
+
+        private fun containsKmpFrom(haystack: ByteArray, hayLen: Int, startPos: Int): Boolean {
+            val nLen = needle.size
+            val table = lps
+            var i = startPos
+            var j = 0
+            if (!asciiIgnoreCase) {
+                while (i < hayLen) {
+                    if (haystack[i] == needle[j]) {
+                        i++
+                        j++
+                        if (j == nLen) return true
+                    } else if (j != 0) {
+                        j = table[j - 1]
+                    } else {
+                        i++
+                    }
+                }
+                return false
+            }
+            while (i < hayLen) {
+                var hb = haystack[i].toInt() and 0xFF
+                if (hb in 'A'.code..'Z'.code) hb += 32
+                if (hb == (needle[j].toInt() and 0xFF)) {
+                    i++
+                    j++
+                    if (j == nLen) return true
+                } else if (j != 0) {
+                    j = table[j - 1]
+                } else {
+                    i++
+                }
             }
             return false
         }
-        val firstLower = needle[0].toInt()
-        val firstUpper = if (firstLower in 'a'.code..'z'.code) firstLower - 32 else firstLower
-        var i = 0
-        while (i <= limit) {
-            val b0 = haystack[i].toInt()
-            if (b0 == firstLower || b0 == firstUpper) {
-                var j = 1
-                while (j < nLen) {
-                    var hb = haystack[i + j].toInt()
-                    if (hb in 'A'.code..'Z'.code) hb += 32
-                    if (hb != needle[j].toInt()) break
-                    j++
+
+        fun contains(haystack: ByteArray, hayLen: Int): Boolean {
+            val nLen = needle.size
+            if (nLen == 0) return true
+            if (nLen > hayLen) return false
+            if (nLen == 1) {
+                val b0 = needle[0]
+                if (!asciiIgnoreCase) {
+                    for (i in 0 until hayLen) if (haystack[i] == b0) return true
+                    return false
                 }
-                if (j == nLen) return true
+                val lo = b0.toInt() and 0xFF
+                val hi = if (lo in 'a'.code..'z'.code) lo - 32 else lo
+                for (i in 0 until hayLen) {
+                    val c = haystack[i].toInt() and 0xFF
+                    if (c == lo || c == hi) return true
+                }
+                return false
             }
-            i++
+
+            val limit = hayLen - nLen
+            val lastOff = nLen - 1
+            val gIdx = guardIdx
+            val kmpBudget = hayLen.toLong() * 2L
+            var innerWork = 0L
+            var i = 0
+            if (!asciiIgnoreCase) {
+                val lastB = needle[lastOff]
+                val guardB = needle[gIdx]
+                while (i <= limit) {
+                    val hbLast = haystack[i + lastOff]
+                    if (hbLast == lastB && haystack[i + gIdx] == guardB) {
+                        var j = 0
+                        while (j < lastOff && haystack[i + j] == needle[j]) j++
+                        innerWork += j + 1
+                        if (j == lastOff) return true
+                        if (innerWork > kmpBudget) return containsKmpFrom(haystack, hayLen, i)
+                    }
+                    i += shift[hbLast.toInt() and 0xFF]
+                }
+                return false
+            }
+
+            val lastLo = needle[lastOff].toInt() and 0xFF
+            val lastHi = if (lastLo in 'a'.code..'z'.code) lastLo - 32 else lastLo
+            val guardLo = needle[gIdx].toInt() and 0xFF
+            val guardHi = if (guardLo in 'a'.code..'z'.code) guardLo - 32 else guardLo
+            while (i <= limit) {
+                val rawLast = haystack[i + lastOff].toInt() and 0xFF
+                if (rawLast == lastLo || rawLast == lastHi) {
+                    val rawGuard = haystack[i + gIdx].toInt() and 0xFF
+                    if (rawGuard == guardLo || rawGuard == guardHi) {
+                        var j = 0
+                        while (j < lastOff) {
+                            var hb = haystack[i + j].toInt() and 0xFF
+                            if (hb in 'A'.code..'Z'.code) hb += 32
+                            if (hb != (needle[j].toInt() and 0xFF)) break
+                            j++
+                        }
+                        innerWork += j + 1
+                        if (j == lastOff) return true
+                        if (innerWork > kmpBudget) return containsKmpFrom(haystack, hayLen, i)
+                    }
+                }
+                i += shift[rawLast]
+            }
+            return false
         }
-        return false
     }
 
     private companion object {
@@ -1458,11 +1656,12 @@ public class FindTool(
             tryFd(targetPath, pattern, limit)?.let { return it }
         }
 
-        val regex = globToRegex(pattern)
+        val matcher = compileGlobMatcher(pattern)
+        val walkHint = extractGlobWalkHint(pattern)
         val matched = mutableListOf<String>()
         var hitLimit = false
-        walkFiles(fs, targetPath) { abs, rel, _ ->
-            if (regex.matches(rel) || regex.matches(fs.fileName(abs))) {
+        walkFiles(fs, targetPath, walkHint) { abs, rel, _ ->
+            if (matcher.matches(rel) || matcher.matches(fs.fileName(abs))) {
                 matched += rel
                 if (matched.size >= limit) {
                     hitLimit = true
@@ -1478,16 +1677,25 @@ public class FindTool(
     private suspend fun tryFd(targetPath: String, pattern: String, limit: Int): AgentToolResult? {
         val normPattern = pattern.replace('\\', '/').removePrefix("./")
         val isPathPattern = '/' in normPattern
-        val clientSideMatcher = if (isWindowsPlatform() && isPathPattern) globToRegex(normPattern) else null
+        val clientSideMatcher = if (isWindowsPlatform() && isPathPattern) compileGlobMatcher(normPattern) else null
+        val walkHint = if (clientSideMatcher != null) extractGlobWalkHint(normPattern) else null
+        val fdDirPrefix = walkHint?.literalDirSegments?.takeIf { it.isNotEmpty() }?.joinToString("/")
         val args = buildList {
             add("--type")
             add("f")
             add("--color=never")
             if (clientSideMatcher != null) {
                 // fd < 10.5.1 on Windows has a known bug with --glob --full-path (sharkdp/fd#2067);
-                // stream all files from fd and match path globs client-side.
+                // stream files from fd (narrowed to literal dir prefix when possible) and match client-side.
+                if (walkHint?.maxDepth != null) {
+                    add("--max-depth")
+                    add((walkHint.maxDepth + 1).toString())
+                }
                 add("--")
                 add("")
+                if (fdDirPrefix != null) {
+                    add(fdDirPrefix)
+                }
             } else {
                 add("--glob")
                 if (isPathPattern) {
@@ -1731,10 +1939,10 @@ private class GitIgnoreBlock(
     val exactAnyNames: Set<String>?,
     val exactDirNames: Set<String>?,
     val extAnySuffixes: Set<String>?,
-    val combinedAnyName: Regex?,
-    val combinedDirName: Regex?,
-    val combinedAnyPath: Regex?,
-    val combinedDirPath: Regex?,
+    val anyNameMatchers: List<CompiledGlob>?,
+    val dirNameMatchers: List<CompiledGlob>?,
+    val anyPathMatchers: List<CompiledGlob>?,
+    val dirPathMatchers: List<CompiledGlob>?,
 ) {
     fun matches(name: String, relPath: String, isDir: Boolean): Boolean {
         if (exactAnyNames != null && name in exactAnyNames) return true
@@ -1743,10 +1951,18 @@ private class GitIgnoreBlock(
             val dot = name.lastIndexOf('.')
             if (dot >= 0 && dot + 1 < name.length && name.substring(dot + 1) in extAnySuffixes) return true
         }
-        if (combinedAnyName != null && combinedAnyName.matches(name)) return true
-        if (isDir && combinedDirName != null && combinedDirName.matches(name)) return true
-        if (combinedAnyPath != null && combinedAnyPath.matches(relPath)) return true
-        if (isDir && combinedDirPath != null && combinedDirPath.matches(relPath)) return true
+        if (anyNameMatchers != null) {
+            for (m in anyNameMatchers) if (m.matches(name)) return true
+        }
+        if (isDir && dirNameMatchers != null) {
+            for (m in dirNameMatchers) if (m.matches(name)) return true
+        }
+        if (anyPathMatchers != null) {
+            for (m in anyPathMatchers) if (m.matches(relPath)) return true
+        }
+        if (isDir && dirPathMatchers != null) {
+            for (m in dirPathMatchers) if (m.matches(relPath)) return true
+        }
         return false
     }
 }
@@ -1787,19 +2003,16 @@ private fun loadRootGitIgnore(fs: FileSystem, rootDir: String): CompiledGitIgnor
     var exactAny = HashSet<String>()
     var exactDir = HashSet<String>()
     var extAny = HashSet<String>()
-    var anyNameParts = ArrayList<String>()
-    var dirNameParts = ArrayList<String>()
-    var anyPathParts = ArrayList<String>()
-    var dirPathParts = ArrayList<String>()
-
-    fun combine(parts: List<String>): Regex? =
-        if (parts.isEmpty()) null else runCatching { Regex("^(?:${parts.joinToString("|")})$") }.getOrNull()
+    var anyNameMatchers = ArrayList<CompiledGlob>()
+    var dirNameMatchers = ArrayList<CompiledGlob>()
+    var anyPathMatchers = ArrayList<CompiledGlob>()
+    var dirPathMatchers = ArrayList<CompiledGlob>()
 
     fun flushBlock() {
         if (!hasCur) return
         if (exactAny.isNotEmpty() || exactDir.isNotEmpty() || extAny.isNotEmpty() ||
-            anyNameParts.isNotEmpty() || dirNameParts.isNotEmpty() ||
-            anyPathParts.isNotEmpty() || dirPathParts.isNotEmpty()
+            anyNameMatchers.isNotEmpty() || dirNameMatchers.isNotEmpty() ||
+            anyPathMatchers.isNotEmpty() || dirPathMatchers.isNotEmpty()
         ) {
             blocks.add(
                 GitIgnoreBlock(
@@ -1807,20 +2020,20 @@ private fun loadRootGitIgnore(fs: FileSystem, rootDir: String): CompiledGitIgnor
                     exactAnyNames = exactAny.ifEmpty { null },
                     exactDirNames = exactDir.ifEmpty { null },
                     extAnySuffixes = extAny.ifEmpty { null },
-                    combinedAnyName = combine(anyNameParts),
-                    combinedDirName = combine(dirNameParts),
-                    combinedAnyPath = combine(anyPathParts),
-                    combinedDirPath = combine(dirPathParts),
+                    anyNameMatchers = anyNameMatchers.ifEmpty { null },
+                    dirNameMatchers = dirNameMatchers.ifEmpty { null },
+                    anyPathMatchers = anyPathMatchers.ifEmpty { null },
+                    dirPathMatchers = dirPathMatchers.ifEmpty { null },
                 ),
             )
         }
         exactAny = HashSet()
         exactDir = HashSet()
         extAny = HashSet()
-        anyNameParts = ArrayList()
-        dirNameParts = ArrayList()
-        anyPathParts = ArrayList()
-        dirPathParts = ArrayList()
+        anyNameMatchers = ArrayList()
+        dirNameMatchers = ArrayList()
+        anyPathMatchers = ArrayList()
+        dirPathMatchers = ArrayList()
         hasCur = false
     }
 
@@ -1853,12 +2066,12 @@ private fun loadRootGitIgnore(fs: FileSystem, rootDir: String): CompiledGitIgnor
                 clean.indexOf('[', 2) < 0 &&
                 clean.indexOf('.', 2) < 0 -> extAny.add(clean.substring(2))
             else -> {
-                val patternStr = globToRegexPattern(clean)
+                val compiled = compileGlobMatcher(clean)
                 when {
-                    !hasSlash && !dirOnly -> anyNameParts.add("(?:$patternStr)")
-                    !hasSlash && dirOnly -> dirNameParts.add("(?:$patternStr)")
-                    hasSlash && !dirOnly -> anyPathParts.add("(?:$patternStr)")
-                    else -> dirPathParts.add("(?:$patternStr)")
+                    !hasSlash && !dirOnly -> anyNameMatchers.add(compiled)
+                    !hasSlash && dirOnly -> dirNameMatchers.add(compiled)
+                    hasSlash && !dirOnly -> anyPathMatchers.add(compiled)
+                    else -> dirPathMatchers.add(compiled)
                 }
             }
         }
@@ -1890,9 +2103,52 @@ private fun joinCanonicalChild(parentCanonical: String, sep: Char, childName: St
  * `realPath()` syscalls on regular directories and per-file `fileSize()` stats in [GrepTool].
  * Marked `inline` so suspending callers (e.g. batched parallel grep) can suspend and halt traversal immediately.
  */
+private data class GlobWalkHint(
+    val literalDirSegments: List<String>,
+    val maxDepth: Int?, // max directory recursion depth BELOW the narrowed start directory (0 = files directly in startDir only)
+)
+
+/**
+ * Extracts safe leading literal directory segments and optional max recursion depth from a path
+ * glob (e.g. `packages/pkg25/src/File?.kt` or `packages/pkg25/src` with wildcard leaf -> prefix
+ * `["packages","pkg25","src"]`, maxDepth `0`).
+ * Never narrows bare filename globs or segments containing wildcards, braces, or `..`.
+ */
+private fun extractGlobWalkHint(glob: String): GlobWalkHint? {
+    val norm = glob.replace('\\', '/').removePrefix("./")
+    if ('/' !in norm) return null
+    val segments = norm.split('/')
+    if (segments.size < 2) return null
+    val literalDirs = ArrayList<String>()
+    var i = 0
+    while (i < segments.lastIndex) {
+        val seg = segments[i]
+        if (seg.isEmpty() || seg == "." || seg == ".." ||
+            '*' in seg || '?' in seg || '[' in seg || '{' in seg || '}' in seg
+        ) {
+            break
+        }
+        literalDirs.add(seg)
+        i++
+    }
+    val remainingHasDoubleStar = (i until segments.size).any { "**" in segments[it] }
+    val remainingHasBraceSlash = run {
+        val tail = segments.subList(i, segments.size).joinToString("/")
+        '{' in tail && '/' in tail
+    }
+    val maxDepth = if (!remainingHasDoubleStar && !remainingHasBraceSlash) {
+        (segments.lastIndex - i).coerceAtLeast(0)
+    } else {
+        null
+    }
+    if (literalDirs.isEmpty() && maxDepth == null) return null
+    return GlobWalkHint(literalDirs, maxDepth)
+}
+
 private inline fun walkFiles(
     fs: FileSystem,
     root: String,
+    walkHint: GlobWalkHint? = null,
     onFile: (absPath: String, relPath: String, fileSize: Long) -> Boolean,
 ) {
     if (fs.isFile(root)) {
@@ -1903,22 +2159,53 @@ private inline fun walkFiles(
     val rootCanonical = fs.realPath(root)
     val visitedDirs = HashSet<String>()
     visitedDirs.add(rootCanonical)
+
+    var startDir = root
+    var startRelPrefix = ""
+    var startCanonical = rootCanonical
+    if (walkHint != null && walkHint.literalDirSegments.isNotEmpty()) {
+        for (seg in walkHint.literalDirSegments) {
+            val relSoFar = if (startRelPrefix.isEmpty()) seg else "$startRelPrefix/$seg"
+            if (seg in DEFAULT_IGNORED_DIRS) return
+            if (gitIgnore.isIgnored(seg, relSoFar, isDir = true)) return
+            val nextDir = fs.resolve(startDir, seg)
+            if (!fs.exists(nextDir) || !fs.isDirectory(nextDir)) return
+            val nextCanonical = fs.realPath(nextDir)
+            if (!visitedDirs.add(nextCanonical)) return
+            startDir = nextDir
+            startRelPrefix = relSoFar
+            startCanonical = nextCanonical
+        }
+    }
+    val maxDepth = walkHint?.maxDepth ?: Int.MAX_VALUE
     val scanner = fs.directoryScanner()
 
     if (scanner != null) {
-        val canonicalSep = if ('\\' in rootCanonical) '\\' else '/'
-        val dirStack = ArrayDeque<Triple<String, String, String>>()
-        dirStack.addLast(Triple(root, "", rootCanonical))
+        val canonicalSep = if ('\\' in startCanonical) '\\' else '/'
+        val dirPaths = ArrayDeque<String>()
+        val relPrefixes = ArrayDeque<String>()
+        val canonicals = ArrayDeque<String>()
+        val depths = ArrayDeque<Int>()
+        dirPaths.addLast(startDir)
+        relPrefixes.addLast(startRelPrefix)
+        canonicals.addLast(startCanonical)
+        depths.addLast(0)
 
-        while (dirStack.isNotEmpty()) {
-            val (dirPath, relPrefix, canonicalParent) = dirStack.removeLast()
+        while (dirPaths.isNotEmpty()) {
+            val dirPath = dirPaths.removeLast()
+            val relPrefix = relPrefixes.removeLast()
+            val canonicalParent = canonicals.removeLast()
+            val depth = depths.removeLast()
             val entries = runCatching { scanner.listDirForWalk(dirPath) }.getOrDefault(emptyList())
                 .sortedWith { a, b -> a.name.compareTo(b.name, ignoreCase = true) }
 
-            val subFrames = ArrayList<Triple<String, String, String>>(entries.size)
+            val subPaths = ArrayList<String>(entries.size)
+            val subRels = ArrayList<String>(entries.size)
+            val subCanonicals = ArrayList<String>(entries.size)
             for (entry in entries) {
                 val rel = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
                 if (entry.isDirectory) {
+                    if (depth >= maxDepth) continue
                     if (entry.name in DEFAULT_IGNORED_DIRS) continue
                     if (gitIgnore.isIgnored(entry.name, rel, isDir = true)) continue
                     val canonical = if (entry.isSymbolicLink) {
@@ -1927,47 +2214,303 @@ private inline fun walkFiles(
                         joinCanonicalChild(canonicalParent, canonicalSep, entry.name)
                     }
                     if (!visitedDirs.add(canonical)) continue
-                    subFrames.add(Triple(entry.path, rel, canonical))
+                    subPaths.add(entry.path)
+                    subRels.add(rel)
+                    subCanonicals.add(canonical)
                 } else {
                     if (gitIgnore.isIgnored(entry.name, rel, isDir = false)) continue
                     if (!onFile(entry.path, rel, entry.size)) return
                 }
             }
-            for (i in subFrames.lastIndex downTo 0) {
-                dirStack.addLast(subFrames[i])
+            for (i in subPaths.lastIndex downTo 0) {
+                dirPaths.addLast(subPaths[i])
+                relPrefixes.addLast(subRels[i])
+                canonicals.addLast(subCanonicals[i])
+                depths.addLast(depth + 1)
             }
         }
         return
     }
 
-    val dirStack = ArrayDeque<Pair<String, String>>()
-    dirStack.addLast(root to "")
+    val dirPaths = ArrayDeque<String>()
+    val relPrefixes = ArrayDeque<String>()
+    val depths = ArrayDeque<Int>()
+    dirPaths.addLast(startDir)
+    relPrefixes.addLast(startRelPrefix)
+    depths.addLast(0)
 
-    while (dirStack.isNotEmpty()) {
-        val (dirPath, relPrefix) = dirStack.removeLast()
+    while (dirPaths.isNotEmpty()) {
+        val dirPath = dirPaths.removeLast()
+        val relPrefix = relPrefixes.removeLast()
+        val depth = depths.removeLast()
         val entries = runCatching { fs.listDir(dirPath) }.getOrDefault(emptyList())
             .sortedWith { a, b -> a.name.compareTo(b.name, ignoreCase = true) }
 
-        val subFrames = ArrayList<Pair<dev.pi.coding.platform.DirEntry, String>>(entries.size)
+        val subPaths = ArrayList<String>(entries.size)
+        val subRels = ArrayList<String>(entries.size)
         for (entry in entries) {
             val rel = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
             if (entry.isDirectory) {
+                if (depth >= maxDepth) continue
                 if (entry.name in DEFAULT_IGNORED_DIRS) continue
                 if (gitIgnore.isIgnored(entry.name, rel, isDir = true)) continue
                 val canonical = fs.realPath(entry.path)
                 if (!visitedDirs.add(canonical)) continue
-                subFrames.add(entry to rel)
+                subPaths.add(entry.path)
+                subRels.add(rel)
             } else {
                 if (gitIgnore.isIgnored(entry.name, rel, isDir = false)) continue
                 if (!onFile(entry.path, rel, -1L)) return
             }
         }
-        for (i in subFrames.lastIndex downTo 0) {
-            val (entry, rel) = subFrames[i]
-            dirStack.addLast(entry.path to rel)
+        for (i in subPaths.lastIndex downTo 0) {
+            dirPaths.addLast(subPaths[i])
+            relPrefixes.addLast(subRels[i])
+            depths.addLast(depth + 1)
         }
     }
 }
+
+/**
+ * Linear-time O(P * T) Thompson NFA glob matcher immune to regex ReDoS and malformed character classes.
+ */
+internal class CompiledGlob private constructor(
+    private val branches: List<CompiledGlobBranch>,
+) {
+    fun matches(text: String): Boolean {
+        for (i in branches.indices) {
+            if (branches[i].matches(text)) return true
+        }
+        return false
+    }
+
+    private class CharClassSpec(
+        val negated: Boolean,
+        val singles: CharArray,
+        val rangeStarts: CharArray,
+        val rangeEnds: CharArray,
+    ) {
+        fun matches(ch: Char): Boolean {
+            var hit = false
+            for (c in singles) {
+                if (ch == c) {
+                    hit = true
+                    break
+                }
+            }
+            if (!hit) {
+                for (i in rangeStarts.indices) {
+                    if (ch >= rangeStarts[i] && ch <= rangeEnds[i]) {
+                        hit = true
+                        break
+                    }
+                }
+            }
+            return if (negated) !hit else hit
+        }
+    }
+
+    private class CompiledGlobBranch(
+        private val ops: IntArray,
+        private val arg: IntArray,
+        private val classes: Array<CharClassSpec>,
+    ) {
+        fun matches(text: String): Boolean {
+            val numStates = ops.size + 1
+            var cur = BooleanArray(numStates)
+            var next = BooleanArray(numStates)
+            cur[0] = true
+            closeEps(cur)
+
+            for (ti in 0 until text.length) {
+                val ch = text[ti]
+                var anyActive = false
+                for (s in 0 until ops.size) {
+                    if (!cur[s]) continue
+                    when (ops[s]) {
+                        OP_LITERAL -> if (ch.code == arg[s]) {
+                            next[s + 1] = true
+                            anyActive = true
+                        }
+                        OP_ANY_NO_SLASH -> if (ch != '/') {
+                            next[s + 1] = true
+                            anyActive = true
+                        }
+                        OP_CHAR_CLASS -> if (classes[arg[s]].matches(ch)) {
+                            next[s + 1] = true
+                            anyActive = true
+                        }
+                        OP_STAR_NO_SLASH -> if (ch != '/') {
+                            next[s] = true
+                            anyActive = true
+                        }
+                        OP_STAR_STAR -> {
+                            next[s] = true
+                            anyActive = true
+                        }
+                    }
+                }
+                if (!anyActive) return false
+                closeEps(next)
+                val tmp = cur
+                cur = next
+                next = tmp
+                next.fill(false)
+            }
+            return cur[ops.size]
+        }
+
+        private fun closeEps(states: BooleanArray) {
+            for (s in 0 until ops.size) {
+                if (!states[s]) continue
+                when (ops[s]) {
+                    OP_STAR_NO_SLASH, OP_STAR_STAR -> states[s + 1] = true
+                    OP_EPS_SPLIT_SKIP -> {
+                        states[s + 1] = true
+                        states[arg[s]] = true
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val OP_LITERAL = 1
+        private const val OP_ANY_NO_SLASH = 2
+        private const val OP_CHAR_CLASS = 3
+        private const val OP_STAR_NO_SLASH = 4
+        private const val OP_STAR_STAR = 5
+        private const val OP_EPS_SPLIT_SKIP = 6
+        private const val MAX_BRACE_BRANCHES = 64
+
+        fun compile(glob: String): CompiledGlob {
+            val norm = glob.replace('\\', '/')
+            val expanded = expandBraces(norm)
+            val branches = ArrayList<CompiledGlobBranch>(expanded.size)
+            for (pat in expanded) {
+                branches.add(compileBranch(pat))
+            }
+            return CompiledGlob(branches)
+        }
+
+        private fun expandBraces(pattern: String): List<String> {
+            var current = listOf(pattern)
+            while (true) {
+                var expandedAny = false
+                val next = ArrayList<String>(current.size)
+                for (p in current) {
+                    val open = p.indexOf('{')
+                    val close = if (open >= 0) p.indexOf('}', open + 1) else -1
+                    val inner = if (open >= 0 && close > open + 1) p.substring(open + 1, close) else null
+                    if (inner != null && ',' in inner) {
+                        val alts = inner.split(',')
+                        if (next.size + alts.size <= MAX_BRACE_BRANCHES) {
+                            val prefix = p.substring(0, open)
+                            val suffix = p.substring(close + 1)
+                            for (alt in alts) next.add(prefix + alt + suffix)
+                            expandedAny = true
+                            continue
+                        }
+                    }
+                    next.add(p)
+                }
+                current = next
+                if (!expandedAny) break
+            }
+            return current
+        }
+
+        private fun compileBranch(pat: String): CompiledGlobBranch {
+            val ops = ArrayList<Int>(pat.length + 4)
+            val args = ArrayList<Int>(pat.length + 4)
+            val classes = ArrayList<CharClassSpec>()
+            var i = 0
+            while (i < pat.length) {
+                val c = pat[i]
+                when {
+                    c == '*' && i + 1 < pat.length && pat[i + 1] == '*' -> {
+                        if (i + 2 < pat.length && pat[i + 2] == '/') {
+                            // (?:.*/)? -> split(s+1, s+3), star_star, literal('/')
+                            val splitIdx = ops.size
+                            ops.add(OP_EPS_SPLIT_SKIP)
+                            args.add(splitIdx + 3)
+                            ops.add(OP_STAR_STAR)
+                            args.add(0)
+                            ops.add(OP_LITERAL)
+                            args.add('/'.code)
+                            i += 3
+                        } else {
+                            if (ops.isEmpty() || ops.last() != OP_STAR_STAR) {
+                                ops.add(OP_STAR_STAR)
+                                args.add(0)
+                            }
+                            i += 2
+                        }
+                    }
+                    c == '*' -> {
+                        if (ops.isEmpty() || (ops.last() != OP_STAR_NO_SLASH && ops.last() != OP_STAR_STAR)) {
+                            ops.add(OP_STAR_NO_SLASH)
+                            args.add(0)
+                        }
+                        i++
+                    }
+                    c == '?' -> {
+                        ops.add(OP_ANY_NO_SLASH)
+                        args.add(0)
+                        i++
+                    }
+                    c == '[' -> {
+                        val close = pat.indexOf(']', i + 1)
+                        val parsed = if (close > i + 1) parseCharClass(pat.substring(i + 1, close)) else null
+                        if (parsed != null) {
+                            ops.add(OP_CHAR_CLASS)
+                            args.add(classes.size)
+                            classes.add(parsed)
+                            i = close + 1
+                        } else {
+                            ops.add(OP_LITERAL)
+                            args.add('['.code)
+                            i++
+                        }
+                    }
+                    else -> {
+                        ops.add(OP_LITERAL)
+                        args.add(c.code)
+                        i++
+                    }
+                }
+            }
+            return CompiledGlobBranch(ops.toIntArray(), args.toIntArray(), classes.toTypedArray())
+        }
+
+        private fun parseCharClass(inner: String): CharClassSpec? {
+            if (inner.isEmpty()) return null
+            var k = 0
+            val negated = inner[0] == '!' || inner[0] == '^'
+            if (negated) k = 1
+            if (k >= inner.length) return null // malformed `[!]` or `[^]` -> treat `[` as literal safely
+            val singles = ArrayList<Char>()
+            val rStarts = ArrayList<Char>()
+            val rEnds = ArrayList<Char>()
+            while (k < inner.length) {
+                val startCh = inner[k]
+                if (k + 2 < inner.length && inner[k + 1] == '-') {
+                    val endCh = inner[k + 2]
+                    if (endCh < startCh) return null // malformed `[z-a]` -> treat safely without crashing block
+                    rStarts.add(startCh)
+                    rEnds.add(endCh)
+                    k += 3
+                } else {
+                    singles.add(startCh)
+                    k++
+                }
+            }
+            return CharClassSpec(negated, singles.toCharArray(), rStarts.toCharArray(), rEnds.toCharArray())
+        }
+    }
+}
+
+internal fun compileGlobMatcher(glob: String): CompiledGlob = CompiledGlob.compile(glob)
 
 internal fun globToRegex(glob: String): Regex = Regex("^${globToRegexPattern(glob)}$")
 

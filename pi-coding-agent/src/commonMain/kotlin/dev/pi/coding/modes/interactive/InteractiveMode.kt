@@ -388,6 +388,7 @@ public class InteractiveMode(
         sessionProvider = { loopController.activeSessionForChrome() },
         loopSnapshotProvider = { loopController.currentSnapshot() },
         focusedLoopTrackProvider = { loopController.focusedTrack() },
+        loopDebugEnabledProvider = { session.settingsManager.getLoopDebugSessionParams() },
     )
 
     public val editor: Editor = Editor(
@@ -2920,6 +2921,8 @@ public class InteractiveMode(
                                 editor.inputFeedbackMode = inputFeedbackMode
                             }
                             editor.theme = currentEditorTheme(isBash = lastEditorBashMode)
+                            loopController.onDebugSettingChanged()
+                            inspectorPanel.invalidate()
                             if (activityLabel == null) editor.invalidate()
                             editor.setAutocompleteProvider(createAutocompleteProvider())
                             val diagSuffix = if (res.diagnostics.isNotEmpty()) " (${res.diagnostics.size} diagnostic(s))" else ""
@@ -3781,6 +3784,25 @@ public class InteractiveMode(
         )
 
         // 1.5 Loop Mode Operations
+        val loopDebugEnabled = session.settingsManager.getLoopDebugSessionParams()
+        entries += PaletteEntry(
+            category = PaletteCategory.LOOP,
+            label = if (loopDebugEnabled) "Loop: Disable Session Param Debug" else "Loop: Enable Session Param Debug",
+            meta = "/settings · loopDebugSessionParams",
+            keywords = "loop debug session params prompt trace dump inspect",
+            onExecute = {
+                val next = !session.settingsManager.getLoopDebugSessionParams()
+                session.settingsManager.setLoopDebugSessionParams(next)
+                runCatching { session.settingsManager.saveGlobal() }
+                loopController.onDebugSettingChanged()
+                inspectorPanel.invalidate()
+                showToast(
+                    if (next) "✓ Loop session debug enabled (saved)" else "✓ Loop session debug disabled (saved)",
+                    InteractiveTheme::success,
+                )
+                tui.renderNow()
+            },
+        )
         if (loopController.isLoopRunningOrPaused()) {
             entries += PaletteEntry(
                 category = PaletteCategory.LOOP,
@@ -4355,6 +4377,15 @@ public class InteractiveMode(
                     description = "Inline ballistic bullet-jump cursor & firework backspace feedback (honors REDUCED_MOTION)",
                 ),
             )
+            add(
+                SettingsItem(
+                    id = "loopDebugSessionParams",
+                    label = "Loop session debug",
+                    currentValue = if (session.settingsManager.getLoopDebugSessionParams()) "on" else "off",
+                    values = listOf("on", "off"),
+                    description = "Inspect & dump every new Loop step session's resolved parameters, prompts, tools, and CLI backend config to <runDir>/debug/",
+                ),
+            )
         }
         val settingsList = SettingsList(
             items = items,
@@ -4419,6 +4450,13 @@ public class InteractiveMode(
                         editor.inputFeedbackMode = next
                         session.settingsManager.setInputFeedback(newValue)
                         runCatching { session.settingsManager.saveGlobal() }
+                    }
+                    "loopDebugSessionParams" -> {
+                        val enabled = newValue == "on"
+                        session.settingsManager.setLoopDebugSessionParams(enabled)
+                        runCatching { session.settingsManager.saveGlobal() }
+                        loopController.onDebugSettingChanged()
+                        inspectorPanel.invalidate()
                     }
                 }
                 tui.renderNow()

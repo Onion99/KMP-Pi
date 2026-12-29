@@ -132,6 +132,7 @@ public class GoogleInteractionsApi(
         val blocks = mutableListOf<ContentBlock>()
         val blockByStepIndex = HashMap<Int, Int>()
         val textAccByStepIndex = HashMap<Int, StreamingTextAccumulator>()
+        val sigAccByStepIndex = HashMap<Int, StringBuilder>()
         val toolArgsByStepIndex = HashMap<Int, StreamingToolJsonAccumulator>()
         var output = initial
         var started = false
@@ -156,7 +157,9 @@ public class GoogleInteractionsApi(
                 }
                 is ThinkingContent -> {
                     val full = textAccByStepIndex.remove(stepIndex)?.fullText() ?: block.thinking
-                    blocks[contentIdx] = block.copy(thinking = full)
+                    val fullSig = sigAccByStepIndex.remove(stepIndex)?.toString()?.takeIf { it.isNotEmpty() }
+                        ?: block.thinkingSignature
+                    blocks[contentIdx] = block.copy(thinking = full, thinkingSignature = fullSig)
                     output = output.copy(content = blocks.toList())
                     stream.send(AssistantMessageEvent.ThinkingEnd(contentIdx, full, output))
                 }
@@ -216,6 +219,9 @@ public class GoogleInteractionsApi(
                             val contentIdx = blocks.lastIndex
                             blockByStepIndex[stepIndex] = contentIdx
                             textAccByStepIndex[stepIndex] = StreamingTextAccumulator()
+                            if (sig != null) {
+                                sigAccByStepIndex[stepIndex] = StringBuilder(sig)
+                            }
                             output = output.copy(content = blocks.toList())
                             stream.send(AssistantMessageEvent.ThinkingStart(contentIdx, output))
                         }
@@ -276,9 +282,10 @@ public class GoogleInteractionsApi(
                         deltaType == "thought_signature" && block is ThinkingContent -> {
                             val sig = delta["signature"]?.jsonPrimitive?.contentOrNull.orEmpty()
                             if (sig.isNotEmpty()) {
-                                val nextSig = (block.thinkingSignature ?: "") + sig
-                                blocks[contentIdx] = block.copy(thinkingSignature = nextSig)
-                                output = output.copy(content = blocks.toList())
+                                val sb = sigAccByStepIndex.getOrPut(stepIndex) {
+                                    StringBuilder(block.thinkingSignature.orEmpty())
+                                }
+                                sb.append(sig)
                             }
                         }
                         deltaType == "arguments_delta" && block is ToolCall -> {
@@ -286,8 +293,10 @@ public class GoogleInteractionsApi(
                             if (argDelta.isNullOrEmpty()) return@executeInteractionsSsePost
                             val acc = toolArgsByStepIndex[stepIndex] ?: return@executeInteractionsSsePost
                             val snapArgs = acc.append(argDelta)
-                            blocks[contentIdx] = block.copy(arguments = snapArgs)
-                            output = output.copy(content = blocks.toList())
+                            if (snapArgs !== block.arguments) {
+                                blocks[contentIdx] = block.copy(arguments = snapArgs)
+                                output = output.copy(content = blocks.toList())
+                            }
                             stream.send(AssistantMessageEvent.ToolCallDelta(contentIdx, argDelta, output))
                         }
                     }
@@ -426,7 +435,14 @@ private fun convertInteractionsSteps(model: Model, context: TranscriptContext): 
     var trailingModelOutputParts: MutableList<JsonObject>? = null
 
     fun flushTrailingModelOutput() {
+        val parts = trailingModelOutputParts ?: return
         trailingModelOutputParts = null
+        steps.add(
+            buildJsonObject {
+                put("type", "model_output")
+                put("content", JsonArray(parts))
+            },
+        )
     }
 
     for (message in messages) {
@@ -483,19 +499,8 @@ private fun convertInteractionsSteps(model: Model, context: TranscriptContext): 
                             val existingParts = trailingModelOutputParts
                             if (existingParts != null) {
                                 existingParts.add(textPart)
-                                steps[steps.lastIndex] = buildJsonObject {
-                                    put("type", "model_output")
-                                    put("content", JsonArray(existingParts.toList()))
-                                }
                             } else {
-                                val parts = mutableListOf(textPart)
-                                trailingModelOutputParts = parts
-                                steps.add(
-                                    buildJsonObject {
-                                        put("type", "model_output")
-                                        put("content", JsonArray(parts.toList()))
-                                    },
-                                )
+                                trailingModelOutputParts = mutableListOf(textPart)
                             }
                         }
                         is ToolCall -> {
@@ -560,6 +565,7 @@ private fun convertInteractionsSteps(model: Model, context: TranscriptContext): 
             else -> Unit
         }
     }
+    flushTrailingModelOutput()
     return steps
 }
 

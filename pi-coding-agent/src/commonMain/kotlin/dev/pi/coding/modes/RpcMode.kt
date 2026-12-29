@@ -1004,6 +1004,7 @@ private suspend fun handleRpcCommand(
             val maxIter = cmd["maxIterations"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
             val verifier = cmd["verifier"]?.jsonPrimitive?.contentOrNull
             val startPaused = cmd["startPaused"]?.jsonPrimitive?.booleanOrNull ?: false
+            val debugSessionParams = cmd["debugSessionParams"]?.jsonPrimitive?.booleanOrNull
             val explicitRunId = cmd["runId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
             val (plan, fromProject) = when {
@@ -1031,6 +1032,7 @@ private suspend fun handleRpcCommand(
                 runId = explicitRunId ?: LoopStartOptions().runId,
                 fromProjectConfig = fromProject,
                 startPaused = startPaused,
+                debugSessionParamsOverride = debugSessionParams,
             )
             val handle = loopHolder.startLocked(scope, emitRawLine) {
                 LoopOrchestrator.start(host = host, plan = plan, options = options, scope = scope)
@@ -1055,6 +1057,7 @@ private suspend fun handleRpcCommand(
                 emit(rpcSuccess(id, type, buildJsonObject { put("runId", current.runId) }))
             } else if (runId != null) {
                 val startPaused = cmd["startPaused"]?.jsonPrimitive?.booleanOrNull ?: false
+                val debugSessionParams = cmd["debugSessionParams"]?.jsonPrimitive?.booleanOrNull
                 val host = LoopRuntimeHost.fromExistingSession(session)
                 val handle = loopHolder.startLocked(scope, emitRawLine) {
                     LoopOrchestrator.resume(
@@ -1062,6 +1065,7 @@ private suspend fun handleRpcCommand(
                         runId = runId,
                         startPaused = startPaused,
                         scope = scope,
+                        debugSessionParamsOverride = debugSessionParams,
                     )
                 }
                 emit(rpcSuccess(id, type, buildJsonObject { put("runId", handle.runId) }))

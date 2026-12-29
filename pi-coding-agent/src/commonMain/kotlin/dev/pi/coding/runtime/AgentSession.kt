@@ -1761,8 +1761,8 @@ public class AgentSession(
                     else -> Unit
                 }
             }
-            statsEntryCount = startIdx + slice.size
-            statsLastEntryId = slice.lastOrNull()?.id ?: lastId
+            statsEntryCount = entryCount
+            statsLastEntryId = lastId
             statsSessionRev = curRev
             statsMsgCount = msgs.size
             statsRef = null

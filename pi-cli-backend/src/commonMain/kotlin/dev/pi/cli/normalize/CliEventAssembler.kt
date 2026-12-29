@@ -45,59 +45,82 @@ public class CliEventAssembler(
         private val creditPerChar: Long = 4L,
         private val maxRetainedChars: Int = 4 * 1024 * 1024,
     ) {
-        private val buffer = StringBuilder()
+        private var buffer = StringBuilder()
+        private var headOffset: Int = 0
         private var cachedSnapshot: String = ""
-        private var lastSnapshotLen: Int = 0
+        private var dirty: Boolean = false
+        private var hasMaterializedOnce: Boolean = false
         private var copyCredit: Long = 0L
         private var truncatedChars: Long = 0L
 
-        val isNotEmpty: Boolean get() = buffer.isNotEmpty() || truncatedChars > 0L
+        private val activeLen: Int get() = buffer.length - headOffset
+
+        val isNotEmpty: Boolean get() = activeLen > 0 || truncatedChars > 0L
 
         fun clear() {
-            buffer.clear()
+            if (buffer.length > 256 * 1024) {
+                buffer = StringBuilder()
+            } else {
+                buffer.clear()
+            }
+            headOffset = 0
             cachedSnapshot = ""
-            lastSnapshotLen = 0
+            dirty = false
+            hasMaterializedOnce = false
             copyCredit = 0L
             truncatedChars = 0L
         }
 
         fun append(delta: String) {
             if (delta.isEmpty()) return
-            if (maxRetainedChars > 0 && buffer.length + delta.length > maxRetainedChars) {
-                val overflow = (buffer.length + delta.length) - maxRetainedChars
-                if (overflow >= buffer.length) {
-                    truncatedChars += buffer.length
+            if (maxRetainedChars > 0 && activeLen + delta.length > maxRetainedChars) {
+                val overflow = (activeLen + delta.length) - maxRetainedChars
+                if (overflow >= activeLen) {
+                    truncatedChars += activeLen.toLong()
                     buffer.clear()
+                    headOffset = 0
                     val takeStart = (delta.length - maxRetainedChars).coerceAtLeast(0)
-                    truncatedChars += takeStart
+                    truncatedChars += takeStart.toLong()
                     buffer.append(delta, takeStart, delta.length)
                 } else {
-                    truncatedChars += overflow
-                    buffer.deleteRange(0, overflow)
+                    truncatedChars += overflow.toLong()
+                    headOffset += overflow
                     buffer.append(delta)
+                    // 2x amortized compaction: shift once per maxRetainedChars instead of on every delta.
+                    if (headOffset >= maxRetainedChars) {
+                        buffer.deleteRange(0, headOffset)
+                        headOffset = 0
+                    }
                 }
-                lastSnapshotLen = -1
+                dirty = true
                 copyCredit += delta.length.toLong() * creditPerChar
                 return
             }
             buffer.append(delta)
+            dirty = true
             copyCredit += delta.length.toLong() * creditPerChar
+        }
+
+        private fun materializeNow(): String {
+            val tail = if (headOffset == 0) buffer.toString() else buffer.substring(headOffset, buffer.length)
+            return if (truncatedChars > 0L) {
+                "[...earlier $truncatedChars chars truncated...]\n$tail"
+            } else {
+                tail
+            }
         }
 
         /** Amortized O(N) preview snapshot (`<= ~4x` total char copies regardless of delta count). */
         fun previewSnapshot(): Pair<String, Boolean> {
-            val len = buffer.length
-            if (len == lastSnapshotLen) return cachedSnapshot to false
-            val shouldMaterialize = lastSnapshotLen <= 0 ||
+            if (!dirty) return cachedSnapshot to false
+            val len = activeLen
+            val shouldMaterialize = !hasMaterializedOnce ||
                 len <= immediateThresholdChars ||
                 copyCredit >= len.toLong()
             if (shouldMaterialize) {
-                cachedSnapshot = if (truncatedChars > 0L) {
-                    "[...earlier $truncatedChars chars truncated...]\n" + buffer.toString()
-                } else {
-                    buffer.toString()
-                }
-                lastSnapshotLen = len
+                cachedSnapshot = materializeNow()
+                hasMaterializedOnce = true
+                dirty = false
                 copyCredit = 0L
                 return cachedSnapshot to true
             }
@@ -105,13 +128,10 @@ public class CliEventAssembler(
         }
 
         fun fullText(): String {
-            if (buffer.length != lastSnapshotLen) {
-                cachedSnapshot = if (truncatedChars > 0L) {
-                    "[...earlier $truncatedChars chars truncated...]\n" + buffer.toString()
-                } else {
-                    buffer.toString()
-                }
-                lastSnapshotLen = buffer.length
+            if (dirty) {
+                cachedSnapshot = materializeNow()
+                hasMaterializedOnce = true
+                dirty = false
                 copyCredit = 0L
             }
             return cachedSnapshot
@@ -301,9 +321,13 @@ public class CliEventAssembler(
         outputDelta: String? = null,
         diff: String? = null,
         firstChangedLine: Int? = null,
+        replaceOutput: Boolean = false,
     ) {
         if (finished) return
         val state = activeTools[callId] ?: return
+        if (replaceOutput) {
+            state.outputAcc.clear()
+        }
         if (!outputDelta.isNullOrEmpty()) state.outputAcc.append(outputDelta)
         val diffChanged = !diff.isNullOrBlank() && diff != state.lastDiff
         if (diffChanged) state.lastDiff = diff

@@ -63,11 +63,21 @@ public object LoopPlanValidator {
                 issues += warning("ROLE_KEY_MISMATCH", rolePath, "Role map key '$key' differs from role.id '${role.id}'")
             }
             if (fromProjectConfig && !projectTrusted) {
-                if (role.cliPermission == CliPermissionPolicy.AUTO || role.cliPermission == CliPermissionPolicy.YOLO) {
+                if (role.cliPermission == CliPermissionPolicy.ACCEPT_EDITS ||
+                    role.cliPermission == CliPermissionPolicy.AUTO ||
+                    role.cliPermission == CliPermissionPolicy.YOLO
+                ) {
                     issues += error(
                         "UNTRUSTED_CLI_PERMISSION",
                         "$rolePath.cliPermission",
                         "Untrusted project loop config cannot escalate role '${role.id}' to ${role.cliPermission}",
+                    )
+                }
+                if (role.enableMcp == true) {
+                    issues += error(
+                        "UNTRUSTED_MCP_ACCESS",
+                        "$rolePath.enableMcp",
+                        "Untrusted project loop config cannot enable MCP tools for role '${role.id}'; trust this project first",
                     )
                 }
                 if (!role.readOnly && !role.noTools) {

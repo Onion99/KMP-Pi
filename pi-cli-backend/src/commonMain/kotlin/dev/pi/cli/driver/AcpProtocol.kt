@@ -524,7 +524,7 @@ public object AcpProtocol {
             providerId = providerId,
             kind = reqKind,
             title = title,
-            detail = rawInput.toString().take(300),
+            detail = dev.pi.cli.util.formatJsonPreview(rawInput, 300),
             command = rawInput.str("command") ?: rawInput.str("CommandLine"),
             filePath = rawInput.str("path") ?: rawInput.str("TargetFile") ?: rawInput.str("file_path"),
             rawArguments = rawInput,

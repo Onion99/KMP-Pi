@@ -27,35 +27,38 @@ public object OutputGuard {
         maxImageBase64Bytes: Int = DEFAULT_MAX_IMAGE_BASE64_BYTES,
     ): AgentToolResult {
         if (maxBytes <= 0 || result.content.isEmpty()) return result
-        var totalTextBytes = 0
-        var totalImageBytes = 0
+        val maxBytesLong = maxBytes.toLong()
+        val maxImageBytesLong = maxImageBase64Bytes.toLong()
+        var totalTextBytes = 0L
+        var totalImageBytes = 0L
         var hasOversizedImage = false
         for (block in result.content) {
             when (block) {
-                is TextContent -> totalTextBytes += utf8ByteLength(block.text)
+                is TextContent -> totalTextBytes += utf8ByteLength(block.text).toLong()
                 is ImageContent -> {
-                    totalImageBytes += block.data.length
-                    if (maxImageBase64Bytes > 0 && totalImageBytes > maxImageBase64Bytes) {
+                    totalImageBytes += block.data.length.toLong()
+                    if (maxImageBytesLong > 0L && totalImageBytes > maxImageBytesLong) {
                         hasOversizedImage = true
                     }
                 }
                 else -> Unit
             }
         }
-        if (totalTextBytes <= maxBytes && !hasOversizedImage) return result
+        if (totalTextBytes <= maxBytesLong && !hasOversizedImage) return result
 
         val textParts = mutableListOf<String>()
         val otherBlocks = mutableListOf<ContentBlock>()
-        var keptImageBytes = 0
+        var keptImageBytes = 0L
         var droppedImages = 0
         for (block in result.content) {
             when (block) {
                 is TextContent -> textParts += block.text
                 is ImageContent -> {
-                    if (maxImageBase64Bytes > 0 && keptImageBytes + block.data.length > maxImageBase64Bytes) {
+                    val imgLen = block.data.length.toLong()
+                    if (maxImageBytesLong > 0L && keptImageBytes + imgLen > maxImageBytesLong) {
                         droppedImages++
                     } else {
-                        keptImageBytes += block.data.length
+                        keptImageBytes += imgLen
                         otherBlocks += block
                     }
                 }
@@ -66,7 +69,7 @@ public object OutputGuard {
         val combined = textParts.joinToString("\n")
         val finalBlocks = mutableListOf<ContentBlock>()
         var spillPath: String? = null
-        if (totalTextBytes > maxBytes) {
+        if (totalTextBytes > maxBytesLong) {
             val safeToolName = sanitizeTempFileComponent(toolName, "tool")
             spillPath = runCatching {
                 val path = fs.createTempFile("pi-tool-$safeToolName-", ".log")

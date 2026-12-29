@@ -254,6 +254,13 @@ private object LinuxDebugLogManager {
         }
     }
 
+    fun close(path: String) {
+        lock.withLock {
+            val buf = buffers.remove(path) ?: return@withLock
+            flushLocked(buf, closeAfter = true)
+        }
+    }
+
     fun flushAll() {
         lock.withLock {
             val list = buffers.values.toList()
@@ -287,6 +294,10 @@ internal actual fun nativeAppendDebugLogLine(path: String, line: String) {
 
 internal actual fun nativeFlushCliDebugLogs() {
     LinuxDebugLogManager.flushAll()
+}
+
+internal actual fun nativeCloseCliDebugLog(path: String) {
+    LinuxDebugLogManager.close(path)
 }
 
 private fun readLinuxFileStamp(path: String): Pair<Long, Long>? = memScoped {

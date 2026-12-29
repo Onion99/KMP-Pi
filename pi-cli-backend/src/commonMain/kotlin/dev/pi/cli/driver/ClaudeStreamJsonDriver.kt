@@ -683,7 +683,7 @@ public class ClaudeStreamJsonDriver(
                 providerId = providerId,
                 kind = if (toolName.equals("Bash", ignoreCase = true)) CliApprovalRequest.Kind.COMMAND else CliApprovalRequest.Kind.PERMISSION,
                 title = "Claude requests approval for $toolName",
-                detail = input.toString().take(300),
+                detail = dev.pi.cli.util.formatJsonPreview(input, 300),
                 command = input.str("command"),
                 filePath = input.str("file_path") ?: input.str("path"),
                 rawArguments = input,

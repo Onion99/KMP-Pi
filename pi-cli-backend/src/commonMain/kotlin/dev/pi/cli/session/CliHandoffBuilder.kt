@@ -121,7 +121,7 @@ public object CliHandoffBuilder {
             if (text.isNotEmpty()) parts += text
             val calls = asst.toolCalls()
             if (calls.isNotEmpty()) {
-                val summary = calls.joinToString(", ") { tc -> "${tc.name}(${tc.arguments.toString().take(120)})" }
+                val summary = calls.joinToString(", ") { tc -> "${tc.name}(${dev.pi.cli.util.formatJsonPreview(tc.arguments, 120)})" }
                 parts += "Tools invoked: $summary"
             }
             return if (parts.isNotEmpty()) "[Assistant (${asst.provider}/${asst.responseModel ?: asst.model})]\n${parts.joinToString("\n")}" else null

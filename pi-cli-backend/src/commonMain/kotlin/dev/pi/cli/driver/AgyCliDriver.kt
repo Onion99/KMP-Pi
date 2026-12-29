@@ -350,6 +350,7 @@ public class AgyCliDriver(
         var terminalStop = StopReason.STOP
         var terminalErr: String? = null
         val startedStepTools = HashSet<String>()
+        val seenStepToolOutput = HashMap<String, String>()
         try {
             val promptBody = buildString {
                 val sysParts = buildList {
@@ -430,6 +431,7 @@ public class AgyCliDriver(
                                     val errMsg = toolInfo?.str("error") ?: step.str("error")
                                     when (state) {
                                         "DONE", "COMPLETED", "ERROR", "FAILED", "CANCELLED", "CANCELED" -> {
+                                            seenStepToolOutput.remove(id)
                                             val isShell = assembler.isShellTool(id)
                                             val exitCode = if (isShell) AcpProtocol.extractExitCodeFromShellOutput(out) else null
                                             val failed = state == "ERROR" || state == "FAILED" || state == "CANCELLED" || state == "CANCELED" ||
@@ -443,7 +445,22 @@ public class AgyCliDriver(
                                         }
                                         else -> {
                                             if (out.isNotEmpty()) {
-                                                assembler.onToolUpdate(callId = id, outputDelta = out)
+                                                val prev = seenStepToolOutput[id]
+                                                if (prev == null) {
+                                                    seenStepToolOutput[id] = out
+                                                    assembler.onToolUpdate(callId = id, outputDelta = out)
+                                                } else if (out.length > prev.length &&
+                                                    (prev.length <= 128 && out.startsWith(prev) ||
+                                                        prev.length > 128 && out.regionMatches(0, prev, 0, 64) &&
+                                                        out.regionMatches(prev.length - 64, prev, prev.length - 64, 64))
+                                                ) {
+                                                    val delta = out.substring(prev.length)
+                                                    seenStepToolOutput[id] = out
+                                                    assembler.onToolUpdate(callId = id, outputDelta = delta)
+                                                } else if (out != prev) {
+                                                    seenStepToolOutput[id] = out
+                                                    assembler.onToolUpdate(callId = id, outputDelta = out, replaceOutput = true)
+                                                }
                                             }
                                         }
                                     }

@@ -2,6 +2,8 @@ package dev.pi.coding.modes.interactive.loop
 
 import dev.pi.coding.loop.LoopRunSnapshot
 import dev.pi.coding.loop.LoopRunStatus
+import dev.pi.coding.loop.LoopSessionDebugFormatter
+import dev.pi.coding.loop.LoopStepSessionDebugSnapshot
 import dev.pi.coding.loop.StepExecutionRecord
 import dev.pi.coding.loop.TrackRunStatus
 import dev.pi.coding.modes.interactive.InteractiveTheme
@@ -20,6 +22,7 @@ public data class TrackCompletedStepView(
     val record: StepExecutionRecord,
     val tools: List<TrackToolEntry>,
     val textTail: String,
+    val debugSnapshot: LoopStepSessionDebugSnapshot? = null,
 )
 
 public data class TrackViewSnapshot(
@@ -27,6 +30,7 @@ public data class TrackViewSnapshot(
     val activeStepId: String? = null,
     val activeRoleId: String? = null,
     val activeIteration: Int = 0,
+    val activeDebugSnapshot: LoopStepSessionDebugSnapshot? = null,
     val liveText: String = "",
     val liveThinking: String = "",
     val liveTools: List<TrackToolEntry> = emptyList(),
@@ -43,9 +47,11 @@ public data class TrackViewSnapshot(
 public class LoopLaneBarComponent(
     private val snapshotProvider: () -> LoopRunSnapshot?,
     private val focusedTrackProvider: () -> String?, // null = Overview (0)
+    private val debugEnabledProvider: () -> Boolean = { false },
 ) : Component {
     private var cachedSnap: LoopRunSnapshot? = null
     private var cachedFocus: String? = null
+    private var cachedDebugEnabled: Boolean = false
     private var cachedWidth: Int = -1
     private var cachedThemeVer: Long = -1L
     private var cachedLines: List<String>? = null
@@ -58,8 +64,15 @@ public class LoopLaneBarComponent(
     override fun render(width: Int): List<String> {
         val snap = snapshotProvider() ?: return emptyList()
         val focus = focusedTrackProvider()
+        val debugEnabled = debugEnabledProvider()
         val themeVer = InteractiveTheme.version
-        if (cachedLines != null && cachedSnap === snap && cachedFocus == focus && cachedWidth == width && cachedThemeVer == themeVer) {
+        if (cachedLines != null &&
+            cachedSnap === snap &&
+            cachedFocus == focus &&
+            cachedDebugEnabled == debugEnabled &&
+            cachedWidth == width &&
+            cachedThemeVer == themeVer
+        ) {
             return cachedLines!!
         }
 
@@ -69,7 +82,7 @@ public class LoopLaneBarComponent(
             LoopRunStatus.COMPLETED -> InteractiveTheme.accent("✓ DONE")
             LoopRunStatus.FAILED -> InteractiveTheme.error("✗ FAIL")
             else -> InteractiveTheme.muted("· ${snap.status.name}")
-        }
+        } + if (debugEnabled) " " + InteractiveTheme.warning("[DBG]") else ""
 
         val tabs = buildList {
             val ovLabel = "0:Overview"
@@ -100,6 +113,7 @@ public class LoopLaneBarComponent(
 
         cachedSnap = snap
         cachedFocus = focus
+        cachedDebugEnabled = debugEnabled
         cachedWidth = width
         cachedThemeVer = themeVer
         cachedLines = out
@@ -193,8 +207,12 @@ public class LoopStepSummaryCardComponent(
  */
 public class LoopOverviewComponent(
     private val snapshotProvider: () -> LoopRunSnapshot?,
+    private val debugEnabledProvider: () -> Boolean = { false },
+    private val recentDebugSnapshotsProvider: () -> List<LoopStepSessionDebugSnapshot> = { emptyList() },
 ) : Component {
     private var cachedSnap: LoopRunSnapshot? = null
+    private var cachedDebugEnabled: Boolean = false
+    private var cachedDebugSnapshotsRef: List<LoopStepSessionDebugSnapshot>? = null
     private var cachedWidth: Int = -1
     private var cachedThemeVer: Long = -1L
     private var cachedLines: List<String>? = null
@@ -206,8 +224,16 @@ public class LoopOverviewComponent(
 
     override fun render(width: Int): List<String> {
         val snap = snapshotProvider() ?: return emptyList()
+        val debugEnabled = debugEnabledProvider()
+        val debugSnapshots = recentDebugSnapshotsProvider()
         val themeVer = InteractiveTheme.version
-        if (cachedLines != null && cachedSnap === snap && cachedWidth == width && cachedThemeVer == themeVer) {
+        if (cachedLines != null &&
+            cachedSnap === snap &&
+            cachedDebugEnabled == debugEnabled &&
+            cachedDebugSnapshotsRef === debugSnapshots &&
+            cachedWidth == width &&
+            cachedThemeVer == themeVer
+        ) {
             return cachedLines!!
         }
 
@@ -256,7 +282,26 @@ public class LoopOverviewComponent(
             }
         }
 
+        if (debugEnabled || debugSnapshots.isNotEmpty()) {
+            addRow("")
+            val stateLabel = if (debugEnabled) "ON" else "OFF"
+            addRow(AnsiColors.bold(InteractiveTheme.warning("Session Debug ($stateLabel · ${debugSnapshots.size} captured · /loop debug)")))
+            if (debugSnapshots.isEmpty()) {
+                addRow(InteractiveTheme.muted("Waiting for next new Loop step session..."))
+            } else {
+                for (dbg in debugSnapshots.takeLast(3)) {
+                    addRow(InteractiveTheme.secondary("• ${LoopSessionDebugFormatter.formatOneLineSummary(dbg)}"))
+                }
+                val latestDump = debugSnapshots.last().let { it.readableDumpFile ?: it.dumpFile }
+                if (!latestDump.isNullOrBlank()) {
+                    addRow(InteractiveTheme.muted("Latest dump: $latestDump"))
+                }
+            }
+        }
+
         cachedSnap = snap
+        cachedDebugEnabled = debugEnabled
+        cachedDebugSnapshotsRef = debugSnapshots
         cachedWidth = width
         cachedThemeVer = themeVer
         cachedLines = lines
@@ -341,6 +386,11 @@ public class LoopTrackViewportComponent(
             for (exp in view.expandedSteps) {
                 val rec = exp.record
                 addRow(InteractiveTheme.accent("─ [${rec.trackId} · ${rec.roleId} · ${rec.stepId} #${rec.iteration} -> ${rec.verdict}]"))
+                exp.debugSnapshot?.let { dbg ->
+                    for (dbgLine in LoopSessionDebugFormatter.formatCompactLines(dbg)) {
+                        addRow(InteractiveTheme.muted("  $dbgLine"))
+                    }
+                }
                 if (exp.tools.isNotEmpty()) {
                     val toolSummary = exp.tools.takeLast(8).joinToString("  ") { t ->
                         val mark = if (t.isError) "✗" else "✓"
@@ -365,6 +415,13 @@ public class LoopTrackViewportComponent(
                         ),
                     ),
                 )
+                view.activeDebugSnapshot?.let { dbg ->
+                    val dbgLines = LoopSessionDebugFormatter.formatCompactLines(dbg)
+                    dbgLines.forEachIndexed { idx, dbgLine ->
+                        val styled = if (idx == 0) InteractiveTheme.warning("  $dbgLine") else InteractiveTheme.muted("  $dbgLine")
+                        addRow(styled)
+                    }
+                }
                 if (view.liveTools.isNotEmpty()) {
                     val toolLine = view.liveTools.takeLast(8).joinToString("  ") { t ->
                         val badge = when {

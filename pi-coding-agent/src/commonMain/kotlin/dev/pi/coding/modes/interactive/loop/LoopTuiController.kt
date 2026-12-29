@@ -17,7 +17,9 @@ import dev.pi.coding.loop.LoopRunHandle
 import dev.pi.coding.loop.LoopRunSnapshot
 import dev.pi.coding.loop.LoopRunStatus
 import dev.pi.coding.loop.LoopRuntimeHost
+import dev.pi.coding.loop.LoopSessionDebugFormatter
 import dev.pi.coding.loop.LoopStartOptions
+import dev.pi.coding.loop.LoopStepSessionDebugSnapshot
 import dev.pi.coding.loop.StepExecutionRecord
 import dev.pi.coding.runtime.AgentSession
 import dev.pi.coding.runtime.AgentSessionEvent
@@ -35,6 +37,7 @@ private const val MAX_LIVE_TEXT_CHARS: Int = 8_000
 private const val MAX_LIVE_THINKING_CHARS: Int = 2_000
 private const val MAX_LIVE_TOOLS_PER_STEP: Int = 24
 private const val MAX_COMPLETED_TEXT_TAIL_CHARS: Int = 1_200
+private const val MAX_RECENT_DEBUG_SNAPSHOTS: Int = 32
 
 /**
  * Bridges [LoopOrchestrator] with [dev.pi.coding.modes.interactive.InteractiveMode]:
@@ -69,14 +72,21 @@ public class LoopTuiController(
 
     private val trackViewLock: PiLock = createPiLock()
     private val trackBuffers = LinkedHashMap<String, TrackViewBuffer>()
+    private val recentDebugBuffer = ArrayDeque<LoopStepSessionDebugSnapshot>()
+
+    @Volatile
+    private var recentDebugSnapshotList: List<LoopStepSessionDebugSnapshot> = emptyList()
 
     public val laneBarComponent: LoopLaneBarComponent = LoopLaneBarComponent(
         snapshotProvider = { lastSnapshot },
         focusedTrackProvider = { focusedTrackId },
+        debugEnabledProvider = { isDebugSessionParamsEnabled() },
     )
 
     public val overviewComponent: LoopOverviewComponent = LoopOverviewComponent(
         snapshotProvider = { lastSnapshot },
+        debugEnabledProvider = { isDebugSessionParamsEnabled() },
+        recentDebugSnapshotsProvider = { recentDebugSnapshotList },
     )
 
     public val trackViewportComponent: LoopTrackViewportComponent = LoopTrackViewportComponent(
@@ -106,6 +116,18 @@ public class LoopTuiController(
 
     public fun focusedTrack(): String? = focusedTrackId
 
+    public fun isDebugSessionParamsEnabled(): Boolean =
+        hostSession.settingsManager.getLoopDebugSessionParams()
+
+    public fun recentDebugSnapshots(): List<LoopStepSessionDebugSnapshot> =
+        recentDebugSnapshotList
+
+    public fun onDebugSettingChanged() {
+        laneBarComponent.invalidate()
+        activeViewportComponent.invalidate()
+        onRenderRequested()
+    }
+
     public fun activeSessionForChrome(): AgentSession {
         val h = activeHandle ?: return hostSession
         val focus = focusedTrackId
@@ -122,7 +144,8 @@ public class LoopTuiController(
     public fun compactHudLine(): String? {
         val snap = lastSnapshot ?: return null
         val focus = focusedTrackId ?: "overview"
-        return "LOOP[${snap.status.name.lowercase()}] ${snap.totalSteps}st · $focus"
+        val dbg = if (isDebugSessionParamsEnabled()) " · DBG" else ""
+        return "LOOP[${snap.status.name.lowercase()}] ${snap.totalSteps}st · $focus$dbg"
     }
 
     public fun startFromSpec(
@@ -336,6 +359,7 @@ public class LoopTuiController(
                   /loop pause | continue | step     Pause, resume, or single-step loop execution
                   /loop steer <text> | note <text>  Steer active step or queue directive for next session
                   /loop focus <0|overview|1..9|id>  Switch viewport focus (shortcuts: Alt+0..9, Alt+P)
+                  /loop debug [on|off|list|latest|N|id]  Toggle or inspect new Loop session parameters
                   /loop stop | clear                Stop active loop or clear finished loop banner
                 """.trimIndent(),
                 false,
@@ -465,6 +489,7 @@ public class LoopTuiController(
                     onNotice("Usage: /loop focus <0|overview|1..9|trackId>", true, false)
                 }
             }
+            "debug" -> handleDebugSubcommand(rest)
             "stop" -> {
                 val h = activeHandle
                 if (h == null || !h.isActive) {
@@ -484,7 +509,11 @@ public class LoopTuiController(
                     activeHandle = null
                     lastSnapshot = null
                     focusedTrackId = null
-                    trackViewLock.withLock { trackBuffers.clear() }
+                    trackViewLock.withLock {
+                        trackBuffers.clear()
+                        recentDebugBuffer.clear()
+                        recentDebugSnapshotList = emptyList()
+                    }
                     laneBarComponent.invalidate()
                     activeViewportComponent.invalidate()
                     onRenderRequested()
@@ -572,7 +601,11 @@ public class LoopTuiController(
         lastSnapshot = handle.snapshot.value
         escPauseArmed = false
         focusedTrackId = null // Start in Overview so multi-lane progress is immediately visible
-        trackViewLock.withLock { trackBuffers.clear() }
+        trackViewLock.withLock {
+            trackBuffers.clear()
+            recentDebugBuffer.clear()
+            recentDebugSnapshotList = emptyList()
+        }
         laneBarComponent.invalidate()
         activeViewportComponent.invalidate()
         onRenderRequested()
@@ -595,6 +628,21 @@ public class LoopTuiController(
                         }
                         activeViewportComponent.invalidate()
                         onStepComponentAdded(ev.trackId, ev.stepId, ev.roleId, ev.iteration, true, null)
+                        onRenderRequested()
+                    }
+                    is LoopEvent.StepSessionDebug -> {
+                        val dbg = ev.snapshot
+                        trackViewLock.withLock {
+                            trackBuffers.getOrPut(dbg.trackId) { TrackViewBuffer(dbg.trackId) }
+                                .onStepSessionDebug(dbg)
+                            recentDebugBuffer.addLast(dbg)
+                            while (recentDebugBuffer.size > MAX_RECENT_DEBUG_SNAPSHOTS) {
+                                recentDebugBuffer.removeFirst()
+                            }
+                            recentDebugSnapshotList = recentDebugBuffer.toList()
+                        }
+                        activeViewportComponent.invalidate()
+                        onNotice("[loop:debug] ${LoopSessionDebugFormatter.formatOneLineSummary(dbg)}", false, false)
                         onRenderRequested()
                     }
                     is LoopEvent.StepSessionEvent -> {
@@ -652,6 +700,88 @@ public class LoopTuiController(
         }
     }
 
+    private fun handleDebugSubcommand(rest: String) {
+        val arg = rest.trim()
+        when (arg.lowercase()) {
+            "on", "true", "1", "enable" -> {
+                hostSession.settingsManager.setLoopDebugSessionParams(true)
+                runCatching { hostSession.settingsManager.saveGlobal() }
+                onDebugSettingChanged()
+                onToast("Loop session debug enabled (saved)")
+                onNotice(
+                    "Loop session debug is now ON. Every new Loop step session will emit resolved parameters and dump full JSON/Markdown snapshots to <runDir>/debug/.",
+                    false,
+                    false,
+                )
+                return
+            }
+            "off", "false", "0", "disable" -> {
+                hostSession.settingsManager.setLoopDebugSessionParams(false)
+                runCatching { hostSession.settingsManager.saveGlobal() }
+                onDebugSettingChanged()
+                onToast("Loop session debug disabled (saved)")
+                onNotice("Loop session debug is now OFF.", false, false)
+                return
+            }
+        }
+
+        val allSnapshots = recentDebugSnapshotList.ifEmpty {
+            activeHandle?.store?.readStepSessionDebugSnapshots().orEmpty()
+        }
+        val stateLabel = if (isDebugSessionParamsEnabled()) "ON" else "OFF"
+
+        if (arg.equals("list", ignoreCase = true)) {
+            if (allSnapshots.isEmpty()) {
+                onNotice(
+                    "Loop session debug is $stateLabel · no step snapshots captured yet. Enable via /settings or `/loop debug on`.",
+                    false,
+                    false,
+                )
+            } else {
+                val body = buildString {
+                    appendLine("Captured Loop Session Debug Snapshots (${allSnapshots.size}, setting=$stateLabel):")
+                    allSnapshots.forEachIndexed { idx, s ->
+                        appendLine("  ${idx + 1}. ${LoopSessionDebugFormatter.formatOneLineSummary(s)} (id=${s.stepRunId})")
+                    }
+                    appendLine("Use `/loop debug <1..${allSnapshots.size}>` or `/loop debug <stepRunId>` to inspect full details.")
+                }.trimEnd()
+                onNotice(body, false, false)
+            }
+            return
+        }
+
+        if (allSnapshots.isEmpty()) {
+            onNotice(
+                "Loop session debug is $stateLabel · no step snapshots captured in this run yet. Toggle via `/settings` (Loop session debug) or `/loop debug on`.",
+                false,
+                false,
+            )
+            return
+        }
+
+        val selected = when {
+            arg.isEmpty() || arg.equals("latest", ignoreCase = true) -> allSnapshots.last()
+            arg.toIntOrNull() != null -> {
+                val oneBased = arg.toInt()
+                allSnapshots.getOrNull(oneBased - 1)
+            }
+            else -> allSnapshots.lastOrNull {
+                it.stepRunId.equals(arg, ignoreCase = true) ||
+                    it.stepRunId.contains(arg, ignoreCase = true) ||
+                    it.stepId.equals(arg, ignoreCase = true)
+            }
+        }
+        if (selected == null) {
+            onNotice(
+                "No captured session debug snapshot matching '$arg' (captured=${allSnapshots.size}). Use `/loop debug list` to view available entries.",
+                true,
+                false,
+            )
+            return
+        }
+        onNotice(LoopSessionDebugFormatter.formatDetailedReport(selected), false, false)
+    }
+
     /**
      * Bounded per-track streaming transcript buffer retaining live text/thinking/tool deltas,
      * the latest [MAX_EXPANDED_LOOP_STEPS] detailed steps, and [MAX_FOLDED_TRACK_STEPS] folded cards.
@@ -660,6 +790,7 @@ public class LoopTuiController(
         private var activeStepId: String? = null
         private var activeRoleId: String? = null
         private var activeIteration: Int = 0
+        private var activeDebugSnapshot: LoopStepSessionDebugSnapshot? = null
         private val liveText = StringBuilder()
         private val liveThinking = StringBuilder()
         private val liveTools = ArrayDeque<TrackToolEntry>()
@@ -672,9 +803,20 @@ public class LoopTuiController(
             activeStepId = stepId
             activeRoleId = roleId
             activeIteration = iteration
+            activeDebugSnapshot = null
             liveText.clear()
             liveThinking.clear()
             liveTools.clear()
+            version++
+        }
+
+        fun onStepSessionDebug(snapshot: LoopStepSessionDebugSnapshot) {
+            if (activeStepId == null) {
+                activeStepId = snapshot.stepId
+                activeRoleId = snapshot.roleId
+                activeIteration = snapshot.iteration
+            }
+            activeDebugSnapshot = snapshot
             version++
         }
 
@@ -735,6 +877,7 @@ public class LoopTuiController(
                     record = record,
                     tools = liveTools.toList(),
                     textTail = tail,
+                    debugSnapshot = activeDebugSnapshot,
                 ),
             )
             while (expandedSteps.size > MAX_EXPANDED_LOOP_STEPS) {
@@ -748,6 +891,7 @@ public class LoopTuiController(
             activeStepId = null
             activeRoleId = null
             activeIteration = record.iteration
+            activeDebugSnapshot = null
             liveText.clear()
             liveThinking.clear()
             liveTools.clear()
@@ -759,6 +903,7 @@ public class LoopTuiController(
             activeStepId = activeStepId,
             activeRoleId = activeRoleId,
             activeIteration = activeIteration,
+            activeDebugSnapshot = activeDebugSnapshot,
             liveText = liveText.toString(),
             liveThinking = liveThinking.toString(),
             liveTools = liveTools.toList(),

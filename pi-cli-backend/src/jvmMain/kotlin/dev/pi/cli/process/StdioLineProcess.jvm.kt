@@ -250,6 +250,12 @@ private object AsyncDebugLogManager {
         }
     }
 
+    fun close(path: String) {
+        val normKey = File(path).absolutePath
+        val worker = writers.remove(normKey) ?: return
+        worker.flushAndClose()
+    }
+
     fun flushAndCloseAll() {
         val snapshot = writers.entries.toList()
         for ((key, worker) in snapshot) {
@@ -265,6 +271,10 @@ public actual fun appendDebugLogLine(path: String, line: String) {
 
 public actual fun flushCliDebugLogs() {
     AsyncDebugLogManager.flushAndCloseAll()
+}
+
+public actual fun closeCliDebugLog(path: String) {
+    AsyncDebugLogManager.close(path)
 }
 
 // =================================================================================================
@@ -668,6 +678,26 @@ internal fun clearJvmResolveCaches() {
     exePathCache.clear()
 }
 
+private fun isWindowsBatchFilePath(path: String): Boolean {
+    val normalized = path.trimEnd('.', ' ')
+    return normalized.endsWith(".cmd", ignoreCase = true) || normalized.endsWith(".bat", ignoreCase = true)
+}
+
+internal fun rejectUnsafeWindowsBatchArgs(command: String, args: List<String>) {
+    for (arg in args) {
+        for (ch in arg) {
+            if (ch == '\r' || ch == '\n' || ch == '\u0000' ||
+                ch == '&' || ch == '|' || ch == '<' || ch == '>' ||
+                ch == '^' || ch == '%' || ch == '!' || ch == '"'
+            ) {
+                throw IllegalArgumentException(
+                    "Refusing unsafe Windows batch argument containing cmd.exe metacharacter '${ch}' for command: $command",
+                )
+            }
+        }
+    }
+}
+
 internal fun resolveLaunchCommand(
     command: String,
     args: List<String>,
@@ -676,19 +706,20 @@ internal fun resolveLaunchCommand(
 ): List<String> {
     val now = System.currentTimeMillis()
     val cacheKey = buildEnvCacheKey(command, cwd, env)
-    launchPrefixCache[cacheKey]?.let { hit ->
-        if (now < hit.expiresAtMs) {
-            return if (args.isEmpty()) hit.prefix else hit.prefix + args
+    val prefix = launchPrefixCache[cacheKey]?.takeIf { now < it.expiresAtMs }?.prefix ?: run {
+        val resolved = resolveJvmExecutableCached(command, cwd, env) ?: command
+        val computed = if (isJvmWindows() && isWindowsBatchFilePath(resolved)) {
+            unwrapWindowsNpmCmdShim(File(resolved), env) ?: listOf(resolved)
+        } else {
+            listOf(resolved)
         }
+        if (launchPrefixCache.size >= RESOLVE_CACHE_MAX_SIZE) launchPrefixCache.clear()
+        launchPrefixCache[cacheKey] = CachedLaunchPrefix(computed, now + RESOLVE_CACHE_TTL_MS)
+        computed
     }
-    val resolved = resolveJvmExecutableCached(command, cwd, env) ?: command
-    val prefix = if (isJvmWindows() && (resolved.endsWith(".cmd", ignoreCase = true) || resolved.endsWith(".bat", ignoreCase = true))) {
-        unwrapWindowsNpmCmdShim(File(resolved), env) ?: listOf(resolved)
-    } else {
-        listOf(resolved)
+    if (isJvmWindows() && prefix.size == 1 && isWindowsBatchFilePath(prefix[0])) {
+        rejectUnsafeWindowsBatchArgs(prefix[0], args)
     }
-    if (launchPrefixCache.size >= RESOLVE_CACHE_MAX_SIZE) launchPrefixCache.clear()
-    launchPrefixCache[cacheKey] = CachedLaunchPrefix(prefix, now + RESOLVE_CACHE_TTL_MS)
     return if (args.isEmpty()) prefix else prefix + args
 }
 

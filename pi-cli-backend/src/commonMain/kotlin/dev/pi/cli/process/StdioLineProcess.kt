@@ -107,6 +107,8 @@ public expect fun appendDebugLogLine(path: String, line: String)
 
 public expect fun flushCliDebugLogs()
 
+public expect fun closeCliDebugLog(path: String)
+
 public expect fun cliFileFingerprint(path: String): String?
 
 public expect fun cliAuthMetadataFingerprint(providerId: String): String

@@ -5,11 +5,15 @@ import dev.pi.ai.api.ApiRegistry
 import dev.pi.ai.auth.AuthManager
 import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
+import dev.pi.ai.model.isCliBackend
 import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.createPiLock
+import dev.pi.ai.util.currentTimeMillis
+import dev.pi.ai.util.formatIsoUtc
 import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.driver.CliMcpServerSpec
 import dev.pi.cli.process.CliProcessPool
+import dev.pi.cli.process.appendDebugLogLine
 import dev.pi.cli.session.CliBackendRegistry
 import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.extensions.NoOpExtensionUiContext
@@ -297,9 +301,55 @@ public class TrackSessionManager(
     private val trackSessionsDir: String,
     private val roleBaseUiContext: (roleId: String) -> ExtensionUiContext = { host.uiContextProvider() },
 ) {
+    internal class DynamicCliDebugSink(private val fs: FileSystem) {
+        private val lock: PiLock = createPiLock()
+
+        @Volatile
+        private var activeTarget: Pair<String, String>? = null // path to stepTag
+
+        @Volatile
+        private var preparedDir: String? = null
+
+        fun activate(path: String?, stepTag: String) {
+            activeTarget = if (path.isNullOrBlank()) null else (path to stepTag)
+        }
+
+        fun deactivate() {
+            activeTarget = null
+        }
+
+        fun activeSinkOrNull(): ((String, String) -> Unit)? = if (activeTarget != null) sink else null
+
+        private val sink: (String, String) -> Unit = { dir, line ->
+            val target = activeTarget
+            if (target != null) {
+                val (path, stepTag) = target
+                val ts = formatIsoUtc(currentTimeMillis())
+                val formatted = "[$ts] [$stepTag] $dir $line"
+                if (fs === defaultFileSystem()) {
+                    appendDebugLogLine(path, formatted)
+                } else {
+                    lock.withLock {
+                        val slash = maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+                        if (slash > 0) {
+                            val dirPath = path.substring(0, slash)
+                            if (preparedDir != dirPath) {
+                                runCatching { fs.mkdirs(dirPath) }
+                                preparedDir = dirPath
+                            }
+                        }
+                        runCatching { fs.appendText(path, formatted + "\n") }
+                    }
+                }
+            }
+        }
+    }
+
     private data class PooledSlot(
         val session: AgentSession,
         val extension: LoopSessionExtension,
+        val cliDebugSink: DynamicCliDebugSink,
+        val effectiveEnableMcp: Boolean,
         var stepsOnCurrentSession: Int = 0,
         var lastTokens: Long = 0L,
         var lastCostUsd: Double = 0.0,
@@ -314,7 +364,14 @@ public class TrackSessionManager(
         val isEphemeral: Boolean,
         val baselineTokens: Long,
         val baselineCostUsd: Double,
-    )
+        val acquisitionMode: SessionAcquisitionMode = SessionAcquisitionMode.CREATED_NEW,
+        val stepsOnCurrentSession: Int = 1,
+        val parentSessionFile: String? = null,
+        val cliWireLogFile: String? = null,
+        val effectiveEnableMcp: Boolean = false,
+    ) {
+        internal var cliDebugSinkHolder: DynamicCliDebugSink? = null
+    }
 
     /**
      * Resolves or creates an [AgentSession] for [role], enforcing runtime read-only isolation
@@ -334,13 +391,22 @@ public class TrackSessionManager(
         previousTrackSessionFile: String?,
         previousRoleSessionFile: String? = null,
         previousRoleSessionSteps: Int = 0,
+        cliWireLogFile: String? = null,
         blackboardReader: () -> Map<String, BlackboardEntry>,
     ): AcquiredStepSession {
         val isReadOnly = role.readOnly || forceReadOnly
         val poolKey = "${role.id}::$effectiveCwd::$isReadOnly"
+        val wireStepTag = "$trackId/${step.id}#${stepRunId}"
+
+        fun configureCliWireLog(session: AgentSession, sinkHolder: DynamicCliDebugSink): String? {
+            val effectiveWire = if (session.model.isCliBackend && !cliWireLogFile.isNullOrBlank()) cliWireLogFile else null
+            sinkHolder.activate(effectiveWire, wireStepTag)
+            return effectiveWire
+        }
 
         if (step.sessionPolicy is SessionPolicy.ReuseRole) {
             var existing = reusePool[poolKey]
+            var reopenedFromDisk = false
             if (existing == null &&
                 !previousRoleSessionFile.isNullOrBlank() &&
                 host.persistSessions &&
@@ -355,23 +421,28 @@ public class TrackSessionManager(
                         readOnly = isReadOnly,
                         blackboardReader = blackboardReader,
                     ).also { it.resetForStep(stepRunId, blackboardReader) }
-                    val reopenedSession = createStepSession(
+                    val sinkHolder = DynamicCliDebugSink(host.fs)
+                    val (reopenedSession, effMcp) = createStepSession(
                         role = role,
                         effectiveCwd = effectiveCwd,
                         isReadOnly = isReadOnly,
                         parentSession = previousTrackSessionFile,
                         extensions = listOf(reopenedExt),
+                        cliDebugSink = sinkHolder,
                         existingSessionManager = reopenedSm,
                     )
                     val priorStats = reopenedSession.getSessionStats()
                     existing = PooledSlot(
                         session = reopenedSession,
                         extension = reopenedExt,
+                        cliDebugSink = sinkHolder,
+                        effectiveEnableMcp = effMcp,
                         stepsOnCurrentSession = previousRoleSessionSteps.coerceAtLeast(0),
                         lastTokens = priorStats.tokens.total,
                         lastCostUsd = priorStats.cost,
                     )
                     reusePool[poolKey] = existing
+                    reopenedFromDisk = true
                 }
             }
             if (existing != null) {
@@ -382,24 +453,41 @@ public class TrackSessionManager(
                 val ratio = existing.session.currentContextTokenEstimate().toDouble() / ctxWindow.toDouble()
                 val hitRatio = policy.maxContextRatio != null && ratio >= policy.maxContextRatio
 
-                if (hitMaxSteps || hitRatio) {
+                var effectiveParent: String? = previousTrackSessionFile
+                val acqMode = if (hitMaxSteps || hitRatio) {
                     val prevFile = existing.session.sessionManager.getSessionFile() ?: previousTrackSessionFile
+                    effectiveParent = prevFile
                     existing.session.newSession(parentSession = prevFile)
                     existing.stepsOnCurrentSession = 0
                     existing.lastTokens = 0L
                     existing.lastCostUsd = 0.0
+                    if (hitMaxSteps) {
+                        SessionAcquisitionMode.REUSED_ROLE_ROLLED_OVER_MAX_STEPS
+                    } else {
+                        SessionAcquisitionMode.REUSED_ROLE_ROLLED_OVER_CONTEXT_RATIO
+                    }
+                } else if (reopenedFromDisk) {
+                    SessionAcquisitionMode.REOPENED_FROM_DISK
+                } else {
+                    SessionAcquisitionMode.REUSED_ROLE
                 }
                 existing.stepsOnCurrentSession++
                 existing.extension.resetForStep(stepRunId, blackboardReader)
                 existing.session.uiContext = roleBaseUiContext(role.id)
                 stampLoopMeta(existing.session, runId, trackId, stepRunId, step.id, role.id)
+                val effectiveWire = configureCliWireLog(existing.session, existing.cliDebugSink)
                 return AcquiredStepSession(
                     session = existing.session,
                     extension = existing.extension,
                     isEphemeral = false,
                     baselineTokens = existing.lastTokens,
                     baselineCostUsd = existing.lastCostUsd,
-                )
+                    acquisitionMode = acqMode,
+                    stepsOnCurrentSession = existing.stepsOnCurrentSession,
+                    parentSessionFile = effectiveParent,
+                    cliWireLogFile = effectiveWire,
+                    effectiveEnableMcp = existing.effectiveEnableMcp,
+                ).also { it.cliDebugSinkHolder = existing.cliDebugSink }
             }
         } else {
             // SessionPolicy.Fresh warm-shell fast path: cleanly start a brand-new SessionManager + empty
@@ -410,13 +498,19 @@ public class TrackSessionManager(
                 warmShell.extension.resetForStep(stepRunId, blackboardReader)
                 warmShell.session.uiContext = roleBaseUiContext(role.id)
                 stampLoopMeta(warmShell.session, runId, trackId, stepRunId, step.id, role.id)
+                val effectiveWire = configureCliWireLog(warmShell.session, warmShell.cliDebugSink)
                 return AcquiredStepSession(
                     session = warmShell.session,
                     extension = warmShell.extension,
                     isEphemeral = false,
                     baselineTokens = 0L,
                     baselineCostUsd = 0.0,
-                )
+                    acquisitionMode = SessionAcquisitionMode.FRESH_WARM_SHELL_RESET,
+                    stepsOnCurrentSession = 1,
+                    parentSessionFile = previousTrackSessionFile,
+                    cliWireLogFile = effectiveWire,
+                    effectiveEnableMcp = warmShell.effectiveEnableMcp,
+                ).also { it.cliDebugSinkHolder = warmShell.cliDebugSink }
             }
         }
 
@@ -424,36 +518,61 @@ public class TrackSessionManager(
             readOnly = isReadOnly,
             blackboardReader = blackboardReader,
         ).also { it.resetForStep(stepRunId, blackboardReader) }
+        val sinkHolder = DynamicCliDebugSink(host.fs)
 
-        val session = createStepSession(
+        val (session, effMcp) = createStepSession(
             role = role,
             effectiveCwd = effectiveCwd,
             isReadOnly = isReadOnly,
             parentSession = previousTrackSessionFile,
             extensions = listOf(extension),
+            cliDebugSink = sinkHolder,
         )
         session.uiContext = roleBaseUiContext(role.id)
         stampLoopMeta(session, runId, trackId, stepRunId, step.id, role.id)
+        val effectiveWire = configureCliWireLog(session, sinkHolder)
 
         if (step.sessionPolicy is SessionPolicy.ReuseRole) {
-            reusePool[poolKey] = PooledSlot(session = session, extension = extension, stepsOnCurrentSession = 1)
+            reusePool[poolKey] = PooledSlot(
+                session = session,
+                extension = extension,
+                cliDebugSink = sinkHolder,
+                effectiveEnableMcp = effMcp,
+                stepsOnCurrentSession = 1,
+            )
             return AcquiredStepSession(
                 session = session,
                 extension = extension,
                 isEphemeral = false,
                 baselineTokens = 0L,
                 baselineCostUsd = 0.0,
-            )
+                acquisitionMode = SessionAcquisitionMode.CREATED_NEW,
+                stepsOnCurrentSession = 1,
+                parentSessionFile = previousTrackSessionFile,
+                cliWireLogFile = effectiveWire,
+                effectiveEnableMcp = effMcp,
+            ).also { it.cliDebugSinkHolder = sinkHolder }
         }
         if (freshShellPool[poolKey] == null) {
-            freshShellPool[poolKey] = PooledSlot(session = session, extension = extension, stepsOnCurrentSession = 1)
+            freshShellPool[poolKey] = PooledSlot(
+                session = session,
+                extension = extension,
+                cliDebugSink = sinkHolder,
+                effectiveEnableMcp = effMcp,
+                stepsOnCurrentSession = 1,
+            )
             return AcquiredStepSession(
                 session = session,
                 extension = extension,
                 isEphemeral = false,
                 baselineTokens = 0L,
                 baselineCostUsd = 0.0,
-            )
+                acquisitionMode = SessionAcquisitionMode.CREATED_NEW,
+                stepsOnCurrentSession = 1,
+                parentSessionFile = previousTrackSessionFile,
+                cliWireLogFile = effectiveWire,
+                effectiveEnableMcp = effMcp,
+            ).also { it.cliDebugSinkHolder = sinkHolder }
         }
         return AcquiredStepSession(
             session = session,
@@ -461,7 +580,12 @@ public class TrackSessionManager(
             isEphemeral = true,
             baselineTokens = 0L,
             baselineCostUsd = 0.0,
-        )
+            acquisitionMode = SessionAcquisitionMode.CREATED_NEW,
+            stepsOnCurrentSession = 1,
+            parentSessionFile = previousTrackSessionFile,
+            cliWireLogFile = effectiveWire,
+            effectiveEnableMcp = effMcp,
+        ).also { it.cliDebugSinkHolder = sinkHolder }
     }
 
     public suspend fun releaseAfterStep(
@@ -471,6 +595,7 @@ public class TrackSessionManager(
         effectiveCwd: String,
         forceReadOnly: Boolean,
     ): SessionUsageSnapshot {
+        acquired.cliDebugSinkHolder?.deactivate()
         val stats = acquired.session.getSessionStats()
         val deltaTokens = (stats.tokens.total - acquired.baselineTokens).coerceAtLeast(0L)
         val deltaCost = (stats.cost - acquired.baselineCostUsd).coerceAtLeast(0.0)
@@ -495,11 +620,13 @@ public class TrackSessionManager(
     public suspend fun closeAll() {
         withContext(NonCancellable) {
             for (slot in reusePool.values) {
+                slot.cliDebugSink.deactivate()
                 runCatching { slot.session.sessionManager.flush() }
                 runCatching { slot.session.close() }
             }
             reusePool.clear()
             for (slot in freshShellPool.values) {
+                slot.cliDebugSink.deactivate()
                 runCatching { slot.session.sessionManager.flush() }
                 runCatching { slot.session.close() }
             }
@@ -514,8 +641,9 @@ public class TrackSessionManager(
         isReadOnly: Boolean,
         parentSession: String?,
         extensions: List<PiExtension>,
+        cliDebugSink: DynamicCliDebugSink,
         existingSessionManager: SessionManager? = null,
-    ): AgentSession {
+    ): Pair<AgentSession, Boolean> {
         val sm = existingSessionManager ?: if (host.persistSessions) {
             SessionManager.create(
                 cwd = effectiveCwd,
@@ -542,15 +670,18 @@ public class TrackSessionManager(
         } else {
             role.toolNames
         }
-        val effectiveEnableMcp = if (isReadOnly) {
+        val effectiveEnableMcp = if (isReadOnly || effectiveNoTools || !host.projectTrusted) {
             false
         } else {
             role.enableMcp ?: (host.mcpManager != null)
         }
         val effectiveCliPermission = when {
             isReadOnly -> CliPermissionPolicy.PLAN
+            !host.projectTrusted -> when (role.cliPermission) {
+                CliPermissionPolicy.PLAN -> CliPermissionPolicy.PLAN
+                else -> CliPermissionPolicy.ASK
+            }
             role.cliPermission != null -> role.cliPermission
-            !host.projectTrusted -> CliPermissionPolicy.ASK
             else -> null
         }
 
@@ -569,6 +700,7 @@ public class TrackSessionManager(
                 provider = role.provider,
                 cliBackend = role.cliBackend,
                 cliPermission = effectiveCliPermission,
+                cliDebugLogSinkProvider = { cliDebugSink.activeSinkOrNull() },
                 cliBackendRegistry = trackCliRegistry,
                 ownsCliBackendRegistry = false,
                 thinkingLevel = role.thinkingLevel,
@@ -598,7 +730,7 @@ public class TrackSessionManager(
         if (effectiveEnableMcp && host.mcpManager != null && host.mcpManager.buildAgentTools().isNotEmpty()) {
             created.refreshMcpTools()
         }
-        return created
+        return created to effectiveEnableMcp
     }
 
     private fun stampLoopMeta(

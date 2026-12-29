@@ -44,6 +44,7 @@ public data class CliTurnRuntimeContext(
     val appendSystemPrompt: List<String> = emptyList(),
     val forwardedMcpServersProvider: () -> List<CliMcpServerSpec> = { emptyList() },
     val debugLogSink: ((direction: String, line: String) -> Unit)? = null,
+    val debugLogSinkProvider: (() -> ((direction: String, line: String) -> Unit)?)? = null,
     val toolResultGuard: ((toolName: String, result: AgentToolResult) -> AgentToolResult)? = null,
 )
 
@@ -134,7 +135,7 @@ public class CliTurnRunner(
             projectTrusted = runtimeContext.projectTrusted,
             backendConfig = effectiveCfg,
             approvalHandler = runtimeContext.approvalHandlerProvider(),
-            debugLogSink = runtimeContext.debugLogSink,
+            debugLogSink = runtimeContext.debugLogSinkProvider?.invoke() ?: runtimeContext.debugLogSink,
             toolResultGuard = runtimeContext.toolResultGuard,
         )
 

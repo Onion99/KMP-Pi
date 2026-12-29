@@ -35,6 +35,8 @@ public actual fun appendDebugLogLine(path: String, line: String) {}
 
 public actual fun flushCliDebugLogs() {}
 
+public actual fun closeCliDebugLog(path: String) {}
+
 public actual fun cliFileFingerprint(path: String): String? = null
 
 public actual fun cliAuthMetadataFingerprint(providerId: String): String = ""

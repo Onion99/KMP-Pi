@@ -60,6 +60,7 @@ public data class PiSettings(
     val expandTools: Boolean = false,
     val hardwareCursor: Boolean = false,
     val inputFeedback: String = "full",
+    val loopDebugSessionParams: Boolean = false,
     val cliBackends: CliBackendsSettings = CliBackendsSettings(),
 ) {
     internal fun sanitized(): PiSettings {
@@ -116,6 +117,7 @@ public class SettingsManager private constructor(
     public fun getExpandTools(): Boolean = settings.expandTools
     public fun getHardwareCursor(): Boolean = settings.hardwareCursor
     public fun getInputFeedback(): String = normalizeInputFeedbackValue(settings.inputFeedback)
+    public fun getLoopDebugSessionParams(): Boolean = settings.loopDebugSessionParams
     public fun getCliBackendsSettings(): CliBackendsSettings = settings.cliBackends
 
     public fun setTheme(theme: String?) = lock.withLock {
@@ -163,6 +165,11 @@ public class SettingsManager private constructor(
         val norm = normalizeInputFeedbackValue(mode)
         settings = settings.copy(inputFeedback = norm)
         globalSettings = globalSettings.copy(inputFeedback = norm)
+    }
+
+    public fun setLoopDebugSessionParams(enabled: Boolean) = lock.withLock {
+        settings = settings.copy(loopDebugSessionParams = enabled)
+        globalSettings = globalSettings.copy(loopDebugSessionParams = enabled)
     }
 
     public fun setDefaultModel(provider: String?, modelId: String?) = lock.withLock {
@@ -418,6 +425,7 @@ public class SettingsManager private constructor(
                 expandTools = boolOrDefault("expandTools", defaults.expandTools),
                 hardwareCursor = boolOrDefault("hardwareCursor", defaults.hardwareCursor),
                 inputFeedback = stringOrDefault("inputFeedback", defaults.inputFeedback),
+                loopDebugSessionParams = boolOrDefault("loopDebugSessionParams", defaults.loopDebugSessionParams),
                 cliBackends = decodeFieldOrDefault("cliBackends", defaults.cliBackends) { raw ->
                     PiAiJson.decodeFromJsonElement(CliBackendsSettings.serializer(), raw)
                 },

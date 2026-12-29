@@ -92,6 +92,11 @@ public suspend fun streamLoopHandleOutput(
                     out("[loop:${event.runId}] started '${event.planName}' goal=${event.goal}")
                 is LoopEvent.StepStarted ->
                     out("[loop:${event.trackId}] step=${event.stepId} role=${event.roleId} iter=#${event.iteration} cwd=${event.effectiveCwd}")
+                is LoopEvent.StepSessionDebug -> {
+                    for (line in LoopSessionDebugFormatter.formatCompactLines(event.snapshot)) {
+                        out("[loop:debug:${event.snapshot.trackId}] $line")
+                    }
+                }
                 is LoopEvent.StepCompleted -> {
                     val vTag = event.outcome.verifierPassed?.let { if (it) " verifier=PASS" else " verifier=FAIL" }.orEmpty()
                     val summary = event.outcome.summary.replace('\n', ' ').trim().take(160)
@@ -359,6 +364,7 @@ private suspend fun handleRun(
                 loopsRootDir = config.loopsRootDir,
                 fromProjectConfig = loaded.fromProjectConfig,
                 startPaused = false,
+                debugSessionParamsOverride = parsed.debugSessionParams,
             ),
             scope = scope,
         )
@@ -417,6 +423,7 @@ private suspend fun handleResume(
             loopsRootDir = config.loopsRootDir,
             startPaused = false,
             scope = scope,
+            debugSessionParamsOverride = parsed.debugSessionParams,
         )
         unregisterShutdown = config.onRegisterShutdown?.invoke {
             runCatching { handle.stop("Interrupted by shutdown signal") }
@@ -447,6 +454,7 @@ private data class ParsedLoopFlags(
     val printPlan: Boolean = false,
     val startPaused: Boolean = false,
     val trustProject: Boolean? = null,
+    val debugSessionParams: Boolean? = null,
     val error: String? = null,
 )
 
@@ -461,6 +469,7 @@ private fun parseLoopRunFlags(args: List<String>, forcedSpec: String?): ParsedLo
     var printPlan = false
     var startPaused = false
     var trustProject: Boolean? = null
+    var debugSessionParams: Boolean? = null
     var error: String? = null
 
     var i = 0
@@ -479,6 +488,8 @@ private fun parseLoopRunFlags(args: List<String>, forcedSpec: String?): ParsedLo
             "--paused" -> startPaused = true
             "--trust-project" -> trustProject = true
             "--no-trust-project" -> trustProject = false
+            "--debug-sessions" -> debugSessionParams = true
+            "--no-debug-sessions" -> debugSessionParams = false
             "--model", "-m" -> modelSpec = nextVal(a)
             "--verifier" -> verifierCommand = nextVal(a)
             "--run-id" -> runId = nextVal(a)
@@ -523,6 +534,7 @@ private fun parseLoopRunFlags(args: List<String>, forcedSpec: String?): ParsedLo
         printPlan = printPlan,
         startPaused = startPaused,
         trustProject = trustProject,
+        debugSessionParams = debugSessionParams,
         error = error,
     )
 }
@@ -565,5 +577,6 @@ Options:
       --json                  Shortcut for JSON output
       --print-plan            Print resolved canonical LoopPlan JSON and exit
       --run-id <id>           Explicit run identifier
+      --debug-sessions        Inspect & dump every new step session's resolved parameters to <runDir>/debug/
       --trust-project         Allow project-local .pi/loops/*.json and shell verifiers
 """.trimIndent()

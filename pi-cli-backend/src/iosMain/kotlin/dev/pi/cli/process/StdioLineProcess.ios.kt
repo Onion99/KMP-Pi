@@ -35,6 +35,8 @@ internal actual fun nativeAppendDebugLogLine(path: String, line: String) {}
 
 internal actual fun nativeFlushCliDebugLogs() {}
 
+internal actual fun nativeCloseCliDebugLog(path: String) {}
+
 internal actual fun nativeCliFileFingerprint(path: String): String? = null
 
 internal actual fun nativeCliAuthMetadataFingerprint(providerId: String): String = ""

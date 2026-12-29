@@ -33,6 +33,10 @@ public actual fun flushCliDebugLogs() {
     nativeFlushCliDebugLogs()
 }
 
+public actual fun closeCliDebugLog(path: String) {
+    nativeCloseCliDebugLog(path)
+}
+
 public actual fun cliFileFingerprint(path: String): String? = nativeCliFileFingerprint(path)
 
 public actual fun cliAuthMetadataFingerprint(providerId: String): String =
@@ -83,6 +87,8 @@ internal expect fun nativeRunCliInteractiveInheritTty(
 internal expect fun nativeAppendDebugLogLine(path: String, line: String)
 
 internal expect fun nativeFlushCliDebugLogs()
+
+internal expect fun nativeCloseCliDebugLog(path: String)
 
 internal expect fun nativeCliFileFingerprint(path: String): String?
 

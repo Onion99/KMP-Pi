@@ -466,6 +466,15 @@ private object JsBufferedDebugLogManager {
         }
     }
 
+    fun close(path: String) {
+        if (!isNodeRuntime()) return
+        val p = requireNode("path") ?: return
+        val normKey = p.resolve(path).toString()
+        val buf = buffers.remove(normKey) ?: return
+        cancelTimer(buf)
+        flushBuffer(buf, closeAfter = true)
+    }
+
     fun flushAndCloseAll() {
         if (!isNodeRuntime()) return
         val snapshot = buffers.values.toList()
@@ -483,6 +492,10 @@ public actual fun appendDebugLogLine(path: String, line: String) {
 
 public actual fun flushCliDebugLogs() {
     JsBufferedDebugLogManager.flushAndCloseAll()
+}
+
+public actual fun closeCliDebugLog(path: String) {
+    JsBufferedDebugLogManager.close(path)
 }
 
 public actual fun cliFileFingerprint(path: String): String? {

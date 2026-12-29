@@ -30,7 +30,22 @@ public class CodexExecJsonlParser(
 
     private val seenTextByItem = HashMap<String, String>()
     private val seenReasoningByItem = HashMap<String, String>()
+    private val seenToolOutputByItem = HashMap<String, String>()
     private val startedTools = HashSet<String>()
+
+    /**
+     * O(1) monotonic prefix check for large cumulative snapshots: verifies head + tail anchors of [prev]
+     * inside [current] to avoid O(K * L) full-string `startsWith` scans while detecting rewrites/truncations.
+     */
+    private fun extendsPrevious(current: String, prev: String): Boolean {
+        val pLen = prev.length
+        if (pLen == 0) return true
+        if (current.length < pLen) return false
+        if (pLen <= 128) return current.startsWith(prev)
+        val anchor = 64
+        return current.regionMatches(0, prev, 0, anchor) &&
+            current.regionMatches(pLen - anchor, prev, pLen - anchor, anchor)
+    }
 
     public suspend fun feedLine(rawLine: String) {
         val trimmed = rawLine.trim()
@@ -79,7 +94,7 @@ public class CodexExecJsonlParser(
             "reasoning" -> {
                 val text = item.str("text").orEmpty()
                 val prev = seenReasoningByItem[id].orEmpty()
-                if (text.length > prev.length && text.startsWith(prev)) {
+                if (text.length > prev.length && extendsPrevious(text, prev)) {
                     assembler.onThinkingDelta(text.substring(prev.length))
                     seenReasoningByItem[id] = text
                 } else if (text.isNotEmpty() && text != prev) {
@@ -90,7 +105,7 @@ public class CodexExecJsonlParser(
             "agent_message" -> {
                 val text = item.str("text").orEmpty()
                 val prev = seenTextByItem[id].orEmpty()
-                if (text.length > prev.length && text.startsWith(prev)) {
+                if (text.length > prev.length && extendsPrevious(text, prev)) {
                     assembler.onTextDelta(text.substring(prev.length))
                     seenTextByItem[id] = text
                 } else if (text.isNotEmpty() && text != prev) {
@@ -107,8 +122,20 @@ public class CodexExecJsonlParser(
                 }
                 val agg = item.str("aggregated_output").orEmpty()
                 if (eventType == "item.updated" && agg.isNotEmpty()) {
-                    assembler.onToolUpdate(callId = id, outputDelta = agg)
+                    val prev = seenToolOutputByItem[id]
+                    if (prev == null) {
+                        seenToolOutputByItem[id] = agg
+                        assembler.onToolUpdate(callId = id, outputDelta = agg)
+                    } else if (agg.length > prev.length && extendsPrevious(agg, prev)) {
+                        val delta = agg.substring(prev.length)
+                        seenToolOutputByItem[id] = agg
+                        assembler.onToolUpdate(callId = id, outputDelta = delta)
+                    } else if (agg != prev) {
+                        seenToolOutputByItem[id] = agg
+                        assembler.onToolUpdate(callId = id, outputDelta = agg, replaceOutput = true)
+                    }
                 } else if (eventType == "item.completed") {
+                    seenToolOutputByItem.remove(id)
                     val exitCode = item.intVal("exit_code")
                     val status = item.str("status")
                     val isErr = status == "failed" || (exitCode != null && exitCode != 0)

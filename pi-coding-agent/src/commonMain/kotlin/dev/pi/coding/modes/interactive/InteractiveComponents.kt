@@ -1883,11 +1883,13 @@ public class InspectorPanelComponent(
     private val sessionProvider: () -> AgentSession = { session },
     private val loopSnapshotProvider: () -> LoopRunSnapshot? = { null },
     private val focusedLoopTrackProvider: () -> String? = { null },
+    private val loopDebugEnabledProvider: () -> Boolean = { false },
 ) : SizedComponent {
     private val shortCwd: String = compactWorkspacePath(session.cwd)
     private var cachedSessionRef: AgentSession? = null
     private var cachedLoopSnap: LoopRunSnapshot? = null
     private var cachedFocusedTrack: String? = null
+    private var cachedLoopDebugEnabled: Boolean = false
     private var cachedMessagesRef: List<AgentMessage>? = null
     private var cachedStats: SessionStats? = null
     private var cachedEstTokens: Long = 0L
@@ -1921,6 +1923,7 @@ public class InspectorPanelComponent(
         val activeSession = sessionProvider()
         val loopSnap = loopSnapshotProvider()
         val focusedTrack = focusedLoopTrackProvider()
+        val loopDebugEnabled = loopDebugEnabledProvider()
         val msgs = activeSession.messages
         val messagesChanged = msgs !== cachedMessagesRef || activeSession !== cachedSessionRef
         val stats = activeSession.getSessionStats()
@@ -1956,6 +1959,7 @@ public class InspectorPanelComponent(
             cachedSessionRef === activeSession &&
             cachedLoopSnap === loopSnap &&
             cachedFocusedTrack == focusedTrack &&
+            cachedLoopDebugEnabled == loopDebugEnabled &&
             cachedWidth == width &&
             cachedHeight == height &&
             cachedModel == model &&
@@ -2113,6 +2117,12 @@ public class InspectorPanelComponent(
                     .joinToString(" ") { "${it.key}:${it.value}" }
                 rows += truncateToWidth(InteractiveTheme.muted("mail: $mbSummary"), innerW)
             }
+            if (loopDebugEnabled) {
+                rows += truncateToWidth(
+                    InteractiveTheme.warning("debug: on") + InteractiveTheme.muted(" (/loop debug)"),
+                    innerW,
+                )
+            }
         }
 
         // MCP
@@ -2207,6 +2217,7 @@ public class InspectorPanelComponent(
         cachedSessionRef = activeSession
         cachedLoopSnap = loopSnap
         cachedFocusedTrack = focusedTrack
+        cachedLoopDebugEnabled = loopDebugEnabled
         cachedWidth = width
         cachedHeight = height
         cachedModel = model

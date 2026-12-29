@@ -52,8 +52,8 @@ public class JvmStdioTransport(
                 if (!options.inheritEnv) env.clear()
                 env.putAll(options.env)
 
-                val resolvedCommand = resolveJvmStdioCommand(options.command, options.cwd, env)
-                pb.command(listOf(resolvedCommand) + options.args)
+                val launchCmd = resolveJvmStdioLaunchCommand(options.command, options.args, options.cwd, env)
+                pb.command(launchCmd)
 
                 val proc = pb.start()
                 if (closed) {
@@ -187,6 +187,63 @@ public class JvmStdioTransport(
             runCatching { proc.waitFor(500L, TimeUnit.MILLISECONDS) }
         }
     }
+}
+
+private val MCP_NPM_SHIM_JS_REGEX = Regex(""""%dp0%\\([^"]+\.(?:m?js|cjs))"""", RegexOption.IGNORE_CASE)
+
+private fun isWindowsBatchFilePath(path: String): Boolean {
+    val normalized = path.trimEnd('.', ' ')
+    return normalized.endsWith(".cmd", ignoreCase = true) || normalized.endsWith(".bat", ignoreCase = true)
+}
+
+internal fun rejectUnsafeWindowsBatchArgs(command: String, args: List<String>) {
+    for (arg in args) {
+        for (ch in arg) {
+            if (ch == '\r' || ch == '\n' || ch == '\u0000' ||
+                ch == '&' || ch == '|' || ch == '<' || ch == '>' ||
+                ch == '^' || ch == '%' || ch == '!' || ch == '"'
+            ) {
+                throw IllegalArgumentException(
+                    "Refusing unsafe Windows batch argument containing cmd.exe metacharacter '${ch}' for command: $command",
+                )
+            }
+        }
+    }
+}
+
+private fun unwrapMcpWindowsNpmCmdShim(cmdFile: File, env: Map<String, String>): List<String>? {
+    if (!cmdFile.isFile || cmdFile.length() > 16_384L) return null
+    val content = runCatching { cmdFile.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return null
+    if (!content.contains("node", ignoreCase = true)) return null
+    val match = MCP_NPM_SHIM_JS_REGEX.find(content) ?: return null
+    val relJs = match.groupValues[1].replace('\\', File.separatorChar)
+    val parent = cmdFile.parentFile ?: return null
+    val scriptFile = File(parent, relJs)
+    if (!scriptFile.isFile) return null
+    val siblingNode = File(parent, "node.exe")
+    val nodeExe = when {
+        siblingNode.isFile -> siblingNode.absolutePath
+        else -> resolveJvmStdioCommand("node", parent.absolutePath, env).takeIf { File(it).isFile } ?: return null
+    }
+    return listOf(nodeExe, scriptFile.absolutePath)
+}
+
+internal fun resolveJvmStdioLaunchCommand(
+    command: String,
+    args: List<String>,
+    cwd: String?,
+    env: Map<String, String>,
+): List<String> {
+    val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+    val resolved = resolveJvmStdioCommand(command, cwd, env)
+    if (isWin && isWindowsBatchFilePath(resolved)) {
+        val unwrapped = unwrapMcpWindowsNpmCmdShim(File(resolved), env)
+        if (unwrapped != null) {
+            return if (args.isEmpty()) unwrapped else unwrapped + args
+        }
+        rejectUnsafeWindowsBatchArgs(resolved, args)
+    }
+    return if (args.isEmpty()) listOf(resolved) else listOf(resolved) + args
 }
 
 internal fun resolveJvmStdioCommand(

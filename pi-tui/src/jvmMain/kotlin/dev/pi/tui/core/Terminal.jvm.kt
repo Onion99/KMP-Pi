@@ -171,21 +171,28 @@ public class JvmProcessTerminal(
         }
     }
 
-    private fun refreshWinWindowOrigin(hOut: Long) {
+    private fun refreshWinWindowOrigin(hOut: Long, updateDimensions: Boolean = false): Boolean {
         if (!isWindows || hOut == Kernel32.INVALID_HANDLE_VALUE) {
             winOriginLeft = 0
             winOriginTop = 0
-            return
+            return false
         }
         val info = Kernel32.CONSOLE_SCREEN_BUFFER_INFO()
         if (runCatching { Kernel32.GetConsoleScreenBufferInfo(hOut, info) != 0 }.getOrDefault(false)) {
             winOriginLeft = info.window.left.toInt()
             winOriginTop = info.window.top.toInt()
-            val w = info.windowWidth()
-            val h = info.windowHeight()
-            if (w >= 10) _columns = w
-            if (h >= 4) _rows = h
+            if (updateDimensions) {
+                val w = info.windowWidth()
+                val h = info.windowHeight()
+                val nextW = if (w >= 10) w else _columns
+                val nextH = if (h >= 4) h else _rows
+                val changed = nextW != _columns || nextH != _rows
+                _columns = nextW
+                _rows = nextH
+                return changed
+            }
         }
+        return false
     }
 
     private fun applyWindowsInputModeLocked(mouseEnabled: Boolean) {
@@ -241,7 +248,7 @@ public class JvmProcessTerminal(
             savedAttributes = runCatching { jline.enterRawMode() }.getOrNull()
             rawModeActive = true
             refreshDimensions(jline)
-            if (isWinConsole) refreshWinWindowOrigin(capturedWinOutHandle)
+            if (isWinConsole) refreshWinWindowOrigin(capturedWinOutHandle, updateDimensions = true)
 
             // On Windows native console, pause JLine's legacy stream pump so our direct Win32 INPUT_RECORD
             // pump owns STD_INPUT_HANDLE with complete SGR mouse + extended key + paste fidelity.
@@ -493,8 +500,9 @@ public class JvmProcessTerminal(
                     if (!hasDeliverable) {
                         // Fast zero-allocation discard for pure hover-move / non-key batches (0 ConDrv IOCTLs!)
                         if (resized && running) {
-                            refreshWinWindowOrigin(winOutHandle)
-                            if (refreshDimensions(jline)) onResize()
+                            val jlineChanged = refreshDimensions(jline)
+                            val winChanged = refreshWinWindowOrigin(winOutHandle, updateDimensions = true)
+                            if (jlineChanged || winChanged) onResize()
                         }
                         continue
                     }
@@ -544,8 +552,9 @@ public class JvmProcessTerminal(
                         onBatchEndHook?.invoke()
                     }
                     if (resized && running) {
-                        refreshWinWindowOrigin(winOutHandle)
-                        if (refreshDimensions(jline)) onResize()
+                        val jlineChanged = refreshDimensions(jline)
+                        val winChanged = refreshWinWindowOrigin(winOutHandle, updateDimensions = true)
+                        if (jlineChanged || winChanged) onResize()
                     }
                     continue
                 }

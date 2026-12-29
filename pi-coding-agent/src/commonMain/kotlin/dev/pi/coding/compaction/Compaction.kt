@@ -746,7 +746,11 @@ public suspend fun generateBranchSummary(
     customInstructions: String? = null,
     replaceInstructions: Boolean = false,
 ): BranchSummaryResult {
-    val budget = if (model.contextWindow > reserveTokens) (model.contextWindow - reserveTokens).toLong() else 0L
+    val budget = when {
+        model.contextWindow > reserveTokens -> (model.contextWindow - reserveTokens).toLong()
+        model.contextWindow > 0 -> (model.contextWindow / 2).coerceAtLeast(1).toLong()
+        else -> 16_384L
+    }
     val prep = prepareBranchEntries(entries, tokenBudget = budget)
     if (prep.messages.isEmpty()) {
         return BranchSummaryResult(

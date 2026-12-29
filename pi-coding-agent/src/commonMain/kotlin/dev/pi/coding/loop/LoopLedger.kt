@@ -830,6 +830,7 @@ public class LoopLedgerStore(
     private val fs: FileSystem = defaultFileSystem(),
 ) {
     private val writeMutex = Mutex()
+    private val debugWriteMutex = Mutex()
     private var nextSeq: Long = 1L
     private var dirEnsured: Boolean = false
     private var newlineVerified: Boolean = false
@@ -846,6 +847,9 @@ public class LoopLedgerStore(
     public val checkpointFilePath: String = fs.resolve(runDir, "checkpoint.json")
     public val metaFilePath: String = fs.resolve(runDir, "meta.json")
     public val handoffsDirPath: String = fs.resolve(runDir, "handoffs")
+    public val debugDirPath: String = fs.resolve(runDir, "debug")
+    public val debugSessionsJsonlPath: String = fs.resolve(debugDirPath, "sessions.jsonl")
+    public val debugCliWireLogPath: String = fs.resolve(debugDirPath, "cli-wire.jsonl")
 
     public fun initializeSeq(lastSeq: Long) {
         nextSeq = (lastSeq + 1L).coerceAtLeast(1L)
@@ -1247,6 +1251,57 @@ public class LoopLedgerStore(
     public fun handoffFilePath(stepRunId: String): String {
         require(LoopPlanValidator.isSafeId(stepRunId)) { "Invalid or unsafe stepRunId '$stepRunId'" }
         return fs.resolve(handoffsDirPath, "$stepRunId.json")
+    }
+
+    public fun debugStepJsonPath(stepRunId: String): String {
+        require(LoopPlanValidator.isSafeId(stepRunId)) { "Invalid or unsafe stepRunId '$stepRunId'" }
+        return fs.resolve(debugDirPath, "step-$stepRunId.json")
+    }
+
+    public fun debugStepMarkdownPath(stepRunId: String): String {
+        require(LoopPlanValidator.isSafeId(stepRunId)) { "Invalid or unsafe stepRunId '$stepRunId'" }
+        return fs.resolve(debugDirPath, "step-$stepRunId.md")
+    }
+
+    /**
+     * Persists a step session parameter debug snapshot under `<runDir>/debug/` as:
+     * - `step-<stepRunId>.json` (pretty-printed machine-readable JSON)
+     * - `step-<stepRunId>.md` (human-readable Markdown table + raw multiline prompts)
+     * - `sessions.jsonl` (append-only single-line JSONL index across the run)
+     */
+    public suspend fun saveStepSessionDebug(
+        snapshot: LoopStepSessionDebugSnapshot,
+    ): LoopStepSessionDebugSnapshot = debugWriteMutex.withLock {
+        val jsonPath = debugStepJsonPath(snapshot.stepRunId)
+        val mdPath = debugStepMarkdownPath(snapshot.stepRunId)
+        val stamped = snapshot.copy(
+            dumpFile = jsonPath,
+            readableDumpFile = mdPath,
+        )
+        runCatching {
+            fs.mkdirs(debugDirPath)
+            val prettyJson = LoopDebugPrettyJson.encodeToString(LoopStepSessionDebugSnapshot.serializer(), stamped) + "\n"
+            fs.writeAtomicText(jsonPath, prettyJson)
+            val markdown = LoopSessionDebugFormatter.formatMarkdownDump(stamped)
+            fs.writeAtomicText(mdPath, markdown)
+            val compactLine = PiAiJson.encodeToString(LoopStepSessionDebugSnapshot.serializer(), stamped) + "\n"
+            fs.appendText(debugSessionsJsonlPath, compactLine)
+        }
+        stamped
+    }
+
+    public fun readStepSessionDebugSnapshots(): List<LoopStepSessionDebugSnapshot> {
+        if (!fs.exists(debugSessionsJsonlPath) || !fs.isFile(debugSessionsJsonlPath)) return emptyList()
+        val out = mutableListOf<LoopStepSessionDebugSnapshot>()
+        fs.forEachLine(debugSessionsJsonlPath) { line ->
+            if (line.isNotBlank()) {
+                runCatching {
+                    PiAiJson.decodeFromString(LoopStepSessionDebugSnapshot.serializer(), line)
+                }.getOrNull()?.let { out += it }
+            }
+            true
+        }
+        return out
     }
 
     private data class CachedRunSummary(

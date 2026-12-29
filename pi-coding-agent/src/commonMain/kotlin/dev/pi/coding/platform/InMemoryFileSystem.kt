@@ -22,16 +22,21 @@ public class InMemoryFileSystem(
         }
 
         override fun readChunks(path: String, offset: Long, buffer: ByteArray, consume: (Int) -> Boolean) {
-            val snapshot = lock.withLock {
-                val node = files.getValue(cleanPath(path))
-                node.bytes.copyOf(node.length)
-            }
-            var pos = offset.coerceAtMost(snapshot.size.toLong()).toInt()
-            while (pos < snapshot.size) {
-                val n = minOf(buffer.size, snapshot.size - pos)
-                snapshot.copyInto(buffer, 0, pos, pos + n)
+            val cleaned = cleanPath(path)
+            var pos = offset.coerceAtLeast(0L)
+            while (true) {
+                val n = lock.withLock {
+                    val node = files.getValue(cleaned)
+                    val len = node.length.toLong()
+                    if (pos >= len) return@withLock 0
+                    val start = pos.toInt()
+                    val count = minOf(buffer.size, node.length - start)
+                    node.bytes.copyInto(buffer, 0, start, start + count)
+                    count
+                }
+                if (n <= 0) break
+                pos += n.toLong()
                 if (!consume(n)) break
-                pos += n
             }
         }
     }

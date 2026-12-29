@@ -57,6 +57,14 @@ public sealed interface LoopEvent {
     ) : LoopEvent
 
     @Serializable
+    @SerialName("loop_step_session_debug")
+    public data class StepSessionDebug(
+        override val runId: String,
+        val snapshot: LoopStepSessionDebugSnapshot,
+        override val timestampMs: Long,
+    ) : LoopEvent
+
+    @Serializable
     @SerialName("loop_step_completed")
     public data class StepCompleted(
         override val runId: String,

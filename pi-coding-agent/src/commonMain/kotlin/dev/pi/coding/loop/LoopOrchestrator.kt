@@ -5,6 +5,7 @@ import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.uuidv7
+import dev.pi.cli.process.closeCliDebugLog
 import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.runtime.AgentSession
 import kotlinx.coroutines.CancellationException
@@ -46,6 +47,7 @@ public data class LoopStartOptions(
     val loopsRootDir: String? = null,
     val fromProjectConfig: Boolean = false,
     val startPaused: Boolean = false,
+    val debugSessionParamsOverride: Boolean? = null,
     val trackUiContextFactory: ((trackId: String, roleId: String) -> ExtensionUiContext)? = null,
 )
 
@@ -123,7 +125,10 @@ public class LoopOrchestrator(
     private val trackUiContextFactory: ((trackId: String, roleId: String) -> ExtensionUiContext)?,
     private val parentScope: CoroutineScope,
     private val fromProjectConfig: Boolean = false,
+    private val debugSessionParamsOverride: Boolean? = null,
 ) {
+    private fun isDebugSessionParamsEnabled(): Boolean =
+        debugSessionParamsOverride ?: host.settingsManager.getLoopDebugSessionParams()
     private val stateLock: PiLock = createPiLock()
     private val ledgerCommitMutex = Mutex()
     private val controlMutex = Mutex()
@@ -170,6 +175,9 @@ public class LoopOrchestrator(
 
     @Volatile
     private var conflictDetected: Boolean = false
+
+    @Volatile
+    private var runTerminated: Boolean = false
 
     private val workspaceManager = LoopWorkspaceManager(
         runId = runId,
@@ -231,7 +239,7 @@ public class LoopOrchestrator(
     public suspend fun pause(reason: String = "Paused by user") {
         controlMutex.withLock {
             val shouldPause = stateLock.withLock {
-                if (!paused && !stopRequested) {
+                if (!paused && !stopRequested && !runTerminated) {
                     paused = true
                     signalControlLocked()
                     true
@@ -248,11 +256,11 @@ public class LoopOrchestrator(
 
     public suspend fun resume() {
         controlMutex.withLock {
-            val canResume = stateLock.withLock { paused && !stopRequested }
+            val canResume = stateLock.withLock { paused && !stopRequested && !runTerminated }
             if (canResume) {
                 recordStatusChange(LoopRunStatus.RUNNING, "Resumed")
                 stateLock.withLock {
-                    if (!stopRequested) {
+                    if (!stopRequested && !runTerminated) {
                         paused = false
                         signalControlLocked()
                     }
@@ -264,6 +272,7 @@ public class LoopOrchestrator(
     public suspend fun stepOnce(trackId: String? = null) {
         controlMutex.withLock {
             stateLock.withLock {
+                if (runTerminated) return@withLock
                 paused = true
                 if (trackId == null) {
                     globalSingleStepPermits++
@@ -279,7 +288,7 @@ public class LoopOrchestrator(
         text: String,
         trackId: String? = null,
         mode: DirectiveMode = DirectiveMode.NEXT_STEP_NOTE,
-    ): LoopDirective {
+    ): LoopDirective = controlMutex.withLock {
         val directive = LoopDirective(
             id = "dir-${uuidv7()}",
             trackId = trackId,
@@ -287,6 +296,9 @@ public class LoopOrchestrator(
             mode = mode,
             timestampMs = currentTimeMillis(),
         )
+        if (stateLock.withLock { runTerminated }) {
+            return@withLock directive
+        }
         // Always persist directives (including STEER_NOW) to the ledger before live steering so
         // crash/retry/resume never loses operator instructions and the ledger stays authoritative.
         val (entry, _) = commitEntry { seq, now ->
@@ -311,12 +323,13 @@ public class LoopOrchestrator(
         }
         emitEvent(LoopEvent.DirectiveInjected(runId, directive, entry.timestampMs))
         refreshSnapshot()
-        return directive
+        directive
     }
 
     public suspend fun stop(reason: String = "Stopped by user") {
         controlMutex.withLock {
             stateLock.withLock {
+                if (runTerminated) return@withLock
                 stopRequested = true
                 stopReason = reason
                 paused = false
@@ -476,9 +489,18 @@ public class LoopOrchestrator(
             }
         } finally {
             withContext(NonCancellable) {
-                rootSessionManager?.closeAll()
-                saveCurrentCheckpoint(force = true)
-                runCatching { store.close() }
+                controlMutex.withLock {
+                    stateLock.withLock {
+                        runTerminated = true
+                        paused = false
+                        signalControlLocked()
+                        signalMailboxLocked()
+                    }
+                    rootSessionManager?.closeAll()
+                    saveCurrentCheckpoint(force = true)
+                    runCatching { closeCliDebugLog(store.debugCliWireLogPath) }
+                    runCatching { store.close() }
+                }
                 eventHub.close()
             }
         }
@@ -1049,6 +1071,9 @@ public class LoopOrchestrator(
             val bbSnapshot = stateLock.withLock { state.blackboard.toMap() }
             val gitSummary = workspaceManager.gitShortSummary(workspace.effectiveCwd, preferCached = true)
 
+            val debugSessionParams = isDebugSessionParamsEnabled()
+            val candidateCliWireLog = if (debugSessionParams) store.debugCliWireLogPath else null
+
             val acquired = trackSessions.acquireForStep(
                 runId = runId,
                 stepRunId = stepRunId,
@@ -1060,6 +1085,7 @@ public class LoopOrchestrator(
                 previousRoleSessionFile = prevRoleSessionFile,
                 previousRoleSessionSteps = prevRoleSessionSteps,
                 blackboardReader = { stateLock.withLock { state.blackboard.toMap() } },
+                cliWireLogFile = candidateCliWireLog,
             )
             val session = acquired.session
             val sessionFile = session.sessionManager.getSessionFile()
@@ -1105,6 +1131,42 @@ public class LoopOrchestrator(
                     timestampMs = startedEntry.timestampMs,
                 ),
             )
+            if (debugSessionParams) {
+                val rawDebug = LoopSessionDebugFormatter.buildSnapshot(
+                    runId = runId,
+                    stepRunId = stepRunId,
+                    trackId = trackId,
+                    nodePath = nodePath,
+                    step = step,
+                    role = role,
+                    iteration = iteration,
+                    attempt = attempt,
+                    maxAttempts = maxAttempts,
+                    timestampMs = startedEntry.timestampMs,
+                    workspace = workspace,
+                    serializedWorkspaceLock = serializedWorkspaceLock,
+                    projectTrusted = host.projectTrusted,
+                    stepTimeoutMs = stepTimeoutMs,
+                    wasInterruptedPreviously = wasInterrupted,
+                    acquired = acquired,
+                    cliSettings = host.settingsManager.getCliBackendsSettings(),
+                    assembledPrompt = assembledPrompt,
+                    handoffFilePath = handoffPath,
+                    previousHandoff = prevHandoff,
+                    blackboard = bbSnapshot,
+                    peekedMailCount = peekedMails.size,
+                    pendingDirectivesCount = directivesForStep.size,
+                    gitSummary = gitSummary,
+                )
+                val persistedDebug = store.saveStepSessionDebug(rawDebug)
+                emitEvent(
+                    LoopEvent.StepSessionDebug(
+                        runId = runId,
+                        snapshot = persistedDebug,
+                        timestampMs = startedEntry.timestampMs,
+                    ),
+                )
+            }
 
             val stepWirePrefix = buildStepSessionWirePrefix(runId, trackId, step.id, role.id)
             val unsub = session.subscribe { sessEv ->
@@ -1126,41 +1188,63 @@ public class LoopOrchestrator(
             var thrownError: Throwable? = null
 
             try {
-                workspaceManager.withWriteLockIfNeeded(serializedWorkspaceLock && !isReadOnly) {
+                rawOutcome = workspaceManager.withWriteLockIfNeeded(serializedWorkspaceLock && !isReadOnly) {
+                    val prePromptMsgCount = session.messages.size
                     withTimeout(stepTimeoutMs) {
                         // Pull-based await: prompt() returns AFTER finally { promptRunning = false; activePrompts-- }
                         session.prompt(promptText)
                     }
-                }
-                val lastAssistant = session.messages.lastOrNull()?.asAssistantOrNull()
-                rawOutcome = LoopOutcomeExtractor.extract(
-                    step = step,
-                    capturedToolSignal = acquired.extension.consumeCapturedSignal(),
-                    lastAssistant = lastAssistant,
-                    handoffFilePath = handoffPath,
-                    fs = host.fs,
-                )
-                if (step.verifier != null && !rawOutcome.failed) {
-                    rawOutcome = LoopOutcomeExtractor.runVerifier(
-                        verifier = step.verifier,
-                        effectiveCwd = workspace.effectiveCwd,
-                        outcome = rawOutcome,
-                        processExecutor = host.processExecutor,
+                    val allMsgs = session.messages
+                    val newStart = prePromptMsgCount.coerceAtMost(allMsgs.size)
+                    var lastAssistant: dev.pi.ai.model.AssistantMessage? = null
+                    for (idx in allMsgs.lastIndex downTo newStart) {
+                        val candidate = allMsgs[idx].asAssistantOrNull()
+                        if (candidate != null) {
+                            lastAssistant = candidate
+                            break
+                        }
+                    }
+                    val capturedSignal = acquired.extension.consumeCapturedSignal()
+                    var extracted = LoopOutcomeExtractor.extract(
+                        step = step,
+                        capturedToolSignal = capturedSignal,
+                        lastAssistant = lastAssistant,
+                        handoffFilePath = handoffPath,
+                        fs = host.fs,
                     )
-                    emitEvent(
-                        LoopEvent.VerifierFinished(
-                            runId = runId,
-                            trackId = trackId,
-                            stepId = step.id,
-                            command = step.verifier.command,
-                            passed = rawOutcome.verifierPassed == true,
-                            outputTail = rawOutcome.verifierOutput.orEmpty(),
-                            timestampMs = currentTimeMillis(),
-                        ),
-                    )
-                }
-                if (!rawOutcome.failed && workspace.isWorktree && workspace.commitEachStep) {
-                    workspaceManager.commitWorktreeStepIfDirty(workspace, step.id, iteration, rawOutcome.summary)
+                    if (lastAssistant == null && capturedSignal == null && extracted.source == "fallback") {
+                        extracted = StepOutcome(
+                            verdict = "ERROR",
+                            summary = "Step completed without producing an assistant response",
+                            done = false,
+                            source = "missing_assistant",
+                            failed = true,
+                            errorMessage = "Step completed without producing an assistant response",
+                        )
+                    }
+                    if (step.verifier != null && !extracted.failed) {
+                        extracted = LoopOutcomeExtractor.runVerifier(
+                            verifier = step.verifier,
+                            effectiveCwd = workspace.effectiveCwd,
+                            outcome = extracted,
+                            processExecutor = host.processExecutor,
+                        )
+                        emitEvent(
+                            LoopEvent.VerifierFinished(
+                                runId = runId,
+                                trackId = trackId,
+                                stepId = step.id,
+                                command = step.verifier.command,
+                                passed = extracted.verifierPassed == true,
+                                outputTail = extracted.verifierOutput.orEmpty(),
+                                timestampMs = currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    if (!extracted.failed && workspace.isWorktree && workspace.commitEachStep) {
+                        workspaceManager.commitWorktreeStepIfDirty(workspace, step.id, iteration, extracted.summary)
+                    }
+                    extracted
                 }
             } catch (te: TimeoutCancellationException) {
                 if (isTrackStopped(trackId)) {
@@ -1923,6 +2007,7 @@ public class LoopOrchestrator(
                 trackUiContextFactory = options.trackUiContextFactory,
                 parentScope = scope,
                 fromProjectConfig = options.fromProjectConfig,
+                debugSessionParamsOverride = options.debugSessionParamsOverride,
             )
             return orch.launch()
         }
@@ -1937,6 +2022,7 @@ public class LoopOrchestrator(
             startPaused: Boolean = false,
             trackUiContextFactory: ((trackId: String, roleId: String) -> ExtensionUiContext)? = null,
             scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            debugSessionParamsOverride: Boolean? = null,
         ): LoopRunHandle {
             val store = LoopLedgerStore.forRun(
                 runId = runId,
@@ -1983,6 +2069,7 @@ public class LoopOrchestrator(
                 trackUiContextFactory = trackUiContextFactory,
                 parentScope = scope,
                 fromProjectConfig = effectiveFromProjectConfig,
+                debugSessionParamsOverride = debugSessionParamsOverride,
             )
             return orch.launch()
         }

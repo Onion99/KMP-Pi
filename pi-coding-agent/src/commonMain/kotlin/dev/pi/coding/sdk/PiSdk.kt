@@ -75,6 +75,7 @@ public data class CreateAgentSessionOptions(
     val cliProtocol: CliProtocolMode? = null,
     val cliEnvPolicy: CliEnvPolicy? = null,
     val cliDebugLogPath: String? = null,
+    val cliDebugLogSinkProvider: (() -> ((direction: String, line: String) -> Unit)?)? = null,
     val cliBackendRegistry: CliBackendRegistry? = null,
     val ownsCliBackendRegistry: Boolean? = null,
     val baseUrl: String? = null,
@@ -442,10 +443,23 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     var createdSession: AgentSession? = null
     val bindingStore = SessionManagerCliBindingStore { createdSession?.sessionManager ?: sessionManager }
     val approvalHandler = ExtensionUiCliApprovalHandler { createdSession?.uiContext ?: NoOpExtensionUiContext }
-    val debugSink: ((String, String) -> Unit)? = options.cliDebugLogPath?.takeIf { it.isNotBlank() }?.let { logPath ->
+    val staticDebugSink: ((String, String) -> Unit)? = options.cliDebugLogPath?.takeIf { it.isNotBlank() }?.let { logPath ->
         { dir, line ->
             val ts = formatIsoUtc(currentTimeMillis())
             appendDebugLogLine(logPath, "[$ts] $dir $line")
+        }
+    }
+    val dynamicDebugSinkProvider: (() -> ((String, String) -> Unit)?)? = options.cliDebugLogSinkProvider?.let { provider ->
+        {
+            val dynamic = provider()
+            when {
+                staticDebugSink != null && dynamic != null -> { dir, line ->
+                    staticDebugSink(dir, line)
+                    dynamic(dir, line)
+                }
+                dynamic != null -> dynamic
+                else -> staticDebugSink
+            }
         }
     }
     val cliTurnRunner = CliTurnRunner(
@@ -463,7 +477,8 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             explicitSystemPrompt = options.systemPrompt,
             appendSystemPrompt = options.appendSystemPrompt,
             forwardedMcpServersProvider = { forwardedMcpSpecs },
-            debugLogSink = debugSink,
+            debugLogSink = staticDebugSink,
+            debugLogSinkProvider = dynamicDebugSinkProvider,
             toolResultGuard = { toolName, result -> OutputGuard.guardResult(toolName, result, fs) },
         ),
         ownsRegistry = ownsCliBackendRegistry,
@@ -568,7 +583,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         customSystemPrompt = options.systemPrompt,
         appendSystemPrompt = options.appendSystemPrompt,
         forwardedMcpServers = forwardedMcpSpecs,
-        cliDebugLogSink = debugSink,
+        cliDebugLogSink = staticDebugSink,
         extensionRegistry = extensionRegistry,
         modelFallbackMessage = modelFallbackMessage,
         ownsMcpManager = ownsMcpManager,
