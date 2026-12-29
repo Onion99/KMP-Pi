@@ -230,7 +230,7 @@ public data class LoopGuardrails(
     val maxTotalTokens: Long? = null,
     val maxTotalCostUsd: Double? = null,
     val maxWallClockMs: Long? = null,
-    val stepTimeoutMs: Long = 900_000L,
+    val stepTimeoutMs: Long = 3600_000L,
     val maxConsecutiveFailures: Int = 3,
     val errorBackoffBaseMs: Long = 2_000L,
     val errorBackoffMaxMs: Long = 60_000L,
