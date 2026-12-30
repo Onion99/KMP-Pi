@@ -9,61 +9,61 @@ plugins {
 }
 
 val allKmpModules = listOf(
-    ":pi-schema",
-    ":pi-ai",
-    ":pi-agent-core",
-    ":pi-cli-backend",
-    ":pi-mcp",
-    ":pi-tui",
-    ":pi-coding-agent",
+    ":pik-schema",
+    ":pik-ai",
+    ":pik-agent-core",
+    ":pik-cli-backend",
+    ":pik-mcp",
+    ":pik-tui",
+    ":pik-coding-agent",
 )
 
 tasks.register("testJvm") {
     group = "verification"
-    description = "Fast JVM unit & integration tests across all 6 KMP modules."
+    description = "Fast JVM unit & integration tests across all 7 KMP modules."
     dependsOn(allKmpModules.map { "$it:jvmTest" })
 }
 
 tasks.register("testAndroid") {
     group = "verification"
-    description = "Android host unit tests across all 6 KMP modules."
+    description = "Android host unit tests across all 7 KMP modules."
     dependsOn(allKmpModules.map { "$it:testAndroidHostTest" })
 }
 
 tasks.register("testJs") {
     group = "verification"
-    description = "Node.js JS tests across all 6 KMP modules."
+    description = "Node.js JS tests across all 7 KMP modules."
     dependsOn(allKmpModules.map { "$it:jsNodeTest" })
 }
 
 tasks.register("testNative") {
     group = "verification"
-    description = "Windows MinGW native tests across all 6 KMP modules."
+    description = "Windows MinGW native tests across all 7 KMP modules."
     dependsOn(allKmpModules.map { "$it:mingwX64Test" })
 }
 
 tasks.register("testTui") {
     group = "verification"
-    description = "Fast JVM tests for :pi-tui and :pi-coding-agent interactive TUI."
-    dependsOn(":pi-tui:jvmTest", ":pi-coding-agent:jvmTest")
+    description = "Fast JVM tests for :pik-tui and :pik-coding-agent interactive TUI."
+    dependsOn(":pik-tui:jvmTest", ":pik-coding-agent:jvmTest")
 }
 
 tasks.register("testMcp") {
     group = "verification"
-    description = "Fast JVM tests for :pi-mcp and :pi-coding-agent MCP integration."
-    dependsOn(":pi-mcp:jvmTest", ":pi-coding-agent:jvmTest")
+    description = "Fast JVM tests for :pik-mcp and :pik-coding-agent MCP integration."
+    dependsOn(":pik-mcp:jvmTest", ":pik-coding-agent:jvmTest")
 }
 
 tasks.register("testCli") {
     group = "verification"
-    description = "Fast JVM tests for :pi-cli-backend and :pi-coding-agent CLI backend integration."
-    dependsOn(":pi-cli-backend:jvmTest", ":pi-coding-agent:jvmTest")
+    description = "Fast JVM tests for :pik-cli-backend and :pik-coding-agent CLI backend integration."
+    dependsOn(":pik-cli-backend:jvmTest", ":pik-coding-agent:jvmTest")
 }
 
-tasks.register("installPi") {
+tasks.register("installPik") {
     group = "distribution"
-    description = "Builds and installs standalone 'pi' and 'pitest' CLI launchers into ~/.pi/bin."
-    dependsOn(":pi-coding-agent:installPi")
+    description = "Builds and installs standalone 'pik' and 'piktest' CLI launchers into ~/.pik/bin."
+    dependsOn(":pik-coding-agent:installPik")
 }
 
 subprojects {

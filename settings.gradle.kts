@@ -13,13 +13,13 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "kmp-pi"
+rootProject.name = "pik"
 enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
 
-include(":pi-schema")
-include(":pi-ai")
-include(":pi-agent-core")
-include(":pi-cli-backend")
-include(":pi-mcp")
-include(":pi-tui")
-include(":pi-coding-agent")
+include(":pik-schema")
+include(":pik-ai")
+include(":pik-agent-core")
+include(":pik-cli-backend")
+include(":pik-mcp")
+include(":pik-tui")
+include(":pik-coding-agent")
