@@ -212,6 +212,7 @@ public object LoopOutcomeExtractor {
     private const val RESULT_OPEN_TAG: String = "<pi_loop_result>"
     private const val RESULT_CLOSE_TAG: String = "</pi_loop_result>"
     private const val MAX_FALLBACK_SUMMARY_CHARS: Int = 4_000
+    public const val MAX_HANDOFF_FILE_BYTES: Long = 1L * 1024L * 1024L
 
     public fun extract(
         step: LoopNode.Step,
@@ -246,10 +247,9 @@ public object LoopOutcomeExtractor {
         }
 
         // Tier 2: External CLI contract JSON file `<runDir>/handoffs/<stepRunId>.json`
-        if (!handoffFilePath.isNullOrBlank() && fs.exists(handoffFilePath) && fs.isFile(handoffFilePath)) {
-            val raw = runCatching { fs.readText(handoffFilePath).removePrefix("\uFEFF").trim() }.getOrNull().orEmpty()
-            runCatching { fs.delete(handoffFilePath) }
-            val parsed = parseSignalJson(raw)
+        val rawHandoffFile = readBoundedHandoffFile(handoffFilePath, fs)
+        if (rawHandoffFile != null) {
+            val parsed = parseSignalJson(rawHandoffFile)
             if (parsed != null) {
                 return signalToOutcome(step, parsed, source = "file:handoff")
             }
@@ -340,6 +340,113 @@ public object LoopOutcomeExtractor {
                     if (tail.isNotEmpty()) append(tail)
                 }.trim(),
             )
+        }
+    }
+
+    internal fun readBoundedHandoffFile(handoffFilePath: String?, fs: FileSystem, deleteAfterRead: Boolean = true): String? {
+        if (handoffFilePath.isNullOrBlank() || !fs.exists(handoffFilePath) || !fs.isFile(handoffFilePath)) return null
+        val size = runCatching { fs.fileSize(handoffFilePath) }.getOrDefault(-1L)
+        val raw = if (size > MAX_HANDOFF_FILE_BYTES) {
+            null
+        } else {
+            runCatching { fs.readText(handoffFilePath).removePrefix("\uFEFF").trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
+        }
+        if (deleteAfterRead) {
+            runCatching { fs.delete(handoffFilePath) }
+        }
+        return raw
+    }
+
+    /**
+     * Strips the trailing `<pi_loop_result>...</pi_loop_result>` envelope from an assistant message
+     * so persisted step reports contain clean human/agent-readable Markdown.
+     */
+    public fun stripTrailingResultBlock(text: String): String {
+        if (text.isEmpty()) return ""
+        val closeIdx = text.lastIndexOf(RESULT_CLOSE_TAG)
+        if (closeIdx < 0) return text.trim()
+        val openIdx = text.lastIndexOf(RESULT_OPEN_TAG, startIndex = closeIdx)
+        if (openIdx < 0) return text.trim()
+        val before = text.substring(0, openIdx).trimEnd()
+        val after = text.substring(closeIdx + RESULT_CLOSE_TAG.length).trimStart()
+        return when {
+            before.isEmpty() -> after.trim()
+            after.isEmpty() -> before.trim()
+            else -> "$before\n\n$after".trim()
+        }
+    }
+
+    public fun shouldPersistStepReport(
+        outcome: StepOutcome,
+        cleanAssistantText: String,
+    ): Boolean {
+        if (cleanAssistantText.isNotBlank() && cleanAssistantText != outcome.summary) return true
+        if (outcome.summary.length > 500) return true
+        if (!outcome.nextFocus.isNullOrBlank()) return true
+        if (outcome.blackboardWrites.isNotEmpty()) return true
+        if (!outcome.verifierOutput.isNullOrBlank()) return true
+        return false
+    }
+
+    public fun buildStepReportMarkdown(
+        stepRunId: String,
+        trackId: String,
+        stepId: String,
+        roleId: String,
+        iteration: Int,
+        outcome: StepOutcome,
+        cleanAssistantText: String,
+        sessionFile: String?,
+        partialAttemptNote: String? = null,
+    ): String = buildString(maxOf(1024, outcome.summary.length + cleanAssistantText.length + 512)) {
+        appendLine("# Loop Step Report: `$stepId` (#$iteration)")
+        appendLine()
+        appendLine("- stepRunId: `$stepRunId`")
+        appendLine("- trackId: `$trackId`")
+        appendLine("- roleId: `$roleId`")
+        appendLine("- verdict: `${outcome.verdict}` (done=${outcome.done}, failed=${outcome.failed}, source=${outcome.source})")
+        if (!sessionFile.isNullOrBlank()) {
+            appendLine("- sessionFile: `$sessionFile`")
+        }
+        if (!partialAttemptNote.isNullOrBlank()) {
+            appendLine("- statusNote: $partialAttemptNote")
+        }
+        if (outcome.summary.isNotBlank()) {
+            appendLine()
+            appendLine("## Summary")
+            appendLine()
+            appendLine(outcome.summary)
+        }
+        if (!outcome.nextFocus.isNullOrBlank()) {
+            appendLine()
+            appendLine("## Next Focus")
+            appendLine()
+            appendLine(outcome.nextFocus)
+        }
+        if (outcome.blackboardWrites.isNotEmpty()) {
+            appendLine()
+            appendLine("## Blackboard Writes")
+            appendLine()
+            for ((k, v) in outcome.blackboardWrites) {
+                appendLine("### `$k`")
+                appendLine()
+                appendLine(v)
+                appendLine()
+            }
+        }
+        if (!outcome.verifierOutput.isNullOrBlank()) {
+            appendLine()
+            appendLine("## Verifier Output (passed=${outcome.verifierPassed})")
+            appendLine()
+            appendLine("```text")
+            appendLine(outcome.verifierOutput)
+            appendLine("```")
+        }
+        if (cleanAssistantText.isNotBlank() && cleanAssistantText != outcome.summary) {
+            appendLine()
+            appendLine("## Full Assistant Output")
+            appendLine()
+            appendLine(cleanAssistantText)
         }
     }
 

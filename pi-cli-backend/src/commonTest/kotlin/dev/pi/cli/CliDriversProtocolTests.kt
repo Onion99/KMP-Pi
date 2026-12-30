@@ -1441,6 +1441,50 @@ class CliDriversProtocolTests {
         assertTrue("--mode" in agyFallbackArgs && "auto" in agyFallbackArgs)
         assertTrue("--dangerously-skip-permissions" in agyFallbackArgs)
         assertFalse("--sandbox" in agyFallbackArgs)
+
+        // 3c. AGY ACCEPT_EDITS with projectTrusted=false must NOT implicitly force --sandbox when sandbox=false
+        val agyAcceptPool = CliProcessPool(enableBackgroundReaper = false)
+        var agyAcceptAcpArgs: List<String> = emptyList()
+        val agyAcceptDriver = AgyCliDriver(
+            processPool = agyAcceptPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            processFactory = LineProcessFactory { opts ->
+                agyAcceptAcpArgs = opts.args
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PiAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1}}""")
+                            "session/new" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-ae"}}""")
+                            "session/set_config_option" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+                            "session/prompt" -> {
+                                emitStdout("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-ae","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AE_OK"}}}}""")
+                                emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        val acceptOut = agyAcceptDriver.executeTurn(
+            request = CliTurnRequest(
+                cwd = "/repo",
+                model = agyModel,
+                thinkingLevel = ThinkingLevel.OFF,
+                initialPrompts = listOf(UserMessage("go").toAgentMessage()),
+                promptText = "go",
+                permissionPolicy = CliPermissionPolicy.ACCEPT_EDITS,
+                projectTrusted = false,
+            ),
+            emit = {},
+            onLiveSteerSink = {},
+        )
+        assertFalse("--sandbox" in agyAcceptAcpArgs, "Untrusted project must not force --sandbox under ACCEPT_EDITS")
+        assertEquals("AE_OK", acceptOut.messages.last().asAssistantOrNull()?.textContent())
+        agyAcceptPool.closeAll()
     }
 
     @Test

@@ -814,7 +814,6 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
             finalRoles[rid] = sanitizeRoleSpec(
                 spec = baseSpec,
                 availableModelSet = availableModelSet,
-                projectTrusted = request.projectTrusted,
                 warnings = warnings,
             )
         }
@@ -840,7 +839,6 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
     private fun sanitizeRoleSpec(
         spec: RoleSpec,
         availableModelSet: Set<String>,
-        projectTrusted: Boolean,
         warnings: MutableList<String>,
     ): RoleSpec {
         var next = spec
@@ -857,16 +855,8 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
             )
         }
 
-        // Fail-closed clamp on YOLO / AUTO permissions (and ACCEPT_EDITS on untrusted projects)
-        if (!projectTrusted) {
-            if (next.cliPermission == CliPermissionPolicy.YOLO ||
-                next.cliPermission == CliPermissionPolicy.AUTO ||
-                next.cliPermission == CliPermissionPolicy.ACCEPT_EDITS
-            ) {
-                warnings += "Clamped role '${next.id}' cliPermission from ${next.cliPermission} to PLAN (untrusted project)"
-                next = next.copy(cliPermission = CliPermissionPolicy.PLAN)
-            }
-        } else if (next.cliPermission == CliPermissionPolicy.YOLO || next.cliPermission == CliPermissionPolicy.AUTO) {
+        // Clamp AI-drafted YOLO / AUTO permissions uniformly without downgrading ACCEPT_EDITS on untrusted projects
+        if (next.cliPermission == CliPermissionPolicy.YOLO || next.cliPermission == CliPermissionPolicy.AUTO) {
             val clamped = if (next.readOnly) CliPermissionPolicy.PLAN else CliPermissionPolicy.ACCEPT_EDITS
             warnings += "Clamped role '${next.id}' cliPermission from ${next.cliPermission} to $clamped"
             next = next.copy(cliPermission = clamped)

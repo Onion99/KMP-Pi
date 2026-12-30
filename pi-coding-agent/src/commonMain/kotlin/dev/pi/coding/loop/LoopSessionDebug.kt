@@ -249,8 +249,19 @@ public object LoopSessionDebugFormatter {
         val ctxWindow = model.contextWindow.coerceAtLeast(1)
         val ctxEst = session.currentContextTokenEstimate()
         val ctxRatio = (ctxEst.toDouble() / ctxWindow.toDouble()).coerceAtLeast(0.0)
-        val systemPrompt = getCurrentSystemPrompt(session.messages.mapNotNull { it.asLlmOrNull() })
         val isCli = model.isCliBackend
+        // External CLI backends (e.g. agy-cli / codex-cli / claude-cli) discover workspace AGENTS.md & skills
+        // natively and only receive the explicit role systemPrompt + appendSystemPrompt over the wire.
+        val systemPrompt = if (isCli) {
+            buildList {
+                role.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                for (extra in role.appendSystemPrompt) {
+                    extra.trim().takeIf { it.isNotEmpty() }?.let { add(it) }
+                }
+            }.joinToString("\n\n")
+        } else {
+            getCurrentSystemPrompt(session.messages.mapNotNull { it.asLlmOrNull() })
+        }
         val cliCfg = if (isCli) cliSettings.configForProvider(model.provider) else null
         val effectiveCliProtocol = if (isCli) (session.cliProtocolOverride ?: cliCfg?.protocol) else null
         val effectiveCliPerm = if (isCli) session.effectiveCliPermissionPolicy() else null

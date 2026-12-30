@@ -666,6 +666,7 @@ class LoopSessionDebugTest {
         val role = RoleSpec(
             id = "auditor",
             description = "Read-only CLI auditor",
+            systemPrompt = "Audit performance hotspots",
             cliBackend = KnownProvider.CLAUDE_CLI,
             modelSpec = "${KnownProvider.CLAUDE_CLI}/${cliModel.id}",
             readOnly = true,
@@ -728,6 +729,8 @@ class LoopSessionDebugTest {
         assertEquals(listOf("ANTHROPIC_PRIVATE_KEY"), persisted.cliExtraEnvKeys)
         assertEquals(listOf("WebFetch"), persisted.cliDisallowedTools)
         assertEquals(store.debugCliWireLogPath, persisted.cliWireLogFile)
+        assertEquals("Audit performance hotspots", persisted.systemPrompt, "CLI debug snapshot must report actual CLI wire systemPrompt, not Pi local AGENTS.md prompt")
+        assertEquals("Audit performance hotspots".length, persisted.systemPromptChars)
 
         // Ensure secrets never appear in JSON or Markdown dumps
         val jsonDump = fs.readText(assertNotNull(persisted.dumpFile))

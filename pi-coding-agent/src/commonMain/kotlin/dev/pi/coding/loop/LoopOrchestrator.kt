@@ -1042,12 +1042,14 @@ public class LoopOrchestrator(
         val stepTimeoutMs = step.stepTimeoutMs ?: localGuardrails.stepTimeoutMs
         var attempt = 0
         var finalOutcome: StepOutcome? = null
+        var priorFailedAttemptContext: String? = null
 
         while (attempt < maxAttempts && !isTrackStopped(trackId)) {
             if (attempt > 0 && !checkGlobalBudget(trackId)) break
             attempt++
             val stepRunId = "sr-${uuidv7()}"
-            val wasInterrupted = stateLock.withLock { previouslyInFlightNodePaths.remove(nodePath) }
+            val wasInterrupted = stateLock.withLock { previouslyInFlightNodePaths.remove(nodePath) } ||
+                priorFailedAttemptContext != null
             val isReadOnly = role.readOnly || workspace.readOnly
 
             // Two-phase mailbox peek (messages are NOT acked until StepCompleted commits)
@@ -1106,6 +1108,7 @@ public class LoopOrchestrator(
                 isReadOnly = isReadOnly,
                 handoffFilePath = handoffPath,
                 wasInterruptedPreviously = wasInterrupted,
+                retryContext = priorFailedAttemptContext,
             )
             val promptText = assembledPrompt.text
             val deliveredMailIdSet = assembledPrompt.deliveredMailIds.toHashSet()
@@ -1196,6 +1199,7 @@ public class LoopOrchestrator(
             var serializedGitSnapshot: Pair<String, String>? = null
             var usageDelta = SessionUsageSnapshot(0L, 0.0)
             var thrownError: Throwable? = null
+            var stepCleanAssistantText = ""
 
             try {
                 val holdWriteLock = serializedWorkspaceLock && !isReadOnly
@@ -1220,6 +1224,12 @@ public class LoopOrchestrator(
                             }
                         }
                     }
+                    stepCleanAssistantText = lastAssistant?.content
+                        ?.filterIsInstance<dev.pi.ai.model.TextContent>()
+                        ?.joinToString("\n") { it.text }
+                        ?.trim()
+                        ?.let { LoopOutcomeExtractor.stripTrailingResultBlock(it) }
+                        .orEmpty()
                     val capturedSignal = acquired.extension.consumeCapturedSignal()
                     var extracted = LoopOutcomeExtractor.extract(
                         step = step,
@@ -1306,9 +1316,77 @@ public class LoopOrchestrator(
                 }
             }
 
+            // Persist full step Markdown report so downstream fresh sessions (or retry attempts) can read
+            // complete findings without relying solely on truncated inline summaries.
+            if (!rawOutcome.failed) {
+                if (LoopOutcomeExtractor.shouldPersistStepReport(rawOutcome, stepCleanAssistantText)) {
+                    val reportMd = LoopOutcomeExtractor.buildStepReportMarkdown(
+                        stepRunId = stepRunId,
+                        trackId = trackId,
+                        stepId = step.id,
+                        roleId = role.id,
+                        iteration = iteration,
+                        outcome = rawOutcome,
+                        cleanAssistantText = stepCleanAssistantText,
+                        sessionFile = sessionFile,
+                    )
+                    store.saveStepReport(stepRunId, reportMd)?.let { savedReport ->
+                        rawOutcome = rawOutcome.copy(reportFile = savedReport)
+                    }
+                }
+            } else {
+                // Capture any partial assistant output or orphan handoff file written right before failure/timeout.
+                val orphanHandoffRaw = LoopOutcomeExtractor.readBoundedHandoffFile(handoffPath, host.fs, deleteAfterRead = true)
+                val partialText = stepCleanAssistantText.ifBlank {
+                    capturedLastAssistantRef.value?.content
+                        ?.filterIsInstance<dev.pi.ai.model.TextContent>()
+                        ?.joinToString("\n") { it.text }
+                        ?.trim()
+                        ?.let { LoopOutcomeExtractor.stripTrailingResultBlock(it) }
+                        .orEmpty()
+                }
+                val combinedPartial = buildString {
+                    if (!orphanHandoffRaw.isNullOrBlank()) {
+                        appendLine("### Orphan Handoff JSON Written Before Failure")
+                        appendLine()
+                        appendLine("```json")
+                        appendLine(orphanHandoffRaw)
+                        appendLine("```")
+                    }
+                    if (partialText.isNotBlank()) {
+                        if (isNotEmpty()) appendLine()
+                        append(partialText)
+                    }
+                }.trim()
+                if (combinedPartial.isNotBlank()) {
+                    val partialMd = LoopOutcomeExtractor.buildStepReportMarkdown(
+                        stepRunId = stepRunId,
+                        trackId = trackId,
+                        stepId = step.id,
+                        roleId = role.id,
+                        iteration = iteration,
+                        outcome = rawOutcome,
+                        cleanAssistantText = combinedPartial,
+                        sessionFile = sessionFile,
+                        partialAttemptNote = "Attempt $attempt/$maxAttempts failed (${rawOutcome.errorMessage ?: rawOutcome.verdict}); partial output preserved for recovery.",
+                    )
+                    store.saveStepReport(stepRunId, partialMd)?.let { savedPartial ->
+                        rawOutcome = rawOutcome.copy(reportFile = savedPartial)
+                    }
+                }
+            }
+
             if (rawOutcome.failed && attempt < maxAttempts &&
                 (step.onError == StepErrorPolicy.RETRY_THEN_PAUSE || step.onError == StepErrorPolicy.RETRY_THEN_ABORT)
             ) {
+                val rawErr = (rawOutcome.errorMessage ?: rawOutcome.summary).replace('\r', ' ').replace('\n', ' ').trim()
+                val boundedErr = if (rawErr.length > 300) rawErr.take(286) + "...(trimmed)" else rawErr
+                priorFailedAttemptContext = buildString {
+                    append("Attempt $attempt/$maxAttempts failed (${rawOutcome.verdict}: $boundedErr).")
+                    rawOutcome.reportFile?.let { append("\nPartial output report from failed attempt: $it") }
+                    sessionFile?.takeIf { it.isNotBlank() }?.let { append("\nFailed attempt session transcript: $it") }
+                    append("\nInspect the partial report and workspace state first so completed work is reused rather than redone from scratch.")
+                }
                 commitEntry { seq, ts ->
                     LoopLedgerEntry.StepAttemptFailed(
                         seq = seq,

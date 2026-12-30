@@ -640,6 +640,7 @@ public class LoopStateMachine(
                     verifierOutput = entry.outcome.verifierOutput,
                     sessionFile = entry.sessionFile,
                     timestampMs = entry.timestampMs,
+                    reportFile = entry.outcome.reportFile,
                 )
                 val failCount = if (entry.outcome.failed) {
                     val next = (consecutiveFailuresByTrack[entry.trackId] ?: 0) + 1
@@ -1322,6 +1323,30 @@ public class LoopLedgerStore(
     public fun handoffFilePath(stepRunId: String): String {
         require(LoopPlanValidator.isSafeId(stepRunId)) { "Invalid or unsafe stepRunId '$stepRunId'" }
         return fs.resolve(handoffsDirPath, "$stepRunId.json")
+    }
+
+    public fun stepReportFilePath(stepRunId: String): String {
+        require(LoopPlanValidator.isSafeId(stepRunId)) { "Invalid or unsafe stepRunId '$stepRunId'" }
+        return fs.resolve(handoffsDirPath, "$stepRunId.report.md")
+    }
+
+    /**
+     * Atomically persists a bounded Markdown handoff report under `<runDir>/handoffs/<stepRunId>.report.md`
+     * so downstream fresh sessions can read the full untruncated analysis/findings on demand.
+     */
+    public fun saveStepReport(stepRunId: String, markdown: String, maxChars: Int = 512_000): String? {
+        if (markdown.isBlank()) return null
+        val path = stepReportFilePath(stepRunId)
+        val bounded = if (markdown.length > maxChars) {
+            markdown.take(maxChars - 32) + "\n\n...(report truncated at $maxChars chars)\n"
+        } else {
+            markdown
+        }
+        return runCatching {
+            fs.mkdirs(handoffsDirPath)
+            fs.writeAtomicText(path, bounded)
+            path
+        }.getOrNull()
     }
 
     public fun debugStepJsonPath(stepRunId: String): String {

@@ -3,6 +3,9 @@ package dev.pi.coding.loop
 import dev.pi.ai.api.FauxProvider
 import dev.pi.ai.model.AssistantMessage
 import dev.pi.ai.model.BuiltInModels
+import dev.pi.ai.model.KnownApi
+import dev.pi.ai.model.KnownProvider
+import dev.pi.ai.model.Model
 import dev.pi.ai.model.ModelRegistry
 import dev.pi.ai.model.PiAiJson
 import dev.pi.ai.model.StopReason
@@ -13,11 +16,14 @@ import dev.pi.ai.model.UserMessage
 import dev.pi.ai.util.PiLock
 import dev.pi.ai.util.contentText
 import dev.pi.ai.util.createPiLock
+import dev.pi.cli.config.CliBackendsSettings
 import dev.pi.cli.config.CliPermissionPolicy
+import dev.pi.cli.session.CliBackendRegistry
 import dev.pi.coding.mcp.McpManager
 import dev.pi.coding.platform.InMemoryFileSystem
 import dev.pi.coding.platform.ProcessExecutor
 import dev.pi.coding.platform.ProcessResult
+import dev.pi.coding.resources.PiSettings
 import dev.pi.coding.resources.SettingsManager
 import dev.pi.mcp.config.McpStdioServerConfig
 import dev.pi.mcp.protocol.JsonRpcMessage
@@ -43,6 +49,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class LoopP0RegressionTest {
@@ -1965,5 +1972,310 @@ class LoopP0RegressionTest {
             rec.sessionFile?.let { seenSessionFiles += it }
         }
         assertEquals(4, seenSessionFiles.distinct().size, "Every Fresh step must produce a distinct persisted session file")
+    }
+
+    @Test
+    fun promptAssemblerExpandsHandoffBudgetIntoUnusedSlackAndIncludesArtifactPathsAndCliContract() {
+        val plan = LoopPresets.selfLoop(goal = "Analyze 100x-1000x performance bottlenecks")
+        val step = (plan.root as LoopNode.Repeat).body as LoopNode.Step
+        val role = plan.roles.getValue("worker")
+        val summary = "AXIS_1_START " + "A".repeat(4_800) + " AXIS_5_END_84MB_SDK"
+        val nextFocus = "FOCUS_START " + "B".repeat(1_800) + " FOCUS_END"
+        val handoff = HandoffPacket(
+            stepRunId = "sr-prev-1",
+            trackId = "main",
+            stepId = "step-analyze",
+            roleId = "performance-analyze",
+            iteration = 1,
+            verdict = "CONTINUE",
+            summary = summary,
+            nextFocus = nextFocus,
+            sessionFile = "/sessions/run-1/sessions/main/prev.jsonl",
+            timestampMs = 100L,
+            reportFile = "/sessions/run-1/handoffs/sr-prev-1.report.md",
+        )
+        val assembled = LoopPromptAssembler.assembleStepPrompt(
+            plan = plan,
+            step = step,
+            role = role,
+            trackId = "main",
+            iteration = 2,
+            previousHandoff = handoff,
+            blackboard = emptyMap(),
+            peekedMails = emptyList(),
+            pendingDirectives = emptyList(),
+            gitSummary = "branch: loop (ca9dc8a)",
+            executesToolsExternally = true,
+            isReadOnly = false,
+            handoffFilePath = "/sessions/run-1/handoffs/sr-cur-2.json",
+        )
+        assertTrue(assembled.text.length <= LoopPromptAssembler.MAX_TOTAL_PROMPT_CHARS)
+        assertTrue("AXIS_5_END_84MB_SDK" in assembled.text, "Handoff summary must absorb unused slack without mid-text truncation")
+        assertTrue("FOCUS_END" in assembled.text, "nextFocus > 500 chars must not be truncated when slack is available")
+        assertFalse("...(trimmed)" in assembled.text, "Must not truncate when total prompt fits easily within 16,000 chars")
+        assertTrue("Full report file: /sessions/run-1/handoffs/sr-prev-1.report.md" in assembled.text)
+        assertTrue("Previous session transcript: /sessions/run-1/sessions/main/prev.jsonl" in assembled.text)
+        assertTrue("nextFocus" in assembled.text && "blackboardWrites" in assembled.text, "External CLI contract must advertise nextFocus and blackboardWrites")
+    }
+
+    @Test
+    fun orchestratorPersistsFullStepReportAndPropagatesToNextFreshSession() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val fullAuditMarker = "DETAILED_AXIS_5_MARKER_" + "X".repeat(6_000) + "_END_REPORT"
+        val bigSummary = "SUMMARY_START_" + "S".repeat(4_500) + "_SUMMARY_AXIS_5_TAIL"
+        val bigFocus = "FOCUS_START_" + "F".repeat(1_200) + "_FOCUS_TAIL"
+        var step2Prompt = ""
+
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            if (""" step="step-analyze"""" in prompt) {
+                AssistantMessage(
+                    content = listOf(
+                        TextContent(
+                            "$fullAuditMarker\n\n<pi_loop_result>{\"verdict\":\"CONTINUE\",\"summary\":\"$bigSummary\",\"done\":false,\"nextFocus\":\"$bigFocus\",\"blackboardWrites\":{\"axes\":\"Axis1..Axis5\"}}</pi_loop_result>",
+                        ),
+                    ),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 1L,
+                )
+            } else {
+                step2Prompt = prompt
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"received","done":true}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 2L,
+                )
+            }
+        }
+
+        val plan = LoopPlan(
+            id = "report-handoff-e2e",
+            goal = "Verify full report persistence and cross-session propagation",
+            roles = mapOf(
+                "analyzer" to RoleSpec("analyzer", readOnly = true),
+                "coder" to RoleSpec("coder", readOnly = true),
+            ),
+            root = LoopNode.Sequence(
+                id = "seq",
+                steps = listOf(
+                    LoopNode.Step("step-analyze", "analyzer", "Analyze", sessionPolicy = SessionPolicy.Fresh),
+                    LoopNode.Step("step-code", "coder", "Consume", sessionPolicy = SessionPolicy.Fresh),
+                ),
+            ),
+        )
+        val host = testHost(fs, faux)
+        val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-report-e2e-1"), scope = this)
+        val snap = handle.awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertTrue("SUMMARY_AXIS_5_TAIL" in step2Prompt, "Step 2 must receive full untruncated summary")
+        assertTrue("FOCUS_TAIL" in step2Prompt, "Step 2 must receive full untruncated nextFocus")
+        assertTrue("axes (v1, by main/analyzer): Axis1..Axis5" in step2Prompt, "Step 2 must receive blackboardWrites")
+        val reportPathMatch = Regex("""Full report file: ([^\r\n]+)""").find(step2Prompt)
+        assertNotNull(reportPathMatch, "Step 2 <previous_handoff> must include Full report file path:\n$step2Prompt")
+        val reportPath = reportPathMatch.groupValues[1].trim()
+        assertTrue(fs.exists(reportPath), "Persisted full step report must exist at $reportPath")
+        val reportText = fs.readText(reportPath)
+        assertTrue(fullAuditMarker in reportText, "Persisted report must contain full untruncated assistant output")
+        assertTrue(bigSummary in reportText && bigFocus in reportText)
+        assertFalse("<pi_loop_result>" in reportText, "Persisted Markdown report should strip trailing control tag")
+        assertTrue("Previous session transcript:" in step2Prompt)
+    }
+
+    @Test
+    fun orchestratorPreservesPartialOutputAcrossStepRetriesAndRejectsOversizedHandoffFile() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        // Verify oversized >1MB handoff JSON file is safely ignored (no OOM) and cleaned up
+        val hugePath = "/tmp/huge-handoff.json"
+        fs.writeText(hugePath, "x".repeat(LoopOutcomeExtractor.MAX_HANDOFF_FILE_BYTES.toInt() + 128))
+        val boundedOutcome = LoopOutcomeExtractor.extract(
+            step = LoopNode.Step("s1", "w"),
+            capturedToolSignal = null,
+            lastAssistant = AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"tag-fallback-ok","done":true}</pi_loop_result>""")),
+                api = "openai-completions",
+                provider = "openai",
+                model = "test",
+            ),
+            handoffFilePath = hugePath,
+            fs = fs,
+        )
+        assertEquals("tag:pi_loop_result", boundedOutcome.source)
+        assertEquals("tag-fallback-ok", boundedOutcome.summary)
+        assertFalse(fs.exists(hugePath), "Oversized handoff file must be deleted cleanly")
+
+        // Verify retry passes prior attempt failure context + partial output report to attempt 2
+        var attempts = 0
+        var attempt2Prompt = ""
+        val faux = FauxProvider { model, ctx, _ ->
+            attempts++
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            if (attempts == 1) {
+                AssistantMessage(
+                    content = listOf(TextContent("PARTIAL_FINDINGS_BEFORE_ERROR")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    stopReason = StopReason.ERROR,
+                    errorMessage = "Simulated network drop",
+                    timestamp = 1L,
+                )
+            } else {
+                attempt2Prompt = prompt
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"recovered","done":true}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    stopReason = StopReason.STOP,
+                    timestamp = 2L,
+                )
+            }
+        }
+        val plan = LoopPlan(
+            id = "retry-partial-recovery",
+            goal = "Recover from failed attempt 1",
+            roles = mapOf("w" to RoleSpec("w", readOnly = true)),
+            root = LoopNode.Step("s1", "w", "Do work", maxStepRetries = 1, onError = StepErrorPolicy.RETRY_THEN_PAUSE),
+            guardrails = LoopGuardrails(errorBackoffBaseMs = 1L, errorBackoffMaxMs = 5L),
+        )
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-retry-partial-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertEquals(2, attempts)
+        assertTrue("Previous attempt recovery note:" in attempt2Prompt, "Retry prompt must carry recovery note:\n$attempt2Prompt")
+        assertTrue("Simulated network drop" in attempt2Prompt)
+        val partialReportMatch = Regex("""Partial output report from failed attempt: ([^\r\n]+)""").find(attempt2Prompt)
+        assertNotNull(partialReportMatch, "Retry prompt must link partial report file:\n$attempt2Prompt")
+        assertTrue("PARTIAL_FINDINGS_BEFORE_ERROR" in fs.readText(partialReportMatch.groupValues[1].trim()))
+    }
+
+    @Test
+    fun untrustedProjectLoopDoesNotDowngradeCliPermissionWhileReadOnlyStillForcesPlan() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val settings = SettingsManager.inMemory(
+            PiSettings(
+                cliBackends = CliBackendsSettings(
+                    permissionPolicy = CliPermissionPolicy.YOLO,
+                ),
+            ),
+            fs,
+        )
+        val modelRegistry = ModelRegistry()
+        val cliModel = Model(
+            id = "gemini-4-neon",
+            name = "Gemini Neon (AGY CLI)",
+            api = KnownApi.CLI_AGY,
+            provider = KnownProvider.AGY_CLI,
+            baseUrl = "",
+            reasoning = true,
+        )
+        modelRegistry.register(cliModel)
+        val cliReg = CliBackendRegistry(initialDrivers = emptyList(), discoveryCachePath = null)
+        val untrustedHost = LoopRuntimeHost(
+            baseCwd = "/repo",
+            agentDir = "/agent",
+            sessionDir = "/sessions",
+            fs = fs,
+            processExecutor = noopProc,
+            settingsManager = settings,
+            modelRegistry = modelRegistry,
+            authManager = null,
+            apiRegistry = null,
+            streamFn = null,
+            mcpManager = null,
+            forwardedMcpServers = emptyList(),
+            cliBackendRegistry = cliReg,
+            defaultModel = cliModel,
+            projectTrusted = false,
+            persistSessions = false,
+        )
+        val trackMgr = TrackSessionManager(
+            trackId = "main",
+            host = untrustedHost,
+            trackCliRegistry = cliReg,
+            trackSessionsDir = "/sessions/main",
+        )
+        try {
+            val acceptEditsRole = RoleSpec(
+                id = "coder",
+                cliBackend = KnownProvider.AGY_CLI,
+                modelSpec = "${KnownProvider.AGY_CLI}/${cliModel.id}",
+                cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
+                readOnly = false,
+            )
+            val acqAccept = trackMgr.acquireForStep(
+                runId = "r1",
+                stepRunId = "sr-1",
+                step = LoopNode.Step("s1", "coder"),
+                role = acceptEditsRole,
+                effectiveCwd = "/repo",
+                forceReadOnly = false,
+                previousTrackSessionFile = null,
+            ) { emptyMap() }
+            assertEquals(
+                CliPermissionPolicy.ACCEPT_EDITS,
+                acqAccept.session.effectiveCliPermissionPolicy(),
+                "Untrusted project must NOT downgrade explicit ACCEPT_EDITS permission",
+            )
+
+            val inheritRole = RoleSpec(
+                id = "yolo-worker",
+                cliBackend = KnownProvider.AGY_CLI,
+                modelSpec = "${KnownProvider.AGY_CLI}/${cliModel.id}",
+                cliPermission = null,
+                readOnly = false,
+            )
+            val acqInherit = trackMgr.acquireForStep(
+                runId = "r1",
+                stepRunId = "sr-2",
+                step = LoopNode.Step("s2", "yolo-worker"),
+                role = inheritRole,
+                effectiveCwd = "/repo",
+                forceReadOnly = false,
+                previousTrackSessionFile = null,
+            ) { emptyMap() }
+            assertEquals(
+                CliPermissionPolicy.YOLO,
+                acqInherit.session.effectiveCliPermissionPolicy(),
+                "Untrusted project must NOT downgrade inherited YOLO permission",
+            )
+
+            val readOnlyRole = RoleSpec(
+                id = "auditor",
+                cliBackend = KnownProvider.AGY_CLI,
+                modelSpec = "${KnownProvider.AGY_CLI}/${cliModel.id}",
+                cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
+                readOnly = true,
+            )
+            val acqRo = trackMgr.acquireForStep(
+                runId = "r1",
+                stepRunId = "sr-3",
+                step = LoopNode.Step("s3", "auditor"),
+                role = readOnlyRole,
+                effectiveCwd = "/repo",
+                forceReadOnly = false,
+                previousTrackSessionFile = null,
+            ) { emptyMap() }
+            assertEquals(
+                CliPermissionPolicy.PLAN,
+                acqRo.session.effectiveCliPermissionPolicy(),
+                "Explicit readOnly role must still enforce PLAN permission",
+            )
+        } finally {
+            trackMgr.closeAll()
+            untrustedHost.close()
+        }
     }
 }

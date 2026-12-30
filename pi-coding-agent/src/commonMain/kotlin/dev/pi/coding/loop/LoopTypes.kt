@@ -364,6 +364,7 @@ public data class StepOutcome(
     val verifierOutput: String? = null,
     val blackboardWrites: Map<String, String> = emptyMap(),
     val outgoingMails: List<OutgoingMail> = emptyList(),
+    val reportFile: String? = null,
 )
 
 @Serializable
@@ -380,6 +381,7 @@ public data class HandoffPacket(
     val verifierOutput: String? = null,
     val sessionFile: String? = null,
     val timestampMs: Long,
+    val reportFile: String? = null,
 )
 
 @Serializable

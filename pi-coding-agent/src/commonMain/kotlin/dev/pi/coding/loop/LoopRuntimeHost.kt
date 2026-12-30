@@ -695,12 +695,10 @@ public class TrackSessionManager(
         } else {
             role.enableMcp ?: (host.mcpManager != null)
         }
+        // Enforce PLAN on explicitly read-only roles/workspaces, but preserve configured CLI permissions
+        // without downgrading when running in an untrusted project directory.
         val effectiveCliPermission = when {
             isReadOnly -> CliPermissionPolicy.PLAN
-            !host.projectTrusted -> when (role.cliPermission) {
-                CliPermissionPolicy.PLAN -> CliPermissionPolicy.PLAN
-                else -> CliPermissionPolicy.ASK
-            }
             role.cliPermission != null -> role.cliPermission
             else -> null
         }

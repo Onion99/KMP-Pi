@@ -23,8 +23,8 @@ public object LoopPromptAssembler {
     private const val MAX_GOAL_CHARS: Int = 6_000
     private const val MAX_STEP_TEMPLATE_CHARS: Int = 4_000
     private const val MAX_HUMAN_NOTES_CHARS: Int = 2_000
-    private const val MAX_HANDOFF_CHARS: Int = 4_000
-    private const val MAX_BLACKBOARD_CHARS: Int = 3_500
+    private const val BASE_HANDOFF_FLOOR_CHARS: Int = 4_000
+    private const val BASE_BLACKBOARD_CHARS: Int = 3_500
     private const val MAX_MAILBOX_CHARS: Int = 3_500
     private const val MAX_GIT_SUMMARY_CHARS: Int = 2_000
 
@@ -43,6 +43,7 @@ public object LoopPromptAssembler {
         isReadOnly: Boolean,
         handoffFilePath: String?,
         wasInterruptedPreviously: Boolean = false,
+        retryContext: String? = null,
     ): String = assembleStepPrompt(
         plan = plan,
         step = step,
@@ -58,6 +59,7 @@ public object LoopPromptAssembler {
         isReadOnly = isReadOnly,
         handoffFilePath = handoffFilePath,
         wasInterruptedPreviously = wasInterruptedPreviously,
+        retryContext = retryContext,
     ).text
 
     public fun assembleStepPrompt(
@@ -75,6 +77,7 @@ public object LoopPromptAssembler {
         isReadOnly: Boolean,
         handoffFilePath: String?,
         wasInterruptedPreviously: Boolean = false,
+        retryContext: String? = null,
     ): AssembledStepPrompt {
         // 1. Always-preserved reserved blocks: <loop_step>, <human_notes>, <loop_contract>
         val stepSection = buildString(512) {
@@ -86,6 +89,11 @@ public object LoopPromptAssembler {
             }
             if (wasInterruptedPreviously) {
                 appendLine("NOTE: The previous attempt for this step was interrupted mid-flight. Inspect workspace state first and continue idempotently.")
+            }
+            val cleanRetry = retryContext?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanRetry != null) {
+                appendLine("Previous attempt recovery note:")
+                appendLine(trimWithEllipsis(cleanRetry, 1_000))
             }
             append("</loop_step>")
         }
@@ -110,16 +118,25 @@ public object LoopPromptAssembler {
             null
         }
 
+        val externalJsonExample =
+            """<pi_loop_result>{"verdict":"CONTINUE|DONE|APPROVED|REVISE","summary":"...","done":false,"nextFocus":"...","blackboardWrites":{"key":"value"}}</pi_loop_result>"""
         val contractSection = buildString(512) {
             appendLine("<loop_contract>")
             if (!executesToolsExternally && !role.noTools) {
-                appendLine("When finished with this iteration, call the `loop_handoff` tool with `verdict`, `summary`, and `done`.")
+                appendLine("When finished with this iteration, call the `loop_handoff` tool with `verdict`, `summary`, `done`, and optional `next_focus` / `blackboard_writes`.")
             } else if (executesToolsExternally && !isReadOnly && !handoffFilePath.isNullOrBlank()) {
                 appendLine("When finished with this iteration, either write JSON to `$handoffFilePath` or end your final message with:")
-                appendLine("""<pi_loop_result>{"verdict":"CONTINUE|DONE|APPROVED|REVISE","summary":"...","done":false}</pi_loop_result>""")
+                appendLine(externalJsonExample)
+                appendLine("Note: External CLI sessions do not expose a `loop_handoff` tool; report using the JSON file or `<pi_loop_result>` tag above (optional fields: `nextFocus`, `blackboardWrites`).")
             } else {
                 appendLine("When finished with this iteration, end your final message with a single JSON block:")
-                appendLine("""<pi_loop_result>{"verdict":"CONTINUE|DONE|APPROVED|REVISE","summary":"...","done":false}</pi_loop_result>""")
+                appendLine(externalJsonExample)
+                if (executesToolsExternally) {
+                    appendLine("Note: External CLI sessions do not expose a `loop_handoff` tool; report using the `<pi_loop_result>` tag above (optional fields: `nextFocus`, `blackboardWrites`).")
+                }
+            }
+            if (!step.writeSlot.isNullOrBlank()) {
+                appendLine("This step publishes its summary to blackboard slot '${step.writeSlot}' (or set `blackboardWrites` keys explicitly).")
             }
             if (!step.publishToMailbox.isNullOrBlank()) {
                 appendLine("To message the downstream track on channel '${step.publishToMailbox}', set `mail_channel`/`mail_message` or summarize clearly.")
@@ -176,29 +193,92 @@ public object LoopPromptAssembler {
             null
         }
 
-        // 4. <previous_handoff> (preserves verifier failure output when space is tight)
+        // Estimate tail block needs (<loop_blackboard> and <workspace_state>) so <previous_handoff> can dynamically
+        // absorb unused prompt slack instead of truncating at a fixed 4k ceiling while >10k chars sit idle.
+        val relevantSlots = if (step.readSlots.isNotEmpty()) {
+            step.readSlots.mapNotNull { blackboard[it] }
+        } else {
+            blackboard.values.take(8)
+        }
+        val blackboardDesired = if (relevantSlots.isNotEmpty()) {
+            val rawBbChars = relevantSlots.sumOf { e ->
+                e.key.length + e.updatedByTrack.length + e.updatedByRole.length + e.value.length + 16
+            } + 40
+            minOf(BASE_BLACKBOARD_CHARS + 40, rawBbChars)
+        } else {
+            0
+        }
+        val gitDesired = if (!gitSummary.isNullOrBlank()) {
+            minOf(MAX_GIT_SUMMARY_CHARS + 40, gitSummary.length + 40)
+        } else {
+            0
+        }
+
+        // 4. <previous_handoff> (expands into available prompt slack, preserves artifact paths, verifier output & nextFocus)
         val handoffSection = if (previousHandoff != null && remaining > 128) {
-            val handoffBudget = minOf(MAX_HANDOFF_CHARS, (remaining - 96).coerceAtLeast(128))
-            val verifierText = if (previousHandoff.verifierPassed == false && !previousHandoff.verifierOutput.isNullOrBlank()) {
-                trimWithEllipsis(previousHandoff.verifierOutput, minOf(2_000, handoffBudget / 2 + 256))
+            val openTag = "<previous_handoff from_step=\"${previousHandoff.stepId}\" role=\"${previousHandoff.roleId}\" verdict=\"${previousHandoff.verdict}\">"
+            val closeTag = "</previous_handoff>"
+            val wrapperOverhead = openTag.length + closeTag.length + 4
+
+            val metaLines = buildList {
+                previousHandoff.reportFile?.takeIf { it.isNotBlank() }?.let {
+                    add("Full report file: $it")
+                    add("Note: Read the full report file above for complete line-level evidence, invariants, and verification plans.")
+                }
+                previousHandoff.sessionFile?.takeIf { it.isNotBlank() }?.let {
+                    add("Previous session transcript: $it")
+                }
+            }
+            val metaBlock = if (metaLines.isNotEmpty()) metaLines.joinToString("\n") else null
+            val metaCost = metaBlock?.let { it.length + 1 } ?: 0
+
+            val tailReserve = blackboardDesired + gitDesired
+            val maxAllowedForHandoff = (remaining - 2).coerceAtLeast(128)
+            val slackBudget = (remaining - tailReserve - 2).coerceAtLeast(minOf(BASE_HANDOFF_FLOOR_CHARS, maxAllowedForHandoff))
+            val handoffTotalBudget = minOf(slackBudget, maxAllowedForHandoff)
+            val bodyBudget = (handoffTotalBudget - wrapperOverhead - metaCost).coerceAtLeast(96)
+
+            val verifierRaw = if (previousHandoff.verifierPassed == false && !previousHandoff.verifierOutput.isNullOrBlank()) {
+                previousHandoff.verifierOutput
             } else {
                 null
             }
-            val focusText = previousHandoff.nextFocus?.takeIf { it.isNotBlank() }
-                ?.let { trimWithEllipsis(it, minOf(500, handoffBudget / 4 + 64)) }
-            val extraUsed = (verifierText?.length ?: 0) + (focusText?.length ?: 0) + 48
-            val summaryBudget = (handoffBudget - extraUsed).coerceAtLeast(64)
-            val built = buildString(minOf(handoffBudget + 128, 4096)) {
-                appendLine("<previous_handoff from_step=\"${previousHandoff.stepId}\" role=\"${previousHandoff.roleId}\" verdict=\"${previousHandoff.verdict}\">")
-                appendLine(trimWithEllipsis(previousHandoff.summary, summaryBudget))
+            val verifierText = verifierRaw?.let {
+                trimWithEllipsis(it, minOf(2_500, bodyBudget / 3 + 256))
+            }
+            val verifierCost = verifierText?.let { it.length + "Previous verification FAILED:\n".length + 1 } ?: 0
+
+            val rawSummary = previousHandoff.summary
+            val rawFocus = previousHandoff.nextFocus?.trim()?.takeIf { it.isNotEmpty() }
+            val focusPrefix = "Next focus: "
+            val focusOverhead = if (rawFocus != null) focusPrefix.length + 1 else 0
+            val textBudget = (bodyBudget - verifierCost - focusOverhead - 2).coerceAtLeast(64)
+
+            val (summaryText, focusText) = if (rawFocus == null) {
+                trimWithEllipsis(rawSummary, textBudget) to null
+            } else if (rawSummary.length + rawFocus.length <= textBudget) {
+                rawSummary to rawFocus
+            } else {
+                val focusCap = minOf(rawFocus.length, maxOf(1_200, textBudget / 3)).coerceAtMost((textBudget - 64).coerceAtLeast(64))
+                val actualFocus = trimWithEllipsis(rawFocus, focusCap)
+                val summaryCap = (textBudget - actualFocus.length).coerceAtLeast(64)
+                trimWithEllipsis(rawSummary, summaryCap) to actualFocus
+            }
+
+            val built = buildString(minOf(handoffTotalBudget + 64, MAX_TOTAL_PROMPT_CHARS)) {
+                appendLine(openTag)
+                appendLine(summaryText)
                 if (focusText != null) {
-                    appendLine("Next focus: $focusText")
+                    appendLine("$focusPrefix$focusText")
                 }
                 if (verifierText != null) {
                     appendLine("Previous verification FAILED:")
                     appendLine(verifierText)
                 }
-                append("</previous_handoff>")
+                if (metaBlock != null) {
+                    appendLine(metaBlock)
+                }
+                append(closeTag)
             }
             remaining = (remaining - built.length - 2).coerceAtLeast(0)
             built
@@ -206,15 +286,11 @@ public object LoopPromptAssembler {
             null
         }
 
-        // 5. <loop_blackboard>
-        val relevantSlots = if (step.readSlots.isNotEmpty()) {
-            step.readSlots.mapNotNull { blackboard[it] }
-        } else {
-            blackboard.values.take(8)
-        }
+        // 5. <loop_blackboard> (also expands into remaining slack after reserving space for <workspace_state>)
         val blackboardSection = if (relevantSlots.isNotEmpty() && remaining > 96) {
-            val bbBudget = minOf(MAX_BLACKBOARD_CHARS, (remaining - 64).coerceAtLeast(96))
-            val sb = StringBuilder(minOf(bbBudget + 96, 4096))
+            val bbMax = (remaining - gitDesired - 48).coerceAtLeast(minOf(BASE_BLACKBOARD_CHARS, (remaining - 48).coerceAtLeast(96)))
+            val bbBudget = minOf(bbMax, (remaining - 48).coerceAtLeast(96))
+            val sb = StringBuilder(minOf(bbBudget + 96, MAX_TOTAL_PROMPT_CHARS))
             sb.appendLine("<loop_blackboard>")
             var used = 0
             var included = 0

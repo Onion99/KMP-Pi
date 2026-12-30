@@ -214,7 +214,7 @@ public class AgyCliDriver(
                 add("--dangerously-skip-permissions")
             }
             CliPermissionPolicy.ASK, CliPermissionPolicy.ACCEPT_EDITS -> {
-                if (request.backendConfig.sandbox || !request.projectTrusted) {
+                if (request.backendConfig.sandbox) {
                     add("--sandbox")
                 }
             }
@@ -309,7 +309,7 @@ public class AgyCliDriver(
                 add("--dangerously-skip-permissions")
             } else if (request.permissionPolicy == CliPermissionPolicy.YOLO) {
                 add("--dangerously-skip-permissions")
-            } else if (request.permissionPolicy == CliPermissionPolicy.PLAN || request.backendConfig.sandbox || !request.projectTrusted) {
+            } else if (request.permissionPolicy == CliPermissionPolicy.PLAN || request.backendConfig.sandbox) {
                 add("--sandbox")
             }
             if (request.backendConfig.noServer) {
