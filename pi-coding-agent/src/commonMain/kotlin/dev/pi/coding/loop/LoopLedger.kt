@@ -156,6 +156,19 @@ public sealed interface LoopLedgerEntry {
     ) : LoopLedgerEntry
 
     @Serializable
+    @SerialName("parallel_completed")
+    public data class ParallelCompleted(
+        override val seq: Long,
+        override val timestampMs: Long,
+        val nodePath: String,
+        val parallelId: String,
+        val join: JoinPolicy,
+        val winnerTrackId: String? = null,
+        val joinedStepRunIds: List<String> = emptyList(),
+        val lastOutcome: StepOutcome? = null,
+    ) : LoopLedgerEntry
+
+    @Serializable
     @SerialName("run_status_changed")
     public data class RunStatusChanged(
         override val seq: Long,
@@ -164,6 +177,18 @@ public sealed interface LoopLedgerEntry {
         val reason: String? = null,
     ) : LoopLedgerEntry
 }
+
+@Serializable
+public data class CompletedParallelRecord(
+    val nodePath: String,
+    val parallelId: String,
+    val join: JoinPolicy,
+    val winnerTrackId: String? = null,
+    val joinedStepRunIds: List<String> = emptyList(),
+    val joinedHandoffs: List<HandoffPacket> = emptyList(),
+    val lastOutcome: StepOutcome? = null,
+    val seq: Long = 0L,
+)
 
 @Serializable
 public data class PersistedPlanEnvelope(
@@ -216,6 +241,7 @@ public data class LoopReducedState(
     /** Set of completed nodePath keys (e.g. `track-a/repeat#1/step-code`) for idempotent resume. */
     val completedNodePaths: Set<String> = emptySet(),
     val completedOutcomesByNodePath: Map<String, StepOutcome> = emptyMap(),
+    val completedParallelsByNodePath: Map<String, CompletedParallelRecord> = emptyMap(),
     val branchDecisionsByNodePath: Map<String, String> = emptyMap(),
     val inFlightSteps: Map<String, InFlightStepRecord> = emptyMap(),
     val lastSessionFileByTrack: Map<String, String> = emptyMap(),
@@ -296,9 +322,11 @@ public class LoopStateMachine(
 
     public val completedNodePaths: LinkedHashSet<String> = LinkedHashSet()
     public val completedOutcomesByNodePath: LinkedHashMap<String, StepOutcome> = LinkedHashMap()
+    public val completedParallelsByNodePath: LinkedHashMap<String, CompletedParallelRecord> = LinkedHashMap()
     public val branchDecisionsByNodePath: LinkedHashMap<String, String> = LinkedHashMap()
     private val completedAncestorPrefixes: HashSet<String> = HashSet()
     private val mailChannelById: HashMap<String, String> = HashMap()
+    private val handoffsByStepRunId: LinkedHashMap<String, HandoffPacket> = LinkedHashMap()
 
     private fun indexCompletedPrefixes(path: String) {
         if (!completedAncestorPrefixes.add(path)) return
@@ -400,10 +428,13 @@ public class LoopStateMachine(
         completedNodePaths.addAll(reduced.completedNodePaths)
         completedOutcomesByNodePath.clear()
         completedOutcomesByNodePath.putAll(reduced.completedOutcomesByNodePath)
+        completedParallelsByNodePath.clear()
+        completedParallelsByNodePath.putAll(reduced.completedParallelsByNodePath)
         branchDecisionsByNodePath.clear()
         branchDecisionsByNodePath.putAll(reduced.branchDecisionsByNodePath)
         completedAncestorPrefixes.clear()
         for (p in reduced.completedNodePaths) indexCompletedPrefixes(p)
+        for (p in reduced.completedParallelsByNodePath.keys) indexCompletedPrefixes(p)
         for (p in reduced.branchDecisionsByNodePath.keys) indexCompletedPrefixes(p)
         inFlightSteps.clear()
         inFlightSteps.putAll(reduced.inFlightSteps)
@@ -428,6 +459,15 @@ public class LoopStateMachine(
             ?: reduced.lastOutcomeByStepId.values.lastOrNull()
         lastHandoffByTrack.clear()
         lastHandoffByTrack.putAll(reduced.lastHandoffByTrack)
+        handoffsByStepRunId.clear()
+        for (h in reduced.lastHandoffByTrack.values) {
+            handoffsByStepRunId[h.stepRunId] = h
+        }
+        for (par in reduced.completedParallelsByNodePath.values) {
+            for (h in par.joinedHandoffs) {
+                handoffsByStepRunId[h.stepRunId] = h
+            }
+        }
         trackWorkspaces.clear()
         trackWorkspaces.putAll(reduced.trackWorkspaces)
         trackWorkspacesByNodePath.clear()
@@ -627,7 +667,7 @@ public class LoopStateMachine(
                         stepCountBySessionFile[entry.sessionFile] = (stepCountBySessionFile[entry.sessionFile] ?: 0) + 1
                     }
                 }
-                lastHandoffByTrack[entry.trackId] = HandoffPacket(
+                val handoff = HandoffPacket(
                     stepRunId = entry.stepRunId,
                     trackId = entry.trackId,
                     stepId = entry.stepId,
@@ -642,7 +682,15 @@ public class LoopStateMachine(
                     timestampMs = entry.timestampMs,
                     reportFile = entry.outcome.reportFile,
                     worktreeBranch = trackWorkspaces[entry.trackId]?.worktreeBranch,
+                    seq = entry.seq,
+                    nodePath = entry.nodePath,
                 )
+                lastHandoffByTrack[entry.trackId] = handoff
+                handoffsByStepRunId[entry.stepRunId] = handoff
+                while (handoffsByStepRunId.size > MAX_INDEXED_HANDOFFS) {
+                    val oldestKey = handoffsByStepRunId.keys.firstOrNull() ?: break
+                    handoffsByStepRunId.remove(oldestKey)
+                }
                 val failCount = if (entry.outcome.failed) {
                     val next = (consecutiveFailuresByTrack[entry.trackId] ?: 0) + 1
                     consecutiveFailuresByTrack[entry.trackId] = next
@@ -798,6 +846,23 @@ public class LoopStateMachine(
             is LoopLedgerEntry.MailboxClosed -> {
                 closedMailboxes += entry.channel
             }
+            is LoopLedgerEntry.ParallelCompleted -> {
+                indexCompletedPrefixes(entry.nodePath)
+                val resolvedHandoffs = entry.joinedStepRunIds.mapNotNull { id ->
+                    handoffsByStepRunId[id]
+                        ?: lastHandoffByTrack.values.firstOrNull { it.stepRunId == id }
+                }
+                completedParallelsByNodePath[entry.nodePath] = CompletedParallelRecord(
+                    nodePath = entry.nodePath,
+                    parallelId = entry.parallelId,
+                    join = entry.join,
+                    winnerTrackId = entry.winnerTrackId,
+                    joinedStepRunIds = entry.joinedStepRunIds,
+                    joinedHandoffs = resolvedHandoffs,
+                    lastOutcome = entry.lastOutcome,
+                    seq = entry.seq,
+                )
+            }
             is LoopLedgerEntry.RunStatusChanged -> {
                 status = entry.status
                 statusReason = entry.reason
@@ -834,6 +899,7 @@ public class LoopStateMachine(
             totalCostUsd = totalCostUsd,
             completedNodePaths = completedNodePaths.toSet(),
             completedOutcomesByNodePath = completedOutcomesByNodePath.toMap(),
+            completedParallelsByNodePath = completedParallelsByNodePath.toMap(),
             branchDecisionsByNodePath = branchDecisionsByNodePath.toMap(),
             inFlightSteps = inFlightSteps.toMap(),
             lastSessionFileByTrack = lastSessionByTrack.toMap(),
@@ -862,6 +928,7 @@ public class LoopStateMachine(
 
     public companion object {
         private const val MAX_RECENT_STEPS: Int = 50
+        private const val MAX_INDEXED_HANDOFFS: Int = 256
     }
 }
 

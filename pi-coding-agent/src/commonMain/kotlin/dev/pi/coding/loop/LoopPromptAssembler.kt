@@ -48,6 +48,10 @@ public object LoopPromptAssembler {
         upstreamHandoffs: List<HandoffPacket> = emptyList(),
         previousReportPreview: String? = null,
         preferInlineContract: Boolean = false,
+        upstreamReportPreviews: Map<String, String> = emptyMap(),
+        isReusedSession: Boolean = false,
+        previousHandoffFromSameSession: Boolean = false,
+        seenBlackboardVersions: Map<String, Long> = emptyMap(),
     ): String = assembleStepPrompt(
         plan = plan,
         step = step,
@@ -67,6 +71,10 @@ public object LoopPromptAssembler {
         upstreamHandoffs = upstreamHandoffs,
         previousReportPreview = previousReportPreview,
         preferInlineContract = preferInlineContract,
+        upstreamReportPreviews = upstreamReportPreviews,
+        isReusedSession = isReusedSession,
+        previousHandoffFromSameSession = previousHandoffFromSameSession,
+        seenBlackboardVersions = seenBlackboardVersions,
     ).text
 
     /**
@@ -114,6 +122,10 @@ public object LoopPromptAssembler {
         upstreamHandoffs: List<HandoffPacket> = emptyList(),
         previousReportPreview: String? = null,
         preferInlineContract: Boolean = false,
+        upstreamReportPreviews: Map<String, String> = emptyMap(),
+        isReusedSession: Boolean = false,
+        previousHandoffFromSameSession: Boolean = false,
+        seenBlackboardVersions: Map<String, Long> = emptyMap(),
     ): AssembledStepPrompt {
         // 1. Always-preserved reserved blocks: <loop_step>, <human_notes>, <loop_contract>
         val stepSection = buildString(512) {
@@ -197,17 +209,21 @@ public object LoopPromptAssembler {
             contractSection.length + 16 // separator margin
         var remaining = (MAX_TOTAL_PROMPT_CHARS - reservedCost).coerceAtLeast(512)
 
-        // 2. <loop_goal> (bounded so an oversized goal can never crowd out context or contract)
+        // 2. <loop_goal> (bounded; elides redundant multi-KB goal echo on reused sessions where turn 1 already saw it)
         val rawGoal = plan.goal.ifBlank { plan.description.ifBlank { plan.name } }
-        val goalCap = minOf(MAX_GOAL_CHARS, (remaining - 64).coerceAtLeast(256))
-        val goalSection = buildString(minOf(rawGoal.length, goalCap) + 32) {
-            appendLine("<loop_goal>")
-            appendLine(trimWithEllipsis(rawGoal, goalCap))
-            append("</loop_goal>")
+        val goalSection = if (isReusedSession) {
+            "<loop_goal>(unchanged from earlier turn in this session)</loop_goal>"
+        } else {
+            val goalCap = minOf(MAX_GOAL_CHARS, (remaining - 64).coerceAtLeast(256))
+            buildString(minOf(rawGoal.length, goalCap) + 32) {
+                appendLine("<loop_goal>")
+                appendLine(trimWithEllipsis(rawGoal, goalCap))
+                append("</loop_goal>")
+            }
         }
         remaining = (remaining - goalSection.length - 2).coerceAtLeast(0)
 
-        // 3. <mailbox_messages> (priority over stale context; records exact deliveredMailIds to prevent silent loss!)
+        // 3. <mailbox_messages> (priority over stale context; includes git commit/file anchors for concurrent auditors)
         val deliveredMailIds = mutableListOf<String>()
         val mailboxSection = if (peekedMails.isNotEmpty() && remaining > 96) {
             val mailBudget = minOf(MAX_MAILBOX_CHARS, (remaining - 80).coerceAtLeast(128))
@@ -217,6 +233,18 @@ public object LoopPromptAssembler {
             for (m in peekedMails) {
                 val metaSuffix = buildString {
                     m.verdict?.takeIf { it.isNotBlank() }?.let { append(" verdict=").append(it) }
+                    val baseHead = m.gitBaseHead?.trim()?.takeIf { it.isNotEmpty() }
+                    val postHead = m.gitHead?.trim()?.takeIf { it.isNotEmpty() }
+                    if (baseHead != null && postHead != null && baseHead != postHead) {
+                        append(" commits=").append(baseHead.take(10)).append("..").append(postHead.take(10))
+                    } else if (postHead != null) {
+                        append(" head=").append(postHead.take(10))
+                    }
+                    if (m.changedFiles.isNotEmpty()) {
+                        val shown = m.changedFiles.take(8).joinToString(",")
+                        val more = if (m.changedFiles.size > 8) ",+${m.changedFiles.size - 8}" else ""
+                        append(" files=").append(shown).append(more)
+                    }
                     m.reportFile?.takeIf { it.isNotBlank() }?.let { append(" report=").append(it) }
                 }
                 val rawLine = "- [seq=${m.seq} from=${m.fromTrackId}/${m.fromRoleId}$metaSuffix] ${m.body}"
@@ -258,7 +286,15 @@ public object LoopPromptAssembler {
         } else {
             null
         }
-        val (relevantSlots, omittedByCapSlots) = selectRelevantBlackboardEntries(step, blackboard)
+        val (allRelevantSlots, omittedByCapSlots) = selectRelevantBlackboardEntries(step, blackboard)
+        val (relevantSlots, unchangedSessionSlots) = if (isReusedSession && seenBlackboardVersions.isNotEmpty()) {
+            allRelevantSlots.partition { entry ->
+                val seenVer = seenBlackboardVersions[entry.key]
+                seenVer == null || entry.version > seenVer
+            }
+        } else {
+            allRelevantSlots to emptyList()
+        }
         val bbReportDedupe = buildBlackboardReportDedupe(
             relevantSlots = relevantSlots,
             omittedByCapSlots = omittedByCapSlots,
@@ -273,15 +309,18 @@ public object LoopPromptAssembler {
         // First compute exact core handoff size (summary + focus + verifier + pointers, EXCLUDING raw
         // report excerpt), then size <loop_blackboard> up to MAX_BLACKBOARD_CHARS so structured keys
         // fit untruncated before any remaining prompt slack is allocated to Report excerpt.
+        val compactSelfHandoff = isReusedSession && previousHandoffFromSameSession && effectiveUpstream.size == 1
         val coreHandoffDesired = if (effectiveUpstream.size == 1) {
-            estimateCoreSingleHandoffChars(effectiveUpstream[0])
+            estimateCoreSingleHandoffChars(effectiveUpstream[0], compactSelfSummary = compactSelfHandoff)
         } else if (effectiveUpstream.size > 1) {
-            effectiveUpstream.sumOf { estimateCoreSingleHandoffChars(it) } + 64
+            effectiveUpstream.sumOf { estimateCoreSingleHandoffChars(it, compactSelfSummary = false) } + 64
         } else {
             0
         }
-        val rawBbFullChars = if (relevantSlots.isNotEmpty() || omittedByCapSlots.isNotEmpty()) {
-            estimateBlackboardFullChars(relevantSlots, omittedByCapSlots, bbReportDedupe)
+        val hasAnyBlackboard = relevantSlots.isNotEmpty() || unchangedSessionSlots.isNotEmpty() || omittedByCapSlots.isNotEmpty()
+        val rawBbFullChars = if (hasAnyBlackboard) {
+            estimateBlackboardFullChars(relevantSlots, omittedByCapSlots, bbReportDedupe) +
+                (if (unchangedSessionSlots.isNotEmpty()) 160 else 0)
         } else {
             0
         }
@@ -304,7 +343,10 @@ public object LoopPromptAssembler {
             val tailReserve = blackboardDesired + gitDesired + if (blackboardDesired > 0) 64 else 0
             val maxAllowedForHandoff = (remaining - 2).coerceAtLeast(128)
             val handoffFloor = minOf(
-                maxOf(BASE_HANDOFF_FLOOR_CHARS, minOf(coreHandoffDesired, maxAllowedForHandoff)),
+                maxOf(
+                    if (compactSelfHandoff) 600 else BASE_HANDOFF_FLOOR_CHARS,
+                    minOf(coreHandoffDesired, maxAllowedForHandoff),
+                ),
                 maxAllowedForHandoff,
             )
             val slackBudget = (remaining - tailReserve - 2).coerceAtLeast(handoffFloor)
@@ -314,12 +356,15 @@ public object LoopPromptAssembler {
                 formatSingleHandoffSection(
                     handoff = effectiveUpstream[0],
                     totalBudget = handoffTotalBudget,
-                    reportPreview = previousReportPreview,
+                    reportPreview = if (compactSelfHandoff) null else previousReportPreview,
+                    compactSelfSummary = compactSelfHandoff,
+                    strictBudget = true,
                 )
             } else {
                 formatParallelHandoffsSection(
                     handoffs = effectiveUpstream,
                     totalBudget = handoffTotalBudget,
+                    reportPreviews = upstreamReportPreviews,
                 )
             }
             remaining = (remaining - built.length - 2).coerceAtLeast(0)
@@ -329,7 +374,7 @@ public object LoopPromptAssembler {
         }
 
         // 5. <loop_blackboard> (fair budget allocation across slots + deduplicated report refs + bounded omitted manifest)
-        val blackboardSection = if ((relevantSlots.isNotEmpty() || omittedByCapSlots.isNotEmpty()) && remaining > 96) {
+        val blackboardSection = if (hasAnyBlackboard && remaining > 96) {
             val bbMax = (remaining - gitDesired - 48).coerceAtLeast(minOf(BASE_BLACKBOARD_CHARS, (remaining - 48).coerceAtLeast(96)))
             val bbBudget = minOf(MAX_BLACKBOARD_CHARS, bbMax, (remaining - 48).coerceAtLeast(96))
             val sb = StringBuilder(minOf(bbBudget + 96, MAX_TOTAL_PROMPT_CHARS))
@@ -340,15 +385,16 @@ public object LoopPromptAssembler {
             var included = 0
             val deferredByBudget = mutableListOf<BlackboardEntry>()
 
-            // Reserve space for deduplicated report legend and omitted-keys manifest so neither overflows bbBudget.
+            // Reserve space for deduplicated report legend, unchanged-session summary, and omitted-keys manifest.
             val legendLines = bbReportDedupe.footerLines
             val legendReserve = if (legendLines.isNotEmpty()) {
                 legendLines.sumOf { it.length + 1 }
             } else {
                 0
             }
+            val unchangedReserve = if (unchangedSessionSlots.isNotEmpty()) 140 else 0
             val manifestReserve = if (omittedByCapSlots.isNotEmpty()) 160 else 0
-            val effectiveBudget = (innerBudget - legendReserve - manifestReserve).coerceAtLeast(96)
+            val effectiveBudget = (innerBudget - legendReserve - unchangedReserve - manifestReserve).coerceAtLeast(96)
 
             // Precompute full line sizes so small/medium blackboards never trigger unnecessary trimming.
             val fullLines = relevantSlots.map { entry ->
@@ -391,6 +437,17 @@ public object LoopPromptAssembler {
                 } else {
                     deferredByBudget += entry
                     remainingFullChars -= fullLen
+                }
+            }
+
+            if (unchangedSessionSlots.isNotEmpty()) {
+                val summaryBody = unchangedSessionSlots.joinToString(", ") { "${it.key}(v${it.version})" }
+                val availForUnchanged = (innerBudget - used - legendReserve - manifestReserve - 1).coerceAtLeast(0)
+                if (availForUnchanged >= 32) {
+                    val line = trimWithEllipsis("- (unchanged in this session: $summaryBody)", availForUnchanged)
+                    sb.appendLine(line)
+                    used += line.length + 1
+                    included++
                 }
             }
 
@@ -468,36 +525,65 @@ public object LoopPromptAssembler {
         reportPreview: String?,
         openTagOverride: String? = null,
         closeTagOverride: String? = null,
+        compactSelfSummary: Boolean = false,
+        strictBudget: Boolean = false,
     ): String {
         val openTag = openTagOverride
             ?: "<previous_handoff from_step=\"${handoff.stepId}\" role=\"${handoff.roleId}\" verdict=\"${handoff.verdict}\">"
         val closeTag = closeTagOverride ?: "</previous_handoff>"
         val wrapperOverhead = openTag.length + closeTag.length + 4
 
-        val metaLines = buildList {
-            handoff.worktreeBranch?.takeIf { it.isNotBlank() }?.let {
-                add("Worktree branch: $it")
-            }
-            handoff.reportFile?.takeIf { it.isNotBlank() }?.let {
-                add("Full report file: $it")
-                add("Note: Read the full report file above for complete line-level evidence, invariants, and verification plans.")
-            }
-            handoff.sessionFile?.takeIf { it.isNotBlank() }?.let {
-                add("Previous session transcript: $it")
+        val metaLines = mutableListOf<String>()
+        handoff.worktreeBranch?.takeIf { it.isNotBlank() }?.let {
+            metaLines += "Worktree branch: $it"
+        }
+        val reportFile = handoff.reportFile?.takeIf { it.isNotBlank() }
+        val reportNote = "Note: Read the full report file above for complete line-level evidence, invariants, and verification plans."
+        if (reportFile != null) {
+            metaLines += "Full report file: $reportFile"
+            metaLines += reportNote
+        }
+        val transcriptFile = handoff.sessionFile?.takeIf { it.isNotBlank() }
+        if (transcriptFile != null && !compactSelfSummary) {
+            metaLines += "Previous session transcript: $transcriptFile"
+        }
+
+        // Under strictBudget (e.g. many parallel branches), shed verbose optional metadata lines first
+        // so the block never overflows totalBudget and never breaches MAX_TOTAL_PROMPT_CHARS.
+        fun currentMetaCost(): Int = if (metaLines.isEmpty()) 0 else metaLines.sumOf { it.length + 1 }
+        if (strictBudget && wrapperOverhead + currentMetaCost() + 64 > totalBudget) {
+            metaLines.remove(reportNote)
+        }
+        if (strictBudget && wrapperOverhead + currentMetaCost() + 64 > totalBudget && transcriptFile != null) {
+            metaLines.remove("Previous session transcript: $transcriptFile")
+        }
+        if (strictBudget && wrapperOverhead + currentMetaCost() + 48 > totalBudget && reportFile != null) {
+            val reportIdx = metaLines.indexOf("Full report file: $reportFile")
+            if (reportIdx >= 0) {
+                val maxReportLine = (totalBudget - wrapperOverhead - 48).coerceAtLeast(0)
+                if (maxReportLine >= 32) {
+                    metaLines[reportIdx] = trimWithEllipsis("Full report file: $reportFile", maxReportLine)
+                } else {
+                    metaLines.removeAt(reportIdx)
+                }
             }
         }
+
         val metaBlock = if (metaLines.isNotEmpty()) metaLines.joinToString("\n") else null
         val metaCost = metaBlock?.let { it.length + 1 } ?: 0
-        val bodyBudget = (totalBudget - wrapperOverhead - metaCost).coerceAtLeast(96)
+        val rawBodyBudget = totalBudget - wrapperOverhead - metaCost
+        val bodyBudget = if (strictBudget) rawBodyBudget.coerceAtLeast(24) else rawBodyBudget.coerceAtLeast(96)
 
         val verifierBlock = when (handoff.verifierPassed) {
             false -> handoff.verifierOutput?.takeIf { it.isNotBlank() }?.let { out ->
-                "Previous verification FAILED:\n" + trimWithEllipsis(out, minOf(2_500, bodyBudget / 3 + 256))
+                val cap = minOf(2_500, if (strictBudget) (bodyBudget / 3).coerceAtLeast(32) else bodyBudget / 3 + 256)
+                "Previous verification FAILED:\n" + trimWithEllipsis(out, cap)
             }
             true -> {
                 val out = handoff.verifierOutput?.trim()?.takeIf { it.isNotEmpty() }
-                if (out != null) {
-                    "Previous verification PASSED:\n" + trimWithEllipsis(out, minOf(600, bodyBudget / 5 + 128))
+                if (out != null && (!strictBudget || bodyBudget >= 120)) {
+                    val cap = minOf(600, if (strictBudget) (bodyBudget / 5).coerceAtLeast(32) else bodyBudget / 5 + 128)
+                    "Previous verification PASSED:\n" + trimWithEllipsis(out, cap)
                 } else {
                     "Previous verification PASSED."
                 }
@@ -506,26 +592,37 @@ public object LoopPromptAssembler {
         }
         val verifierCost = verifierBlock?.let { it.length + 1 } ?: 0
 
-        val rawSummary = handoff.summary
+        val rawSummary = if (compactSelfSummary) {
+            val concise = trimWithEllipsis(handoff.summary.replace('\n', ' ').trim(), 240)
+            "(same session; previous turn summary: $concise)"
+        } else {
+            handoff.summary
+        }
         val rawFocus = handoff.nextFocus?.trim()?.takeIf { it.isNotEmpty() }
         val focusPrefix = "Next focus: "
         val focusOverhead = if (rawFocus != null) focusPrefix.length + 1 else 0
-        val textBudget = (bodyBudget - verifierCost - focusOverhead - 2).coerceAtLeast(64)
+        val minTextFloor = if (strictBudget) 16 else 64
+        val textBudget = (bodyBudget - verifierCost - focusOverhead - 2).coerceAtLeast(minTextFloor)
 
         val (summaryText, focusText) = if (rawFocus == null) {
             trimWithEllipsis(rawSummary, textBudget) to null
         } else if (rawSummary.length + rawFocus.length <= textBudget) {
             rawSummary to rawFocus
         } else {
-            val focusCap = minOf(rawFocus.length, maxOf(1_200, textBudget / 3)).coerceAtMost((textBudget - 64).coerceAtLeast(64))
+            val focusCap = minOf(rawFocus.length, maxOf(if (strictBudget) 64 else 1_200, textBudget / 3))
+                .coerceAtMost((textBudget - minTextFloor).coerceAtLeast(minTextFloor))
             val actualFocus = trimWithEllipsis(rawFocus, focusCap)
-            val summaryCap = (textBudget - actualFocus.length).coerceAtLeast(64)
+            val summaryCap = (textBudget - actualFocus.length).coerceAtLeast(minTextFloor)
             trimWithEllipsis(rawSummary, summaryCap) to actualFocus
         }
 
         // If unused slack remains AFTER fitting full summary/focus/verifier/meta, inline a bounded
         // report excerpt so sandboxed CLIs that cannot open files outside cwd still get rich findings.
-        val cleanPreview = reportPreview?.trim()?.takeIf { it.isNotEmpty() && it != rawSummary && it !in rawSummary }
+        val cleanPreview = if (compactSelfSummary) {
+            null
+        } else {
+            reportPreview?.trim()?.takeIf { it.isNotEmpty() && it != handoff.summary && it !in handoff.summary }
+        }
         val usedTextChars = summaryText.length + 1 +
             (focusText?.let { focusPrefix.length + it.length + 1 } ?: 0) +
             verifierCost
@@ -537,7 +634,7 @@ public object LoopPromptAssembler {
             null
         }
 
-        return buildString(minOf(totalBudget + 64, MAX_TOTAL_PROMPT_CHARS)) {
+        val built = buildString(minOf(totalBudget + 64, MAX_TOTAL_PROMPT_CHARS)) {
             appendLine(openTag)
             appendLine(summaryText)
             if (focusText != null) {
@@ -555,6 +652,11 @@ public object LoopPromptAssembler {
             }
             append(closeTag)
         }
+        if (strictBudget && built.length > totalBudget) {
+            val innerMax = (totalBudget - openTag.length - closeTag.length - 2).coerceAtLeast(16)
+            return "$openTag\n${trimWithEllipsis(summaryText, innerMax)}\n$closeTag"
+        }
+        return built
     }
 
     private data class BlackboardReportDedupe(
@@ -626,10 +728,13 @@ public object LoopPromptAssembler {
         )
     }
 
-    private fun estimateCoreSingleHandoffChars(handoff: HandoffPacket): Int {
+    private fun estimateCoreSingleHandoffChars(
+        handoff: HandoffPacket,
+        compactSelfSummary: Boolean = false,
+    ): Int {
         val openLen = "<previous_handoff from_step=\"${handoff.stepId}\" role=\"${handoff.roleId}\" verdict=\"${handoff.verdict}\">".length
         val closeLen = "</previous_handoff>".length
-        val summaryLen = handoff.summary.length + 1
+        val summaryLen = if (compactSelfSummary) minOf(handoff.summary.length, 240) + 44 else handoff.summary.length + 1
         val focusLen = handoff.nextFocus?.trim()?.takeIf { it.isNotEmpty() }?.let { "Next focus: ".length + it.length + 1 } ?: 0
         val verifierLen = when (handoff.verifierPassed) {
             false -> handoff.verifierOutput?.takeIf { it.isNotBlank() }?.let { minOf(2_500, it.length) + 32 } ?: 0
@@ -638,7 +743,7 @@ public object LoopPromptAssembler {
         }
         val metaLen = (handoff.worktreeBranch?.takeIf { it.isNotBlank() }?.let { it.length + 24 } ?: 0) +
             (handoff.reportFile?.takeIf { it.isNotBlank() }?.let { it.length + 120 } ?: 0) +
-            (handoff.sessionFile?.takeIf { it.isNotBlank() }?.let { it.length + 36 } ?: 0)
+            (if (!compactSelfSummary) handoff.sessionFile?.takeIf { it.isNotBlank() }?.let { it.length + 36 } ?: 0 else 0)
         return openLen + closeLen + summaryLen + focusLen + verifierLen + metaLen + 16
     }
 
@@ -764,29 +869,67 @@ public object LoopPromptAssembler {
     private fun formatParallelHandoffsSection(
         handoffs: List<HandoffPacket>,
         totalBudget: Int,
+        reportPreviews: Map<String, String> = emptyMap(),
     ): String {
         val openWrapper = "<parallel_handoffs count=\"${handoffs.size}\">"
         val closeWrapper = "</parallel_handoffs>"
-        var remaining = (totalBudget - openWrapper.length - closeWrapper.length - 4).coerceAtLeast(128)
-        return buildString(minOf(totalBudget + 64, MAX_TOTAL_PROMPT_CHARS)) {
-            appendLine(openWrapper)
-            for (idx in handoffs.indices) {
-                val h = handoffs[idx]
-                val branchesLeft = handoffs.size - idx
-                val perBranchBudget = (remaining / branchesLeft).coerceAtLeast(220)
-                val branchOpen = "<branch_handoff track=\"${h.trackId}\" from_step=\"${h.stepId}\" actor=\"${h.roleId}\" verdict=\"${h.verdict}\">"
-                val block = formatSingleHandoffSection(
-                    handoff = h,
-                    totalBudget = perBranchBudget,
-                    reportPreview = null,
-                    openTagOverride = branchOpen,
-                    closeTagOverride = "</branch_handoff>",
+        val wrapperCost = openWrapper.length + closeWrapper.length + 3
+        var rem = (totalBudget - wrapperCost).coerceAtLeast(0)
+        val sb = StringBuilder(minOf(totalBudget + 32, MAX_TOTAL_PROMPT_CHARS))
+        sb.appendLine(openWrapper)
+        for (idx in handoffs.indices) {
+            val h = handoffs[idx]
+            val branchesLeft = handoffs.size - idx
+            val omitReserve = if (branchesLeft > 1) 80 else 0
+            val branchOpen = "<branch_handoff track=\"${h.trackId}\" from_step=\"${h.stepId}\" actor=\"${h.roleId}\" verdict=\"${h.verdict}\">"
+            val branchClose = "</branch_handoff>"
+            val minCompactLen = branchOpen.length + branchClose.length + 28
+            val usableNow = (rem - omitReserve).coerceAtLeast(0)
+
+            if (usableNow < minCompactLen && (branchesLeft > 1 || rem < minCompactLen)) {
+                val omittedLine = trimWithEllipsis(
+                    "... (+$branchesLeft additional parallel branch handoff(s) omitted; see report files)",
+                    (rem - 1).coerceAtLeast(0),
                 )
-                appendLine(block)
-                remaining = (remaining - block.length - 1).coerceAtLeast(0)
+                if (omittedLine.isNotEmpty()) {
+                    sb.appendLine(omittedLine)
+                }
+                break
             }
-            append(closeWrapper)
+
+            val fairBudget = (rem / branchesLeft).coerceAtLeast(minCompactLen).coerceAtMost(
+                if (branchesLeft > 1) usableNow else (rem - 1).coerceAtLeast(0),
+            )
+            val block = if (fairBudget >= 280) {
+                formatSingleHandoffSection(
+                    handoff = h,
+                    totalBudget = fairBudget,
+                    reportPreview = reportPreviews[h.stepRunId],
+                    openTagOverride = branchOpen,
+                    closeTagOverride = branchClose,
+                    strictBudget = true,
+                )
+            } else {
+                val innerCap = (fairBudget - branchOpen.length - branchClose.length - 1).coerceAtLeast(16)
+                val reportSuffix = h.reportFile?.takeIf { it.isNotBlank() }?.let { " [report: $it]" }.orEmpty()
+                val rawBody = h.summary.replace('\n', ' ').trim() + reportSuffix
+                "$branchOpen${trimWithEllipsis(rawBody, innerCap)}$branchClose"
+            }
+            if (block.length + 1 > rem) {
+                val omittedLine = trimWithEllipsis(
+                    "... (+$branchesLeft additional parallel branch handoff(s) omitted; see report files)",
+                    (rem - 1).coerceAtLeast(0),
+                )
+                if (omittedLine.isNotEmpty()) {
+                    sb.appendLine(omittedLine)
+                }
+                break
+            }
+            sb.appendLine(block)
+            rem = (rem - block.length - 1).coerceAtLeast(0)
         }
+        sb.append(closeWrapper)
+        return sb.toString()
     }
 
     private fun trimWithEllipsis(text: String, maxChars: Int): String {

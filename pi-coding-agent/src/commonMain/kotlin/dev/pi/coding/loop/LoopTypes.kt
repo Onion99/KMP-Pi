@@ -335,6 +335,9 @@ public data class MailboxMessage(
     val timestampMs: Long,
     val verdict: String? = null,
     val reportFile: String? = null,
+    val gitBaseHead: String? = null,
+    val gitHead: String? = null,
+    val changedFiles: List<String> = emptyList(),
 )
 
 @Serializable
@@ -386,7 +389,24 @@ public data class HandoffPacket(
     val timestampMs: Long,
     val reportFile: String? = null,
     val worktreeBranch: String? = null,
-)
+    val seq: Long = 0L,
+    val nodePath: String? = null,
+) {
+    /**
+     * Strict causal ordering between handoffs using monotonic ledger [seq] when available
+     * (falling back to wall-clock [timestampMs] only for legacy packets with `seq == 0L`).
+     */
+    public fun isStrictlyNewerThan(other: HandoffPacket?): Boolean {
+        if (other == null) return true
+        return if (seq > 0L && other.seq > 0L) {
+            seq > other.seq
+        } else if (seq > 0L != other.seq > 0L) {
+            if (timestampMs != other.timestampMs) timestampMs > other.timestampMs else seq > other.seq
+        } else {
+            timestampMs > other.timestampMs
+        }
+    }
+}
 
 @Serializable
 public enum class LoopRunStatus {

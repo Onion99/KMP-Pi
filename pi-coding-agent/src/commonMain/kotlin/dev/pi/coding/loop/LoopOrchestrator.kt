@@ -159,6 +159,7 @@ public class LoopOrchestrator(
     private val previouslyInFlightNodePaths = LinkedHashSet<String>()
     private val stoppedTracks = LinkedHashMap<String, String>() // trackId -> reason
     private val pendingSingleStepGrants = LinkedHashMap<String, Int>() // trackId -> permits
+    private val sessionDeliveredBlackboardByFile = LinkedHashMap<String, Map<String, Long>>() // sessionFile -> key->version
     private var globalSingleStepPermits: Int = 0
 
     @Volatile
@@ -861,11 +862,23 @@ public class LoopOrchestrator(
         isRootDriving: Boolean = false,
         inheritedHandoffs: List<HandoffPacket> = emptyList(),
     ): NodeExecutionResult {
+        // Idempotent crash-resume: if this Parallel node already committed ParallelCompleted,
+        // replay its recorded winner/joined handoffs directly without re-allocating worktrees,
+        // overwriting blackboard patches, or re-running cancelled losers.
+        val completedParallel = stateLock.withLock { state.completedParallelsByNodePath[nodePath] }
+        if (completedParallel != null) {
+            return NodeExecutionResult(
+                outcome = completedParallel.lastOutcome,
+                joinedHandoffs = completedParallel.joinedHandoffs,
+            )
+        }
+
+        val parallelStartSeq = stateLock.withLock { state.lastSeq }
         val parentHandoffs = stateLock.withLock {
             val trackLatest = state.lastHandoffByTrack[parentTrackId]
-            val inheritedMaxTs = inheritedHandoffs.maxOfOrNull { it.timestampMs } ?: Long.MIN_VALUE
+            val bestInherited = inheritedHandoffs.maxWithOrNull(compareBy<HandoffPacket> { it.seq }.thenBy { it.timestampMs })
             when {
-                inheritedHandoffs.isNotEmpty() && (trackLatest == null || inheritedMaxTs > trackLatest.timestampMs) ->
+                bestInherited != null && bestInherited.isStrictlyNewerThan(trackLatest) ->
                     inheritedHandoffs
                 trackLatest != null -> listOf(trackLatest)
                 else -> inheritedHandoffs
@@ -1076,22 +1089,48 @@ public class LoopOrchestrator(
             }
         }
         val win = winnerTrackId
-        val orderedBranchIds = if (win != null) {
-            listOf(win) + parallel.branches.map { it.trackId }.filter { it != win }
+        val orderedBranchIds = if (parallel.join == JoinPolicy.FIRST_COMPLETE_CANCEL_OTHERS && win != null) {
+            // Under FIRST_COMPLETE_CANCEL_OTHERS, pass ONLY the winning branch's handoff(s);
+            // cancelled losers must never pollute downstream Judge/sequence steps.
+            listOf(win)
         } else {
             parallel.branches.map { it.trackId }
+        }
+        val branchPathPrefix = "$nodePath/"
+        fun belongsToThisParallel(h: HandoffPacket): Boolean {
+            val hp = h.nodePath
+            return if (!hp.isNullOrBlank()) {
+                hp.startsWith(branchPathPrefix)
+            } else {
+                h.seq > parallelStartSeq
+            }
         }
         val joinedHandoffs = stateLock.withLock {
             buildList {
                 for (tid in orderedBranchIds) {
-                    val direct = state.lastHandoffByTrack[tid]
-                    val nested = branchNestedJoined[tid].orEmpty()
-                    if (nested.isNotEmpty() && (direct == null || nested.maxOf { it.timestampMs } > direct.timestampMs)) {
+                    val direct = state.lastHandoffByTrack[tid]?.takeIf(::belongsToThisParallel)
+                    val nested = branchNestedJoined[tid].orEmpty().filter(::belongsToThisParallel)
+                    val bestNested = nested.maxWithOrNull(compareBy<HandoffPacket> { it.seq }.thenBy { it.timestampMs })
+                    if (bestNested != null && bestNested.isStrictlyNewerThan(direct)) {
                         addAll(nested)
                     } else if (direct != null) {
                         add(direct)
                     }
                 }
+            }
+        }
+        if (!stopRequested && !failedRequested) {
+            commitEntry { seq, ts ->
+                LoopLedgerEntry.ParallelCompleted(
+                    seq = seq,
+                    timestampMs = ts,
+                    nodePath = nodePath,
+                    parallelId = parallel.id,
+                    join = parallel.join,
+                    winnerTrackId = win,
+                    joinedStepRunIds = joinedHandoffs.map { it.stepRunId },
+                    lastOutcome = lastOutcome,
+                )
             }
         }
         return NodeExecutionResult(lastOutcome, joinedHandoffs)
@@ -1163,16 +1202,21 @@ public class LoopOrchestrator(
                 prevRoleSessionFile?.let { state.stepCountBySessionFile[it] } ?: 0
             }
             val trackPrevHandoff = stateLock.withLock { state.lastHandoffByTrack[trackId] }
+            val bestInherited = inheritedHandoffs.maxWithOrNull(compareBy<HandoffPacket> { it.seq }.thenBy { it.timestampMs })
+            val useInherited = bestInherited != null && bestInherited.isStrictlyNewerThan(trackPrevHandoff)
             val (prevHandoff, upstreamHandoffs) = when {
-                inheritedHandoffs.size > 1 -> null to inheritedHandoffs
-                inheritedHandoffs.size == 1 &&
-                    (trackPrevHandoff == null || inheritedHandoffs[0].timestampMs > trackPrevHandoff.timestampMs) ->
-                    inheritedHandoffs[0] to emptyList()
+                useInherited && inheritedHandoffs.size > 1 -> null to inheritedHandoffs
+                useInherited && inheritedHandoffs.size == 1 -> inheritedHandoffs[0] to emptyList()
                 else -> trackPrevHandoff to emptyList()
             }
             val bbSnapshot = stateLock.withLock { state.blackboard.toMap() }
-            val gitSummary = workspaceManager.gitShortSummary(workspace.effectiveCwd, preferCached = true)
+            // Read-only / FollowTrack auditors must inspect live git state rather than stale cached writer snapshots.
+            val gitSummary = workspaceManager.gitShortSummary(
+                effectiveCwd = workspace.effectiveCwd,
+                preferCached = !isReadOnly && workspace.followTargetTrackId == null,
+            )
             val preHeadOid = workspaceManager.currentCachedHeadOid(workspace.effectiveCwd)
+            val prePorcelainMap = workspaceManager.currentCachedPorcelainMap(workspace.effectiveCwd)
 
             val debugSessionParams = isDebugSessionParamsEnabled()
             val candidateCliWireLog = if (debugSessionParams) store.debugCliWireLogPath else null
@@ -1201,7 +1245,28 @@ public class LoopOrchestrator(
             } else {
                 false
             }
-            val prevReportPreview = loadPreviousReportPreview(prevHandoff)
+            val isReusedSession = acquired.acquisitionMode == SessionAcquisitionMode.REUSED_ROLE ||
+                acquired.acquisitionMode == SessionAcquisitionMode.REOPENED_FROM_DISK
+            val previousHandoffFromSameSession = isReusedSession &&
+                prevHandoff != null &&
+                !sessionFile.isNullOrBlank() &&
+                prevHandoff.sessionFile == sessionFile
+            val seenBlackboardVersions = if (isReusedSession && !sessionFile.isNullOrBlank()) {
+                stateLock.withLock { sessionDeliveredBlackboardByFile[sessionFile].orEmpty() }
+            } else {
+                emptyMap()
+            }
+            val prevReportPreview = if (previousHandoffFromSameSession) null else loadPreviousReportPreview(prevHandoff)
+            val upstreamReportPreviews = if (upstreamHandoffs.isNotEmpty()) {
+                val perBranchCap = (32_000 / upstreamHandoffs.size).coerceAtLeast(4_000)
+                buildMap(upstreamHandoffs.size) {
+                    for (uh in upstreamHandoffs) {
+                        loadPreviousReportPreview(uh, maxChars = perBranchCap)?.let { put(uh.stepRunId, it) }
+                    }
+                }
+            } else {
+                emptyMap()
+            }
 
             val assembledPrompt = LoopPromptAssembler.assembleStepPrompt(
                 plan = plan,
@@ -1222,6 +1287,10 @@ public class LoopOrchestrator(
                 upstreamHandoffs = upstreamHandoffs,
                 previousReportPreview = prevReportPreview,
                 preferInlineContract = preferInlineContract,
+                upstreamReportPreviews = upstreamReportPreviews,
+                isReusedSession = isReusedSession,
+                previousHandoffFromSameSession = previousHandoffFromSameSession,
+                seenBlackboardVersions = seenBlackboardVersions,
             )
             val promptText = assembledPrompt.text
             val deliveredMailIdSet = assembledPrompt.deliveredMailIds.toHashSet()
@@ -1613,12 +1682,16 @@ public class LoopOrchestrator(
                 effectiveCwd = workspace.effectiveCwd,
                 isReadOnly = isReadOnly,
             )
-            if (!isReadOnly && !rawOutcome.failed) {
-                workspaceManager.recordStepCommitDeltaIfHeadChanged(
+            val stepGitDelta = if (!isReadOnly && !rawOutcome.failed) {
+                workspaceManager.recordStepWorkspaceDelta(
                     effectiveCwd = workspace.effectiveCwd,
                     preHeadOid = preHeadOid,
                     postHeadOid = gitHead,
+                    prePorcelainMap = prePorcelainMap,
+                    postPorcelainBody = gitPorcelain,
                 )
+            } else {
+                null
             }
             // Commit StepCompleted atomically (acknowledging ONLY delivered mails, consuming ONLY verified
             // directives, and publishing outgoing mails/blackboard in strict ledger seq order)
@@ -1657,6 +1730,9 @@ public class LoopOrchestrator(
                                 timestampMs = now,
                                 verdict = rawOutcome.verdict,
                                 reportFile = rawOutcome.reportFile,
+                                gitBaseHead = stepGitDelta?.preHead,
+                                gitHead = stepGitDelta?.postHead,
+                                changedFiles = stepGitDelta?.changedFiles.orEmpty(),
                             )
                         }
                     } else {
@@ -1697,6 +1773,17 @@ public class LoopOrchestrator(
                 }
                 stateLock.withLock {
                     updatedBbEntries = state.apply(entry)
+                    if (!rawOutcome.failed && !sessionFile.isNullOrBlank()) {
+                        val mergedSeen = LinkedHashMap<String, Long>(seenBlackboardVersions)
+                        val (deliveredRelevant, _) = LoopPromptAssembler.selectRelevantBlackboardEntries(step, bbSnapshot)
+                        for (e in deliveredRelevant) {
+                            mergedSeen[e.key] = maxOf(mergedSeen[e.key] ?: 0L, e.version)
+                        }
+                        for (u in updatedBbEntries) {
+                            mergedSeen[u.key] = maxOf(mergedSeen[u.key] ?: 0L, u.version)
+                        }
+                        sessionDeliveredBlackboardByFile[sessionFile] = mergedSeen
+                    }
                     consecutiveFailCount = state.consecutiveFailuresByTrack[trackId] ?: 0
                     val nextStreak = state.noProgressStreakByTrack[trackId] ?: 0
                     stagnationTriggered = localGuardrails.noProgressLimit > 0 &&

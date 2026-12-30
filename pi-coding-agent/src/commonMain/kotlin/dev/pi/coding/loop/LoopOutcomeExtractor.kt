@@ -782,10 +782,22 @@ public object LoopOutcomeExtractor {
             writes[step.writeSlot] = signal.summary
         }
         val mails = mutableListOf<OutgoingMail>()
-        if (!signal.mailChannel.isNullOrBlank() && !signal.mailMessage.isNullOrBlank()) {
-            mails += OutgoingMail(channel = signal.mailChannel, body = signal.mailMessage)
-        } else if (!step.publishToMailbox.isNullOrBlank() && signal.summary.isNotBlank()) {
-            mails += OutgoingMail(channel = step.publishToMailbox, body = signal.summary)
+        val explicitMsg = signal.mailMessage?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitCh = signal.mailChannel?.trim()?.takeIf { it.isNotEmpty() }
+        val defaultCh = step.publishToMailbox?.trim()?.takeIf { it.isNotEmpty() }
+        if (explicitMsg != null) {
+            val targetCh = explicitCh ?: defaultCh
+            if (targetCh != null) {
+                mails += OutgoingMail(channel = targetCh, body = explicitMsg)
+            }
+        } else if (explicitCh != null && signal.summary.isNotBlank()) {
+            mails += OutgoingMail(channel = explicitCh, body = signal.summary)
+        }
+        if (defaultCh != null && mails.none { it.channel == defaultCh }) {
+            val defaultBody = signal.summary.ifBlank { explicitMsg.orEmpty() }
+            if (defaultBody.isNotBlank()) {
+                mails += OutgoingMail(channel = defaultCh, body = defaultBody)
+            }
         }
         return StepOutcome(
             verdict = signal.verdict,

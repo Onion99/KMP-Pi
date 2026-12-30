@@ -22,6 +22,13 @@ public data class AllocatedWorkspace(
     val commitEachStep: Boolean = false,
     val cleanupOnSuccess: Boolean = false,
     val repoCwd: String? = null,
+    val followTargetTrackId: String? = null,
+)
+
+public data class StepGitDelta(
+    val preHead: String?,
+    val postHead: String?,
+    val changedFiles: List<String> = emptyList(),
 )
 
 public data class WorktreeFinalizationResult(
@@ -53,6 +60,8 @@ public class LoopWorkspaceManager(
     private val cachedBaseSummaryByCwd = LinkedHashMap<String, String>()
     private val lastHeadByCwd = LinkedHashMap<String, String>()
     private val lastCommitDeltaByCwd = LinkedHashMap<String, String>()
+    private val lastWorkingDeltaByCwd = LinkedHashMap<String, String>()
+    private val lastPorcelainMapByCwd = LinkedHashMap<String, Map<String, String>>()
 
     private data class ParsedGitStatus(
         val headOid: String,
@@ -241,6 +250,7 @@ public class LoopWorkspaceManager(
                     isWorktree = false,
                     branchName = target.branchName,
                     baseCommitSha = target.baseCommitSha,
+                    followTargetTrackId = binding.targetTrackId,
                 )
                 iter.remove()
                 progressed = true
@@ -539,16 +549,24 @@ public class LoopWorkspaceManager(
 
     private fun composeSummaryLocked(effectiveCwd: String, baseSummary: String): String {
         val commitDelta = lastCommitDeltaByCwd[effectiveCwd]
-        return if (commitDelta.isNullOrBlank()) {
-            baseSummary
-        } else {
-            "$baseSummary\nRecent step commits:\n$commitDelta"
+        if (!commitDelta.isNullOrBlank()) {
+            return "$baseSummary\nRecent step commits:\n$commitDelta"
         }
+        val workingDelta = lastWorkingDeltaByCwd[effectiveCwd]
+        if (!workingDelta.isNullOrBlank()) {
+            return "$baseSummary\nLast step changes:\n$workingDelta"
+        }
+        return baseSummary
     }
 
     /** Returns the last observed git HEAD OID for [effectiveCwd] with zero subprocess overhead. */
     public fun currentCachedHeadOid(effectiveCwd: String): String? = gitCacheLock.withLock {
         lastHeadByCwd[effectiveCwd]
+    }
+
+    /** Returns the last observed porcelain status map (`path -> shortLine`) with zero subprocess overhead. */
+    public fun currentCachedPorcelainMap(effectiveCwd: String): Map<String, String> = gitCacheLock.withLock {
+        lastPorcelainMapByCwd[effectiveCwd].orEmpty()
     }
 
     /**
@@ -562,11 +580,15 @@ public class LoopWorkspaceManager(
                 cachedBaseSummaryByCwd.clear()
                 lastHeadByCwd.clear()
                 lastCommitDeltaByCwd.clear()
+                lastWorkingDeltaByCwd.clear()
+                lastPorcelainMapByCwd.clear()
             } else {
                 cachedSummaryByCwd.remove(effectiveCwd)
                 cachedBaseSummaryByCwd.remove(effectiveCwd)
                 lastHeadByCwd.remove(effectiveCwd)
                 lastCommitDeltaByCwd.remove(effectiveCwd)
+                lastWorkingDeltaByCwd.remove(effectiveCwd)
+                lastPorcelainMapByCwd.remove(effectiveCwd)
             }
         }
     }
@@ -574,14 +596,24 @@ public class LoopWorkspaceManager(
     /**
      * When HEAD advanced during a step (via `commitEachStep=true` or agent `git commit`), captures a
      * bounded `git log --stat` summary in a single direct git invocation so downstream steps see what
-     * changed instead of a bare `Clean working tree.`. Executes ZERO spawns when HEAD is unchanged.
+     * changed instead of a bare `Clean working tree.`. Clears stale commit deltas when HEAD did not
+     * advance so previous commits never stick forever in `<workspace_state>`.
      */
     public suspend fun recordStepCommitDeltaIfHeadChanged(
         effectiveCwd: String,
         preHeadOid: String?,
         postHeadOid: String?,
     ) {
-        if (postHeadOid.isNullOrBlank() || postHeadOid == preHeadOid) return
+        if (postHeadOid.isNullOrBlank() || postHeadOid == preHeadOid) {
+            gitCacheLock.withLock {
+                if (lastCommitDeltaByCwd.remove(effectiveCwd) != null) {
+                    cachedBaseSummaryByCwd[effectiveCwd]?.let { base ->
+                        cachedSummaryByCwd[effectiveCwd] = composeSummaryLocked(effectiveCwd, base)
+                    }
+                }
+            }
+            return
+        }
         if (!LoopPlanValidator.isSafeGitRef(postHeadOid)) return
         val hasValidPre = !preHeadOid.isNullOrBlank() && LoopPlanValidator.isSafeGitRef(preHeadOid)
         val res = runCatching {
@@ -598,11 +630,134 @@ public class LoopWorkspaceManager(
         gitCacheLock.withLock {
             lastHeadByCwd[effectiveCwd] = postHeadOid
             lastCommitDeltaByCwd[effectiveCwd] = bounded
+            lastWorkingDeltaByCwd.remove(effectiveCwd)
             val base = cachedBaseSummaryByCwd[effectiveCwd]
             if (base != null) {
                 cachedSummaryByCwd[effectiveCwd] = composeSummaryLocked(effectiveCwd, base)
             }
         }
+    }
+
+    /**
+     * Records either a commit delta (`preHead..postHead`) or a single-step uncommitted working-tree
+     * delta (when `commitEachStep = false` and HEAD stayed unchanged), clearing stale previous deltas
+     * and returning structured [StepGitDelta] anchors for outgoing mailbox notifications.
+     */
+    public suspend fun recordStepWorkspaceDelta(
+        effectiveCwd: String,
+        preHeadOid: String?,
+        postHeadOid: String?,
+        prePorcelainMap: Map<String, String>,
+        postPorcelainBody: String,
+    ): StepGitDelta {
+        val postMap = parsePorcelainBodyToPathMap(postPorcelainBody)
+        if (!postHeadOid.isNullOrBlank() && postHeadOid != preHeadOid && LoopPlanValidator.isSafeGitRef(postHeadOid)) {
+            recordStepCommitDeltaIfHeadChanged(effectiveCwd, preHeadOid, postHeadOid)
+            val statText = gitCacheLock.withLock {
+                lastPorcelainMapByCwd[effectiveCwd] = postMap
+                lastCommitDeltaByCwd[effectiveCwd]
+            }.orEmpty()
+            val files = extractFilesFromGitStat(statText).ifEmpty { postMap.keys.take(20) }
+            return StepGitDelta(preHead = preHeadOid, postHead = postHeadOid, changedFiles = files)
+        }
+
+        // HEAD did not advance: always clear stale commit delta from any earlier step!
+        val newlyChanged = buildList {
+            for ((path, line) in postMap) {
+                if (prePorcelainMap[path] != line) {
+                    add(path)
+                }
+            }
+            for (path in prePorcelainMap.keys) {
+                if (path !in postMap) {
+                    add(path)
+                }
+            }
+        }
+
+        var workingSummary: String? = null
+        val diffStatFiles = mutableListOf<String>()
+        if (postMap.isNotEmpty() && hasGitMarker(effectiveCwd)) {
+            val diffStatRes = runCatching {
+                execGit(effectiveCwd, 5_000L, "diff", "--stat", "--no-color", "HEAD")
+            }.getOrNull()
+            val statOut = diffStatRes?.takeIf { it.exitCode == 0 }?.output?.trim().orEmpty()
+            if (statOut.isNotEmpty()) {
+                diffStatFiles += extractFilesFromGitStat(statOut)
+            }
+            workingSummary = buildString {
+                if (newlyChanged.isNotEmpty()) {
+                    val shown = newlyChanged.take(15).joinToString(", ")
+                    val more = if (newlyChanged.size > 15) " (+${newlyChanged.size - 15} more)" else ""
+                    append("Changed/added in last step: ").append(shown).append(more)
+                }
+                if (statOut.isNotEmpty()) {
+                    if (isNotEmpty()) append('\n')
+                    append(if (statOut.length > 600) statOut.take(586) + "...(trimmed)" else statOut)
+                }
+            }.trim().takeIf { it.isNotEmpty() }
+        } else if (newlyChanged.isNotEmpty()) {
+            val shown = newlyChanged.take(15).joinToString(", ")
+            val more = if (newlyChanged.size > 15) " (+${newlyChanged.size - 15} more)" else ""
+            workingSummary = "Changed/added in last step: $shown$more"
+        }
+
+        gitCacheLock.withLock {
+            lastCommitDeltaByCwd.remove(effectiveCwd)
+            if (workingSummary != null) {
+                lastWorkingDeltaByCwd[effectiveCwd] = workingSummary
+            } else {
+                lastWorkingDeltaByCwd.remove(effectiveCwd)
+            }
+            lastPorcelainMapByCwd[effectiveCwd] = postMap
+            cachedBaseSummaryByCwd[effectiveCwd]?.let { base ->
+                cachedSummaryByCwd[effectiveCwd] = composeSummaryLocked(effectiveCwd, base)
+            }
+        }
+        val combinedFiles = LinkedHashSet<String>(newlyChanged.size + diffStatFiles.size).apply {
+            addAll(newlyChanged)
+            addAll(diffStatFiles)
+            if (isEmpty()) addAll(postMap.keys)
+        }.take(20)
+        return StepGitDelta(
+            preHead = preHeadOid,
+            postHead = postHeadOid?.takeIf { it.isNotBlank() },
+            changedFiles = combinedFiles,
+        )
+    }
+
+    private fun parsePorcelainBodyToPathMap(porcelainBody: String): Map<String, String> {
+        if (porcelainBody.isBlank()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (line in porcelainBody.lineSequence()) {
+            if (line.isBlank()) continue
+            val shortLine = formatPorcelainV2ShortLine(line)
+            val spaceIdx = shortLine.indexOf(' ')
+            val path = if (spaceIdx >= 0 && spaceIdx + 1 < shortLine.length) {
+                shortLine.substring(spaceIdx + 1).trim()
+            } else {
+                shortLine.trim()
+            }
+            if (path.isNotEmpty()) {
+                out[path] = shortLine
+            }
+        }
+        return out
+    }
+
+    private fun extractFilesFromGitStat(statOutput: String): List<String> {
+        if (statOutput.isBlank()) return emptyList()
+        val files = ArrayList<String>()
+        for (line in statOutput.lineSequence()) {
+            val barIdx = line.indexOf(" | ")
+            if (barIdx <= 0) continue
+            val path = line.substring(0, barIdx).trim()
+            if (path.isNotEmpty()) {
+                files += path
+                if (files.size >= 20) break
+            }
+        }
+        return files
     }
 
     /**
@@ -627,6 +782,7 @@ public class LoopWorkspaceManager(
                 }
                 lastHeadByCwd[effectiveCwd] = parsed.headOid
             }
+            lastPorcelainMapByCwd[effectiveCwd] = parsePorcelainBodyToPathMap(parsed.porcelainBody)
             cachedBaseSummaryByCwd[effectiveCwd] = parsed.shortSummary
             cachedSummaryByCwd[effectiveCwd] = composeSummaryLocked(effectiveCwd, parsed.shortSummary)
         }
@@ -698,6 +854,7 @@ public class LoopWorkspaceManager(
                 }
                 lastHeadByCwd[effectiveCwd] = parsed.headOid
             }
+            lastPorcelainMapByCwd[effectiveCwd] = parsePorcelainBodyToPathMap(parsed.porcelainBody)
             cachedBaseSummaryByCwd[effectiveCwd] = parsed.shortSummary
             val composed = composeSummaryLocked(effectiveCwd, parsed.shortSummary)
             cachedSummaryByCwd[effectiveCwd] = composed
