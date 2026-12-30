@@ -220,23 +220,23 @@ public object LoopOutcomeExtractor {
         lastAssistant: AssistantMessage?,
         handoffFilePath: String?,
         fs: FileSystem,
+        stepAssistants: List<AssistantMessage> = listOfNotNull(lastAssistant),
+        onWarning: ((String) -> Unit)? = null,
     ): StepOutcome {
-        val assistantText = lastAssistant?.content
-            ?.filterIsInstance<TextContent>()
-            ?.joinToString("\n") { it.text }
-            .orEmpty()
-            .trim()
+        val allAssistants = if (stepAssistants.isNotEmpty()) stepAssistants else listOfNotNull(lastAssistant)
+        val finalAssistant = allAssistants.lastOrNull() ?: lastAssistant
+        val finalAssistantText = extractRawAssistantText(finalAssistant)
 
         // Hard error / abort check before fallback
-        if (lastAssistant != null && (lastAssistant.stopReason == StopReason.ERROR || lastAssistant.stopReason == StopReason.ABORTED)) {
+        if (finalAssistant != null && (finalAssistant.stopReason == StopReason.ERROR || finalAssistant.stopReason == StopReason.ABORTED)) {
             if (capturedToolSignal == null) {
                 return StepOutcome(
-                    verdict = if (lastAssistant.stopReason == StopReason.ABORTED) "ABORTED" else "ERROR",
-                    summary = lastAssistant.errorMessage ?: assistantText.takeLast(1000),
+                    verdict = if (finalAssistant.stopReason == StopReason.ABORTED) "ABORTED" else "ERROR",
+                    summary = finalAssistant.errorMessage ?: finalAssistantText.takeLast(1000),
                     done = false,
                     source = "stop_reason",
                     failed = true,
-                    errorMessage = lastAssistant.errorMessage ?: "Model stopped with ${lastAssistant.stopReason}",
+                    errorMessage = finalAssistant.errorMessage ?: "Model stopped with ${finalAssistant.stopReason}",
                 )
             }
         }
@@ -246,26 +246,42 @@ public object LoopOutcomeExtractor {
             return signalToOutcome(step, capturedToolSignal, source = "tool:loop_handoff")
         }
 
-        // Tier 2: External CLI contract JSON file `<runDir>/handoffs/<stepRunId>.json`
-        val rawHandoffFile = readBoundedHandoffFile(handoffFilePath, fs)
+        // Tier 2: External CLI contract JSON file `<runDir>/handoffs/<stepRunId>.json`.
+        // Read non-destructively first so malformed JSON is preserved for diagnostics rather than destroyed.
+        val rawHandoffFile = readBoundedHandoffFile(handoffFilePath, fs, deleteAfterRead = false, onOversized = { path, size ->
+            onWarning?.invoke("Handoff file '$path' exceeded ${MAX_HANDOFF_FILE_BYTES}B limit ($size bytes) and was ignored.")
+        })
         if (rawHandoffFile != null) {
             val parsed = parseSignalJson(rawHandoffFile)
             if (parsed != null) {
+                if (!handoffFilePath.isNullOrBlank()) {
+                    runCatching { fs.delete(handoffFilePath) }
+                }
                 return signalToOutcome(step, parsed, source = "file:handoff")
+            } else {
+                onWarning?.invoke(
+                    "Malformed handoff JSON at '$handoffFilePath'; preserving file for diagnostics and falling back.",
+                )
             }
         }
 
-        // Tier 3: Trailing `<pi_loop_result>{...}</pi_loop_result>` block (read-only CLI / zero-tool models)
-        val parsedBlock = extractTrailingResultBlock(assistantText)
-        if (parsedBlock != null) {
-            return signalToOutcome(step, parsedBlock, source = "tag:pi_loop_result")
+        // Tier 3: Trailing `<pi_loop_result>{...}</pi_loop_result>` block across ALL turns in this step
+        // (scanned newest-to-oldest so a tag emitted before a final cleanup tool call is never missed).
+        for (i in allAssistants.lastIndex downTo 0) {
+            val turnText = extractRawAssistantText(allAssistants[i])
+            if (turnText.isEmpty()) continue
+            val parsedBlock = extractTrailingResultBlock(turnText)
+            if (parsedBlock != null) {
+                return signalToOutcome(step, parsedBlock, source = "tag:pi_loop_result")
+            }
         }
 
-        // Tier 4: Natural completion fallback
-        val boundedSummary = if (assistantText.length > MAX_FALLBACK_SUMMARY_CHARS) {
-            "...(truncated)\n" + assistantText.takeLast(MAX_FALLBACK_SUMMARY_CHARS)
+        // Tier 4: Natural completion fallback across ALL non-empty assistant turns produced in this step
+        val aggregatedText = aggregateAssistantText(allAssistants, stripResultBlocks = true)
+        val boundedSummary = if (aggregatedText.length > MAX_FALLBACK_SUMMARY_CHARS) {
+            "...(truncated)\n" + aggregatedText.takeLast(MAX_FALLBACK_SUMMARY_CHARS)
         } else {
-            assistantText
+            aggregatedText
         }
         val writes = buildMap {
             if (!step.writeSlot.isNullOrBlank() && boundedSummary.isNotBlank()) {
@@ -287,6 +303,35 @@ public object LoopOutcomeExtractor {
             outgoingMails = mails,
         )
     }
+
+    /**
+     * Aggregates all non-blank assistant text produced across every turn of a single loop step,
+     * preserving earlier turns' analysis even when the final turn only called `loop_handoff`
+     * or emitted a brief confirmation after writing a handoff file.
+     */
+    public fun aggregateAssistantText(
+        assistants: List<AssistantMessage>,
+        stripResultBlocks: Boolean = true,
+    ): String {
+        if (assistants.isEmpty()) return ""
+        val parts = ArrayList<String>(assistants.size)
+        for (msg in assistants) {
+            val raw = extractRawAssistantText(msg)
+            if (raw.isEmpty()) continue
+            val cleaned = if (stripResultBlocks) stripTrailingResultBlock(raw) else raw
+            if (cleaned.isNotBlank()) {
+                parts += cleaned
+            }
+        }
+        return parts.joinToString("\n\n").trim()
+    }
+
+    private fun extractRawAssistantText(msg: AssistantMessage?): String =
+        msg?.content
+            ?.filterIsInstance<TextContent>()
+            ?.joinToString("\n") { it.text }
+            .orEmpty()
+            .trim()
 
     public suspend fun runVerifier(
         verifier: StepVerifierSpec,
@@ -343,14 +388,23 @@ public object LoopOutcomeExtractor {
         }
     }
 
-    internal fun readBoundedHandoffFile(handoffFilePath: String?, fs: FileSystem, deleteAfterRead: Boolean = true): String? {
+    internal fun readBoundedHandoffFile(
+        handoffFilePath: String?,
+        fs: FileSystem,
+        deleteAfterRead: Boolean = true,
+        onOversized: ((path: String, size: Long) -> Unit)? = null,
+    ): String? {
         if (handoffFilePath.isNullOrBlank() || !fs.exists(handoffFilePath) || !fs.isFile(handoffFilePath)) return null
         val size = runCatching { fs.fileSize(handoffFilePath) }.getOrDefault(-1L)
-        val raw = if (size > MAX_HANDOFF_FILE_BYTES) {
-            null
-        } else {
-            runCatching { fs.readText(handoffFilePath).removePrefix("\uFEFF").trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
+        if (size > MAX_HANDOFF_FILE_BYTES) {
+            onOversized?.invoke(handoffFilePath, size)
+            // Always clean up oversized untrusted files to prevent disk/OOM retention.
+            runCatching { fs.delete(handoffFilePath) }
+            return null
         }
+        val raw = runCatching { fs.readText(handoffFilePath).removePrefix("\uFEFF").trim() }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
         if (deleteAfterRead) {
             runCatching { fs.delete(handoffFilePath) }
         }
@@ -358,22 +412,34 @@ public object LoopOutcomeExtractor {
     }
 
     /**
-     * Strips the trailing `<pi_loop_result>...</pi_loop_result>` envelope from an assistant message
-     * so persisted step reports contain clean human/agent-readable Markdown.
+     * Strips `<pi_loop_result>...</pi_loop_result>` envelopes (and an unclosed trailing
+     * `<pi_loop_result>{...}` envelope) from an assistant message so persisted step reports
+     * contain clean human/agent-readable Markdown.
      */
     public fun stripTrailingResultBlock(text: String): String {
         if (text.isEmpty()) return ""
-        val closeIdx = text.lastIndexOf(RESULT_CLOSE_TAG)
-        if (closeIdx < 0) return text.trim()
-        val openIdx = text.lastIndexOf(RESULT_OPEN_TAG, startIndex = closeIdx)
-        if (openIdx < 0) return text.trim()
-        val before = text.substring(0, openIdx).trimEnd()
-        val after = text.substring(closeIdx + RESULT_CLOSE_TAG.length).trimStart()
-        return when {
-            before.isEmpty() -> after.trim()
-            after.isEmpty() -> before.trim()
-            else -> "$before\n\n$after".trim()
+        var cur = text
+        while (true) {
+            val closeIdx = cur.lastIndexOf(RESULT_CLOSE_TAG)
+            if (closeIdx < 0) break
+            val openIdx = cur.lastIndexOf(RESULT_OPEN_TAG, startIndex = closeIdx)
+            if (openIdx < 0) break
+            val before = cur.substring(0, openIdx).trimEnd()
+            val after = cur.substring(closeIdx + RESULT_CLOSE_TAG.length).trimStart()
+            cur = when {
+                before.isEmpty() -> after.trim()
+                after.isEmpty() -> before.trim()
+                else -> "$before\n\n$after".trim()
+            }
         }
+        val danglingOpen = cur.lastIndexOf(RESULT_OPEN_TAG)
+        if (danglingOpen >= 0) {
+            val tail = cur.substring(danglingOpen + RESULT_OPEN_TAG.length).trim()
+            if (parseSignalJson(tail) != null) {
+                cur = cur.substring(0, danglingOpen).trim()
+            }
+        }
+        return cur.trim()
     }
 
     public fun shouldPersistStepReport(
@@ -452,20 +518,79 @@ public object LoopOutcomeExtractor {
 
     internal fun extractTrailingResultBlock(text: String): StructuredLoopSignal? {
         if (text.isEmpty()) return null
-        val closeIdx = text.lastIndexOf(RESULT_CLOSE_TAG)
-        if (closeIdx < 0) return null
-        val openIdx = text.lastIndexOf(RESULT_OPEN_TAG, startIndex = closeIdx)
-        if (openIdx < 0) return null
-        val inner = text.substring(openIdx + RESULT_OPEN_TAG.length, closeIdx).trim()
-        return parseSignalJson(inner)
+        // Scan all closed `<pi_loop_result>...</pi_loop_result>` blocks from last to first
+        // so an echoed/malformed trailing mention never shadows the actual valid payload.
+        var searchEnd = text.length
+        while (searchEnd > 0) {
+            val closeIdx = text.lastIndexOf(RESULT_CLOSE_TAG, startIndex = searchEnd - 1)
+            if (closeIdx < 0) break
+            val openIdx = text.lastIndexOf(RESULT_OPEN_TAG, startIndex = closeIdx)
+            if (openIdx < 0) break
+            val inner = text.substring(openIdx + RESULT_OPEN_TAG.length, closeIdx).trim()
+            parseSignalJson(inner)?.let { return it }
+            searchEnd = openIdx
+        }
+        // Recover from EOF truncation right before the closing `</pi_loop_result>` tag if the JSON object is complete.
+        val lastOpen = text.lastIndexOf(RESULT_OPEN_TAG)
+        if (lastOpen >= 0) {
+            val afterOpen = text.substring(lastOpen + RESULT_OPEN_TAG.length).trim()
+            if (RESULT_CLOSE_TAG !in afterOpen) {
+                parseSignalJson(afterOpen)?.let { return it }
+            }
+        }
+        return null
     }
 
-    private fun parseSignalJson(raw: String): StructuredLoopSignal? {
-        if (raw.isBlank()) return null
-        // Try strict serialization first, then flexible snake_case fallback
-        runCatching { PiAiJson.decodeFromString(StructuredLoopSignal.serializer(), raw) }.getOrNull()?.let { return it }
+    internal fun parseSignalJson(raw: String): StructuredLoopSignal? {
+        val cleaned = raw.removePrefix("\uFEFF")
+            .replace(THINK_BLOCK_REGEX, "")
+            .trim()
+        if (cleaned.isEmpty()) return null
+
+        val candidates = LinkedHashSet<String>()
+        candidates += cleaned
+        for (m in CODE_FENCE_REGEX.findAll(cleaned)) {
+            val body = m.groupValues[1].trim()
+            if (body.isNotEmpty()) candidates += body
+        }
+        for (base in candidates.toList()) {
+            extractBalancedJsonObject(base)?.let { candidates += it }
+        }
+
+        for (candidate in candidates) {
+            parseSignalJsonCandidate(candidate)?.let { return it }
+        }
+        return null
+    }
+
+    private val RECOGNIZED_SIGNAL_KEYS: Set<String> = setOf(
+        "verdict",
+        "summary",
+        "done",
+        "nextFocus",
+        "next_focus",
+        "blackboardWrites",
+        "blackboard_writes",
+        "mailChannel",
+        "mail_channel",
+        "mailMessage",
+        "mail_message",
+    )
+
+    private fun parseSignalJsonCandidate(raw: String): StructuredLoopSignal? {
+        if (raw.isBlank() || !raw.trimStart().startsWith("{")) return null
         val obj = runCatching { PiAiJson.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
-        val done = (obj["done"] as? JsonPrimitive)?.booleanOrNull ?: false
+        if (obj.keys.none { it in RECOGNIZED_SIGNAL_KEYS }) return null
+        val donePrim = obj["done"] as? JsonPrimitive
+        val done = donePrim?.booleanOrNull
+            ?: donePrim?.contentOrNull?.trim()?.let {
+                when {
+                    it.equals("true", ignoreCase = true) -> true
+                    it.equals("false", ignoreCase = true) -> false
+                    else -> null
+                }
+            }
+            ?: false
         val verdict = (obj["verdict"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: if (done) "DONE" else "CONTINUE"
         val summary = (obj["summary"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim()
@@ -489,6 +614,41 @@ public object LoopOutcomeExtractor {
             mailMessage = mailMessage,
         )
     }
+
+    private fun extractBalancedJsonObject(text: String): String? {
+        val start = text.indexOf('{')
+        if (start < 0) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until text.length) {
+            val ch = text[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            return text.substring(start, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private val THINK_BLOCK_REGEX: Regex = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
+    private val CODE_FENCE_REGEX: Regex = Regex("```(?:json)?\\s*\\n?([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
 
     private fun signalToOutcome(
         step: LoopNode.Step,

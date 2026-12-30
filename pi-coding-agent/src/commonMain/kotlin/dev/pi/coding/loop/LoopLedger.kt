@@ -641,6 +641,7 @@ public class LoopStateMachine(
                     sessionFile = entry.sessionFile,
                     timestampMs = entry.timestampMs,
                     reportFile = entry.outcome.reportFile,
+                    worktreeBranch = trackWorkspaces[entry.trackId]?.worktreeBranch,
                 )
                 val failCount = if (entry.outcome.failed) {
                     val next = (consecutiveFailuresByTrack[entry.trackId] ?: 0) + 1
@@ -743,6 +744,7 @@ public class LoopStateMachine(
                         updatedByTrack = entry.trackId,
                         updatedByRole = entry.roleId,
                         updatedAtMs = entry.timestampMs,
+                        reportFile = entry.outcome.reportFile,
                     )
                     blackboard[bk] = bbe
                     updatedBlackboard += bbe

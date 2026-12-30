@@ -2278,4 +2278,515 @@ class LoopP0RegressionTest {
             untrustedHost.close()
         }
     }
+
+    // ==================== P0-1 ~ P0-5 Handoff Fidelity & Propagation Regression Suite ====================
+
+    @Test
+    fun p0_1_multiTurnStepPreservesEarlierAssistantAnalysisAndTrailingTagAcrossTurns() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        fs.writeText("/repo/README.md", "hello repo\n")
+        val turn1Analysis = "TURN1_DEEP_ANALYSIS_EVIDENCE_" + "Z".repeat(2_000) + "_TURN1_TAIL"
+        var step2Prompt = ""
+
+        // Case A: Local model outputs detailed analysis in Turn 1 + tool call, then calls ONLY loop_handoff
+        // (zero TextContent!) in Turn 2. Step 1 report & Step 2 prompt must retain Turn 1's analysis.
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val toolResultsCount = ctx.messages.count { it is dev.pi.ai.model.ToolResultMessage }
+            if (""" step="step-1"""" in prompt) {
+                if (toolResultsCount == 0) {
+                    AssistantMessage(
+                        content = listOf(
+                            TextContent(turn1Analysis),
+                            dev.pi.ai.model.ToolCall(
+                                id = "tc-read-1",
+                                name = "read",
+                                arguments = buildJsonObject { put("path", "README.md") },
+                            ),
+                        ),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(30, 15, totalTokens = 45),
+                        stopReason = StopReason.TOOL_USE,
+                        timestamp = 1L,
+                    )
+                } else {
+                    // Turn 2: ONLY loop_handoff tool call with empty TextContent and a terse summary
+                    AssistantMessage(
+                        content = listOf(
+                            dev.pi.ai.model.ToolCall(
+                                id = "tc-handoff-1",
+                                name = "loop_handoff",
+                                arguments = buildJsonObject {
+                                    put("verdict", "CONTINUE")
+                                    put("summary", "Brief handoff summary")
+                                    put("done", false)
+                                },
+                            ),
+                        ),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(20, 10, totalTokens = 30),
+                        stopReason = StopReason.TOOL_USE,
+                        timestamp = 2L,
+                    )
+                }
+            } else {
+                step2Prompt = prompt
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"step2-done","done":true}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(20, 10, totalTokens = 30),
+                    stopReason = StopReason.STOP,
+                    timestamp = 3L,
+                )
+            }
+        }
+
+        val plan = LoopPlan(
+            id = "p0-1-multiturn",
+            goal = "Preserve multi-turn analysis",
+            roles = mapOf("worker" to RoleSpec("worker", readOnly = true)),
+            root = LoopNode.Sequence(
+                id = "seq",
+                steps = listOf(
+                    LoopNode.Step("step-1", "worker", "Analyze"),
+                    LoopNode.Step("step-2", "worker", "Consume"),
+                ),
+            ),
+        )
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions("p0-1-run-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        val reportPathMatch = Regex("""Full report file: ([^\r\n]+)""").find(step2Prompt)
+        assertNotNull(reportPathMatch, "Step 2 must receive Step 1 report file:\n$step2Prompt")
+        val reportText = fs.readText(reportPathMatch.groupValues[1].trim())
+        assertTrue(turn1Analysis in reportText, "Persisted report must preserve Turn 1 analysis even when Turn 2 has zero text")
+        assertTrue("Report excerpt:" in step2Prompt, "Step 2 must inline Report excerpt in unused prompt slack for sandboxed CLIs")
+        assertTrue("TURN1_DEEP_ANALYSIS_EVIDENCE_" in step2Prompt && "_TURN1_TAIL" in step2Prompt)
+
+        // Case B: Multi-turn `<pi_loop_result>` in Turn 1 followed by a trailing confirmation turn ("Finished.")
+        val turn1WithTag = AssistantMessage(
+            content = listOf(TextContent("Analysis body.\n<pi_loop_result>{\"verdict\":\"APPROVED\",\"summary\":\"all verified\",\"done\":true}</pi_loop_result>")),
+            api = "openai-completions",
+            provider = "openai",
+            model = "test",
+            stopReason = StopReason.TOOL_USE,
+        )
+        val turn2WrapUp = AssistantMessage(
+            content = listOf(TextContent("Finished.")),
+            api = "openai-completions",
+            provider = "openai",
+            model = "test",
+            stopReason = StopReason.STOP,
+        )
+        val extracted = LoopOutcomeExtractor.extract(
+            step = LoopNode.Step("s1", "worker"),
+            capturedToolSignal = null,
+            lastAssistant = turn2WrapUp,
+            handoffFilePath = null,
+            fs = fs,
+            stepAssistants = listOf(turn1WithTag, turn2WrapUp),
+        )
+        assertEquals("tag:pi_loop_result", extracted.source)
+        assertEquals("APPROVED", extracted.verdict)
+        assertTrue(extracted.done)
+        assertEquals("all verified", extracted.summary)
+    }
+
+    @Test
+    fun p0_2_parentToParallelAndForkJoinAndMailboxReportsPropagateIncludingAfterResume() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val lock = createPiLock()
+        val promptsByStep = LinkedHashMap<String, String>()
+
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val stepMatch = Regex("""<loop_step[^>]*step="([^"]+)"""").find(prompt)
+            val stepId = stepMatch?.groupValues?.get(1).orEmpty()
+            lock.withLock { promptsByStep[stepId] = prompt }
+            val body = when (stepId) {
+                "step-arch" -> "ARCH_DEEP_SPEC_DETAILS\n<pi_loop_result>{\"verdict\":\"CONTINUE\",\"summary\":\"Architecture ready: modular bus\",\"nextFocus\":\"Explore A and B\"}</pi_loop_result>"
+                "explore-a" -> "EXPLORE_A_FULL_EVIDENCE\n<pi_loop_result>{\"verdict\":\"DONE\",\"summary\":\"Branch A: AST approach\",\"done\":true}</pi_loop_result>"
+                "explore-b" -> "EXPLORE_B_FULL_EVIDENCE\n<pi_loop_result>{\"verdict\":\"DONE\",\"summary\":\"Branch B: DAG approach\",\"done\":true}</pi_loop_result>"
+                else -> "<pi_loop_result>{\"verdict\":\"DONE\",\"summary\":\"Judge converged A and B\",\"done\":true}</pi_loop_result>"
+            }
+            AssistantMessage(
+                content = listOf(TextContent(body)),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(20, 10, totalTokens = 30),
+                stopReason = StopReason.STOP,
+                timestamp = 1L,
+            )
+        }
+
+        val plan = LoopPlan(
+            id = "p0-2-topo-handoff",
+            goal = "Propagate Parent -> Parallel -> Judge",
+            roles = mapOf(
+                "architect" to RoleSpec("architect", readOnly = true),
+                "explorer-a" to RoleSpec("explorer-a", readOnly = true),
+                "explorer-b" to RoleSpec("explorer-b", readOnly = true),
+                "judge" to RoleSpec("judge", readOnly = true),
+            ),
+            root = LoopNode.Sequence(
+                id = "seq",
+                steps = listOf(
+                    LoopNode.Step("step-arch", "architect", "Design architecture"),
+                    LoopNode.Parallel(
+                        id = "par-explore",
+                        join = JoinPolicy.WAIT_ALL,
+                        branches = listOf(
+                            ParallelBranch(
+                                trackId = "track-a",
+                                workspace = WorkspaceBinding.ReadOnlyCwd,
+                                node = LoopNode.Step("explore-a", "explorer-a", "Explore A", writeSlot = "findings_a"),
+                            ),
+                            ParallelBranch(
+                                trackId = "track-b",
+                                workspace = WorkspaceBinding.ReadOnlyCwd,
+                                node = LoopNode.Step("explore-b", "explorer-b", "Explore B", writeSlot = "findings_b"),
+                            ),
+                        ),
+                    ),
+                    LoopNode.Step("step-judge", "judge", "Synthesize", readSlots = listOf("findings_a", "findings_b")),
+                ),
+            ),
+        )
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions("p0-2-run-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        val promptA = promptsByStep.getValue("explore-a")
+        val promptB = promptsByStep.getValue("explore-b")
+        val promptJudge = promptsByStep.getValue("step-judge")
+
+        // Parent -> Parallel children must inherit step-arch handoff and report file
+        assertTrue("Architecture ready: modular bus" in promptA, "track-a must inherit parent handoff:\n$promptA")
+        assertTrue("Architecture ready: modular bus" in promptB, "track-b must inherit parent handoff:\n$promptB")
+        assertTrue("Full report file:" in promptA && "Full report file:" in promptB)
+
+        // Parallel -> Judge must receive <parallel_handoffs count="2"> with both branch summaries & report files
+        assertTrue("""<parallel_handoffs count="2">""" in promptJudge, "Judge must receive parallel_handoffs:\n$promptJudge")
+        assertTrue("""<branch_handoff track="track-a" from_step="explore-a" actor="explorer-a" verdict="DONE">""" in promptJudge)
+        assertTrue("""<branch_handoff track="track-b" from_step="explore-b" actor="explorer-b" verdict="DONE">""" in promptJudge)
+        assertTrue("Branch A: AST approach" in promptJudge && "Branch B: DAG approach" in promptJudge)
+        assertTrue("[report:" in promptJudge, "Blackboard writeSlot entries must carry reportFile pointer:\n$promptJudge")
+
+        // Verify Crash-Resume right before step-judge still delivers <parallel_handoffs count="2">
+        val store = LoopLedgerStore.forRun("p0-2-run-1", "/repo", fs = fs, sessionDir = "/sessions")
+        val allEntries = store.readEntries()
+        val entriesBeforeJudge = allEntries.filterNot { e ->
+            (e is LoopLedgerEntry.StepStarted && e.stepId == "step-judge") ||
+                (e is LoopLedgerEntry.StepCompleted && e.stepId == "step-judge") ||
+                (e is LoopLedgerEntry.RunStatusChanged && e.status == LoopRunStatus.COMPLETED)
+        }
+        val resumeRunId = "p0-2-resume-1"
+        val resumeStore = LoopLedgerStore.forRun(resumeRunId, "/repo", fs = fs, sessionDir = "/sessions")
+        val origEnv = store.loadPlanEnvelope()!!
+        resumeStore.savePlanEnvelope(origEnv.copy(runId = resumeRunId))
+        fs.writeText(
+            resumeStore.ledgerFilePath,
+            entriesBeforeJudge.joinToString("\n") { PiAiJson.encodeToString(LoopLedgerEntry.serializer(), it) } + "\n",
+        )
+        var resumedJudgePrompt = ""
+        val fauxResume = FauxProvider { model, ctx, _ ->
+            resumedJudgePrompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            AssistantMessage(
+                content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"resumed-judge-ok","done":true}</pi_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(10, 5, totalTokens = 15),
+                stopReason = StopReason.STOP,
+                timestamp = 2L,
+            )
+        }
+        val host2 = testHost(fs, fauxResume)
+        val snap2 = LoopOrchestrator.resume(host2, resumeRunId, scope = this).awaitCompletion()
+        host2.close()
+        assertEquals(LoopRunStatus.COMPLETED, snap2.status)
+        assertTrue("""<parallel_handoffs count="2">""" in resumedJudgePrompt, "Resumed judge must still receive both parallel handoffs:\n$resumedJudgePrompt")
+        assertTrue("Branch A: AST approach" in resumedJudgePrompt && "Branch B: DAG approach" in resumedJudgePrompt)
+
+        // Verify MailboxMessage carries verdict & reportFile to auditor track
+        var auditorPrompt = ""
+        val fauxMail = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val isCoder = """<loop_step[^>]*role="coder"""".toRegex().containsMatchIn(prompt)
+            val body = if (isCoder) {
+                "CODER_FULL_DIFF_NOTES\n<pi_loop_result>{\"verdict\":\"DONE\",\"summary\":\"Implemented fix\",\"mailChannel\":\"review_queue\",\"mailMessage\":\"Please audit fix\"}</pi_loop_result>"
+            } else {
+                auditorPrompt = prompt
+                "<pi_loop_result>{\"verdict\":\"DONE\",\"summary\":\"Audit ok\",\"done\":true}</pi_loop_result>"
+            }
+            AssistantMessage(
+                content = listOf(TextContent(body)),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(10, 5, totalTokens = 15),
+                stopReason = StopReason.STOP,
+                timestamp = 3L,
+            )
+        }
+        val host3 = testHost(fs, fauxMail)
+        val mailPlan = LoopPresets.parallelDual("Mail report propagation", maxIterations = 2, useWorktree = false)
+        val snap3 = LoopOrchestrator.start(host3, mailPlan, LoopStartOptions("p0-2-mail-1"), scope = this).awaitCompletion()
+        host3.close()
+        assertEquals(LoopRunStatus.COMPLETED, snap3.status)
+        assertTrue("verdict=DONE" in auditorPrompt && "report=" in auditorPrompt, "Auditor mailbox must carry verdict & reportFile:\n$auditorPrompt")
+    }
+
+    @Test
+    fun p0_3_handoffExtractionToleratesFencesPreservesMalformedFilesAndAdaptsSandboxedContract() {
+        val fs = InMemoryFileSystem("/repo")
+        val step = LoopNode.Step("s1", "worker", publishToMailbox = "review_q")
+
+        // 1. Markdown-fenced JSON + stringified boolean "true" in handoff file -> parsed cleanly & deleted
+        val fencedPath = "/tmp/fenced-handoff.json"
+        fs.writeText(
+            fencedPath,
+            """
+            <think>double checking</think>
+            ```json
+            {"verdict":"APPROVED","done":"true","summary":"fenced-ok","next_focus":"ship it"}
+            ```
+            """.trimIndent(),
+        )
+        val fencedOut = LoopOutcomeExtractor.extract(step, null, null, fencedPath, fs)
+        assertEquals("file:handoff", fencedOut.source)
+        assertEquals("APPROVED", fencedOut.verdict)
+        assertTrue(fencedOut.done)
+        assertEquals("ship it", fencedOut.nextFocus)
+        assertFalse(fs.exists(fencedPath), "Valid parsed handoff file must be cleaned up")
+
+        // 2. Malformed JSON in handoff file -> NOT deleted, warning emitted, falls back cleanly
+        val badPath = "/tmp/malformed-handoff.json"
+        fs.writeText(badPath, """{"verdict": "DONE", broken_json""")
+        val warnings = mutableListOf<String>()
+        val fallbackOut = LoopOutcomeExtractor.extract(
+            step = step,
+            capturedToolSignal = null,
+            lastAssistant = AssistantMessage(
+                content = listOf(TextContent("""Unclosed tail <pi_loop_result>{"verdict":"DONE","summary":"recovered-unclosed"}""")),
+                api = "openai-completions",
+                provider = "openai",
+                model = "test",
+            ),
+            handoffFilePath = badPath,
+            fs = fs,
+            onWarning = { warnings += it },
+        )
+        assertTrue(fs.exists(badPath), "Malformed handoff file must be preserved for diagnostics instead of silently deleted")
+        assertTrue(warnings.any { "Malformed handoff JSON" in it })
+        assertEquals("tag:pi_loop_result", fallbackOut.source, "Unclosed trailing <pi_loop_result> with valid JSON must recover")
+        assertEquals("DONE", fallbackOut.verdict)
+        assertEquals("recovered-unclosed", fallbackOut.summary)
+
+        // 3. Unrelated JSON object without recognized signal keys is rejected
+        val unrelatedPath = "/tmp/unrelated.json"
+        fs.writeText(unrelatedPath, """{"unrelated_key": 42}""")
+        val unrelatedWarnings = mutableListOf<String>()
+        val unrelatedOut = LoopOutcomeExtractor.extract(
+            step = step,
+            capturedToolSignal = null,
+            lastAssistant = AssistantMessage(
+                content = listOf(TextContent("plain text fallback")),
+                api = "openai-completions",
+                provider = "openai",
+                model = "test",
+            ),
+            handoffFilePath = unrelatedPath,
+            fs = fs,
+            onWarning = { unrelatedWarnings += it },
+        )
+        assertEquals("fallback", unrelatedOut.source)
+        assertTrue(fs.exists(unrelatedPath), "Unrecognized JSON handoff must be preserved")
+        assertTrue(unrelatedWarnings.isNotEmpty())
+
+        // 4. Sandboxed external CLI contract leads with inline `<pi_loop_result>` and consistent camelCase mail fields
+        val plan = LoopPresets.selfLoop("Sandbox contract check")
+        val role = plan.roles.getValue("worker")
+        val assembled = LoopPromptAssembler.assembleStepPrompt(
+            plan = plan,
+            step = step,
+            role = role,
+            trackId = "main",
+            iteration = 1,
+            previousHandoff = HandoffPacket("sr-0", "main", "s0", "worker", 1, "CONTINUE", "Short summary", timestampMs = 1L),
+            blackboard = emptyMap(),
+            peekedMails = emptyList(),
+            pendingDirectives = emptyList(),
+            gitSummary = null,
+            executesToolsExternally = true,
+            isReadOnly = false,
+            handoffFilePath = "/sessions/run/handoffs/sr-1.json",
+            previousReportPreview = "SANDBOX_INLINE_REPORT_DETAILS",
+            preferInlineContract = true,
+        )
+        assertTrue("avoids external sandbox write restrictions" in assembled.text)
+        assertTrue("`mailChannel`/`mailMessage`" in assembled.text)
+        assertTrue("Report excerpt:\nSANDBOX_INLINE_REPORT_DETAILS" in assembled.text)
+    }
+
+    @Test
+    fun p0_4_blackboardPrioritizesRecentKeysPreventsStarvationAndSteerNowNeverLosesDirective() = runTest {
+        val plan = LoopPresets.selfLoop("Blackboard & steer check")
+        val role = plan.roles.getValue("worker")
+
+        // 1. 10 blackboard keys where k9/k10 are most recently updated -> must NOT be dropped by oldest-8 insertion order
+        val bb10 = LinkedHashMap<String, BlackboardEntry>()
+        for (i in 1..10) {
+            bb10["k$i"] = BlackboardEntry(
+                key = "k$i",
+                value = "val-$i",
+                version = 1L,
+                updatedByTrack = "main",
+                updatedByRole = "worker",
+                updatedAtMs = i.toLong() * 100L,
+            )
+        }
+        val assembledRecent = LoopPromptAssembler.assembleStepPrompt(
+            plan = plan,
+            step = LoopNode.Step("s1", "worker"),
+            role = role,
+            trackId = "main",
+            iteration = 1,
+            previousHandoff = null,
+            blackboard = bb10,
+            peekedMails = emptyList(),
+            pendingDirectives = emptyList(),
+            gitSummary = null,
+            executesToolsExternally = false,
+            isReadOnly = false,
+            handoffFilePath = null,
+        )
+        assertTrue("- k10 (v1" in assembledRecent.text && "- k9 (v1" in assembledRecent.text, "Most recent slots must be prioritized:\n${assembledRecent.text}")
+        assertTrue("additional blackboard keys omitted:" in assembledRecent.text && "k1 (v1" in assembledRecent.text && "k2 (v1" in assembledRecent.text)
+
+        // 2. Oversized slot #1 must NOT starve/evict explicit readSlot #2
+        val bbStarve = linkedMapOf(
+            "huge_patch" to BlackboardEntry("huge_patch", "P".repeat(20_000), 1L, "t1", "coder", 10L),
+            "critical_directive" to BlackboardEntry("critical_directive", "FIX_AUTH_BUG_NOW", 2L, "main", "reviewer", 20L),
+        )
+        val assembledFair = LoopPromptAssembler.assembleStepPrompt(
+            plan = plan,
+            step = LoopNode.Step("s2", "worker", readSlots = listOf("huge_patch", "critical_directive")),
+            role = role,
+            trackId = "main",
+            iteration = 1,
+            previousHandoff = null,
+            blackboard = bbStarve,
+            peekedMails = emptyList(),
+            pendingDirectives = emptyList(),
+            gitSummary = null,
+            executesToolsExternally = true,
+            isReadOnly = false,
+            handoffFilePath = null,
+        )
+        assertTrue("FIX_AUTH_BUG_NOW" in assembledFair.text, "Oversized slot #1 must not starve slot #2:\n${assembledFair.text}")
+        assertTrue(assembledFair.text.length <= LoopPromptAssembler.MAX_TOTAL_PROMPT_CHARS)
+
+        // 3. STEER_NOW injected right when Step 1 is finishing (or undelivered before step exit) must NOT be lost
+        val fs = InMemoryFileSystem("/repo")
+        var stepCalls = 0
+        var step2Prompt = ""
+        val step1Entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val allowStep1Finish = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            stepCalls++
+            if (stepCalls == 1) {
+                step1Entered.complete(Unit)
+                allowStep1Finish.await()
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"CONTINUE","summary":"step1 done"}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 1L,
+                )
+            } else {
+                step2Prompt = prompt
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"step2 saw directive","done":true}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(10, 5, totalTokens = 15),
+                    stopReason = StopReason.STOP,
+                    timestamp = 2L,
+                )
+            }
+        }
+        val steerPlan = LoopPlan(
+            id = "p0-4-steer",
+            goal = "Never drop STEER_NOW",
+            roles = mapOf("w" to RoleSpec("w", readOnly = true)),
+            root = LoopNode.Repeat(
+                id = "rep",
+                stopWhen = StopCondition.VerdictEquals("DONE", fromStepId = "work"),
+                guardrails = LoopGuardrails(maxIterations = 3, noProgressLimit = 0),
+                body = LoopNode.Step("work", "w", "Do work"),
+            ),
+        )
+        val host = testHost(fs, faux)
+        val handle = LoopOrchestrator.start(host, steerPlan, LoopStartOptions("p0-4-steer-1"), scope = this)
+        step1Entered.await()
+        // Inject STEER_NOW while Step 1 is active: whether consumed by Step 1's extra turn OR deferred to Step 2,
+        // the directive MUST appear in at least one model prompt and NEVER be silently dropped!
+        handle.injectDirective("MUST_NOT_BE_LOST_DIRECTIVE", trackId = "main", mode = DirectiveMode.STEER_NOW)
+        allowStep1Finish.complete(Unit)
+        val snap = handle.awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertTrue("MUST_NOT_BE_LOST_DIRECTIVE" in step2Prompt, "Directive must be delivered to model:\n$step2Prompt")
+    }
+
+    @Test
+    fun p0_5_passedVerifierOutputIsPreservedInPreviousHandoff() {
+        val plan = LoopPresets.selfLoop("Preserve passing verifier output")
+        val role = plan.roles.getValue("worker")
+        val assembled = LoopPromptAssembler.assembleStepPrompt(
+            plan = plan,
+            step = LoopNode.Step("review", "worker"),
+            role = role,
+            trackId = "main",
+            iteration = 2,
+            previousHandoff = HandoffPacket(
+                stepRunId = "sr-1",
+                trackId = "main",
+                stepId = "code",
+                roleId = "coder",
+                iteration = 1,
+                verdict = "READY_FOR_REVIEW",
+                summary = "Implemented parser",
+                verifierPassed = true,
+                verifierOutput = "42 tests passed, 0 failed in 1.2s",
+                timestampMs = 1L,
+            ),
+            blackboard = emptyMap(),
+            peekedMails = emptyList(),
+            pendingDirectives = emptyList(),
+            gitSummary = null,
+            executesToolsExternally = false,
+            isReadOnly = true,
+            handoffFilePath = null,
+        )
+        assertTrue("Previous verification PASSED:" in assembled.text, "Passed verifier status must be preserved:\n${assembled.text}")
+        assertTrue("42 tests passed, 0 failed in 1.2s" in assembled.text)
+    }
 }

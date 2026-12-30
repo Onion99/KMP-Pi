@@ -267,11 +267,10 @@ public object LoopSessionDebugFormatter {
         val effectiveCliPerm = if (isCli) session.effectiveCliPermissionPolicy() else null
         val remoteBindingId = if (isCli) session.currentCliBinding(model.provider)?.remoteSessionId else null
 
-        val relevantBlackboardKeys = if (step.readSlots.isNotEmpty()) {
-            step.readSlots.filter { it in blackboard }
-        } else {
-            blackboard.keys.take(8)
-        }
+        val relevantBlackboardKeys = LoopPromptAssembler
+            .selectRelevantBlackboardEntries(step, blackboard)
+            .first
+            .map { it.key }
 
         return LoopStepSessionDebugSnapshot(
             runId = runId,

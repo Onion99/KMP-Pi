@@ -50,6 +50,9 @@ public class LoopWorkspaceManager(
     private val gitCacheLock: PiLock = createPiLock()
     private var commitMsgSeq: Long = 0L
     private val cachedSummaryByCwd = LinkedHashMap<String, String>()
+    private val cachedBaseSummaryByCwd = LinkedHashMap<String, String>()
+    private val lastHeadByCwd = LinkedHashMap<String, String>()
+    private val lastCommitDeltaByCwd = LinkedHashMap<String, String>()
 
     private data class ParsedGitStatus(
         val headOid: String,
@@ -113,7 +116,14 @@ public class LoopWorkspaceManager(
             }
         }
         val summary = if (entryLines.isEmpty()) {
-            "Clean working tree."
+            buildString {
+                if (!branchHead.isNullOrBlank()) {
+                    append("branch: ").append(branchHead)
+                    if (headOid.isNotEmpty()) append(" (").append(headOid.take(10)).append(')')
+                    appendLine()
+                }
+                append("Clean working tree.")
+            }.trim()
         } else {
             buildString {
                 if (!branchHead.isNullOrBlank()) {
@@ -527,6 +537,74 @@ public class LoopWorkspaceManager(
         }
     }
 
+    private fun composeSummaryLocked(effectiveCwd: String, baseSummary: String): String {
+        val commitDelta = lastCommitDeltaByCwd[effectiveCwd]
+        return if (commitDelta.isNullOrBlank()) {
+            baseSummary
+        } else {
+            "$baseSummary\nRecent step commits:\n$commitDelta"
+        }
+    }
+
+    /** Returns the last observed git HEAD OID for [effectiveCwd] with zero subprocess overhead. */
+    public fun currentCachedHeadOid(effectiveCwd: String): String? = gitCacheLock.withLock {
+        lastHeadByCwd[effectiveCwd]
+    }
+
+    /**
+     * Invalidates cached git summaries (e.g. on pause/resume) so manual user edits outside
+     * loop steps are immediately visible on the next step.
+     */
+    public fun invalidateCache(effectiveCwd: String? = null) {
+        gitCacheLock.withLock {
+            if (effectiveCwd == null) {
+                cachedSummaryByCwd.clear()
+                cachedBaseSummaryByCwd.clear()
+                lastHeadByCwd.clear()
+                lastCommitDeltaByCwd.clear()
+            } else {
+                cachedSummaryByCwd.remove(effectiveCwd)
+                cachedBaseSummaryByCwd.remove(effectiveCwd)
+                lastHeadByCwd.remove(effectiveCwd)
+                lastCommitDeltaByCwd.remove(effectiveCwd)
+            }
+        }
+    }
+
+    /**
+     * When HEAD advanced during a step (via `commitEachStep=true` or agent `git commit`), captures a
+     * bounded `git log --stat` summary in a single direct git invocation so downstream steps see what
+     * changed instead of a bare `Clean working tree.`. Executes ZERO spawns when HEAD is unchanged.
+     */
+    public suspend fun recordStepCommitDeltaIfHeadChanged(
+        effectiveCwd: String,
+        preHeadOid: String?,
+        postHeadOid: String?,
+    ) {
+        if (postHeadOid.isNullOrBlank() || postHeadOid == preHeadOid) return
+        if (!LoopPlanValidator.isSafeGitRef(postHeadOid)) return
+        val hasValidPre = !preHeadOid.isNullOrBlank() && LoopPlanValidator.isSafeGitRef(preHeadOid)
+        val res = runCatching {
+            if (hasValidPre) {
+                execGit(effectiveCwd, 5_000L, "log", "--stat", "--oneline", "--no-color", "-n", "5", "$preHeadOid..$postHeadOid")
+            } else {
+                execGit(effectiveCwd, 5_000L, "show", "--stat", "--oneline", "--no-color", "-n", "1", postHeadOid)
+            }
+        }.getOrNull() ?: return
+        if (res.exitCode != 0) return
+        val trimmed = res.output.trim()
+        if (trimmed.isEmpty()) return
+        val bounded = if (trimmed.length > 900) trimmed.take(886) + "...(trimmed)" else trimmed
+        gitCacheLock.withLock {
+            lastHeadByCwd[effectiveCwd] = postHeadOid
+            lastCommitDeltaByCwd[effectiveCwd] = bounded
+            val base = cachedBaseSummaryByCwd[effectiveCwd]
+            if (base != null) {
+                cachedSummaryByCwd[effectiveCwd] = composeSummaryLocked(effectiveCwd, base)
+            }
+        }
+    }
+
     /**
      * Collects git HEAD + porcelain snapshot in a single direct `git status --porcelain=v2 --branch`
      * invocation (zero shell wrapper) and refreshes the cached pre-step summary for the next step.
@@ -542,7 +620,15 @@ public class LoopWorkspaceManager(
         if (statusRes.exitCode != 0) return "" to ""
         val parsed = parsePorcelainV2(statusRes.output)
         gitCacheLock.withLock {
-            cachedSummaryByCwd[effectiveCwd] = parsed.shortSummary
+            if (parsed.headOid.isNotEmpty()) {
+                val prevHead = lastHeadByCwd[effectiveCwd]
+                if (prevHead != null && prevHead != parsed.headOid) {
+                    lastCommitDeltaByCwd.remove(effectiveCwd)
+                }
+                lastHeadByCwd[effectiveCwd] = parsed.headOid
+            }
+            cachedBaseSummaryByCwd[effectiveCwd] = parsed.shortSummary
+            cachedSummaryByCwd[effectiveCwd] = composeSummaryLocked(effectiveCwd, parsed.shortSummary)
         }
         return parsed.headOid to parsed.porcelainBody
     }
@@ -604,10 +690,19 @@ public class LoopWorkspaceManager(
         }.getOrNull() ?: return null
         if (status.exitCode != 0) return null
         val parsed = parsePorcelainV2(status.output)
-        gitCacheLock.withLock {
-            cachedSummaryByCwd[effectiveCwd] = parsed.shortSummary
+        return gitCacheLock.withLock {
+            if (parsed.headOid.isNotEmpty()) {
+                val prevHead = lastHeadByCwd[effectiveCwd]
+                if (prevHead != null && prevHead != parsed.headOid) {
+                    lastCommitDeltaByCwd.remove(effectiveCwd)
+                }
+                lastHeadByCwd[effectiveCwd] = parsed.headOid
+            }
+            cachedBaseSummaryByCwd[effectiveCwd] = parsed.shortSummary
+            val composed = composeSummaryLocked(effectiveCwd, parsed.shortSummary)
+            cachedSummaryByCwd[effectiveCwd] = composed
+            composed
         }
-        return parsed.shortSummary
     }
 
     private fun appendUntrackedFileDiff(

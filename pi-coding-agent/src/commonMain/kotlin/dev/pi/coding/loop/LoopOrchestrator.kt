@@ -1,10 +1,13 @@
 package dev.pi.coding.loop
 
 import dev.pi.agent.asAssistantOrNull
+import dev.pi.agent.asUserOrNull
 import dev.pi.ai.util.PiLock
+import dev.pi.ai.util.contentText
 import dev.pi.ai.util.createPiLock
 import dev.pi.ai.util.currentTimeMillis
 import dev.pi.ai.util.uuidv7
+import dev.pi.cli.config.CliPermissionPolicy
 import dev.pi.cli.process.closeCliDebugLog
 import dev.pi.coding.extensions.ExtensionUiContext
 import dev.pi.coding.runtime.AgentSession
@@ -152,7 +155,7 @@ public class LoopOrchestrator(
 
     // Ephemeral runtime-only state (guarded by stateLock)
     private val activeSessionsByTrack = LinkedHashMap<String, AgentSession>()
-    private val liveSteeredDirectivesByTrack = LinkedHashMap<String, MutableList<String>>()
+    private val liveSteeredDirectivesByTrack = LinkedHashMap<String, MutableList<Pair<String, String>>>()
     private val previouslyInFlightNodePaths = LinkedHashSet<String>()
     private val stoppedTracks = LinkedHashMap<String, String>() // trackId -> reason
     private val pendingSingleStepGrants = LinkedHashMap<String, Int>() // trackId -> permits
@@ -258,6 +261,7 @@ public class LoopOrchestrator(
         controlMutex.withLock {
             val canResume = stateLock.withLock { paused && !stopRequested && !runTerminated }
             if (canResume) {
+                workspaceManager.invalidateCache()
                 recordStatusChange(LoopRunStatus.RUNNING, "Resumed")
                 stateLock.withLock {
                     if (!stopRequested && !runTerminated) {
@@ -305,19 +309,17 @@ public class LoopOrchestrator(
             LoopLedgerEntry.DirectiveEnqueued(seq, now, directive)
         }
         if (mode == DirectiveMode.STEER_NOW) {
-            val liveTarget = stateLock.withLock {
+            stateLock.withLock {
                 val candidate = if (trackId != null) {
                     activeSessionsByTrack[trackId]?.let { trackId to it }
                 } else {
                     activeSessionsByTrack.entries.firstOrNull { it.value.isBusy }?.let { it.key to it.value }
                 }
-                candidate?.takeIf { it.second.isBusy }
-            }
-            if (liveTarget != null) {
-                val (liveTrackId, active) = liveTarget
-                active.steer(text)
-                stateLock.withLock {
-                    liveSteeredDirectivesByTrack.getOrPut(liveTrackId) { mutableListOf() }.add(directive.id)
+                val liveTarget = candidate?.takeIf { it.second.isBusy }
+                if (liveTarget != null) {
+                    val (liveTrackId, active) = liveTarget
+                    active.steer(text)
+                    liveSteeredDirectivesByTrack.getOrPut(liveTrackId) { mutableListOf() }.add(directive.id to text)
                 }
             }
         }
@@ -547,6 +549,11 @@ public class LoopOrchestrator(
         }
     }
 
+    private data class NodeExecutionResult(
+        val outcome: StepOutcome?,
+        val joinedHandoffs: List<HandoffPacket> = emptyList(),
+    )
+
     private suspend fun executeNode(
         node: LoopNode,
         nodePath: String,
@@ -557,26 +564,55 @@ public class LoopOrchestrator(
         iteration: Int,
         localGuardrails: LoopGuardrails,
         isRootDriving: Boolean = false,
-    ): StepOutcome? {
-        if (isTrackStopped(trackId)) return null
+        inheritedHandoffs: List<HandoffPacket> = emptyList(),
+    ): StepOutcome? = executeNodeWithHandoffs(
+        node = node,
+        nodePath = nodePath,
+        trackId = trackId,
+        workspace = workspace,
+        serializedWorkspaceLock = serializedWorkspaceLock,
+        trackSessions = trackSessions,
+        iteration = iteration,
+        localGuardrails = localGuardrails,
+        isRootDriving = isRootDriving,
+        inheritedHandoffs = inheritedHandoffs,
+    ).outcome
+
+    private suspend fun executeNodeWithHandoffs(
+        node: LoopNode,
+        nodePath: String,
+        trackId: String,
+        workspace: AllocatedWorkspace,
+        serializedWorkspaceLock: Boolean,
+        trackSessions: TrackSessionManager,
+        iteration: Int,
+        localGuardrails: LoopGuardrails,
+        isRootDriving: Boolean = false,
+        inheritedHandoffs: List<HandoffPacket> = emptyList(),
+    ): NodeExecutionResult {
+        if (isTrackStopped(trackId)) return NodeExecutionResult(null)
         return when (node) {
-            is LoopNode.Step -> executeStep(
-                step = node,
-                nodePath = "$nodePath/${node.id}",
-                trackId = trackId,
-                workspace = workspace,
-                serializedWorkspaceLock = serializedWorkspaceLock,
-                trackSessions = trackSessions,
-                iteration = iteration,
-                localGuardrails = localGuardrails,
+            is LoopNode.Step -> NodeExecutionResult(
+                outcome = executeStep(
+                    step = node,
+                    nodePath = "$nodePath/${node.id}",
+                    trackId = trackId,
+                    workspace = workspace,
+                    serializedWorkspaceLock = serializedWorkspaceLock,
+                    trackSessions = trackSessions,
+                    iteration = iteration,
+                    localGuardrails = localGuardrails,
+                    inheritedHandoffs = inheritedHandoffs,
+                ),
             )
 
             is LoopNode.Sequence -> {
                 var last: StepOutcome? = null
+                var pendingUpstream = inheritedHandoffs
                 val stopSet = node.stopOnVerdicts.map { it.uppercase() }.toSet()
                 for (child in node.steps) {
                     if (isTrackStopped(trackId)) break
-                    val outcome = executeNode(
+                    val childRes = executeNodeWithHandoffs(
                         node = child,
                         nodePath = "$nodePath/${node.id}",
                         trackId = trackId,
@@ -586,7 +622,14 @@ public class LoopOrchestrator(
                         iteration = iteration,
                         localGuardrails = localGuardrails,
                         isRootDriving = isRootDriving,
+                        inheritedHandoffs = pendingUpstream,
                     )
+                    val outcome = childRes.outcome
+                    if (childRes.joinedHandoffs.isNotEmpty()) {
+                        pendingUpstream = childRes.joinedHandoffs
+                    } else if (outcome != null) {
+                        pendingUpstream = emptyList()
+                    }
                     if (outcome != null) {
                         last = outcome
                         if (stopSet.isNotEmpty() && outcome.verdict.uppercase() in stopSet && outcome.verifierPassed != false) {
@@ -594,7 +637,7 @@ public class LoopOrchestrator(
                         }
                     }
                 }
-                last
+                NodeExecutionResult(last, pendingUpstream)
             }
 
             is LoopNode.Branch -> {
@@ -632,7 +675,7 @@ public class LoopOrchestrator(
                     ?: node.cases.entries.firstOrNull { it.key.equals(selectedKey, ignoreCase = true) }?.value
                     ?: node.otherwise
                 if (target != null) {
-                    executeNode(
+                    executeNodeWithHandoffs(
                         node = target,
                         nodePath = "$branchPath[$selectedKey]",
                         trackId = trackId,
@@ -642,9 +685,10 @@ public class LoopOrchestrator(
                         iteration = iteration,
                         localGuardrails = localGuardrails,
                         isRootDriving = isRootDriving,
+                        inheritedHandoffs = inheritedHandoffs,
                     )
                 } else {
-                    null
+                    NodeExecutionResult(null, inheritedHandoffs)
                 }
             }
 
@@ -657,15 +701,18 @@ public class LoopOrchestrator(
                 trackSessions = trackSessions,
                 parentGuardrails = localGuardrails,
                 isRootDriving = isRootDriving,
+                inheritedHandoffs = inheritedHandoffs,
             )
 
             is LoopNode.Parallel -> executeParallel(
                 parallel = node,
                 nodePath = "$nodePath/${node.id}",
+                parentTrackId = trackId,
                 parentWorkspace = workspace,
                 parentSerializedWorkspaceLock = serializedWorkspaceLock,
                 localGuardrails = localGuardrails,
                 isRootDriving = isRootDriving,
+                inheritedHandoffs = inheritedHandoffs,
             )
         }
     }
@@ -705,9 +752,11 @@ public class LoopOrchestrator(
         trackSessions: TrackSessionManager,
         parentGuardrails: LoopGuardrails,
         isRootDriving: Boolean = false,
-    ): StepOutcome? {
+        inheritedHandoffs: List<HandoffPacket> = emptyList(),
+    ): NodeExecutionResult {
         val guardrails = repeat.guardrails ?: parentGuardrails
         var lastOutcome: StepOutcome? = null
+        var pendingUpstream = inheritedHandoffs
         var iter = 0
         var stopConditionMet = false
         var exitedByTriggerClosure = false
@@ -731,7 +780,7 @@ public class LoopOrchestrator(
                 }
 
                 lastIterationStartedAtMs = currentTimeMillis()
-                val bodyOutcome = executeNode(
+                val bodyRes = executeNodeWithHandoffs(
                     node = repeat.body,
                     nodePath = iterPath,
                     trackId = trackId,
@@ -741,7 +790,14 @@ public class LoopOrchestrator(
                     iteration = iter,
                     localGuardrails = guardrails,
                     isRootDriving = false,
+                    inheritedHandoffs = pendingUpstream,
                 )
+                val bodyOutcome = bodyRes.outcome
+                if (bodyRes.joinedHandoffs.isNotEmpty()) {
+                    pendingUpstream = bodyRes.joinedHandoffs
+                } else if (bodyOutcome != null) {
+                    pendingUpstream = emptyList()
+                }
                 if (bodyOutcome != null) lastOutcome = bodyOutcome
 
                 if (isTrackStopped(trackId)) break
@@ -792,17 +848,29 @@ public class LoopOrchestrator(
                 }
             }
         }
-        return lastOutcome
+        return NodeExecutionResult(lastOutcome, pendingUpstream)
     }
 
     private suspend fun executeParallel(
         parallel: LoopNode.Parallel,
         nodePath: String,
+        parentTrackId: String,
         parentWorkspace: AllocatedWorkspace,
         parentSerializedWorkspaceLock: Boolean,
         localGuardrails: LoopGuardrails,
         isRootDriving: Boolean = false,
-    ): StepOutcome? {
+        inheritedHandoffs: List<HandoffPacket> = emptyList(),
+    ): NodeExecutionResult {
+        val parentHandoffs = stateLock.withLock {
+            val trackLatest = state.lastHandoffByTrack[parentTrackId]
+            val inheritedMaxTs = inheritedHandoffs.maxOfOrNull { it.timestampMs } ?: Long.MIN_VALUE
+            when {
+                inheritedHandoffs.isNotEmpty() && (trackLatest == null || inheritedMaxTs > trackLatest.timestampMs) ->
+                    inheritedHandoffs
+                trackLatest != null -> listOf(trackLatest)
+                else -> inheritedHandoffs
+            }
+        }
         val existingWorkspaces = stateLock.withLock {
             val scoped = LinkedHashMap<String, TrackWorkspaceRecord>()
             for (b in parallel.branches) {
@@ -874,7 +942,9 @@ public class LoopOrchestrator(
 
         val branchSucceeded = LinkedHashMap<String, Boolean>()
         val branchThrownErrors = LinkedHashMap<String, String>()
+        val branchNestedJoined = LinkedHashMap<String, List<HandoffPacket>>()
         var lastOutcome: StepOutcome? = null
+        var winnerTrackId: String? = null
 
         try {
             coroutineScope {
@@ -884,7 +954,7 @@ public class LoopOrchestrator(
                     branch.trackId to async {
                         updateTrackStatus(branch.trackId, TrackRunStatus.RUNNING, null)
                         try {
-                            val out = executeNode(
+                            val res = executeNodeWithHandoffs(
                                 node = branch.node,
                                 nodePath = "$nodePath/${branch.trackId}",
                                 trackId = branch.trackId,
@@ -894,7 +964,12 @@ public class LoopOrchestrator(
                                 iteration = 1,
                                 localGuardrails = localGuardrails,
                                 isRootDriving = isRootDriving,
+                                inheritedHandoffs = parentHandoffs,
                             )
+                            val out = res.outcome
+                            if (res.joinedHandoffs.isNotEmpty()) {
+                                stateLock.withLock { branchNestedJoined[branch.trackId] = res.joinedHandoffs }
+                            }
                             val wasTrackStopped = stateLock.withLock { branch.trackId in stoppedTracks }
                             val succeeded = !wasTrackStopped && !stopRequested && out?.failed != true
                             stateLock.withLock { branchSucceeded[branch.trackId] = succeeded }
@@ -936,7 +1011,6 @@ public class LoopOrchestrator(
                     }
                     JoinPolicy.FIRST_COMPLETE_CANCEL_OTHERS -> {
                         val remaining = deferreds.toMutableList()
-                        var winnerTrackId: String? = null
                         while (remaining.isNotEmpty()) {
                             val (finishedTid, finishedOut) = select<Pair<String, StepOutcome?>> {
                                 for ((tid, d) in remaining) {
@@ -1001,7 +1075,26 @@ public class LoopOrchestrator(
                 }
             }
         }
-        return lastOutcome
+        val win = winnerTrackId
+        val orderedBranchIds = if (win != null) {
+            listOf(win) + parallel.branches.map { it.trackId }.filter { it != win }
+        } else {
+            parallel.branches.map { it.trackId }
+        }
+        val joinedHandoffs = stateLock.withLock {
+            buildList {
+                for (tid in orderedBranchIds) {
+                    val direct = state.lastHandoffByTrack[tid]
+                    val nested = branchNestedJoined[tid].orEmpty()
+                    if (nested.isNotEmpty() && (direct == null || nested.maxOf { it.timestampMs } > direct.timestampMs)) {
+                        addAll(nested)
+                    } else if (direct != null) {
+                        add(direct)
+                    }
+                }
+            }
+        }
+        return NodeExecutionResult(lastOutcome, joinedHandoffs)
     }
 
     private suspend fun executeStep(
@@ -1013,6 +1106,7 @@ public class LoopOrchestrator(
         trackSessions: TrackSessionManager,
         iteration: Int,
         localGuardrails: LoopGuardrails,
+        inheritedHandoffs: List<HandoffPacket> = emptyList(),
     ): StepOutcome? {
         // Idempotent resume: skip steps already committed in ledger.jsonl, replaying that exact nodePath's historical outcome
         val replayedOutcome = stateLock.withLock {
@@ -1068,9 +1162,17 @@ public class LoopOrchestrator(
             val prevRoleSessionSteps = stateLock.withLock {
                 prevRoleSessionFile?.let { state.stepCountBySessionFile[it] } ?: 0
             }
-            val prevHandoff = stateLock.withLock { state.lastHandoffByTrack[trackId] }
+            val trackPrevHandoff = stateLock.withLock { state.lastHandoffByTrack[trackId] }
+            val (prevHandoff, upstreamHandoffs) = when {
+                inheritedHandoffs.size > 1 -> null to inheritedHandoffs
+                inheritedHandoffs.size == 1 &&
+                    (trackPrevHandoff == null || inheritedHandoffs[0].timestampMs > trackPrevHandoff.timestampMs) ->
+                    inheritedHandoffs[0] to emptyList()
+                else -> trackPrevHandoff to emptyList()
+            }
             val bbSnapshot = stateLock.withLock { state.blackboard.toMap() }
             val gitSummary = workspaceManager.gitShortSummary(workspace.effectiveCwd, preferCached = true)
+            val preHeadOid = workspaceManager.currentCachedHeadOid(workspace.effectiveCwd)
 
             val debugSessionParams = isDebugSessionParamsEnabled()
             val candidateCliWireLog = if (debugSessionParams) store.debugCliWireLogPath else null
@@ -1092,6 +1194,14 @@ public class LoopOrchestrator(
             val sessionFile = session.sessionManager.getSessionFile()
             val executesExternal = session.agent.activeCapabilities.executesToolsExternally
             val handoffPath = if (executesExternal && !isReadOnly) store.handoffFilePath(stepRunId) else null
+            val preferInlineContract = if (executesExternal) {
+                val effPerm = session.effectiveCliPermissionPolicy()
+                val cliCfg = host.settingsManager.getCliBackendsSettings().configForProvider(session.model.provider)
+                isReadOnly || cliCfg.sandbox || effPerm != CliPermissionPolicy.YOLO
+            } else {
+                false
+            }
+            val prevReportPreview = loadPreviousReportPreview(prevHandoff)
 
             val assembledPrompt = LoopPromptAssembler.assembleStepPrompt(
                 plan = plan,
@@ -1109,12 +1219,14 @@ public class LoopOrchestrator(
                 handoffFilePath = handoffPath,
                 wasInterruptedPreviously = wasInterrupted,
                 retryContext = priorFailedAttemptContext,
+                upstreamHandoffs = upstreamHandoffs,
+                previousReportPreview = prevReportPreview,
+                preferInlineContract = preferInlineContract,
             )
             val promptText = assembledPrompt.text
             val deliveredMailIdSet = assembledPrompt.deliveredMailIds.toHashSet()
             val deliveredMails = if (deliveredMailIdSet.isEmpty()) emptyList() else peekedMails.filter { it.id in deliveredMailIdSet }
 
-            stateLock.withLock { activeSessionsByTrack[trackId] = session }
             val (startedEntry, _) = commitEntry { seq, ts ->
                 LoopLedgerEntry.StepStarted(seq, ts, stepRunId, trackId, nodePath, step.id, role.id, iteration, sessionFile)
             }
@@ -1154,7 +1266,7 @@ public class LoopOrchestrator(
                     cliSettings = host.settingsManager.getCliBackendsSettings(),
                     assembledPrompt = assembledPrompt,
                     handoffFilePath = handoffPath,
-                    previousHandoff = prevHandoff,
+                    previousHandoff = prevHandoff ?: upstreamHandoffs.firstOrNull(),
                     blackboard = bbSnapshot,
                     peekedMailCount = peekedMails.size,
                     pendingDirectivesCount = directivesForStep.size,
@@ -1171,15 +1283,22 @@ public class LoopOrchestrator(
             }
 
             val stepWirePrefix = buildStepSessionWirePrefix(runId, trackId, step.id, role.id)
-            val capturedLastAssistantRef = object {
-                @Volatile
-                var value: dev.pi.ai.model.AssistantMessage? = null
-            }
+            val stepCaptureLock = createPiLock()
+            val capturedStepAssistants = mutableListOf<dev.pi.ai.model.AssistantMessage>()
+            val deliveredUserTexts = mutableListOf<String>()
             val unsub = session.subscribe { sessEv ->
                 if (sessEv is dev.pi.coding.runtime.AgentSessionEvent.Agent) {
                     val aev = sessEv.event
                     if (aev is dev.pi.agent.AgentEvent.MessageEnd) {
-                        aev.message.asAssistantOrNull()?.let { capturedLastAssistantRef.value = it }
+                        aev.message.asAssistantOrNull()?.let { asst ->
+                            stepCaptureLock.withLock { capturedStepAssistants += asst }
+                        }
+                        aev.message.asUserOrNull()?.let { userMsg ->
+                            val txt = contentText(userMsg.content).trim()
+                            if (txt.isNotEmpty()) {
+                                stepCaptureLock.withLock { deliveredUserTexts += txt }
+                            }
+                        }
                     }
                 }
                 if (!hasSessionEventListeners()) return@subscribe
@@ -1200,36 +1319,81 @@ public class LoopOrchestrator(
             var usageDelta = SessionUsageSnapshot(0L, 0.0)
             var thrownError: Throwable? = null
             var stepCleanAssistantText = ""
+            var verifiedLiveSteeredIds: List<String> = emptyList()
+            val extractionWarnings = mutableListOf<String>()
 
             try {
                 val holdWriteLock = serializedWorkspaceLock && !isReadOnly
                 rawOutcome = workspaceManager.withWriteLockIfNeeded(holdWriteLock) {
-                    capturedLastAssistantRef.value = null
+                    stepCaptureLock.withLock {
+                        capturedStepAssistants.clear()
+                        deliveredUserTexts.clear()
+                    }
                     val preMsgs = session.messages
                     val prePromptMsgCount = preMsgs.size
                     val prePromptLastAssistant = preMsgs.lastOrNull { it.asAssistantOrNull() != null }?.asAssistantOrNull()
-                    withTimeout(stepTimeoutMs) {
-                        // Pull-based await: prompt() returns AFTER finally { promptRunning = false; activePrompts-- }
-                        session.prompt(promptText)
+                    stateLock.withLock { activeSessionsByTrack[trackId] = session }
+                    try {
+                        withTimeout(stepTimeoutMs) {
+                            // Pull-based await: prompt() returns AFTER finally { promptRunning = false; activePrompts-- }
+                            session.prompt(promptText)
+                        }
+                    } finally {
+                        val supportsLiveSteer = session.agent.activeCapabilities.supportsLiveSteer
+                        val (steeredEntries, leftoverQueued) = stateLock.withLock {
+                            if (activeSessionsByTrack[trackId] === session) {
+                                activeSessionsByTrack.remove(trackId)
+                            }
+                            val recorded = liveSteeredDirectivesByTrack.remove(trackId).orEmpty()
+                            val leftover = session.agent.clearSteeringQueue()
+                            recorded to leftover
+                        }
+                        if (steeredEntries.isNotEmpty()) {
+                            val leftoverTexts = leftoverQueued
+                                .mapNotNull { it.asUserOrNull()?.let { u -> contentText(u.content).trim() } }
+                                .toMutableList()
+                            val observedUsers = stepCaptureLock.withLock { deliveredUserTexts.toMutableList() }
+                            val initIdx = observedUsers.indexOf(promptText.trim())
+                            if (initIdx >= 0) observedUsers.removeAt(initIdx)
+                            val confirmed = ArrayList<String>(steeredEntries.size)
+                            for ((dirId, dirText) in steeredEntries) {
+                                val norm = dirText.trim()
+                                val leftoverIdx = leftoverTexts.indexOf(norm)
+                                if (leftoverIdx >= 0) {
+                                    leftoverTexts.removeAt(leftoverIdx)
+                                    continue
+                                }
+                                if (!supportsLiveSteer) {
+                                    val delivIdx = observedUsers.indexOf(norm)
+                                    if (delivIdx >= 0) {
+                                        observedUsers.removeAt(delivIdx)
+                                        confirmed += dirId
+                                    }
+                                } else {
+                                    confirmed += dirId
+                                }
+                            }
+                            verifiedLiveSteeredIds = confirmed
+                        }
                     }
-                    var lastAssistant: dev.pi.ai.model.AssistantMessage? = capturedLastAssistantRef.value
-                    if (lastAssistant == null) {
+
+                    val allStepAssistants = stepCaptureLock.withLock { capturedStepAssistants.toList() }.ifEmpty {
                         val allMsgs = session.messages
                         val newStart = if (allMsgs.size > prePromptMsgCount) prePromptMsgCount else 0
-                        for (idx in allMsgs.lastIndex downTo newStart) {
-                            val candidate = allMsgs[idx].asAssistantOrNull()
-                            if (candidate != null && candidate !== prePromptLastAssistant) {
-                                lastAssistant = candidate
-                                break
+                        buildList {
+                            for (idx in newStart until allMsgs.size) {
+                                val candidate = allMsgs[idx].asAssistantOrNull()
+                                if (candidate != null && candidate !== prePromptLastAssistant) {
+                                    add(candidate)
+                                }
                             }
                         }
                     }
-                    stepCleanAssistantText = lastAssistant?.content
-                        ?.filterIsInstance<dev.pi.ai.model.TextContent>()
-                        ?.joinToString("\n") { it.text }
-                        ?.trim()
-                        ?.let { LoopOutcomeExtractor.stripTrailingResultBlock(it) }
-                        .orEmpty()
+                    val lastAssistant = allStepAssistants.lastOrNull()
+                    stepCleanAssistantText = LoopOutcomeExtractor.aggregateAssistantText(
+                        assistants = allStepAssistants,
+                        stripResultBlocks = true,
+                    )
                     val capturedSignal = acquired.extension.consumeCapturedSignal()
                     var extracted = LoopOutcomeExtractor.extract(
                         step = step,
@@ -1237,6 +1401,8 @@ public class LoopOrchestrator(
                         lastAssistant = lastAssistant,
                         handoffFilePath = handoffPath,
                         fs = host.fs,
+                        stepAssistants = allStepAssistants,
+                        onWarning = { warn -> extractionWarnings += warn },
                     )
                     if (lastAssistant == null && capturedSignal == null && extracted.source == "fallback") {
                         extracted = StepOutcome(
@@ -1316,10 +1482,32 @@ public class LoopOrchestrator(
                 }
             }
 
+            for (warn in extractionWarnings) {
+                emitEvent(LoopEvent.Warning(runId, trackId, warn, currentTimeMillis()))
+            }
+
             // Persist full step Markdown report so downstream fresh sessions (or retry attempts) can read
             // complete findings without relying solely on truncated inline summaries.
             if (!rawOutcome.failed) {
-                if (LoopOutcomeExtractor.shouldPersistStepReport(rawOutcome, stepCleanAssistantText)) {
+                val malformedHandoffRaw = if (rawOutcome.source != "file:handoff") {
+                    LoopOutcomeExtractor.readBoundedHandoffFile(handoffPath, host.fs, deleteAfterRead = false)
+                } else {
+                    null
+                }
+                val reportBodyText = buildString {
+                    if (!malformedHandoffRaw.isNullOrBlank()) {
+                        appendLine("### Malformed Handoff JSON Preserved for Diagnostics")
+                        appendLine()
+                        appendLine("```text")
+                        appendLine(malformedHandoffRaw)
+                        appendLine("```")
+                    }
+                    if (stepCleanAssistantText.isNotBlank()) {
+                        if (isNotEmpty()) appendLine()
+                        append(stepCleanAssistantText)
+                    }
+                }.trim()
+                if (LoopOutcomeExtractor.shouldPersistStepReport(rawOutcome, reportBodyText)) {
                     val reportMd = LoopOutcomeExtractor.buildStepReportMarkdown(
                         stepRunId = stepRunId,
                         trackId = trackId,
@@ -1327,7 +1515,7 @@ public class LoopOrchestrator(
                         roleId = role.id,
                         iteration = iteration,
                         outcome = rawOutcome,
-                        cleanAssistantText = stepCleanAssistantText,
+                        cleanAssistantText = reportBodyText,
                         sessionFile = sessionFile,
                     )
                     store.saveStepReport(stepRunId, reportMd)?.let { savedReport ->
@@ -1335,15 +1523,11 @@ public class LoopOrchestrator(
                     }
                 }
             } else {
-                // Capture any partial assistant output or orphan handoff file written right before failure/timeout.
+                // Capture any partial assistant output across ALL turns or orphan handoff file written right before failure/timeout.
                 val orphanHandoffRaw = LoopOutcomeExtractor.readBoundedHandoffFile(handoffPath, host.fs, deleteAfterRead = true)
                 val partialText = stepCleanAssistantText.ifBlank {
-                    capturedLastAssistantRef.value?.content
-                        ?.filterIsInstance<dev.pi.ai.model.TextContent>()
-                        ?.joinToString("\n") { it.text }
-                        ?.trim()
-                        ?.let { LoopOutcomeExtractor.stripTrailingResultBlock(it) }
-                        .orEmpty()
+                    val captured = stepCaptureLock.withLock { capturedStepAssistants.toList() }
+                    LoopOutcomeExtractor.aggregateAssistantText(captured, stripResultBlocks = true)
                 }
                 val combinedPartial = buildString {
                     if (!orphanHandoffRaw.isNullOrBlank()) {
@@ -1425,17 +1609,21 @@ public class LoopOrchestrator(
                 effectiveCwd = workspace.effectiveCwd,
                 isReadOnly = isReadOnly,
             )
-            // Commit StepCompleted atomically (acknowledging ONLY delivered mails, consuming directives,
-            // and publishing outgoing mails/blackboard in strict ledger seq order)
-            val ackedIds = if (!rawOutcome.failed) deliveredMails.map { it.id } else emptyList()
-            val liveSteeredIds = stateLock.withLock {
-                liveSteeredDirectivesByTrack.remove(trackId).orEmpty()
+            if (!isReadOnly && !rawOutcome.failed) {
+                workspaceManager.recordStepCommitDeltaIfHeadChanged(
+                    effectiveCwd = workspace.effectiveCwd,
+                    preHeadOid = preHeadOid,
+                    postHeadOid = gitHead,
+                )
             }
+            // Commit StepCompleted atomically (acknowledging ONLY delivered mails, consuming ONLY verified
+            // directives, and publishing outgoing mails/blackboard in strict ledger seq order)
+            val ackedIds = if (!rawOutcome.failed) deliveredMails.map { it.id } else emptyList()
             val consumedDirIds = if (!rawOutcome.failed) {
-                if (liveSteeredIds.isEmpty()) {
+                if (verifiedLiveSteeredIds.isEmpty()) {
                     directivesForStep.map { it.id }
                 } else {
-                    (directivesForStep.map { it.id } + liveSteeredIds).distinct()
+                    (directivesForStep.map { it.id } + verifiedLiveSteeredIds).distinct()
                 }
             } else {
                 emptyList()
@@ -1463,6 +1651,8 @@ public class LoopOrchestrator(
                                 fromStepId = step.id,
                                 body = om.body,
                                 timestampMs = now,
+                                verdict = rawOutcome.verdict,
+                                reportFile = rawOutcome.reportFile,
                             )
                         }
                     } else {
@@ -1570,6 +1760,24 @@ public class LoopOrchestrator(
             break
         }
         return finalOutcome
+    }
+
+    private fun loadPreviousReportPreview(handoff: HandoffPacket?, maxChars: Int = 12_000): String? {
+        val path = handoff?.reportFile?.takeIf { it.isNotBlank() } ?: return null
+        if (!host.fs.exists(path) || !host.fs.isFile(path)) return null
+        val size = runCatching { host.fs.fileSize(path) }.getOrDefault(-1L)
+        if (size <= 0L || size > 1_024_000L) return null
+        val raw = runCatching { host.fs.readText(path) }.getOrNull()?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val fullMarker = "## Full Assistant Output"
+        val sectionIdx = raw.indexOf(fullMarker)
+        val extracted = if (sectionIdx >= 0) {
+            raw.substring(sectionIdx + fullMarker.length).trim()
+        } else {
+            return null
+        }
+        if (extracted.isEmpty() || extracted == handoff.summary || extracted in handoff.summary) return null
+        return if (extracted.length > maxChars) extracted.take(maxChars) else extracted
     }
 
     private suspend fun handleStagnation(trackId: String, guardrails: LoopGuardrails) {

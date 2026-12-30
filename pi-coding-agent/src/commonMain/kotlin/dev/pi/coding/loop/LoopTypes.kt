@@ -333,6 +333,8 @@ public data class MailboxMessage(
     val fromStepId: String,
     val body: String,
     val timestampMs: Long,
+    val verdict: String? = null,
+    val reportFile: String? = null,
 )
 
 @Serializable
@@ -343,6 +345,7 @@ public data class BlackboardEntry(
     val updatedByTrack: String,
     val updatedByRole: String,
     val updatedAtMs: Long,
+    val reportFile: String? = null,
 )
 
 @Serializable
@@ -382,6 +385,7 @@ public data class HandoffPacket(
     val sessionFile: String? = null,
     val timestampMs: Long,
     val reportFile: String? = null,
+    val worktreeBranch: String? = null,
 )
 
 @Serializable

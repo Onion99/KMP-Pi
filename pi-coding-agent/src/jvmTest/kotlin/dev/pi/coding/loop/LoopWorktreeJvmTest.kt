@@ -676,4 +676,89 @@ class LoopWorktreeJvmTest {
             runCatching { java.io.File(tempRoot).deleteRecursively() }
         }
     }
+
+    @Test
+    fun p0_5_postCommitWorkspaceStateExposesStepCommitDeltaAndInvalidateCacheSeesManualEdits(): Unit = runBlocking {
+        val fs = defaultFileSystem()
+        val realProc = defaultProcessExecutor()
+        val tempRoot = Files.createTempDirectory("pi-loop-git-delta-").toAbsolutePath().toString()
+        val repoDir = fs.resolve(tempRoot, "repo")
+        val runDir = fs.resolve(tempRoot, "run")
+        fs.mkdirs(repoDir)
+        fs.mkdirs(runDir)
+
+        try {
+            assertEquals(0, realProc.execute("git init", repoDir).exitCode)
+            fs.writeText(fs.resolve(repoDir, "README.md"), "base\n")
+            assertEquals(0, realProc.execute("git add -A", repoDir).exitCode)
+            assertEquals(
+                0,
+                realProc.execute("git -c user.name=test -c user.email=test@local commit -m \"init\"", repoDir).exitCode,
+            )
+
+            var directSpawns = 0
+            val countingProc = object : dev.pi.coding.platform.ProcessExecutor {
+                override suspend fun execute(
+                    command: String,
+                    cwd: String,
+                    timeoutMs: Long?,
+                    onOutputChunk: suspend (String) -> Unit,
+                ) = realProc.execute(command, cwd, timeoutMs, onOutputChunk)
+
+                override suspend fun executeDirect(
+                    binary: String,
+                    args: List<String>,
+                    cwd: String,
+                    timeoutMs: Long?,
+                ): dev.pi.coding.platform.ProcessResult {
+                    directSpawns++
+                    return realProc.executeDirect(binary, args, cwd, timeoutMs)
+                }
+            }
+
+            val wm = LoopWorkspaceManager("git-delta-1", repoDir, runDir, fs, countingProc)
+
+            // Initial summary populates HEAD cache
+            val initialSummary = wm.gitShortSummary(repoDir, preferCached = true).orEmpty()
+            assertTrue("branch:" in initialSummary && "Clean working tree." in initialSummary, "Clean repo should still report branch/HEAD:\n$initialSummary")
+            val preHead = wm.currentCachedHeadOid(repoDir)
+            assertTrue(!preHead.isNullOrBlank(), "HEAD OID must be cached")
+
+            // No-op commit delta check when HEAD is unchanged must perform ZERO git spawns
+            val spawnsBeforeNoop = directSpawns
+            wm.recordStepCommitDeltaIfHeadChanged(repoDir, preHead, preHead)
+            assertEquals(spawnsBeforeNoop, directSpawns, "Unchanged HEAD must incur zero extra git spawns")
+
+            // Simulate a step committing a new file
+            fs.writeText(fs.resolve(repoDir, "committed_feature.txt"), "feature line 1\nfeature line 2\n")
+            assertEquals(0, realProc.execute("git add -A", repoDir).exitCode)
+            assertEquals(
+                0,
+                realProc.executeDirect(
+                    "git",
+                    listOf("-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "add feature"),
+                    repoDir,
+                ).exitCode,
+            )
+
+            val (postHead, _) = wm.collectGitProgressSnapshot(repoDir, isReadOnly = false)
+            assertTrue(postHead.isNotEmpty() && postHead != preHead)
+            wm.recordStepCommitDeltaIfHeadChanged(repoDir, preHead, postHead)
+
+            // Downstream cached summary (including read-only reviewer / FollowTrack) now exposes Recent step commits!
+            val postCommitSummary = wm.gitShortSummary(repoDir, preferCached = true).orEmpty()
+            assertTrue("Clean working tree." in postCommitSummary)
+            assertTrue("Recent step commits:" in postCommitSummary, "Post-commit summary must expose recent step commits:\n$postCommitSummary")
+            assertTrue("committed_feature.txt" in postCommitSummary, "Commit delta must list changed file:\n$postCommitSummary")
+            assertTrue("add feature" in postCommitSummary, "Commit delta must list commit subject:\n$postCommitSummary")
+
+            // Simulate manual edit while paused -> invalidateCache() makes it immediately visible
+            fs.writeText(fs.resolve(repoDir, "manual_pause_edit.txt"), "edited while paused\n")
+            wm.invalidateCache()
+            val afterResumeSummary = wm.gitShortSummary(repoDir, preferCached = true).orEmpty()
+            assertTrue("manual_pause_edit.txt" in afterResumeSummary, "Cache invalidation on resume must observe manual edits:\n$afterResumeSummary")
+        } finally {
+            runCatching { java.io.File(tempRoot).deleteRecursively() }
+        }
+    }
 }
