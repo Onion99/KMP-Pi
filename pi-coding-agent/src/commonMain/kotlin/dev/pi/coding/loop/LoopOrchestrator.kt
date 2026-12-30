@@ -1319,6 +1319,7 @@ public class LoopOrchestrator(
             var usageDelta = SessionUsageSnapshot(0L, 0.0)
             var thrownError: Throwable? = null
             var stepCleanAssistantText = ""
+            var stepIntermediateTurnNotes = ""
             var verifiedLiveSteeredIds: List<String> = emptyList()
             val extractionWarnings = mutableListOf<String>()
 
@@ -1390,10 +1391,12 @@ public class LoopOrchestrator(
                         }
                     }
                     val lastAssistant = allStepAssistants.lastOrNull()
-                    stepCleanAssistantText = LoopOutcomeExtractor.aggregateAssistantText(
+                    val separatedText = LoopOutcomeExtractor.separatePrimaryAndIntermediateTurns(
                         assistants = allStepAssistants,
                         stripResultBlocks = true,
                     )
+                    stepCleanAssistantText = separatedText.primaryText
+                    stepIntermediateTurnNotes = separatedText.intermediateNotes
                     val capturedSignal = acquired.extension.consumeCapturedSignal()
                     var extracted = LoopOutcomeExtractor.extract(
                         step = step,
@@ -1507,7 +1510,7 @@ public class LoopOrchestrator(
                         append(stepCleanAssistantText)
                     }
                 }.trim()
-                if (LoopOutcomeExtractor.shouldPersistStepReport(rawOutcome, reportBodyText)) {
+                if (LoopOutcomeExtractor.shouldPersistStepReport(rawOutcome, reportBodyText, stepIntermediateTurnNotes)) {
                     val reportMd = LoopOutcomeExtractor.buildStepReportMarkdown(
                         stepRunId = stepRunId,
                         trackId = trackId,
@@ -1517,6 +1520,7 @@ public class LoopOrchestrator(
                         outcome = rawOutcome,
                         cleanAssistantText = reportBodyText,
                         sessionFile = sessionFile,
+                        intermediateTurnNotes = stepIntermediateTurnNotes,
                     )
                     store.saveStepReport(stepRunId, reportMd)?.let { savedReport ->
                         rawOutcome = rawOutcome.copy(reportFile = savedReport)
@@ -1762,22 +1766,41 @@ public class LoopOrchestrator(
         return finalOutcome
     }
 
-    private fun loadPreviousReportPreview(handoff: HandoffPacket?, maxChars: Int = 12_000): String? {
+    private fun loadPreviousReportPreview(handoff: HandoffPacket?, maxChars: Int = 64_000): String? {
         val path = handoff?.reportFile?.takeIf { it.isNotBlank() } ?: return null
         if (!host.fs.exists(path) || !host.fs.isFile(path)) return null
         val size = runCatching { host.fs.fileSize(path) }.getOrDefault(-1L)
         if (size <= 0L || size > 1_024_000L) return null
         val raw = runCatching { host.fs.readText(path) }.getOrNull()?.trim().orEmpty()
         if (raw.isEmpty()) return null
-        val fullMarker = "## Full Assistant Output"
-        val sectionIdx = raw.indexOf(fullMarker)
-        val extracted = if (sectionIdx >= 0) {
-            raw.substring(sectionIdx + fullMarker.length).trim()
+        val normalized = raw.replace("\r\n", "\n")
+        val fullSectionBody = extractFullAssistantOutputSection(normalized) ?: return null
+        // Exclude appended intermediate turn narration if present so inline preview carries only primary findings.
+        val notesMarker = "\n## Intermediate Turn Notes\n"
+        val notesIdx = fullSectionBody.lastIndexOf(notesMarker)
+        val primaryOnly = (if (notesIdx >= 0) fullSectionBody.substring(0, notesIdx) else fullSectionBody).trim()
+        if (primaryOnly.isEmpty() || primaryOnly == handoff.summary || primaryOnly in handoff.summary) return null
+        return if (primaryOnly.length > maxChars) {
+            // Preserve both head and tail when even the 64KB preview loader cap is exceeded.
+            val headLen = (maxChars * 2) / 3
+            val tailLen = (maxChars - headLen - 40).coerceAtLeast(256)
+            primaryOnly.take(headLen) + "\n...(omitted)...\n" + primaryOnly.takeLast(tailLen)
         } else {
-            return null
+            primaryOnly
         }
-        if (extracted.isEmpty() || extracted == handoff.summary || extracted in handoff.summary) return null
-        return if (extracted.length > maxChars) extracted.take(maxChars) else extracted
+    }
+
+    private fun extractFullAssistantOutputSection(markdown: String): String? {
+        val marker = "\n## Full Assistant Output\n"
+        val idx = markdown.lastIndexOf(marker)
+        if (idx >= 0) {
+            return markdown.substring(idx + marker.length).trim()
+        }
+        val prefix = "## Full Assistant Output\n"
+        if (markdown.startsWith(prefix)) {
+            return markdown.substring(prefix.length).trim()
+        }
+        return null
     }
 
     private suspend fun handleStagnation(trackId: String, guardrails: LoopGuardrails) {

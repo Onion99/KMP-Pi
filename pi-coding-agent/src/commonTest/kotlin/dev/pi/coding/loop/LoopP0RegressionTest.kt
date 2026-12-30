@@ -2789,4 +2789,245 @@ class LoopP0RegressionTest {
         assertTrue("Previous verification PASSED:" in assembled.text, "Passed verifier status must be preserved:\n${assembled.text}")
         assertTrue("42 tests passed, 0 failed in 1.2s" in assembled.text)
     }
+
+    @Test
+    fun inlineHandoffPrioritizesBlackboardOverExcerptDeduplicatesReportPathsAndPreservesOutlineHeadTail() {
+        val plan = LoopPresets.selfLoop("Inline handoff fidelity without external file reads")
+        val role = plan.roles.getValue("worker")
+        val longReportPath =
+            """C:\Users\Administrator\.pi\agent\sessions\--G--Study-KMP-PI-3--\loops\loop-compare-agy-v2-20261230\handoffs\sr-01a2c653-1942-7de8-bcec-762308e3c3be.report.md"""
+        val summary = "Audited all 7 KMP modules on HEAD 25d9f70. " + "S".repeat(1_300) + " END_OF_SUMMARY."
+        val nextFocus = "Approve Wave 3A P0 fixes then run Wave3 benchmarks across Axes 1-5."
+
+        // 9 structured blackboard keys totaling ~5.7KB, all sharing the same 157-char reportFile as previousHandoff.
+        val bb = LinkedHashMap<String, BlackboardEntry>()
+        bb["already_at_honest_floor"] = BlackboardEntry("already_at_honest_floor", "HonestFloorList " + "H".repeat(450), 1, "main", "analyzer", 10L, longReportPath)
+        bb["repo_head_commit"] = BlackboardEntry("repo_head_commit", "25d9f70df3", 1, "main", "analyzer", 20L, longReportPath)
+        bb["audit_scope"] = BlackboardEntry("audit_scope", "All 7 KMP modules, read-only", 1, "main", "analyzer", 30L, longReportPath)
+        bb["p0_blockers"] = BlackboardEntry("p0_blockers", "P0_START " + "P".repeat(1_900) + " P0_TAIL_MARKER", 1, "main", "analyzer", 40L, longReportPath)
+        for (axis in 1..5) {
+            val key = "perf_axis_$axis"
+            bb[key] = BlackboardEntry(key, "Axis${axis}_START " + "A".repeat(520) + " AXIS${axis}_TAIL_MARKER", 1, "main", "analyzer", (50 + axis).toLong(), longReportPath)
+        }
+
+        // Large 30KB multi-section Markdown report preview
+        val hugePreview = buildString {
+            appendLine("## 一、P0 阻塞缺陷")
+            appendLine("OPENING_P0_EVIDENCE_MARKER: LoopPlanLoader.kt:36-93 bypass.")
+            appendLine("Detail ".repeat(1_800))
+            appendLine("## 二、5 条独立性能主轴")
+            for (axis in 1..5) {
+                appendLine("### Axis $axis 性能主轴 (100x-1000x)")
+                appendLine("Body for axis $axis. ".repeat(180))
+            }
+            appendLine("## 三、已达 Honest Floor")
+            appendLine("Clean subsystems list.")
+            appendLine("## 四、Wave 3A/3B 实施建议")
+            appendLine("CLOSING_WAVE3_TAIL_MARKER: Fix P0s first, then Axis 1 -> Axis 5.")
+        }
+
+        val assembled = LoopPromptAssembler.assembleStepPrompt(
+            plan = plan,
+            step = LoopNode.Step("step-probe", "worker", "Verify inline handoff"),
+            role = role,
+            trackId = "main",
+            iteration = 1,
+            previousHandoff = HandoffPacket(
+                stepRunId = "sr-1",
+                trackId = "main",
+                stepId = "step-analyze",
+                roleId = "analyzer",
+                iteration = 1,
+                verdict = "CONTINUE",
+                summary = summary,
+                nextFocus = nextFocus,
+                reportFile = longReportPath,
+                sessionFile = """C:\Users\Administrator\.pi\agent\sessions\s1.jsonl""",
+                timestampMs = 100L,
+            ),
+            blackboard = bb,
+            peekedMails = emptyList(),
+            pendingDirectives = emptyList(),
+            gitSummary = "branch: loop (25d9f70df3)\nClean working tree.",
+            executesToolsExternally = true,
+            isReadOnly = true,
+            handoffFilePath = null,
+            previousReportPreview = hugePreview,
+            preferInlineContract = true,
+        )
+
+        assertTrue(
+            assembled.text.length <= LoopPromptAssembler.MAX_TOTAL_PROMPT_CHARS,
+            "Assembled prompt must stay within MAX_TOTAL_PROMPT_CHARS (${assembled.text.length})",
+        )
+
+        // 1. Report path deduplication: the 157-char path must appear ONCE (in <previous_handoff>), not repeated 8x in blackboard.
+        val pathOccurrences = assembled.text.windowed(longReportPath.length).count { it == longReportPath }
+        assertEquals(1, pathOccurrences, "Primary handoff report path must not be repeated across blackboard lines")
+
+        // 2. Blackboard priority over raw Report excerpt: all 8 selected keys must fit 100% UNTRUNCATED!
+        val bbMatch = Regex("""(?s)<loop_blackboard>.*?</loop_blackboard>""").find(assembled.text)
+        assertNotNull(bbMatch, "Prompt must contain <loop_blackboard>")
+        val bbSection = bbMatch.value
+        assertFalse("...(trimmed)" in bbSection, "Structured blackboard must not be starved/trimmed by Report excerpt:\n$bbSection")
+        assertTrue("P0_TAIL_MARKER" in bbSection, "Full p0_blockers blackboard entry must survive inline")
+        for (axis in 1..5) {
+            assertTrue("AXIS${axis}_TAIL_MARKER" in bbSection, "Full perf_axis_$axis entry must survive inline")
+        }
+        assertTrue("already_at_honest_floor (v1" in bbSection, "Omitted 9th key manifest must still be listed cleanly")
+
+        // 3. Report excerpt preserves Markdown outline + opening head + closing tail conclusions!
+        assertTrue("Report excerpt:" in assembled.text, "Remaining slack must still populate Report excerpt")
+        assertTrue("Sections:" in assembled.text, "Truncated Markdown excerpt must include section outline")
+        assertTrue("Axis 5 性能主轴" in assembled.text, "Section outline must expose later axes even under truncation")
+        assertTrue("OPENING_P0_EVIDENCE_MARKER" in assembled.text, "Excerpt head must survive")
+        assertTrue("CLOSING_WAVE3_TAIL_MARKER" in assembled.text, "Excerpt tail conclusions must survive")
+
+        // 4. Shared non-primary reportFile across multiple blackboard slots uses compact [report#1] alias legend once.
+        val earlierReportPath = """C:\Users\Administrator\.pi\agent\sessions\earlier-step-report.md"""
+        val bbSharedEarlier = mapOf(
+            "slot_a" to BlackboardEntry("slot_a", "valA", 1, "main", "step0", 1L, earlierReportPath),
+            "slot_b" to BlackboardEntry("slot_b", "valB", 1, "main", "step0", 2L, earlierReportPath),
+            "slot_c" to BlackboardEntry("slot_c", "valC", 1, "main", "step0", 3L, earlierReportPath),
+        )
+        val assembledAlias = LoopPromptAssembler.assembleStepPrompt(
+            plan = plan,
+            step = LoopNode.Step("step-probe", "worker", "Check alias dedupe"),
+            role = role,
+            trackId = "main",
+            iteration = 2,
+            previousHandoff = HandoffPacket("sr-2", "main", "step-1", "worker", 1, "CONTINUE", "short", reportFile = longReportPath, timestampMs = 200L),
+            blackboard = bbSharedEarlier,
+            peekedMails = emptyList(),
+            pendingDirectives = emptyList(),
+            gitSummary = null,
+            executesToolsExternally = true,
+            isReadOnly = true,
+            handoffFilePath = null,
+        )
+        val earlierOccurrences = assembledAlias.text.windowed(earlierReportPath.length).count { it == earlierReportPath }
+        assertEquals(1, earlierOccurrences, "Shared non-primary report path across 3 slots must appear only once in legend:\n${assembledAlias.text}")
+        assertTrue("[report#1]" in assembledAlias.text && "- [report#1] = $earlierReportPath" in assembledAlias.text)
+    }
+
+    @Test
+    fun multiTurnStepSeparatesBriefToolUseNarrationFromPrimaryReportAndPreview() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        fs.writeText("/repo/README.md", "hello\n")
+
+        // Unit check: substantive earlier turn (>= 400 chars or Markdown heading) is NEVER moved to intermediateNotes.
+        val substantiveTurn1 = AssistantMessage(
+            content = listOf(TextContent("## Early Findings\nDetailed evidence " + "E".repeat(450))),
+            api = "openai-completions",
+            provider = "openai",
+            model = "test",
+            stopReason = StopReason.TOOL_USE,
+        )
+        val finalTurn = AssistantMessage(
+            content = listOf(TextContent("## Final Summary\nWrapping up " + "F".repeat(300))),
+            api = "openai-completions",
+            provider = "openai",
+            model = "test",
+            stopReason = StopReason.STOP,
+        )
+        val preserved = LoopOutcomeExtractor.separatePrimaryAndIntermediateTurns(listOf(substantiveTurn1, finalTurn))
+        assertTrue(preserved.intermediateNotes.isEmpty(), "Substantive earlier turns must remain in primaryText")
+        assertTrue("## Early Findings" in preserved.primaryText && "## Final Summary" in preserved.primaryText)
+
+        // End-to-end check: brief TOOL_USE progress narration turns are separated into ## Intermediate Turn Notes,
+        // excluded from Step 2 Report excerpt, and summary quoting "## Full Assistant Output" cannot hijack preview slicing.
+        var step1Turn = 0
+        var step2Prompt = ""
+        val finalDeliveryBody = buildString {
+            appendLine("## 一、核心审计结论")
+            appendLine("PRIMARY_REPORT_OPENING_MARKER")
+            appendLine("Analysis details. ".repeat(400))
+            appendLine("## 二、性能主轴")
+            appendLine("### Axis 1")
+            appendLine("Axis details. ".repeat(400))
+            appendLine("## 三、最终行动计划")
+            appendLine("PRIMARY_REPORT_CLOSING_MARKER")
+        }
+
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            if (""" step="step-analyze"""" in prompt) {
+                step1Turn++
+                when (step1Turn) {
+                    1, 2, 3 -> AssistantMessage(
+                        content = listOf(
+                            TextContent("PROGRESS_NARRATION_TURN_$step1Turn: Waiting for module audit ($step1Turn/3)..."),
+                            dev.pi.ai.model.ToolCall(
+                                id = "tc-read-$step1Turn",
+                                name = "read",
+                                arguments = buildJsonObject { put("path", "README.md") },
+                            ),
+                        ),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(20, 10, totalTokens = 30),
+                        stopReason = StopReason.TOOL_USE,
+                        timestamp = step1Turn.toLong(),
+                    )
+                    else -> AssistantMessage(
+                        content = listOf(
+                            TextContent(
+                                "$finalDeliveryBody\n<pi_loop_result>{\"verdict\":\"CONTINUE\",\"summary\":\"Completed audit (even mentions ## Full Assistant Output safely)\",\"done\":false}</pi_loop_result>",
+                            ),
+                        ),
+                        api = model.api,
+                        provider = model.provider,
+                        model = model.id,
+                        usage = Usage(40, 20, totalTokens = 60),
+                        stopReason = StopReason.STOP,
+                        timestamp = 10L,
+                    )
+                }
+            } else {
+                step2Prompt = prompt
+                AssistantMessage(
+                    content = listOf(TextContent("""<pi_loop_result>{"verdict":"DONE","summary":"verified","done":true}</pi_loop_result>""")),
+                    api = model.api,
+                    provider = model.provider,
+                    model = model.id,
+                    usage = Usage(20, 10, totalTokens = 30),
+                    stopReason = StopReason.STOP,
+                    timestamp = 20L,
+                )
+            }
+        }
+
+        val plan = LoopPlan(
+            id = "narration-separation-e2e",
+            goal = "Separate progress narration from primary delivery",
+            roles = mapOf("worker" to RoleSpec("worker", readOnly = true)),
+            root = LoopNode.Sequence(
+                id = "seq",
+                steps = listOf(
+                    LoopNode.Step("step-analyze", "worker", "Analyze"),
+                    LoopNode.Step("step-next", "worker", "Consume"),
+                ),
+            ),
+        )
+        val host = testHost(fs, faux)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions("narration-sep-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        val reportMatch = Regex("""Full report file: ([^\r\n]+)""").find(step2Prompt)
+        assertNotNull(reportMatch)
+        val reportText = fs.readText(reportMatch.groupValues[1].trim())
+        val fullIdx = reportText.indexOf("## Full Assistant Output")
+        val notesIdx = reportText.indexOf("## Intermediate Turn Notes")
+        assertTrue(fullIdx >= 0 && notesIdx > fullIdx, "Persisted report must keep ## Intermediate Turn Notes after ## Full Assistant Output")
+        assertTrue("PROGRESS_NARRATION_TURN_1" in reportText.substring(notesIdx), "Audit history must still keep narration in Intermediate Turn Notes")
+        assertFalse("PROGRESS_NARRATION_TURN_1" in reportText.substring(fullIdx, notesIdx), "Primary section must not start with narration")
+
+        // Step 2 inline Report excerpt must exclude intermediate narration and keep primary opening + closing!
+        assertTrue("Report excerpt:" in step2Prompt)
+        assertFalse("PROGRESS_NARRATION_TURN_1" in step2Prompt, "Inline Report excerpt must NOT be polluted by intermediate narration:\n$step2Prompt")
+        assertTrue("PRIMARY_REPORT_OPENING_MARKER" in step2Prompt, "Inline Report excerpt must start with primary delivery")
+        assertTrue("PRIMARY_REPORT_CLOSING_MARKER" in step2Prompt, "Inline Report excerpt must preserve closing conclusions")
+    }
 }

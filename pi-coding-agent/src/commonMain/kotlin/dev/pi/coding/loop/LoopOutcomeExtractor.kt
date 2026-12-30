@@ -304,6 +304,11 @@ public object LoopOutcomeExtractor {
         )
     }
 
+    public data class SeparatedAssistantOutput(
+        val primaryText: String,
+        val intermediateNotes: String,
+    )
+
     /**
      * Aggregates all non-blank assistant text produced across every turn of a single loop step,
      * preserving earlier turns' analysis even when the final turn only called `loop_handoff`
@@ -324,6 +329,112 @@ public object LoopOutcomeExtractor {
             }
         }
         return parts.joinToString("\n\n").trim()
+    }
+
+    /**
+     * Separates substantive delivery text ([SeparatedAssistantOutput.primaryText]) from brief
+     * mid-step tool-use progress narration ([SeparatedAssistantOutput.intermediateNotes]), such as
+     * `"Running parallel audits... Received 1/6..."`, so persisted reports keep full turn history
+     * while `## Full Assistant Output` and inline `Report excerpt:` lead directly with real findings.
+     *
+     * Conservative by design:
+     * - Single-turn steps or steps where only one turn produced text never classify anything as narration.
+     * - Earlier turns with substantive length (>= 400 chars) or Markdown structure (headings, fences, tables)
+     *   always remain in [SeparatedAssistantOutput.primaryText].
+     */
+    public fun separatePrimaryAndIntermediateTurns(
+        assistants: List<AssistantMessage>,
+        stripResultBlocks: Boolean = true,
+    ): SeparatedAssistantOutput {
+        if (assistants.isEmpty()) return SeparatedAssistantOutput("", "")
+        val nonEmpty = ArrayList<Pair<AssistantMessage, String>>(assistants.size)
+        for (msg in assistants) {
+            val raw = extractRawAssistantText(msg)
+            if (raw.isEmpty()) continue
+            val cleaned = if (stripResultBlocks) stripTrailingResultBlock(raw) else raw
+            if (cleaned.isNotBlank()) {
+                nonEmpty += msg to cleaned
+            }
+        }
+        if (nonEmpty.size <= 1) {
+            return SeparatedAssistantOutput(
+                primaryText = nonEmpty.firstOrNull()?.second.orEmpty(),
+                intermediateNotes = "",
+            )
+        }
+
+        // Locate the last substantive delivery turn (skipping tiny trailing acknowledgements like "Done."
+        // only when an earlier substantive turn exists).
+        var anchorIdx = nonEmpty.lastIndex
+        val lastText = nonEmpty.last().second
+        if (lastText.length < 160 && '\n' !in lastText) {
+            val earlierSubstantive = (nonEmpty.lastIndex - 1 downTo 0).firstOrNull { idx ->
+                val txt = nonEmpty[idx].second
+                txt.length >= 200 && txt.length >= lastText.length * 2
+            }
+            if (earlierSubstantive != null) {
+                anchorIdx = earlierSubstantive
+            }
+        }
+        val anchorText = nonEmpty[anchorIdx].second
+        val hasSubstantiveAnchor = anchorText.length >= 256 || hasMarkdownStructure(anchorText)
+        if (!hasSubstantiveAnchor) {
+            return SeparatedAssistantOutput(
+                primaryText = nonEmpty.joinToString("\n\n") { it.second }.trim(),
+                intermediateNotes = "",
+            )
+        }
+
+        val primaryParts = ArrayList<String>(nonEmpty.size)
+        val noteParts = ArrayList<String>()
+        for (idx in nonEmpty.indices) {
+            val (msg, cleaned) = nonEmpty[idx]
+            if (idx < anchorIdx && isBriefToolUseNarration(msg, cleaned)) {
+                noteParts += cleaned
+            } else {
+                primaryParts += cleaned
+            }
+        }
+        if (primaryParts.isEmpty()) {
+            return SeparatedAssistantOutput(
+                primaryText = nonEmpty.joinToString("\n\n") { it.second }.trim(),
+                intermediateNotes = "",
+            )
+        }
+        return SeparatedAssistantOutput(
+            primaryText = primaryParts.joinToString("\n\n").trim(),
+            intermediateNotes = noteParts.joinToString("\n\n").trim(),
+        )
+    }
+
+    private fun isBriefToolUseNarration(msg: AssistantMessage, cleaned: String): Boolean {
+        if (msg.stopReason != StopReason.TOOL_USE) return false
+        if (cleaned.length >= 400) return false
+        return !hasMarkdownStructure(cleaned)
+    }
+
+    private fun hasMarkdownStructure(text: String): Boolean {
+        if ("```" in text) return true
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            var lineStart = i
+            while (lineStart < len && (text[lineStart] == ' ' || text[lineStart] == '\t')) lineStart++
+            if (lineStart < len) {
+                val ch = text[lineStart]
+                if (ch == '#') {
+                    var h = lineStart
+                    while (h < len && h - lineStart < 6 && text[h] == '#') h++
+                    if (h < len && text[h] == ' ') return true
+                } else if (ch == '|' && lineStart + 1 < len && text[lineStart + 1] == ' ') {
+                    return true
+                }
+            }
+            val nl = text.indexOf('\n', i)
+            if (nl < 0) break
+            i = nl + 1
+        }
+        return false
     }
 
     private fun extractRawAssistantText(msg: AssistantMessage?): String =
@@ -445,8 +556,10 @@ public object LoopOutcomeExtractor {
     public fun shouldPersistStepReport(
         outcome: StepOutcome,
         cleanAssistantText: String,
+        intermediateTurnNotes: String = "",
     ): Boolean {
         if (cleanAssistantText.isNotBlank() && cleanAssistantText != outcome.summary) return true
+        if (intermediateTurnNotes.isNotBlank()) return true
         if (outcome.summary.length > 500) return true
         if (!outcome.nextFocus.isNullOrBlank()) return true
         if (outcome.blackboardWrites.isNotEmpty()) return true
@@ -464,7 +577,10 @@ public object LoopOutcomeExtractor {
         cleanAssistantText: String,
         sessionFile: String?,
         partialAttemptNote: String? = null,
-    ): String = buildString(maxOf(1024, outcome.summary.length + cleanAssistantText.length + 512)) {
+        intermediateTurnNotes: String = "",
+    ): String = buildString(
+        maxOf(1024, outcome.summary.length + cleanAssistantText.length + intermediateTurnNotes.length + 512),
+    ) {
         appendLine("# Loop Step Report: `$stepId` (#$iteration)")
         appendLine()
         appendLine("- stepRunId: `$stepRunId`")
@@ -513,6 +629,12 @@ public object LoopOutcomeExtractor {
             appendLine("## Full Assistant Output")
             appendLine()
             appendLine(cleanAssistantText)
+        }
+        if (intermediateTurnNotes.isNotBlank()) {
+            appendLine()
+            appendLine("## Intermediate Turn Notes")
+            appendLine()
+            appendLine(intermediateTurnNotes)
         }
     }
 

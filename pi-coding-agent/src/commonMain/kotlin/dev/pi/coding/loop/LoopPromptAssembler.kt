@@ -25,6 +25,7 @@ public object LoopPromptAssembler {
     private const val MAX_HUMAN_NOTES_CHARS: Int = 2_000
     private const val BASE_HANDOFF_FLOOR_CHARS: Int = 4_000
     private const val BASE_BLACKBOARD_CHARS: Int = 3_500
+    private const val MAX_BLACKBOARD_CHARS: Int = 8_500
     private const val MAX_MAILBOX_CHARS: Int = 3_500
     private const val MAX_GIT_SUMMARY_CHARS: Int = 2_000
 
@@ -244,34 +245,69 @@ public object LoopPromptAssembler {
             null
         }
 
-        // Estimate tail block needs (<loop_blackboard> and <workspace_state>) so <previous_handoff> /
-        // <parallel_handoffs> can dynamically absorb unused prompt slack instead of truncating early.
-        val (relevantSlots, omittedByCapSlots) = selectRelevantBlackboardEntries(step, blackboard)
-        val blackboardDesired = if (relevantSlots.isNotEmpty() || omittedByCapSlots.isNotEmpty()) {
-            val rawBbChars = relevantSlots.sumOf { e ->
-                e.key.length + e.updatedByTrack.length + e.updatedByRole.length + e.value.length +
-                    (e.reportFile?.length?.plus(12) ?: 0) + 18
-            } + (if (omittedByCapSlots.isNotEmpty()) 180 else 0) + 40
-            minOf(BASE_BLACKBOARD_CHARS + 40, rawBbChars)
-        } else {
-            0
+        // Estimate tail block needs (<loop_blackboard> and <workspace_state>) with deduplicated report
+        // pointers so high-signal structured blackboard slots take priority over low-density raw prose
+        // (`Report excerpt:`) while still preserving full summary/focus/verifier in <previous_handoff>.
+        val effectiveUpstream: List<HandoffPacket> = when {
+            upstreamHandoffs.isNotEmpty() -> upstreamHandoffs
+            previousHandoff != null -> listOf(previousHandoff)
+            else -> emptyList()
         }
+        val primaryHandoffReportFile: String? = if (effectiveUpstream.size == 1) {
+            effectiveUpstream[0].reportFile?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val (relevantSlots, omittedByCapSlots) = selectRelevantBlackboardEntries(step, blackboard)
+        val bbReportDedupe = buildBlackboardReportDedupe(
+            relevantSlots = relevantSlots,
+            omittedByCapSlots = omittedByCapSlots,
+            primaryHandoffReportFile = primaryHandoffReportFile,
+        )
         val gitDesired = if (!gitSummary.isNullOrBlank()) {
             minOf(MAX_GIT_SUMMARY_CHARS + 40, gitSummary.length + 40)
         } else {
             0
         }
 
-        // 4. <previous_handoff> or <parallel_handoffs>
-        val effectiveUpstream: List<HandoffPacket> = when {
-            upstreamHandoffs.isNotEmpty() -> upstreamHandoffs
-            previousHandoff != null -> listOf(previousHandoff)
-            else -> emptyList()
+        // First compute exact core handoff size (summary + focus + verifier + pointers, EXCLUDING raw
+        // report excerpt), then size <loop_blackboard> up to MAX_BLACKBOARD_CHARS so structured keys
+        // fit untruncated before any remaining prompt slack is allocated to Report excerpt.
+        val coreHandoffDesired = if (effectiveUpstream.size == 1) {
+            estimateCoreSingleHandoffChars(effectiveUpstream[0])
+        } else if (effectiveUpstream.size > 1) {
+            effectiveUpstream.sumOf { estimateCoreSingleHandoffChars(it) } + 64
+        } else {
+            0
         }
+        val rawBbFullChars = if (relevantSlots.isNotEmpty() || omittedByCapSlots.isNotEmpty()) {
+            estimateBlackboardFullChars(relevantSlots, omittedByCapSlots, bbReportDedupe)
+        } else {
+            0
+        }
+        val blackboardDesired = if (rawBbFullChars > 0) {
+            val maxBbAllowance = if (effectiveUpstream.isNotEmpty()) {
+                val coreHandoffReserve = minOf(coreHandoffDesired, maxOf(BASE_HANDOFF_FLOOR_CHARS, remaining / 2))
+                val availableAfterCore = (remaining - coreHandoffReserve - gitDesired - 48)
+                    .coerceAtLeast(minOf(BASE_BLACKBOARD_CHARS, (remaining - 48).coerceAtLeast(96)))
+                minOf(MAX_BLACKBOARD_CHARS, availableAfterCore)
+            } else {
+                minOf(MAX_BLACKBOARD_CHARS, (remaining - gitDesired - 48).coerceAtLeast(96))
+            }
+            minOf(rawBbFullChars, maxBbAllowance)
+        } else {
+            0
+        }
+
+        // 4. <previous_handoff> or <parallel_handoffs>
         val handoffSection = if (effectiveUpstream.isNotEmpty() && remaining > 128) {
-            val tailReserve = blackboardDesired + gitDesired
+            val tailReserve = blackboardDesired + gitDesired + if (blackboardDesired > 0) 64 else 0
             val maxAllowedForHandoff = (remaining - 2).coerceAtLeast(128)
-            val slackBudget = (remaining - tailReserve - 2).coerceAtLeast(minOf(BASE_HANDOFF_FLOOR_CHARS, maxAllowedForHandoff))
+            val handoffFloor = minOf(
+                maxOf(BASE_HANDOFF_FLOOR_CHARS, minOf(coreHandoffDesired, maxAllowedForHandoff)),
+                maxAllowedForHandoff,
+            )
+            val slackBudget = (remaining - tailReserve - 2).coerceAtLeast(handoffFloor)
             val handoffTotalBudget = minOf(slackBudget, maxAllowedForHandoff)
 
             val built = if (effectiveUpstream.size == 1) {
@@ -292,21 +328,31 @@ public object LoopPromptAssembler {
             null
         }
 
-        // 5. <loop_blackboard> (fair budget allocation across slots + explicit omitted manifest)
+        // 5. <loop_blackboard> (fair budget allocation across slots + deduplicated report refs + bounded omitted manifest)
         val blackboardSection = if ((relevantSlots.isNotEmpty() || omittedByCapSlots.isNotEmpty()) && remaining > 96) {
             val bbMax = (remaining - gitDesired - 48).coerceAtLeast(minOf(BASE_BLACKBOARD_CHARS, (remaining - 48).coerceAtLeast(96)))
-            val bbBudget = minOf(bbMax, (remaining - 48).coerceAtLeast(96))
+            val bbBudget = minOf(MAX_BLACKBOARD_CHARS, bbMax, (remaining - 48).coerceAtLeast(96))
             val sb = StringBuilder(minOf(bbBudget + 96, MAX_TOTAL_PROMPT_CHARS))
             sb.appendLine("<loop_blackboard>")
+            val wrapperOverhead = "<loop_blackboard>\n</loop_blackboard>".length + 2
+            val innerBudget = (bbBudget - wrapperOverhead).coerceAtLeast(96)
             var used = 0
             var included = 0
             val deferredByBudget = mutableListOf<BlackboardEntry>()
-            val manifestReserve = if (omittedByCapSlots.isNotEmpty()) 180 else 0
-            val effectiveBudget = (bbBudget - manifestReserve).coerceAtLeast(128)
 
-            // Precompute full line sizes so small blackboards never trigger unnecessary trimming.
+            // Reserve space for deduplicated report legend and omitted-keys manifest so neither overflows bbBudget.
+            val legendLines = bbReportDedupe.footerLines
+            val legendReserve = if (legendLines.isNotEmpty()) {
+                legendLines.sumOf { it.length + 1 }
+            } else {
+                0
+            }
+            val manifestReserve = if (omittedByCapSlots.isNotEmpty()) 160 else 0
+            val effectiveBudget = (innerBudget - legendReserve - manifestReserve).coerceAtLeast(96)
+
+            // Precompute full line sizes so small/medium blackboards never trigger unnecessary trimming.
             val fullLines = relevantSlots.map { entry ->
-                val reportTag = entry.reportFile?.takeIf { it.isNotBlank() }?.let { " [report: $it]" }.orEmpty()
+                val reportTag = bbReportDedupe.inlineTagFor(entry.reportFile)
                 val prefix = "- ${entry.key} (v${entry.version}, by ${entry.updatedByTrack}/${entry.updatedByRole}): "
                 Triple(entry, prefix, reportTag)
             }
@@ -351,14 +397,29 @@ public object LoopPromptAssembler {
             val allOmitted = deferredByBudget + omittedByCapSlots
             if (allOmitted.isNotEmpty()) {
                 val manifestBody = allOmitted.joinToString(", ") { e ->
-                    val rep = e.reportFile?.takeIf { it.isNotBlank() }?.let { ", report=$it" }.orEmpty()
+                    val rep = bbReportDedupe.manifestTagFor(e.reportFile)
                     "${e.key} (v${e.version}, ${e.value.length}ch$rep)"
                 }
-                val manifestCap = maxOf(160, bbBudget - used)
-                sb.appendLine(trimWithEllipsis("- ...(additional blackboard keys omitted: $manifestBody)", manifestCap))
-                included++
+                val availForManifest = (innerBudget - used - legendReserve - 1).coerceAtLeast(0)
+                if (availForManifest >= 48) {
+                    val manifestLine = trimWithEllipsis("- ...(additional blackboard keys omitted: $manifestBody)", availForManifest)
+                    sb.appendLine(manifestLine)
+                    used += manifestLine.length + 1
+                    included++
+                }
             }
             if (included > 0) {
+                for (legend in legendLines) {
+                    val availForLegend = (innerBudget - used - 1).coerceAtLeast(0)
+                    if (availForLegend >= legend.length) {
+                        sb.appendLine(legend)
+                        used += legend.length + 1
+                    } else if (availForLegend >= 32) {
+                        val clippedLegend = trimWithEllipsis(legend, availForLegend)
+                        sb.appendLine(clippedLegend)
+                        used += clippedLegend.length + 1
+                    }
+                }
                 sb.append("</loop_blackboard>")
                 val built = sb.toString()
                 remaining = (remaining - built.length - 2).coerceAtLeast(0)
@@ -471,7 +532,7 @@ public object LoopPromptAssembler {
         val previewHeader = "Report excerpt:\n"
         val spareForPreview = bodyBudget - usedTextChars - previewHeader.length - 4
         val inlinedPreview = if (cleanPreview != null && spareForPreview >= 256) {
-            trimWithEllipsis(cleanPreview, spareForPreview)
+            formatReportExcerpt(cleanPreview, spareForPreview)
         } else {
             null
         }
@@ -494,6 +555,210 @@ public object LoopPromptAssembler {
             }
             append(closeTag)
         }
+    }
+
+    private data class BlackboardReportDedupe(
+        val primaryHandoffReportFile: String?,
+        val sharedAliases: Map<String, String>,
+        val singleUsePaths: Set<String>,
+        val footerLines: List<String>,
+    ) {
+        fun inlineTagFor(reportFile: String?): String {
+            val clean = reportFile?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
+            if (clean == primaryHandoffReportFile) return ""
+            sharedAliases[clean]?.let { alias -> return " [$alias]" }
+            return if (clean in singleUsePaths) " [report: $clean]" else ""
+        }
+
+        fun manifestTagFor(reportFile: String?): String {
+            val clean = reportFile?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
+            if (clean == primaryHandoffReportFile) return ""
+            sharedAliases[clean]?.let { alias -> return ", $alias" }
+            return if (clean in singleUsePaths) ", report=$clean" else ""
+        }
+    }
+
+    private fun buildBlackboardReportDedupe(
+        relevantSlots: List<BlackboardEntry>,
+        omittedByCapSlots: List<BlackboardEntry>,
+        primaryHandoffReportFile: String?,
+    ): BlackboardReportDedupe {
+        val counts = LinkedHashMap<String, Int>()
+        var primaryMatches = 0
+        for (e in relevantSlots) {
+            val clean = e.reportFile?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (clean == primaryHandoffReportFile) {
+                primaryMatches++
+            } else {
+                counts[clean] = (counts[clean] ?: 0) + 1
+            }
+        }
+        for (e in omittedByCapSlots) {
+            val clean = e.reportFile?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (clean == primaryHandoffReportFile) {
+                primaryMatches++
+            } else {
+                counts[clean] = (counts[clean] ?: 0) + 1
+            }
+        }
+
+        val sharedAliases = LinkedHashMap<String, String>()
+        val singleUsePaths = LinkedHashSet<String>()
+        val footerLines = mutableListOf<String>()
+        var nextAlias = 1
+        for ((path, count) in counts) {
+            if (count >= 2) {
+                val alias = "report#${nextAlias++}"
+                sharedAliases[path] = alias
+                footerLines += "- [$alias] = $path"
+            } else {
+                singleUsePaths += path
+            }
+        }
+        if (primaryMatches > 0 && primaryHandoffReportFile != null) {
+            footerLines += "(entries without [report...] originate from Full report file in <previous_handoff>)"
+        }
+        return BlackboardReportDedupe(
+            primaryHandoffReportFile = primaryHandoffReportFile,
+            sharedAliases = sharedAliases,
+            singleUsePaths = singleUsePaths,
+            footerLines = footerLines,
+        )
+    }
+
+    private fun estimateCoreSingleHandoffChars(handoff: HandoffPacket): Int {
+        val openLen = "<previous_handoff from_step=\"${handoff.stepId}\" role=\"${handoff.roleId}\" verdict=\"${handoff.verdict}\">".length
+        val closeLen = "</previous_handoff>".length
+        val summaryLen = handoff.summary.length + 1
+        val focusLen = handoff.nextFocus?.trim()?.takeIf { it.isNotEmpty() }?.let { "Next focus: ".length + it.length + 1 } ?: 0
+        val verifierLen = when (handoff.verifierPassed) {
+            false -> handoff.verifierOutput?.takeIf { it.isNotBlank() }?.let { minOf(2_500, it.length) + 32 } ?: 0
+            true -> handoff.verifierOutput?.trim()?.takeIf { it.isNotEmpty() }?.let { minOf(600, it.length) + 32 } ?: 32
+            null -> 0
+        }
+        val metaLen = (handoff.worktreeBranch?.takeIf { it.isNotBlank() }?.let { it.length + 24 } ?: 0) +
+            (handoff.reportFile?.takeIf { it.isNotBlank() }?.let { it.length + 120 } ?: 0) +
+            (handoff.sessionFile?.takeIf { it.isNotBlank() }?.let { it.length + 36 } ?: 0)
+        return openLen + closeLen + summaryLen + focusLen + verifierLen + metaLen + 16
+    }
+
+    private fun estimateBlackboardFullChars(
+        relevantSlots: List<BlackboardEntry>,
+        omittedByCapSlots: List<BlackboardEntry>,
+        dedupe: BlackboardReportDedupe,
+    ): Int {
+        var total = "<loop_blackboard>\n</loop_blackboard>".length + 8
+        for (e in relevantSlots) {
+            val tag = dedupe.inlineTagFor(e.reportFile)
+            total += "- ${e.key} (v${e.version}, by ${e.updatedByTrack}/${e.updatedByRole}): ".length +
+                e.value.length + tag.length + 1
+        }
+        if (omittedByCapSlots.isNotEmpty()) {
+            total += 160
+        }
+        for (line in dedupe.footerLines) {
+            total += line.length + 1
+        }
+        return total + 16
+    }
+
+    /**
+     * Formats an inline report excerpt within [maxChars]:
+     * - Returns [preview] verbatim when it fits.
+     * - When truncated, preserves a compact Markdown headings outline (so downstream sessions still see
+     *   every major section/axis) plus both the head and tail (closing conclusions/recommendations)
+     *   instead of blind head-only truncation.
+     */
+    internal fun formatReportExcerpt(preview: String, maxChars: Int): String {
+        if (preview.length <= maxChars) return preview
+        if (maxChars < 420) return trimWithEllipsis(preview, maxChars)
+
+        val outlineLine = extractMarkdownOutlineLine(preview, maxOutlineChars = minOf(700, maxChars / 4))
+        val outlinePrefix = if (outlineLine != null) "$outlineLine\n\n" else ""
+        val bodyBudget = maxChars - outlinePrefix.length
+        if (bodyBudget < 320) {
+            return trimWithEllipsis(preview, maxChars)
+        }
+
+        // Split remaining budget ~62% head / ~38% tail so both opening findings and closing conclusions survive.
+        val approxOmitMarkerLen = 64
+        val headTarget = ((bodyBudget - approxOmitMarkerLen) * 62) / 100
+        val tailTarget = (bodyBudget - approxOmitMarkerLen - headTarget).coerceAtLeast(120)
+        val headSlice = sliceHeadOnLineBoundary(preview, headTarget)
+        val tailSlice = sliceTailOnLineBoundary(preview, tailTarget, minStart = headSlice.length)
+        val omittedChars = (preview.length - headSlice.length - tailSlice.length).coerceAtLeast(1)
+        val marker = "\n...(omitted $omittedChars chars; see Full report file)...\n"
+        val combined = "$outlinePrefix$headSlice$marker$tailSlice"
+        return if (combined.length <= maxChars) {
+            combined
+        } else {
+            val overflow = combined.length - maxChars
+            val trimmedHead = headSlice.dropLast(overflow.coerceAtMost((headSlice.length - 64).coerceAtLeast(0))).trimEnd()
+            val recomputedOmitted = (preview.length - trimmedHead.length - tailSlice.length).coerceAtLeast(1)
+            val finalMarker = "\n...(omitted $recomputedOmitted chars; see Full report file)...\n"
+            val adjusted = "$outlinePrefix$trimmedHead$finalMarker$tailSlice"
+            if (adjusted.length <= maxChars) adjusted else trimWithEllipsis(adjusted, maxChars)
+        }
+    }
+
+    private fun extractMarkdownOutlineLine(text: String, maxOutlineChars: Int): String? {
+        val headings = mutableListOf<String>()
+        var inFence = false
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            val nl = text.indexOf('\n', i)
+            val end = if (nl < 0) len else nl
+            val line = text.substring(i, end).trim()
+            if (line.startsWith("```")) {
+                inFence = !inFence
+            } else if (!inFence && line.startsWith("#")) {
+                var hashes = 0
+                while (hashes < line.length && hashes < 3 && line[hashes] == '#') hashes++
+                if (hashes in 1..3 && hashes < line.length && line[hashes] == ' ') {
+                    val title = line.substring(hashes + 1).trim().replace(Regex("\\s+"), " ")
+                    if (title.isNotEmpty()) {
+                        headings += title
+                    }
+                }
+            }
+            if (nl < 0) break
+            i = nl + 1
+        }
+        if (headings.size < 2) return null
+        val prefix = "Sections: "
+        val sb = StringBuilder(minOf(maxOutlineChars, 720))
+        sb.append(prefix)
+        var added = 0
+        for (idx in headings.indices) {
+            val h = if (headings[idx].length > 72) headings[idx].take(69) + "..." else headings[idx]
+            val sep = if (added == 0) "" else " | "
+            if (sb.length + sep.length + h.length > maxOutlineChars - 18) {
+                val rest = headings.size - idx
+                if (rest > 0 && sb.length + 16 <= maxOutlineChars) {
+                    sb.append(" (+$rest more)")
+                }
+                break
+            }
+            sb.append(sep).append(h)
+            added++
+        }
+        return if (added >= 2) sb.toString() else null
+    }
+
+    private fun sliceHeadOnLineBoundary(text: String, targetChars: Int): String {
+        if (targetChars >= text.length) return text
+        val hard = text.substring(0, targetChars.coerceAtLeast(1))
+        val lastNl = hard.lastIndexOf('\n')
+        return if (lastNl >= (targetChars * 3) / 5) hard.substring(0, lastNl).trimEnd() else hard.trimEnd()
+    }
+
+    private fun sliceTailOnLineBoundary(text: String, targetChars: Int, minStart: Int): String {
+        val rawStart = (text.length - targetChars).coerceAtLeast(minStart)
+        if (rawStart >= text.length) return ""
+        val nl = text.indexOf('\n', rawStart)
+        val alignedStart = if (nl >= 0 && nl - rawStart <= targetChars / 3 && nl + 1 < text.length) nl + 1 else rawStart
+        return text.substring(alignedStart).trimStart()
     }
 
     private fun formatParallelHandoffsSection(
