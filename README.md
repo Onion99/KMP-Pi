@@ -41,6 +41,13 @@ pik
 
 进入 TUI 后直接玩就行：配置CLI或模型，`/loop` 打开可视化编排，扔个目标就可以挂机了。
 
+
+<br />
+
+---
+
+<p align="center"><strong>一边娱乐，一边燃烧，杜绝浪费。</strong></p>
+
 <br />
 
 ## CLI 模式支持
@@ -89,12 +96,5 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 
 </details>
 
-<br />
-
----
-
-<p align="center"><strong>一边娱乐，一边燃烧，杜绝浪费。</strong></p>
-
-<br />
 
 > Money is a bit tight for me right now. If there's any remote work I can help out with, I'd be happy to pitch in and give it my all. Thanks for checking out this project and taking the time to read this.
