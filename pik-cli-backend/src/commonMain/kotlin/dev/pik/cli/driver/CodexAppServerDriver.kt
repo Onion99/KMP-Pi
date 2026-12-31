@@ -16,6 +16,7 @@ import dev.pik.ai.model.Usage
 import dev.pik.ai.util.PikLock
 import dev.pik.ai.util.contentText
 import dev.pik.ai.util.createPikLock
+import dev.pik.ai.util.currentTimeMillis
 import dev.pik.cli.config.CliEnvPolicy
 import dev.pik.cli.config.CliEnvSanitizer
 import dev.pik.cli.config.CliMcpMode
@@ -131,7 +132,18 @@ public class CodexAppServerDriver(
         @Volatile var activeTurn: ActiveTurnSink? = null
         @Volatile var compactSignal: CompletableDeferred<Boolean>? = null
         @Volatile var cachedDiscoveredModels: List<Model>? = null
+        @Volatile var cachedDiscoveredModelsAtMs: Long = 0L
         @Volatile var serverVersion: String? = null
+
+        fun updateCachedDiscoveredModels(models: List<Model>) {
+            cachedDiscoveredModels = models
+            cachedDiscoveredModelsAtMs = currentTimeMillis()
+        }
+
+        fun freshCachedDiscoveredModels(ttlMs: Long = WARM_MODELS_CACHE_TTL_MS): List<Model>? =
+            cachedDiscoveredModels?.takeIf {
+                it.isNotEmpty() && (currentTimeMillis() - cachedDiscoveredModelsAtMs) < ttlMs
+            }
         val loadedThreads: MutableSet<String> = LinkedHashSet()
         val threadModels: MutableMap<String, String> = LinkedHashMap()
 
@@ -224,21 +236,29 @@ public class CodexAppServerDriver(
         job.start()
     }
 
-    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> =
+        discoverModels(config, forceRefresh = false)
+
+    override suspend fun discoverModels(
+        config: SingleCliBackendConfig,
+        forceRefresh: Boolean,
+    ): List<Model> {
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "codex"
         val exe = executableResolver(cmd, null) ?: return emptyList()
 
         // Fast path: reuse models already cached on a warm idle `codex app-server` connection
-        // (0 RPCs / <0.05 ms), or query once over the warm connection and cache for subsequent calls.
+        // (0 RPCs / <0.05 ms), or query live over the warm connection and update the cache.
         val warmModels = try {
             processPool.tryWithIdleResource<CodexAppServerConnection, List<Model>>(
                 providerId = providerId,
                 predicate = { key, _ -> key.configFingerprint.startsWith("$cmd|") },
                 block = { conn ->
-                    conn.cachedDiscoveredModels?.takeIf { it.isNotEmpty() }?.let { return@tryWithIdleResource it }
+                    if (!forceRefresh) {
+                        conn.freshCachedDiscoveredModels()?.let { return@tryWithIdleResource it }
+                    }
                     val queried = queryModelList(conn.client)
-                    if (queried.isNotEmpty()) conn.cachedDiscoveredModels = queried
+                    if (queried.isNotEmpty()) conn.updateCachedDiscoveredModels(queried)
                     queried
                 },
             )
@@ -1156,7 +1176,7 @@ public class CodexAppServerDriver(
                     try {
                         if (conn.isAlive && conn.cachedDiscoveredModels == null) {
                             val models = runCatching { queryModelList(conn.client) }.getOrNull()
-                            if (!models.isNullOrEmpty()) conn.cachedDiscoveredModels = models
+                            if (!models.isNullOrEmpty()) conn.updateCachedDiscoveredModels(models)
                         }
                         conn.isAlive
                     } finally {

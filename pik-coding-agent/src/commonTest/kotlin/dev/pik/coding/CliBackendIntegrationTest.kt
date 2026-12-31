@@ -511,13 +511,20 @@ class CliBackendIntegrationTest {
         assertTrue("claude-cli/default" in output && "fallback" in output)
         assertTrue("agy-cli/default" in output && "fallback" in output)
 
-        // ModelSelectorModal live update preserves filter query and updates list in-place
+        // ModelSelectorModal live update preserves filter query, updates list in-place, and supports Ctrl+R refresh
+        var refreshRequests = 0
         val modal = ModelSelectorModal(
             items = listOf(ModelSelectorItem(Model("default", "Codex CLI (Default)", KnownApi.CLI_CODEX, KnownProvider.CODEX_CLI, ""), isCurrent = true, isAvailable = true)),
             initialEffort = ThinkingLevel.MEDIUM,
             onApply = { _, _ -> },
+            onSaveDefault = { _, _ -> },
             onCancel = {},
+            onRefresh = { refreshRequests++ },
         )
+        val renderedHint = stripAnsi(modal.render(88).last())
+        assertTrue("Ctrl+R refresh" in renderedHint, "Wide ModelSelectorModal hint must advertise Ctrl+R refresh: $renderedHint")
+        modal.handleInput("\u0012") // Ctrl+R
+        assertEquals(1, refreshRequests, "Ctrl+R must invoke ModelSelectorModal onRefresh callback")
         modal.handleInput("6-luna")
         assertEquals(0, modal.getFilteredCount())
         modal.updateItems(codexLive.map { ModelSelectorItem(it, isCurrent = false, isAvailable = true) })

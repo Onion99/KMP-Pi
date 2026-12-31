@@ -503,6 +503,7 @@ public class ModelSelectorModal(
     private val onApply: (model: Model, effort: ThinkingLevel) -> Unit,
     private val onSaveDefault: ((model: Model, effort: ThinkingLevel) -> Unit)? = null,
     private val onCancel: () -> Unit,
+    private val onRefresh: (() -> Unit)? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
@@ -744,6 +745,9 @@ public class ModelSelectorModal(
                 val chosen = getSelectedItem() ?: return
                 onSaveDefault.invoke(chosen.model, clampThinkingLevel(chosen.model, desiredEffort))
             }
+            (parsed == "ctrl+r" || "app.models.refresh" in actions) && onRefresh != null -> {
+                onRefresh.invoke()
+            }
             "tui.select.up" in actions -> {
                 if (filtered.isNotEmpty()) {
                     selectedIndex = if (selectedIndex <= 0) filtered.lastIndex else selectedIndex - 1
@@ -946,7 +950,11 @@ public class ModelSelectorModal(
             val escAction = if (hasQuery) "Esc clear" else "Esc close"
             val hintText = when {
                 width < 44 -> "↑↓ model · ←→ effort · Enter save · $escAction"
+                onSaveDefault != null && onRefresh != null && width >= 76 ->
+                    "↑↓ model · ←→ effort · Tab scope · Ctrl+R refresh · Enter/Ctrl+S save · $escAction"
                 onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter/Ctrl+S save default · $escAction"
+                onRefresh != null && width >= 70 ->
+                    "↑↓ model · ←→ effort · Tab scope · Ctrl+R refresh · Enter select · $escAction"
                 else -> "↑↓ model · ←→ effort · Tab scope · Enter select · $escAction"
             }
             InteractiveTheme.muted(truncateToWidth(hintText, width)).also {

@@ -10,6 +10,7 @@ import dev.pik.ai.model.StopReason
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.util.PikLock
 import dev.pik.ai.util.createPikLock
+import dev.pik.ai.util.currentTimeMillis
 import dev.pik.cli.config.CliEnvPolicy
 import dev.pik.cli.config.CliEnvSanitizer
 import dev.pik.cli.config.CliMcpMode
@@ -114,6 +115,17 @@ public open class AcpCliDriver(
         @Volatile var activeSink: ActiveAcpSink? = null
         @Volatile var prewarmedSession: PrewarmedAcpSession? = null
         @Volatile var cachedDiscoveredModels: List<Model>? = null
+        @Volatile var cachedDiscoveredModelsAtMs: Long = 0L
+
+        fun updateCachedDiscoveredModels(models: List<Model>) {
+            cachedDiscoveredModels = models
+            cachedDiscoveredModelsAtMs = currentTimeMillis()
+        }
+
+        fun freshCachedDiscoveredModels(ttlMs: Long = WARM_MODELS_CACHE_TTL_MS): List<Model>? =
+            cachedDiscoveredModels?.takeIf {
+                it.isNotEmpty() && (currentTimeMillis() - cachedDiscoveredModelsAtMs) < ttlMs
+            }
         val liveSessions: MutableSet<String> = LinkedHashSet()
         val sessionModels: MutableMap<String, String> = LinkedHashMap()
         val sessionConfigOptions: MutableMap<String, Map<String, AcpProtocol.AcpConfigOption>> = LinkedHashMap()
@@ -279,11 +291,13 @@ public open class AcpCliDriver(
         )
     }
 
-    protected suspend fun tryDiscoverModelsFromWarmPool(): List<Model>? =
+    protected suspend fun tryDiscoverModelsFromWarmPool(forceRefresh: Boolean = false): List<Model>? =
         processPool.tryWithIdleResource<AcpConnection, List<Model>>(
             providerId = providerId,
             block = { conn ->
-                conn.cachedDiscoveredModels?.takeIf { it.isNotEmpty() }?.let { return@tryWithIdleResource it }
+                if (!forceRefresh) {
+                    conn.freshCachedDiscoveredModels()?.let { return@tryWithIdleResource it }
+                }
                 val discoveryCwd = cliCurrentWorkingDir()
                 val sessionRes = runCatching {
                     conn.client.request(
@@ -293,7 +307,7 @@ public open class AcpCliDriver(
                     ) as? JsonObject
                 }.getOrNull() ?: return@tryWithIdleResource emptyList()
                 val models = parseModelsFromAcpSession(sessionRes)
-                if (models.isNotEmpty()) conn.cachedDiscoveredModels = models
+                if (models.isNotEmpty()) conn.updateCachedDiscoveredModels(models)
                 val sid = sessionRes.str("sessionId")
                 if (sid != null) {
                     val parsedCfg = AcpProtocol.parseConfigOptions(sessionRes)
@@ -322,11 +336,17 @@ public open class AcpCliDriver(
             },
         )?.takeIf { it.isNotEmpty() }
 
-    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> =
+        discoverModels(config, forceRefresh = false)
+
+    override suspend fun discoverModels(
+        config: SingleCliBackendConfig,
+        forceRefresh: Boolean,
+    ): List<Model> {
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: defaultCommand
         val exe = executableResolver(cmd, null) ?: return emptyList()
-        tryDiscoverModelsFromWarmPool()?.let { return it }
+        tryDiscoverModelsFromWarmPool(forceRefresh = forceRefresh)?.let { return it }
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
         var client: JsonRpcStdioClient? = null
@@ -839,7 +859,7 @@ public open class AcpCliDriver(
                                         ?: parsedCfg["model"]?.currentValue
                                     val discovered = parseModelsFromAcpSession(sessionRes)
                                     if (discovered.isNotEmpty()) {
-                                        conn.cachedDiscoveredModels = discovered
+                                        conn.updateCachedDiscoveredModels(discovered)
                                     }
                                     val effectiveModel = applyAcpSessionConfig(
                                         conn = conn,
@@ -1018,7 +1038,7 @@ public open class AcpCliDriver(
         if (parsedCfg.isNotEmpty()) conn.sessionConfigOptions[sid] = parsedCfg
         if (conn.cachedDiscoveredModels.isNullOrEmpty()) {
             val discovered = parseModelsFromAcpSession(res)
-            if (discovered.isNotEmpty()) conn.cachedDiscoveredModels = discovered
+            if (discovered.isNotEmpty()) conn.updateCachedDiscoveredModels(discovered)
         }
         val curModel = (res["models"] as? JsonObject)?.str("currentModelId")
             ?: parsedCfg["model"]?.currentValue

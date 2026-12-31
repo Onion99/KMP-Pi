@@ -54,7 +54,8 @@ import kotlin.coroutines.ContinuationInterceptor
 
 private const val CLI_DISCOVERY_CACHE_VERSION: Int = 4
 private const val DISK_PROBE_TTL_MS: Long = 600_000L // 10 minutes (invalidated immediately on exe/auth mtime change)
-private const val DISK_MODELS_TTL_MS: Long = 86_400_000L // 24 hours (invalidated immediately on exe/auth mtime change)
+private const val DISK_MODELS_TTL_MS: Long = 86_400_000L // 24 hours max stale-serve ceiling for instant sync startup hydration
+private const val DISK_MODELS_SOFT_TTL_MS: Long = 900_000L // 15 minutes soft freshness TTL before background stale-while-revalidate
 private const val NEGATIVE_MODELS_CACHE_TTL_MS: Long = 30_000L // Short in-memory backoff when an installed CLI fails discovery
 private const val DISK_NEGATIVE_MODELS_TTL_MS: Long = 300_000L // 5 minutes on disk (invalidated immediately on exe/auth/PATH change or --refresh)
 
@@ -101,9 +102,10 @@ public class CliBackendRegistry(
     initialDrivers: List<CliDriver>? = null,
     private val pathEnvFingerprintProvider: () -> String = ::cliPathEnvFingerprint,
     private val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val diskModelsSoftTtlMs: Long = DISK_MODELS_SOFT_TTL_MS,
 ) {
     private data class MemModelsEntry(
-        val updatedAtMs: Long,
+        val expiresAtMs: Long,
         val models: List<Model>,
         val exePresent: Boolean,
     )
@@ -228,6 +230,7 @@ public class CliBackendRegistry(
             authMetadataFingerprintProvider = authMetadataFingerprintProvider,
             pathEnvFingerprintProvider = pathEnvFingerprintProvider,
             backgroundDispatcher = backgroundDispatcher,
+            diskModelsSoftTtlMs = diskModelsSoftTtlMs,
         )
         if (settings != null) {
             forked.syncCustomAcpDrivers(settings)
@@ -383,8 +386,7 @@ public class CliBackendRegistry(
         if (!forceRefresh) {
             val memHit = lock.withLock {
                 modelsCache[norm]?.let { entry ->
-                    val ttl = if (entry.models.isNotEmpty() || !entry.exePresent) modelsCacheTtlMs else NEGATIVE_MODELS_CACHE_TTL_MS
-                    if (now - entry.updatedAtMs < ttl) entry.models else null
+                    if (now < entry.expiresAtMs) entry.models else null
                 }
             }
             if (memHit != null) return memHit
@@ -400,29 +402,65 @@ public class CliBackendRegistry(
         }
 
         var resolvedIdentity: ResolvedProviderIdentity? = null
+        var staleFallbackModels: List<Model>? = null
         if (!forceRefresh && diskEntry != null) {
             val cachedModels = diskEntry.models
             if (cachedModels != null) {
-                val diskTtl = if (cachedModels.isNotEmpty() || diskEntry.executablePath == null) {
-                    DISK_MODELS_TTL_MS
-                } else {
-                    DISK_NEGATIVE_MODELS_TTL_MS
-                }
-                if (now - diskEntry.modelsUpdatedAtMs < diskTtl) {
-                    val id = validateOrResolveIdentity(
-                        providerId = norm,
-                        cfg = cfg,
-                        cached = diskEntry,
-                        // Only direct-stat when the binary was previously found; if previously missing,
-                        // still probe PATH so newly installed CLIs are picked up immediately.
-                        allowDirectStatFastPath = diskEntry.executablePath != null,
-                    )
-                    resolvedIdentity = id
-                    if (id.fingerprint == diskEntry.fingerprint) {
-                        lock.withLock {
-                            modelsCache[norm] = MemModelsEntry(now, cachedModels, exePresent = id.exe != null)
+                val ageMs = now - diskEntry.modelsUpdatedAtMs
+                if (cachedModels.isNotEmpty()) {
+                    if (ageMs < DISK_MODELS_TTL_MS) {
+                        val id = validateOrResolveIdentity(
+                            providerId = norm,
+                            cfg = cfg,
+                            cached = diskEntry,
+                            allowDirectStatFastPath = diskEntry.executablePath != null,
+                        )
+                        resolvedIdentity = id
+                        if (id.fingerprint == diskEntry.fingerprint) {
+                            if (ageMs < diskModelsSoftTtlMs) {
+                                val diskFreshUntil = diskEntry.modelsUpdatedAtMs + diskModelsSoftTtlMs
+                                lock.withLock {
+                                    modelsCache[norm] = MemModelsEntry(
+                                        expiresAtMs = minOf(now + modelsCacheTtlMs, diskFreshUntil),
+                                        models = cachedModels,
+                                        exePresent = id.exe != null,
+                                    )
+                                }
+                                return cachedModels
+                            }
+                            // Stale-while-revalidate window (soft TTL .. 24h): trigger background refresh,
+                            // preserving these valid cached models if the live CLI refresh fails transiently.
+                            staleFallbackModels = cachedModels
                         }
-                        return cachedModels
+                    }
+                } else {
+                    val diskTtl = if (diskEntry.executablePath == null) {
+                        DISK_MODELS_TTL_MS
+                    } else {
+                        DISK_NEGATIVE_MODELS_TTL_MS
+                    }
+                    if (ageMs < diskTtl) {
+                        val id = validateOrResolveIdentity(
+                            providerId = norm,
+                            cfg = cfg,
+                            cached = diskEntry,
+                            // Only direct-stat when the binary was previously found; if previously missing,
+                            // still probe PATH so newly installed CLIs are picked up immediately.
+                            allowDirectStatFastPath = diskEntry.executablePath != null,
+                        )
+                        resolvedIdentity = id
+                        if (id.fingerprint == diskEntry.fingerprint) {
+                            val memTtl = if (id.exe == null) modelsCacheTtlMs else NEGATIVE_MODELS_CACHE_TTL_MS
+                            val diskFreshUntil = diskEntry.modelsUpdatedAtMs + diskTtl
+                            lock.withLock {
+                                modelsCache[norm] = MemModelsEntry(
+                                    expiresAtMs = minOf(now + memTtl, diskFreshUntil),
+                                    models = cachedModels,
+                                    exePresent = id.exe != null,
+                                )
+                            }
+                            return cachedModels
+                        }
                     }
                 }
             }
@@ -432,7 +470,11 @@ public class CliBackendRegistry(
         val identity = resolvedIdentity ?: resolveProviderIdentity(norm, cfg)
         if (identity.exe == null) {
             lock.withLock {
-                modelsCache[norm] = MemModelsEntry(now, emptyList(), exePresent = false)
+                modelsCache[norm] = MemModelsEntry(
+                    expiresAtMs = now + modelsCacheTtlMs,
+                    models = emptyList(),
+                    exePresent = false,
+                )
                 if (discoveryCachePath != null) {
                     recordDiskModelsLocked(norm, identity, now, emptyList())
                 }
@@ -448,6 +490,8 @@ public class CliBackendRegistry(
             driver = driver,
             cfg = cfg,
             identity = identity,
+            forceRefresh = forceRefresh,
+            staleFallbackModels = staleFallbackModels,
             deferDiskFlush = deferDiskFlush,
         )
     }
@@ -457,9 +501,15 @@ public class CliBackendRegistry(
         driver: CliDriver,
         cfg: SingleCliBackendConfig,
         identity: ResolvedProviderIdentity,
+        forceRefresh: Boolean,
+        staleFallbackModels: List<Model>?,
         deferDiskFlush: Boolean,
     ): List<Model> {
-        val flightKey = "$norm|${identity.fingerprint}"
+        val flightKey = if (forceRefresh) {
+            "$norm|${identity.fingerprint}|force"
+        } else {
+            "$norm|${identity.fingerprint}"
+        }
         val (flight, isOwner) = lock.withLock {
             val existing = inFlightDiscoveries[flightKey]
             if (existing != null && !existing.deferred.isCompleted) {
@@ -478,21 +528,42 @@ public class CliBackendRegistry(
             lock.withLock { activeFlightScopes.add(flightScope) }
             val job = flightScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    val models = driver.discoverModels(cfg)
+                    val discovered = driver.discoverModels(cfg, forceRefresh = forceRefresh)
                     val completedAt = clockMs()
+                    val preservedStale = discovered.isEmpty() && !forceRefresh && !staleFallbackModels.isNullOrEmpty()
+                    val effectiveModels = if (preservedStale) staleFallbackModels else discovered
                     lock.withLock {
-                        modelsCache[norm] = MemModelsEntry(completedAt, models, exePresent = true)
-                        if (discoveryCachePath != null) {
-                            recordDiskModelsLocked(norm, identity, completedAt, models)
+                        if (preservedStale) {
+                            // Keep existing non-empty disk cache intact on transient refresh failure,
+                            // and apply short in-memory backoff before retrying.
+                            modelsCache[norm] = MemModelsEntry(
+                                expiresAtMs = completedAt + NEGATIVE_MODELS_CACHE_TTL_MS,
+                                models = effectiveModels,
+                                exePresent = true,
+                            )
+                        } else {
+                            val memTtl = if (effectiveModels.isNotEmpty()) {
+                                modelsCacheTtlMs
+                            } else {
+                                NEGATIVE_MODELS_CACHE_TTL_MS
+                            }
+                            modelsCache[norm] = MemModelsEntry(
+                                expiresAtMs = completedAt + memTtl,
+                                models = effectiveModels,
+                                exePresent = true,
+                            )
+                            if (discoveryCachePath != null) {
+                                recordDiskModelsLocked(norm, identity, completedAt, effectiveModels)
+                            }
                         }
                         if (inFlightDiscoveries[flightKey] === flight) {
                             inFlightDiscoveries.remove(flightKey)
                         }
                     }
-                    if (!deferDiskFlush) {
+                    if (!deferDiskFlush && !preservedStale) {
                         flushDiskCache()
                     }
-                    flight.deferred.complete(models)
+                    flight.deferred.complete(effectiveModels)
                 } catch (ce: CancellationException) {
                     lock.withLock {
                         if (inFlightDiscoveries[flightKey] === flight) {
@@ -669,7 +740,7 @@ public class CliBackendRegistry(
 
             val (memHit, diskEntry) = lock.withLock {
                 val mem = modelsCache[norm]?.let { entry ->
-                    if (entry.models.isNotEmpty() && now - entry.updatedAtMs < modelsCacheTtlMs) entry.models else null
+                    if (entry.models.isNotEmpty() && now < entry.expiresAtMs) entry.models else null
                 }
                 val disk = if (mem == null && discoveryCachePath != null) diskEntries[norm] else null
                 mem to disk
@@ -690,8 +761,18 @@ public class CliBackendRegistry(
                 precomputedPathFp = curPathFp,
             )
             if (identity.exe != null && identity.fingerprint == diskEntry.fingerprint) {
-                lock.withLock {
-                    modelsCache[norm] = MemModelsEntry(now, cachedModels, exePresent = true)
+                // Only promote to fresh in-memory cache when still within the soft freshness TTL;
+                // stale entries (soft TTL .. 24h) still hydrate startup synchronously while letting
+                // background `discoverModels(forceRefresh = false)` revalidate asynchronously.
+                val diskFreshUntil = diskEntry.modelsUpdatedAtMs + diskModelsSoftTtlMs
+                if (now < diskFreshUntil) {
+                    lock.withLock {
+                        modelsCache[norm] = MemModelsEntry(
+                            expiresAtMs = minOf(now + modelsCacheTtlMs, diskFreshUntil),
+                            models = cachedModels,
+                            exePresent = true,
+                        )
+                    }
                 }
                 out[norm] = cachedModels
             }

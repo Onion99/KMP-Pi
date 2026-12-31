@@ -120,6 +120,8 @@ public data class CliTurnOutcome(
     val resolvedModel: String? = null,
 )
 
+internal const val WARM_MODELS_CACHE_TTL_MS: Long = 300_000L
+
 public interface CliDriver {
     public val providerId: String
     public val api: String
@@ -127,6 +129,10 @@ public interface CliDriver {
 
     public suspend fun probeStatus(config: SingleCliBackendConfig): CliProbeStatus
     public suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> = emptyList()
+    public suspend fun discoverModels(
+        config: SingleCliBackendConfig,
+        forceRefresh: Boolean,
+    ): List<Model> = discoverModels(config)
     public suspend fun executeTurn(
         request: CliTurnRequest,
         emit: AgentEventSink,

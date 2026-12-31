@@ -15,6 +15,7 @@ import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.model.Usage
 import dev.pik.ai.util.PikLock
 import dev.pik.ai.util.createPikLock
+import dev.pik.ai.util.currentTimeMillis
 import dev.pik.cli.config.CliEnvPolicy
 import dev.pik.cli.config.CliEnvSanitizer
 import dev.pik.cli.config.CliMcpMode
@@ -124,8 +125,19 @@ public class ClaudeStreamJsonDriver(
         @Volatile var currentModelId: String?,
         @Volatile var sessionId: String?,
         @Volatile var cachedDiscoveredModels: List<Model>? = null,
+        @Volatile var cachedDiscoveredModelsAtMs: Long = 0L,
     ) : PooledCliResource {
         private var reqCounter: Long = 1L
+
+        fun updateCachedDiscoveredModels(models: List<Model>) {
+            cachedDiscoveredModels = models
+            cachedDiscoveredModelsAtMs = currentTimeMillis()
+        }
+
+        fun freshCachedDiscoveredModels(ttlMs: Long = WARM_MODELS_CACHE_TTL_MS): List<Model>? =
+            cachedDiscoveredModels?.takeIf {
+                it.isNotEmpty() && (currentTimeMillis() - cachedDiscoveredModelsAtMs) < ttlMs
+            }
 
         override val isAlive: Boolean
             get() = process.isAlive
@@ -196,21 +208,29 @@ public class ClaudeStreamJsonDriver(
         }
     }
 
-    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> =
+        discoverModels(config, forceRefresh = false)
+
+    override suspend fun discoverModels(
+        config: SingleCliBackendConfig,
+        forceRefresh: Boolean,
+    ): List<Model> {
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "claude"
         val exe = executableResolver(cmd, null) ?: return emptyList()
-        // Reuse models already discovered during prewarm on an idle pooled Claude stream-json connection.
-        val warmModels = processPool.tryWithIdleResource<ClaudePersistentConnection, List<Model>>(
-            providerId = providerId,
-            block = { conn ->
-                conn.cachedDiscoveredModels?.takeIf { it.isNotEmpty() }?.let { return@tryWithIdleResource it }
-                val models = queryInitializeModels(conn.process)
-                if (models.isNotEmpty()) conn.cachedDiscoveredModels = models
-                models
-            },
-        )?.takeIf { it.isNotEmpty() }
-        if (warmModels != null) return warmModels
+        if (!forceRefresh) {
+            // Reuse models already discovered during prewarm on an idle pooled Claude stream-json connection.
+            val warmModels = processPool.tryWithIdleResource<ClaudePersistentConnection, List<Model>>(
+                providerId = providerId,
+                block = { conn ->
+                    conn.freshCachedDiscoveredModels()?.let { return@tryWithIdleResource it }
+                    val models = queryInitializeModels(conn.process)
+                    if (models.isNotEmpty()) conn.updateCachedDiscoveredModels(models)
+                    models
+                },
+            )?.takeIf { it.isNotEmpty() }
+            if (warmModels != null) return warmModels
+        }
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         var proc: StdioLineProcess? = null
         var handedOff = false
@@ -233,6 +253,18 @@ public class ClaudeStreamJsonDriver(
             val models = queryInitializeModels(proc)
             launchAsyncTeardown(proc)
             handedOff = true
+            if (models.isNotEmpty()) {
+                try {
+                    processPool.tryWithIdleResource<ClaudePersistentConnection, Unit>(
+                        providerId = providerId,
+                        block = { conn -> conn.updateCachedDiscoveredModels(models) },
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Best-effort pool sync
+                }
+            }
             models
         } catch (ce: CancellationException) {
             throw ce
@@ -349,7 +381,7 @@ public class ClaudeStreamJsonDriver(
                     try {
                         if (conn.isAlive && conn.cachedDiscoveredModels == null) {
                             val models = runCatching { queryInitializeModels(conn.process) }.getOrDefault(emptyList())
-                            if (models.isNotEmpty()) conn.cachedDiscoveredModels = models
+                            if (models.isNotEmpty()) conn.updateCachedDiscoveredModels(models)
                         }
                         conn.isAlive
                     } finally {

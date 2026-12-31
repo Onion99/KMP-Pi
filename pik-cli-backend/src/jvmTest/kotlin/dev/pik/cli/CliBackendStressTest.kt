@@ -810,4 +810,118 @@ class CliBackendStressTest {
             cacheFile.delete()
         }
     }
+
+    @Test
+    fun diskCacheStaleWhileRevalidateRevalidatesAfterSoftTtlAndPreservesStaleOnTransientFailure(): Unit = runBlocking(Dispatchers.Default) {
+        val cacheFile = Files.createTempFile("pik-cli-swr-", ".json").toFile()
+        cacheFile.delete()
+        try {
+            var fakeNowMs = 1_000_000_000L
+            val spawns = AtomicInteger(0)
+            var liveModels: List<Model> = listOf(
+                Model("gemini-helium", "Gemini Helium (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true),
+                Model("claude-opus-5-5", "Claude Opus 5.5 (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true),
+            )
+            val agyDriver = object : CliDriver {
+                override val providerId = KnownProvider.AGY_CLI
+                override val api = KnownApi.CLI_AGY
+                override val capabilities = dev.pik.agent.RuntimeCapabilities(executesToolsExternally = true)
+                override suspend fun probeStatus(config: SingleCliBackendConfig) =
+                    CliProbeStatus(providerId, CliAvailabilityState.READY, "/bin/agy")
+                override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> =
+                    discoverModels(config, forceRefresh = false)
+                override suspend fun discoverModels(config: SingleCliBackendConfig, forceRefresh: Boolean): List<Model> {
+                    spawns.incrementAndGet()
+                    return liveModels
+                }
+                override suspend fun executeTurn(
+                    request: CliTurnRequest,
+                    emit: dev.pik.agent.AgentEventSink,
+                    onLiveSteerSink: ((suspend (AgentMessage) -> Boolean)?) -> Unit,
+                ) = CliTurnOutcome(emptyList(), null, "agy")
+                override fun loginCommand(config: SingleCliBackendConfig) = "agy" to listOf("login")
+            }
+            val settings = CliBackendsSettings()
+
+            fun newReg() = CliBackendRegistry(
+                processPool = CliProcessPool(enableBackgroundReaper = false),
+                discoveryCachePath = cacheFile.absolutePath,
+                clockMs = { fakeNowMs },
+                executableResolver = { cmd, _ -> if (cmd == "agy") "/bin/agy" else null },
+                fileFingerprintProvider = { "100|500" },
+                authMetadataFingerprintProvider = { "oauth_creds.json:0;settings.json:100:50" },
+                pathEnvFingerprintProvider = { "path:v1" },
+                platformSupported = { true },
+                initialDrivers = listOf(agyDriver),
+                diskModelsSoftTtlMs = 900_000L,
+            )
+
+            // 1. T=0: Cold discovery caches partial 2-model snapshot to disk.
+            val r1 = newReg()
+            assertEquals(listOf("gemini-helium", "claude-opus-5-5"), r1.discoverModels(KnownProvider.AGY_CLI, settings).map { it.id })
+            assertEquals(1, spawns.get())
+            r1.closeAll()
+
+            // 2. T=+5m (<15m soft TTL): Fresh process hydrates synchronously AND background discoverModels hits cache (0 spawns).
+            fakeNowMs += 300_000L
+            val r2 = newReg()
+            val syncFresh = r2.getCachedModelsByProviderSync(settings)
+            assertEquals(listOf("gemini-helium", "claude-opus-5-5"), syncFresh[KnownProvider.AGY_CLI]?.map { it.id })
+            assertEquals(listOf("gemini-helium", "claude-opus-5-5"), r2.discoverModels(KnownProvider.AGY_CLI, settings).map { it.id })
+            assertEquals(1, spawns.get(), "Within soft TTL, background discovery must not re-spawn")
+            r2.closeAll()
+
+            // 3. T=+20m (>15m soft TTL, <24h ceiling):
+            //    - Startup sync hydration STILL serves the 2 cached models immediately (0 spawns).
+            //    - Transient live failure (emptyList) preserves the valid 2 cached models on disk and backs off 30s.
+            fakeNowMs += 900_000L
+            liveModels = emptyList()
+            val r3 = newReg()
+            val syncStale = r3.getCachedModelsByProviderSync(settings)
+            assertEquals(listOf("gemini-helium", "claude-opus-5-5"), syncStale[KnownProvider.AGY_CLI]?.map { it.id })
+            assertEquals(1, spawns.get(), "Sync hydration must never spawn")
+
+            val afterTransientFail = r3.discoverModels(KnownProvider.AGY_CLI, settings, forceRefresh = false)
+            assertEquals(listOf("gemini-helium", "claude-opus-5-5"), afterTransientFail.map { it.id })
+            assertEquals(2, spawns.get(), "Stale entry past soft TTL must trigger background revalidation")
+
+            // Immediate retry within 30s backoff must reuse preserved stale models without hammering CLI
+            val withinBackoff = r3.discoverModels(KnownProvider.AGY_CLI, settings, forceRefresh = false)
+            assertEquals(listOf("gemini-helium", "claude-opus-5-5"), withinBackoff.map { it.id })
+            assertEquals(2, spawns.get(), "Transient failure must apply short backoff")
+            r3.closeAll()
+
+            // 4. T=+21m (past 30s backoff): Server recovers with full 4-model catalog -> SWR updates disk cache!
+            fakeNowMs += 60_000L
+            liveModels = listOf(
+                Model("gemini-4-neon", "Gemini Neon (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true),
+                Model("gemini-4-carbon", "Gemini Carbon (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true),
+                Model("gemini-helium", "Gemini Helium (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true),
+                Model("claude-opus-5-5", "Claude Opus 5.5 (AGY CLI)", KnownApi.CLI_AGY, KnownProvider.AGY_CLI, "", reasoning = true),
+            )
+            val r4 = newReg()
+            // Still hydrates the preserved 2-model disk cache synchronously (transient failure didn't wipe it)
+            assertEquals(listOf("gemini-helium", "claude-opus-5-5"), r4.getCachedModelsByProviderSync(settings)[KnownProvider.AGY_CLI]?.map { it.id })
+            // Background revalidation recovers all 4 models and persists them to disk
+            val recovered = r4.discoverModels(KnownProvider.AGY_CLI, settings, forceRefresh = false)
+            assertEquals(listOf("gemini-4-neon", "gemini-4-carbon", "gemini-helium", "claude-opus-5-5"), recovered.map { it.id })
+            assertEquals(3, spawns.get())
+            r4.closeAll()
+
+            // 5. Next process immediately hydrates all 4 models synchronously with 0 spawns
+            val r5 = newReg()
+            assertEquals(
+                listOf("gemini-4-neon", "gemini-4-carbon", "gemini-helium", "claude-opus-5-5"),
+                r5.getCachedModelsByProviderSync(settings)[KnownProvider.AGY_CLI]?.map { it.id },
+            )
+            assertEquals(
+                listOf("gemini-4-neon", "gemini-4-carbon", "gemini-helium", "claude-opus-5-5"),
+                r5.discoverModels(KnownProvider.AGY_CLI, settings, forceRefresh = false).map { it.id },
+            )
+            assertEquals(3, spawns.get(), "Recovered fresh disk cache must serve next process with 0 spawns")
+            r5.closeAll()
+        } finally {
+            cacheFile.delete()
+        }
+    }
 }

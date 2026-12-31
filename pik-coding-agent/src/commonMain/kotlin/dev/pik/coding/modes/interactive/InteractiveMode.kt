@@ -4331,6 +4331,15 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            onRefresh = if (session.cliBackendRegistry != null) {
+                {
+                    launchCliModelDiscovery(forceRefresh = true, showToastOnDone = true)
+                    activeOverlayComponent?.invalidate()
+                    tui.renderNow()
+                }
+            } else {
+                null
+            },
         )
         showModalComponent(
             title = "Select Model",

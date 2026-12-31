@@ -2789,4 +2789,123 @@ class CliDriversProtocolTests {
         driver.close()
         pool.closeAll()
     }
+
+    @Test
+    fun agyAndCodexForceRefreshBypassStaleWarmPoolModelsAndResyncPool() = runTest {
+        // 1. AGY: prewarm caches partial 2-model snapshot; non-forced discovery borrows warm pool,
+        //    forceRefresh=true bypasses warm pool to query live `agy models` and updates warm pool.
+        val agyPool = CliProcessPool(enableBackgroundReaper = false)
+        var agyOneShotRuns = 0
+        val agyDriver = AgyCliDriver(
+            processPool = agyPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/agy" },
+            platformSupported = { true },
+            commandRunner = OneShotCommandRunner { _, args, _, _, _, _ ->
+                if (args == listOf("models")) {
+                    agyOneShotRuns++
+                    CommandCaptureResult(
+                        exitCode = 0,
+                        stdout = """
+                            gemini-4-neon-high	Gemini Neon (High)
+                            gemini-4-neon-xhigh	Gemini Neon (XHigh)
+                            gemini-4-carbon-high	Gemini Carbon (High)
+                            gemini-helium-high	Gemini Helium (High)
+                            gemini-pro-orchestrator-neon	Orchestrator (Neon)
+                            claude-opus-5-5-high	Claude Opus 5.5 (High)
+                        """.trimIndent(),
+                        stderr = "",
+                    )
+                } else {
+                    CommandCaptureResult(0, "ok", "")
+                }
+            },
+            processFactory = LineProcessFactory { opts ->
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PikAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.7"}}}""")
+                            "session/new" -> emitStdout(
+                                """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"agy-partial","models":{"currentModelId":"gemini-helium-high","availableModels":[{"modelId":"gemini-helium-high","name":"Gemini Helium (High)"},{"modelId":"claude-opus-5-5-high","name":"Claude Opus 5.5 (High)"}]}}}""",
+                            )
+                        }
+                    },
+                )
+            },
+        )
+
+        assertTrue(agyDriver.prewarm("/repo", SingleCliBackendConfig()))
+        val warmBefore = agyDriver.discoverModels(SingleCliBackendConfig(), forceRefresh = false)
+        assertEquals(listOf("gemini-helium", "claude-opus-5-5"), warmBefore.map { it.id })
+        assertEquals(0, agyOneShotRuns, "Non-forced discovery must borrow fresh warm pool")
+
+        val forced = agyDriver.discoverModels(SingleCliBackendConfig(), forceRefresh = true)
+        assertEquals(
+            listOf("gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-pro-orchestrator-neon", "claude-opus-5-5"),
+            forced.map { it.id },
+        )
+        assertEquals(1, agyOneShotRuns, "forceRefresh=true must bypass stale warm pool models")
+
+        // Warm pool is now synchronized: next non-forced call gets all 5 models with 0 extra subprocesses
+        val warmAfter = agyDriver.discoverModels(SingleCliBackendConfig(), forceRefresh = false)
+        assertEquals(forced.map { it.id }, warmAfter.map { it.id })
+        assertEquals(1, agyOneShotRuns, "Warm pool must reflect forced refresh results")
+        agyDriver.close()
+        agyPool.closeAll()
+
+        // 2. Codex: forceRefresh=true re-queries live `model/list` over existing warm connection (0 extra spawns)
+        val codexPool = CliProcessPool(enableBackgroundReaper = false)
+        var codexSpawns = 0
+        var codexListRpcs = 0
+        var codexIncludeSecondModel = false
+        val codexDriver = CodexAppServerDriver(
+            processPool = codexPool,
+            backgroundDispatcher = StandardTestDispatcher(testScheduler),
+            executableResolver = { _, _ -> "/bin/codex" },
+            platformSupported = { true },
+            processFactory = LineProcessFactory { opts ->
+                codexSpawns++
+                FakeStdioLineProcess(
+                    options = opts,
+                    onStdinLine = { line ->
+                        val obj = PikAiJson.parseToJsonElement(line).jsonObject
+                        val method = obj["method"]?.jsonPrimitive?.contentOrNull
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        when (method) {
+                            "initialize" -> emitStdout("""{"id":$id,"result":{"userAgent":"codex/0.177.4"}}""")
+                            "model/list" -> {
+                                codexListRpcs++
+                                val second = if (codexIncludeSecondModel) """,{"id":"gpt-6.5-luna","displayName":"GPT-6.5-Luna","hidden":false,"isDefault":false}""" else ""
+                                emitStdout("""{"id":$id,"result":{"data":[{"id":"gpt-6-luna","displayName":"GPT-6-Luna","hidden":false,"isDefault":true}$second],"nextCursor":null}}""")
+                            }
+                        }
+                    },
+                )
+            },
+        )
+
+        assertTrue(codexDriver.prewarm("/repo", SingleCliBackendConfig()))
+        assertEquals(1, codexSpawns)
+        assertEquals(1, codexListRpcs)
+        assertEquals(listOf("gpt-6-luna"), codexDriver.discoverModels(SingleCliBackendConfig(), forceRefresh = false).map { it.id })
+        assertEquals(1, codexListRpcs, "Non-forced Codex discovery must reuse warm cached model list")
+
+        codexIncludeSecondModel = true
+        val codexForced = codexDriver.discoverModels(SingleCliBackendConfig(), forceRefresh = true)
+        assertEquals(listOf("gpt-6-luna", "gpt-6.5-luna"), codexForced.map { it.id })
+        assertEquals(1, codexSpawns, "Codex forceRefresh must reuse warm connection without spawning a second process")
+        assertEquals(2, codexListRpcs, "Codex forceRefresh must send a live model/list RPC")
+        assertEquals(
+            listOf("gpt-6-luna", "gpt-6.5-luna"),
+            codexDriver.discoverModels(SingleCliBackendConfig(), forceRefresh = false).map { it.id },
+        )
+        assertEquals(2, codexListRpcs, "Updated warm cache must serve subsequent non-forced calls")
+
+        codexDriver.close()
+        codexPool.closeAll()
+    }
 }

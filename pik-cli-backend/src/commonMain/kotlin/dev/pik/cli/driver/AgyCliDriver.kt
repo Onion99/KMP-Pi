@@ -174,19 +174,27 @@ public class AgyCliDriver(
         }
     }
 
-    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> {
+    override suspend fun discoverModels(config: SingleCliBackendConfig): List<Model> =
+        discoverModels(config, forceRefresh = false)
+
+    override suspend fun discoverModels(
+        config: SingleCliBackendConfig,
+        forceRefresh: Boolean,
+    ): List<Model> {
         if (!platformSupported()) return emptyList()
         val cmd = config.command?.takeIf { it.isNotBlank() } ?: "agy"
         val exe = executableResolver(cmd, null) ?: return emptyList()
-        // If a background `prewarm()` is already bootstrapping `agy acp --stdio`, await it so
-        // discovery borrows the warm pooled connection (0 extra spawns) instead of racing a ~2.1s
-        // throwaway `agy models` subprocess.
-        awaitInFlightPrewarm()
-        val warmModels = processPool.tryWithIdleResource<AcpConnection, List<Model>>(
-            providerId = providerId,
-            block = { conn -> conn.cachedDiscoveredModels.orEmpty() },
-        )?.takeIf { it.isNotEmpty() }
-        if (warmModels != null) return warmModels
+        if (!forceRefresh) {
+            // If a background `prewarm()` is already bootstrapping `agy acp --stdio`, await it so
+            // discovery borrows the warm pooled connection (0 extra spawns) instead of racing a ~2.1s
+            // throwaway `agy models` subprocess.
+            awaitInFlightPrewarm()
+            val warmModels = processPool.tryWithIdleResource<AcpConnection, List<Model>>(
+                providerId = providerId,
+                block = { conn -> conn.freshCachedDiscoveredModels().orEmpty() },
+            )?.takeIf { it.isNotEmpty() }
+            if (warmModels != null) return warmModels
+        }
         val envPlan = CliEnvSanitizer.buildPlan(providerId, CliEnvPolicy.SUBSCRIPTION_ONLY, config.extraEnv)
         val res = try {
             commandRunner.run(exe, listOf("models"), null, envPlan.overrideEnv, envPlan.removeKeys, 8_000L)
@@ -196,7 +204,21 @@ public class AgyCliDriver(
             return emptyList()
         }
         if (res.exitCode != 0) return emptyList()
-        return parseAgyModelsOutput(res.stdout)
+        val parsed = parseAgyModelsOutput(res.stdout)
+        if (parsed.isNotEmpty()) {
+            // Keep any idle pooled ACP connection synchronized with freshly discovered models.
+            try {
+                processPool.tryWithIdleResource<AcpConnection, Unit>(
+                    providerId = providerId,
+                    block = { conn -> conn.updateCachedDiscoveredModels(parsed) },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Best-effort pool sync
+            }
+        }
+        return parsed
     }
 
     override fun buildAcpLaunchArgs(request: CliTurnRequest): List<String> = buildList {
