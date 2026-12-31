@@ -5,13 +5,13 @@
 
 # Pik
 
-> **AI发展太快了，我们好好睡觉吧。**
+<p align="center"><strong>AI发展太快了，咱们好好睡觉吧。</strong></p>
 
 Pik 是参考 [Pi](https://pi.dev) 实现的 Kotlin Multiplatform 编码 Agent。
 
 把多轮修改、审查和验收交给后台自主循环，你去打游戏、看剧或摸鱼。
 
-> **一边娱乐，一边燃烧 token。**
+> **一边娱乐，一边燃烧。**
 
 为了让你真正挂机烧起来，Pik 重点提供两项特性：[CLI 模式支持](#cli-模式支持)直接接管本机订阅制 CLI，[Loop 模式与 AST 编写](#loop-模式与-ast-编写)用清晰的语法树编排多角色自主循环。
 
