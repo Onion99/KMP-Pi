@@ -49,15 +49,15 @@ pik
 
 ## Loop 模式与 AST 编写
 
-Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST（`LoopNode`），由 5 种节点构成：
+Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST（`LoopNode`），支持 Git worktree 隔离与节点上下文协作，由 5 种节点构成：
 
 | 节点 | 作用 |
 | --- | --- |
-| `step` | 执行单个角色步骤，可独立指定模型或 CLI、会话策略与验收命令 |
-| `sequence` | 按顺序执行子节点 |
-| `repeat` | 按停止条件和护栏循环执行子树 |
-| `parallel` | 多条轨道并发执行，支持 Git worktree 隔离与黑板、邮箱协作 |
-| `branch` | 按上一步结果或黑板状态动态分支 |
+| `step` | 执行单个角色步骤，可独立指定模型 |
+| `sequence` | 顺序执行节点 |
+| `repeat` | 条件停止和循环执行 |
+| `parallel` | 并发执行 |
+| `branch` | 动态分支 |
 
 在 `pik` 中输入 `/loop` 可在 Loop Studio 里可视化拼装 AST，也可让 AI 生成完整角色与 AST 蓝图，或者可以手写JSON。
 
@@ -97,4 +97,4 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 
 <br />
 
-> Money is a bit tight for me right now. If there's any remote work I can help out with, I'd be happy to pitch in and give it my all. Thanks for keeping me in mind—I really appreciate it.
+> Money is a bit tight for me right now. If there's any remote work I can help out with, I'd be happy to pitch in and give it my all. Thanks for checking out this project and taking the time to read this.
