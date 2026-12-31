@@ -2,15 +2,23 @@
 
 package dev.pik.ai.auth
 
+import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CFunction
+import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.UIntVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
+import kotlinx.cinterop.cstr
+import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
+import kotlinx.cinterop.set
 import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
@@ -34,24 +42,40 @@ import platform.posix.O_CREAT
 import platform.posix.O_EXCL
 import platform.posix.O_NONBLOCK
 import platform.posix.O_WRONLY
+import platform.posix.FD_CLOEXEC
+import platform.posix.F_GETFD
+import platform.posix.F_SETFD
+import platform.posix.O_RDONLY
 import platform.posix.POLLERR
 import platform.posix.POLLHUP
 import platform.posix.POLLIN
 import platform.posix.POLLNVAL
 import platform.posix.POLLOUT
+import platform.posix.RTLD_LAZY
 import platform.posix.SOCK_STREAM
 import platform.posix.SOL_SOCKET
 import platform.posix.SO_REUSEADDR
+import platform.posix.STDERR_FILENO
+import platform.posix.STDIN_FILENO
+import platform.posix.STDOUT_FILENO
 import platform.posix.S_IFMT
 import platform.posix.S_IFREG
+import platform.posix.X_OK
+import platform.posix._exit
+import platform.posix.__environ
 import platform.posix.accept
+import platform.posix.access
 import platform.posix.bind
 import platform.posix.chmod
 import platform.posix.close
+import platform.posix.dlopen
+import platform.posix.dlsym
+import platform.posix.dup2
 import platform.posix.errno
 import platform.posix.fclose
 import platform.posix.fcntl
 import platform.posix.fopen
+import platform.posix.fork
 import platform.posix.fread
 import platform.posix.getenv
 import platform.posix.getsockname
@@ -66,11 +90,13 @@ import platform.posix.pollfd
 import platform.posix.read
 import platform.posix.remove
 import platform.posix.rename
+import platform.posix.setsid
 import platform.posix.setsockopt
 import platform.posix.sockaddr
 import platform.posix.sockaddr_in
 import platform.posix.socket
 import platform.posix.stat
+import platform.posix.waitpid
 import platform.posix.write
 import dev.pik.ai.util.createPikLock
 import kotlin.concurrent.Volatile
@@ -98,7 +124,80 @@ internal actual fun nativeHomeDir(): String = getenv("HOME")?.toKString() ?: "."
 
 internal actual val nativePathSeparator: Char = '/'
 
-internal actual fun nativeOpenBrowserUrl(url: String): Boolean = false
+private typealias LinuxAuthExecveFn =
+    CPointer<CFunction<(CPointer<ByteVar>?, CPointer<CPointerVar<ByteVar>>?, CPointer<CPointerVar<ByteVar>>?) -> Int>>
+
+private fun resolveLinuxBrowserExecutable(cmd: String): String? {
+    if (cmd.isEmpty()) return null
+    if ('/' in cmd) return if (access(cmd, X_OK) == 0) cmd else null
+    val pathEnv = getenv("PATH")?.toKString().orEmpty()
+    for (dir in pathEnv.split(':')) {
+        val base = dir.ifEmpty { "." }.trimEnd('/')
+        val candidate = "$base/$cmd"
+        if (access(candidate, X_OK) == 0) return candidate
+    }
+    return null
+}
+
+internal actual fun nativeOpenBrowserUrl(url: String): Boolean {
+    if (!isSafeBrowserUrl(url)) return false
+    val execPath = resolveLinuxBrowserExecutable("xdg-open") ?: return false
+    val execveSym = dlsym(dlopen(null, RTLD_LAZY), "execve") ?: return false
+    val execveFn: LinuxAuthExecveFn = execveSym.reinterpret()
+    val trimmed = url.trim()
+    return memScoped {
+        val argv = allocArray<CPointerVar<ByteVar>>(3)
+        argv[0] = execPath.cstr.ptr
+        argv[1] = trimmed.cstr.ptr
+        argv[2] = null
+        val execPtr = execPath.cstr.getPointer(this)
+        val envp = __environ
+        val devNullR = open("/dev/null", O_RDONLY).also { fd ->
+            if (fd >= 0) {
+                val f = fcntl(fd, F_GETFD, 0)
+                if (f >= 0) fcntl(fd, F_SETFD, f or FD_CLOEXEC)
+            }
+        }
+        val devNullW = open("/dev/null", O_WRONLY).also { fd ->
+            if (fd >= 0) {
+                val f = fcntl(fd, F_GETFD, 0)
+                if (f >= 0) fcntl(fd, F_SETFD, f or FD_CLOEXEC)
+            }
+        }
+        val pid = fork()
+        if (pid < 0) {
+            if (devNullR >= 0) close(devNullR)
+            if (devNullW >= 0) close(devNullW)
+            return@memScoped false
+        }
+        if (pid == 0) {
+            // Double-fork so xdg-open runs detached without creating zombies or blocking the CLI.
+            val grandchild = fork()
+            if (grandchild != 0) _exit(if (grandchild < 0) 1 else 0)
+            setsid()
+            if (devNullR >= 0) {
+                dup2(devNullR, STDIN_FILENO)
+                if (devNullR > STDERR_FILENO) close(devNullR)
+            }
+            if (devNullW >= 0) {
+                dup2(devNullW, STDOUT_FILENO)
+                dup2(devNullW, STDERR_FILENO)
+                if (devNullW > STDERR_FILENO) close(devNullW)
+            }
+            execveFn(execPtr, argv, envp)
+            _exit(127)
+        }
+        if (devNullR >= 0) close(devNullR)
+        if (devNullW >= 0) close(devNullW)
+        val status = alloc<IntVar>()
+        while (true) {
+            val r = waitpid(pid, status.ptr, 0)
+            if (r < 0 && errno == EINTR) continue
+            break
+        }
+        status.value == 0
+    }
+}
 
 internal actual fun nativeRestrictFilePermissions(path: String) {
     chmod(path, 0x180.convert())

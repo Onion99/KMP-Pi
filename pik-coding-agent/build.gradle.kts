@@ -1,9 +1,58 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
+import org.gradle.api.tasks.bundling.Compression
+import org.gradle.api.tasks.bundling.Tar
+import org.gradle.api.tasks.bundling.Zip
+import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.android.kmp.library)
+}
+
+abstract class GeneratePikVersionTask : DefaultTask() {
+    @get:Input
+    abstract val pikVersion: Property<String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val ver = pikVersion.get().trim()
+        require(ver.matches(Regex("[0-9A-Za-z._+-]+"))) {
+            "Invalid pikVersion '$ver': only [0-9A-Za-z._+-] characters are permitted."
+        }
+        val targetFile = outputDir.file("dev/pik/coding/cli/PikVersion.kt").get().asFile
+        targetFile.parentFile.mkdirs()
+        targetFile.writeText(
+            "package dev.pik.coding.cli\n\npublic const val PIK_VERSION: String = \"$ver\"\n",
+            Charsets.UTF_8,
+        )
+    }
+}
+
+val pikVersionProvider = providers.gradleProperty("pikVersion")
+    .orElse(providers.gradleProperty("pik.version"))
+    .orElse("0.1.0")
+    .map { raw ->
+        val trimmed = raw.trim()
+        if (trimmed.length >= 2 && trimmed[0] == 'v' && trimmed[1].isDigit()) {
+            trimmed.substring(1)
+        } else {
+            trimmed
+        }
+    }
+
+val generatePikVersion = tasks.register<GeneratePikVersionTask>("generatePikVersion") {
+    pikVersion.set(pikVersionProvider)
+    outputDir.set(layout.buildDirectory.dir("generated/pik-version"))
 }
 
 kotlin {
@@ -24,15 +73,37 @@ kotlin {
     iosArm64()
     iosSimulatorArm64()
     iosX64()
-    macosArm64()
-    linuxX64()
-    mingwX64()
+
+    val macosArm64Target = macosArm64()
+    @Suppress("DEPRECATION")
+    val macosX64Target = macosX64()
+    val linuxX64Target = linuxX64()
+    val linuxArm64Target = linuxArm64()
+    val mingwX64Target = mingwX64()
+
+    listOf(
+        macosArm64Target,
+        macosX64Target,
+        linuxX64Target,
+        linuxArm64Target,
+        mingwX64Target,
+    ).forEach { target ->
+        target.binaries {
+            executable {
+                baseName = "pik"
+                entryPoint = "dev.pik.coding.cli.main"
+            }
+        }
+    }
 
     js {
         nodejs()
     }
 
     sourceSets {
+        commonMain {
+            kotlin.srcDir(generatePikVersion.flatMap { it.outputDir })
+        }
         commonMain.dependencies {
             api(projects.pikAgentCore)
             api(projects.pikAi)
@@ -102,7 +173,7 @@ val installPikCli = tasks.register<Sync>("installPikCli") {
             else
               JAVA_EXE="java"
             fi
-            exec "${'$'}JAVA_EXE" -Dfile.encoding=UTF-8 -cp "${'$'}PIK_HOME/lib/*" dev.pik.coding.cli.MainKt "$@"
+            exec "${'$'}JAVA_EXE" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "${'$'}PIK_HOME/lib/*" dev.pik.coding.cli.MainKt "$@"
             """.trimIndent() + "\n",
             Charsets.UTF_8,
         )
@@ -117,15 +188,27 @@ tasks.register("installPik") {
 
     val srcLibDir = pikCliDistDir.map { it.dir("lib") }
     val userHomeProp = providers.systemProperty("user.home")
+    val osNameProp = providers.systemProperty("os.name")
+    val shellEnvProp = providers.environmentVariable("SHELL")
+    val noModifyPathProp = providers.environmentVariable("PIK_NO_MODIFY_PATH")
     val repoRootPath = rootProject.projectDir.absolutePath
 
     doLast {
         val home = File(userHomeProp.get())
+        val osName = osNameProp.get().lowercase()
+        val isWindows = "win" in osName
+        val isMac = "mac" in osName || "darwin" in osName
         val pikCliRoot = File(home, ".pik/cli")
         val releasesRoot = File(pikCliRoot, "releases")
         val pikBin = File(home, ".pik/bin")
         releasesRoot.mkdirs()
         pikBin.mkdirs()
+
+        // Remove stale native pik.exe if present so PATHEXT (.EXE before .CMD) never shadows pik.cmd
+        val staleNativeExe = File(pikBin, "pik.exe")
+        if (staleNativeExe.exists()) {
+            runCatching { staleNativeExe.delete() }
+        }
 
         val srcFiles = srcLibDir.get().asFile.listFiles()
             ?.filter { it.isFile }
@@ -191,7 +274,7 @@ tasks.register("installPik") {
             else
               JAVA_EXE="java"
             fi
-            exec "${'$'}JAVA_EXE" -Dfile.encoding=UTF-8 -cp "${'$'}PIK_LIB/*" dev.pik.coding.cli.MainKt "$@"
+            exec "${'$'}JAVA_EXE" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "${'$'}PIK_LIB/*" dev.pik.coding.cli.MainKt "$@"
             """.trimIndent() + "\n",
             Charsets.UTF_8,
         )
@@ -216,9 +299,234 @@ tasks.register("installPik") {
             runCatching { legacyLib.deleteRecursively() }
         }
 
+        // Automatically configure PATH in shell profile files on macOS/Linux (idempotent).
+        if (!isWindows && noModifyPathProp.orNull != "1") {
+            val markerStart = "# >>> pik path >>>"
+            val markerEnd = "# <<< pik path <<<"
+            val binPath = pikBin.absolutePath
+            val updated = mutableListOf<String>()
+
+            fun appendPosixBlock(rcFile: File) {
+                if (rcFile.exists() && rcFile.readText(Charsets.UTF_8).contains(markerStart)) return
+                rcFile.parentFile?.mkdirs()
+                rcFile.appendText(
+                    "\n$markerStart\ncase \":\$PATH:\" in\n  *:\"$binPath\":*) ;;\n  *) export PATH=\"$binPath:\$PATH\" ;;\nesac\n$markerEnd\n",
+                    Charsets.UTF_8,
+                )
+                updated += rcFile.absolutePath
+            }
+
+            fun appendFishBlock(rcFile: File) {
+                if (rcFile.exists() && rcFile.readText(Charsets.UTF_8).contains(markerStart)) return
+                rcFile.parentFile?.mkdirs()
+                rcFile.appendText(
+                    "\n$markerStart\nif not contains -- \"$binPath\" \$PATH\n    set -gx PATH \"$binPath\" \$PATH\nend\n$markerEnd\n",
+                    Charsets.UTF_8,
+                )
+                updated += rcFile.absolutePath
+            }
+
+            when (shellEnvProp.orNull?.substringAfterLast('/')?.lowercase()) {
+                "zsh" -> appendPosixBlock(File(home, ".zshrc"))
+                "bash" -> {
+                    appendPosixBlock(File(home, ".bashrc"))
+                    if (isMac || File(home, ".bash_profile").exists()) {
+                        appendPosixBlock(File(home, ".bash_profile"))
+                    } else {
+                        appendPosixBlock(File(home, ".profile"))
+                    }
+                }
+                "fish" -> appendFishBlock(File(home, ".config/fish/config.fish"))
+                else -> {
+                    appendPosixBlock(File(home, ".profile"))
+                    File(home, ".zshrc").takeIf { it.exists() }?.let(::appendPosixBlock)
+                    File(home, ".bashrc").takeIf { it.exists() }?.let(::appendPosixBlock)
+                }
+            }
+            if (updated.isNotEmpty()) {
+                println("Updated PATH in: ${updated.joinToString(", ")}")
+            }
+        }
+
         println("Installed 'pik' (release $releaseId) and 'piktest' to ${pikBin.absolutePath}")
     }
 }
+
+val distributionsDir = layout.buildDirectory.dir("distributions")
+val resolvedPikVersion = pikVersionProvider.get()
+val rootLicenseFile = rootProject.layout.projectDirectory.file("LICENSE")
+val rootReadmeFile = rootProject.layout.projectDirectory.file("README.md")
+val nativeUnixInstallScript = rootProject.layout.projectDirectory.file("scripts/dist/native-unix-install.sh")
+val nativeWindowsInstallPs1 = rootProject.layout.projectDirectory.file("scripts/dist/native-windows-install.ps1")
+val jvmUnixInstallScript = rootProject.layout.projectDirectory.file("scripts/dist/jvm-unix-install.sh")
+val jvmWindowsInstallPs1 = rootProject.layout.projectDirectory.file("scripts/dist/jvm-windows-install.ps1")
+val windowsInstallCmd = rootProject.layout.projectDirectory.file("scripts/dist/windows-install.cmd")
+
+tasks.register<Zip>("packagePikJvmZip") {
+    group = "distribution"
+    description = "Packages the portable JVM Pik CLI distribution as a .zip archive."
+    dependsOn(installPikCli)
+    destinationDirectory.set(distributionsDir)
+    archiveFileName.set("pik-$resolvedPikVersion-jvm.zip")
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+
+    into("pik-$resolvedPikVersion-jvm") {
+        from(pikCliDistDir) {
+            filesMatching("bin/pik") {
+                permissions {
+                    unix("0755")
+                }
+            }
+        }
+        from(jvmWindowsInstallPs1) {
+            rename { "install.ps1" }
+        }
+        from(windowsInstallCmd) {
+            rename { "install.cmd" }
+        }
+        from(jvmUnixInstallScript) {
+            rename { "install.sh" }
+            filePermissions {
+                unix("0755")
+            }
+        }
+        from(rootLicenseFile, rootReadmeFile)
+    }
+}
+
+tasks.register<Tar>("packagePikJvmTar") {
+    group = "distribution"
+    description = "Packages the portable JVM Pik CLI distribution as a .tar.gz archive."
+    dependsOn(installPikCli)
+    destinationDirectory.set(distributionsDir)
+    archiveFileName.set("pik-$resolvedPikVersion-jvm.tar.gz")
+    compression = Compression.GZIP
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+
+    into("pik-$resolvedPikVersion-jvm") {
+        from(pikCliDistDir) {
+            filesMatching("bin/pik") {
+                permissions {
+                    unix("0755")
+                }
+            }
+        }
+        from(jvmUnixInstallScript) {
+            rename { "install.sh" }
+            filePermissions {
+                unix("0755")
+            }
+        }
+        from(jvmWindowsInstallPs1) {
+            rename { "install.ps1" }
+        }
+        from(windowsInstallCmd) {
+            rename { "install.cmd" }
+        }
+        from(rootLicenseFile, rootReadmeFile)
+    }
+}
+
+fun registerNativeZipPackage(
+    taskName: String,
+    targetName: String,
+    platformLabel: String,
+    executableName: String,
+) {
+    val nativeTarget = kotlin.targets.getByName(targetName) as KotlinNativeTarget
+    val releaseExecutable = nativeTarget.binaries.getExecutable("RELEASE")
+    tasks.register<Zip>(taskName) {
+        group = "distribution"
+        description = "Packages the $platformLabel native Pik executable as a .zip archive."
+        dependsOn(releaseExecutable.linkTaskProvider)
+        destinationDirectory.set(distributionsDir)
+        archiveFileName.set("pik-$resolvedPikVersion-$platformLabel.zip")
+        isPreserveFileTimestamps = false
+        isReproducibleFileOrder = true
+
+        into("pik-$resolvedPikVersion-$platformLabel") {
+            from(releaseExecutable.linkTaskProvider.flatMap { it.outputFile }) {
+                rename { executableName }
+            }
+            from(nativeWindowsInstallPs1) {
+                rename { "install.ps1" }
+            }
+            from(windowsInstallCmd) {
+                rename { "install.cmd" }
+            }
+            from(rootLicenseFile, rootReadmeFile)
+        }
+    }
+}
+
+fun registerNativeTarGzPackage(
+    taskName: String,
+    targetName: String,
+    platformLabel: String,
+    executableName: String,
+) {
+    val nativeTarget = kotlin.targets.getByName(targetName) as KotlinNativeTarget
+    val releaseExecutable = nativeTarget.binaries.getExecutable("RELEASE")
+    tasks.register<Tar>(taskName) {
+        group = "distribution"
+        description = "Packages the $platformLabel native Pik executable as a .tar.gz archive."
+        dependsOn(releaseExecutable.linkTaskProvider)
+        destinationDirectory.set(distributionsDir)
+        archiveFileName.set("pik-$resolvedPikVersion-$platformLabel.tar.gz")
+        compression = Compression.GZIP
+        isPreserveFileTimestamps = false
+        isReproducibleFileOrder = true
+
+        into("pik-$resolvedPikVersion-$platformLabel") {
+            from(releaseExecutable.linkTaskProvider.flatMap { it.outputFile }) {
+                rename { executableName }
+                filePermissions {
+                    unix("0755")
+                }
+            }
+            from(nativeUnixInstallScript) {
+                rename { "install.sh" }
+                filePermissions {
+                    unix("0755")
+                }
+            }
+            from(rootLicenseFile, rootReadmeFile)
+        }
+    }
+}
+
+registerNativeZipPackage(
+    taskName = "packagePikMingwX64",
+    targetName = "mingwX64",
+    platformLabel = "windows-x64",
+    executableName = "pik.exe",
+)
+registerNativeTarGzPackage(
+    taskName = "packagePikLinuxX64",
+    targetName = "linuxX64",
+    platformLabel = "linux-x64",
+    executableName = "pik",
+)
+registerNativeTarGzPackage(
+    taskName = "packagePikLinuxArm64",
+    targetName = "linuxArm64",
+    platformLabel = "linux-arm64",
+    executableName = "pik",
+)
+registerNativeTarGzPackage(
+    taskName = "packagePikMacosArm64",
+    targetName = "macosArm64",
+    platformLabel = "macos-arm64",
+    executableName = "pik",
+)
+registerNativeTarGzPackage(
+    taskName = "packagePikMacosX64",
+    targetName = "macosX64",
+    platformLabel = "macos-x64",
+    executableName = "pik",
+)
 
 tasks.register<JavaExec>("benchCliSync") {
     group = "verification"

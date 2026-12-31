@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 
 plugins {
@@ -42,6 +43,30 @@ tasks.register("testNative") {
     dependsOn(allKmpModules.map { "$it:mingwX64Test" })
 }
 
+tasks.register("testMingwX64") {
+    group = "verification"
+    description = "Windows x64 (MinGW) native tests across all 7 KMP modules."
+    dependsOn(allKmpModules.map { "$it:mingwX64Test" })
+}
+
+tasks.register("testLinuxX64") {
+    group = "verification"
+    description = "Linux x64 native tests across all 7 KMP modules."
+    dependsOn(allKmpModules.map { "$it:linuxX64Test" })
+}
+
+tasks.register("testMacosArm64") {
+    group = "verification"
+    description = "macOS arm64 native tests across all 7 KMP modules."
+    dependsOn(allKmpModules.map { "$it:macosArm64Test" })
+}
+
+tasks.register("testMacosX64") {
+    group = "verification"
+    description = "macOS x64 native tests across all 7 KMP modules."
+    dependsOn(allKmpModules.map { "$it:macosX64Test" })
+}
+
 tasks.register("testTui") {
     group = "verification"
     description = "Fast JVM tests for :pik-tui and :pik-coding-agent interactive TUI."
@@ -66,6 +91,42 @@ tasks.register("installPik") {
     dependsOn(":pik-coding-agent:installPik")
 }
 
+tasks.register("packageDesktopJvm") {
+    group = "distribution"
+    description = "Packages portable JVM Pik CLI archives (.zip and .tar.gz)."
+    dependsOn(":pik-coding-agent:packagePikJvmZip", ":pik-coding-agent:packagePikJvmTar")
+}
+
+tasks.register("packageDesktopWindowsX64") {
+    group = "distribution"
+    description = "Builds and packages the Windows x64 native Pik executable (.zip)."
+    dependsOn(":pik-coding-agent:packagePikMingwX64")
+}
+
+tasks.register("packageDesktopLinuxX64") {
+    group = "distribution"
+    description = "Builds and packages the Linux x64 native Pik executable (.tar.gz)."
+    dependsOn(":pik-coding-agent:packagePikLinuxX64")
+}
+
+tasks.register("packageDesktopLinuxArm64") {
+    group = "distribution"
+    description = "Builds and packages the Linux arm64 native Pik executable (.tar.gz)."
+    dependsOn(":pik-coding-agent:packagePikLinuxArm64")
+}
+
+tasks.register("packageDesktopMacosArm64") {
+    group = "distribution"
+    description = "Builds and packages the macOS arm64 native Pik executable (.tar.gz)."
+    dependsOn(":pik-coding-agent:packagePikMacosArm64")
+}
+
+tasks.register("packageDesktopMacosX64") {
+    group = "distribution"
+    description = "Builds and packages the macOS x64 native Pik executable (.tar.gz)."
+    dependsOn(":pik-coding-agent:packagePikMacosX64")
+}
+
 subprojects {
     tasks.withType<KotlinJvmCompile>().configureEach {
         compilerOptions {
@@ -82,5 +143,8 @@ subprojects {
         filter {
             isFailOnNoMatchingTests = false
         }
+    }
+    tasks.withType<KotlinNativeTest>().configureEach {
+        environment("PIK_LANG", "en")
     }
 }

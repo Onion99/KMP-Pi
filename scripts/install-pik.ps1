@@ -76,6 +76,24 @@ $alreadyPresent = $entries | Where-Object { $_.TrimEnd('\') -ieq $pikBin.TrimEnd
 if (-not $alreadyPresent) {
     $nextPath = if ($currentUserPath) { "$currentUserPath;$pikBin" } else { $pikBin }
     [Environment]::SetEnvironmentVariable("Path", $nextPath, "User")
+    try {
+        if (-not ("PikEnvBroadcast" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class PikEnvBroadcast {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+        uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+}
+"@
+        }
+        $result = [UIntPtr]::Zero
+        [PikEnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 5000, [ref]$result) | Out-Null
+    } catch {
+        # Best-effort broadcast
+    }
     Write-Host "Added '$pikBin' to User PATH." -ForegroundColor Green
 } else {
     Write-Host "'$pikBin' is already in User PATH." -ForegroundColor Green

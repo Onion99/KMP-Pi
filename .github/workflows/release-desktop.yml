@@ -1,0 +1,478 @@
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.2.0; defaults to pik.version in gradle.properties)'
+        required: false
+        type: string
+      publish_release:
+        description: 'Publish GitHub Release (always enabled on v* tag pushes)'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark release as prerelease (auto-enabled when version contains -)'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create GitHub Release as draft'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute version and release flags
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            raw_ver="$REF_NAME"
+            should_publish="true"
+            is_draft="false"
+          else
+            if [ -n "$INPUT_VERSION" ]; then
+              raw_ver="$INPUT_VERSION"
+            else
+              raw_ver="$(grep -E '^pik\.version=' gradle.properties | head -n 1 | cut -d= -f2- | tr -d '[:space:]')"
+            fi
+            should_publish="${INPUT_PUBLISH:-false}"
+            is_draft="${INPUT_DRAFT:-false}"
+          fi
+
+          if [[ "$raw_ver" =~ ^v[0-9] ]]; then
+            version="${raw_ver#v}"
+          else
+            version="$raw_ver"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
+            echo "Invalid version string: '$version'" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          else
+            tag="v${version}"
+          fi
+
+          if [ "${INPUT_PRERELEASE:-false}" = "true" ] || [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "is_prerelease=$is_prerelease"
+            echo "is_draft=$is_draft"
+            echo "should_publish=$should_publish"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release metadata: version=$version tag=$tag publish=$should_publish prerelease=$is_prerelease draft=$is_draft"
+
+  build-jvm:
+    name: Build JVM Portable Package
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Package portable JVM archives
+        shell: bash
+        env:
+          PIK_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./gradlew packageDesktopJvm "-PpikVersion=$PIK_VERSION" --stacktrace
+
+      - name: Smoke test JVM portable archives
+        shell: bash
+        env:
+          PIK_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist_dir="pik-coding-agent/build/distributions"
+          tar_archive="$dist_dir/pik-${PIK_VERSION}-jvm.tar.gz"
+          zip_archive="$dist_dir/pik-${PIK_VERSION}-jvm.zip"
+          test -s "$tar_archive"
+          test -s "$zip_archive"
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tar -xzf "$tar_archive" -C "$tmp_dir"
+          pik_bin="$tmp_dir/pik-${PIK_VERSION}-jvm/bin/pik"
+          test -x "$pik_bin"
+          got_ver="$("$pik_bin" --version | tr -d '\r')"
+          echo "JVM CLI version output: $got_ver"
+          test "$got_ver" = "pik ${PIK_VERSION}"
+          "$pik_bin" --help >/dev/null
+          "$pik_bin" --lang zh --help >/dev/null
+          "$pik_bin" auth help >/dev/null
+          "$pik_bin" cli help >/dev/null
+          "$pik_bin" mcp help >/dev/null
+          "$pik_bin" loop help >/dev/null
+          demo_out="$(printf '' | "$pik_bin" --demo --no-session --no-mcp --no-tools --no-skills --no-prompt-templates --no-context-files --mode text --lang en "release-smoke")"
+          echo "$demo_out" | grep -q "release-smoke"
+
+          unzip -q "$zip_archive" -d "$tmp_dir/zip"
+          test -f "$tmp_dir/zip/pik-${PIK_VERSION}-jvm/bin/pik.cmd"
+          test -f "$tmp_dir/zip/pik-${PIK_VERSION}-jvm/bin/pik"
+          test -f "$tmp_dir/zip/pik-${PIK_VERSION}-jvm/install.ps1"
+          test -f "$tmp_dir/zip/pik-${PIK_VERSION}-jvm/install.cmd"
+          test -x "$tmp_dir/pik-${PIK_VERSION}-jvm/install.sh"
+          fake_home="$tmp_dir/fake-home"
+          mkdir -p "$fake_home"
+          HOME="$fake_home" SHELL="/bin/bash" sh "$tmp_dir/pik-${PIK_VERSION}-jvm/install.sh"
+          grep -Fq "$fake_home/.pik/bin" "$fake_home/.bashrc"
+          test "$("$fake_home/.pik/bin/pik" --version | tr -d '\r')" = "pik ${PIK_VERSION}"
+
+      - name: Upload JVM release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pik-release-jvm
+          path: |
+            pik-coding-agent/build/distributions/pik-*-jvm.zip
+            pik-coding-agent/build/distributions/pik-*-jvm.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  build-native:
+    name: Build Native (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            os: windows-latest
+            gradle_task: packageDesktopWindowsX64
+            ext: zip
+            run_smoke: true
+            file_pattern: ''
+          - target: linux-x64
+            os: ubuntu-24.04
+            gradle_task: packageDesktopLinuxX64
+            ext: tar.gz
+            run_smoke: true
+            file_pattern: x86-64
+          - target: linux-arm64
+            os: ubuntu-24.04
+            gradle_task: packageDesktopLinuxArm64
+            ext: tar.gz
+            run_smoke: false
+            file_pattern: aarch64
+          - target: macos-arm64
+            os: macos-15
+            gradle_task: packageDesktopMacosArm64
+            ext: tar.gz
+            run_smoke: true
+            file_pattern: arm64
+          - target: macos-x64
+            os: macos-15
+            gradle_task: packageDesktopMacosX64
+            ext: tar.gz
+            run_smoke: false
+            file_pattern: x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Kotlin/Native toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            konan-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+            konan-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and package native binary (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        env:
+          GRADLE_TASK: ${{ matrix.gradle_task }}
+          PIK_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./gradlew "$GRADLE_TASK" "-PpikVersion=$PIK_VERSION" --stacktrace
+
+      - name: Build and package native binary (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        env:
+          GRADLE_TASK: ${{ matrix.gradle_task }}
+          PIK_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\gradlew.bat $env:GRADLE_TASK "-PpikVersion=$($env:PIK_VERSION)" --stacktrace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify packaged native binary (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        env:
+          PIK_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          RUN_SMOKE: ${{ matrix.run_smoke }}
+          FILE_PATTERN: ${{ matrix.file_pattern }}
+        run: |
+          set -euo pipefail
+          archive="pik-coding-agent/build/distributions/pik-${PIK_VERSION}-${TARGET}.tar.gz"
+          test -s "$archive"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tar -xzf "$archive" -C "$tmp_dir"
+          pik_bin="$tmp_dir/pik-${PIK_VERSION}-${TARGET}/pik"
+          install_sh="$tmp_dir/pik-${PIK_VERSION}-${TARGET}/install.sh"
+          test -x "$pik_bin"
+          test -x "$install_sh"
+          file_out="$(file "$pik_bin")"
+          echo "$file_out"
+          echo "$file_out" | grep -qi "$FILE_PATTERN"
+
+          if [ "$RUN_SMOKE" = "true" ] || { [ "$TARGET" = "macos-x64" ] && arch -x86_64 /usr/bin/true 2>/dev/null; }; then
+            got_ver="$("$pik_bin" --version | tr -d '\r')"
+            echo "Native CLI ($TARGET) version output: $got_ver"
+            test "$got_ver" = "pik ${PIK_VERSION}"
+            "$pik_bin" --help >/dev/null
+            "$pik_bin" --lang zh --help >/dev/null
+            "$pik_bin" auth help >/dev/null
+            "$pik_bin" cli help >/dev/null
+            "$pik_bin" mcp help >/dev/null
+            "$pik_bin" loop help >/dev/null
+            demo_out="$(printf '' | "$pik_bin" --demo --no-session --no-mcp --no-tools --no-skills --no-prompt-templates --no-context-files --mode text --lang en "release-smoke")"
+            echo "$demo_out" | grep -q "release-smoke"
+
+            fake_home="$tmp_dir/fake-home"
+            mkdir -p "$fake_home"
+            HOME="$fake_home" SHELL="/bin/zsh" sh "$install_sh"
+            grep -Fq "$fake_home/.pik/bin" "$fake_home/.zshrc"
+            test "$("$fake_home/.pik/bin/pik" --version | tr -d '\r')" = "pik ${PIK_VERSION}"
+          fi
+
+      - name: Verify packaged native binary (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        env:
+          PIK_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "pik-coding-agent\build\distributions\pik-$($env:PIK_VERSION)-$($env:TARGET).zip"
+          if (-not (Test-Path $archive)) { throw "Missing archive: $archive" }
+          $tmpDir = Join-Path $env:RUNNER_TEMP "pik-release-smoke"
+          if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+          Expand-Archive -Path $archive -DestinationPath $tmpDir -Force
+          $pikExe = Join-Path $tmpDir "pik-$($env:PIK_VERSION)-$($env:TARGET)\pik.exe"
+          if (-not (Test-Path $pikExe)) { throw "Missing executable: $pikExe" }
+          $gotVer = (& $pikExe --version | Out-String).Trim()
+          Write-Host "Native CLI ($($env:TARGET)) version output: $gotVer"
+          if ($gotVer -ne "pik $($env:PIK_VERSION)") {
+            throw "Version mismatch: expected 'pik $($env:PIK_VERSION)', got '$gotVer'"
+          }
+          & $pikExe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pikExe --lang zh --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($sub in @('auth', 'cli', 'mcp', 'loop')) {
+            & $pikExe $sub help | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $demoOut = ("" | & $pikExe --demo --no-session --no-mcp --no-tools --no-skills --no-prompt-templates --no-context-files --mode text --lang en "release-smoke" | Out-String)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($demoOut -notlike '*release-smoke*') { throw "Unexpected demo output: $demoOut" }
+          $pkgDir = Split-Path -Parent $pikExe
+          $installPs1 = Join-Path $pkgDir "install.ps1"
+          $installCmd = Join-Path $pkgDir "install.cmd"
+          if (-not (Test-Path $installPs1) -or -not (Test-Path $installCmd)) { throw "Missing install.ps1/install.cmd in release zip" }
+          $fakeBin = Join-Path $tmpDir "installed-bin"
+          & $installPs1 -InstallDir $fakeBin -NoModifyPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installedVer = (& (Join-Path $fakeBin "pik.exe") --version | Out-String).Trim()
+          if ($installedVer -ne "pik $($env:PIK_VERSION)") { throw "Installed version mismatch: $installedVer" }
+
+      - name: Upload native release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pik-release-${{ matrix.target }}
+          path: pik-coding-agent/build/distributions/pik-*-${{ matrix.target }}.${{ matrix.ext }}
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    needs:
+      - prepare
+      - build-jvm
+      - build-native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all packaged desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pik-release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify completeness and generate SHA256SUMS.txt
+        shell: bash
+        env:
+          PIK_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "pik-${PIK_VERSION}-windows-x64.zip"
+            "pik-${PIK_VERSION}-linux-x64.tar.gz"
+            "pik-${PIK_VERSION}-linux-arm64.tar.gz"
+            "pik-${PIK_VERSION}-macos-arm64.tar.gz"
+            "pik-${PIK_VERSION}-macos-x64.tar.gz"
+            "pik-${PIK_VERSION}-jvm.zip"
+            "pik-${PIK_VERSION}-jvm.tar.gz"
+          )
+          cd dist
+          for f in "${expected[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "Missing or empty expected release asset: $f" >&2
+              ls -la
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload complete release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pik-desktop-release-${{ needs.prepare.outputs.version }}
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          PIK_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          cat > "$notes_file" <<EOF
+          ## Quick Install (auto-configures PATH for \`pik\` TUI)
+
+          **macOS / Linux:**
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${RELEASE_TAG}/scripts/install-release.sh | PIK_VERSION=${RELEASE_TAG} sh
+          \`\`\`
+
+          **Windows (PowerShell):**
+          \`\`\`powershell
+          \$env:PIK_VERSION="${RELEASE_TAG}"; irm https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${RELEASE_TAG}/scripts/install-release.ps1 | iex
+          \`\`\`
+
+          Or extract any archive below and run its bundled \`install.sh\` (macOS/Linux) or \`install.cmd\` / \`install.ps1\` (Windows) to install \`pik\` into \`~/.pik/bin\` and configure \`PATH\` automatically.
+
+          ## Desktop Downloads (v${PIK_VERSION})
+
+          | Platform | Architecture | Package | Requirements |
+          | --- | --- | --- | --- |
+          | Windows | x64 | \`pik-${PIK_VERSION}-windows-x64.zip\` | Standalone native binary (no JDK required) |
+          | Linux | x64 | \`pik-${PIK_VERSION}-linux-x64.tar.gz\` | Standalone native binary (no JDK required) |
+          | Linux | arm64 | \`pik-${PIK_VERSION}-linux-arm64.tar.gz\` | Standalone native binary (no JDK required) |
+          | macOS | arm64 (Apple Silicon) | \`pik-${PIK_VERSION}-macos-arm64.tar.gz\` | Standalone native binary (no JDK required) |
+          | macOS | x64 (Intel) | \`pik-${PIK_VERSION}-macos-x64.tar.gz\` | Standalone native binary (no JDK required) |
+          | Cross-platform JVM | any | \`pik-${PIK_VERSION}-jvm.zip\` / \`pik-${PIK_VERSION}-jvm.tar.gz\` | JDK/JRE 17+ |
+
+          Verify integrity with \`SHA256SUMS.txt\`:
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          \`\`\`
+          EOF
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; uploading assets with --clobber."
+            gh release upload "$RELEASE_TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            flags=(
+              --repo "$GITHUB_REPOSITORY"
+              --target "$GITHUB_SHA"
+              --title "Pik v${PIK_VERSION}"
+              --notes-file "$notes_file"
+              --generate-notes
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            if [ "$IS_DRAFT" = "true" ]; then
+              flags+=(--draft)
+            fi
+            gh release create "$RELEASE_TAG" dist/* "${flags[@]}"
+          fi

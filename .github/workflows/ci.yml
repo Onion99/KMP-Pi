@@ -1,0 +1,261 @@
+name: Desktop CI
+
+on:
+  push:
+    branches:
+      - main
+      - pik
+  pull_request:
+    branches:
+      - main
+      - pik
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jvm:
+    name: JVM Tests & Portable Package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run JVM tests and package portable CLI
+        run: ./gradlew testJvm packageDesktopJvm --stacktrace
+
+      - name: Smoke test JVM portable archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(ls pik-coding-agent/build/distributions/pik-*-jvm.tar.gz)"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tar -xzf "$archive" -C "$tmp_dir"
+          pik_bin="$(find "$tmp_dir" -maxdepth 3 -type f -path '*/bin/pik' | head -n 1)"
+          test -x "$pik_bin"
+          "$pik_bin" --version
+          "$pik_bin" --help >/dev/null
+          "$pik_bin" --lang zh --help >/dev/null
+          "$pik_bin" auth help >/dev/null
+          "$pik_bin" cli help >/dev/null
+          "$pik_bin" mcp help >/dev/null
+          "$pik_bin" loop help >/dev/null
+          demo_out="$(printf '' | "$pik_bin" --demo --no-session --no-mcp --no-tools --no-skills --no-prompt-templates --no-context-files --mode text --lang en "ci-smoke")"
+          echo "$demo_out" | grep -q "ci-smoke"
+
+          install_sh="$(find "$tmp_dir" -maxdepth 2 -type f -name install.sh | head -n 1)"
+          test -x "$install_sh"
+          fake_home="$tmp_dir/fake-home"
+          mkdir -p "$fake_home"
+          HOME="$fake_home" SHELL="/bin/zsh" sh "$install_sh"
+          grep -Fq "$fake_home/.pik/bin" "$fake_home/.zshrc"
+          "$fake_home/.pik/bin/pik" --version >/dev/null
+
+      - name: Upload JVM portable artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pik-jvm-portable
+          path: |
+            pik-coding-agent/build/distributions/pik-*-jvm.zip
+            pik-coding-agent/build/distributions/pik-*-jvm.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  native-desktop:
+    name: Desktop Native (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64 & arm64
+            os: ubuntu-24.04
+            platform: linux
+            test_task: testLinuxX64
+            package_tasks: packageDesktopLinuxX64 packageDesktopLinuxArm64
+            host_archive_glob: pik-*-linux-x64.tar.gz
+            host_file_pattern: x86-64
+            cross_archive_glob: pik-*-linux-arm64.tar.gz
+            cross_file_pattern: aarch64
+            artifact_name: pik-native-linux
+          - name: macOS arm64 & x64
+            os: macos-15
+            platform: macos
+            test_task: testMacosArm64
+            package_tasks: packageDesktopMacosArm64 packageDesktopMacosX64
+            host_archive_glob: pik-*-macos-arm64.tar.gz
+            host_file_pattern: arm64
+            cross_archive_glob: pik-*-macos-x64.tar.gz
+            cross_file_pattern: x86_64
+            artifact_name: pik-native-macos
+          - name: Windows x64
+            os: windows-latest
+            platform: windows
+            test_task: testMingwX64
+            package_tasks: packageDesktopWindowsX64
+            host_archive_glob: pik-*-windows-x64.zip
+            host_file_pattern: ''
+            cross_archive_glob: ''
+            cross_file_pattern: ''
+            artifact_name: pik-native-windows
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Kotlin/Native toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            konan-${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform }}-
+            konan-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and package native desktop binaries (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        env:
+          TEST_TASK: ${{ matrix.test_task }}
+          PACKAGE_TASKS: ${{ matrix.package_tasks }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          ./gradlew "$TEST_TASK" $PACKAGE_TASKS --stacktrace
+
+      - name: Test and package native desktop binary (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          TEST_TASK: ${{ matrix.test_task }}
+          PACKAGE_TASKS: ${{ matrix.package_tasks }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tasks = @($env:TEST_TASK) + ($env:PACKAGE_TASKS -split '\s+' | Where-Object { $_ })
+          & .\gradlew.bat @tasks --stacktrace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test packaged native binaries (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        env:
+          HOST_GLOB: ${{ matrix.host_archive_glob }}
+          HOST_PATTERN: ${{ matrix.host_file_pattern }}
+          CROSS_GLOB: ${{ matrix.cross_archive_glob }}
+          CROSS_PATTERN: ${{ matrix.cross_file_pattern }}
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          host_archive="$(ls pik-coding-agent/build/distributions/$HOST_GLOB)"
+          mkdir -p "$tmp_dir/host"
+          tar -xzf "$host_archive" -C "$tmp_dir/host"
+          host_bin="$(find "$tmp_dir/host" -maxdepth 2 -type f -name pik | head -n 1)"
+          test -x "$host_bin"
+          file_out="$(file "$host_bin")"
+          echo "$file_out"
+          echo "$file_out" | grep -qi "$HOST_PATTERN"
+          "$host_bin" --version
+          "$host_bin" --help >/dev/null
+          "$host_bin" --lang zh --help >/dev/null
+          "$host_bin" auth help >/dev/null
+          "$host_bin" cli help >/dev/null
+          "$host_bin" mcp help >/dev/null
+          "$host_bin" loop help >/dev/null
+          demo_out="$(printf '' | "$host_bin" --demo --no-session --no-mcp --no-tools --no-skills --no-prompt-templates --no-context-files --mode text --lang en "ci-smoke")"
+          echo "$demo_out" | grep -q "ci-smoke"
+
+          install_sh="$(find "$tmp_dir/host" -maxdepth 2 -type f -name install.sh | head -n 1)"
+          test -x "$install_sh"
+          fake_home="$tmp_dir/fake-home"
+          mkdir -p "$fake_home"
+          HOME="$fake_home" SHELL="/bin/zsh" sh "$install_sh"
+          HOME="$fake_home" SHELL="/bin/zsh" sh "$install_sh"
+          test "$(grep -c '# >>> pik path >>>' "$fake_home/.zshrc")" -eq 1
+          "$fake_home/.pik/bin/pik" --version >/dev/null
+
+          if [ -n "$CROSS_GLOB" ]; then
+            cross_archive="$(ls pik-coding-agent/build/distributions/$CROSS_GLOB)"
+            mkdir -p "$tmp_dir/cross"
+            tar -xzf "$cross_archive" -C "$tmp_dir/cross"
+            cross_bin="$(find "$tmp_dir/cross" -maxdepth 2 -type f -name pik | head -n 1)"
+            test -x "$cross_bin"
+            test -x "$(dirname "$cross_bin")/install.sh"
+            cross_file_out="$(file "$cross_bin")"
+            echo "$cross_file_out"
+            echo "$cross_file_out" | grep -qi "$CROSS_PATTERN"
+          fi
+
+      - name: Smoke test packaged native binary (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          HOST_GLOB: ${{ matrix.host_archive_glob }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Get-Item "pik-coding-agent\build\distributions\$($env:HOST_GLOB)" | Select-Object -First 1
+          if (-not $archive) { throw "Missing archive matching $($env:HOST_GLOB)" }
+          $tmpDir = Join-Path $env:RUNNER_TEMP "pik-smoke-win"
+          if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+          Expand-Archive -Path $archive.FullName -DestinationPath $tmpDir -Force
+          $pikExe = Get-ChildItem -Path $tmpDir -Recurse -Filter "pik.exe" | Select-Object -First 1
+          if (-not $pikExe) { throw "pik.exe not found in $($archive.Name)" }
+          & $pikExe.FullName --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pikExe.FullName --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pikExe.FullName --lang zh --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($sub in @('auth', 'cli', 'mcp', 'loop')) {
+            & $pikExe.FullName $sub help | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $demoOut = ("" | & $pikExe.FullName --demo --no-session --no-mcp --no-tools --no-skills --no-prompt-templates --no-context-files --mode text --lang en "ci-smoke" | Out-String)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($demoOut -notlike '*ci-smoke*') { throw "Unexpected demo output: $demoOut" }
+          $installPs1 = Join-Path $pikExe.DirectoryName "install.ps1"
+          $installCmd = Join-Path $pikExe.DirectoryName "install.cmd"
+          if (-not (Test-Path $installPs1) -or -not (Test-Path $installCmd)) { throw "Missing install.ps1/install.cmd in Windows archive" }
+          $fakeBin = Join-Path $tmpDir "installed-bin"
+          & $installPs1 -InstallDir $fakeBin -NoModifyPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $fakeBin "pik.exe") --version | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload native desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            pik-coding-agent/build/distributions/*.zip
+            pik-coding-agent/build/distributions/*.tar.gz
+          retention-days: 7
+          if-no-files-found: error

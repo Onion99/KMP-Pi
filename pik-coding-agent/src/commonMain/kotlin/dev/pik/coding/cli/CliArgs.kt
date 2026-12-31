@@ -5,8 +5,6 @@ import dev.pik.cli.config.CliPermissionPolicy
 import dev.pik.cli.config.CliProtocolMode
 import dev.pik.coding.i18n.PikI18n
 
-public const val PIK_VERSION: String = "0.1.0"
-
 public enum class CliMode {
     TUI,
     TEXT,
