@@ -1,6 +1,7 @@
 package dev.pik.coding.loop
 
 import dev.pik.ai.model.PikAiJson
+import dev.pik.coding.i18n.PikI18n
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.ProcessExecutor
 import dev.pik.coding.platform.defaultFileSystem
@@ -558,37 +559,4 @@ private fun formatCost(cost: Double): String {
     return "$whole.$frac"
 }
 
-public fun formatLoopCliHelp(): String = """
-pik loop - Multi-session & multi-role autonomous loop orchestration
-
-Usage:
-  pik loop run <preset|plan.json> [goal...] [options]
-  pik loop self [goal...] [options]
-  pik loop ring [goal...] [options]
-  pik loop phased [goal...] [options]
-  pik loop parallel [goal...] [options]
-  pik loop fork-join [goal...] [options]
-  pik loop resume <runId> [--mode text|json] [--trust-project]
-  pik loop status <runId> [--json]
-  pik loop list [--json]
-  pik loop validate <preset|plan.json> [--print-plan] [--json] [--trust-project]
-
-Presets & Shorthands:
-  self                        Fresh-session self-loop (Ralph Loop)
-  ring[:a,b,c]                Multi-role rotating pipeline with review approval/rejection
-  phased[:dev,qa]             Nested stage self-loops ((dev* -> qa*)*)
-  parallel[:coder,auditor]    Parallel dual self-loops with OnMailbox wake-up
-  parallel-worktree[:a,b]     Parallel dual self-loops with Git Worktree + FollowTrack
-  fork-join                   Parallel explorers converging into a judge step
-
-Options:
-  -m, --model <spec>          Default model override (provider/modelId)
-      --max-iterations <n>    Override maximum iterations
-      --verifier <cmd>        Shell verification command gating DONE/APPROVED
-      --mode <text|json>      Output format (json emits NDJSON LoopEvents)
-      --json                  Shortcut for JSON output
-      --print-plan            Print resolved canonical LoopPlan JSON and exit
-      --run-id <id>           Explicit run identifier
-      --debug-sessions        Inspect & dump every new step session's resolved parameters to <runDir>/debug/
-      --trust-project         Allow project-local .pik/loops/*.json and shell verifiers
-""".trimIndent()
+public fun formatLoopCliHelp(): String = PikI18n.strings.cliLoopHelp

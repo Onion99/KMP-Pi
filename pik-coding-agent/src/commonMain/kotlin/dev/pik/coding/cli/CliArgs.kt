@@ -3,6 +3,7 @@ package dev.pik.coding.cli
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.cli.config.CliPermissionPolicy
 import dev.pik.cli.config.CliProtocolMode
+import dev.pik.coding.i18n.PikI18n
 
 public const val PIK_VERSION: String = "0.1.0"
 
@@ -44,6 +45,7 @@ public data class CliArgs(
     val modelsPath: String? = null,
     val agentDir: String? = null,
     val theme: String? = null,
+    val language: String? = null,
     val sessionDir: String? = null,
     val name: String? = null,
     val noSkills: Boolean = false,
@@ -94,6 +96,7 @@ public fun parseCliArgs(args: List<String>): CliArgs {
     var modelsPath: String? = null
     var agentDir: String? = null
     var theme: String? = null
+    var language: String? = null
     var sessionDir: String? = null
     var name: String? = null
     var noSkills = false
@@ -143,6 +146,7 @@ public fun parseCliArgs(args: List<String>): CliArgs {
             "--models" -> modelsPath = requireNext(arg)
             "--agent-dir" -> agentDir = requireNext(arg)
             "--theme" -> theme = requireNext(arg)
+            "--lang", "--language" -> language = requireNext(arg)
             "--no-session" -> noSession = true
             "-nt", "--no-tools" -> noTools = true
             "--no-mcp" -> noMcp = true
@@ -266,6 +270,7 @@ public fun parseCliArgs(args: List<String>): CliArgs {
         modelsPath = modelsPath,
         agentDir = agentDir,
         theme = theme,
+        language = language,
         sessionDir = sessionDir,
         name = name,
         noSkills = noSkills,
@@ -307,72 +312,4 @@ public fun resolveEffectiveTuiModeName(
     }
 }
 
-public fun formatCliHelp(): String = """
-pik ($PIK_VERSION) - Coding agent harness
-
-Usage:
-  pik [options] [@file ...] [prompt ...]
-  pik auth <login|logout|check|status|print-api-key|print-bearer-token|help>
-  pik mcp <add|remove|list|login|logout|help>
-  pik cli <status|models|login|help>
-  pik loop <run|self|ring|phased|parallel|fork-join|resume|status|list|validate|help>
-
-Auth Commands:
-  pik auth login [provider]        Log in via OAuth or API key (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu)
-  pik auth logout [provider]       Remove stored credentials from ~/.pik/agent/auth.json
-  pik auth status                  Show auth status for all providers
-  pik auth check [--json]          Check provider auth status (exit code 0/1/2)
-
-MCP Commands:
-  pik mcp add <name> ...           Add an HTTP or stdio MCP server to mcp.json
-  pik mcp remove <name> [-l]       Remove an MCP server from mcp.json
-  pik mcp list [--json]            Connect and list MCP servers & tools
-  pik mcp login/logout <name>      Manage OAuth credentials for an HTTP MCP server
-
-CLI Backend Commands:
-  pik cli status [--json]          Probe local codex, claude, agy, and custom ACP CLIs
-  pik cli models [name]            Discover models exposed by local CLI backends
-  pik cli login <name>             Run vendor login command (codex / claude / agy)
-
-Options:
-  -p, --print                     Run in print mode (non-interactive text output)
-      --mode <tui|text|json|rpc>  Output/interaction mode (default: tui when interactive, text with prompt)
-      --fullscreen                Force alternate-screen fullscreen TUI (default; switch via /settings or Ctrl+K)
-      --demo                      Run with offline mock streaming model (no API key required)
-      --provider <name>           Provider name or alias (openai/gpt, openai-codex/codex, google/gemini, google-vertex/vertex, zai/glm, zai-coding-cn/zhipu, anthropic, codex-cli, claude-cli, agy-cli, ...)
-  -m, --model <id>                Model ID or provider/modelId
-      --cli <name>                Shortcut for local CLI backend (codex, claude, agy, or custom ACP name)
-      --cli-permission <policy>   CLI permission policy: ask | accept-edits | auto | plan | yolo (default: yolo)
-      --cli-protocol <mode>       CLI wire protocol: auto | primary | fallback | acp | stream-json | exec
-      --keep-api-env              Keep ambient API key env vars instead of stripping them for subscription CLIs
-      --cli-debug-log <path>      Log raw bidirectional CLI JSONL frames to a file for debugging
-      --base-url <url>            Override provider API base URL
-      --api-key <key>             Override API key (otherwise uses ~/.pik/agent/auth.json or env var)
-      --thinking <level>          off | minimal | low | medium | high | xhigh | max
-      --system-prompt <text>      Replace default system prompt
-      --append-system-prompt <t>  Append text to system prompt (repeatable)
-  -t, --tools <list>              Comma-separated built-in tools (read,bash,powershell,edit,write,grep,find,ls)
-  -r, --resume [query|path]       Resume a recent session matching query or file path
-      --fork <entryId>            Fork the opened session from a specific entry ID
-      --export <file.html>        Export the opened session transcript to a self-contained HTML file
-      --models <path>             Load custom providers/models from a models.json file
-      --agent-dir <dir>           Override agent config directory (default: ${'$'}PIK_CODING_AGENT_DIR or ~/.pik/agent)
-      --theme <name>              UI theme name (dark, light, minimal, or custom JSON theme)
-  -nt, --no-tools                 Disable all built-in tools
-      --no-mcp                    Disable MCP server loading and tools
-      --trust-project             Trust project-local .pik/mcp.json for this run
-      --no-trust-project          Disallow project-local .pik/mcp.json for this run
-      --session <path>            Open or create a specific JSONL session file
-      --no-session                Run in-memory without writing session JSONL
-  -c, --continue                  Continue most recent session in current directory
-      --session-dir <dir>         Override session directory
-  -n, --name <name>               Set session display name
-  -ns, --no-skills                Disable skill discovery
-  -np, --no-prompt-templates      Disable prompt template discovery
-  -nc, --no-context-files         Disable AGENTS.md / CLAUDE.md discovery
-      --list-models               List built-in models and auth status
-      --loop <preset|plan.json>   Launch directly into Loop Mode with the given preset or JSON plan
-      --resume-loop <runId>       Resume a persisted Loop Mode run by ID
-  -v, --version                   Print version and exit
-  -h, --help                      Show this help message
-""".trimIndent()
+public fun formatCliHelp(): String = PikI18n.strings.cliHelp(PIK_VERSION)

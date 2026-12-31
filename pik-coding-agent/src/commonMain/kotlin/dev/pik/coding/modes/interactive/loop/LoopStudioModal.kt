@@ -1,5 +1,6 @@
 package dev.pik.coding.modes.interactive.loop
 
+import dev.pik.coding.i18n.S
 import dev.pik.coding.loop.AstPath
 import dev.pik.coding.loop.BranchSelector
 import dev.pik.coding.loop.FlatAstRow
@@ -127,10 +128,10 @@ public class LoopStudioModal(
     public fun isEscCloseArmed(): Boolean = escCloseArmed
 
     public fun titleRightText(): String {
-        val dirtyTag = if (draft.dirty) " · 未保存" else ""
-        val aiTag = if (aiDrafting) " · AI 起草中..." else ""
+        val dirtyTag = if (draft.dirty) S.studioUnsavedTag else ""
+        val aiTag = if (aiDrafting) S.studioAiDraftingTag else ""
         val aiRoleCount = draft.unsavedAiDraftRoles().size
-        val aiRoleBadge = if (aiRoleCount > 0 && !aiDrafting) " · ${aiRoleCount} AI角色" else ""
+        val aiRoleBadge = if (aiRoleCount > 0 && !aiDrafting) S.studioAiRolesBadge(aiRoleCount) else ""
         return "${draft.planId}$dirtyTag$aiRoleBadge$aiTag"
     }
 
@@ -153,7 +154,7 @@ public class LoopStudioModal(
             dirty = false,
         )
         recomputeDerived()
-        statusBanner = "✓ 已保存蓝图 → $savedPath"
+        statusBanner = S.studioSavedPlanBanner(savedPath)
         statusBannerIsError = false
     }
 
@@ -169,7 +170,7 @@ public class LoopStudioModal(
             phase = LoopAiDraftPhase.DRAFTING,
             receivedChars = 0,
             attempt = 1,
-            statusHint = "正在调用模型生成完整角色与蓝图...",
+            statusHint = S.studioAiDraftingHint,
         )
         statusBanner = null
         statusBannerIsError = false
@@ -215,10 +216,14 @@ public class LoopStudioModal(
         val mappedCount = draft.usedRoleIds().size
         val aiCount = draft.unsavedAiDraftRoles().size
         val stepCount = draft.stepCount()
-        val repairTag = if (repaired) " (自动修复)" else ""
-        val warnTag = if (warnings.isNotEmpty()) " · ${warnings.size}项提示" else ""
-        val saveTip = if (aiCount > 0) " · 按 W 保存AI角色" else ""
-        statusBanner = "✓ AI已生成「${draft.planName}」$repairTag：${mappedCount}角色(${aiCount}新增) / ${stepCount}步骤$warnTag$saveTip"
+        statusBanner = S.studioAiDraftDoneBanner(
+            planName = draft.planName,
+            repaired = repaired,
+            mappedRoles = mappedCount,
+            aiRoles = aiCount,
+            steps = stepCount,
+            warnings = warnings.size,
+        )
         statusBannerIsError = !cachedValidation.isValid
         escCloseArmed = false
     }
@@ -226,14 +231,14 @@ public class LoopStudioModal(
     public fun onAiDraftFailed(message: String) {
         aiDrafting = false
         aiProgress = null
-        statusBanner = "✖ AI 起草失败：$message"
+        statusBanner = S.studioAiDraftFailedBanner(message)
         statusBannerIsError = true
     }
 
     public fun onAiDraftCancelled() {
         aiDrafting = false
         aiProgress = null
-        statusBanner = "已取消 AI 起草，保留当前蓝图草稿"
+        statusBanner = S.studioAiDraftCancelledBanner
         statusBannerIsError = false
     }
 
@@ -337,7 +342,7 @@ public class LoopStudioModal(
             }
             if (draft.dirty && !escCloseArmed && parsed == "escape") {
                 escCloseArmed = true
-                statusBanner = "草稿未保存：再按一次 Esc 放弃关闭，或按 Ctrl+S 保存蓝图"
+                statusBanner = S.studioEscCloseWarnBanner
                 statusBannerIsError = false
                 return
             }
@@ -472,7 +477,7 @@ public class LoopStudioModal(
     private fun triggerAiDraft(rawPrompt: String) {
         val clean = rawPrompt.trim()
         if (clean.isEmpty()) {
-            statusBanner = "请先输入一句话需求，例如：定制godot循环开发蓝图"
+            statusBanner = S.studioEnterPromptFirstBanner
             statusBannerIsError = true
             return
         }
@@ -519,7 +524,7 @@ public class LoopStudioModal(
                 val rid = selectedRoleId ?: return
                 mutateDraft(
                     transform = { d -> d.insertStepUsingRole(rid, selectedAstPath) },
-                    banner = "已将 @$rid 插入蓝图",
+                    banner = S.studioInsertedRoleBanner(rid),
                 )
                 focus = StudioFocus.STEPS
                 narrowTab = StudioNarrowTab.STEPS
@@ -528,7 +533,7 @@ public class LoopStudioModal(
                 onCreateRole { created ->
                     mutateDraft(
                         transform = { d -> d.upsertRole(created) to selectedAstPath },
-                        banner = "✓ 已创建角色 @${created.spec.id}",
+                        banner = S.studioCreatedRoleBanner(created.spec.id),
                     )
                     selectedRoleId = created.spec.id
                 }
@@ -538,7 +543,7 @@ public class LoopStudioModal(
                 onEditRole(entry) { updated ->
                     mutateDraft(
                         transform = { d -> d.upsertRole(updated) to selectedAstPath },
-                        banner = "✓ 已更新角色 @${updated.spec.id}",
+                        banner = S.studioUpdatedRoleBanner(updated.spec.id),
                     )
                     selectedRoleId = updated.spec.id
                 }
@@ -546,7 +551,7 @@ public class LoopStudioModal(
             parsed == "x" || parsed == "delete" -> {
                 val entry = selectedRoleId?.let { draft.roles[it] } ?: return
                 if (entry.source == RoleSource.BUILT_IN) {
-                    statusBanner = "内置角色 @${entry.spec.id} 不可删除（可按 E 编辑另存为自定义角色）"
+                    statusBanner = S.studioBuiltinRoleProtectedBanner(entry.spec.id)
                     statusBannerIsError = false
                     return
                 }
@@ -554,7 +559,7 @@ public class LoopStudioModal(
                     if (deleted) {
                         mutateDraft(
                             transform = { d -> d.removeRole(entry.spec.id) to selectedAstPath },
-                            banner = "已删除角色 @${entry.spec.id}",
+                            banner = S.studioDeletedRoleBanner(entry.spec.id),
                         )
                     }
                 }
@@ -592,13 +597,13 @@ public class LoopStudioModal(
             parsed == "alt+up" -> {
                 mutateDraft(
                     transform = { d -> d.moveNode(selectedAstPath, -1) },
-                    banner = "已上移节点",
+                    banner = S.studioMovedUpBanner,
                 )
             }
             parsed == "alt+down" -> {
                 mutateDraft(
                     transform = { d -> d.moveNode(selectedAstPath, 1) },
-                    banner = "已下移节点",
+                    banner = S.studioMovedDownBanner,
                 )
             }
             parsed == "e" || parsed == "enter" -> {
@@ -606,7 +611,7 @@ public class LoopStudioModal(
                 onEditNode(node, draft.orderedRolesForDisplay()) { updated ->
                     mutateDraft(
                         transform = { d -> d.replaceNodeAt(selectedAstPath, updated) to selectedAstPath },
-                        banner = "✓ 已更新节点 ${updated.id}",
+                        banner = S.studioUpdatedNodeBanner(updated.id),
                     )
                 }
             }
@@ -614,7 +619,7 @@ public class LoopStudioModal(
                 val rid = selectedRoleId ?: draft.orderedRolesForDisplay().firstOrNull()?.spec?.id ?: "worker"
                 mutateDraft(
                     transform = { d -> d.insertStepUsingRole(rid, selectedAstPath) },
-                    banner = "已插入 @$rid 步骤",
+                    banner = S.studioInsertedStepBanner(rid),
                 )
             }
             parsed == "r" -> {
@@ -629,20 +634,20 @@ public class LoopStudioModal(
                         }
                     mutateDraft(
                         transform = { d -> d.rebindStepRole(selectedAstPath, targetRole) to selectedAstPath },
-                        banner = "已将步骤 ${node.id} 绑定角色改为 @$targetRole",
+                        banner = S.studioReboundStepBanner(node.id, targetRole),
                     )
                 } else {
                     // Wrap non-step in Repeat
                     mutateDraft(
                         transform = { d -> d.wrapInRepeat(selectedAstPath) },
-                        banner = "已用 Repeat 嵌套包裹当前节点",
+                        banner = S.studioWrappedRepeatBanner,
                     )
                 }
             }
             parsed == "shift+r" || parsed == "R" -> {
                 mutateDraft(
                     transform = { d -> d.wrapInRepeat(selectedAstPath) },
-                    banner = "已用 Repeat 嵌套包裹当前节点",
+                    banner = S.studioWrappedRepeatBanner,
                 )
             }
             parsed == "p" -> {
@@ -652,7 +657,7 @@ public class LoopStudioModal(
                     ?: "auditor"
                 mutateDraft(
                     transform = { d -> d.wrapInParallel(selectedAstPath, companion) },
-                    banner = "已添加 Parallel 并行轨道 (@$companion)",
+                    banner = S.studioAddedParallelBanner(companion),
                 )
             }
             parsed == "b" -> {
@@ -661,21 +666,21 @@ public class LoopStudioModal(
                     onEditNode(node, draft.orderedRolesForDisplay()) { updated ->
                         mutateDraft(
                             transform = { d -> d.replaceNodeAt(selectedAstPath, updated) to selectedAstPath },
-                            banner = "✓ 已更新条件分支 ${updated.id}",
+                            banner = S.studioUpdatedBranchBanner(updated.id),
                         )
                     }
                 } else {
                     val role = selectedRoleId ?: draft.roles.keys.firstOrNull() ?: "coder"
                     mutateDraft(
                         transform = { d -> d.wrapInBranch(selectedAstPath, caseVerdict = "REVISE", fallbackRoleId = role) },
-                        banner = "已包裹为 Branch 条件路由 (REVISE → @$role)",
+                        banner = S.studioWrappedBranchBanner(role),
                     )
                 }
             }
             parsed == "x" || parsed == "delete" || parsed == "backspace" -> {
                 mutateDraft(
                     transform = { d -> d.deleteNodeAt(selectedAstPath) },
-                    banner = "已删除/解包节点",
+                    banner = S.studioDeletedNodeBanner,
                 )
             }
             parsed == "w" -> triggerBatchSaveAiRoles()
@@ -702,14 +707,15 @@ public class LoopStudioModal(
     private fun triggerBatchSaveAiRoles() {
         val unsaved = draft.unsavedAiDraftRoles()
         if (unsaved.isEmpty()) {
-            statusBanner = "当前没有待保存的 AI 新增角色"
+            statusBanner = S.studioNoAiRolesToSaveBanner
             statusBannerIsError = false
             return
         }
         onBatchSaveAiRoles(unsaved) { targetSource, savedPaths ->
             draft = draft.markRolesPersisted(savedPaths.keys, targetSource, savedPaths)
             recomputeDerived()
-            statusBanner = "✓ 已批量保存 ${savedPaths.size} 个 AI 角色到 ${if (targetSource == RoleSource.PROJECT) ".pik/agents" else "~/.pik/agent/agents"}"
+            val dir = if (targetSource == RoleSource.PROJECT) ".pik/agents" else "~/.pik/agent/agents"
+            statusBanner = S.studioBatchSavedBanner(savedPaths.size, dir)
             statusBannerIsError = false
         }
     }
@@ -724,7 +730,7 @@ public class LoopStudioModal(
             astScrollOffset = 0
             recomputeDerived()
             syncSelectedRoleToFocusedStep()
-            statusBanner = "已载入模板「${loaded.planName}」"
+            statusBanner = S.studioLoadedTemplateBanner(loaded.planName)
             statusBannerIsError = false
         }
     }
@@ -735,7 +741,7 @@ public class LoopStudioModal(
         goalBuf.setValue(prev.goal)
         recomputeDerived()
         syncSelectedRoleToFocusedStep()
-        statusBanner = "已撤销上一步修改"
+        statusBanner = S.studioUndoneBanner
         statusBannerIsError = false
     }
 
@@ -745,7 +751,7 @@ public class LoopStudioModal(
         goalBuf.setValue(next.goal)
         recomputeDerived()
         syncSelectedRoleToFocusedStep()
-        statusBanner = "已重做修改"
+        statusBanner = S.studioRedoneBanner
         statusBannerIsError = false
     }
 
@@ -753,7 +759,11 @@ public class LoopStudioModal(
         recomputeDerived()
         if (!cachedValidation.isValid) {
             val firstErr = cachedValidation.errors.firstOrNull()
-            statusBanner = "✖ 无法启动（${cachedValidation.errors.size} 项校验错误）：${firstErr?.message.orEmpty()}"
+            statusBanner = S.studioValidationBlockedBanner(
+                cachedValidation.errors.size,
+                firstErr?.path.orEmpty(),
+                firstErr?.message.orEmpty(),
+            )
             statusBannerIsError = true
             return
         }
@@ -813,9 +823,9 @@ public class LoopStudioModal(
         val out = ArrayList<String>(20)
         // Compact 3-tab strip + Alt+G AI badge
         val tabs = listOf(
-            StudioNarrowTab.ROLES to "1 Roles",
-            StudioNarrowTab.STEPS to "2 Steps",
-            StudioNarrowTab.GOAL_RUN to "3 Goal&Run",
+            StudioNarrowTab.ROLES to S.studioNarrowTabRoles,
+            StudioNarrowTab.STEPS to S.studioNarrowTabSteps,
+            StudioNarrowTab.GOAL_RUN to S.studioNarrowTabGoalRun,
         ).joinToString(" ") { (tab, label) ->
             if (narrowTab == tab) {
                 InteractiveTheme.accentBold("[$label]")
@@ -825,9 +835,9 @@ public class LoopStudioModal(
         }
         val aiTag = if (aiDrafting) {
             val sp = BRAILLE_SPINNER_FRAMES[aiSpinnerTick % BRAILLE_SPINNER_FRAMES.size]
-            InteractiveTheme.accentBold("$sp AI起草中")
+            InteractiveTheme.accentBold("$sp ${S.studioAiDraftingTag.trim()}")
         } else {
-            InteractiveTheme.accent("✦Alt+G起草")
+            InteractiveTheme.accent("✦Alt+G")
         }
         val tabGap = (width - visibleWidth(tabs) - visibleWidth(aiTag)).coerceAtLeast(1)
         out += truncateToWidth(tabs + " ".repeat(tabGap) + aiTag, width)
@@ -850,11 +860,13 @@ public class LoopStudioModal(
                 out += renderGoalRow(width)
                 out += ""
                 out += truncateToWidth(
-                    InteractiveTheme.secondary("蓝图: ") + InteractiveTheme.primary("${draft.planName} (${draft.planId})"),
+                    InteractiveTheme.secondary(S.studioBlueprintLabel) + InteractiveTheme.primary("${draft.planName} (${draft.planId})"),
                     width,
                 )
                 out += truncateToWidth(
-                    InteractiveTheme.secondary("映射: ") + InteractiveTheme.primary("${draft.usedRoleIds().size} 角色 · ${draft.stepCount()} 步骤 · ${draft.unsavedAiDraftRoles().size} AI新增"),
+                    InteractiveTheme.secondary(S.studioMappingLabel) + InteractiveTheme.primary(
+                        S.studioMappingSummary(draft.usedRoleIds().size, draft.stepCount(), draft.unsavedAiDraftRoles().size),
+                    ),
                     width,
                 )
                 out += ""
@@ -866,9 +878,9 @@ public class LoopStudioModal(
         }
         out += InteractiveTheme.borderSubtle("─".repeat(width))
         val footer = when (narrowTab) {
-            StudioNarrowTab.ROLES -> "Enter插步 · N建 · E编 · W存AI · Tab切页 · Ctrl+Enter启 · Esc关"
-            StudioNarrowTab.STEPS -> "E编 · R角色 · Shift+R循环 · P并行 · B分支 · Ctrl+Enter启 · Esc关"
-            StudioNarrowTab.GOAL_RUN -> "Alt+G AI起草 · W存AI角色 · Ctrl+S存 · Ctrl+Enter启 · Esc关"
+            StudioNarrowTab.ROLES -> S.studioNarrowFooterRoles
+            StudioNarrowTab.STEPS -> S.studioNarrowFooterSteps
+            StudioNarrowTab.GOAL_RUN -> S.studioNarrowFooterGoalRun
         }
         out += InteractiveTheme.muted(truncateToWidth(footer, width))
         return out
@@ -882,29 +894,29 @@ public class LoopStudioModal(
             val sp = BRAILLE_SPINNER_FRAMES[aiSpinnerTick % BRAILLE_SPINNER_FRAMES.size]
             val prog = aiProgress
             val phaseLabel = when (prog?.phase) {
-                LoopAiDraftPhase.REPAIRING -> "AI 自动修复中 (第${prog.attempt}轮)"
-                LoopAiDraftPhase.VALIDATING -> "校验蓝图结构中"
-                else -> "AI 正在定制完整角色与蓝图"
+                LoopAiDraftPhase.REPAIRING -> S.studioAiPhaseRepairing(prog.attempt)
+                LoopAiDraftPhase.VALIDATING -> S.studioAiPhaseValidating
+                else -> S.studioAiPhaseDrafting
             }
             val charsText = if ((prog?.receivedChars ?: 0) > 0) " · ${prog!!.receivedChars} chars" else ""
-            val rightPill = InteractiveTheme.warning("[Esc 取消]")
+            val rightPill = InteractiveTheme.warning(S.studioEscCancelPill)
             val leftPart = " " + InteractiveTheme.accentBold("$sp $phaseLabel") + InteractiveTheme.secondary(charsText)
             val gap = (width - visibleWidth(leftPart) - visibleWidth(rightPill) - 1).coerceAtLeast(1)
             val row1 = leftPart + " ".repeat(gap) + rightPill + " "
             out += InteractiveTheme.fillSurface(row1, width, InteractiveTheme.current.bgSurface1)
-            val promptEcho = "   需求: ${aiDraftBuf.value.trim()}"
+            val promptEcho = "${S.studioRequirementLabel}${aiDraftBuf.value.trim()}"
             out += truncateToWidth(InteractiveTheme.muted(promptEcho), width)
             return out
         }
 
-        val badge = if (focused) InteractiveTheme.accentBold("✦ 一句话起草 ") else InteractiveTheme.accent("✦ 一句话起草 ")
+        val badge = if (focused) InteractiveTheme.accentBold(S.studioAiDraftBadge) else InteractiveTheme.accent(S.studioAiDraftBadge)
         val rightPill = if (focused) {
-            InteractiveTheme.accent("[Enter 生成 · Ctrl+E 展开]")
+            InteractiveTheme.accent(S.studioAiDraftFocusPill)
         } else {
-            InteractiveTheme.muted("[Alt+G 聚焦]")
+            InteractiveTheme.muted(S.studioAiDraftIdlePill)
         }
         val inputBudget = (width - visibleWidth(badge) - visibleWidth(rightPill) - 4).coerceAtLeast(16)
-        val placeholder = "输入需求自动生成完整 Role + 蓝图，如：定制godot循环开发蓝图..."
+        val placeholder = S.studioAiDraftPlaceholder
         val fieldRendered = if (focused) {
             aiDraftBuf.renderViewport(
                 maxWidth = inputBudget,
@@ -939,16 +951,15 @@ public class LoopStudioModal(
         } else {
             InteractiveTheme.secondary("  1. ROLES")
         }
-        val countInfo = InteractiveTheme.muted(" (映射${usedIds.size}/${roles.size})")
-        val aiTag = if (aiCount > 0) " " + InteractiveTheme.accent("[${aiCount} AI]") else ""
-        out += truncateToWidth(headerLabel + countInfo + aiTag, width)
+        val countInfo = InteractiveTheme.muted(S.studioRolesHeader(usedIds.size, roles.size, aiCount))
+        out += truncateToWidth(headerLabel + countInfo, width)
 
         // Filter row (no duplicate `/ /` prefix!)
         val filterPrefix = if (roleFilterEditing) InteractiveTheme.accent("/ ") else InteractiveTheme.muted("/ ")
         val filterText = if (roleFilterEditing) {
             roleFilterBuf.renderViewport(
                 maxWidth = (width - 3).coerceAtLeast(6),
-                placeholder = "筛选 Role (名称/模型/来源)...",
+                placeholder = S.studioRoleFilterPlaceholder,
                 valueStyle = InteractiveTheme::primary,
                 placeholderStyle = InteractiveTheme::muted,
                 mutedStyle = InteractiveTheme::muted,
@@ -956,7 +967,7 @@ public class LoopStudioModal(
         } else if (roleFilterBuf.value.isNotEmpty()) {
             InteractiveTheme.primary(truncateToWidth(roleFilterBuf.value, (width - 3).coerceAtLeast(6)))
         } else {
-            InteractiveTheme.muted(truncateToWidth("筛选 Role (名称/模型/来源)...", (width - 3).coerceAtLeast(6)))
+            InteractiveTheme.muted(truncateToWidth(S.studioRoleFilterPlaceholder, (width - 3).coerceAtLeast(6)))
         }
         out += InteractiveTheme.fillSurface(filterPrefix + filterText, width, InteractiveTheme.current.bgSurface1)
 
@@ -991,7 +1002,7 @@ public class LoopStudioModal(
             val item = displayEntries.getOrNull(roleScrollOffset + i)
             if (item == null) {
                 if (roleScrollOffset + i < displayEntries.size) {
-                    val divTitle = "── 其他可用角色 ──"
+                    val divTitle = S.studioOtherRolesDivider
                     out += InteractiveTheme.muted(truncateToWidth(divTitle, width))
                 } else {
                     out += ""
@@ -1032,9 +1043,9 @@ public class LoopStudioModal(
         val activeEntry = selectedRoleId?.let { draft.roles[it] } ?: roles.firstOrNull()
         if (activeEntry != null) {
             val s = activeEntry.spec
-            val model = s.modelSpec ?: "默认模型"
-            val think = s.thinkingLevel?.name?.lowercase() ?: "default"
-            val perm = s.cliPermission?.let(LoopRoleStore::cliPermissionWireName) ?: "default"
+            val model = s.modelSpec ?: S.defaultTag
+            val think = s.thinkingLevel?.name?.lowercase() ?: S.defaultTag
+            val perm = s.cliPermission?.let(LoopRoleStore::cliPermissionWireName) ?: S.defaultTag
             out += truncateToWidth(
                 InteractiveTheme.accentBold("@${s.id}") + InteractiveTheme.muted(" · $model · think:$think"),
                 width,
@@ -1043,29 +1054,28 @@ public class LoopStudioModal(
                 s.noTools -> "noTools"
                 s.toolNames != null -> s.toolNames.joinToString(",")
                 s.readOnly -> "read,grep,find,ls"
-                else -> "all tools"
+                else -> S.studioRoleAllTools
             }
             out += truncateToWidth(
-                InteractiveTheme.secondary("工具: ") + InteractiveTheme.muted("$toolsStr · perm:$perm"),
+                InteractiveTheme.secondary(S.studioRoleToolsLabel) + InteractiveTheme.muted("$toolsStr · perm:$perm"),
                 width,
             )
             val promptOneLine = (s.systemPrompt?.trim()?.takeIf { it.isNotEmpty() } ?: s.description)
                 .replace("\r", "")
                 .replace("\n", " ")
-                .ifBlank { "(未配置 System Prompt，按 E 编写)" }
+                .ifBlank { S.studioRolePromptEmpty }
             out += truncateToWidth(
                 InteractiveTheme.secondary("Prompt: ") + InteractiveTheme.primary(promptOneLine),
                 width,
             )
         } else {
-            out += InteractiveTheme.muted("(无匹配角色)")
+            out += InteractiveTheme.muted(S.studioRoleNoMatch)
             out += ""
             out += ""
         }
 
         if (includeFooter) {
-            val wHint = if (aiCount > 0) " · W存AI($aiCount)" else ""
-            out += InteractiveTheme.muted(truncateToWidth("Enter插步 · N建 · E编$wHint", width))
+            out += InteractiveTheme.muted(truncateToWidth(S.studioRolesFooter(aiCount), width))
         }
         return out
     }
@@ -1074,11 +1084,11 @@ public class LoopStudioModal(
         val out = ArrayList<String>(totalRows)
         val focused = focus == StudioFocus.STEPS
         val headerLabel = if (focused) {
-            InteractiveTheme.accentBold("▸ 2. STEPS 蓝图流水线")
+            InteractiveTheme.accentBold("▸ 2. STEPS")
         } else {
-            InteractiveTheme.secondary("  2. STEPS 蓝图流水线")
+            InteractiveTheme.secondary("  2. STEPS")
         }
-        val meta = InteractiveTheme.muted(" (${draft.planName} · ${draft.stepCount()}步)")
+        val meta = InteractiveTheme.muted(S.studioStepsHeader(draft.planName, draft.stepCount()))
         out += truncateToWidth(headerLabel + meta, width)
 
         val inspectorRows = 3
@@ -1134,7 +1144,7 @@ public class LoopStudioModal(
         }
 
         if (includeFooter) {
-            out += InteractiveTheme.muted(truncateToWidth("E编 · R换角色 · Shift+R嵌套循环 · P并行 · B分支 · Alt↑↓移 · X删", width))
+            out += InteractiveTheme.muted(truncateToWidth(S.studioStepsFooter, width))
         }
         return out
     }
@@ -1151,11 +1161,11 @@ public class LoopStudioModal(
             }
             is LoopNode.Sequence -> {
                 InteractiveTheme.toolBadge("▸ SEQ") +
-                    InteractiveTheme.muted("(${n.id}, ${n.steps.size}项)") + ws
+                    InteractiveTheme.muted("(${n.id}, ${S.studioSeqItems(n.steps.size)})") + ws
             }
             is LoopNode.Parallel -> {
                 InteractiveTheme.accentBold("∥ PARALLEL") +
-                    InteractiveTheme.muted("(${n.id}, ${n.branches.size}轨 · ${n.workspacePolicy.name.lowercase()})") + ws
+                    InteractiveTheme.muted("(${n.id}, ${S.studioParallelTracksCount(n.branches.size)} · ${n.workspacePolicy.name.lowercase()})") + ws
             }
             is LoopNode.Branch -> {
                 val sel = when (val s = n.selector) {
@@ -1168,7 +1178,7 @@ public class LoopStudioModal(
             }
             is LoopNode.Step -> {
                 val roleStyled = if (row.roleMissing) {
-                    InteractiveTheme.error("@${n.roleId} [缺失!]")
+                    InteractiveTheme.error("@${n.roleId} ${S.studioRoleMissingBadge}")
                 } else {
                     val perm = if (row.roleReadOnly == true) InteractiveTheme.toolBadge("RO") else InteractiveTheme.success("RW")
                     val ai = if (row.roleSource == RoleSource.AI_DRAFT) InteractiveTheme.accent("·AI") else ""
@@ -1189,46 +1199,46 @@ public class LoopStudioModal(
         return when (val n = row.node) {
             is LoopNode.Step -> {
                 val slots = buildList {
-                    if (n.readSlots.isNotEmpty()) add("读:${n.readSlots.joinToString(",")}")
-                    n.writeSlot?.let { add("写:$it") }
-                    n.consumeMailbox?.let { add("收:$it") }
-                    n.publishToMailbox?.let { add("发:$it") }
-                }.joinToString(" · ").ifEmpty { "无额外槽位/邮箱" }
-                val l1 = InteractiveTheme.secondary("步骤 ${n.id} → ") + InteractiveTheme.accent("@${n.roleId}") +
-                    InteractiveTheme.muted(" · $slots")
+                    if (n.readSlots.isNotEmpty()) add("R:${n.readSlots.joinToString(",")}")
+                    n.writeSlot?.let { add("W:$it") }
+                    n.consumeMailbox?.let { add("IN:$it") }
+                    n.publishToMailbox?.let { add("OUT:$it") }
+                }.joinToString(" · ")
+                val l1 = InteractiveTheme.secondary(S.studioNodeStepTitle(n.id, n.roleId, n.sessionPolicy is dev.pik.coding.loop.SessionPolicy.ReuseRole)) +
+                    if (slots.isNotEmpty()) InteractiveTheme.muted(" · $slots") else ""
                 val l2 = if (firstErr != null) {
                     InteractiveTheme.error("✖ ${firstErr.message}")
                 } else {
-                    val p = n.promptTemplate.replace("\n", " ").ifBlank { "(默认执行指令)" }
-                    InteractiveTheme.secondary("指令: ") + InteractiveTheme.primary(p)
+                    val p = n.promptTemplate.replace("\n", " ").ifBlank { S.defaultTag }
+                    InteractiveTheme.secondary("Prompt: ") + InteractiveTheme.primary(p)
                 }
                 l1 to l2
             }
             is LoopNode.Repeat -> {
-                val l1 = InteractiveTheme.accent("循环 ${n.id}") +
-                    InteractiveTheme.muted(" · maxIterations=${n.guardrails?.maxIterations ?: draft.guardrails.maxIterations} · ${formatStopCondition(n.stopWhen)}")
+                val l1 = InteractiveTheme.accent(S.studioNodeRepeatTitle(n.id, n.guardrails?.maxIterations ?: draft.guardrails.maxIterations)) +
+                    InteractiveTheme.muted(" · ${formatStopCondition(n.stopWhen)}")
                 val l2 = firstErr?.let { InteractiveTheme.error("✖ ${it.message}") }
-                    ?: InteractiveTheme.muted("按 E 修改轮次/终止条件/触发器 · Shift+R 可继续外层嵌套循环")
+                    ?: InteractiveTheme.muted(S.studioNodeRepeatHint)
                 l1 to l2
             }
             is LoopNode.Parallel -> {
                 val tracks = n.branches.joinToString(" ∥ ") { "${it.trackId}[${LoopStudioDraft.formatWorkspaceBadge(it.workspace) ?: "shared"}]" }
-                val l1 = InteractiveTheme.accent("并行 ${n.id}") + InteractiveTheme.muted(" · join=${n.join.name}")
+                val l1 = InteractiveTheme.accent(S.studioNodeParallelTitle(n.id, n.join.name))
                 val l2 = firstErr?.let { InteractiveTheme.error("✖ ${it.message}") }
-                    ?: InteractiveTheme.muted("轨道: $tracks")
+                    ?: InteractiveTheme.muted(S.studioNodeParallelTracks(tracks))
                 l1 to l2
             }
             is LoopNode.Branch -> {
-                val casesStr = n.cases.keys.joinToString(", ").ifEmpty { "(无)" }
-                val l1 = InteractiveTheme.warning("条件路由 ${n.id}") + InteractiveTheme.muted(" · cases=[$casesStr]")
+                val casesStr = n.cases.keys.joinToString(", ").ifEmpty { S.none }
+                val l1 = InteractiveTheme.warning(S.studioNodeBranchTitle(n.id, casesStr))
                 val l2 = firstErr?.let { InteractiveTheme.error("✖ ${it.message}") }
-                    ?: InteractiveTheme.muted("按 E 编辑路由选择器、增删 Verdict Case 或配置 otherwise")
+                    ?: InteractiveTheme.muted(S.studioNodeBranchHint)
                 l1 to l2
             }
             is LoopNode.Sequence -> {
-                val l1 = InteractiveTheme.toolBadge("顺序组 ${n.id}") + InteractiveTheme.muted(" · ${n.steps.size} 个子节点")
+                val l1 = InteractiveTheme.toolBadge(S.studioNodeSequenceTitle(n.id, n.steps.size))
                 val l2 = firstErr?.let { InteractiveTheme.error("✖ ${it.message}") }
-                    ?: InteractiveTheme.muted("在左侧按 Enter 可直接追加新 Role 步骤到本组")
+                    ?: InteractiveTheme.muted(S.studioNodeSequenceHint)
                 l1 to l2
             }
         }
@@ -1236,18 +1246,18 @@ public class LoopStudioModal(
 
     private fun renderGoalRow(width: Int): String {
         val focused = focus == StudioFocus.GOAL
-        val label = if (focused) InteractiveTheme.accentBold("▸ Goal ") else InteractiveTheme.secondary("  Goal ")
+        val label = if (focused) InteractiveTheme.accentBold("▸ ${S.studioGoalLabel}") else InteractiveTheme.secondary("  ${S.studioGoalLabel}")
         val budget = (width - visibleWidth(label) - 2).coerceAtLeast(10)
         val field = if (focused) {
             goalBuf.renderViewport(
                 maxWidth = budget,
-                placeholder = "输入或编辑本轮 Loop 目标（AI 起草时会自动填入）...",
+                placeholder = S.studioGoalPlaceholder,
                 valueStyle = InteractiveTheme::primary,
                 placeholderStyle = InteractiveTheme::muted,
                 mutedStyle = InteractiveTheme::muted,
             )
         } else {
-            val raw = goalBuf.value.ifEmpty { "(按 G 编辑任务目标，AI 起草后会自动填充)" }
+            val raw = goalBuf.value.ifEmpty { S.studioGoalEmptyHint }
             val styled = if (goalBuf.value.isEmpty()) InteractiveTheme.muted(raw) else InteractiveTheme.primary(raw)
             truncateToWidth(styled, budget)
         }
@@ -1263,21 +1273,16 @@ public class LoopStudioModal(
         val errs = cachedValidation.errors
         val warns = cachedValidation.warnings
         val text = if (errs.isEmpty()) {
-            val warnText = if (warns.isNotEmpty()) " · " + InteractiveTheme.warning("⚠ ${warns.size} 警告") else ""
-            InteractiveTheme.success("  ✓ 校验通过") +
-                InteractiveTheme.muted(" · ${draft.usedRoleIds().size} 角色已映射 · ${draft.stepCount()} 步骤 · 可直接启动") +
-                warnText
+            InteractiveTheme.success(S.studioValidationPassed(draft.usedRoleIds().size, draft.stepCount(), warns.size))
         } else {
-            InteractiveTheme.error("  ✖ 校验阻断 (${errs.size} 错误): ${errs.first().path} — ${errs.first().message}")
+            InteractiveTheme.error(S.studioValidationFailed(errs.size, errs.first().path, errs.first().message))
         }
         return truncateToWidth(text, width)
     }
 
     private fun renderGlobalFooterWide(width: Int): String {
         val aiCount = draft.unsavedAiDraftRoles().size
-        val wSegment = if (aiCount > 0) " · W 保存AI角色($aiCount)" else ""
-        val hint = "Alt+G AI起草 · Tab 切栏$wSegment · T 载入模板 · U 撤销 · Ctrl+S 保存JSON · Ctrl+Enter 启动 · Esc 关闭"
-        return InteractiveTheme.muted(truncateToWidth(hint, width))
+        return InteractiveTheme.muted(truncateToWidth(S.studioGlobalFooterWide(aiCount), width))
     }
 
     private fun formatStopCondition(stop: StopCondition): String = when (stop) {

@@ -21,6 +21,7 @@ import dev.pik.cli.config.CliEnvPolicy
 import dev.pik.cli.config.CliEnvSanitizer
 import dev.pik.cli.process.runCliInteractiveInheritTty
 import dev.pik.cli.session.CliBackendRegistry
+import dev.pik.coding.i18n.PikI18n
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.resolveAgentDir
 import dev.pik.coding.resources.SettingsManager
@@ -74,44 +75,7 @@ public fun parseDurationMs(raw: String): Long? {
     return product.toLong().coerceIn(0L, MAX_DURATION_MS)
 }
 
-public fun formatAuthHelp(): String = """
-pik auth - Manage provider authentication (GPT / OpenAI, Codex, Gemini, Vertex AI, Z.AI / GLM)
-
-Usage:
-  pik auth <command> [options]
-
-Commands:
-  login [provider] [--api-key] [--no-browser]
-      Log in to a provider and save credentials to ~/.pik/agent/auth.json.
-      Providers & aliases:
-        openai (gpt, chatgpt)        OpenAI ChatGPT OAuth (browser) or API key
-        openai-codex (codex)         OpenAI Codex OAuth (browser PKCE or headless device code)
-        google (gemini)              Google Gemini API key
-        google-ai-ultra (ai-ultra)   Google AI Ultra plan OAuth (browser PKCE + DPoP)
-        google-vertex (vertex)       Google Vertex AI (API key, gcloud ADC, or service account JSON)
-        zai (glm, z-ai)              Z.AI Global GLM Coding Plan API key (api.z.ai)
-        zai-coding-cn (glm-cn, zhipu, bigmodel)  Z.AI China GLM Coding Plan API key (open.bigmodel.cn)
-        anthropic, deepseek, groq, openrouter, xai
-        codex-cli, claude-cli, agy-cli           Local subscription CLI backends (delegates to vendor login)
-
-  logout [provider]
-      Remove saved credentials for a provider from ~/.pik/agent/auth.json.
-
-  check [--provider <name>] [--model <spec>] [--json] [--credentials] [--no-refresh]
-      Check authentication status. Exit codes: 0=ready, 1=not ready, 2=usage error.
-
-  print-api-key [--provider <name>] [--model <spec>]
-      Print the resolved API key or OAuth access token to stdout.
-
-  print-bearer-token [--provider <name>] [--model <spec>] [--min-expiry <dur>]
-      Print a bearer token, refreshing OAuth tokens expiring within <dur> (e.g. 5m, 30s).
-
-  status
-      Show authentication summary for all registered providers.
-
-  help
-      Show this help message.
-""".trimIndent()
+public fun formatAuthHelp(): String = PikI18n.strings.cliAuthHelp
 
 public suspend fun runAuthCli(
     args: List<String>,

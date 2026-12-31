@@ -4,6 +4,8 @@ import dev.pik.ai.model.PikAiJson
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.util.PikLock
 import dev.pik.ai.util.createPikLock
+import dev.pik.coding.i18n.PikI18n
+import dev.pik.coding.i18n.S
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.defaultFileSystem
 import dev.pik.coding.platform.resolveAgentDir
@@ -585,9 +587,18 @@ public object PikThemePalettes {
         "gris-monolith" to GRIS_MONOLITH,
     )
 
-    public fun descriptionFor(name: String): String =
-        BUILT_IN[name.trim().lowercase()]?.description?.takeIf { it.isNotBlank() } ?: "custom JSON theme"
+    public fun descriptionFor(name: String): String {
+        val fallback = BUILT_IN[name.trim().lowercase()]?.description?.takeIf { it.isNotBlank() } ?: "custom JSON theme"
+        return S.themeDescription(name.trim(), fallback)
+    }
 }
+
+/**
+ * Combined monotonically-increasing UI render version for both theme and locale changes.
+ * Keeps [InteractiveTheme.version] strictly dedicated to theme mutations while letting cached
+ * TUI components invalidate automatically on live language switches.
+ */
+internal fun uiRenderVersion(): Long = InteractiveTheme.version + PikI18n.version
 
 /**
  * Loads built-in (`dark`, `light`, `minimal`, `gris-nocturne`, `gris-watercolor`, `gris-monolith`)

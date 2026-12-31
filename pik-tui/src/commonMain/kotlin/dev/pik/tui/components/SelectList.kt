@@ -41,6 +41,7 @@ public class SelectList(
     public var onCancel: (() -> Unit)? = null,
     public var onSelectionChange: ((SelectItem) -> Unit)? = null,
     private val maxVisibleProvider: (() -> Int)? = null,
+    private val noMatchTextProvider: (() -> String)? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
@@ -168,7 +169,7 @@ public class SelectList(
         if (filteredItems.isEmpty()) {
             lastVisibleStart = 0
             lastVisibleCount = 0
-            val emptyOut = listOf(theme.noMatch("  (no matches)"))
+            val emptyOut = listOf(theme.noMatch(noMatchTextProvider?.invoke() ?: "  (no matches)"))
             cachedWidth = width
             cachedMaxVisible = maxVis
             cachedVersion = renderVersion
@@ -222,6 +223,7 @@ public data class SettingsItem(
     val currentValue: String,
     val values: List<String> = emptyList(),
     val description: String? = null,
+    val valueLabels: Map<String, String> = emptyMap(),
 )
 
 public data class SettingsListTheme(
@@ -248,6 +250,7 @@ public class SettingsList(
     public var onCancel: (() -> Unit)? = null,
     private val maxVisibleProvider: (() -> Int)? = null,
     private val themeVersionProvider: (() -> Long)? = null,
+    private val hintProvider: (() -> String)? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
@@ -268,6 +271,22 @@ public class SettingsList(
     override fun invalidate() {
         renderVersion++
         cachedLines = null
+    }
+
+    /**
+     * Replaces all items in place (e.g., after changing UI language) while preserving the active selection.
+     */
+    public fun replaceItems(newItems: List<SettingsItem>) {
+        val prevId = itemsState.getOrNull(selectedIndex)?.id
+        itemsState.clear()
+        itemsState.addAll(newItems)
+        selectedIndex = when {
+            itemsState.isEmpty() -> 0
+            prevId != null -> itemsState.indexOfFirst { it.id == prevId }.takeIf { it >= 0 }
+                ?: selectedIndex.coerceIn(0, itemsState.lastIndex)
+            else -> selectedIndex.coerceIn(0, itemsState.lastIndex)
+        }
+        invalidate()
     }
 
     private fun cycleSelected(step: Int) {
@@ -387,7 +406,8 @@ public class SettingsList(
                 val labelW = (width * 45 / 100).coerceIn(6, 32).coerceAtMost((width - 6).coerceAtLeast(4))
                 val labelPlain = truncateToWidth(item.label, labelW)
                 val labelStyled = padToWidth(if (selected) theme.selectedText(labelPlain) else theme.normalText(labelPlain), labelW)
-                val valStyled = if (selected) theme.valueSelected(item.currentValue) else theme.valueNormal(item.currentValue)
+                val displayValue = item.valueLabels[item.currentValue] ?: item.currentValue
+                val valStyled = if (selected) theme.valueSelected(displayValue) else theme.valueNormal(displayValue)
                 val row = truncateToWidth("$prefix$labelStyled  $valStyled", width, pad = selected && theme.selectedBg != null)
                 out += if (selected && theme.selectedBg != null) theme.selectedBg.invoke(row) else row
             }
@@ -399,7 +419,8 @@ public class SettingsList(
             out += ""
             out += theme.description(truncateToWidth("  $desc", width))
         }
-        out += theme.hint(truncateToWidth("  ↑↓ navigate · ←→/Enter/Space toggle · Esc close", width))
+        val hintText = hintProvider?.invoke() ?: "  ↑↓ navigate · ←→/Enter/Space toggle · Esc close"
+        out += theme.hint(truncateToWidth(hintText, width))
         cachedWidth = width
         cachedMaxVisible = maxVis
         cachedThemeVersion = themeVer

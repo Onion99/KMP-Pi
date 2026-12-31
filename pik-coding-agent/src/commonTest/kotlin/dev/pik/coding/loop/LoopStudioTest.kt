@@ -8,6 +8,8 @@ import dev.pik.ai.model.TextContent
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.model.Usage
 import dev.pik.cli.config.CliPermissionPolicy
+import dev.pik.coding.i18n.PikI18n
+import dev.pik.coding.i18n.PikLocale
 import dev.pik.coding.modes.interactive.InteractiveMode
 import dev.pik.coding.modes.interactive.InteractiveModeOptions
 import dev.pik.coding.modes.interactive.InteractiveTheme
@@ -615,7 +617,7 @@ class LoopStudioTest {
     }
 
     @Test
-    fun loopStudioModalHandlesWideNarrowMinimalEscGuardAndAiCancel() {
+    fun loopStudioModalHandlesWideNarrowMinimalEscGuardAndAiCancel() = PikI18n.withLocale(PikLocale.ZH) {
         val fs = InMemoryFileSystem("/repo")
         val roles = LoopRoleStore.discoverAll(cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
         val starter = LoopStudioDraft.defaultStarter(roles, initialGoal = "Demo")
@@ -751,6 +753,8 @@ class LoopStudioTest {
             ),
         )
         val messagesBefore = session.messages.size
+        val prevLocale = PikI18n.locale
+        val prevSetting = PikI18n.setting
         val terminal = VirtualTerminal(columns = 128, rows = 36)
         val interactive = InteractiveMode(
             session = session,
@@ -759,6 +763,7 @@ class LoopStudioTest {
                 tuiMode = TuiMode.FULLSCREEN,
                 connectMcpOnStart = false,
                 discoverCliModelsOnStart = false,
+                language = "zh",
             ),
         )
 
@@ -797,6 +802,7 @@ class LoopStudioTest {
             interactive.requestExit(0)
             uiJob.join()
             session.close()
+            PikI18n.restoreState(prevLocale, prevSetting)
         }
     }
 
@@ -974,6 +980,8 @@ class LoopStudioTest {
                 includePromptTemplates = false,
             ),
         )
+        val prevLocale = PikI18n.locale
+        val prevSetting = PikI18n.setting
         val terminal1 = VirtualTerminal(columns = 120, rows = 32)
         val interactive1 = InteractiveMode(
             session = session1,
@@ -982,6 +990,7 @@ class LoopStudioTest {
                 tuiMode = TuiMode.FULLSCREEN,
                 connectMcpOnStart = false,
                 discoverCliModelsOnStart = false,
+                language = "zh",
             ),
         )
         val uiJob1 = launch(Dispatchers.Default) { interactive1.run() }
@@ -1056,6 +1065,7 @@ class LoopStudioTest {
                 tuiMode = TuiMode.FULLSCREEN,
                 connectMcpOnStart = false,
                 discoverCliModelsOnStart = false,
+                language = "zh",
             ),
         )
         val uiJob2 = launch(Dispatchers.Default) { interactive2.run() }
@@ -1096,6 +1106,7 @@ class LoopStudioTest {
             interactive2.requestExit(0)
             uiJob2.join()
             session2.close()
+            PikI18n.restoreState(prevLocale, prevSetting)
         }
     }
 
@@ -1263,6 +1274,8 @@ class LoopStudioTest {
                 includePromptTemplates = false,
             ),
         )
+        val prevLocale = PikI18n.locale
+        val prevSetting = PikI18n.setting
         val terminal = VirtualTerminal(columns = 120, rows = 32)
         val interactive = InteractiveMode(
             session = session,
@@ -1271,6 +1284,7 @@ class LoopStudioTest {
                 tuiMode = TuiMode.FULLSCREEN,
                 connectMcpOnStart = false,
                 discoverCliModelsOnStart = false,
+                language = "zh",
             ),
         )
         val uiJob = launch(Dispatchers.Default) { interactive.run() }
@@ -1328,6 +1342,7 @@ class LoopStudioTest {
             interactive.requestExit(0)
             uiJob.join()
             session.close()
+            PikI18n.restoreState(prevLocale, prevSetting)
         }
     }
 }

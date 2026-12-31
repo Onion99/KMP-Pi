@@ -3,6 +3,7 @@ package dev.pik.coding.mcp
 import dev.pik.ai.auth.AuthManager
 import dev.pik.ai.model.PikAiJson
 import dev.pik.coding.cli.AuthTerminal
+import dev.pik.coding.i18n.PikI18n
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.defaultFileSystem
 import dev.pik.coding.resources.ProjectTrustStore
@@ -421,14 +422,4 @@ private suspend fun handleMcpLogout(
     return 0
 }
 
-public fun formatMcpCliHelp(): String = """
-pik mcp - Manage Model Context Protocol (MCP) servers
-
-Usage:
-  pik mcp add <name> [-l|--local] --url <url> [--header K=V] [--exposure <mode>] [--description <text>]
-  pik mcp add <name> [-l|--local] [--env K=V] [--cwd <dir>] [--exposure <mode>] -- <command> [args...]
-  pik mcp remove <name> [-l|--local]
-  pik mcp list [--json] [--no-connect]
-  pik mcp login <name>
-  pik mcp logout <name>
-""".trimIndent()
+public fun formatMcpCliHelp(): String = PikI18n.strings.cliMcpHelp

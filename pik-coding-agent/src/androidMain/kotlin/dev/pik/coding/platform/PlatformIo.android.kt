@@ -674,3 +674,6 @@ public actual suspend fun streamNativeSearchBinary(
     cwd: String,
     onLine: (String) -> Boolean,
 ): Int? = null
+
+public actual fun detectSystemLocaleTag(): String? =
+    runCatching { java.util.Locale.getDefault().toLanguageTag().takeIf { it.isNotBlank() && it != "und" } }.getOrNull()

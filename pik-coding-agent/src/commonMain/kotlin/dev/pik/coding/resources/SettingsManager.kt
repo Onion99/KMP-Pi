@@ -9,6 +9,8 @@ import dev.pik.ai.util.getEnv
 import kotlin.concurrent.Volatile
 import dev.pik.coding.compaction.CompactionSettings
 import dev.pik.cli.config.CliBackendsSettings
+import dev.pik.coding.i18n.LANGUAGE_AUTO
+import dev.pik.coding.i18n.normalizeLanguageSetting
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.defaultFileSystem
 import dev.pik.coding.platform.resolveAgentDir
@@ -54,6 +56,7 @@ public data class PikSettings(
     val retry: RetrySettings = RetrySettings(),
     val enabledTools: List<String>? = null,
     val theme: String? = null,
+    val language: String = LANGUAGE_AUTO,
     val tuiMode: String = "fullscreen",
     val showInspector: Boolean = true,
     val showThinking: Boolean = true,
@@ -66,11 +69,13 @@ public data class PikSettings(
 ) {
     internal fun sanitized(): PikSettings {
         val cleanRetry = retry.sanitized()
+        val cleanLanguage = normalizeLanguageSetting(language)
         val cleanFeedback = normalizeInputFeedbackValue(inputFeedback)
         val cleanLastLoopTemplate = loopLastTemplate?.trim()?.takeIf { it.isNotEmpty() }
         val cleanCli = cliBackends.sanitized()
         return if (
             cleanRetry === retry &&
+            cleanLanguage == language &&
             cleanFeedback == inputFeedback &&
             cleanLastLoopTemplate == loopLastTemplate &&
             cleanCli == cliBackends
@@ -79,6 +84,7 @@ public data class PikSettings(
         } else {
             copy(
                 retry = cleanRetry,
+                language = cleanLanguage,
                 inputFeedback = cleanFeedback,
                 loopLastTemplate = cleanLastLoopTemplate,
                 cliBackends = cleanCli,
@@ -123,6 +129,7 @@ public class SettingsManager private constructor(
     public fun getCompactionSettings(): CompactionSettings = settings.compaction
     public fun getRetrySettings(): RetrySettings = settings.retry
     public fun getTheme(): String? = settings.theme
+    public fun getLanguage(): String = normalizeLanguageSetting(settings.language)
     public fun getTuiMode(): String = normalizeTuiMode(settings.tuiMode)
     public fun getShowInspector(): Boolean = settings.showInspector
     public fun getShowThinking(): Boolean = settings.showThinking
@@ -146,6 +153,20 @@ public class SettingsManager private constructor(
     public fun setEphemeralTheme(theme: String?) = lock.withLock {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
         settings = settings.copy(theme = norm)
+    }
+
+    public fun setLanguage(language: String) = lock.withLock {
+        val norm = normalizeLanguageSetting(language)
+        settings = settings.copy(language = norm)
+        globalSettings = globalSettings.copy(language = norm)
+    }
+
+    /**
+     * Applies a session-only language override (e.g. from CLI `--lang`) without mutating persisted [globalSettings].
+     */
+    public fun setEphemeralLanguage(language: String) = lock.withLock {
+        val norm = normalizeLanguageSetting(language)
+        settings = settings.copy(language = norm)
     }
 
     public fun setTuiMode(mode: String) = lock.withLock {
@@ -448,6 +469,7 @@ public class SettingsManager private constructor(
                     else PikAiJson.decodeFromJsonElement(ListSerializer(String.serializer()), raw)
                 },
                 theme = optionalString("theme"),
+                language = stringOrDefault("language", defaults.language),
                 tuiMode = stringOrDefault("tuiMode", defaults.tuiMode),
                 showInspector = boolOrDefault("showInspector", defaults.showInspector),
                 showThinking = boolOrDefault("showThinking", defaults.showThinking),

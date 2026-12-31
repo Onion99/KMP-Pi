@@ -2,6 +2,7 @@ package dev.pik.coding.modes.interactive.loop
 
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.cli.config.CliPermissionPolicy
+import dev.pik.coding.i18n.S
 import dev.pik.coding.loop.LoopRoleStore
 import dev.pik.coding.loop.RoleEntry
 import dev.pik.coding.loop.RoleSource
@@ -287,7 +288,7 @@ public class LoopRoleEditorModal(
     private fun attemptSave() {
         val cleanId = idBuf.value.trim()
         if (!LoopRoleStore.isValidSafeId(cleanId)) {
-            errorMessage = "Role ID 无效：仅允许字母、数字、. _ -（如 godot-architect）"
+            errorMessage = S.roleErrInvalidId
             activeFieldIdx = 0
             invalidate()
             return
@@ -358,81 +359,76 @@ public class LoopRoleEditorModal(
         }
 
         val idVal = if (isNew) {
-            renderTextBuf(Field.ID, idBuf, "如 godot-architect / qa-critic")
+            renderTextBuf(Field.ID, idBuf, S.roleIdPlaceholder)
         } else {
-            InteractiveTheme.accentBold(idBuf.value) + " " + InteractiveTheme.muted("(固定)")
+            InteractiveTheme.accentBold(idBuf.value) + " " + InteractiveTheme.muted(S.roleIdFixedTag)
         }
         out += renderRow(Field.ID, "Role ID", idVal)
-        out += renderRow(Field.DESCRIPTION, "职责描述", renderTextBuf(Field.DESCRIPTION, descBuf, "一句话说明该角色定位与职责..."))
+        out += renderRow(Field.DESCRIPTION, S.roleDescLabel, renderTextBuf(Field.DESCRIPTION, descBuf, S.roleDescPlaceholder))
 
-        val modelHint = if (onPickModel != null) " (Enter 选模型)" else ""
         out += renderRow(
             Field.MODEL,
-            "模型覆盖",
-            renderTextBuf(Field.MODEL, modelBuf, "继承默认模型$modelHint"),
+            S.roleModelLabel,
+            renderTextBuf(Field.MODEL, modelBuf, S.roleModelPlaceholder(onPickModel != null)),
         )
 
-        val thinkLabel = thinkingLevel?.name?.lowercase() ?: "default (继承)"
-        out += renderRow(Field.THINKING, "思考深度", InteractiveTheme.primary("◂ $thinkLabel ▸"))
+        val thinkLabel = thinkingLevel?.name?.lowercase() ?: S.roleInheritDefault
+        out += renderRow(Field.THINKING, S.roleThinkingLabel, InteractiveTheme.primary("◂ $thinkLabel ▸"))
 
         val roLabel = if (readOnly) {
-            InteractiveTheme.toolBadge("RO 只读（禁止写入/改文件）")
+            InteractiveTheme.toolBadge(S.roleReadOnlyValue)
         } else {
-            InteractiveTheme.success("RW 读写（允许编辑与执行）")
+            InteractiveTheme.success(S.roleReadWriteValue)
         }
-        out += renderRow(Field.READ_ONLY, "读写权限", "◂ $roLabel ▸")
+        out += renderRow(Field.READ_ONLY, S.roleAccessLabel, "◂ $roLabel ▸")
 
-        val permLabel = cliPermission?.let(LoopRoleStore::cliPermissionWireName) ?: "default"
-        out += renderRow(Field.CLI_PERMISSION, "CLI 策略", InteractiveTheme.primary("◂ $permLabel ▸"))
+        val permLabel = cliPermission?.let(LoopRoleStore::cliPermissionWireName) ?: S.defaultTag
+        out += renderRow(Field.CLI_PERMISSION, S.roleCliPolicyLabel, InteractiveTheme.primary("◂ $permLabel ▸"))
 
-        out += renderRow(Field.TOOLS, "允许工具", renderTextBuf(Field.TOOLS, toolsBuf, "留空默认，或 read, grep, find, ls"))
+        out += renderRow(Field.TOOLS, S.roleToolsLabel, renderTextBuf(Field.TOOLS, toolsBuf, S.roleToolsPlaceholder))
         out += renderRow(
             Field.NO_TOOLS,
-            "禁用工具",
-            InteractiveTheme.primary("◂ ${if (noTools) "true (纯文本对话)" else "false"} ▸"),
+            S.roleNoToolsLabel,
+            InteractiveTheme.primary("◂ ${if (noTools) S.roleNoToolsTrue else "false"} ▸"),
         )
         val mcpLabel = when (enableMcp) {
-            null -> "default (继承)"
-            true -> "true (启用)"
-            false -> "false (禁用)"
+            null -> S.roleInheritDefault
+            true -> S.roleMcpEnabled
+            false -> S.roleMcpDisabled
         }
-        out += renderRow(Field.ENABLE_MCP, "MCP 开关", InteractiveTheme.primary("◂ $mcpLabel ▸"))
+        out += renderRow(Field.ENABLE_MCP, S.roleMcpLabel, InteractiveTheme.primary("◂ $mcpLabel ▸"))
 
         val lineCount = if (fullSystemPrompt.isBlank()) 0 else fullSystemPrompt.lines().size
-        val promptSuffix = if (onEditSystemPrompt != null) " [${lineCount}行 · Ctrl+E 展开]" else ""
+        val promptSuffix = if (onEditSystemPrompt != null) S.rolePromptLinesSuffix(lineCount) else ""
         val suffixCols = visibleWidth(promptSuffix)
         val promptVal = if (activeField() == Field.SYSTEM_PROMPT) {
             promptSingleBuf.renderViewport(
                 maxWidth = (valW - suffixCols).coerceAtLeast(8),
-                placeholder = "输入角色 System Prompt...",
+                placeholder = S.rolePromptPlaceholder,
                 valueStyle = InteractiveTheme::primary,
                 placeholderStyle = InteractiveTheme::muted,
                 mutedStyle = InteractiveTheme::muted,
             ) + InteractiveTheme.muted(promptSuffix)
         } else {
-            val preview = fullSystemPrompt.trim().replace("\n", " ↵ ").ifEmpty { "(未设置，按 Ctrl+E 编辑多行 Prompt)" }
+            val preview = fullSystemPrompt.trim().replace("\n", " ↵ ").ifEmpty { S.rolePromptEmptyPreview }
             val styled = if (fullSystemPrompt.isBlank()) InteractiveTheme.muted(preview) else InteractiveTheme.primary(preview)
             truncateToWidth(styled, (valW - suffixCols).coerceAtLeast(8)) + InteractiveTheme.muted(promptSuffix)
         }
         out += renderRow(Field.SYSTEM_PROMPT, "System Prompt", promptVal)
 
         val scopeText = when (saveScope) {
-            RoleSaveScope.INLINE -> "仅当前蓝图 (Inline)"
-            RoleSaveScope.GLOBAL -> "全局角色卡 (~/.pik/agent/agents)"
-            RoleSaveScope.PROJECT -> "项目角色卡 (.pik/agents)"
+            RoleSaveScope.INLINE -> S.roleScopeInline
+            RoleSaveScope.GLOBAL -> S.roleScopeGlobal
+            RoleSaveScope.PROJECT -> S.roleScopeProject
         }
-        val scopeNote = if (!projectTrusted) " " + InteractiveTheme.warning("(项目未信任)") else ""
-        out += renderRow(Field.SAVE_SCOPE, "保存位置", InteractiveTheme.accent("◂ $scopeText ▸") + scopeNote)
+        val scopeNote = if (!projectTrusted) " " + InteractiveTheme.warning(S.roleProjectUntrusted) else ""
+        out += renderRow(Field.SAVE_SCOPE, S.roleSaveScopeLabel, InteractiveTheme.accent("◂ $scopeText ▸") + scopeNote)
 
         out += InteractiveTheme.borderSubtle("─".repeat(safeW))
         errorMessage?.let { err ->
             out += truncateToWidth(InteractiveTheme.error("✖ $err"), safeW)
         }
-        val hint = if (safeW < 64) {
-            "↑↓切项 · ←→改 · Ctrl+E Prompt · Ctrl+S存 · Esc取消"
-        } else {
-            "↑↓/Tab 切项 · ←→ 切选项 · Ctrl+E 多行Prompt · Ctrl+S 保存 · Esc 取消"
-        }
+        val hint = if (safeW < 64) S.roleEditorHintNarrow else S.roleEditorHintWide
         out += InteractiveTheme.muted(truncateToWidth(hint, safeW))
         return out
     }

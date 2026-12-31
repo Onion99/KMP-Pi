@@ -1,6 +1,7 @@
 package dev.pik.coding.modes.interactive
 
 import dev.pik.ai.model.PikAiJson
+import dev.pik.coding.i18n.S
 import dev.pik.tui.util.AnsiColors
 import dev.pik.tui.util.SyntaxHighlight
 import kotlinx.serialization.json.JsonArray
@@ -55,11 +56,11 @@ public object ToolRenderers {
     ): String {
         val detailsObj = details as? JsonObject
         if (state == ToolBoxState.PENDING) {
-            return elapsedText?.let { InteractiveTheme.warning("running · $it") } ?: InteractiveTheme.warning("running")
+            return elapsedText?.let { InteractiveTheme.warning("${S.toolRunning} · $it") } ?: InteractiveTheme.warning(S.toolRunning)
         }
         val elapsedSuffix = elapsedText?.let { " · $it" }.orEmpty()
         if (state == ToolBoxState.ERROR) {
-            return InteractiveTheme.error("error$elapsedSuffix")
+            return InteractiveTheme.error("${S.toolError}$elapsedSuffix")
         }
         return when (toolName) {
             "read" -> {
@@ -69,12 +70,12 @@ public object ToolRenderers {
                 } else {
                     rawLines
                 }
-                InteractiveTheme.muted("$lines lines$elapsedSuffix")
+                InteractiveTheme.muted("${S.toolLinesCount(lines)}$elapsedSuffix")
             }
             "write" -> {
                 val content = args.str("content").orEmpty()
                 val lines = if (content.isEmpty()) 0 else content.count { it == '\n' } + 1
-                InteractiveTheme.muted("$lines lines$elapsedSuffix")
+                InteractiveTheme.muted("${S.toolLinesCount(lines)}$elapsedSuffix")
             }
             "edit" -> {
                 val diff = detailsObj?.str("diff").orEmpty()
@@ -106,9 +107,9 @@ public object ToolRenderers {
                 counts
             }
             "bash", "powershell" -> elapsedText?.let { InteractiveTheme.muted(it) }.orEmpty()
-            "grep" -> detailsObj?.int("matchCount")?.let { InteractiveTheme.muted("$it match(es)$elapsedSuffix") }.orEmpty()
-            "find" -> detailsObj?.int("count")?.let { InteractiveTheme.muted("$it file(s)$elapsedSuffix") }.orEmpty()
-            "ls" -> detailsObj?.int("count")?.let { InteractiveTheme.muted("$it entries$elapsedSuffix") }.orEmpty()
+            "grep" -> detailsObj?.int("matchCount")?.let { InteractiveTheme.muted("${S.toolMatchesCount(it)}$elapsedSuffix") }.orEmpty()
+            "find" -> detailsObj?.int("count")?.let { InteractiveTheme.muted("${S.toolFilesCount(it)}$elapsedSuffix") }.orEmpty()
+            "ls" -> detailsObj?.int("count")?.let { InteractiveTheme.muted("${S.toolEntriesCount(it)}$elapsedSuffix") }.orEmpty()
             else -> elapsedText?.let { InteractiveTheme.muted(it) }.orEmpty()
         }
     }
@@ -245,14 +246,14 @@ public object ToolRenderers {
             val (lines, totalLines) = collectHeadLines(outputText.trimEnd(), maxShow = 12)
             val colored = lines.joinToString("\n") { InteractiveTheme.error(it) }
             if (totalLines > lines.size) {
-                "$colored\n${InteractiveTheme.dim("… (+${totalLines - lines.size} more error lines; press Ctrl+O to expand)")}"
+                "$colored\n${InteractiveTheme.dim(S.moreErrorLinesExpand(totalLines - lines.size))}"
             } else {
                 colored
             }
         }
         val spill = details?.str("fullOutputPath")
         return if (spill != null && spill !in base) {
-            base + "\n" + InteractiveTheme.dim("Full output: $spill")
+            base + "\n" + InteractiveTheme.dim(S.toolFullOutput(spill))
         } else {
             base
         }
@@ -282,7 +283,7 @@ public object ToolRenderers {
             }
         }
         if (totalLines > lines.size) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)"))
+            sb.append('\n').append(InteractiveTheme.dim(S.moreLinesExpand(totalLines - lines.size)))
         }
         return sb.toString()
     }
@@ -310,7 +311,7 @@ public object ToolRenderers {
             sb.append(InteractiveTheme.muted((i + 1).toString().padStart(gutterWidth) + "  ")).append(highlighted)
         }
         if (totalLines > lines.size) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)"))
+            sb.append('\n').append(InteractiveTheme.dim(S.moreLinesExpand(totalLines - lines.size)))
         }
         return sb.toString()
     }
@@ -333,16 +334,16 @@ public object ToolRenderers {
             } else {
                 val omitted = totalLines - tailLines.size
                 val hint = if (expanded) {
-                    "… ($omitted earlier live lines; full output shown on completion)"
+                    S.earlierLines(omitted)
                 } else {
-                    "… ($omitted earlier lines; press Ctrl+O to expand)"
+                    S.toolEarlierLinesExpand(omitted)
                 }
                 InteractiveTheme.dim(hint) + "\n" + tailLines.joinToString("\n")
             }
         }
         val spill = details?.str("fullOutputPath")
         return if (spill != null && spill !in body) {
-            body + "\n" + InteractiveTheme.dim("Full output: $spill")
+            body + "\n" + InteractiveTheme.dim(S.toolFullOutput(spill))
         } else {
             body
         }
@@ -365,7 +366,7 @@ public object ToolRenderers {
             }
         }
         if (totalLines > lines.size) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)"))
+            sb.append('\n').append(InteractiveTheme.dim(S.toolMoreMatchesExpand(totalLines - lines.size)))
         }
         return sb.toString()
     }
@@ -380,7 +381,7 @@ public object ToolRenderers {
             else sb.append(line)
         }
         if (totalLines > lines.size) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more files; press Ctrl+O to expand)"))
+            sb.append('\n').append(InteractiveTheme.dim(S.toolMoreFilesExpand(totalLines - lines.size)))
         }
         return sb.toString()
     }
@@ -395,7 +396,7 @@ public object ToolRenderers {
             else sb.append(line)
         }
         if (totalLines > lines.size) {
-            sb.append('\n').append(InteractiveTheme.dim("… (+${totalLines - lines.size} more entries; press Ctrl+O to expand)"))
+            sb.append('\n').append(InteractiveTheme.dim(S.toolMoreEntriesExpand(totalLines - lines.size)))
         }
         return sb.toString()
     }
@@ -407,7 +408,7 @@ public object ToolRenderers {
         val (lines, totalLines) = collectHeadLines(outputText, maxShow = 8)
         val styled = lines.joinToString("\n") { InteractiveTheme.dim(it) }
         if (totalLines <= 8) return styled
-        return "$styled\n${InteractiveTheme.dim("… (+${totalLines - lines.size} more lines; press Ctrl+O to expand)")}"
+        return "$styled\n${InteractiveTheme.dim(S.moreLinesExpand(totalLines - lines.size))}"
     }
 
     /**
@@ -656,8 +657,7 @@ public object ToolRenderers {
         }
         if (maxLines != null && totalLines > maxLines) {
             out.append('\n').append(dimPre)
-                .append("… (+").append(totalLines - maxLines)
-                .append(" more diff lines; press Ctrl+O to expand)")
+                .append(S.toolMoreDiffLines(totalLines - maxLines))
                 .append(dimPost)
         }
         return out.toString()

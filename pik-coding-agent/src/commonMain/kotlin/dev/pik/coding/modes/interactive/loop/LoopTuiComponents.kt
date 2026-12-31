@@ -1,5 +1,6 @@
 package dev.pik.coding.modes.interactive.loop
 
+import dev.pik.coding.i18n.S
 import dev.pik.coding.loop.LoopRunSnapshot
 import dev.pik.coding.loop.LoopRunStatus
 import dev.pik.coding.loop.LoopSessionDebugFormatter
@@ -7,6 +8,7 @@ import dev.pik.coding.loop.LoopStepSessionDebugSnapshot
 import dev.pik.coding.loop.StepExecutionRecord
 import dev.pik.coding.loop.TrackRunStatus
 import dev.pik.coding.modes.interactive.InteractiveTheme
+import dev.pik.coding.modes.interactive.uiRenderVersion
 import dev.pik.tui.core.Component
 import dev.pik.tui.util.AnsiColors
 import dev.pik.tui.util.truncateToWidth
@@ -65,27 +67,28 @@ public class LoopLaneBarComponent(
         val snap = snapshotProvider() ?: return emptyList()
         val focus = focusedTrackProvider()
         val debugEnabled = debugEnabledProvider()
-        val themeVer = InteractiveTheme.version
-        if (cachedLines != null &&
+        val themeVer = uiRenderVersion()
+        val cached = cachedLines
+        if (cached != null &&
             cachedSnap === snap &&
             cachedFocus == focus &&
             cachedDebugEnabled == debugEnabled &&
             cachedWidth == width &&
             cachedThemeVer == themeVer
         ) {
-            return cachedLines!!
+            return cached
         }
 
         val statusBadge = when (snap.status) {
-            LoopRunStatus.RUNNING -> InteractiveTheme.success("● LOOP")
-            LoopRunStatus.PAUSED, LoopRunStatus.PAUSED_CONFLICT -> InteractiveTheme.warning("‖ PAUSED")
-            LoopRunStatus.COMPLETED -> InteractiveTheme.accent("✓ DONE")
-            LoopRunStatus.FAILED -> InteractiveTheme.error("✗ FAIL")
+            LoopRunStatus.RUNNING -> InteractiveTheme.success(S.loopStatusRunning)
+            LoopRunStatus.PAUSED, LoopRunStatus.PAUSED_CONFLICT -> InteractiveTheme.warning(S.loopStatusPaused)
+            LoopRunStatus.COMPLETED -> InteractiveTheme.accent(S.loopStatusDone)
+            LoopRunStatus.FAILED -> InteractiveTheme.error(S.loopStatusFail)
             else -> InteractiveTheme.muted("· ${snap.status.name}")
         } + if (debugEnabled) " " + InteractiveTheme.warning("[DBG]") else ""
 
         val tabs = buildList {
-            val ovLabel = "0:Overview"
+            val ovLabel = S.loopOverviewTab
             add(if (focus == null) AnsiColors.bold(InteractiveTheme.accent("[$ovLabel]")) else InteractiveTheme.muted(ovLabel))
             snap.tracks.values.forEachIndexed { idx, tr ->
                 val icon = when (tr.status) {
@@ -107,7 +110,7 @@ public class LoopLaneBarComponent(
             }
         }.joinToString("  ")
 
-        val meta = InteractiveTheme.muted("  ·  ${snap.totalSteps} steps  ·  Alt+0..9 · Alt+P")
+        val meta = InteractiveTheme.muted("  ·  ${S.loopStepsCount(snap.totalSteps)}  ·  Alt+0..9 · Alt+P")
         val line = truncateToWidth("  $statusBadge  $tabs$meta", width.coerceAtLeast(10))
         val out = listOf(InteractiveTheme.fillCanvas(line, width))
 
@@ -156,7 +159,8 @@ public class LoopStepDividerComponent(
 
     override fun render(width: Int): List<String> {
         if (collapsed) return emptyList()
-        if (cachedLines != null && cachedWidth == width) return cachedLines!!
+        val cached = cachedLines
+        if (cached != null && cachedWidth == width) return cached
         val badge = verdict?.let { " -> $it" }.orEmpty()
         val label = "─ Loop [$trackId · $roleId · $stepId #$iteration$badge] "
         val pad = (width - label.length - 2).coerceAtLeast(2)
@@ -184,7 +188,8 @@ public class LoopStepSummaryCardComponent(
     }
 
     override fun render(width: Int): List<String> {
-        if (cachedLines != null && cachedWidth == width) return cachedLines!!
+        val cached = cachedLines
+        if (cached != null && cachedWidth == width) return cached
         val statusIcon = when {
             record.failed -> InteractiveTheme.error("✗")
             record.verifierPassed == false -> InteractiveTheme.warning("!")
@@ -226,15 +231,16 @@ public class LoopOverviewComponent(
         val snap = snapshotProvider() ?: return emptyList()
         val debugEnabled = debugEnabledProvider()
         val debugSnapshots = recentDebugSnapshotsProvider()
-        val themeVer = InteractiveTheme.version
-        if (cachedLines != null &&
+        val themeVer = uiRenderVersion()
+        val cached = cachedLines
+        if (cached != null &&
             cachedSnap === snap &&
             cachedDebugEnabled == debugEnabled &&
             cachedDebugSnapshotsRef === debugSnapshots &&
             cachedWidth == width &&
             cachedThemeVer == themeVer
         ) {
-            return cachedLines!!
+            return cached
         }
 
         val lines = mutableListOf<String>()
@@ -242,18 +248,17 @@ public class LoopOverviewComponent(
             lines += InteractiveTheme.fillCanvas(truncateToWidth("  $text", width), width)
         }
 
-        addRow(AnsiColors.bold(InteractiveTheme.primary("Loop Overview — ${snap.planName} (${snap.runId})")))
-        addRow(InteractiveTheme.secondary("Goal: ${snap.goal.take(120)}"))
+        addRow(AnsiColors.bold(InteractiveTheme.primary(S.loopOverviewHeading(snap.planName, snap.runId))))
+        addRow(InteractiveTheme.secondary(S.loopOverviewGoal(snap.goal.take(120))))
         addRow(
             InteractiveTheme.muted(
-                "Status: ${snap.status} | Steps: ${snap.totalSteps} | Tokens: ${snap.totalTokens}" +
-                    (snap.statusReason?.let { " | $it" }.orEmpty()),
+                S.loopOverviewMeta(snap.status.name, snap.totalSteps, snap.totalTokens, snap.statusReason),
             ),
         )
         addRow("")
 
         if (snap.tracks.isNotEmpty()) {
-            addRow(AnsiColors.bold(InteractiveTheme.accent("Tracks")))
+            addRow(AnsiColors.bold(InteractiveTheme.accent(S.loopOverviewTracks)))
             snap.tracks.values.forEachIndexed { idx, tr ->
                 val wt = tr.worktreeBranch?.let { " [wt:$it]" }.orEmpty()
                 val summary = tr.lastSummary?.take(70)?.let { " :: $it" }.orEmpty()
@@ -267,7 +272,7 @@ public class LoopOverviewComponent(
         }
 
         if (snap.blackboard.isNotEmpty()) {
-            addRow(AnsiColors.bold(InteractiveTheme.accent("Blackboard (${snap.blackboard.size})")))
+            addRow(AnsiColors.bold(InteractiveTheme.accent(S.loopOverviewBlackboard(snap.blackboard.size))))
             for (bb in snap.blackboard.values.take(6)) {
                 addRow("- ${bb.key} (v${bb.version}): ${bb.value.replace('\n', ' ').take(90)}")
             }
@@ -275,7 +280,7 @@ public class LoopOverviewComponent(
         }
 
         if (snap.recentSteps.isNotEmpty()) {
-            addRow(AnsiColors.bold(InteractiveTheme.accent("Recent Timeline (${snap.recentSteps.size})")))
+            addRow(AnsiColors.bold(InteractiveTheme.accent(S.loopOverviewTimeline(snap.recentSteps.size))))
             for (rec in snap.recentSteps.takeLast(12)) {
                 val sum = rec.summary.replace('\n', ' ').trim().take(72)
                 addRow("• [${rec.trackId}] ${rec.roleId}/${rec.stepId}#${rec.iteration} -> ${rec.verdict} :: $sum")
@@ -284,17 +289,17 @@ public class LoopOverviewComponent(
 
         if (debugEnabled || debugSnapshots.isNotEmpty()) {
             addRow("")
-            val stateLabel = if (debugEnabled) "ON" else "OFF"
-            addRow(AnsiColors.bold(InteractiveTheme.warning("Session Debug ($stateLabel · ${debugSnapshots.size} captured · /loop debug)")))
+            val stateLabel = if (debugEnabled) S.on.uppercase() else S.off.uppercase()
+            addRow(AnsiColors.bold(InteractiveTheme.warning(S.loopOverviewDebugHeader(stateLabel, debugSnapshots.size))))
             if (debugSnapshots.isEmpty()) {
-                addRow(InteractiveTheme.muted("Waiting for next new Loop step session..."))
+                addRow(InteractiveTheme.muted(S.loopOverviewWaitingDebug))
             } else {
                 for (dbg in debugSnapshots.takeLast(3)) {
                     addRow(InteractiveTheme.secondary("• ${LoopSessionDebugFormatter.formatOneLineSummary(dbg)}"))
                 }
                 val latestDump = debugSnapshots.last().let { it.readableDumpFile ?: it.dumpFile }
                 if (!latestDump.isNullOrBlank()) {
-                    addRow(InteractiveTheme.muted("Latest dump: $latestDump"))
+                    addRow(InteractiveTheme.muted(S.loopOverviewLatestDump(latestDump)))
                 }
             }
         }
@@ -336,15 +341,16 @@ public class LoopTrackViewportComponent(
         val trackId = focusedTrackProvider() ?: return emptyList()
         val view = trackViewProvider(trackId)
         val viewVer = view?.version ?: -1L
-        val themeVer = InteractiveTheme.version
-        if (cachedLines != null &&
+        val themeVer = uiRenderVersion()
+        val cached = cachedLines
+        if (cached != null &&
             cachedSnap === snap &&
             cachedTrackId == trackId &&
             cachedViewVer == viewVer &&
             cachedWidth == width &&
             cachedThemeVer == themeVer
         ) {
-            return cachedLines!!
+            return cached
         }
 
         val trackSnap = snap.tracks[trackId]
@@ -445,11 +451,11 @@ public class LoopTrackViewportComponent(
                         addRow("  ${tl.trimEnd()}")
                     }
                 } else if (view.liveTools.isEmpty() && view.liveThinking.isBlank()) {
-                    addRow(InteractiveTheme.muted("  Waiting for model output..."))
+                    addRow(InteractiveTheme.muted(S.loopTrackWaitingOutput))
                 }
             }
         } else {
-            addRow(InteractiveTheme.muted("No steps recorded on track '$trackId' yet."))
+            addRow(InteractiveTheme.muted(S.loopTrackNoSteps(trackId)))
         }
 
         cachedSnap = snap

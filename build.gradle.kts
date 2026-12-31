@@ -76,6 +76,9 @@ subprojects {
         options.release.set(17)
     }
     tasks.withType<Test>().configureEach {
+        environment("PIK_LANG", "en")
+        systemProperty("user.language", "en")
+        systemProperty("user.country", "US")
         filter {
             isFailOnNoMatchingTests = false
         }

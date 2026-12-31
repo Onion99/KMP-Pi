@@ -249,6 +249,12 @@ public expect fun defaultFileSystem(): FileSystem
 
 public expect fun defaultProcessExecutor(): ProcessExecutor
 
+/**
+ * Returns the host OS/runtime BCP-47 locale tag (e.g. `zh-CN`, `en-US`) when available,
+ * or `null` if unavailable.
+ */
+public expect fun detectSystemLocaleTag(): String?
+
 public expect fun currentWorkingDir(): String
 
 public expect fun userHomeDir(): String

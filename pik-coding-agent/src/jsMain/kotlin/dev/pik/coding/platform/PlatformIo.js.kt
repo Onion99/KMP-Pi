@@ -1118,3 +1118,7 @@ public actual suspend fun streamNativeSearchBinary(
         throw e
     }
 }
+
+public actual fun detectSystemLocaleTag(): String? = runCatching {
+    (js("Intl.DateTimeFormat().resolvedOptions().locale") as? String)?.takeIf { it.isNotBlank() }
+}.getOrNull()

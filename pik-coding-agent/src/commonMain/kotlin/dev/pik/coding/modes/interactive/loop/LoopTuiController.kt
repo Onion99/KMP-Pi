@@ -6,6 +6,7 @@ import dev.pik.ai.util.PikLock
 import dev.pik.ai.util.createPikLock
 import dev.pik.coding.extensions.ExtensionUiContext
 import dev.pik.coding.extensions.ExtensionUiNotifyLevel
+import dev.pik.coding.i18n.S
 import dev.pik.coding.loop.DirectiveMode
 import dev.pik.coding.loop.LoopEvent
 import dev.pik.coding.loop.LoopLedgerStore
@@ -301,7 +302,7 @@ public class LoopTuiController(
                 onToast("Loop resumed")
             } else {
                 h.pause("Paused via shortcut")
-                onToast("Loop paused (Alt+P or /loop continue to resume)")
+                onToast(S.loopToastPausedShortcut)
             }
             onRenderRequested()
         }
@@ -319,7 +320,7 @@ public class LoopTuiController(
             escPauseArmed = false
             scope.launch {
                 h.stop("Stopped by Esc")
-                onToast("Stopping loop ${h.runId}...")
+                onToast(S.loopToastStopping(h.runId))
                 onRenderRequested()
             }
             return true
@@ -327,7 +328,7 @@ public class LoopTuiController(
         escPauseArmed = true
         scope.launch {
             h.pause("Paused by Esc (press Esc again or /loop stop to terminate)")
-            onToast("Loop paused · press Esc again to stop, or Alt+P to resume")
+            onToast(S.loopToastPausedEsc)
             onRenderRequested()
         }
         return true
@@ -341,9 +342,13 @@ public class LoopTuiController(
         val targetTrack = focusedTrackId
         scope.launch {
             h.injectDirective(text = text, trackId = targetTrack, mode = mode)
-            val dest = targetTrack ?: "all tracks"
-            val verb = if (mode == DirectiveMode.STEER_NOW) "Steered" else "Queued note for"
-            onToast("$verb $dest: ${text.take(48)}")
+            val dest = targetTrack ?: S.loopAllTracks
+            val msg = if (mode == DirectiveMode.STEER_NOW) {
+                S.loopToastSteered(dest, text.take(48))
+            } else {
+                S.loopToastQueuedNote(dest, text.take(48))
+            }
+            onToast(msg)
             onRenderRequested()
         }
         return true
@@ -353,28 +358,7 @@ public class LoopTuiController(
         val trimmed = arg.trim()
         if (trimmed.isEmpty() || trimmed.equals("help", ignoreCase = true)) {
             onNotice(
-                """
-                Loop Mode commands:
-                  /loop                             Open Role-First Loop Studio (一句话 AI 起草 + 角色/蓝图编排)
-                  /loop draft <一句话描述>           Open Loop Studio and AI-draft a complete Role-mapped LoopPlan
-                  /loop studio [preset|plan.json]   Open Loop Studio preloaded with a template or saved JSON plan
-                  /loop roles                       List discovered reusable Role cards (.pik/agents & ~/.pik/agent/agents)
-                  /loop self <goal>                 Start fresh-session self-loop (Ralph Loop)
-                  /loop ring [goal]                 Start multi-role ring (planner -> coder -> reviewer)
-                  /loop phased <goal>               Start nested phased self-loop ((dev* -> qa*)*)
-                  /loop parallel <goal>             Start parallel dual lanes (coder* || auditor* + Mailbox)
-                  /loop parallel-worktree <goal>    Start parallel dual lanes with Git Worktree + FollowTrack
-                  /loop fork-join <goal>            Start parallel explorers converging to judge
-                  /loop run <preset|file.json> [goal]
-                  /loop resume <runId>              Resume persisted loop run from ledger.jsonl
-                  /loop status                      Show live loop status, tracks & blackboard
-                  /loop list                        List presets and persisted loop runs
-                  /loop pause | continue | step     Pause, resume, or single-step loop execution
-                  /loop steer <text> | note <text>  Steer active step or queue directive for next session
-                  /loop focus <0|overview|1..9|id>  Switch viewport focus (shortcuts: Alt+0..9, Alt+P)
-                  /loop debug [on|off|list|latest|N|id]  Toggle or inspect new Loop session parameters
-                  /loop stop | clear                Stop active loop or clear finished loop banner
-                """.trimIndent(),
+                S.loopSlashHelp,
                 false,
                 false,
             )
@@ -394,10 +378,10 @@ public class LoopTuiController(
                     fs = hostSession.fs,
                 )
                 val body = buildString {
-                    appendLine("Available Loop Roles (${roles.size}):")
+                    appendLine(S.loopRolesHeader(roles.size))
                     for (r in roles) {
                         val perm = if (r.spec.readOnly) "RO" else "RW"
-                        val model = r.spec.modelSpec ?: "default"
+                        val model = r.spec.modelSpec ?: S.defaultTag
                         appendLine("  - ${r.spec.id} [$perm · ${r.source.name.lowercase()} · $model]: ${r.spec.description}")
                     }
                 }.trimEnd()
@@ -424,7 +408,7 @@ public class LoopTuiController(
                         scope.launch {
                             escPauseArmed = false
                             h.resume()
-                            onToast("Loop resumed")
+                            onToast(S.loopToastResumed)
                             onRenderRequested()
                         }
                     } else {
@@ -437,7 +421,7 @@ public class LoopTuiController(
                         if (latest != null) {
                             resumeRun(latest.runId)
                         } else {
-                            onNotice("No persisted loop runs found to resume.", true, false)
+                            onNotice(S.loopNoPersistedRuns, true, false)
                         }
                     }
                 } else {
@@ -447,11 +431,11 @@ public class LoopTuiController(
             "pause" -> {
                 val h = activeHandle
                 if (h == null || !h.isActive) {
-                    onNotice("No active loop running.", true, false)
+                    onNotice(S.loopNoActiveRun, true, false)
                 } else {
                     scope.launch {
                         h.pause("Paused by /loop pause")
-                        onToast("Loop paused")
+                        onToast(S.loopToastPaused)
                         onRenderRequested()
                     }
                 }
@@ -459,12 +443,12 @@ public class LoopTuiController(
             "continue" -> {
                 val h = activeHandle
                 if (h == null || !h.isActive) {
-                    onNotice("No active loop running.", true, false)
+                    onNotice(S.loopNoActiveRun, true, false)
                 } else {
                     scope.launch {
                         escPauseArmed = false
                         h.resume()
-                        onToast("Loop resumed")
+                        onToast(S.loopToastResumed)
                         onRenderRequested()
                     }
                 }
@@ -472,12 +456,12 @@ public class LoopTuiController(
             "step", "step-once" -> {
                 val h = activeHandle
                 if (h == null || !h.isActive) {
-                    onNotice("No active loop running.", true, false)
+                    onNotice(S.loopNoActiveRun, true, false)
                 } else {
                     val track = rest.takeIf { it.isNotBlank() } ?: focusedTrackId
                     scope.launch {
                         h.stepOnce(track)
-                        onToast("Granted single step for ${track ?: "next ready track"}")
+                        onToast(S.loopToastSingleStep(track ?: S.loopActiveTrack))
                         onRenderRequested()
                     }
                 }
@@ -485,14 +469,16 @@ public class LoopTuiController(
             "steer", "note" -> {
                 val h = activeHandle
                 if (h == null || !h.isActive) {
-                    onNotice("No active loop running.", true, false)
+                    onNotice(S.loopNoActiveRun, true, false)
                 } else if (rest.isBlank()) {
                     onNotice("Usage: /loop $sub <message>", true, false)
                 } else {
                     val mode = if (sub == "steer") DirectiveMode.STEER_NOW else DirectiveMode.NEXT_STEP_NOTE
                     scope.launch {
                         h.injectDirective(rest, trackId = focusedTrackId, mode = mode)
-                        onToast("Sent $sub to ${focusedTrackId ?: "active track"}")
+                        val dest = focusedTrackId ?: S.loopActiveTrack
+                        val msg = if (sub == "steer") S.loopToastSteered(dest, rest.take(48)) else S.loopToastQueuedNote(dest, rest.take(48))
+                        onToast(msg)
                         onRenderRequested()
                     }
                 }
@@ -506,11 +492,11 @@ public class LoopTuiController(
             "stop" -> {
                 val h = activeHandle
                 if (h == null || !h.isActive) {
-                    onNotice("No active loop running.", true, false)
+                    onNotice(S.loopNoActiveRun, true, false)
                 } else {
                     scope.launch {
                         h.stop("Stopped by /loop stop")
-                        onToast("Stopped loop ${h.runId}")
+                        onToast(S.loopToastStopped(h.runId))
                         onRenderRequested()
                     }
                 }

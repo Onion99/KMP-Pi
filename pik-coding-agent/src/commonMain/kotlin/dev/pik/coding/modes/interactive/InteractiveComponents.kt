@@ -12,6 +12,7 @@ import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.model.isCliBackend
 import dev.pik.cli.config.CliPermissionPolicy
 import dev.pik.coding.compaction.estimateContextTokens
+import dev.pik.coding.i18n.S
 import dev.pik.coding.loop.LoopRunSnapshot
 import dev.pik.coding.loop.LoopRunStatus
 import dev.pik.coding.loop.TrackRunStatus
@@ -110,15 +111,16 @@ internal fun formatBottomKeyHints(
     isBusy: Boolean = false,
 ): String {
     if (maxWidth <= 0) return ""
-    val stageWord = if (isGrisPalette) "stage" else "thinking"
+    val s = S
+    val stageWord = if (isGrisPalette) s.keyHintStage else s.keyHintThinking
     val items = buildList {
-        if (isBusy) add("Esc" to "abort")
-        add("Ctrl+K" to "palette")
-        if (includeInspector) add("Ctrl+B" to "inspector")
+        if (isBusy) add("Esc" to s.keyHintAbort)
+        add("Ctrl+K" to s.keyHintPalette)
+        if (includeInspector) add("Ctrl+B" to s.keyHintInspector)
         add("Shift+Tab" to stageWord)
         if (!isBusy) {
-            add("Ctrl+O" to "tools")
-            add("Ctrl+T" to "fold")
+            add("Ctrl+O" to s.keyHintTools)
+            add("Ctrl+T" to s.keyHintFold)
         }
     }
     val sep = InteractiveTheme.muted(" · ")
@@ -126,7 +128,7 @@ internal fun formatBottomKeyHints(
     val sb = StringBuilder()
     var used = 0
     for ((key, desc) in items) {
-        val plainLen = key.length + 1 + desc.length
+        val plainLen = visibleWidth(key) + 1 + visibleWidth(desc)
         val needed = if (used == 0) plainLen else sepW + plainLen
         if (used > 0 && used + needed > maxWidth) break
         if (used == 0 && needed > maxWidth) {
@@ -204,7 +206,7 @@ public class HeaderComponent(
         val thinking = activeSession.thinkingLevel
         val split = isSplitActive()
         val (following, linesBelow) = scrollInfoProvider()
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         val style = InteractiveTheme.current.style
         val isMonolithWide = style == PikTuiStyle.MONOLITH && width >= InteractiveMode.SPLIT_MIN_WIDTH
         val msgs = activeSession.messages
@@ -247,7 +249,7 @@ public class HeaderComponent(
         val row1: String
         if (style == PikTuiStyle.CLASSIC_BOXED) {
             val right = if (split && !following && linesBelow > 0) {
-                InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End") + " "
+                InteractiveTheme.warning(S.headerNewLinesBelow(linesBelow)) + " "
             } else {
                 ""
             }
@@ -364,7 +366,7 @@ public class WelcomeBannerComponent(
         val model = activeSession.model
         val thinking = activeSession.thinkingLevel
         val split = isSplitActive()
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         if (
             cachedLines != null &&
             cachedSessionRef === activeSession &&
@@ -395,7 +397,7 @@ public class WelcomeBannerComponent(
             ).apply {
                 addChild(
                     Text(
-                        InteractiveTheme.primary("Start coding with ") +
+                        InteractiveTheme.primary(S.welcomeStartCodingPrefix) +
                             InteractiveTheme.accentBold("${model.provider}/${model.id}"),
                     ),
                 )
@@ -411,7 +413,7 @@ public class WelcomeBannerComponent(
                 blank,
                 InteractiveTheme.fillCanvas(
                     "  " + truncateToWidth(
-                        AnsiColors.bold(InteractiveTheme.primary("pik")) + InteractiveTheme.muted("  ready"),
+                        AnsiColors.bold(InteractiveTheme.primary("pik")) + InteractiveTheme.muted(S.welcomeReady),
                         innerBudget,
                     ),
                     width,
@@ -445,14 +447,14 @@ public class WelcomeBannerComponent(
                 totalLeft,
                 totalRight,
             )
-            val titleRow = AnsiColors.bold(InteractiveTheme.primary("pik")) + InteractiveTheme.muted("  ready")
+            val titleRow = AnsiColors.bold(InteractiveTheme.primary("pik")) + InteractiveTheme.muted(S.welcomeReady)
             buildList {
                 add(blank)
                 if (!isWatercolor) add(topRule) else add(cardRow(""))
                 add(cardRow(titleRow))
                 add(
                     cardRow(
-                        InteractiveTheme.secondary("Start coding with ") +
+                        InteractiveTheme.secondary(S.welcomeStartCodingPrefix) +
                             InteractiveTheme.primary("${model.provider}/${model.id}"),
                     ),
                 )
@@ -491,13 +493,13 @@ public class UserMessageComponent(
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
-        if (cachedThemeVersion != InteractiveTheme.version) {
+        if (cachedThemeVersion != uiRenderVersion()) {
             md?.invalidate()
         }
     }
 
     override fun render(width: Int): List<String> {
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
@@ -532,11 +534,7 @@ public class UserMessageComponent(
             else -> wrapTextWithAnsi(InteractiveTheme.primary(trimmedText), innerW)
         }
 
-        val attachmentBadge = when (imageCount) {
-            0 -> ""
-            1 -> " " + InteractiveTheme.muted("[+1 image]")
-            else -> " " + InteractiveTheme.muted("[+$imageCount images]")
-        }
+        val attachmentBadge = if (imageCount > 0) " " + InteractiveTheme.muted(S.userImageBadge(imageCount)) else ""
 
         val out = ArrayList<String>(bodyLines.size + 4)
         out += InteractiveTheme.canvasBlank(width)
@@ -545,7 +543,7 @@ public class UserMessageComponent(
             PikTuiStyle.CLASSIC_BOXED -> {
                 val rail = InteractiveTheme.accent("▎")
                 out += InteractiveTheme.fillSurface(
-                    "$rail ${InteractiveTheme.userLabel("You")}$attachmentBadge",
+                    "$rail ${InteractiveTheme.userLabel(S.userLabel)}$attachmentBadge",
                     cardW,
                     surfaceBg,
                 )
@@ -554,7 +552,7 @@ public class UserMessageComponent(
                 }
             }
             PikTuiStyle.MONOLITH -> {
-                val leftPart = InteractiveTheme.accentSoft("── ") + InteractiveTheme.userLabel("You") + attachmentBadge + " "
+                val leftPart = InteractiveTheme.accentSoft("── ") + InteractiveTheme.userLabel(S.userLabel) + attachmentBadge + " "
                 val remW = (cardW - visibleWidth(leftPart)).coerceAtLeast(2)
                 val topRule = leftPart + InteractiveTheme.featheredRule(
                     width = remW,
@@ -580,7 +578,7 @@ public class UserMessageComponent(
             }
             PikTuiStyle.WATERCOLOR -> {
                 val headerRow = InteractiveTheme.fillSurface(
-                    "  ${InteractiveTheme.userLabel("You")}$attachmentBadge",
+                    "  ${InteractiveTheme.userLabel(S.userLabel)}$attachmentBadge",
                     cardW,
                     surfaceBg,
                 )
@@ -594,7 +592,7 @@ public class UserMessageComponent(
                 val headEdge = InteractiveTheme.accent("▏")
                 val bodyEdge = InteractiveTheme.accentSoft("▏")
                 val headerRow = InteractiveTheme.fillSurface(
-                    "$headEdge  ${InteractiveTheme.userLabel("You")}$attachmentBadge",
+                    "$headEdge  ${InteractiveTheme.userLabel(S.userLabel)}$attachmentBadge",
                     cardW,
                     surfaceBg,
                 )
@@ -850,7 +848,7 @@ public class AssistantMessageComponent(
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
-        if (cachedMarkdownThemeVersion != InteractiveTheme.version) {
+        if (cachedMarkdownThemeVersion != uiRenderVersion()) {
             cachedHeaderLine = null
             cachedHeaderWidth = -1
             cachedMdWrapWidth = -1
@@ -862,7 +860,7 @@ public class AssistantMessageComponent(
     }
 
     override fun render(width: Int): List<String> {
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
@@ -892,7 +890,7 @@ public class AssistantMessageComponent(
             val leftHdr = " ".repeat(leadCols) + AnsiColors.bold(InteractiveTheme.primary("Assistant")) +
                 "   " + InteractiveTheme.muted(message.model)
             val rawHeaderLine = if (showMonolithThinkingHint) {
-                spreadLeftRight(leftHdr, InteractiveTheme.muted("Ctrl+T thinking  "), colW)
+                spreadLeftRight(leftHdr, InteractiveTheme.muted("Ctrl+T ${S.thinkingFoldedLabel}  "), colW)
             } else {
                 truncateToWidth(leftHdr, colW)
             }
@@ -970,7 +968,7 @@ public class AssistantMessageComponent(
                     if (!isClassicBoxed) {
                         val eyebrowIndent = if (isHairline) indentStr else " ".repeat(bodyIndent)
                         built += InteractiveTheme.wrapWithColumnMargins(
-                            InteractiveTheme.fillCanvas(eyebrowIndent + InteractiveTheme.muted("thinking"), colW),
+                            InteractiveTheme.fillCanvas(eyebrowIndent + InteractiveTheme.muted(S.thinkingFoldedLabel), colW),
                             leftM,
                             rightM,
                         )
@@ -999,7 +997,7 @@ public class AssistantMessageComponent(
                         built += InteractiveTheme.wrapWithColumnMargins(
                             InteractiveTheme.fillCanvas(
                                 indentStr + InteractiveTheme.muted(
-                                    truncateToWidth("… ($thinkingExtraLines more thinking lines; Ctrl+T to fold)", innerW),
+                                    truncateToWidth(S.thinkingTruncatedHead(thinkingExtraLines), innerW),
                                 ),
                                 colW,
                             ),
@@ -1012,7 +1010,7 @@ public class AssistantMessageComponent(
                     built += InteractiveTheme.wrapWithColumnMargins(
                         InteractiveTheme.fillCanvas(
                             indentStr + InteractiveTheme.muted(
-                                truncateToWidth("Thinking… ($thinkingCharCount chars; press Ctrl+T to expand)", collapsedW),
+                                truncateToWidth("${S.thinkingHeading}… ${S.thinkingFoldedWords(thinkingCharCount)}", collapsedW),
                             ),
                             colW,
                         ),
@@ -1034,20 +1032,20 @@ public class AssistantMessageComponent(
         val stopIndent = " ".repeat(bodyIndent)
         val stopLines: List<String> = when (message.stopReason) {
             StopReason.ERROR -> {
-                val errText = "error: ${message.errorMessage ?: "Request failed"}"
+                val errText = "${S.stopError}: ${message.errorMessage ?: "Request failed"}"
                 wrapTextWithAnsi(InteractiveTheme.error(errText), stopInnerW).map {
                     InteractiveTheme.wrapWithColumnMargins(InteractiveTheme.fillCanvas("$stopIndent$it", colW), leftM, rightM)
                 }
             }
             StopReason.ABORTED -> listOf(
                 InteractiveTheme.wrapWithColumnMargins(
-                    InteractiveTheme.fillCanvas(stopIndent + InteractiveTheme.warning("aborted"), colW),
+                    InteractiveTheme.fillCanvas(stopIndent + InteractiveTheme.warning(S.stopAborted), colW),
                     leftM,
                     rightM,
                 ),
             )
             StopReason.LENGTH -> wrapTextWithAnsi(
-                InteractiveTheme.warning("output truncated (max token limit reached)"),
+                InteractiveTheme.warning(S.stopOutputTruncated),
                 stopInnerW,
             ).map {
                 InteractiveTheme.wrapWithColumnMargins(InteractiveTheme.fillCanvas("$stopIndent$it", colW), leftM, rightM)
@@ -1311,13 +1309,13 @@ public class ToolExecutionComponent(
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
-        if (cachedWrappedBodyThemeVersion != InteractiveTheme.version) {
+        if (cachedWrappedBodyThemeVersion != uiRenderVersion()) {
             cachedWrappedBodyLines = null
         }
     }
 
     override fun render(width: Int): List<String> {
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
@@ -1593,13 +1591,13 @@ public class BashExecutionComponent(
     override fun invalidate() {
         cachedWidth = -1
         cachedLines = null
-        if (cachedBodyThemeVersion != InteractiveTheme.version) {
+        if (cachedBodyThemeVersion != uiRenderVersion()) {
             bodyDirty = true
         }
     }
 
     override fun render(width: Int): List<String> {
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
@@ -1620,11 +1618,11 @@ public class BashExecutionComponent(
         val status = when {
             res == null -> {
                 val timePart = elapsedLabel?.let { " $it" }.orEmpty()
-                InteractiveTheme.warning("$spinnerGlyph (running$timePart · Esc cancel)")
+                InteractiveTheme.warning("$spinnerGlyph (${S.bashRunning}$timePart · ${S.escAbortHint})")
             }
-            res.cancelled -> InteractiveTheme.warning("(cancelled)")
+            res.cancelled -> InteractiveTheme.warning(S.bashCancelled)
             res.timedOut -> InteractiveTheme.error("(timed out)")
-            else -> InteractiveTheme.muted("(exit ${res.exitCode ?: "?"})")
+            else -> InteractiveTheme.muted("(${S.bashExitCode(res.exitCode ?: -1)})")
         }
         val headLeft = " ".repeat(indent) + "$rail " + AnsiColors.bold(InteractiveTheme.primary(prefix + command))
         val headerRow = InteractiveTheme.wrapWithColumnMargins(
@@ -1721,7 +1719,7 @@ public class SystemNoticeComponent(
     }
 
     override fun render(width: Int): List<String> {
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         if (cachedWidth == width && cachedThemeVersion == themeVer && cachedLines != null) {
             return cachedLines!!
         }
@@ -1798,7 +1796,7 @@ public class ExtensionWidgetsHudComponent(
             cachedLines = emptyList()
             return emptyList()
         }
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         val existing = cachedLines
         if (existing != null && cachedWidth == width && cachedThemeVersion == themeVer && cachedWidgets === widgets) {
             return existing
@@ -1820,7 +1818,7 @@ public class ExtensionWidgetsHudComponent(
         }
         if (omitted > 0) {
             val row = InteractiveTheme.fillCanvas(
-                "   " + InteractiveTheme.accentSoft("▏ ") + InteractiveTheme.muted("… (+$omitted more widget line(s))"),
+                "   " + InteractiveTheme.accentSoft("▏ ") + InteractiveTheme.muted(S.moreWidgetLines(omitted)),
                 colW,
             )
             rawRows += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
@@ -1915,7 +1913,7 @@ public class InspectorPanelComponent(
         val extStatuses = extensionStatusesProvider()
         val cliPolicy = if (model.isCliBackend) activeSession.effectiveCliPermissionPolicy() else null
         val cliBindingId = if (model.isCliBackend) activeSession.currentCliBinding(model.provider)?.remoteSessionId?.take(10) else null
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
 
         if (
             !messagesChanged &&
@@ -1959,28 +1957,27 @@ public class InspectorPanelComponent(
         }
 
         // SESSION
-        section("SESSION")
-        val shortSessionId = activeSession.sessionId.take(8).ifEmpty { "active" }
+        section(S.inspectorSectionSession)
+        val shortSessionId = activeSession.sessionId.take(8).ifEmpty { S.inspectorActiveFallback }
         val sessionLabel = if (!sessionName.isNullOrBlank()) {
             InteractiveTheme.primary(sessionName)
         } else {
             val turnSuffix = if (stats.userMessages > 0) {
-                val unit = if (stats.userMessages == 1) "turn" else "turns"
-                InteractiveTheme.muted(" · ${stats.userMessages} $unit")
+                InteractiveTheme.muted(" · ${S.inspectorTurns(stats.userMessages)}")
             } else {
                 ""
             }
             InteractiveTheme.secondary("#$shortSessionId") + turnSuffix
         }
         rows += if (pendingQueueCount > 0) {
-            val queueBadge = InteractiveTheme.accent("$pendingQueueCount queued")
+            val queueBadge = InteractiveTheme.accent(S.inspectorQueued(pendingQueueCount))
             spreadLeftRight(sessionLabel, queueBadge, innerW)
         } else {
             truncateToWidth(sessionLabel, innerW)
         }
 
         // MODEL
-        section("MODEL")
+        section(S.inspectorSectionModel)
         rows += truncateToWidth(AnsiColors.bold(InteractiveTheme.primary(model.id)), innerW)
         if (model.isCliBackend && cliPolicy != null) {
             val policyTag = formatCliPolicyBadge(model.provider, cliPolicy)
@@ -1994,12 +1991,12 @@ public class InspectorPanelComponent(
             thinking.name.lowercase()
         }
         rows += truncateToWidth(
-            InteractiveTheme.muted(if (pal.isGrisPalette) "stage   " else "thinking: ") + stageColor(stageText),
+            InteractiveTheme.muted(if (pal.isGrisPalette) S.inspectorStageLabel else S.inspectorThinkingLabel) + stageColor(stageText),
             innerW,
         )
 
         // CONTEXT
-        section("CONTEXT")
+        section(S.inspectorSectionContext)
         val ctxWindow = model.contextWindow.coerceAtLeast(1)
         val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
         val barW = (innerW - 7).coerceIn(6, 18)
@@ -2029,9 +2026,9 @@ public class InspectorPanelComponent(
         }
 
         // TOOLS
-        section(if (tools.isEmpty()) "TOOLS" else "TOOLS · ${tools.size}")
+        section(if (tools.isEmpty()) S.inspectorSectionTools else "${S.inspectorSectionTools} · ${tools.size}")
         if (tools.isEmpty()) {
-            val emptyToolText = if (model.isCliBackend) "managed by ${model.provider}" else "none yet"
+            val emptyToolText = if (model.isCliBackend) "CLI: ${model.provider}" else S.inspectorNoToolsYet
             rows += InteractiveTheme.muted(emptyToolText)
         } else {
             val maxTools = if (compact) 3 else 5
@@ -2052,15 +2049,15 @@ public class InspectorPanelComponent(
 
         // LOOP ORCHESTRATOR HUD (zero overhead when idle)
         if (loopSnap != null) {
-            section("LOOP")
+            section(S.inspectorSectionLoop)
             val statusStyled = when (loopSnap.status) {
-                LoopRunStatus.RUNNING -> InteractiveTheme.success("● RUNNING")
-                LoopRunStatus.PAUSED, LoopRunStatus.PAUSED_CONFLICT -> InteractiveTheme.warning("‖ ${loopSnap.status.name}")
-                LoopRunStatus.COMPLETED -> InteractiveTheme.accent("✓ COMPLETED")
-                LoopRunStatus.FAILED -> InteractiveTheme.error("✗ FAILED")
+                LoopRunStatus.RUNNING -> InteractiveTheme.success(S.loopStatusRunning)
+                LoopRunStatus.PAUSED, LoopRunStatus.PAUSED_CONFLICT -> InteractiveTheme.warning(S.loopStatusPaused)
+                LoopRunStatus.COMPLETED -> InteractiveTheme.accent(S.loopStatusDone)
+                LoopRunStatus.FAILED -> InteractiveTheme.error(S.loopStatusFail)
                 else -> InteractiveTheme.muted(loopSnap.status.name)
             }
-            rows += truncateToWidth("$statusStyled " + InteractiveTheme.muted("· ${loopSnap.totalSteps} steps"), innerW)
+            rows += truncateToWidth("$statusStyled " + InteractiveTheme.muted("· ${S.loopStepsCount(loopSnap.totalSteps)}"), innerW)
             val tokLabel = if (loopSnap.totalTokens >= 1_000L) "${loopSnap.totalTokens / 1_000L}k tok" else "${loopSnap.totalTokens} tok"
             rows += truncateToWidth(
                 InteractiveTheme.secondary(loopSnap.planName) + InteractiveTheme.muted(" · $tokLabel"),
@@ -2092,16 +2089,16 @@ public class InspectorPanelComponent(
             }
             if (loopDebugEnabled) {
                 rows += truncateToWidth(
-                    InteractiveTheme.warning("debug: on") + InteractiveTheme.muted(" (/loop debug)"),
+                    InteractiveTheme.warning(S.inspectorLoopDebugOn),
                     innerW,
                 )
             }
         }
 
         // MCP
-        section("MCP")
+        section(S.inspectorSectionMcp)
         if (mcpSnaps.isEmpty()) {
-            rows += InteractiveTheme.muted("none configured")
+            rows += InteractiveTheme.muted(S.inspectorMcpNone)
         } else {
             for (snap in mcpSnaps.take(if (compact) 2 else 4)) {
                 val nameStyled = when (snap.status) {
@@ -2110,7 +2107,7 @@ public class InspectorPanelComponent(
                     else -> InteractiveTheme.error(snap.name)
                 }
                 rows += truncateToWidth(
-                    "$nameStyled " + InteractiveTheme.muted("· ${snap.tools.size} tools"),
+                    "$nameStyled " + InteractiveTheme.muted(S.inspectorToolCount(snap.tools.size)),
                     innerW,
                 )
             }
@@ -2118,7 +2115,7 @@ public class InspectorPanelComponent(
 
         // EXTENSION STATUSES & WIDGETS
         if (extStatuses.isNotEmpty() || extWidgets.isNotEmpty()) {
-            section("EXTENSIONS")
+            section(S.inspectorSectionExtensions)
             for (st in extStatuses.take(if (compact) 2 else 3)) {
                 rows += truncateToWidth(
                     InteractiveTheme.accent(st.key) + InteractiveTheme.muted(": ") + InteractiveTheme.secondary(st.text),
@@ -2141,7 +2138,7 @@ public class InspectorPanelComponent(
 
         val bgInsp = pal.bgInspector
         val canvasSpacer = InteractiveTheme.canvasSpaces(1)
-        val titleRow = "  " + AnsiColors.bold(InteractiveTheme.primary("Inspector"))
+        val titleRow = "  " + AnsiColors.bold(InteractiveTheme.primary(S.inspectorTitle))
         val dividerW = (panelW - 4).coerceAtLeast(4)
         val dividerInner = InteractiveTheme.featheredRule(
             width = dividerW,
@@ -2275,7 +2272,7 @@ public class FooterComponent(
         } else {
             ""
         }
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
 
         if (
             !messagesChanged &&
@@ -2315,7 +2312,7 @@ public class FooterComponent(
             val right = InteractiveTheme.accent(truncateToWidth(model.id, modelBudget)) + " "
             val left = when {
                 !toast.isNullOrBlank() -> " " + truncateToWidth(toast, (width - modelBudget - 3).coerceAtLeast(8))
-                !following && linesBelow > 0 -> " " + InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End")
+                !following && linesBelow > 0 -> " " + InteractiveTheme.warning(S.headerNewLinesBelow(linesBelow))
                 else -> " " + InteractiveTheme.progressBar(pct, 6) + " " + InteractiveTheme.muted("$pct%")
             }
             spreadLeftRight(left, right, width)
@@ -2323,8 +2320,8 @@ public class FooterComponent(
             val left = when {
                 !toast.isNullOrBlank() -> " $toast"
                 !following && linesBelow > 0 ->
-                    " " + InteractiveTheme.warning("↓ $linesBelow lines below") +
-                        InteractiveTheme.muted(" (press Ctrl+End to jump to bottom)")
+                    " " + InteractiveTheme.warning(S.footerLinesBelowFull(linesBelow)) +
+                        InteractiveTheme.muted(S.footerLinesBelowHint)
                 !extStatus.isNullOrBlank() -> " " + InteractiveTheme.secondary(extStatus)
                 else -> {
                     val sessionPrefix = if (width >= 80 && !sessionName.isNullOrBlank()) {
@@ -2430,7 +2427,7 @@ private fun formatCollapsedTailPreview(raw: String, maxTailLines: Int): String {
     val tailSlice = raw.substring(sliceStart, end)
     val cleanTail = if ('\r' in tailSlice) tailSlice.replace("\r\n", "\n") else tailSlice
     return if (earlierLines > 0) {
-        InteractiveTheme.muted("… ($earlierLines earlier lines)") + "\n" + cleanTail
+        InteractiveTheme.muted(S.earlierLines(earlierLines)) + "\n" + cleanTail
     } else {
         cleanTail
     }

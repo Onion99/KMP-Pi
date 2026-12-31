@@ -1,5 +1,6 @@
 package dev.pik.coding.modes.interactive.loop
 
+import dev.pik.coding.i18n.S
 import dev.pik.coding.loop.BranchSelector
 import dev.pik.coding.loop.JoinPolicy
 import dev.pik.coding.loop.LoopGuardrails
@@ -414,7 +415,7 @@ public class LoopNodeEditorModal(
     private fun addNewBranchCase() {
         val verdict = branchNewKeyBuf.value.trim()
         if (verdict.isEmpty()) {
-            errorMessage = "请输入 Verdict 匹配键（如 REVISE / REVISE_LOGIC）"
+            errorMessage = S.nodeErrEmptyVerdict
             return
         }
         val safeKey = verdict.lowercase().replace(Regex("[^a-z0-9._-]"), "-").trim('-').ifEmpty { "case" }
@@ -437,7 +438,7 @@ public class LoopNodeEditorModal(
     private fun attemptSave() {
         val cleanId = idBuf.value.trim()
         if (!LoopRoleStore.isValidSafeId(cleanId)) {
-            errorMessage = "节点 ID 无效：仅允许字母、数字、. _ -"
+            errorMessage = S.nodeErrInvalidId
             activeIdx = 0
             return
         }
@@ -463,7 +464,7 @@ public class LoopNodeEditorModal(
             is LoopNode.Repeat -> {
                 val maxIter = repeatMaxIterBuf.value.trim().toIntOrNull()
                 if (maxIter == null || maxIter <= 0) {
-                    errorMessage = "最大轮次 maxIterations 必须为正整数"
+                    errorMessage = S.nodeErrMaxIterPositive
                     activeIdx = 1
                     return
                 }
@@ -518,7 +519,7 @@ public class LoopNodeEditorModal(
             )
             is LoopNode.Branch -> {
                 if (branchCases.isEmpty() && branchOtherwise == null) {
-                    errorMessage = "Branch 至少需要一个 case 或 otherwise 兜底分支"
+                    errorMessage = S.nodeErrBranchNeedsCase
                     return
                 }
                 val sel: BranchSelector = when (branchSelectorKind) {
@@ -587,88 +588,88 @@ public class LoopNodeEditorModal(
                 val roleObj = availableRoles.firstOrNull { it.spec.id == stepRoleId }
                 val roBadge = if (roleObj?.spec?.readOnly == true) InteractiveTheme.toolBadge("[RO]") else InteractiveTheme.success("[RW]")
                 out += row(0, "Step ID", bufVal(0, idBuf, "step-id"))
-                out += row(1, "绑定 Role", InteractiveTheme.accent("◂ @$stepRoleId ▸") + " $roBadge")
+                out += row(1, S.nodeStepRoleLabel, InteractiveTheme.accent("◂ @$stepRoleId ▸") + " $roBadge")
                 val pLines = if (stepFullPrompt.isBlank()) 0 else stepFullPrompt.lines().size
-                val suffix = if (onEditPromptMultiline != null) " [${pLines}行·Ctrl+E]" else ""
+                val suffix = if (onEditPromptMultiline != null) S.nodeStepPromptLines(pLines) else ""
                 val suffixCols = visibleWidth(suffix)
                 val pText = if (activeIdx == 2) {
-                    stepPromptBuf.renderViewport((valW - suffixCols).coerceAtLeast(8), "步骤指令模板...", InteractiveTheme::primary, InteractiveTheme::muted, InteractiveTheme::muted)
+                    stepPromptBuf.renderViewport((valW - suffixCols).coerceAtLeast(8), S.nodeStepPromptPlaceholder, InteractiveTheme::primary, InteractiveTheme::muted, InteractiveTheme::muted)
                 } else {
-                    truncateToWidth(InteractiveTheme.primary(stepFullPrompt.replace("\n", " ↵ ").ifEmpty { "(默认)" }), (valW - suffixCols).coerceAtLeast(8))
+                    truncateToWidth(InteractiveTheme.primary(stepFullPrompt.replace("\n", " ↵ ").ifEmpty { S.defaultTag }), (valW - suffixCols).coerceAtLeast(8))
                 }
-                out += row(2, "Prompt 模板", pText + InteractiveTheme.muted(suffix))
-                out += row(3, "会话策略", InteractiveTheme.primary("◂ ${if (stepReuseRole) "ReuseRole (复用会话)" else "Fresh (每轮全新会话)"} ▸"))
-                out += row(4, "Verifier 命令", bufVal(4, stepVerifierCmdBuf, "可选，如 ./gradlew test 或 python verify.py"))
-                out += row(5, "仅在 Verdict 验", bufVal(5, stepVerifierVerdictsBuf, "留空每次验，或 DONE, APPROVED"))
-                out += row(6, "读取 Blackboard", bufVal(6, stepReadSlotsBuf, "逗号分隔槽位，如 arch_spec, revision_directive"))
-                out += row(7, "写入 Blackboard", bufVal(7, stepWriteSlotBuf, "可选写入槽位名"))
-                out += row(8, "消费 Mailbox", bufVal(8, stepConsumeMbBuf, "可选频道名"))
-                out += row(9, "发布 Mailbox", bufVal(9, stepPublishMbBuf, "可选频道名"))
-                out += row(10, "人工审批门禁", InteractiveTheme.primary("◂ ${if (stepApproval) "true (执行前暂停审批)" else "false"} ▸"))
-                out += row(11, "错误策略", InteractiveTheme.primary("◂ ${stepOnError.name} ▸"))
+                out += row(2, S.nodeStepPromptLabel, pText + InteractiveTheme.muted(suffix))
+                out += row(3, S.nodeStepSessionLabel, InteractiveTheme.primary("◂ ${if (stepReuseRole) S.nodeStepSessionReuse else S.nodeStepSessionFresh} ▸"))
+                out += row(4, S.nodeStepVerifierCmdLabel, bufVal(4, stepVerifierCmdBuf, S.nodeStepVerifierCmdPlaceholder))
+                out += row(5, S.nodeStepVerifierVerdictsLabel, bufVal(5, stepVerifierVerdictsBuf, S.nodeStepVerifierVerdictsPlaceholder))
+                out += row(6, S.nodeStepReadSlotsLabel, bufVal(6, stepReadSlotsBuf, S.nodeStepReadSlotsPlaceholder))
+                out += row(7, S.nodeStepWriteSlotLabel, bufVal(7, stepWriteSlotBuf, S.nodeStepWriteSlotPlaceholder))
+                out += row(8, S.nodeStepConsumeMbLabel, bufVal(8, stepConsumeMbBuf, S.nodeStepChannelPlaceholder))
+                out += row(9, S.nodeStepPublishMbLabel, bufVal(9, stepPublishMbBuf, S.nodeStepChannelPlaceholder))
+                out += row(10, S.nodeStepApprovalLabel, InteractiveTheme.primary("◂ ${if (stepApproval) S.nodeStepApprovalTrue else "false"} ▸"))
+                out += row(11, S.nodeStepOnErrorLabel, InteractiveTheme.primary("◂ ${stepOnError.name} ▸"))
             }
             is LoopNode.Repeat -> {
                 out += row(0, "Repeat ID", bufVal(0, idBuf, "repeat-id"))
-                out += row(1, "最大轮次", bufVal(1, repeatMaxIterBuf, "8"))
-                out += row(2, "终止条件类型", InteractiveTheme.accent("◂ ${repeatStopKind.label} ▸"))
+                out += row(1, S.nodeRepeatMaxIterLabel, bufVal(1, repeatMaxIterBuf, "8"))
+                out += row(2, S.nodeRepeatStopKindLabel, InteractiveTheme.accent("◂ ${repeatStopKind.label} ▸"))
                 val arg1Label = when (repeatStopKind) {
-                    StopKind.VERDICT_EQUALS -> "目标 Verdict"
-                    StopKind.VERDICT_IN -> "目标 Verdicts"
+                    StopKind.VERDICT_EQUALS -> S.nodeRepeatTargetVerdict
+                    StopKind.VERDICT_IN -> S.nodeRepeatTargetVerdicts
                     StopKind.BLACKBOARD_EQUALS -> "Blackboard Key"
-                    StopKind.COMMAND_EXIT_ZERO -> "检测命令"
-                    StopKind.NEVER -> "(无需参数)"
+                    StopKind.COMMAND_EXIT_ZERO -> S.nodeRepeatCheckCommand
+                    StopKind.NEVER -> S.nodeRepeatNoArgs
                 }
                 val arg2Label = when (repeatStopKind) {
-                    StopKind.VERDICT_EQUALS, StopKind.VERDICT_IN -> "限定来源 Step"
-                    StopKind.BLACKBOARD_EQUALS -> "期望值"
-                    else -> "(可选)"
+                    StopKind.VERDICT_EQUALS, StopKind.VERDICT_IN -> S.nodeRepeatSourceStep
+                    StopKind.BLACKBOARD_EQUALS -> S.nodeRepeatExpectedValue
+                    else -> S.nodeRepeatOptional
                 }
                 out += row(3, arg1Label, bufVal(3, repeatStopArg1Buf, "DONE / APPROVED"))
-                out += row(4, arg2Label, bufVal(4, repeatStopArg2Buf, "留空任意步，或 step-critic"))
-                out += row(5, "触发器类型", InteractiveTheme.accent("◂ ${repeatTriggerKind.label} ▸"))
+                out += row(4, arg2Label, bufVal(4, repeatStopArg2Buf, S.nodeRepeatSourceStepPlaceholder))
+                out += row(5, S.nodeRepeatTriggerKindLabel, InteractiveTheme.accent("◂ ${repeatTriggerKind.label} ▸"))
                 val trigHint = when (repeatTriggerKind) {
-                    TriggerKind.COOLDOWN, TriggerKind.INTERVAL -> "毫秒数，如 3000"
-                    TriggerKind.ON_MAILBOX -> "邮箱频道名，如 review-mail"
-                    TriggerKind.IMMEDIATE -> "(无需参数)"
+                    TriggerKind.COOLDOWN, TriggerKind.INTERVAL -> S.nodeRepeatTriggerMsHint
+                    TriggerKind.ON_MAILBOX -> S.nodeRepeatTriggerMailHint
+                    TriggerKind.IMMEDIATE -> S.nodeRepeatNoArgs
                 }
-                out += row(6, "触发器参数", bufVal(6, repeatTriggerArgBuf, trigHint))
-                out += row(7, "退出关闭邮箱", bufVal(7, repeatCloseMbBuf, "逗号分隔频道名"))
+                out += row(6, S.nodeRepeatTriggerArgLabel, bufVal(6, repeatTriggerArgBuf, trigHint))
+                out += row(7, S.nodeRepeatCloseMbLabel, bufVal(7, repeatCloseMbBuf, S.nodeRepeatCloseMbPlaceholder))
             }
             is LoopNode.Sequence -> {
                 out += row(0, "Sequence ID", bufVal(0, idBuf, "seq-id"))
-                out += row(1, "提前终止 Verdict", bufVal(1, seqStopVerdictsBuf, "可选，如 DONE, APPROVED"))
+                out += row(1, S.nodeSeqStopVerdictsLabel, bufVal(1, seqStopVerdictsBuf, S.nodeSeqStopVerdictsPlaceholder))
             }
             is LoopNode.Parallel -> {
                 out += row(0, "Parallel ID", bufVal(0, idBuf, "parallel-id"))
-                out += row(1, "汇合策略 Join", InteractiveTheme.accent("◂ ${parallelJoin.name} ▸"))
-                out += row(2, "工作区隔离策略", InteractiveTheme.accent("◂ ${parallelWsPolicy.name} ▸"))
+                out += row(1, S.nodeParallelJoinLabel, InteractiveTheme.accent("◂ ${parallelJoin.name} ▸"))
+                out += row(2, S.nodeParallelWsPolicyLabel, InteractiveTheme.accent("◂ ${parallelWsPolicy.name} ▸"))
                 parallelBranches.forEachIndexed { i, br ->
                     val ws = formatWorkspace(br.workspace)
-                    out += row(3 + i, "轨道 ${br.trackId}", InteractiveTheme.primary("◂ $ws ▸"))
+                    out += row(3 + i, S.nodeParallelTrackLabel(br.trackId), InteractiveTheme.primary("◂ $ws ▸"))
                 }
             }
             is LoopNode.Branch -> {
                 out += row(0, "Branch ID", bufVal(0, idBuf, "branch-id"))
-                out += row(1, "路由选择器", InteractiveTheme.accent("◂ ${branchSelectorKind.label} ▸"))
-                val selHint = if (branchSelectorKind == SelectorKind.BLACKBOARD) "Blackboard key 名" else "可选 stepId (留空取上一步)"
-                out += row(2, "选择器参数", bufVal(2, branchSelectorArgBuf, selHint))
+                out += row(1, S.nodeBranchSelectorLabel, InteractiveTheme.accent("◂ ${branchSelectorKind.label} ▸"))
+                val selHint = if (branchSelectorKind == SelectorKind.BLACKBOARD) S.nodeBranchSelectorBbHint else S.nodeBranchSelectorStepHint
+                out += row(2, S.nodeBranchSelectorArgLabel, bufVal(2, branchSelectorArgBuf, selHint))
                 val caseKeys = branchCases.keys.toList()
                 caseKeys.forEachIndexed { i, k ->
                     val target = branchCases[k]
                     val targetLabel = when (target) {
                         is LoopNode.Step -> "@${target.roleId} (${target.id})"
-                        null -> "(empty)"
+                        null -> S.emptyTag
                         else -> "${target::class.simpleName} (${target.id})"
                     }
-                    out += row(3 + i, "case [$k]", InteractiveTheme.primary("→ $targetLabel ") + InteractiveTheme.muted("[D 删除]"))
+                    out += row(3 + i, "case [$k]", InteractiveTheme.primary("→ $targetLabel ") + InteractiveTheme.muted(S.nodeBranchDeleteHint))
                 }
                 val addIdx = 3 + caseKeys.size
-                out += row(addIdx, "+ 新增 Case 键", bufVal(addIdx, branchNewKeyBuf, "如 REVISE_LOGIC (Enter 添加)"))
-                out += row(addIdx + 1, "+ 新 Case 角色", InteractiveTheme.accent("◂ @$branchNewRoleId ▸") + InteractiveTheme.muted(" (Enter 添加)"))
+                out += row(addIdx, S.nodeBranchAddKeyLabel, bufVal(addIdx, branchNewKeyBuf, S.nodeBranchAddKeyPlaceholder))
+                out += row(addIdx + 1, S.nodeBranchAddRoleLabel, InteractiveTheme.accent("◂ @$branchNewRoleId ▸") + InteractiveTheme.muted(S.nodeBranchEnterToAdd))
                 val otherSummary = branchOtherwise?.let {
-                    if (it is LoopNode.Step) "启用 → @${it.roleId}" else "启用 → ${it.id}"
-                } ?: "未启用 (Space 切换)"
-                out += row(addIdx + 2, "otherwise 兜底", InteractiveTheme.primary("◂ $otherSummary ▸"))
+                    S.nodeBranchOtherwiseEnabled(if (it is LoopNode.Step) "@${it.roleId}" else it.id)
+                } ?: S.nodeBranchOtherwiseDisabled
+                out += row(addIdx + 2, S.nodeBranchOtherwiseLabel, InteractiveTheme.primary("◂ $otherSummary ▸"))
             }
         }
 
@@ -677,9 +678,9 @@ public class LoopNodeEditorModal(
             out += truncateToWidth(InteractiveTheme.error("✖ $err"), safeW)
         }
         val hint = when (initialNode) {
-            is LoopNode.Branch -> "↑↓ 切项 · ←→ 改选项 · Enter 加Case · D 删Case · Ctrl+S 保存 · Esc 取消"
-            is LoopNode.Step -> "↑↓ 切项 · ←→ 改选项 · Ctrl+E 多行Prompt · Ctrl+S 保存 · Esc 取消"
-            else -> "↑↓ 切项 · ←→ 改选项 · Ctrl+S 保存 · Esc 取消"
+            is LoopNode.Branch -> S.nodeEditorHintBranch
+            is LoopNode.Step -> S.nodeEditorHintStep
+            else -> S.nodeEditorHintDefault
         }
         out += InteractiveTheme.muted(truncateToWidth(hint, safeW))
         return out
@@ -697,9 +698,9 @@ public class LoopNodeEditorModal(
     }
 
     private fun formatWorkspace(ws: WorkspaceBinding?): String = when (ws) {
-        null, WorkspaceBinding.SharedCwd -> "SharedCwd (共享工作区)"
-        WorkspaceBinding.ReadOnlyCwd -> "ReadOnlyCwd (只读)"
-        is WorkspaceBinding.GitWorktree -> "GitWorktree (独立分支隔离)"
+        null, WorkspaceBinding.SharedCwd -> S.nodeWsShared
+        WorkspaceBinding.ReadOnlyCwd -> S.nodeWsReadOnly
+        is WorkspaceBinding.GitWorktree -> S.nodeWsWorktree
         is WorkspaceBinding.FollowTrack -> "FollowTrack(${ws.targetTrackId}, RO)"
         is WorkspaceBinding.CustomCwd -> "CustomCwd(${ws.path})"
     }

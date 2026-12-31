@@ -6,6 +6,7 @@ import dev.pik.ai.model.BuiltInModels
 import dev.pik.ai.model.StopReason
 import dev.pik.ai.model.TextContent
 import dev.pik.ai.model.Usage
+import dev.pik.coding.i18n.S
 import dev.pik.coding.modes.interactive.InteractiveMode
 import dev.pik.coding.modes.interactive.InteractiveModeOptions
 import dev.pik.coding.platform.AppendWriter
@@ -425,8 +426,9 @@ class LoopTemplatePersistenceBenchmarkTest {
                     fs.resetCounters()
                     var chk = 0L
                     var errs = 0L
+                    val validMarker = S.studioValidationPassed(0, 0, 0).substringBefore(" ·").trim()
                     repeat(studioOpens) {
-                        val l = openAndCloseStudioFast("/loop studio ", "校验通过")
+                        val l = openAndCloseStudioFast("/loop studio ", validMarker)
                         if (l <= 0L) errs++
                         chk = chk * 31L + l
                     }

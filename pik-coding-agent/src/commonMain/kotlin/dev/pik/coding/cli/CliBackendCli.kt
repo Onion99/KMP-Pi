@@ -12,20 +12,10 @@ import dev.pik.cli.driver.CliAvailabilityState
 import dev.pik.cli.driver.CliProbeStatus
 import dev.pik.cli.process.runCliInteractiveInheritTty
 import dev.pik.cli.session.CliBackendRegistry
+import dev.pik.coding.i18n.PikI18n
 import kotlinx.serialization.builtins.ListSerializer
 
-public fun formatCliBackendHelp(): String = """
-pik cli - Manage local subscription CLI backends (codex, claude, agy, custom ACP)
-
-Usage:
-  pik cli <command> [options]
-
-Commands:
-  status [--json] [--cached]  Probe installation, version, protocol, and login status of local CLI backends
-  models [name] [--refresh]   List dynamically discovered models for a CLI backend (codex | claude | agy)
-  login <name>                Delegate login to the official CLI (codex login / claude auth login / agy login)
-  help                        Show this help message
-""".trimIndent()
+public fun formatCliBackendHelp(): String = PikI18n.strings.cliBackendHelp
 
 public suspend fun runCliBackendCli(
     args: List<String>,

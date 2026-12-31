@@ -798,3 +798,8 @@ public actual suspend fun streamNativeSearchBinary(
     cwd: String,
     onLine: (String) -> Boolean,
 ): Int? = nativeStreamSearchBinary(binary, args, cwd, onLine)
+
+public actual fun detectSystemLocaleTag(): String? =
+    dev.pik.ai.util.getEnv("LC_ALL")?.takeIf { it.isNotBlank() }
+        ?: dev.pik.ai.util.getEnv("LC_MESSAGES")?.takeIf { it.isNotBlank() }
+        ?: dev.pik.ai.util.getEnv("LANG")?.takeIf { it.isNotBlank() }

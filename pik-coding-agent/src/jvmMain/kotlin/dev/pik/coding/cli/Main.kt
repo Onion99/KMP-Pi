@@ -24,6 +24,7 @@ import dev.pik.ai.util.contentText
 import dev.pik.ai.util.currentTimeMillis
 import dev.pik.cli.config.CliEnvPolicy
 import dev.pik.cli.session.CliBackendRegistry
+import dev.pik.coding.i18n.PikI18n
 import dev.pik.coding.loop.LoopCliRunConfig
 import dev.pik.coding.loop.LoopOrchestrator
 import dev.pik.coding.loop.LoopPlanLoader
@@ -93,8 +94,33 @@ public suspend fun runCli(args: List<String>): Int {
     }
 
     val firstSub = dispatchArgs.firstOrNull()
+    val earlyFs = defaultFileSystem()
+    val earlyCwd = currentWorkingDir()
+    val earlySettingsLang = runCatching {
+        SettingsManager.load(
+            cwd = earlyCwd,
+            agentDir = subcommandAgentDir,
+            fs = earlyFs,
+            includeProjectSettings = false,
+        ).getLanguage()
+    }.getOrNull()
+    PikI18n.applySetting(earlySettingsLang)
+
     if (firstSub != "auth" && firstSub != "cli" && firstSub != "mcp" && firstSub != "loop") {
         val earlyParsed = parseCliArgs(args)
+        if (!earlyParsed.language.isNullOrBlank()) {
+            PikI18n.applySetting(earlyParsed.language)
+        } else if (!earlyParsed.agentDir.isNullOrBlank()) {
+            val customLang = runCatching {
+                SettingsManager.load(
+                    cwd = earlyCwd,
+                    agentDir = earlyParsed.agentDir,
+                    fs = earlyFs,
+                    includeProjectSettings = false,
+                ).getLanguage()
+            }.getOrNull()
+            PikI18n.applySetting(customLang)
+        }
         if (earlyParsed.errors.isNotEmpty()) {
             for (err in earlyParsed.errors) System.err.println("Error: $err")
             return 1
@@ -333,7 +359,7 @@ public suspend fun runCli(args: List<String>): Int {
         val html = exportSessionToHtml(sessionManager)
         val outPath = fs.resolve(cwd, parsed.exportHtmlPath)
         fs.writePrivateText(outPath, html)
-        println("Exported session ${sessionManager.getSessionId()} to $outPath")
+        println(PikI18n.strings.cliExportedSession(sessionManager.getSessionId(), outPath))
         return 0
     }
 
@@ -352,8 +378,8 @@ public suspend fun runCli(args: List<String>): Int {
     ) {
         if (isInteractiveTty && parsed.mode != CliMode.RPC && parsed.mode != CliMode.JSON) {
             val fileList = projectConfigFiles.joinToString(", ")
-            System.err.println("Project '$cwd' contains project-scoped config file(s): $fileList")
-            System.err.print("Trust this project and allow loading $fileList? [y/N/a(lways)]: ")
+            System.err.println(PikI18n.strings.cliProjectConfigDetected(cwd, fileList))
+            System.err.print(PikI18n.strings.cliProjectTrustPrompt(fileList))
             System.err.flush()
             val answer = withContext(Dispatchers.IO) { System.console()?.readLine() }?.trim()?.lowercase().orEmpty()
             when (answer) {
@@ -430,9 +456,15 @@ public suspend fun runCli(args: List<String>): Int {
         if (!parsed.theme.isNullOrBlank()) {
             session.settingsManager.setEphemeralTheme(parsed.theme)
         }
+        if (!parsed.language.isNullOrBlank()) {
+            session.settingsManager.setEphemeralLanguage(parsed.language)
+            PikI18n.applySetting(parsed.language)
+        } else {
+            PikI18n.applySetting(session.settingsManager.getLanguage())
+        }
 
         if (session.projectTrustBlockedMcp && parsed.mode != CliMode.RPC && parsed.mode != CliMode.JSON) {
-            System.err.println("Warning: Skipped untrusted project .pik/mcp.json in $cwd (pass --trust-project to allow).")
+            System.err.println(PikI18n.strings.cliUntrustedMcpWarning(cwd))
         }
 
         val effectiveMode = resolveEffectiveCliMode(parsed, isInteractiveTty = isInteractiveTty)
@@ -474,6 +506,7 @@ public suspend fun runCli(args: List<String>): Int {
                         showThinking = session.settingsManager.getShowThinking(),
                         expandTools = session.settingsManager.getExpandTools(),
                         theme = parsed.theme,
+                        language = parsed.language,
                         initialPrompt = initial,
                         initialImages = fileImages,
                         discoverCliModelsOnStart = !parsed.demo,

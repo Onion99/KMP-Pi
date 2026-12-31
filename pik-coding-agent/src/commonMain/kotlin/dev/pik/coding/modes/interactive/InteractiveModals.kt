@@ -7,6 +7,7 @@ import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.model.availableThinkingLevels
 import dev.pik.ai.model.clampThinkingLevel
 import dev.pik.ai.model.isCliBackend
+import dev.pik.coding.i18n.S
 import dev.pik.tui.components.BorderStyle
 import dev.pik.tui.components.Editor
 import dev.pik.tui.components.EditorTheme
@@ -22,6 +23,7 @@ import dev.pik.tui.input.fuzzyFilterPrelowered
 import dev.pik.tui.input.isKeyRelease
 import dev.pik.tui.input.parseKey
 import dev.pik.tui.util.AnsiColors
+import dev.pik.tui.util.padToWidth
 import dev.pik.tui.util.truncateToWidth
 import dev.pik.tui.util.visibleWidth
 import dev.pik.tui.util.wrapTextWithAnsi
@@ -46,7 +48,7 @@ public class FilterableSelectModal(
     override val capturesViewportInput: Boolean = true
 
     private val queryBuf: SingleLineTextBuffer = SingleLineTextBuffer()
-    private var lastThemeVersion: Long = InteractiveTheme.version
+    private var lastThemeVersion: Long = uiRenderVersion()
     private var renderVersion: Long = 0L
     private var cachedWidth: Int = -1
     private var cachedMaxVisible: Int = -1
@@ -65,6 +67,7 @@ public class FilterableSelectModal(
         onSelect = onSelect,
         onCancel = onCancel,
         maxVisibleProvider = maxVisibleProvider,
+        noMatchTextProvider = { S.noMatches },
     )
 
     override fun invalidate() {
@@ -124,7 +127,7 @@ public class FilterableSelectModal(
     }
 
     override fun render(width: Int): List<String> {
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         val maxVis = effectiveMaxVisible()
         val existing = cachedLines
         if (
@@ -162,9 +165,8 @@ public class FilterableSelectModal(
             width,
         )
         val divider = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(4)))
-        val escAction = if (queryBuf.isNotEmpty()) "Esc clear" else "Esc close"
         val hint = InteractiveTheme.muted(
-            truncateToWidth("↑↓ navigate · Enter select · Type to filter · $escAction", width),
+            truncateToWidth(S.filterModalHint(queryBuf.isNotEmpty()), width),
         )
 
         val listLines = list.render(width)
@@ -372,7 +374,7 @@ public class CommandPaletteComponent(
 
     override fun render(width: Int): List<String> {
         val maxVis = effectiveMaxVisible()
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         val existing = cachedLines
         if (
             existing != null &&
@@ -384,12 +386,12 @@ public class CommandPaletteComponent(
             return existing
         }
 
-        val catLabel = categoryFilter?.label ?: "ALL"
+        val catLabel = categoryFilter?.let { S.paletteCategoryLabel(it.label) } ?: S.paletteAllLabel
         val badge = InteractiveTheme.muted("[$catLabel · ${filtered.size}/${entries.size}]")
         val queryBudget = (width - 3 - visibleWidth(badge)).coerceAtLeast(4)
         val queryDisplay = queryBuf.renderViewport(
             maxWidth = queryBudget,
-            placeholder = "Search models, actions, themes, sessions...",
+            placeholder = S.paletteSearchPlaceholder,
             valueStyle = InteractiveTheme::primary,
             placeholderStyle = InteractiveTheme::muted,
             mutedStyle = InteractiveTheme::muted,
@@ -412,7 +414,7 @@ public class CommandPaletteComponent(
         if (filtered.isEmpty()) {
             lastVisibleStart = 0
             lastVisibleCount = 0
-            out += InteractiveTheme.muted("  (no matching commands or models)")
+            out += InteractiveTheme.muted(S.paletteNoMatching)
         } else {
             val visibleCount = maxVis.coerceAtMost(filtered.size)
             val start = (selectedIndex - visibleCount / 2).coerceIn(0, (filtered.size - visibleCount).coerceAtLeast(0))
@@ -432,7 +434,7 @@ public class CommandPaletteComponent(
                 out += cachedRow ?: run {
                     val item = indexed.entry
                     val arrow = if (selected) InteractiveTheme.accentBold("› ") else "  "
-                    val catText = item.category.label.padEnd(7)
+                    val catText = padToWidth(S.paletteCategoryLabel(item.category.label), 7)
                     val catStyled = when (item.category) {
                         PaletteCategory.MODEL -> InteractiveTheme.accent(catText)
                         PaletteCategory.ACTION -> InteractiveTheme.toolBadge(catText)
@@ -465,9 +467,8 @@ public class CommandPaletteComponent(
         }
 
         out += divider
-        val escAction = if (queryBuf.isNotEmpty()) "Esc clear" else "Esc close"
         out += InteractiveTheme.muted(
-            truncateToWidth("↑↓ navigate · Enter run · Tab filter ($catLabel) · $escAction", width),
+            truncateToWidth(S.paletteHint(catLabel, queryBuf.isNotEmpty()), width),
         )
         cachedWidth = width
         cachedMaxVisible = maxVis
@@ -537,7 +538,7 @@ public class ModelSelectorModal(
         val m = item.model
         val idPlain = "${m.provider}/${m.id}"
         val ctxText = if (m.contextWindow >= 1000) "${m.contextWindow / 1000}k" else ""
-        val kindText = if (m.reasoning) "reasoning" else "standard"
+        val kindText = if (m.reasoning) S.modelKindReasoning else S.modelKindStandard
         val cliBadge = if (m.isCliBackend) "[cli] · " else ""
         val metaPlain = cliBadge + if (ctxText.isNotEmpty()) "$ctxText · $kindText" else kindText
         val searchKey = buildString(idPlain.length + m.name.length + 56) {
@@ -797,7 +798,7 @@ public class ModelSelectorModal(
 
     override fun render(width: Int): List<String> {
         val maxVis = maxVisibleProvider().coerceAtLeast(1)
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         val existing = cachedLines
         if (
             existing != null &&
@@ -812,14 +813,15 @@ public class ModelSelectorModal(
         val baseTotal = baseItemsForScope().size
         val scopeBadge = if (width >= 48) {
             val allLabel = if (scope == ModelSelectorScope.ALL) {
-                InteractiveTheme.accentBold("All")
+                InteractiveTheme.accentBold(S.modelScopeAll)
             } else {
-                InteractiveTheme.muted("All")
+                InteractiveTheme.muted(S.modelScopeAll)
             }
+            val readyText = S.modelScopeReady(readyCount)
             val readyLabel = if (scope == ModelSelectorScope.READY) {
-                InteractiveTheme.accentBold("Ready:$readyCount")
+                InteractiveTheme.accentBold(readyText)
             } else {
-                InteractiveTheme.muted("Ready:$readyCount")
+                InteractiveTheme.muted(readyText)
             }
             InteractiveTheme.muted("[") + allLabel + InteractiveTheme.muted("|") + readyLabel +
                 InteractiveTheme.muted("] (${filtered.size}/$baseTotal)")
@@ -827,7 +829,7 @@ public class ModelSelectorModal(
             InteractiveTheme.muted("(${filtered.size}/$baseTotal)")
         }
 
-        val placeholder = if (width >= 48) "Filter models (e.g. gpt, claude, gemini)..." else "Filter..."
+        val placeholder = if (width >= 48) S.modelFilterPlaceholderWide else S.modelFilterPlaceholderNarrow
         val queryBudget = (width - 3 - visibleWidth(scopeBadge)).coerceAtLeast(4)
         val queryDisplay = queryBuf.renderViewport(
             maxWidth = queryBudget,
@@ -855,9 +857,9 @@ public class ModelSelectorModal(
             lastVisibleStart = 0
             lastVisibleCount = 0
             val emptyMsg = if (scope == ModelSelectorScope.READY && readyCount == 0) {
-                "  No authenticated models (press Tab for All or run /login)"
+                S.modelEmptyUnauthenticated
             } else {
-                "  (no matching models)"
+                S.modelEmptyNoMatch
             }
             out += truncateToWidth(InteractiveTheme.muted(emptyMsg), width)
         } else {
@@ -947,16 +949,7 @@ public class ModelSelectorModal(
         val hintRow = if (cachedHintWidth == width && cachedHintThemeVer == themeVer && cachedHintHasQuery == hasQuery) {
             cachedHintLine
         } else {
-            val escAction = if (hasQuery) "Esc clear" else "Esc close"
-            val hintText = when {
-                width < 44 -> "↑↓ model · ←→ effort · Enter save · $escAction"
-                onSaveDefault != null && onRefresh != null && width >= 76 ->
-                    "↑↓ model · ←→ effort · Tab scope · Ctrl+R refresh · Enter/Ctrl+S save · $escAction"
-                onSaveDefault != null -> "↑↓ model · ←→ effort · Tab scope · Enter/Ctrl+S save default · $escAction"
-                onRefresh != null && width >= 70 ->
-                    "↑↓ model · ←→ effort · Tab scope · Ctrl+R refresh · Enter select · $escAction"
-                else -> "↑↓ model · ←→ effort · Tab scope · Enter select · $escAction"
-            }
+            val hintText = S.modelSelectorHint(hasRefresh = onRefresh != null, hasQuery = hasQuery, width = width)
             InteractiveTheme.muted(truncateToWidth(hintText, width)).also {
                 cachedHintWidth = width
                 cachedHintThemeVer = themeVer
@@ -982,7 +975,7 @@ public class ModelSelectorModal(
     private fun renderEffortSlider(width: Int, model: Model?, effectiveLevel: ThinkingLevel): List<String> {
         if (model == null) {
             return listOf(
-                truncateToWidth(InteractiveTheme.muted("Effort  No model selected"), width),
+                truncateToWidth(InteractiveTheme.muted(S.modelEffortNoneSelected), width),
                 "",
             )
         }
@@ -991,23 +984,23 @@ public class ModelSelectorModal(
             return if (model.reasoning && levels.size == 1 && levels[0] != ThinkingLevel.OFF) {
                 listOf(
                     truncateToWidth(
-                        InteractiveTheme.secondary("Effort") + "  " +
-                            InteractiveTheme.muted("Fixed (${levels[0].name.lowercase()})"),
+                        InteractiveTheme.secondary(S.modelEffortLabel) + "  " +
+                            InteractiveTheme.muted(S.modelEffortFixed(levels[0].name.lowercase())),
                         width,
                     ),
                     truncateToWidth(
-                        InteractiveTheme.muted("        Reasoning effort is fixed by this model"),
+                        InteractiveTheme.muted(S.modelEffortFixedHint),
                         width,
                     ),
                 )
             } else {
                 listOf(
                     truncateToWidth(
-                        InteractiveTheme.muted("Effort") + "  " + InteractiveTheme.muted("Not supported by this model (off)"),
+                        InteractiveTheme.muted(S.modelEffortLabel) + "  " + InteractiveTheme.muted(S.modelEffortUnsupported),
                         width,
                     ),
                     truncateToWidth(
-                        InteractiveTheme.muted("        Select a reasoning model to adjust effort"),
+                        InteractiveTheme.muted(S.modelEffortUnsupportedHint),
                         width,
                     ),
                 )
@@ -1022,8 +1015,10 @@ public class ModelSelectorModal(
         val fullLabels = levels.map(::effortFullLabel)
         val shortLabels = levels.map(::effortShortLabel)
 
-        val prefixPlain = "Effort  ◂ "
-        val prefixStyled = InteractiveTheme.secondary("Effort") + "  $leftArrow "
+        val effortTitle = S.modelEffortLabel
+        val prefixPlain = "$effortTitle  ◂ "
+        val prefixCols = visibleWidth(prefixPlain)
+        val prefixStyled = InteractiveTheme.secondary(effortTitle) + "  $leftArrow "
         val suffixPlain = " ▸"
         val suffixStyled = " $rightArrow"
 
@@ -1031,8 +1026,8 @@ public class ModelSelectorModal(
         val detailPlain = if (budgetHint.isNotEmpty()) "  $budgetHint" else ""
         val detailStyled = if (budgetHint.isNotEmpty()) "  " + InteractiveTheme.muted(budgetHint) else ""
 
-        val availWithDetail = width - prefixPlain.length - suffixPlain.length - detailPlain.length
-        val availWithoutDetail = width - prefixPlain.length - suffixPlain.length
+        val availWithDetail = width - prefixCols - visibleWidth(suffixPlain) - visibleWidth(detailPlain)
+        val availWithoutDetail = width - prefixCols - visibleWidth(suffixPlain)
 
         val resolved: Pair<EffortTrackLayout, Boolean>? =
             computeEffortTrackLayout(fullLabels, availWithDetail)?.let { it to detailPlain.isNotEmpty() }
@@ -1056,7 +1051,7 @@ public class ModelSelectorModal(
                     )
                 }
             }
-            val line1 = InteractiveTheme.secondary("Effort") + " $leftArrow $compactDots $rightArrow"
+            val line1 = InteractiveTheme.secondary(effortTitle) + " $leftArrow $compactDots $rightArrow"
             val suffixInfo = if (budgetHint.isNotEmpty()) "$budgetHint · ${activeIdx + 1}/${levels.size}" else "${activeIdx + 1}/${levels.size}"
             val line2 = "       " + AnsiColors.bold(activeColor(effectiveLevel.name.lowercase())) +
                 InteractiveTheme.muted(" ($suffixInfo)")
@@ -1103,7 +1098,7 @@ public class ModelSelectorModal(
         val line1 = prefixStyled + trackBuf.toString() + suffixStyled + if (showDetail) detailStyled else ""
 
         val labelBuf = StringBuilder()
-        labelBuf.append(" ".repeat(prefixPlain.length))
+        labelBuf.append(" ".repeat(prefixCols))
         var labelCol = 0
         for (i in labels.indices) {
             val lbl = labels[i]
@@ -1197,8 +1192,8 @@ public class ModelSelectorModal(
  */
 public class ConfirmModal(
     private val message: String,
-    private val confirmLabel: String = "Confirm",
-    private val cancelLabel: String = "Cancel",
+    private val confirmLabel: String = S.confirm,
+    private val cancelLabel: String = S.cancel,
     defaultConfirmed: Boolean = true,
     private val maxHeightProvider: (() -> Int)? = null,
     private val onResult: (Boolean) -> Unit,
@@ -1259,7 +1254,7 @@ public class ConfirmModal(
     }
 
     override fun render(width: Int): List<String> {
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         val maxH = maxHeightProvider?.invoke()?.coerceAtLeast(5) ?: Int.MAX_VALUE
         val existing = cachedLines
         if (
@@ -1285,7 +1280,7 @@ public class ConfirmModal(
                 out += truncateToWidth(wrapped[idx], safeW)
             }
             if (maxMsgLines > 1) {
-                out += InteractiveTheme.muted(truncateToWidth("… (+${wrapped.size - keep} more lines)", safeW))
+                out += InteractiveTheme.muted(truncateToWidth(S.moreLines(wrapped.size - keep), safeW))
             }
         }
         out += ""
@@ -1307,7 +1302,7 @@ public class ConfirmModal(
         lastCancelEnd = lastCancelStart + visibleWidth(cancelPlain)
         out += truncateToWidth("$confirmBtn  $cancelBtn", safeW)
         out += InteractiveTheme.borderSubtle("─".repeat(safeW))
-        out += InteractiveTheme.muted(truncateToWidth("←→/Tab switch · Enter choose · Y yes · N/Esc cancel", safeW))
+        out += InteractiveTheme.muted(truncateToWidth(S.confirmModalHint, safeW))
         cachedWidth = width
         cachedMaxHeight = maxH
         cachedThemeVersion = themeVer
@@ -1371,7 +1366,7 @@ public class TextInputModal(
     }
 
     override fun render(width: Int): List<String> {
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         val existing = cachedLines
         if (existing != null && cachedWidth == width && cachedThemeVersion == themeVer && cachedRenderVersion == renderVersion) {
             return existing
@@ -1382,7 +1377,7 @@ public class TextInputModal(
             out += truncateToWidth(line, safeW)
         }
         out += ""
-        val ph = placeholder.ifEmpty { if (secret) "Paste or type secret..." else "Type here..." }
+        val ph = placeholder.ifEmpty { if (secret) S.textInputSecretPlaceholder else S.textInputDefaultPlaceholder }
         val displayVal = inputBuf.renderViewport(
             maxWidth = (safeW - 4).coerceAtLeast(4),
             placeholder = ph,
@@ -1393,7 +1388,7 @@ public class TextInputModal(
         val inputRow = InteractiveTheme.fillSurface(" " + InteractiveTheme.accent("› ") + displayVal, safeW, InteractiveTheme.current.bgSurface1)
         out += inputRow
         out += InteractiveTheme.borderSubtle("─".repeat(safeW))
-        out += InteractiveTheme.muted(truncateToWidth("Enter submit · Ctrl+U clear · Esc cancel", safeW))
+        out += InteractiveTheme.muted(truncateToWidth(S.textInputModalHint, safeW))
         cachedWidth = width
         cachedThemeVersion = themeVer
         cachedRenderVersion = renderVersion
@@ -1428,7 +1423,7 @@ public class MultilineEditorModal(
         theme = modalEditorTheme(),
         keybindings = keybindings,
         scope = scope,
-        placeholder = "Enter text (Enter for newline, Ctrl+S to save)...",
+        placeholder = S.multilineEditorPlaceholder,
     ).apply {
         enterInsertsNewline = true
         collapseLargePastes = false
@@ -1499,9 +1494,10 @@ public class MultilineEditorModal(
     override fun render(width: Int): List<String> {
         if (width <= 0) return emptyList()
         val safeW = width
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         if (lastThemeVersion != themeVer) {
             editor.theme = modalEditorTheme()
+            editor.placeholder = S.multilineEditorPlaceholder
             editor.invalidate()
             lastThemeVersion = themeVer
         }
@@ -1526,10 +1522,7 @@ public class MultilineEditorModal(
         val lineCount = editor.getLineCount()
         val charCount = editor.getCharCount()
         val stats = InteractiveTheme.muted("Ln ${curLine + 1}, Col ${curCol + 1} · ${lineCount}L · ${charCount}c")
-        val hint = InteractiveTheme.muted(
-            if (safeW >= 58) "Ctrl+S / Alt+Enter save · Enter newline · Esc cancel"
-            else "Ctrl+S save · Enter ↵ · Esc cancel",
-        )
+        val hint = InteractiveTheme.muted(S.multilineEditorHint)
         out += truncateToWidth(spreadLeftRight(hint, stats, safeW), safeW)
         return out
     }
@@ -1697,12 +1690,12 @@ public class InteractiveLoginModal(
         when (parsed) {
             "c", "shift+c" -> {
                 val target = deviceUserCode ?: authUrl ?: deviceVerificationUri ?: return
-                val label = if (deviceUserCode != null) "device code" else "URL"
-                copyFeedback = if (onCopyText(target)) "✓ Copied $label" else "Clipboard unavailable"
+                val copiedMsg = if (deviceUserCode != null) S.loginCopiedDeviceCode else S.loginCopiedUrl
+                copyFeedback = if (onCopyText(target)) copiedMsg else S.loginClipboardUnavailable
             }
             "u", "shift+u" -> {
                 val url = deviceVerificationUri ?: authUrl ?: return
-                copyFeedback = if (onCopyText(url)) "✓ Copied URL" else "Clipboard unavailable"
+                copyFeedback = if (onCopyText(url)) S.loginCopiedUrl else S.loginClipboardUnavailable
             }
         }
     }
@@ -1712,7 +1705,7 @@ public class InteractiveLoginModal(
         val maxH = maxHeightProvider?.invoke()?.coerceAtLeast(8) ?: Int.MAX_VALUE
         val out = ArrayList<String>(14)
         out += truncateToWidth(
-            InteractiveTheme.secondary("Provider: ") + InteractiveTheme.accentBold(providerName) +
+            InteractiveTheme.secondary(S.loginProviderPrefix) + InteractiveTheme.accentBold(providerName) +
                 InteractiveTheme.muted(" ($providerId)"),
             safeW,
         )
@@ -1730,11 +1723,11 @@ public class InteractiveLoginModal(
         if (code != null && verifyUri != null && contextRoom() >= 3) {
             out += ""
             out += InteractiveTheme.fillSurface(
-                " " + InteractiveTheme.secondary("Device Code: ") + InteractiveTheme.accentBold(code),
+                " " + InteractiveTheme.secondary(S.loginDeviceCodePrefix) + InteractiveTheme.accentBold(code),
                 safeW,
                 InteractiveTheme.current.bgSurface1,
             )
-            val linkLine = "Open: " + AnsiColors.underline(InteractiveTheme.accent(AnsiColors.hyperlink(verifyUri, verifyUri)))
+            val linkLine = S.loginOpenPrefix + AnsiColors.underline(InteractiveTheme.accent(AnsiColors.hyperlink(verifyUri, verifyUri)))
             val wrapped = wrapTextWithAnsi(linkLine, safeW)
             for (ln in wrapped.take(contextRoom().coerceAtLeast(1))) out += truncateToWidth(ln, safeW)
         }
@@ -1742,7 +1735,7 @@ public class InteractiveLoginModal(
         val url = authUrl
         if (url != null && contextRoom() >= 3) {
             out += ""
-            out += truncateToWidth(InteractiveTheme.secondary("Authorize in browser:"), safeW)
+            out += truncateToWidth(InteractiveTheme.secondary(S.loginAuthorizeInBrowser), safeW)
             val wrappedUrl = wrapTextWithAnsi(InteractiveTheme.accent(AnsiColors.hyperlink(url, url)), safeW)
             val urlBudget = contextRoom().coerceAtLeast(1)
             for (ln in wrappedUrl.take(urlBudget)) {
@@ -1817,7 +1810,7 @@ public class InteractiveLoginModal(
                     lastSelectVisibleCount = 0
                     val display = promptBuf.renderViewport(
                         maxWidth = (safeW - 4).coerceAtLeast(4),
-                        placeholder = currentPrompt.placeholder ?: "Paste or type API key...",
+                        placeholder = currentPrompt.placeholder ?: S.loginApiKeyPlaceholder,
                         valueStyle = InteractiveTheme::primary,
                         placeholderStyle = InteractiveTheme::muted,
                         mutedStyle = InteractiveTheme::muted,
@@ -1831,7 +1824,7 @@ public class InteractiveLoginModal(
                     val ph = when (currentPrompt) {
                         is AuthPrompt.Text -> currentPrompt.placeholder
                         is AuthPrompt.ManualCode -> currentPrompt.placeholder
-                    } ?: "Type value..."
+                    } ?: S.loginTypeValuePlaceholder
                     val display = promptBuf.renderViewport(
                         maxWidth = (safeW - 4).coerceAtLeast(4),
                         placeholder = ph,
@@ -1858,11 +1851,11 @@ public class InteractiveLoginModal(
 
         out += InteractiveTheme.borderSubtle("─".repeat(safeW))
         val hint = when {
-            currentPrompt is AuthPrompt.Select -> "↑↓ navigate · Enter select · Esc cancel"
-            currentPrompt != null -> "Enter submit · Ctrl+U clear · Esc cancel"
-            deviceUserCode != null -> "C copy code · U copy URL · Esc cancel"
-            authUrl != null -> "C copy URL · Esc cancel"
-            else -> "Esc cancel"
+            currentPrompt is AuthPrompt.Select -> S.loginHintSelect
+            currentPrompt != null -> S.loginHintInput
+            deviceUserCode != null -> S.loginHintDeviceCode
+            authUrl != null -> S.loginHintAuthUrl
+            else -> S.loginHintCancelOnly
         }
         out += InteractiveTheme.muted(truncateToWidth(hint, safeW))
         return out

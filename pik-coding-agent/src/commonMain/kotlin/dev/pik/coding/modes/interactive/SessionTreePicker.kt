@@ -5,6 +5,7 @@ import dev.pik.agent.asToolResultOrNull
 import dev.pik.agent.asUserOrNull
 import dev.pik.ai.model.TextContent
 import dev.pik.ai.model.ToolCall
+import dev.pik.coding.i18n.S
 import dev.pik.coding.session.BranchSummaryEntry
 import dev.pik.coding.session.CompactionEntry
 import dev.pik.coding.session.CustomEntry
@@ -227,12 +228,12 @@ internal class SessionTreePicker(
         if (rows.isEmpty()) {
             val safeW = width.coerceAtLeast(1)
             return listOf(
-                InteractiveTheme.muted(truncateToWidth("  (no session entries yet)", safeW)),
-                InteractiveTheme.dim(truncateToWidth("  Esc close", safeW)),
+                InteractiveTheme.muted(truncateToWidth(S.treeEmptyEntries, safeW)),
+                InteractiveTheme.dim(truncateToWidth("  ${S.loginHintCancelOnly}", safeW)),
             )
         }
         val page = pageSize
-        val themeVer = InteractiveTheme.version
+        val themeVer = uiRenderVersion()
         val curQuery = queryBuf.value
         val curCursor = queryBuf.cursor
         val existing = cachedLines
@@ -264,7 +265,7 @@ internal class SessionTreePicker(
         if (visibleRowIndices.isEmpty()) {
             lastVisibleStart = 0
             lastVisibleCount = 0
-            out += InteractiveTheme.muted(truncateToWidth("  (no matching entries; Esc clears filter)", width))
+            out += InteractiveTheme.muted(truncateToWidth(S.treeNoMatches, width))
         } else {
             val visCount = visibleRowIndices.size
             val safeSelected = selected.coerceIn(0, visCount - 1)
@@ -312,14 +313,14 @@ internal class SessionTreePicker(
                 }
             }
             val row = rows[visibleRowIndices[safeSelected]]
-            val current = if (row.node.entry.id == currentLeaf) " (current)" else ""
+            val current = if (row.node.entry.id == currentLeaf) " ${S.currentTag}" else ""
             val position = "  " + (safeSelected + 1) + "/" + visCount + current
             val timestamp = row.cleanTimestamp
-            val date = if (width >= position.length + 2 + timestamp.length) timestamp else timestamp.take(10)
+            val date = if (width >= visibleWidth(position) + 2 + timestamp.length) timestamp else timestamp.take(10)
             val hint = when {
                 width < 72 -> ""
-                curQuery.isNotEmpty() -> "  Type filter  Esc clear"
-                else -> "  ← parent  → child  Type filter  Esc close"
+                curQuery.isNotEmpty() -> S.treeHintClear
+                else -> S.treeHintNav
             }
             out += InteractiveTheme.dim(truncateToWidth("$position  $date$hint", width))
         }
