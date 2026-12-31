@@ -1,145 +1,74 @@
-# Pik Agent
+<p align="center">
+  <img alt="Kotlin Multiplatform" src="https://img.shields.io/badge/Kotlin-Multiplatform-7F52FF?style=flat-square&logo=kotlin&logoColor=white" />
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
+</p>
 
-Kotlin Multiplatform implementation of [Pi](https://pi.dev), modeled directly on the TypeScript reference implementation under `./pi`.
+# Pik
 
-All core libraries live in pure `commonMain` (Kotlin Multiplatform + Coroutines + Serialization + Ktor) and compile across **JVM**, **Android** (`com.android.kotlin.multiplatform.library`), **iOS** (`iosArm64`, `iosSimulatorArm64`, `iosX64`), **Desktop Native** (`macosArm64`, `linuxX64`, `mingwX64`), and **JS** (Node.js & Browser).
+> **一边娱乐，一边燃烧 token。**
 
-## Modules
+Pik 是参考 [Pi](https://pi.dev) 实现的 Kotlin Multiplatform 编码 Agent。把多轮修改、审查和验收交给后台自主循环，你去打游戏、看剧或摸鱼，让它自己把订阅额度烧完。
 
-| Module | Package | Responsibility |
-| --- | --- | --- |
-| [`:pik-schema`](pik-schema) | `dev.pik.schema` | JSON Schema Draft 2020-12 / 7 validator, `$ref` resolver, 3-pass LLM argument coercer, and Kotlin schema DSL builders |
-| [`:pik-ai`](pik-ai) | `dev.pik.ai` | Unified message/content/usage model, transcript replay & tool-delta helpers, streaming `EventStream`, UTF-8 `SseDecoder`, context overflow detection, model catalog/registry, authentication (`~/.pik/agent/auth.json`, OpenAI ChatGPT/Codex OAuth PKCE & Device Code, Gemini/Vertex AI login), official JVM SDK adapters (`com.openai:openai-java`, `com.google.genai:google-genai`), and pure-KMP Ktor SSE adapters (`openai-completions`, `openai-responses`, `openai-codex-responses`, `anthropic-messages`, `google-generative-ai`, `google-vertex`, `faux`) |
-| [`:pik-agent-core`](pik-agent-core) | `dev.pik.agent` | Core agent loop (`runAgentLoop` / `runAgentLoopContinue`), sequential & parallel tool execution, `beforeToolCall` / `afterToolCall` / `finishTurn` / `prepareRequest` hooks, truncated `length` tool safety, steering & follow-up queues, and reactive `Agent` (`StateFlow`) |
-| [`:pik-cli-backend`](pik-cli-backend) | `dev.pik.cli` | Local subscription CLI backend integration (`codex`, `claude`, `agy`, custom ACP), protocol drivers, dynamic model discovery, session binding, and process pool |
-| [`:pik-mcp`](pik-mcp) | `dev.pik.mcp` | Multiplatform Model Context Protocol (MCP) client: JSON-RPC 2.0 framing, stateful (`2025-11-25`..`2024-11-05`) & stateless (`2026-07-28`) negotiation, `StreamableHttpTransport` (JSON + SSE + `Mcp-Session-Id` + auth retry), `StdioTransport` (JVM/Android/Node.js), `InMemoryTransport`, OAuth 2.1 discovery/PKCE/DCR, config validation, deterministic `mcp__<server>__<tool>` naming, schema normalization, and 20 KiB middle-truncation output limits |
-| [`:pik-tui`](pik-tui) | `dev.pik.tui` | Multiplatform differential Terminal UI library: ANSI/CJK width & wrapping utilities, `StdinBuffer` & Kitty/xterm/legacy key parser, keybindings, fuzzy matching, autocomplete, `TUI` regular/fullscreen differential renderer with overlays & layout engine (`VStack`, `HStack`, `ScrollView`), `Editor`, `Input`, `Markdown` (tables/code/lists/quotes), `SelectList`, `SettingsList`, `Loader`, `Box`, `VirtualTerminal`, and system terminals |
-| [`:pik-coding-agent`](pik-coding-agent) | `dev.pik.coding` | Built-in workspace tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), v3 JSONL tree `SessionManager` (branching, labels, compaction boundaries), context compaction, settings/context/skills/prompt-template loaders, `McpConfigLoader` / `McpManager` (`mcp.json` + MCP tool & resource adapters), `AgentSession` runtime, Kotlin SDK (`createAgentSession`), `pik auth` / `pik mcp` / `pik cli` / `pik loop` CLI, and interactive TUI / print / JSON / RPC modes |
+连敲输入本身也做了手感反馈，交互式 TUI 编辑器内置了弹道光标和烟花退格效果。
 
-## Target Platforms
+为了让你真正挂机烧起来，Pik 重点提供两项特性：[CLI 模式支持](#cli-模式支持)直接接管本机订阅制 CLI，[Loop 模式与 AST 编写](#loop-模式与-ast-编写)用清晰的语法树编排多角色自主循环。
 
-| Target | Ktor HTTP Engine | FileSystem & Process | Credential Store |
-| --- | --- | --- | --- |
-| `jvm` | CIO + official OpenAI/Google SDKs | `java.nio.file` + `ProcessBuilder` | `~/.pik/agent/auth.json` |
-| `android` (`minSdk 24`, `compileSdk 35`) | CIO | `java.io.File` + `ProcessBuilder` | `AndroidFileCredentialStore` + `AndroidAuthHooks` |
-| `iosArm64` / `iosSimulatorArm64` / `iosX64` | Darwin | POSIX `FileSystem` (subprocess sandbox-disabled) | `NativeFileCredentialStore` + `AppleAuthHooks` |
-| `macosArm64` / `linuxX64` / `mingwX64` | Darwin / CIO / WinHttp | POSIX `FileSystem` + `popen`/`_popen` | `NativeFileCredentialStore` |
-| `js` (Node.js & Browser) | JS (`fetch`) | Node `fs`/`child_process` (in-memory fallback in browser) | `NodeFileCredentialStore` (in-memory fallback in browser) |
+## 启动开玩
 
-## Direct CLI Installation (`pik` & `piktest`)
-
-Install standalone `pik` (no Gradle overhead, ~250ms startup, with JLine 3 Windows/macOS/Linux raw-mode TUI) and `piktest` (1-word fast test runner) into `~/.pik/bin` and User `PATH`:
+需要 JDK 17 或更高版本。Windows 运行安装脚本，之后在任意项目目录启动 `pik` 即可：
 
 ```powershell
-# Build & install `pik` and `piktest` into ~/.pik/bin + User PATH
 powershell -ExecutionPolicy Bypass -File .\scripts\install-pik.ps1
-
-# Then open a new terminal and run directly from any directory:
-pik                                 # Launch interactive TUI (raw mode)
-pik --demo                          # Launch offline demo TUI (no API key needed)
-pik --fullscreen                    # Launch alternate-screen fullscreen TUI
-pik -p "Summarize README.md"        # Single-shot print mode
-pik auth login openai               # Log in via OAuth or API key
-pik mcp list                        # List MCP servers & tools
+pik
 ```
 
-## Fast Dev & Test Workflow (`piktest`)
+macOS 或 Linux 运行 `./gradlew installPik` 后执行 `pik`。想先离线体验界面手感，运行 `pik --demo`。
 
-```powershell
-piktest                  # Fast JVM tests across all 7 modules (~3-5s)
-piktest tui              # Run :pik-tui + InteractiveMode integration tests
-piktest mcp              # Run :pik-mcp + coding-agent MCP integration tests
-piktest watch            # Continuous watch mode (auto-reruns on file save)
-piktest watch tui        # Continuous watch mode for TUI tests
-piktest -k TuiCore       # Filter JVM tests by class/method pattern
-piktest pik-ai           # Run jvmTest for a single module
-piktest android          # Run Android host tests across all 7 modules
-piktest js               # Run Node.js JS tests across all 7 modules
-piktest native           # Run Windows MinGW native tests across all 7 modules
-piktest all              # Full cross-platform check (JVM + Android + Native + JS)
-piktest install          # Rebuild & update global `pik` CLI
-piktest demo             # Rebuild & launch offline demo TUI
-```
+进入 TUI 后直接玩就行：`/cli` 或 `/model` 切换本机 CLI，`/loop` 打开可视化编排，扔个目标就可以挂机。
 
-## Authentication (GPT & Gemini)
+## CLI 模式支持
 
-Credentials are saved in `~/.pik/agent/auth.json` and automatically refreshed for OAuth tokens:
+直接接管本机已登录的订阅制 CLI，支持 `codex`、`claude`、`agy` 以及自定义 ACP 后端。
 
-```powershell
-# OpenAI / GPT (ChatGPT OAuth via browser PKCE, or pass --api-key for API key)
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth login openai"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth login gpt --api-key"
+- 默认剥离环境里的 API Key，优先消耗本地 CLI 订阅额度，不额外走 API 计费。
+- 自动发现可用模型并绑定远端会话，支持 `ask`、`accept-edits`、`auto`、`plan`、`yolo` 五档权限策略，只读审查角色会自动收紧为 `plan`。
+- 在 `pik` 里用 `/cli` 查看后端状态或切换权限，也可以用 `pik --cli codex` 直接指定后端启动。
 
-# OpenAI Codex (ChatGPT OAuth browser PKCE or headless device code)
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth login codex"
+## Loop 模式与 AST 编写
 
-# Google Gemini (API key) & Google Vertex AI (API key / gcloud ADC / service account JSON)
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth login gemini"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth login vertex"
+Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST（`LoopNode`），由 5 种节点构成：
 
-# Z.AI / GLM Coding Plan API key (Global api.z.ai or China open.bigmodel.cn)
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth login glm"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth login zai"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth login zai-coding-cn"
+| 节点 | 作用 |
+| --- | --- |
+| `step` | 执行单个角色步骤，可独立指定模型或 CLI、会话策略与验收命令 |
+| `sequence` | 按顺序执行子节点 |
+| `repeat` | 按停止条件和护栏循环执行子树 |
+| `parallel` | 多条轨道并发执行，支持 Git worktree 隔离与黑板、邮箱协作 |
+| `branch` | 按上一步结果或黑板状态动态分支 |
 
-# Inspect auth status & check credentials
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth status"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth check --provider openai --json"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="auth logout openai"
-```
+在 `pik` 中输入 `/loop` 可在 Loop Studio 里可视化拼装 AST，输入 `/loop draft` 可一句话让 AI 生成完整角色与 AST 蓝图，也可以手写 JSON。
 
-## MCP Servers (`:pik-mcp`)
+一个极简的 `codex` 写、`claude` 审循环 AST 示例：
 
-Configure MCP servers globally (`~/.pik/agent/mcp.json`) or per project (`<cwd>/.pik/mcp.json`):
-
-```powershell
-# Add an HTTP Streamable MCP server or local stdio MCP server
-.\gradlew.bat :pik-coding-agent:jvmRun --args="mcp add docs --url https://docs.example.com/mcp"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="mcp add fs -l -- npx -y @modelcontextprotocol/server-filesystem ."
-
-# List connected MCP servers & tools, authenticate via OAuth, or remove
-.\gradlew.bat :pik-coding-agent:jvmRun --args="mcp list"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="mcp login docs"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="mcp remove fs -l"
-```
-
-## Interactive TUI & Agent CLI (`:pik-tui`)
-
-```powershell
-# Launch interactive TUI mode (slash commands: /help, /model, /thinking, /mcp, /tools, /stats, /compact, /new, /quit; !bash)
-.\gradlew.bat :pik-coding-agent:jvmRun --args="--mode tui"
-
-# Inspect CLI help / models
-.\gradlew.bat :pik-coding-agent:jvmRun --args="--help"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="--list-models"
-
-# Run non-interactive print / JSON / RPC modes
-.\gradlew.bat :pik-coding-agent:jvmRun --args="-p --model openai/gpt-6.2-sol 'Summarize README.md'"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="-p --model google/gemini-helium 'Explain pik-ai architecture'"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="--mode json --no-session 'List project files'"
-.\gradlew.bat :pik-coding-agent:jvmRun --args="--mode rpc --no-session"
-```
-
-Use `/tree` to browse the session. The arrow marks the selection and `*` marks the active entry.
-Left moves to the parent, Right to the first child, and Home and End jump to the first and last entries.
-Press Enter to switch or Esc to close. Use `/tree --summarize` to summarize the branch you leave.
-
-## Streaming providers
-
-Custom providers should call `stream.send(event)` from a producer coroutine and attach its job
-with `stream.attachJob(job)`. The producer suspends when 64 intermediate events are queued.
-Synchronous `push` throws `IllegalStateException` if the queue is full.
-
-To receive all events, start a single `collect` or `asFlow()` collector before awaiting
-`result()`. If the queue fills while only `result()` is waiting, the stream releases intermediate
-events and keeps the terminal event. Use `ApiRegistry.complete` when you only need the final message.
-
-## Build & Verify
-
-```powershell
-# Full multiplatform build & test verification across all 7 modules (JVM, Android Host, MinGW Native, JS Node, Linux/iOS/macOS KLIBs)
-.\gradlew.bat clean check
-
-# Explicitly cross-compile iOS Arm64 KLIBs across all modules
-.\gradlew.bat compileKotlinIosArm64
+```json
+{
+	"id": "burn-tokens",
+	"roles": {
+		"coder": { "id": "coder", "cliBackend": "codex" },
+		"reviewer": { "id": "reviewer", "cliBackend": "claude", "readOnly": true }
+	},
+	"root": {
+		"type": "repeat",
+		"id": "loop",
+		"stopWhen": { "type": "verdict_in", "verdicts": ["APPROVED"], "fromStepId": "review" },
+		"body": {
+			"type": "sequence",
+			"id": "round",
+			"steps": [
+				{ "type": "step", "id": "code", "roleId": "coder", "promptTemplate": "推进实现" },
+				{ "type": "step", "id": "review", "roleId": "reviewer", "promptTemplate": "审查改动，通过返回 APPROVED" }
+			]
+		}
+	}
+}
 ```
