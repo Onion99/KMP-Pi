@@ -97,7 +97,7 @@ jobs:
             cross_file_pattern: aarch64
             artifact_name: pik-native-linux
           - name: macOS arm64 & x64
-            os: macos-15
+            os: macos-latest
             platform: macos
             test_task: testMacosArm64
             package_tasks: packageDesktopMacosArm64 packageDesktopMacosX64

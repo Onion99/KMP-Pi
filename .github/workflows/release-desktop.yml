@@ -184,7 +184,7 @@ jobs:
           if-no-files-found: error
 
   build-native:
-    name: Build Native (${{ matrix.target }})
+    name: Build Native (${{ matrix.name }})
     needs: prepare
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -192,36 +192,38 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: windows-x64
+          - name: windows-x64
             os: windows-latest
-            gradle_task: packageDesktopWindowsX64
+            platform: windows
+            gradle_tasks: packageDesktopWindowsX64
+            targets: windows-x64
             ext: zip
-            run_smoke: true
-            file_pattern: ''
-          - target: linux-x64
+            smoke_target: windows-x64
+            file_patterns: ''
+          - name: linux-x64
             os: ubuntu-24.04
-            gradle_task: packageDesktopLinuxX64
+            platform: linux-x64
+            gradle_tasks: packageDesktopLinuxX64
+            targets: linux-x64
             ext: tar.gz
-            run_smoke: true
-            file_pattern: x86-64
-          - target: linux-arm64
+            smoke_target: linux-x64
+            file_patterns: linux-x64=x86-64
+          - name: linux-arm64
             os: ubuntu-24.04
-            gradle_task: packageDesktopLinuxArm64
+            platform: linux-arm64
+            gradle_tasks: packageDesktopLinuxArm64
+            targets: linux-arm64
             ext: tar.gz
-            run_smoke: false
-            file_pattern: aarch64
-          - target: macos-arm64
-            os: macos-15
-            gradle_task: packageDesktopMacosArm64
+            smoke_target: ''
+            file_patterns: linux-arm64=aarch64
+          - name: macos-arm64 & macos-x64
+            os: macos-latest
+            platform: macos
+            gradle_tasks: packageDesktopMacosArm64 packageDesktopMacosX64
+            targets: macos-arm64 macos-x64
             ext: tar.gz
-            run_smoke: true
-            file_pattern: arm64
-          - target: macos-x64
-            os: macos-15
-            gradle_task: packageDesktopMacosX64
-            ext: tar.gz
-            run_smoke: false
-            file_pattern: x86_64
+            smoke_target: macos-arm64
+            file_patterns: macos-arm64=arm64 macos-x64=x86_64
 
     steps:
       - name: Checkout repository
@@ -237,9 +239,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.konan
-          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform }}-${{ hashFiles('gradle/libs.versions.toml') }}
           restore-keys: |
-            konan-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+            konan-${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform }}-
             konan-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Set up Gradle
@@ -249,19 +251,23 @@ jobs:
         if: matrix.ext == 'tar.gz'
         shell: bash
         env:
-          GRADLE_TASK: ${{ matrix.gradle_task }}
+          GRADLE_TASKS: ${{ matrix.gradle_tasks }}
           PIK_VERSION: ${{ needs.prepare.outputs.version }}
-        run: ./gradlew "$GRADLE_TASK" "-PpikVersion=$PIK_VERSION" --stacktrace
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          ./gradlew $GRADLE_TASKS "-PpikVersion=$PIK_VERSION" --stacktrace
 
       - name: Build and package native binary (Windows)
         if: matrix.ext == 'zip'
         shell: pwsh
         env:
-          GRADLE_TASK: ${{ matrix.gradle_task }}
+          GRADLE_TASKS: ${{ matrix.gradle_tasks }}
           PIK_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          & .\gradlew.bat $env:GRADLE_TASK "-PpikVersion=$($env:PIK_VERSION)" --stacktrace
+          $tasks = $env:GRADLE_TASKS -split '\s+' | Where-Object { $_ }
+          & .\gradlew.bat @tasks "-PpikVersion=$($env:PIK_VERSION)" --stacktrace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify packaged native binary (Unix)
@@ -269,50 +275,61 @@ jobs:
         shell: bash
         env:
           PIK_VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET: ${{ matrix.target }}
-          RUN_SMOKE: ${{ matrix.run_smoke }}
-          FILE_PATTERN: ${{ matrix.file_pattern }}
+          TARGETS: ${{ matrix.targets }}
+          SMOKE_TARGET: ${{ matrix.smoke_target }}
+          FILE_PATTERNS: ${{ matrix.file_patterns }}
         run: |
           set -euo pipefail
-          archive="pik-coding-agent/build/distributions/pik-${PIK_VERSION}-${TARGET}.tar.gz"
-          test -s "$archive"
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-          tar -xzf "$archive" -C "$tmp_dir"
-          pik_bin="$tmp_dir/pik-${PIK_VERSION}-${TARGET}/pik"
-          install_sh="$tmp_dir/pik-${PIK_VERSION}-${TARGET}/install.sh"
-          test -x "$pik_bin"
-          test -x "$install_sh"
-          file_out="$(file "$pik_bin")"
-          echo "$file_out"
-          echo "$file_out" | grep -qi "$FILE_PATTERN"
+          for target in $TARGETS; do
+            archive="pik-coding-agent/build/distributions/pik-${PIK_VERSION}-${target}.tar.gz"
+            test -s "$archive"
+            tmp_dir="$(mktemp -d)"
+            tar -xzf "$archive" -C "$tmp_dir"
+            pik_bin="$tmp_dir/pik-${PIK_VERSION}-${target}/pik"
+            install_sh="$tmp_dir/pik-${PIK_VERSION}-${target}/install.sh"
+            test -x "$pik_bin"
+            test -x "$install_sh"
 
-          if [ "$RUN_SMOKE" = "true" ] || { [ "$TARGET" = "macos-x64" ] && arch -x86_64 /usr/bin/true 2>/dev/null; }; then
-            got_ver="$("$pik_bin" --version | tr -d '\r')"
-            echo "Native CLI ($TARGET) version output: $got_ver"
-            test "$got_ver" = "pik ${PIK_VERSION}"
-            "$pik_bin" --help >/dev/null
-            "$pik_bin" --lang zh --help >/dev/null
-            "$pik_bin" auth help >/dev/null
-            "$pik_bin" cli help >/dev/null
-            "$pik_bin" mcp help >/dev/null
-            "$pik_bin" loop help >/dev/null
-            demo_out="$(printf '' | "$pik_bin" --demo --no-session --no-mcp --no-tools --no-skills --no-prompt-templates --no-context-files --mode text --lang en "release-smoke")"
-            echo "$demo_out" | grep -q "release-smoke"
+            expected_pattern=""
+            for entry in $FILE_PATTERNS; do
+              if [ "${entry%%=*}" = "$target" ]; then
+                expected_pattern="${entry#*=}"
+              fi
+            done
+            file_out="$(file "$pik_bin")"
+            echo "$file_out"
+            if [ -n "$expected_pattern" ]; then
+              echo "$file_out" | grep -qi "$expected_pattern"
+            fi
 
-            fake_home="$tmp_dir/fake-home"
-            mkdir -p "$fake_home"
-            HOME="$fake_home" SHELL="/bin/zsh" sh "$install_sh"
-            grep -Fq "$fake_home/.pik/bin" "$fake_home/.zshrc"
-            test "$("$fake_home/.pik/bin/pik" --version | tr -d '\r')" = "pik ${PIK_VERSION}"
-          fi
+            if [ "$target" = "$SMOKE_TARGET" ] || { [ "$target" = "macos-x64" ] && arch -x86_64 /usr/bin/true 2>/dev/null; }; then
+              got_ver="$("$pik_bin" --version | tr -d '\r')"
+              echo "Native CLI ($target) version output: $got_ver"
+              test "$got_ver" = "pik ${PIK_VERSION}"
+              "$pik_bin" --help >/dev/null
+              "$pik_bin" --lang zh --help >/dev/null
+              "$pik_bin" auth help >/dev/null
+              "$pik_bin" cli help >/dev/null
+              "$pik_bin" mcp help >/dev/null
+              "$pik_bin" loop help >/dev/null
+              demo_out="$(printf '' | "$pik_bin" --demo --no-session --no-mcp --no-tools --no-skills --no-prompt-templates --no-context-files --mode text --lang en "release-smoke")"
+              echo "$demo_out" | grep -q "release-smoke"
+
+              fake_home="$tmp_dir/fake-home"
+              mkdir -p "$fake_home"
+              HOME="$fake_home" SHELL="/bin/zsh" sh "$install_sh"
+              grep -Fq "$fake_home/.pik/bin" "$fake_home/.zshrc"
+              test "$("$fake_home/.pik/bin/pik" --version | tr -d '\r')" = "pik ${PIK_VERSION}"
+            fi
+            rm -rf "$tmp_dir"
+          done
 
       - name: Verify packaged native binary (Windows)
         if: matrix.ext == 'zip'
         shell: pwsh
         env:
           PIK_VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.targets }}
         run: |
           $ErrorActionPreference = 'Stop'
           $archive = "pik-coding-agent\build\distributions\pik-$($env:PIK_VERSION)-$($env:TARGET).zip"
@@ -351,8 +368,10 @@ jobs:
       - name: Upload native release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pik-release-${{ matrix.target }}
-          path: pik-coding-agent/build/distributions/pik-*-${{ matrix.target }}.${{ matrix.ext }}
+          name: pik-release-${{ matrix.platform }}
+          path: |
+            pik-coding-agent/build/distributions/*.zip
+            pik-coding-agent/build/distributions/*.tar.gz
           retention-days: 7
           if-no-files-found: error
 
