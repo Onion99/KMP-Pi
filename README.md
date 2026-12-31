@@ -48,6 +48,8 @@ pik
 
 <p align="center"><strong>一边娱乐，一边燃烧，杜绝浪费。</strong></p>
 
+---
+
 <br />
 
 ## CLI 模式支持
