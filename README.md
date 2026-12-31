@@ -9,7 +9,7 @@
 <div align="center">
 
 参考 [Pi](https://pi.dev) 实现的 Kotlin Multiplatform 编码 Agent。<br />
-把多轮修改、审查和验收交给后台自主循环，你去打游戏、看剧或摸鱼。
+把目标交给后台自主循环，然后打游戏、看剧或睡大觉。
 
 <p>
   <img alt="Kotlin Multiplatform" src="https://img.shields.io/badge/Kotlin-Multiplatform-7F52FF?style=flat-square&logo=kotlin&logoColor=white" />
@@ -25,7 +25,7 @@
 
 ## 启动开玩
 
-需要 JDK 17 或更高版本。装完后在任意项目目录运行 `pik` 即可。
+在任意终端运行 `pik` 即可。
 
 ```powershell
 # Windows
@@ -37,25 +37,15 @@ pik
 # macOS / Linux
 ./gradlew installPik
 pik
-
-# 离线体验 TUI 手感 / 直接指定本机 CLI
-pik --demo
-pik --cli codex
 ```
 
-进入 TUI 后直接玩就行：`/cli` 或 `/model` 切换本机 CLI，`/loop` 打开可视化编排，扔个目标就可以挂机。
+进入 TUI 后直接玩就行：配置CLI或模型，`/loop` 打开可视化编排，扔个目标就可以挂机了。
 
 <br />
 
 ## CLI 模式支持
 
-直接接管本机已登录的订阅制 CLI，支持 `codex`、`claude`、`agy` 以及自定义 ACP 后端。
-
-- **只烧订阅，不额外走 API 计费。** 默认剥离环境里的 API Key，优先消耗本地 CLI 订阅额度。
-- **自动发现模型并绑定远端会话。** 支持 `ask`、`accept-edits`、`auto`、`plan`、`yolo` 五档权限策略，只读审查角色会自动收紧为 `plan`。
-- **随时切后端或权限。** 在 `pik` 里输入 `/cli` 查看后端状态与权限，或通过 `pik --cli codex` 指定后端启动。
-
-<br />
+直接接管本机已登录的订阅制 CLI
 
 ## Loop 模式与 AST 编写
 
@@ -103,4 +93,4 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 
 ---
 
-<p align="center"><strong>一边娱乐，一边燃烧。</strong></p>
+<p align="center"><strong>一边娱乐，一边燃烧，杜绝浪费。</strong></p>
