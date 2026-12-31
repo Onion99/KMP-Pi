@@ -1094,3 +1094,8 @@ internal actual suspend fun nativeStreamSearchBinary(
     }
     return code
 }
+
+internal actual fun nativeSystemLocaleTag(): String? =
+    dev.pik.ai.util.getEnv("LC_ALL")?.takeIf { it.isNotBlank() }
+        ?: dev.pik.ai.util.getEnv("LC_MESSAGES")?.takeIf { it.isNotBlank() }
+        ?: dev.pik.ai.util.getEnv("LANG")?.takeIf { it.isNotBlank() }

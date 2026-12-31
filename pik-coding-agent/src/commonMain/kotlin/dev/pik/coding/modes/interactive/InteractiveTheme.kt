@@ -4,8 +4,8 @@ import dev.pik.ai.model.PikAiJson
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.util.PikLock
 import dev.pik.ai.util.createPikLock
-import dev.pik.coding.i18n.PikI18n
 import dev.pik.coding.i18n.S
+import dev.pik.coding.i18n.UiRenderClock
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.defaultFileSystem
 import dev.pik.coding.platform.resolveAgentDir
@@ -588,17 +588,22 @@ public object PikThemePalettes {
     )
 
     public fun descriptionFor(name: String): String {
-        val fallback = BUILT_IN[name.trim().lowercase()]?.description?.takeIf { it.isNotBlank() } ?: "custom JSON theme"
-        return S.themeDescription(name.trim(), fallback)
+        val exact = BUILT_IN[name]
+        if (exact != null) {
+            val fb = exact.description.ifEmpty { "custom JSON theme" }
+            return S.themeDescription(name, fb)
+        }
+        val trimmed = name.trim()
+        val fallback = BUILT_IN[trimmed.lowercase()]?.description?.takeIf { it.isNotBlank() } ?: "custom JSON theme"
+        return S.themeDescription(trimmed, fallback)
     }
 }
 
 /**
- * Combined monotonically-increasing UI render version for both theme and locale changes.
- * Keeps [InteractiveTheme.version] strictly dedicated to theme mutations while letting cached
- * TUI components invalidate automatically on live language switches.
+ * Unified monotonic UI render version incremented on both theme and locale mutations via a single
+ * volatile read, keeping [InteractiveTheme.version] strictly dedicated to theme mutations.
  */
-internal fun uiRenderVersion(): Long = InteractiveTheme.version + PikI18n.version
+internal fun uiRenderVersion(): Long = UiRenderClock.version
 
 /**
  * Loads built-in (`dark`, `light`, `minimal`, `gris-nocturne`, `gris-watercolor`, `gris-monolith`)
@@ -818,6 +823,7 @@ public object InteractiveTheme {
     public fun applyTheme(palette: PikThemePalette) {
         themeLock.withLock {
             themeState = ThemeRenderCache(palette, themeState.version + 1L)
+            UiRenderClock.bump()
         }
     }
 

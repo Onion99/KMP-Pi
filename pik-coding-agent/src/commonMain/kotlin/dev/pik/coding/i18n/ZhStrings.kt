@@ -1,5 +1,7 @@
 package dev.pik.coding.i18n
 
+import dev.pik.coding.cli.PIK_VERSION
+
 /**
  * 简洁、自然的简体中文文案。面向终端开发者习惯，避免生硬直译，适配窄屏列宽。
  */
@@ -75,7 +77,10 @@ public object ZhStrings : PikStrings {
     override val settingLoopDebugDesc: String = "记录每步会话参数、Prompt 与工具配置到 <runDir>/debug/"
 
     // --- Theme descriptions ---
-    override fun themeDescription(name: String, fallback: String): String = when (name.lowercase()) {
+    override fun themeDescription(name: String, fallback: String): String =
+        matchThemeDescription(name) ?: matchThemeDescription(name.lowercase()) ?: fallback
+
+    private fun matchThemeDescription(key: String): String? = when (key) {
         "dark" -> "经典深色 · GitHub 蓝（极细线）"
         "light" -> "经典浅色 · GitHub 浅底（极细线）"
         "minimal" -> "极简 · 透明终端原生色"
@@ -83,7 +88,7 @@ public object ZhStrings : PikStrings {
         "gris-nocturne" -> "A · 星穹暗墨（Gris 分栏极细线）"
         "gris-watercolor" -> "B · 水彩宣纸（Gris 无边框纸面）"
         "gris-monolith" -> "C · 圣殿长廊（Gris 居中阅读栏）"
-        else -> fallback
+        else -> null
     }
 
     // --- Header, Welcome, Composer, Footer & Key Hints ---
@@ -208,6 +213,7 @@ public object ZhStrings : PikStrings {
     override val textInputModalHint: String = "Enter 提交 · Ctrl+U 清空 · Esc 取消"
     override val multilineEditorPlaceholder: String = "输入内容（Enter 换行，Ctrl+S 保存）..."
     override val multilineEditorHint: String = "Enter 换行 · Ctrl+S / Alt+Enter 保存 · Esc 取消"
+    override val multilineEditorTitleRight: String = "Ctrl+S 保存 · Esc 取消"
     override val loginProviderPrefix: String = "服务商："
     override val loginDeviceCodePrefix: String = "设备码："
     override val loginOpenPrefix: String = "打开："
@@ -302,6 +308,8 @@ public object ZhStrings : PikStrings {
         warning != null -> "$summary（$warning）"
         else -> "✓ $summary"
     }
+    override fun toastSettingsSaveFailed(error: String?): String =
+        if (error.isNullOrBlank()) "⚠ 保存 settings.json 失败" else "⚠ 保存设置失败：$error"
     override fun noticeUntrustedMcp(path: String): String =
         "已跳过未信任的项目配置 $path（使用 --trust-project 可允许加载）。"
     override fun noticeSteered(summary: String): String = "已插队引导：$summary"
@@ -815,26 +823,33 @@ public object ZhStrings : PikStrings {
     override fun loopToastQueuedNote(target: String, preview: String): String = "已留言给 $target：$preview"
 
     // Loop Presets
-    override fun loopPresetName(id: String, fallback: String): String = when (id.lowercase()) {
+    override fun loopPresetName(id: String, fallback: String): String =
+        matchLoopPresetName(id) ?: matchLoopPresetName(id.lowercase()) ?: fallback
+
+    private fun matchLoopPresetName(key: String): String? = when (key) {
         "self" -> "单角色自循环 (Ralph)"
         "ring" -> "多角色接力环 (规划 → 编码 → 审查)"
         "phased" -> "分阶段嵌套循环 (开发* → 测试*)*"
         "parallel" -> "双轨并行循环 (编码* ∥ 审查*)"
         "fork-join" -> "并行探索汇合 (探索 A ∥ B → 裁决)"
-        else -> fallback
+        else -> null
     }
-    override fun loopPresetDesc(id: String, fallback: String): String = when (id.lowercase()) {
+
+    override fun loopPresetDesc(id: String, fallback: String): String =
+        matchLoopPresetDesc(id) ?: matchLoopPresetDesc(id.lowercase()) ?: fallback
+
+    private fun matchLoopPresetDesc(key: String): String? = when (key) {
         "self" -> "单角色每轮开启新会话持续推进，直至 DONE"
         "ring" -> "多角色流水线，审查不通过自动打回返工"
         "phased" -> "外层大循环交替驱动开发与测试内层自循环"
         "parallel" -> "双轨并发执行，支持 Worktree 隔离与邮箱联动"
         "fork-join" -> "多路并行探索，完成后交由裁决角色收敛"
-        else -> fallback
+        else -> null
     }
 
     // --- CLI Help ---
-    override fun cliHelp(version: String): String = """
-        pik ($version) - 编码 Agent 命令行工具
+    private val cliHelpBody: String = """
+        ) - 编码 Agent 命令行工具
 
         用法：
           pik [选项] [@文件 ...] [提示词 ...]
@@ -903,6 +918,11 @@ public object ZhStrings : PikStrings {
           -v, --version                   显示版本号
           -h, --help                      显示帮助信息
     """.trimIndent()
+
+    private val cliHelpDefault: String = "pik ($PIK_VERSION$cliHelpBody"
+
+    override fun cliHelp(version: String): String =
+        if (version == PIK_VERSION) cliHelpDefault else "pik ($version$cliHelpBody"
 
     override val cliBackendHelp: String = """
         pik cli - 管理本地订阅制 CLI 后端（codex、claude、agy、自定义 ACP）

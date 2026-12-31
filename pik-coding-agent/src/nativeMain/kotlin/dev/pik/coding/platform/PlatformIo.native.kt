@@ -44,6 +44,7 @@ internal expect fun nativeRemove(path: String): Boolean
 internal expect fun nativeCopyToClipboard(text: String): Boolean
 internal expect suspend fun nativeReadClipboard(): ClipboardPayload?
 internal expect suspend fun nativeOpenExternalEditor(initialText: String, extension: String): String?
+internal expect fun nativeSystemLocaleTag(): String?
 internal expect fun createNativeProcessExecutor(): ProcessExecutor
 internal expect suspend fun nativeRunSearchBinary(
     binary: String,
@@ -799,7 +800,4 @@ public actual suspend fun streamNativeSearchBinary(
     onLine: (String) -> Boolean,
 ): Int? = nativeStreamSearchBinary(binary, args, cwd, onLine)
 
-public actual fun detectSystemLocaleTag(): String? =
-    dev.pik.ai.util.getEnv("LC_ALL")?.takeIf { it.isNotBlank() }
-        ?: dev.pik.ai.util.getEnv("LC_MESSAGES")?.takeIf { it.isNotBlank() }
-        ?: dev.pik.ai.util.getEnv("LANG")?.takeIf { it.isNotBlank() }
+public actual fun detectSystemLocaleTag(): String? = nativeSystemLocaleTag()

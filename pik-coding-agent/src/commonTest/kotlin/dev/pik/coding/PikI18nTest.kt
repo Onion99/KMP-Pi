@@ -3,17 +3,24 @@ package dev.pik.coding
 import dev.pik.ai.model.KnownApi
 import dev.pik.ai.model.Model
 import dev.pik.ai.model.ThinkingLevel
+import dev.pik.coding.cli.extractSubcommandDispatch
 import dev.pik.coding.cli.formatAuthHelp
 import dev.pik.coding.cli.formatCliBackendHelp
 import dev.pik.coding.cli.formatCliHelp
 import dev.pik.coding.cli.parseCliArgs
+import dev.pik.coding.i18n.EnStrings
+import dev.pik.coding.i18n.JsonLanguageScanResult
 import dev.pik.coding.i18n.LANGUAGE_AUTO
 import dev.pik.coding.i18n.PIK_LANG_ENV
 import dev.pik.coding.i18n.PikI18n
 import dev.pik.coding.i18n.PikLocale
+import dev.pik.coding.i18n.ZhStrings
+import dev.pik.coding.i18n.isValidLanguageInput
 import dev.pik.coding.i18n.normalizeLanguageSetting
 import dev.pik.coding.i18n.parseLocaleTagOrNull
+import dev.pik.coding.i18n.resolveEarlyLanguageSetting
 import dev.pik.coding.i18n.resolveLocaleFromSetting
+import dev.pik.coding.i18n.scanTopLevelJsonLanguage
 import dev.pik.coding.loop.LoopRoleStore
 import dev.pik.coding.loop.LoopStudioDraft
 import dev.pik.coding.loop.formatLoopCliHelp
@@ -24,9 +31,12 @@ import dev.pik.coding.modes.interactive.InteractiveTheme
 import dev.pik.coding.modes.interactive.ModelSelectorItem
 import dev.pik.coding.modes.interactive.ModelSelectorModal
 import dev.pik.coding.modes.interactive.PikThemePalettes
+import dev.pik.coding.modes.interactive.uiRenderVersion
 import dev.pik.coding.modes.interactive.loop.LoopRoleEditorModal
 import dev.pik.coding.modes.interactive.loop.LoopStudioModal
+import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.InMemoryFileSystem
+import dev.pik.coding.resources.CoalescedSettingsPersister
 import dev.pik.coding.resources.SettingsManager
 import dev.pik.coding.sdk.CreateAgentSessionOptions
 import dev.pik.coding.sdk.createAgentSession
@@ -38,11 +48,14 @@ import dev.pik.tui.util.visibleWidth
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -347,5 +360,176 @@ class PikI18nTest {
             InteractiveTheme.applyTheme(prevTheme)
             PikI18n.restoreState(prevLocale, prevSetting)
         }
+    }
+
+    @Test
+    fun fastTopLevelJsonScannerHandlesNestingEscapesDuplicatesAndMalformedFallback() {
+        assertEquals(JsonLanguageScanResult.Found("zh"), scanTopLevelJsonLanguage("""{"language":"zh"}"""))
+        assertEquals(JsonLanguageScanResult.Found("zh"), scanTopLevelJsonLanguage("\uFEFF  { \"language\" : \"\\u007a\\u0068\" } "))
+        assertEquals(JsonLanguageScanResult.Found(null), scanTopLevelJsonLanguage("""{"language":null}"""))
+        assertEquals(JsonLanguageScanResult.NotFound, scanTopLevelJsonLanguage("""{"theme":"dark","nested":{"language":"zh"},"arr":[{"language":"en"}]}"""))
+        assertEquals(
+            JsonLanguageScanResult.Found("en"),
+            scanTopLevelJsonLanguage("""{"nested":{"language":"zh","quote":"}\"language\":\"zh\""},"language":"zh","other":[1,2,-3.5e+2,true,false,null],"language":"en"}"""),
+        )
+        assertEquals(JsonLanguageScanResult.NotFound, scanTopLevelJsonLanguage("   "))
+        assertEquals(JsonLanguageScanResult.Malformed, scanTopLevelJsonLanguage("""{"language":123}"""))
+        assertEquals(JsonLanguageScanResult.Malformed, scanTopLevelJsonLanguage("""{"language":"zh",}"""))
+        assertEquals(JsonLanguageScanResult.Malformed, scanTopLevelJsonLanguage("""{"language":"zh"} trailing"""))
+        assertEquals(JsonLanguageScanResult.Malformed, scanTopLevelJsonLanguage("""[1,2,3]"""))
+        assertEquals(JsonLanguageScanResult.Malformed, scanTopLevelJsonLanguage("""{"language":"unterminated"""))
+
+        val fs = InMemoryFileSystem("/work")
+        fs.writeText("/custom/settings.json", """{"language":"zh"}""")
+        fs.writeText("/broken/settings.json", """{ broken""")
+        var fallbackCalls = 0
+        assertEquals(
+            "en",
+            resolveEarlyLanguageSetting("en", "/custom", fs) { fallbackCalls++; "zh" },
+        )
+        assertEquals(0, fallbackCalls, "Explicit --lang must skip disk and fallback")
+
+        assertEquals(
+            "zh",
+            resolveEarlyLanguageSetting(null, "/custom", fs) { fallbackCalls++; "en" },
+        )
+        assertEquals(0, fallbackCalls, "Valid settings.json must not invoke fallback")
+
+        assertEquals(
+            "fallback-zh",
+            resolveEarlyLanguageSetting(null, "/broken", fs) { fallbackCalls++; "fallback-zh" },
+        )
+        assertEquals(1, fallbackCalls, "Malformed JSON must invoke fallbackLoader")
+    }
+
+    @Test
+    fun subcommandDispatchExtractsLangAndAgentDirBeforeAndAfterSubcommand() {
+        val d1 = extractSubcommandDispatch(listOf("auth", "--lang", "zh", "help"))
+        assertEquals("auth", d1.subcommand)
+        assertEquals("zh", d1.language)
+        assertEquals(listOf("help"), d1.subcommandArgs)
+        assertTrue(d1.errors.isEmpty())
+
+        val d2 = extractSubcommandDispatch(listOf("--agent-dir", "/a", "--lang=en", "mcp", "list"))
+        assertEquals("mcp", d2.subcommand)
+        assertEquals("/a", d2.agentDir)
+        assertEquals("en", d2.language)
+        assertEquals(listOf("list"), d2.subcommandArgs)
+
+        val d3 = extractSubcommandDispatch(listOf("loop", "run", "--lang", "zh", "--", "--lang", "literal"))
+        assertEquals("loop", d3.subcommand)
+        assertEquals("zh", d3.language)
+        assertEquals(listOf("run", "--", "--lang", "literal"), d3.subcommandArgs)
+
+        val d4 = extractSubcommandDispatch(listOf("auth", "--lang"))
+        assertEquals("auth", d4.subcommand)
+        assertTrue(d4.errors.isNotEmpty())
+
+        val mainParsed = parseCliArgs(listOf("--lang=zh", "--agent-dir=/cfg", "--help"))
+        assertEquals("zh", mainParsed.language)
+        assertEquals("/cfg", mainParsed.agentDir)
+        assertTrue(mainParsed.help)
+        assertTrue(mainParsed.errors.isEmpty())
+    }
+
+    @Test
+    fun atomicSnapshotUiRenderClockAndZeroAllocLanguageValidation() {
+        val prev = PikI18n.state
+        val prevTheme = InteractiveTheme.current
+        try {
+            val themeVerBefore = InteractiveTheme.version
+            val uiVerBefore = uiRenderVersion()
+
+            PikI18n.setLocale(PikLocale.ZH)
+            val snapZh = PikI18n.state
+            assertEquals(PikLocale.ZH, snapZh.locale)
+            assertEquals("zh", snapZh.setting)
+            assertSame(ZhStrings, snapZh.strings)
+            assertEquals(themeVerBefore, InteractiveTheme.version, "Locale switch must NOT mutate InteractiveTheme.version")
+            assertTrue(uiRenderVersion() > uiVerBefore, "Locale switch must bump unified uiRenderVersion")
+
+            val uiVerAfterZh = uiRenderVersion()
+            PikI18n.setLocale(PikLocale.EN)
+            val snapEn = PikI18n.state
+            assertEquals(PikLocale.EN, snapEn.locale)
+            assertEquals("en", snapEn.setting)
+            assertSame(EnStrings, snapEn.strings)
+            assertTrue(snapEn.version > snapZh.version)
+            assertTrue(uiRenderVersion() > uiVerAfterZh)
+
+            assertTrue(isValidLanguageInput("auto"))
+            assertTrue(isValidLanguageInput("zh-CN"))
+            assertTrue(isValidLanguageInput("简体中文"))
+            assertFalse(isValidLanguageInput("klingon"))
+        } finally {
+            InteractiveTheme.applyTheme(prevTheme)
+            PikI18n.restoreState(prev.locale, prev.setting)
+        }
+    }
+
+    @Test
+    fun coalescedSettingsPersisterBatchesBurstsFlushesOnCloseAndReportsErrors() = runTest {
+        val baseFs = InMemoryFileSystem("/work")
+        baseFs.writeText("/agent/settings.json", """{"customKeep":true,"language":"auto"}""")
+        var writeCount = 0
+        var failWrites = false
+        val spyFs = object : FileSystem by baseFs {
+            override fun writePrivateText(path: String, content: String) {
+                writeCount++
+                if (failWrites) throw IllegalStateException("disk full")
+                baseFs.writePrivateText(path, content)
+            }
+        }
+        val sm = SettingsManager.load("/work", "/agent", spyFs, includeProjectSettings = false)
+        val errors = mutableListOf<Throwable>()
+        val persister = CoalescedSettingsPersister(
+            settingsManager = sm,
+            scope = this,
+            dispatcher = coroutineContext,
+            debounceMs = 20L,
+            syncMode = false,
+            onError = { errors += it },
+        )
+
+        // Rapid burst of 5 mutations -> 0 sync writes, coalesces into 1 write after debounce!
+        sm.setLanguage("en"); persister.scheduleSave()
+        sm.setLanguage("zh"); persister.scheduleSave()
+        sm.setTheme("light"); persister.scheduleSave()
+        sm.setShowThinking(false); persister.scheduleSave()
+        sm.setLanguage("en"); persister.scheduleSave()
+        assertEquals(0, writeCount, "scheduleSave must not block caller with synchronous disk write")
+
+        advanceTimeBy(25L)
+        advanceUntilIdle()
+        assertEquals(1, writeCount, "Rapid 5-mutation burst must coalesce into exactly 1 disk write")
+        assertTrue(errors.isEmpty())
+        val reloaded = SettingsManager.load("/work", "/agent", baseFs, includeProjectSettings = false)
+        assertEquals("en", reloaded.getLanguage())
+        assertEquals("light", reloaded.getTheme())
+        assertFalse(reloaded.getShowThinking())
+        assertTrue("\"customKeep\":true" in baseFs.readText("/agent/settings.json"))
+
+        // Repeated identical mutation skips disk write completely
+        sm.setLanguage("en")
+        persister.scheduleSave()
+        advanceTimeBy(30L)
+        advanceUntilIdle()
+        assertEquals(1, writeCount, "No-op repeat setting must not trigger disk I/O")
+
+        // Write failure surfaces through onError instead of silent swallow
+        failWrites = true
+        sm.setLanguage("zh")
+        persister.scheduleSave()
+        advanceTimeBy(25L)
+        advanceUntilIdle()
+        assertEquals(1, errors.size, "Persistence failure must invoke onError")
+        assertTrue(sm.hasPendingGlobalChanges(), "Failed write must remain dirty")
+
+        // Recover and verify flushAndClose persists immediately before debounce expires
+        failWrites = false
+        sm.setLanguage("zh")
+        persister.scheduleSave()
+        persister.flushAndClose()
+        assertEquals("zh", SettingsManager.load("/work", "/agent", baseFs, includeProjectSettings = false).getLanguage())
     }
 }

@@ -227,12 +227,18 @@ public fun parseCliArgs(args: List<String>): CliArgs {
             "--loop" -> loopSpec = requireNext(arg)
             "--resume-loop" -> resumeLoopId = requireNext(arg)
             else -> {
-                if (arg.startsWith("-")) {
-                    errors += "Unknown option: $arg"
-                } else if (arg.startsWith("@") && arg.length > 1) {
-                    fileArgs += arg.substring(1)
-                } else {
-                    messages += arg
+                when {
+                    arg.startsWith("--agent-dir=") -> {
+                        val v = arg.substringAfter('=')
+                        if (v.isEmpty()) errors += "Missing value for --agent-dir" else agentDir = v
+                    }
+                    arg.startsWith("--lang=") || arg.startsWith("--language=") -> {
+                        val v = arg.substringAfter('=')
+                        if (v.isEmpty()) errors += "Missing value for ${arg.substringBefore('=')}" else language = v
+                    }
+                    arg.startsWith("-") -> errors += "Unknown option: $arg"
+                    arg.startsWith("@") && arg.length > 1 -> fileArgs += arg.substring(1)
+                    else -> messages += arg
                 }
             }
         }
@@ -310,6 +316,133 @@ public fun resolveEffectiveTuiModeName(
     } else {
         "fullscreen"
     }
+}
+
+public data class SubcommandDispatch(
+    val subcommand: String?,
+    val subcommandArgs: List<String>,
+    val agentDir: String?,
+    val language: String?,
+    val errors: List<String> = emptyList(),
+)
+
+private fun isCliSubcommand(token: String?): Boolean =
+    token == "auth" || token == "cli" || token == "mcp" || token == "loop"
+
+/**
+ * Extracts global `--agent-dir` and `--lang` / `--language` options for CLI subcommands
+ * (`auth`, `cli`, `mcp`, `loop`) whether placed before or after the subcommand name
+ * (stopping option extraction at `--`), returning `subcommand = null` for main CLI invocations.
+ */
+public fun extractSubcommandDispatch(args: List<String>): SubcommandDispatch {
+    var i = 0
+    var agentDir: String? = null
+    var language: String? = null
+    val errors = mutableListOf<String>()
+
+    while (i < args.size) {
+        val tok = args[i]
+        when {
+            tok == "--agent-dir" -> {
+                if (i + 1 < args.size) {
+                    agentDir = args[i + 1]
+                    i += 2
+                } else {
+                    errors.add("Missing value for --agent-dir")
+                    i++
+                }
+            }
+            tok.startsWith("--agent-dir=") -> {
+                val v = tok.substringAfter('=')
+                if (v.isEmpty()) errors.add("Missing value for --agent-dir") else agentDir = v
+                i++
+            }
+            tok == "--lang" || tok == "--language" -> {
+                if (i + 1 < args.size) {
+                    language = args[i + 1]
+                    i += 2
+                } else {
+                    errors.add("Missing value for $tok")
+                    i++
+                }
+            }
+            tok.startsWith("--lang=") || tok.startsWith("--language=") -> {
+                val v = tok.substringAfter('=')
+                if (v.isEmpty()) errors.add("Missing value for ${tok.substringBefore('=')}") else language = v
+                i++
+            }
+            else -> break
+        }
+    }
+
+    val candidate = args.getOrNull(i)
+    if (!isCliSubcommand(candidate)) {
+        return SubcommandDispatch(
+            subcommand = null,
+            subcommandArgs = args,
+            agentDir = null,
+            language = null,
+        )
+    }
+
+    val subArgs = ArrayList<String>(args.size - i - 1)
+    var j = i + 1
+    var stopGlobalStrip = false
+    while (j < args.size) {
+        val tok = args[j]
+        if (stopGlobalStrip) {
+            subArgs.add(tok)
+            j++
+            continue
+        }
+        when {
+            tok == "--" -> {
+                stopGlobalStrip = true
+                subArgs.add(tok)
+                j++
+            }
+            tok == "--lang" || tok == "--language" -> {
+                if (j + 1 < args.size) {
+                    language = args[j + 1]
+                    j += 2
+                } else {
+                    errors.add("Missing value for $tok")
+                    j++
+                }
+            }
+            tok.startsWith("--lang=") || tok.startsWith("--language=") -> {
+                val v = tok.substringAfter('=')
+                if (v.isEmpty()) errors.add("Missing value for ${tok.substringBefore('=')}") else language = v
+                j++
+            }
+            tok == "--agent-dir" -> {
+                if (j + 1 < args.size) {
+                    agentDir = args[j + 1]
+                    j += 2
+                } else {
+                    errors.add("Missing value for --agent-dir")
+                    j++
+                }
+            }
+            tok.startsWith("--agent-dir=") -> {
+                val v = tok.substringAfter('=')
+                if (v.isEmpty()) errors.add("Missing value for --agent-dir") else agentDir = v
+                j++
+            }
+            else -> {
+                subArgs.add(tok)
+                j++
+            }
+        }
+    }
+
+    return SubcommandDispatch(
+        subcommand = candidate,
+        subcommandArgs = subArgs,
+        agentDir = agentDir,
+        language = language,
+        errors = errors,
+    )
 }
 
 public fun formatCliHelp(): String = PikI18n.strings.cliHelp(PIK_VERSION)

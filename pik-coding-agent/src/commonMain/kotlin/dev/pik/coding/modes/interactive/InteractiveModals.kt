@@ -1433,7 +1433,7 @@ public class MultilineEditorModal(
     }
 
     private var completed: Boolean = false
-    private var lastThemeVersion: Long = InteractiveTheme.version
+    private var lastThemeVersion: Long = uiRenderVersion()
 
     private fun modalEditorTheme(): EditorTheme = EditorTheme(
         borderColor = InteractiveTheme::borderSubtle,

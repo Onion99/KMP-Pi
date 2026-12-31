@@ -40,6 +40,14 @@ import kotlin.io.path.name
 
 private val jvmAppendWriterCleaner: java.lang.ref.Cleaner = java.lang.ref.Cleaner.create()
 
+private val defaultFsSupportsPosix: Boolean = runCatching {
+    java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+}.getOrDefault(false)
+
+private val privatePosixFileAttr by lazy {
+    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+}
+
 private class JvmChannelAppendWriter(path: Path) : AppendWriter {
     private class ChannelState(val channel: java.nio.channels.FileChannel) : Runnable {
         private val closed = AtomicBoolean(false)
@@ -152,10 +160,13 @@ private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner, Per
         p.parent?.let { Files.createDirectories(it) }
         val tmp = p.resolveSibling("${p.fileName}.${shortHexId(6)}.tmp")
         try {
-            try {
-                val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
-                Files.createFile(tmp, attrs)
-            } catch (_: UnsupportedOperationException) {
+            if (defaultFsSupportsPosix && tmp.fileSystem == java.nio.file.FileSystems.getDefault()) {
+                try {
+                    Files.createFile(tmp, privatePosixFileAttr)
+                } catch (_: UnsupportedOperationException) {
+                    Files.createFile(tmp)
+                }
+            } else {
                 Files.createFile(tmp)
             }
             Files.writeString(

@@ -9,8 +9,11 @@ public data class AutocompleteItem(
 public data class SlashCommand(
     val name: String,
     val description: String = "",
+    val descriptionProvider: (() -> String)? = null,
     val getArgumentCompletions: ((prefix: String) -> List<AutocompleteItem>)? = null,
-)
+) {
+    public fun effectiveDescription(): String = descriptionProvider?.invoke() ?: description
+}
 
 public data class AutocompleteSuggestions(
     val items: List<AutocompleteItem>,
@@ -67,7 +70,7 @@ public class CombinedAutocompleteProvider(
                 val filtered = fuzzyFilter(commands, query) { it.name }
                 if (filtered.isEmpty()) return null
                 return AutocompleteSuggestions(
-                    items = filtered.map { AutocompleteItem(value = "/${it.name}", label = "/${it.name}", description = it.description) },
+                    items = filtered.map { AutocompleteItem(value = "/${it.name}", label = "/${it.name}", description = it.effectiveDescription()) },
                     prefix = beforeCursor,
                 )
             } else {

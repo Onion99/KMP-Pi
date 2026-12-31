@@ -58,6 +58,8 @@ import platform.windows.FindNextFileW
 import platform.windows.GMEM_MOVEABLE
 import platform.windows.GetClipboardData
 import platform.windows.GetCurrentDirectoryW
+import platform.windows.GetUserDefaultLocaleName
+import platform.windows.LOCALE_NAME_MAX_LENGTH
 import platform.windows.GetEnvironmentVariableW
 import platform.windows.GetExitCodeProcess
 import platform.windows.GetLastError
@@ -1074,3 +1076,16 @@ internal actual suspend fun nativeOpenExternalEditor(initialText: String, extens
             runCatching { nativeRemove(tmpPath) }
         }
     }
+
+internal actual fun nativeSystemLocaleTag(): String? {
+    val winLocale = memScoped {
+        val cap = LOCALE_NAME_MAX_LENGTH
+        val buf = allocArray<UShortVar>(cap)
+        val len = GetUserDefaultLocaleName(buf, cap)
+        if (len > 1) buf.toKString().takeIf { it.isNotBlank() } else null
+    }
+    return winLocale
+        ?: dev.pik.ai.util.getEnv("LC_ALL")?.takeIf { it.isNotBlank() }
+        ?: dev.pik.ai.util.getEnv("LC_MESSAGES")?.takeIf { it.isNotBlank() }
+        ?: dev.pik.ai.util.getEnv("LANG")?.takeIf { it.isNotBlank() }
+}

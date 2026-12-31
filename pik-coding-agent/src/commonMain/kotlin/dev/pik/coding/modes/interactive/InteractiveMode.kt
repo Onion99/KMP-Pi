@@ -37,6 +37,7 @@ import dev.pik.coding.i18n.LANGUAGE_AUTO
 import dev.pik.coding.i18n.PikI18n
 import dev.pik.coding.i18n.PikLocale
 import dev.pik.coding.i18n.S
+import dev.pik.coding.i18n.isValidLanguageInput
 import dev.pik.coding.i18n.normalizeLanguageSetting
 import dev.pik.coding.i18n.resolveAutoLocale
 import dev.pik.coding.mcp.McpConnectionStatus
@@ -48,11 +49,13 @@ import dev.pik.coding.platform.ClipboardImage
 import dev.pik.coding.platform.ClipboardPayload
 import dev.pik.coding.platform.ExternalEditorException
 import dev.pik.coding.platform.FileSystem
+import dev.pik.coding.platform.InMemoryFileSystem
 import dev.pik.coding.platform.ProcessResult
 import dev.pik.coding.platform.copyToClipboard
-import dev.pik.coding.platform.detectSystemLocaleTag
+import dev.pik.coding.platform.ioDispatcher
 import dev.pik.coding.platform.openExternalEditor
 import dev.pik.coding.platform.readClipboard
+import dev.pik.coding.resources.CoalescedSettingsPersister
 import dev.pik.coding.resources.DEFAULT_MAX_IMAGE_READ_BYTES
 import dev.pik.coding.resources.LoadedAttachment
 import dev.pik.coding.resources.ResolvedPastedFile
@@ -150,7 +153,9 @@ public data class InteractiveModeOptions(
     val expandTools: Boolean = false,
     val theme: String? = null,
     val language: String? = null,
-    val systemLocaleProvider: () -> String? = ::detectSystemLocaleTag,
+    val systemLocaleProvider: (() -> String?)? = null,
+    val asyncSettingsPersist: Boolean? = null,
+    val settingsPersistDebounceMs: Long = 15L,
     val initialPrompt: String? = null,
     val initialImages: List<ImageContent> = emptyList(),
     val connectMcpOnStart: Boolean = true,
@@ -205,6 +210,31 @@ public class InteractiveMode(
 ) {
     private val modeJob = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + modeJob)
+    @Volatile
+    private var isShutdown: Boolean = false
+    private val settingsPersister: CoalescedSettingsPersister = CoalescedSettingsPersister(
+        settingsManager = session.settingsManager,
+        scope = scope,
+        dispatcher = ioDispatcher(),
+        debounceMs = options.settingsPersistDebounceMs.coerceAtLeast(0L),
+        syncMode = when (options.asyncSettingsPersist) {
+            true -> false
+            false -> true
+            null -> session.fs is InMemoryFileSystem
+        },
+        onError = { err ->
+            if (!isShutdown) {
+                tui.withRenderLock {
+                    showToast(S.toastSettingsSaveFailed(err.message), InteractiveTheme::error)
+                }
+                tui.requestRender()
+            }
+        },
+    )
+
+    private fun scheduleSettingsSave() {
+        settingsPersister.scheduleSave()
+    }
 
     public val tui: TUI = TUI(
         terminal = terminal,
@@ -692,7 +722,7 @@ public class InteractiveMode(
     public fun setTuiMode(nextMode: TuiMode, persist: Boolean = true) {
         if (persist) {
             session.settingsManager.setTuiMode(if (nextMode == TuiMode.FULLSCREEN) "fullscreen" else "regular")
-            runCatching { session.settingsManager.saveGlobal() }
+            scheduleSettingsSave()
         }
         tui.withRenderLock {
             if (tui.mode == nextMode) {
@@ -1107,6 +1137,7 @@ public class InteractiveMode(
         } finally {
             withContext(NonCancellable) {
                 loopController.shutdownAndAwait()
+                settingsPersister.flushAndClose()
             }
             shutdown()
         }
@@ -1117,6 +1148,8 @@ public class InteractiveMode(
     }
 
     private fun shutdown() {
+        isShutdown = true
+        settingsPersister.flushSync()
         editor.resetInputFeedback()
         loopController.shutdown()
         spinnerJob?.cancel()
@@ -1276,7 +1309,7 @@ public class InteractiveMode(
                     showModalComponent(
                         title = title,
                         content = modal,
-                        titleRightProvider = { InteractiveTheme.muted("Ctrl+S save · Esc cancel") },
+                        titleRightProvider = { InteractiveTheme.muted(S.multilineEditorTitleRight) },
                         widthPercent = 82,
                         maxWidth = 96,
                     )
@@ -1956,7 +1989,7 @@ public class InteractiveMode(
             "ctrl+o" -> if (activeOverlay == null) {
                 expandTools = !expandTools
                 session.settingsManager.setExpandTools(expandTools)
-                runCatching { session.settingsManager.saveGlobal() }
+                scheduleSettingsSave()
                 toolComponents.values.forEach { tool -> updateChat(tool) { setExpanded(expandTools) } }
                 showToast(if (expandTools) S.toastToolsExpandedKey else S.toastToolsCollapsedKey, InteractiveTheme::accent)
                 tui.renderNow()
@@ -1968,7 +2001,7 @@ public class InteractiveMode(
             "ctrl+t" -> if (activeOverlay == null) {
                 showThinking = !showThinking
                 session.settingsManager.setShowThinking(showThinking)
-                runCatching { session.settingsManager.saveGlobal() }
+                scheduleSettingsSave()
                 assistantComponents.forEach { assistant -> updateChat(assistant) { setShowThinking(showThinking) } }
                 showToast(if (showThinking) S.toastThinkingVisibleKey else S.toastThinkingFoldedKey, InteractiveTheme::accent)
                 tui.renderNow()
@@ -2079,7 +2112,7 @@ public class InteractiveMode(
         }
         inspectorVisible = !inspectorVisible
         session.settingsManager.setShowInspector(inspectorVisible)
-        runCatching { session.settingsManager.saveGlobal() }
+        scheduleSettingsSave()
         val msg = when {
             !inspectorVisible -> S.toastInspectorHidden
             terminal.columns < SPLIT_MIN_WIDTH -> S.toastInspectorEnabledNarrow(SPLIT_MIN_WIDTH)
@@ -3150,7 +3183,7 @@ public class InteractiveMode(
     private fun recordLastLoopTemplate(spec: String?) {
         val clean = spec?.trim()?.takeIf { it.isNotEmpty() } ?: return
         if (session.settingsManager.setLoopLastTemplate(clean)) {
-            runCatching { session.settingsManager.saveGlobal() }
+            scheduleSettingsSave()
         }
     }
 
@@ -3866,7 +3899,7 @@ public class InteractiveMode(
             onExecute = {
                 expandTools = !expandTools
                 session.settingsManager.setExpandTools(expandTools)
-                runCatching { session.settingsManager.saveGlobal() }
+                scheduleSettingsSave()
                 toolComponents.values.forEach { tool -> updateChat(tool) { setExpanded(expandTools) } }
                 showToast(if (expandTools) S.toastToolsExpanded else S.toastToolsCollapsed, InteractiveTheme::accent)
                 tui.renderNow()
@@ -3880,7 +3913,7 @@ public class InteractiveMode(
             onExecute = {
                 showThinking = !showThinking
                 session.settingsManager.setShowThinking(showThinking)
-                runCatching { session.settingsManager.saveGlobal() }
+                scheduleSettingsSave()
                 assistantComponents.forEach { a -> updateChat(a) { setShowThinking(showThinking) } }
                 showToast(if (showThinking) S.toastThinkingVisible else S.toastThinkingFolded, InteractiveTheme::accent)
                 tui.renderNow()
@@ -3919,7 +3952,7 @@ public class InteractiveMode(
                 tui.showHardwareCursor = next
                 editor.invalidate()
                 session.settingsManager.setHardwareCursor(next)
-                runCatching { session.settingsManager.saveGlobal() }
+                scheduleSettingsSave()
                 showToast(
                     if (next) S.toastHardwareCursorEnabled else S.toastSoftwareCursorEnabled,
                     InteractiveTheme::success,
@@ -3975,7 +4008,7 @@ public class InteractiveMode(
             onExecute = {
                 val next = !session.settingsManager.getLoopDebugSessionParams()
                 session.settingsManager.setLoopDebugSessionParams(next)
-                runCatching { session.settingsManager.saveGlobal() }
+                scheduleSettingsSave()
                 loopController.onDebugSettingChanged()
                 inspectorPanel.invalidate()
                 showToast(
@@ -4421,13 +4454,6 @@ public class InteractiveMode(
         )
     }
 
-    private fun isValidLanguageInput(raw: String): Boolean {
-        val cleaned = raw.trim().lowercase().replace('_', '-')
-        return cleaned in setOf("auto", "system", "default", "自动", "跟随系统", "en", "english", "zh", "chinese", "cn", "中文", "简体中文") ||
-            cleaned.startsWith("en-") ||
-            cleaned.startsWith("zh-")
-    }
-
     private fun formatLanguageDisplayValue(setting: String, resolvedAuto: PikLocale): String = when (normalizeLanguageSetting(setting)) {
         PikLocale.EN.tag -> PikLocale.EN.nativeName
         PikLocale.ZH.tag -> PikLocale.ZH.nativeName
@@ -4436,11 +4462,15 @@ public class InteractiveMode(
 
     private fun applyLanguageAndPersist(rawSetting: String): String {
         val norm = normalizeLanguageSetting(rawSetting)
-        session.settingsManager.setLanguage(norm)
-        runCatching { session.settingsManager.saveGlobal() }
+        val prevLocale = PikI18n.state.locale
+        val prevSetting = PikI18n.state.setting
         val resolved = PikI18n.applySetting(norm, systemLocaleProvider = options.systemLocaleProvider)
+        session.settingsManager.setLanguage(norm)
+        scheduleSettingsSave()
+        if (resolved == prevLocale && norm == prevSetting) {
+            return formatLanguageDisplayValue(norm, resolved)
+        }
         editor.placeholder = S.editorPlaceholder
-        editor.setAutocompleteProvider(createAutocompleteProvider())
         headerContainer.invalidate()
         welcomeBanner.invalidate()
         inspectorPanel.invalidate()
@@ -4502,7 +4532,7 @@ public class InteractiveMode(
             closeOverlay()
         }
         session.settingsManager.setTheme(InteractiveTheme.current.name)
-        runCatching { session.settingsManager.saveGlobal() }
+        scheduleSettingsSave()
         editor.theme = currentEditorTheme(isBash = lastEditorBashMode)
         headerContainer.invalidate()
         inspectorPanel.invalidate()
@@ -4719,35 +4749,35 @@ public class InteractiveMode(
                     "inspector" -> {
                         inspectorVisible = newValue == "on"
                         session.settingsManager.setShowInspector(inspectorVisible)
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                         if (activityLabel == null) editor.invalidate()
                     }
                     "autoCompaction" -> {
                         session.setAutoCompactionEnabled(newValue == "on")
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                     }
                     "autoRetry" -> {
                         session.setAutoRetryEnabled(newValue == "on")
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                     }
                     "steeringMode" -> {
                         session.setSteeringMode(if (newValue == "all") QueueMode.ALL else QueueMode.ONE_AT_A_TIME)
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                     }
                     "followUpMode" -> {
                         session.setFollowUpMode(if (newValue == "all") QueueMode.ALL else QueueMode.ONE_AT_A_TIME)
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                     }
                     "showThinking" -> {
                         showThinking = newValue == "on"
                         session.settingsManager.setShowThinking(showThinking)
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                         assistantComponents.forEach { assistant -> updateChat(assistant) { setShowThinking(showThinking) } }
                     }
                     "expandTools" -> {
                         expandTools = newValue == "on"
                         session.settingsManager.setExpandTools(expandTools)
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                         toolComponents.values.forEach { tool -> updateChat(tool) { setExpanded(expandTools) } }
                     }
                     "hardwareCursor" -> {
@@ -4755,7 +4785,7 @@ public class InteractiveMode(
                         tui.showHardwareCursor = enabled
                         editor.invalidate()
                         session.settingsManager.setHardwareCursor(enabled)
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                     }
                     "inputFeedback" -> {
                         val next = when (newValue) {
@@ -4766,12 +4796,12 @@ public class InteractiveMode(
                         inputFeedbackMode = next
                         editor.inputFeedbackMode = next
                         session.settingsManager.setInputFeedback(newValue)
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                     }
                     "loopDebugSessionParams" -> {
                         val enabled = newValue == "on"
                         session.settingsManager.setLoopDebugSessionParams(enabled)
-                        runCatching { session.settingsManager.saveGlobal() }
+                        scheduleSettingsSave()
                         loopController.onDebugSettingChanged()
                         inspectorPanel.invalidate()
                     }
@@ -5681,9 +5711,8 @@ public class InteractiveMode(
     }
 
     private fun createAutocompleteProvider(): CombinedAutocompleteProvider {
-        val s = S
         val commands = listOf(
-            SlashCommand("loop", s.cmdDescLoop) { prefix ->
+            SlashCommand("loop", descriptionProvider = { S.cmdDescLoop }) { prefix ->
                 listOf(
                     "studio",
                     "draft",
@@ -5710,26 +5739,26 @@ public class InteractiveMode(
                 ).filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it) }
             },
-            SlashCommand("palette", s.cmdDescPalette),
-            SlashCommand("inspector", s.cmdDescInspector),
-            SlashCommand("help", s.cmdDescHelp),
-            SlashCommand("hotkeys", s.cmdDescHotkeys),
-            SlashCommand("model", s.cmdDescModel) { prefix ->
+            SlashCommand("palette", descriptionProvider = { S.cmdDescPalette }),
+            SlashCommand("inspector", descriptionProvider = { S.cmdDescInspector }),
+            SlashCommand("help", descriptionProvider = { S.cmdDescHelp }),
+            SlashCommand("hotkeys", descriptionProvider = { S.cmdDescHotkeys }),
+            SlashCommand("model", descriptionProvider = { S.cmdDescModel }) { prefix ->
                 session.modelRegistry.getAll()
                     .map { m: Model -> AutocompleteItem("${m.provider}/${m.id}", "${m.provider}/${m.id}", m.api) }
                     .filter { prefix.isBlank() || prefix.lowercase() in it.label.lowercase() }
             },
-            SlashCommand("thinking", s.cmdDescThinking) { prefix ->
+            SlashCommand("thinking", descriptionProvider = { S.cmdDescThinking }) { prefix ->
                 session.getAvailableThinkingLevels()
                     .map { AutocompleteItem(it.name.lowercase(), it.name.lowercase()) }
                     .filter { prefix.isBlank() || it.label.startsWith(prefix.lowercase()) }
             },
-            SlashCommand("mcp", s.cmdDescMcp) { prefix ->
+            SlashCommand("mcp", descriptionProvider = { S.cmdDescMcp }) { prefix ->
                 listOf("status", "list", "reconnect")
                     .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it) }
             },
-            SlashCommand("cli", s.cmdDescCli) { prefix ->
+            SlashCommand("cli", descriptionProvider = { S.cmdDescCli }) { prefix ->
                 listOf(
                     "status",
                     "models",
@@ -5741,16 +5770,16 @@ public class InteractiveMode(
                 ).filter { prefix.isBlank() || prefix.lowercase() in it }
                     .map { AutocompleteItem(it, it) }
             },
-            SlashCommand("tree", s.cmdDescTree) { prefix ->
+            SlashCommand("tree", descriptionProvider = { S.cmdDescTree }) { prefix ->
                 listOf("--summarize")
                     .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it, S.cmdDescTreeSummarize) }
             },
-            SlashCommand("label", s.cmdDescLabel),
-            SlashCommand("fork", s.cmdDescFork),
-            SlashCommand("resume", s.cmdDescResume),
-            SlashCommand("settings", s.cmdDescSettings),
-            SlashCommand("language", s.cmdDescLanguage) { prefix ->
+            SlashCommand("label", descriptionProvider = { S.cmdDescLabel }),
+            SlashCommand("fork", descriptionProvider = { S.cmdDescFork }),
+            SlashCommand("resume", descriptionProvider = { S.cmdDescResume }),
+            SlashCommand("settings", descriptionProvider = { S.cmdDescSettings }),
+            SlashCommand("language", descriptionProvider = { S.cmdDescLanguage }) { prefix ->
                 PikI18n.supportedSettings
                     .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
                     .map { code ->
@@ -5762,30 +5791,30 @@ public class InteractiveMode(
                         AutocompleteItem(code, code, label)
                     }
             },
-            SlashCommand("lang", s.cmdDescLanguage) { prefix ->
+            SlashCommand("lang", descriptionProvider = { S.cmdDescLanguage }) { prefix ->
                 PikI18n.supportedSettings
                     .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it) }
             },
-            SlashCommand("theme", s.cmdDescTheme) { prefix ->
+            SlashCommand("theme", descriptionProvider = { S.cmdDescTheme }) { prefix ->
                 getAvailableThemeNamesForAutocomplete()
                     .filter { prefix.isBlank() || it.lowercase().startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it) }
             },
-            SlashCommand("export", s.cmdDescExport),
-            SlashCommand("copy", s.cmdDescCopy),
-            SlashCommand("login", s.cmdDescLogin),
-            SlashCommand("logout", s.cmdDescLogout),
-            SlashCommand("reload", s.cmdDescReload),
-            SlashCommand("tools", s.cmdDescTools),
-            SlashCommand("stats", s.cmdDescStats),
-            SlashCommand("session", s.cmdDescSession),
-            SlashCommand("name", s.cmdDescName),
-            SlashCommand("compact", s.cmdDescCompact),
-            SlashCommand("new", s.cmdDescNew),
-            SlashCommand("clear", s.cmdDescClear),
-            SlashCommand("quit", s.cmdDescQuit),
-            SlashCommand("exit", s.cmdDescExit),
+            SlashCommand("export", descriptionProvider = { S.cmdDescExport }),
+            SlashCommand("copy", descriptionProvider = { S.cmdDescCopy }),
+            SlashCommand("login", descriptionProvider = { S.cmdDescLogin }),
+            SlashCommand("logout", descriptionProvider = { S.cmdDescLogout }),
+            SlashCommand("reload", descriptionProvider = { S.cmdDescReload }),
+            SlashCommand("tools", descriptionProvider = { S.cmdDescTools }),
+            SlashCommand("stats", descriptionProvider = { S.cmdDescStats }),
+            SlashCommand("session", descriptionProvider = { S.cmdDescSession }),
+            SlashCommand("name", descriptionProvider = { S.cmdDescName }),
+            SlashCommand("compact", descriptionProvider = { S.cmdDescCompact }),
+            SlashCommand("new", descriptionProvider = { S.cmdDescNew }),
+            SlashCommand("clear", descriptionProvider = { S.cmdDescClear }),
+            SlashCommand("quit", descriptionProvider = { S.cmdDescQuit }),
+            SlashCommand("exit", descriptionProvider = { S.cmdDescExit }),
         )
         return CombinedAutocompleteProvider(
             commandsProvider = {

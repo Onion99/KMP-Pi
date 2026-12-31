@@ -14,6 +14,10 @@ import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
+import platform.Foundation.NSLocale
+import platform.Foundation.currentLocale
+import platform.Foundation.localeIdentifier
+import platform.Foundation.preferredLanguages
 import platform.posix.DT_DIR
 import platform.posix.DT_LNK
 import platform.posix.DT_REG
@@ -162,4 +166,14 @@ internal actual fun nativeRealPath(path: String): String? {
     } finally {
         free(resolved)
     }
+}
+
+internal actual fun nativeSystemLocaleTag(): String? {
+    val preferred = NSLocale.preferredLanguages.firstOrNull() as? String
+    if (!preferred.isNullOrBlank()) return preferred
+    val current = NSLocale.currentLocale.localeIdentifier
+    if (current.isNotBlank()) return current
+    return dev.pik.ai.util.getEnv("LC_ALL")?.takeIf { it.isNotBlank() }
+        ?: dev.pik.ai.util.getEnv("LC_MESSAGES")?.takeIf { it.isNotBlank() }
+        ?: dev.pik.ai.util.getEnv("LANG")?.takeIf { it.isNotBlank() }
 }

@@ -1,5 +1,7 @@
 package dev.pik.coding.i18n
 
+import dev.pik.coding.cli.PIK_VERSION
+
 /**
  * Concise, idiomatic English localization bundle for Pik.
  */
@@ -75,7 +77,10 @@ public object EnStrings : PikStrings {
     override val settingLoopDebugDesc: String = "Dump each Loop step's parameters, prompts & tools to <runDir>/debug/"
 
     // --- Theme descriptions ---
-    override fun themeDescription(name: String, fallback: String): String = when (name.lowercase()) {
+    override fun themeDescription(name: String, fallback: String): String =
+        matchThemeDescription(name) ?: matchThemeDescription(name.lowercase()) ?: fallback
+
+    private fun matchThemeDescription(key: String): String? = when (key) {
         "dark" -> "Classic Dark · GitHub blue (hairline)"
         "light" -> "Classic Light · GitHub light (hairline)"
         "minimal" -> "Minimal · ANSI transparent"
@@ -83,7 +88,7 @@ public object EnStrings : PikStrings {
         "gris-nocturne" -> "A · Nocturne Ink (Gris hairline split)"
         "gris-watercolor" -> "B · Alabaster Watercolor (Gris borderless paper)"
         "gris-monolith" -> "C · Sacred Monolith (Gris centered corridor)"
-        else -> fallback
+        else -> null
     }
 
     // --- Header, Welcome, Composer, Footer & Key Hints ---
@@ -201,6 +206,7 @@ public object EnStrings : PikStrings {
     override val textInputModalHint: String = "Enter submit · Ctrl+U clear · Esc cancel"
     override val multilineEditorPlaceholder: String = "Enter text (Enter for newline, Ctrl+S to save)..."
     override val multilineEditorHint: String = "Enter newline · Ctrl+S / Alt+Enter save · Esc cancel"
+    override val multilineEditorTitleRight: String = "Ctrl+S save · Esc cancel"
     override val loginProviderPrefix: String = "Provider: "
     override val loginDeviceCodePrefix: String = "Device Code: "
     override val loginOpenPrefix: String = "Open: "
@@ -295,6 +301,8 @@ public object EnStrings : PikStrings {
         warning != null -> "$summary ($warning)"
         else -> "✓ $summary"
     }
+    override fun toastSettingsSaveFailed(error: String?): String =
+        if (error.isNullOrBlank()) "⚠ Failed to save settings.json" else "⚠ Failed to save settings: $error"
     override fun noticeUntrustedMcp(path: String): String =
         "Skipped untrusted project $path (restart with --trust-project to allow)."
     override fun noticeSteered(summary: String): String = "Steered: $summary"
@@ -813,8 +821,8 @@ public object EnStrings : PikStrings {
     override fun loopPresetDesc(id: String, fallback: String): String = fallback
 
     // --- CLI Help ---
-    override fun cliHelp(version: String): String = """
-        pik ($version) - Coding agent harness
+    private val cliHelpBody: String = """
+        ) - Coding agent harness
 
         Usage:
           pik [options] [@file ...] [prompt ...]
@@ -883,6 +891,11 @@ public object EnStrings : PikStrings {
           -v, --version                   Print version and exit
           -h, --help                      Show this help message
     """.trimIndent()
+
+    private val cliHelpDefault: String = "pik ($PIK_VERSION$cliHelpBody"
+
+    override fun cliHelp(version: String): String =
+        if (version == PIK_VERSION) cliHelpDefault else "pik ($version$cliHelpBody"
 
     override val cliBackendHelp: String = """
         pik cli - Manage local subscription CLI backends (codex, claude, agy, custom ACP)

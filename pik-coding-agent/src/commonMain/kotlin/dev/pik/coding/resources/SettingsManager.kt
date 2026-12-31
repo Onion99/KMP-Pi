@@ -13,7 +13,17 @@ import dev.pik.coding.i18n.LANGUAGE_AUTO
 import dev.pik.coding.i18n.normalizeLanguageSetting
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.defaultFileSystem
+import dev.pik.coding.platform.ioDispatcher
 import dev.pik.coding.platform.resolveAgentDir
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -113,12 +123,21 @@ public class SettingsManager private constructor(
     initialLoadWarnings: List<String> = emptyList(),
 ) {
     private val lock: PikLock = createPikLock()
+    private val ioLock: PikLock = createPikLock()
     private val clearedGlobalKeys = LinkedHashSet<String>()
+    @Volatile
+    private var globalWriteGen: Long = 0L
+    @Volatile
+    private var persistedWriteGen: Long = 0L
     @Volatile
     private var _loadWarnings: List<String> = initialLoadWarnings
 
     public val loadWarnings: List<String> get() = _loadWarnings
     public val globalSettingsPath: String? get() = globalPath
+
+    /** Returns `true` when in-memory [globalSettings] has edits not yet persisted by [saveGlobal]. */
+    public fun hasPendingGlobalChanges(): Boolean =
+        globalPath != null && globalWriteGen != persistedWriteGen
 
     public fun getSettings(): PikSettings = settings
     public fun getDefaultProvider(): String? = settings.defaultProvider
@@ -129,22 +148,26 @@ public class SettingsManager private constructor(
     public fun getCompactionSettings(): CompactionSettings = settings.compaction
     public fun getRetrySettings(): RetrySettings = settings.retry
     public fun getTheme(): String? = settings.theme
-    public fun getLanguage(): String = normalizeLanguageSetting(settings.language)
+    public fun getLanguage(): String = settings.language
     public fun getTuiMode(): String = normalizeTuiMode(settings.tuiMode)
     public fun getShowInspector(): Boolean = settings.showInspector
     public fun getShowThinking(): Boolean = settings.showThinking
     public fun getExpandTools(): Boolean = settings.expandTools
     public fun getHardwareCursor(): Boolean = settings.hardwareCursor
-    public fun getInputFeedback(): String = normalizeInputFeedbackValue(settings.inputFeedback)
+    public fun getInputFeedback(): String = settings.inputFeedback
     public fun getLoopDebugSessionParams(): Boolean = settings.loopDebugSessionParams
     public fun getLoopLastTemplate(): String? = settings.loopLastTemplate
     public fun getCliBackendsSettings(): CliBackendsSettings = settings.cliBackends
 
     public fun setTheme(theme: String?) = lock.withLock {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
+        val clearedChanged = if (norm == null) clearedGlobalKeys.add("theme") else clearedGlobalKeys.remove("theme")
+        if (settings.theme == norm && globalSettings.theme == norm && !clearedChanged) return@withLock
         settings = settings.copy(theme = norm)
-        globalSettings = globalSettings.copy(theme = norm)
-        if (norm == null) clearedGlobalKeys.add("theme") else clearedGlobalKeys.remove("theme")
+        if (globalSettings.theme != norm || clearedChanged) {
+            globalSettings = globalSettings.copy(theme = norm)
+            globalWriteGen++
+        }
     }
 
     /**
@@ -152,13 +175,18 @@ public class SettingsManager private constructor(
      */
     public fun setEphemeralTheme(theme: String?) = lock.withLock {
         val norm = theme?.trim()?.takeIf { it.isNotEmpty() }
+        if (settings.theme == norm) return@withLock
         settings = settings.copy(theme = norm)
     }
 
     public fun setLanguage(language: String) = lock.withLock {
         val norm = normalizeLanguageSetting(language)
+        if (settings.language == norm && globalSettings.language == norm) return@withLock
         settings = settings.copy(language = norm)
-        globalSettings = globalSettings.copy(language = norm)
+        if (globalSettings.language != norm) {
+            globalSettings = globalSettings.copy(language = norm)
+            globalWriteGen++
+        }
     }
 
     /**
@@ -166,44 +194,73 @@ public class SettingsManager private constructor(
      */
     public fun setEphemeralLanguage(language: String) = lock.withLock {
         val norm = normalizeLanguageSetting(language)
+        if (settings.language == norm) return@withLock
         settings = settings.copy(language = norm)
     }
 
     public fun setTuiMode(mode: String) = lock.withLock {
         val norm = normalizeTuiMode(mode)
+        if (settings.tuiMode == norm && globalSettings.tuiMode == norm) return@withLock
         settings = settings.copy(tuiMode = norm)
-        globalSettings = globalSettings.copy(tuiMode = norm)
+        if (globalSettings.tuiMode != norm) {
+            globalSettings = globalSettings.copy(tuiMode = norm)
+            globalWriteGen++
+        }
     }
 
     public fun setShowInspector(enabled: Boolean) = lock.withLock {
+        if (settings.showInspector == enabled && globalSettings.showInspector == enabled) return@withLock
         settings = settings.copy(showInspector = enabled)
-        globalSettings = globalSettings.copy(showInspector = enabled)
+        if (globalSettings.showInspector != enabled) {
+            globalSettings = globalSettings.copy(showInspector = enabled)
+            globalWriteGen++
+        }
     }
 
     public fun setShowThinking(enabled: Boolean) = lock.withLock {
+        if (settings.showThinking == enabled && globalSettings.showThinking == enabled) return@withLock
         settings = settings.copy(showThinking = enabled)
-        globalSettings = globalSettings.copy(showThinking = enabled)
+        if (globalSettings.showThinking != enabled) {
+            globalSettings = globalSettings.copy(showThinking = enabled)
+            globalWriteGen++
+        }
     }
 
     public fun setExpandTools(enabled: Boolean) = lock.withLock {
+        if (settings.expandTools == enabled && globalSettings.expandTools == enabled) return@withLock
         settings = settings.copy(expandTools = enabled)
-        globalSettings = globalSettings.copy(expandTools = enabled)
+        if (globalSettings.expandTools != enabled) {
+            globalSettings = globalSettings.copy(expandTools = enabled)
+            globalWriteGen++
+        }
     }
 
     public fun setHardwareCursor(enabled: Boolean) = lock.withLock {
+        if (settings.hardwareCursor == enabled && globalSettings.hardwareCursor == enabled) return@withLock
         settings = settings.copy(hardwareCursor = enabled)
-        globalSettings = globalSettings.copy(hardwareCursor = enabled)
+        if (globalSettings.hardwareCursor != enabled) {
+            globalSettings = globalSettings.copy(hardwareCursor = enabled)
+            globalWriteGen++
+        }
     }
 
     public fun setInputFeedback(mode: String) = lock.withLock {
         val norm = normalizeInputFeedbackValue(mode)
+        if (settings.inputFeedback == norm && globalSettings.inputFeedback == norm) return@withLock
         settings = settings.copy(inputFeedback = norm)
-        globalSettings = globalSettings.copy(inputFeedback = norm)
+        if (globalSettings.inputFeedback != norm) {
+            globalSettings = globalSettings.copy(inputFeedback = norm)
+            globalWriteGen++
+        }
     }
 
     public fun setLoopDebugSessionParams(enabled: Boolean) = lock.withLock {
+        if (settings.loopDebugSessionParams == enabled && globalSettings.loopDebugSessionParams == enabled) return@withLock
         settings = settings.copy(loopDebugSessionParams = enabled)
-        globalSettings = globalSettings.copy(loopDebugSessionParams = enabled)
+        if (globalSettings.loopDebugSessionParams != enabled) {
+            globalSettings = globalSettings.copy(loopDebugSessionParams = enabled)
+            globalWriteGen++
+        }
     }
 
     /**
@@ -219,21 +276,34 @@ public class SettingsManager private constructor(
         settings = settings.copy(loopLastTemplate = norm)
         globalSettings = globalSettings.copy(loopLastTemplate = norm)
         if (norm == null) clearedGlobalKeys.add("loopLastTemplate") else clearedGlobalKeys.remove("loopLastTemplate")
+        globalWriteGen++
         true
     }
 
     public fun setDefaultModel(provider: String?, modelId: String?) = lock.withLock {
         val normProvider = provider?.trim()?.takeIf { it.isNotEmpty() }
         val normModel = modelId?.trim()?.takeIf { it.isNotEmpty() }
+        val pClear = if (normProvider == null) clearedGlobalKeys.add("defaultProvider") else clearedGlobalKeys.remove("defaultProvider")
+        val mClear = if (normModel == null) clearedGlobalKeys.add("defaultModel") else clearedGlobalKeys.remove("defaultModel")
+        if (
+            settings.defaultProvider == normProvider &&
+            settings.defaultModel == normModel &&
+            globalSettings.defaultProvider == normProvider &&
+            globalSettings.defaultModel == normModel &&
+            !pClear && !mClear
+        ) return@withLock
         settings = settings.copy(defaultProvider = normProvider, defaultModel = normModel)
         globalSettings = globalSettings.copy(defaultProvider = normProvider, defaultModel = normModel)
-        if (normProvider == null) clearedGlobalKeys.add("defaultProvider") else clearedGlobalKeys.remove("defaultProvider")
-        if (normModel == null) clearedGlobalKeys.add("defaultModel") else clearedGlobalKeys.remove("defaultModel")
+        globalWriteGen++
     }
 
     public fun setDefaultThinkingLevel(level: ThinkingLevel) = lock.withLock {
+        if (settings.defaultThinkingLevel == level && globalSettings.defaultThinkingLevel == level) return@withLock
         settings = settings.copy(defaultThinkingLevel = level)
-        globalSettings = globalSettings.copy(defaultThinkingLevel = level)
+        if (globalSettings.defaultThinkingLevel != level) {
+            globalSettings = globalSettings.copy(defaultThinkingLevel = level)
+            globalWriteGen++
+        }
     }
 
     private fun normalizeTuiMode(raw: String?): String =
@@ -243,7 +313,7 @@ public class SettingsManager private constructor(
             "fullscreen"
         }
 
-    public fun reload() = lock.withLock {
+    public fun reload() = ioLock.withLock {
         val gPath = globalPath ?: return@withLock
         val warnings = mutableListOf<String>()
         val globalJson = readSettingsJson(gPath, fs, warnings)
@@ -261,45 +331,85 @@ public class SettingsManager private constructor(
         } else {
             globalParsed
         }
-        globalSettings = globalParsed
-        settings = mergedParsed
-        _loadWarnings = warnings.distinct()
-        clearedGlobalKeys.clear()
+        lock.withLock {
+            globalSettings = globalParsed
+            settings = mergedParsed
+            _loadWarnings = warnings.distinct()
+            clearedGlobalKeys.clear()
+            persistedWriteGen = globalWriteGen
+        }
     }
 
     public fun setCompactionEnabled(enabled: Boolean) = lock.withLock {
+        if (settings.compaction.enabled == enabled && globalSettings.compaction.enabled == enabled) return@withLock
         settings = settings.copy(compaction = settings.compaction.copy(enabled = enabled))
-        globalSettings = globalSettings.copy(compaction = globalSettings.compaction.copy(enabled = enabled))
+        if (globalSettings.compaction.enabled != enabled) {
+            globalSettings = globalSettings.copy(compaction = globalSettings.compaction.copy(enabled = enabled))
+            globalWriteGen++
+        }
     }
 
     public fun setRetryEnabled(enabled: Boolean) = lock.withLock {
+        if (settings.retry.enabled == enabled && globalSettings.retry.enabled == enabled) return@withLock
         settings = settings.copy(retry = settings.retry.copy(enabled = enabled))
-        globalSettings = globalSettings.copy(retry = globalSettings.retry.copy(enabled = enabled))
+        if (globalSettings.retry.enabled != enabled) {
+            globalSettings = globalSettings.copy(retry = globalSettings.retry.copy(enabled = enabled))
+            globalWriteGen++
+        }
     }
 
     public fun setSteeringMode(mode: QueueMode) = lock.withLock {
+        if (settings.steeringMode == mode && globalSettings.steeringMode == mode) return@withLock
         settings = settings.copy(steeringMode = mode)
-        globalSettings = globalSettings.copy(steeringMode = mode)
+        if (globalSettings.steeringMode != mode) {
+            globalSettings = globalSettings.copy(steeringMode = mode)
+            globalWriteGen++
+        }
     }
 
     public fun setFollowUpMode(mode: QueueMode) = lock.withLock {
+        if (settings.followUpMode == mode && globalSettings.followUpMode == mode) return@withLock
         settings = settings.copy(followUpMode = mode)
-        globalSettings = globalSettings.copy(followUpMode = mode)
+        if (globalSettings.followUpMode != mode) {
+            globalSettings = globalSettings.copy(followUpMode = mode)
+            globalWriteGen++
+        }
     }
 
-    public fun saveGlobal() = lock.withLock {
-        val path = globalPath ?: return@withLock
-        val existing = readSettingsJsonStrict(path, fs)
-        val encoded = PikAiJson.encodeToJsonElement(PikSettings.serializer(), globalSettings) as? JsonObject
-            ?: return@withLock
-        val base = if (existing != null && clearedGlobalKeys.isNotEmpty()) {
-            JsonObject(existing.filterKeys { it !in clearedGlobalKeys })
-        } else {
-            existing
+    /**
+     * Persists [globalSettings] to `settings.json` while preserving unknown top-level keys.
+     * Uses lock-splitting (`lock` for in-memory snapshot, `ioLock` for serialized disk I/O) so
+     * UI-thread mutations never block on disk/NTFS latency while a background save is in flight.
+     */
+    public fun saveGlobal() {
+        val path = globalPath ?: return
+        ioLock.withLock {
+            val (snapshotGlobal, snapshotCleared, capturedGen) = lock.withLock {
+                Triple(
+                    globalSettings,
+                    if (clearedGlobalKeys.isEmpty()) emptySet() else clearedGlobalKeys.toSet(),
+                    globalWriteGen,
+                )
+            }
+            val existing = readSettingsJsonStrict(path, fs)
+            val encoded = PikAiJson.encodeToJsonElement(PikSettings.serializer(), snapshotGlobal) as? JsonObject
+                ?: return@withLock
+            val base = if (existing != null && snapshotCleared.isNotEmpty()) {
+                JsonObject(existing.filterKeys { it !in snapshotCleared })
+            } else {
+                existing
+            }
+            val merged = if (base != null) deepMergeJson(base, encoded) else encoded
+            fs.writePrivateText(path, PikAiJson.encodeToString(JsonObject.serializer(), merged) + "\n")
+            lock.withLock {
+                if (globalWriteGen == capturedGen && snapshotCleared.isNotEmpty()) {
+                    clearedGlobalKeys.removeAll(snapshotCleared)
+                }
+                if (capturedGen > persistedWriteGen) {
+                    persistedWriteGen = capturedGen
+                }
+            }
         }
-        val merged = if (base != null) deepMergeJson(base, encoded) else encoded
-        fs.writePrivateText(path, PikAiJson.encodeToString(JsonObject.serializer(), merged) + "\n")
-        clearedGlobalKeys.clear()
     }
 
     public companion object {
@@ -511,6 +621,113 @@ public class SettingsManager private constructor(
                 }
             }
             return JsonObject(merged)
+        }
+    }
+}
+
+/**
+ * Unified single-flight coalesced background persister for [SettingsManager.saveGlobal].
+ *
+ * - Keeps UI / interactive caller threads completely free of disk I/O (O(1) non-blocking schedule).
+ * - Coalesces rapid bursts of mutations (Language, Theme, Inspector, Thinking, etc.) into a single
+ *   ordered write via lock-split [SettingsManager.saveGlobal], guaranteeing the final persisted state
+ *   strictly matches the last user selection with zero write-order inversion.
+ * - Flushes strongly on shutdown/exit via [flushAndClose] / [flushSync] so no pending edits are lost.
+ * - Surfaces write failures via [onError] instead of silently swallowing exceptions.
+ */
+public class CoalescedSettingsPersister(
+    private val settingsManager: SettingsManager,
+    private val scope: CoroutineScope,
+    private val dispatcher: CoroutineContext = ioDispatcher(),
+    private val debounceMs: Long = 15L,
+    private val syncMode: Boolean = false,
+    private val onError: (Throwable) -> Unit = {},
+) {
+    private val stateLock: PikLock = createPikLock()
+    private var workerJob: Job? = null
+    private var closed: Boolean = false
+
+    public fun scheduleSave() {
+        if (!settingsManager.hasPendingGlobalChanges()) return
+        if (syncMode) {
+            runCatching { settingsManager.saveGlobal() }.onFailure(onError)
+            return
+        }
+        stateLock.withLock {
+            if (closed) return@withLock
+            val existing = workerJob
+            if (existing != null && existing.isActive) return@withLock
+            workerJob = scope.launch(dispatcher) {
+                runWorkerLoop()
+            }
+        }
+    }
+
+    private suspend fun runWorkerLoop() {
+        try {
+            while (true) {
+                if (debounceMs > 0L) {
+                    delay(debounceMs)
+                }
+                if (!settingsManager.hasPendingGlobalChanges()) {
+                    var shouldExit = false
+                    stateLock.withLock {
+                        if (!settingsManager.hasPendingGlobalChanges()) {
+                            workerJob = null
+                            shouldExit = true
+                        }
+                    }
+                    if (shouldExit) return
+                    continue
+                }
+                val failure = runCatching { settingsManager.saveGlobal() }.exceptionOrNull()
+                if (failure != null) {
+                    if (failure is CancellationException) throw failure
+                    stateLock.withLock { workerJob = null }
+                    onError(failure)
+                    return
+                }
+                var done = false
+                stateLock.withLock {
+                    if (!settingsManager.hasPendingGlobalChanges()) {
+                        workerJob = null
+                        done = true
+                    }
+                }
+                if (done) return
+            }
+        } catch (ce: CancellationException) {
+            val currentJob = coroutineContext[Job]
+            stateLock.withLock {
+                if (workerJob === currentJob) workerJob = null
+            }
+            throw ce
+        }
+    }
+
+    public suspend fun flushAndClose() {
+        val activeJob = stateLock.withLock {
+            closed = true
+            val j = workerJob
+            workerJob = null
+            j
+        }
+        activeJob?.cancelAndJoin()
+        if (settingsManager.hasPendingGlobalChanges()) {
+            if (syncMode) {
+                runCatching { settingsManager.saveGlobal() }.onFailure(onError)
+            } else {
+                withContext(dispatcher) {
+                    runCatching { settingsManager.saveGlobal() }.onFailure(onError)
+                }
+            }
+        }
+    }
+
+    public fun flushSync() {
+        stateLock.withLock { closed = true }
+        if (settingsManager.hasPendingGlobalChanges()) {
+            runCatching { settingsManager.saveGlobal() }.onFailure(onError)
         }
     }
 }

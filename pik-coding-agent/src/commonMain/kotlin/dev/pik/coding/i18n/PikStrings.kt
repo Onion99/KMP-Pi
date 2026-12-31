@@ -174,6 +174,7 @@ public interface PikStrings {
     val textInputModalHint: String
     val multilineEditorPlaceholder: String
     val multilineEditorHint: String
+    val multilineEditorTitleRight: String
     val loginProviderPrefix: String
     val loginDeviceCodePrefix: String
     val loginOpenPrefix: String
@@ -254,6 +255,7 @@ public interface PikStrings {
     fun toastModelSwitched(provider: String, modelId: String, effort: String?, saved: Boolean): String
     fun toastModelTextOnlyWarning(provider: String, modelId: String): String
     fun toastAttachedSummary(summary: String, textOnlyModelId: String?, warning: String?): String
+    fun toastSettingsSaveFailed(error: String?): String
     fun noticeUntrustedMcp(path: String): String
     fun noticeSteered(summary: String): String
     fun noticeAttachedPrefix(labels: String): String

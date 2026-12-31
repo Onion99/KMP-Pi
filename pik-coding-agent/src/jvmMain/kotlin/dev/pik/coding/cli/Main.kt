@@ -25,13 +25,16 @@ import dev.pik.ai.util.currentTimeMillis
 import dev.pik.cli.config.CliEnvPolicy
 import dev.pik.cli.session.CliBackendRegistry
 import dev.pik.coding.i18n.PikI18n
+import dev.pik.coding.i18n.resolveEarlyLanguageSetting
 import dev.pik.coding.loop.LoopCliRunConfig
 import dev.pik.coding.loop.LoopOrchestrator
 import dev.pik.coding.loop.LoopPlanLoader
 import dev.pik.coding.loop.LoopRuntimeHost
 import dev.pik.coding.loop.LoopStartOptions
+import dev.pik.coding.loop.formatLoopCliHelp
 import dev.pik.coding.loop.runLoopCli
 import dev.pik.coding.loop.streamLoopHandleOutput
+import dev.pik.coding.mcp.formatMcpCliHelp
 import dev.pik.coding.mcp.runMcpCli
 import dev.pik.coding.modes.PrintModeOptions
 import dev.pik.coding.modes.PrintOutputMode
@@ -77,79 +80,119 @@ private const val MAX_CLI_IMAGE_FILE_BYTES: Long = 10L * 1024L * 1024L
 private const val MAX_PIPED_STDIN_BYTES: Int = 2 * 1024 * 1024
 
 public fun main(args: Array<String>) {
-    val code = runBlocking { runCli(args.toList()) }
+    val argList = args.toList()
+    val code = runCliFastOrNull(argList) ?: runBlocking { runCli(argList) }
     System.out.flush()
     System.err.flush()
     exitProcess(code)
 }
 
-@OptIn(ExperimentalEncodingApi::class)
-public suspend fun runCli(args: List<String>): Int {
-    // Allow leading `--agent-dir <dir>` before `auth` / `mcp` / `cli` / `loop` subcommand dispatch
-    var subcommandAgentDir: String? = null
-    var dispatchArgs = args
-    if (args.size >= 3 && args[0] == "--agent-dir" && (args[2] == "auth" || args[2] == "mcp" || args[2] == "cli" || args[2] == "loop")) {
-        subcommandAgentDir = args[1]
-        dispatchArgs = args.drop(2)
+private fun applyEarlyCliLanguage(
+    explicitLang: String?,
+    agentDir: String?,
+) {
+    if (!explicitLang.isNullOrBlank()) {
+        PikI18n.applySetting(explicitLang)
+        return
     }
+    val fs = defaultFileSystem()
+    val setting = resolveEarlyLanguageSetting(
+        explicitLang = null,
+        agentDir = agentDir,
+        fs = fs,
+        fallbackLoader = {
+            SettingsManager.load(
+                cwd = currentWorkingDir(),
+                agentDir = agentDir,
+                fs = fs,
+                includeProjectSettings = false,
+            ).getLanguage()
+        },
+    )
+    PikI18n.applySetting(setting)
+}
 
-    val firstSub = dispatchArgs.firstOrNull()
-    val earlyFs = defaultFileSystem()
-    val earlyCwd = currentWorkingDir()
-    val earlySettingsLang = runCatching {
-        SettingsManager.load(
-            cwd = earlyCwd,
-            agentDir = subcommandAgentDir,
-            fs = earlyFs,
-            includeProjectSettings = false,
-        ).getLanguage()
-    }.getOrNull()
-    PikI18n.applySetting(earlySettingsLang)
+private fun isSubcommandHelpInvocation(subArgs: List<String>): Boolean {
+    val first = subArgs.firstOrNull()?.lowercase()
+    return first == null || first == "help" || first == "-h" || first == "--help"
+}
 
-    if (firstSub != "auth" && firstSub != "cli" && firstSub != "mcp" && firstSub != "loop") {
-        val earlyParsed = parseCliArgs(args)
-        if (!earlyParsed.language.isNullOrBlank()) {
-            PikI18n.applySetting(earlyParsed.language)
-        } else if (!earlyParsed.agentDir.isNullOrBlank()) {
-            val customLang = runCatching {
-                SettingsManager.load(
-                    cwd = earlyCwd,
-                    agentDir = earlyParsed.agentDir,
-                    fs = earlyFs,
-                    includeProjectSettings = false,
-                ).getLanguage()
-            }.getOrNull()
-            PikI18n.applySetting(customLang)
-        }
-        if (earlyParsed.errors.isNotEmpty()) {
-            for (err in earlyParsed.errors) System.err.println("Error: $err")
+/**
+ * Synchronous zero-overhead fast path for `--version`, `--help`, and subcommand `help` invocations.
+ * Executed directly in [main] before starting `kotlinx.coroutines` (`runBlocking`), and avoids
+ * touching `SettingsManager`, `kotlinx.serialization`, `AuthManager`, or `ModelRegistry` unless
+ * malformed `settings.json` requires the safe fallback loader.
+ */
+public fun runCliFastOrNull(args: List<String>): Int? {
+    val dispatch = extractSubcommandDispatch(args)
+    return tryRunFastCliPath(dispatch, args)
+}
+
+private fun tryRunFastCliPath(dispatch: SubcommandDispatch, args: List<String>): Int? {
+    val sub = dispatch.subcommand
+    if (sub != null) {
+        if (dispatch.errors.isNotEmpty()) {
+            for (err in dispatch.errors) System.err.println("Error: $err")
             return 1
         }
-        if (earlyParsed.help) {
-            println(formatCliHelp())
+        if (isSubcommandHelpInvocation(dispatch.subcommandArgs)) {
+            applyEarlyCliLanguage(explicitLang = dispatch.language, agentDir = dispatch.agentDir)
+            val helpText = when (sub) {
+                "auth" -> formatAuthHelp()
+                "cli" -> formatCliBackendHelp()
+                "mcp" -> formatMcpCliHelp()
+                "loop" -> formatLoopCliHelp()
+                else -> formatCliHelp()
+            }
+            println(helpText)
             return 0
         }
-        if (earlyParsed.version) {
-            println("pik $PIK_VERSION")
-            return 0
-        }
+        return null
     }
+
+    val parsed = parseCliArgs(args)
+    if (parsed.errors.isNotEmpty()) {
+        for (err in parsed.errors) System.err.println("Error: $err")
+        return 1
+    }
+    if (parsed.version) {
+        println("pik $PIK_VERSION")
+        return 0
+    }
+    if (parsed.help) {
+        applyEarlyCliLanguage(explicitLang = parsed.language, agentDir = parsed.agentDir)
+        println(formatCliHelp())
+        return 0
+    }
+    return null
+}
+
+@OptIn(ExperimentalEncodingApi::class)
+public suspend fun runCli(args: List<String>): Int {
+    val dispatch = extractSubcommandDispatch(args)
+    tryRunFastCliPath(dispatch, args)?.let { return it }
+
+    val firstSub = dispatch.subcommand
+    val subcommandAgentDir = dispatch.agentDir
+    val subcommandArgs = dispatch.subcommandArgs
 
     if (firstSub == "cli") {
         val fs = defaultFileSystem()
         val cwd = currentWorkingDir()
-        val cliSettings = SettingsManager.load(
+        val loadedSettings = SettingsManager.load(
             cwd = cwd,
             agentDir = subcommandAgentDir,
             fs = fs,
             includeProjectSettings = false,
-        ).getCliBackendsSettings()
+        )
+        PikI18n.applySetting(dispatch.language ?: loadedSettings.getLanguage())
+        val cliSettings = loadedSettings.getCliBackendsSettings()
         val cliRegistry = CliBackendRegistry(
             discoveryCachePath = fs.resolve(resolveAgentDir(subcommandAgentDir, fs), "cli-discovery-cache.json"),
         )
         return try {
             runCliBackendCli(
-                args = dispatchArgs.drop(1),
+                args = subcommandArgs,
                 registry = cliRegistry,
                 settings = cliSettings,
                 terminal = JvmAuthTerminal(),
@@ -160,10 +203,17 @@ public suspend fun runCli(args: List<String>): Int {
         }
     }
 
-    val authManager = createCodingAgentAuthManager(agentDir = subcommandAgentDir)
     if (firstSub == "auth") {
+        val authManager = createCodingAgentAuthManager(agentDir = subcommandAgentDir)
         val fs = defaultFileSystem()
         val cwd = currentWorkingDir()
+        val loadedSettings = SettingsManager.load(
+            cwd = cwd,
+            agentDir = subcommandAgentDir,
+            fs = fs,
+            includeProjectSettings = false,
+        )
+        PikI18n.applySetting(dispatch.language ?: loadedSettings.getLanguage())
         val reg = ModelRegistry()
         val customLoaded = ModelsConfigLoader.load(
             cwd = cwd,
@@ -172,18 +222,13 @@ public suspend fun runCli(args: List<String>): Int {
             fs = fs,
         )
         ModelsConfigLoader.applyTo(reg, customLoaded)
-        val cliSettings = SettingsManager.load(
-            cwd = cwd,
-            agentDir = subcommandAgentDir,
-            fs = fs,
-            includeProjectSettings = false,
-        ).getCliBackendsSettings()
+        val cliSettings = loadedSettings.getCliBackendsSettings()
         val cliRegistry = CliBackendRegistry(
             discoveryCachePath = fs.resolve(resolveAgentDir(subcommandAgentDir, fs), "cli-discovery-cache.json"),
         )
         return try {
             runAuthCli(
-                args = dispatchArgs.drop(1),
+                args = subcommandArgs,
                 authManager = authManager,
                 modelRegistry = reg,
                 terminal = JvmAuthTerminal(),
@@ -198,8 +243,10 @@ public suspend fun runCli(args: List<String>): Int {
         }
     }
     if (firstSub == "mcp") {
+        applyEarlyCliLanguage(explicitLang = dispatch.language, agentDir = subcommandAgentDir)
+        val authManager = createCodingAgentAuthManager(agentDir = subcommandAgentDir)
         return runMcpCli(
-            args = dispatchArgs.drop(1),
+            args = subcommandArgs,
             cwd = currentWorkingDir(),
             agentDir = subcommandAgentDir,
             fs = defaultFileSystem(),
@@ -208,6 +255,7 @@ public suspend fun runCli(args: List<String>): Int {
         )
     }
     if (firstSub == "loop") {
+        applyEarlyCliLanguage(explicitLang = dispatch.language, agentDir = subcommandAgentDir)
         val fs = defaultFileSystem()
         val cwd = currentWorkingDir()
         val stdoutBuf = java.io.BufferedOutputStream(System.out, 32_768)
@@ -215,7 +263,7 @@ public suspend fun runCli(args: List<String>): Int {
         var bufferedBytes = 0
         return try {
             runLoopCli(
-                args = dispatchArgs.drop(1),
+                args = subcommandArgs,
                 config = LoopCliRunConfig(
                     cwd = cwd,
                     agentDir = subcommandAgentDir,
@@ -262,14 +310,11 @@ public suspend fun runCli(args: List<String>): Int {
     }
 
     val parsed = parseCliArgs(args)
+    applyEarlyCliLanguage(explicitLang = parsed.language, agentDir = parsed.agentDir)
 
     val fs = defaultFileSystem()
     val cwd = currentWorkingDir()
-    val effectiveAuthManager = if (parsed.agentDir != null) {
-        createCodingAgentAuthManager(agentDir = parsed.agentDir)
-    } else {
-        authManager
-    }
+    val effectiveAuthManager = createCodingAgentAuthManager(agentDir = parsed.agentDir)
 
     if (parsed.listModels) {
         val reg = ModelRegistry()
