@@ -955,4 +955,85 @@ class TuiRedesignTest {
             }
         }
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun chromeDeduplicatesThinkingWorkspaceAndFocusesKeyHintsAtBottom() = runTest {
+        val prevTheme = InteractiveTheme.current
+        try {
+            InteractiveTheme.applyTheme(PikThemePalettes.DARK)
+            val projectDir = "/workspace/my-kmp-project"
+            val fs = InMemoryFileSystem(projectDir)
+            val model = demoModel("gpt-5.4", "openai")
+            val session = createAgentSession(
+                CreateAgentSessionOptions(
+                    cwd = projectDir,
+                    agentDir = "/agent",
+                    model = model,
+                    thinkingLevel = ThinkingLevel.HIGH,
+                    noTools = true,
+                    enableMcp = false,
+                    sessionManager = SessionManager.inMemory(projectDir, fs),
+                    settingsManager = SettingsManager.inMemory(),
+                    fs = fs,
+                ),
+            )
+            val vt = VirtualTerminal(columns = 128, rows = 32)
+            val mode = InteractiveMode(
+                session = session,
+                terminal = vt,
+                options = InteractiveModeOptions(tuiMode = TuiMode.FULLSCREEN, connectMcpOnStart = false),
+                parentScope = this,
+            )
+            val job = async { mode.run() }
+            advanceUntilIdle()
+
+            val plainLines = vt.getRenderedLines().map(::stripAnsi)
+            val fullScreen = plainLines.joinToString("\n")
+            val topLine = plainLines.first()
+            val bottomLine = plainLines.last()
+
+            // 1. Top-left shows current project directory, not duplicated "pik" or "thinking:"
+            assertTrue(projectDir in topLine, "Top-left header must show current project directory:\n$topLine")
+            assertFalse("thinking:" in topLine, "Top header in split mode must not repeat thinking label:\n$topLine")
+
+            // 2. Project directory and thinking level appear exactly once across the entire screen
+            val projectDirCount = Regex(Regex.escape(projectDir)).findAll(fullScreen).count()
+            assertEquals(1, projectDirCount, "Project directory must appear once (top-left), found $projectDirCount:\n$fullScreen")
+
+            val thinkingCount = Regex(Regex.escape("thinking: high")).findAll(fullScreen).count()
+            assertEquals(1, thinkingCount, "'thinking: high' must appear exactly once (Inspector MODEL), found $thinkingCount:\n$fullScreen")
+
+            // 3. Key hints are focused exclusively at the bottom bar (removed from Welcome card and Inspector)
+            assertFalse("Command palette" in fullScreen, "Welcome banner must not render duplicate key shortcut grid:\n$fullScreen")
+            assertFalse("Toggle inspector" in fullScreen, "Welcome banner must not render duplicate inspector hint:\n$fullScreen")
+            assertFalse("KEYS" in fullScreen, "Inspector must not render duplicate KEYS section:\n$fullScreen")
+            assertFalse("expand tools" in fullScreen, "Inspector must not render duplicate tool key hint:\n$fullScreen")
+            assertFalse("fold thinking" in fullScreen, "Inspector must not render duplicate fold key hint:\n$fullScreen")
+            assertFalse("Ctrl+B" in topLine, "Inspector title must not repeat Ctrl+B key hint:\n$topLine")
+
+            assertTrue("Ctrl+K palette" in bottomLine, "Bottom bar must host palette hint:\n$bottomLine")
+            assertTrue("Ctrl+B inspector" in bottomLine, "Bottom bar must host inspector hint:\n$bottomLine")
+            assertTrue("Shift+Tab thinking" in bottomLine, "Bottom bar must host thinking hint:\n$bottomLine")
+            assertTrue("Ctrl+O tools" in bottomLine, "Bottom bar must host tools hint:\n$bottomLine")
+            assertTrue("Ctrl+T fold" in bottomLine, "Bottom bar must host fold hint:\n$bottomLine")
+            assertFalse("thinking: high" in bottomLine, "Bottom bar must not repeat thinking level:\n$bottomLine")
+            assertFalse(projectDir in bottomLine, "Bottom bar must not repeat project dir:\n$bottomLine")
+
+            // 4. Hiding Inspector (Ctrl+B) keeps project dir in top-left and focuses hints + status at bottom
+            vt.sendInput("\u0002")
+            advanceUntilIdle()
+            val nonSplitLines = vt.getRenderedLines().map(::stripAnsi)
+            val nonSplitFull = nonSplitLines.joinToString("\n")
+            assertTrue(projectDir in nonSplitLines.first(), "Non-split top-left must keep project dir:\n${nonSplitLines.first()}")
+            assertEquals(1, Regex(Regex.escape(projectDir)).findAll(nonSplitFull).count(), "Non-split must not repeat project dir:\n$nonSplitFull")
+            assertTrue("Ctrl+K palette" in nonSplitLines.last() && "Ctrl+B inspector" in nonSplitLines.last(), "Non-split bottom bar must keep key hints:\n${nonSplitLines.last()}")
+
+            mode.requestExit(0)
+            assertEquals(0, job.await())
+            session.close()
+        } finally {
+            InteractiveTheme.applyTheme(prevTheme)
+        }
+    }
 }

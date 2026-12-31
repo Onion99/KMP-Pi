@@ -1337,7 +1337,6 @@ public object InteractiveTheme {
             renderComposerBottomHorizon(
                 boxW = boxW,
                 belowCount = belowCount,
-                level = level,
                 isBashMode = isBashMode,
                 pal = current,
             )
@@ -1476,7 +1475,6 @@ public object InteractiveTheme {
     private fun renderComposerBottomHorizon(
         boxW: Int,
         belowCount: Int,
-        level: ThinkingLevel,
         isBashMode: Boolean,
         pal: PikThemePalette,
     ): String {
@@ -1484,12 +1482,9 @@ public object InteractiveTheme {
             val leftMeta = when {
                 belowCount > 0 -> "    " + muted("↓ $belowCount more")
                 isBashMode -> "    " + AnsiColors.italic(warning("shell mode"))
-                pal.isGrisPalette -> "    " + AnsiColors.italic(muted("${level.name.lowercase()} · ${chapterLabel(level)}"))
-                else -> "    " + AnsiColors.italic(muted("thinking: ${level.name.lowercase()}"))
+                else -> ""
             }
-            val rightMeta = if (boxW >= 54) muted("Enter send · Shift+Enter newline  ") else ""
-            val row = spreadLeftRight(leftMeta, rightMeta, boxW)
-            return fillSurface(row, boxW, pal.bgComposer)
+            return fillSurface(leftMeta, boxW, pal.bgComposer)
         }
         if (belowCount > 0 && boxW >= 18) {
             val tag = " ↓ $belowCount more "

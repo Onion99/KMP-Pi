@@ -377,9 +377,9 @@ class McpAndTuiIntegrationTest {
         val runJob = async { interactive.run() }
         advanceUntilIdle()
 
-        // 1. Header, MCP connected notice, and footer rendered
+        // 1. Header (current project directory), MCP connected notice, and footer rendered
         var screen = terminal.plainScreenText()
-        assertTrue("pik" in screen, "Header missing:\n$screen")
+        assertTrue("/workspace" in screen, "Header workspace directory missing:\n$screen")
         assertTrue("MCP connected: 1/1" in screen, "MCP startup notice missing:\n$screen")
 
         // 2. Submit user prompt -> streaming thinking + assistant response

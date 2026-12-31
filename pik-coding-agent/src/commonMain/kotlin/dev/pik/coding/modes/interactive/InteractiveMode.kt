@@ -113,6 +113,7 @@ import dev.pik.tui.input.SlashCommand
 import dev.pik.tui.input.parseKey
 import dev.pik.tui.input.parseMouseEvent
 import dev.pik.tui.util.TerminalColorSupport
+import dev.pik.tui.util.visibleWidth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -434,10 +435,9 @@ public class InteractiveMode(
         val monolith = isMonolithActive(width)
         if (!split && !monolith) return null
         val pal = InteractiveTheme.current
-        val level = session.thinkingLevel
-        val stageColor = InteractiveTheme.effortColor(level)
-        val toast = activeToast?.takeIf { it.isNotBlank() && activityLabel == null }
-        val ext = extensionStatusBarText?.takeIf { it.isNotBlank() && activityLabel == null }
+        val isBusy = activityLabel != null
+        val toast = activeToast?.takeIf { it.isNotBlank() && !isBusy }
+        val ext = extensionStatusBarText?.takeIf { it.isNotBlank() && !isBusy }
         val isBash = editor.firstLine().trimStart().startsWith("!")
 
         if (monolith) {
@@ -445,16 +445,22 @@ public class InteractiveMode(
             val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
             val mcpPart = when {
                 mcpSnaps.isEmpty() -> ""
-                mcpSnaps.size == 1 -> "  ·  ${mcpSnaps[0].name} MCP"
-                else -> "  ·  ${mcpSnaps.size} MCP"
+                mcpSnaps.size == 1 -> "  " + InteractiveTheme.muted("${mcpSnaps[0].name} MCP")
+                else -> "  " + InteractiveTheme.muted("${mcpSnaps.size} MCP")
             }
             val left = when {
                 toast != null -> "  $toast"
                 ext != null -> "  " + InteractiveTheme.secondary(ext)
-                isBash -> "  " + InteractiveTheme.warning("shell mode") + InteractiveTheme.muted("  ·  Enter run")
-                else -> "  " + stageColor(InteractiveTheme.chapterLabel(level)) + InteractiveTheme.muted(mcpPart)
+                isBash -> "  " + InteractiveTheme.warning("shell mode") + InteractiveTheme.muted(" · Enter run")
+                else -> mcpPart
             }
-            val right = InteractiveTheme.muted("Ctrl+K palette · Ctrl+B inspector · Shift+Tab  ")
+            val rightBudget = (colW - visibleWidth(left) - 4).coerceAtLeast(14)
+            val right = formatBottomKeyHints(
+                maxWidth = rightBudget,
+                includeInspector = true,
+                isGrisPalette = pal.isGrisPalette,
+                isBusy = isBusy,
+            ) + "  "
             val row = InteractiveTheme.fillCanvas(spreadLeftRight(left, right, colW), colW)
             return InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
         }
@@ -462,18 +468,16 @@ public class InteractiveMode(
         val left = when {
             toast != null -> "   $toast"
             ext != null -> "   " + InteractiveTheme.secondary(ext)
-            pal.style == PikTuiStyle.WATERCOLOR -> "   " + InteractiveTheme.muted(compactWorkspacePath(session.cwd))
-            isBash -> "   " + InteractiveTheme.warning("shell mode") +
-                InteractiveTheme.muted("  ·  " + compactWorkspacePath(session.cwd))
-            !pal.isGrisPalette -> "   " + InteractiveTheme.muted(compactWorkspacePath(session.cwd)) +
-                InteractiveTheme.muted("  ·  ") + stageColor("thinking: ${level.name.lowercase()}")
-            else -> "   " + InteractiveTheme.accentSoft(InteractiveTheme.chapterTitle(level)) +
-                InteractiveTheme.muted("  (thinking: ${level.name.lowercase()})")
+            isBash -> "   " + InteractiveTheme.warning("shell mode") + InteractiveTheme.muted(" · Enter run")
+            else -> ""
         }
-        val right = InteractiveTheme.muted(
-            if (pal.isGrisPalette) "Ctrl+K palette · Ctrl+B inspector · Shift+Tab stage   "
-            else "Ctrl+K palette · Ctrl+B inspector · Shift+Tab thinking   ",
-        )
+        val rightBudget = (width - visibleWidth(left) - 6).coerceAtLeast(14)
+        val right = formatBottomKeyHints(
+            maxWidth = rightBudget,
+            includeInspector = true,
+            isGrisPalette = pal.isGrisPalette,
+            isBusy = isBusy,
+        ) + "   "
         return InteractiveTheme.fillCanvas(spreadLeftRight(left, right, width), width)
     }
 
@@ -492,17 +496,23 @@ public class InteractiveMode(
 
     private fun idleComposerRightHint(width: Int = terminal.columns): String =
         if (InteractiveTheme.current.style == PikTuiStyle.CLASSIC_BOXED) {
-            if (isSplitActive(width)) InteractiveTheme.muted("Ctrl+K palette · Ctrl+B inspector")
-            else InteractiveTheme.muted("Ctrl+K palette · Shift+Tab thinking")
+            formatBottomKeyHints(
+                maxWidth = (width - 8).coerceAtLeast(14),
+                includeInspector = isSplitActive(width),
+                isGrisPalette = false,
+            )
         } else {
             ""
         }
 
-    private fun activeComposerRightHint(): String = if (isSplitActive(terminal.columns) || isMonolithActive(terminal.columns)) {
-        InteractiveTheme.muted("Ctrl+K palette · Esc abort")
-    } else {
-        InteractiveTheme.muted("Esc abort")
-    }
+    private fun activeComposerRightHint(): String =
+        if (InteractiveTheme.current.style != PikTuiStyle.CLASSIC_BOXED &&
+            (isSplitActive(terminal.columns) || isMonolithActive(terminal.columns))
+        ) {
+            ""
+        } else {
+            InteractiveTheme.muted("Esc abort")
+        }
 
     init {
         val initialThemeName = options.theme ?: session.settingsManager.getTheme()
