@@ -99,4 +99,4 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 </details>
 
 
-> Money is a bit tight for me right now. If there's any remote work I can help out with, I'd be happy to pitch in and give it my all. Thanks for checking out this project and taking the time to read this.
+>  If there's any remote work I can help out with, I'd be happy to pitch in and give it my all. Thanks for checking out this project and taking the time to read this.
