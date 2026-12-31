@@ -9,7 +9,7 @@
 <div align="center">
 
 参考 [Pi](https://pi.dev) 实现的 Kotlin Multiplatform 编码 Agent。<br />
-把目标交给后台自主循环，然后打游戏、看剧或睡大觉。
+把目标交给AI自主循环，然后打游戏、看剧或睡大觉。
 
 <p>
   <img alt="Kotlin Multiplatform" src="https://img.shields.io/badge/Kotlin-Multiplatform-7F52FF?style=flat-square&logo=kotlin&logoColor=white" />
@@ -59,7 +59,7 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 | `parallel` | 多条轨道并发执行，支持 Git worktree 隔离与黑板、邮箱协作 |
 | `branch` | 按上一步结果或黑板状态动态分支 |
 
-在 `pik` 中输入 `/loop` 可在 Loop Studio 里可视化拼装 AST，输入 `/loop draft` 可一句话让 AI 生成完整角色与 AST 蓝图，也可以手写 JSON。
+在 `pik` 中输入 `/loop` 可在 Loop Studio 里可视化拼装 AST，也可让 AI 生成完整角色与 AST 蓝图，或者可以手写JSON。
 
 <details>
 <summary>查看极简示例：codex 写、claude 审循环 AST（JSON）</summary>
@@ -79,8 +79,8 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 			"type": "sequence",
 			"id": "round",
 			"steps": [
-				{ "type": "step", "id": "code", "roleId": "coder", "promptTemplate": "推进实现" },
-				{ "type": "step", "id": "review", "roleId": "reviewer", "promptTemplate": "审查改动，通过返回 APPROVED" }
+				{ "type": "step", "id": "code", "roleId": "coder", "promptTemplate": "推进XXX目标实现" },
+				{ "type": "step", "id": "review", "roleId": "reviewer", "promptTemplate": "审查改动，修正问题" }
 			]
 		}
 	}
@@ -94,3 +94,7 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 ---
 
 <p align="center"><strong>一边娱乐，一边燃烧，杜绝浪费。</strong></p>
+
+<br />
+
+> Money is a bit tight for me right now. If there's any remote work I can help out with, I'd be happy to pitch in and give it my all. Thanks for keeping me in mind—I really appreciate it.
