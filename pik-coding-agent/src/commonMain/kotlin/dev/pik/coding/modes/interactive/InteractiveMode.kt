@@ -60,8 +60,10 @@ import dev.pik.coding.runtime.PromptOptions
 import dev.pik.coding.loop.LoopAiDraftRequest
 import dev.pik.coding.loop.LoopPlanAiDrafter
 import dev.pik.coding.loop.LoopPlanLoader
+import dev.pik.coding.loop.LoopPresetInfo
 import dev.pik.coding.loop.LoopPresets
 import dev.pik.coding.loop.LoopRoleStore
+import dev.pik.coding.loop.LoopSecurityException
 import dev.pik.coding.loop.LoopStudioDraft
 import dev.pik.coding.loop.RoleEntry
 import dev.pik.coding.loop.RoleSource
@@ -3151,6 +3153,83 @@ public class InteractiveMode(
         }
     }
 
+    private fun recordLastLoopTemplate(spec: String?) {
+        val clean = spec?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (session.settingsManager.setLoopLastTemplate(clean)) {
+            runCatching { session.settingsManager.saveGlobal() }
+        }
+    }
+
+    private fun markdownRoleMap(discoveredRoles: List<RoleEntry>): Map<String, dev.pik.coding.loop.RoleSpec> {
+        val out = LinkedHashMap<String, dev.pik.coding.loop.RoleSpec>(discoveredRoles.size)
+        for (entry in discoveredRoles) {
+            if (entry.source == RoleSource.GLOBAL || entry.source == RoleSource.PROJECT) {
+                out[entry.spec.id] = entry.spec
+            }
+        }
+        return out
+    }
+
+    private fun isTemplateResolvableForPicker(spec: String): Boolean = runCatching {
+        val loaded = LoopPlanLoader.resolve(
+            spec = spec,
+            goal = "",
+            cwd = session.cwd,
+            agentDir = session.agentDir,
+            projectTrusted = session.isProjectTrusted,
+            defaultModelSpec = "${session.model.provider}/${session.model.id}",
+            fs = session.fs,
+            preloadedRoles = emptyMap(),
+        )
+        !loaded.fromProjectConfig || session.isProjectTrusted
+    }.getOrDefault(false)
+
+    private fun buildLoopTemplatePickerItems(
+        templates: List<LoopPresetInfo>,
+        lastTemplate: String?,
+    ): List<SelectItem> {
+        val cleanLast = lastTemplate?.trim()?.takeIf { it.isNotEmpty() }
+        val lastLooksLikePath = cleanLast != null && (
+            '/' in cleanLast || '\\' in cleanLast || cleanLast.endsWith(".json", ignoreCase = true)
+            )
+        val tagged = templates.map { t ->
+            val isLast = cleanLast != null && (
+                t.id.equals(cleanLast, ignoreCase = true) ||
+                    (lastLooksLikePath && LoopPlanLoader.sameNormalizedPath(t.description, cleanLast, session.fs))
+                )
+            SelectItem(
+                value = t.id,
+                label = if (isLast) "${t.name} (上次使用)" else t.name,
+                description = t.description,
+            ) to isLast
+        }
+        val out = ArrayList<SelectItem>(tagged.size + 1)
+        val matched = tagged.firstOrNull { it.second }
+        if (matched != null) {
+            out += matched.first
+            for ((item, isLast) in tagged) {
+                if (!isLast) out += item
+            }
+        } else {
+            if (cleanLast != null && isTemplateResolvableForPicker(cleanLast)) {
+                val displayName = cleanLast
+                    .replace('\\', '/')
+                    .substringAfterLast('/')
+                    .removeSuffix(".json")
+                    .ifBlank { cleanLast }
+                out += SelectItem(
+                    value = cleanLast,
+                    label = "$displayName (上次使用)",
+                    description = cleanLast,
+                )
+            }
+            for ((item, _) in tagged) {
+                out += item
+            }
+        }
+        return out
+    }
+
     private fun openLoopStudioModal(
         initialSpec: String? = null,
         initialGoal: String = "",
@@ -3162,6 +3241,9 @@ public class InteractiveMode(
             projectTrusted = session.isProjectTrusted,
             fs = session.fs,
         )
+        val preloadedMarkdownRoles = markdownRoleMap(discoveredRoles)
+        val defaultModelSpec = "${session.model.provider}/${session.model.id}"
+        var restoredFromLastTemplateName: String? = null
         val initialDraft = if (!initialSpec.isNullOrBlank()) {
             runCatching {
                 val loaded = LoopPlanLoader.resolve(
@@ -3170,20 +3252,69 @@ public class InteractiveMode(
                     cwd = session.cwd,
                     agentDir = session.agentDir,
                     projectTrusted = session.isProjectTrusted,
-                    defaultModelSpec = "${session.model.provider}/${session.model.id}",
+                    defaultModelSpec = defaultModelSpec,
+                    fs = session.fs,
+                    preloadedRoles = preloadedMarkdownRoles,
+                )
+                val canonicalSpec = LoopPlanLoader.canonicalTemplateSpec(
+                    spec = initialSpec,
+                    loaded = loaded,
+                    cwd = session.cwd,
+                    agentDir = session.agentDir,
                     fs = session.fs,
                 )
+                if (!loaded.fromProjectConfig || session.isProjectTrusted) {
+                    recordLastLoopTemplate(canonicalSpec)
+                }
                 LoopStudioDraft.fromPlan(
                     plan = loaded.plan,
                     discoveredRoles = discoveredRoles,
                     fromProjectConfig = loaded.fromProjectConfig,
+                    templateSpec = canonicalSpec,
                 )
             }.getOrElse { err ->
                 showToast("载入模板 '$initialSpec' 失败：${err.message}", InteractiveTheme::warning)
                 LoopStudioDraft.defaultStarter(discoveredRoles, initialGoal)
             }
         } else {
-            LoopStudioDraft.defaultStarter(discoveredRoles, initialGoal)
+            val rememberedSpec = session.settingsManager.getLoopLastTemplate()
+            if (!rememberedSpec.isNullOrBlank()) {
+                runCatching {
+                    val loaded = LoopPlanLoader.resolve(
+                        spec = rememberedSpec,
+                        goal = initialGoal,
+                        cwd = session.cwd,
+                        agentDir = session.agentDir,
+                        projectTrusted = session.isProjectTrusted,
+                        defaultModelSpec = defaultModelSpec,
+                        fs = session.fs,
+                        preloadedRoles = preloadedMarkdownRoles,
+                    )
+                    if (loaded.fromProjectConfig && !session.isProjectTrusted) {
+                        throw LoopSecurityException(
+                            "Refusing to auto-load untrusted project loop plan '$rememberedSpec'",
+                        )
+                    }
+                    val canonicalSpec = LoopPlanLoader.canonicalTemplateSpec(
+                        spec = rememberedSpec,
+                        loaded = loaded,
+                        cwd = session.cwd,
+                        agentDir = session.agentDir,
+                        fs = session.fs,
+                    )
+                    restoredFromLastTemplateName = loaded.plan.name
+                    LoopStudioDraft.fromPlan(
+                        plan = loaded.plan,
+                        discoveredRoles = discoveredRoles,
+                        fromProjectConfig = loaded.fromProjectConfig,
+                        templateSpec = canonicalSpec,
+                    )
+                }.getOrElse {
+                    LoopStudioDraft.defaultStarter(discoveredRoles, initialGoal)
+                }
+            } else {
+                LoopStudioDraft.defaultStarter(discoveredRoles, initialGoal)
+            }
         }
 
         lateinit var studioModal: LoopStudioModal
@@ -3519,7 +3650,10 @@ public class InteractiveMode(
                     projectTrusted = session.isProjectTrusted,
                     fs = session.fs,
                 )
-                val items = templates.map { t -> SelectItem(t.id, t.name, t.description) }
+                val items = buildLoopTemplatePickerItems(
+                    templates = templates,
+                    lastTemplate = session.settingsManager.getLoopLastTemplate(),
+                )
                 val picker = FilterableSelectModal(
                     items = items,
                     maxVisible = 10,
@@ -3528,6 +3662,12 @@ public class InteractiveMode(
                     onSelect = { item ->
                         closeOverlay()
                         runCatching {
+                            val latestRoles = LoopRoleStore.discoverAll(
+                                cwd = session.cwd,
+                                agentDir = session.agentDir,
+                                projectTrusted = session.isProjectTrusted,
+                                fs = session.fs,
+                            )
                             val loaded = LoopPlanLoader.resolve(
                                 spec = item.value,
                                 goal = studioModal.currentDraft().goal,
@@ -3536,18 +3676,24 @@ public class InteractiveMode(
                                 projectTrusted = session.isProjectTrusted,
                                 defaultModelSpec = "${session.model.provider}/${session.model.id}",
                                 fs = session.fs,
+                                preloadedRoles = markdownRoleMap(latestRoles),
                             )
-                            val latestRoles = LoopRoleStore.discoverAll(
+                            val canonicalSpec = LoopPlanLoader.canonicalTemplateSpec(
+                                spec = item.value,
+                                loaded = loaded,
                                 cwd = session.cwd,
                                 agentDir = session.agentDir,
-                                projectTrusted = session.isProjectTrusted,
                                 fs = session.fs,
                             )
+                            if (!loaded.fromProjectConfig || session.isProjectTrusted) {
+                                recordLastLoopTemplate(canonicalSpec)
+                            }
                             onLoaded(
                                 LoopStudioDraft.fromPlan(
                                     plan = loaded.plan,
                                     discoveredRoles = latestRoles,
                                     fromProjectConfig = loaded.fromProjectConfig,
+                                    templateSpec = canonicalSpec,
                                 ),
                             )
                         }.onFailure { err ->
@@ -3585,7 +3731,7 @@ public class InteractiveMode(
                 showModalComponent("✦ 一句话 AI 起草", inputModal, widthPercent = 82, maxWidth = 90)
                 tui.renderNow()
             },
-            onSavePlan = { currentDraft, onSaved ->
+            onSavePlan = { currentDraft, _ ->
                 val idModal = TextInputModal(
                     prompt = "保存蓝图 ID（将写入 loops/<id>.json）：",
                     placeholder = "如 godot-slice-studio",
@@ -3618,7 +3764,20 @@ public class InteractiveMode(
                                         projectTrusted = session.isProjectTrusted,
                                         fs = session.fs,
                                     )
-                                    onSaved(path)
+                                    val savedSpec = LoopPlanLoader.canonicalSavedPlanSpec(
+                                        planId = cleanId,
+                                        savedPath = path,
+                                        toProject = toProject,
+                                        cwd = session.cwd,
+                                        fs = session.fs,
+                                    )
+                                    recordLastLoopTemplate(savedSpec)
+                                    studioModal.markPlanSaved(
+                                        savedPath = path,
+                                        planId = cleanId,
+                                        fromProjectConfig = toProject,
+                                        templateSpec = savedSpec,
+                                    )
                                     showToast("✓ 已保存蓝图 → $path", InteractiveTheme::success)
                                 }.onFailure { err ->
                                     showToast("保存蓝图失败：${err.message}", InteractiveTheme::error)
@@ -3645,7 +3804,14 @@ public class InteractiveMode(
             onLaunch = { plan ->
                 cancelAiDraftJob(notifyModal = false)
                 closeOverlay()
-                loopController.startPlan(plan)
+                val launchedDraft = studioModal.currentDraft()
+                val started = loopController.startPlan(plan, fromProjectConfig = launchedDraft.fromProjectConfig)
+                if (started) {
+                    val spec = launchedDraft.templateSpec?.trim()?.takeIf { it.isNotEmpty() }
+                    if (spec != null && (!launchedDraft.fromProjectConfig || session.isProjectTrusted)) {
+                        recordLastLoopTemplate(spec)
+                    }
+                }
                 tui.renderNow()
             },
             onClose = {
@@ -3653,6 +3819,7 @@ public class InteractiveMode(
                 closeOverlay()
                 tui.renderNow()
             },
+            initialStatusBanner = restoredFromLastTemplateName?.let { "✓ 已恢复上次模板「$it」" },
         )
 
         showStudio()
@@ -3844,10 +4011,11 @@ public class InteractiveMode(
                 onExecute = { loopController.handleSlashCommand("stop") },
             )
         } else {
+            val lastLoopTemplate = session.settingsManager.getLoopLastTemplate()
             entries += PaletteEntry(
                 category = PaletteCategory.LOOP,
                 label = "Loop: Open Role-First Loop Studio (AI 起草 / 角色与蓝图编排)",
-                meta = "/loop",
+                meta = if (lastLoopTemplate != null) "/loop · 上次: $lastLoopTemplate" else "/loop",
                 keywords = "loop studio role step blueprint ai draft orchestrate",
                 onExecute = { openLoopStudioModal() },
             )
@@ -3859,10 +4027,11 @@ public class InteractiveMode(
                 onExecute = { openLoopStudioModal() },
             )
             for (preset in LoopPresets.catalog) {
+                val isLast = lastLoopTemplate != null && lastLoopTemplate.equals(preset.id, ignoreCase = true)
                 entries += PaletteEntry(
                     category = PaletteCategory.LOOP,
                     label = "Loop Studio: ${preset.name}",
-                    meta = "/loop studio ${preset.id}",
+                    meta = if (isLast) "/loop studio ${preset.id} · 上次" else "/loop studio ${preset.id}",
                     keywords = "loop studio ${preset.id} ${preset.description}",
                     onExecute = {
                         openLoopStudioModal(initialSpec = preset.id)

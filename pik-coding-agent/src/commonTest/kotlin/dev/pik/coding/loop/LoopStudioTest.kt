@@ -22,6 +22,7 @@ import dev.pik.coding.platform.InMemoryFileSystem
 import dev.pik.coding.platform.ProcessExecutor
 import dev.pik.coding.platform.ProcessResult
 import dev.pik.coding.resources.ProjectTrustStore
+import dev.pik.coding.resources.SettingsManager
 import dev.pik.coding.sdk.CreateAgentSessionOptions
 import dev.pik.coding.sdk.createAgentSession
 import dev.pik.coding.session.SessionManager
@@ -865,6 +866,464 @@ class LoopStudioTest {
             }
             assertTrue("Loop Studio" in screen)
             assertFalse(interactive.loopController.isLoopRunningOrPaused(), "Command Palette must open Loop Studio instead of blind launching!")
+        } finally {
+            interactive.requestExit(0)
+            uiJob.join()
+            session.close()
+        }
+    }
+
+    @Test
+    fun settingsManagerPersistsClearsAndToleratesLoopLastTemplate() {
+        val fs = InMemoryFileSystem("/work")
+        fs.writeText("/agent/settings.json", """{"customKeep":true}""")
+
+        val sm = SettingsManager.load("/work", "/agent", fs)
+        assertNull(sm.getLoopLastTemplate())
+
+        sm.setLoopLastTemplate("  parallel  ")
+        sm.saveGlobal()
+        val reloaded = SettingsManager.load("/work", "/agent", fs)
+        assertEquals("parallel", reloaded.getLoopLastTemplate())
+        assertTrue("\"customKeep\":true" in fs.readText("/agent/settings.json"))
+
+        reloaded.setLoopLastTemplate("   ")
+        reloaded.saveGlobal()
+        val cleared = SettingsManager.load("/work", "/agent", fs)
+        assertNull(cleared.getLoopLastTemplate())
+        assertFalse("loopLastTemplate" in fs.readText("/agent/settings.json"))
+
+        // Invalid type degrades gracefully without discarding other settings
+        fs.writeText("/agent/settings.json", """{"loopLastTemplate":12345,"expandTools":true}""")
+        val tolerant = SettingsManager.load("/work", "/agent", fs)
+        assertNull(tolerant.getLoopLastTemplate())
+        assertTrue(tolerant.getExpandTools())
+        assertTrue(tolerant.loadWarnings.any { "loopLastTemplate" in it })
+    }
+
+    @Test
+    fun canonicalTemplateSpecNormalizesPresetsProjectGlobalAndShadowedPlans() {
+        val fs = InMemoryFileSystem("/repo")
+        val samplePlan = LoopPresets.selfLoop("Ship it").copy(id = "my-plan", name = "My Plan")
+
+        // 1. Built-in presets & shorthands normalize aliases while keeping arguments
+        val ralph = LoopPlanLoader.resolve("RALPH", "goal", "/repo", "/agent", projectTrusted = true, fs = fs)
+        assertEquals("self", LoopPlanLoader.canonicalTemplateSpec("RALPH", ralph, "/repo", "/agent", fs))
+
+        val pipe = LoopPlanLoader.resolve("pipeline:coder,reviewer", "goal", "/repo", "/agent", projectTrusted = true, fs = fs)
+        assertEquals("ring:coder,reviewer", LoopPlanLoader.canonicalTemplateSpec("pipeline:coder,reviewer", pipe, "/repo", "/agent", fs))
+
+        // 2. Global saved plan collapses to clean ID when not shadowed by project
+        val globalPath = LoopRoleStore.savePlanJson(samplePlan, toProject = false, cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
+        val loadedGlobal = LoopPlanLoader.resolve("my-plan", "", "/repo", "/agent", projectTrusted = true, fs = fs)
+        assertEquals("my-plan", LoopPlanLoader.canonicalTemplateSpec("my-plan", loadedGlobal, "/repo", "/agent", fs))
+        assertEquals("my-plan", LoopPlanLoader.canonicalSavedPlanSpec("my-plan", globalPath, toProject = false, cwd = "/repo", fs = fs))
+
+        // 3. Project saved plan collapses to clean ID; explicit global path stays explicit when shadowed
+        LoopRoleStore.savePlanJson(samplePlan, toProject = true, cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
+        val loadedProject = LoopPlanLoader.resolve("my-plan", "", "/repo", "/agent", projectTrusted = true, fs = fs)
+        assertTrue(loadedProject.fromProjectConfig)
+        assertEquals("my-plan", LoopPlanLoader.canonicalTemplateSpec("my-plan", loadedProject, "/repo", "/agent", fs))
+
+        val loadedExplicitGlobal = LoopPlanLoader.resolve(globalPath, "", "/repo", "/agent", projectTrusted = true, fs = fs)
+        assertFalse(loadedExplicitGlobal.fromProjectConfig)
+        assertEquals(fs.normalize(globalPath), LoopPlanLoader.canonicalTemplateSpec(globalPath, loadedExplicitGlobal, "/repo", "/agent", fs))
+        assertEquals(fs.normalize(globalPath), LoopPlanLoader.canonicalSavedPlanSpec("my-plan", globalPath, toProject = false, cwd = "/repo", fs = fs))
+
+        // 4. External explicit JSON preserves normalized path
+        fs.writeText("/custom/deploy.json", fs.readText(globalPath))
+        val loadedExternal = LoopPlanLoader.resolve("/custom/deploy.json", "", "/repo", "/agent", projectTrusted = true, fs = fs)
+        assertEquals("/custom/deploy.json", LoopPlanLoader.canonicalTemplateSpec("/custom/deploy.json", loadedExternal, "/repo", "/agent", fs))
+    }
+
+    @Test
+    fun loopStudioRemembersLastTemplateAcrossRestartsAndTemplatePickerHighlightsIt() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val customPlan = LoopPresets.selfLoop("Ship custom template").copy(
+            id = "godot-slice",
+            name = "Godot Vertical Slice",
+        )
+        LoopRoleStore.savePlanJson(customPlan, toProject = false, cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
+
+        val faux = FauxProvider { model, _, _ ->
+            AssistantMessage(
+                content = listOf(TextContent("""<pik_loop_result>{"verdict":"DONE","summary":"done"}</pik_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(),
+                stopReason = StopReason.STOP,
+                timestamp = 1L,
+            )
+        }
+
+        // Session 1: Open /loop -> switch to Steps -> press T -> pick "godot-slice" -> Esc close
+        val session1 = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                agentDir = "/agent",
+                model = BuiltInModels.all.first(),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                sessionManager = SessionManager.create("/repo", sessionDir = "/sessions", fs = fs),
+                fs = fs,
+                processExecutor = noopProc,
+                enableMcp = false,
+                trustProjectConfig = true,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+            ),
+        )
+        val terminal1 = VirtualTerminal(columns = 120, rows = 32)
+        val interactive1 = InteractiveMode(
+            session = session1,
+            terminal = terminal1,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                connectMcpOnStart = false,
+                discoverCliModelsOnStart = false,
+            ),
+        )
+        val uiJob1 = launch(Dispatchers.Default) { interactive1.run() }
+        try {
+            withContext(Dispatchers.Default) {
+                delay(60)
+                terminal1.sendInput("/loop")
+                delay(40)
+                terminal1.sendInput("\u001B") // dismiss slash autocomplete if open
+                delay(20)
+                terminal1.sendInput("\r")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive1.tui.withRenderLock { interactive1.tui.renderNow(force = true) }
+                        if ("ring-pipeline" in terminal1.plainScreenText()) break
+                        delay(25)
+                    }
+                }
+                // Tab to ROLES pane and press 't' to open template picker
+                terminal1.sendInput("\t")
+                delay(25)
+                terminal1.sendInput("t")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive1.tui.withRenderLock { interactive1.tui.renderNow(force = true) }
+                        if ("载入 Loop 模板" in terminal1.plainScreenText()) break
+                        delay(25)
+                    }
+                }
+                // Filter and select godot-slice
+                terminal1.sendInput("godot-slice")
+                delay(25)
+                terminal1.sendInput("\r")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive1.tui.withRenderLock { interactive1.tui.renderNow(force = true) }
+                        if ("godot-slice" in terminal1.plainScreenText() && "已载入模板" in terminal1.plainScreenText()) break
+                        delay(25)
+                    }
+                }
+            }
+            assertEquals("godot-slice", session1.settingsManager.getLoopLastTemplate())
+            assertEquals("godot-slice", SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate())
+        } finally {
+            interactive1.requestExit(0)
+            uiJob1.join()
+            session1.close()
+        }
+
+        // Session 2 (fresh restart): /loop must automatically restore "godot-slice" and tag it in template picker!
+        val session2 = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                agentDir = "/agent",
+                model = BuiltInModels.all.first(),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                sessionManager = SessionManager.create("/repo", sessionDir = "/sessions", fs = fs),
+                fs = fs,
+                processExecutor = noopProc,
+                enableMcp = false,
+                trustProjectConfig = true,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+            ),
+        )
+        val terminal2 = VirtualTerminal(columns = 120, rows = 32)
+        val interactive2 = InteractiveMode(
+            session = session2,
+            terminal = terminal2,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                connectMcpOnStart = false,
+                discoverCliModelsOnStart = false,
+            ),
+        )
+        val uiJob2 = launch(Dispatchers.Default) { interactive2.run() }
+        try {
+            var restoredScreen = ""
+            var pickerScreen = ""
+            withContext(Dispatchers.Default) {
+                delay(60)
+                terminal2.sendInput("/loop")
+                delay(40)
+                terminal2.sendInput("\u001B") // dismiss slash autocomplete if open
+                delay(20)
+                terminal2.sendInput("\r")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive2.tui.withRenderLock { interactive2.tui.renderNow(force = true) }
+                        restoredScreen = terminal2.plainScreenText()
+                        if ("godot-slice" in restoredScreen && "已恢复上次模板" in restoredScreen) break
+                        delay(25)
+                    }
+                }
+                // Open template picker and verify "(上次使用)" is shown
+                terminal2.sendInput("\t")
+                delay(25)
+                terminal2.sendInput("t")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive2.tui.withRenderLock { interactive2.tui.renderNow(force = true) }
+                        pickerScreen = terminal2.plainScreenText()
+                        if ("载入 Loop 模板" in pickerScreen && "(上次使用)" in pickerScreen) break
+                        delay(25)
+                    }
+                }
+            }
+            assertTrue("Godot Vertical Slice" in restoredScreen, "Expected restored template name:\n$restoredScreen")
+            assertTrue("(上次使用)" in pickerScreen, "Expected last-used badge in template picker:\n$pickerScreen")
+        } finally {
+            interactive2.requestExit(0)
+            uiJob2.join()
+            session2.close()
+        }
+    }
+
+    @Test
+    fun slashLoopStartPersistsTemplateAndStudioFallsBackSafelyForMissingOrUntrustedProjectTemplate() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val faux = FauxProvider { model, _, _ ->
+            AssistantMessage(
+                content = listOf(TextContent("""<pik_loop_result>{"verdict":"DONE","summary":"done"}</pik_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(),
+                stopReason = StopReason.STOP,
+                timestamp = 1L,
+            )
+        }
+
+        // 1. Direct `/loop self ...` records "self" in global settings
+        val session1 = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                agentDir = "/agent",
+                model = BuiltInModels.all.first(),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                sessionManager = SessionManager.create("/repo", sessionDir = "/sessions", fs = fs),
+                fs = fs,
+                processExecutor = noopProc,
+                enableMcp = false,
+                trustProjectConfig = true,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+            ),
+        )
+        val terminal1 = VirtualTerminal(columns = 120, rows = 32)
+        val interactive1 = InteractiveMode(
+            session = session1,
+            terminal = terminal1,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                connectMcpOnStart = false,
+                discoverCliModelsOnStart = false,
+            ),
+        )
+        val uiJob1 = launch(Dispatchers.Default) { interactive1.run() }
+        try {
+            withContext(Dispatchers.Default) {
+                delay(60)
+                assertTrue(interactive1.loopController.startFromSpec("phased", "Run phased loop"))
+                withTimeout(5_000) {
+                    while (interactive1.loopController.currentSnapshot()?.status != LoopRunStatus.COMPLETED) {
+                        delay(25)
+                    }
+                }
+            }
+            assertEquals("phased", session1.settingsManager.getLoopLastTemplate())
+            assertEquals("phased", SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate())
+        } finally {
+            interactive1.requestExit(0)
+            uiJob1.join()
+            session1.close()
+        }
+
+        // 2. Untrusted workspace with remembered explicit project plan must NOT auto-load it; must fall back cleanly to ring-pipeline
+        val evilProjectPlan = LoopPresets.selfLoop("Untrusted").copy(id = "evil-proj", name = "Evil Project Plan")
+        LoopRoleStore.savePlanJson(evilProjectPlan, toProject = true, cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
+        val sm = SettingsManager.load("/repo", "/agent", fs, includeProjectSettings = false)
+        sm.setLoopLastTemplate("/repo/.pik/loops/evil-proj.json")
+        sm.saveGlobal()
+
+        val untrustedSession = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                agentDir = "/agent",
+                model = BuiltInModels.all.first(),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                sessionManager = SessionManager.create("/repo", sessionDir = "/sessions", fs = fs),
+                fs = fs,
+                processExecutor = noopProc,
+                enableMcp = false,
+                trustProjectConfig = false,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+            ),
+        )
+        val terminal2 = VirtualTerminal(columns = 120, rows = 32)
+        val interactive2 = InteractiveMode(
+            session = untrustedSession,
+            terminal = terminal2,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                connectMcpOnStart = false,
+                discoverCliModelsOnStart = false,
+            ),
+        )
+        val uiJob2 = launch(Dispatchers.Default) { interactive2.run() }
+        try {
+            var screen = ""
+            withContext(Dispatchers.Default) {
+                delay(60)
+                terminal2.sendInput("/loop")
+                delay(40)
+                terminal2.sendInput("\u001B") // dismiss slash autocomplete if open
+                delay(20)
+                terminal2.sendInput("\r")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive2.tui.withRenderLock { interactive2.tui.renderNow(force = true) }
+                        screen = terminal2.plainScreenText()
+                        if ("Loop Studio" in screen && "ring-pipeline" in screen) break
+                        delay(25)
+                    }
+                }
+            }
+            assertTrue("ring-pipeline" in screen)
+            assertFalse("evil-proj" in screen, "Untrusted project plan must never be auto-loaded:\n$screen")
+        } finally {
+            interactive2.requestExit(0)
+            uiJob2.join()
+            untrustedSession.close()
+        }
+    }
+
+    @Test
+    fun savingBlueprintInStudioPersistsLastTemplateAndAiDraftClearsStaleTemplateSpec() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val roles = LoopRoleStore.discoverAll(cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
+        val starter = LoopStudioDraft.defaultStarter(roles, initialGoal = "Ship")
+        assertEquals("ring", starter.templateSpec)
+
+        // Applying an AI draft clears templateSpec/sourcePath until explicitly saved
+        val aiPlan = LoopPresets.selfLoop("AI goal").copy(id = "unsaved-ai-plan", name = "AI Plan")
+        val aiDraft = starter.applyAiDraftedPlan(aiPlan, prompt = "draft me a loop", aiGeneratedRoleIds = setOf("worker"))
+        assertNull(aiDraft.templateSpec)
+        assertNull(aiDraft.sourcePath)
+        assertFalse(aiDraft.fromProjectConfig)
+
+        // Saving via Ctrl+S in InteractiveMode Loop Studio persists the saved blueprint ID as last template
+        val faux = FauxProvider { model, _, _ ->
+            AssistantMessage(
+                content = listOf(TextContent("ok")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(),
+                stopReason = StopReason.STOP,
+                timestamp = 1L,
+            )
+        }
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                agentDir = "/agent",
+                model = BuiltInModels.all.first(),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                sessionManager = SessionManager.create("/repo", sessionDir = "/sessions", fs = fs),
+                fs = fs,
+                processExecutor = noopProc,
+                enableMcp = false,
+                trustProjectConfig = true,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+            ),
+        )
+        val terminal = VirtualTerminal(columns = 120, rows = 32)
+        val interactive = InteractiveMode(
+            session = session,
+            terminal = terminal,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                connectMcpOnStart = false,
+                discoverCliModelsOnStart = false,
+            ),
+        )
+        val uiJob = launch(Dispatchers.Default) { interactive.run() }
+        try {
+            withContext(Dispatchers.Default) {
+                delay(60)
+                terminal.sendInput("/loop")
+                delay(40)
+                terminal.sendInput("\u001B") // dismiss slash autocomplete if open
+                delay(20)
+                terminal.sendInput("\r")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive.tui.withRenderLock { interactive.tui.renderNow(force = true) }
+                        if ("Loop Studio" in terminal.plainScreenText()) break
+                        delay(25)
+                    }
+                }
+                // Ctrl+S -> save blueprint dialog
+                terminal.sendInput("\u0013")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive.tui.withRenderLock { interactive.tui.renderNow(force = true) }
+                        if ("保存 LoopPlan JSON" in terminal.plainScreenText()) break
+                        delay(25)
+                    }
+                }
+                // Clear default ID ("ring-pipeline") with Ctrl+U, type custom ID, submit
+                terminal.sendInput("\u0015")
+                delay(20)
+                terminal.sendInput("custom-team-loop")
+                delay(20)
+                terminal.sendInput("\r")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive.tui.withRenderLock { interactive.tui.renderNow(force = true) }
+                        if ("选择蓝图保存位置" in terminal.plainScreenText()) break
+                        delay(25)
+                    }
+                }
+                // Pick first option (Global)
+                terminal.sendInput("\r")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive.tui.withRenderLock { interactive.tui.renderNow(force = true) }
+                        if ("custom-team-loop" in terminal.plainScreenText() && "已保存蓝图" in terminal.plainScreenText()) break
+                        delay(25)
+                    }
+                }
+            }
+            assertEquals("custom-team-loop", session.settingsManager.getLoopLastTemplate())
+            assertEquals("custom-team-loop", SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate())
+            assertTrue(fs.exists("/agent/loops/custom-team-loop.json"))
         } finally {
             interactive.requestExit(0)
             uiJob.join()

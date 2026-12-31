@@ -368,6 +368,18 @@ private suspend fun handleRun(
             ),
             scope = scope,
         )
+        if (!loaded.fromProjectConfig || trusted) {
+            val canonicalSpec = LoopPlanLoader.canonicalTemplateSpec(
+                spec = parsed.spec,
+                loaded = loaded,
+                cwd = config.cwd,
+                agentDir = config.agentDir,
+                fs = config.fs,
+            )
+            if (host.settingsManager.setLoopLastTemplate(canonicalSpec)) {
+                runCatching { host.settingsManager.saveGlobal() }
+            }
+        }
         unregisterShutdown = config.onRegisterShutdown?.invoke {
             runCatching { handle.stop("Interrupted by shutdown signal") }
             runCatching { handle.awaitCompletion() }

@@ -61,16 +61,28 @@ public data class PikSettings(
     val hardwareCursor: Boolean = false,
     val inputFeedback: String = "full",
     val loopDebugSessionParams: Boolean = false,
+    val loopLastTemplate: String? = null,
     val cliBackends: CliBackendsSettings = CliBackendsSettings(),
 ) {
     internal fun sanitized(): PikSettings {
         val cleanRetry = retry.sanitized()
         val cleanFeedback = normalizeInputFeedbackValue(inputFeedback)
+        val cleanLastLoopTemplate = loopLastTemplate?.trim()?.takeIf { it.isNotEmpty() }
         val cleanCli = cliBackends.sanitized()
-        return if (cleanRetry === retry && cleanFeedback == inputFeedback && cleanCli == cliBackends) {
+        return if (
+            cleanRetry === retry &&
+            cleanFeedback == inputFeedback &&
+            cleanLastLoopTemplate == loopLastTemplate &&
+            cleanCli == cliBackends
+        ) {
             this
         } else {
-            copy(retry = cleanRetry, inputFeedback = cleanFeedback, cliBackends = cleanCli)
+            copy(
+                retry = cleanRetry,
+                inputFeedback = cleanFeedback,
+                loopLastTemplate = cleanLastLoopTemplate,
+                cliBackends = cleanCli,
+            )
         }
     }
 }
@@ -118,6 +130,7 @@ public class SettingsManager private constructor(
     public fun getHardwareCursor(): Boolean = settings.hardwareCursor
     public fun getInputFeedback(): String = normalizeInputFeedbackValue(settings.inputFeedback)
     public fun getLoopDebugSessionParams(): Boolean = settings.loopDebugSessionParams
+    public fun getLoopLastTemplate(): String? = settings.loopLastTemplate
     public fun getCliBackendsSettings(): CliBackendsSettings = settings.cliBackends
 
     public fun setTheme(theme: String?) = lock.withLock {
@@ -170,6 +183,22 @@ public class SettingsManager private constructor(
     public fun setLoopDebugSessionParams(enabled: Boolean) = lock.withLock {
         settings = settings.copy(loopDebugSessionParams = enabled)
         globalSettings = globalSettings.copy(loopDebugSessionParams = enabled)
+    }
+
+    /**
+     * Updates the remembered last-used loop template.
+     * Returns `true` if either in-memory or global persisted state actually changed, allowing callers
+     * to skip redundant `saveGlobal()` disk I/O when repeating the same template.
+     */
+    public fun setLoopLastTemplate(templateSpec: String?): Boolean = lock.withLock {
+        val norm = templateSpec?.trim()?.takeIf { it.isNotEmpty() }
+        if (settings.loopLastTemplate == norm && globalSettings.loopLastTemplate == norm) {
+            return@withLock false
+        }
+        settings = settings.copy(loopLastTemplate = norm)
+        globalSettings = globalSettings.copy(loopLastTemplate = norm)
+        if (norm == null) clearedGlobalKeys.add("loopLastTemplate") else clearedGlobalKeys.remove("loopLastTemplate")
+        true
     }
 
     public fun setDefaultModel(provider: String?, modelId: String?) = lock.withLock {
@@ -426,6 +455,7 @@ public class SettingsManager private constructor(
                 hardwareCursor = boolOrDefault("hardwareCursor", defaults.hardwareCursor),
                 inputFeedback = stringOrDefault("inputFeedback", defaults.inputFeedback),
                 loopDebugSessionParams = boolOrDefault("loopDebugSessionParams", defaults.loopDebugSessionParams),
+                loopLastTemplate = optionalString("loopLastTemplate"),
                 cliBackends = decodeFieldOrDefault("cliBackends", defaults.cliBackends) { raw ->
                     PikAiJson.decodeFromJsonElement(CliBackendsSettings.serializer(), raw)
                 },

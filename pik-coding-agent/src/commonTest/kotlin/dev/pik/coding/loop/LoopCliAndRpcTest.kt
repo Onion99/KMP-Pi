@@ -15,6 +15,7 @@ import dev.pik.coding.modes.runRpcMode
 import dev.pik.coding.platform.InMemoryFileSystem
 import dev.pik.coding.platform.ProcessExecutor
 import dev.pik.coding.platform.ProcessResult
+import dev.pik.coding.resources.SettingsManager
 import dev.pik.coding.sdk.CreateAgentSessionOptions
 import dev.pik.coding.sdk.createAgentSession
 import dev.pik.coding.session.SessionManager
@@ -113,6 +114,11 @@ class LoopCliAndRpcTest {
         assertTrue(parsedEvents.any { it["type"]?.jsonPrimitive?.contentOrNull == "loop_run_started" })
         assertTrue(parsedEvents.any { it["type"]?.jsonPrimitive?.contentOrNull == "loop_step_completed" })
         assertTrue(parsedEvents.any { it["type"]?.jsonPrimitive?.contentOrNull == "loop_run_completed" })
+        assertEquals(
+            "self",
+            SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate(),
+            "CLI loop run should persist last used template",
+        )
 
         // 3. list --json
         val listOut = StringBuilder()
@@ -305,6 +311,11 @@ class LoopCliAndRpcTest {
         assertEquals(true, r4["success"]?.jsonPrimitive?.booleanOrNull, "Immediate loop_start after loop_stop must succeed: $r4")
         readUntil { "\"type\":\"loop_run_completed\"" in it && "\"rpc-restart-3\"" in it }
         assertEquals(1, restartExecutions)
+        assertEquals(
+            "self",
+            SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate(),
+            "RPC loop_start with spec should persist last used template",
+        )
 
         inCh.close()
         rpcJob.join()

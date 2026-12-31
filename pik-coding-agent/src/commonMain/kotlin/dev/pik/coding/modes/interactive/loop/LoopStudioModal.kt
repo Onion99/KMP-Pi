@@ -75,6 +75,7 @@ public class LoopStudioModal(
     private val onSavePlan: (draft: LoopStudioDraft, onSaved: (String) -> Unit) -> Unit = { _, _ -> },
     private val onLaunch: (plan: LoopPlan) -> Unit = {},
     private val onClose: () -> Unit = {},
+    initialStatusBanner: String? = null,
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
@@ -99,7 +100,7 @@ public class LoopStudioModal(
     private var aiProgress: LoopAiDraftProgress? = null
     private var aiSpinnerTick: Int = 0
 
-    private var statusBanner: String? = null
+    private var statusBanner: String? = initialStatusBanner
     private var statusBannerIsError: Boolean = false
     private var escCloseArmed: Boolean = false
 
@@ -136,6 +137,24 @@ public class LoopStudioModal(
     public fun setFocusForTest(newFocus: StudioFocus) {
         focus = newFocus
         roleFilterEditing = false
+    }
+
+    public fun markPlanSaved(
+        savedPath: String,
+        planId: String = draft.planId,
+        fromProjectConfig: Boolean = draft.fromProjectConfig,
+        templateSpec: String? = draft.templateSpec,
+    ) {
+        draft = draft.copy(
+            planId = planId,
+            sourcePath = savedPath,
+            fromProjectConfig = fromProjectConfig,
+            templateSpec = templateSpec?.trim()?.takeIf { it.isNotEmpty() },
+            dirty = false,
+        )
+        recomputeDerived()
+        statusBanner = "✓ 已保存蓝图 → $savedPath"
+        statusBannerIsError = false
     }
 
     public fun setAiDraftPrompt(text: String) {
@@ -348,9 +367,7 @@ public class LoopStudioModal(
             "ctrl+s" -> {
                 if (aiDrafting) return
                 onSavePlan(draft) { savedPath ->
-                    draft = draft.copy(sourcePath = savedPath, dirty = false)
-                    statusBanner = "✓ 已保存蓝图 → $savedPath"
-                    statusBannerIsError = false
+                    markPlanSaved(savedPath = savedPath)
                 }
                 return
             }

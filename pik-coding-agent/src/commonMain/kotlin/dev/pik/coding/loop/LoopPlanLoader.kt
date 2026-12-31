@@ -31,9 +31,10 @@ public object LoopPlanLoader {
         maxIterationsOverride: Int? = null,
         verifierCommandOverride: String? = null,
         fs: FileSystem = defaultFileSystem(),
+        preloadedRoles: Map<String, RoleSpec>? = null,
     ): LoadedLoopPlan {
         val trimmed = spec.trim()
-        val discoveredRoles = loadMarkdownRoles(cwd = cwd, agentDir = agentDir, projectTrusted = projectTrusted, fs = fs)
+        val discoveredRoles = preloadedRoles ?: loadMarkdownRoles(cwd = cwd, agentDir = agentDir, projectTrusted = projectTrusted, fs = fs)
 
         // 1. Explicit JSON path
         val explicitCandidate = if (trimmed.endsWith(".json", ignoreCase = true) || '/' in trimmed || '\\' in trimmed) {
@@ -275,6 +276,110 @@ public object LoopPlanLoader {
             plan.guardrails
         }
         return plan.copy(goal = nextGoal, guardrails = nextGuardrails)
+    }
+
+    /**
+     * Normalizes a resolved loop template/preset into a portable spec string suitable for
+     * persisting as the user's last-used loop template:
+     * - Built-in presets & shorthands normalize alias prefixes (`ralph` -> `self`, etc.) while keeping `:args`.
+     * - Direct `.json` children of `<cwd>/.pik/loops` collapse to their safe template ID so trust gates
+     *   remain enforced and switching projects degrades cleanly.
+     * - Direct `.json` children of `<agentDir>/loops` collapse to their safe template ID unless shadowed
+     *   by a project-local `.pik/loops/<id>.json` file, in which case the explicit global path is preserved.
+     * - Explicit external `.json` paths preserve their normalized path.
+     */
+    public fun canonicalTemplateSpec(
+        spec: String,
+        loaded: LoadedLoopPlan,
+        cwd: String,
+        agentDir: String? = null,
+        fs: FileSystem = defaultFileSystem(),
+    ): String {
+        if (loaded.sourceLabel.startsWith("preset:")) {
+            val raw = loaded.sourceLabel.removePrefix("preset:").trim().ifEmpty { spec.trim() }
+            return canonicalPresetSpec(raw)
+        }
+        val sourcePath = loaded.plan.sourcePath?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return spec.trim()
+        val normSource = fs.normalize(sourcePath)
+        val globalLoopsDir = fs.resolve(resolveAgentDir(agentDir, fs), "loops")
+        val projLoopsDir = fs.resolve(cwd, ".pik/loops")
+
+        if (!loaded.fromProjectConfig) {
+            val globalId = directChildPlanId(normSource, globalLoopsDir, fs)
+            if (globalId != null) {
+                val projShadow = fs.resolve(projLoopsDir, "$globalId.json")
+                val shadowedByProject = fs.exists(projShadow) &&
+                    fs.isFile(projShadow) &&
+                    !sameNormalizedPath(projShadow, normSource, fs)
+                return if (shadowedByProject) normSource else globalId
+            }
+            return normSource
+        }
+
+        val projId = directChildPlanId(normSource, projLoopsDir, fs)
+        return projId ?: normSource
+    }
+
+    /**
+     * Computes the canonical template spec for a plan saved via [LoopRoleStore.savePlanJson].
+     */
+    public fun canonicalSavedPlanSpec(
+        planId: String,
+        savedPath: String,
+        toProject: Boolean,
+        cwd: String,
+        fs: FileSystem = defaultFileSystem(),
+    ): String {
+        val cleanId = planId.trim()
+        if (toProject) return cleanId
+        val normSaved = fs.normalize(savedPath)
+        val projShadow = fs.resolve(cwd, ".pik/loops/$cleanId.json")
+        val shadowedByProject = fs.exists(projShadow) &&
+            fs.isFile(projShadow) &&
+            !sameNormalizedPath(projShadow, normSaved, fs)
+        return if (shadowedByProject) normSaved else cleanId
+    }
+
+    private fun canonicalPresetSpec(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return "self"
+        val colonIdx = trimmed.indexOf(':')
+        val rawKind = (if (colonIdx > 0) trimmed.substring(0, colonIdx) else trimmed).lowercase()
+        val canonicalKind = when (rawKind) {
+            "ralph" -> "self"
+            "pipeline" -> "ring"
+            "nested" -> "phased"
+            "dual" -> "parallel"
+            "dual-worktree" -> "parallel-worktree"
+            "forkjoin" -> "fork-join"
+            else -> rawKind
+        }
+        return if (colonIdx > 0) "$canonicalKind:${trimmed.substring(colonIdx + 1)}" else canonicalKind
+    }
+
+    private fun directChildPlanId(sourcePath: String, loopsDir: String, fs: FileSystem): String? =
+        directChildPlanIdSingle(sourcePath, loopsDir, fs)
+            ?: directChildPlanIdSingle(fs.realPath(sourcePath), fs.realPath(loopsDir), fs)
+
+    private fun directChildPlanIdSingle(sourcePath: String, loopsDir: String, fs: FileSystem): String? {
+        val normSource = fs.normalize(sourcePath).replace('\\', '/')
+        val normDir = fs.normalize(loopsDir).replace('\\', '/').trimEnd('/')
+        val prefix = "$normDir/"
+        if (!normSource.startsWith(prefix, ignoreCase = true)) return null
+        val rel = normSource.substring(prefix.length)
+        if ('/' in rel || !rel.endsWith(".json", ignoreCase = true)) return null
+        val baseName = rel.dropLast(5)
+        return baseName.takeIf { it.isNotEmpty() && LoopRoleStore.isValidSafeId(it) }
+    }
+
+    internal fun sameNormalizedPath(a: String, b: String, fs: FileSystem): Boolean {
+        val na = fs.normalize(a).replace('\\', '/').lowercase()
+        val nb = fs.normalize(b).replace('\\', '/').lowercase()
+        if (na == nb) return true
+        val ra = fs.realPath(a).replace('\\', '/').lowercase()
+        val rb = fs.realPath(b).replace('\\', '/').lowercase()
+        return ra == rb
     }
 
     internal fun isProjectPlanPath(

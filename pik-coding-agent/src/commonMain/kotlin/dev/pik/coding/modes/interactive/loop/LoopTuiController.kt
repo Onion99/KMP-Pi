@@ -174,7 +174,20 @@ public class LoopTuiController(
             onNotice("Failed to resolve loop '$spec': ${t.message}", false, true)
             return false
         }
-        return startPlan(loaded.plan, fromProjectConfig = loaded.fromProjectConfig, startPaused = startPaused)
+        val started = startPlan(loaded.plan, fromProjectConfig = loaded.fromProjectConfig, startPaused = startPaused)
+        if (started && (!loaded.fromProjectConfig || hostSession.isProjectTrusted)) {
+            val canonicalSpec = LoopPlanLoader.canonicalTemplateSpec(
+                spec = spec,
+                loaded = loaded,
+                cwd = hostSession.cwd,
+                agentDir = hostSession.agentDir,
+                fs = hostSession.fs,
+            )
+            if (hostSession.settingsManager.setLoopLastTemplate(canonicalSpec)) {
+                runCatching { hostSession.settingsManager.saveGlobal() }
+            }
+        }
+        return started
     }
 
     public fun startPlan(
@@ -548,9 +561,20 @@ public class LoopTuiController(
                     projectTrusted = hostSession.isProjectTrusted,
                     fs = hostSession.fs,
                 )
+                val lastTemplate = hostSession.settingsManager.getLoopLastTemplate()
                 val body = buildString {
                     appendLine("Presets & Templates:")
-                    for (t in templates) appendLine("  - ${t.id}: ${t.description}")
+                    for (t in templates) {
+                        val isLast = lastTemplate != null && (
+                            t.id.equals(lastTemplate, ignoreCase = true) ||
+                                (
+                                    ('/' in lastTemplate || '\\' in lastTemplate || lastTemplate.endsWith(".json", ignoreCase = true)) &&
+                                        LoopPlanLoader.sameNormalizedPath(t.description, lastTemplate, hostSession.fs)
+                                    )
+                            )
+                        val lastTag = if (isLast) " [last]" else ""
+                        appendLine("  - ${t.id}$lastTag: ${t.description}")
+                    }
                     appendLine("Persisted Runs (${runs.size}):")
                     if (runs.isEmpty()) appendLine("  (none)")
                     else for (r in runs.take(10)) {

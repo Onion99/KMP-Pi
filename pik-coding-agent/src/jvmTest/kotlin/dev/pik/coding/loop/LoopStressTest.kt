@@ -25,6 +25,7 @@ import dev.pik.coding.platform.InMemoryFileSystem
 import dev.pik.coding.platform.ProcessExecutor
 import dev.pik.coding.platform.ProcessResult
 import dev.pik.coding.platform.defaultFileSystem
+import dev.pik.coding.resources.SettingsManager
 import dev.pik.coding.sdk.CreateAgentSessionOptions
 import dev.pik.coding.sdk.createAgentSession
 import dev.pik.coding.session.SessionManager
@@ -1132,6 +1133,91 @@ class LoopStressTest {
             }
             assertEquals(0, live.get(), "Zero leaked CLI processes after closeAll()")
             assertEquals(spawns.get(), closes.get(), "Every spawned CLI process must be closed exactly once")
+        }
+    }
+
+    /**
+     * Stress test 10: High-concurrency real-disk NTFS persistence & resolution of `loopLastTemplate`.
+     * 8 concurrent coroutines x 50 rounds (400 ops) concurrently update `loopLastTemplate` via
+     * `SettingsManager.saveGlobal()`, reload `SettingsManager.load()`, and resolve/canonicalize templates
+     * on real NTFS disk. Asserts zero errors, zero JSON corruption warnings, and exact final consistency.
+     */
+    @Test
+    fun concurrentLastLoopTemplatePersistenceAndResolutionNtfsStress(): Unit = runBlocking(Dispatchers.Default) {
+        val tempRoot = Files.createTempDirectory("pik-loop-tpl-stress-").toAbsolutePath().toString()
+        val fs = defaultFileSystem()
+        val cwd = fs.resolve(tempRoot, "repo")
+        val agentDir = fs.resolve(tempRoot, "agent")
+        fs.mkdirs(cwd)
+        fs.mkdirs(agentDir)
+        try {
+            val templates = (0 until 8).map { idx ->
+                val id = "stress-tpl-$idx"
+                val plan = LoopPresets.selfLoop("Stress goal $idx").copy(id = id, name = "Stress Template $idx")
+                LoopRoleStore.savePlanJson(plan, toProject = false, cwd = cwd, agentDir = agentDir, projectTrusted = true, fs = fs)
+                id
+            }
+            val sharedSettings = SettingsManager.load(cwd = cwd, agentDir = agentDir, fs = fs, includeProjectSettings = false)
+            val completedOps = AtomicLong(0L)
+            val skippedRedundantWrites = AtomicLong(0L)
+            val errors = AtomicInteger(0)
+
+            withTimeout(30_000L) {
+                (0 until 8).map { worker ->
+                    async(Dispatchers.Default) {
+                        repeat(50) { round ->
+                            try {
+                                val targetSpec = templates[(worker + round) % templates.size]
+                                val loaded = LoopPlanLoader.resolve(
+                                    spec = targetSpec,
+                                    goal = "",
+                                    cwd = cwd,
+                                    agentDir = agentDir,
+                                    projectTrusted = true,
+                                    fs = fs,
+                                    preloadedRoles = emptyMap(),
+                                )
+                                val canonical = LoopPlanLoader.canonicalTemplateSpec(
+                                    spec = targetSpec,
+                                    loaded = loaded,
+                                    cwd = cwd,
+                                    agentDir = agentDir,
+                                    fs = fs,
+                                )
+                                assertEquals(targetSpec, canonical)
+                                if (sharedSettings.setLoopLastTemplate(canonical)) {
+                                    sharedSettings.saveGlobal()
+                                } else {
+                                    skippedRedundantWrites.incrementAndGet()
+                                }
+                                val reloaded = SettingsManager.load(cwd = cwd, agentDir = agentDir, fs = fs, includeProjectSettings = false)
+                                assertTrue(
+                                    reloaded.loadWarnings.isEmpty(),
+                                    "Concurrent settings.json read must never see torn JSON: ${reloaded.loadWarnings}",
+                                )
+                                val seen = reloaded.getLoopLastTemplate()
+                                assertTrue(seen == null || seen in templates, "Unexpected loopLastTemplate value: $seen")
+                                completedOps.incrementAndGet()
+                            } catch (t: Throwable) {
+                                errors.incrementAndGet()
+                                throw t
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            assertEquals(0, errors.get(), "Zero errors expected under concurrent NTFS settings persistence stress")
+            assertEquals(400L, completedOps.get(), "All 400 concurrent operations must complete")
+
+            // Final deterministic write + reload check
+            sharedSettings.setLoopLastTemplate("stress-tpl-7")
+            sharedSettings.saveGlobal()
+            val finalReloaded = SettingsManager.load(cwd = cwd, agentDir = agentDir, fs = fs, includeProjectSettings = false)
+            assertTrue(finalReloaded.loadWarnings.isEmpty())
+            assertEquals("stress-tpl-7", finalReloaded.getLoopLastTemplate())
+        } finally {
+            runCatching { File(tempRoot).deleteRecursively() }
         }
     }
 }

@@ -69,6 +69,7 @@ public data class LoopStudioDraft(
     val fromProjectConfig: Boolean = false,
     val dirty: Boolean = false,
     val lastAiDraftPrompt: String? = null,
+    val templateSpec: String? = null,
 ) {
     /**
      * Returns all role IDs referenced by [LoopNode.Step] nodes in deterministic DFS blueprint order.
@@ -624,6 +625,9 @@ public data class LoopStudioDraft(
             root = plan.root,
             guardrails = plan.guardrails,
             initialBlackboard = plan.initialBlackboard,
+            sourcePath = null,
+            fromProjectConfig = false,
+            templateSpec = null,
             dirty = true,
             lastAiDraftPrompt = prompt.trim(),
         )
@@ -704,6 +708,7 @@ public data class LoopStudioDraft(
             discoveredRoles: List<RoleEntry>,
             fromProjectConfig: Boolean = false,
             aiDraftRoleIds: Set<String> = emptySet(),
+            templateSpec: String? = null,
         ): LoopStudioDraft {
             val map = LinkedHashMap<String, RoleEntry>()
             for (r in discoveredRoles) {
@@ -736,6 +741,7 @@ public data class LoopStudioDraft(
                 sourcePath = plan.sourcePath,
                 fromProjectConfig = fromProjectConfig,
                 dirty = false,
+                templateSpec = templateSpec?.trim()?.takeIf { it.isNotEmpty() },
             )
         }
 
@@ -744,7 +750,7 @@ public data class LoopStudioDraft(
             initialGoal: String = "",
         ): LoopStudioDraft {
             val starter = LoopPresets.ringPipeline(goal = initialGoal)
-            return fromPlan(starter, discoveredRoles)
+            return fromPlan(starter, discoveredRoles, templateSpec = "ring")
         }
 
         public fun autoConfigureParallelWorkspaces(

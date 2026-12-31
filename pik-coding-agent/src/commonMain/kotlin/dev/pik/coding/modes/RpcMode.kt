@@ -13,6 +13,7 @@ import dev.pik.coding.compaction.CompactionResult
 import dev.pik.coding.extensions.ExtensionUiContext
 import dev.pik.coding.extensions.ExtensionUiNotifyLevel
 import dev.pik.coding.loop.DirectiveMode
+import dev.pik.coding.loop.LoadedLoopPlan
 import dev.pik.coding.loop.LoopLedgerStore
 import dev.pik.coding.loop.LoopOrchestrator
 import dev.pik.coding.loop.LoopPlan
@@ -1009,8 +1010,10 @@ private suspend fun handleRpcCommand(
             val debugSessionParams = cmd["debugSessionParams"]?.jsonPrimitive?.booleanOrNull
             val explicitRunId = cmd["runId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
+            val loadedFromSpec: LoadedLoopPlan?
             val (plan, fromProject) = when {
                 planElem != null && planElem !is JsonNull -> {
+                    loadedFromSpec = null
                     PikAiJson.decodeFromJsonElement(LoopPlan.serializer(), planElem) to false
                 }
                 spec != null -> {
@@ -1024,6 +1027,7 @@ private suspend fun handleRpcCommand(
                         verifierCommandOverride = verifier,
                         fs = session.fs,
                     )
+                    loadedFromSpec = loaded
                     loaded.plan to loaded.fromProjectConfig
                 }
                 else -> return emit(rpcError(id, type, "Missing 'plan' or 'spec'"))
@@ -1038,6 +1042,18 @@ private suspend fun handleRpcCommand(
             )
             val handle = loopHolder.startLocked(scope, emitRawLine) {
                 LoopOrchestrator.start(host = host, plan = plan, options = options, scope = scope)
+            }
+            if (spec != null && loadedFromSpec != null && (!fromProject || session.isProjectTrusted)) {
+                val canonicalSpec = LoopPlanLoader.canonicalTemplateSpec(
+                    spec = spec,
+                    loaded = loadedFromSpec,
+                    cwd = session.cwd,
+                    agentDir = session.agentDir,
+                    fs = session.fs,
+                )
+                if (session.settingsManager.setLoopLastTemplate(canonicalSpec)) {
+                    runCatching { session.settingsManager.saveGlobal() }
+                }
             }
             emit(
                 rpcSuccess(
