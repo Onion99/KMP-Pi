@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="Pik — AI发展太快了，咱们好好睡觉吧。">
+  <defs>
+    <radialGradient id="wash-rose" cx="24%" cy="30%" r="48%">
+      <stop offset="0%" stop-color="#DE7E91" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#DE7E91" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="wash-cerulean" cx="78%" cy="72%" r="50%">
+      <stop offset="0%" stop-color="#84B0CA" stop-opacity="0.17" />
+      <stop offset="100%" stop-color="#84B0CA" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="wash-sage" cx="50%" cy="18%" r="42%">
+      <stop offset="0%" stop-color="#7EB7A0" stop-opacity="0.09" />
+      <stop offset="100%" stop-color="#7EB7A0" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="feathered-rule" x1="200" y1="146" x2="760" y2="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2D2C3C" stop-opacity="0" />
+      <stop offset="22%" stop-color="#84B0CA" stop-opacity="0.65" />
+      <stop offset="50%" stop-color="#DE7E91" stop-opacity="1" />
+      <stop offset="78%" stop-color="#7EB7A0" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#2D2C3C" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="orbit-stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#DE7E91" stop-opacity="0.32" />
+      <stop offset="50%" stop-color="#84B0CA" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#7EB7A0" stop-opacity="0.28" />
+    </linearGradient>
+    <clipPath id="card-clip">
+      <rect x="0.5" y="0.5" width="959" height="279" rx="16" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <rect width="960" height="280" fill="#11131A" />
+    <rect width="960" height="280" fill="url(#wash-rose)" />
+    <rect width="960" height="280" fill="url(#wash-cerulean)" />
+    <rect width="960" height="280" fill="url(#wash-sage)" />
+
+    <circle cx="116" cy="240" r="142" fill="none" stroke="url(#orbit-stroke)" stroke-width="1" />
+    <circle cx="848" cy="40" r="154" fill="none" stroke="url(#orbit-stroke)" stroke-width="1" />
+    <path d="M 76 140 C 138 66, 206 66, 246 140" fill="none" stroke="#4F495E" stroke-opacity="0.28" stroke-width="1" />
+    <path d="M 714 140 C 754 214, 822 214, 884 140" fill="none" stroke="#4F495E" stroke-opacity="0.28" stroke-width="1" />
+
+    <path d="M 28 38 L 28 28 L 38 28" fill="none" stroke="#4F495E" stroke-opacity="0.6" stroke-width="1" />
+    <path d="M 922 28 L 932 28 L 932 38" fill="none" stroke="#4F495E" stroke-opacity="0.6" stroke-width="1" />
+    <path d="M 28 242 L 28 252 L 38 252" fill="none" stroke="#4F495E" stroke-opacity="0.6" stroke-width="1" />
+    <path d="M 922 252 L 932 252 L 932 242" fill="none" stroke="#4F495E" stroke-opacity="0.6" stroke-width="1" />
+  </g>
+
+  <rect x="0.5" y="0.5" width="959" height="279" rx="16" fill="none" stroke="#2D2C3C" stroke-width="1" />
+
+  <text x="480" y="52" text-anchor="middle"
+        font-family="'JetBrains Mono', 'Cascadia Code', Consolas, monospace"
+        font-size="12" font-weight="500" letter-spacing="3.2" fill="#9B96A8">
+    KOTLIN MULTIPLATFORM · CODING AGENT
+  </text>
+
+  <text x="480" y="118" text-anchor="middle"
+        font-family="'Inter', 'SF Pro Display', 'Segoe UI', -apple-system, sans-serif"
+        font-size="62" font-weight="700" letter-spacing="-1.5" fill="#EBE6DD">
+    Pik
+  </text>
+
+  <rect x="200" y="145" width="560" height="2" rx="1" fill="url(#feathered-rule)" />
+  <rect x="476.5" y="142.5" width="7" height="7" transform="rotate(45 480 146)" fill="#DE7E91" />
+
+  <text x="480" y="196" text-anchor="middle"
+        font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif"
+        font-size="24" font-weight="600" letter-spacing="1.4" fill="#EBE6DD">
+    AI发展太快了，咱们好好睡觉吧。
+  </text>
+
+  <g font-family="'PingFang SC', 'Microsoft YaHei UI', 'JetBrains Mono', sans-serif" font-size="13.5" fill="#AEA8A2">
+    <circle cx="238" cy="239" r="3.2" fill="#DE7E91" />
+    <text x="249" y="243.5">本机订阅 CLI 直连</text>
+
+    <circle cx="416" cy="239" r="3.2" fill="#7EB7A0" />
+    <text x="427" y="243.5">Loop AST 自主循环</text>
+
+    <circle cx="602" cy="239" r="3.2" fill="#84B0CA" />
+    <text x="613" y="243.5">离线 pik --demo</text>
+  </g>
+</svg>

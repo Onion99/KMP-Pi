@@ -1,40 +1,61 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pik-hero-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/pik-hero-light.svg" />
+    <img alt="Pik — AI发展太快了，咱们好好睡觉吧。" src="docs/assets/pik-hero-light.svg" width="100%" />
+  </picture>
+</p>
+
+<div align="center">
+
+参考 [Pi](https://pi.dev) 实现的 Kotlin Multiplatform 编码 Agent。<br />
+把多轮修改、审查和验收交给后台自主循环，你去打游戏、看剧或摸鱼。
+
+<p>
   <img alt="Kotlin Multiplatform" src="https://img.shields.io/badge/Kotlin-Multiplatform-7F52FF?style=flat-square&logo=kotlin&logoColor=white" />
+  <img alt="JDK 17+" src="https://img.shields.io/badge/JDK-17%2B-4B5563?style=flat-square" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
 </p>
 
-# Pik
+[启动开玩](#启动开玩) &nbsp;·&nbsp; [CLI 模式支持](#cli-模式支持) &nbsp;·&nbsp; [Loop 模式与 AST 编写](#loop-模式与-ast-编写)
 
-<p align="center"><strong>AI发展太快了，咱们好好睡觉吧。</strong></p>
+</div>
 
-Pik 是参考 [Pi](https://pi.dev) 实现的 Kotlin Multiplatform 编码 Agent。
-
-把多轮修改、审查和验收交给后台自主循环，你去打游戏、看剧或摸鱼。
-
-> **一边娱乐，一边燃烧。**
-
-为了让你真正挂机烧起来，Pik 重点提供两项特性：[CLI 模式支持](#cli-模式支持)直接接管本机订阅制 CLI，[Loop 模式与 AST 编写](#loop-模式与-ast-编写)用清晰的语法树编排多角色自主循环。
+<br />
 
 ## 启动开玩
 
-需要 JDK 17 或更高版本。Windows 运行安装脚本，之后在任意项目目录启动 `pik` 即可：
+需要 JDK 17 或更高版本。装完后在任意项目目录运行 `pik` 即可。
 
 ```powershell
+# Windows
 powershell -ExecutionPolicy Bypass -File .\scripts\install-pik.ps1
 pik
 ```
 
-macOS 或 Linux 运行 `./gradlew installPik` 后执行 `pik`。想先离线体验界面手感，运行 `pik --demo`。
+```bash
+# macOS / Linux
+./gradlew installPik
+pik
+
+# 离线体验 TUI 手感 / 直接指定本机 CLI
+pik --demo
+pik --cli codex
+```
 
 进入 TUI 后直接玩就行：`/cli` 或 `/model` 切换本机 CLI，`/loop` 打开可视化编排，扔个目标就可以挂机。
+
+<br />
 
 ## CLI 模式支持
 
 直接接管本机已登录的订阅制 CLI，支持 `codex`、`claude`、`agy` 以及自定义 ACP 后端。
 
-- 默认剥离环境里的 API Key，优先消耗本地 CLI 订阅额度，不额外走 API 计费。
-- 自动发现可用模型并绑定远端会话，支持 `ask`、`accept-edits`、`auto`、`plan`、`yolo` 五档权限策略，只读审查角色会自动收紧为 `plan`。
-- 在 `pik` 里用 `/cli` 查看后端状态或切换权限，也可以用 `pik --cli codex` 直接指定后端启动。
+- **只烧订阅，不额外走 API 计费。** 默认剥离环境里的 API Key，优先消耗本地 CLI 订阅额度。
+- **自动发现模型并绑定远端会话。** 支持 `ask`、`accept-edits`、`auto`、`plan`、`yolo` 五档权限策略，只读审查角色会自动收紧为 `plan`。
+- **随时切后端或权限。** 在 `pik` 里输入 `/cli` 查看后端状态与权限，或通过 `pik --cli codex` 指定后端启动。
+
+<br />
 
 ## Loop 模式与 AST 编写
 
@@ -50,7 +71,8 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 
 在 `pik` 中输入 `/loop` 可在 Loop Studio 里可视化拼装 AST，输入 `/loop draft` 可一句话让 AI 生成完整角色与 AST 蓝图，也可以手写 JSON。
 
-一个极简的 `codex` 写、`claude` 审循环 AST 示例：
+<details>
+<summary>查看极简示例：codex 写、claude 审循环 AST（JSON）</summary>
 
 ```json
 {
@@ -74,3 +96,11 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 	}
 }
 ```
+
+</details>
+
+<br />
+
+---
+
+<p align="center"><strong>一边娱乐，一边燃烧。</strong></p>
