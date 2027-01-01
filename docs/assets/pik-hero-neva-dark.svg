@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="Pik (Neva Dark) — AI发展太快了，咱们好好睡觉吧。">
+  <defs>
+    <radialGradient id="neva-d-vermilion" cx="22%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="#E86A58" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#E86A58" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="neva-d-glacier" cx="80%" cy="68%" r="50%">
+      <stop offset="0%" stop-color="#7FB3CC" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#7FB3CC" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="neva-d-jade" cx="52%" cy="16%" r="40%">
+      <stop offset="0%" stop-color="#72BD98" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#72BD98" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="neva-d-rule" x1="188" y1="146" x2="772" y2="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2D313D" stop-opacity="0" />
+      <stop offset="22%" stop-color="#7FB3CC" stop-opacity="0.68" />
+      <stop offset="44%" stop-color="#72BD98" stop-opacity="0.72" />
+      <stop offset="56%" stop-color="#E86A58" stop-opacity="1" />
+      <stop offset="78%" stop-color="#E5B869" stop-opacity="0.68" />
+      <stop offset="100%" stop-color="#2D313D" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="neva-d-arc" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E86A58" stop-opacity="0.34" />
+      <stop offset="50%" stop-color="#7FB3CC" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#E5B869" stop-opacity="0.28" />
+    </linearGradient>
+    <linearGradient id="neva-d-ridge" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#181B22" stop-opacity="0" />
+      <stop offset="30%" stop-color="#1E222C" stop-opacity="0.75" />
+      <stop offset="70%" stop-color="#181B22" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#14171D" stop-opacity="0" />
+    </linearGradient>
+    <clipPath id="neva-d-clip">
+      <rect x="0.5" y="0.5" width="959" height="279" rx="16" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#neva-d-clip)">
+    <rect width="960" height="280" fill="#0F1115" />
+    <rect width="960" height="280" fill="url(#neva-d-vermilion)" />
+    <rect width="960" height="280" fill="url(#neva-d-glacier)" />
+    <rect width="960" height="280" fill="url(#neva-d-jade)" />
+
+    <path d="M 0 246 Q 180 202, 370 238 T 760 226 T 960 244 L 960 280 L 0 280 Z" fill="url(#neva-d-ridge)" />
+
+    <circle cx="118" cy="236" r="144" fill="none" stroke="url(#neva-d-arc)" stroke-width="1" />
+    <circle cx="844" cy="44" r="148" fill="none" stroke="url(#neva-d-arc)" stroke-width="1" />
+    <circle cx="844" cy="44" r="56" fill="none" stroke="#E86A58" stroke-opacity="0.22" stroke-width="1" />
+    <path d="M 78 146 C 142 78, 212 78, 254 146" fill="none" stroke="#54596B" stroke-opacity="0.32" stroke-width="1" />
+    <path d="M 706 146 C 748 214, 818 214, 882 146" fill="none" stroke="#54596B" stroke-opacity="0.32" stroke-width="1" />
+
+    <path d="M 28 38 L 28 28 L 38 28" fill="none" stroke="#54596B" stroke-opacity="0.65" stroke-width="1" />
+    <path d="M 922 28 L 932 28 L 932 38" fill="none" stroke="#54596B" stroke-opacity="0.65" stroke-width="1" />
+    <path d="M 28 242 L 28 252 L 38 252" fill="none" stroke="#54596B" stroke-opacity="0.65" stroke-width="1" />
+    <path d="M 922 252 L 932 252 L 932 242" fill="none" stroke="#54596B" stroke-opacity="0.65" stroke-width="1" />
+  </g>
+
+  <rect x="0.5" y="0.5" width="959" height="279" rx="16" fill="none" stroke="#2D313D" stroke-width="1" />
+
+  <text x="480" y="52" text-anchor="middle"
+        font-family="'JetBrains Mono', 'Cascadia Code', Consolas, monospace"
+        font-size="12" font-weight="500" letter-spacing="3.2" fill="#898892">
+    KOTLIN MULTIPLATFORM · CODING AGENT
+  </text>
+
+  <text x="480" y="118" text-anchor="middle"
+        font-family="'Inter', 'SF Pro Display', 'Segoe UI', -apple-system, sans-serif"
+        font-size="62" font-weight="700" letter-spacing="-1.5" fill="#F2EFE9">
+    Pik
+  </text>
+
+  <rect x="188" y="145" width="584" height="2" rx="1" fill="url(#neva-d-rule)" />
+  <rect x="476.5" y="142.5" width="7" height="7" transform="rotate(45 480 146)" fill="#E86A58" />
+
+  <text x="480" y="196" text-anchor="middle"
+        font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif"
+        font-size="24" font-weight="600" letter-spacing="1.4" fill="#F2EFE9">
+    AI发展太快了，咱们好好睡觉吧。
+  </text>
+
+  <g font-family="'PingFang SC', 'Microsoft YaHei UI', 'JetBrains Mono', sans-serif" font-size="13.5" fill="#ABA8A2">
+    <circle cx="238" cy="239" r="3.2" fill="#E86A58" />
+    <text x="249" y="243.5">本机订阅 CLI 直连</text>
+
+    <circle cx="416" cy="239" r="3.2" fill="#72BD98" />
+    <text x="427" y="243.5">Loop AST 自主循环</text>
+
+    <circle cx="602" cy="239" r="3.2" fill="#7FB3CC" />
+    <text x="613" y="243.5">更快 更轻</text>
+  </g>
+</svg>

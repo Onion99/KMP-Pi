@@ -46,7 +46,7 @@ public object ZhStrings : PikStrings {
     override val settingsTitle: String = "设置"
     override val settingsHint: String = "  ↑↓ 切换 · ←→/Enter/Space 修改 · Esc 关闭"
     override val settingThemeLabel: String = "主题样式"
-    override val settingThemeDesc: String = "配色与布局风格（dark、light、minimal、classic-boxed、gris-*）"
+    override val settingThemeDesc: String = "配色与布局风格（Neva dark/light、minimal、classic-boxed、gris-*）"
     override val settingTuiModeLabel: String = "显示模式"
     override val settingTuiModeDesc: String = "全屏独立视口，或行内跟随终端滚动"
     override val settingTuiModeFullscreen: String = "全屏"
@@ -81,8 +81,8 @@ public object ZhStrings : PikStrings {
         matchThemeDescription(name) ?: matchThemeDescription(name.lowercase()) ?: fallback
 
     private fun matchThemeDescription(key: String): String? = when (key) {
-        "dark" -> "经典深色 · GitHub 蓝（极细线）"
-        "light" -> "经典浅色 · GitHub 浅底（极细线）"
+        "dark" -> "Neva 深色 · 墨蚀玄夜（极细线）"
+        "light" -> "Neva 浅色 · 冬雪晴岚（极细线）"
         "minimal" -> "极简 · 透明终端原生色"
         "classic-boxed" -> "经典圆角框 · GitHub 深色"
         "gris-nocturne" -> "A · 星穹暗墨（Gris 分栏极细线）"
@@ -404,7 +404,7 @@ public object ZhStrings : PikStrings {
     override val mcpServersPlaceholder: String = "筛选 MCP 服务..."
     override val mcpEnterReconnect: String = "Enter 重连"
     override val selectThemeTitle: String = "选择主题"
-    override val selectThemePlaceholder: String = "筛选主题与 Gris 风格..."
+    override val selectThemePlaceholder: String = "筛选主题（Neva 昼夜、Gris A/B/C、经典）..."
     override val forkModalTitle: String = "从历史消息分叉"
     override val forkFilterPlaceholder: String = "筛选用户消息..."
     override val resumeModalTitle: String = "恢复会话"

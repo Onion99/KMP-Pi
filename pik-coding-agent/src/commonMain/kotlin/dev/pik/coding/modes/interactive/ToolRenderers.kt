@@ -279,7 +279,7 @@ public object ToolRenderers {
                 } else {
                     line
                 }
-                sb.append(num).append(highlighted)
+                sb.append(num).append(InteractiveTheme.primary(highlighted))
             }
         }
         if (totalLines > lines.size) {
@@ -308,7 +308,7 @@ public object ToolRenderers {
             } else {
                 lines[i]
             }
-            sb.append(InteractiveTheme.muted((i + 1).toString().padStart(gutterWidth) + "  ")).append(highlighted)
+            sb.append(InteractiveTheme.muted((i + 1).toString().padStart(gutterWidth) + "  ")).append(InteractiveTheme.primary(highlighted))
         }
         if (totalLines > lines.size) {
             sb.append('\n').append(InteractiveTheme.dim(S.moreLinesExpand(totalLines - lines.size)))

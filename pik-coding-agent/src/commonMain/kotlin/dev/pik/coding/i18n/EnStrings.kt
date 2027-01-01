@@ -46,7 +46,7 @@ public object EnStrings : PikStrings {
     override val settingsTitle: String = "Settings"
     override val settingsHint: String = "  ↑↓ navigate · ←→/Enter/Space toggle · Esc close"
     override val settingThemeLabel: String = "Theme & style"
-    override val settingThemeDesc: String = "Color palette & layout (dark, light, minimal, classic-boxed, gris-*)"
+    override val settingThemeDesc: String = "Color palette & layout (Neva dark/light, minimal, classic-boxed, gris-*)"
     override val settingTuiModeLabel: String = "TUI mode"
     override val settingTuiModeDesc: String = "Fullscreen alternate screen or inline terminal scrollback"
     override val settingTuiModeFullscreen: String = "fullscreen"
@@ -81,8 +81,8 @@ public object EnStrings : PikStrings {
         matchThemeDescription(name) ?: matchThemeDescription(name.lowercase()) ?: fallback
 
     private fun matchThemeDescription(key: String): String? = when (key) {
-        "dark" -> "Classic Dark · GitHub blue (hairline)"
-        "light" -> "Classic Light · GitHub light (hairline)"
+        "dark" -> "Neva Dark · Obsidian & Vermilion (hairline)"
+        "light" -> "Neva Light · Alpine Snow & Vermilion (hairline)"
         "minimal" -> "Minimal · ANSI transparent"
         "classic-boxed" -> "Classic Boxed · GitHub Dark rounded"
         "gris-nocturne" -> "A · Nocturne Ink (Gris hairline split)"
@@ -398,7 +398,7 @@ public object EnStrings : PikStrings {
     override val mcpServersPlaceholder: String = "Filter MCP servers..."
     override val mcpEnterReconnect: String = "Enter reconnect"
     override val selectThemeTitle: String = "Select Theme"
-    override val selectThemePlaceholder: String = "Filter themes & Gris styles (A/B/C)..."
+    override val selectThemePlaceholder: String = "Filter themes (Neva dark/light, Gris A/B/C, classic)..."
     override val forkModalTitle: String = "Fork From User Message"
     override val forkFilterPlaceholder: String = "Filter user messages..."
     override val resumeModalTitle: String = "Resume Session"

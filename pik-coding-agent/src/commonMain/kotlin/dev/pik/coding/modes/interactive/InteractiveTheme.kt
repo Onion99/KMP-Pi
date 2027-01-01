@@ -87,6 +87,7 @@ public data class PikThemePalette(
     val description: String = "",
     val isLight: Boolean = false,
     val isGrisPalette: Boolean = false,
+    val isNevaPalette: Boolean = false,
     val bgCanvas: String = "",
     val bgInspector: String = bgSurface2,
     val bgComposer: String = bgSurface1,
@@ -149,149 +150,155 @@ public object PikThemePalettes {
     }
 
     /**
-     * Built-in `dark` theme: preserves the original GitHub Dark cool-blue palette,
-     * rebuilt on the v2 pure-orthogonal hairline border & typography system.
+     * Built-in `dark` theme: Direction A Neva Dark (`墨蚀玄夜 · Atmospheric Hairline`).
+     * Sumi-obsidian painted canvas (`#0F1115`), luminous wolf-snow ink (`#F2EFE9`), single Alba
+     * vermilion focus thread (`#E86A58`) decoupled from cool carmine errors (`#F26D8F`), and
+     * Neva four-season thinking effort progression (Winter / Summer / Autumn / Dawn).
      */
     public val DARK: PikThemePalette = PikThemePalette(
         name = "dark",
-        description = "Classic Dark · GitHub blue (v2 hairline)",
+        description = "Neva Dark · 墨蚀玄夜 (Obsidian hairline)",
         style = PikTuiStyle.HAIRLINE,
         isLight = false,
         isGrisPalette = false,
-        accentFg = AnsiColors.fgHex("#58A6FF"),
-        accentSoftFg = AnsiColors.fgHex("#4A7BB8"),
-        successFg = AnsiColors.fgHex("#3FB950"),
-        warningFg = AnsiColors.fgHex("#D29922"),
-        errorFg = AnsiColors.fgHex("#F85149"),
-        userLabelFg = AnsiColors.fgHex("#79C0FF"),
-        thinkingFg = AnsiColors.fgHex("#8B949E"),
-        bashBorderFg = AnsiColors.fgHex("#D29922"),
-        borderDimFg = AnsiColors.fgHex("#303848"),
-        diffAddFg = AnsiColors.fgHex("#7EE787"),
-        diffRemoveFg = AnsiColors.fgHex("#FFA198"),
-        diffAddHighlightBg = AnsiColors.bgHex("#1D4A33"),
-        diffRemoveHighlightBg = AnsiColors.bgHex("#59232C"),
-        toolBadgeFg = AnsiColors.fgHex("#B392F0"),
-        dirFg = AnsiColors.fgHex("#79C0FF"),
+        isNevaPalette = true,
+        accentFg = AnsiColors.fgHex("#E86A58"),
+        accentSoftFg = AnsiColors.fgHex("#B3594D"),
+        successFg = AnsiColors.fgHex("#72BD98"),
+        warningFg = AnsiColors.fgHex("#E5B869"),
+        errorFg = AnsiColors.fgHex("#F26D8F"),
+        userLabelFg = AnsiColors.fgHex("#EC7867"),
+        thinkingFg = AnsiColors.fgHex("#878596"),
+        bashBorderFg = AnsiColors.fgHex("#E5B869"),
+        borderDimFg = AnsiColors.fgHex("#2D313D"),
+        diffAddFg = AnsiColors.fgHex("#7ED4A8"),
+        diffRemoveFg = AnsiColors.fgHex("#F58AA6"),
+        diffAddHighlightBg = AnsiColors.bgHex("#204535"),
+        diffRemoveHighlightBg = AnsiColors.bgHex("#522335"),
+        toolBadgeFg = AnsiColors.fgHex("#B89AD4"),
+        dirFg = AnsiColors.fgHex("#7FB3CC"),
         syntax = precomputedSyntaxTheme(
-            keywordHex = "#FF7B72",
-            typeHex = "#79C0FF",
-            stringHex = "#A5D6FF",
-            numberHex = "#79C0FF",
-            commentHex = "#8B949E",
-            functionHex = "#D2A8FF",
-            propertyHex = "#79C0FF",
-            annotationHex = "#E3B341",
-            diffAddHex = "#7EE787",
-            diffRemoveHex = "#FFA198",
-            diffHeaderHex = "#58A6FF",
-            defaultHex = "#E6EDF3",
+            keywordHex = "#E86A58",
+            typeHex = "#72BD98",
+            stringHex = "#E5B869",
+            numberHex = "#7FB3CC",
+            commentHex = "#858492",
+            functionHex = "#93C4DB",
+            propertyHex = "#CBC6BE",
+            annotationHex = "#C99AD8",
+            diffAddHex = "#7ED4A8",
+            diffRemoveHex = "#F58AA6",
+            diffHeaderHex = "#7FB3CC",
+            defaultHex = "#F2EFE9",
         ),
-        fgPrimary = AnsiColors.fgHex("#E6EDF3"),
-        fgSecondary = AnsiColors.fgHex("#9DA7B3"),
-        fgMuted = AnsiColors.fgHex("#848D9A"),
-        bgCanvas = "",
-        bgSurface1 = AnsiColors.bgHex("#161C27"),
-        bgSurface2 = AnsiColors.bgHex("#121721"),
-        bgInspector = AnsiColors.bgHex("#121721"),
-        bgComposer = AnsiColors.bgHex("#161C27"),
-        bgModal = AnsiColors.bgHex("#1C2536"),
-        bgSelected = AnsiColors.bgHex("#254166"),
-        bgBadge = AnsiColors.bgHex("#232C3D"),
-        borderFocusFg = AnsiColors.fgHex("#58A6FF"),
-        diffAddBg = AnsiColors.bgHex("#12241C"),
-        diffRemoveBg = AnsiColors.bgHex("#27161B"),
-        codeInlineFg = AnsiColors.fgHex("#FFA657"),
-        codeBlockDefaultFg = AnsiColors.fgHex("#E6EDF3"),
-        thinkingLowFg = AnsiColors.fgHex("#58A6FF"),
-        thinkingMediumFg = AnsiColors.fgHex("#79C0FF"),
-        thinkingHighFg = AnsiColors.fgHex("#B392F0"),
-        thinkingMaxFg = AnsiColors.fgHex("#E3B341"),
-        trackMutedFg = AnsiColors.fgHex("#4B566B"),
+        fgPrimary = AnsiColors.fgHex("#F2EFE9"),
+        fgSecondary = AnsiColors.fgHex("#ABA8A2"),
+        fgMuted = AnsiColors.fgHex("#898892"),
+        bgCanvas = AnsiColors.bgHex("#0F1115"),
+        bgSurface1 = AnsiColors.bgHex("#181B22"),
+        bgSurface2 = AnsiColors.bgHex("#14171D"),
+        bgInspector = AnsiColors.bgHex("#14171D"),
+        bgComposer = AnsiColors.bgHex("#181B22"),
+        bgModal = AnsiColors.bgHex("#1E222C"),
+        bgSelected = AnsiColors.bgHex("#342126"),
+        bgBadge = AnsiColors.bgHex("#232733"),
+        borderFocusFg = AnsiColors.fgHex("#E86A58"),
+        diffAddBg = AnsiColors.bgHex("#13231C"),
+        diffRemoveBg = AnsiColors.bgHex("#27151C"),
+        codeInlineFg = AnsiColors.fgHex("#E5B869"),
+        codeBlockDefaultFg = AnsiColors.fgHex("#F2EFE9"),
+        thinkingLowFg = AnsiColors.fgHex("#7FB3CC"),
+        thinkingMediumFg = AnsiColors.fgHex("#72BD98"),
+        thinkingHighFg = AnsiColors.fgHex("#E86A58"),
+        thinkingMaxFg = AnsiColors.fgHex("#E5B869"),
+        trackMutedFg = AnsiColors.fgHex("#54596B"),
         useFeatheredRules = true,
-        ruleEdgeRgb = RgbColor(19, 24, 34),
-        ruleMidRgb = RgbColor(48, 56, 72),
-        ruleSoftRgb = RgbColor(68, 84, 112),
-        ruleAccentRgb = RgbColor(88, 166, 255),
-        chapterOffRgb = RgbColor(132, 141, 154),
-        chapterLowRgb = RgbColor(88, 166, 255),
-        chapterMediumRgb = RgbColor(121, 192, 255),
-        chapterHighRgb = RgbColor(168, 138, 232),
-        chapterMaxRgb = RgbColor(227, 179, 65),
-        bashRgb = RgbColor(210, 153, 34),
+        ruleEdgeRgb = RgbColor(22, 25, 32),
+        ruleMidRgb = RgbColor(45, 49, 61),
+        ruleSoftRgb = RgbColor(82, 86, 102),
+        ruleAccentRgb = RgbColor(232, 106, 88),
+        chapterOffRgb = RgbColor(137, 136, 146),
+        chapterLowRgb = RgbColor(127, 179, 204),
+        chapterMediumRgb = RgbColor(114, 189, 152),
+        chapterHighRgb = RgbColor(232, 106, 88),
+        chapterMaxRgb = RgbColor(229, 184, 105),
+        bashRgb = RgbColor(229, 184, 105),
     )
 
     /**
-     * Built-in `light` theme: preserves the original GitHub Light cool-blue palette,
-     * rebuilt on the v2 pure-orthogonal hairline border & typography system.
+     * Built-in `light` theme: Direction A Neva Light (`冬雪晴岚 · Atmospheric Hairline`).
+     * Crisp alpine-snow painted canvas (`#F3F5F7`) with glacier-mist rail (`#E8EDF2`), warm birch
+     * user/composer plinth (`#ECEAE8`), Alba vermilion focus (`#B63729`) decoupled from cool deep
+     * carmine errors (`#A61C48`), and Neva four-season thinking effort progression.
      */
     public val LIGHT: PikThemePalette = PikThemePalette(
         name = "light",
-        description = "Classic Light · GitHub blue (v2 hairline)",
+        description = "Neva Light · 冬雪晴岚 (Alpine snow hairline)",
         style = PikTuiStyle.HAIRLINE,
         isLight = true,
         isGrisPalette = false,
-        accentFg = AnsiColors.fgHex("#0969DA"),
-        accentSoftFg = AnsiColors.fgHex("#54AEFF"),
-        successFg = AnsiColors.fgHex("#1A7F37"),
-        warningFg = AnsiColors.fgHex("#9A6700"),
-        errorFg = AnsiColors.fgHex("#CF222E"),
-        userLabelFg = AnsiColors.fgHex("#0550AE"),
-        thinkingFg = AnsiColors.fgHex("#57606A"),
-        bashBorderFg = AnsiColors.fgHex("#9A6700"),
-        borderDimFg = AnsiColors.fgHex("#C8D1DA"),
-        diffAddFg = AnsiColors.fgHex("#116329"),
-        diffRemoveFg = AnsiColors.fgHex("#82071E"),
-        diffAddHighlightBg = AnsiColors.bgHex("#C7EDD1"),
-        diffRemoveHighlightBg = AnsiColors.bgHex("#F9CFD3"),
-        toolBadgeFg = AnsiColors.fgHex("#7952B3"),
-        dirFg = AnsiColors.fgHex("#0550AE"),
+        isNevaPalette = true,
+        accentFg = AnsiColors.fgHex("#B63729"),
+        accentSoftFg = AnsiColors.fgHex("#C97A70"),
+        successFg = AnsiColors.fgHex("#1E6A4D"),
+        warningFg = AnsiColors.fgHex("#8C560D"),
+        errorFg = AnsiColors.fgHex("#A61C48"),
+        userLabelFg = AnsiColors.fgHex("#B63729"),
+        thinkingFg = AnsiColors.fgHex("#5E6470"),
+        bashBorderFg = AnsiColors.fgHex("#8C560D"),
+        borderDimFg = AnsiColors.fgHex("#C7D0DA"),
+        diffAddFg = AnsiColors.fgHex("#16593F"),
+        diffRemoveFg = AnsiColors.fgHex("#8C183E"),
+        diffAddHighlightBg = AnsiColors.bgHex("#C1E2CE"),
+        diffRemoveHighlightBg = AnsiColors.bgHex("#ECC2CF"),
+        toolBadgeFg = AnsiColors.fgHex("#6E4685"),
+        dirFg = AnsiColors.fgHex("#245B7A"),
         syntax = precomputedSyntaxTheme(
-            keywordHex = "#CF222E",
-            typeHex = "#0550AE",
-            stringHex = "#0A3069",
-            numberHex = "#0550AE",
-            commentHex = "#656D76",
-            functionHex = "#7952B3",
-            propertyHex = "#0550AE",
-            annotationHex = "#953800",
-            diffAddHex = "#116329",
-            diffRemoveHex = "#82071E",
-            diffHeaderHex = "#0969DA",
-            defaultHex = "#1F2328",
+            keywordHex = "#B63729",
+            typeHex = "#1E6A4D",
+            stringHex = "#8C560D",
+            numberHex = "#245B7A",
+            commentHex = "#606773",
+            functionHex = "#245B7A",
+            propertyHex = "#4A515A",
+            annotationHex = "#6E4685",
+            diffAddHex = "#16593F",
+            diffRemoveHex = "#8C183E",
+            diffHeaderHex = "#245B7A",
+            defaultHex = "#1A1D22",
         ),
-        fgPrimary = AnsiColors.fgHex("#1F2328"),
-        fgSecondary = AnsiColors.fgHex("#57606A"),
-        fgMuted = AnsiColors.fgHex("#5E6670"),
-        bgCanvas = "",
-        bgSurface1 = AnsiColors.bgHex("#EEF3F8"),
-        bgSurface2 = AnsiColors.bgHex("#F4F7FA"),
-        bgInspector = AnsiColors.bgHex("#F4F7FA"),
-        bgComposer = AnsiColors.bgHex("#EEF3F8"),
-        bgModal = AnsiColors.bgHex("#E7EEF6"),
-        bgSelected = AnsiColors.bgHex("#CDE3FC"),
-        bgBadge = AnsiColors.bgHex("#E3E9F0"),
-        borderFocusFg = AnsiColors.fgHex("#0969DA"),
-        diffAddBg = AnsiColors.bgHex("#EAF7EE"),
-        diffRemoveBg = AnsiColors.bgHex("#FDEEEF"),
-        codeInlineFg = AnsiColors.fgHex("#953800"),
-        codeBlockDefaultFg = AnsiColors.fgHex("#1F2328"),
-        thinkingLowFg = AnsiColors.fgHex("#0969DA"),
-        thinkingMediumFg = AnsiColors.fgHex("#1B7C83"),
-        thinkingHighFg = AnsiColors.fgHex("#7952B3"),
-        thinkingMaxFg = AnsiColors.fgHex("#9A6700"),
-        trackMutedFg = AnsiColors.fgHex("#8C98A6"),
+        fgPrimary = AnsiColors.fgHex("#1A1D22"),
+        fgSecondary = AnsiColors.fgHex("#4E555E"),
+        fgMuted = AnsiColors.fgHex("#5C636E"),
+        bgCanvas = AnsiColors.bgHex("#F3F5F7"),
+        bgSurface1 = AnsiColors.bgHex("#ECEAE8"),
+        bgSurface2 = AnsiColors.bgHex("#E8EDF2"),
+        bgInspector = AnsiColors.bgHex("#E8EDF2"),
+        bgComposer = AnsiColors.bgHex("#ECEAE8"),
+        bgModal = AnsiColors.bgHex("#DEE5EC"),
+        bgSelected = AnsiColors.bgHex("#EED5D2"),
+        bgBadge = AnsiColors.bgHex("#E2E7ED"),
+        borderFocusFg = AnsiColors.fgHex("#B63729"),
+        diffAddBg = AnsiColors.bgHex("#E3F1E9"),
+        diffRemoveBg = AnsiColors.bgHex("#F7E3E9"),
+        codeInlineFg = AnsiColors.fgHex("#8C560D"),
+        codeBlockDefaultFg = AnsiColors.fgHex("#1A1D22"),
+        thinkingLowFg = AnsiColors.fgHex("#245B7A"),
+        thinkingMediumFg = AnsiColors.fgHex("#1E6A4D"),
+        thinkingHighFg = AnsiColors.fgHex("#B63729"),
+        thinkingMaxFg = AnsiColors.fgHex("#8C560D"),
+        trackMutedFg = AnsiColors.fgHex("#8F9BA8"),
         useFeatheredRules = true,
-        ruleEdgeRgb = RgbColor(232, 237, 243),
-        ruleMidRgb = RgbColor(196, 206, 218),
-        ruleSoftRgb = RgbColor(146, 174, 208),
-        ruleAccentRgb = RgbColor(9, 105, 218),
-        chapterOffRgb = RgbColor(101, 109, 118),
-        chapterLowRgb = RgbColor(9, 105, 218),
-        chapterMediumRgb = RgbColor(27, 124, 131),
-        chapterHighRgb = RgbColor(121, 82, 179),
-        chapterMaxRgb = RgbColor(154, 103, 0),
-        bashRgb = RgbColor(154, 103, 0),
+        ruleEdgeRgb = RgbColor(233, 237, 241),
+        ruleMidRgb = RgbColor(199, 208, 218),
+        ruleSoftRgb = RgbColor(158, 171, 184),
+        ruleAccentRgb = RgbColor(182, 55, 41),
+        chapterOffRgb = RgbColor(92, 99, 110),
+        chapterLowRgb = RgbColor(36, 91, 122),
+        chapterMediumRgb = RgbColor(30, 106, 77),
+        chapterHighRgb = RgbColor(182, 55, 41),
+        chapterMaxRgb = RgbColor(140, 86, 13),
+        bashRgb = RgbColor(140, 86, 13),
     )
 
     /**
@@ -358,13 +365,77 @@ public object PikThemePalettes {
 
     /**
      * Built-in `classic-boxed` theme: preserves the original pre-v2 GitHub Dark rounded-box design
-     * (4-sided rounded composer & modals, full-width `▎` user rail, semi-open rounded code blocks).
+     * (4-sided rounded composer & modals, full-width `▎` user rail, semi-open rounded code blocks),
+     * decoupled cleanly from the Neva-remade `DARK` palette.
      */
-    public val CLASSIC_BOXED: PikThemePalette = DARK.copy(
+    public val CLASSIC_BOXED: PikThemePalette = PikThemePalette(
         name = "classic-boxed",
         description = "Classic Boxed · GitHub Dark rounded",
         style = PikTuiStyle.CLASSIC_BOXED,
+        isLight = false,
+        isGrisPalette = false,
+        isNevaPalette = false,
+        accentFg = AnsiColors.fgHex("#58A6FF"),
+        accentSoftFg = AnsiColors.fgHex("#4A7BB8"),
+        successFg = AnsiColors.fgHex("#3FB950"),
+        warningFg = AnsiColors.fgHex("#D29922"),
+        errorFg = AnsiColors.fgHex("#F85149"),
+        userLabelFg = AnsiColors.fgHex("#79C0FF"),
+        thinkingFg = AnsiColors.fgHex("#8B949E"),
+        bashBorderFg = AnsiColors.fgHex("#D29922"),
+        borderDimFg = AnsiColors.fgHex("#303848"),
+        diffAddFg = AnsiColors.fgHex("#7EE787"),
+        diffRemoveFg = AnsiColors.fgHex("#FFA198"),
+        diffAddHighlightBg = AnsiColors.bgHex("#1D4A33"),
+        diffRemoveHighlightBg = AnsiColors.bgHex("#59232C"),
+        toolBadgeFg = AnsiColors.fgHex("#B392F0"),
+        dirFg = AnsiColors.fgHex("#79C0FF"),
+        syntax = precomputedSyntaxTheme(
+            keywordHex = "#FF7B72",
+            typeHex = "#79C0FF",
+            stringHex = "#A5D6FF",
+            numberHex = "#79C0FF",
+            commentHex = "#8B949E",
+            functionHex = "#D2A8FF",
+            propertyHex = "#79C0FF",
+            annotationHex = "#E3B341",
+            diffAddHex = "#7EE787",
+            diffRemoveHex = "#FFA198",
+            diffHeaderHex = "#58A6FF",
+            defaultHex = "#E6EDF3",
+        ),
+        fgPrimary = AnsiColors.fgHex("#E6EDF3"),
+        fgSecondary = AnsiColors.fgHex("#9DA7B3"),
+        fgMuted = AnsiColors.fgHex("#848D9A"),
+        bgCanvas = "",
+        bgSurface1 = AnsiColors.bgHex("#161C27"),
+        bgSurface2 = AnsiColors.bgHex("#121721"),
+        bgInspector = AnsiColors.bgHex("#121721"),
+        bgComposer = AnsiColors.bgHex("#161C27"),
+        bgModal = AnsiColors.bgHex("#1C2536"),
+        bgSelected = AnsiColors.bgHex("#254166"),
+        bgBadge = AnsiColors.bgHex("#232C3D"),
+        borderFocusFg = AnsiColors.fgHex("#58A6FF"),
+        diffAddBg = AnsiColors.bgHex("#12241C"),
+        diffRemoveBg = AnsiColors.bgHex("#27161B"),
+        codeInlineFg = AnsiColors.fgHex("#FFA657"),
+        codeBlockDefaultFg = AnsiColors.fgHex("#E6EDF3"),
+        thinkingLowFg = AnsiColors.fgHex("#58A6FF"),
+        thinkingMediumFg = AnsiColors.fgHex("#79C0FF"),
+        thinkingHighFg = AnsiColors.fgHex("#B392F0"),
+        thinkingMaxFg = AnsiColors.fgHex("#E3B341"),
+        trackMutedFg = AnsiColors.fgHex("#4B566B"),
         useFeatheredRules = false,
+        ruleEdgeRgb = RgbColor(19, 24, 34),
+        ruleMidRgb = RgbColor(48, 56, 72),
+        ruleSoftRgb = RgbColor(68, 84, 112),
+        ruleAccentRgb = RgbColor(88, 166, 255),
+        chapterOffRgb = RgbColor(132, 141, 154),
+        chapterLowRgb = RgbColor(88, 166, 255),
+        chapterMediumRgb = RgbColor(121, 192, 255),
+        chapterHighRgb = RgbColor(168, 138, 232),
+        chapterMaxRgb = RgbColor(227, 179, 65),
+        bashRgb = RgbColor(210, 153, 34),
     )
 
     /** Direction A: 星穹暗墨 · Nocturne Hairline (Gris velvet ink + five-chapter dusty rose/sage/cerulean/starlight) */
@@ -837,8 +908,30 @@ public object InteractiveTheme {
         return true
     }
 
-    private fun fgWrap(code: String, text: String): String =
-        if (code.isEmpty()) text else "$code$text\u001B[39m"
+    private const val FG_RESET: String = "\u001B[39m"
+
+    private fun fgWrap(code: String, text: String): String {
+        if (code.isEmpty()) return text
+        val firstReset = text.indexOf(FG_RESET)
+        if (firstReset < 0) return "$code$text$FG_RESET"
+        val sb = StringBuilder(code.length * 4 + text.length + FG_RESET.length)
+        sb.append(code)
+        var pos = 0
+        var idx = firstReset
+        val resetLen = FG_RESET.length
+        while (idx >= 0) {
+            sb.append(text, pos, idx)
+            val after = idx + resetLen
+            if (after < text.length && !text.startsWith("\u001B[38;", after)) {
+                sb.append(code)
+            }
+            pos = after
+            idx = text.indexOf(FG_RESET, pos)
+        }
+        if (pos < text.length) sb.append(text, pos, text.length)
+        sb.append(FG_RESET)
+        return sb.toString()
+    }
 
     public fun primary(text: String): String = fgWrap(current.fgPrimary, text)
     public fun secondary(text: String): String = fgWrap(current.fgSecondary, text)
@@ -925,28 +1018,53 @@ public object InteractiveTheme {
         return canvasSpaces(leftMargin) + innerLine + canvasSpaces(rightMargin)
     }
 
-    public fun applyBg(text: String, bgCode: String): String {
+    public fun applyBg(text: String, bgCode: String): String =
+        applyBg(text, bgCode, current.fgPrimary)
+
+    public fun applyBg(text: String, bgCode: String, defaultFg: String): String {
         if (bgCode.isEmpty()) return text
         val reset = AnsiColors.RESET
-        val first = text.indexOf(reset)
-        if (first < 0) {
-            return buildString(bgCode.length + text.length + reset.length) {
+        val needLeadFg = defaultFg.isNotEmpty() && !text.startsWith("\u001B[38;")
+        val firstReset = text.indexOf(reset)
+        val firstFgReset = if (defaultFg.isNotEmpty()) text.indexOf(FG_RESET) else -1
+        if (firstReset < 0 && firstFgReset < 0) {
+            return buildString(bgCode.length + (if (needLeadFg) defaultFg.length else 0) + text.length + reset.length) {
                 append(bgCode)
+                if (needLeadFg) append(defaultFg)
                 append(text)
                 append(reset)
             }
         }
-        val sb = StringBuilder(bgCode.length * 4 + text.length + reset.length)
+        val sb = StringBuilder(bgCode.length * 4 + defaultFg.length * 4 + text.length + reset.length)
         sb.append(bgCode)
+        if (needLeadFg) sb.append(defaultFg)
         var pos = 0
-        var idx = first
+        var nextReset = firstReset
+        var nextFgReset = firstFgReset
         val resetLen = reset.length
-        while (idx >= 0) {
-            val after = idx + resetLen
-            sb.append(text, pos, after)
-            sb.append(bgCode)
-            pos = after
-            idx = text.indexOf(reset, pos)
+        val fgResetLen = FG_RESET.length
+        while (nextReset >= 0 || nextFgReset >= 0) {
+            val pickReset = nextReset >= 0 && (nextFgReset < 0 || nextReset < nextFgReset)
+            if (pickReset) {
+                val after = nextReset + resetLen
+                sb.append(text, pos, after)
+                if (after < text.length) {
+                    sb.append(bgCode)
+                    if (defaultFg.isNotEmpty() && !text.startsWith("\u001B[38;", after)) {
+                        sb.append(defaultFg)
+                    }
+                }
+                pos = after
+                nextReset = text.indexOf(reset, pos)
+            } else {
+                sb.append(text, pos, nextFgReset)
+                val after = nextFgReset + fgResetLen
+                if (after < text.length && !text.startsWith("\u001B[38;", after)) {
+                    sb.append(defaultFg)
+                }
+                pos = after
+                nextFgReset = text.indexOf(FG_RESET, pos)
+            }
         }
         if (pos < text.length) sb.append(text, pos, text.length)
         sb.append(reset)
@@ -1212,6 +1330,44 @@ public object InteractiveTheme {
     public fun editorKineticPalette(isBashMode: Boolean = false): EditorKineticPalette {
         val base = when {
             current.name.equals("minimal", ignoreCase = true) -> EditorKineticPalette.MINIMAL
+            current.isNevaPalette && current.isLight -> EditorKineticPalette(
+                hot = RgbColor(142, 34, 24),
+                peak = RgbColor(182, 55, 41),
+                accent = RgbColor(182, 55, 41),
+                combo = RgbColor(36, 91, 122),
+                casing = RgbColor(140, 86, 13),
+                casingCool = RgbColor(174, 146, 108),
+                fireworkCore = RgbColor(140, 86, 13),
+                fireworkGold = RgbColor(168, 110, 26),
+                fireworkPeony1 = RgbColor(182, 55, 41),
+                fireworkPeony2 = RgbColor(30, 106, 77),
+                fireworkPeony3 = RgbColor(36, 91, 122),
+                fireworkEmber = RgbColor(146, 136, 144),
+                primaryText = RgbColor(26, 29, 34),
+                mutedText = RgbColor(92, 99, 110),
+                surfaceBg = RgbColor(236, 234, 232),
+                pillHighlightBg = RgbColor(242, 218, 214),
+                pillComboBg = RgbColor(236, 200, 196),
+            )
+            current.isNevaPalette -> EditorKineticPalette(
+                hot = RgbColor(255, 244, 236),
+                peak = RgbColor(246, 152, 128),
+                accent = RgbColor(232, 106, 88),
+                combo = RgbColor(127, 179, 204),
+                casing = RgbColor(229, 184, 105),
+                casingCool = RgbColor(138, 112, 74),
+                fireworkCore = RgbColor(255, 247, 230),
+                fireworkGold = RgbColor(229, 184, 105),
+                fireworkPeony1 = RgbColor(232, 106, 88),
+                fireworkPeony2 = RgbColor(114, 189, 152),
+                fireworkPeony3 = RgbColor(127, 179, 204),
+                fireworkEmber = RgbColor(102, 74, 80),
+                primaryText = RgbColor(242, 239, 233),
+                mutedText = RgbColor(137, 136, 146),
+                surfaceBg = RgbColor(24, 27, 34),
+                pillHighlightBg = RgbColor(62, 37, 42),
+                pillComboBg = RgbColor(84, 46, 52),
+            )
             !current.isGrisPalette -> if (current.isLight) EditorKineticPalette.LIGHT else EditorKineticPalette.DARK
             current.isLight -> EditorKineticPalette(
                 hot = RgbColor(138, 42, 64),
@@ -1282,6 +1438,20 @@ public object InteractiveTheme {
         if (!isBashMode) return alignedBase
         return when {
             current.name.equals("minimal", ignoreCase = true) -> alignedBase
+            current.isNevaPalette && current.isLight -> alignedBase.copy(
+                hot = RgbColor(118, 68, 8),
+                peak = RgbColor(140, 86, 13),
+                accent = RgbColor(140, 86, 13),
+                pillHighlightBg = RgbColor(242, 229, 204),
+                pillComboBg = RgbColor(235, 215, 176),
+            )
+            current.isNevaPalette -> alignedBase.copy(
+                hot = RgbColor(255, 246, 222),
+                peak = RgbColor(240, 204, 132),
+                accent = RgbColor(229, 184, 105),
+                pillHighlightBg = RgbColor(68, 56, 34),
+                pillComboBg = RgbColor(90, 72, 40),
+            )
             !current.isGrisPalette && current.isLight -> alignedBase.copy(
                 hot = RgbColor(154, 78, 0),
                 peak = RgbColor(180, 108, 0),
@@ -1450,7 +1620,11 @@ public object InteractiveTheme {
     ): String {
         val peakRatio = if (pal.style == PikTuiStyle.MONOLITH) 0.5 else 0.08
         val midRgb = pal.ruleMidRgb
-        val strength = if (pal.isGrisPalette) 0.84 else 0.72
+        val strength = when {
+            pal.isGrisPalette -> 0.84
+            pal.isNevaPalette -> 0.80
+            else -> 0.72
+        }
         if (leftLabel.isBlank() && rightLabel.isBlank()) {
             return featheredRule(
                 width = boxW,
@@ -1535,7 +1709,12 @@ public object InteractiveTheme {
             codeInline = { fgWrap(current.codeInlineFg, it) },
             codeBlock = { fgWrap(current.codeBlockDefaultFg, it) },
             highlightCodeLine = { line, lang ->
-                SyntaxHighlight.highlightLineIfSupported(line, lang, current.syntax)
+                val highlighted = SyntaxHighlight.highlightLineIfSupported(line, lang, current.syntax)
+                if (highlighted != null) {
+                    fgWrap(current.codeBlockDefaultFg.ifEmpty { current.fgPrimary }, highlighted)
+                } else {
+                    null
+                }
             },
             codeBlockBorder = { borderSubtle(it) },
             codeBlockHeader = { lang, innerW ->
@@ -1589,7 +1768,7 @@ public object InteractiveTheme {
                 val pad = if (current.style == PikTuiStyle.CLASSIC_BOXED) " " else "  "
                 val targetW = (codeW - pad.length).coerceAtLeast(4)
                 val inner = pad + truncateToWidth(styledCode, targetW, ellipsis = "", pad = true)
-                applyBg(inner, current.bgSurface2)
+                applyBg(inner, current.bgSurface2, current.codeBlockDefaultFg.ifEmpty { current.fgPrimary })
             },
             quote = { AnsiColors.italic(secondary(it)) },
             quoteBorder = {

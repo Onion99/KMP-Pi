@@ -179,10 +179,17 @@ class Cycle8InteractiveHardeningTest {
         val prevTheme = InteractiveTheme.current
         try {
             InteractiveTheme.applyTheme(PikThemePalettes.DARK)
-            assertEquals(RgbColor(22, 28, 39), InteractiveTheme.editorKineticPalette().surfaceBg)
+            val darkKinetic = InteractiveTheme.editorKineticPalette()
+            assertEquals(RgbColor(24, 27, 34), darkKinetic.surfaceBg)
+            assertEquals(RgbColor(232, 106, 88), darkKinetic.accent)
 
             InteractiveTheme.applyTheme(PikThemePalettes.LIGHT)
-            assertEquals(RgbColor(238, 243, 248), InteractiveTheme.editorKineticPalette().surfaceBg)
+            val lightKinetic = InteractiveTheme.editorKineticPalette()
+            assertEquals(RgbColor(236, 234, 232), lightKinetic.surfaceBg)
+            assertEquals(RgbColor(182, 55, 41), lightKinetic.accent)
+
+            InteractiveTheme.applyTheme(PikThemePalettes.CLASSIC_BOXED)
+            assertEquals(RgbColor(22, 28, 39), InteractiveTheme.editorKineticPalette().surfaceBg)
 
             InteractiveTheme.applyTheme(PikThemePalettes.MINIMAL)
             assertEquals(null, InteractiveTheme.editorKineticPalette().surfaceBg)

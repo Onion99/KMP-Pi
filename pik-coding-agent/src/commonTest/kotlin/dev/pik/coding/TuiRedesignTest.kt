@@ -729,16 +729,26 @@ class TuiRedesignTest {
             assertEquals(PikTuiStyle.WATERCOLOR, PikThemePalettes.GRIS_WATERCOLOR.style)
             assertEquals(PikTuiStyle.MONOLITH, PikThemePalettes.GRIS_MONOLITH.style)
 
-            // Classic built-ins preserve original GitHub Dark / Light palettes (distinct from Gris A/B/C)
+            // Built-in dark/light use Direction A Neva palettes (distinct from Gris A/B/C);
+            // classic-boxed stays decoupled on the original GitHub Dark rounded palette.
             assertFalse(PikThemePalettes.DARK.isGrisPalette)
             assertFalse(PikThemePalettes.LIGHT.isGrisPalette)
             assertFalse(PikThemePalettes.MINIMAL.isGrisPalette)
             assertFalse(PikThemePalettes.CLASSIC_BOXED.isGrisPalette)
+            assertTrue(PikThemePalettes.DARK.isNevaPalette)
+            assertTrue(PikThemePalettes.LIGHT.isNevaPalette)
+            assertFalse(PikThemePalettes.MINIMAL.isNevaPalette)
+            assertFalse(PikThemePalettes.CLASSIC_BOXED.isNevaPalette)
             assertTrue(PikThemePalettes.GRIS_NOCTURNE.isGrisPalette)
             assertTrue(PikThemePalettes.GRIS_WATERCOLOR.isGrisPalette)
             assertTrue(PikThemePalettes.GRIS_MONOLITH.isGrisPalette)
-            assertEquals(dev.pik.tui.util.AnsiColors.fgHex("#58A6FF"), PikThemePalettes.DARK.accentFg)
-            assertEquals(dev.pik.tui.util.AnsiColors.fgHex("#0969DA"), PikThemePalettes.LIGHT.accentFg)
+            assertEquals(dev.pik.tui.util.AnsiColors.fgHex("#E86A58"), PikThemePalettes.DARK.accentFg)
+            assertEquals(dev.pik.tui.util.AnsiColors.fgHex("#B63729"), PikThemePalettes.LIGHT.accentFg)
+            assertEquals(dev.pik.tui.util.AnsiColors.fgHex("#58A6FF"), PikThemePalettes.CLASSIC_BOXED.accentFg)
+            assertTrue(PikThemePalettes.DARK.bgCanvas.isNotEmpty(), "Neva DARK must paint explicit bgCanvas")
+            assertTrue(PikThemePalettes.LIGHT.bgCanvas.isNotEmpty(), "Neva LIGHT must paint explicit bgCanvas")
+            assertFalse(PikThemePalettes.DARK.accentFg == PikThemePalettes.DARK.errorFg, "Neva DARK Alba focus must decouple from error")
+            assertFalse(PikThemePalettes.LIGHT.accentFg == PikThemePalettes.LIGHT.errorFg, "Neva LIGHT Alba focus must decouple from error")
             assertFalse(PikThemePalettes.DARK.accentFg == PikThemePalettes.GRIS_NOCTURNE.accentFg)
             assertFalse(PikThemePalettes.LIGHT.accentFg == PikThemePalettes.GRIS_WATERCOLOR.accentFg)
 
@@ -893,9 +903,9 @@ class TuiRedesignTest {
         }
 
         val themesWithCanvas = listOf(
-            PikThemePalettes.DARK to Triple(13, 17, 23),
+            PikThemePalettes.DARK to Triple(15, 17, 21),
             PikThemePalettes.CLASSIC_BOXED to Triple(13, 17, 23),
-            PikThemePalettes.LIGHT to Triple(255, 255, 255),
+            PikThemePalettes.LIGHT to Triple(243, 245, 247),
             PikThemePalettes.GRIS_NOCTURNE to Triple(17, 19, 26),
             PikThemePalettes.GRIS_WATERCOLOR to Triple(245, 241, 235),
             PikThemePalettes.GRIS_MONOLITH to Triple(13, 15, 20),
@@ -911,6 +921,7 @@ class TuiRedesignTest {
             val fg2 = requireNotNull(parseAnsiRgb(pal.fgSecondary)) { "${pal.name} missing fgSecondary RGB" }
             val muted = requireNotNull(parseAnsiRgb(pal.fgMuted)) { "${pal.name} missing fgMuted RGB" }
             val acc = requireNotNull(parseAnsiRgb(pal.accentFg)) { "${pal.name} missing accentFg RGB" }
+            val err = requireNotNull(parseAnsiRgb(pal.errorFg)) { "${pal.name} missing errorFg RGB" }
             val user = requireNotNull(parseAnsiRgb(pal.userLabelFg)) { "${pal.name} missing userLabelFg RGB" }
             val track = requireNotNull(parseAnsiRgb(pal.trackMutedFg)) { "${pal.name} missing trackMutedFg RGB" }
             val dAddBg = requireNotNull(parseAnsiRgb(pal.diffAddBg))
@@ -938,6 +949,7 @@ class TuiRedesignTest {
             assertMinContrast("fgMuted/modal", muted, modal, 3.5)
             assertMinContrast("accent/canvas", acc, canvas, 4.5)
             assertMinContrast("accent/selected", acc, sel, 3.5)
+            assertMinContrast("error/canvas", err, canvas, 4.5)
             assertMinContrast("userLabel/s1", user, s1, 4.5)
             assertMinContrast("diffAddFg/diffAddBg", dAddFg, dAddBg, 4.5)
             assertMinContrast("diffAddFg/diffAddHighlightBg", dAddFg, dAddHi, 4.5)
@@ -953,6 +965,129 @@ class TuiRedesignTest {
                 val rgb = requireNotNull(parseAnsiRgb(sgr)) { "${pal.name} missing thinking $lvlName RGB" }
                 assertMinContrast("thinking-$lvlName/modal", rgb, modal, 4.0)
             }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun paintedThemesPreserveExplicitForegroundAcrossEditorMarkdownAndCodeBlocks() = runTest {
+        fun assertEveryVisibleCharHasExplicitFg(themeName: String, label: String, lines: List<String>) {
+            for ((rowIdx, line) in lines.withIndex()) {
+                var hasExplicitFg = false
+                var i = 0
+                val len = line.length
+                while (i < len) {
+                    val ch = line[i]
+                    if (ch == '\u001B' && i + 1 < len) {
+                        val next = line[i + 1]
+                        if (next == '[') {
+                            var j = i + 2
+                            while (j < len && line[j].code !in 0x40..0x7E) j++
+                            if (j < len && line[j] == 'm') {
+                                val params = line.substring(i + 2, j)
+                                val codes = if (params.isEmpty()) listOf(0) else params.split(';').mapNotNull { it.toIntOrNull() }
+                                var k = 0
+                                while (k < codes.size) {
+                                    when (codes[k]) {
+                                        0, 39 -> hasExplicitFg = false
+                                        in 30..37, in 90..97 -> hasExplicitFg = true
+                                        38 -> {
+                                            hasExplicitFg = true
+                                            k += if (k + 1 < codes.size && codes[k + 1] == 2) 4 else 2
+                                        }
+                                        48 -> k += if (k + 1 < codes.size && codes[k + 1] == 2) 4 else 2
+                                    }
+                                    k++
+                                }
+                            }
+                            i = (j + 1).coerceAtMost(len)
+                            continue
+                        } else if (next == ']' || next == '_' || next == 'P') {
+                            var j = i + 2
+                            while (j < len) {
+                                if (line[j] == '\u0007') { j++; break }
+                                if (line[j] == '\u001B' && j + 1 < len && line[j + 1] == '\\') { j += 2; break }
+                                j++
+                            }
+                            i = j
+                            continue
+                        }
+                    }
+                    if (!ch.isWhitespace() && ch != '\u0000') {
+                        assertTrue(
+                            hasExplicitFg,
+                            "$themeName ($label) row $rowIdx char '$ch' fell back to host terminal default fg:\n${stripAnsi(line)}",
+                        )
+                    }
+                    i++
+                }
+            }
+        }
+
+        val prevTheme = InteractiveTheme.current
+        try {
+            val fs = InMemoryFileSystem("/workspace")
+            val model = demoModel("claude-opus-4-6", "anthropic")
+            val session = createAgentSession(
+                CreateAgentSessionOptions(
+                    cwd = "/workspace",
+                    agentDir = "/agent",
+                    model = model,
+                    thinkingLevel = ThinkingLevel.HIGH,
+                    noTools = true,
+                    enableMcp = false,
+                    sessionManager = SessionManager.inMemory("/workspace", fs),
+                    settingsManager = SettingsManager.inMemory(),
+                    fs = fs,
+                ),
+            )
+
+            for (pal in listOf(PikThemePalettes.LIGHT, PikThemePalettes.DARK, PikThemePalettes.GRIS_WATERCOLOR)) {
+                InteractiveTheme.applyTheme(pal)
+                val asst = AssistantMessageComponent(
+                    AssistantMessage(
+                        content = listOf(
+                            TextContent(
+                                "Updated `cloakAttenuation` and trailing prose stays legible:\n\n" +
+                                    "```kotlin\nfun blend(edge: Float): Int { return (edge * 2).toInt() }\n```",
+                            ),
+                        ),
+                        api = KnownApi.FAUX,
+                        provider = "anthropic",
+                        model = "claude-opus-4-6",
+                        stopReason = StopReason.STOP,
+                    ),
+                )
+                assertEveryVisibleCharHasExplicitFg(pal.name, "assistant-markdown-and-code", asst.render(88))
+
+                val readTool = ToolExecutionComponent(
+                    "t-read",
+                    "read",
+                    buildJsonObject { put("path", "Cloak.kt") },
+                    expanded = true,
+                ).apply {
+                    complete(AgentToolResult(listOf(TextContent("fun blend(edge: Float) = edge * 2f"))), isError = false)
+                }
+                assertEveryVisibleCharHasExplicitFg(pal.name, "read-tool-code", readTool.render(88))
+
+                val vt = VirtualTerminal(columns = 90, rows = 24)
+                val mode = InteractiveMode(
+                    session = session,
+                    terminal = vt,
+                    options = InteractiveModeOptions(tuiMode = TuiMode.FULLSCREEN, connectMcpOnStart = false),
+                    parentScope = this,
+                )
+                val job = async { mode.run() }
+                advanceUntilIdle()
+                mode.editor.setText("Typed text stays crisp on any terminal polarity")
+                mode.tui.renderNow(force = true)
+                assertEveryVisibleCharHasExplicitFg(pal.name, "fullscreen-with-editor", vt.getRenderedLines())
+                mode.requestExit(0)
+                job.await()
+            }
+            session.close()
+        } finally {
+            InteractiveTheme.applyTheme(prevTheme)
         }
     }
 
