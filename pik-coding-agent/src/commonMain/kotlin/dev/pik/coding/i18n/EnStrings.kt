@@ -114,6 +114,13 @@ public object EnStrings : PikStrings {
     override val shellModeRunHint: String = " · Enter run"
     override val escAbortHint: String = "Esc abort"
     override fun headerNewLinesBelow(count: Int): String = "↓ $count new · Ctrl+End"
+    override fun headerSkillsPulse(count: Int): String = if (count == 1) "1 skill" else "$count skills"
+    override fun headerMcpPulseReady(ok: Int): String = "● $ok mcp"
+    override val headerMcpPulseZero: String = "0 mcp"
+    override fun headerMcpPulseConnecting(glyph: String): String = "$glyph mcp"
+    override fun headerMcpPulseWarn(ok: Int, total: Int): String = if (total == 0) "⚠ mcp" else "⚠ $ok/$total mcp"
+    override fun headerMcpPulseConfigured(total: Int): String = "○ $total mcp"
+    override val headerMcpPulseCliInherit: String = "cli:inherit"
     override fun footerLinesBelowCompact(count: Int): String = "↓ $count · Ctrl+End"
     override fun footerLinesBelowFull(count: Int): String = "↓ $count lines below"
     override val footerLinesBelowHint: String = " (press Ctrl+End to jump to bottom)"
@@ -246,6 +253,7 @@ public object EnStrings : PikStrings {
     override fun activityRetrying(attempt: Int, maxAttempts: Int, delaySec: Long): String =
         "Retrying ($attempt/$maxAttempts) in ${delaySec}s..."
     override val activitySummarizingBranch: String = "Summarizing abandoned branch..."
+    override val activityConnectingMcp: String = "Connecting MCP servers..."
     override val activityReconnectingMcp: String = "Reconnecting MCP..."
     override val activityProbingCli: String = "Probing local CLI backends..."
     override val ctrlCAgainToExit: String = "Press Ctrl+C again to exit"
@@ -349,6 +357,8 @@ public object EnStrings : PikStrings {
     override fun noticeExportFailed(msg: String?): String = "Export failed: $msg"
     override fun noticeReloadedResources(skills: Int, templates: Int, contextFiles: Int): String =
         "Reloaded resources: $skills skills, $templates templates, $contextFiles context files."
+    override fun noticeReloadedResourcesWithMcp(skills: Int, templates: Int, contextFiles: Int, mcpServers: Int): String =
+        "Reloaded resources: $skills skills, $templates templates, $contextFiles context files, $mcpServers MCP server(s)."
     override fun noticeTreeNavCancelled(): String = "Tree navigation cancelled by extension."
     override fun noticeTreeSwitched(entryId: String, summarized: Boolean): String =
         "Switched branch to $entryId${if (summarized) " (branch summarized)" else ""}."
@@ -367,7 +377,59 @@ public object EnStrings : PikStrings {
         "MCP '$target': $status ($tools tools)"
     override fun noticeMcpReconnectFailed(msg: String?): String = "MCP reconnect failed: $msg"
     override fun noticeMcpReconnectedAll(ok: Int, total: Int): String = "Reconnected MCP: $ok/$total connected."
-    override val noticeMcpUsage: String = "Usage: /mcp [status|list|reconnect [server]]"
+    override val noticeMcpUsage: String = "Usage: /mcp [status|list|paths|reconnect [server]]"
+    override val noticeMcpConfigPathsHeader: String = "MCP config paths:"
+    override val noticeMcpGlobalPathLabel: String = "global"
+    override val noticeMcpProjectPathLabel: String = "project"
+    override val noticeMcpAddReloadHint: String =
+        "Add servers via `pik mcp add ...` or edit mcp.json (press E in /env), then run `/reload` or `/mcp reconnect`."
+    override fun noticeMcpCliInheritHint(provider: String): String =
+        "Note: active CLI backend '$provider' uses mcpMode=inherit (managed by external CLI)."
+    override fun noticeSkillsHeader(count: Int): String = "Skills ($count loaded):"
+    override val noticeSkillsDirectoriesHeader: String = "Scan directories (later overrides earlier):"
+    override val noticeSkillsNoneHint: String =
+        "No skills loaded yet. Place <name>/SKILL.md in a directory above and run `/reload`."
+    override val noticeSkillsUsage: String = "Usage: /skills [list | paths]"
+    override val skillsScopeGlobalShared: String = "global-shared"
+    override val skillsScopeGlobalAgent: String = "global"
+    override val skillsScopeProjectShared: String = "project-shared"
+    override val skillsScopeProjectAgent: String = "project"
+    override val pathExistsTag: String = "exists"
+    override val pathMissingTag: String = "not created"
+    override val pathUntrustedTag: String = "untrusted"
+    override val pathTrustedTag: String = "trusted"
+    override val capabilitiesTitle: String = "Capabilities & Directories"
+    override val capabilitiesTabOverview: String = "Overview"
+    override val capabilitiesTabSkills: String = "Skills"
+    override val capabilitiesTabMcp: String = "MCP"
+    override val capabilitiesTabPromptsContext: String = "Prompts & Context"
+    override val capabilitiesHintWide: String = "↑↓ select · Tab switch · Enter act · E edit mcp.json · R reload · C copy · Esc close"
+    override val capabilitiesHintCompact: String = "↑↓ · Tab · Enter · E edit · R reload · C copy · Esc"
+    override val capabilitiesSectionSkillsDirs: String = "SKILLS DIRECTORIES"
+    override val capabilitiesSectionMcpConfigs: String = "MCP CONFIG FILES"
+    override val capabilitiesSectionPromptsDirs: String = "PROMPT TEMPLATES"
+    override val capabilitiesSectionContextFiles: String = "CONTEXT FILES"
+    override val capabilitiesEditMcpAction: String = "edit"
+    override val capabilitiesCopyPathAction: String = "copy"
+    override val capabilitiesInsertSkillAction: String = "insert"
+    override val capabilitiesInsertPromptAction: String = "insert"
+    override val capabilitiesReconnectAction: String = "reconnect"
+    override val capabilitiesEmptySkills: String = "No skills loaded — place <name>/SKILL.md in a skills dir, then press R."
+    override val capabilitiesEmptyMcp: String = "No MCP servers configured — press E to edit global mcp.json."
+    override val capabilitiesEmptyPrompts: String = "No prompt templates loaded (.md files in global or project prompts dir)."
+    override val capabilitiesEmptyContext: String = "No AGENTS.md / CLAUDE.md context files loaded."
+    override val capabilitiesMcpDisabledBanner: String = "MCP is disabled for this session (--no-mcp)."
+    override fun capabilitiesMcpCliInheritBanner(provider: String): String =
+        "Active CLI backend '$provider' uses mcpMode=inherit (managed by external CLI)."
+    override val capabilitiesUntrustedProjectBanner: String =
+        "Project .pik/mcp.json is untrusted (restart with --trust-project to allow)."
+    override fun toastCopiedPath(path: String): String = "✓ Copied path: $path"
+    override fun toastMcpConfigSavedReloading(path: String): String = "✓ Saved $path · reloading MCP..."
+    override fun toastMcpConfigInvalidJson(msg: String?): String =
+        "⚠ Invalid JSON in mcp.json (not saved): ${msg ?: "parse error"}"
+    override val toastMcpConfigUnchanged: String = "mcp.json unchanged."
+    override fun toastReloadedSheetSummary(skills: Int, mcpOk: Int, mcpTotal: Int): String =
+        "✓ Reloaded: $skills skills · $mcpOk/$mcpTotal MCP"
     override val noticeAuthManagerMissing: String = "AuthManager is not configured in this session."
     override fun noticeUnknownProvider(arg: String, supported: String): String =
         "Unknown provider '$arg'. Supported: $supported"
@@ -421,8 +483,10 @@ public object EnStrings : PikStrings {
           /copy                  Copy last assistant response
           /login [provider]      Manage provider authentication
           /logout [provider]     Remove stored credentials
-          /reload                Reload settings, keybindings, skills, templates, models.json
-          /mcp [list|reconnect]  Inspect or reconnect MCP servers
+          /reload                Reload settings, keybindings, skills, templates, models.json, mcp.json
+          /env                   Open Capabilities & Directories sheet (Skills / MCP / Prompts / Context)
+          /skills [list|paths]   Open Skills tab or inspect discovery directories
+          /mcp [list|paths|reconnect]  Open MCP tab, show config paths, or reconnect
           /cli [status|models|permission]  Inspect local CLI backends & permissions
           /tools                 List active built-in and MCP tools
           /stats                 Show session token & cost stats
@@ -450,7 +514,9 @@ public object EnStrings : PikStrings {
     override val cmdDescHotkeys: String = "Show keyboard shortcuts"
     override val cmdDescModel: String = "Switch model and reasoning effort"
     override val cmdDescThinking: String = "Set thinking level"
-    override val cmdDescMcp: String = "Inspect or reconnect MCP servers"
+    override val cmdDescMcp: String = "Open MCP sheet, inspect config paths, or reconnect"
+    override val cmdDescSkills: String = "Open Skills sheet or inspect discovery directories"
+    override val cmdDescEnv: String = "Open Capabilities & Directories sheet (Skills / MCP / Prompts / Context)"
     override val cmdDescCli: String = "Inspect CLI backends or switch permission policy"
     override val cmdDescTree: String = "Browse and switch session branches"
     override val cmdDescTreeSummarize: String = "Summarize abandoned branch on switch"
@@ -491,7 +557,9 @@ public object EnStrings : PikStrings {
     override val palUseHardwareCursor: String = "Use Hardware Terminal Cursor (IME)"
     override val palOpenSettings: String = "Open Settings"
     override fun palLanguageSwitch(targetLabel: String): String = "Language: $targetLabel"
-    override val palReloadResources: String = "Reload Resources (Skills / Templates / Context)"
+    override val palReloadResources: String = "Reload Resources (Skills / MCP / Templates / Context)"
+    override val palOpenCapabilities: String = "Capabilities & Directories (Skills / MCP / Prompts / Context)"
+    override val palEditMcpConfig: String = "MCP: Edit Global mcp.json in External Editor"
     override val palCompactContext: String = "Compact Conversation Context"
     override val palCopyLastResponse: String = "Copy Last Assistant Response"
     override val palLoopDebugOn: String = "Loop Session Debug: Enable Parameter Inspection"

@@ -10,6 +10,7 @@ import dev.pik.ai.model.TextContent
 import dev.pik.ai.model.ThinkingContent
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.model.isCliBackend
+import dev.pik.cli.config.CliMcpMode
 import dev.pik.cli.config.CliPermissionPolicy
 import dev.pik.coding.compaction.ContextEstimateSource
 import dev.pik.coding.compaction.ContextUsageSnapshot
@@ -20,6 +21,7 @@ import dev.pik.coding.loop.TrackRunStatus
 import dev.pik.coding.mcp.McpConnectionStatus
 import dev.pik.coding.platform.ProcessResult
 import dev.pik.coding.platform.userHomeDir
+import dev.pik.coding.resources.LoadedResources
 import dev.pik.coding.runtime.AgentSession
 import dev.pik.coding.runtime.SessionStats
 import dev.pik.tui.components.BorderStyle
@@ -43,10 +45,21 @@ import kotlin.math.roundToLong
 internal fun compactWorkspacePath(cwd: String): String {
     val normCwd = cwd.replace('\\', '/')
     val home = runCatching { userHomeDir().replace('\\', '/').trimEnd('/') }.getOrNull().orEmpty()
-    if (home.isNotEmpty() && normCwd.startsWith(home, ignoreCase = true)) {
-        val rest = normCwd.removePrefix(normCwd.substring(0, home.length))
-        if (rest.isEmpty() || rest.startsWith('/')) {
-            return "~$rest"
+    if (home.isNotEmpty()) {
+        if (normCwd.startsWith(home, ignoreCase = true)) {
+            val rest = normCwd.removePrefix(normCwd.substring(0, home.length))
+            if (rest.isEmpty() || rest.startsWith('/')) {
+                return "~$rest"
+            }
+        }
+        // Handle InMemoryFileSystem-normalized Windows drive paths like `/C:/Users/...`
+        if (normCwd.startsWith('/') && normCwd.length > home.length &&
+            normCwd.regionMatches(1, home, 0, home.length, ignoreCase = true)
+        ) {
+            val rest = normCwd.substring(1 + home.length)
+            if (rest.isEmpty() || rest.startsWith('/')) {
+                return "~$rest"
+            }
         }
     }
     return normCwd
@@ -157,11 +170,58 @@ internal fun formatCostUsd(cost: Double): String {
 }
 
 /**
- * Slim adaptive top header bar (v2 GRIS pure-orthogonal system):
+ * Formats the whisper-quiet capability pulse (`12 skills · ● 2 mcp`) for [HeaderComponent]
+ * and `MONOLITH` composer footer. Contains zero file paths (Version 1 "Invisible Plumbing").
+ */
+internal fun formatHeaderCapabilityPulse(
+    activeSession: AgentSession,
+    mcpConnecting: Boolean,
+    spinnerGlyph: String,
+): String {
+    val s = S
+    val skillsPart = InteractiveTheme.muted(s.headerSkillsPulse(activeSession.resources.skills.size))
+    val model = activeSession.model
+    val isCliInherit = model.isCliBackend && activeSession.effectiveCliMcpMode() == CliMcpMode.INHERIT
+    val snaps = activeSession.mcpManager?.getSnapshots().orEmpty()
+    val mcpPart = when {
+        isCliInherit -> InteractiveTheme.muted(s.headerMcpPulseCliInherit)
+        !activeSession.enableMcp -> ""
+        mcpConnecting || snaps.any { it.status == McpConnectionStatus.CONNECTING } ->
+            InteractiveTheme.warning(s.headerMcpPulseConnecting(spinnerGlyph.ifEmpty { "⠹" }))
+        snaps.isEmpty() && activeSession.projectTrustBlockedMcp ->
+            InteractiveTheme.warning(s.headerMcpPulseWarn(0, 0))
+        snaps.isEmpty() ->
+            InteractiveTheme.muted(s.headerMcpPulseZero)
+        else -> {
+            val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
+            val enabled = snaps.count { it.config.enabled }
+            val hasFailure = snaps.any {
+                it.status == McpConnectionStatus.FAILED || it.status == McpConnectionStatus.NEEDS_AUTH
+            }
+            when {
+                ok > 0 && !hasFailure && ok >= enabled -> {
+                    val label = s.headerMcpPulseReady(ok)
+                    if (label.startsWith("●")) {
+                        InteractiveTheme.success("●") + InteractiveTheme.muted(label.removePrefix("●"))
+                    } else {
+                        InteractiveTheme.muted(label)
+                    }
+                }
+                ok == 0 && !hasFailure && snaps.all { it.status == McpConnectionStatus.DISCONNECTED } ->
+                    InteractiveTheme.muted(s.headerMcpPulseConfigured(snaps.size))
+                else ->
+                    InteractiveTheme.warning(s.headerMcpPulseWarn(ok, snaps.size))
+            }
+        }
+    }
+    return if (mcpPart.isEmpty()) skillsPart else skillsPart + InteractiveTheme.muted(" · ") + mcpPart
+}
+
+/**
+ * Slim adaptive top header bar (v2 GRIS pure-orthogonal system + Version 1 Invisible Plumbing):
  * - Top-left displays the current project workspace directory.
- * - Single-column / split mode (`HAIRLINE`, `WATERCOLOR`, `CLASSIC_BOXED`): quiet workspace bar
- *   (showing only a transient scroll-detached indicator on the right when scrolled up in split mode)
- *   over a continuous RGB-feathered horizontal hairline.
+ * - Top-right displays a whisper-quiet clickable capability pulse (`N skills · ● M mcp`) with zero file paths,
+ *   yielding priority to the scroll-detached indicator (`↓ N new · Ctrl+End`) when scrolled up in split mode.
  * - `MONOLITH` wide mode: symmetrical 3-part horizon (`<cwd>` | context meter | `model · thinking`)
  *   over a full-width continuous RGB-feathered hairline.
  */
@@ -171,6 +231,8 @@ public class HeaderComponent(
     private val toolCountProvider: () -> Int = { 0 },
     private val scrollInfoProvider: () -> Pair<Boolean, Int> = { true to 0 },
     private val sessionProvider: () -> AgentSession = { session },
+    private val mcpConnectingProvider: () -> Boolean = { false },
+    private val spinnerGlyphProvider: () -> String = { "⠹" },
 ) : Component {
     private var cachedCwdRaw: String? = null
     private var cachedShortCwd: String = ""
@@ -182,8 +244,23 @@ public class HeaderComponent(
     private var cachedSplit: Boolean = false
     private var cachedFollowing: Boolean = true
     private var cachedLinesBelow: Int = 0
+    private var cachedResourcesRef: LoadedResources? = null
+    private var cachedMcpSnaps: List<dev.pik.coding.mcp.McpServerSnapshot>? = null
+    private var cachedMcpConnecting: Boolean = false
+    private var cachedSpinnerGlyph: String = ""
+    private var cachedCliMcpMode: CliMcpMode? = null
+    private var cachedEnableMcp: Boolean = true
+    private var cachedProjectTrustBlockedMcp: Boolean = false
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
+
+    /**
+     * Exact column range `[start, endExclusive)` of the clickable capability pulse on row 0,
+     * or `null` when hidden (narrow terminal, `MONOLITH` wide mode, or scroll-detached indicator active).
+     */
+    @Volatile
+    public var lastPulseColRange: IntRange? = null
+        private set
 
     private fun currentShortCwd(activeSession: AgentSession): String {
         val raw = activeSession.cwd
@@ -206,6 +283,13 @@ public class HeaderComponent(
         val thinking = activeSession.thinkingLevel
         val split = isSplitActive()
         val (following, linesBelow) = scrollInfoProvider()
+        val resources = activeSession.resources
+        val mcpSnaps = activeSession.mcpManager?.getSnapshots() ?: EMPTY_MCP_SNAPS
+        val mcpConnecting = mcpConnectingProvider() || mcpSnaps.any { it.status == McpConnectionStatus.CONNECTING }
+        val spinnerGlyph = if (mcpConnecting) spinnerGlyphProvider() else ""
+        val cliMcpMode = if (model.isCliBackend) activeSession.effectiveCliMcpMode() else null
+        val enableMcp = activeSession.enableMcp
+        val untrustedMcp = activeSession.projectTrustBlockedMcp
         val themeVer = uiRenderVersion()
         val style = InteractiveTheme.current.style
         val isMonolithWide = style == PikTuiStyle.MONOLITH && width >= InteractiveMode.SPLIT_MIN_WIDTH
@@ -220,6 +304,13 @@ public class HeaderComponent(
             cachedSplit == split &&
             cachedFollowing == following &&
             cachedLinesBelow == linesBelow &&
+            cachedResourcesRef === resources &&
+            cachedMcpSnaps === mcpSnaps &&
+            cachedMcpConnecting == mcpConnecting &&
+            cachedSpinnerGlyph == spinnerGlyph &&
+            cachedCliMcpMode == cliMcpMode &&
+            cachedEnableMcp == enableMcp &&
+            cachedProjectTrustBlockedMcp == untrustedMcp &&
             cachedThemeVersion == themeVer &&
             (!isMonolithWide || ctxUsage == cachedContextUsage)
         ) {
@@ -235,11 +326,24 @@ public class HeaderComponent(
 
         val row0: String
         val row1: String
+        var pulseRange: IntRange? = null
         if (style == PikTuiStyle.CLASSIC_BOXED) {
-            val right = if (split && !following && linesBelow > 0) {
-                InteractiveTheme.warning(S.headerNewLinesBelow(linesBelow)) + " "
+            val right: String
+            if (split && !following && linesBelow > 0) {
+                right = InteractiveTheme.warning(S.headerNewLinesBelow(linesBelow)) + " "
+            } else if (width >= 46) {
+                val pulse = formatHeaderCapabilityPulse(activeSession, mcpConnecting, spinnerGlyph)
+                val pulseW = visibleWidth(pulse)
+                if (width - 1 - pulseW - 3 >= 16) {
+                    right = "$pulse "
+                    val endCol = (width - 1).coerceAtLeast(0)
+                    val startCol = (endCol - pulseW).coerceAtLeast(0)
+                    if (startCol < endCol) pulseRange = startCol until endCol
+                } else {
+                    right = ""
+                }
             } else {
-                ""
+                right = ""
             }
             val leftBudget = (width - visibleWidth(right) - if (right.isNotEmpty()) 2 else 1).coerceAtLeast(1)
             val left = " " + InteractiveTheme.accentBold(truncatePathTail(shortCwd, leftBudget))
@@ -289,13 +393,26 @@ public class HeaderComponent(
                 peakStrength = 0.68,
             )
         } else {
-            val right = if (split && !following && linesBelow > 0) {
-                InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End") + "   "
-            } else {
-                ""
-            }
             val leftPad = if (width >= 20) "   " else " "
-            val rightPadReserve = if (right.isNotEmpty()) visibleWidth(right) + 1 else if (width >= 20) 3 else 1
+            val rightPad = if (width >= 20) 3 else 1
+            val right: String
+            if (split && !following && linesBelow > 0) {
+                right = InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End") + " ".repeat(rightPad)
+            } else if (width >= 46) {
+                val pulse = formatHeaderCapabilityPulse(activeSession, mcpConnecting, spinnerGlyph)
+                val pulseW = visibleWidth(pulse)
+                if (width - leftPad.length - pulseW - rightPad - 2 >= 16) {
+                    right = pulse + " ".repeat(rightPad)
+                    val endCol = (width - rightPad).coerceAtLeast(0)
+                    val startCol = (endCol - pulseW).coerceAtLeast(0)
+                    if (startCol < endCol) pulseRange = startCol until endCol
+                } else {
+                    right = ""
+                }
+            } else {
+                right = ""
+            }
+            val rightPadReserve = if (right.isNotEmpty()) visibleWidth(right) + 1 else rightPad
             val leftBudget = (width - leftPad.length - rightPadReserve).coerceAtLeast(1)
             val left = leftPad + AnsiColors.bold(InteractiveTheme.primary(truncatePathTail(shortCwd, leftBudget)))
             row0 = InteractiveTheme.fillCanvas(spreadLeftRight(left, right, width), width)
@@ -312,15 +429,27 @@ public class HeaderComponent(
         }
 
         val lines = listOf(row0, row1)
+        lastPulseColRange = pulseRange
         cachedWidth = width
         cachedModel = model
         cachedThinking = thinking
         cachedSplit = split
         cachedFollowing = following
         cachedLinesBelow = linesBelow
+        cachedResourcesRef = resources
+        cachedMcpSnaps = mcpSnaps
+        cachedMcpConnecting = mcpConnecting
+        cachedSpinnerGlyph = spinnerGlyph
+        cachedCliMcpMode = cliMcpMode
+        cachedEnableMcp = enableMcp
+        cachedProjectTrustBlockedMcp = untrustedMcp
         cachedThemeVersion = themeVer
         cachedLines = lines
         return lines
+    }
+
+    private companion object {
+        val EMPTY_MCP_SNAPS: List<dev.pik.coding.mcp.McpServerSnapshot> = emptyList()
     }
 }
 

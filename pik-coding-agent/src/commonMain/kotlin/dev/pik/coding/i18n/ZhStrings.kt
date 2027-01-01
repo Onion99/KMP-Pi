@@ -113,6 +113,13 @@ public object ZhStrings : PikStrings {
     override val shellModeRunHint: String = " · Enter 执行"
     override val escAbortHint: String = "Esc 中断"
     override fun headerNewLinesBelow(count: Int): String = "↓ $count 行新内容 · Ctrl+End"
+    override fun headerSkillsPulse(count: Int): String = "$count 技能"
+    override fun headerMcpPulseReady(ok: Int): String = "● $ok mcp"
+    override val headerMcpPulseZero: String = "0 mcp"
+    override fun headerMcpPulseConnecting(glyph: String): String = "$glyph mcp"
+    override fun headerMcpPulseWarn(ok: Int, total: Int): String = if (total == 0) "⚠ mcp" else "⚠ $ok/$total mcp"
+    override fun headerMcpPulseConfigured(total: Int): String = "○ $total mcp"
+    override val headerMcpPulseCliInherit: String = "cli:inherit"
     override fun footerLinesBelowCompact(count: Int): String = "↓ $count · Ctrl+End"
     override fun footerLinesBelowFull(count: Int): String = "↓ 下方还有 $count 行"
     override val footerLinesBelowHint: String = "（Ctrl+End 回到底部）"
@@ -253,6 +260,7 @@ public object ZhStrings : PikStrings {
     override fun activityRetrying(attempt: Int, maxAttempts: Int, delaySec: Long): String =
         "${delaySec}s 后重试 ($attempt/$maxAttempts)..."
     override val activitySummarizingBranch: String = "总结原分支..."
+    override val activityConnectingMcp: String = "正在连接 MCP 服务..."
     override val activityReconnectingMcp: String = "重连 MCP..."
     override val activityProbingCli: String = "检测本地 CLI..."
     override val ctrlCAgainToExit: String = "再按一次 Ctrl+C 退出"
@@ -355,6 +363,8 @@ public object ZhStrings : PikStrings {
     override fun noticeExportFailed(msg: String?): String = "导出失败：$msg"
     override fun noticeReloadedResources(skills: Int, templates: Int, contextFiles: Int): String =
         "已重载资源：$skills 个技能，$templates 个模板，$contextFiles 份上下文文件。"
+    override fun noticeReloadedResourcesWithMcp(skills: Int, templates: Int, contextFiles: Int, mcpServers: Int): String =
+        "已重载资源：$skills 个技能，$templates 个模板，$contextFiles 份上下文文件，$mcpServers 个 MCP 服务。"
     override fun noticeTreeNavCancelled(): String = "分支切换已被扩展取消。"
     override fun noticeTreeSwitched(entryId: String, summarized: Boolean): String =
         "已切换到分支节点 $entryId${if (summarized) "（已生成分支总结）" else ""}。"
@@ -373,7 +383,59 @@ public object ZhStrings : PikStrings {
         "MCP '$target'：$status（$tools 个工具）"
     override fun noticeMcpReconnectFailed(msg: String?): String = "MCP 重连失败：$msg"
     override fun noticeMcpReconnectedAll(ok: Int, total: Int): String = "MCP 重连完成：$ok/$total 已连接。"
-    override val noticeMcpUsage: String = "用法：/mcp [status|list|reconnect [服务名]]"
+    override val noticeMcpUsage: String = "用法：/mcp [status|list|paths|reconnect [服务名]]"
+    override val noticeMcpConfigPathsHeader: String = "MCP 配置文件路径："
+    override val noticeMcpGlobalPathLabel: String = "全局"
+    override val noticeMcpProjectPathLabel: String = "项目"
+    override val noticeMcpAddReloadHint: String =
+        "可用 `pik mcp add ...` 或在 `/env` 按 E 编辑 mcp.json，保存后执行 `/reload` 或 `/mcp reconnect` 即刻生效。"
+    override fun noticeMcpCliInheritHint(provider: String): String =
+        "提示：当前 CLI 后端 '$provider' 处于 mcpMode=inherit，由外部 CLI 自行管理 MCP。"
+    override fun noticeSkillsHeader(count: Int): String = "技能（已加载 $count 个）："
+    override val noticeSkillsDirectoriesHeader: String = "扫描目录（后者覆盖前者）："
+    override val noticeSkillsNoneHint: String =
+        "暂未加载任何技能。可将 <技能名>/SKILL.md 放入上方目录后执行 `/reload`。"
+    override val noticeSkillsUsage: String = "用法：/skills [list | paths]"
+    override val skillsScopeGlobalShared: String = "全局通用"
+    override val skillsScopeGlobalAgent: String = "全局"
+    override val skillsScopeProjectShared: String = "项目通用"
+    override val skillsScopeProjectAgent: String = "项目"
+    override val pathExistsTag: String = "存在"
+    override val pathMissingTag: String = "未创建"
+    override val pathUntrustedTag: String = "未信任"
+    override val pathTrustedTag: String = "已信任"
+    override val capabilitiesTitle: String = "能力与目录"
+    override val capabilitiesTabOverview: String = "总览"
+    override val capabilitiesTabSkills: String = "技能"
+    override val capabilitiesTabMcp: String = "MCP"
+    override val capabilitiesTabPromptsContext: String = "模板与上下文"
+    override val capabilitiesHintWide: String = "↑↓ 选择 · Tab 切换 · Enter 操作 · E 编辑 mcp.json · R 重载 · C 复制 · Esc 关闭"
+    override val capabilitiesHintCompact: String = "↑↓ · Tab · Enter · E 编辑 · R 重载 · C 复制 · Esc"
+    override val capabilitiesSectionSkillsDirs: String = "技能目录"
+    override val capabilitiesSectionMcpConfigs: String = "MCP 配置文件"
+    override val capabilitiesSectionPromptsDirs: String = "提示模板"
+    override val capabilitiesSectionContextFiles: String = "上下文文件"
+    override val capabilitiesEditMcpAction: String = "编辑"
+    override val capabilitiesCopyPathAction: String = "复制"
+    override val capabilitiesInsertSkillAction: String = "填入"
+    override val capabilitiesInsertPromptAction: String = "填入"
+    override val capabilitiesReconnectAction: String = "重连"
+    override val capabilitiesEmptySkills: String = "暂未加载技能 — 将 <技能名>/SKILL.md 放入上方目录后按 R 热重载。"
+    override val capabilitiesEmptyMcp: String = "暂未配置 MCP 服务 — 按 E 直接编辑全局 mcp.json。"
+    override val capabilitiesEmptyPrompts: String = "暂未加载提示模板（在全局或项目 prompts 目录放置 .md 文件）。"
+    override val capabilitiesEmptyContext: String = "暂未加载 AGENTS.md / CLAUDE.md 上下文文件。"
+    override val capabilitiesMcpDisabledBanner: String = "当前会话已禁用 MCP（--no-mcp）。"
+    override fun capabilitiesMcpCliInheritBanner(provider: String): String =
+        "当前 CLI 后端 '$provider' 处于 mcpMode=inherit，由外部 CLI 自行管理 MCP。"
+    override val capabilitiesUntrustedProjectBanner: String =
+        "项目 .pik/mcp.json 尚未信任（重启并加 --trust-project 可启用）。"
+    override fun toastCopiedPath(path: String): String = "✓ 已复制路径：$path"
+    override fun toastMcpConfigSavedReloading(path: String): String = "✓ 已保存 $path · 正在重载 MCP..."
+    override fun toastMcpConfigInvalidJson(msg: String?): String =
+        "⚠ mcp.json 不是合法 JSON（未保存）：${msg ?: "解析失败"}"
+    override val toastMcpConfigUnchanged: String = "mcp.json 未变更。"
+    override fun toastReloadedSheetSummary(skills: Int, mcpOk: Int, mcpTotal: Int): String =
+        "✓ 已重载：$skills 技能 · $mcpOk/$mcpTotal MCP"
     override val noticeAuthManagerMissing: String = "当前会话未配置认证管理器。"
     override fun noticeUnknownProvider(arg: String, supported: String): String =
         "未知服务商 '$arg'，支持：$supported"
@@ -427,8 +489,10 @@ public object ZhStrings : PikStrings {
           /copy                  复制上一条回复
           /login [服务商]        登录或查看认证状态
           /logout [服务商]       清除已保存凭据
-          /reload                重载设置、快捷键、技能、模板与模型配置
-          /mcp [list|reconnect]  查看或重连 MCP 服务
+          /reload                重载设置、快捷键、技能、模板、模型与 MCP 配置
+          /env                   打开能力与目录面板（技能 / MCP / 模板 / 上下文）
+          /skills [list|paths]   打开技能面板或查看扫描目录
+          /mcp [list|paths|reconnect]  打开 MCP 面板、查看配置路径或重连
           /cli [status|models|permission]  查看本地 CLI 后端与权限策略
           /tools                 查看已启用工具
           /stats                 查看 Token 与费用统计
@@ -456,7 +520,9 @@ public object ZhStrings : PikStrings {
     override val cmdDescHotkeys: String = "查看快捷键"
     override val cmdDescModel: String = "切换模型与思考深度"
     override val cmdDescThinking: String = "设置思考深度"
-    override val cmdDescMcp: String = "查看或重连 MCP 服务"
+    override val cmdDescMcp: String = "打开 MCP 面板、查看配置路径或重连"
+    override val cmdDescSkills: String = "打开技能面板或查看扫描目录"
+    override val cmdDescEnv: String = "打开能力与目录面板（技能 / MCP / 模板 / 上下文）"
     override val cmdDescCli: String = "查看本地 CLI 或切换权限策略"
     override val cmdDescTree: String = "浏览并切换会话分支"
     override val cmdDescTreeSummarize: String = "切换时总结原分支"
@@ -497,7 +563,9 @@ public object ZhStrings : PikStrings {
     override val palUseHardwareCursor: String = "改用系统光标（兼容输入法）"
     override val palOpenSettings: String = "打开设置"
     override fun palLanguageSwitch(targetLabel: String): String = "语言：$targetLabel"
-    override val palReloadResources: String = "重载资源（技能 / 模板 / 上下文）"
+    override val palReloadResources: String = "重载资源（技能 / MCP / 模板 / 上下文）"
+    override val palOpenCapabilities: String = "能力与目录面板（技能 / MCP / 模板 / 上下文）"
+    override val palEditMcpConfig: String = "MCP：用外部编辑器打开全局 mcp.json"
     override val palCompactContext: String = "压缩对话上下文"
     override val palCopyLastResponse: String = "复制上一条回复"
     override val palLoopDebugOn: String = "Loop 调试：开启会话参数快照"

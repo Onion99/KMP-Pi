@@ -1861,3 +1861,424 @@ public class InteractiveLoginModal(
         return out
     }
 }
+
+public enum class CapabilitiesTab {
+    OVERVIEW,
+    SKILLS,
+    MCP,
+    PROMPTS_CONTEXT,
+}
+
+public enum class CapabilityTone {
+    MUTED,
+    PRIMARY,
+    ACCENT,
+    SUCCESS,
+    WARNING,
+    ERROR,
+}
+
+public sealed interface CapabilityRowAction {
+    public data class CopyPath(val path: String) : CapabilityRowAction
+    public data class EditMcpConfig(val path: String) : CapabilityRowAction
+    public data class InsertSkill(val name: String) : CapabilityRowAction
+    public data class ReconnectMcp(val serverName: String) : CapabilityRowAction
+    public data class InsertPrompt(val name: String) : CapabilityRowAction
+}
+
+public data class CapabilityRow(
+    val primary: String,
+    val secondary: String = "",
+    val badge: String = "",
+    val badgeTone: CapabilityTone = CapabilityTone.MUTED,
+    val copyPath: String? = null,
+    val action: CapabilityRowAction? = null,
+    val actionHint: String = "",
+    val isHeader: Boolean = false,
+    val isNotice: Boolean = false,
+)
+
+public data class CapabilitiesSheetData(
+    val skillsCount: Int,
+    val mcpConnected: Int,
+    val mcpTotal: Int,
+    val promptsCount: Int,
+    val contextCount: Int,
+    val globalMcpPath: String,
+    val overviewRows: List<CapabilityRow>,
+    val skillsRows: List<CapabilityRow>,
+    val mcpRows: List<CapabilityRow>,
+    val promptsContextRows: List<CapabilityRow>,
+    val statusBanner: String? = null,
+    val statusBannerIsError: Boolean = false,
+)
+
+/**
+ * Unified Capabilities & Directories modal sheet (Version 1 "Invisible Plumbing"):
+ * consolidates Skills, MCP, Prompt Templates, and Context Files with their effective global/project
+ * paths, trust status, one-key `$EDITOR` editing for `mcp.json` (`E`), hot reload (`R`), and path copy (`C`).
+ */
+public class CapabilitiesModal(
+    initialTab: CapabilitiesTab = CapabilitiesTab.OVERVIEW,
+    private val dataProvider: () -> CapabilitiesSheetData,
+    private val keybindings: KeybindingsManager = KeybindingsManager(),
+    private val maxVisibleRowsProvider: () -> Int = { 12 },
+    private val onAction: (CapabilityRowAction) -> Unit,
+    private val onEditGlobalMcp: () -> Unit,
+    private val onReload: () -> Unit,
+    private val onCopyPath: (String) -> Unit,
+    private val onClose: () -> Unit,
+) : Component {
+    override val capturesViewportInput: Boolean = true
+
+    public var activeTab: CapabilitiesTab = initialTab
+        private set
+
+    private var data: CapabilitiesSheetData = dataProvider()
+    private var selectedIndex: Int = firstSelectableIndex(rowsForTab(activeTab))
+    private var scrollOffset: Int = 0
+    private var transientBanner: String? = null
+    private var transientBannerIsError: Boolean = false
+    private var tabHitRanges: List<Pair<CapabilitiesTab, IntRange>> = emptyList()
+    private var listStartLocalRow: Int = 2
+    private var lastVisibleStart: Int = 0
+    private var lastVisibleCount: Int = 0
+    private var renderVersion: Long = 0L
+    private var cachedWidth: Int = -1
+    private var cachedMaxVisible: Int = -1
+    private var cachedThemeVersion: Long = -1L
+    private var cachedRenderVersion: Long = -1L
+    private var cachedLines: List<String>? = null
+
+    private fun rowsForTab(tab: CapabilitiesTab): List<CapabilityRow> = when (tab) {
+        CapabilitiesTab.OVERVIEW -> data.overviewRows
+        CapabilitiesTab.SKILLS -> data.skillsRows
+        CapabilitiesTab.MCP -> data.mcpRows
+        CapabilitiesTab.PROMPTS_CONTEXT -> data.promptsContextRows
+    }
+
+    private fun isSelectable(row: CapabilityRow): Boolean = !row.isHeader && !row.isNotice && (row.action != null || row.copyPath != null)
+
+    private fun firstSelectableIndex(rows: List<CapabilityRow>): Int =
+        rows.indexOfFirst(::isSelectable)
+
+    private fun clampSelectionAndScroll(rows: List<CapabilityRow>, maxVis: Int) {
+        if (rows.isEmpty()) {
+            selectedIndex = -1
+            scrollOffset = 0
+            return
+        }
+        if (selectedIndex !in rows.indices || !isSelectable(rows[selectedIndex])) {
+            selectedIndex = firstSelectableIndex(rows)
+        }
+        if (selectedIndex < 0) {
+            scrollOffset = scrollOffset.coerceIn(0, (rows.size - maxVis).coerceAtLeast(0))
+            return
+        }
+        if (selectedIndex < scrollOffset) {
+            scrollOffset = if (selectedIndex > 0 && rows[selectedIndex - 1].isHeader) selectedIndex - 1 else selectedIndex
+        } else if (selectedIndex >= scrollOffset + maxVis) {
+            scrollOffset = (selectedIndex - maxVis + 1).coerceAtLeast(0)
+        }
+        scrollOffset = scrollOffset.coerceIn(0, (rows.size - maxVis).coerceAtLeast(0))
+    }
+
+    public fun refresh(banner: String? = null, isError: Boolean = false) {
+        data = dataProvider()
+        if (banner != null) {
+            transientBanner = banner
+            transientBannerIsError = isError
+        }
+        clampSelectionAndScroll(rowsForTab(activeTab), effectiveMaxVisible())
+        invalidate()
+    }
+
+    public fun setStatusBanner(banner: String?, isError: Boolean = false) {
+        transientBanner = banner
+        transientBannerIsError = isError
+        invalidate()
+    }
+
+    public fun switchTab(tab: CapabilitiesTab) {
+        if (activeTab == tab) return
+        activeTab = tab
+        val rows = rowsForTab(tab)
+        selectedIndex = firstSelectableIndex(rows)
+        scrollOffset = 0
+        clampSelectionAndScroll(rows, effectiveMaxVisible())
+        invalidate()
+    }
+
+    private fun effectiveMaxVisible(): Int = maxVisibleRowsProvider().coerceAtLeast(4)
+
+    override fun invalidate() {
+        renderVersion++
+        cachedLines = null
+    }
+
+    private fun moveSelection(delta: Int) {
+        val rows = rowsForTab(activeTab)
+        if (rows.isEmpty()) return
+        val maxVis = effectiveMaxVisible()
+        val selectables = rows.indices.filter { isSelectable(rows[it]) }
+        if (selectables.isEmpty()) {
+            scrollOffset = (scrollOffset + delta).coerceIn(0, (rows.size - maxVis).coerceAtLeast(0))
+            invalidate()
+            return
+        }
+        val curPos = selectables.indexOf(selectedIndex)
+        val nextPos = when {
+            curPos < 0 -> if (delta >= 0) 0 else selectables.lastIndex
+            else -> (curPos + delta).coerceIn(0, selectables.lastIndex)
+        }
+        selectedIndex = selectables[nextPos]
+        clampSelectionAndScroll(rows, maxVis)
+        invalidate()
+    }
+
+    override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean {
+        val rows = rowsForTab(activeTab)
+        val maxVis = effectiveMaxVisible()
+        return when (event.kind) {
+            MouseEventKind.WHEEL_UP -> {
+                if (scrollOffset > 0) {
+                    scrollOffset = (scrollOffset - 2).coerceAtLeast(0)
+                    invalidate()
+                }
+                true
+            }
+            MouseEventKind.WHEEL_DOWN -> {
+                val maxScroll = (rows.size - maxVis).coerceAtLeast(0)
+                if (scrollOffset < maxScroll) {
+                    scrollOffset = (scrollOffset + 2).coerceAtMost(maxScroll)
+                    invalidate()
+                }
+                true
+            }
+            MouseEventKind.PRESS -> {
+                if (event.button != 0) return false
+                if (localRow == 0) {
+                    val hit = tabHitRanges.firstOrNull { (_, range) -> localCol in range }
+                    if (hit != null) {
+                        switchTab(hit.first)
+                        return true
+                    }
+                    return false
+                }
+                val rel = localRow - listStartLocalRow
+                if (rel in 0 until lastVisibleCount) {
+                    val idx = lastVisibleStart + rel
+                    if (idx in rows.indices && isSelectable(rows[idx])) {
+                        val alreadySelected = selectedIndex == idx
+                        selectedIndex = idx
+                        invalidate()
+                        if (alreadySelected) {
+                            rows[idx].action?.let(onAction)
+                        }
+                        return true
+                    }
+                }
+                false
+            }
+            else -> false
+        }
+    }
+
+    override fun handleInput(data: String) {
+        if (isKeyRelease(data)) return
+        val parsed = parseKey(data)
+        val actions = if (parsed != null) keybindings.actionsForParsedKey(parsed) else emptySet()
+
+        if (parsed == "ctrl+c" || parsed == "escape" || "tui.select.cancel" in actions) {
+            onClose()
+            return
+        }
+        when (parsed) {
+            "tab", "right" -> {
+                val tabs = CapabilitiesTab.entries
+                switchTab(tabs[(activeTab.ordinal + 1) % tabs.size])
+                return
+            }
+            "shift+tab", "left" -> {
+                val tabs = CapabilitiesTab.entries
+                switchTab(tabs[(activeTab.ordinal - 1 + tabs.size) % tabs.size])
+                return
+            }
+            "1" -> { switchTab(CapabilitiesTab.OVERVIEW); return }
+            "2" -> { switchTab(CapabilitiesTab.SKILLS); return }
+            "3" -> { switchTab(CapabilitiesTab.MCP); return }
+            "4" -> { switchTab(CapabilitiesTab.PROMPTS_CONTEXT); return }
+            "e", "E" -> { onEditGlobalMcp(); return }
+            "r", "R" -> { onReload(); return }
+            "c", "C" -> {
+                val rows = rowsForTab(activeTab)
+                val path = rows.getOrNull(selectedIndex)?.copyPath ?: this.data.globalMcpPath
+                onCopyPath(path)
+                return
+            }
+            "up", "k" -> { moveSelection(-1); return }
+            "down", "j" -> { moveSelection(1); return }
+            "pageUp" -> { moveSelection(-effectiveMaxVisible().coerceAtLeast(3)); return }
+            "pageDown" -> { moveSelection(effectiveMaxVisible().coerceAtLeast(3)); return }
+            "enter" -> {
+                val row = rowsForTab(activeTab).getOrNull(selectedIndex)
+                row?.action?.let(onAction)
+                return
+            }
+        }
+        if ("tui.select.up" in actions) {
+            moveSelection(-1)
+        } else if ("tui.select.down" in actions) {
+            moveSelection(1)
+        } else if ("tui.select.confirm" in actions) {
+            rowsForTab(activeTab).getOrNull(selectedIndex)?.action?.let(onAction)
+        }
+    }
+
+    private fun styleTone(tone: CapabilityTone, text: String): String = when (tone) {
+        CapabilityTone.MUTED -> InteractiveTheme.muted(text)
+        CapabilityTone.PRIMARY -> InteractiveTheme.primary(text)
+        CapabilityTone.ACCENT -> InteractiveTheme.accent(text)
+        CapabilityTone.SUCCESS -> InteractiveTheme.success(text)
+        CapabilityTone.WARNING -> InteractiveTheme.warning(text)
+        CapabilityTone.ERROR -> InteractiveTheme.error(text)
+    }
+
+    override fun render(width: Int): List<String> {
+        val safeW = width.coerceAtLeast(24)
+        val themeVer = uiRenderVersion()
+        val maxVis = effectiveMaxVisible()
+        val existing = cachedLines
+        if (
+            existing != null &&
+            cachedWidth == safeW &&
+            cachedMaxVisible == maxVis &&
+            cachedThemeVersion == themeVer &&
+            cachedRenderVersion == renderVersion
+        ) {
+            return existing
+        }
+
+        val s = S
+        val rows = rowsForTab(activeTab)
+        clampSelectionAndScroll(rows, maxVis)
+
+        // Row 0: Tab bar with counts & recorded click ranges
+        val mcpCountLabel = if (data.mcpTotal > 0) "${data.mcpConnected}/${data.mcpTotal}" else "0"
+        val tabDefs = listOf(
+            CapabilitiesTab.OVERVIEW to s.capabilitiesTabOverview,
+            CapabilitiesTab.SKILLS to "${s.capabilitiesTabSkills} (${data.skillsCount})",
+            CapabilitiesTab.MCP to "${s.capabilitiesTabMcp} ($mcpCountLabel)",
+            CapabilitiesTab.PROMPTS_CONTEXT to "${s.capabilitiesTabPromptsContext} (${data.promptsCount + data.contextCount})",
+        )
+        val hitRanges = ArrayList<Pair<CapabilitiesTab, IntRange>>(tabDefs.size)
+        val tabBarSb = StringBuilder()
+        var colCursor = 1
+        tabBarSb.append(' ')
+        for ((idx, pair) in tabDefs.withIndex()) {
+            val (tab, label) = pair
+            val plain = if (tab == activeTab) " $label " else " $label "
+            val w = visibleWidth(plain)
+            if (colCursor + w > safeW) break
+            hitRanges += tab to (colCursor until (colCursor + w))
+            val styled = if (tab == activeTab) {
+                InteractiveTheme.selectedBg(AnsiColors.bold(InteractiveTheme.accent(plain)))
+            } else {
+                InteractiveTheme.muted(plain)
+            }
+            tabBarSb.append(styled)
+            colCursor += w
+            if (idx < tabDefs.lastIndex && colCursor + 1 < safeW) {
+                tabBarSb.append(' ')
+                colCursor++
+            }
+        }
+        tabHitRanges = hitRanges
+
+        val divider = InteractiveTheme.borderSubtle("─".repeat(safeW))
+        val out = ArrayList<String>(maxVis + 6)
+        out += truncateToWidth(tabBarSb.toString(), safeW)
+        out += divider
+
+        val bannerText = transientBanner ?: data.statusBanner
+        val bannerIsErr = if (transientBanner != null) transientBannerIsError else data.statusBannerIsError
+        if (!bannerText.isNullOrBlank()) {
+            val styledBanner = if (bannerIsErr) InteractiveTheme.warning("  $bannerText") else InteractiveTheme.accent("  $bannerText")
+            out += truncateToWidth(styledBanner, safeW)
+        }
+        listStartLocalRow = out.size
+
+        val visibleCount = minOf(maxVis, rows.size - scrollOffset).coerceAtLeast(0)
+        lastVisibleStart = scrollOffset
+        lastVisibleCount = visibleCount
+
+        val selBg = InteractiveTheme.current.bgSelected
+        for (i in 0 until visibleCount) {
+            val idx = scrollOffset + i
+            val row = rows[idx]
+            val line = when {
+                row.isHeader -> {
+                    val hdr = "  " + AnsiColors.bold(InteractiveTheme.muted(row.primary))
+                    val right = if (row.secondary.isNotEmpty()) InteractiveTheme.muted(row.secondary) + "  " else ""
+                    if (right.isNotEmpty()) spreadLeftRight(hdr, right, safeW) else truncateToWidth(hdr, safeW)
+                }
+                row.isNotice -> {
+                    val styled = styleTone(row.badgeTone, "  ${row.primary}")
+                    truncateToWidth(styled, safeW)
+                }
+                else -> {
+                    val isSel = idx == selectedIndex
+                    val prefix = if (isSel) " " + InteractiveTheme.accent("▸") + " " else "   "
+                    val badgePart = if (row.badge.isNotEmpty()) styleTone(row.badgeTone, row.badge) + " " else ""
+                    val rightParts = buildString {
+                        if (row.secondary.isNotEmpty()) append(InteractiveTheme.muted(row.secondary))
+                        if (isSel && row.actionHint.isNotEmpty()) {
+                            if (isNotEmpty()) append(InteractiveTheme.muted(" · "))
+                            append(InteractiveTheme.accent("[${row.actionHint}]"))
+                        }
+                    }
+                    val rightStyled = if (rightParts.isNotEmpty()) "$rightParts  " else ""
+                    val primaryBudget = (safeW - visibleWidth(prefix) - visibleWidth(badgePart) - visibleWidth(rightStyled) - 2).coerceAtLeast(8)
+                    val fittedPrimary = if (row.copyPath != null && ('/' in row.primary || '\\' in row.primary)) {
+                        truncatePathTail(row.primary, primaryBudget)
+                    } else {
+                        truncateToWidth(row.primary, primaryBudget)
+                    }
+                    val left = prefix + badgePart + if (isSel) AnsiColors.bold(InteractiveTheme.primary(fittedPrimary)) else InteractiveTheme.primary(fittedPrimary)
+                    val combined = if (rightStyled.isNotEmpty()) spreadLeftRight(left, rightStyled, safeW) else truncateToWidth(left, safeW)
+                    if (isSel && selBg.isNotEmpty()) {
+                        InteractiveTheme.fillSurface(combined, safeW, selBg)
+                    } else {
+                        truncateToWidth(combined, safeW)
+                    }
+                }
+            }
+            out += truncateToWidth(line, safeW)
+        }
+
+        // Scroll indicator when content overflows viewport
+        if (rows.size > maxVis) {
+            val above = scrollOffset
+            val below = (rows.size - scrollOffset - visibleCount).coerceAtLeast(0)
+            val scrollMeta = buildString {
+                if (above > 0) append("↑ $above")
+                if (above > 0 && below > 0) append(" · ")
+                if (below > 0) append("↓ $below")
+            }
+            if (scrollMeta.isNotEmpty()) {
+                out += spreadLeftRight("", InteractiveTheme.muted("$scrollMeta  "), safeW)
+            }
+        }
+
+        out += divider
+        val hintText = if (visibleWidth(s.capabilitiesHintWide) <= safeW - 2) s.capabilitiesHintWide else s.capabilitiesHintCompact
+        out += InteractiveTheme.muted(" " + truncateToWidth(hintText, (safeW - 1).coerceAtLeast(1)))
+
+        cachedWidth = safeW
+        cachedMaxVisible = maxVis
+        cachedThemeVersion = themeVer
+        cachedRenderVersion = renderVersion
+        cachedLines = out
+        return out
+    }
+}

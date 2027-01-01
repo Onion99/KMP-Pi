@@ -26,6 +26,7 @@ import dev.pik.ai.model.ToolResultMessage
 import dev.pik.ai.model.UserMessage
 import dev.pik.ai.model.isCliBackend
 import dev.pik.ai.stream.AssistantMessageEvent
+import dev.pik.cli.config.CliMcpMode
 import dev.pik.cli.config.CliPermissionPolicy
 import dev.pik.ai.util.contentText
 import dev.pik.ai.util.createPikLock
@@ -40,6 +41,7 @@ import dev.pik.coding.i18n.S
 import dev.pik.coding.i18n.isValidLanguageInput
 import dev.pik.coding.i18n.normalizeLanguageSetting
 import dev.pik.coding.i18n.resolveAutoLocale
+import dev.pik.coding.mcp.McpConfigLoader
 import dev.pik.coding.mcp.McpConnectionStatus
 import dev.pik.coding.messages.BashExecutionMessage
 import dev.pik.coding.messages.BranchSummaryMessage
@@ -59,6 +61,8 @@ import dev.pik.coding.resources.CoalescedSettingsPersister
 import dev.pik.coding.resources.DEFAULT_MAX_IMAGE_READ_BYTES
 import dev.pik.coding.resources.LoadedAttachment
 import dev.pik.coding.resources.ResolvedPastedFile
+import dev.pik.coding.resources.ResourceLoader
+import dev.pik.coding.resources.SkillSourceScope
 import dev.pik.coding.resources.extractPastedFilePaths
 import dev.pik.coding.resources.formatAttachmentBytes
 import dev.pik.coding.resources.loadClipboardImage
@@ -147,6 +151,9 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.math.abs
 
+private suspend fun defaultExternalMarkdownEditor(current: String): String? =
+    openExternalEditor(current)
+
 public data class InteractiveModeOptions(
     val tuiMode: TuiMode = TuiMode.FULLSCREEN,
     val showThinking: Boolean = true,
@@ -165,7 +172,7 @@ public data class InteractiveModeOptions(
     val inputFeedback: EditorInputFeedbackMode? = null,
     val clipboardCopy: (String) -> Boolean = ::copyToClipboard,
     val clipboardRead: suspend () -> ClipboardPayload? = ::readClipboard,
-    val externalEditor: suspend (String) -> String? = { current -> openExternalEditor(current) },
+    val externalEditor: suspend (String) -> String? = ::defaultExternalMarkdownEditor,
     val nowMs: () -> Long = ::currentTimeMillis,
     val initialLoopSpec: String? = null,
     val initialResumeLoopId: String? = null,
@@ -272,6 +279,7 @@ public class InteractiveMode(
     private var activeOverlay: OverlayHandle? = null
     private var activeOverlayComponent: Component? = null
     private var activeModelSelectorModal: ModelSelectorModal? = null
+    private var activeCapabilitiesModal: CapabilitiesModal? = null
     @Volatile
     private var cliModelsDiscoveryJob: Job? = null
     @Volatile
@@ -282,6 +290,9 @@ public class InteractiveMode(
     private var activeTreeJob: Job? = null
     private var activeLoginJob: Job? = null
     private var activeLoopAiDraftJob: Job? = null
+    private var activeMcpJob: Job? = null
+    @Volatile
+    private var mcpConnecting: Boolean = false
     private var activeUiDialogCancel: (() -> Unit)? = null
     private var activeOverlayDismiss: (() -> Unit)? = null
     private val uiDialogMutex: Mutex = Mutex()
@@ -418,6 +429,16 @@ public class InteractiveMode(
         },
     )
 
+    private val headerComponent: HeaderComponent = HeaderComponent(
+        session = session,
+        isSplitActive = { isSplitActive(terminal.columns) },
+        toolCountProvider = { toolOrder.size },
+        scrollInfoProvider = { scrollStatus() },
+        sessionProvider = { loopController.activeSessionForChrome() },
+        mcpConnectingProvider = { mcpConnecting },
+        spinnerGlyphProvider = { currentSpinnerGlyph() },
+    )
+
     private val welcomeBanner = WelcomeBannerComponent(
         session = session,
         isSplitActive = { isSplitActive(terminal.columns) },
@@ -483,17 +504,16 @@ public class InteractiveMode(
 
         if (monolith) {
             val (leftM, colW, rightM) = InteractiveTheme.contentColumnBounds(width)
-            val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
-            val mcpPart = when {
-                mcpSnaps.isEmpty() -> ""
-                mcpSnaps.size == 1 -> "  " + InteractiveTheme.muted("${mcpSnaps[0].name} MCP")
-                else -> "  " + InteractiveTheme.muted("${mcpSnaps.size} MCP")
-            }
+            val pulsePart = "  " + formatHeaderCapabilityPulse(
+                activeSession = loopController.activeSessionForChrome(),
+                mcpConnecting = mcpConnecting,
+                spinnerGlyph = currentSpinnerGlyph(),
+            )
             val left = when {
                 toast != null -> "  $toast"
                 ext != null -> "  " + InteractiveTheme.secondary(ext)
                 isBash -> "  " + InteractiveTheme.warning("shell mode") + InteractiveTheme.muted(" · Enter run")
-                else -> mcpPart
+                else -> pulsePart
             }
             val rightBudget = (colW - visibleWidth(left) - 4).coerceAtLeast(14)
             val right = formatBottomKeyHints(
@@ -566,15 +586,7 @@ public class InteractiveMode(
             editor.theme = currentEditorTheme(isBash = false)
         }
 
-        headerContainer.addChild(
-            HeaderComponent(
-                session = session,
-                isSplitActive = { isSplitActive(terminal.columns) },
-                toolCountProvider = { toolOrder.size },
-                scrollInfoProvider = { scrollStatus() },
-                sessionProvider = { loopController.activeSessionForChrome() },
-            ),
-        )
+        headerContainer.addChild(headerComponent)
         footerContainer.addChild(
             FooterComponent(
                 session = session,
@@ -943,6 +955,9 @@ public class InteractiveMode(
         activityBash?.let { bash ->
             updateChat(bash) { setSpinner(glyph, elapsed) }
         }
+        if (mcpConnecting) {
+            headerComponent.invalidate()
+        }
     }
 
     private fun startActivityLocked(
@@ -1071,21 +1086,26 @@ public class InteractiveMode(
 
         val mcpConnectJob: Job? = if (options.connectMcpOnStart && session.mcpManager != null) {
             tui.withRenderLock {
-                startActivityLocked("Connecting MCP servers...")
+                mcpConnecting = true
+                headerComponent.invalidate()
+                startActivityLocked(S.activityConnectingMcp)
                 renderEventLocked()
             }
             scope.launch {
                 val snaps = runCatching { session.connectMcpServers() }.getOrDefault(emptyList())
                 tui.withRenderLock {
-                    if (!isBusyUi()) stopActivityLocked()
+                    mcpConnecting = false
+                    headerComponent.invalidate()
+                    inspectorPanel.invalidate()
+                    footerContainer.invalidate()
                     if (snaps.isNotEmpty()) {
-                        val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
-                        val toolsCount = snaps.sumOf { it.tools.size }
-                        addNotice(S.noticeMcpConnected(ok, snaps.size, toolsCount))
+                        editor.setAutocompleteProvider(createAutocompleteProvider())
                     }
+                    activeCapabilitiesModal?.refresh()
+                    if (!isBusyUi()) stopActivityLocked()
                     renderEventLocked()
                 }
-            }
+            }.also { activeMcpJob = it }
         } else {
             null
         }
@@ -1165,9 +1185,13 @@ public class InteractiveMode(
         activePasteJob = null
         activeLoginJob?.cancel()
         activeLoginJob = null
+        activeMcpJob?.cancel()
+        activeMcpJob = null
+        mcpConnecting = false
         cliModelsDiscoveryJob?.cancel()
         cliModelsDiscoveryJob = null
         activeModelSelectorModal = null
+        activeCapabilitiesModal = null
         activeOverlayComponent = null
         activeUiDialogCancel?.invoke()
         activeUiDialogCancel = null
@@ -1545,6 +1569,17 @@ public class InteractiveMode(
                             }
                             renderInteractiveLocked()
                         } else if (tui.mode == TuiMode.FULLSCREEN && !tui.isViewportInputCaptured()) {
+                            val pulseCols = headerComponent.lastPulseColRange
+                            if (r == 0 && pulseCols != null && c in pulseCols) {
+                                mouseClickCount = 0
+                                lastMouseClickMs = 0L
+                                mouseMultiClickActive = false
+                                mouseDragActive = false
+                                scrollbarDragActive = false
+                                tui.clearSelection()
+                                openCapabilitiesModal(CapabilitiesTab.OVERVIEW)
+                                return InputListenerResult(consume = true)
+                            }
                             val sv = scrollView
                             val sb = sv?.let { tui.getScrollbarRect(it) }
                             if (sv != null && sb != null && sb.contains(c, r)) {
@@ -2802,6 +2837,8 @@ public class InteractiveMode(
                     }
                 }
             }
+            "env", "capabilities", "resources" -> openCapabilitiesModal(CapabilitiesTab.OVERVIEW)
+            "skills" -> handleSkillsSlashCommand(arg)
             "mcp" -> handleMcpSlashCommand(arg)
             "cli" -> handleCliSlashCommand(arg)
             "tools" -> {
@@ -2941,54 +2978,7 @@ public class InteractiveMode(
             "login" -> handleLoginSlashCommand(arg)
             "logout" -> handleLogoutSlashCommand(arg)
             "reload" -> {
-                if (isBusyUi()) {
-                    addNotice(S.toastReloadBusy, InteractiveTheme::warning)
-                } else {
-                    runCatching { session.reloadResources() }
-                        .onSuccess { res ->
-                            cachedFileCandidatesAtMs = 0L
-                            keybindings = KeybindingsLoader.load(session.agentDir, session.fs)
-                            editor.setKeybindings(keybindings)
-                            session.settingsManager.getTheme()?.let {
-                                InteractiveTheme.applyThemeByName(it, session.agentDir, session.fs)
-                            }
-                            if (options.language == null) {
-                                PikI18n.applySetting(
-                                    session.settingsManager.getLanguage(),
-                                    systemLocaleProvider = options.systemLocaleProvider,
-                                )
-                                editor.placeholder = S.editorPlaceholder
-                            }
-                            if (options.inputFeedback == null) {
-                                inputFeedbackMode = resolveEffectiveInputFeedbackMode(
-                                    configured = session.settingsManager.getInputFeedback(),
-                                    isTty = terminal.isTty,
-                                )
-                                editor.inputFeedbackMode = inputFeedbackMode
-                            }
-                            editor.theme = currentEditorTheme(isBash = lastEditorBashMode)
-                            loopController.onDebugSettingChanged()
-                            headerContainer.invalidate()
-                            welcomeBanner.invalidate()
-                            inspectorPanel.invalidate()
-                            footerContainer.invalidate()
-                            if (activityLabel == null) editor.invalidate()
-                            editor.setAutocompleteProvider(createAutocompleteProvider())
-                            addNotice(
-                                S.noticeReloadedResources(res.skillCount, res.promptTemplateCount, res.contextFileCount),
-                                InteractiveTheme::success,
-                            )
-                            for (warn in session.settingsLoadWarnings) {
-                                addNotice(warn, InteractiveTheme::warning)
-                            }
-                            if (session.cliBackendRegistry != null) {
-                                launchCliModelDiscovery(forceRefresh = true)
-                            }
-                        }
-                        .onFailure { e ->
-                            addNotice("Reload failed: ${e.message}", InteractiveTheme::error)
-                        }
-                }
+                performHotReload(fromCapabilitiesModal = false)
             }
             "compact" -> {
                 if (isBusyUi()) {
@@ -3122,60 +3112,871 @@ public class InteractiveMode(
         }
     }
 
-    private fun handleMcpSlashCommand(arg: String) {
-        val mgr = session.mcpManager
-        if (mgr == null) {
-            addNotice(S.noticeMcpDisabled)
+    private fun performHotReload(fromCapabilitiesModal: Boolean) {
+        if (isBusyUi()) {
+            if (fromCapabilitiesModal) {
+                activeCapabilitiesModal?.setStatusBanner(S.toastReloadBusy, isError = true)
+                tui.renderNow()
+            } else {
+                addNotice(S.toastReloadBusy, InteractiveTheme::warning)
+            }
             return
         }
+        runCatching { session.reloadResources() }
+            .onSuccess { res ->
+                cachedFileCandidatesAtMs = 0L
+                keybindings = KeybindingsLoader.load(session.agentDir, session.fs)
+                editor.setKeybindings(keybindings)
+                session.settingsManager.getTheme()?.let {
+                    InteractiveTheme.applyThemeByName(it, session.agentDir, session.fs)
+                }
+                if (options.language == null) {
+                    PikI18n.applySetting(
+                        session.settingsManager.getLanguage(),
+                        systemLocaleProvider = options.systemLocaleProvider,
+                    )
+                    editor.placeholder = S.editorPlaceholder
+                }
+                if (options.inputFeedback == null) {
+                    inputFeedbackMode = resolveEffectiveInputFeedbackMode(
+                        configured = session.settingsManager.getInputFeedback(),
+                        isTty = terminal.isTty,
+                    )
+                    editor.inputFeedbackMode = inputFeedbackMode
+                }
+                editor.theme = currentEditorTheme(isBash = lastEditorBashMode)
+                loopController.onDebugSettingChanged()
+                headerComponent.invalidate()
+                welcomeBanner.invalidate()
+                inspectorPanel.invalidate()
+                footerContainer.invalidate()
+                if (activityLabel == null) editor.invalidate()
+                editor.setAutocompleteProvider(createAutocompleteProvider())
+                val shouldConnectMcp = session.mcpManager != null && (
+                    res.mcpConfigChanged ||
+                        session.mcpManager!!.getSnapshots().any { snap ->
+                            snap.config.enabled && snap.status != McpConnectionStatus.CONNECTED
+                        }
+                    )
+                if (fromCapabilitiesModal) {
+                    val snaps = session.mcpManager?.getSnapshots().orEmpty()
+                    val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
+                    val banner = if (shouldConnectMcp) {
+                        S.activityReconnectingMcp
+                    } else if (res.diagnostics.isNotEmpty()) {
+                        res.diagnostics.first()
+                    } else {
+                        S.toastReloadedSheetSummary(res.skillCount, ok, snaps.size)
+                    }
+                    activeCapabilitiesModal?.refresh(banner = banner, isError = res.diagnostics.isNotEmpty() && !shouldConnectMcp)
+                } else {
+                    addNotice(
+                        S.noticeReloadedResourcesWithMcp(
+                            res.skillCount,
+                            res.promptTemplateCount,
+                            res.contextFileCount,
+                            res.mcpServerCount,
+                        ),
+                        InteractiveTheme::success,
+                    )
+                    for (warn in session.settingsLoadWarnings) {
+                        addNotice(warn, InteractiveTheme::warning)
+                    }
+                    for (diag in res.diagnostics) {
+                        addNotice(diag, InteractiveTheme::warning)
+                    }
+                }
+                if (res.mcpConfigChanged || shouldConnectMcp) {
+                    launchMcpPostReloadConnect(
+                        connectActive = shouldConnectMcp,
+                        fromCapabilitiesModal = fromCapabilitiesModal,
+                    )
+                }
+                if (session.cliBackendRegistry != null) {
+                    launchCliModelDiscovery(forceRefresh = true)
+                }
+            }
+            .onFailure { e ->
+                if (fromCapabilitiesModal) {
+                    activeCapabilitiesModal?.setStatusBanner("Reload failed: ${e.message}", isError = true)
+                } else {
+                    addNotice("Reload failed: ${e.message}", InteractiveTheme::error)
+                }
+            }
+    }
+
+    private fun launchMcpPostReloadConnect(
+        connectActive: Boolean,
+        fromCapabilitiesModal: Boolean,
+    ) {
+        activeMcpJob?.cancel()
+        if (connectActive) {
+            mcpConnecting = true
+            headerComponent.invalidate()
+            startActivityLocked(S.activityReconnectingMcp)
+        }
+        activeMcpJob = scope.launch {
+            runCatching { session.closeRetiredMcpManagers() }
+            val outcome = if (connectActive) {
+                runCatching { session.connectMcpServers() }
+            } else {
+                Result.success(emptyList())
+            }
+            tui.withRenderLock {
+                mcpConnecting = false
+                headerComponent.invalidate()
+                inspectorPanel.invalidate()
+                footerContainer.invalidate()
+                editor.setAutocompleteProvider(createAutocompleteProvider())
+                if (!isBusyUi()) stopActivityLocked()
+                outcome
+                    .onSuccess { snaps ->
+                        val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
+                        val toolsCount = snaps.sumOf { if (it.status == McpConnectionStatus.CONNECTED) it.tools.size else 0 }
+                        if (activeCapabilitiesModal != null) {
+                            activeCapabilitiesModal?.refresh(
+                                banner = S.toastReloadedSheetSummary(session.resources.skills.size, ok, snaps.size),
+                                isError = snaps.isNotEmpty() && ok < snaps.size,
+                            )
+                        } else if (!fromCapabilitiesModal && snaps.isNotEmpty()) {
+                            addNotice(S.noticeMcpConnected(ok, snaps.size, toolsCount))
+                        }
+                    }
+                    .onFailure { e ->
+                        if (e !is CancellationException) {
+                            val msg = S.noticeMcpReconnectFailed(e.message)
+                            if (activeCapabilitiesModal != null) {
+                                activeCapabilitiesModal?.refresh(banner = msg, isError = true)
+                            } else {
+                                addNotice(msg, InteractiveTheme::error)
+                            }
+                        }
+                    }
+                renderEventLocked()
+            }
+        }
+    }
+
+    private fun formatSkillScopeTag(scope: SkillSourceScope): String = when (scope) {
+        SkillSourceScope.GLOBAL_SHARED -> S.skillsScopeGlobalShared
+        SkillSourceScope.GLOBAL_AGENT -> S.skillsScopeGlobalAgent
+        SkillSourceScope.PROJECT_SHARED -> S.skillsScopeProjectShared
+        SkillSourceScope.PROJECT_AGENT -> S.skillsScopeProjectAgent
+    }
+
+    private fun formatSkillsSummary(includeSkillsList: Boolean): String {
+        val dirs = ResourceLoader.skillSearchDirs(session.cwd, session.agentDir, session.fs)
+        val skills = session.resources.skills
+        val countsByScope = HashMap<SkillSourceScope, Int>()
+        val scopeBySkillName = HashMap<String, SkillSourceScope>(skills.size)
+        for (sk in skills) {
+            val sc = ResourceLoader.resolveSkillScope(sk, session.cwd, session.agentDir, session.fs)
+            scopeBySkillName[sk.name] = sc
+            countsByScope[sc] = (countsByScope[sc] ?: 0) + 1
+        }
+        return buildString {
+            appendLine(S.noticeSkillsHeader(skills.size))
+            appendLine(S.noticeSkillsDirectoriesHeader)
+            for (dir in dirs) {
+                val scopeTag = formatSkillScopeTag(dir.scope)
+                val displayPath = when (dir.scope) {
+                    SkillSourceScope.PROJECT_AGENT -> ".pik/skills"
+                    SkillSourceScope.PROJECT_SHARED -> ".agents/skills"
+                    else -> compactWorkspacePath(dir.path)
+                }
+                val existsTag = if (dir.exists) S.pathExistsTag else S.pathMissingTag
+                val count = countsByScope[dir.scope] ?: 0
+                val countPart = if (count > 0) " · $count" else ""
+                appendLine("  [$scopeTag] $displayPath ($existsTag$countPart)")
+            }
+            if (includeSkillsList) {
+                if (skills.isEmpty()) {
+                    append(S.noticeSkillsNoneHint)
+                } else {
+                    for (sk in skills) {
+                        val sc = scopeBySkillName[sk.name] ?: SkillSourceScope.GLOBAL_AGENT
+                        appendLine("  /skill:${sk.name} [${formatSkillScopeTag(sc)}] — ${sk.description}")
+                    }
+                }
+            }
+        }.trimEnd()
+    }
+
+    private fun handleSkillsSlashCommand(arg: String) {
         val parts = arg.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
         when (parts.firstOrNull()?.lowercase()) {
-            null, "status", "list" -> {
-                val snaps = mgr.getSnapshots()
+            null -> openCapabilitiesModal(CapabilitiesTab.SKILLS)
+            "list", "status" -> addNotice(formatSkillsSummary(includeSkillsList = true))
+            "paths", "dirs" -> addNotice(formatSkillsSummary(includeSkillsList = false))
+            else -> addNotice(S.noticeSkillsUsage, InteractiveTheme::warning)
+        }
+    }
+
+    private fun formatMcpPathsSummary(): String {
+        val globalRaw = McpConfigLoader.globalConfigPath(session.agentDir, session.fs)
+        val projectRaw = McpConfigLoader.projectConfigPath(session.cwd, session.fs)
+        val globalExists = runCatching { session.fs.exists(globalRaw) && session.fs.isFile(globalRaw) }.getOrDefault(false)
+        val projectExists = runCatching { session.fs.exists(projectRaw) && session.fs.isFile(projectRaw) }.getOrDefault(false)
+        val globalTag = if (globalExists) S.pathExistsTag else S.pathMissingTag
+        val projectTag = buildString {
+            append(if (projectExists) S.pathExistsTag else S.pathMissingTag)
+            if (projectExists) {
+                append(" · ")
+                append(if (session.isProjectTrusted) S.pathTrustedTag else S.pathUntrustedTag)
+            }
+        }
+        return buildString {
+            appendLine(S.noticeMcpConfigPathsHeader)
+            appendLine("  [${S.noticeMcpGlobalPathLabel}] ${compactWorkspacePath(globalRaw)} ($globalTag)")
+            append("  [${S.noticeMcpProjectPathLabel}] .pik/mcp.json ($projectTag)")
+            if (session.model.isCliBackend && session.effectiveCliMcpMode() == CliMcpMode.INHERIT) {
+                appendLine()
+                append("  ${S.noticeMcpCliInheritHint(session.model.provider)}")
+            }
+        }
+    }
+
+    private fun buildCapabilitiesSheetData(): CapabilitiesSheetData {
+        val s = S
+        val skills = session.resources.skills
+        val templates = session.resources.promptTemplates
+        val contextFiles = session.resources.contextFiles
+        val skillDirs = ResourceLoader.skillSearchDirs(session.cwd, session.agentDir, session.fs)
+        val countsByScope = HashMap<SkillSourceScope, Int>()
+        val scopeBySkillName = HashMap<String, SkillSourceScope>(skills.size)
+        for (sk in skills) {
+            val sc = ResourceLoader.resolveSkillScope(sk, session.cwd, session.agentDir, session.fs)
+            scopeBySkillName[sk.name] = sc
+            countsByScope[sc] = (countsByScope[sc] ?: 0) + 1
+        }
+
+        val globalMcpRaw = McpConfigLoader.globalConfigPath(session.agentDir, session.fs)
+        val projectMcpRaw = McpConfigLoader.projectConfigPath(session.cwd, session.fs)
+        val globalMcpExists = runCatching { session.fs.exists(globalMcpRaw) && session.fs.isFile(globalMcpRaw) }.getOrDefault(false)
+        val projectMcpExists = runCatching { session.fs.exists(projectMcpRaw) && session.fs.isFile(projectMcpRaw) }.getOrDefault(false)
+        val mcpSnaps = session.mcpManager?.getSnapshots().orEmpty()
+        val mcpConnected = mcpSnaps.count { it.status == McpConnectionStatus.CONNECTED }
+        val isCliInherit = session.model.isCliBackend && session.effectiveCliMcpMode() == CliMcpMode.INHERIT
+
+        val promptDirs = ResourceLoader.promptTemplateSearchDirs(session.cwd, session.agentDir, session.fs)
+
+        // 1. Overview rows
+        val overviewRows = buildList {
+            add(CapabilityRow(primary = s.capabilitiesSectionSkillsDirs, secondary = "${skills.size}", isHeader = true))
+            val orderedDirs = skillDirs.sortedBy {
+                when (it.scope) {
+                    SkillSourceScope.GLOBAL_SHARED -> 0
+                    SkillSourceScope.GLOBAL_AGENT -> 1
+                    SkillSourceScope.PROJECT_SHARED -> 2
+                    SkillSourceScope.PROJECT_AGENT -> 3
+                }
+            }
+            for (dir in orderedDirs) {
+                val displayPath = when (dir.scope) {
+                    SkillSourceScope.PROJECT_AGENT -> ".pik/skills"
+                    SkillSourceScope.PROJECT_SHARED -> ".agents/skills"
+                    else -> compactWorkspacePath(dir.path)
+                }
+                val cnt = countsByScope[dir.scope] ?: 0
+                val status = buildString {
+                    append(if (dir.exists) s.pathExistsTag else s.pathMissingTag)
+                    if (cnt > 0) append(" · $cnt")
+                }
+                add(
+                    CapabilityRow(
+                        primary = displayPath,
+                        secondary = status,
+                        badge = "[${formatSkillScopeTag(dir.scope)}]",
+                        badgeTone = if (dir.scope == SkillSourceScope.GLOBAL_SHARED) CapabilityTone.ACCENT else CapabilityTone.MUTED,
+                        copyPath = dir.path,
+                        action = CapabilityRowAction.CopyPath(dir.path),
+                        actionHint = s.capabilitiesCopyPathAction,
+                    ),
+                )
+            }
+
+            add(
+                CapabilityRow(
+                    primary = s.capabilitiesSectionMcpConfigs,
+                    secondary = when {
+                        isCliInherit -> s.headerMcpPulseCliInherit
+                        !session.enableMcp -> "off"
+                        else -> "$mcpConnected/${mcpSnaps.size}"
+                    },
+                    isHeader = true,
+                ),
+            )
+            if (isCliInherit) {
+                add(
+                    CapabilityRow(
+                        primary = s.capabilitiesMcpCliInheritBanner(session.model.provider),
+                        badgeTone = CapabilityTone.WARNING,
+                        isNotice = true,
+                    ),
+                )
+            } else if (!session.enableMcp) {
+                add(
+                    CapabilityRow(
+                        primary = s.capabilitiesMcpDisabledBanner,
+                        badgeTone = CapabilityTone.MUTED,
+                        isNotice = true,
+                    ),
+                )
+            }
+            add(
+                CapabilityRow(
+                    primary = compactWorkspacePath(globalMcpRaw),
+                    secondary = if (globalMcpExists) s.pathExistsTag else s.pathMissingTag,
+                    badge = "[${s.noticeMcpGlobalPathLabel}]",
+                    badgeTone = CapabilityTone.ACCENT,
+                    copyPath = globalMcpRaw,
+                    action = CapabilityRowAction.EditMcpConfig(globalMcpRaw),
+                    actionHint = s.capabilitiesEditMcpAction,
+                ),
+            )
+            val projMcpStatus = buildString {
+                append(if (projectMcpExists) s.pathExistsTag else s.pathMissingTag)
+                if (projectMcpExists) {
+                    append(" · ")
+                    append(if (session.isProjectTrusted) s.pathTrustedTag else s.pathUntrustedTag)
+                }
+            }
+            add(
+                CapabilityRow(
+                    primary = ".pik/mcp.json",
+                    secondary = projMcpStatus,
+                    badge = "[${s.noticeMcpProjectPathLabel}]",
+                    badgeTone = if (session.projectTrustBlockedMcp) CapabilityTone.WARNING else CapabilityTone.MUTED,
+                    copyPath = projectMcpRaw,
+                    action = CapabilityRowAction.CopyPath(projectMcpRaw),
+                    actionHint = s.capabilitiesCopyPathAction,
+                ),
+            )
+
+            add(
+                CapabilityRow(
+                    primary = s.capabilitiesSectionPromptsDirs,
+                    secondary = "${templates.size}",
+                    isHeader = true,
+                ),
+            )
+            for ((idx, pair) in promptDirs.withIndex()) {
+                val (p, exists) = pair
+                val isGlobal = idx == 0
+                add(
+                    CapabilityRow(
+                        primary = if (isGlobal) compactWorkspacePath(p) else ".pik/prompts",
+                        secondary = if (exists) s.pathExistsTag else s.pathMissingTag,
+                        badge = "[${if (isGlobal) s.noticeMcpGlobalPathLabel else s.noticeMcpProjectPathLabel}]",
+                        badgeTone = CapabilityTone.MUTED,
+                        copyPath = p,
+                        action = CapabilityRowAction.CopyPath(p),
+                        actionHint = s.capabilitiesCopyPathAction,
+                    ),
+                )
+            }
+
+            add(
+                CapabilityRow(
+                    primary = s.capabilitiesSectionContextFiles,
+                    secondary = "${contextFiles.size}",
+                    isHeader = true,
+                ),
+            )
+            if (contextFiles.isEmpty()) {
+                add(CapabilityRow(primary = s.capabilitiesEmptyContext, badgeTone = CapabilityTone.MUTED, isNotice = true))
+            } else {
+                for (cf in contextFiles) {
+                    add(
+                        CapabilityRow(
+                            primary = compactWorkspacePath(cf.path),
+                            copyPath = cf.path,
+                            action = CapabilityRowAction.CopyPath(cf.path),
+                            actionHint = s.capabilitiesCopyPathAction,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 2. Skills tab rows
+        val skillsRows = buildList {
+            if (skills.isEmpty()) {
+                add(CapabilityRow(primary = s.capabilitiesEmptySkills, badgeTone = CapabilityTone.MUTED, isNotice = true))
+                for (dir in skillDirs) {
+                    val displayPath = when (dir.scope) {
+                        SkillSourceScope.PROJECT_AGENT -> ".pik/skills"
+                        SkillSourceScope.PROJECT_SHARED -> ".agents/skills"
+                        else -> compactWorkspacePath(dir.path)
+                    }
+                    add(
+                        CapabilityRow(
+                            primary = displayPath,
+                            secondary = if (dir.exists) s.pathExistsTag else s.pathMissingTag,
+                            badge = "[${formatSkillScopeTag(dir.scope)}]",
+                            badgeTone = if (dir.scope == SkillSourceScope.GLOBAL_SHARED) CapabilityTone.ACCENT else CapabilityTone.MUTED,
+                            copyPath = dir.path,
+                            action = CapabilityRowAction.CopyPath(dir.path),
+                            actionHint = s.capabilitiesCopyPathAction,
+                        ),
+                    )
+                }
+            } else {
+                for (sk in skills) {
+                    val sc = scopeBySkillName[sk.name] ?: SkillSourceScope.GLOBAL_AGENT
+                    add(
+                        CapabilityRow(
+                            primary = sk.name,
+                            secondary = sk.description,
+                            badge = "[${formatSkillScopeTag(sc)}]",
+                            badgeTone = if (sc == SkillSourceScope.GLOBAL_SHARED) CapabilityTone.ACCENT else CapabilityTone.MUTED,
+                            copyPath = sk.baseDir,
+                            action = CapabilityRowAction.InsertSkill(sk.name),
+                            actionHint = s.capabilitiesInsertSkillAction,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 3. MCP tab rows
+        val mcpRows = buildList {
+            if (isCliInherit) {
+                add(
+                    CapabilityRow(
+                        primary = s.capabilitiesMcpCliInheritBanner(session.model.provider),
+                        badgeTone = CapabilityTone.WARNING,
+                        isNotice = true,
+                    ),
+                )
+            } else if (!session.enableMcp) {
+                add(
+                    CapabilityRow(
+                        primary = s.capabilitiesMcpDisabledBanner,
+                        badgeTone = CapabilityTone.MUTED,
+                        isNotice = true,
+                    ),
+                )
+            }
+            if (session.projectTrustBlockedMcp) {
+                add(
+                    CapabilityRow(
+                        primary = s.capabilitiesUntrustedProjectBanner,
+                        badgeTone = CapabilityTone.WARNING,
+                        isNotice = true,
+                    ),
+                )
+            }
+            if (mcpSnaps.isEmpty()) {
+                add(CapabilityRow(primary = s.capabilitiesEmptyMcp, badgeTone = CapabilityTone.MUTED, isNotice = true))
+            } else {
+                for (snap in mcpSnaps) {
+                    val (badge, tone) = when (snap.status) {
+                        McpConnectionStatus.CONNECTED -> "●" to CapabilityTone.SUCCESS
+                        McpConnectionStatus.CONNECTING -> currentSpinnerGlyph() to CapabilityTone.WARNING
+                        McpConnectionStatus.DISCONNECTED -> "○" to CapabilityTone.MUTED
+                        else -> "✗" to CapabilityTone.ERROR
+                    }
+                    val detail = snap.errorMessage ?: "${snap.status.name.lowercase()} · ${S.inspectorToolCount(snap.tools.size).removePrefix("· ")}"
+                    add(
+                        CapabilityRow(
+                            primary = snap.name,
+                            secondary = detail,
+                            badge = badge,
+                            badgeTone = tone,
+                            copyPath = globalMcpRaw,
+                            action = CapabilityRowAction.ReconnectMcp(snap.name),
+                            actionHint = s.capabilitiesReconnectAction,
+                        ),
+                    )
+                }
+            }
+            add(CapabilityRow(primary = s.capabilitiesSectionMcpConfigs, isHeader = true))
+            add(
+                CapabilityRow(
+                    primary = compactWorkspacePath(globalMcpRaw),
+                    secondary = if (globalMcpExists) s.pathExistsTag else s.pathMissingTag,
+                    badge = "[${s.noticeMcpGlobalPathLabel}]",
+                    badgeTone = CapabilityTone.ACCENT,
+                    copyPath = globalMcpRaw,
+                    action = CapabilityRowAction.EditMcpConfig(globalMcpRaw),
+                    actionHint = s.capabilitiesEditMcpAction,
+                ),
+            )
+            add(
+                CapabilityRow(
+                    primary = ".pik/mcp.json",
+                    secondary = if (projectMcpExists) {
+                        "${s.pathExistsTag} · ${if (session.isProjectTrusted) s.pathTrustedTag else s.pathUntrustedTag}"
+                    } else {
+                        s.pathMissingTag
+                    },
+                    badge = "[${s.noticeMcpProjectPathLabel}]",
+                    badgeTone = if (session.projectTrustBlockedMcp) CapabilityTone.WARNING else CapabilityTone.MUTED,
+                    copyPath = projectMcpRaw,
+                    action = CapabilityRowAction.CopyPath(projectMcpRaw),
+                    actionHint = s.capabilitiesCopyPathAction,
+                ),
+            )
+        }
+
+        // 4. Prompts & Context tab rows
+        val promptsContextRows = buildList {
+            add(CapabilityRow(primary = s.capabilitiesSectionPromptsDirs, secondary = "${templates.size}", isHeader = true))
+            if (templates.isEmpty()) {
+                add(CapabilityRow(primary = s.capabilitiesEmptyPrompts, badgeTone = CapabilityTone.MUTED, isNotice = true))
+            } else {
+                for (tpl in templates) {
+                    add(
+                        CapabilityRow(
+                            primary = "/${tpl.name}",
+                            secondary = tpl.description,
+                            copyPath = tpl.filePath,
+                            action = CapabilityRowAction.InsertPrompt(tpl.name),
+                            actionHint = s.capabilitiesInsertPromptAction,
+                        ),
+                    )
+                }
+            }
+            add(CapabilityRow(primary = s.capabilitiesSectionContextFiles, secondary = "${contextFiles.size}", isHeader = true))
+            if (contextFiles.isEmpty()) {
+                add(CapabilityRow(primary = s.capabilitiesEmptyContext, badgeTone = CapabilityTone.MUTED, isNotice = true))
+            } else {
+                for (cf in contextFiles) {
+                    add(
+                        CapabilityRow(
+                            primary = compactWorkspacePath(cf.path),
+                            copyPath = cf.path,
+                            action = CapabilityRowAction.CopyPath(cf.path),
+                            actionHint = s.capabilitiesCopyPathAction,
+                        ),
+                    )
+                }
+            }
+        }
+
+        return CapabilitiesSheetData(
+            skillsCount = skills.size,
+            mcpConnected = mcpConnected,
+            mcpTotal = mcpSnaps.size,
+            promptsCount = templates.size,
+            contextCount = contextFiles.size,
+            globalMcpPath = globalMcpRaw,
+            overviewRows = overviewRows,
+            skillsRows = skillsRows,
+            mcpRows = mcpRows,
+            promptsContextRows = promptsContextRows,
+        )
+    }
+
+    private fun openCapabilitiesModal(initialTab: CapabilitiesTab = CapabilitiesTab.OVERVIEW) {
+        val modal = CapabilitiesModal(
+            initialTab = initialTab,
+            dataProvider = ::buildCapabilitiesSheetData,
+            keybindings = keybindings,
+            maxVisibleRowsProvider = { (terminal.rows - 11).coerceIn(5, 16) },
+            onAction = { act ->
+                when (act) {
+                    is CapabilityRowAction.CopyPath -> copyPathWithFeedback(act.path, inCapabilitiesModal = true)
+                    is CapabilityRowAction.EditMcpConfig -> launchExternalEditorForMcpConfig(act.path)
+                    is CapabilityRowAction.InsertSkill -> {
+                        closeOverlay()
+                        editor.setText("/skill:${act.name} ")
+                        tui.renderNow()
+                    }
+                    is CapabilityRowAction.InsertPrompt -> {
+                        closeOverlay()
+                        editor.setText("/${act.name} ")
+                        tui.renderNow()
+                    }
+                    is CapabilityRowAction.ReconnectMcp -> {
+                        reconnectMcpServerAsync(act.serverName, fromCapabilitiesModal = true)
+                    }
+                }
+            },
+            onEditGlobalMcp = {
+                val globalPath = McpConfigLoader.globalConfigPath(session.agentDir, session.fs)
+                launchExternalEditorForMcpConfig(globalPath)
+            },
+            onReload = {
+                performHotReload(fromCapabilitiesModal = true)
+                tui.renderNow()
+            },
+            onCopyPath = { path -> copyPathWithFeedback(path, inCapabilitiesModal = true) },
+            onClose = {
+                closeOverlay()
+                tui.renderNow()
+            },
+        )
+        showModalComponent(
+            title = S.capabilitiesTitle,
+            content = modal,
+            titleRightProvider = { InteractiveTheme.muted("/env") },
+            widthPercent = if (isSplitActive(terminal.columns)) 76 else 88,
+            maxWidth = 96,
+        )
+        activeCapabilitiesModal = modal
+    }
+
+    private fun copyPathWithFeedback(path: String, inCapabilitiesModal: Boolean) {
+        val compact = compactWorkspacePath(path)
+        val ok = copyTextToClipboardAndOsc52(path)
+        val msg = if (ok) S.toastCopiedPath(compact) else S.toastCopyFailed
+        if (inCapabilitiesModal && activeCapabilitiesModal != null) {
+            activeCapabilitiesModal?.setStatusBanner(msg, isError = !ok)
+            tui.renderNow()
+        } else {
+            showToast(msg, if (ok) InteractiveTheme::success else InteractiveTheme::warning)
+            tui.renderNow()
+        }
+    }
+
+    private fun launchExternalEditorForMcpConfig(configPath: String) {
+        if (externalEditorRunning) return
+        if (isBusyUi()) {
+            val msg = "Cannot launch external editor while busy."
+            if (activeCapabilitiesModal != null) {
+                activeCapabilitiesModal?.setStatusBanner(msg, isError = true)
+            } else {
+                showToast(msg, InteractiveTheme::warning)
+            }
+            tui.renderNow()
+            return
+        }
+        externalEditorRunning = true
+        val existedBefore = runCatching { session.fs.exists(configPath) && session.fs.isFile(configPath) }.getOrDefault(false)
+        val existingRaw = if (existedBefore) {
+            runCatching { session.fs.readText(configPath) }.getOrDefault("")
+        } else {
+            ""
+        }
+        val initialContent = existingRaw.ifBlank { "{\n  \"mcpServers\": {\n  }\n}\n" }
+        val useDefaultJsonEditor = options.externalEditor === ::defaultExternalMarkdownEditor
+        scope.launch {
+            try {
+                tui.stop()
+                var launchError: String? = null
+                val edited = try {
+                    if (useDefaultJsonEditor) {
+                        openExternalEditor(initialContent, extension = ".json")
+                    } else {
+                        options.externalEditor(initialContent)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ExternalEditorException) {
+                    launchError = e.message ?: "External editor failed"
+                    null
+                } catch (e: Throwable) {
+                    launchError = e.message ?: e::class.simpleName ?: "External editor failed"
+                    null
+                }
+                if (!isActive) return@launch
+                tui.start()
+                tui.withRenderLock {
+                    when {
+                        launchError != null -> {
+                            val errMsg = S.toastExternalEditorError(launchError)
+                            if (activeCapabilitiesModal != null) {
+                                activeCapabilitiesModal?.setStatusBanner(errMsg, isError = true)
+                            } else {
+                                showToast(errMsg, InteractiveTheme::error)
+                            }
+                        }
+                        edited == null -> {
+                            if (activeCapabilitiesModal != null) {
+                                activeCapabilitiesModal?.setStatusBanner(S.toastExternalEditorCancelled, isError = false)
+                            } else {
+                                showToast(S.toastExternalEditorCancelled)
+                            }
+                        }
+                        existedBefore && edited.trim() == existingRaw.trim() -> {
+                            if (activeCapabilitiesModal != null) {
+                                activeCapabilitiesModal?.setStatusBanner(S.toastMcpConfigUnchanged, isError = false)
+                            } else {
+                                showToast(S.toastMcpConfigUnchanged)
+                            }
+                        }
+                        else -> {
+                            val cleaned = edited.removePrefix("\uFEFF").trim()
+                            val parsedObj = runCatching {
+                                PikAiJson.parseToJsonElement(cleaned) as? JsonObject
+                            }
+                            val jsonObj = parsedObj.getOrNull()
+                            if (parsedObj.isFailure || jsonObj == null) {
+                                val errMsg = S.toastMcpConfigInvalidJson(parsedObj.exceptionOrNull()?.message)
+                                if (activeCapabilitiesModal != null) {
+                                    activeCapabilitiesModal?.setStatusBanner(errMsg, isError = true)
+                                } else {
+                                    showToast(errMsg, InteractiveTheme::error)
+                                }
+                            } else {
+                                val saveOutcome = runCatching {
+                                    session.fs.writePrivateText(configPath, edited.trimEnd('\r', '\n') + "\n")
+                                }
+                                saveOutcome
+                                    .onSuccess {
+                                        val savedMsg = S.toastMcpConfigSavedReloading(compactWorkspacePath(configPath))
+                                        if (activeCapabilitiesModal != null) {
+                                            activeCapabilitiesModal?.refresh(banner = savedMsg, isError = false)
+                                        } else {
+                                            showToast(savedMsg, InteractiveTheme::success)
+                                        }
+                                        performHotReload(fromCapabilitiesModal = activeCapabilitiesModal != null)
+                                    }
+                                    .onFailure { err ->
+                                        val errMsg = "Failed to save mcp.json: ${err.message}"
+                                        if (activeCapabilitiesModal != null) {
+                                            activeCapabilitiesModal?.setStatusBanner(errMsg, isError = true)
+                                        } else {
+                                            showToast(errMsg, InteractiveTheme::error)
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                    tui.renderNow(force = true)
+                }
+            } finally {
+                externalEditorRunning = false
+            }
+        }
+    }
+
+    private fun reconnectMcpServerAsync(target: String?, fromCapabilitiesModal: Boolean) {
+        if (!session.enableMcp) {
+            if (fromCapabilitiesModal) {
+                activeCapabilitiesModal?.setStatusBanner(S.capabilitiesMcpDisabledBanner, isError = true)
+                tui.renderNow()
+            } else {
+                addNotice("${S.noticeMcpDisabled}\n${formatMcpPathsSummary()}")
+            }
+            return
+        }
+        if (isBusyUi()) {
+            if (fromCapabilitiesModal) {
+                activeCapabilitiesModal?.setStatusBanner(S.noticeMcpReconnectBusy, isError = true)
+                tui.renderNow()
+            } else {
+                showToast(S.noticeMcpReconnectBusy, InteractiveTheme::warning)
+            }
+            return
+        }
+        activeMcpJob?.cancel()
+        mcpConnecting = true
+        headerComponent.invalidate()
+        startActivityLocked(S.activityReconnectingMcp)
+        activeCapabilitiesModal?.setStatusBanner(S.activityReconnectingMcp, isError = false)
+        tui.renderNow()
+        activeMcpJob = scope.launch {
+            if (target != null) {
+                val reloadDiag = mutableListOf<String>()
+                val currentMgr = session.mcpManager
+                if (currentMgr == null || target !in currentMgr.getConfiguredServers()) {
+                    runCatching { session.reloadMcpServers(connect = false) }
+                        .onSuccess { reloadDiag += it.diagnostics }
+                }
+                val mgrAfter = session.mcpManager
+                val outcome = if (mgrAfter == null) {
+                    Result.failure(IllegalStateException(S.noticeMcpNoneConfigured))
+                } else {
+                    runCatching { mgrAfter.connectServer(target) }
+                }
+                tui.withRenderLock {
+                    mcpConnecting = false
+                    headerComponent.invalidate()
+                    inspectorPanel.invalidate()
+                    footerContainer.invalidate()
+                    editor.setAutocompleteProvider(createAutocompleteProvider())
+                    outcome
+                        .onSuccess { snap ->
+                            session.refreshMcpTools()
+                            val msg = S.noticeMcpReconnectedOne(target, snap.status.name.lowercase(), snap.tools.size)
+                            if (fromCapabilitiesModal && activeCapabilitiesModal != null) {
+                                activeCapabilitiesModal?.refresh(
+                                    banner = msg,
+                                    isError = snap.status != McpConnectionStatus.CONNECTED,
+                                )
+                            } else {
+                                for (d in reloadDiag) addNotice(d, InteractiveTheme::warning)
+                                addNotice(msg)
+                            }
+                        }
+                        .onFailure { e ->
+                            val msg = S.noticeMcpReconnectFailed(e.message)
+                            if (fromCapabilitiesModal && activeCapabilitiesModal != null) {
+                                activeCapabilitiesModal?.refresh(banner = msg, isError = true)
+                            } else {
+                                for (d in reloadDiag) addNotice(d, InteractiveTheme::warning)
+                                addNotice(msg, InteractiveTheme::error)
+                            }
+                        }
+                    if (!isBusyUi()) stopActivityLocked()
+                    tui.renderNow()
+                }
+            } else {
+                val outcome = runCatching { session.reloadMcpServers(connect = true, forceReconnect = true) }
+                tui.withRenderLock {
+                    mcpConnecting = false
+                    headerComponent.invalidate()
+                    inspectorPanel.invalidate()
+                    footerContainer.invalidate()
+                    editor.setAutocompleteProvider(createAutocompleteProvider())
+                    outcome
+                        .onSuccess { res ->
+                            if (fromCapabilitiesModal && activeCapabilitiesModal != null) {
+                                val ok = res.snapshots.count { it.status == McpConnectionStatus.CONNECTED }
+                                activeCapabilitiesModal?.refresh(
+                                    banner = S.noticeMcpReconnectedAll(ok, res.snapshots.size),
+                                    isError = res.snapshots.isNotEmpty() && ok < res.snapshots.size,
+                                )
+                            } else {
+                                for (d in res.diagnostics) addNotice(d, InteractiveTheme::warning)
+                                if (res.snapshots.isEmpty()) {
+                                    addNotice("${S.noticeMcpNoneConfigured}\n${formatMcpPathsSummary()}\n${S.noticeMcpAddReloadHint}")
+                                } else {
+                                    val ok = res.snapshots.count { it.status == McpConnectionStatus.CONNECTED }
+                                    addNotice(S.noticeMcpReconnectedAll(ok, res.snapshots.size))
+                                }
+                            }
+                        }
+                        .onFailure { e ->
+                            val msg = S.noticeMcpReconnectFailed(e.message)
+                            if (fromCapabilitiesModal && activeCapabilitiesModal != null) {
+                                activeCapabilitiesModal?.refresh(banner = msg, isError = true)
+                            } else {
+                                addNotice(msg, InteractiveTheme::error)
+                            }
+                        }
+                    if (!isBusyUi()) stopActivityLocked()
+                    tui.renderNow()
+                }
+            }
+        }
+    }
+
+    private fun handleMcpSlashCommand(arg: String) {
+        val parts = arg.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
+        when (parts.firstOrNull()?.lowercase()) {
+            null -> openCapabilitiesModal(CapabilitiesTab.MCP)
+            "paths" -> addNotice("${formatMcpPathsSummary()}\n${S.noticeMcpAddReloadHint}")
+            "status", "list" -> {
+                if (!session.enableMcp) {
+                    addNotice("${S.noticeMcpDisabled}\n${formatMcpPathsSummary()}")
+                    return
+                }
+                val snaps = session.mcpManager?.getSnapshots().orEmpty()
                 if (snaps.isEmpty()) {
-                    addNotice(S.noticeMcpNoneConfigured)
-                } else if (parts.isEmpty()) {
-                    openMcpSelector(snaps)
+                    addNotice("${S.noticeMcpNoneConfigured}\n${formatMcpPathsSummary()}\n${S.noticeMcpAddReloadHint}")
                 } else {
                     val summary = snaps.joinToString("\n") { s ->
                         val err = s.errorMessage?.let { " — $it" }.orEmpty()
                         "  ${s.name} [${s.status.name.lowercase()}] (${S.inspectorToolCount(s.tools.size).removePrefix("· ")})$err"
                     }
-                    addNotice("${S.noticeMcpServersHeader}\n$summary")
+                    addNotice("${S.noticeMcpServersHeader}\n$summary\n${formatMcpPathsSummary()}")
                 }
             }
-            "reconnect" -> {
-                if (isBusyUi()) {
-                    showToast(S.noticeMcpReconnectBusy, InteractiveTheme::warning)
-                    return
-                }
-                val target = parts.getOrNull(1)
-                startActivityLocked(S.activityReconnectingMcp)
-                tui.renderNow()
-                scope.launch {
-                    if (target != null) {
-                        val outcome = runCatching { mgr.connectServer(target) }
-                        tui.withRenderLock {
-                            outcome
-                                .onSuccess { snap ->
-                                    session.refreshMcpTools()
-                                    addNotice(S.noticeMcpReconnectedOne(target, snap.status.name.lowercase(), snap.tools.size))
-                                }
-                                .onFailure { e -> addNotice(S.noticeMcpReconnectFailed(e.message), InteractiveTheme::error) }
-                            if (!isBusyUi()) stopActivityLocked()
-                            tui.renderNow()
-                        }
-                    } else {
-                        val snaps = session.connectMcpServers()
-                        tui.withRenderLock {
-                            val ok = snaps.count { it.status == McpConnectionStatus.CONNECTED }
-                            addNotice(S.noticeMcpReconnectedAll(ok, snaps.size))
-                            if (!isBusyUi()) stopActivityLocked()
-                            tui.renderNow()
-                        }
-                    }
-                }
-            }
+            "reconnect" -> reconnectMcpServerAsync(parts.getOrNull(1), fromCapabilitiesModal = false)
             else -> addNotice(S.noticeMcpUsage, InteractiveTheme::warning)
         }
     }
@@ -3985,9 +4786,26 @@ public class InteractiveMode(
         )
         entries += PaletteEntry(
             category = PaletteCategory.ACTION,
+            label = S.palOpenCapabilities,
+            meta = "/env",
+            keywords = "env capabilities resources skills mcp prompts context directory path 能力 目录 技能 配置",
+            onExecute = { openCapabilitiesModal(CapabilitiesTab.OVERVIEW) },
+        )
+        entries += PaletteEntry(
+            category = PaletteCategory.ACTION,
+            label = S.palEditMcpConfig,
+            meta = "mcp.json",
+            keywords = "mcp edit config json global editor 编辑 配置",
+            onExecute = {
+                val globalPath = McpConfigLoader.globalConfigPath(session.agentDir, session.fs)
+                launchExternalEditorForMcpConfig(globalPath)
+            },
+        )
+        entries += PaletteEntry(
+            category = PaletteCategory.ACTION,
             label = S.palReloadResources,
             meta = "/reload",
-            keywords = "reload refresh skills models keybindings 重载 刷新",
+            keywords = "reload refresh skills mcp models keybindings 重载 刷新",
             onExecute = { handleSlashCommand("/reload") },
         )
         entries += PaletteEntry(
@@ -4422,36 +5240,6 @@ public class InteractiveMode(
             maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 10) },
         )
         showModalComponent(S.selectThinkingTitle, modal)
-    }
-
-    private fun openMcpSelector(snaps: List<dev.pik.coding.mcp.McpServerSnapshot>) {
-        val modal = FilterableSelectModal(
-            items = snaps.map { s ->
-                SelectItem(
-                    value = s.name,
-                    label = "${s.name} [${s.status.name.lowercase()}]",
-                    description = s.errorMessage ?: S.inspectorToolCount(s.tools.size).removePrefix("· "),
-                )
-            },
-            maxVisible = 8,
-            keybindings = keybindings,
-            placeholder = S.mcpServersPlaceholder,
-            onSelect = { item ->
-                closeOverlay()
-                handleMcpSlashCommand("reconnect ${item.value}")
-                tui.renderNow()
-            },
-            onCancel = {
-                closeOverlay()
-                tui.renderNow()
-            },
-            maxVisibleProvider = { (terminal.rows - 10).coerceIn(1, 10) },
-        )
-        showModalComponent(
-            title = S.mcpServersTitle,
-            content = modal,
-            titleRightProvider = { InteractiveTheme.muted(S.mcpEnterReconnect) },
-        )
     }
 
     private fun formatLanguageDisplayValue(setting: String, resolvedAuto: PikLocale): String = when (normalizeLanguageSetting(setting)) {
@@ -5549,6 +6337,7 @@ public class InteractiveMode(
         val dismiss = activeOverlayDismiss
         activeOverlayDismiss = null
         activeModelSelectorModal = null
+        activeCapabilitiesModal = null
         activeOverlayComponent = null
         activeOverlay?.hide(triggerRender = false)
         activeOverlay = null
@@ -5772,8 +6561,16 @@ public class InteractiveMode(
                     .map { AutocompleteItem(it.name.lowercase(), it.name.lowercase()) }
                     .filter { prefix.isBlank() || it.label.startsWith(prefix.lowercase()) }
             },
+            SlashCommand("env", descriptionProvider = { S.cmdDescEnv }),
+            SlashCommand("capabilities", descriptionProvider = { S.cmdDescEnv }),
+            SlashCommand("resources", descriptionProvider = { S.cmdDescEnv }),
+            SlashCommand("skills", descriptionProvider = { S.cmdDescSkills }) { prefix ->
+                listOf("list", "paths")
+                    .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
+                    .map { AutocompleteItem(it, it) }
+            },
             SlashCommand("mcp", descriptionProvider = { S.cmdDescMcp }) { prefix ->
-                listOf("status", "list", "reconnect")
+                listOf("status", "list", "paths", "reconnect")
                     .filter { prefix.isBlank() || it.startsWith(prefix.lowercase()) }
                     .map { AutocompleteItem(it, it) }
             },

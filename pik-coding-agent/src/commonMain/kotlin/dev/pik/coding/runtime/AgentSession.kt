@@ -68,6 +68,8 @@ import dev.pik.coding.extensions.InputHookAction
 import dev.pik.coding.extensions.InputHookContext
 import dev.pik.coding.extensions.LoadedExtensionInfo
 import dev.pik.coding.extensions.NoOpExtensionUiContext
+import dev.pik.coding.mcp.McpConfigLoader
+import dev.pik.coding.mcp.McpConnectionStatus
 import dev.pik.coding.mcp.McpManager
 import dev.pik.coding.mcp.McpServerSnapshot
 import dev.pik.coding.mcp.formatMcpPromptResult
@@ -80,14 +82,19 @@ import dev.pik.coding.platform.ShellKind
 import dev.pik.coding.resources.BuildSystemPromptOptions
 import dev.pik.coding.resources.LoadedResources
 import dev.pik.coding.resources.ModelsConfigLoader
+import dev.pik.coding.resources.ProjectTrustStore
 import dev.pik.coding.resources.ResourceLoader
 import dev.pik.coding.resources.SettingsManager
 import dev.pik.coding.resources.buildInitialSystemMessage
 import dev.pik.coding.resources.expandPromptTemplate
 import dev.pik.coding.resources.parseFrontmatter
+import dev.pik.coding.sdk.buildForwardedMcpSpecs
 import dev.pik.coding.session.SessionManager
 import dev.pik.coding.tools.DEFAULT_MAX_BYTES
 import dev.pik.coding.tools.truncateTail
+import dev.pik.mcp.config.McpServerConfig
+import dev.pik.mcp.oauth.McpAuthProvider
+import dev.pik.mcp.transport.McpTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -497,6 +504,14 @@ public data class ReloadResourcesResult(
     val promptTemplateCount: Int,
     val customModelCount: Int,
     val diagnostics: List<String> = emptyList(),
+    val mcpServerCount: Int = 0,
+    val mcpConfigChanged: Boolean = false,
+)
+
+public data class ReloadMcpResult(
+    val snapshots: List<McpServerSnapshot>,
+    val configChanged: Boolean,
+    val diagnostics: List<String> = emptyList(),
 )
 
 public data class NavigateTreeOptions(
@@ -530,7 +545,7 @@ public class AgentSession(
     public val processExecutor: ProcessExecutor,
     private val streamFn: StreamFn,
     public val authManager: AuthManager? = null,
-    public val mcpManager: McpManager? = null,
+    mcpManager: McpManager? = null,
     public val cliBackendRegistry: CliBackendRegistry? = null,
     cliBindingStore: SessionManagerCliBindingStore? = null,
     initialCliPermissionOverride: CliPermissionPolicy? = null,
@@ -538,7 +553,7 @@ public class AgentSession(
     initialCustomCliModels: List<Model> = emptyList(),
     private val baseTools: List<AgentTool> = agent.tools,
     private var defaultSystemMessage: SystemMessage? = agent.messages.firstOrNull()?.asSystemOrNull(),
-    public val projectTrustBlockedMcp: Boolean = false,
+    projectTrustBlockedMcp: Boolean = false,
     public val agentDir: String? = null,
     private val modelsConfigPath: String? = null,
     private val projectTrusted: Boolean = false,
@@ -547,12 +562,17 @@ public class AgentSession(
     private val includePromptTemplates: Boolean = true,
     private val customSystemPrompt: String? = null,
     private val appendSystemPrompt: List<String> = emptyList(),
-    public val forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
+    forwardedMcpServers: List<CliMcpServerSpec> = emptyList(),
     private val cliDebugLogSink: ((direction: String, line: String) -> Unit)? = null,
     public val extensionRegistry: ExtensionRegistry = ExtensionRegistry.EMPTY,
     public val modelFallbackMessage: String? = null,
     private val ownsMcpManager: Boolean = true,
     private val ownsCliBackendRegistry: Boolean = true,
+    public val enableMcp: Boolean = true,
+    private val programmaticMcpServers: Map<String, McpServerConfig> = emptyMap(),
+    private val mcpTransportFactory: ((name: String, config: McpServerConfig, authProvider: McpAuthProvider?) -> McpTransport)? = null,
+    private val hasExplicitForwardedMcpServers: Boolean = false,
+    private val hasExternalMcpManager: Boolean = !ownsMcpManager,
     initialMinValidUsageIndex: Int = 0,
     private val onDispose: () -> Unit = {},
 ) {
@@ -561,6 +581,22 @@ public class AgentSession(
     public val settingsLoadWarnings: List<String> get() = settingsManager.loadWarnings
     public var resources: LoadedResources = resources
         private set
+
+    @Volatile
+    public var mcpManager: McpManager? = mcpManager
+        private set
+
+    @Volatile
+    public var projectTrustBlockedMcp: Boolean = projectTrustBlockedMcp
+        private set
+
+    @Volatile
+    public var forwardedMcpServers: List<CliMcpServerSpec> = forwardedMcpServers
+        private set
+
+    private val retiredMcpManagers = mutableListOf<McpManager>()
+
+    public fun effectiveCliMcpMode(): CliMcpMode = settingsManager.getCliBackendsSettings().mcpMode
 
     /**
      * Active UI context for extensions (`InteractiveMode` modals, `RpcMode` JSONL bridge, or no-op).
@@ -1474,7 +1510,7 @@ public class AgentSession(
 
     /**
      * Reloads settings, context files, skills, prompt templates, custom `models.json`,
-     * and updates the active system prompt.
+     * and `mcp.json` configuration, then updates the active system prompt.
      */
     public fun reloadResources(): ReloadResourcesResult = sessionLock.withLock {
         requireIdle()
@@ -1501,14 +1537,150 @@ public class AgentSession(
         cliBackendRegistry?.invalidateCaches()
         cliBackendRegistry?.syncCustomAcpDrivers(settingsManager.getCliBackendsSettings())
 
+        val (mcpCount, mcpChanged, mcpDiagnostics) = reloadMcpConfigLocked()
+        if (mcpChanged) {
+            applyToolsFromActiveMcpLocked()
+        }
+
         rebuildActiveSystemPromptLocked()
         ReloadResourcesResult(
             contextFileCount = nextResources.contextFiles.size,
             skillCount = nextResources.skills.size,
             promptTemplateCount = nextResources.promptTemplates.size,
             customModelCount = loadedModels.models.size,
-            diagnostics = loadedModels.diagnostics,
+            diagnostics = loadedModels.diagnostics + mcpDiagnostics,
+            mcpServerCount = mcpCount,
+            mcpConfigChanged = mcpChanged,
         )
+    }
+
+    /**
+     * Re-reads global and trusted project `mcp.json`, closes any superseded owned [McpManager]s,
+     * optionally connects enabled servers, and refreshes agent tools & system prompt.
+     */
+    public suspend fun reloadMcpServers(
+        connect: Boolean = true,
+        forceReconnect: Boolean = false,
+    ): ReloadMcpResult {
+        val (changed, diagnostics, toClose) = sessionLock.withLock {
+            requireIdle()
+            val (_, mcpChanged, mcpDiagnostics) = reloadMcpConfigLocked()
+            if (mcpChanged) {
+                applyToolsFromActiveMcpLocked()
+                rebuildActiveSystemPromptLocked()
+            }
+            val drained = drainRetiredMcpManagersLocked()
+            Triple(mcpChanged, mcpDiagnostics, drained)
+        }
+        closeMcpManagersQuietly(toClose)
+
+        val activeMgr = mcpManager
+        if (activeMgr == null) {
+            return ReloadMcpResult(
+                snapshots = emptyList(),
+                configChanged = changed,
+                diagnostics = diagnostics,
+            )
+        }
+        val shouldConnect = connect && (
+            forceReconnect ||
+                changed ||
+                activeMgr.getSnapshots().any { snap ->
+                    snap.config.enabled && snap.status != McpConnectionStatus.CONNECTED
+                }
+            )
+        val snaps = if (shouldConnect) {
+            connectMcpServers()
+        } else {
+            refreshMcpTools()
+            activeMgr.getSnapshots()
+        }
+        return ReloadMcpResult(
+            snapshots = snaps,
+            configChanged = changed,
+            diagnostics = diagnostics,
+        )
+    }
+
+    /**
+     * Closes any owned [McpManager]s retired by a previous synchronous [reloadResources] call.
+     */
+    public suspend fun closeRetiredMcpManagers() {
+        val toClose = sessionLock.withLock { drainRetiredMcpManagersLocked() }
+        closeMcpManagersQuietly(toClose)
+    }
+
+    private fun drainRetiredMcpManagersLocked(): List<McpManager> {
+        if (retiredMcpManagers.isEmpty()) return emptyList()
+        val copy = retiredMcpManagers.toList()
+        retiredMcpManagers.clear()
+        return copy
+    }
+
+    private suspend fun closeMcpManagersQuietly(managers: List<McpManager>) {
+        if (managers.isEmpty()) return
+        withContext(NonCancellable) {
+            for (mgr in managers) {
+                runCatching { mgr.closeAll() }
+            }
+        }
+    }
+
+    private fun reloadMcpConfigLocked(): Triple<Int, Boolean, List<String>> {
+        if (!enableMcp) {
+            projectTrustBlockedMcp = false
+            return Triple(mcpManager?.getConfiguredServers()?.size ?: 0, false, emptyList())
+        }
+        if (hasExternalMcpManager) {
+            return Triple(mcpManager?.getConfiguredServers()?.size ?: 0, false, emptyList())
+        }
+        projectTrustBlockedMcp = !projectTrusted && ProjectTrustStore.hasProjectMcpConfig(cwd, fs)
+        val loaded = McpConfigLoader.load(
+            cwd = cwd,
+            agentDir = agentDir,
+            fs = fs,
+            includeProjectConfig = projectTrusted,
+        )
+        val mergedServers = LinkedHashMap<String, McpServerConfig>().apply {
+            putAll(loaded.servers)
+            putAll(programmaticMcpServers)
+        }
+        if (!hasExplicitForwardedMcpServers) {
+            forwardedMcpServers = buildForwardedMcpSpecs(mergedServers)
+        }
+        val prevMgr = mcpManager
+        val prevConfigs = prevMgr?.getConfiguredServers() ?: emptyMap()
+        if (mergedServers == prevConfigs) {
+            return Triple(mergedServers.size, false, loaded.diagnostics)
+        }
+        unsubscribeMcp?.invoke()
+        unsubscribeMcp = null
+        if (prevMgr != null && ownsMcpManager) {
+            retiredMcpManagers += prevMgr
+        }
+        if (mergedServers.isEmpty()) {
+            mcpManager = null
+        } else {
+            val nextMgr = McpManager(
+                cwd = cwd,
+                initialServers = mergedServers,
+                authManager = authManager,
+                oauthStateStore = McpManager.defaultOAuthStore(agentDir, fs),
+                fs = fs,
+                transportFactory = mcpTransportFactory,
+            )
+            mcpManager = nextMgr
+            unsubscribeMcp = nextMgr.onToolsChanged { refreshMcpTools() }
+        }
+        return Triple(mergedServers.size, true, loaded.diagnostics)
+    }
+
+    private fun applyToolsFromActiveMcpLocked() {
+        val mcpTools = mcpManager?.buildAgentTools().orEmpty()
+        val combined = LinkedHashMap<String, AgentTool>()
+        for (t in baseTools) combined[t.name] = t
+        for (t in mcpTools) combined[t.name] = t
+        agent.tools = combined.values.toList()
     }
 
     private fun rebuildActiveSystemPromptLocked() {
@@ -1962,8 +2134,7 @@ public class AgentSession(
      * Refreshes [agent.tools] by combining [baseTools] with all currently active MCP tools.
      */
     public fun refreshMcpTools() {
-        val mgr = mcpManager ?: return
-        val mcpTools = mgr.buildAgentTools()
+        val mcpTools = mcpManager?.buildAgentTools().orEmpty()
         val combined = LinkedHashMap<String, AgentTool>()
         for (t in baseTools) combined[t.name] = t
         for (t in mcpTools) combined[t.name] = t
@@ -2275,6 +2446,10 @@ public class AgentSession(
         try {
             withContext(NonCancellable) {
                 runCatching { agent.close() }
+                val retired = sessionLock.withLock { drainRetiredMcpManagersLocked() }
+                for (mgr in retired) {
+                    runCatching { mgr.closeAll() }
+                }
                 if (ownsMcpManager) {
                     runCatching { mcpManager?.closeAll() }
                 }

@@ -95,6 +95,13 @@ public interface PikStrings {
     val shellModeRunHint: String
     val escAbortHint: String
     fun headerNewLinesBelow(count: Int): String
+    fun headerSkillsPulse(count: Int): String
+    fun headerMcpPulseReady(ok: Int): String
+    val headerMcpPulseZero: String
+    fun headerMcpPulseConnecting(glyph: String): String
+    fun headerMcpPulseWarn(ok: Int, total: Int): String
+    fun headerMcpPulseConfigured(total: Int): String
+    val headerMcpPulseCliInherit: String
     fun footerLinesBelowCompact(count: Int): String
     fun footerLinesBelowFull(count: Int): String
     val footerLinesBelowHint: String
@@ -211,6 +218,7 @@ public interface PikStrings {
     fun activityCompacting(reason: String): String
     fun activityRetrying(attempt: Int, maxAttempts: Int, delaySec: Long): String
     val activitySummarizingBranch: String
+    val activityConnectingMcp: String
     val activityReconnectingMcp: String
     val activityProbingCli: String
     val ctrlCAgainToExit: String
@@ -292,6 +300,7 @@ public interface PikStrings {
     fun noticeExportedHtml(path: String): String
     fun noticeExportFailed(msg: String?): String
     fun noticeReloadedResources(skills: Int, templates: Int, contextFiles: Int): String
+    fun noticeReloadedResourcesWithMcp(skills: Int, templates: Int, contextFiles: Int, mcpServers: Int): String
     fun noticeTreeNavCancelled(): String
     fun noticeTreeSwitched(entryId: String, summarized: Boolean): String
     fun noticeTreeFailed(msg: String?): String
@@ -307,6 +316,51 @@ public interface PikStrings {
     fun noticeMcpReconnectFailed(msg: String?): String
     fun noticeMcpReconnectedAll(ok: Int, total: Int): String
     val noticeMcpUsage: String
+    val noticeMcpConfigPathsHeader: String
+    val noticeMcpGlobalPathLabel: String
+    val noticeMcpProjectPathLabel: String
+    val noticeMcpAddReloadHint: String
+    fun noticeMcpCliInheritHint(provider: String): String
+    fun noticeSkillsHeader(count: Int): String
+    val noticeSkillsDirectoriesHeader: String
+    val noticeSkillsNoneHint: String
+    val noticeSkillsUsage: String
+    val skillsScopeGlobalShared: String
+    val skillsScopeGlobalAgent: String
+    val skillsScopeProjectShared: String
+    val skillsScopeProjectAgent: String
+    val pathExistsTag: String
+    val pathMissingTag: String
+    val pathUntrustedTag: String
+    val pathTrustedTag: String
+    val capabilitiesTitle: String
+    val capabilitiesTabOverview: String
+    val capabilitiesTabSkills: String
+    val capabilitiesTabMcp: String
+    val capabilitiesTabPromptsContext: String
+    val capabilitiesHintWide: String
+    val capabilitiesHintCompact: String
+    val capabilitiesSectionSkillsDirs: String
+    val capabilitiesSectionMcpConfigs: String
+    val capabilitiesSectionPromptsDirs: String
+    val capabilitiesSectionContextFiles: String
+    val capabilitiesEditMcpAction: String
+    val capabilitiesCopyPathAction: String
+    val capabilitiesInsertSkillAction: String
+    val capabilitiesInsertPromptAction: String
+    val capabilitiesReconnectAction: String
+    val capabilitiesEmptySkills: String
+    val capabilitiesEmptyMcp: String
+    val capabilitiesEmptyPrompts: String
+    val capabilitiesEmptyContext: String
+    val capabilitiesMcpDisabledBanner: String
+    fun capabilitiesMcpCliInheritBanner(provider: String): String
+    val capabilitiesUntrustedProjectBanner: String
+    fun toastCopiedPath(path: String): String
+    fun toastMcpConfigSavedReloading(path: String): String
+    fun toastMcpConfigInvalidJson(msg: String?): String
+    val toastMcpConfigUnchanged: String
+    fun toastReloadedSheetSummary(skills: Int, mcpOk: Int, mcpTotal: Int): String
     val noticeAuthManagerMissing: String
     fun noticeUnknownProvider(arg: String, supported: String): String
     fun noticeNoCredentialsForProvider(providerId: String): String
@@ -348,6 +402,8 @@ public interface PikStrings {
     val cmdDescModel: String
     val cmdDescThinking: String
     val cmdDescMcp: String
+    val cmdDescSkills: String
+    val cmdDescEnv: String
     val cmdDescCli: String
     val cmdDescTree: String
     val cmdDescTreeSummarize: String
@@ -389,6 +445,8 @@ public interface PikStrings {
     val palOpenSettings: String
     fun palLanguageSwitch(targetLabel: String): String
     val palReloadResources: String
+    val palOpenCapabilities: String
+    val palEditMcpConfig: String
     val palCompactContext: String
     val palCopyLastResponse: String
     val palLoopDebugOn: String

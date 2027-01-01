@@ -16,6 +16,20 @@ public data class ContextFile(
 )
 
 @Serializable
+public enum class SkillSourceScope {
+    GLOBAL_SHARED,
+    GLOBAL_AGENT,
+    PROJECT_AGENT,
+    PROJECT_SHARED,
+}
+
+public data class SkillDirectoryInfo(
+    val path: String,
+    val scope: SkillSourceScope,
+    val exists: Boolean,
+)
+
+@Serializable
 public data class Skill(
     val name: String,
     val description: String,
@@ -405,6 +419,90 @@ public object ResourceLoader {
             tryAddFromDir(dir)
         }
         return result
+    }
+
+    /**
+     * Returns the two global skill directories in display order:
+     * 1. Cross-agent shared directory (`~/.agents/skills`)
+     * 2. Agent-specific directory (`<agentDir>/skills`, default `~/.pik/agent/skills`)
+     */
+    public fun globalSkillDirPaths(
+        agentDir: String? = null,
+        fs: FileSystem = defaultFileSystem(),
+    ): List<String> {
+        val resolvedAgentDir = resolveAgentDir(agentDir, fs)
+        val shared = fs.resolve(userHomeDir(), ".agents/skills")
+        val agentSkills = fs.resolve(resolvedAgentDir, "skills")
+        return if (shared.equals(agentSkills, ignoreCase = true)) {
+            listOf(shared)
+        } else {
+            listOf(shared, agentSkills)
+        }
+    }
+
+    /**
+     * Returns all skill discovery directories in exact scan/override order
+     * (later entries override earlier ones on skill name collision).
+     */
+    public fun skillSearchDirs(
+        cwd: String,
+        agentDir: String? = null,
+        fs: FileSystem = defaultFileSystem(),
+    ): List<SkillDirectoryInfo> {
+        val resolvedAgentDir = resolveAgentDir(agentDir, fs)
+        val candidates = listOf(
+            fs.resolve(resolvedAgentDir, "skills") to SkillSourceScope.GLOBAL_AGENT,
+            fs.resolve(userHomeDir(), ".agents/skills") to SkillSourceScope.GLOBAL_SHARED,
+            fs.resolve(cwd, ".pik/skills") to SkillSourceScope.PROJECT_AGENT,
+            fs.resolve(cwd, ".agents/skills") to SkillSourceScope.PROJECT_SHARED,
+        )
+        return candidates.map { (path, scope) ->
+            val exists = runCatching { fs.exists(path) && fs.isDirectory(path) }.getOrDefault(false)
+            SkillDirectoryInfo(path = path, scope = scope, exists = exists)
+        }
+    }
+
+    /**
+     * Returns the prompt template discovery directories (global then project).
+     */
+    public fun promptTemplateSearchDirs(
+        cwd: String,
+        agentDir: String? = null,
+        fs: FileSystem = defaultFileSystem(),
+    ): List<Pair<String, Boolean>> {
+        val resolvedAgentDir = resolveAgentDir(agentDir, fs)
+        return listOf(
+            fs.resolve(resolvedAgentDir, "prompts"),
+            fs.resolve(cwd, ".pik/prompts"),
+        ).map { p ->
+            p to runCatching { fs.exists(p) && fs.isDirectory(p) }.getOrDefault(false)
+        }
+    }
+
+    /**
+     * Classifies a loaded [skill] into its originating [SkillSourceScope].
+     */
+    public fun resolveSkillScope(
+        skill: Skill,
+        cwd: String,
+        agentDir: String? = null,
+        fs: FileSystem = defaultFileSystem(),
+    ): SkillSourceScope {
+        val normBase = fs.normalize(skill.baseDir).replace('\\', '/')
+        val resolvedAgentDir = resolveAgentDir(agentDir, fs)
+        val ordered = listOf(
+            fs.normalize(fs.resolve(cwd, ".agents/skills")).replace('\\', '/') to SkillSourceScope.PROJECT_SHARED,
+            fs.normalize(fs.resolve(cwd, ".pik/skills")).replace('\\', '/') to SkillSourceScope.PROJECT_AGENT,
+            fs.normalize(fs.resolve(userHomeDir(), ".agents/skills")).replace('\\', '/') to SkillSourceScope.GLOBAL_SHARED,
+            fs.normalize(fs.resolve(resolvedAgentDir, "skills")).replace('\\', '/') to SkillSourceScope.GLOBAL_AGENT,
+        )
+        for ((root, scope) in ordered) {
+            val prefix = root.trimEnd('/') + "/"
+            if (normBase.startsWith(prefix, ignoreCase = true) || normBase.equals(root.trimEnd('/'), ignoreCase = true)) {
+                return scope
+            }
+        }
+        return SkillSourceScope.GLOBAL_AGENT
     }
 
     public fun loadSkills(cwd: String, agentDir: String, fs: FileSystem): List<Skill> {

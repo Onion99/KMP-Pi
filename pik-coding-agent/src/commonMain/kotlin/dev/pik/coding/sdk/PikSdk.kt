@@ -384,24 +384,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             if (options.forwardedMcpServers != null) {
                 forwardedMcpSpecs += options.forwardedMcpServers
             } else {
-                for ((name, cfg) in mergedServers) {
-                    if (!cfg.enabled) continue
-                    when (cfg) {
-                        is McpStdioServerConfig -> forwardedMcpSpecs += CliMcpServerSpec(
-                            name = name,
-                            transport = "stdio",
-                            command = cfg.command,
-                            args = cfg.args,
-                            env = cfg.env,
-                        )
-                        is McpHttpServerConfig -> forwardedMcpSpecs += CliMcpServerSpec(
-                            name = name,
-                            transport = "http",
-                            url = cfg.url,
-                            headers = cfg.headers,
-                        )
-                    }
-                }
+                forwardedMcpSpecs += buildForwardedMcpSpecs(mergedServers)
             }
             if (mergedServers.isEmpty()) null else McpManager(
                 cwd = cwd,
@@ -476,7 +459,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             explicitEnvPolicyOverride = { options.cliEnvPolicy },
             explicitSystemPrompt = options.systemPrompt,
             appendSystemPrompt = options.appendSystemPrompt,
-            forwardedMcpServersProvider = { forwardedMcpSpecs },
+            forwardedMcpServersProvider = { createdSession?.forwardedMcpServers ?: forwardedMcpSpecs },
             debugLogSink = staticDebugSink,
             debugLogSinkProvider = dynamicDebugSinkProvider,
             toolResultGuard = { toolName, result -> OutputGuard.guardResult(toolName, result, fs) },
@@ -594,6 +577,11 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         modelFallbackMessage = modelFallbackMessage,
         ownsMcpManager = ownsMcpManager,
         ownsCliBackendRegistry = ownsCliBackendRegistry,
+        enableMcp = options.enableMcp,
+        programmaticMcpServers = options.mcpServers,
+        mcpTransportFactory = options.mcpTransportFactory,
+        hasExplicitForwardedMcpServers = options.forwardedMcpServers != null,
+        hasExternalMcpManager = options.mcpManager != null,
         initialMinValidUsageIndex = restored.minValidUsageMessageIndex + (initialMessages.size - restored.messages.size).coerceAtLeast(0),
         onDispose = {
             if (ownedApiRegistryLazy?.isInitialized() == true) {
@@ -603,6 +591,30 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
     )
     createdSession = session
     return session
+}
+
+internal fun buildForwardedMcpSpecs(servers: Map<String, McpServerConfig>): List<CliMcpServerSpec> {
+    if (servers.isEmpty()) return emptyList()
+    val out = ArrayList<CliMcpServerSpec>(servers.size)
+    for ((name, cfg) in servers) {
+        if (!cfg.enabled) continue
+        when (cfg) {
+            is McpStdioServerConfig -> out += CliMcpServerSpec(
+                name = name,
+                transport = "stdio",
+                command = cfg.command,
+                args = cfg.args,
+                env = cfg.env,
+            )
+            is McpHttpServerConfig -> out += CliMcpServerSpec(
+                name = name,
+                transport = "http",
+                url = cfg.url,
+                headers = cfg.headers,
+            )
+        }
+    }
+    return out
 }
 
 /**
