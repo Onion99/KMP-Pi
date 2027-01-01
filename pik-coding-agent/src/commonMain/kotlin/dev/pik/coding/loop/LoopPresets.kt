@@ -1,6 +1,7 @@
 package dev.pik.coding.loop
 
 import dev.pik.cli.config.CliPermissionPolicy
+import dev.pik.coding.i18n.S
 
 public data class LoopPresetInfo(
     val id: String,
@@ -17,13 +18,43 @@ public data class LoopPresetInfo(
  * 5. Fork-Join exploration & synthesis (Init -> (A* || B*) -> Judge)
  */
 public object LoopPresets {
+    private val READ_ONLY_TOOLS: List<String> = listOf("read", "grep", "find", "ls")
+
     public val catalog: List<LoopPresetInfo> = listOf(
-        LoopPresetInfo("self", "Self Loop (Ralph)", "Single role opening a fresh session each round until DONE"),
-        LoopPresetInfo("ring", "Role Ring (Planner -> Coder -> Reviewer)", "Multi-role pipeline with reviewer approval / rejection loop"),
-        LoopPresetInfo("phased", "Nested Phased Loop (Dev* -> QA*)*", "Outer cycle alternating inner developer and QA self-loops"),
-        LoopPresetInfo("parallel", "Parallel Dual Lanes (Coder* || Auditor*)", "Concurrent self-loops with FollowTrack/Worktree & Mailbox wake-up"),
-        LoopPresetInfo("fork-join", "Fork-Join (Explore A || Explore B -> Judge)", "Parallel exploration branches converging into a judge step"),
+        LoopPresetInfo("self", "Self Loop (Ralph)", "One role, fresh session each round until DONE"),
+        LoopPresetInfo("ring", "Role Ring (Planner -> Coder -> Reviewer)", "Plan -> code -> review; loops back on REVISE"),
+        LoopPresetInfo("phased", "Phased Loop (Dev* -> QA*)*", "Dev loop then QA loop, repeating until approved"),
+        LoopPresetInfo("parallel", "Parallel Lanes (Coder* || Auditor*)", "Coder works while read-only auditor checks via mail"),
+        LoopPresetInfo("fork-join", "Fork-Join (Explore A || B -> Judge)", "Two read-only explorers then a judge synthesizes"),
     )
+
+    private fun resolvePresetRole(
+        roleId: String,
+        modelSpec: String?,
+        forceReadOnly: Boolean = false,
+        fallbackDescription: String = S.loopRoleCustomDesc(roleId),
+        fallbackSystemPrompt: String? = null,
+    ): RoleSpec {
+        val builtIn = LoopRoleStore.builtInRoleSpecOrNull(roleId, S)
+        if (builtIn != null) {
+            val readOnly = builtIn.readOnly || forceReadOnly
+            return builtIn.copy(
+                modelSpec = modelSpec ?: builtIn.modelSpec,
+                readOnly = readOnly,
+                toolNames = if (readOnly && builtIn.toolNames == null) READ_ONLY_TOOLS else builtIn.toolNames,
+                cliPermission = if (readOnly) CliPermissionPolicy.PLAN else builtIn.cliPermission,
+            )
+        }
+        return RoleSpec(
+            id = roleId,
+            description = fallbackDescription,
+            systemPrompt = fallbackSystemPrompt,
+            modelSpec = modelSpec,
+            readOnly = forceReadOnly,
+            toolNames = if (forceReadOnly) READ_ONLY_TOOLS else null,
+            cliPermission = if (forceReadOnly) CliPermissionPolicy.PLAN else null,
+        )
+    }
 
     public fun selfLoop(
         goal: String,
@@ -37,14 +68,14 @@ public object LoopPresets {
         val cleanVerifier = verifierCommand?.trim()?.takeIf { it.isNotEmpty() }
         return LoopPlan(
             id = "self-loop",
-            name = "Self Loop",
-            description = "Single-role fresh-session autonomous loop",
+            name = S.loopPresetSelfPlanName,
+            description = S.loopPresetSelfPlanDesc,
             goal = goal,
             roles = mapOf(
-                cleanRoleId to RoleSpec(
-                    id = cleanRoleId,
-                    description = "Autonomous implementation worker",
+                cleanRoleId to resolvePresetRole(
+                    roleId = cleanRoleId,
                     modelSpec = modelSpec,
+                    fallbackSystemPrompt = S.loopRoleWorkerPrompt,
                 ),
             ),
             root = LoopNode.Repeat(
@@ -55,7 +86,7 @@ public object LoopPresets {
                 body = LoopNode.Step(
                     id = "work",
                     roleId = cleanRoleId,
-                    promptTemplate = "Advance the goal incrementally. When fully complete, call `loop_handoff` with verdict=\"DONE\" and done=true.",
+                    promptTemplate = S.loopPresetSelfStepPrompt,
                     sessionPolicy = sessionPolicy,
                     verifier = cleanVerifier?.let {
                         StepVerifierSpec(command = it, runOnlyOnVerdicts = listOf("DONE"))
@@ -81,25 +112,31 @@ public object LoopPresets {
             val isReviewer = rid.contains("review", ignoreCase = true) ||
                 rid.contains("audit", ignoreCase = true) ||
                 (cleanRoles.size >= 3 && idx == cleanRoles.lastIndex)
-            rolesMap[rid] = RoleSpec(
-                id = rid,
-                description = "Role '$rid' in ring pipeline",
+            val isPlanner = rid.contains("plan", ignoreCase = true)
+            rolesMap[rid] = resolvePresetRole(
+                roleId = rid,
                 modelSpec = modelSpec,
-                readOnly = isReviewer,
-                cliPermission = if (isReviewer) CliPermissionPolicy.PLAN else null,
+                forceReadOnly = isReviewer || isPlanner,
+                fallbackSystemPrompt = when {
+                    isReviewer -> S.loopRoleReviewerPrompt
+                    isPlanner -> S.loopRolePlannerPrompt
+                    else -> null
+                },
             )
         }
         val lastRoleId = cleanRoles.last()
         val steps = cleanRoles.mapIndexed { idx, rid ->
             val isLast = idx == cleanRoles.lastIndex
+            val stepPrompt = when {
+                isLast -> S.loopPresetRingReviewerStepPrompt
+                rid.equals("planner", ignoreCase = true) -> S.loopPresetRingPlannerStepPrompt
+                rid.equals("coder", ignoreCase = true) -> S.loopPresetRingCoderStepPrompt
+                else -> S.loopPresetRingStageStepPrompt(rid)
+            }
             LoopNode.Step(
                 id = "step-$rid",
                 roleId = rid,
-                promptTemplate = if (isLast) {
-                    "Review all changes against the goal. Return verdict=\"APPROVED\" (or \"DONE\") if complete, or verdict=\"REVISE\" with concrete fix instructions."
-                } else {
-                    "Perform the '$rid' stage for the goal and pass clear handoff notes to the next role."
-                },
+                promptTemplate = stepPrompt,
                 sessionPolicy = SessionPolicy.Fresh,
                 verifier = if (isLast && !verifierCommand.isNullOrBlank()) {
                     StepVerifierSpec(command = verifierCommand.trim(), runOnlyOnVerdicts = listOf("APPROVED", "DONE"))
@@ -110,8 +147,8 @@ public object LoopPresets {
         }
         return LoopPlan(
             id = "ring-pipeline",
-            name = "Ring Pipeline (${cleanRoles.joinToString(" -> ")})",
-            description = "Multi-role rotating pipeline with review termination",
+            name = S.loopPresetRingPlanName(cleanRoles),
+            description = S.loopPresetRingPlanDesc,
             goal = goal,
             roles = rolesMap,
             root = LoopNode.Repeat(
@@ -141,17 +178,20 @@ public object LoopPresets {
         maxInnerQaSteps: Int = 3,
     ): LoopPlan = LoopPlan(
         id = "phased-nested",
-        name = "Phased Nested ($devRoleId* -> $qaRoleId*)*",
-        description = "Nested stage self-loops with independent inner budgets",
+        name = S.loopPresetPhasedPlanName(devRoleId, qaRoleId),
+        description = S.loopPresetPhasedPlanDesc,
         goal = goal,
         roles = mapOf(
-            devRoleId to RoleSpec(id = devRoleId, description = "Iterative implementer", modelSpec = modelSpec),
-            qaRoleId to RoleSpec(
-                id = qaRoleId,
-                description = "Read-only quality auditor",
+            devRoleId to resolvePresetRole(
+                roleId = devRoleId,
                 modelSpec = modelSpec,
-                readOnly = true,
-                cliPermission = CliPermissionPolicy.PLAN,
+                fallbackSystemPrompt = S.loopRoleCoderPrompt,
+            ),
+            qaRoleId to resolvePresetRole(
+                roleId = qaRoleId,
+                modelSpec = modelSpec,
+                forceReadOnly = true,
+                fallbackSystemPrompt = S.loopRoleReviewerPrompt,
             ),
         ),
         root = LoopNode.Repeat(
@@ -168,7 +208,7 @@ public object LoopPresets {
                         body = LoopNode.Step(
                             id = "dev-step",
                             roleId = devRoleId,
-                            promptTemplate = "Implement and refine changes. Return verdict=\"READY_FOR_QA\" when ready for review.",
+                            promptTemplate = S.loopPresetPhasedDevStepPrompt,
                         ),
                     ),
                     LoopNode.Repeat(
@@ -178,7 +218,7 @@ public object LoopPresets {
                         body = LoopNode.Step(
                             id = "qa-step",
                             roleId = qaRoleId,
-                            promptTemplate = "Inspect implementation thoroughly. Return verdict=\"APPROVED\" to finish or \"REJECT\" with concrete issues.",
+                            promptTemplate = S.loopPresetPhasedQaStepPrompt,
                         ),
                     ),
                 ),
@@ -210,17 +250,20 @@ public object LoopPresets {
         }
         return LoopPlan(
             id = "parallel-dual",
-            name = "Parallel Dual ($writerRoleId* || $auditorRoleId*)",
-            description = "Writer self-loop paired with event-driven read-only auditor self-loop",
+            name = S.loopPresetParallelPlanName(writerRoleId, auditorRoleId),
+            description = S.loopPresetParallelPlanDesc,
             goal = goal,
             roles = mapOf(
-                writerRoleId to RoleSpec(id = writerRoleId, description = "Primary writer lane", modelSpec = modelSpec),
-                auditorRoleId to RoleSpec(
-                    id = auditorRoleId,
-                    description = "Concurrent read-only auditor lane",
+                writerRoleId to resolvePresetRole(
+                    roleId = writerRoleId,
                     modelSpec = modelSpec,
-                    readOnly = true,
-                    cliPermission = CliPermissionPolicy.PLAN,
+                    fallbackSystemPrompt = S.loopRoleCoderPrompt,
+                ),
+                auditorRoleId to resolvePresetRole(
+                    roleId = auditorRoleId,
+                    modelSpec = modelSpec,
+                    forceReadOnly = true,
+                    fallbackSystemPrompt = S.loopRoleAuditorPrompt,
                 ),
             ),
             root = LoopNode.Parallel(
@@ -247,7 +290,7 @@ public object LoopPresets {
                             body = LoopNode.Step(
                                 id = "step-$writerRoleId",
                                 roleId = writerRoleId,
-                                promptTemplate = "Make incremental progress toward the goal and publish a short review summary to mailbox 'review_queue'. Return verdict=\"DONE\" when finished.",
+                                promptTemplate = S.loopPresetParallelWriterStepPrompt,
                                 consumeMailbox = "fix_queue",
                                 publishToMailbox = "review_queue",
                             ),
@@ -265,7 +308,7 @@ public object LoopPresets {
                             body = LoopNode.Step(
                                 id = "step-$auditorRoleId",
                                 roleId = auditorRoleId,
-                                promptTemplate = "Audit the latest changes reported on 'review_queue'. Send actionable issues back to 'fix_queue'.",
+                                promptTemplate = S.loopPresetParallelAuditorStepPrompt,
                                 consumeMailbox = "review_queue",
                                 publishToMailbox = "fix_queue",
                             ),
@@ -283,27 +326,22 @@ public object LoopPresets {
         maxBranchIterations: Int = 3,
     ): LoopPlan = LoopPlan(
         id = "fork-join",
-        name = "Fork-Join Exploration",
-        description = "Parallel read-only explorers converging into a synthesizer judge",
+        name = S.loopPresetForkJoinPlanName,
+        description = S.loopPresetForkJoinPlanDesc,
         goal = goal,
         roles = mapOf(
-            "explorer-a" to RoleSpec(
-                id = "explorer-a",
-                description = "Primary hypothesis explorer",
+            "explorer-a" to resolvePresetRole(
+                roleId = "explorer-a",
                 modelSpec = modelSpec,
-                readOnly = true,
-                cliPermission = CliPermissionPolicy.PLAN,
+                forceReadOnly = true,
             ),
-            "explorer-b" to RoleSpec(
-                id = "explorer-b",
-                description = "Alternative hypothesis explorer",
+            "explorer-b" to resolvePresetRole(
+                roleId = "explorer-b",
                 modelSpec = modelSpec,
-                readOnly = true,
-                cliPermission = CliPermissionPolicy.PLAN,
+                forceReadOnly = true,
             ),
-            "judge" to RoleSpec(
-                id = "judge",
-                description = "Synthesizer and final implementer",
+            "judge" to resolvePresetRole(
+                roleId = "judge",
                 modelSpec = modelSpec,
             ),
         ),
@@ -326,7 +364,7 @@ public object LoopPresets {
                                 body = LoopNode.Step(
                                     id = "explore-a",
                                     roleId = "explorer-a",
-                                    promptTemplate = "Explore Approach A for the goal and write findings to slot 'findings_a'. Return verdict=\"DONE\" when ready.",
+                                    promptTemplate = S.loopPresetForkJoinExploreAStepPrompt,
                                     writeSlot = "findings_a",
                                 ),
                             ),
@@ -342,7 +380,7 @@ public object LoopPresets {
                                 body = LoopNode.Step(
                                     id = "explore-b",
                                     roleId = "explorer-b",
-                                    promptTemplate = "Explore Approach B for the goal and write findings to slot 'findings_b'. Return verdict=\"DONE\" when ready.",
+                                    promptTemplate = S.loopPresetForkJoinExploreBStepPrompt,
                                     writeSlot = "findings_b",
                                 ),
                             ),
@@ -352,7 +390,7 @@ public object LoopPresets {
                 LoopNode.Step(
                     id = "judge-step",
                     roleId = "judge",
-                    promptTemplate = "Compare findings_a and findings_b, synthesize the best solution, and execute or report final verdict=\"DONE\".",
+                    promptTemplate = S.loopPresetForkJoinJudgeStepPrompt,
                     readSlots = listOf("findings_a", "findings_b"),
                 ),
             ),

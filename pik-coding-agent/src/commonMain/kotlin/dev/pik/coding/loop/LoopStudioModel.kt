@@ -1,5 +1,6 @@
 package dev.pik.coding.loop
 
+import dev.pik.coding.i18n.S
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.defaultFileSystem
 
@@ -452,7 +453,7 @@ public data class LoopStudioDraft(
         val reviseStep = LoopNode.Step(
             id = nextUniqueNodeId("step-$roleForCase-fix"),
             roleId = roleForCase,
-            promptTemplate = "Address the review/verifier findings and prepare an updated revision.",
+            promptTemplate = S.loopDefaultBranchFixPrompt,
             sessionPolicy = SessionPolicy.Fresh,
         )
         val branch = LoopNode.Branch(
@@ -709,24 +710,53 @@ public data class LoopStudioDraft(
             fromProjectConfig: Boolean = false,
             aiDraftRoleIds: Set<String> = emptySet(),
             templateSpec: String? = null,
+            preferDiscoveredCustomRoles: Boolean = false,
         ): LoopStudioDraft {
             val map = LinkedHashMap<String, RoleEntry>()
             for (r in discoveredRoles) {
                 map[r.spec.id] = r
             }
-            for ((k, spec) in plan.roles) {
-                val id = spec.id.trim().ifEmpty { k.trim() }
+            for ((k, rawSpec) in plan.roles) {
+                val id = rawSpec.id.trim().ifEmpty { k.trim() }
                 if (id.isEmpty()) continue
+                val spec = rawSpec.copy(id = id)
                 val existing = map[id]
+                if (id in aiDraftRoleIds) {
+                    map[id] = RoleEntry(spec = spec, source = RoleSource.AI_DRAFT, sourcePath = null)
+                    continue
+                }
+                if (existing == null) {
+                    map[id] = RoleEntry(spec = spec, source = RoleSource.PLAN_INLINE, sourcePath = null)
+                    continue
+                }
+                val preferCard = preferDiscoveredCustomRoles &&
+                    (existing.source == RoleSource.PROJECT || existing.source == RoleSource.GLOBAL)
+                val primary = if (preferCard) existing.spec else spec
+                val fallback = if (preferCard) spec else existing.spec
+                val merged = primary.copy(
+                    id = id,
+                    description = primary.description.ifBlank { fallback.description },
+                    systemPrompt = primary.systemPrompt ?: fallback.systemPrompt,
+                    appendSystemPrompt = primary.appendSystemPrompt.ifEmpty { fallback.appendSystemPrompt },
+                    modelSpec = primary.modelSpec ?: fallback.modelSpec,
+                    provider = primary.provider ?: fallback.provider,
+                    cliBackend = primary.cliBackend ?: fallback.cliBackend,
+                    thinkingLevel = primary.thinkingLevel ?: fallback.thinkingLevel,
+                    toolNames = primary.toolNames ?: fallback.toolNames,
+                    noTools = spec.noTools || existing.spec.noTools,
+                    enableMcp = primary.enableMcp ?: fallback.enableMcp,
+                    cliPermission = primary.cliPermission ?: fallback.cliPermission,
+                    readOnly = spec.readOnly || existing.spec.readOnly,
+                )
                 val source = when {
-                    id in aiDraftRoleIds -> RoleSource.AI_DRAFT
-                    existing == null || existing.source == RoleSource.BUILT_IN -> RoleSource.PLAN_INLINE
-                    else -> existing.source
+                    existing.source != RoleSource.BUILT_IN -> existing.source
+                    merged.copy(modelSpec = existing.spec.modelSpec) == existing.spec -> RoleSource.BUILT_IN
+                    else -> RoleSource.PLAN_INLINE
                 }
                 map[id] = RoleEntry(
-                    spec = spec.copy(id = id),
+                    spec = merged,
                     source = source,
-                    sourcePath = if (source == RoleSource.AI_DRAFT) null else existing?.sourcePath,
+                    sourcePath = if (source == existing.source) existing.sourcePath else null,
                 )
             }
             return LoopStudioDraft(
@@ -750,7 +780,12 @@ public data class LoopStudioDraft(
             initialGoal: String = "",
         ): LoopStudioDraft {
             val starter = LoopPresets.ringPipeline(goal = initialGoal)
-            return fromPlan(starter, discoveredRoles, templateSpec = "ring")
+            return fromPlan(
+                plan = starter,
+                discoveredRoles = discoveredRoles,
+                templateSpec = "ring",
+                preferDiscoveredCustomRoles = true,
+            )
         }
 
         public fun autoConfigureParallelWorkspaces(
@@ -856,10 +891,8 @@ public data class LoopStudioDraft(
         }
 
         public fun defaultPromptForRole(roleId: String, spec: RoleSpec?): String = when {
-            spec?.readOnly == true ->
-                "Inspect the workspace and previous handoff thoroughly as '$roleId'. Return verdict=\"APPROVED\" (or \"DONE\") if ready, or verdict=\"REVISE\" with concrete fix instructions."
-            else ->
-                "Execute the '$roleId' stage for the current goal. Verify your changes and pass clear handoff notes."
+            spec?.readOnly == true -> S.loopDefaultReadOnlyStepPrompt(roleId)
+            else -> S.loopDefaultWriterStepPrompt(roleId)
         }
 
         private fun extractNodeValidatorPath(issuePath: String): String {

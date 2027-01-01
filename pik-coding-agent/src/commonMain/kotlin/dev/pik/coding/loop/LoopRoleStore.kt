@@ -3,6 +3,8 @@ package dev.pik.coding.loop
 import dev.pik.ai.model.PikAiJson
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.cli.config.CliPermissionPolicy
+import dev.pik.coding.i18n.PikI18n
+import dev.pik.coding.i18n.PikStrings
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.defaultFileSystem
 import dev.pik.coding.platform.resolveAgentDir
@@ -43,13 +45,22 @@ public object LoopRoleStore {
 
     private val STRING_LIST_SERIALIZER = ListSerializer(String.serializer())
 
-    public val builtInRoles: List<RoleEntry> = listOf(
+    private val READ_ONLY_TOOLS: List<String> = listOf("read", "grep", "find", "ls")
+    private val CODER_TOOLS: List<String> = listOf("read", "edit", "write", "bash", "grep", "find", "ls")
+
+    public val builtInRoles: List<RoleEntry>
+        get() = buildBuiltInRoles(PikI18n.strings)
+
+    public fun builtInRoleSpecOrNull(roleId: String, strings: PikStrings = PikI18n.strings): RoleSpec? =
+        buildBuiltInRoles(strings).firstOrNull { it.spec.id == roleId }?.spec
+
+    private fun buildBuiltInRoles(strings: PikStrings): List<RoleEntry> = listOf(
         RoleEntry(
             spec = RoleSpec(
                 id = "planner",
-                description = "任务拆解与方案规划（默认只读）",
-                systemPrompt = "Analyze the workspace and goal carefully, decompose clear milestones with concrete acceptance criteria, and hand off actionable steps.",
-                toolNames = listOf("read", "grep", "find", "ls"),
+                description = strings.loopRolePlannerDesc,
+                systemPrompt = strings.loopRolePlannerPrompt,
+                toolNames = READ_ONLY_TOOLS,
                 cliPermission = CliPermissionPolicy.PLAN,
                 readOnly = true,
             ),
@@ -58,9 +69,9 @@ public object LoopRoleStore {
         RoleEntry(
             spec = RoleSpec(
                 id = "coder",
-                description = "主力编码与测试实现",
-                systemPrompt = "Implement focused, minimal, well-tested changes advancing the current milestone. Verify edits before handoff.",
-                toolNames = listOf("read", "edit", "write", "bash", "grep", "find", "ls"),
+                description = strings.loopRoleCoderDesc,
+                systemPrompt = strings.loopRoleCoderPrompt,
+                toolNames = CODER_TOOLS,
                 cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
                 readOnly = false,
             ),
@@ -69,9 +80,9 @@ public object LoopRoleStore {
         RoleEntry(
             spec = RoleSpec(
                 id = "reviewer",
-                description = "代码审校与验收门禁（只读）",
-                systemPrompt = "Inspect diffs and verification evidence critically. Return verdict=\"APPROVED\" (or \"DONE\") only when every requirement passes; otherwise return verdict=\"REVISE\" with exact fixes.",
-                toolNames = listOf("read", "grep", "find", "ls"),
+                description = strings.loopRoleReviewerDesc,
+                systemPrompt = strings.loopRoleReviewerPrompt,
+                toolNames = READ_ONLY_TOOLS,
                 cliPermission = CliPermissionPolicy.PLAN,
                 readOnly = true,
             ),
@@ -80,9 +91,9 @@ public object LoopRoleStore {
         RoleEntry(
             spec = RoleSpec(
                 id = "auditor",
-                description = "并行只读巡检员（安全/边界/回归）",
-                systemPrompt = "Continuously audit recent workspace changes for security risks, regressions, and edge cases in strict read-only mode. Report concrete findings over mailbox.",
-                toolNames = listOf("read", "grep", "find", "ls"),
+                description = strings.loopRoleAuditorDesc,
+                systemPrompt = strings.loopRoleAuditorPrompt,
+                toolNames = READ_ONLY_TOOLS,
                 cliPermission = CliPermissionPolicy.PLAN,
                 readOnly = true,
             ),
@@ -91,8 +102,8 @@ public object LoopRoleStore {
         RoleEntry(
             spec = RoleSpec(
                 id = "worker",
-                description = "通用自主执行角色（Self Loop）",
-                systemPrompt = "Advance the goal incrementally in clean verifiable steps. Call `loop_handoff` with verdict=\"DONE\" and done=true once verified.",
+                description = strings.loopRoleWorkerDesc,
+                systemPrompt = strings.loopRoleWorkerPrompt,
                 cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
                 readOnly = false,
             ),
@@ -101,31 +112,32 @@ public object LoopRoleStore {
         RoleEntry(
             spec = RoleSpec(
                 id = "explorer-a",
-                description = "分叉探索 A（保守/稳健方案）",
-                systemPrompt = "Explore a conservative, minimal-risk implementation approach and write your concrete findings to the blackboard.",
-                cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
-                readOnly = false,
+                description = strings.loopRoleExplorerADesc,
+                systemPrompt = strings.loopRoleExplorerAPrompt,
+                toolNames = READ_ONLY_TOOLS,
+                cliPermission = CliPermissionPolicy.PLAN,
+                readOnly = true,
             ),
             source = RoleSource.BUILT_IN,
         ),
         RoleEntry(
             spec = RoleSpec(
                 id = "explorer-b",
-                description = "分叉探索 B（替代/创新方案）",
-                systemPrompt = "Explore an alternative architectural approach and write tradeoffs and evidence to the blackboard.",
-                cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
-                readOnly = false,
+                description = strings.loopRoleExplorerBDesc,
+                systemPrompt = strings.loopRoleExplorerBPrompt,
+                toolNames = READ_ONLY_TOOLS,
+                cliPermission = CliPermissionPolicy.PLAN,
+                readOnly = true,
             ),
             source = RoleSource.BUILT_IN,
         ),
         RoleEntry(
             spec = RoleSpec(
                 id = "judge",
-                description = "分叉汇合裁判（综合择优）",
-                systemPrompt = "Compare all exploration proposals on the blackboard, synthesize the winning plan, and record the final decision.",
-                toolNames = listOf("read", "grep", "find", "ls"),
-                cliPermission = CliPermissionPolicy.PLAN,
-                readOnly = true,
+                description = strings.loopRoleJudgeDesc,
+                systemPrompt = strings.loopRoleJudgePrompt,
+                cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
+                readOnly = false,
             ),
             source = RoleSource.BUILT_IN,
         ),

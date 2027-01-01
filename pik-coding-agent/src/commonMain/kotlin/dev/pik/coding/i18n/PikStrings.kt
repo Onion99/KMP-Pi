@@ -727,9 +727,58 @@ public interface PikStrings {
     fun loopToastSteered(target: String, preview: String): String
     fun loopToastQueuedNote(target: String, preview: String): String
 
-    // Loop Presets
+    // Loop Presets & Built-in Role/Step Examples
     fun loopPresetName(id: String, fallback: String): String
     fun loopPresetDesc(id: String, fallback: String): String
+    val loopRolePlannerDesc: String
+    val loopRolePlannerPrompt: String
+    val loopRoleCoderDesc: String
+    val loopRoleCoderPrompt: String
+    val loopRoleReviewerDesc: String
+    val loopRoleReviewerPrompt: String
+    val loopRoleAuditorDesc: String
+    val loopRoleAuditorPrompt: String
+    val loopRoleWorkerDesc: String
+    val loopRoleWorkerPrompt: String
+    val loopRoleExplorerADesc: String
+    val loopRoleExplorerAPrompt: String
+    val loopRoleExplorerBDesc: String
+    val loopRoleExplorerBPrompt: String
+    val loopRoleJudgeDesc: String
+    val loopRoleJudgePrompt: String
+    fun loopRoleCustomDesc(roleId: String): String
+    val loopPresetSelfPlanName: String
+    val loopPresetSelfPlanDesc: String
+    val loopPresetSelfStepPrompt: String
+    fun loopPresetRingPlanName(roles: List<String>): String
+    val loopPresetRingPlanDesc: String
+    val loopPresetRingPlannerStepPrompt: String
+    val loopPresetRingCoderStepPrompt: String
+    val loopPresetRingReviewerStepPrompt: String
+    fun loopPresetRingStageStepPrompt(roleId: String): String
+    fun loopPresetPhasedPlanName(devRoleId: String, qaRoleId: String): String
+    val loopPresetPhasedPlanDesc: String
+    val loopPresetPhasedDevStepPrompt: String
+    val loopPresetPhasedQaStepPrompt: String
+    fun loopPresetParallelPlanName(writerRoleId: String, auditorRoleId: String): String
+    val loopPresetParallelPlanDesc: String
+    val loopPresetParallelWriterStepPrompt: String
+    val loopPresetParallelAuditorStepPrompt: String
+    val loopPresetForkJoinPlanName: String
+    val loopPresetForkJoinPlanDesc: String
+    val loopPresetForkJoinExploreAStepPrompt: String
+    val loopPresetForkJoinExploreBStepPrompt: String
+    val loopPresetForkJoinJudgeStepPrompt: String
+    fun loopDefaultReadOnlyStepPrompt(roleId: String): String
+    fun loopDefaultWriterStepPrompt(roleId: String): String
+    val loopDefaultBranchFixPrompt: String
+    val loopDefaultBranchOtherwisePrompt: String
+    fun loopDefaultBranchCasePrompt(verdict: String, roleId: String): String
+    val nodeStepIdPlaceholder: String
+    val nodeRepeatIdPlaceholder: String
+    val nodeSeqIdPlaceholder: String
+    val nodeParallelIdPlaceholder: String
+    val nodeBranchIdPlaceholder: String
 
     // --- CLI Help & Entry ---
     fun cliHelp(version: String): String

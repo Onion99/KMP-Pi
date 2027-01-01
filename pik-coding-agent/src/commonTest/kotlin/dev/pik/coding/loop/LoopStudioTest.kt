@@ -1345,4 +1345,129 @@ class LoopStudioTest {
             PikI18n.restoreState(prevLocale, prevSetting)
         }
     }
+
+    @Test
+    fun starterAndBuiltInRoleStepExamplesFollowLocalePreserveReadOnlyAndStayConcise() {
+        val fs = InMemoryFileSystem("/repo")
+        val bannedPhrases = listOf(
+            "Role '",
+            "in ring pipeline",
+            "Perform the '",
+            "loop_handoff",
+            "godot-",
+            "REVISE_LOGIC",
+            "arch_spec",
+            "step-critic",
+        )
+
+        for (locale in listOf(PikLocale.ZH, PikLocale.EN)) {
+            PikI18n.withLocale(locale) {
+                val roles = LoopRoleStore.discoverAll("/repo", "/agent", projectTrusted = true, fs = fs)
+                val starter = LoopStudioDraft.defaultStarter(roles, initialGoal = "")
+
+                // 1. Starter preserves built-in role source, planner readOnly guard, and real systemPrompts
+                for (rid in listOf("planner", "coder", "reviewer")) {
+                    val entry = assertNotNull(starter.roles[rid], "Missing starter role '$rid'")
+                    assertEquals(RoleSource.BUILT_IN, entry.source, "Starter role '$rid' should remain BUILT_IN")
+                    assertFalse(entry.spec.systemPrompt.isNullOrBlank(), "Starter role '$rid' must preserve systemPrompt")
+                    assertTrue(entry.spec.description.isNotBlank())
+                }
+                assertTrue(starter.roles.getValue("planner").spec.readOnly, "planner must remain readOnly in starter")
+                assertFalse(starter.roles.getValue("coder").spec.readOnly, "coder must be writable in starter")
+                assertTrue(starter.roles.getValue("reviewer").spec.readOnly, "reviewer must remain readOnly in starter")
+
+                // 2. fork-join matches builtInRoles permissions for explorers (RO) and judge (RW)
+                val forkJoin = LoopPresets.forkJoin("Compare designs")
+                val builtInById = LoopRoleStore.builtInRoles.associateBy { it.spec.id }
+                assertEquals(builtInById.getValue("explorer-a").spec.readOnly, forkJoin.roles.getValue("explorer-a").readOnly)
+                assertEquals(builtInById.getValue("explorer-b").spec.readOnly, forkJoin.roles.getValue("explorer-b").readOnly)
+                assertEquals(builtInById.getValue("judge").spec.readOnly, forkJoin.roles.getValue("judge").readOnly)
+                assertTrue(forkJoin.roles.getValue("explorer-a").readOnly)
+                assertTrue(forkJoin.roles.getValue("explorer-b").readOnly)
+                assertFalse(forkJoin.roles.getValue("judge").readOnly)
+
+                // 3. All preset steps & default prompts avoid boilerplate/contract leaks/Godot jargon
+                val presets = listOf(
+                    LoopPresets.selfLoop("Goal"),
+                    LoopPresets.ringPipeline("Goal"),
+                    LoopPresets.phasedNested("Goal"),
+                    LoopPresets.parallelDual("Goal"),
+                    forkJoin,
+                )
+                fun collectSteps(node: LoopNode): List<LoopNode.Step> = when (node) {
+                    is LoopNode.Step -> listOf(node)
+                    is LoopNode.Sequence -> node.steps.flatMap(::collectSteps)
+                    is LoopNode.Repeat -> collectSteps(node.body)
+                    is LoopNode.Parallel -> node.branches.flatMap { collectSteps(it.node) }
+                    is LoopNode.Branch -> node.cases.values.flatMap(::collectSteps) + (node.otherwise?.let(::collectSteps) ?: emptyList())
+                }
+                for (plan in presets) {
+                    for ((_, role) in plan.roles) {
+                        for (bad in bannedPhrases) {
+                            assertFalse(bad in role.description, "Role ${role.id} desc leaked '$bad': ${role.description}")
+                            assertFalse(bad in role.systemPrompt.orEmpty(), "Role ${role.id} prompt leaked '$bad': ${role.systemPrompt}")
+                        }
+                    }
+                    for (step in collectSteps(plan.root)) {
+                        assertTrue(step.promptTemplate.isNotBlank())
+                        for (bad in bannedPhrases) {
+                            assertFalse(bad in step.promptTemplate, "Step ${step.id} leaked '$bad': ${step.promptTemplate}")
+                        }
+                    }
+                }
+
+                // 4. Studio & modal renders in current locale stay concise and clean
+                val modal = LoopStudioModal(starter, "/repo", true, fs, viewportHeightProvider = { 28 })
+                val rendered = modal.render(116).joinToString("\n") { stripAnsi(it) }
+                for (bad in bannedPhrases) {
+                    assertFalse(bad in rendered, "Studio render ($locale) leaked '$bad':\n$rendered")
+                }
+                if (locale == PikLocale.ZH) {
+                    assertTrue("多角色接力环" in rendered, "Expected localized ZH preset title:\n$rendered")
+                    assertTrue("拆解步骤与验收标准" in rendered, "Expected concise ZH planner description:\n$rendered")
+                    assertFalse("（默认只读）" in rendered && "（只读）" in rendered)
+                } else {
+                    assertTrue("Role Ring" in rendered, "Expected localized EN preset title:\n$rendered")
+                    assertTrue("Plan steps & criteria" in rendered, "Expected concise EN planner description:\n$rendered")
+                }
+
+                val roleModal = LoopRoleEditorModal(null, isNew = true, projectTrusted = true, onSave = {}, onCancel = {})
+                val roleRendered = roleModal.render(88).joinToString("\n") { stripAnsi(it) }
+                val stepModal = LoopNodeEditorModal(
+                    initialNode = LoopNode.Step("step-coder", "coder", ""),
+                    availableRoles = roles,
+                    onSave = {},
+                    onCancel = {},
+                )
+                val stepRendered = stepModal.render(88).joinToString("\n") { stripAnsi(it) }
+                for (bad in bannedPhrases) {
+                    assertFalse(bad in roleRendered, "Role modal ($locale) leaked '$bad':\n$roleRendered")
+                    assertFalse(bad in stepRendered, "Step modal ($locale) leaked '$bad':\n$stepRendered")
+                }
+            }
+        }
+
+        // 5. Custom global role card overrides built-in defaults in defaultStarter without clobbering
+        val customFs = InMemoryFileSystem("/repo")
+        LoopRoleStore.saveRole(
+            spec = RoleSpec(
+                id = "coder",
+                description = "Custom Go engineer",
+                systemPrompt = "Write idiomatic Go tests first.",
+                cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
+                readOnly = false,
+            ),
+            toProject = false,
+            cwd = "/repo",
+            agentDir = "/agent",
+            projectTrusted = true,
+            fs = customFs,
+        )
+        val customDiscovered = LoopRoleStore.discoverAll("/repo", "/agent", projectTrusted = true, fs = customFs)
+        val customStarter = LoopStudioDraft.defaultStarter(customDiscovered)
+        val customCoder = customStarter.roles.getValue("coder")
+        assertEquals(RoleSource.GLOBAL, customCoder.source)
+        assertEquals("Custom Go engineer", customCoder.spec.description)
+        assertEquals("Write idiomatic Go tests first.", customCoder.spec.systemPrompt)
+    }
 }

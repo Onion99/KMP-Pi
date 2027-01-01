@@ -404,7 +404,7 @@ public class LoopNodeEditorModal(
                         LoopNode.Step(
                             id = "${idBuf.value.trim().ifEmpty { "branch" }}-otherwise",
                             roleId = branchNewRoleId,
-                            promptTemplate = "Fallback step when no branch case matches.",
+                            promptTemplate = S.loopDefaultBranchOtherwisePrompt,
                         )
                     }
                 }
@@ -429,7 +429,7 @@ public class LoopNodeEditorModal(
         branchCases[verdict] = LoopNode.Step(
             id = stepId,
             roleId = branchNewRoleId,
-            promptTemplate = "Handle verdict '$verdict' as role '$branchNewRoleId'.",
+            promptTemplate = S.loopDefaultBranchCasePrompt(verdict, branchNewRoleId),
         )
         errorMessage = null
         branchCaseSelectedIdx = branchCases.size - 1
@@ -587,7 +587,7 @@ public class LoopNodeEditorModal(
             is LoopNode.Step -> {
                 val roleObj = availableRoles.firstOrNull { it.spec.id == stepRoleId }
                 val roBadge = if (roleObj?.spec?.readOnly == true) InteractiveTheme.toolBadge("[RO]") else InteractiveTheme.success("[RW]")
-                out += row(0, "Step ID", bufVal(0, idBuf, "step-id"))
+                out += row(0, "Step ID", bufVal(0, idBuf, S.nodeStepIdPlaceholder))
                 out += row(1, S.nodeStepRoleLabel, InteractiveTheme.accent("◂ @$stepRoleId ▸") + " $roBadge")
                 val pLines = if (stepFullPrompt.isBlank()) 0 else stepFullPrompt.lines().size
                 val suffix = if (onEditPromptMultiline != null) S.nodeStepPromptLines(pLines) else ""
@@ -609,7 +609,7 @@ public class LoopNodeEditorModal(
                 out += row(11, S.nodeStepOnErrorLabel, InteractiveTheme.primary("◂ ${stepOnError.name} ▸"))
             }
             is LoopNode.Repeat -> {
-                out += row(0, "Repeat ID", bufVal(0, idBuf, "repeat-id"))
+                out += row(0, "Repeat ID", bufVal(0, idBuf, S.nodeRepeatIdPlaceholder))
                 out += row(1, S.nodeRepeatMaxIterLabel, bufVal(1, repeatMaxIterBuf, "8"))
                 out += row(2, S.nodeRepeatStopKindLabel, InteractiveTheme.accent("◂ ${repeatStopKind.label} ▸"))
                 val arg1Label = when (repeatStopKind) {
@@ -636,11 +636,11 @@ public class LoopNodeEditorModal(
                 out += row(7, S.nodeRepeatCloseMbLabel, bufVal(7, repeatCloseMbBuf, S.nodeRepeatCloseMbPlaceholder))
             }
             is LoopNode.Sequence -> {
-                out += row(0, "Sequence ID", bufVal(0, idBuf, "seq-id"))
+                out += row(0, "Sequence ID", bufVal(0, idBuf, S.nodeSeqIdPlaceholder))
                 out += row(1, S.nodeSeqStopVerdictsLabel, bufVal(1, seqStopVerdictsBuf, S.nodeSeqStopVerdictsPlaceholder))
             }
             is LoopNode.Parallel -> {
-                out += row(0, "Parallel ID", bufVal(0, idBuf, "parallel-id"))
+                out += row(0, "Parallel ID", bufVal(0, idBuf, S.nodeParallelIdPlaceholder))
                 out += row(1, S.nodeParallelJoinLabel, InteractiveTheme.accent("◂ ${parallelJoin.name} ▸"))
                 out += row(2, S.nodeParallelWsPolicyLabel, InteractiveTheme.accent("◂ ${parallelWsPolicy.name} ▸"))
                 parallelBranches.forEachIndexed { i, br ->
@@ -649,7 +649,7 @@ public class LoopNodeEditorModal(
                 }
             }
             is LoopNode.Branch -> {
-                out += row(0, "Branch ID", bufVal(0, idBuf, "branch-id"))
+                out += row(0, "Branch ID", bufVal(0, idBuf, S.nodeBranchIdPlaceholder))
                 out += row(1, S.nodeBranchSelectorLabel, InteractiveTheme.accent("◂ ${branchSelectorKind.label} ▸"))
                 val selHint = if (branchSelectorKind == SelectorKind.BLACKBOARD) S.nodeBranchSelectorBbHint else S.nodeBranchSelectorStepHint
                 out += row(2, S.nodeBranchSelectorArgLabel, bufVal(2, branchSelectorArgBuf, selHint))

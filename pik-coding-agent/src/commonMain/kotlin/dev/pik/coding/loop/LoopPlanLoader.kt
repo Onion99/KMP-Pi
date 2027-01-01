@@ -175,7 +175,7 @@ public object LoopPlanLoader {
                 "Unknown loop preset or file '$shorthand'. Valid presets: self, ring[:a,b,c], phased[:dev,qa], parallel[:a,b], parallel-worktree[:a,b], fork-join",
             )
         }
-        return mergeDiscoveredRoles(base, discoveredRoles)
+        return mergeDiscoveredRoles(base, discoveredRoles, preferDiscoveredCard = true)
     }
 
     /**
@@ -245,24 +245,40 @@ public object LoopPlanLoader {
         return out
     }
 
-    private fun mergeDiscoveredRoles(plan: LoopPlan, discovered: Map<String, RoleSpec>): LoopPlan {
+    private fun mergeDiscoveredRoles(
+        plan: LoopPlan,
+        discovered: Map<String, RoleSpec>,
+        preferDiscoveredCard: Boolean = false,
+    ): LoopPlan {
         if (discovered.isEmpty()) return plan
         val merged = LinkedHashMap<String, RoleSpec>(plan.roles)
         for ((roleId, existing) in plan.roles) {
             val card = discovered[roleId] ?: continue
-            merged[roleId] = existing.copy(
-                description = existing.description.ifBlank { card.description },
-                systemPrompt = existing.systemPrompt ?: card.systemPrompt,
-                appendSystemPrompt = existing.appendSystemPrompt.ifEmpty { card.appendSystemPrompt },
-                modelSpec = existing.modelSpec ?: card.modelSpec,
-                provider = existing.provider ?: card.provider,
-                cliBackend = existing.cliBackend ?: card.cliBackend,
-                thinkingLevel = existing.thinkingLevel ?: card.thinkingLevel,
-                toolNames = existing.toolNames ?: card.toolNames,
+            val primary = if (preferDiscoveredCard) card else existing
+            val fallback = if (preferDiscoveredCard) existing else card
+            val combinedReadOnly = existing.readOnly || card.readOnly
+            merged[roleId] = primary.copy(
+                id = existing.id,
+                description = primary.description.ifBlank { fallback.description },
+                systemPrompt = primary.systemPrompt ?: fallback.systemPrompt,
+                appendSystemPrompt = primary.appendSystemPrompt.ifEmpty { fallback.appendSystemPrompt },
+                modelSpec = primary.modelSpec ?: fallback.modelSpec,
+                provider = primary.provider ?: fallback.provider,
+                cliBackend = primary.cliBackend ?: fallback.cliBackend,
+                thinkingLevel = primary.thinkingLevel ?: fallback.thinkingLevel,
+                toolNames = if (preferDiscoveredCard && existing.readOnly && !card.readOnly && card.toolNames == null) {
+                    existing.toolNames
+                } else {
+                    primary.toolNames ?: fallback.toolNames
+                },
                 noTools = existing.noTools || card.noTools,
-                enableMcp = existing.enableMcp ?: card.enableMcp,
-                cliPermission = existing.cliPermission ?: card.cliPermission,
-                readOnly = existing.readOnly || card.readOnly,
+                enableMcp = primary.enableMcp ?: fallback.enableMcp,
+                cliPermission = if (preferDiscoveredCard && existing.readOnly && !card.readOnly) {
+                    existing.cliPermission ?: fallback.cliPermission
+                } else {
+                    primary.cliPermission ?: fallback.cliPermission
+                },
+                readOnly = combinedReadOnly,
             )
         }
         return plan.copy(roles = merged)

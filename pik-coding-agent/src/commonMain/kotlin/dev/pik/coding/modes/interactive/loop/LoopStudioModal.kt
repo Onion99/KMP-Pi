@@ -117,6 +117,19 @@ public class LoopStudioModal(
         syncSelectedRoleToFocusedStep()
     }
 
+    private fun displayPlanName(): String {
+        val spec = draft.templateSpec
+        return if (spec != null && spec in BUILTIN_PRESET_SPECS) {
+            S.loopPresetName(spec, draft.planName)
+        } else {
+            draft.planName
+        }
+    }
+
+    private companion object {
+        private val BUILTIN_PRESET_SPECS: Set<String> = setOf("self", "ring", "phased", "parallel", "fork-join")
+    }
+
     public fun currentDraft(): LoopStudioDraft = draft
     public fun currentFocus(): StudioFocus = focus
     public fun currentNarrowTab(): StudioNarrowTab = narrowTab
@@ -860,7 +873,7 @@ public class LoopStudioModal(
                 out += renderGoalRow(width)
                 out += ""
                 out += truncateToWidth(
-                    InteractiveTheme.secondary(S.studioBlueprintLabel) + InteractiveTheme.primary("${draft.planName} (${draft.planId})"),
+                    InteractiveTheme.secondary(S.studioBlueprintLabel) + InteractiveTheme.primary("${displayPlanName()} (${draft.planId})"),
                     width,
                 )
                 out += truncateToWidth(
@@ -1088,7 +1101,7 @@ public class LoopStudioModal(
         } else {
             InteractiveTheme.secondary("  2. STEPS")
         }
-        val meta = InteractiveTheme.muted(S.studioStepsHeader(draft.planName, draft.stepCount()))
+        val meta = InteractiveTheme.muted(S.studioStepsHeader(displayPlanName(), draft.stepCount()))
         out += truncateToWidth(headerLabel + meta, width)
 
         val inspectorRows = 3
