@@ -40,7 +40,7 @@ powershell -c "irm https://raw.githubusercontent.com/Onion99/pik/pik/scripts/ins
 
 也可以直接前往 [Releases 页面](https://github.com/Onion99/pik/releases) 下载对应压缩包。
 
-进入 TUI 后配置 CLI 或模型，输入 `/loop` 打开可视化编排，扔个目标就可以挂机了。
+在项目目录运行 `pik` 进入界面。若不使用本机已登录的 CLI（如 `codex`、`claude`），先运行 `/login` 登录服务商或配置密钥，再运行 `/model` 选择模型；若已登录本机 CLI，可直接在 `/model` 中选用。配置好后即可直接提需求，或输入 `/loop` 打开可视化编排挂机。
 
 
 <br />

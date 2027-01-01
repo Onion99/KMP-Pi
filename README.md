@@ -40,8 +40,7 @@ powershell -c "irm https://raw.githubusercontent.com/Onion99/pik/pik/scripts/ins
 
 Or download an archive directly from [Releases](https://github.com/Onion99/pik/releases).
 
-
-Configure a CLI backend or model, run `/loop` to open Loop Studio, enter a goal, and let Pik run.
+Start `pik` in your project directory. If you do not use a signed-in local CLI such as `codex` or `claude`, run `/login` first to connect a provider, then run `/model` to choose a model. Otherwise, pick your local CLI directly in `/model`. Give Pik a task, or run `/loop` to open Loop Studio.
 
 <br />
 
