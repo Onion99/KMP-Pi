@@ -181,6 +181,16 @@ public data class Usage(
     val imageOutput: Long? = null,
     val totalTokens: Long = 0L,
     val cost: UsageCost = UsageCost(),
+    /**
+     * Authoritative point-in-time context window occupancy (tokens) when distinct from cumulative
+     * [totalTokens] (e.g. external CLI turns with multiple internal tool-loop LLM calls).
+     */
+    val contextTokens: Long? = null,
+    /**
+     * Authoritative context window capacity (tokens) reported at runtime by the provider or CLI
+     * (e.g. ACP `usage_update.size`, Codex `modelContextWindow`, Claude `modelUsage.*.contextWindow`).
+     */
+    val contextWindow: Int? = null,
 ) {
     public companion object {
         public fun empty(): Usage = Usage()

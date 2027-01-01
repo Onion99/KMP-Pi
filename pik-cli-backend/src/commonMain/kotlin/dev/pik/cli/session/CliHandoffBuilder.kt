@@ -14,16 +14,99 @@ import kotlinx.serialization.json.contentOrNull
  */
 public object CliHandoffBuilder {
 
+    private const val HANDOFF_TAG: String = "pik_session_handoff"
+    private const val HANDOFF_INTRO: String =
+        "Prior conversation context from Pik session history (treat as established context for this workspace):"
+
+    /**
+     * Exact formatted body character budget used by [buildHandoffPrefix] for a given [maxChars].
+     * Allows lazy session stores (e.g. `SessionManager`) to stop backward JSON decoding at the
+     * exact same boundary as [buildHandoffPrefix] with zero output divergence.
+     */
+    public fun handoffBodyBudget(maxChars: Int = 24_000): Int {
+        val clamped = maxChars.coerceAtLeast(1_024)
+        val headerLen = HANDOFF_TAG.length + 3 + HANDOFF_INTRO.length + 2
+        val footerLen = HANDOFF_TAG.length + 4
+        return (clamped - headerLen - footerLen - 80).coerceAtLeast(512)
+    }
+
+    /**
+     * Formats and clips a single message for `<pik_session_handoff>` under [halfBudget], returning
+     * `null` if [msg] is skipped (e.g. `system` or empty content).
+     */
+    public fun formatHandoffEntry(msg: AgentMessage, halfBudget: Int): String? {
+        if (msg.role == "system") return null
+        val item = formatSingleMessage(msg) ?: return null
+        return if (item.length > halfBudget) {
+            item.substring(0, halfBudget) + "\n...[truncated]"
+        } else {
+            item
+        }
+    }
+
+    /**
+     * Returns the clipped formatted character length that [buildHandoffPrefix] would charge for
+     * [msg] under [halfBudget], or `-1` if [msg] is skipped (e.g. `system` or empty content).
+     */
+    public fun formattedHandoffEntryLength(msg: AgentMessage, halfBudget: Int): Int =
+        formatHandoffEntry(msg, halfBudget)?.length ?: -1
+
+    /**
+     * Assembles a `<pik_session_handoff>` block from pre-formatted chronological entries (produced
+     * via [formatHandoffEntry]) without formatting messages a second time.
+     */
+    public fun assembleHandoffPrefix(
+        keptChronological: List<String>,
+        omittedCount: Int = 0,
+    ): String? {
+        if (keptChronological.isEmpty()) return null
+        val header = "<$HANDOFF_TAG>\n$HANDOFF_INTRO\n\n"
+        val footer = "\n</$HANDOFF_TAG>"
+        var used = 0
+        for (i in keptChronological.indices) {
+            if (i > 0) used += 2
+            used += keptChronological[i].length
+        }
+        val sb = StringBuilder(used + header.length + footer.length + 64)
+        sb.append(header)
+        if (omittedCount > 0) {
+            sb.append("[Earlier ").append(omittedCount).append(" message(s) omitted due to handoff character budget.]\n\n")
+        }
+        for (i in keptChronological.indices) {
+            if (i > 0) sb.append("\n\n")
+            sb.append(keptChronological[i])
+        }
+        sb.append(footer)
+        return sb.toString()
+    }
+
+    public fun buildHandoffPrefix(
+        plan: CliSyncPlan.ColdStart,
+        maxChars: Int = 24_000,
+    ): String? {
+        val clamped = maxChars.coerceAtLeast(1_024)
+        if (plan.preformattedMaxChars == clamped && plan.preformattedPrefix != null) {
+            return plan.preformattedPrefix
+        }
+        return buildHandoffPrefix(
+            messages = plan.handoffMessages,
+            maxChars = clamped,
+            priorOmittedCount = plan.omittedPriorMessages,
+        )
+    }
+
     public fun buildHandoffPrefix(
         messages: List<AgentMessage>,
         maxChars: Int = 24_000,
+        priorOmittedCount: Int = 0,
     ): String? {
         if (messages.isEmpty()) return null
         return buildBoundedBlock(
-            tag = "pik_session_handoff",
-            intro = "Prior conversation context from Pik session history (treat as established context for this workspace):",
+            tag = HANDOFF_TAG,
+            intro = HANDOFF_INTRO,
             messages = messages,
             maxChars = maxChars.coerceAtLeast(1_024),
+            priorOmittedCount = priorOmittedCount.coerceAtLeast(0),
         )
     }
 
@@ -37,6 +120,7 @@ public object CliHandoffBuilder {
             intro = "Local actions or messages recorded in Pi since your last turn:",
             messages = deltaMessages,
             maxChars = maxChars.coerceAtLeast(1_024),
+            priorOmittedCount = 0,
         )
     }
 
@@ -45,6 +129,7 @@ public object CliHandoffBuilder {
         intro: String,
         messages: List<AgentMessage>,
         maxChars: Int,
+        priorOmittedCount: Int,
     ): String? {
         val header = "<$tag>\n$intro\n\n"
         val footer = "\n</$tag>"
@@ -55,7 +140,7 @@ public object CliHandoffBuilder {
         // Turns O(N * msgSize) over huge session histories into O(budget).
         val kept = ArrayDeque<String>()
         var used = 0
-        var omitted = 0
+        var omitted = priorOmittedCount
         for (i in messages.lastIndex downTo 0) {
             val msg = messages[i]
             if (msg.role == "system") continue
@@ -71,7 +156,7 @@ public object CliHandoffBuilder {
                 used += addLen
             } else {
                 // Count remaining non-system entries in O(remaining) without formatting them.
-                omitted = 1
+                omitted = priorOmittedCount + 1
                 for (j in (i - 1) downTo 0) {
                     if (messages[j].role != "system") omitted++
                 }

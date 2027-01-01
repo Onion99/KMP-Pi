@@ -114,6 +114,19 @@ public class CodexAppServerDriver(
         supportsMcpPassthrough = true,
     )
 
+    private data class TokenCounters(
+        val rawInput: Long = 0L,
+        val cached: Long = 0L,
+        val cacheWrite: Long = 0L,
+        val output: Long = 0L,
+        val reasoning: Long = 0L,
+        val total: Long = 0L,
+    ) {
+        companion object {
+            val ZERO: TokenCounters = TokenCounters()
+        }
+    }
+
     private class ActiveTurnSink(
         val assembler: CliEventAssembler,
         val approvalHandler: CliApprovalHandler,
@@ -123,6 +136,8 @@ public class CodexAppServerDriver(
         @Volatile var activeTurnId: String? = null
         @Volatile var activeThreadId: String? = null
         @Volatile var resolvedModel: String? = null
+        var turnBaselineTotal: TokenCounters? = null
+        var latestThreadTotal: TokenCounters? = null
     }
 
     private class CodexAppServerConnection(
@@ -146,6 +161,7 @@ public class CodexAppServerDriver(
             }
         val loadedThreads: MutableSet<String> = LinkedHashSet()
         val threadModels: MutableMap<String, String> = LinkedHashMap()
+        val threadUsageBaselines: MutableMap<String, TokenCounters> = LinkedHashMap()
 
         override val isAlive: Boolean
             get() = !client.isClosed
@@ -332,6 +348,8 @@ public class CodexAppServerDriver(
                 val supportsReasoning = effortMap == null || effortMap.values.any { it != null && it != "none" }
                 val ctxWindow = mObj.intVal("contextWindow")?.takeIf { it > 0 }
                     ?: mObj.intVal("maxContextWindow")?.takeIf { it > 0 }
+                    ?: mObj.intVal("context_window")?.takeIf { it > 0 }
+                    ?: mObj.intVal("max_context_window")?.takeIf { it > 0 }
                     ?: 272_000
                 val maxTok = mObj.intVal("maxOutputTokens")?.takeIf { it > 0 }
                     ?: mObj.intVal("maxTokens")?.takeIf { it > 0 }
@@ -379,6 +397,8 @@ public class CodexAppServerDriver(
             vendor = "codex",
             emit = emit,
             toolResultGuard = request.toolResultGuard,
+            onContextUpdate = request.onContextUpdate,
+            onRemoteCompacted = request.onRemoteCompacted,
         )
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "codex"
         val envPlan = CliEnvSanitizer.buildPlan(providerId, request.envPolicy, request.backendConfig.extraEnv)
@@ -411,11 +431,24 @@ public class CodexAppServerDriver(
                             scope = scope,
                             includeJsonRpcVersion = false,
                             onNotification = { method, params ->
+                                val pObj = params as? JsonObject
                                 if (method == "thread/compacted") {
                                     holder?.compactSignal?.complete(true)
+                                    val compactedTid = pObj?.str("threadId")
+                                    if (compactedTid != null) {
+                                        holder?.threadUsageBaselines?.remove(compactedTid)
+                                    } else {
+                                        holder?.threadUsageBaselines?.clear()
+                                    }
+                                    val activeSink = holder?.activeTurn
+                                    if (activeSink != null && (compactedTid == null || compactedTid == activeSink.activeThreadId)) {
+                                        activeSink.turnBaselineTotal = null
+                                        activeSink.latestThreadTotal = null
+                                        activeSink.assembler.notifyRemoteCompacted()
+                                    }
                                 }
                                 holder?.activeTurn?.let { sink ->
-                                    handleNotification(method, params as? JsonObject, sink)
+                                    handleNotification(method, pObj, sink)
                                 }
                             },
                             onServerRequest = { _, method, params ->
@@ -536,6 +569,7 @@ public class CodexAppServerDriver(
             throw re
         }
         sink.activeThreadId = threadId
+        sink.turnBaselineTotal = conn.threadUsageBaselines[threadId]
         conn.loadedThreads += threadId
         conn.threadModels[threadId]?.let { resolved ->
             sink.resolvedModel = resolved
@@ -590,6 +624,7 @@ public class CodexAppServerDriver(
             }
 
             val (stopReason, errMsg) = sink.completed.await()
+            sink.latestThreadTotal?.let { conn.threadUsageBaselines[threadId] = it }
             val msgs = assembler.finishRun(stopReason, errMsg)
             return CliTurnOutcome(
                 messages = msgs,
@@ -597,6 +632,7 @@ public class CodexAppServerDriver(
                 protocol = "codex-app-server",
                 lastTurnId = sink.activeTurnId,
                 resolvedModel = sink.resolvedModel,
+                resolvedContextWindow = assembler.resolvedContextWindow,
             )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
@@ -707,6 +743,7 @@ public class CodexAppServerDriver(
         val threadObj = res?.get("thread") as? JsonObject
         val startedId = threadObj?.str("id")
             ?: throw IllegalStateException("Codex thread/start response missing thread.id")
+        conn.threadUsageBaselines[startedId] = TokenCounters.ZERO
         val resolvedModel = res.str("model") ?: threadObj.str("model") ?: explicitModel
         recordResolvedModel(conn, startedId, resolvedModel)
         return startedId
@@ -825,20 +862,80 @@ public class CodexAppServerDriver(
             "thread/tokenUsage/updated" -> {
                 val tokenUsage = params["tokenUsage"] as? JsonObject ?: return
                 val last = tokenUsage["last"] as? JsonObject ?: return
-                val input = last.lng("inputTokens") ?: 0L
-                val cached = last.lng("cachedInputTokens") ?: 0L
-                val cacheWrite = last.lng("cacheWriteInputTokens") ?: 0L
-                val output = last.lng("outputTokens") ?: 0L
-                val reasoning = last.lng("reasoningOutputTokens")
-                val total = last.lng("totalTokens") ?: (input + output)
+                val lastCounters = parseCodexCounters(last)
+                val ctxWindow = tokenUsage.intVal("modelContextWindow")?.takeIf { it > 0 }
+                    ?: tokenUsage.intVal("contextWindow")?.takeIf { it > 0 }
+                    ?: last.intVal("modelContextWindow")?.takeIf { it > 0 }
+
+                // Point-in-time context occupancy always comes from `last` + `modelContextWindow`.
+                sink.assembler.updateContextOccupancy(
+                    contextTokens = lastCounters.total.takeIf { it > 0L },
+                    contextWindow = ctxWindow,
+                )
+
+                // Cumulative turn billing comes from `total` delta against the pre-turn baseline
+                // (falling back cleanly to `last` when `total` is omitted or reset by compaction).
+                val totalObj = tokenUsage["total"] as? JsonObject
+                val billingCounters = if (totalObj != null) {
+                    val curTotal = parseCodexCounters(totalObj)
+                    sink.latestThreadTotal = curTotal
+                    val existingBase = sink.turnBaselineTotal
+                    val base = when {
+                        existingBase == null -> {
+                            // First update on a resumed thread: infer pre-turn baseline = total - last.
+                            TokenCounters(
+                                rawInput = (curTotal.rawInput - lastCounters.rawInput).coerceAtLeast(0L),
+                                cached = (curTotal.cached - lastCounters.cached).coerceAtLeast(0L),
+                                cacheWrite = (curTotal.cacheWrite - lastCounters.cacheWrite).coerceAtLeast(0L),
+                                output = (curTotal.output - lastCounters.output).coerceAtLeast(0L),
+                                reasoning = (curTotal.reasoning - lastCounters.reasoning).coerceAtLeast(0L),
+                                total = (curTotal.total - lastCounters.total).coerceAtLeast(0L),
+                            ).also { sink.turnBaselineTotal = it }
+                        }
+                        curTotal.total < existingBase.total -> {
+                            // Thread counters dropped (e.g. compaction); rebase cleanly.
+                            TokenCounters(
+                                rawInput = (curTotal.rawInput - lastCounters.rawInput).coerceAtLeast(0L),
+                                cached = (curTotal.cached - lastCounters.cached).coerceAtLeast(0L),
+                                cacheWrite = (curTotal.cacheWrite - lastCounters.cacheWrite).coerceAtLeast(0L),
+                                output = (curTotal.output - lastCounters.output).coerceAtLeast(0L),
+                                reasoning = (curTotal.reasoning - lastCounters.reasoning).coerceAtLeast(0L),
+                                total = (curTotal.total - lastCounters.total).coerceAtLeast(0L),
+                            ).also { sink.turnBaselineTotal = it }
+                        }
+                        else -> existingBase
+                    }
+                    TokenCounters(
+                        rawInput = (curTotal.rawInput - base.rawInput).coerceAtLeast(0L),
+                        cached = (curTotal.cached - base.cached).coerceAtLeast(0L),
+                        cacheWrite = (curTotal.cacheWrite - base.cacheWrite).coerceAtLeast(0L),
+                        output = (curTotal.output - base.output).coerceAtLeast(0L),
+                        reasoning = (curTotal.reasoning - base.reasoning).coerceAtLeast(0L),
+                        total = (curTotal.total - base.total).coerceAtLeast(0L),
+                    )
+                } else {
+                    lastCounters
+                }
+
+                // Normalize `Usage.input` to uncached input tokens (matching OpenAiResponsesApi /
+                // GoogleGenerativeAiApi / AnthropicMessagesApi so SessionStats never double-counts cacheRead).
+                val uncachedInput = normalizeInclusiveInput(
+                    rawInput = billingCounters.rawInput,
+                    cacheRead = billingCounters.cached,
+                    cacheWrite = billingCounters.cacheWrite,
+                    output = billingCounters.output,
+                    total = billingCounters.total,
+                )
                 sink.assembler.updateUsage(
                     Usage(
-                        input = input,
-                        output = output,
-                        cacheRead = cached,
-                        cacheWrite = cacheWrite,
-                        reasoning = reasoning,
-                        totalTokens = total,
+                        input = uncachedInput,
+                        output = billingCounters.output,
+                        cacheRead = billingCounters.cached,
+                        cacheWrite = billingCounters.cacheWrite,
+                        reasoning = billingCounters.reasoning.takeIf { it > 0L },
+                        totalTokens = billingCounters.total,
+                        contextTokens = lastCounters.total.takeIf { it > 0L },
+                        contextWindow = ctxWindow,
                     ),
                 )
             }
@@ -978,6 +1075,8 @@ public class CodexAppServerDriver(
             vendor = "codex",
             emit = emit,
             toolResultGuard = request.toolResultGuard,
+            onContextUpdate = request.onContextUpdate,
+            onRemoteCompacted = request.onRemoteCompacted,
         )
         assembler.beginRun(request.initialPrompts)
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "codex"
@@ -1211,11 +1310,24 @@ public class CodexAppServerDriver(
             scope = scope,
             includeJsonRpcVersion = false,
             onNotification = { method, params ->
+                val pObj = params as? JsonObject
                 if (method == "thread/compacted") {
                     holder?.compactSignal?.complete(true)
+                    val compactedTid = pObj?.str("threadId")
+                    if (compactedTid != null) {
+                        holder?.threadUsageBaselines?.remove(compactedTid)
+                    } else {
+                        holder?.threadUsageBaselines?.clear()
+                    }
+                    val activeSink = holder?.activeTurn
+                    if (activeSink != null && (compactedTid == null || compactedTid == activeSink.activeThreadId)) {
+                        activeSink.turnBaselineTotal = null
+                        activeSink.latestThreadTotal = null
+                        activeSink.assembler.notifyRemoteCompacted()
+                    }
                 }
                 holder?.activeTurn?.let { sink ->
-                    handleNotification(method, params as? JsonObject, sink)
+                    handleNotification(method, pObj, sink)
                 }
             },
             onServerRequest = { _, method, params ->
@@ -1421,6 +1533,39 @@ public class CodexAppServerDriver(
         }
         if (supported.isEmpty()) return null
         return ThinkingLevel.entries.associateWith { supported[it] }
+    }
+
+    private fun parseCodexCounters(obj: JsonObject): TokenCounters {
+        val rawIn = obj.lng("inputTokens") ?: 0L
+        val cached = obj.lng("cachedInputTokens") ?: 0L
+        val cacheWrite = obj.lng("cacheWriteInputTokens") ?: 0L
+        val out = obj.lng("outputTokens") ?: 0L
+        val reasoning = obj.lng("reasoningOutputTokens") ?: 0L
+        val total = obj.lng("totalTokens") ?: (rawIn + out)
+        return TokenCounters(
+            rawInput = rawIn,
+            cached = cached,
+            cacheWrite = cacheWrite,
+            output = out,
+            reasoning = reasoning,
+            total = total,
+        )
+    }
+
+    private fun normalizeInclusiveInput(
+        rawInput: Long,
+        cacheRead: Long,
+        cacheWrite: Long,
+        output: Long,
+        total: Long,
+    ): Long {
+        if (rawInput <= 0L) return 0L
+        val deductWrite = if (cacheWrite > 0L && rawInput >= cacheRead + cacheWrite && rawInput + output == total) {
+            cacheWrite
+        } else {
+            0L
+        }
+        return (rawInput - cacheRead - deductWrite).coerceAtLeast(0L)
     }
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull

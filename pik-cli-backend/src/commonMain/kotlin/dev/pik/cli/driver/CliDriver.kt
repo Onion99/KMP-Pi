@@ -110,6 +110,8 @@ public data class CliTurnRequest(
     val approvalHandler: CliApprovalHandler = CliApprovalHandler { CliApprovalDecision.Deny("No interactive UI") },
     val debugLogSink: ((direction: String, line: String) -> Unit)? = null,
     val toolResultGuard: ((toolName: String, result: AgentToolResult) -> AgentToolResult)? = null,
+    val onContextUpdate: ((contextTokens: Long?, contextWindow: Int?) -> Unit)? = null,
+    val onRemoteCompacted: (() -> Unit)? = null,
 )
 
 public data class CliTurnOutcome(
@@ -118,6 +120,7 @@ public data class CliTurnOutcome(
     val protocol: String,
     val lastTurnId: String? = null,
     val resolvedModel: String? = null,
+    val resolvedContextWindow: Int? = null,
 )
 
 internal const val WARM_MODELS_CACHE_TTL_MS: Long = 300_000L

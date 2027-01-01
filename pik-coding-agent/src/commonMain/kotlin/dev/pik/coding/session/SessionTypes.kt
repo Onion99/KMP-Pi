@@ -187,6 +187,12 @@ public data class SessionContext(
     val thinkingLevel: String,
     val model: SessionModelRef?,
     val hasThinkingLevelChange: Boolean = false,
+    /**
+     * Earliest index in [messages] whose `AssistantMessage.usage` reflects the current compacted /
+     * edited context window. Any `AssistantMessage` at index `< minValidUsageMessageIndex` predates
+     * the latest compaction or `context_edit` and must not be trusted as current context occupancy.
+     */
+    val minValidUsageMessageIndex: Int = 0,
 )
 
 public data class SessionInfo(

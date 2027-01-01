@@ -20,6 +20,7 @@ import dev.pik.ai.util.getCurrentSystemMessage
 import dev.pik.ai.util.getEnv
 import dev.pik.ai.util.shortHexId
 import dev.pik.ai.util.uuidv7
+import dev.pik.cli.session.CliHandoffBuilder
 import dev.pik.coding.messages.BranchSummaryMessage
 import dev.pik.coding.messages.CompactionSummaryMessage
 import dev.pik.coding.messages.CustomAppMessage
@@ -64,6 +65,7 @@ public class SessionManager private constructor(
         val statsFastPathSafe: Boolean = false,
         var decoded: SessionEntry? = null,
         var invalid: Boolean = false,
+        var parentSlot: EntrySlot? = null,
     )
 
     private val lock: PikLock = createPikLock()
@@ -77,9 +79,27 @@ public class SessionManager private constructor(
     private var separateFirstAppend = false
     private val opaqueLines = mutableMapOf<Int, MutableList<String>>()
     private var hasAssistantEntry: Boolean = false
+    private var hasCompactionSlot: Boolean = false
+    private var hasContextEditSlot: Boolean = false
+    private var isLinearSlots: Boolean = true
     private var cachedSessionName: String? = null
     private var appendWriter: AppendWriter? = null
     private var appendWriterPath: String? = null
+
+    private fun registerSlotLocked(slot: EntrySlot) {
+        val prevLast = if (slots.isNotEmpty()) slots[slots.size - 1] else null
+        slot.parentSlot = slot.parentId?.let { slotById[it] }
+        if (isLinearSlots) {
+            val expectedParentId = prevLast?.id
+            if (slot.parentId != expectedParentId) {
+                isLinearSlots = false
+            }
+        }
+        if (slot.type == "compaction") hasCompactionSlot = true
+        else if (slot.type == "context_edit") hasContextEditSlot = true
+        slots += slot
+        slotById[slot.id] = slot
+    }
 
     private fun slotForDecoded(entry: SessionEntry): EntrySlot = EntrySlot(
         id = entry.id,
@@ -152,6 +172,31 @@ public class SessionManager private constructor(
         for (i in start until sz) decodeSlotOrNullLocked(slots[i])?.let(out::add)
         start to out
     }
+    /**
+     * Single-lock backward ancestor scan starting at [startId] via direct [EntrySlot.parentSlot]
+     * pointers, stopping at the first ID matching [matchId] (when non-null), [matchSet], or
+     * [stopPredicate]. Avoids per-step lock acquisition and HashMap lookups during binding indexing.
+     */
+    internal fun findAncestorMatch(
+        startId: String?,
+        matchId: String?,
+        matchSet: Set<String>?,
+        stopPredicate: (String) -> Boolean,
+    ): String? = lock.withLock {
+        var cur = startId?.let { slotById[it] }
+        var steps = 0
+        val maxSteps = slots.size + 1
+        while (cur != null && steps <= maxSteps) {
+            val cid = cur.id
+            if (matchId != null && cid == matchId) return@withLock cid
+            if (matchSet != null && cid in matchSet) return@withLock cid
+            if (stopPredicate(cid)) return@withLock null
+            cur = cur.parentSlot ?: cur.parentId?.let { slotById[it] }
+            steps++
+        }
+        null
+    }
+
     internal fun getCustomEntriesSlice(
         customType: String,
         fromIndex: Int,
@@ -317,6 +362,9 @@ public class SessionManager private constructor(
         flushedToDisk = false
         dirtyOnDisk = false
         hasAssistantEntry = false
+        hasCompactionSlot = false
+        hasContextEditSlot = false
+        isLinearSlots = true
         cachedSessionName = null
 
         if (persist) {
@@ -538,8 +586,7 @@ public class SessionManager private constructor(
                 decoded = src.decoded,
                 invalid = src.invalid,
             )
-            child.slots += copied
-            child.slotById[copied.id] = copied
+            child.registerSlotLocked(copied)
             when (copied.type) {
                 "label" -> {
                     val entry = decodeSlotOrNullLocked(copied) as? LabelEntry
@@ -649,6 +696,7 @@ public class SessionManager private constructor(
         var hasThinkingLevelChange = false
         var model: SessionModelRef? = null
         var lastCompactionIdx = -1
+        var lastContextEditIdx = -1
         var firstAssistantSlotIdx = -1
         val contextEdits = LinkedHashMap<String, ContextEditEntry>()
 
@@ -677,6 +725,7 @@ public class SessionManager private constructor(
                 "context_edit" -> {
                     val e = decodeSlotOrNullLocked(slot) as? ContextEditEntry ?: continue
                     contextEdits[e.targetId] = e
+                    lastContextEditIdx = idx
                 }
             }
         }
@@ -688,6 +737,7 @@ public class SessionManager private constructor(
         }
 
         val messages = mutableListOf<AgentMessage>()
+        var minValidUsageMsgIdx = 0
 
         fun appendSlotMessages(slot: EntrySlot) {
             if (slot.type != "message" && slot.type != "branch_summary" && slot.type != "custom_message") return
@@ -749,13 +799,21 @@ public class SessionManager private constructor(
                         appendSlotMessages(s)
                     }
                 }
+                // Any assistant message emitted above predates the compaction boundary.
+                minValidUsageMsgIdx = messages.size
                 for (i in (lastCompactionIdx + 1) until branch.size) {
                     appendSlotMessages(branch[i])
+                    if (i == lastContextEditIdx) {
+                        minValidUsageMsgIdx = messages.size
+                    }
                 }
             }
         } else {
-            for (s in branch) {
-                appendSlotMessages(s)
+            for (i in branch.indices) {
+                appendSlotMessages(branch[i])
+                if (i == lastContextEditIdx) {
+                    minValidUsageMsgIdx = messages.size
+                }
             }
         }
 
@@ -764,13 +822,296 @@ public class SessionManager private constructor(
             thinkingLevel = thinkingLevel,
             model = model,
             hasThinkingLevelChange = hasThinkingLevelChange,
+            minValidUsageMessageIndex = minValidUsageMsgIdx,
         )
+    }
+
+    /**
+     * Result of [buildRecentHandoffSlice]: chronological tail messages, exact omitted prior
+     * non-system count, and single-pass preformatted `<pik_session_handoff>` string.
+     */
+    public data class RecentHandoffSlice(
+        val messages: List<AgentMessage>,
+        val omittedPriorMessages: Int,
+        val preformattedPrefix: String?,
+        val maxChars: Int,
+    )
+
+    public fun buildRecentHandoffMessages(
+        maxChars: Int = 24_000,
+        targetLeafId: String? = leafId,
+    ): Pair<List<AgentMessage>, Int> {
+        val slice = buildRecentHandoffSlice(maxChars, targetLeafId)
+        return slice.messages to slice.omittedPriorMessages
+    }
+
+    /**
+     * Axis 3: Backward bounded lazy handoff message loader for CLI Path C (`ColdStart`).
+     *
+     * Walks parent pointers backward from [targetLeafId] without decoding historical JSONL entries,
+     * decodes and formats ONLY the newest tail entries needed to fill [maxChars] in a single pass,
+     * and counts all remaining omitted non-system entries purely from `EntrySlot` metadata.
+     */
+    public fun buildRecentHandoffSlice(
+        maxChars: Int = 24_000,
+        targetLeafId: String? = leafId,
+    ): RecentHandoffSlice = lock.withLock {
+        val clampedMax = maxChars.coerceAtLeast(1_024)
+        if (targetLeafId == null || targetLeafId !in slotById) {
+            return@withLock RecentHandoffSlice(emptyList(), 0, null, clampedMax)
+        }
+
+        // Fast path for linear sessions without compaction or context_edit (the 99% common case):
+        // zero HashSet, zero ArrayList copy, zero HashMap lookups — walks contiguous `slots` backward.
+        val isLinearTip = isLinearSlots &&
+            !hasCompactionSlot &&
+            !hasContextEditSlot &&
+            slots.isNotEmpty() &&
+            slots[slots.size - 1].id == targetLeafId
+        if (isLinearTip) {
+            val budget = CliHandoffBuilder.handoffBodyBudget(clampedMax)
+            val halfBudget = budget / 2
+            val collectedRev = ArrayList<AgentMessage>(32)
+            val formattedRev = ArrayList<String>(32)
+            var used = 0
+            var budgetExceeded = false
+            var omitted = 0
+
+            var i = slots.size - 1
+            while (i >= 0) {
+                val slot = slots[i]
+                if (!slot.invalid) {
+                    val t = slot.type
+                    if (t == "message" || t == "branch_summary" || t == "custom_message") {
+                        if (!budgetExceeded) {
+                            if (!(t == "message" && slot.messageRole == "system")) {
+                                val entry = decodeSlotOrNullLocked(slot)
+                                val msg = when (entry) {
+                                    is SessionMessageEntry -> entry.message.takeUnless { it.role == "system" }
+                                    is BranchSummaryEntry -> BranchSummaryMessage(summary = entry.summary, fromId = entry.fromId).toAgentMessage()
+                                    is CustomMessageEntry -> CustomAppMessage(
+                                        customType = entry.customType,
+                                        content = entry.content,
+                                        display = entry.display,
+                                        details = entry.details,
+                                    ).toAgentMessage()
+                                    else -> null
+                                }
+                                if (msg != null) {
+                                    val formatted = CliHandoffBuilder.formatHandoffEntry(msg, halfBudget)
+                                    if (formatted != null) {
+                                        val addLen = formatted.length + if (formattedRev.isEmpty()) 0 else 2
+                                        if (used + addLen <= budget) {
+                                            collectedRev.add(msg)
+                                            formattedRev.add(formatted)
+                                            used += addLen
+                                        } else {
+                                            budgetExceeded = true
+                                            omitted += 1
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            if (t == "message") {
+                                val role = slot.messageRole
+                                if (role != "system") {
+                                    if (role != null) {
+                                        omitted++
+                                    } else {
+                                        val decoded = decodeSlotOrNullLocked(slot) as? SessionMessageEntry
+                                        if (decoded != null && decoded.message.role != "system") omitted++
+                                    }
+                                }
+                            } else {
+                                omitted++
+                            }
+                        }
+                    }
+                }
+                i--
+            }
+            collectedRev.reverse()
+            formattedRev.reverse()
+            val prefix = CliHandoffBuilder.assembleHandoffPrefix(formattedRev, omitted)
+            return@withLock RecentHandoffSlice(collectedRev, omitted, prefix, clampedMax)
+        }
+
+        // 1. General branched/compacted/edited backward pointer walk via direct parentSlot pointers.
+        val branchRev = ArrayList<EntrySlot>()
+        var cur: EntrySlot? = slotById[targetLeafId]
+        val maxSteps = slots.size + 1
+        var walkSteps = 0
+        var lastCompactionRevIdx = -1
+        var lastCompaction: CompactionEntry? = null
+        var contextEdits: HashMap<String, ContextEditEntry>? = null
+
+        while (cur != null && walkSteps <= maxSteps) {
+            val revIdx = branchRev.size
+            branchRev.add(cur)
+            when (cur.type) {
+                "compaction" -> if (lastCompactionRevIdx < 0) {
+                    val decoded = decodeSlotOrNullLocked(cur) as? CompactionEntry
+                    if (decoded != null) {
+                        lastCompactionRevIdx = revIdx
+                        lastCompaction = decoded
+                    }
+                }
+                "context_edit" -> {
+                    val decoded = decodeSlotOrNullLocked(cur) as? ContextEditEntry
+                    if (decoded != null) {
+                        val map = contextEdits ?: HashMap<String, ContextEditEntry>().also { contextEdits = it }
+                        // Walking newest -> oldest: first edit seen for targetId wins.
+                        if (decoded.targetId !in map) {
+                            map[decoded.targetId] = decoded
+                        }
+                    }
+                }
+            }
+            cur = cur.parentSlot ?: cur.parentId?.let { slotById[it] }
+            walkSteps++
+        }
+
+        // 2. Determine the exact reverse active slot ranges matching `buildSessionContextFromSlotsLocked`:
+        //    - Range A (post-compaction or full branch): 0 .. rangeAEnd (inclusive)
+        //    - Range B (kept pre-compaction, if compaction exists & firstKeptEntryId precedes it): rangeBStart .. rangeBEnd
+        //    - Synthetic CompactionSummaryMessage after Range B (if compaction exists)
+        val rangeAEnd: Int
+        val rangeBStart: Int
+        val rangeBEnd: Int
+        if (lastCompactionRevIdx >= 0 && lastCompaction != null) {
+            rangeAEnd = lastCompactionRevIdx - 1
+            var keptRevIdx = -1
+            val firstKeptId = lastCompaction.firstKeptEntryId
+            for (i in (lastCompactionRevIdx + 1) until branchRev.size) {
+                if (branchRev[i].id == firstKeptId) {
+                    keptRevIdx = i
+                    break
+                }
+            }
+            if (keptRevIdx > lastCompactionRevIdx) {
+                rangeBStart = lastCompactionRevIdx + 1
+                rangeBEnd = keptRevIdx
+            } else {
+                rangeBStart = 0
+                rangeBEnd = -1
+            }
+        } else {
+            rangeAEnd = branchRev.lastIndex
+            rangeBStart = 0
+            rangeBEnd = -1
+        }
+
+        val budget = CliHandoffBuilder.handoffBodyBudget(clampedMax)
+        val halfBudget = budget / 2
+        val collectedRev = ArrayList<AgentMessage>(32)
+        val formattedRev = ArrayList<String>(32)
+        var used = 0
+        var budgetExceeded = false
+        var omitted = 0
+
+        fun isNonSystemMessageSlot(slot: EntrySlot): Boolean {
+            if (slot.invalid) return false
+            val t = slot.type
+            if (t != "message" && t != "branch_summary" && t != "custom_message") return false
+            val edit = contextEdits?.get(slot.id)
+            if (edit != null && edit.replacement == null) return false
+            if (t == "message") {
+                val role = slot.messageRole
+                if (role == "system") return false
+                if (role == null) {
+                    // Legacy non-indexed line: decode to verify validity & role.
+                    val decoded = decodeSlotOrNullLocked(slot) as? SessionMessageEntry ?: return false
+                    if (decoded.message.role == "system") return false
+                }
+            }
+            return true
+        }
+
+        fun decodeActiveSlotMessage(slot: EntrySlot): AgentMessage? {
+            if (slot.invalid) return null
+            val t = slot.type
+            if (t != "message" && t != "branch_summary" && t != "custom_message") return null
+            val edit = contextEdits?.get(slot.id)
+            if (edit != null && edit.replacement == null) return null
+            if (t == "message" && slot.messageRole == "system") return null
+            val entry = decodeSlotOrNullLocked(slot) ?: return null
+            return when (entry) {
+                is SessionMessageEntry -> {
+                    val baseMsg = entry.message
+                    if (baseMsg.role == "system") return null
+                    if (edit?.replacement != null) replaceMessageContent(baseMsg, edit.replacement.content) else baseMsg
+                }
+                is BranchSummaryEntry -> BranchSummaryMessage(summary = entry.summary, fromId = entry.fromId).toAgentMessage()
+                is CustomMessageEntry -> CustomAppMessage(
+                    customType = entry.customType,
+                    content = edit?.replacement?.content ?: entry.content,
+                    display = entry.display,
+                    details = entry.details,
+                ).toAgentMessage()
+                else -> null
+            }
+        }
+
+        fun offerMessage(msg: AgentMessage): Boolean {
+            val formatted = CliHandoffBuilder.formatHandoffEntry(msg, halfBudget) ?: return true
+            val addLen = formatted.length + if (formattedRev.isEmpty()) 0 else 2
+            if (used + addLen <= budget) {
+                collectedRev.add(msg)
+                formattedRev.add(formatted)
+                used += addLen
+                return true
+            }
+            budgetExceeded = true
+            omitted += 1
+            return false
+        }
+
+        fun processRange(startRev: Int, endRev: Int) {
+            var i = startRev
+            while (i <= endRev) {
+                val slot = branchRev[i]
+                if (!budgetExceeded) {
+                    val msg = decodeActiveSlotMessage(slot)
+                    if (msg != null) {
+                        offerMessage(msg)
+                    }
+                } else {
+                    if (isNonSystemMessageSlot(slot)) {
+                        omitted++
+                    }
+                }
+                i++
+            }
+        }
+
+        if (rangeAEnd >= 0) {
+            processRange(0, rangeAEnd)
+        }
+        if (rangeBEnd >= rangeBStart) {
+            processRange(rangeBStart, rangeBEnd)
+        }
+        if (lastCompaction != null) {
+            if (!budgetExceeded) {
+                val summaryMsg = CompactionSummaryMessage(
+                    summary = lastCompaction.summary,
+                    tokensBefore = lastCompaction.tokensBefore,
+                ).toAgentMessage()
+                offerMessage(summaryMsg)
+            } else {
+                omitted++
+            }
+        }
+
+        collectedRev.reverse()
+        formattedRev.reverse()
+        val prefix = CliHandoffBuilder.assembleHandoffPrefix(formattedRev, omitted)
+        RecentHandoffSlice(collectedRev, omitted, prefix, clampedMax)
     }
 
     private fun appendEntry(entry: SessionEntry) {
         val slot = slotForDecoded(entry)
-        slots += slot
-        slotById[entry.id] = slot
+        registerSlotLocked(slot)
         if (entry is SessionMessageEntry && entry.message.role == "assistant") {
             hasAssistantEntry = true
         } else if (entry is SessionInfoEntry) {
@@ -875,6 +1216,9 @@ public class SessionManager private constructor(
         leafId = null
         header = null
         hasAssistantEntry = false
+        hasCompactionSlot = false
+        hasContextEditSlot = false
+        isLinearSlots = true
         cachedSessionName = null
 
         var needsVersionUpgrade = false
@@ -890,8 +1234,7 @@ public class SessionManager private constructor(
             }
             val lazySlot = lazyScanner.scan(line)
             if (lazySlot != null) {
-                slots += lazySlot
-                slotById[lazySlot.id] = lazySlot
+                registerSlotLocked(lazySlot)
                 if (lazySlot.type == "message" && lazySlot.messageRole == "assistant") {
                     hasAssistantEntry = true
                 }
@@ -916,8 +1259,7 @@ public class SessionManager private constructor(
                 is SessionHeader -> throw IllegalArgumentException("Duplicate session header: $path")
                 is SessionEntry -> {
                     val slot = slotForDecoded(parsed)
-                    slots += slot
-                    slotById[parsed.id] = slot
+                    registerSlotLocked(slot)
                     if (parsed is LabelEntry) {
                         if (parsed.label != null) labelsById[parsed.targetId] = parsed.label to parsed.timestamp
                         else labelsById.remove(parsed.targetId)

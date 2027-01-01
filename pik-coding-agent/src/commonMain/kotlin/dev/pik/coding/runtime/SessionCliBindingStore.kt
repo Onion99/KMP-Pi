@@ -92,29 +92,25 @@ public class SessionManagerCliBindingStore(
         bindingByEntryId[entry.id] = parsed
         val tips = tipsByRemoteId.getOrPut(parsed.remoteSessionId) { mutableListOf() }
         if (tips.isNotEmpty()) {
-            // Walk backward from entry.parentId until we hit an existing tip for this remoteSessionId
-            // (or another binding of the same remoteSessionId), subsuming the parent tip in O(turnSize).
+            // Walk backward from entry.parentId in a single SessionManager lock using direct
+            // parentSlot pointers until we hit an existing tip for this remoteSessionId.
             val tipEntryIds = if (tips.size == 1) null else tips.mapTo(HashSet(tips.size * 2)) { it.entryId }
             val singleTipId = if (tips.size == 1) tips[0].entryId else null
-            var cur: String? = entry.parentId
-            var steps = 0
-            while (cur != null) {
-                if (singleTipId != null && cur == singleTipId) {
+            val matchedTip = sm.findAncestorMatch(
+                startId = entry.parentId,
+                matchId = singleTipId,
+                matchSet = tipEntryIds,
+                stopPredicate = { cid ->
+                    val prevBinding = bindingByEntryId[cid]
+                    prevBinding != null && prevBinding.remoteSessionId == parsed.remoteSessionId
+                },
+            )
+            if (matchedTip != null) {
+                if (singleTipId != null) {
                     tips.clear()
-                    break
+                } else {
+                    tips.removeAll { it.entryId == matchedTip }
                 }
-                if (tipEntryIds != null && cur in tipEntryIds) {
-                    tips.removeAll { it.entryId == cur }
-                    break
-                }
-                val prevBinding = bindingByEntryId[cur]
-                if (prevBinding != null && prevBinding.remoteSessionId == parsed.remoteSessionId) {
-                    // Ancestor binding already subsumed by another tip on a sibling branch; stop here.
-                    break
-                }
-                cur = sm.getEntryParentId(cur)
-                steps++
-                if (steps > 100_000) break
             }
         }
         tips.add(IndexedBindingRecord(entry.id, parsed))
@@ -126,12 +122,23 @@ public class SessionManagerCliBindingStore(
         providerId: String,
         cwd: String,
         capabilities: RuntimeCapabilities,
+        maxHandoffChars: Int,
     ): CliSyncPlan {
         val sm = sessionManagerProvider()
         ensureIndexSynced(sm)
 
+        fun coldStart(): CliSyncPlan.ColdStart {
+            val slice = sm.buildRecentHandoffSlice(maxHandoffChars)
+            return CliSyncPlan.ColdStart(
+                handoffMessages = slice.messages,
+                omittedPriorMessages = slice.omittedPriorMessages,
+                preformattedPrefix = slice.preformattedPrefix,
+                preformattedMaxChars = slice.maxChars,
+            )
+        }
+
         val leafId = sm.getLeafId()
-            ?: return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+            ?: return coldStart()
 
         // O(1) short-circuit when session has zero CLI bindings (or none for `providerId`):
         // avoids walking thousands of parent pointers & acquiring indexLock on every entry.
@@ -150,7 +157,7 @@ public class SessionManagerCliBindingStore(
             }
         }
         if (matchingBindings.isEmpty()) {
-            return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+            return coldStart()
         }
 
         // Single backward walk from leafId via O(1) sm.getEntryParentId(id), stopping immediately at
@@ -170,10 +177,10 @@ public class SessionManagerCliBindingStore(
         }
 
         val latest = latestBinding
-            ?: return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+            ?: return coldStart()
 
         if (latest.cwd != cwd || latest.remoteSessionId.isBlank()) {
-            return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+            return coldStart()
         }
 
         // Collect delta messages strictly between `latest.syncedLeafEntryId` and `leafId` in one short
@@ -205,7 +212,7 @@ public class SessionManagerCliBindingStore(
             if (walkSteps > 100_000) break
         }
         if (!foundSyncedAnchor) {
-            return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+            return coldStart()
         }
 
         val supersededElsewhere = isRemoteSessionSupersededForLatestBindingO1(
@@ -220,7 +227,7 @@ public class SessionManagerCliBindingStore(
             return if (canExactFork) {
                 CliSyncPlan.NativeFork(latest)
             } else {
-                CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+                coldStart()
             }
         }
 
@@ -228,7 +235,7 @@ public class SessionManagerCliBindingStore(
             return if (capabilities.supportsSessionResume) {
                 CliSyncPlan.ExactResume(latest)
             } else {
-                CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+                coldStart()
             }
         }
 
@@ -237,7 +244,7 @@ public class SessionManagerCliBindingStore(
             return CliSyncPlan.DeltaResume(latest, deltaReversed)
         }
 
-        return CliSyncPlan.ColdStart(sm.buildSessionContext().messages)
+        return coldStart()
     }
 
     /**
@@ -358,6 +365,9 @@ public class SessionManagerCliBindingStore(
 
     override fun getBranchContextMessages(): List<AgentMessage> =
         sessionManagerProvider().buildSessionContext().messages
+
+    override fun getBranchContextMessagesForHandoff(maxChars: Int): Pair<List<AgentMessage>, Int> =
+        sessionManagerProvider().buildRecentHandoffMessages(maxChars)
 
     override fun appendBinding(binding: CliSessionBinding) {
         val sm = sessionManagerProvider()

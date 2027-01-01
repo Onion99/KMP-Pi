@@ -480,6 +480,12 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
             debugLogSink = staticDebugSink,
             debugLogSinkProvider = dynamicDebugSinkProvider,
             toolResultGuard = { toolName, result -> OutputGuard.guardResult(toolName, result, fs) },
+            onContextUpdate = { providerId, contextTokens, contextWindow ->
+                createdSession?.recordLiveCliContext(providerId, contextTokens, contextWindow)
+            },
+            onRemoteCompacted = { providerId ->
+                createdSession?.recordRemoteCliCompacted(providerId)
+            },
         ),
         ownsRegistry = ownsCliBackendRegistry,
     )
@@ -588,6 +594,7 @@ public fun createAgentSession(options: CreateAgentSessionOptions = CreateAgentSe
         modelFallbackMessage = modelFallbackMessage,
         ownsMcpManager = ownsMcpManager,
         ownsCliBackendRegistry = ownsCliBackendRegistry,
+        initialMinValidUsageIndex = restored.minValidUsageMessageIndex + (initialMessages.size - restored.messages.size).coerceAtLeast(0),
         onDispose = {
             if (ownedApiRegistryLazy?.isInitialized() == true) {
                 ownedApiRegistryLazy.value.close()

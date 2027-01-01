@@ -146,12 +146,13 @@ public class AgyCliDriver(
         val modelsObj = sessionPayload?.get("models") as? JsonObject
         val avail = modelsObj?.get("availableModels") as? JsonArray
         if (avail != null && avail.isNotEmpty()) {
-            val rawEntries = ArrayList<Pair<String, String>>(avail.size)
+            val rawEntries = ArrayList<Triple<String, String, Int?>>(avail.size)
             for (el in avail) {
                 val obj = el as? JsonObject ?: continue
                 val id = (obj.str("modelId") ?: obj.str("id") ?: obj.str("value"))?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                 val display = (obj.str("name") ?: obj.str("displayName"))?.trim()?.takeIf { it.isNotEmpty() } ?: id
-                rawEntries += id to display
+                val explicitCtx = AcpProtocol.extractContextWindow(obj)
+                rawEntries += Triple(id, display, explicitCtx)
             }
             if (rawEntries.isNotEmpty()) {
                 val currentId = modelsObj.str("currentModelId")
@@ -167,8 +168,18 @@ public class AgyCliDriver(
         )
         return raw.map { m ->
             val isClaude = m.id.startsWith("claude", ignoreCase = true)
+            val isClaude1m = isClaude && (m.id.contains("[1m]", ignoreCase = true) || m.name.contains("1M", ignoreCase = true))
+            val resolvedCtx = if (m.contextWindow != 128_000) {
+                m.contextWindow
+            } else if (isClaude1m) {
+                1_000_000
+            } else if (isClaude) {
+                200_000
+            } else {
+                1_048_576
+            }
             m.copy(
-                contextWindow = if (isClaude) 200_000 else 1_048_576,
+                contextWindow = resolvedCtx,
                 maxTokens = if (isClaude) 64_000 else 65_536,
             )
         }
@@ -284,6 +295,8 @@ public class AgyCliDriver(
             vendor = "agy",
             emit = emit,
             toolResultGuard = request.toolResultGuard,
+            onContextUpdate = request.onContextUpdate,
+            onRemoteCompacted = request.onRemoteCompacted,
         )
         assembler.beginRun(request.initialPrompts)
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "agy"
@@ -448,7 +461,14 @@ public class AgyCliDriver(
                                 "agent_response", "response" -> {
                                     step.str("thinking_delta")?.takeIf { it.isNotEmpty() }?.let { assembler.onThinkingDelta(it) }
                                     step.str("text_delta")?.takeIf { it.isNotEmpty() }?.let { assembler.onTextDelta(it) }
-                                    (step["usage"] as? JsonObject)?.let { parseStreamJsonUsage(it) }?.let { assembler.updateUsage(it) }
+                                    (step["usage"] as? JsonObject)?.let { parseStreamJsonUsage(it) }?.let { stepUsage ->
+                                        // Per-step usage reflects point-in-time context window occupancy.
+                                        val stepCtx = stepUsage.totalTokens.takeIf { it > 0L }
+                                        if (stepCtx != null) {
+                                            assembler.updateContextOccupancy(contextTokens = stepCtx, contextWindow = stepUsage.contextWindow)
+                                        }
+                                        assembler.updateUsage(stepUsage)
+                                    }
                                 }
                                 "thinking", "thought" -> {
                                     val t = step.str("thinking_delta") ?: step.str("text_delta") ?: step.str("delta")
@@ -595,7 +615,13 @@ public class AgyCliDriver(
                 terminalErr = "agy exited with code $code: ${proc.stderrTail().trim().takeLast(500)}"
             }
             val msgs = assembler.finishRun(terminalStop, terminalErr)
-            return CliTurnOutcome(msgs, convId, "agy-stream-json", resolvedModel = resolvedModel)
+            return CliTurnOutcome(
+                messages = msgs,
+                remoteSessionId = convId,
+                protocol = "agy-stream-json",
+                resolvedModel = resolvedModel,
+                resolvedContextWindow = assembler.resolvedContextWindow,
+            )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 runCatching { proc.close() }
@@ -613,6 +639,7 @@ public class AgyCliDriver(
             val baseId: String,
             var displayName: String,
             val supportedLevels: LinkedHashSet<ThinkingLevel> = LinkedHashSet(),
+            var explicitContextWindow: Int? = null,
         )
 
         /**
@@ -651,33 +678,53 @@ public class AgyCliDriver(
         }
 
         private fun parseStreamJsonUsage(obj: JsonObject): Usage? {
-            val input = obj.lng("input_tokens") ?: obj.lng("inputTokens")
+            val rawInput = obj.lng("input_tokens") ?: obj.lng("inputTokens")
             val output = obj.lng("output_tokens") ?: obj.lng("outputTokens")
-            val cached = obj.lng("cache_read_tokens") ?: obj.lng("cached_tokens") ?: obj.lng("cachedReadTokens") ?: 0L
+            val hasExclusiveCacheKey = obj["cache_read_tokens"] != null || obj["cache_read_input_tokens"] != null
+            val cached = obj.lng("cache_read_tokens") ?: obj.lng("cache_read_input_tokens") ?: obj.lng("cached_tokens") ?: obj.lng("cachedReadTokens") ?: 0L
             val reasoning = obj.lng("thinking_tokens") ?: obj.lng("thoughtTokens")
             val total = obj.lng("total_tokens") ?: obj.lng("totalTokens")
-            if (input == null && output == null && total == null) return null
-            val inVal = input ?: 0L
+            val ctxWin = AcpProtocol.extractContextWindow(obj)
+            if (rawInput == null && output == null && total == null) return null
+            val inVal = rawInput ?: 0L
             val outVal = output ?: 0L
+            // Detect whether rawInput excludes cached tokens (agy 1.6.4 stream-json where
+            // input_tokens + cache_read_tokens + output_tokens == total_tokens) vs includes cached
+            // tokens (Google/ACP semantics where inputTokens + outputTokens == totalTokens).
+            val inputIsExclusive = when {
+                cached <= 0L -> true
+                total != null -> {
+                    val sumExclusive = inVal + outVal + cached
+                    val sumInclusive = inVal + outVal
+                    kotlin.math.abs(sumExclusive - total) < kotlin.math.abs(sumInclusive - total)
+                }
+                else -> hasExclusiveCacheKey
+            }
+            val uncachedInput = if (inputIsExclusive) inVal else (inVal - cached).coerceAtLeast(0L)
+            val computedTotal = total ?: if (inputIsExclusive) (inVal + outVal + cached) else (inVal + outVal)
             return Usage(
-                input = inVal,
+                input = uncachedInput,
                 output = outVal,
                 cacheRead = cached,
                 reasoning = reasoning,
-                totalTokens = total ?: (inVal + outVal + cached),
+                totalTokens = computedTotal,
+                contextWindow = ctxWin,
             )
         }
 
         private fun groupAgyModelEntries(
-            entries: List<Pair<String, String>>,
+            entries: List<Triple<String, String, Int?>>,
             currentModelId: String? = null,
         ): List<Model> {
             val groups = LinkedHashMap<String, AgyModelGroup>()
-            for ((rawId, rawDisplay) in entries) {
+            for ((rawId, rawDisplay, explicitCtx) in entries) {
                 val (baseId, suffixLevel) = splitEffortSuffix(rawId)
                 val cleanDisplay = if (suffixLevel != null) stripEffortFromDisplayName(rawDisplay) else rawDisplay
                 val group = groups.getOrPut(baseId.lowercase()) {
-                    AgyModelGroup(baseId = baseId, displayName = cleanDisplay)
+                    AgyModelGroup(baseId = baseId, displayName = cleanDisplay, explicitContextWindow = explicitCtx)
+                }
+                if (group.explicitContextWindow == null && explicitCtx != null) {
+                    group.explicitContextWindow = explicitCtx
                 }
                 if (suffixLevel != null) {
                     group.supportedLevels.add(suffixLevel)
@@ -689,6 +736,9 @@ public class AgyCliDriver(
             val restList = mutableListOf<Model>()
             for (group in groups.values) {
                 val isClaude = group.baseId.startsWith("claude", ignoreCase = true)
+                val isClaude1m = isClaude && (group.baseId.contains("[1m]", ignoreCase = true) || group.displayName.contains("1M", ignoreCase = true))
+                val resolvedCtx = group.explicitContextWindow
+                    ?: if (isClaude1m) 1_000_000 else if (isClaude) 200_000 else 1_048_576
                 val hasAdjustableEffort = group.supportedLevels.isNotEmpty()
                 val levelMap = if (hasAdjustableEffort) {
                     ThinkingLevel.entries.associateWith { lvl ->
@@ -707,7 +757,7 @@ public class AgyCliDriver(
                     thinkingLevelMap = levelMap,
                     input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
                     cost = ModelCost(0.0, 0.0, 0.0, 0.0),
-                    contextWindow = if (isClaude) 200_000 else 1_048_576,
+                    contextWindow = resolvedCtx,
                     maxTokens = if (isClaude) 64_000 else 65_536,
                 )
                 if (currentBase != null && group.baseId.equals(currentBase, ignoreCase = true)) {
@@ -725,7 +775,7 @@ public class AgyCliDriver(
          * with merged [Model.thinkingLevelMap], matching `google-ai-ultra` and ACP `models.availableModels`.
          */
         public fun parseAgyModelsOutput(stdout: String): List<Model> {
-            val entries = mutableListOf<Pair<String, String>>()
+            val entries = mutableListOf<Triple<String, String, Int?>>()
             for (rawLine in stdout.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty() || line.startsWith("Fetching", ignoreCase = true)) continue
@@ -734,7 +784,7 @@ public class AgyCliDriver(
                 val rawId = parts[0].trim()
                 val rawDisplay = parts[1].trim()
                 if (rawId.isEmpty() || ' ' in rawId) continue
-                entries += rawId to rawDisplay
+                entries += Triple(rawId, rawDisplay, null)
             }
             return groupAgyModelEntries(entries)
         }

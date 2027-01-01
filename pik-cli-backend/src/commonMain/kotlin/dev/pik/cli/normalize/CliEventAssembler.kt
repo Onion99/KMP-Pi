@@ -39,6 +39,8 @@ public class CliEventAssembler(
     private val clockMs: () -> Long = ::currentTimeMillis,
     private val toolResultGuard: ((toolName: String, result: AgentToolResult) -> AgentToolResult)? = null,
     private val maxToolOutputChars: Int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+    private val onContextUpdate: ((contextTokens: Long?, contextWindow: Int?) -> Unit)? = null,
+    private val onRemoteCompacted: (() -> Unit)? = null,
 ) {
     private class CopyCreditTextAcc(
         private val immediateThresholdChars: Int = 256,
@@ -171,8 +173,20 @@ public class CliEventAssembler(
     private val activeTools = LinkedHashMap<String, ActiveToolState>()
 
     private var currentUsage: Usage = Usage.empty()
+    private var currentContextTokens: Long? = null
+    private var currentContextWindow: Int? = null
+    private var usageReportedThisRun: Boolean = false
+    private var usageAttachedToEmittedMessage: Boolean = false
     private var responseModel: String? = null
     private var stepStartMs: Long = runStartMs
+
+    /** Latest authoritative runtime context window size reported during this turn, if any. */
+    public val resolvedContextWindow: Int?
+        get() = currentContextWindow
+
+    /** Latest authoritative point-in-time context token occupancy reported during this turn, if any. */
+    public val resolvedContextTokens: Long?
+        get() = currentContextTokens
 
     /** True once any external tool call has begun executing in this run (forbids blind crash replay). */
     public var hasStartedAnyTool: Boolean = false
@@ -214,11 +228,77 @@ public class CliEventAssembler(
         }
     }
 
+    /**
+     * Records cumulative turn billing [Usage]. Any explicit point-in-time [currentContextTokens]
+     * or [currentContextWindow] already recorded via [updateContextOccupancy] is preserved unless
+     * [usage] carries newer positive values for those fields.
+     */
     public fun updateUsage(usage: Usage) {
+        val nextCtxTokens = usage.contextTokens?.takeIf { it > 0L }
+        val nextCtxWindow = usage.contextWindow?.takeIf { it > 0 }
+        val hasAny = usage != Usage.empty() || nextCtxTokens != null || nextCtxWindow != null
+        if (hasAny) {
+            usageReportedThisRun = true
+        }
+        var changed = false
         if (usage != currentUsage) {
             currentUsage = usage
-            invalidatePartialCache()
+            changed = true
         }
+        if (nextCtxTokens != null && nextCtxTokens != currentContextTokens) {
+            currentContextTokens = nextCtxTokens
+            changed = true
+        }
+        if (nextCtxWindow != null && nextCtxWindow != currentContextWindow) {
+            currentContextWindow = nextCtxWindow
+            changed = true
+        }
+        if (changed) {
+            invalidatePartialCache()
+            val liveTokens = currentContextTokens ?: usage.totalTokens.takeIf { it > 0L }
+            if (liveTokens != null || currentContextWindow != null) {
+                onContextUpdate?.invoke(liveTokens, currentContextWindow)
+            }
+        }
+    }
+
+    /**
+     * Records an authoritative point-in-time context window occupancy and/or runtime context window
+     * size (e.g. Claude per-step `assistant.message.usage`, Codex `thread/tokenUsage/updated.last`
+     * + `modelContextWindow`, ACP `usage_update.{used, size}`). Never overwritten by later
+     * cumulative turn billing summaries.
+     */
+    public fun updateContextOccupancy(
+        contextTokens: Long? = null,
+        contextWindow: Int? = null,
+    ) {
+        val validTok = contextTokens?.takeIf { it > 0L }
+        val validWin = contextWindow?.takeIf { it > 0 }
+        if (validTok == null && validWin == null) return
+        usageReportedThisRun = true
+        var changed = false
+        if (validTok != null && validTok != currentContextTokens) {
+            currentContextTokens = validTok
+            changed = true
+        }
+        if (validWin != null && validWin != currentContextWindow) {
+            currentContextWindow = validWin
+            changed = true
+        }
+        if (changed) {
+            invalidatePartialCache()
+            onContextUpdate?.invoke(currentContextTokens, currentContextWindow)
+        }
+    }
+
+    /**
+     * Signals that the external CLI compacted its remote session mid-turn (e.g. Codex
+     * `thread/compacted`), invalidating any pre-compaction context occupancy snapshot.
+     */
+    public fun notifyRemoteCompacted() {
+        currentContextTokens = null
+        invalidatePartialCache()
+        onRemoteCompacted?.invoke()
     }
 
     public suspend fun onThinkingDelta(delta: String) {
@@ -496,8 +576,22 @@ public class CliEventAssembler(
             preservedFinalAssistant != null -> preservedFinalAssistant
             assistantOpen -> closeAssistantMessage(stopReason = stopReason, errorMessage = errorMessage, includeUsage = true)
             lastClosedAssistant != null && stepToolResults.isNotEmpty() && stopReason == StopReason.STOP -> {
-                // Close the completed tool step and emit a brief final stop assistant message only if error/abort.
-                lastClosedAssistant!!
+                if (usageReportedThisRun && !usageAttachedToEmittedMessage) {
+                    // Close the completed tool step and emit a minimal final stop message carrying
+                    // the turn's authoritative usage & context snapshot so it is never dropped.
+                    emit(AgentEvent.TurnEnd(lastClosedAssistant!!, stepToolResults.toList()))
+                    stepToolResults.clear()
+                    lastClosedAssistant = null
+                    emit(AgentEvent.TurnStart)
+                    ensureAssistantOpen()
+                    if (activeBlocks.isEmpty()) {
+                        activeBlocks += TextContent("")
+                    }
+                    closeAssistantMessage(stopReason = stopReason, errorMessage = errorMessage, includeUsage = true)
+                } else {
+                    // Close the completed tool step without an extra empty assistant message.
+                    lastClosedAssistant!!
+                }
             }
             else -> {
                 if (lastClosedAssistant != null && stepToolResults.isNotEmpty()) {
@@ -637,12 +731,26 @@ public class CliEventAssembler(
         }
     }
 
+    private fun effectiveUsage(): Usage {
+        val base = currentUsage
+        val ctxTok = currentContextTokens ?: base.contextTokens
+        val ctxWin = currentContextWindow ?: base.contextWindow
+        return if (ctxTok == base.contextTokens && ctxWin == base.contextWindow) {
+            base
+        } else {
+            base.copy(contextTokens = ctxTok, contextWindow = ctxWin)
+        }
+    }
+
     private suspend fun closeAssistantMessage(
         stopReason: StopReason,
         errorMessage: String?,
         includeUsage: Boolean,
     ): AgentMessage {
         closeOpenContentBlock()
+        if (includeUsage && usageReportedThisRun) {
+            usageAttachedToEmittedMessage = true
+        }
         val finalAsst = buildPartialAssistant(
             stopReason = stopReason,
             errorMessage = errorMessage,
@@ -676,7 +784,7 @@ public class CliEventAssembler(
         model = model.id,
         responseModel = responseModel,
         thinkingLevel = thinkingLevel,
-        usage = if (includeUsage) currentUsage else Usage.empty(),
+        usage = if (includeUsage) effectiveUsage() else Usage.empty(),
         stopReason = stopReason,
         errorMessage = errorMessage,
         timestamp = currentTimeMillis(),

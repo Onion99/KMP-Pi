@@ -425,6 +425,8 @@ public open class AcpCliDriver(
             vendor = providerId.removeSuffix("-cli"),
             emit = emit,
             toolResultGuard = request.toolResultGuard,
+            onContextUpdate = request.onContextUpdate,
+            onRemoteCompacted = request.onRemoteCompacted,
         )
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: defaultCommand
         val launchArgs = buildAcpLaunchArgs(request)
@@ -704,6 +706,7 @@ public open class AcpCliDriver(
                 remoteSessionId = sessionId,
                 protocol = protocolLabel,
                 resolvedModel = effectiveResolvedModel,
+                resolvedContextWindow = assembler.resolvedContextWindow,
             )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {

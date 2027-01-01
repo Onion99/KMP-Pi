@@ -407,6 +407,8 @@ public class ClaudeStreamJsonDriver(
             vendor = "claude",
             emit = emit,
             toolResultGuard = request.toolResultGuard,
+            onContextUpdate = request.onContextUpdate,
+            onRemoteCompacted = request.onRemoteCompacted,
         )
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "claude"
         val envPlan = CliEnvSanitizer.buildPlan(providerId, request.envPolicy, request.backendConfig.extraEnv)
@@ -585,6 +587,7 @@ public class ClaudeStreamJsonDriver(
                 remoteSessionId = conn.sessionId ?: state.sessionId,
                 protocol = "claude-stream-json",
                 resolvedModel = state.resolvedModel,
+                resolvedContextWindow = assembler.resolvedContextWindow,
             )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
@@ -626,6 +629,8 @@ public class ClaudeStreamJsonDriver(
             vendor = "claude",
             emit = emit,
             toolResultGuard = request.toolResultGuard,
+            onContextUpdate = request.onContextUpdate,
+            onRemoteCompacted = request.onRemoteCompacted,
         )
         assembler.beginRun(request.initialPrompts)
         val cmd = request.backendConfig.command?.takeIf { it.isNotBlank() } ?: "claude"
@@ -671,7 +676,13 @@ public class ClaudeStreamJsonDriver(
                 null
             }
             val msgs = assembler.finishRun(stopReason, err)
-            return CliTurnOutcome(msgs, state.sessionId ?: resumeId, "claude-oneshot-stream-json", resolvedModel = state.resolvedModel)
+            return CliTurnOutcome(
+                messages = msgs,
+                remoteSessionId = state.sessionId ?: resumeId,
+                protocol = "claude-oneshot-stream-json",
+                resolvedModel = state.resolvedModel,
+                resolvedContextWindow = assembler.resolvedContextWindow,
+            )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 runCatching { proc.close() }
@@ -790,6 +801,30 @@ public class ClaudeStreamJsonDriver(
         var isError = false
         var errorMessage: String? = null
         val startedToolIds = HashSet<String>()
+        var stepInput: Long = 0L
+        var stepOutput: Long = 0L
+        var stepCacheRead: Long = 0L
+        var stepCacheWrite: Long = 0L
+
+        fun updateStepOccupancyFromUsage(u: JsonObject, reset: Boolean) {
+            if (reset) {
+                stepInput = u.lng("input_tokens") ?: 0L
+                stepOutput = u.lng("output_tokens") ?: 0L
+                stepCacheRead = u.lng("cache_read_input_tokens") ?: 0L
+                stepCacheWrite = u.lng("cache_creation_input_tokens") ?: 0L
+            } else {
+                u.lng("input_tokens")?.let { stepInput = it }
+                u.lng("output_tokens")?.let { stepOutput = it }
+                u.lng("cache_read_input_tokens")?.let { stepCacheRead = it }
+                u.lng("cache_creation_input_tokens")?.let { stepCacheWrite = it }
+            }
+            val stepTotal = stepInput + stepOutput + stepCacheRead + stepCacheWrite
+            if (stepTotal > 0L) {
+                assembler.updateContextOccupancy(contextTokens = stepTotal)
+            }
+        }
+
+        private fun JsonObject.lng(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
     }
 
     private suspend fun processOutputFrame(obj: JsonObject, state: ClaudeTurnParseState): Boolean {
@@ -810,6 +845,14 @@ public class ClaudeStreamJsonDriver(
                         msg?.str("model")?.let {
                             state.resolvedModel = it
                             state.assembler.setResponseModel(it)
+                        }
+                        (msg?.get("usage") as? JsonObject)?.let { u ->
+                            state.updateStepOccupancyFromUsage(u, reset = true)
+                        }
+                    }
+                    "message_delta" -> {
+                        (ev["usage"] as? JsonObject)?.let { u ->
+                            state.updateStepOccupancyFromUsage(u, reset = false)
                         }
                     }
                     "content_block_delta" -> {
@@ -838,6 +881,11 @@ public class ClaudeStreamJsonDriver(
                 msg.str("model")?.let {
                     state.resolvedModel = it
                     state.assembler.setResponseModel(it)
+                }
+                // Authoritative single-step API call usage: reflects current context window occupancy
+                // rather than the turn-cumulative sum reported later on the `result` frame.
+                (msg["usage"] as? JsonObject)?.let { u ->
+                    state.updateStepOccupancyFromUsage(u, reset = true)
                 }
                 val content = msg["content"] as? JsonArray ?: return false
                 for (block in content) {
@@ -887,6 +935,15 @@ public class ClaudeStreamJsonDriver(
                 if (isErr) {
                     state.errorMessage = obj.str("result") ?: obj.str("error") ?: "Claude CLI turn failed"
                 }
+                // Extract authoritative runtime contextWindow from Claude's `result.modelUsage` map
+                // (crucial when `claude-cli/default` resolves to a 1M-context model).
+                val runtimeCtxWin = extractClaudeModelUsageContextWindow(
+                    modelUsage = obj["modelUsage"] as? JsonObject,
+                    preferredModel = state.resolvedModel,
+                )
+                if (runtimeCtxWin != null) {
+                    state.assembler.updateContextOccupancy(contextWindow = runtimeCtxWin)
+                }
                 val usageObj = obj["usage"] as? JsonObject
                 if (usageObj != null) {
                     val input = usageObj.lng("input_tokens") ?: 0L
@@ -900,6 +957,7 @@ public class ClaudeStreamJsonDriver(
                             cacheRead = cacheRead,
                             cacheWrite = cacheWrite,
                             totalTokens = input + output + cacheRead + cacheWrite,
+                            contextWindow = runtimeCtxWin,
                         ),
                     )
                 }
@@ -907,6 +965,27 @@ public class ClaudeStreamJsonDriver(
             }
         }
         return false
+    }
+
+    private fun extractClaudeModelUsageContextWindow(
+        modelUsage: JsonObject?,
+        preferredModel: String?,
+    ): Int? {
+        if (modelUsage == null || modelUsage.isEmpty()) return null
+        if (!preferredModel.isNullOrBlank()) {
+            val exact = modelUsage[preferredModel] as? JsonObject
+                ?: modelUsage.entries.firstOrNull { it.key.equals(preferredModel, ignoreCase = true) }?.value as? JsonObject
+            val exactWin = (exact?.get("contextWindow") as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+                ?: (exact?.get("context_window") as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+            if (exactWin != null) return exactWin
+        }
+        for ((_, v) in modelUsage) {
+            val entry = v as? JsonObject ?: continue
+            val w = (entry["contextWindow"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+                ?: (entry["context_window"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+            if (w != null) return w
+        }
+        return null
     }
 
     private fun extractToolResultText(el: JsonElement?): String = when (el) {

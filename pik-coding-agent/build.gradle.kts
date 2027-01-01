@@ -555,3 +555,17 @@ tasks.register<JavaExec>("benchCliDiscoveryE2e") {
         providers.gradleProperty("benchWarmup").getOrElse("2"),
     )
 }
+
+tasks.register<JavaExec>("benchCliContext") {
+    group = "verification"
+    description = "Run vetted JVM benchmark for CLI-mode Context calculation & Path C ColdStart handoff"
+    dependsOn("jvmTestClasses")
+    val jvmTestComp = kotlin.jvm().compilations.getByName("test")
+    classpath = files(jvmTestComp.output.allOutputs, jvmTestComp.runtimeDependencyFiles)
+    mainClass.set("dev.pik.coding.CliContextBenchmark")
+    args = listOf(
+        providers.gradleProperty("benchLabel").getOrElse("run"),
+        providers.gradleProperty("benchRuns").getOrElse("7"),
+        providers.gradleProperty("benchWarmup").getOrElse("2"),
+    )
+}

@@ -87,15 +87,16 @@ public class CodexExecJsonlParser(
             "turn.completed" -> {
                 val usageObj = obj["usage"] as? JsonObject
                 if (usageObj != null) {
-                    val input = usageObj.lng("input_tokens") ?: 0L
+                    val rawInput = usageObj.lng("input_tokens") ?: 0L
                     val cached = usageObj.lng("cached_input_tokens") ?: 0L
                     val output = usageObj.lng("output_tokens") ?: 0L
+                    val uncachedInput = (rawInput - cached).coerceAtLeast(0L)
                     assembler.updateUsage(
                         Usage(
-                            input = input,
+                            input = uncachedInput,
                             output = output,
                             cacheRead = cached,
-                            totalTokens = input + output,
+                            totalTokens = rawInput + output,
                         ),
                     )
                 }

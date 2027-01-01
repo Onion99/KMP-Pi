@@ -50,6 +50,14 @@ public interface CliSessionBindingStore {
     /** Returns the active branch's effective messages (respecting compaction/branch summaries) for handoff. */
     public fun getBranchContextMessages(): List<AgentMessage>
 
+    /**
+     * Bounded handoff variant returning `(tailMessages, omittedPriorMessages)` tailored for
+     * [CliHandoffBuilder.buildHandoffPrefix] with [maxChars], avoiding eager JSON decoding of
+     * thousands of historical entries beyond the handoff character budget.
+     */
+    public fun getBranchContextMessagesForHandoff(maxChars: Int = 24_000): Pair<List<AgentMessage>, Int> =
+        getBranchContextMessages() to 0
+
     /** Persists a new [CliSessionBinding] custom entry on the active branch. */
     public fun appendBinding(binding: CliSessionBinding)
 
@@ -61,6 +69,7 @@ public interface CliSessionBindingStore {
         providerId: String,
         cwd: String,
         capabilities: RuntimeCapabilities,
+        maxHandoffChars: Int = 24_000,
     ): CliSyncPlan? = null
 }
 
@@ -78,7 +87,12 @@ public sealed interface CliSyncPlan {
     public data class NativeFork(val binding: CliSessionBinding) : CliSyncPlan
 
     /** Path C: cold start new remote session and inject bounded `<pik_session_handoff>` if prior history exists. */
-    public data class ColdStart(val handoffMessages: List<AgentMessage>) : CliSyncPlan
+    public data class ColdStart(
+        val handoffMessages: List<AgentMessage>,
+        val omittedPriorMessages: Int = 0,
+        val preformattedPrefix: String? = null,
+        val preformattedMaxChars: Int = 0,
+    ) : CliSyncPlan
 }
 
 /**
@@ -89,18 +103,24 @@ public fun planCliSessionSync(
     cwd: String,
     store: CliSessionBindingStore,
     capabilities: RuntimeCapabilities,
+    maxHandoffChars: Int = 24_000,
 ): CliSyncPlan {
-    store.planSyncFast(providerId, cwd, capabilities)?.let { return it }
+    store.planSyncFast(providerId, cwd, capabilities, maxHandoffChars)?.let { return it }
+
+    fun coldStart(): CliSyncPlan.ColdStart {
+        val (msgs, omitted) = store.getBranchContextMessagesForHandoff(maxHandoffChars)
+        return CliSyncPlan.ColdStart(msgs, omittedPriorMessages = omitted)
+    }
 
     val latest = store.findLatestBindingOnBranch(providerId)
-        ?: return CliSyncPlan.ColdStart(store.getBranchContextMessages())
+        ?: return coldStart()
 
     if (latest.cwd != cwd || latest.remoteSessionId.isBlank()) {
-        return CliSyncPlan.ColdStart(store.getBranchContextMessages())
+        return coldStart()
     }
 
     val delta = store.messagesSinceEntry(latest.syncedLeafEntryId)
-        ?: return CliSyncPlan.ColdStart(store.getBranchContextMessages())
+        ?: return coldStart()
 
     val supersededElsewhere = store.isRemoteSessionSupersededElsewhere(
         remoteSessionId = latest.remoteSessionId,
@@ -114,7 +134,7 @@ public fun planCliSessionSync(
         return if (canExactFork) {
             CliSyncPlan.NativeFork(latest)
         } else {
-            CliSyncPlan.ColdStart(store.getBranchContextMessages())
+            coldStart()
         }
     }
 
@@ -122,7 +142,7 @@ public fun planCliSessionSync(
         return if (capabilities.supportsSessionResume) {
             CliSyncPlan.ExactResume(latest)
         } else {
-            CliSyncPlan.ColdStart(store.getBranchContextMessages())
+            coldStart()
         }
     }
 
@@ -131,5 +151,5 @@ public fun planCliSessionSync(
         return CliSyncPlan.DeltaResume(latest, delta)
     }
 
-    return CliSyncPlan.ColdStart(store.getBranchContextMessages())
+    return coldStart()
 }

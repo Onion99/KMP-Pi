@@ -47,9 +47,13 @@ import dev.pik.ai.util.getCurrentSystemMessage
 import dev.pik.ai.util.isContextOverflow
 import dev.pik.ai.util.isRetryableProviderErrorMessage
 import dev.pik.coding.compaction.CompactionResult
+import dev.pik.coding.compaction.ContextEstimateSource
+import dev.pik.coding.compaction.ContextUsageSnapshot
+import dev.pik.coding.compaction.calculateContextTokens
 import dev.pik.coding.compaction.collectEntriesForBranchSummary
 import dev.pik.coding.compaction.compactBranch
 import dev.pik.coding.compaction.estimateContextTokens
+import dev.pik.coding.compaction.estimateMessageTokens
 import dev.pik.coding.compaction.findActiveCompactionStartIndex
 import dev.pik.coding.compaction.findCutPointIndex
 import dev.pik.coding.compaction.generateBranchSummary
@@ -201,6 +205,8 @@ private fun isZeroUsage(u: Usage): Boolean =
             u.cacheRead == 0L &&
             u.cacheWrite == 0L &&
             u.totalTokens == 0L &&
+            u.contextTokens == null &&
+            u.contextWindow == null &&
             u.cost.input == 0.0 &&
             u.cost.output == 0.0 &&
             u.cost.cacheRead == 0.0 &&
@@ -547,6 +553,7 @@ public class AgentSession(
     public val modelFallbackMessage: String? = null,
     private val ownsMcpManager: Boolean = true,
     private val ownsCliBackendRegistry: Boolean = true,
+    initialMinValidUsageIndex: Int = 0,
     private val onDispose: () -> Unit = {},
 ) {
     internal val turnStreamFn: StreamFn get() = streamFn
@@ -662,6 +669,7 @@ public class AgentSession(
     // Never hold the lock across a suspension. A manager can be reused by newSession,
     // and a branch can be revisited, so identity or leaf ID alone is insufficient.
     private val sessionLock = createPikLock()
+    @Volatile
     private var revision = 0L
     private var activePrompts = 0
     private var promptRunning = false
@@ -722,6 +730,34 @@ public class AgentSession(
     private var statsCacheWrite: Long = 0L
     private var statsTotalCost: Double = 0.0
     private var statsCachedResult: SessionStats? = null
+
+    // Incremental O(1) ContextUsage tracker (lock-free fast path on warm reads; O(1) per message append)
+    private class FastContextCache(
+        val msgsRef: List<AgentMessage>,
+        val modelRef: Model,
+        val sessionRev: Long,
+        val liveVersion: Long,
+        val snapshot: ContextUsageSnapshot,
+    )
+
+    @Volatile
+    private var ctxLiveVersion: Long = 0L
+    @Volatile
+    private var ctxFastCache: FastContextCache? = null
+    private var ctxMsgsRef: List<AgentMessage>? = null
+    private var ctxModelRef: Model? = null
+    private var ctxSessionRev: Long = -1L
+    private var ctxMinValidUsageIdx: Int = initialMinValidUsageIndex.coerceAtLeast(0)
+    private var ctxHasAnchor: Boolean = false
+    private var ctxAnchorTokens: Long = 0L
+    private var ctxAnchorWindow: Int? = null
+    private var ctxTrailingTokens: Long = 0L
+    private var ctxSawForeignAssistant: Boolean = false
+    private var ctxLiveProvider: String? = null
+    private var ctxLiveTokens: Long? = null
+    private var ctxLiveWindow: Int? = null
+    private var ctxLiveCompacted: Boolean = false
+    private var ctxPostCliCompactionUnknown: Boolean = false
 
     init {
         bindAgentPersistence()
@@ -791,9 +827,33 @@ public class AgentSession(
     private fun bindAgentPersistence() {
         unsubscribeAgent?.invoke()
         unsubscribeAgent = agent.subscribe { ev ->
-            if (ev is AgentEvent.MessageEnd) {
-                sessionManager.appendMessage(ev.message)
-                ev.message.asAssistantOrNull()?.let { lastAssistantMessage = it }
+            when (ev) {
+                is AgentEvent.MessageEnd -> {
+                    sessionManager.appendMessage(ev.message)
+                    val asst = ev.message.asAssistantOrNull()
+                    if (asst != null) {
+                        lastAssistantMessage = asst
+                        if (asst.stopReason != StopReason.ERROR &&
+                            asst.stopReason != StopReason.ABORTED &&
+                            calculateContextTokens(asst.usage) > 0L
+                        ) {
+                            sessionLock.withLock {
+                                ctxPostCliCompactionUnknown = false
+                                ctxLiveCompacted = false
+                                ctxLiveVersion++
+                            }
+                        }
+                    }
+                }
+                is AgentEvent.AgentEnd -> {
+                    sessionLock.withLock {
+                        if (ctxLiveTokens != null) {
+                            ctxLiveTokens = null
+                            ctxLiveVersion++
+                        }
+                    }
+                }
+                else -> Unit
             }
             emit(AgentSessionEvent.Agent(ev))
         }
@@ -1209,7 +1269,7 @@ public class AgentSession(
                 val firstKeptId = branchEntries.getOrNull(cutIdx)?.id
                     ?: branchEntries.lastOrNull()?.id
                     ?: ""
-                val tokensBefore = estimateContextTokens(agent.messages)
+                val tokensBefore = currentContextTokenEstimate()
                 val customRes = CompactionResult(
                     summary = customSummary,
                     firstKeptEntryId = firstKeptId,
@@ -1232,7 +1292,7 @@ public class AgentSession(
                     false
                 }
                 val lastId = branchEntries.lastOrNull()?.id ?: ""
-                val tokensBefore = estimateContextTokens(agent.messages)
+                val tokensBefore = currentContextTokenEstimate()
                 val summaryNote = if (nativeCompacted) {
                     "Compacted external ${model.provider} session (${binding?.remoteSessionId})."
                 } else {
@@ -1303,7 +1363,19 @@ public class AgentSession(
                         systemMessage = boundarySys,
                     )
                     val rebuilt = sessionManager.buildSessionContext()
-                    agent.messages = ensureSystemMessage(rebuilt.messages)
+                    val finalMsgs = ensureSystemMessage(rebuilt.messages)
+                    val addedLeadingSys = finalMsgs.size - rebuilt.messages.size
+                    agent.messages = finalMsgs
+                    ctxMinValidUsageIdx = (rebuilt.minValidUsageMessageIndex + addedLeadingSys).coerceAtLeast(0)
+                    ctxPostCliCompactionUnknown = model.isCliBackend
+                    ctxLiveTokens = null
+                    ctxLiveCompacted = false
+                    ctxHasAnchor = false
+                    ctxAnchorTokens = 0L
+                    ctxTrailingTokens = 0L
+                    ctxMsgsRef = null
+                    ctxFastCache = null
+                    ctxLiveVersion++
                 }
             }
             emit(AgentSessionEvent.CompactionEnd(reason = reason, result = result))
@@ -1642,6 +1714,7 @@ public class AgentSession(
         agent.reset()
         agent.messages = ensureSystemMessage(agent.messages)
         agent.sessionId = sessionManager.getSessionId()
+        resetContextTrackerLocked(minValidIdx = 0)
     }
 
     public fun switchSession(sessionPath: String) = sessionLock.withLock {
@@ -1906,9 +1979,297 @@ public class AgentSession(
     }
 
     /**
-     * Read-only estimate of total context tokens currently held in [agent.messages].
+     * Records a live mid-turn context window occupancy and/or runtime window size update reported
+     * by an external CLI backend (Claude per-step usage, Codex `thread/tokenUsage/updated`, ACP
+     * `usage_update`). Safe to invoke from driver streaming coroutines.
      */
-    public fun currentContextTokenEstimate(): Long = estimateContextTokens(agent.messages)
+    public fun recordLiveCliContext(
+        providerId: String,
+        contextTokens: Long? = null,
+        contextWindow: Int? = null,
+    ) {
+        val validTok = contextTokens?.takeIf { it > 0L }
+        val validWin = contextWindow?.takeIf { it > 0 }
+        if (validTok == null && validWin == null) return
+        sessionLock.withLock {
+            val activeProv = agent.model.provider
+            if (!activeProv.equals(providerId, ignoreCase = true)) return@withLock
+            var changed = false
+            if (ctxLiveProvider == null || !ctxLiveProvider.equals(providerId, ignoreCase = true)) {
+                ctxLiveProvider = providerId
+                ctxLiveTokens = null
+                ctxLiveWindow = null
+                changed = true
+            }
+            if (validTok != null && validTok != ctxLiveTokens) {
+                ctxLiveTokens = validTok
+                ctxLiveCompacted = false
+                ctxPostCliCompactionUnknown = false
+                changed = true
+            }
+            if (validWin != null && validWin != ctxLiveWindow) {
+                ctxLiveWindow = validWin
+                changed = true
+            }
+            if (changed) {
+                ctxLiveVersion++
+            }
+        }
+    }
+
+    /**
+     * Signals that the active external CLI backend compacted its remote session (e.g. Codex
+     * `thread/compacted`), invalidating pre-compaction context occupancy until the next update.
+     */
+    public fun recordRemoteCliCompacted(providerId: String) {
+        sessionLock.withLock {
+            if (!agent.model.provider.equals(providerId, ignoreCase = true)) return@withLock
+            ctxLiveProvider = providerId
+            ctxLiveTokens = null
+            ctxLiveCompacted = true
+            ctxHasAnchor = false
+            ctxAnchorTokens = 0L
+            ctxTrailingTokens = 0L
+            ctxMinValidUsageIdx = agent.messages.size
+            ctxMsgsRef = null
+            ctxFastCache = null
+            ctxLiveVersion++
+        }
+    }
+
+    private fun resetContextTrackerLocked(minValidIdx: Int) {
+        ctxMsgsRef = null
+        ctxModelRef = null
+        ctxMinValidUsageIdx = minValidIdx.coerceAtLeast(0)
+        ctxHasAnchor = false
+        ctxAnchorTokens = 0L
+        ctxAnchorWindow = null
+        ctxTrailingTokens = 0L
+        ctxSawForeignAssistant = false
+        ctxLiveProvider = null
+        ctxLiveTokens = null
+        ctxLiveWindow = null
+        ctxLiveCompacted = false
+        ctxPostCliCompactionUnknown = false
+        ctxFastCache = null
+        ctxLiveVersion++
+    }
+
+    /**
+     * Returns the current [ContextUsageSnapshot] in strictly O(1) lock-free time on warm reads
+     * and O(1) amortized incremental work per appended message, respecting authoritative runtime
+     * CLI context occupancy/window sizes, compaction boundaries, and cross-backend switches.
+     */
+    public fun getContextUsage(): ContextUsageSnapshot {
+        val msgs = agent.messages
+        val curModel = agent.model
+        val fast = ctxFastCache
+        if (
+            fast != null &&
+            fast.msgsRef === msgs &&
+            fast.modelRef === curModel &&
+            fast.sessionRev == revision &&
+            fast.liveVersion == ctxLiveVersion
+        ) {
+            return fast.snapshot
+        }
+        return computeContextUsageLocked(msgs, curModel)
+    }
+
+    private fun computeContextUsageLocked(
+        initialMsgs: List<AgentMessage>,
+        initialModel: Model,
+    ): ContextUsageSnapshot = sessionLock.withLock {
+        val msgs = agent.messages
+        val curModel = agent.model
+        val curRev = revision
+        val curLiveVer = ctxLiveVersion
+        val fast = ctxFastCache
+        if (
+            fast != null &&
+            fast.msgsRef === msgs &&
+            fast.modelRef === curModel &&
+            fast.sessionRev == curRev &&
+            fast.liveVersion == curLiveVer
+        ) {
+            return@withLock fast.snapshot
+        }
+
+        val isCli = curModel.isCliBackend
+        val prevModel = ctxModelRef
+        if (prevModel != null && !prevModel.provider.equals(curModel.provider, ignoreCase = true)) {
+            // Provider switched: discard previous provider's live CLI window/occupancy state.
+            if (ctxLiveProvider != null && !ctxLiveProvider.equals(curModel.provider, ignoreCase = true)) {
+                ctxLiveProvider = null
+                ctxLiveTokens = null
+                ctxLiveWindow = null
+                ctxLiveCompacted = false
+            }
+            ctxPostCliCompactionUnknown = false
+            ctxAnchorWindow = null
+        }
+
+        val canExtend = ctxMsgsRef != null &&
+            prevModel == curModel &&
+            ctxSessionRev == curRev &&
+            isMessageHistoryExtension(ctxMsgsRef, msgs)
+
+        var needFullRebuild = !canExtend
+        if (canExtend) {
+            val prevSize = ctxMsgsRef!!.size
+            if (msgs.size > prevSize) {
+                val iter = msgs.listIterator(prevSize)
+                var idx = prevSize
+                while (iter.hasNext()) {
+                    val msg = iter.next()
+                    val asst = msg.asAssistantOrNull()
+                    if (asst != null) {
+                        val isForeignForCli = isCli && !asst.provider.equals(curModel.provider, ignoreCase = true)
+                        if (isForeignForCli) {
+                            if (ctxHasAnchor) {
+                                needFullRebuild = true
+                                break
+                            }
+                            ctxSawForeignAssistant = true
+                            ctxTrailingTokens += estimateMessageTokens(msg)
+                            idx++
+                            continue
+                        }
+                        if (!ctxSawForeignAssistant &&
+                            idx >= ctxMinValidUsageIdx &&
+                            asst.stopReason != StopReason.ERROR &&
+                            asst.stopReason != StopReason.ABORTED
+                        ) {
+                            val base = calculateContextTokens(asst.usage)
+                            if (base > 0L) {
+                                ctxHasAnchor = true
+                                ctxAnchorTokens = base
+                                asst.usage.contextWindow?.takeIf { it > 0 }?.let { ctxAnchorWindow = it }
+                                ctxTrailingTokens = 0L
+                                ctxPostCliCompactionUnknown = false
+                                ctxLiveCompacted = false
+                                idx++
+                                continue
+                            }
+                        }
+                    }
+                    if (!(isCli && msg.role == "system")) {
+                        ctxTrailingTokens += estimateMessageTokens(msg)
+                    }
+                    idx++
+                }
+            }
+        }
+
+        if (needFullRebuild) {
+            rebuildContextAccumulatorLocked(msgs, curModel)
+        }
+
+        ctxMsgsRef = msgs
+        ctxModelRef = curModel
+        ctxSessionRev = curRev
+
+        val liveMatches = ctxLiveProvider != null && ctxLiveProvider.equals(curModel.provider, ignoreCase = true)
+        val liveTok = if (liveMatches) ctxLiveTokens else null
+        val liveWin = if (liveMatches) ctxLiveWindow else null
+        val liveComp = if (liveMatches) ctxLiveCompacted else false
+        val effectiveWindow = (liveWin ?: ctxAnchorWindow ?: curModel.contextWindow).coerceAtLeast(0)
+
+        val snapshot = when {
+            liveTok != null -> ContextUsageSnapshot(
+                tokens = liveTok,
+                contextWindow = effectiveWindow,
+                source = ContextEstimateSource.EXACT,
+            )
+            liveComp || (isCli && ctxPostCliCompactionUnknown) -> ContextUsageSnapshot(
+                tokens = null,
+                contextWindow = effectiveWindow,
+                source = ContextEstimateSource.UNKNOWN,
+            )
+            ctxHasAnchor -> ContextUsageSnapshot(
+                tokens = ctxAnchorTokens + ctxTrailingTokens,
+                contextWindow = effectiveWindow,
+                source = if (ctxTrailingTokens == 0L) ContextEstimateSource.EXACT else ContextEstimateSource.HYBRID,
+            )
+            else -> {
+                val bounded = if (isCli && ctxSawForeignAssistant) {
+                    val maxChars = settingsManager.getCliBackendsSettings().handoffMaxChars
+                    if (maxChars > 0) minOf(ctxTrailingTokens, (maxChars.toLong() + 3L) / 4L) else ctxTrailingTokens
+                } else {
+                    ctxTrailingTokens
+                }
+                ContextUsageSnapshot(
+                    tokens = bounded,
+                    contextWindow = effectiveWindow,
+                    source = ContextEstimateSource.ESTIMATED,
+                )
+            }
+        }
+
+        ctxFastCache = FastContextCache(
+            msgsRef = msgs,
+            modelRef = curModel,
+            sessionRev = curRev,
+            liveVersion = curLiveVer,
+            snapshot = snapshot,
+        )
+        snapshot
+    }
+
+    private fun rebuildContextAccumulatorLocked(
+        msgs: List<AgentMessage>,
+        curModel: Model,
+    ) {
+        val isCli = curModel.isCliBackend
+        val safeMinIdx = ctxMinValidUsageIdx.coerceIn(0, msgs.size)
+        var trailing = 0L
+        var sawForeign = false
+        var foundAnchor = false
+        var anchorTok = 0L
+        var anchorWin: Int? = null
+
+        val iter = msgs.listIterator(msgs.size)
+        var idx = msgs.size
+        while (iter.hasPrevious()) {
+            idx--
+            val msg = iter.previous()
+            val asst = msg.asAssistantOrNull()
+            if (asst != null) {
+                val isForeignForCli = isCli && !asst.provider.equals(curModel.provider, ignoreCase = true)
+                if (isForeignForCli) {
+                    sawForeign = true
+                } else if (
+                    !sawForeign &&
+                    idx >= safeMinIdx &&
+                    asst.stopReason != StopReason.ERROR &&
+                    asst.stopReason != StopReason.ABORTED
+                ) {
+                    val base = calculateContextTokens(asst.usage)
+                    if (base > 0L) {
+                        foundAnchor = true
+                        anchorTok = base
+                        anchorWin = asst.usage.contextWindow?.takeIf { it > 0 }
+                        break
+                    }
+                }
+            }
+            if (!(isCli && msg.role == "system")) {
+                trailing += estimateMessageTokens(msg)
+            }
+        }
+
+        ctxHasAnchor = foundAnchor
+        ctxAnchorTokens = anchorTok
+        ctxAnchorWindow = anchorWin
+        ctxTrailingTokens = trailing
+        ctxSawForeignAssistant = sawForeign
+    }
+
+    /**
+     * Read-only O(1) amortized estimate of total context tokens currently held in [agent.messages]
+     * (or live external CLI context occupancy when streaming).
+     */
+    public fun currentContextTokenEstimate(): Long = getContextUsage().effectiveTokens
 
     public suspend fun close() {
         try {
@@ -1941,7 +2302,9 @@ public class AgentSession(
     private fun restoreFromSessionManager() {
         val ctx = sessionManager.buildSessionContext()
         agent.clearAllQueues()
-        agent.messages = ensureSystemMessage(ctx.messages)
+        val finalMsgs = ensureSystemMessage(ctx.messages)
+        val addedLeadingSys = finalMsgs.size - ctx.messages.size
+        agent.messages = finalMsgs
         agent.sessionId = sessionManager.getSessionId()
         ctx.model?.let { ref ->
             val found = modelRegistry.find(ref.provider, ref.modelId)
@@ -1954,6 +2317,9 @@ public class AgentSession(
             }
         } else {
             agent.thinkingLevel = clampThinkingLevel(agent.model, agent.thinkingLevel)
+        }
+        sessionLock.withLock {
+            resetContextTrackerLocked(minValidIdx = ctx.minValidUsageMessageIndex + addedLeadingSys)
         }
     }
 
@@ -2094,8 +2460,8 @@ public class AgentSession(
         // 3. Proactive threshold auto-compaction after successful turn
         val after = lastAssistantMessage
         if (!caps.managesOwnCompaction && autoCompactionEnabled && after != null && after.stopReason != StopReason.ERROR && after.stopReason != StopReason.ABORTED) {
-            val tokens = estimateContextTokens(agent.messages)
-            if (shouldCompact(tokens, model.contextWindow, settingsManager.getCompactionSettings())) {
+            val ctxUsage = getContextUsage()
+            if (shouldCompact(ctxUsage.effectiveTokens, ctxUsage.contextWindow, settingsManager.getCompactionSettings())) {
                 try {
                     compactInternal(reason = "threshold", allowWhilePromptRunning = true)
                 } catch (ce: CancellationException) {

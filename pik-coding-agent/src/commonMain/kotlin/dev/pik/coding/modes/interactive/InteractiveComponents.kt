@@ -11,7 +11,8 @@ import dev.pik.ai.model.ThinkingContent
 import dev.pik.ai.model.ThinkingLevel
 import dev.pik.ai.model.isCliBackend
 import dev.pik.cli.config.CliPermissionPolicy
-import dev.pik.coding.compaction.estimateContextTokens
+import dev.pik.coding.compaction.ContextEstimateSource
+import dev.pik.coding.compaction.ContextUsageSnapshot
 import dev.pik.coding.i18n.S
 import dev.pik.coding.loop.LoopRunSnapshot
 import dev.pik.coding.loop.LoopRunStatus
@@ -174,8 +175,7 @@ public class HeaderComponent(
     private var cachedCwdRaw: String? = null
     private var cachedShortCwd: String = ""
     private var cachedSessionRef: AgentSession? = null
-    private var cachedMessagesRef: List<AgentMessage>? = null
-    private var cachedEstTokens: Long = 0L
+    private var cachedContextUsage: ContextUsageSnapshot? = null
     private var cachedWidth: Int = -1
     private var cachedModel: Model? = null
     private var cachedThinking: ThinkingLevel? = null
@@ -209,18 +209,7 @@ public class HeaderComponent(
         val themeVer = uiRenderVersion()
         val style = InteractiveTheme.current.style
         val isMonolithWide = style == PikTuiStyle.MONOLITH && width >= InteractiveMode.SPLIT_MIN_WIDTH
-        val msgs = activeSession.messages
-        val prevEstTokens = cachedEstTokens
-        val msgsChanged = msgs !== cachedMessagesRef || activeSession !== cachedSessionRef
-        val estTokens = if (isMonolithWide) {
-            if (msgsChanged) {
-                estimateContextTokens(msgs)
-            } else {
-                prevEstTokens
-            }
-        } else {
-            prevEstTokens
-        }
+        val ctxUsage = if (isMonolithWide) activeSession.getContextUsage() else cachedContextUsage
 
         if (
             cachedLines != null &&
@@ -232,14 +221,13 @@ public class HeaderComponent(
             cachedFollowing == following &&
             cachedLinesBelow == linesBelow &&
             cachedThemeVersion == themeVer &&
-            (!isMonolithWide || (!msgsChanged && estTokens == prevEstTokens))
+            (!isMonolithWide || ctxUsage == cachedContextUsage)
         ) {
             return cachedLines!!
         }
         cachedSessionRef = activeSession
         if (isMonolithWide) {
-            cachedMessagesRef = msgs
-            cachedEstTokens = estTokens
+            cachedContextUsage = ctxUsage
         }
 
         val stageColor = InteractiveTheme.effortColor(thinking)
@@ -258,9 +246,13 @@ public class HeaderComponent(
             row0 = truncateToWidth(spreadLeftRight(left, right, width), width)
             row1 = InteractiveTheme.borderSubtle("─".repeat(width.coerceAtLeast(1)))
         } else if (isMonolithWide) {
-            val ctxWindow = model.contextWindow.coerceAtLeast(1)
-            val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
+            val resolvedCtx = ctxUsage ?: activeSession.getContextUsage()
+            val ctxWindow = resolvedCtx.contextWindow.coerceAtLeast(1)
+            val isUnknownCtx = resolvedCtx.source == ContextEstimateSource.UNKNOWN || resolvedCtx.tokens == null
+            val estTokens = resolvedCtx.effectiveTokens
+            val pct = resolvedCtx.percentInt
             val pctStyled = when {
+                isUnknownCtx -> InteractiveTheme.muted("?%")
                 pct >= 90 -> InteractiveTheme.error("$pct%")
                 pct >= 70 -> InteractiveTheme.warning("$pct%")
                 else -> InteractiveTheme.secondary("$pct%")
@@ -271,7 +263,8 @@ public class HeaderComponent(
             val center = if (!following && linesBelow > 0) {
                 InteractiveTheme.warning("↓ $linesBelow new · Ctrl+End")
             } else {
-                "$pctStyled" + InteractiveTheme.muted("  ·  ${formatTokenCount(estTokens)} / ${ctxWindow / 1000}k")
+                val tokText = if (isUnknownCtx) "—" else formatTokenCount(estTokens)
+                "$pctStyled" + InteractiveTheme.muted("  ·  $tokText / ${ctxWindow / 1000}k")
             }
             val right = InteractiveTheme.secondary(model.id) +
                 InteractiveTheme.muted("  ·  ") + stageColor(thinking.name.lowercase()) + "   "
@@ -2080,9 +2073,8 @@ public class InspectorPanelComponent(
     private var cachedLoopSnap: LoopRunSnapshot? = null
     private var cachedFocusedTrack: String? = null
     private var cachedLoopDebugEnabled: Boolean = false
-    private var cachedMessagesRef: List<AgentMessage>? = null
+    private var cachedContextUsage: ContextUsageSnapshot? = null
     private var cachedStats: SessionStats? = null
-    private var cachedEstTokens: Long = 0L
 
     private var cachedWidth: Int = -1
     private var cachedHeight: Int = -1
@@ -2115,18 +2107,11 @@ public class InspectorPanelComponent(
         val loopSnap = loopSnapshotProvider()
         val focusedTrack = focusedLoopTrackProvider()
         val loopDebugEnabled = loopDebugEnabledProvider()
-        val msgs = activeSession.messages
-        val messagesChanged = msgs !== cachedMessagesRef || activeSession !== cachedSessionRef
+        val ctxUsage = activeSession.getContextUsage()
+        val contextChanged = ctxUsage != cachedContextUsage || activeSession !== cachedSessionRef
         val stats = activeSession.getSessionStats()
         val statsChanged = stats !== cachedStats || activeSession !== cachedSessionRef
-        val estTokens: Long = if (messagesChanged || cachedStats == null) {
-            estimateContextTokens(msgs).also {
-                cachedMessagesRef = msgs
-                cachedEstTokens = it
-            }
-        } else {
-            cachedEstTokens
-        }
+        if (contextChanged) cachedContextUsage = ctxUsage
         if (statsChanged) cachedStats = stats
 
         val model = activeSession.model
@@ -2145,7 +2130,7 @@ public class InspectorPanelComponent(
         val themeVer = uiRenderVersion()
 
         if (
-            !messagesChanged &&
+            !contextChanged &&
             !statsChanged &&
             cachedLines != null &&
             cachedSessionRef === activeSession &&
@@ -2236,18 +2221,22 @@ public class InspectorPanelComponent(
 
         // CONTEXT
         section(S.inspectorSectionContext)
-        val ctxWindow = model.contextWindow.coerceAtLeast(1)
-        val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
+        val ctxWindow = ctxUsage.contextWindow.coerceAtLeast(1)
+        val isUnknownCtx = ctxUsage.source == ContextEstimateSource.UNKNOWN || ctxUsage.tokens == null
+        val estTokens = ctxUsage.effectiveTokens
+        val pct = ctxUsage.percentInt
         val barW = (innerW - 7).coerceIn(6, 18)
         val pctStyled = when {
+            isUnknownCtx -> InteractiveTheme.muted("?%")
             pct >= 90 -> InteractiveTheme.error("$pct%")
             pct >= 70 -> InteractiveTheme.warning("$pct%")
             else -> InteractiveTheme.secondary("$pct%")
         }
-        rows += InteractiveTheme.progressBar(pct, barW) + "  " + pctStyled
+        rows += InteractiveTheme.progressBar(if (isUnknownCtx) 0 else pct, barW) + "  " + pctStyled
         val costLabel = if (model.isCliBackend && stats.cost == 0.0) "SUB" else formatCostUsd(stats.cost)
+        val tokText = if (isUnknownCtx) "—" else formatTokenCount(estTokens)
         rows += truncateToWidth(
-            InteractiveTheme.muted("${formatTokenCount(estTokens)} / ${ctxWindow / 1000}k · $costLabel"),
+            InteractiveTheme.muted("$tokText / ${ctxWindow / 1000}k · $costLabel"),
             innerW,
         )
         if (!compact && (stats.tokens.input > 0 || stats.tokens.output > 0 || stats.tokens.cacheRead > 0)) {
@@ -2531,9 +2520,8 @@ public class FooterComponent(
 ) : Component {
     private var cachedSessionRef: AgentSession? = null
     private var cachedLoopHud: String? = null
-    private var cachedMessagesRef: List<AgentMessage>? = null
+    private var cachedContextUsage: ContextUsageSnapshot? = null
     private var cachedStats: SessionStats? = null
-    private var cachedEstTokens: Long = 0L
 
     private var cachedWidth: Int = -1
     private var cachedModel: Model? = null
@@ -2559,18 +2547,11 @@ public class FooterComponent(
     override fun render(width: Int): List<String> {
         val activeSession = sessionProvider()
         val loopHud = loopHudProvider()
-        val msgs = activeSession.messages
-        val messagesChanged = msgs !== cachedMessagesRef || activeSession !== cachedSessionRef
+        val ctxUsage = activeSession.getContextUsage()
+        val contextChanged = ctxUsage != cachedContextUsage || activeSession !== cachedSessionRef
         val stats = activeSession.getSessionStats()
         val statsChanged = stats !== cachedStats || activeSession !== cachedSessionRef
-        val estTokens: Long = if (messagesChanged || cachedStats == null) {
-            estimateContextTokens(msgs).also {
-                cachedMessagesRef = msgs
-                cachedEstTokens = it
-            }
-        } else {
-            cachedEstTokens
-        }
+        if (contextChanged) cachedContextUsage = ctxUsage
         if (statsChanged) cachedStats = stats
 
         val model = activeSession.model
@@ -2590,7 +2571,7 @@ public class FooterComponent(
         val themeVer = uiRenderVersion()
 
         if (
-            !messagesChanged &&
+            !contextChanged &&
             !statsChanged &&
             cachedLines != null &&
             cachedSessionRef === activeSession &&
@@ -2613,10 +2594,12 @@ public class FooterComponent(
             return cachedLines!!
         }
 
-        val ctxWindow = model.contextWindow.coerceAtLeast(1)
-        val pct = ((estTokens.toDouble() / ctxWindow) * 100.0).roundToInt().coerceIn(0, 999)
-        val pctLabel = "${pct}%/${ctxWindow / 1000}k"
+        val ctxWindow = ctxUsage.contextWindow.coerceAtLeast(1)
+        val isUnknownCtx = ctxUsage.source == ContextEstimateSource.UNKNOWN || ctxUsage.tokens == null
+        val pct = ctxUsage.percentInt
+        val pctLabel = if (isUnknownCtx) "?%/${ctxWindow / 1000}k" else "${pct}%/${ctxWindow / 1000}k"
         val pctStyled = when {
+            isUnknownCtx -> InteractiveTheme.muted(pctLabel)
             pct >= 90 -> InteractiveTheme.error(pctLabel)
             pct >= 70 -> InteractiveTheme.warning(pctLabel)
             else -> InteractiveTheme.secondary(pctLabel)
@@ -2628,7 +2611,8 @@ public class FooterComponent(
             val left = when {
                 !toast.isNullOrBlank() -> " " + truncateToWidth(toast, (width - modelBudget - 3).coerceAtLeast(8))
                 !following && linesBelow > 0 -> " " + InteractiveTheme.warning(S.headerNewLinesBelow(linesBelow))
-                else -> " " + InteractiveTheme.progressBar(pct, 6) + " " + InteractiveTheme.muted("$pct%")
+                else -> " " + InteractiveTheme.progressBar(if (isUnknownCtx) 0 else pct, 6) + " " +
+                    InteractiveTheme.muted(if (isUnknownCtx) "?%" else "$pct%")
             }
             spreadLeftRight(left, right, width)
         } else {
@@ -2644,7 +2628,7 @@ public class FooterComponent(
                     } else {
                         ""
                     }
-                    val bar = InteractiveTheme.progressBar(pct, 8)
+                    val bar = InteractiveTheme.progressBar(if (isUnknownCtx) 0 else pct, 8)
                     val costLabel = if (model.isCliBackend && stats.cost == 0.0) "SUB" else formatCostUsd(stats.cost)
                     " " + sessionPrefix + "$bar $pctStyled" + InteractiveTheme.muted(" · $costLabel")
                 }

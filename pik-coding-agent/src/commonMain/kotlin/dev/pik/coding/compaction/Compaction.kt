@@ -73,24 +73,97 @@ private const val SUMMARIZATION_PROMPT: String =
         "## Goal\n## Constraints & Preferences\n## Progress\n### Done\n### In Progress\n## Key Decisions\n## Next Steps\n## Critical Context\n" +
         "Be concise, factual, and preserve exact file paths and function names."
 
-/**
- * Total context tokens reported by a provider [Usage] object.
- */
-public fun calculateContextTokens(usage: Usage): Long =
-    if (usage.totalTokens > 0L) usage.totalTokens
-    else usage.input + usage.output + usage.cacheRead + usage.cacheWrite
+public enum class ContextEstimateSource {
+    /** Authoritative provider/CLI usage reported directly for the current active context window. */
+    EXACT,
+    /** Authoritative provider/CLI base usage plus heuristic estimate of trailing messages after it. */
+    HYBRID,
+    /** Pure heuristic token estimate (no valid post-boundary provider usage available yet). */
+    ESTIMATED,
+    /** Context occupancy temporarily unknown (e.g. immediately after external CLI compaction). */
+    UNKNOWN,
+}
+
+public data class ContextUsageSnapshot(
+    val tokens: Long?,
+    val contextWindow: Int,
+    val source: ContextEstimateSource,
+) {
+    public val effectiveTokens: Long
+        get() = tokens ?: 0L
+
+    public val ratio: Double
+        get() = if (tokens != null && contextWindow > 0) {
+            (tokens.toDouble() / contextWindow.toDouble()).coerceAtLeast(0.0)
+        } else {
+            0.0
+        }
+
+    public val percentInt: Int
+        get() = if (tokens != null && contextWindow > 0) {
+            kotlin.math.round((tokens.toDouble() / contextWindow.toDouble()) * 100.0).toInt().coerceIn(0, 999)
+        } else {
+            0
+        }
+}
 
 /**
- * Fast heuristic token estimate (~4 chars/token, images ~1200 tokens).
+ * Point-in-time context window occupancy reported by a provider/CLI [Usage] object.
+ * Prefers explicit [Usage.contextTokens] when present (decoupling point-in-time occupancy from
+ * cumulative multi-step CLI billing totals), falling back to [Usage.totalTokens] or component sum.
+ */
+public fun calculateContextTokens(usage: Usage): Long {
+    val explicit = usage.contextTokens
+    if (explicit != null && explicit > 0L) return explicit
+    return if (usage.totalTokens > 0L) usage.totalTokens
+    else usage.input + usage.output + usage.cacheRead + usage.cacheWrite
+}
+
+/**
+ * Zero-allocation single-pass quarter-token accumulator:
+ * - ASCII (`< 0x80`): 1 quarter-token per char (~4 chars/token, matching English & code BPE).
+ * - Non-ASCII / CJK (`>= 0x80`): 6 quarter-tokens per UTF-16 code unit (~1.5 tokens/char),
+ *   preventing 6x–8x underestimation on Chinese/Japanese/Korean sessions while staying identical
+ *   to `(chars + 3) / 4` on pure ASCII text.
+ */
+internal fun estimateStringQuarterTokens(text: String): Long {
+    val len = text.length
+    var q = 0L
+    var i = 0
+    val limit = len - 7
+    while (i < limit) {
+        val mask = text[i].code or text[i + 1].code or text[i + 2].code or text[i + 3].code or
+            text[i + 4].code or text[i + 5].code or text[i + 6].code or text[i + 7].code
+        if ((mask and 0xFF80) == 0) {
+            q += 8L
+        } else {
+            var k = i
+            val end = i + 8
+            while (k < end) {
+                q += if (text[k].code < 0x80) 1L else 6L
+                k++
+            }
+        }
+        i += 8
+    }
+    while (i < len) {
+        q += if (text[i].code < 0x80) 1L else 6L
+        i++
+    }
+    return q
+}
+
+/**
+ * Fast CJK-aware heuristic token estimate (~4 ASCII chars/token, ~1.5 tokens/CJK char, images ~1200 tokens).
  */
 public fun estimateMessageTokens(message: AgentMessage): Long {
-    var chars = 0L
+    var quarterTokens = 0L
     var extraTokens = 0L
     when (val llm = message.asLlmOrNull()) {
         is UserMessage -> {
             for (b in llm.content) {
                 when (b) {
-                    is TextContent -> chars += b.text.length
+                    is TextContent -> quarterTokens += estimateStringQuarterTokens(b.text)
                     is ImageContent -> extraTokens += 1200L
                     else -> Unit
                 }
@@ -99,9 +172,9 @@ public fun estimateMessageTokens(message: AgentMessage): Long {
         is AssistantMessage -> {
             for (b in llm.content) {
                 when (b) {
-                    is TextContent -> chars += b.text.length
-                    is ThinkingContent -> chars += b.thinking.length
-                    is ToolCall -> chars += b.name.length + estimateJsonElementChars(b.arguments)
+                    is TextContent -> quarterTokens += estimateStringQuarterTokens(b.text)
+                    is ThinkingContent -> quarterTokens += estimateStringQuarterTokens(b.thinking)
+                    is ToolCall -> quarterTokens += estimateStringQuarterTokens(b.name) + estimateJsonElementQuarterTokens(b.arguments)
                     else -> Unit
                 }
             }
@@ -109,34 +182,40 @@ public fun estimateMessageTokens(message: AgentMessage): Long {
         is ToolResultMessage -> {
             for (b in llm.content) {
                 when (b) {
-                    is TextContent -> chars += b.text.length
+                    is TextContent -> quarterTokens += estimateStringQuarterTokens(b.text)
                     is ImageContent -> extraTokens += 1200L
                     else -> Unit
                 }
             }
         }
-        is SystemMessage -> chars += contentText(llm.content).length
+        is SystemMessage -> {
+            for (b in llm.content) {
+                quarterTokens += estimateStringQuarterTokens(b.text)
+            }
+        }
         null -> when (message) {
-            is AgentMessage.Custom -> chars += message.role.length + estimateJsonElementChars(message.payload) + 16L
+            is AgentMessage.Custom ->
+                quarterTokens += estimateStringQuarterTokens(message.role) +
+                    estimateJsonElementQuarterTokens(message.payload) + 16L
             is AgentMessage.Llm -> Unit
         }
     }
-    return ((chars + 3) / 4) + extraTokens
+    return ((quarterTokens + 3L) / 4L) + extraTokens
 }
 
 /**
- * Zero-allocation character-length estimator for [kotlinx.serialization.json.JsonElement],
+ * Zero-allocation quarter-token estimator for [kotlinx.serialization.json.JsonElement],
  * avoiding `PikAiJson.encodeToString(...)` string allocations during token counting.
  */
-private fun estimateJsonElementChars(elem: kotlinx.serialization.json.JsonElement): Long = when (elem) {
+private fun estimateJsonElementQuarterTokens(elem: kotlinx.serialization.json.JsonElement): Long = when (elem) {
     is kotlinx.serialization.json.JsonNull -> 4L
     is kotlinx.serialization.json.JsonPrimitive ->
-        if (elem.isString) elem.content.length.toLong() + 2L else elem.content.length.toLong()
+        if (elem.isString) estimateStringQuarterTokens(elem.content) + 2L else elem.content.length.toLong()
     is kotlinx.serialization.json.JsonArray -> {
         var total = 2L
         for (i in elem.indices) {
             if (i > 0) total += 1L
-            total += estimateJsonElementChars(elem[i])
+            total += estimateJsonElementQuarterTokens(elem[i])
         }
         total
     }
@@ -146,25 +225,88 @@ private fun estimateJsonElementChars(elem: kotlinx.serialization.json.JsonElemen
         for ((k, v) in elem) {
             if (!first) total += 1L
             first = false
-            total += k.length.toLong() + 3L + estimateJsonElementChars(v)
+            total += estimateStringQuarterTokens(k) + 3L + estimateJsonElementQuarterTokens(v)
         }
         total
     }
 }
 
-public fun estimateContextTokens(messages: List<AgentMessage>): Long {
-    // Prefer latest valid assistant usage + estimate of subsequent messages
-    val lastUsageIdx = messages.indexOfLast { msg ->
+/**
+ * Single-pass backward context token estimator using [List.listIterator] so chunked
+ * `MessageHistory.Snapshot` lists scan in strictly `O(N)` with zero `AbstractList.SubList`
+ * `O(log N)` per-element overhead.
+ */
+public fun estimateContextTokens(messages: List<AgentMessage>): Long =
+    estimateContextUsage(messages = messages, contextWindow = 0).effectiveTokens
+
+/**
+ * Computes a complete [ContextUsageSnapshot] in a single backward pass over [messages], respecting:
+ * - [minValidUsageIndex]: ignores stale pre-compaction / pre-`context_edit` `AssistantMessage.usage`.
+ * - [isCliBackend] + [activeProvider]: never trusts foreign-provider usage for an external CLI
+ *   backend, excludes local `SystemMessage` entries that CLI backends do not send over the wire,
+ *   and bounds ColdStart fallback estimates by [cliHandoffMaxChars] when switching from another provider.
+ */
+public fun estimateContextUsage(
+    messages: List<AgentMessage>,
+    contextWindow: Int,
+    minValidUsageIndex: Int = 0,
+    activeProvider: String? = null,
+    isCliBackend: Boolean = false,
+    cliHandoffMaxChars: Int = 24_000,
+): ContextUsageSnapshot {
+    val safeMinIdx = minValidUsageIndex.coerceIn(0, messages.size)
+    var trailingTokens = 0L
+    var sawForeignAssistant = false
+    var effectiveWindow = contextWindow.coerceAtLeast(0)
+
+    val iter = messages.listIterator(messages.size)
+    var idx = messages.size
+    while (iter.hasPrevious()) {
+        idx--
+        val msg = iter.previous()
         val asst = msg.asAssistantOrNull()
-        asst != null && asst.stopReason != StopReason.ERROR && asst.stopReason != StopReason.ABORTED &&
-            calculateContextTokens(asst.usage) > 0L
+        if (asst != null) {
+            val isForeignForCli = isCliBackend &&
+                !activeProvider.isNullOrBlank() &&
+                !asst.provider.equals(activeProvider, ignoreCase = true)
+            if (isForeignForCli) {
+                sawForeignAssistant = true
+            } else if (
+                !sawForeignAssistant &&
+                idx >= safeMinIdx &&
+                asst.stopReason != StopReason.ERROR &&
+                asst.stopReason != StopReason.ABORTED
+            ) {
+                val base = calculateContextTokens(asst.usage)
+                if (base > 0L) {
+                    val runtimeWin = asst.usage.contextWindow?.takeIf { it > 0 }
+                    if (runtimeWin != null) effectiveWindow = runtimeWin
+                    val source = if (trailingTokens == 0L) ContextEstimateSource.EXACT else ContextEstimateSource.HYBRID
+                    return ContextUsageSnapshot(
+                        tokens = base + trailingTokens,
+                        contextWindow = effectiveWindow,
+                        source = source,
+                    )
+                }
+            }
+        }
+        if (isCliBackend && msg.role == "system") continue
+        trailingTokens += estimateMessageTokens(msg)
     }
-    if (lastUsageIdx >= 0) {
-        val base = calculateContextTokens(messages[lastUsageIdx].asAssistantOrNull()!!.usage)
-        val trailing = messages.subList(lastUsageIdx + 1, messages.size).sumOf(::estimateMessageTokens)
-        return base + trailing
+
+    // Pure fallback estimate: if switching onto a CLI backend from a foreign provider (Path C ColdStart),
+    // the next turn only injects a bounded `<pik_session_handoff>` up to `cliHandoffMaxChars`.
+    val bounded = if (isCliBackend && sawForeignAssistant && cliHandoffMaxChars > 0) {
+        val handoffCapTokens = (cliHandoffMaxChars.toLong() + 3L) / 4L
+        minOf(trailingTokens, handoffCapTokens)
+    } else {
+        trailingTokens
     }
-    return messages.sumOf(::estimateMessageTokens)
+    return ContextUsageSnapshot(
+        tokens = bounded,
+        contextWindow = effectiveWindow,
+        source = ContextEstimateSource.ESTIMATED,
+    )
 }
 
 public fun shouldCompact(

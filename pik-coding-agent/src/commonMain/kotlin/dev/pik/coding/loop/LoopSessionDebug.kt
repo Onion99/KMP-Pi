@@ -246,9 +246,10 @@ public object LoopSessionDebugFormatter {
         val session = acquired.session
         val model = session.model
         val isReadOnly = role.readOnly || workspace.readOnly
-        val ctxWindow = model.contextWindow.coerceAtLeast(1)
-        val ctxEst = session.currentContextTokenEstimate()
-        val ctxRatio = (ctxEst.toDouble() / ctxWindow.toDouble()).coerceAtLeast(0.0)
+        val ctxUsage = session.getContextUsage()
+        val ctxWindow = ctxUsage.contextWindow.coerceAtLeast(1)
+        val ctxEst = ctxUsage.effectiveTokens
+        val ctxRatio = ctxUsage.ratio
         val isCli = model.isCliBackend
         // External CLI backends (e.g. agy-cli / codex-cli / claude-cli) discover workspace AGENTS.md & skills
         // natively and only receive the explicit role systemPrompt + appendSystemPrompt over the wire.
@@ -291,7 +292,7 @@ public object LoopSessionDebugFormatter {
             parentSessionFile = acquired.parentSessionFile,
             stepsOnCurrentSession = acquired.stepsOnCurrentSession,
             contextTokensEstimate = ctxEst,
-            contextWindow = model.contextWindow,
+            contextWindow = ctxWindow,
             contextRatio = ctxRatio,
             stepTimeoutMs = stepTimeoutMs,
             onError = step.onError,

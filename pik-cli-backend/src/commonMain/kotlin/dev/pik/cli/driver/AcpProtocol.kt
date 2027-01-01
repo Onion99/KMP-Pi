@@ -342,7 +342,7 @@ public object AcpProtocol {
         val effortMap = parseThoughtConfigOptionMap(thoughtCfgObj)
         val hasEffort = effortMap == null || effortMap.values.any { it != null && it != "none" && it != "off" }
 
-        val rawEntries = mutableListOf<Pair<String, String>>()
+        val rawEntries = mutableListOf<Triple<String, String, Int?>>()
         var currentId: String? = null
 
         if (modelCfgObj != null) {
@@ -353,7 +353,8 @@ public object AcpProtocol {
                     val o = opt as? JsonObject ?: continue
                     val value = o.str("value")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                     val name = o.str("name")?.trim()?.takeIf { it.isNotEmpty() } ?: value
-                    rawEntries += value to name
+                    val ctxWin = extractContextWindow(o)
+                    rawEntries += Triple(value, name, ctxWin)
                 }
             }
         }
@@ -368,7 +369,8 @@ public object AcpProtocol {
                         val o = item as? JsonObject ?: continue
                         val id = (o.str("modelId") ?: o.str("id") ?: o.str("value"))?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                         val name = (o.str("name") ?: o.str("displayName"))?.trim()?.takeIf { it.isNotEmpty() } ?: id
-                        rawEntries += id to name
+                        val ctxWin = extractContextWindow(o)
+                        rawEntries += Triple(id, name, ctxWin)
                     }
                 }
             }
@@ -378,7 +380,7 @@ public object AcpProtocol {
         val seen = HashSet<String>()
         val firstList = mutableListOf<Model>()
         val restList = mutableListOf<Model>()
-        for ((id, display) in rawEntries) {
+        for ((id, display, ctxWin) in rawEntries) {
             if (!seen.add(id.lowercase())) continue
             val model = Model(
                 id = id,
@@ -390,6 +392,7 @@ public object AcpProtocol {
                 thinkingLevelMap = effortMap,
                 input = listOf(ModelInputModality.TEXT, ModelInputModality.IMAGE),
                 cost = ModelCost(0.0, 0.0, 0.0, 0.0),
+                contextWindow = ctxWin ?: 128_000,
             )
             if (currentId != null && id.equals(currentId, ignoreCase = true)) {
                 firstList += model
@@ -459,9 +462,32 @@ public object AcpProtocol {
                 applyAcpToolStatus(id = id, update = update, assembler = assembler, emitPendingDelta = true)
             }
             "usage_update" -> {
-                parseUsageFromPayload(update)?.let { assembler.updateUsage(it) }
+                // Standard ACP `usage_update` carries point-in-time context occupancy (`used`, `size`).
+                val used = update.lng("used") ?: update.lng("contextTokens") ?: update.lng("context_tokens")
+                val size = extractContextWindow(update)
+                if (used != null || size != null) {
+                    assembler.updateContextOccupancy(contextTokens = used, contextWindow = size)
+                }
+                // Only update billing counters if explicit token breakdown fields are also present.
+                val hasBillingFields = update["usage"] is JsonObject ||
+                    update["inputTokens"] != null || update["input_tokens"] != null ||
+                    update["outputTokens"] != null || update["output_tokens"] != null
+                if (hasBillingFields) {
+                    parseUsageFromPayload(update)?.let { assembler.updateUsage(it) }
+                }
             }
         }
+    }
+
+    public fun extractContextWindow(obj: JsonObject?): Int? {
+        if (obj == null) return null
+        return obj.int("size")?.takeIf { it > 0 }
+            ?: obj.int("contextWindow")?.takeIf { it > 0 }
+            ?: obj.int("maxContextWindow")?.takeIf { it > 0 }
+            ?: obj.int("context_window")?.takeIf { it > 0 }
+            ?: obj.int("max_context_window")?.takeIf { it > 0 }
+            ?: obj.int("modelContextWindow")?.takeIf { it > 0 }
+            ?: obj.int("inputTokenLimit")?.takeIf { it > 0 }
     }
 
     public fun parseUsageFromPayload(payload: JsonObject?): Usage? {
@@ -472,22 +498,53 @@ public object AcpProtocol {
         val candidate = (payload["usage"] as? JsonObject)
             ?: metaTurnUsage
             ?: payload
-        val input = candidate.lng("inputTokens") ?: candidate.lng("input_tokens")
+        val rawInput = candidate.lng("inputTokens") ?: candidate.lng("input_tokens")
         val output = candidate.lng("outputTokens") ?: candidate.lng("output_tokens")
-        val cacheRead = candidate.lng("cachedReadTokens") ?: candidate.lng("cache_read_input_tokens") ?: 0L
+        val hasAnthropicCacheKeys = candidate["cache_read_input_tokens"] != null || candidate["cache_creation_input_tokens"] != null
+        val cacheRead = candidate.lng("cachedReadTokens") ?: candidate.lng("cached_tokens") ?: candidate.lng("cache_read_input_tokens") ?: 0L
         val cacheWrite = candidate.lng("cachedWriteTokens") ?: candidate.lng("cache_creation_input_tokens") ?: 0L
-        val reasoning = candidate.lng("thoughtTokens") ?: candidate.lng("reasoningOutputTokens")
-        val total = candidate.lng("totalTokens") ?: candidate.lng("used")
-        if (input == null && output == null && total == null) return null
-        val inVal = input ?: 0L
+        val reasoning = candidate.lng("thoughtTokens") ?: candidate.lng("reasoningOutputTokens") ?: candidate.lng("thinking_tokens")
+        val explicitUsed = candidate.lng("used") ?: payload.lng("used")
+        val explicitTotal = candidate.lng("totalTokens") ?: candidate.lng("total_tokens")
+        val ctxWindow = extractContextWindow(candidate) ?: extractContextWindow(payload)
+        if (rawInput == null && output == null && explicitTotal == null && explicitUsed == null) return null
+
+        val inVal = rawInput ?: 0L
         val outVal = output ?: 0L
+        // Determine whether rawInput already includes cacheRead (Google/AGY/OpenAI semantics) vs
+        // excludes cacheRead (Anthropic semantics), matching pik-ai's uncached Usage.input invariant.
+        val inputIsExclusive = when {
+            cacheRead <= 0L && cacheWrite <= 0L -> true
+            explicitTotal != null -> {
+                val sumExclusive = inVal + outVal + cacheRead + cacheWrite
+                val sumInclusive = inVal + outVal
+                kotlin.math.abs(sumExclusive - explicitTotal) < kotlin.math.abs(sumInclusive - explicitTotal)
+            }
+            else -> hasAnthropicCacheKeys
+        }
+        val uncachedInput = if (inputIsExclusive) {
+            inVal
+        } else {
+            val deductWrite = if (cacheWrite > 0L && explicitTotal != null && inVal >= cacheRead + cacheWrite && inVal + outVal == explicitTotal) {
+                cacheWrite
+            } else {
+                0L
+            }
+            (inVal - cacheRead - deductWrite).coerceAtLeast(0L)
+        }
+        val computedTotal = explicitTotal
+            ?: explicitUsed
+            ?: if (inputIsExclusive) (inVal + outVal + cacheRead + cacheWrite) else (inVal + outVal)
+
         return Usage(
-            input = inVal,
+            input = uncachedInput,
             output = outVal,
             cacheRead = cacheRead,
             cacheWrite = cacheWrite,
             reasoning = reasoning,
-            totalTokens = total ?: (inVal + outVal),
+            totalTokens = computedTotal,
+            contextTokens = explicitUsed?.takeIf { it > 0L },
+            contextWindow = ctxWindow,
         )
     }
 

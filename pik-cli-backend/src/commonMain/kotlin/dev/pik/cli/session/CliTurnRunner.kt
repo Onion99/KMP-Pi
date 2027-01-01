@@ -46,6 +46,8 @@ public data class CliTurnRuntimeContext(
     val debugLogSink: ((direction: String, line: String) -> Unit)? = null,
     val debugLogSinkProvider: (() -> ((direction: String, line: String) -> Unit)?)? = null,
     val toolResultGuard: ((toolName: String, result: AgentToolResult) -> AgentToolResult)? = null,
+    val onContextUpdate: ((providerId: String, contextTokens: Long?, contextWindow: Int?) -> Unit)? = null,
+    val onRemoteCompacted: ((providerId: String) -> Unit)? = null,
 )
 
 /**
@@ -113,6 +115,7 @@ public class CliTurnRunner(
             cwd = runtimeContext.cwd,
             store = runtimeContext.bindingStore,
             capabilities = driver.capabilities,
+            maxHandoffChars = settings.handoffMaxChars,
         )
 
         val baseTurnReq = CliTurnRequest(
@@ -137,6 +140,8 @@ public class CliTurnRunner(
             approvalHandler = runtimeContext.approvalHandlerProvider(),
             debugLogSink = runtimeContext.debugLogSinkProvider?.invoke() ?: runtimeContext.debugLogSink,
             toolResultGuard = runtimeContext.toolResultGuard,
+            onContextUpdate = runtimeContext.onContextUpdate?.let { cb -> { tok, win -> cb(model.provider, tok, win) } },
+            onRemoteCompacted = runtimeContext.onRemoteCompacted?.let { cb -> { cb(model.provider) } },
         )
 
         val firstRequest = applySyncPlan(baseTurnReq, syncPlan, settings.handoffMaxChars)
@@ -145,7 +150,8 @@ public class CliTurnRunner(
             executeWithLiveSteer(driver, firstRequest, emit)
         } catch (expired: CliSessionExpiredException) {
             // Path D: remote session expired or not found; fall back once to Path C cold start + handoff.
-            val coldPlan = CliSyncPlan.ColdStart(runtimeContext.bindingStore.getBranchContextMessages())
+            val (handoffMsgs, omitted) = runtimeContext.bindingStore.getBranchContextMessagesForHandoff(settings.handoffMaxChars)
+            val coldPlan = CliSyncPlan.ColdStart(handoffMsgs, omittedPriorMessages = omitted)
             val coldReq = applySyncPlan(baseTurnReq, coldPlan, settings.handoffMaxChars)
             executeWithLiveSteer(driver, coldReq, emit)
         }
@@ -253,7 +259,7 @@ public class CliTurnRunner(
         is CliSyncPlan.ColdStart -> base.copy(
             existingBinding = null,
             forkFromBinding = null,
-            contextPrefix = CliHandoffBuilder.buildHandoffPrefix(plan.handoffMessages, maxChars = handoffMaxChars),
+            contextPrefix = CliHandoffBuilder.buildHandoffPrefix(plan, maxChars = handoffMaxChars),
         )
     }
 

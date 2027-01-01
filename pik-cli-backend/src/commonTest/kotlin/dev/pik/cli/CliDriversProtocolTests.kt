@@ -161,9 +161,12 @@ class CliDriversProtocolTests {
         val finalAsst = outcome.messages.lastOrNull { it.role == "assistant" }?.asAssistantOrNull()
         assertNotNull(finalAsst)
         assertEquals("Done!", finalAsst.textContent())
-        assertEquals(100L, finalAsst.usage.input)
+        // Normalized uncached input: rawInput(100) - cached(40) - cacheWrite(5) = 55; 55+40+5+20 == totalTokens(120)
+        assertEquals(55L, finalAsst.usage.input)
         assertEquals(40L, finalAsst.usage.cacheRead)
         assertEquals(5L, finalAsst.usage.cacheWrite)
+        assertEquals(120L, finalAsst.usage.totalTokens)
+        assertEquals(120L, finalAsst.usage.contextTokens)
 
         // Fallback exec --json test
         val execDriver = CodexAppServerDriver(
@@ -1543,8 +1546,10 @@ class CliDriversProtocolTests {
         val resumeAsst = resumeOut.messages.last().asAssistantOrNull()!!
         assertEquals(StopReason.STOP, resumeAsst.stopReason)
         assertEquals("TURN2_RESUME_OK", resumeAsst.textContent())
-        assertEquals(300L, resumeAsst.usage.input)
+        // Normalized uncached input: rawInput(300) - cached(120) = 180; 180+120+40 == totalTokens(340)
+        assertEquals(180L, resumeAsst.usage.input)
         assertEquals(120L, resumeAsst.usage.cacheRead)
+        assertEquals(340L, resumeAsst.usage.totalTokens)
         resumePool.closeAll()
 
         // 2. When only session/load is supported and it replays full Turn 1 history BEFORE replying,
@@ -1707,10 +1712,12 @@ class CliDriversProtocolTests {
         val finalAsst = out.messages.last().asAssistantOrNull()!!
         assertEquals("All done.", finalAsst.textContent())
         assertEquals(StopReason.STOP, finalAsst.stopReason)
-        assertEquals(420L, finalAsst.usage.input)
+        // Normalized uncached input: rawInput(420) - cached(200) = 220; 220+200+55 == totalTokens(475)
+        assertEquals(220L, finalAsst.usage.input)
         assertEquals(55L, finalAsst.usage.output)
         assertEquals(200L, finalAsst.usage.cacheRead)
         assertEquals(30L, finalAsst.usage.reasoning)
+        assertEquals(475L, finalAsst.usage.totalTokens)
         assertTrue(toolResults.values.none { (it.content.firstOrNull() as? TextContent)?.text == "Interrupted" })
         pool.closeAll()
     }

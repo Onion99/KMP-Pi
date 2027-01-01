@@ -469,9 +469,9 @@ public class TrackSessionManager(
                 val policy = step.sessionPolicy
                 val hitMaxSteps = policy.maxStepsPerSession != null &&
                     existing.stepsOnCurrentSession >= policy.maxStepsPerSession
-                val ctxWindow = existing.session.model.contextWindow.coerceAtLeast(1)
-                val ratio = existing.session.currentContextTokenEstimate().toDouble() / ctxWindow.toDouble()
-                val hitRatio = policy.maxContextRatio != null && ratio >= policy.maxContextRatio
+                val ctxUsage = existing.session.getContextUsage()
+                val ratio = ctxUsage.ratio
+                val hitRatio = policy.maxContextRatio != null && ctxUsage.tokens != null && ratio >= policy.maxContextRatio
 
                 var effectiveParent: String? = previousTrackSessionFile
                 val acqMode = if (hitMaxSteps || hitRatio) {
