@@ -758,10 +758,10 @@ class CliBackendIntegrationTest {
         )
         assertTrue("plan" in planHeader && "2/4 · Fix ACP" in planHeader, "Plan header mismatch: $planHeader")
 
-        // 5. Thinking block displays clear `thinking` cue in v2 themes without banned ornaments
+        // 5. Thinking block displays clear `thinking` cue with open-arc rounded corners in v2 themes without banned ornaments
         val prevPalette = InteractiveTheme.current
         try {
-            val banned = listOf("◆", "◇", "◈", "✧", "✦", "◦", "╭", "╰", "▎", "┆")
+            val banned = listOf("◆", "◇", "◈", "✧", "✦", "◦", "▎", "┆")
             val msg = AssistantMessage(
                 content = listOf(ThinkingContent("Checking OkHttp cancellation paths.")),
                 api = KnownApi.CLI_AGY,
@@ -774,6 +774,7 @@ class CliBackendIntegrationTest {
                 val rendered = AssistantMessageComponent(msg, showThinking = true).render(100).joinToString("\n") { stripAnsi(it) }
                 assertTrue("thinking" in rendered, "Expected clear thinking cue in ${pal.name}:\n$rendered")
                 assertTrue("Checking OkHttp cancellation paths." in rendered)
+                assertTrue("╭" in rendered && "╰" in rendered, "Expected open-arc rounded thinking frame in ${pal.name}:\n$rendered")
                 for (sym in banned) {
                     assertFalse(sym in rendered, "Banned glyph '$sym' leaked in ${pal.name}:\n$rendered")
                 }

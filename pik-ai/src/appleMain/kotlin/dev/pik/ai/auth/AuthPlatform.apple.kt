@@ -89,7 +89,7 @@ internal actual fun nativeSecureRandomBytes(size: Int): ByteArray {
     return bytes
 }
 
-internal actual fun nativeMkdir(path: String): Boolean = mkdir(path, 0x1C0u) == 0
+internal actual fun nativeMkdir(path: String): Boolean = mkdir(path, 0x1C0.convert()) == 0
 
 internal actual fun nativeHomeDir(): String = getenv("HOME")?.toKString() ?: "."
 
@@ -147,7 +147,7 @@ internal actual fun nativeReadFileTextOrNull(path: String): String? {
         val buf = ByteArray(4096)
         buf.usePinned { pinned ->
             while (true) {
-                val n = fread(pinned.addressOf(0), 1u, buf.size.convert(), fp).toInt()
+                val n = fread(pinned.addressOf(0), 1.convert(), buf.size.convert(), fp).toInt()
                 if (n <= 0) break
                 chunks += buf.copyOf(n)
                 total += n

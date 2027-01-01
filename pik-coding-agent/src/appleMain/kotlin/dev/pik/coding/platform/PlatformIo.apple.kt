@@ -63,7 +63,7 @@ internal actual fun nativePathInfo(path: String): NativePathInfo = memScoped {
     )
 }
 
-internal actual fun nativeMakeDir(path: String): Boolean = mkdir(path, 0x1EDu) == 0
+internal actual fun nativeMakeDir(path: String): Boolean = mkdir(path, 0x1ED.convert()) == 0
 
 internal actual fun nativeTempDir(): String =
     getenv("TMPDIR")?.toKString()?.takeIf { it.isNotBlank() } ?: "/tmp"

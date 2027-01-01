@@ -337,7 +337,7 @@ internal actual fun nativeCliPathEnvFingerprint(): String {
 
 internal actual fun nativeCliCurrentWorkingDir(): String = memScoped {
     val buf = allocArray<ByteVar>(4096)
-    getcwd(buf, 4096u)?.toKString() ?: "."
+    getcwd(buf, 4096.convert())?.toKString() ?: "."
 }
 
 internal actual fun nativeCliDefaultDiscoveryCachePath(): String? {
@@ -766,7 +766,7 @@ private fun ensureMacParentDirs(path: String) {
     while (i <= parent.length) {
         val next = parent.indexOf('/', i)
         val prefix = if (next < 0) parent else parent.substring(0, next)
-        if (prefix.isNotEmpty()) mkdir(prefix, 0x1EDu)
+        if (prefix.isNotEmpty()) mkdir(prefix, 0x1ED.convert())
         if (next < 0) break
         i = next + 1
     }

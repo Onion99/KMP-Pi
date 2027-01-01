@@ -18,6 +18,7 @@ import kotlinx.cinterop.set
 import kotlinx.cinterop.toCPointer
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.toLong
+import kotlinx.cinterop.value
 import platform.posix.SIGHUP
 import platform.posix.SIG_BLOCK
 import platform.posix.SIG_DFL
@@ -26,11 +27,9 @@ import platform.posix.SIGTERM
 import platform.posix._exit
 import platform.posix.atexit
 import platform.posix.getenv
-import platform.posix.sigaddset
-import platform.posix.sigemptyset
 import platform.posix.signal
 import platform.posix.sigprocmask
-import platform.posix.sigset_t
+import platform.posix.sigset_tVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
@@ -139,11 +138,10 @@ private fun installMacOsEmergencyHandlersOnce() {
 }
 
 private inline fun withMacOsTerminationSignalsBlocked(block: () -> Unit) = memScoped {
-    val mask = alloc<sigset_t>()
-    val oldMask = alloc<sigset_t>()
-    sigemptyset(mask.ptr)
-    sigaddset(mask.ptr, SIGTERM)
-    sigaddset(mask.ptr, SIGHUP)
+    val mask = alloc<sigset_tVar>()
+    val oldMask = alloc<sigset_tVar>()
+    mask.value = (1u shl (SIGTERM - 1)) or (1u shl (SIGHUP - 1))
+    oldMask.value = 0u
     val blocked = sigprocmask(SIG_BLOCK, mask.ptr, oldMask.ptr) == 0
     try {
         block()

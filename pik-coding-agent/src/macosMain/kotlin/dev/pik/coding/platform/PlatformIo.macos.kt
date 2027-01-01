@@ -85,7 +85,7 @@ internal actual fun nativeCopyToClipboard(text: String): Boolean {
         val bytes = text.encodeToByteArray()
         if (bytes.isNotEmpty()) {
             bytes.usePinned { pinned ->
-                fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp)
+                fwrite(pinned.addressOf(0), 1.convert(), bytes.size.convert(), fp)
             }
         }
         pclose(fp) == 0
