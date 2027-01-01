@@ -266,7 +266,7 @@ jobs:
           PIK_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tasks = $env:GRADLE_TASKS -split '\s+' | Where-Object { $_ }
+          $tasks = @($env:GRADLE_TASKS -split '\s+' | Where-Object { $_ })
           & .\gradlew.bat @tasks "-PpikVersion=$($env:PIK_VERSION)" --stacktrace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
