@@ -424,7 +424,7 @@ class LoopSessionDebugTest {
         val textOut = StringBuilder()
         val textErr = StringBuilder()
         val textCode = runLoopCli(
-            args = listOf("self", "Test CLI debug", "--debug-sessions", "--run-id", "cli-dbg-text"),
+            args = listOf("ring", "Test CLI debug", "--debug-sessions", "--run-id", "cli-dbg-text"),
             config = config,
             writeStdout = { textOut.append(it) },
             writeStderr = { textErr.append(it) },
@@ -436,7 +436,7 @@ class LoopSessionDebugTest {
         val jsonOut = StringBuilder()
         val jsonErr = StringBuilder()
         val jsonCode = runLoopCli(
-            args = listOf("self", "Test CLI JSON debug", "--debug-sessions", "--json", "--run-id", "cli-dbg-json"),
+            args = listOf("ring", "Test CLI JSON debug", "--debug-sessions", "--json", "--run-id", "cli-dbg-json"),
             config = config,
             writeStdout = { jsonOut.append(it) },
             writeStderr = { jsonErr.append(it) },
@@ -517,8 +517,8 @@ class LoopSessionDebugTest {
             terminal.sendInput("\u001B") // Close settings modal
             delay(30)
 
-            // 3) Run `/loop self` with debug enabled and wait for completion
-            assertTrue(interactive.loopController.startFromSpec("self", "Debug TUI loop params"))
+            // 3) Run `/loop ring` with debug enabled and wait for completion
+            assertTrue(interactive.loopController.startFromSpec("ring", "Debug TUI loop params"))
             withTimeout(10_000L) {
                 while (interactive.loopController.currentSnapshot()?.status != LoopRunStatus.COMPLETED) {
                     delay(25)

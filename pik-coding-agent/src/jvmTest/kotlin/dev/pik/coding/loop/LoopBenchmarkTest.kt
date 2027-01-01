@@ -286,7 +286,7 @@ class LoopBenchmarkTest {
                 val runDir = rawFs.resolve(tempRoot, "run-$runIdx")
                 fs.resetCounters()
                 val store = LoopLedgerStore(runDir, fs)
-                val plan = LoopPresets.selfLoop("Axis1a bench", maxIterations = steps)
+                val plan = LoopTestFixtures.selfLoop("Axis1a bench", maxIterations = steps)
                 val planHash = LoopLedgerStore.computePlanHash(plan)
 
                 val t0 = System.nanoTime()
@@ -418,7 +418,7 @@ class LoopBenchmarkTest {
         var errors = 0
 
         try {
-            val plan = LoopPresets.selfLoop("Axis1b listRuns bench", maxIterations = stepsPerRun)
+            val plan = LoopTestFixtures.selfLoop("Axis1b listRuns bench", maxIterations = stepsPerRun)
             val planHash = LoopLedgerStore.computePlanHash(plan)
             var totalBytes = 0L
             for (r in 1..runCount) {

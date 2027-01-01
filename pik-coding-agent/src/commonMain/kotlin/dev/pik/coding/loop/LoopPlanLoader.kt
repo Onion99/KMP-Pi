@@ -19,7 +19,7 @@ public object LoopPlanLoader {
      * 1. Explicit file path (if it exists on [fs] or ends with `.json`)
      * 2. Project `<cwd>/.pik/loops/<spec>.json` (ONLY when [projectTrusted] is true)
      * 3. Global `<agentDir>/loops/<spec>.json`
-     * 4. Shorthand or built-in preset (`self`, `ring[:a,b,c]`, `phased[:a,b]`, `parallel[:a,b]`, `fork-join`)
+     * 4. Built-in starter shorthand (`ring[:a,b,...]`)
      */
     public fun resolve(
         spec: String,
@@ -120,7 +120,7 @@ public object LoopPlanLoader {
         verifierCommand: String? = null,
         discoveredRoles: Map<String, RoleSpec> = emptyMap(),
     ): LoopPlan {
-        val raw = shorthand.trim().ifEmpty { "self" }
+        val raw = shorthand.trim().ifEmpty { "ring" }
         val colonIdx = raw.indexOf(':')
         val kind = (if (colonIdx > 0) raw.substring(0, colonIdx) else raw).lowercase()
         val argList = if (colonIdx > 0) {
@@ -130,49 +130,15 @@ public object LoopPlanLoader {
         }
 
         val base = when (kind) {
-            "self", "ralph" -> LoopPresets.selfLoop(
-                goal = goal,
-                modelSpec = defaultModelSpec,
-                maxIterations = maxIterations ?: 20,
-                verifierCommand = verifierCommand,
-                roleId = argList.firstOrNull() ?: "worker",
-            )
             "ring", "pipeline" -> LoopPresets.ringPipeline(
                 goal = goal,
-                roleIds = argList.ifEmpty { listOf("planner", "coder", "reviewer") },
+                roleIds = argList.ifEmpty { listOf("planner", "coder") },
                 modelSpec = defaultModelSpec,
                 maxIterations = maxIterations ?: 10,
                 verifierCommand = verifierCommand,
             )
-            "phased", "nested" -> LoopPresets.phasedNested(
-                goal = goal,
-                devRoleId = argList.getOrElse(0) { "coder" },
-                qaRoleId = argList.getOrElse(1) { "reviewer" },
-                modelSpec = defaultModelSpec,
-                maxOuterRounds = maxIterations ?: 5,
-            )
-            "parallel", "dual" -> LoopPresets.parallelDual(
-                goal = goal,
-                writerRoleId = argList.getOrElse(0) { "coder" },
-                auditorRoleId = argList.getOrElse(1) { "auditor" },
-                modelSpec = defaultModelSpec,
-                maxIterations = maxIterations ?: 15,
-            )
-            "parallel-worktree", "dual-worktree" -> LoopPresets.parallelDual(
-                goal = goal,
-                writerRoleId = argList.getOrElse(0) { "coder" },
-                auditorRoleId = argList.getOrElse(1) { "auditor" },
-                modelSpec = defaultModelSpec,
-                maxIterations = maxIterations ?: 15,
-                useWorktree = true,
-            )
-            "fork-join", "forkjoin" -> LoopPresets.forkJoin(
-                goal = goal,
-                modelSpec = defaultModelSpec,
-                maxBranchIterations = maxIterations ?: 3,
-            )
             else -> throw IllegalArgumentException(
-                "Unknown loop preset or file '$shorthand'. Valid presets: self, ring[:a,b,c], phased[:dev,qa], parallel[:a,b], parallel-worktree[:a,b], fork-join",
+                "Unknown loop preset or file '$shorthand'. Valid preset: ring[:a,b,...] (or pass a saved loop plan name / .json file path)",
             )
         }
         return mergeDiscoveredRoles(base, discoveredRoles, preferDiscoveredCard = true)
@@ -359,16 +325,11 @@ public object LoopPlanLoader {
 
     private fun canonicalPresetSpec(raw: String): String {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return "self"
+        if (trimmed.isEmpty()) return "ring"
         val colonIdx = trimmed.indexOf(':')
         val rawKind = (if (colonIdx > 0) trimmed.substring(0, colonIdx) else trimmed).lowercase()
         val canonicalKind = when (rawKind) {
-            "ralph" -> "self"
             "pipeline" -> "ring"
-            "nested" -> "phased"
-            "dual" -> "parallel"
-            "dual-worktree" -> "parallel-worktree"
-            "forkjoin" -> "fork-join"
             else -> rawKind
         }
         return if (colonIdx > 0) "$canonicalKind:${trimmed.substring(colonIdx + 1)}" else canonicalKind

@@ -734,41 +734,12 @@ public interface PikStrings {
     val loopRolePlannerPrompt: String
     val loopRoleCoderDesc: String
     val loopRoleCoderPrompt: String
-    val loopRoleReviewerDesc: String
-    val loopRoleReviewerPrompt: String
-    val loopRoleAuditorDesc: String
-    val loopRoleAuditorPrompt: String
-    val loopRoleWorkerDesc: String
-    val loopRoleWorkerPrompt: String
-    val loopRoleExplorerADesc: String
-    val loopRoleExplorerAPrompt: String
-    val loopRoleExplorerBDesc: String
-    val loopRoleExplorerBPrompt: String
-    val loopRoleJudgeDesc: String
-    val loopRoleJudgePrompt: String
     fun loopRoleCustomDesc(roleId: String): String
-    val loopPresetSelfPlanName: String
-    val loopPresetSelfPlanDesc: String
-    val loopPresetSelfStepPrompt: String
     fun loopPresetRingPlanName(roles: List<String>): String
     val loopPresetRingPlanDesc: String
     val loopPresetRingPlannerStepPrompt: String
     val loopPresetRingCoderStepPrompt: String
-    val loopPresetRingReviewerStepPrompt: String
     fun loopPresetRingStageStepPrompt(roleId: String): String
-    fun loopPresetPhasedPlanName(devRoleId: String, qaRoleId: String): String
-    val loopPresetPhasedPlanDesc: String
-    val loopPresetPhasedDevStepPrompt: String
-    val loopPresetPhasedQaStepPrompt: String
-    fun loopPresetParallelPlanName(writerRoleId: String, auditorRoleId: String): String
-    val loopPresetParallelPlanDesc: String
-    val loopPresetParallelWriterStepPrompt: String
-    val loopPresetParallelAuditorStepPrompt: String
-    val loopPresetForkJoinPlanName: String
-    val loopPresetForkJoinPlanDesc: String
-    val loopPresetForkJoinExploreAStepPrompt: String
-    val loopPresetForkJoinExploreBStepPrompt: String
-    val loopPresetForkJoinJudgeStepPrompt: String
     fun loopDefaultReadOnlyStepPrompt(roleId: String): String
     fun loopDefaultWriterStepPrompt(roleId: String): String
     val loopDefaultBranchFixPrompt: String

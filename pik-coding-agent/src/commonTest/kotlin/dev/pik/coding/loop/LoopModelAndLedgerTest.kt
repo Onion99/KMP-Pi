@@ -16,13 +16,15 @@ class LoopModelAndLedgerTest {
     fun allBuiltInPresetsSerializeAndValidateCleanly() {
         val fs = InMemoryFileSystem("/repo")
         val plans = listOf(
-            LoopPresets.selfLoop("Ship feature", verifierCommand = "echo ok"),
-            LoopPresets.ringPipeline("Build and review"),
-            LoopPresets.phasedNested("Nested dev & qa"),
-            LoopPresets.parallelDual("Dual shared"),
-            LoopPresets.parallelDual("Dual worktree", useWorktree = true),
-            LoopPresets.forkJoin("Explore two paths"),
+            LoopPresets.ringPipeline("Build and optimize"),
+            LoopTestFixtures.selfLoop("Ship feature", verifierCommand = "echo ok"),
+            LoopTestFixtures.phasedNested("Nested dev & qa"),
+            LoopTestFixtures.parallelDual("Dual shared"),
+            LoopTestFixtures.parallelDual("Dual worktree", useWorktree = true),
+            LoopTestFixtures.forkJoin("Explore two paths"),
         )
+        assertEquals(listOf("ring"), LoopPresets.catalog.map { it.id })
+        assertEquals(listOf("planner", "coder"), LoopRoleStore.builtInRoles.map { it.spec.id })
         for (plan in plans) {
             val json = PikAiJson.encodeToString(LoopPlan.serializer(), plan)
             val decoded = PikAiJson.decodeFromString(LoopPlan.serializer(), json)
@@ -101,7 +103,7 @@ class LoopModelAndLedgerTest {
     @Test
     fun loaderBlocksUntrustedProjectLoopJsonAndLoadsMarkdownRoles() {
         val fs = InMemoryFileSystem("/repo")
-        val plan = LoopPresets.selfLoop("Test goal")
+        val plan = LoopTestFixtures.selfLoop("Test goal")
         fs.writeText("/repo/.pik/loops/demo.json", PikAiJson.encodeToString(LoopPlan.serializer(), plan))
         fs.writeText(
             "/repo/.pik/agents/reviewer.md",
@@ -136,7 +138,7 @@ class LoopModelAndLedgerTest {
     fun ledgerReplaysTwoPhaseMailboxAndToleratesTruncatedCrashLine() = runTest {
         val fs = InMemoryFileSystem("/repo")
         val store = LoopLedgerStore("/sessions/loops/run-1", fs)
-        val plan = LoopPresets.parallelDual("Dual")
+        val plan = LoopTestFixtures.parallelDual("Dual")
         val hash = LoopLedgerStore.computePlanHash(plan)
         store.savePlanEnvelope(PersistedPlanEnvelope("run-1", hash, "/repo", "abc123", 100L, plan))
 

@@ -87,7 +87,7 @@ class LoopTuiIntegrationTest {
                 connectMcpOnStart = false,
                 discoverCliModelsOnStart = false,
                 showInspector = true,
-                initialLoopSpec = "self",
+                initialLoopSpec = "ring",
                 initialPrompt = "Polish TUI loop",
             ),
         )
@@ -131,6 +131,8 @@ class LoopTuiIntegrationTest {
     @Test
     fun interactiveModeNarrowRegularModeRendersCompactLoopHudInFooter() = runTest {
         val fs = InMemoryFileSystem("/repo")
+        val dualPlan = LoopTestFixtures.parallelDual("Dual narrow test").copy(id = "dual-narrow")
+        LoopRoleStore.savePlanJson(dualPlan, toProject = false, cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
         val faux = FauxProvider { model, _, _ ->
             AssistantMessage(
                 content = listOf(TextContent("""<pik_loop_result>{"verdict":"DONE","summary":"quick finish"}</pik_loop_result>""")),
@@ -168,7 +170,7 @@ class LoopTuiIntegrationTest {
                 connectMcpOnStart = false,
                 discoverCliModelsOnStart = false,
                 showInspector = false,
-                initialLoopSpec = "parallel",
+                initialLoopSpec = "dual-narrow",
                 initialPrompt = "Dual narrow test",
             ),
         )
@@ -262,7 +264,7 @@ class LoopTuiIntegrationTest {
                 connectMcpOnStart = false,
                 discoverCliModelsOnStart = false,
                 showInspector = true,
-                initialLoopSpec = "self",
+                initialLoopSpec = "ring:coder",
                 initialPrompt = "Verify live track streaming viewport",
             ),
         )

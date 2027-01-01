@@ -96,15 +96,20 @@ class LoopCliAndRpcTest {
         // 1. validate --print-plan
         val valOut = StringBuilder()
         val valErr = StringBuilder()
-        val valCode = runLoopCli(listOf("validate", "self", "--print-plan"), config, { valOut.append(it) }, { valErr.append(it) })
+        val valCode = runLoopCli(listOf("validate", "ring", "--print-plan"), config, { valOut.append(it) }, { valErr.append(it) })
         assertEquals(0, valCode, valErr.toString())
-        assertTrue("\"self-loop\"" in valOut.toString())
+        assertTrue("\"ring-pipeline\"" in valOut.toString())
 
-        // 2. self --mode json --run-id cli-run-1
+        // Removed legacy preset subcommand must be rejected
+        val removedErr = StringBuilder()
+        assertEquals(1, runLoopCli(listOf("self", "Removed preset"), config, {}, { removedErr.append(it) }))
+        assertTrue("Unknown loop subcommand" in removedErr.toString())
+
+        // 2. ring --mode json --run-id cli-run-1
         val runLines = mutableListOf<String>()
         val runErr = StringBuilder()
         val runCode = runLoopCli(
-            listOf("self", "Complete CLI goal", "--mode", "json", "--run-id", "cli-run-1", "--max-iterations", "5"),
+            listOf("ring", "Complete CLI goal", "--mode", "json", "--run-id", "cli-run-1", "--max-iterations", "5"),
             config,
             { s -> runLines += s.trim() },
             { runErr.append(it) },
@@ -115,7 +120,7 @@ class LoopCliAndRpcTest {
         assertTrue(parsedEvents.any { it["type"]?.jsonPrimitive?.contentOrNull == "loop_step_completed" })
         assertTrue(parsedEvents.any { it["type"]?.jsonPrimitive?.contentOrNull == "loop_run_completed" })
         assertEquals(
-            "self",
+            "ring",
             SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate(),
             "CLI loop run should persist last used template",
         )
@@ -191,7 +196,7 @@ class LoopCliAndRpcTest {
         }
 
         // Start paused loop via RPC
-        inCh.send("""{"id":"1","type":"loop_start","spec":"self","goal":"RPC loop goal","runId":"rpc-loop-1","startPaused":true}""")
+        inCh.send("""{"id":"1","type":"loop_start","spec":"ring","goal":"RPC loop goal","runId":"rpc-loop-1","startPaused":true}""")
         val startResp = PikAiJson.parseToJsonElement(readUntil { "\"id\":\"1\"" in it }).jsonObject
         assertEquals(true, startResp["success"]?.jsonPrimitive?.booleanOrNull)
 
@@ -290,12 +295,12 @@ class LoopCliAndRpcTest {
         }
 
         // 1. Start active run #1
-        inCh.send("""{"id":"1","type":"loop_start","spec":"self","goal":"ACTIVE_RUN_1","runId":"rpc-race-1"}""")
+        inCh.send("""{"id":"1","type":"loop_start","spec":"ring:coder","goal":"ACTIVE_RUN_1","runId":"rpc-race-1"}""")
         val r1 = PikAiJson.parseToJsonElement(readUntil { "\"id\":\"1\"" in it }).jsonObject
         assertEquals(true, r1["success"]?.jsonPrimitive?.booleanOrNull)
 
         // 2. Concurrent loop_start must fail AND MUST NOT launch an orphaned rogue orchestrator!
-        inCh.send("""{"id":"2","type":"loop_start","spec":"self","goal":"ROGUE_ORPHAN_GOAL","runId":"rpc-rogue-2"}""")
+        inCh.send("""{"id":"2","type":"loop_start","spec":"ring:coder","goal":"ROGUE_ORPHAN_GOAL","runId":"rpc-rogue-2"}""")
         val r2 = PikAiJson.parseToJsonElement(readUntil { "\"id\":\"2\"" in it }).jsonObject
         assertEquals(false, r2["success"]?.jsonPrimitive?.booleanOrNull)
         withContext(Dispatchers.Default) { delay(200) }
@@ -306,13 +311,13 @@ class LoopCliAndRpcTest {
         val r3 = PikAiJson.parseToJsonElement(readUntil { "\"id\":\"3\"" in it }).jsonObject
         assertEquals(true, r3["success"]?.jsonPrimitive?.booleanOrNull)
 
-        inCh.send("""{"id":"4","type":"loop_start","spec":"self","goal":"CLEAN_RESTART_GOAL","runId":"rpc-restart-3"}""")
+        inCh.send("""{"id":"4","type":"loop_start","spec":"ring:coder","goal":"CLEAN_RESTART_GOAL","runId":"rpc-restart-3"}""")
         val r4 = PikAiJson.parseToJsonElement(readUntil { "\"id\":\"4\"" in it }).jsonObject
         assertEquals(true, r4["success"]?.jsonPrimitive?.booleanOrNull, "Immediate loop_start after loop_stop must succeed: $r4")
         readUntil { "\"type\":\"loop_run_completed\"" in it && "\"rpc-restart-3\"" in it }
         assertEquals(1, restartExecutions)
         assertEquals(
-            "self",
+            "ring:coder",
             SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate(),
             "RPC loop_start with spec should persist last used template",
         )

@@ -859,12 +859,7 @@ public object ZhStrings : PikStrings {
           /loop draft <需求描述>             一句话 AI 起草角色与蓝图
           /loop studio [模板|plan.json]      载入模板或 JSON 打开 Loop Studio
           /loop roles                       查看可用角色卡（.pik/agents 与 ~/.pik/agent/agents）
-          /loop self <目标>                 启动单角色自循环（每轮新会话）
-          /loop ring [目标]                 启动多角色接力环（规划 -> 编码 -> 审查）
-          /loop phased <目标>               启动嵌套分阶段循环（开发* -> 测试*）
-          /loop parallel <目标>             启动双轨并行循环（编码* || 审查* + 邮箱）
-          /loop parallel-worktree <目标>    启动 Git Worktree 隔离双轨并行
-          /loop fork-join <目标>            启动并行探索后汇总裁决
+          /loop ring [目标]                 启动默认起步接力环（规划 -> 编码）
           /loop run <模板|file.json> [目标]
           /loop resume <runId>              从账本恢复历史 Loop 运行
           /loop status                      查看运行状态、轨道与黑板
@@ -895,11 +890,7 @@ public object ZhStrings : PikStrings {
         matchLoopPresetName(id) ?: matchLoopPresetName(id.lowercase()) ?: fallback
 
     private fun matchLoopPresetName(key: String): String? = when (key) {
-        "self" -> "单角色自循环 (Ralph)"
-        "ring" -> "多角色接力环 (规划 → 编码 → 审查)"
-        "phased" -> "分阶段循环 (开发* → 验收*)*"
-        "parallel" -> "双轨并行 (编码* ∥ 巡检*)"
-        "fork-join" -> "分叉探索汇合 (A ∥ B → 裁决)"
+        "ring" -> "多角色接力环 (规划 → 编码)"
         else -> null
     }
 
@@ -907,57 +898,22 @@ public object ZhStrings : PikStrings {
         matchLoopPresetDesc(id) ?: matchLoopPresetDesc(id.lowercase()) ?: fallback
 
     private fun matchLoopPresetDesc(key: String): String? = when (key) {
-        "self" -> "单角色每轮开新会话推进，直到返回 DONE"
-        "ring" -> "规划、编码、审查依次接力，未过打回重改"
-        "phased" -> "先完成开发自循环再集中验收，未过进入下一轮"
-        "parallel" -> "编码推进同时只读巡检，通过邮箱异步反馈"
-        "fork-join" -> "两路并行调研写黑板，最后由裁判综合收口"
+        "ring" -> "规划分析短板与百倍优化点，编码实现、压测对比并提交推送"
         else -> null
     }
 
-    override val loopRolePlannerDesc: String = "拆解步骤与验收标准"
-    override val loopRolePlannerPrompt: String = "只读分析项目现状与目标，列出分步实现计划和验收标准。"
-    override val loopRoleCoderDesc: String = "编写代码并自测验证"
-    override val loopRoleCoderPrompt: String = "按计划或返工意见最小化修改代码，运行测试验证并记录结果。"
-    override val loopRoleReviewerDesc: String = "审查改动并决定放行"
-    override val loopRoleReviewerPrompt: String = "只读检查改动与测试结果。达标返回 APPROVED，需修改返回 REVISE 并附问题清单。"
-    override val loopRoleAuditorDesc: String = "后台巡检风险与回归"
-    override val loopRoleAuditorPrompt: String = "只读巡检最新改动中的安全隐患、边界缺陷与回归风险，发现问题发到邮箱。"
-    override val loopRoleWorkerDesc: String = "单人持续推进至完成"
-    override val loopRoleWorkerPrompt: String = "小步推进目标并验证每轮结果，全部完成且验证通过后返回 DONE。"
-    override val loopRoleExplorerADesc: String = "探索稳健方案 (A)"
-    override val loopRoleExplorerAPrompt: String = "只读调研稳健、低改动量的可行方案，将依据与结论写入黑板。"
-    override val loopRoleExplorerBDesc: String = "探索替代方案 (B)"
-    override val loopRoleExplorerBPrompt: String = "只读调研替代架构或更优方案，说明利弊与依据并写入黑板。"
-    override val loopRoleJudgeDesc: String = "综合方案并落地收敛"
-    override val loopRoleJudgePrompt: String = "对比黑板上的候选方案，选出最优路径并完成最终实现或给出结论。"
+    override val loopRolePlannerDesc: String = "分析短板与百倍性能优化点"
+    override val loopRolePlannerPrompt: String = "分析当前项目有哪些未完善的地方,哪些地方性能可以改进上百倍"
+    override val loopRoleCoderDesc: String = "自主实现、压测对比并提交推送"
+    override val loopRoleCoderPrompt: String = "自行分析执行,做好基准压测对比,不可导致性能劣化,结束后提交和推送代码"
     override fun loopRoleCustomDesc(roleId: String): String = "负责「$roleId」阶段任务"
 
-    override val loopPresetSelfPlanName: String = "单角色自循环"
-    override val loopPresetSelfPlanDesc: String = "单角色每轮开新会话持续推进，直到返回 DONE"
-    override val loopPresetSelfStepPrompt: String = "推进当前目标并自测；全部完成后返回 DONE。"
     override fun loopPresetRingPlanName(roles: List<String>): String =
         "多角色接力环 (${roles.joinToString(" → ")})"
-    override val loopPresetRingPlanDesc: String = "多角色按序接力，审校通过后结束"
-    override val loopPresetRingPlannerStepPrompt: String = "分析目标并拆解实施步骤与验收标准，写明交接要点。"
-    override val loopPresetRingCoderStepPrompt: String = "按规划或审校反馈修改代码并自测，汇总本轮改动。"
-    override val loopPresetRingReviewerStepPrompt: String = "只读审查改动与测试结果；通过返回 APPROVED，需修改返回 REVISE 并附原因。"
+    override val loopPresetRingPlanDesc: String = "多角色按序接力循环推进，达标后结束"
+    override val loopPresetRingPlannerStepPrompt: String = loopRolePlannerPrompt
+    override val loopPresetRingCoderStepPrompt: String = loopRoleCoderPrompt
     override fun loopPresetRingStageStepPrompt(roleId: String): String = "完成「$roleId」阶段任务，并向下一角色交接关键结果。"
-    override fun loopPresetPhasedPlanName(devRoleId: String, qaRoleId: String): String =
-        "分阶段循环 ($devRoleId* → $qaRoleId*)*"
-    override val loopPresetPhasedPlanDesc: String = "开发与验收分阶段自循环，验收通过后结束"
-    override val loopPresetPhasedDevStepPrompt: String = "实现并打磨改动；自测通过后返回 READY_FOR_QA 移交验收。"
-    override val loopPresetPhasedQaStepPrompt: String = "只读验收当前实现；达标返回 APPROVED，不达标返回 REJECT 并说明原因。"
-    override fun loopPresetParallelPlanName(writerRoleId: String, auditorRoleId: String): String =
-        "双轨并行 ($writerRoleId* ∥ $auditorRoleId*)"
-    override val loopPresetParallelPlanDesc: String = "编码轨与只读巡检轨并发协作，通过邮箱同步消息"
-    override val loopPresetParallelWriterStepPrompt: String = "推进实现并把本轮改动摘要发到 review_queue；全部完成后返回 DONE。"
-    override val loopPresetParallelAuditorStepPrompt: String = "只读检查 review_queue 中的最新改动，把需修复问题发回 fix_queue。"
-    override val loopPresetForkJoinPlanName: String = "分叉探索汇合"
-    override val loopPresetForkJoinPlanDesc: String = "两路只读并行探索写入黑板，再由裁判综合定案"
-    override val loopPresetForkJoinExploreAStepPrompt: String = "调研稳健实现方案 A 并写入黑板 findings_a，完成后返回 DONE。"
-    override val loopPresetForkJoinExploreBStepPrompt: String = "调研替代实现方案 B 并写入黑板 findings_b，完成后返回 DONE。"
-    override val loopPresetForkJoinJudgeStepPrompt: String = "对比黑板 findings_a 与 findings_b，择优落地或给出最终方案，完成后返回 DONE。"
 
     override fun loopDefaultReadOnlyStepPrompt(roleId: String): String =
         "作为 @$roleId 只读检查当前状态；达标返回 APPROVED，需修改返回 REVISE 并附原因。"
@@ -982,7 +938,7 @@ public object ZhStrings : PikStrings {
           pik auth <login|logout|check|status|print-api-key|print-bearer-token|help>
           pik mcp <add|remove|list|login|logout|help>
           pik cli <status|models|login|help>
-          pik loop <run|self|ring|phased|parallel|fork-join|resume|status|list|validate|help>
+          pik loop <run|ring|resume|status|list|validate|help>
 
         认证命令：
           pik auth login [服务商]          通过 OAuth 或 API Key 登录（openai/gpt, codex, google/gemini, vertex, zai/glm, zhipu）
@@ -1119,23 +1075,14 @@ public object ZhStrings : PikStrings {
 
         用法：
           pik loop run <模板|plan.json> [目标...] [选项]
-          pik loop self [目标...] [选项]
           pik loop ring [目标...] [选项]
-          pik loop phased [目标...] [选项]
-          pik loop parallel [目标...] [选项]
-          pik loop fork-join [目标...] [选项]
           pik loop resume <runId> [--mode text|json] [--trust-project]
           pik loop status <runId> [--json]
           pik loop list [--json]
           pik loop validate <模板|plan.json> [--print-plan] [--json] [--trust-project]
 
-        预设模板：
-          self                        单角色自循环（每轮新会话）
-          ring[:a,b,c]                多角色接力环（审查打回返工）
-          phased[:dev,qa]             嵌套分阶段自循环（(dev* -> qa*)*）
-          parallel[:coder,auditor]    双轨并行循环（支持邮箱唤醒）
-          parallel-worktree[:a,b]     双轨并行 + Git Worktree 隔离
-          fork-join                   并行探索后汇总裁决
+        默认起步模板：
+          ring[:a,b,...]              多角色接力环（默认：planner -> coder）
 
         选项：
           -m, --model <规格>          覆盖默认模型（provider/modelId）

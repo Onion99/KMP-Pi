@@ -177,7 +177,7 @@ class LoopP0RegressionTest {
         }
 
         val host = testHost(fs, faux, mcpManager = mcpMgr)
-        val plan = LoopPresets.selfLoop("Check MCP", maxIterations = 2)
+        val plan = LoopTestFixtures.selfLoop("Check MCP", maxIterations = 2)
         val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-mcp-1"), scope = this)
         val snap = handle.awaitCompletion()
         host.close()
@@ -221,11 +221,11 @@ class LoopP0RegressionTest {
         )
 
         val errBuf = StringBuilder()
-        val pausedCode = runLoopCli(listOf("self", "Goal", "--paused"), config, {}, { errBuf.append(it) })
+        val pausedCode = runLoopCli(listOf("ring", "Goal", "--paused"), config, {}, { errBuf.append(it) })
         assertEquals(1, pausedCode)
         assertTrue("--paused" in errBuf.toString())
 
-        val okCode = runLoopCli(listOf("self", "Goal", "--run-id", "p0-shutdown-1"), config, {}, {})
+        val okCode = runLoopCli(listOf("ring", "Goal", "--run-id", "p0-shutdown-1"), config, {}, {})
         assertEquals(0, okCode)
         assertEquals(1, registeredCount, "CLI must register shutdown hook while loop is active")
         assertEquals(1, unregisteredCount, "CLI must unregister shutdown hook on normal exit")
@@ -266,7 +266,7 @@ class LoopP0RegressionTest {
             )
         }
         val host = testHost(fs, faux)
-        val plan = LoopPresets.selfLoop("Drain test", maxIterations = 5)
+        val plan = LoopTestFixtures.selfLoop("Drain test", maxIterations = 5)
         val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-drain-1"), scope = this)
 
         val lines = mutableListOf<String>()
@@ -449,7 +449,7 @@ class LoopP0RegressionTest {
     @Test
     fun resumeReplaysPerNodePathHistoricalVerdictsInNestedPhasedLoop() = runTest {
         val fs = InMemoryFileSystem("/repo")
-        val plan = LoopPresets.phasedNested("Nested resume accuracy", maxOuterRounds = 3, maxInnerDevSteps = 3, maxInnerQaSteps = 2)
+        val plan = LoopTestFixtures.phasedNested("Nested resume accuracy", maxOuterRounds = 3, maxInnerDevSteps = 3, maxInnerQaSteps = 2)
         val store = LoopLedgerStore.forRun("p0-phased-resume", "/repo", fs = fs, sessionDir = "/sessions")
         val hash = LoopLedgerStore.computePlanHash(plan)
         store.savePlanEnvelope(PersistedPlanEnvelope("p0-phased-resume", hash, "/repo", null, 100L, plan))
@@ -583,7 +583,7 @@ class LoopP0RegressionTest {
             hostFactory = { _, _ -> testHost(fs, faux, supportsPauseControl = false) },
         )
         val code = runLoopCli(
-            listOf("self", "Never finishes", "--max-iterations", "2", "--run-id", "p0-exhaust-1"),
+            listOf("ring", "Never finishes", "--max-iterations", "2", "--run-id", "p0-exhaust-1"),
             config,
             {},
             {},
@@ -1283,7 +1283,7 @@ class LoopP0RegressionTest {
         }
 
         val host = testHost(fs, faux, processExecutor = proc)
-        val plan = LoopPresets.selfLoop(goal = "Verify without duplicate execution", maxIterations = 5, verifierCommand = "run-tests")
+        val plan = LoopTestFixtures.selfLoop(goal = "Verify without duplicate execution", maxIterations = 5, verifierCommand = "run-tests")
         val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-verifier-once-1"), scope = this).awaitCompletion()
         host.close()
 
@@ -1294,7 +1294,7 @@ class LoopP0RegressionTest {
 
     @Test
     fun promptBudgetPreservesLoopContractAndHumanNotesUnderOversizedInputs() {
-        val plan = LoopPresets.selfLoop(goal = "G".repeat(20_000))
+        val plan = LoopTestFixtures.selfLoop(goal = "G".repeat(20_000))
         val step = (plan.root as LoopNode.Repeat).body as LoopNode.Step
         val role = plan.roles.getValue("worker")
         val handoff = HandoffPacket("sr-1", "main", "work", "worker", 1, "CONTINUE", "H".repeat(6_000), verifierPassed = false, verifierOutput = "V".repeat(4_000), timestampMs = 1L)
@@ -1872,7 +1872,7 @@ class LoopP0RegressionTest {
     fun incrementalCheckpointTailReplayMatchesFullByteZeroLedgerReplayAfterMidRunCrash() = runTest {
         val fs = InMemoryFileSystem("/repo")
         val store = LoopLedgerStore.forRun("p0-tail-replay-1", "/repo", fs = fs, sessionDir = "/sessions")
-        val plan = LoopPresets.selfLoop("Tail replay parity", maxIterations = 25)
+        val plan = LoopTestFixtures.selfLoop("Tail replay parity", maxIterations = 25)
         val planHash = LoopLedgerStore.computePlanHash(plan)
         store.savePlanEnvelope(PersistedPlanEnvelope("p0-tail-replay-1", planHash, "/repo", null, 100L, plan))
         store.append { seq, ts -> LoopLedgerEntry.RunStarted(seq, ts, "p0-tail-replay-1", planHash, plan.goal, "/repo", null) }
@@ -1959,7 +1959,7 @@ class LoopP0RegressionTest {
             )
         }
         val host = testHost(fs, faux)
-        val plan = LoopPresets.selfLoop("Verify Fresh shell isolation", maxIterations = 6)
+        val plan = LoopTestFixtures.selfLoop("Verify Fresh shell isolation", maxIterations = 6)
         val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "p0-fresh-iso-1"), scope = this).awaitCompletion()
         host.close()
 
@@ -1976,7 +1976,7 @@ class LoopP0RegressionTest {
 
     @Test
     fun promptAssemblerExpandsHandoffBudgetIntoUnusedSlackAndIncludesArtifactPathsAndCliContract() {
-        val plan = LoopPresets.selfLoop(goal = "Analyze 100x-1000x performance bottlenecks")
+        val plan = LoopTestFixtures.selfLoop(goal = "Analyze 100x-1000x performance bottlenecks")
         val step = (plan.root as LoopNode.Repeat).body as LoopNode.Step
         val role = plan.roles.getValue("worker")
         val summary = "AXIS_1_START " + "A".repeat(4_800) + " AXIS_5_END_84MB_SDK"
@@ -2540,7 +2540,7 @@ class LoopP0RegressionTest {
             )
         }
         val host3 = testHost(fs, fauxMail)
-        val mailPlan = LoopPresets.parallelDual("Mail report propagation", maxIterations = 2, useWorktree = false)
+        val mailPlan = LoopTestFixtures.parallelDual("Mail report propagation", maxIterations = 2, useWorktree = false)
         val snap3 = LoopOrchestrator.start(host3, mailPlan, LoopStartOptions("p0-2-mail-1"), scope = this).awaitCompletion()
         host3.close()
         assertEquals(LoopRunStatus.COMPLETED, snap3.status)
@@ -2615,7 +2615,7 @@ class LoopP0RegressionTest {
         assertTrue(unrelatedWarnings.isNotEmpty())
 
         // 4. Sandboxed external CLI contract leads with inline `<pik_loop_result>` and consistent camelCase mail fields
-        val plan = LoopPresets.selfLoop("Sandbox contract check")
+        val plan = LoopTestFixtures.selfLoop("Sandbox contract check")
         val role = plan.roles.getValue("worker")
         val assembled = LoopPromptAssembler.assembleStepPrompt(
             plan = plan,
@@ -2641,7 +2641,7 @@ class LoopP0RegressionTest {
 
     @Test
     fun p0_4_blackboardPrioritizesRecentKeysPreventsStarvationAndSteerNowNeverLosesDirective() = runTest {
-        val plan = LoopPresets.selfLoop("Blackboard & steer check")
+        val plan = LoopTestFixtures.selfLoop("Blackboard & steer check")
         val role = plan.roles.getValue("worker")
 
         // 1. 10 blackboard keys where k9/k10 are most recently updated -> must NOT be dropped by oldest-8 insertion order
@@ -2758,7 +2758,7 @@ class LoopP0RegressionTest {
 
     @Test
     fun p0_5_passedVerifierOutputIsPreservedInPreviousHandoff() {
-        val plan = LoopPresets.selfLoop("Preserve passing verifier output")
+        val plan = LoopTestFixtures.selfLoop("Preserve passing verifier output")
         val role = plan.roles.getValue("worker")
         val assembled = LoopPromptAssembler.assembleStepPrompt(
             plan = plan,
@@ -2792,7 +2792,7 @@ class LoopP0RegressionTest {
 
     @Test
     fun inlineHandoffPrioritizesBlackboardOverExcerptDeduplicatesReportPathsAndPreservesOutlineHeadTail() {
-        val plan = LoopPresets.selfLoop("Inline handoff fidelity without external file reads")
+        val plan = LoopTestFixtures.selfLoop("Inline handoff fidelity without external file reads")
         val role = plan.roles.getValue("worker")
         val longReportPath =
             """C:\Users\Administrator\.pik\agent\sessions\--G--Study-PIK-3--\loops\loop-compare-agy-v2-20261230\handoffs\sr-01a2c653-1942-7de8-bcec-762308e3c3be.report.md"""
@@ -3374,7 +3374,7 @@ class LoopP0RegressionTest {
             "slot_$i" to BlackboardEntry("slot_$i", "V".repeat(1_200), 1L, "main", "w", i.toLong())
         }
         val assembled16 = LoopPromptAssembler.assembleStepPrompt(
-            plan = LoopPresets.selfLoop("G".repeat(4_500)),
+            plan = LoopTestFixtures.selfLoop("G".repeat(4_500)),
             step = LoopNode.Step("judge", "worker", "T".repeat(2_000)),
             role = RoleSpec("worker", readOnly = true),
             trackId = "main",
@@ -3619,7 +3619,7 @@ class LoopP0RegressionTest {
 
         // Verify <mailbox_messages> renders gitBaseHead..gitHead and changedFiles cleanly for concurrent FollowTrack auditors
         val mailPrompt = LoopPromptAssembler.assembleStepPrompt(
-            plan = LoopPresets.selfLoop("Audit commits"),
+            plan = LoopTestFixtures.selfLoop("Audit commits"),
             step = LoopNode.Step("audit", "worker", consumeMailbox = "review_q"),
             role = RoleSpec("worker", readOnly = true),
             trackId = "auditor",

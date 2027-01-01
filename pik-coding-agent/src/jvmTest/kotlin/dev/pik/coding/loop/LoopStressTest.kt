@@ -235,7 +235,7 @@ class LoopStressTest {
             )
         }
         val host = createHost("/repo", "/agent", "/sessions", fs, { m, c, o -> slowFaux.stream(m, c, o) })
-        val plan = LoopPresets.selfLoop("Rapid abort stress", maxIterations = 10)
+        val plan = LoopTestFixtures.selfLoop("Rapid abort stress", maxIterations = 10)
 
         withTimeout(20_000L) {
             repeat(20) { idx ->
@@ -295,7 +295,7 @@ class LoopStressTest {
         }
 
         val host = createHost("/repo", "/agent", "/sessions", fs, floodStream)
-        val plan = LoopPresets.selfLoop("Event flood stress", maxIterations = totalSteps + 2)
+        val plan = LoopTestFixtures.selfLoop("Event flood stress", maxIterations = totalSteps + 2)
         val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "stress-flood-1"), scope = this)
 
         val emittedTypes = mutableListOf<String>()
@@ -342,7 +342,7 @@ class LoopStressTest {
     fun repeatedCrashTruncatedTailAndResumeConvergenceStress(): Unit = runBlocking(Dispatchers.Default) {
         val fs = InMemoryFileSystem("/repo")
         val targetSteps = 12
-        val plan = LoopPresets.selfLoop("Crash convergence stress", maxIterations = targetSteps + 5)
+        val plan = LoopTestFixtures.selfLoop("Crash convergence stress", maxIterations = targetSteps + 5)
         val runId = "stress-crash-loop"
         val executedIterations = mutableListOf<Int>()
 
@@ -993,7 +993,7 @@ class LoopStressTest {
             delay(30)
             assertTrue(
                 interactive.loopController.startPlan(
-                    LoopPresets.selfLoop("TUI buffer stress 30 steps", maxIterations = 35),
+                    LoopTestFixtures.selfLoop("TUI buffer stress 30 steps", maxIterations = 35),
                 ),
             )
             withTimeout(30_000L) {
@@ -1153,7 +1153,7 @@ class LoopStressTest {
         try {
             val templates = (0 until 8).map { idx ->
                 val id = "stress-tpl-$idx"
-                val plan = LoopPresets.selfLoop("Stress goal $idx").copy(id = id, name = "Stress Template $idx")
+                val plan = LoopTestFixtures.selfLoop("Stress goal $idx").copy(id = id, name = "Stress Template $idx")
                 LoopRoleStore.savePlanJson(plan, toProject = false, cwd = cwd, agentDir = agentDir, projectTrusted = true, fs = fs)
                 id
             }

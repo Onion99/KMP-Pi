@@ -127,7 +127,7 @@ public class LoopStudioModal(
     }
 
     private companion object {
-        private val BUILTIN_PRESET_SPECS: Set<String> = setOf("self", "ring", "phased", "parallel", "fork-join")
+        private val BUILTIN_PRESET_SPECS: Set<String> = setOf("ring")
     }
 
     public fun currentDraft(): LoopStudioDraft = draft
@@ -629,7 +629,7 @@ public class LoopStudioModal(
                 }
             }
             parsed == "a" -> {
-                val rid = selectedRoleId ?: draft.orderedRolesForDisplay().firstOrNull()?.spec?.id ?: "worker"
+                val rid = selectedRoleId ?: draft.orderedRolesForDisplay().firstOrNull()?.spec?.id ?: "coder"
                 mutateDraft(
                     transform = { d -> d.insertStepUsingRole(rid, selectedAstPath) },
                     banner = S.studioInsertedStepBanner(rid),
@@ -664,10 +664,11 @@ public class LoopStudioModal(
                 )
             }
             parsed == "p" -> {
-                val companion = draft.roles.keys.firstOrNull { it == "auditor" }
+                val companion = draft.roles.values.firstOrNull { it.spec.readOnly && it.spec.id != selectedRoleId }?.spec?.id
+                    ?: draft.roles.keys.firstOrNull { it != selectedRoleId }
                     ?: selectedRoleId
                     ?: draft.roles.keys.firstOrNull()
-                    ?: "auditor"
+                    ?: "planner"
                 mutateDraft(
                     transform = { d -> d.wrapInParallel(selectedAstPath, companion) },
                     banner = S.studioAddedParallelBanner(companion),

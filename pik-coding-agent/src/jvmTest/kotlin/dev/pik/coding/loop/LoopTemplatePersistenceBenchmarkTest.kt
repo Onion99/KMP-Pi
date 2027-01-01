@@ -267,7 +267,7 @@ class LoopTemplatePersistenceBenchmarkTest {
 
         for (i in 0 until 20) {
             val id = "tpl-${i.toString().padStart(2, '0')}"
-            val plan = LoopPresets.selfLoop("Benchmark goal for $id", roleId = "role-01").copy(
+            val plan = LoopTestFixtures.selfLoop("Benchmark goal for $id", roleId = "role-01").copy(
                 id = id,
                 name = "Benchmark Template $id",
             )

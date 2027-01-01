@@ -136,7 +136,7 @@ class LoopOrchestratorTest {
         }
 
         val host = testHost(fs, proc, faux)
-        val plan = LoopPresets.selfLoop(
+        val plan = LoopTestFixtures.selfLoop(
             goal = "Fix math bug",
             maxIterations = 5,
             verifierCommand = "run-tests",
@@ -211,6 +211,37 @@ class LoopOrchestratorTest {
     }
 
     @Test
+    fun defaultStarterRingRunsCoderEvenWhenPlannerReturnsDone() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        val proc = FakeProcessExecutor { _, _ -> ProcessResult("", exitCode = 0) }
+        val executedRoles = mutableListOf<String>()
+
+        val faux = FauxProvider { model, ctx, _ ->
+            val prompt = ctx.messages.filterIsInstance<UserMessage>().joinToString("\n") { contentText(it.content) }
+            val roleMatch = Regex("""role="([^"]+)"""").find(prompt)?.groupValues?.get(1) ?: "unknown"
+            executedRoles += roleMatch
+            AssistantMessage(
+                content = listOf(TextContent("""<pik_loop_result>{"verdict":"DONE","summary":"$roleMatch done"}</pik_loop_result>""")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(input = 20, output = 10, totalTokens = 30),
+                stopReason = StopReason.STOP,
+                timestamp = 1L,
+            )
+        }
+
+        val host = testHost(fs, proc, faux)
+        val plan = LoopPresets.ringPipeline(goal = "Optimize project", maxIterations = 3)
+        val snap = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "run-starter-ring-1"), scope = this).awaitCompletion()
+        host.close()
+
+        assertEquals(LoopRunStatus.COMPLETED, snap.status)
+        assertEquals(listOf("planner", "coder"), executedRoles)
+        assertEquals(2, snap.totalSteps)
+    }
+
+    @Test
     fun nestedPhasedSelfLoopRunsIndependentInnerIterations() = runTest {
         val fs = InMemoryFileSystem("/repo")
         val proc = FakeProcessExecutor { _, _ -> ProcessResult("", exitCode = 1) }
@@ -240,7 +271,7 @@ class LoopOrchestratorTest {
         }
 
         val host = testHost(fs, proc, faux)
-        val plan = LoopPresets.phasedNested(goal = "Build parser", maxOuterRounds = 4, maxInnerDevSteps = 4, maxInnerQaSteps = 2)
+        val plan = LoopTestFixtures.phasedNested(goal = "Build parser", maxOuterRounds = 4, maxInnerDevSteps = 4, maxInnerQaSteps = 2)
         val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "run-phased-1"), scope = this)
         val snap = handle.awaitCompletion()
         host.close()
@@ -303,7 +334,7 @@ class LoopOrchestratorTest {
         }
 
         val host = testHost(fs, proc, faux)
-        val plan = LoopPresets.parallelDual(goal = "Dual dev & audit", maxIterations = 5, useWorktree = false)
+        val plan = LoopTestFixtures.parallelDual(goal = "Dual dev & audit", maxIterations = 5, useWorktree = false)
         val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "run-par-1"), scope = this)
         val snap = handle.awaitCompletion()
         host.close()
@@ -346,7 +377,7 @@ class LoopOrchestratorTest {
         }
 
         val host = testHost(fs, proc, faux)
-        val plan = LoopPresets.forkJoin(goal = "Compare designs", maxBranchIterations = 2)
+        val plan = LoopTestFixtures.forkJoin(goal = "Compare designs", maxBranchIterations = 2)
         val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "run-fj-1"), scope = this)
         val snap = handle.awaitCompletion()
         host.close()
@@ -361,7 +392,7 @@ class LoopOrchestratorTest {
     fun resumeSkipsCompletedStepsAndContinuesFromInterruptedStep() = runTest {
         val fs = InMemoryFileSystem("/repo")
         val proc = FakeProcessExecutor { _, _ -> ProcessResult("", exitCode = 1) }
-        val plan = LoopPresets.selfLoop(goal = "Resumable task", maxIterations = 5)
+        val plan = LoopTestFixtures.selfLoop(goal = "Resumable task", maxIterations = 5)
         val store = LoopLedgerStore.forRun("run-resume-1", "/repo", fs = fs, sessionDir = "/sessions")
         val planHash = LoopLedgerStore.computePlanHash(plan)
         store.savePlanEnvelope(PersistedPlanEnvelope("run-resume-1", planHash, "/repo", null, 100L, plan))
@@ -432,7 +463,7 @@ class LoopOrchestratorTest {
             )
         }
         val host = testHost(fs, proc, faux)
-        val plan = LoopPresets.selfLoop(
+        val plan = LoopTestFixtures.selfLoop(
             goal = "Budget test",
             maxIterations = 10,
             sessionPolicy = SessionPolicy.ReuseRole(maxStepsPerSession = 5),
@@ -475,7 +506,7 @@ class LoopOrchestratorTest {
             )
         }
         val host = testHost(fs, proc, faux)
-        val plan = LoopPresets.selfLoop("Controlled loop", maxIterations = 5)
+        val plan = LoopTestFixtures.selfLoop("Controlled loop", maxIterations = 5)
         val handle = LoopOrchestrator.start(
             host = host,
             plan = plan,

@@ -886,7 +886,7 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
         return when (node) {
             is LoopNode.Step -> node.copy(
                 id = uniqueId(node.id, "step"),
-                roleId = LoopStudioDraft.sanitizeIdSegment(node.roleId, "worker"),
+                roleId = LoopStudioDraft.sanitizeIdSegment(node.roleId, "coder"),
             )
             is LoopNode.Sequence -> node.copy(
                 id = uniqueId(node.id, "seq"),

@@ -296,7 +296,7 @@ class LoopStudioTest {
         }
         assertFailsWith<LoopSecurityException> {
             LoopRoleStore.savePlanJson(
-                plan = LoopPresets.selfLoop("g"),
+                plan = LoopTestFixtures.selfLoop("g"),
                 toProject = true,
                 cwd = "/repo",
                 agentDir = "/agent",
@@ -336,19 +336,29 @@ class LoopStudioTest {
         val restored = assertNotNull(loaded["godot-critic"], "Expected saved role at $savedPath")
         assertEquals(original, restored)
 
-        // self:<roleId> shorthand binds custom roleId and preserves lossless fields
+        // ring:<roleId> shorthand binds custom roleId and preserves lossless fields
         val compiled = LoopPlanLoader.compileShorthand(
-            shorthand = "self:godot-critic",
+            shorthand = "ring:godot-critic",
             goal = "Audit Godot scenes",
             discoveredRoles = loaded,
         )
         val rootRepeat = compiled.root as LoopNode.Repeat
-        val workStep = rootRepeat.body as LoopNode.Step
+        val roundSeq = rootRepeat.body as LoopNode.Sequence
+        val workStep = roundSeq.steps.single() as LoopNode.Step
         assertEquals("godot-critic", workStep.roleId)
         val mergedRole = assertNotNull(compiled.roles["godot-critic"])
         assertEquals(listOf("Never skip headless check", "Include concrete file paths"), mergedRole.appendSystemPrompt)
         assertEquals(false, mergedRole.enableMcp)
         assertTrue(mergedRole.readOnly)
+
+        // Removed legacy shorthand must fail cleanly
+        assertFailsWith<IllegalArgumentException> {
+            LoopPlanLoader.compileShorthand(
+                shorthand = "self:godot-critic",
+                goal = "Audit Godot scenes",
+                discoveredRoles = loaded,
+            )
+        }
     }
 
     @Test
@@ -582,8 +592,10 @@ class LoopStudioTest {
         var draft = LoopStudioDraft.defaultStarter(roles, initialGoal = "Build feature")
         val history = LoopStudioHistory()
 
-        // Root is Repeat -> Sequence([planner, coder, reviewer])
+        // Root is Repeat -> Sequence([planner, coder])
+        val plannerPath = AstPath(listOf(AstSegment.RepeatBody, AstSegment.SequenceChild(0)))
         val coderPath = AstPath(listOf(AstSegment.RepeatBody, AstSegment.SequenceChild(1)))
+        assertEquals("planner", (draft.nodeAt(plannerPath) as LoopNode.Step).roleId)
         assertEquals("coder", (draft.nodeAt(coderPath) as LoopNode.Step).roleId)
 
         // Wrap coder in nested Repeat
@@ -592,18 +604,18 @@ class LoopStudioTest {
         draft = d1
         assertTrue(draft.nodeAt(nestedRepeatPath) is LoopNode.Repeat)
 
-        // Wrap nested Repeat in Parallel with worker (2 writers -> auto GitWorktree!)
+        // Wrap nested Repeat in Parallel with a second writer role (2 writers -> auto GitWorktree!)
         history.record(draft)
-        val (d2, parallelPath) = draft.wrapInParallel(nestedRepeatPath, companionRoleId = "worker")
+        val withExtraWriter = draft.upsertRole(RoleEntry(RoleSpec("coder-b", readOnly = false), RoleSource.PLAN_INLINE))
+        val (d2, parallelPath) = withExtraWriter.wrapInParallel(nestedRepeatPath, companionRoleId = "coder-b")
         draft = d2
         val parNode = draft.nodeAt(parallelPath) as LoopNode.Parallel
         assertEquals(ParallelWorkspacePolicy.GIT_WORKTREE_PER_TRACK, parNode.workspacePolicy)
         assertTrue(parNode.branches.all { it.workspace is WorkspaceBinding.GitWorktree })
 
-        // Wrap reviewer in Branch conditional routing + add custom case
-        val reviewerPath = AstPath(listOf(AstSegment.RepeatBody, AstSegment.SequenceChild(2)))
+        // Wrap planner in Branch conditional routing + add custom case
         history.record(draft)
-        val (d3, branchPath) = draft.wrapInBranch(reviewerPath, caseVerdict = "REVISE", fallbackRoleId = "coder")
+        val (d3, branchPath) = draft.wrapInBranch(plannerPath, caseVerdict = "REVISE", fallbackRoleId = "coder")
         val (d4, _) = d3.addBranchCase(branchPath, verdictKey = "REVISE_ARCH", roleId = "planner")
         draft = d4
         val br = draft.nodeAt(branchPath) as LoopNode.Branch
@@ -612,7 +624,7 @@ class LoopStudioTest {
 
         // Undo restores pre-branch draft cleanly
         val undone = assertNotNull(history.undo(draft))
-        assertTrue(undone.nodeAt(reviewerPath) is LoopNode.Step)
+        assertTrue(undone.nodeAt(plannerPath) is LoopNode.Step)
         assertTrue(history.canRedo)
     }
 
@@ -851,10 +863,10 @@ class LoopStudioTest {
         try {
             withContext(Dispatchers.Default) {
                 delay(60)
-                // Open Command Palette via Ctrl+K, filter for "Loop Studio: Self Loop", press Enter
+                // Open Command Palette via Ctrl+K, filter for "Loop Studio: Role Ring", press Enter
                 terminal.sendInput("\u000B")
                 delay(30)
-                terminal.sendInput("Loop Studio: Self Loop")
+                terminal.sendInput("Loop Studio: Role Ring")
                 delay(30)
                 terminal.sendInput("\r")
             }
@@ -865,7 +877,7 @@ class LoopStudioTest {
                     while (true) {
                         interactive.tui.withRenderLock { interactive.tui.renderNow(force = true) }
                         screen = terminal.plainScreenText()
-                        if ("Loop Studio" in screen && "self-loop" in screen) break
+                        if ("Loop Studio" in screen && "ring-pipeline" in screen) break
                         delay(25)
                     }
                 }
@@ -910,14 +922,20 @@ class LoopStudioTest {
     @Test
     fun canonicalTemplateSpecNormalizesPresetsProjectGlobalAndShadowedPlans() {
         val fs = InMemoryFileSystem("/repo")
-        val samplePlan = LoopPresets.selfLoop("Ship it").copy(id = "my-plan", name = "My Plan")
+        val samplePlan = LoopTestFixtures.selfLoop("Ship it").copy(id = "my-plan", name = "My Plan")
 
-        // 1. Built-in presets & shorthands normalize aliases while keeping arguments
-        val ralph = LoopPlanLoader.resolve("RALPH", "goal", "/repo", "/agent", projectTrusted = true, fs = fs)
-        assertEquals("self", LoopPlanLoader.canonicalTemplateSpec("RALPH", ralph, "/repo", "/agent", fs))
+        // 1. Starter shorthand normalizes alias while keeping arguments; removed presets fail cleanly
+        val ringAlias = LoopPlanLoader.resolve("PIPELINE", "goal", "/repo", "/agent", projectTrusted = true, fs = fs)
+        assertEquals("ring", LoopPlanLoader.canonicalTemplateSpec("PIPELINE", ringAlias, "/repo", "/agent", fs))
 
         val pipe = LoopPlanLoader.resolve("pipeline:coder,reviewer", "goal", "/repo", "/agent", projectTrusted = true, fs = fs)
         assertEquals("ring:coder,reviewer", LoopPlanLoader.canonicalTemplateSpec("pipeline:coder,reviewer", pipe, "/repo", "/agent", fs))
+
+        for (removed in listOf("self", "RALPH", "phased", "parallel", "parallel-worktree", "fork-join")) {
+            assertFailsWith<IllegalArgumentException>("Expected removed preset '$removed' to fail") {
+                LoopPlanLoader.resolve(removed, "goal", "/repo", "/agent", projectTrusted = true, fs = fs)
+            }
+        }
 
         // 2. Global saved plan collapses to clean ID when not shadowed by project
         val globalPath = LoopRoleStore.savePlanJson(samplePlan, toProject = false, cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
@@ -945,7 +963,7 @@ class LoopStudioTest {
     @Test
     fun loopStudioRemembersLastTemplateAcrossRestartsAndTemplatePickerHighlightsIt() = runTest {
         val fs = InMemoryFileSystem("/repo")
-        val customPlan = LoopPresets.selfLoop("Ship custom template").copy(
+        val customPlan = LoopTestFixtures.selfLoop("Ship custom template").copy(
             id = "godot-slice",
             name = "Godot Vertical Slice",
         )
@@ -1125,7 +1143,7 @@ class LoopStudioTest {
             )
         }
 
-        // 1. Direct `/loop self ...` records "self" in global settings
+        // 1. Direct `/loop ring ...` records "ring" in global settings
         val session1 = createAgentSession(
             CreateAgentSessionOptions(
                 cwd = "/repo",
@@ -1156,15 +1174,15 @@ class LoopStudioTest {
         try {
             withContext(Dispatchers.Default) {
                 delay(60)
-                assertTrue(interactive1.loopController.startFromSpec("phased", "Run phased loop"))
+                assertTrue(interactive1.loopController.startFromSpec("ring", "Run starter ring loop"))
                 withTimeout(5_000) {
                     while (interactive1.loopController.currentSnapshot()?.status != LoopRunStatus.COMPLETED) {
                         delay(25)
                     }
                 }
             }
-            assertEquals("phased", session1.settingsManager.getLoopLastTemplate())
-            assertEquals("phased", SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate())
+            assertEquals("ring", session1.settingsManager.getLoopLastTemplate())
+            assertEquals("ring", SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate())
         } finally {
             interactive1.requestExit(0)
             uiJob1.join()
@@ -1172,7 +1190,7 @@ class LoopStudioTest {
         }
 
         // 2. Untrusted workspace with remembered explicit project plan must NOT auto-load it; must fall back cleanly to ring-pipeline
-        val evilProjectPlan = LoopPresets.selfLoop("Untrusted").copy(id = "evil-proj", name = "Evil Project Plan")
+        val evilProjectPlan = LoopTestFixtures.selfLoop("Untrusted").copy(id = "evil-proj", name = "Evil Project Plan")
         LoopRoleStore.savePlanJson(evilProjectPlan, toProject = true, cwd = "/repo", agentDir = "/agent", projectTrusted = true, fs = fs)
         val sm = SettingsManager.load("/repo", "/agent", fs, includeProjectSettings = false)
         sm.setLoopLastTemplate("/repo/.pik/loops/evil-proj.json")
@@ -1240,7 +1258,7 @@ class LoopStudioTest {
         assertEquals("ring", starter.templateSpec)
 
         // Applying an AI draft clears templateSpec/sourcePath until explicitly saved
-        val aiPlan = LoopPresets.selfLoop("AI goal").copy(id = "unsaved-ai-plan", name = "AI Plan")
+        val aiPlan = LoopTestFixtures.selfLoop("AI goal").copy(id = "unsaved-ai-plan", name = "AI Plan")
         val aiDraft = starter.applyAiDraftedPlan(aiPlan, prompt = "draft me a loop", aiGeneratedRoleIds = setOf("worker"))
         assertNull(aiDraft.templateSpec)
         assertNull(aiDraft.sourcePath)
@@ -1362,38 +1380,28 @@ class LoopStudioTest {
 
         for (locale in listOf(PikLocale.ZH, PikLocale.EN)) {
             PikI18n.withLocale(locale) {
+                // 1. Only planner & coder remain as built-in roles, and only ring remains as built-in starter template
+                assertEquals(listOf("planner", "coder"), LoopRoleStore.builtInRoles.map { it.spec.id })
+                assertEquals(listOf("ring"), LoopPresets.catalog.map { it.id })
+
                 val roles = LoopRoleStore.discoverAll("/repo", "/agent", projectTrusted = true, fs = fs)
+                assertEquals(listOf("planner", "coder"), roles.map { it.spec.id })
                 val starter = LoopStudioDraft.defaultStarter(roles, initialGoal = "")
 
-                // 1. Starter preserves built-in role source, planner readOnly guard, and real systemPrompts
-                for (rid in listOf("planner", "coder", "reviewer")) {
+                // 2. Starter preserves built-in role source, planner readOnly guard, and exact requested prompts
+                assertEquals(setOf("planner", "coder"), starter.roles.keys)
+                for (rid in listOf("planner", "coder")) {
                     val entry = assertNotNull(starter.roles[rid], "Missing starter role '$rid'")
                     assertEquals(RoleSource.BUILT_IN, entry.source, "Starter role '$rid' should remain BUILT_IN")
                     assertFalse(entry.spec.systemPrompt.isNullOrBlank(), "Starter role '$rid' must preserve systemPrompt")
                     assertTrue(entry.spec.description.isNotBlank())
                 }
-                assertTrue(starter.roles.getValue("planner").spec.readOnly, "planner must remain readOnly in starter")
-                assertFalse(starter.roles.getValue("coder").spec.readOnly, "coder must be writable in starter")
-                assertTrue(starter.roles.getValue("reviewer").spec.readOnly, "reviewer must remain readOnly in starter")
+                val plannerSpec = starter.roles.getValue("planner").spec
+                val coderSpec = starter.roles.getValue("coder").spec
+                assertTrue(plannerSpec.readOnly, "planner must remain readOnly in starter")
+                assertFalse(coderSpec.readOnly, "coder must be writable in starter")
 
-                // 2. fork-join matches builtInRoles permissions for explorers (RO) and judge (RW)
-                val forkJoin = LoopPresets.forkJoin("Compare designs")
-                val builtInById = LoopRoleStore.builtInRoles.associateBy { it.spec.id }
-                assertEquals(builtInById.getValue("explorer-a").spec.readOnly, forkJoin.roles.getValue("explorer-a").readOnly)
-                assertEquals(builtInById.getValue("explorer-b").spec.readOnly, forkJoin.roles.getValue("explorer-b").readOnly)
-                assertEquals(builtInById.getValue("judge").spec.readOnly, forkJoin.roles.getValue("judge").readOnly)
-                assertTrue(forkJoin.roles.getValue("explorer-a").readOnly)
-                assertTrue(forkJoin.roles.getValue("explorer-b").readOnly)
-                assertFalse(forkJoin.roles.getValue("judge").readOnly)
-
-                // 3. All preset steps & default prompts avoid boilerplate/contract leaks/Godot jargon
-                val presets = listOf(
-                    LoopPresets.selfLoop("Goal"),
-                    LoopPresets.ringPipeline("Goal"),
-                    LoopPresets.phasedNested("Goal"),
-                    LoopPresets.parallelDual("Goal"),
-                    forkJoin,
-                )
+                val starterPlan = LoopPresets.ringPipeline("Goal")
                 fun collectSteps(node: LoopNode): List<LoopNode.Step> = when (node) {
                     is LoopNode.Step -> listOf(node)
                     is LoopNode.Sequence -> node.steps.flatMap(::collectSteps)
@@ -1401,18 +1409,29 @@ class LoopStudioTest {
                     is LoopNode.Parallel -> node.branches.flatMap { collectSteps(it.node) }
                     is LoopNode.Branch -> node.cases.values.flatMap(::collectSteps) + (node.otherwise?.let(::collectSteps) ?: emptyList())
                 }
-                for (plan in presets) {
-                    for ((_, role) in plan.roles) {
-                        for (bad in bannedPhrases) {
-                            assertFalse(bad in role.description, "Role ${role.id} desc leaked '$bad': ${role.description}")
-                            assertFalse(bad in role.systemPrompt.orEmpty(), "Role ${role.id} prompt leaked '$bad': ${role.systemPrompt}")
-                        }
+                val starterSteps = collectSteps(starterPlan.root)
+                assertEquals(listOf("planner", "coder"), starterSteps.map { it.roleId })
+
+                if (locale == PikLocale.ZH) {
+                    val expectedPlannerPrompt = "分析当前项目有哪些未完善的地方,哪些地方性能可以改进上百倍"
+                    val expectedCoderPrompt = "自行分析执行,做好基准压测对比,不可导致性能劣化,结束后提交和推送代码"
+                    assertEquals(expectedPlannerPrompt, plannerSpec.systemPrompt)
+                    assertEquals(expectedCoderPrompt, coderSpec.systemPrompt)
+                    assertEquals(expectedPlannerPrompt, starterSteps[0].promptTemplate)
+                    assertEquals(expectedCoderPrompt, starterSteps[1].promptTemplate)
+                }
+
+                // 3. Starter preset roles & step prompts avoid boilerplate/contract leaks/Godot jargon
+                for ((_, role) in starterPlan.roles) {
+                    for (bad in bannedPhrases) {
+                        assertFalse(bad in role.description, "Role ${role.id} desc leaked '$bad': ${role.description}")
+                        assertFalse(bad in role.systemPrompt.orEmpty(), "Role ${role.id} prompt leaked '$bad': ${role.systemPrompt}")
                     }
-                    for (step in collectSteps(plan.root)) {
-                        assertTrue(step.promptTemplate.isNotBlank())
-                        for (bad in bannedPhrases) {
-                            assertFalse(bad in step.promptTemplate, "Step ${step.id} leaked '$bad': ${step.promptTemplate}")
-                        }
+                }
+                for (step in starterSteps) {
+                    assertTrue(step.promptTemplate.isNotBlank())
+                    for (bad in bannedPhrases) {
+                        assertFalse(bad in step.promptTemplate, "Step ${step.id} leaked '$bad': ${step.promptTemplate}")
                     }
                 }
 
@@ -1424,11 +1443,11 @@ class LoopStudioTest {
                 }
                 if (locale == PikLocale.ZH) {
                     assertTrue("多角色接力环" in rendered, "Expected localized ZH preset title:\n$rendered")
-                    assertTrue("拆解步骤与验收标准" in rendered, "Expected concise ZH planner description:\n$rendered")
+                    assertTrue("分析短板与百倍性能优化点" in rendered, "Expected concise ZH planner description:\n$rendered")
                     assertFalse("（默认只读）" in rendered && "（只读）" in rendered)
                 } else {
                     assertTrue("Role Ring" in rendered, "Expected localized EN preset title:\n$rendered")
-                    assertTrue("Plan steps & criteria" in rendered, "Expected concise EN planner description:\n$rendered")
+                    assertTrue("Find gaps & 100x perf wins" in rendered, "Expected concise EN planner description:\n$rendered")
                 }
 
                 val roleModal = LoopRoleEditorModal(null, isNew = true, projectTrusted = true, onSave = {}, onCancel = {})

@@ -141,7 +141,7 @@ class LoopWorktreeJvmTest {
             )
 
             // Use parallelDual with useWorktree = true (which pairs GitWorktree + FollowTrack)
-            val basePlan = LoopPresets.parallelDual("Worktree test", maxIterations = 3, useWorktree = true)
+            val basePlan = LoopTestFixtures.parallelDual("Worktree test", maxIterations = 3, useWorktree = true)
             // Configure fast-forward merge & cleanup on success for full lifecycle verification
             val par = basePlan.root as LoopNode.Parallel
             val updatedBranches = par.branches.map { b ->

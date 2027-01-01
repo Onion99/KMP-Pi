@@ -853,12 +853,7 @@ public object EnStrings : PikStrings {
           /loop draft <prompt>              Open Loop Studio and AI-draft a complete blueprint
           /loop studio [preset|plan.json]   Open Loop Studio with a template or JSON blueprint
           /loop roles                       List reusable Role cards (.pik/agents & ~/.pik/agent/agents)
-          /loop self <goal>                 Start fresh-session self-loop (Ralph Loop)
-          /loop ring [goal]                 Start multi-role ring (planner -> coder -> reviewer)
-          /loop phased <goal>               Start nested phased loop ((dev* -> qa*)*)
-          /loop parallel <goal>             Start parallel dual lanes (coder* || auditor* + Mailbox)
-          /loop parallel-worktree <goal>    Start parallel dual lanes with Git Worktree + FollowTrack
-          /loop fork-join <goal>            Start parallel explorers converging to judge
+          /loop ring [goal]                 Start starter role ring (planner -> coder)
           /loop run <preset|file.json> [goal]
           /loop resume <runId>              Resume persisted loop run from ledger.jsonl
           /loop status                      Show live loop status, tracks & blackboard
@@ -888,49 +883,18 @@ public object EnStrings : PikStrings {
     override fun loopPresetName(id: String, fallback: String): String = fallback
     override fun loopPresetDesc(id: String, fallback: String): String = fallback
 
-    override val loopRolePlannerDesc: String = "Plan steps & criteria"
-    override val loopRolePlannerPrompt: String = "Inspect the repo read-only and outline step-by-step tasks and acceptance criteria."
-    override val loopRoleCoderDesc: String = "Implement & run checks"
-    override val loopRoleCoderPrompt: String = "Make minimal edits for the plan or feedback, run checks, and summarize changes."
-    override val loopRoleReviewerDesc: String = "Review diffs & approve"
-    override val loopRoleReviewerPrompt: String = "Review diffs and check results read-only. Return APPROVED if ready, or REVISE with concrete fixes."
-    override val loopRoleAuditorDesc: String = "Audit bugs & regressions"
-    override val loopRoleAuditorPrompt: String = "Audit recent changes read-only for security, edge cases, and regressions; report issues to mailbox."
-    override val loopRoleWorkerDesc: String = "Solo end-to-end execution"
-    override val loopRoleWorkerPrompt: String = "Advance the goal in verifiable steps. Return DONE once complete and verified."
-    override val loopRoleExplorerADesc: String = "Explore safe option (A)"
-    override val loopRoleExplorerAPrompt: String = "Research a safe, low-risk approach read-only and write findings to the blackboard."
-    override val loopRoleExplorerBDesc: String = "Explore alt option (B)"
-    override val loopRoleExplorerBPrompt: String = "Research an alternative approach read-only, note tradeoffs, and write findings to the blackboard."
-    override val loopRoleJudgeDesc: String = "Compare options & finalize"
-    override val loopRoleJudgePrompt: String = "Compare proposals on the blackboard, choose the best path, and finalize or implement it."
+    override val loopRolePlannerDesc: String = "Find gaps & 100x perf wins"
+    override val loopRolePlannerPrompt: String = "Analyze what is incomplete in the current project and where performance can be improved by 100x."
+    override val loopRoleCoderDesc: String = "Execute, benchmark & push"
+    override val loopRoleCoderPrompt: String = "Analyze and execute independently with benchmark stress-test comparisons, ensure no performance regression, and commit and push the code when done."
     override fun loopRoleCustomDesc(roleId: String): String = "Handle the '$roleId' stage"
 
-    override val loopPresetSelfPlanName: String = "Self Loop"
-    override val loopPresetSelfPlanDesc: String = "Single role iterating in fresh sessions until DONE"
-    override val loopPresetSelfStepPrompt: String = "Advance the goal and verify changes; return DONE when finished."
     override fun loopPresetRingPlanName(roles: List<String>): String =
         "Role Ring (${roles.joinToString(" -> ")})"
-    override val loopPresetRingPlanDesc: String = "Rotating multi-role pipeline ending on reviewer approval"
-    override val loopPresetRingPlannerStepPrompt: String = "Break down the goal into concrete steps and acceptance criteria."
-    override val loopPresetRingCoderStepPrompt: String = "Implement the plan or review fixes, run checks, and summarize changes."
-    override val loopPresetRingReviewerStepPrompt: String = "Review changes and checks read-only. Return APPROVED if ready, or REVISE with fixes."
+    override val loopPresetRingPlanDesc: String = "Rotating multi-role pipeline iterating until complete"
+    override val loopPresetRingPlannerStepPrompt: String = loopRolePlannerPrompt
+    override val loopPresetRingCoderStepPrompt: String = loopRoleCoderPrompt
     override fun loopPresetRingStageStepPrompt(roleId: String): String = "Complete the '$roleId' stage and pass clear handoff notes to the next step."
-    override fun loopPresetPhasedPlanName(devRoleId: String, qaRoleId: String): String =
-        "Phased Loop ($devRoleId* -> $qaRoleId*)*"
-    override val loopPresetPhasedPlanDesc: String = "Dev self-loop followed by QA self-loop until approved"
-    override val loopPresetPhasedDevStepPrompt: String = "Implement and verify changes. Return READY_FOR_QA when ready for QA."
-    override val loopPresetPhasedQaStepPrompt: String = "Verify the implementation read-only. Return APPROVED to pass or REJECT with issues."
-    override fun loopPresetParallelPlanName(writerRoleId: String, auditorRoleId: String): String =
-        "Parallel Lanes ($writerRoleId* || $auditorRoleId*)"
-    override val loopPresetParallelPlanDesc: String = "Writer lane paired with mailbox-triggered read-only auditor"
-    override val loopPresetParallelWriterStepPrompt: String = "Advance implementation and send a summary to review_queue; return DONE when complete."
-    override val loopPresetParallelAuditorStepPrompt: String = "Audit updates from review_queue read-only and send actionable fixes to fix_queue."
-    override val loopPresetForkJoinPlanName: String = "Fork-Join Exploration"
-    override val loopPresetForkJoinPlanDesc: String = "Parallel read-only explorers converging into a judge step"
-    override val loopPresetForkJoinExploreAStepPrompt: String = "Explore conservative option A, write findings to findings_a, and return DONE."
-    override val loopPresetForkJoinExploreBStepPrompt: String = "Explore alternative option B, write findings to findings_b, and return DONE."
-    override val loopPresetForkJoinJudgeStepPrompt: String = "Compare findings_a and findings_b, finalize or apply the best option, and return DONE."
 
     override fun loopDefaultReadOnlyStepPrompt(roleId: String): String =
         "Review current state read-only as @$roleId. Return APPROVED if ready, or REVISE with fixes."
@@ -955,7 +919,7 @@ public object EnStrings : PikStrings {
           pik auth <login|logout|check|status|print-api-key|print-bearer-token|help>
           pik mcp <add|remove|list|login|logout|help>
           pik cli <status|models|login|help>
-          pik loop <run|self|ring|phased|parallel|fork-join|resume|status|list|validate|help>
+          pik loop <run|ring|resume|status|list|validate|help>
 
         Auth Commands:
           pik auth login [provider]        Log in via OAuth or API key (openai/gpt, codex, google/gemini, vertex, zai/glm, zhipu)
@@ -1092,23 +1056,14 @@ public object EnStrings : PikStrings {
 
         Usage:
           pik loop run <preset|plan.json> [goal...] [options]
-          pik loop self [goal...] [options]
           pik loop ring [goal...] [options]
-          pik loop phased [goal...] [options]
-          pik loop parallel [goal...] [options]
-          pik loop fork-join [goal...] [options]
           pik loop resume <runId> [--mode text|json] [--trust-project]
           pik loop status <runId> [--json]
           pik loop list [--json]
           pik loop validate <preset|plan.json> [--print-plan] [--json] [--trust-project]
 
-        Presets & Shorthands:
-          self                        Fresh-session self-loop (Ralph Loop)
-          ring[:a,b,c]                Multi-role rotating pipeline with review approval/rejection
-          phased[:dev,qa]             Nested stage self-loops ((dev* -> qa*)*)
-          parallel[:coder,auditor]    Parallel dual self-loops with OnMailbox wake-up
-          parallel-worktree[:a,b]     Parallel dual self-loops with Git Worktree + FollowTrack
-          fork-join                   Parallel explorers converging into a judge step
+        Starter Preset:
+          ring[:a,b,...]              Multi-role rotating pipeline (default: planner -> coder)
 
         Options:
           -m, --model <spec>          Default model override (provider/modelId)

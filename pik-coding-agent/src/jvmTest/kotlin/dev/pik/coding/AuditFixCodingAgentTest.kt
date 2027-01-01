@@ -23,7 +23,7 @@ import dev.pik.coding.loop.LoopNode
 import dev.pik.coding.loop.LoopOrchestrator
 import dev.pik.coding.loop.LoopOutcomeExtractor
 import dev.pik.coding.loop.LoopPlan
-import dev.pik.coding.loop.LoopPresets
+import dev.pik.coding.loop.LoopTestFixtures
 import dev.pik.coding.loop.LoopRunStatus
 import dev.pik.coding.loop.LoopRuntimeHost
 import dev.pik.coding.loop.LoopStartOptions
@@ -362,7 +362,7 @@ class AuditFixCodingAgentTest {
                 enableMcp = false,
             )
             try {
-                val plan = LoopPresets.selfLoop("Steer persistence test", maxIterations = 2)
+                val plan = LoopTestFixtures.selfLoop("Steer persistence test", maxIterations = 2)
                 val handle = LoopOrchestrator.start(host, plan, LoopStartOptions(runId = "steer-persist-1"), scope = this)
                 withTimeout(5_000L) { stepInFlight.await() }
                 val dir = handle.injectDirective("focus on security", mode = DirectiveMode.STEER_NOW)
@@ -411,7 +411,7 @@ class AuditFixCodingAgentTest {
         )
         val runJob = async(start = CoroutineStart.UNDISPATCHED) { mode.run() }
         try {
-            val plan = LoopPresets.selfLoop("Exit teardown test", maxIterations = 2)
+            val plan = LoopTestFixtures.selfLoop("Exit teardown test", maxIterations = 2)
             assertTrue(mode.loopController.startPlan(plan), "Loop plan should start")
             withTimeout(5_000L) { stepStarted.await() }
 

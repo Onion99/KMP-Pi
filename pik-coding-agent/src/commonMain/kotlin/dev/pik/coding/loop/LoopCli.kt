@@ -58,11 +58,7 @@ public suspend fun runLoopCli(
         "validate" -> handleValidate(rest, config, writeStdout, writeStderr)
         "resume" -> handleResume(rest, config, writeStdout, writeStderr)
         "run" -> handleRun(rest, forcedSpec = null, config = config, writeStdout = writeStdout, writeStderr = writeStderr)
-        "self", "ralph" -> handleRun(rest, forcedSpec = "self", config = config, writeStdout = writeStdout, writeStderr = writeStderr)
         "ring" -> handleRun(rest, forcedSpec = "ring", config = config, writeStdout = writeStdout, writeStderr = writeStderr)
-        "phased" -> handleRun(rest, forcedSpec = "phased", config = config, writeStdout = writeStdout, writeStderr = writeStderr)
-        "parallel" -> handleRun(rest, forcedSpec = "parallel", config = config, writeStdout = writeStdout, writeStderr = writeStderr)
-        "fork-join" -> handleRun(rest, forcedSpec = "fork-join", config = config, writeStdout = writeStdout, writeStderr = writeStderr)
         else -> {
             writeStderr("Unknown loop subcommand: '$sub'. Run 'pik loop help' for usage.\n")
             1

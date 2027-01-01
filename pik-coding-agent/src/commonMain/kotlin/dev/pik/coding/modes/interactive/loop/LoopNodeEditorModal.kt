@@ -44,7 +44,7 @@ public class LoopNodeEditorModal(
 ) : Component {
     override val capturesViewportInput: Boolean = true
 
-    private val roleIds: List<String> = availableRoles.map { it.spec.id }.ifEmpty { listOf("worker") }
+    private val roleIds: List<String> = availableRoles.map { it.spec.id }.ifEmpty { listOf("coder") }
     private val idBuf = SingleLineTextBuffer(initialNode.id)
     private var errorMessage: String? = null
     private var activeIdx: Int = 0

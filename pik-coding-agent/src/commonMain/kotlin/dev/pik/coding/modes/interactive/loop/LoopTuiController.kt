@@ -387,7 +387,7 @@ public class LoopTuiController(
                 }.trimEnd()
                 onNotice(body, false, false)
             }
-            "self", "ralph", "ring", "phased", "parallel", "parallel-worktree", "fork-join" -> {
+            "ring" -> {
                 val goal = rest.ifBlank { "Advance current workspace task" }
                 startFromSpec(spec = sub, goal = goal)
             }
